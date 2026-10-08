@@ -768,9 +768,88 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             req_status.num_locally_computed_tokens = orig_local
             req_status.partial_tail_boundary = orig_boundary
 
+    def resolve_divergent_local_hit_tokens(
+        self,
+        request: Request,
+        num_local: int,
+        num_reconciled: int,
+        block_size: int,
+    ) -> int | None:
+        """Return the block-aligned local FullAttention prefix length to retain
+        in HBM when HBM has a divergent hybrid hit (FullAttention > Mamba), or
+        None if Raiden CPU cannot advance past ``num_reconciled``."""
+        if getattr(request, "skip_reading_prefix_cache", False):
+            return None
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None:
+            self.on_new_request(request)
+            req_status = self._req_status.get(request.request_id)
+        if req_status is None:
+            return None
+        if req_status.transfer_jobs:
+            return (num_local // block_size) * block_size
+
+        req_status.update_offload_keys()
+        fa_aligned = (num_local // block_size) * block_size
+        reconciled_aligned = (num_reconciled // block_size) * block_size
+
+        # 1. Check if Raiden CPU has tokens strictly above fa_aligned
+        #    (e.g. a partial tail at fa_aligned + 128 or additional chunks).
+        ext_above = self._quiet_lookup(req_status, fa_aligned)
+        if ext_above is None:
+            return fa_aligned
+        if ext_above > 0 and fa_aligned + ext_above > num_reconciled:
+            return fa_aligned
+
+        # 2. Common case: FullAttention in HBM covers all full blocks of the
+        #    previous turn (or its partial tail), and Raiden CPU holds the
+        #    Mamba boundary in that final block [fa_aligned - block_size, fa_aligned].
+        #    Back off by 1 block so get_num_new_matched_tokens loads only the
+        #    final block (1 FA block + 1 Mamba block) while keeping the other
+        #    (fa_aligned // block_size - 1) FA blocks in HBM.
+        one_back = fa_aligned - block_size
+        if one_back >= reconciled_aligned and one_back >= 0:
+            ext_last = self._quiet_lookup(req_status, one_back)
+            if ext_last is None:
+                return one_back
+            if ext_last > 0 and one_back + ext_last > num_reconciled:
+                ext_end = one_back + ext_last
+                return min(fa_aligned, ((ext_end - 1) // block_size) * block_size)
+
+        # 3. General case: FullAttention in HBM extends past the latest Mamba
+        #    boundary stored in Raiden CPU (e.g. shared prefix from a longer
+        #    request). Scan downward from one_back - block_size to
+        #    reconciled_aligned to find the highest chunk where Raiden CPU can
+        #    supply both the Mamba boundary and its corresponding FA chunk.
+        min_chunk = max(0, reconciled_aligned // block_size)
+        max_chunk = (one_back // block_size) - 1
+        for chunk_idx in range(max_chunk, min_chunk - 1, -1):
+            base = chunk_idx * block_size
+            ext_hit = self._quiet_lookup(req_status, base)
+            if ext_hit is None:
+                return base
+            if ext_hit > 0 and base + ext_hit > num_reconciled:
+                ext_end = base + ext_hit
+                return min(fa_aligned, ((ext_end - 1) // block_size) * block_size)
+
+        return None
+
 
 class TPURaidenOffloadingConnector(OffloadingConnector):
     """Top-level facade connector for the store-backed (V2) raiden KV offload path."""
+
+    def resolve_divergent_local_hit_tokens(
+        self,
+        request: Request,
+        num_local: int,
+        num_reconciled: int,
+        block_size: int,
+    ) -> int | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.resolve_divergent_local_hit_tokens(
+            request, num_local, num_reconciled, block_size
+        )
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
