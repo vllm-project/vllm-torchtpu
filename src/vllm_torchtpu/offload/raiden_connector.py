@@ -325,6 +325,27 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     )
         super().update_connector_output(connector_output)
 
+    def _quiet_lookup(self, req_status: Any, base_tokens: int) -> int | None:
+        """Probe ``self._lookup(req_status)`` starting from ``base_tokens``
+        without emitting duplicate lookup events."""
+        req_status.num_locally_computed_tokens = base_tokens
+        tracker = getattr(self, "_events_tracker", None)
+        orig_record = getattr(tracker, "record_lookup", None) if tracker else None
+        orig_partial = (
+            getattr(tracker, "record_partial_lookup", None) if tracker else None
+        )
+        try:
+            if tracker is not None:
+                tracker.record_lookup = lambda *a, **kw: None
+                tracker.record_partial_lookup = lambda *a, **kw: None
+            return self._lookup(req_status)
+        finally:
+            if tracker is not None:
+                if orig_record is not None:
+                    tracker.record_lookup = orig_record
+                if orig_partial is not None:
+                    tracker.record_partial_lookup = orig_partial
+
 
 class TPURaidenOffloadingConnector(OffloadingConnector):
     """Top-level facade connector for the store-backed (V2) raiden KV offload path."""
@@ -417,6 +438,22 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             # In-flight fence events awaiting device retirement before acknowledging
             # store jobs, recorded as pairs of (fence_job_ids, event).
             self._pending_fences: list[tuple[set[int], torch.Event]] = []
+            # QX_OFFLOAD_FENCE_AFTER_DRAFT=1: the runner calls get_finished()
+            # after the target forward but BEFORE the speculative (MTP/eagle)
+            # draft propose, which writes the draft layer's KV into the same
+            # pool blocks. Deferring the fence for a step's store jobs to the
+            # next get_finished() call orders it after every KV write of that
+            # step, draft included.
+            self._fence_after_draft: bool = (
+                os.environ.get("QX_OFFLOAD_FENCE_AFTER_DRAFT", "0") == "1"
+            )
+            self._deferred_fence_ids: set[int] = set()
+            if self._fence_after_draft:
+                logger.info(
+                    "TPURaidenOffloadingConnector: QX_OFFLOAD_FENCE_AFTER_DRAFT=1: "
+                    "store fences are recorded one get_finished() call later so "
+                    "they order after the step's draft (MTP) KV writes"
+                )
 
     # -- scheduler-side hooks ----------------------------------------------
     def reset_cache(self) -> bool | None:
@@ -519,7 +556,14 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         meta = self._get_connector_metadata()
         assert isinstance(meta, RaidenOffloadingConnectorMetadata)
 
-        if meta.fence_job_ids:
+        fence_job_ids = set(meta.fence_job_ids)
+        if getattr(self, "_fence_after_draft", False):
+            fence_job_ids, self._deferred_fence_ids = (
+                self._deferred_fence_ids,
+                fence_job_ids,
+            )
+
+        if fence_job_ids:
             # Establish an asynchronous device fence before acknowledging store jobs:
             # 1. Dispatch any deferred pool writes so they precede the fence event.
             # 2. Record a stream event to track completion without host-side blocking.
@@ -527,9 +571,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 "KV pool tensors must be registered before the save fence"
             )
             _enqueue_pool_writes(self._pool_sync_tensors)
-            self._pending_fences.append(
-                (set(meta.fence_job_ids), _record_fence_event())
-            )
+            self._pending_fences.append((fence_job_ids, _record_fence_event()))
 
         if self._pending_fences:
             # Non-blockingly drain retired events and acknowledge completed fences.
