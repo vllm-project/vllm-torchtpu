@@ -607,26 +607,27 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._touch(req_status)
         if not num_hit_tokens:
             local_hit = int(getattr(request, "_tpu_local_hit_tokens", 0) or 0)
-            if local_hit > num_computed_tokens:
-                req_status = self._req_status.get(request.request_id)
-                if req_status is not None:
-                    req_status.num_locally_computed_tokens = local_hit
-                    if (
-                        self.config.supports_partial_tail
-                        and local_hit % self._partial_tail_block_size != 0
-                        and local_hit % self.config.tokens_per_hash == 0
-                        and local_hit // self.config.tokens_per_hash - 1
-                        < len(request.block_hashes)
-                    ):
-                        self.manager.touch(
-                            tuple(
-                                self._make_boundary_key(
-                                    request, group.group_idx, local_hit
-                                )
-                                for group in self.config.kv_group_configs
-                            ),
-                            req_status.req_context,
-                        )
+            if local_hit > num_computed_tokens and req_status is not None:
+                req_status.num_locally_computed_tokens = local_hit
+                if (
+                    self.config.supports_partial_tail
+                    and local_hit % self._partial_tail_block_size != 0
+                    and local_hit % self.config.tokens_per_hash == 0
+                    and local_hit // self.config.tokens_per_hash - 1
+                    < len(request.block_hashes)
+                ):
+                    self.manager.touch(
+                        tuple(
+                            self._make_boundary_key(
+                                request,
+                                group.group_idx,
+                                local_hit,
+                                req_status.req_context,
+                            )
+                            for group in self.config.kv_group_configs
+                        ),
+                        req_status.req_context,
+                    )
         return num_hit_tokens, load_async
 
     def update_state_after_alloc(
@@ -663,13 +664,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         return store_jobs
 
     def _touch(self, req_status: Any) -> None:
-        local_hit = int(getattr(req_status.req, "_tpu_local_hit_tokens", 0) or 0)
         """Refreshes the Raiden host LRU for one request's offloaded keys.
 
         Keys touched later end nearer the MRU end, so the order below decides
         what an active conversation loses first under host pressure.
         """
         local_tokens = req_status.num_locally_computed_tokens
+        local_hit = int(getattr(req_status.req, "_tpu_local_hit_tokens", 0) or 0)
         if local_hit > local_tokens:
             local_tokens = local_hit
         shared_boundary = int(getattr(req_status.req, "shared_prefix_boundary", 0) or 0)
