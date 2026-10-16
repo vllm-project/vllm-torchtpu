@@ -105,6 +105,10 @@ class TPUMultiConnector(MultiConnector):
             index = child_index
         return index
 
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        return any(c.supports_divergent_local_hybrid_hits for c in self._connectors)
+
     def poll_and_complete_transfers(self, idle: bool) -> KVConnectorOutput | None:
         """The children's finished transfers, from each child's schedule-start
         poll, in one output shaped like the workers' echo: the finished
@@ -135,3 +139,18 @@ class TPUMultiConnector(MultiConnector):
                 metadata=tuple(metadata)
             ),
         )
+
+    def resolve_divergent_local_hit_tokens(
+        self,
+        request,
+        num_local: int,
+        num_reconciled: int,
+        block_size: int,
+    ) -> int | None:
+        for c in self._connectors:
+            fn = getattr(c, "resolve_divergent_local_hit_tokens", None)
+            if fn is not None:
+                res = fn(request, num_local, num_reconciled, block_size)
+                if res is not None:
+                    return res
+        return None
