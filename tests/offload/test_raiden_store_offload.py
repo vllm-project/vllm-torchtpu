@@ -1496,6 +1496,104 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         self.assertEqual(job.src_spec.block_ids.tolist(), [1, 2])
 
 
+class TestSchedulerUpstreamContract(unittest.TestCase):
+    """The scheduler overrides against the upstream OffloadingConnectorScheduler
+    they extend: signatures the upstream callers use, the load cap they pass
+    through, and recency refresh."""
+
+    def test_overrides_keep_the_upstream_signatures(self):
+        import inspect
+
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        for name in (
+            "get_num_new_matched_tokens",
+            "_lookup",
+            "update_state_after_alloc",
+            "_build_store_jobs",
+        ):
+            ours = inspect.signature(getattr(TPURaidenOffloadingScheduler, name))
+            upstream = inspect.signature(getattr(OffloadingConnectorScheduler, name))
+            self.assertEqual(list(ours.parameters), list(upstream.parameters), name)
+        # _lookup and _touch build partial-tail keys with the request context.
+        params = inspect.signature(OffloadingConnectorScheduler._make_boundary_key)
+        self.assertIn("req_context", params.parameters)
+
+    def _sched(self):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched.config = SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(tokens_per_chunk=4),),
+            supports_partial_tail=False,
+        )
+        sched._jobs = {}
+        sched._req_status = {}
+        sched._max_async_load_reqs = 0
+        sched._touch = MagicMock()
+        return sched
+
+    def test_matched_tokens_forwards_the_load_cap_and_refreshes_recency(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        sched = self._sched()
+        req = SimpleNamespace(request_id="r1")
+        req_status = SimpleNamespace(transfer_jobs=set())
+        sched._req_status["r1"] = req_status
+        with patch.object(
+            OffloadingConnectorScheduler,
+            "get_num_new_matched_tokens",
+            return_value=(8, True),
+        ) as base:
+            result = sched.get_num_new_matched_tokens(req, 4, max_num_new_tokens=8)
+        self.assertEqual(result, (8, True))
+        base.assert_called_once_with(req, 4, 8)
+        sched._touch.assert_called_once_with(req_status)
+
+    def test_matched_tokens_deferred_for_transfers_touches_nothing(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        sched = self._sched()
+        req = SimpleNamespace(request_id="r1")
+        sched._req_status["r1"] = SimpleNamespace(transfer_jobs={7})
+        with patch.object(
+            OffloadingConnectorScheduler,
+            "get_num_new_matched_tokens",
+            return_value=(None, False),
+        ):
+            self.assertEqual(sched.get_num_new_matched_tokens(req, 4), (None, False))
+        sched._touch.assert_not_called()
+
+    def test_store_jobs_refresh_each_offloading_request_once(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        sched = self._sched()
+        sched._req_status = {"r1": object(), "r2": object()}
+        jobs = {
+            1: SimpleNamespace(req_id="r1"),
+            2: SimpleNamespace(req_id="r2"),
+            3: SimpleNamespace(req_id="r1"),
+        }
+        with patch.object(
+            OffloadingConnectorScheduler, "_build_store_jobs", return_value=jobs
+        ):
+            self.assertIs(sched._build_store_jobs(MagicMock()), jobs)
+        self.assertEqual(
+            [c.args[0] for c in sched._touch.call_args_list],
+            [sched._req_status["r1"], sched._req_status["r2"]],
+        )
+
+
 class TestWorkerSideConnector(unittest.TestCase):
     def _make_worker_connector(self):
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
