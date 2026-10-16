@@ -67,6 +67,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
+    TransferJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
@@ -84,10 +85,11 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
     GPULoadStoreSpec,
+    LookupResult,
     OffloadKey,
-    OffloadPolicy,
 )
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import Request
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.logger import init_logger
@@ -309,8 +311,17 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             failed_load_req_ids=failed_load_req_ids,
         )
 
-    def _lookup(self, req_status: Any) -> int | None:
-        complete_hit = self._lookup_complete_chunks(req_status)
+    def _lookup(
+        self, req_status: Any, max_num_new_tokens: int | None = None
+    ) -> int | None:
+        """Upstream's lookup, with partial tails probed only above the local hit.
+
+        A partial-tail boundary at or below the local HBM hit
+        (``_tpu_local_hit_tokens``, which keeps the sub-block tail the
+        scheduler strips before asking the connector) loads nothing HBM does
+        not already hold.
+        """
+        complete_hit = self._lookup_complete_chunks(req_status, max_num_new_tokens)
         req_status.partial_tail_boundary = None
         if complete_hit is None or not self.config.supports_partial_tail:
             return complete_hit
@@ -319,9 +330,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         complete_boundary = local_tokens + complete_hit
         tokens_per_hash = self.config.tokens_per_hash
         block_end = complete_boundary + self._partial_tail_block_size
-        max_boundary = (
-            min(req_status.req.num_prompt_tokens - 1, block_end - 1) // tokens_per_hash
-        ) * tokens_per_hash
+        max_boundary = min(req_status.req.num_prompt_tokens - 1, block_end - 1)
+        if max_num_new_tokens is not None:
+            max_boundary = min(max_boundary, local_tokens + max_num_new_tokens)
+        if req_status.max_load_tokens is not None:
+            max_boundary = min(max_boundary, local_tokens + req_status.max_load_tokens)
+        max_boundary = round_down(max_boundary, tokens_per_hash)
         min_boundary = complete_boundary
         if complete_hit == 0:
             local_hit = int(getattr(req_status.req, "_tpu_local_hit_tokens", 0) or 0)
@@ -330,8 +344,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if max_boundary <= min_boundary:
             return complete_hit
 
-        from vllm.v1.kv_offload.base import LookupResult
-
         pending = False
         for boundary in range(max_boundary, min_boundary, -tokens_per_hash):
             boundary_pending = False
@@ -339,7 +351,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             boundary_keys = []
             for group_config in self.config.kv_group_configs:
                 key = self._make_boundary_key(
-                    req_status.req, group_config.group_idx, boundary
+                    req_status.req,
+                    group_config.group_idx,
+                    boundary,
+                    req_status.req_context,
                 )
                 boundary_keys.append(key)
                 result = self.manager.lookup(key, req_status.req_context)
@@ -365,7 +380,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         return complete_hit
 
     def get_num_new_matched_tokens(
-        self, request: Request, num_computed_tokens: int
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        max_num_new_tokens: int | None = None,
     ) -> tuple[int | None, bool]:
         if (
             num_computed_tokens > 0
@@ -409,8 +427,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     if probe_hit is None or probe_hit > 0:
                         return None, False
         num_hit_tokens, load_async = super().get_num_new_matched_tokens(
-            request, num_computed_tokens
+            request, num_computed_tokens, max_num_new_tokens
         )
+        req_status = self._req_status.get(request.request_id)
+        if req_status is not None and not req_status.transfer_jobs:
+            # Upstream leaves cache recency to the manager, and the Raiden
+            # store learns it only through touch: refresh this request's keys
+            # on every lookup that ran (one deferred for in-flight transfers
+            # did not).
+            self._touch(req_status)
         return num_hit_tokens, load_async
 
     def update_state_after_alloc(
@@ -430,7 +455,24 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     # the host LRU).
                     group_state.next_stored_chunk_idx = 0
 
+    def _build_store_jobs(
+        self, scheduler_output: SchedulerOutput
+    ) -> dict[int, TransferJob]:
+        store_jobs = super()._build_store_jobs(scheduler_output)
+        # Every request that offloads this step refreshes its keys, as each
+        # lookup does in get_num_new_matched_tokens.
+        for req_id in dict.fromkeys(job.req_id for job in store_jobs.values()):
+            req_status = self._req_status.get(req_id)
+            if req_status is not None:
+                self._touch(req_status)
+        return store_jobs
+
     def _touch(self, req_status: Any) -> None:
+        """Refreshes the Raiden host LRU for one request's offloaded keys.
+
+        Keys touched later end nearer the MRU end, so the order below decides
+        what an active conversation loses first under host pressure.
+        """
         local_tokens = int(getattr(req_status, "num_locally_computed_tokens", 0) or 0)
         shared_boundary = int(getattr(req_status.req, "shared_prefix_boundary", 0) or 0)
         # 1. Touch ALL FullAttention chunks in reverse order (tail -> chunk_0)
@@ -492,6 +534,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                             req_status.req,
                             group.group_idx,
                             boundary,
+                            req_status.req_context,
                         )
                         for group in self.config.kv_group_configs
                     ),
