@@ -281,7 +281,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     fenced_jobs={},
                 ),
             )
-            scheduler._update_from_kv_xfer_finished(kv_out)
+            self.update_connector_output(kv_out)
+            if finished_recving:
+                scheduler._update_from_kv_xfer_finished(
+                    KVConnectorOutput(finished_recving=finished_recving)
+                )
         return len(finished_recving)
 
     def poll_and_complete_transfers(self, scheduler: Any) -> tuple[int, int, int, bool]:
