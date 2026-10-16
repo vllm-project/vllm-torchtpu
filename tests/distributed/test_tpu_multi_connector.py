@@ -245,6 +245,30 @@ class TestTPUMultiConnectorSchedulerHooks:
         connector._connectors = list(children)
         return connector
 
+    def test_divergent_hits_claimed_when_any_child_supports_them(self):
+        producer = SimpleNamespace(supports_divergent_local_hybrid_hits=False)
+        offload = SimpleNamespace(supports_divergent_local_hybrid_hits=True)
+
+        assert self._multi(producer, offload).supports_divergent_local_hybrid_hits
+        assert not self._multi(producer).supports_divergent_local_hybrid_hits
+
+    def test_divergent_hit_resolved_by_first_child_with_an_answer(self):
+        disagg = SimpleNamespace()
+        declines = SimpleNamespace(resolve_divergent_local_hit_tokens=lambda *a: None)
+        offload = SimpleNamespace(
+            resolve_divergent_local_hit_tokens=MagicMock(return_value=256)
+        )
+
+        multi = self._multi(disagg, declines, offload)
+        assert multi.resolve_divergent_local_hit_tokens("req", 512, 128, 128) == 256
+        offload.resolve_divergent_local_hit_tokens.assert_called_once_with(
+            "req", 512, 128, 128
+        )
+        assert (
+            self._multi(disagg).resolve_divergent_local_hit_tokens("req", 512, 128, 128)
+            is None
+        )
+
     def test_transfer_polls_merge_into_one_output_shaped_like_the_echo(self):
         first_meta, third_meta = object(), object()
         first = SimpleNamespace(
