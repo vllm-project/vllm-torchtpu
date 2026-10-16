@@ -229,3 +229,27 @@ class TestTPUMultiConnectorDivergentHitWarning:
         )
 
         assert not log.warning.called
+
+
+class TestTPUMultiConnectorHybridHitForwarding:
+    """The prefix-hit hooks PrefixAwareScheduler calls on the connector."""
+
+    @staticmethod
+    def _multi(*children):
+        connector = object.__new__(TPUMultiConnector)
+        connector._connectors = list(children)
+        return connector
+
+    def test_transfer_polls_are_summed_across_children(self):
+        scheduler = object()
+        first = SimpleNamespace(
+            poll_and_complete_transfers=MagicMock(return_value=(10, 1, 0, False))
+        )
+        second = SimpleNamespace(
+            poll_and_complete_transfers=MagicMock(return_value=(5, 0, 2, True))
+        )
+
+        multi = self._multi(first, SimpleNamespace(), second)
+        assert multi.poll_and_complete_transfers(scheduler) == (15, 1, 2, True)
+        first.poll_and_complete_transfers.assert_called_once_with(scheduler)
+        second.poll_and_complete_transfers.assert_called_once_with(scheduler)
