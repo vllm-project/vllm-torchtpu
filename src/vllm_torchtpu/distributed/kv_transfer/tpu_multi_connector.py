@@ -96,6 +96,7 @@ class TPUMultiConnector(MultiConnector):
         return index
 
     def poll_and_complete_transfers(self, scheduler) -> tuple[int, int, int, bool]:
+        """Sums every child's schedule-start completion poll."""
         total_ns = 0
         total_early = 0
         total_waited = 0
