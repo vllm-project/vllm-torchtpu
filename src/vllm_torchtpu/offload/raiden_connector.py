@@ -89,7 +89,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
 )
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer.connector_options import (
@@ -306,12 +306,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
         has_pending_loads = any(not js.is_store for js in self._jobs.values())
         if has_pending_loads and early_reqs == 0:
-            skipped_waiting = getattr(scheduler, "skipped_waiting", None)
-            has_waiting_remote = bool(skipped_waiting) and any(
-                getattr(r, "status", None) is not None
-                and getattr(r.status, "name", "") == "WAITING_FOR_REMOTE_KVS"
+            # A request parked on an async load holds its KV blocks, so the
+            # scheduler queues it in kv_holding_waiting.
+            has_waiting_remote = any(
+                r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
                 and r.request_id not in scheduler.finished_recving_kv_req_ids
-                for r in skipped_waiting
+                for r in scheduler.kv_holding_waiting
             )
             if has_waiting_remote:
                 wait_ms = float(tpu_envs.VLLM_TPU_RAIDEN_LOAD_WAIT_MS)
