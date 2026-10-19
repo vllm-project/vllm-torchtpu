@@ -1399,6 +1399,34 @@ def _routed_experts(
     )
 
 
+def _e8m0_scales(rhs, block):
+    """``rhs.get_scale(replicate_size=block)`` built from 32-bit words.
+
+    Each uint32 of the E8M0 scale reference holds one column's scales of four
+    consecutive K blocks. A stride-0 read replicates the word over the 8
+    sublanes, a shift and mask select the block's byte ``s``, and one integer
+    multiply writes ``s`` into the exponent of both BF16 halves: 2^(s - 127),
+    0 and 255 encoded as the original conversion does. This replaces the
+    byte unpacking, permutes and FP32-to-BF16 packing of the generic path.
+    """
+
+    def single(ref):
+        assert ref.scale.dtype == jnp.uint8 and ref.scale.ndim == 2 and block == 32
+        assert ref.scale.shape[0] % 4 == 0
+        words = ref.scale.bitcast(jnp.uint32)
+        powers = []
+        for index in range(ref.scale.shape[0]):
+            word = words[pl.ds(index // 4, 8, 0), :]
+            exponent = (word >> jnp.uint32(8 * (index % 4))) & jnp.uint32(255)
+            rows = pltpu.bitcast(exponent * jnp.uint32(0x00800080), jnp.bfloat16)
+            powers.append(jnp.concatenate((rows, rows), axis=0))
+        return jnp.stack(powers)
+
+    if isinstance(rhs, k.FusedWeightsRef):
+        return k.interleave_lane(single(rhs.gate), single(rhs.up))
+    return single(rhs)
+
+
 def _column_rhs(rhs, first, size):
     """Slice references before dequantization to bound panel temporaries."""
 
@@ -1444,7 +1472,7 @@ def _expert_product(lhs, rhs, *, cfgs, bucket_rows, overlap_work):
     weights = None
     if not panel_local:
         weights = rhs.get_weight()
-        scales = rhs.get_scale(replicate_size=block).astype(cfgs.lhs_cfgs.dtype)
+        scales = _e8m0_scales(rhs, block).astype(cfgs.lhs_cfgs.dtype)
         weights = weights.astype(cfgs.lhs_cfgs.dtype).reshape(
             cfgs.num_quant_blocks_per_tile_k, block, width
         )
@@ -1457,7 +1485,7 @@ def _expert_product(lhs, rhs, *, cfgs, bucket_rows, overlap_work):
             panel_weights = panel_rhs.get_weight().astype(cfgs.lhs_cfgs.dtype).reshape(
                 cfgs.num_quant_blocks_per_tile_k, block, panel_width
             )
-            scales = panel_rhs.get_scale(replicate_size=block).astype(cfgs.lhs_cfgs.dtype)
+            scales = _e8m0_scales(panel_rhs, block).astype(cfgs.lhs_cfgs.dtype)
             panel_weights = (panel_weights * scales).reshape(
                 cfgs.tiles.tile_k, panel_width
             )
