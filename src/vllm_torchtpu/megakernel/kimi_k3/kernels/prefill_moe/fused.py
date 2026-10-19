@@ -976,7 +976,6 @@ def _routed_experts(
     rows, width = (metadata_row_capacity or x.shape[0], rhs.shape[-1])
     assert rows <= x.shape[0]
     tm, tn, localrows = (tile, columns, _floordiv_pow2(tokens, 32))
-    packed_half = 512 if tokens == 8192 else _floordiv_pow2(tn, 2)
     assert width % tn == 0
     limit = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.98)
     cfg = k.make_gmm_configs(
@@ -1095,12 +1094,8 @@ def _routed_experts(
         def emit_subtotals(subtotal_vmem):
             @pl.loop(0, tokens // store_tile)
             def block(b):
-                # Trim the aligned-layout padding before the existing ring.
-                # The cut at tn=896 is lane aligned, unlike a 448-wide half.
-                values = sums[pl.ds(b * store_tile, store_tile)].reshape(
-                    store_tile, 2 * packed_half
-                )
-                cast[...] = values[:, :tn].astype(jnp.bfloat16)
+                values = sums[pl.ds(b * store_tile, store_tile)].reshape(store_tile, tn)
+                cast[...] = values.astype(jnp.bfloat16)
                 subtotal_vmem.at[pl.ds(b * store_tile, store_tile)][...] = cast[...]
 
         def route(i):
@@ -1408,8 +1403,10 @@ def _routed_experts(
             gm_id_to_group_id=pltpu.SMEM((max_gm,), jnp.int32),
             gm_id_to_m_offset=pltpu.SMEM((max_gm + 1,), jnp.int32),
         ),
-        packed=pltpu.VMEM((2, tm, 2, packed_half), x.dtype),
-        sums=pltpu.VMEM((tokens, 2, packed_half), jnp.float32),
+        # Products and subtotals as 128-lane panels ([7, 128] at tn=896): no
+        # padding and no masked stores (see _down_inner).
+        packed=pltpu.VMEM((2, tm, _floordiv_pow2(tn, 128), 128), x.dtype),
+        sums=pltpu.VMEM((tokens, _floordiv_pow2(tn, 128), 128), jnp.float32),
         cast=pltpu.VMEM((store_tile, tn), x.dtype),
         sends=pltpu.SemaphoreType.DMA((streams,)),
         receives=pltpu.SemaphoreType.DMA((2, streams)),
@@ -1583,19 +1580,11 @@ def _down_inner(lhs, rhs, output, metadata, *, cfgs, overlap_work):
             value = _expert_product(
                 lhs, rhs, cfgs=cfgs, bucket_rows=rows, overlap_work=overlap_work
             )
-            if cfgs.tiles.tile_n == 896:
-                # Keep the half boundary on a complete 128-lane block.
-                # Only the final 128 elements are padding; the consumer trims
-                # them once per subtotal before communicating the 896 columns.
-                value = value.astype(output.dtype)
-                padded = jnp.concatenate(
-                    (value, jnp.zeros((rows, 128), output.dtype)), axis=1
-                )
-                output[:rows] = padded.reshape(rows, 2, 512)
-            else:
-                output[:rows] = value.astype(output.dtype).reshape(
-                    rows, 2, _floordiv_pow2(cfgs.tiles.tile_n, 2)
-                )
+            # One 128-lane panel per row block: every store is a whole vector
+            # row, without the padding a two-half layout needs at tn=896.
+            output[:rows] = value.astype(output.dtype).reshape(
+                rows, _floordiv_pow2(cfgs.tiles.tile_n, 128), 128
+            )
 
     branches = [
         functools.partial(product, bucket_index=i)
