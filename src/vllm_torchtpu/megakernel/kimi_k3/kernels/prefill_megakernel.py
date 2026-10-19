@@ -2613,7 +2613,7 @@ def gmm_v2(
 # Structural constants of the K3 per-rank (TP32) layout.
 _HEADS = 3  # attention heads per rank (96 total)
 _CHANNELS = 128
-_KDA_CHUNK = 64
+_KDA_CHUNK = 32
 _KDA_SUB_BLOCK = 16
 
 
@@ -2665,149 +2665,6 @@ def _inclusive_cumsum_rows(x):
         x = x + jnp.pad(x, ((0, 0), (shift, 0), (0, 0)))[..., :rows, :]
         shift *= 2
     return x
-
-
-def _invert_delta_rule_two_level(low, block=8):
-    """(I + L)^{-1} via a block-diagonal / off-diagonal factorization.
-
-    Splits L = L_diag + F into the block-diagonal part (sub-blocks of ``block``
-    rows) and the off-block-diagonal remainder, so (I + L)^{-1} =
-    (I + G)^{-1} (I + L_diag)^{-1} with G = (I + L_diag)^{-1} F. Each factor is
-    inverted by exact nilpotent Neumann doubling, but the largest power formed
-    is the 4th (vs M^(C/2) single-level), which stays well conditioned under
-    reduced-precision MXU matmul. Mirrors the vllm-torchtpu chunk_kda solve.
-    """
-    chunk_size = low.shape[-1]
-    nc_inv = chunk_size // block
-    eye = jnp.eye(chunk_size, dtype=jnp.float32)[None]
-    idx = jnp.arange(chunk_size, dtype=jnp.int32)
-    same_block = (idx[:, None] // block == idx[None, :] // block).astype(jnp.float32)
-    l_diag = low * same_block[None]
-    f = low - l_diag
-    # (I + L_diag)^{-1}: within each block x block strictly-lower block L^block = 0.
-    neg_ld = -l_diag
-    p = eye + neg_ld
-    mk = neg_ld
-    for _ in range(block.bit_length() - 2):  # block=8 -> 2 doublings
-        mk = _dot3(mk, mk)
-        p = p + _dot3(p, mk)
-    # G = P @ F; (I + G)^{-1}, G^nc_inv = 0 (block strictly lower triangular).
-    g = _dot3(p, f)
-    h = -g
-    inv_ig = eye + h
-    hk = h
-    for _ in range(nc_inv.bit_length() - 2):  # nc_inv=8 -> 2 doublings
-        hk = _dot3(hk, hk)
-        inv_ig = inv_ig + _dot3(inv_ig, hk)
-    return _dot3(inv_ig, p)
-
-
-def _kda_chunk_core(q, k, v, gate, beta, state, *, sub_block=_KDA_SUB_BLOCK, invert=None):
-    """One chunk of the Kimi delta rule in parallel (chunked) form.
-
-    ``q``, ``k``: [H, C, K] FP32, with ``q`` already L2-normalized and scaled
-    by K**-0.5 and ``k`` L2-normalized. ``v``: [H, C, V] FP32. ``gate``:
-    [H, C, K] FP32 log-decay per channel (<= 0, natural log). ``beta``:
-    [H, C] FP32 in [0, 1]. ``state``: [H, K, V] FP32. ``invert`` picks the
-    (I + L)^{-1} routine (default `_invert_delta_rule_two_level`).
-
-    Returns (out [H, C, V] FP32, new_state [H, K, V] FP32, aux), aux the
-    intermediates gc, aqk, low, solve and v_new.
-
-    The intra-chunk decay factors use the sub-block anchor factorization
-    exp(g_r - g_t) = exp(g_r - a_i) * exp(a_i - g_t), ``a_i`` the gate
-    cumsum at the middle row of r's sub-block, so each sub-block's rows
-    (its diagonal block included) are one matmul. For the bounded K3 gate
-    (|gate| <= 5) the row factors stay within exp(+-40); a column factor
-    underflows only where the true product is below exp(-47), and products
-    above the diagonal (possibly inf) are masked out afterwards. The matmul
-    runs at HIGHEST precision: the factors' spread would otherwise cost the
-    diagonal blocks their FP32 accuracy.
-    """
-    if invert is None:
-        invert = _invert_delta_rule_two_level
-    head_count, chunk_size, channels = q.shape
-    value_channels = v.shape[-1]
-    if chunk_size % sub_block:
-        raise ValueError("chunk size must be a multiple of the sub-block")
-    nc = chunk_size // sub_block
-    gc = _inclusive_cumsum_rows(gate)  # [H, C, K], inclusive over rows
-    beta_k = beta[..., None].astype(jnp.float32)
-
-    rows = jax.lax.broadcasted_iota(jnp.int32, (chunk_size, chunk_size), 0)
-    cols = jax.lax.broadcasted_iota(jnp.int32, (chunk_size, chunk_size), 1)
-    causal = (cols <= rows)[None]  # [1, C, C]
-    strictly_causal = (cols < rows)[None]
-
-    aqk_parts = []
-    akk_parts = []
-    col_iota = jax.lax.broadcasted_iota(jnp.int32, (chunk_size,), 0)  # [C]
-    for i in range(nc):
-        i_s = i * sub_block
-        anchor = gc[:, i_s + sub_block // 2, :][:, None, :]  # [H, 1, K]
-        row_scale = jnp.exp(gc[:, i_s : i_s + sub_block, :] - anchor)  # [H, BC, K]
-        # Columns up to the sub-block's end (later ones are above the
-        # diagonal for all its rows: zeroed rather than overflowing).
-        through = (col_iota < i_s + sub_block).astype(jnp.float32)[None, :, None]
-        k_scaled = k * jnp.exp(jnp.minimum(anchor - gc, 80.0)) * through  # [H, C, K]
-        both = jax.lax.dot_general(
-            jnp.concatenate(
-                (q[:, i_s : i_s + sub_block] * row_scale,
-                 k[:, i_s : i_s + sub_block] * row_scale),
-                axis=1,
-            ),  # [H, 2*BC, K]
-            k_scaled.transpose(0, 2, 1),  # [H, K, C]
-            (((2,), (1,)), ((0,), (0,))),
-            preferred_element_type=jnp.float32,
-            precision=jax.lax.Precision.HIGHEST,
-        )  # [H, 2*BC, C]
-        aqk_parts.append(both[:, :sub_block])
-        akk_parts.append(both[:, sub_block:])
-    aqk = jnp.concatenate(aqk_parts, axis=1)
-    akk = jnp.concatenate(akk_parts, axis=1)
-    aqk = _mask_where(causal, aqk, jnp.float32(0))
-    # L is strictly causal, and beta scales rows: delta_r = beta_r * (v_r -
-    # k_r @ state_{r-1}), so L[r, t] = beta_r * (k_r . k_t) * exp(gc_r-gc_t).
-    low = _mask_where(strictly_causal, akk * beta[:, :, None], jnp.float32(0))
-
-    # (I + L)^{-1} by exact nilpotent Neumann inversion (L^C = 0 terminates it).
-    solve = invert(low)
-
-    rhs = jnp.concatenate(
-        (
-            v * beta_k,
-            k * jnp.exp(gc) * beta_k,
-        ),
-        axis=-1,
-    )  # [H, C, V + K]
-    solved = _dot3(solve, rhs)
-    u, w = solved[..., :value_channels], solved[..., value_channels:]
-    v_new = u - _dot3(w, state)  # [H, C, V]
-
-    anchor0 = gc[:, 0, :]  # [H, K]
-    out = _dot3(
-        q * jnp.exp(gc - anchor0[:, None, :]),
-        state * jnp.exp(anchor0)[:, :, None],
-    )
-    out = out + _dot3(aqk, v_new)
-
-    g_last = gc[:, -1, :]  # [H, K]
-    kg = k * jnp.exp(g_last[:, None, :] - gc)
-    new_state = state * jnp.exp(g_last)[:, :, None] + _dot3(kg, v_new, contracting=1)
-    aux = {"gc": gc, "aqk": aqk, "low": low, "solve": solve, "v_new": v_new}
-    return out, new_state, aux
-
-
-def kda_chunk(q, k, v, gate, beta, state, *, sub_block=_KDA_SUB_BLOCK, invert=None):
-    """One chunk of the Kimi delta rule; returns (out, new_state).
-
-    See `_kda_chunk_core` for the full docstring. ``invert`` picks the
-    (I + L)^{-1} routine (default `_invert_delta_rule_two_level`).
-    """
-    out, new_state, _ = _kda_chunk_core(
-        q, k, v, gate, beta, state, sub_block=sub_block, invert=invert
-    )
-    return out, new_state
 
 
 # ---------------------------------------------------------------------------
@@ -3097,6 +2954,127 @@ def make_mixture_norm_sp(mesh, *, seq_len, eps=1e-5):
 # The window streams through VMEM in tiles; the KDA state carries across them.
 
 
+def _invert_delta_rule_forward(low, block=8):
+    """(I + L)^{-1} for ``low`` [H, C, C] FP32 strictly lower triangular.
+
+    Splits L = L_diag + F into the block-diagonal part (sub-blocks of ``block``
+    rows) and the off-block-diagonal remainder, so (I + L)^{-1} =
+    (I + G)^{-1} (I + L_diag)^{-1} with G = (I + L_diag)^{-1} F. The diagonal
+    blocks are inverted by forward substitution on the VPU: they sit side by
+    side along lanes, so each elimination step is one FP32 multiply-subtract
+    over all of them, instead of a chain of small MXU products each waiting
+    on the previous result. (I + G)^{-1} uses exact nilpotent Neumann
+    doubling (G^(C/block) = 0), whose largest power stays small enough to be
+    well conditioned under reduced-precision MXU matmul. Mirrors the
+    vllm-torchtpu chunk_kda solve.
+    """
+    heads, rows, columns = low.shape
+    assert rows == columns and rows % block == 0
+    shift = block.bit_length() - 1
+    diagonal = jnp.concatenate([low[:, first:first + block, first:first + block] for first in range(0, rows, block)], axis=2)
+    solved = jnp.broadcast_to(jnp.tile(jnp.eye(block, dtype=jnp.float32), (1, rows // block))[None], diagonal.shape)
+    row = jnp.arange(block)[None, :, None]
+    for pivot in range(block - 1):
+        # Explicit lane indices: each lane reads its own block's pivot column.
+        indices = jnp.broadcast_to(((jnp.arange(rows, dtype=jnp.int32) >> shift) * block + pivot)[None, None, :], diagonal.shape)
+        factors = jnp.take_along_axis(diagonal, indices, axis=2, mode='promise_in_bounds')
+        update = factors * solved[:, pivot:pivot + 1, :]
+        solved = solved - jnp.where(row > pivot, update, 0)
+    p = jnp.concatenate([jnp.pad(solved[:, :, first:first + block], ((0, 0), (0, 0), (first, columns - first - block))) for first in range(0, rows, block)], axis=1)
+    if block == rows:
+        return p
+    idx = jnp.arange(rows)
+    same_block = idx[:, None] >> shift == idx[None, :] >> shift
+    f = low - low * same_block[None].astype(jnp.float32)
+    g = _dot3(p, f)
+    h = -g
+    inv_ig = jnp.eye(rows, dtype=jnp.float32)[None] + h
+    hk = h
+    for _ in range((rows // block).bit_length() - 2):
+        hk = _dot3(hk, hk)
+        inv_ig = inv_ig + _dot3(inv_ig, hk)
+    return _dot3(inv_ig, p)
+
+
+def _kda_chunk_prepare(q, k, v, gate, beta, *, sub_block=_KDA_SUB_BLOCK):
+    """The state-independent part of the Kimi delta rule in chunked form for
+    a batch of chunks (heads and chunks folded into the leading axis): the
+    triangular solve, its right-hand sides, the decay factors and the QK
+    products, which need no incoming recurrent state. Returns ``(u, w, aqk,
+    read_q, read_decay, kg, last_decay)`` for `_kda_chunk_apply`.
+
+    ``q``, ``k``: [B, C, K] FP32, with ``q`` already L2-normalized and scaled
+    by K**-0.5 and ``k`` L2-normalized. ``v``: [B, C, V] FP32. ``gate``:
+    [B, C, K] FP32 log-decay per channel (<= 0, natural log). ``beta``:
+    [B, C] FP32 in [0, 1].
+
+    The intra-chunk decay factors use the sub-block anchor factorization
+    exp(g_r - g_t) = exp(g_r - a_i) * exp(a_i - g_t), ``a_i`` the gate
+    cumsum at the middle row of r's sub-block, so each sub-block's rows
+    (its diagonal block included) are one matmul. For the bounded K3 gate
+    (|gate| <= 5) the row factors stay within exp(+-40); a column factor
+    underflows only where the true product is below exp(-47), and products
+    above the diagonal (possibly inf) are masked out afterwards. The matmul
+    runs at HIGHEST precision: the factors' spread would otherwise cost the
+    diagonal blocks their FP32 accuracy.
+    """
+    head_count, chunk_size, channels = q.shape
+    value_channels = v.shape[-1]
+    if chunk_size % sub_block:
+        raise ValueError("chunk size must be a multiple of the sub-block")
+    nc = chunk_size // sub_block
+    gc = _inclusive_cumsum_rows(gate)
+    beta_k = beta[..., None].astype(jnp.float32)
+    rows = jax.lax.broadcasted_iota(jnp.int32, (chunk_size, chunk_size), 0)
+    cols = jax.lax.broadcasted_iota(jnp.int32, (chunk_size, chunk_size), 1)
+    causal = (cols <= rows)[None]
+    strictly_causal = (cols < rows)[None]
+    aqk_parts = []
+    akk_parts = []
+    col_iota = jax.lax.broadcasted_iota(jnp.int32, (chunk_size,), 0)
+    for i in range(nc):
+        i_s = i * sub_block
+        anchor = gc[:, i_s + sub_block // 2, :][:, None, :]
+        row_scale = jnp.exp(gc[:, i_s:i_s + sub_block, :] - anchor)
+        through = (col_iota < i_s + sub_block).astype(jnp.float32)[None, :, None]
+        k_scaled = k * jnp.exp(jnp.minimum(anchor - gc, 80.0)) * through
+        both = jax.lax.dot_general(
+            jnp.concatenate((q[:, i_s:i_s + sub_block] * row_scale, k[:, i_s:i_s + sub_block] * row_scale), axis=1),
+            k_scaled.transpose(0, 2, 1), (((2,), (1,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32, precision=jax.lax.Precision.HIGHEST)
+        aqk_parts.append(both[:, :sub_block])
+        akk_parts.append(both[:, sub_block:])
+    aqk = jnp.concatenate(aqk_parts, axis=1)
+    akk = jnp.concatenate(akk_parts, axis=1)
+    aqk = _mask_where(causal, aqk, jnp.float32(0))
+    # L is strictly causal, and beta scales rows: delta_r = beta_r * (v_r -
+    # k_r @ state_{r-1}), so L[r, t] = beta_r * (k_r . k_t) * exp(gc_r-gc_t).
+    low = _mask_where(strictly_causal, akk * beta[:, :, None], jnp.float32(0))
+    solve = _invert_delta_rule_forward(low)
+    rhs = jnp.concatenate((v * beta_k, k * jnp.exp(gc) * beta_k), axis=-1)
+    solved = _dot3(solve, rhs)
+    u, w = (solved[..., :value_channels], solved[..., value_channels:])
+    anchor0 = gc[:, 0, :]
+    read_q = q * jnp.exp(gc - anchor0[:, None, :])
+    read_decay = jnp.exp(anchor0)
+    g_last = gc[:, -1, :]
+    kg = k * jnp.exp(g_last[:, None, :] - gc)
+    last_decay = jnp.exp(g_last)
+    return (u, w, aqk, read_q, read_decay, kg, last_decay)
+
+
+def _kda_chunk_apply(prepared, state):
+    """The state-dependent rest of the chunked delta rule on one chunk's
+    `_kda_chunk_prepare` results and ``state`` [H, K, V] FP32: ``(out
+    [H, C, V], new_state [H, K, V])``."""
+    u, w, aqk, read_q, read_decay, kg, last_decay = prepared
+    v_new = u - _dot3(w, state)
+    out = _dot3(read_q, state * read_decay[:, :, None])
+    out = out + _dot3(aqk, v_new)
+    new_state = state * last_decay[:, :, None] + _dot3(kg, v_new, contracting=1)
+    return (out, new_state)
+
+
 def kda_prefill_tiled_body(
     hidden_ref,  # [T, hidden + 128] BF16 HBM: the rows, then their gate compression
     fb_w_ref,  # [128, 384] BF16
@@ -3331,20 +3309,24 @@ def kda_prefill_tiled_body(
         decay = kda_decay(decay_lower_bound, a_log[None], raw_gate, dt_bias[None])  # [tile, 3, 128] FP32
         beta = jax.nn.sigmoid(update_rate.astype(jnp.float32))  # [tile, 3] FP32
 
-        # ---- chunked delta rule over this tile's 64-token chunks ----
+        # ---- chunked delta rule over this tile's 32-token chunks ----
+        # The work that needs no incoming state runs for every chunk of the
+        # tile as one batch, so it does not sit between the chunks' serial
+        # state updates.
+        chunk_count = tile // _KDA_CHUNK
+
+        def batch(x):  # [tile, H, ...] -> [chunks * H, _KDA_CHUNK, ...]
+            if x.ndim == 3:
+                return x.reshape(chunk_count, _KDA_CHUNK, head_count, channels).transpose(0, 2, 1, 3).reshape(chunk_count * head_count, _KDA_CHUNK, channels)
+            return x.reshape(chunk_count, _KDA_CHUNK, head_count).transpose(0, 2, 1).reshape(chunk_count * head_count, _KDA_CHUNK)
+
+        prepared = _kda_chunk_prepare(batch(query), batch(key), batch(value), batch(decay), batch(beta))
         outputs = []
-        for c in range(tile // _KDA_CHUNK):
-            s0, s1 = c * _KDA_CHUNK, (c + 1) * _KDA_CHUNK
-            chunk_out, new_state = kda_chunk(
-                query[s0:s1].transpose(1, 0, 2),
-                key[s0:s1].transpose(1, 0, 2),
-                value[s0:s1].transpose(1, 0, 2),
-                decay[s0:s1].transpose(1, 0, 2),
-                beta[s0:s1].transpose(1, 0),
-                rec_state_vmem[...],
-            )
+        for c in range(chunk_count):
+            selected = tuple(x[c * head_count:(c + 1) * head_count] for x in prepared)
+            chunk_out, new_state = _kda_chunk_apply(selected, rec_state_vmem[...])
             rec_state_vmem[...] = new_state
-            outputs.append(chunk_out.transpose(1, 0, 2))  # [64, 3, 128]
+            outputs.append(chunk_out.transpose(1, 0, 2))
 
         attended = jnp.concatenate(outputs, axis=0)  # [tile, 3, 128] FP32
         attended = attended.astype(jnp.bfloat16).astype(jnp.float32)
