@@ -1231,14 +1231,19 @@ def _routed_experts(
             def start(g, bank):
                 begin, nrows = bounds(g)
 
-                @pl.loop(0, nrows)
-                def row(i):
-                    source = destinations[begin + i]
-                    pltpu.make_async_copy(
-                        latent.at[pl.ds(source, 1)],
-                        acts.at[bank, pl.ds(i, 1)],
-                        act_sems.at[bank],
-                    ).start()
+                # Read 16 destination indices, then issue their 16 row copies:
+                # the independent scalar loads pipeline instead of each DMA
+                # waiting on its own load. Rows are 16-aligned (fill_metadata).
+                @pl.loop(0, nrows // 16)
+                def chunk_rows(chunk):
+                    indices = [chunk * 16 + offset for offset in range(16)]
+                    sources = [destinations[begin + index] for index in indices]
+                    for index, source in zip(indices, sources, strict=True):
+                        pltpu.make_async_copy(
+                            latent.at[pl.ds(source, 1)],
+                            acts.at[bank, pl.ds(index, 1)],
+                            act_sems.at[bank],
+                        ).start()
 
             def joint(gw, dw, gy, metadata, gu_partial, acts, act_sems):
                 g = pl.program_id(1)
