@@ -4250,8 +4250,15 @@ def _half_reduce_step(
             def last():  # this rank's own sum has arrived
                 remote(step - 1).wait()
 
+    # The backward ring (15 hops) is done after step 15, and its local buffer
+    # [1, 1] is next a partial target at the next block's step 1: read the
+    # whole residual stripe into it one step early, overlapping step 15.
+    prefix_copy = pltpu.make_async_copy(prefix_ref.at[pl.ds(local_first, stripe)], local_bufs.at[1, 1], store_sem)
+    pl.when(step == HALF_STEPS - 2)(prefix_copy.start)
+
     @pl.when(step == HALF_STEPS - 1)
     def finish():
+        prefix_copy.wait()
         for stream, (family, direction, col, width) in enumerate(streams):
             if direction != 1:
                 continue
@@ -4261,10 +4268,6 @@ def _half_reduce_step(
             # read) and the residual, staged in the backward ring's free
             # local buffer.
             staging = local_bufs.at[1, 1, :, cols]
-            prefix_copy = pltpu.make_async_copy(
-                prefix_ref.at[pl.ds(local_first, stripe), cols], staging, store_sem)
-            prefix_copy.start()
-            prefix_copy.wait()
             valid = sp_token_index(
                 token_owner,
                 local_first + jax.lax.broadcasted_iota(jnp.int32, (stripe, width), 0),
@@ -4280,10 +4283,10 @@ def _half_reduce_step(
             # the new partial sum (the finished one is already a block).
             residual = jnp.where(replace, jnp.zeros_like(residual), residual)
             staging[...] = (residual + jnp.where(valid, projection, 0)).astype(jnp.bfloat16)
-            output = pltpu.make_async_copy(
-                staging, output_ref.at[pl.ds(local_first, stripe), cols], store_sem)
-            output.start()
-            output.wait()
+        # Unchanged per-column arithmetic; one write of the whole stripe.
+        output = pltpu.make_async_copy(local_bufs.at[1, 1], output_ref.at[pl.ds(local_first, stripe)], store_sem)
+        output.start()
+        output.wait()
         for stream in range(len(streams)):  # the senders' last buffer is free
             pl.semaphore_signal(
                 credits.at[stream], 1,
