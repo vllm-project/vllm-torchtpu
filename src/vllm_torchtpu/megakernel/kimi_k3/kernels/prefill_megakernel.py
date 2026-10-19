@@ -5019,19 +5019,6 @@ def _kda_layer_body(
             copy.start()
             copy.wait()
 
-    @pl.when(phase < blocks)
-    def gather():
-        _half_gather_step(tables_ref, normalized_ref, gathered_ref, *gather_sems,
-                          step=ring_step, block=phase)
-
-    @pl.when(phase >= 2)
-    def reduce():
-        _half_reduce_step(
-            tables_ref, length_ref, partial_ref, prefix_ref, final_ref,
-            *reduce_sems, *views(_kda_reduce_shapes(stripe)),
-            step=ring_step, block=phase - 2, replace=slot % 9 == 0,
-        )
-
     # One call site for the KDA tile: inlined twice, the layer would no
     # longer fit the instruction memory.
     block_tiles = 32 * stripe // 128
@@ -5055,6 +5042,23 @@ def _kda_layer_body(
         projection=(output_family_ref.at[slot], *projection_scratch[:1], partial_ref,
                     *projection_scratch[1:]),
     )
+
+    # The three bodies of a step touch different SP blocks (gather: block
+    # ``phase``, KDA: ``phase - 1``, reduce: ``phase - 2``) with no data
+    # dependency between them; issuing the KDA tiles first keeps them from
+    # queuing behind the rings' DMA issue and waits.
+    @pl.when(phase < blocks)
+    def gather():
+        _half_gather_step(tables_ref, normalized_ref, gathered_ref, *gather_sems,
+                          step=ring_step, block=phase)
+
+    @pl.when(phase >= 2)
+    def reduce():
+        _half_reduce_step(
+            tables_ref, length_ref, partial_ref, prefix_ref, final_ref,
+            *reduce_sems, *views(_kda_reduce_shapes(stripe)),
+            step=ring_step, block=phase - 2, replace=slot % 9 == 0,
+        )
 
 
 def _kda_mix_shapes(mix_tile):
