@@ -3098,8 +3098,7 @@ def make_mixture_norm_sp(mesh, *, seq_len, eps=1e-5):
 
 
 def kda_prefill_tiled_body(
-    hidden_ref,  # [T, hidden] BF16 HBM
-    gate_w_ref,  # [hidden, 128] BF16
+    hidden_ref,  # [T, hidden + 128] BF16 HBM: the rows, then their gate compression
     fb_w_ref,  # [128, 384] BF16
     proj_w_ref,  # [hidden, 1664] BF16
     conv_w_ref,  # [4, 3, 3, 128]
@@ -3112,9 +3111,8 @@ def kda_prefill_tiled_body(
     rec_state_out_ref,  # [3, 128, 128] FP32
     conv_hist_out_ref,  # [3, 3, 3, 128] BF16
     # scratch
-    hidden_bufs,  # (2, tile, hidden) BF16 double buffer
+    hidden_bufs,  # (2, tile, hidden + 128) BF16 double buffer
     out_bufs,  # (2, tile, 384) BF16 double buffer
-    gate_w_vmem,
     fb_w_vmem,
     proj_w_vmem,
     conv_w_vmem,
@@ -3166,7 +3164,6 @@ def kda_prefill_tiled_body(
     # ---- load the layer weights into VMEM once ----
     weight_ref, weight_vmem, partial_ref, partial_bufs, partial_sems = projection
     weight_copies = (
-        pltpu.make_async_copy(gate_w_ref, gate_w_vmem, weight_sems.at[0]),
         pltpu.make_async_copy(fb_w_ref, fb_w_vmem, weight_sems.at[1]),
         pltpu.make_async_copy(proj_w_ref, proj_w_vmem, weight_sems.at[2]),
         pltpu.make_async_copy(conv_w_ref, conv_w_vmem, weight_sems.at[3]),
@@ -3280,9 +3277,11 @@ def kda_prefill_tiled_body(
         a_log = jnp.exp(alog_vmem[...])  # [3, 1] FP32
         dt_bias = dt_vmem[...]  # [3, 128] FP32
         norm = norm_vmem[0]
-        hidden_tile = hidden_bufs.at[buf][...]  # [tile, hidden]
         # ---- projections ----
-        gate_features = _dot(hidden_tile, gate_w_vmem[...]).astype(jnp.bfloat16)  # [tile, 128]
+        # The gate compression arrives with the rows (see _kda_layer_body).
+        hidden_width = hidden_bufs.shape[-1] - 128
+        hidden_tile = hidden_bufs.at[buf][..., :hidden_width]  # [tile, hidden]
+        gate_features = hidden_bufs.at[buf][..., hidden_width:]  # [tile, 128]
         raw_gate = _dot(gate_features, fb_w_vmem[...]).astype(jnp.bfloat16).reshape(
             tile, head_count, channels
         )  # [tile, 3, 128]
@@ -3403,14 +3402,13 @@ class _Copies:
 
 
 def kda_prefill_tiled_scratch_shapes(
-    hidden_size, tile, gate_w, fb_w, proj_w, conv_w, alog, dt, norm
+    hidden_size, tile, fb_w, proj_w, conv_w, alog, dt, norm
 ):
     """Scratch specs, in the order expected by ``kda_prefill_tiled_body``."""
     width = _HEADS * _CHANNELS
     return (
         pltpu.VMEM((2, tile, hidden_size), jnp.bfloat16),
         pltpu.VMEM((2, tile, width), jnp.bfloat16),
-        pltpu.VMEM(gate_w.shape, gate_w.dtype),
         pltpu.VMEM(fb_w.shape, fb_w.dtype),
         pltpu.VMEM(proj_w.shape, proj_w.dtype),
         pltpu.VMEM(conv_w.shape, conv_w.dtype),
@@ -4997,7 +4995,7 @@ def _kda_layer_body(
     stripe = window_stripe(prefix_ref.shape[0])
     mix_small, gather_sems = scratch[:8], scratch[8:11]
     reduce_sems, projection_scratch = scratch[11:16], scratch[16:19]
-    kda_scratch = scratch[19:]
+    gate_w_vmem, kda_scratch = scratch[19], scratch[20:]
 
     def views(shapes):  # the shared pool: the mixture at step 0, then the projection ring
         offset, result = 0, []
@@ -5013,11 +5011,31 @@ def _kda_layer_body(
     @pl.when(step < blocks)  # only block 0's mixture delays the first ring
     def normalize():
         rows = pl.ds(step * stripe, stripe)
+        mix = views(_kda_mix_shapes(stripe))
         mixture_norm_tiled_body(
             active_ref, prefix_ref.at[rows], blocks_ref.at[:, rows], folded_ref, norm_ref,
-            normalized_ref.at[rows], *views(_kda_mix_shapes(stripe)), *mix_small,
+            normalized_ref.at[rows, :7168], *mix, *mix_small,
             tile=stripe, eps=eps,
         )
+
+        # Every TP rank holds the whole gate compression weight, so instead of
+        # all 32 ranks projecting the gathered window, each projects its own
+        # rows (still in mix[2]) and appends the 128 columns to its normalized
+        # rows: they travel the half rings with the hidden state.
+        @pl.when(step == 0)
+        def load_gate():
+            # Semaphore 0 of the KDA weight loads, which the tile body leaves unused.
+            copy = pltpu.make_async_copy(gate_family_ref.at[slot], gate_w_vmem, kda_scratch[-1].at[0])
+            copy.start()
+            copy.wait()
+
+        @functools.partial(pl.run_scoped, features=pltpu.VMEM((stripe, 128), jnp.bfloat16))
+        def exchange_features(features):
+            features[...] = _dot(mix[2][0], gate_w_vmem[...]).astype(jnp.bfloat16)
+            # Before the first ring step reads these rows, and before the pool is reused.
+            copy = pltpu.make_async_copy(features, normalized_ref.at[rows, 7168:], gather_sems[2])
+            copy.start()
+            copy.wait()
 
     @pl.when(phase < blocks)
     def gather():
@@ -5041,7 +5059,7 @@ def _kda_layer_body(
     end_tile = jnp.where(
         attending, (phase - 1) * block_tiles + (ring_step + 1) * block_tiles // HALF_STEPS, 0)
     kda_prefill_tiled_body(
-        gathered_ref, gate_family_ref.at[slot], fb_family_ref.at[slot],
+        gathered_ref, fb_family_ref.at[slot],
         proj_family_ref.at[slot], conv_family_ref.at[slot],
         alog_family_ref.at[slot], dt_family_ref.at[slot],
         kda_norm_family_ref.at[slot], rec_in_ref, hist_in_ref,
@@ -5110,7 +5128,6 @@ def make_norm_gather_kda_sp(mesh, *, seq_len, segments, token_ranks=None,
             for shape, dtype in _kda_reduce_shapes(stripe)),
     )
     shapes = (
-        jax.ShapeDtypeStruct((width, 128), jnp.bfloat16),
         jax.ShapeDtypeStruct((128, 384), jnp.bfloat16),
         jax.ShapeDtypeStruct((width, 1664), jnp.bfloat16),
         jax.ShapeDtypeStruct((4, 3, 3, 128), jnp.float32),
@@ -5132,12 +5149,14 @@ def make_norm_gather_kda_sp(mesh, *, seq_len, segments, token_ranks=None,
         pltpu.VMEM((384, width), jnp.bfloat16),  # the output projection
         pltpu.VMEM((2, 128, width), jnp.bfloat16),  # its partials
         pltpu.SemaphoreType.DMA((2,)),
-        *kda_prefill_tiled_scratch_shapes(width, 128, *shapes),
+        pltpu.VMEM((width, 128), jnp.bfloat16),  # the gate compression weight
+        *kda_prefill_tiled_scratch_shapes(width + 128, 128, *shapes),
     )
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     output_shapes = (
-        jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
-        jax.ShapeDtypeStruct((seq_len, width), jnp.bfloat16),
+        # normalized and gathered rows, with the exchanged gate compression appended
+        jax.ShapeDtypeStruct((rows, width + 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((seq_len, width + 128), jnp.bfloat16),
         jax.ShapeDtypeStruct((seq_len, 384), jnp.bfloat16),
         jax.ShapeDtypeStruct((*state_lead, 3, 128, 128), jnp.float32),
         jax.ShapeDtypeStruct((*state_lead, 3, 3, 3, 128), jnp.bfloat16),
@@ -5174,7 +5193,7 @@ def make_norm_gather_kda_sp(mesh, *, seq_len, segments, token_ranks=None,
             w["k_a_log"], w["k_dt"], w["k_norm"], rec[0], hist[0], w["k_o"],
         )
         normalized, gathered, attended, new_rec, new_hist, final, rec_at, hist_at, _ = outputs
-        return (normalized[None], gathered, attended[None], new_rec[None],
+        return (normalized[None, :, :width], gathered[:, :width], attended[None], new_rec[None],
                 new_hist[None], final[None], rec_at[None], hist_at[None])
 
     return jax.jit(jax.shard_map(
