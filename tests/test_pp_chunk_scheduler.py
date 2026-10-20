@@ -704,3 +704,19 @@ def test_the_real_waiting_loop_schedules_a_last_prompt_token_without_padding(
     out = scheduler.schedule()
     assert out.num_scheduled_tokens == {"last": 1}
     assert "last" not in out.scheduled_spec_decode_tokens
+
+
+def test_running_srpf_orders_by_quadratic_effective_cost():
+    model = _model()
+    # r_deep has fewer raw remaining tokens (3800) than r_shallow (4096),
+    # but r_deep is behind a 160K prefix so its quadratic prefill cost is
+    # much higher than r_shallow at prefix 0.
+    r_deep = _request(163840, 163840 + 3800, "deep")
+    r_shallow = _request(0, 4096, "shallow")
+    scheduler = _scheduler(cost=model, running=[r_deep, r_shallow])
+    scheduler._srpf_running = True
+    scheduler._paw_aging_tok_per_s = 0.0
+    scheduler._paw_max_wait_s = 0.0
+    with patch.object(Scheduler, "schedule", return_value=_EMPTY_STEP):
+        scheduler.schedule()
+    assert [r.request_id for r in scheduler.running] == ["shallow", "deep"]
