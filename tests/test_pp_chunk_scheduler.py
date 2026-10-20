@@ -548,3 +548,12 @@ def test_an_unclipped_mtp_prompt_runs_whole_with_internal_checkpoints(
     assert scheduler._mamba_block_aligned_split(request, 8191) == chunk
     assert scheduler._clips == 0
     assert scheduler._step_prefill_tokens == chunk
+
+
+def test_a_padded_last_prompt_token_is_cut_back_to_the_prompt_end():
+    scheduler = _scheduler(cost=_model())
+    request = _request(0, 2 * 2176 + 1)
+    got = scheduler._mamba_block_aligned_split(
+        request, 2, num_new_local_computed_tokens=2 * 2176
+    )
+    assert got == 1
