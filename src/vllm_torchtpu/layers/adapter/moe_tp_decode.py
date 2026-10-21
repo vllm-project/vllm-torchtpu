@@ -4,7 +4,8 @@
 
 Under MoE tensor parallelism vLLM runs the shared expert, scales and adds the
 routed output, and all-reduces the sum over the TP group. For an armed layer
-one torch op does all of it: at the token counts the kernel admits (16, 32 and 64)
+one torch op does all of it: at the token counts the kernel admits (16, 32, 64
+and 128)
 one Pallas call per rank covers routing, the shared expert, the routed experts
 and the all-reduce (counts below 16, and with TPU_MOE_TP_DECODE_PAD_ROWS counts
 between two of them, run it on the next count with trailing padding rows);

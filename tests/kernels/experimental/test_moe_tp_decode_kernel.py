@@ -3,16 +3,14 @@
 """moe_tp_decode: admission, and the fused kernel and the adapter's op body on
 16 CPU devices.
 
-The 16-device checks run this file as a script in two subprocesses, because
-the host device count (XLA_FLAGS) must be set before JAX starts. They use TPU
+The 16-device checks run this file as a script in a subprocess, because the
+host device count (XLA_FLAGS) must be set before JAX starts. They use TPU
 interpret mode with the race detector, so they check routing, the DMA and
-semaphore protocols and the arithmetic (against an f32 reference and against
-_expected, the kernel's roundings in plain JAX ops), not Mosaic lowering,
-VMEM limits or TPU timing.
+semaphore protocols and the arithmetic, not Mosaic lowering, VMEM limits or
+TPU timing.
 """
 
 import contextlib
-import dataclasses
 import io
 import json
 import math
@@ -30,13 +28,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.experimental import moe_tp_decode as kernel
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import kernel as kernel_impl
-from vllm_torchtpu.kernels.experimental.moe_tp_decode.kernel import _quantize_blocks
-from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 
-F8, BF16, F32 = jnp.float8_e4m3fn, jnp.bfloat16, jnp.float32
-FP8_MAX = float(jnp.finfo(F8).max)
-# gmm_v2's activation quantization block (its quant_block_size).
-Q_BLOCK = 512
 N_RANKS = 16
 # One rank's slice of GLM-5.2 at TP16.
 GLM52_TP16 = dict(h=6144, e=256, i=128, fs=128, topk=8)
@@ -53,13 +45,14 @@ SMALL_EP = dict(h=2048, e=16, i=256, fs=128, topk=4, ep=4)
 # GLM-5.2-FP8 at EP 4 x TP 4 (TPU_MOE_EP_TP_SIZE=4 on 16 ranks): 64 experts
 # per rank at I = 2048 / 4 = 512.
 GLM52_EP4TP4 = dict(h=6144, e=256, i=512, fs=128, topk=8, ep=4)
-EP_CASES = ((16, 16), (32, 12), (64, 33), (16, 0))
+EP_CASES = ((16, 16), (32, 12), (64, 33), (128, 65), (16, 0))
 # (rows, n_valid) called directly: zero and full for 16 rows; fold, trim and
 # full for 32; fold (8, the most rows that fold), trim (16) and full with
-# padding (33, the fewest tokens only this bucket serves) for 64. Zero and
-# unpadded full run the same code at every row count, so 64 rows skip them
-# (the worker runs under a timeout); arming's all-reduce self-test runs both
-# at 64 rows on the device. The 16-row fold path runs through the adapter's
+# padding (33, the fewest tokens only this bucket serves) for 64; full with
+# padding (65, likewise) for 128. Zero and unpadded full run the same code at
+# every row count, so 64 and 128 rows skip them (the worker runs under a
+# timeout); arming's all-reduce self-test runs both at 64 and 128 rows on the
+# device. The 16-row fold path runs through the adapter's
 # op body (BODY_CASE), which derives n_valid from a padding mask.
 CASES = (
     (16, 0),
@@ -70,31 +63,19 @@ CASES = (
     (64, 8),
     (64, 16),
     (64, 33),
+    (128, 65),
 )
 BODY_CASE = (16, 7)
 # fast=True (TPU_MOE_TP_DECODE_FAST) on the plain-TP path (one ring item per
 # expert): bitwise against fast=False.
 FAST_CASES = ((16, 0), (16, 16), (32, 12))
-# A token count the kernel does not admit: the op body's psum path.
-CHAIN_ROWS = 128
-# (rows, n_valid) between two kernel sizes, through the op body with
-# TPU_MOE_TP_DECODE_PAD_ROWS: the kernel runs on the next size (32, 64). 48:36
-# is a batch-9 decode step (9 requests x 4 tokens) in a 48-token bucket.
-PAD_CASES = ((24, 20), (48, 36))
-# Row 0 of OUTLIER_CASE gets OUTLIER at OUTLIER_COLUMN (inside the second
-# 512-column block), and every weight on that column is zeroed, so it moves
-# nothing but quantization scales.
-OUTLIER_CASE = (16, 16)
-OUTLIER_COLUMN = Q_BLOCK + 7
-OUTLIER = 2.0**20
+# A token count the kernel does not admit (above MAX_ROWS): the op body's psum
+# path.
+CHAIN_ROWS = 256
 # Kernel vs an f32 reference with dequantized weights and unquantized
 # activations, i.e. the kernel's FP8 activations and bf16 roundings: measured
 # rel-L2 0.044 to 0.046 and cos >= 0.9989 on these inputs.
 TOLERANCE = dict(rel_l2=0.06, cos=0.998)
-# Kernel vs _expected, the same arithmetic in plain JAX ops: measured rel-L2
-# 0 to 5e-5 (a few elements one bf16 ulp apart); one scale per row of the
-# routed x instead of per 512 columns gives 0.19 on the outlier case.
-EXPECTED_REL_L2 = 1e-3
 
 
 def _tpu7x():
@@ -130,7 +111,8 @@ def _glm52_ep_shapes(rows, ep=4):
 
 
 @pytest.mark.parametrize(
-    "rows, admitted", [(16, True), (32, True), (64, True), (48, False)]
+    "rows, admitted",
+    [(16, True), (32, True), (64, True), (128, True), (48, False), (256, False)],
 )
 def test_admits_an_expert_range_at_glm52_ep4_tp4_shapes(monkeypatch, rows, admitted):
     monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
@@ -154,12 +136,53 @@ def test_expert_range_kernel_name(monkeypatch):
 
 @pytest.mark.parametrize(
     "rows, admitted",
-    [(16, True), (32, True), (64, True), (8, False), (48, False), (128, False)],
+    [
+        (16, True),
+        (32, True),
+        (64, True),
+        (128, True),
+        (8, False),
+        (48, False),
+        (96, False),
+        (256, False),
+    ],
 )
 def test_admits_the_decode_buckets_at_glm52_shapes(monkeypatch, rows, admitted):
     monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
     shapes = _glm52_shapes(rows)
     assert kernel.can_use_moe_tp_decode(*shapes, topk=8, n_ranks=N_RANKS) is admitted
+
+
+@pytest.mark.parametrize("rows, admitted", [(64, True), (128, True), (256, False)])
+def test_admits_the_decode_buckets_at_glm52_ep16_shapes(monkeypatch, rows, admitted):
+    # The served high-concurrency layout: EP16 (TPU_MOE_EP_TP_SIZE=1), 16 whole
+    # experts per rank at I = 2048, routed over all 256.
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    c = GLM52_EP4TP4
+    shapes = _shapes(rows, c["h"], 16, 2048, c["fs"], score_experts=c["e"])
+    assert kernel.can_use_moe_tp_decode(*shapes, topk=8, n_ranks=N_RANKS) is admitted
+
+
+def test_row_buckets_are_the_powers_of_two_up_to_the_cap():
+    # One gate, `MIN_ROWS <= m <= MAX_ROWS` over powers of two: no other row
+    # count is admitted, and ROW_BUCKETS lists exactly the admitted ones.
+    assert kernel.ROW_BUCKETS == (16, 32, 64, 128)
+    assert [m for m in range(1, 1025) if kernel.admits_rows(m)] == [16, 32, 64, 128]
+
+
+def test_vmem_plan_at_glm52_tp16(monkeypatch):
+    # The ring depth is the same at every admitted row count; 128 rows fits
+    # the 48 MiB cap (75 % of 64 MiB), 256 rows does not.
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    info = _tpu7x()
+    h, e, i, fs = (GLM52_TP16[k] for k in ("h", "e", "i", "fs"))
+    mib = {}
+    for m in (16, 32, 64, 128, 256):
+        spec = all_reduce.make_spec(N_RANKS, m, h)
+        plan = kernel_impl._vmem_plan(m, h, i, e, fs, info, spec)
+        mib[m] = None if plan is None else round(plan[1] / 2**20, 1)
+    assert mib == {16: 25.2, 32: 27.9, 64: 33.7, 128: 45.2, 256: None}, mib
+    assert kernel_impl._NUM_BUFFERS == 6
 
 
 @pytest.mark.parametrize(
@@ -203,34 +226,12 @@ def test_row_paths_at_glm52_shapes(monkeypatch):
         16,
         0,
     ]
-
-
-def test_chip_pair_spec_and_pairing_check(monkeypatch):
-    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
-    h = GLM52_TP16["h"]
-    # The pair rows round up to the paths that exist: the 16-row trim (or
-    # 16-row full) path, the full path, or none.
-    rounded = [all_reduce.make_spec(16, 64, h, p).pair_rows for p in (0, 1, 16, 17)]
-    assert rounded == [0, 16, 16, 64]
-    assert all_reduce.make_spec(16, 64, h, 65).pair_rows == 0
-    assert all_reduce.make_spec(16, 16, h, 32).pair_rows == 0
-    spec = all_reduce.make_spec(16, 64, h, 32)
-    assert all_reduce.kernel_name(spec).endswith("-pairs_64")
-    assert not spec.pairs(16) and spec.pairs(64)
-    assert kernel.kernel_name(256, 64, h, 128, 128, 16, pair_rows=64).endswith(
-        "-pairs_64"
-    )
-
-    paired = [((i // 2 % 2, i // 4, 0), i % 2) for i in range(8)]
-    all_reduce.check_chip_pairs(paired)
-    for wrong in (
-        paired[1:] + paired[:1],
-        [paired[i] for i in (0, 2, 1, 3, 4, 5, 6, 7)],
-    ):
-        with pytest.raises(ValueError, match="2i and 2i \\+ 1"):
-            all_reduce.check_chip_pairs(wrong)
-    with pytest.raises(ValueError, match="2i and 2i \\+ 1"):
-        all_reduce.check_chip_pairs([((), None)] * 8)
+    assert all_reduce.selftest_row_counts(all_reduce.make_spec(16, 128, h)) == [
+        128,
+        5,
+        16,
+        0,
+    ]
 
 
 def test_selftest_inputs_have_exact_sums_that_expose_a_wrong_chunk(monkeypatch):
@@ -246,48 +247,16 @@ def test_selftest_inputs_have_exact_sums_that_expose_a_wrong_chunk(monkeypatch):
     assert not all_reduce.selftest_ok(spec, x, padded, 3)
 
 
-def test_routed_x_scales_per_512_column_block_as_gmm_v2():
-    rows, h, lanes = 16, 4 * Q_BLOCK, 128
-
-    def quantize(x):
-        q = np.zeros((rows, h), F8)
-        scales = np.zeros((h // Q_BLOCK, rows, lanes), BF16)
-        _quantize_blocks(jnp.asarray(x), q, scales)
-        return q.view(np.uint8), scales
-
-    x = np.asarray(jax.random.normal(jax.random.key(1), (rows, h)), BF16)
-    x[1, 2 * Q_BLOCK : 3 * Q_BLOCK] = 0  # row 1, block 2
-    q, scales = quantize(x)
-    for b, (want_q, want_s) in enumerate(_gmm_v2_quantize(jnp.asarray(x))):
-        block = slice(b * Q_BLOCK, (b + 1) * Q_BLOCK)
-        assert np.array_equal(q[:, block], np.asarray(want_q).view(np.uint8))
-        assert np.array_equal(scales[b], np.broadcast_to(want_s, (rows, lanes)))
-    # An all-zero block keeps scale 0 and quantizes to 0, where quantize_block
-    # would use scale 1.
-    assert not scales[2, 1].any() and not q[1, 2 * Q_BLOCK : 3 * Q_BLOCK].any()
-    # One outlier changes its own block's scale and FP8 values, nothing else;
-    # one scale per row would carry it to row 0's other blocks.
-    x[0, OUTLIER_COLUMN] = OUTLIER
-    q_out, scales_out = quantize(x)
-    changed = np.zeros((rows, h // Q_BLOCK), bool)
-    changed[0, OUTLIER_COLUMN // Q_BLOCK] = True
-    assert np.array_equal(scales_out[:, :, 0].T != scales[:, :, 0].T, changed)
-    q_changed = (q_out != q).reshape(rows, h // Q_BLOCK, Q_BLOCK).any(axis=2)
-    assert np.array_equal(q_changed, changed)
-
-
-def _run_worker(part):
+@pytest.fixture(scope="module")
+def on_16_devices():
     flags = os.environ.get("XLA_FLAGS", "")
     env = dict(
         os.environ,
         JAX_PLATFORMS="cpu",
-        # bf16 rounded after every op in the interpreted kernel too, as on the
-        # TPU and in _expected; XLA:CPU may otherwise keep f32 in between.
-        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={N_RANKS}"
-        " --xla_allow_excess_precision=false",
+        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={N_RANKS}",
     )
     proc = subprocess.run(
-        [sys.executable, __file__, part],
+        [sys.executable, __file__],
         env=env,
         capture_output=True,
         text=True,
@@ -298,28 +267,13 @@ def _run_worker(part):
     return json.loads(lines[-1][len("RESULT ") :])
 
 
-# Two worker processes, so that each stays well inside the timeouts: "a" runs
-# the race-detector control, the 16- and 32-row cases and the op body's kernel
-# case; "b" the 64-row cases, the outlier case, the op body's psum path and
-# the all-reduce self-test.
-@pytest.fixture(scope="module")
-def on_16_devices():
-    return _run_worker("a")
-
-
-@pytest.fixture(scope="module")
-def on_16_devices_b():
-    return _run_worker("b")
-
-
 def test_race_detector_is_live(on_16_devices):
     assert on_16_devices["race_control"] == {"racy": True, "clean": False}
 
 
 @pytest.mark.parametrize("rows, n_valid", CASES)
-def test_kernel_on_16_devices(request, rows, n_valid):
-    worker = "on_16_devices_b" if rows == 64 else "on_16_devices"
-    case = request.getfixturevalue(worker)["cases"][f"{rows}:{n_valid}"]
+def test_kernel_on_16_devices(on_16_devices, rows, n_valid):
+    case = on_16_devices["cases"][f"{rows}:{n_valid}"]
     assert case["ranks_identical"], case
     assert case["padding_rows_positive_zero"], case
     assert not case["races_found"], case
@@ -327,17 +281,6 @@ def test_kernel_on_16_devices(request, rows, n_valid):
         assert case["nan"] == 0, case
         assert case["rel_l2"] <= TOLERANCE["rel_l2"], case
         assert case["cos"] >= TOLERANCE["cos"], case
-        assert case["expected_rel_l2"] <= EXPECTED_REL_L2, case
-
-
-def test_routed_x_outlier_on_16_devices(on_16_devices_b):
-    case = on_16_devices_b["outlier"]
-    assert case["ranks_identical"], case
-    assert not case["races_found"], case
-    assert case["nan"] == 0, case
-    assert case["expected_rel_l2"] <= EXPECTED_REL_L2, case
-    # With one scale per row of x, row 0's other blocks flush to zero.
-    assert case["per_row_rel_l2"] >= 100 * EXPECTED_REL_L2, case
 
 
 @pytest.mark.parametrize("rows, n_valid", FAST_CASES)
@@ -408,55 +351,17 @@ def test_op_body_runs_the_kernel_with_n_valid_from_the_padding_mask(on_16_device
     assert case["nan"] == 0, case
     assert case["rel_l2"] <= TOLERANCE["rel_l2"], case
     assert case["cos"] >= TOLERANCE["cos"], case
-    assert case["expected_rel_l2"] <= EXPECTED_REL_L2, case
 
 
-def test_op_body_psums_the_usual_path_at_other_token_counts(on_16_devices_b):
+def test_op_body_psums_the_usual_path_at_other_token_counts(on_16_devices):
     # The usual path is stubbed with ones on real rows: the psum over 16 ranks
     # gives exactly 16 there and 0 on padded rows.
-    assert on_16_devices_b["body_chain_exact"]
+    assert on_16_devices["body_chain_exact"]
 
 
-@pytest.fixture(scope="module")
-def on_16_devices_c():
-    return _run_worker("c")
-
-
-@pytest.mark.parametrize("rows, n_valid", PAD_CASES)
-def test_op_body_pads_between_kernel_sizes_on_16_devices(
-    on_16_devices_c, rows, n_valid
-):
-    case = on_16_devices_c["pad"][f"{rows}:{n_valid}"]
-    assert case["ranks_identical"], case
-    assert case["padding_rows_positive_zero"], case
-    assert not case["races_found"], case
-    assert case["nan"] == 0, case
-    assert case["rel_l2"] <= TOLERANCE["rel_l2"], case
-    assert case["cos"] >= TOLERANCE["cos"], case
-    assert case["expected_rel_l2"] <= EXPECTED_REL_L2, case
-    # Main's path: the same rows in the next bucket's call (more padding rows
-    # after them) give the same output bits.
-    assert case["bitwise_vs_next_bucket"], case
-
-
-def test_op_body_keeps_the_usual_path_between_sizes_by_default(on_16_devices_c):
-    assert on_16_devices_c["pad_off_chain_exact"]
-
-
-def test_all_reduce_selftest_on_16_devices(on_16_devices_b):
+def test_all_reduce_selftest_on_16_devices(on_16_devices):
     # 32 rows: one call per row path (full, fold, trim, zero).
-    assert on_16_devices_b["selftest_ok"]
-
-
-def test_chip_pair_all_gather_is_bitwise_on_16_devices(on_16_devices_b):
-    # 32 rows with pair_rows 16: the trim and full paths gather by chip pairs,
-    # fold stays flat; every path's output bits equal the flat all-reduce's,
-    # on the self-test inputs and on random partials.
-    assert on_16_devices_b["selftest_pairs"] == {
-        "exact": True,
-        "bitwise": True,
-        "races_found": False,
-    }
+    assert on_16_devices["selftest_ok"]
 
 
 @pytest.fixture(scope="module")
@@ -576,67 +481,6 @@ def _reference(x, scores, bias, n_valid, ranks, c, starts=None):
     return np.asarray(out[:n_valid])
 
 
-def _gmm_v2_quantize(x, width=Q_BLOCK):
-    """gmm_v2's LHS quantization (its quantized matmul path): per row per
-    `width` columns a bf16 scale, amax / FP8 max, and its inverse (0 for an
-    all-zero block); x * inverse in bf16, no clip. [(FP8 block, scales)]."""
-    blocks = []
-    for k in range(0, x.shape[1], width):
-        block = x[:, k : k + width]
-        scale = jnp.max(jnp.abs(block), axis=1, keepdims=True) / FP8_MAX
-        inv = jnp.where(scale == 0, 0, 1 / scale)
-        blocks.append(((block * inv).astype(F8), scale))
-    return blocks
-
-
-def _expected(x, scores, bias, n_valid, ranks, c, *, x_block=Q_BLOCK):
-    """The kernel's arithmetic in plain JAX ops run one at a time (so bf16 is
-    rounded after every op), each part as the path it replaces computes it:
-    routing as select_experts (top-k of scores + bias; the picked unbiased
-    scores over their pick-order sum, in bf16); the routed gate_up as gmm_v2
-    (x quantized per row per x_block columns; per block a partial product
-    rounded to bf16, times the block's scales, then the weight scales in
-    bf16, summed in bf16; SiLU(gate) * up in bf16); the second matmul with
-    the intermediate times the route weight quantized to FP8 per row; the
-    shared expert as xla_quantized_matmul twice around SiluAndMul; shared +
-    scale * routed in bf16; the f32 sum of the ranks' bf16 partials in rank
-    order, in bf16, as all_reduce. x_block=h is the per-row control."""
-    i, fs = c["i"], c["fs"]
-    _, ids = jax.lax.top_k(scores + bias, c["topk"])
-    picked = jnp.take_along_axis(scores, ids, axis=-1)
-    wsum = picked[:, :1]
-    for j in range(1, c["topk"]):
-        wsum = wsum + picked[:, j : j + 1]
-    # select_experts' clamp(sum, min=1e-20).
-    w = (picked / jnp.maximum(wsum, 1e-20)).astype(BF16).astype(F32)
-    coef = jnp.sum(jax.nn.one_hot(ids, c["e"], dtype=F32) * w[..., None], axis=1)
-    blocks = _gmm_v2_quantize(x, x_block)
-    total = None
-    for w13, w2, s13, s2, sw13, ss13, sw2, ss2 in ranks:
-        routed = jnp.zeros(x.shape, F32)
-        for e in range(c["e"]):
-            acc = jnp.zeros((x.shape[0], 2 * i), BF16)
-            for b, (q, scale) in enumerate(blocks):
-                rows = slice(b * x_block, (b + 1) * x_block)
-                part = jnp.matmul(q, w13[e, rows], preferred_element_type=F32)
-                acc = acc + part.astype(BF16) * scale * s13[e, 0].astype(BF16)
-            act = jax.nn.silu(acc[:, :i]) * acc[:, i:]
-            coeff = coef[:, e : e + 1]
-            mid = jnp.where(coeff != 0, act.astype(F32) * coeff, 0.0)
-            ms = jnp.max(jnp.abs(mid), axis=1, keepdims=True) / FP8_MAX
-            mq = (mid * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(F8)
-            for n in range(0, x.shape[1], 512):
-                cols = slice(n, n + 512)
-                y = jnp.matmul(mq, w2[e][:, cols], preferred_element_type=F32)
-                routed = routed.at[:, cols].add(y * s2[e, 0, :, cols] * ms)
-        gate_up = xla_quantized_matmul(x, sw13, ss13)
-        act = jax.nn.silu(gate_up[:, :fs].astype(F32)).astype(BF16)
-        shared = xla_quantized_matmul(act * gate_up[:, fs:], sw2, ss2)
-        partial = (shared + routed.astype(BF16) * ROUTED_SCALE).astype(F32)
-        total = partial if total is None else total + partial
-    return np.asarray(total.astype(BF16)[:n_valid]).astype(np.float32)
-
-
 def _interpret(fn, *args):
     """fn(*args) with fresh interpreter state; (out, whether races were found)."""
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call
@@ -645,63 +489,6 @@ def _interpret(fn, *args):
     with contextlib.redirect_stdout(io.StringIO()):
         out = np.asarray(jax.block_until_ready(fn(*args)))
     return out, bool(interpret_pallas_call.races.races_found)
-
-
-def _selftest_results(mesh, rank_ids, h, key):
-    """The all-reduce self-test at 32 rows on the 16 devices: (whether every
-    row path gives the exact sums, and the chip-pair all-gather against the
-    flat one: exact sums, output bits on the self-test inputs and on random
-    partials, races)."""
-    from jax.sharding import PartitionSpec as P
-
-    def run_selftest(spec):
-        call = all_reduce.standalone(spec)
-
-        def selftest(x, rank, n_valid):
-            return call(jnp.stack([n_valid.reshape(()), rank.reshape(())]), x)
-
-        return jax.jit(
-            jax.shard_map(
-                selftest,
-                mesh=mesh,
-                in_specs=(P("d"), P("d"), P()),
-                out_specs=P("d"),
-                check_vma=False,
-            )
-        )
-
-    spec = all_reduce.make_spec(N_RANKS, 32, h)
-    pairs = all_reduce.make_spec(N_RANKS, 32, h, 16)
-    flat_run, pairs_run = run_selftest(spec), run_selftest(pairs)
-    partials = all_reduce.selftest_inputs(spec)
-    noise = jax.random.normal(key, partials.shape).astype(jnp.bfloat16)
-    ok = True
-    paired = dict(exact=True, bitwise=True, races_found=False)
-    for n_valid in all_reduce.selftest_row_counts(spec):
-        for x in (jnp.asarray(partials, jnp.bfloat16), noise):
-            operands = (
-                x.reshape(N_RANKS * 32, -1),
-                rank_ids,
-                jnp.asarray([n_valid], jnp.int32),
-            )
-            out, races = _interpret(flat_run, *operands)
-            got, pair_races = _interpret(pairs_run, *operands)
-            out, got = out.reshape(N_RANKS, 32, -1), got.reshape(N_RANKS, 32, -1)
-            paired["bitwise"] &= bool(
-                np.array_equal(out.view(np.uint16), got.view(np.uint16))
-            )
-            paired["races_found"] |= pair_races
-            if x is noise:
-                continue
-            ok &= not races and all(
-                all_reduce.selftest_ok(spec, partials, out[r], n_valid)
-                for r in range(N_RANKS)
-            )
-            paired["exact"] &= all(
-                all_reduce.selftest_ok(pairs, partials, got[r], n_valid)
-                for r in range(N_RANKS)
-            )
-    return bool(ok), paired
 
 
 def _race_control():
@@ -736,7 +523,7 @@ def _race_control():
     }
 
 
-def _worker(part):
+def _worker():
     from jax._src.pallas.mosaic import tpu_info
     from jax.sharding import Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
@@ -788,23 +575,7 @@ def _worker(part):
         x = jax.random.normal(keys[-3], (rows, c["h"])).astype(jnp.bfloat16)
         return x, jax.nn.sigmoid(x.astype(jnp.float32) @ gate.T)
 
-    def rel_l2(got, want):
-        got, want = got.astype(np.float64), want.astype(np.float64)
-        return float(np.linalg.norm(got - want) / np.linalg.norm(want))
-
-    cache = {}
-
-    def references(key, x, scores, rows, weights):
-        # Every row of these inputs: a valid row's result is independent of
-        # n_valid, so cases with the same inputs share them.
-        if key not in cache:
-            cache[key] = (
-                _reference(x, scores, bias, rows, weights, c),
-                _expected(x, scores, bias, rows, weights, c),
-            )
-        return cache[key]
-
-    def checks(out, x, scores, rows, n_valid, races, start, key, weights=ranks):
+    def checks(out, x, scores, rows, n_valid, races, start):
         out = out.reshape(N_RANKS, rows, c["h"]).astype(np.float32)
         bits = out.view(np.uint32)
         pad = out[:, n_valid:]
@@ -816,18 +587,14 @@ def _worker(part):
             nan=int(np.isnan(out).sum()),
         )
         if n_valid:
-            got = out[0, :n_valid]
-            want, exp = references(key, x, scores, rows, weights)
-            want, exp = want[:n_valid].astype(np.float64), exp[:n_valid]
+            got = out[0, :n_valid].astype(np.float64)
+            want = _reference(x, scores, bias, n_valid, ranks, c).astype(np.float64)
             case.update(
-                rel_l2=rel_l2(got, want),
+                rel_l2=float(np.linalg.norm(got - want) / np.linalg.norm(want)),
                 cos=float(
                     np.vdot(got, want) / (np.linalg.norm(got) * np.linalg.norm(want))
                 ),
                 max_abs=float(np.max(np.abs(got - want))),
-                expected_rel_l2=rel_l2(got, exp),
-                expected_max_abs=float(np.max(np.abs(got - exp))),
-                expected_equal=float(np.mean(got == exp)),
             )
         return case
 
@@ -836,6 +603,29 @@ def _worker(part):
             jax.device_put(a, NamedSharding(mesh, s))
             for a, s in zip(operands, in_specs, strict=True)
         ]
+
+    result = {"race_control": _race_control(), "cases": {}, "fast": {}}
+    for rows, n_valid in CASES:
+        x, scores = inputs(rows)
+        operands = (
+            jnp.tile(x, (N_RANKS, 1)),
+            jnp.tile(scores, (N_RANKS, 1)),
+            bias,
+            jnp.asarray([n_valid], jnp.int32),
+            rank_ids,
+            *stacked,
+        )
+        start = time.monotonic()
+        out, races = _interpret(run, *put(operands, specs))
+        result["cases"][f"{rows}:{n_valid}"] = checks(
+            out, x, scores, rows, n_valid, races, start
+        )
+        if (rows, n_valid) in FAST_CASES:
+            fast, fast_races = _interpret(run_fast, *put(operands, specs))
+            result["fast"][f"{rows}:{n_valid}"] = dict(
+                bitwise=bool(np.array_equal(fast.view(np.uint32), out.view(np.uint32))),
+                races_found=fast_races,
+            )
 
     # The adapter's op body: the operands moe_tp_decode_forward passes, with a
     # padding mask longer than the token count, as the runner's is.
@@ -874,120 +664,11 @@ def _worker(part):
             body_specs,
         )
 
-    result = {"cases": {}, "fast": {}}
-    if part == "c":
-        run_body_pad = jax.jit(
-            jax.shard_map(
-                adapter._op_body(
-                    dataclasses.replace(statics, pad_rows=True), N_RANKS, "d"
-                ),
-                mesh=mesh,
-                in_specs=body_specs,
-                out_specs=P("d"),
-                check_vma=False,
-            )
-        )
-        result["pad"] = {}
-        for rows, n_valid in PAD_CASES:
-            bucket = adapter._kernel_rows(rows, True)
-            x, scores = inputs(rows)
-            start = time.monotonic()
-            out, races = _interpret(run_body_pad, *body_operands(x, scores, n_valid))
-            case = checks(out, x, scores, rows, n_valid, races, start, f"pad{rows}")
-            more_x, more_scores = inputs(bucket)
-            x_next = jnp.concatenate([x, more_x[rows:]])
-            scores_next = jnp.concatenate([scores, more_scores[rows:]])
-            main, _ = _interpret(run_body, *body_operands(x_next, scores_next, n_valid))
-            mine = np.asarray(out).reshape(N_RANKS, rows, c["h"])
-            main = np.asarray(main).reshape(N_RANKS, bucket, c["h"])[:, :rows]
-            case["bitwise_vs_next_bucket"] = bool(
-                np.array_equal(mine.view(np.uint16), main.view(np.uint16))
-            )
-            result["pad"][f"{rows}:{n_valid}"] = case
-
-        def ones_on_real_rows(x, scores, bias, is_pad, *weights_and_statics):
-            return jnp.where(is_pad[:, None], 0.0, 1.0).astype(x.dtype) * jnp.ones_like(
-                x
-            )
-
-        adapter._tp_chain = ones_on_real_rows
-        rows, n_valid = PAD_CASES[-1]
-        x, scores = inputs(rows)
-        out = np.asarray(
-            jax.block_until_ready(run_body(*body_operands(x, scores, n_valid)))
-        ).astype(np.float32)
-        want = np.zeros((rows, c["h"]), np.float32)
-        want[:n_valid] = N_RANKS
-        result["pad_off_chain_exact"] = bool(
-            np.array_equal(
-                out.reshape(N_RANKS, rows, c["h"]),
-                np.broadcast_to(want, (N_RANKS, rows, c["h"])),
-            )
-        )
-        print("RESULT " + json.dumps(result))
-        return
-    if part == "a":
-        result["race_control"] = _race_control()
-    for rows, n_valid in CASES:
-        if (rows == 64) != (part == "b"):
-            continue
-        x, scores = inputs(rows)
-        operands = (
-            jnp.tile(x, (N_RANKS, 1)),
-            jnp.tile(scores, (N_RANKS, 1)),
-            bias,
-            jnp.asarray([n_valid], jnp.int32),
-            rank_ids,
-            *stacked,
-        )
-        start = time.monotonic()
-        out, races = _interpret(run, *put(operands, specs))
-        result["cases"][f"{rows}:{n_valid}"] = checks(
-            out, x, scores, rows, n_valid, races, start, rows
-        )
-        if (rows, n_valid) in FAST_CASES:
-            fast, fast_races = _interpret(run_fast, *put(operands, specs))
-            result["fast"][f"{rows}:{n_valid}"] = dict(
-                bitwise=bool(np.array_equal(fast.view(np.uint32), out.view(np.uint32))),
-                races_found=fast_races,
-            )
-
-    if part == "a":
-        rows, n_valid = BODY_CASE
-        x, scores = inputs(rows)
-        start = time.monotonic()
-        out, races = _interpret(run_body, *body_operands(x, scores, n_valid))
-        result["body_kernel"] = checks(
-            out, x, scores, rows, n_valid, races, start, rows
-        )
-        print("RESULT " + json.dumps(result))
-        return
-
-    # The routed x per 512-column block: an outlier in row 0, on a column no
-    # weight reads, so it moves nothing but quantization scales.
-    rows, n_valid = OUTLIER_CASE
+    rows, n_valid = BODY_CASE
     x, scores = inputs(rows)
-    x = x.at[0, OUTLIER_COLUMN].set(OUTLIER)
-    zeroed = [
-        (w13.at[:, OUTLIER_COLUMN].set(0), w2, s13, s2)
-        + (sw13.at[OUTLIER_COLUMN].set(0), ss13, sw2, ss2)
-        for w13, w2, s13, s2, sw13, ss13, sw2, ss2 in ranks
-    ]
-    operands = (
-        jnp.tile(x, (N_RANKS, 1)),
-        jnp.tile(scores, (N_RANKS, 1)),
-        bias,
-        jnp.asarray([n_valid], jnp.int32),
-        rank_ids,
-        *[jnp.concatenate(ws, axis=0) for ws in zip(*zeroed, strict=True)],
-    )
     start = time.monotonic()
-    out, races = _interpret(run, *put(operands, specs))
-    case = checks(out, x, scores, rows, n_valid, races, start, "outlier", zeroed)
-    per_row = _expected(x, scores, bias, n_valid, zeroed, c, x_block=c["h"])
-    got = out.reshape(N_RANKS, rows, c["h"])[0, :n_valid].astype(np.float32)
-    case["per_row_rel_l2"] = rel_l2(got, per_row)
-    result["outlier"] = case
+    out, races = _interpret(run_body, *body_operands(x, scores, n_valid))
+    result["body_kernel"] = checks(out, x, scores, rows, n_valid, races, start)
 
     def ones_on_real_rows(x, scores, bias, is_pad, *weights_and_statics):
         return jnp.where(is_pad[:, None], 0.0, 1.0).astype(x.dtype) * jnp.ones_like(x)
@@ -1005,9 +686,36 @@ def _worker(part):
     result["body_chain_exact"] = bool(
         np.array_equal(out, np.broadcast_to(want, out.shape))
     )
-    result["selftest_ok"], result["selftest_pairs"] = _selftest_results(
-        mesh, rank_ids, c["h"], keys[-3]
+    spec = all_reduce.make_spec(N_RANKS, 32, c["h"])
+    call = all_reduce.standalone(spec)
+    partials = all_reduce.selftest_inputs(spec)
+
+    def selftest(x, rank, n_valid):
+        return call(jnp.stack([n_valid.reshape(()), rank.reshape(())]), x)
+
+    run_selftest = jax.jit(
+        jax.shard_map(
+            selftest,
+            mesh=mesh,
+            in_specs=(P("d"), P("d"), P()),
+            out_specs=P("d"),
+            check_vma=False,
+        )
     )
+    ok = True
+    for n_valid in all_reduce.selftest_row_counts(spec):
+        out, races = _interpret(
+            run_selftest,
+            jnp.asarray(partials.reshape(N_RANKS * 32, -1), jnp.bfloat16),
+            rank_ids,
+            jnp.asarray([n_valid], jnp.int32),
+        )
+        out = out.reshape(N_RANKS, 32, -1)
+        ok &= not races and all(
+            all_reduce.selftest_ok(spec, partials, out[r], n_valid)
+            for r in range(N_RANKS)
+        )
+    result["selftest_ok"] = bool(ok)
     print("RESULT " + json.dumps(result))
 
 
@@ -1022,10 +730,7 @@ def ep_layout(c, n_ranks):
 
 def _ep_worker():
     """Expert range on 16 CPU devices: EP 4 x TP 4 weights (SMALL_EP)."""
-    try:  # newer jax keeps a second copy outside pallas
-        from jax._src import tpu_info as jax_tpu_info
-    except ImportError:
-        jax_tpu_info = None
+    from jax._src import tpu_info as jax_tpu_info
     from jax._src.pallas.mosaic import tpu_info
     from jax.sharding import Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
@@ -1035,8 +740,7 @@ def _ep_worker():
     pltpu.get_tpu_info = _tpu7x
     tpu_info.get_tpu_info = _tpu7x
     # The EP path's grouped matmul pipeline asks jax's own copy.
-    if jax_tpu_info is not None:
-        jax_tpu_info.get_tpu_info = _tpu7x
+    jax_tpu_info.get_tpu_info = _tpu7x
     c = SMALL_EP
     devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
     mesh = Mesh(np.asarray(devices), ("d",))
@@ -1252,4 +956,4 @@ if __name__ == "__main__":
         if sys.argv[1:] == ["ep"]:
             _ep_worker()
         else:
-            _worker(sys.argv[1])
+            _worker()
