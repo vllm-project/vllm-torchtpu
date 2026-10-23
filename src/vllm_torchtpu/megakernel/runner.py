@@ -165,8 +165,9 @@ class MegakernelModelRunner(TPUModelRunner):
         self.megakernel_role = role
         self.program: MegakernelProgram | None = None
         self._pending_copies: list[tuple[int, int]] = []
-        # Finished requests not yet handed to the program: the scheduler can
-        # report them on a zero-token step, which returns before the program runs.
+        # Finished and preempted requests not yet handed to the program: the
+        # scheduler can report them on a zero-token step, which returns before
+        # the program runs. vLLM recomputes a preempted request when it resumes.
         self._finished_req_ids_pending: set[str] = set()
 
     # ------------------------------------------------------------ setup
@@ -294,8 +295,8 @@ class MegakernelModelRunner(TPUModelRunner):
 
     def _prepare_step_input(self, scheduler_output: SchedulerOutput) -> StepInput:
         """The program's input for this step: every request of the persistent
-        batch, the requests finished since the program last ran, and the
-        pending copy-on-write block copies."""
+        batch, the requests finished or preempted since the program last ran,
+        and the pending copy-on-write block copies."""
         batch = self.input_batch
         tables = [
             batch.block_table[g].get_cpu_tensor().numpy()
@@ -345,6 +346,7 @@ class MegakernelModelRunner(TPUModelRunner):
             )
         self._update_states(scheduler_output)
         self._finished_req_ids_pending.update(scheduler_output.finished_req_ids)
+        self._finished_req_ids_pending.update(scheduler_output.preempted_req_ids or ())
         # The KV connector before the flush: the flush waits for the previous
         # step's tokens (the device), and a prefill registers the blocks of the
         # requests it finished for their transfer in the connector's setup.

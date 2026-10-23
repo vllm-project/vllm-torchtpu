@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Asynchronous megakernel responses preserve worker state and KV metadata."""
+"""Asynchronous megakernel responses preserve worker state and KV metadata;
+the program drops finished and preempted requests' state."""
 
 from types import SimpleNamespace
 
@@ -60,3 +61,23 @@ def test_async_sample_tokens_preserves_local_state_and_transfer_metadata(
     else:
         assert result.req_ids == []
         assert result.sampled_token_ids == []
+
+
+def test_preempted_requests_reach_the_program_with_finished_ones(monkeypatch):
+    from vllm_torchtpu.megakernel import runner
+
+    monkeypatch.setattr(runner, "has_kv_transfer_group", lambda: False)
+    instance = SimpleNamespace(
+        execute_model_state=None,
+        _update_states=lambda scheduler_output: None,
+        _finished_req_ids_pending=set(),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+    )
+    # A zero-token step: the program runs on a later one.
+    scheduled = SimpleNamespace(
+        finished_req_ids={"done"},
+        preempted_req_ids={"preempted"},
+        total_num_scheduled_tokens=0,
+    )
+    MegakernelModelRunner.execute_model(instance, scheduled)
+    assert instance._finished_req_ids_pending == {"done", "preempted"}

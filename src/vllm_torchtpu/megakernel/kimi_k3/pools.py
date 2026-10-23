@@ -8,7 +8,8 @@ shared by one MLA layer and three KDA layers: MLA latent pages and, in a KDA
 group's state block, the layer's state (rows 0-76 recurrent, 77-80 conv taps)
 and the draft-ring rows (81-95), heads in vLLM TP-rank order. The prefill
 program writes them; the decoder reads the latent pages in place and imports a
-request's KDA state (into its private slot) and draft ring (:class:`KdaImporter`).
+request's KDA state (into its private slot) and draft ring (:class:`KdaImporter`),
+writing the state back at the block boundaries of a recompute.
 """
 
 from __future__ import annotations
@@ -302,7 +303,8 @@ def read_draft_rings(raws, kda_raw: Sequence[int], blocks, lanes: int):
 
 class KdaImporter:
     """Copies a request's 69 KDA states from their unified-pool blocks into
-    its private slot (the decoder's first step of a transferred request)."""
+    its private slot (the decoder's first step of a transferred request), and
+    back into blocks (a recompute's block boundaries)."""
 
     def __init__(
         self,
@@ -332,6 +334,7 @@ class KdaImporter:
         self.mla_layer_names: list[str] = []  # kernel MLA axis -> layer name
         self.kda_layer_names: list[str] = []  # kernel KDA axis -> layer name
         self._op: Any = None
+        self._export_op: Any = None
         self._ring_op: Any = None
 
     def bind(self, caches: Mapping[str, Any], kv_cache_dtype: str = "auto") -> int:
@@ -455,6 +458,119 @@ class KdaImporter:
             kda_blocks.to(torch.int32).contiguous(),
             slot_tensor,
         )
+
+    def _build_export(self) -> Any:
+        if self._export_op is not None:
+            return self._export_op
+        from vllm_torchtpu.kernels import pool_adapters
+        from vllm_torchtpu.megakernel.bridge import register_op
+
+        num_raw, kda_raw = len(self.raw_pools), tuple(self.kda_raw)
+        perm = (
+            None
+            if self._state_perm is None
+            else tuple((b, a) for a, b in self._state_perm)
+        )
+        dp, num_slots = self._attention_dp, self._num_slots
+        share = group_slots(num_slots, dp) - 1
+        world = self._mesh.size
+        group = world // dp
+
+        def body(conv, recurrent, *args):
+            conv, recurrent = conv[0], recurrent[0]
+            raws, (kda_blocks, slot) = list(args[:num_raw]), args[num_raw:]
+            rank = jax.lax.axis_index(MESH_AXIS)
+            owner = (slot[0] - 1) // share if dp > 1 else 0
+            local = slot[0] - owner * share
+
+            def held(shift):
+                # Held shard (p + shift G) mod 32 of mesh position p.
+                k = (rank + shift * group) % world // group
+                index = local + k * (share + 1)
+                return (
+                    jax.lax.dynamic_index_in_dim(conv, index, keepdims=False),
+                    jax.lax.dynamic_index_in_dim(recurrent, index, keepdims=False),
+                )
+
+            conv_state, recurrent_state = held(0)
+            for shift in range(1, dp):
+                # The import's placement reversed: each shard back to its mesh
+                # position, from the rank of the request's group holding it.
+                pairs = [(q, (q + shift * group) % world) for q in range(world)]
+                conv_k, recurrent_k = (
+                    jax.lax.ppermute(state, MESH_AXIS, pairs) for state in held(shift)
+                )
+                sender = (rank - shift * group) % world // group == owner
+                conv_state = jnp.where(sender, conv_k, conv_state)
+                recurrent_state = jnp.where(sender, recurrent_k, recurrent_state)
+            if perm is not None:
+                conv_state = jax.lax.ppermute(conv_state, MESH_AXIS, perm)
+                recurrent_state = jax.lax.ppermute(recurrent_state, MESH_AXIS, perm)
+            for k in range(KDA_LAYERS):
+                index, ids = kda_raw[k], kda_blocks[k : k + 1]
+                ssm_shape = jax.eval_shape(
+                    lambda raw=raws[index], ids=ids: pool_adapters.gather_region(
+                        raw,
+                        ids,
+                        tok0=0,
+                        ntok=SSM_ROWS,
+                        out_dtype=jnp.float32,
+                        out_lanes=HEAD_DIM,
+                    )
+                ).shape
+                ssm = recurrent_state[k].astype(jnp.float32).reshape(1, -1, HEAD_DIM)
+                ssm = jnp.pad(ssm, ((0, 0), (0, ssm_shape[1] - ssm.shape[1]), (0, 0)))
+                raws[index] = pool_adapters.scatter_region(
+                    raws[index], ssm, ids, tok0=0, ntok=SSM_ROWS
+                )
+                conv_shape = jax.eval_shape(
+                    lambda raw=raws[index], ids=ids: pool_adapters.gather_region(
+                        raw, ids, tok0=SSM_ROWS, ntok=CONV_ROWS, out_dtype=jnp.bfloat16
+                    )
+                ).shape
+                taps = conv_state[k, :, :, :KDA_HEADS].astype(jnp.bfloat16)
+                taps = taps.reshape(1, -1)
+                taps = jnp.pad(
+                    taps, ((0, 0), (0, int(np.prod(conv_shape[1:])) - taps.shape[1]))
+                )
+                raws[index] = pool_adapters.scatter_region(
+                    raws[index],
+                    taps.reshape(conv_shape),
+                    ids,
+                    tok0=SSM_ROWS,
+                    ntok=CONV_ROWS,
+                )
+            return tuple(raws)
+
+        self._export_op = register_op(
+            f"pallas::k3_decode_export_kda_r{num_raw}",
+            self._mesh,
+            body,
+            (P(MESH_AXIS),) * (2 + num_raw) + (P(), P()),
+            (P(MESH_AXIS),) * num_raw,
+            donate_argnums=tuple(range(2, 2 + num_raw)),
+            export_key=repr(("export_kda", kda_raw, perm, dp, num_slots)),
+        )
+        return self._export_op
+
+    def export_state(
+        self,
+        conv: torch.Tensor,
+        recurrent: torch.Tensor,
+        kda_blocks: np.ndarray,
+        slot: int,
+    ) -> None:
+        """``slot``'s states into ``kda_blocks`` (``[69]`` int32), in place."""
+        pools = self._build_export()(
+            conv,
+            recurrent,
+            *self.raw_pools,
+            torch.from_numpy(np.asarray(kda_blocks, np.int32)).to("tpu"),
+            torch.tensor([slot], dtype=torch.int32).to("tpu"),
+        )
+        for old, fresh in zip(self.raw_pools, pools, strict=True):
+            if fresh is not old:
+                old.set_(fresh)  # keep vLLM's and the connector's tensor identity
 
     def import_ring(
         self, draft_config: Any, kda_blocks: torch.Tensor, length: int

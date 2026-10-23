@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Numerics checks of the K3 programs (``check spec`` / ``check handoff`` /
-``check packing`` / ``check greedy``).
+``check packing`` / ``check greedy`` / ``check resume``).
 
 **spec** drives the decoder (``KimiDecoder``) as the runner does, over stand-in
 unified pools, and checks greedy DSpark against plain greedy decode (the streams
@@ -29,6 +29,13 @@ one-window packing must stay as close as the four-to-a-window reference.
 **greedy** replays the fixed prompt and four short prompts on the decoder, then
 writes each request's greedy tokens and text to ``--output`` (JSON): two kernel
 configs' files compare a layout change (e.g. attention DP) on real text.
+
+**resume** decodes a request, preempts it (the decoder is told, as the runner
+tells it of a preempted request) and resumes it as vLLM does -- a prefix hit at
+a KDA block boundary, the rest recomputed in 512-token chunks -- twice: from a
+hit inside the prompt, then from one past it that only the first recompute
+wrote. The outputs must equal an uninterrupted decode's; a control resumed
+without the preemption signal must not.
 
 **masked** drives the decoder with grammar bitmasks (structured outputs): an
 all-ones mask must reproduce the unmasked tokens exactly, random masks must
@@ -97,6 +104,15 @@ def add_arguments(parser) -> None:
     greedy.add_argument("--prompt-tokens", type=int, default=5000)
     greedy.add_argument("--generate", type=int, default=128)
     greedy.add_argument("--output", required=True)
+    resume = sub.add_parser(
+        "resume", help="preempted and resumed decodes against an uninterrupted one"
+    )
+    resume.add_argument(
+        "--prompt-tokens",
+        type=int,
+        default=0,
+        help="the prompt (default: one DCP block and three pages, plus 37)",
+    )
     masked = sub.add_parser(
         "masked", help="grammar-masked (structured outputs) vs unmasked decode"
     )
@@ -109,7 +125,7 @@ def add_arguments(parser) -> None:
         "decoder (masked steps fall back to plain ones) and check speculation "
         "around a run of masked steps",
     )
-    for check in (spec, handoff, packing, greedy, masked):
+    for check in (spec, handoff, packing, greedy, resume, masked):
         check.add_argument(
             "--model",
             required=True,
@@ -123,6 +139,7 @@ def run(args, records: harness.Records) -> None:
         "handoff": run_handoff,
         "packing": run_packing,
         "greedy": run_greedy,
+        "resume": run_resume,
         "masked": run_masked,
     }[args.check](args, records)
 
@@ -192,6 +209,131 @@ def run_greedy(args, records: harness.Records) -> None:
             f"r{n} ({item['prompt_tokens']} prompt tokens): {item['text'][:160]!r}"
         )
     records.add(check="greedy", requests=len(prompts), generate=args.generate)
+
+
+def run_resume(args, records: harness.Records) -> None:
+    from vllm_torchtpu.megakernel import program as mk
+    from vllm_torchtpu.megakernel.kimi_k3.decode_ops import DecodeOps
+
+    page, block = k3.PAGE, k3.logical()
+    prompt_len = args.prompt_tokens or block + 3 * page + 37
+    if prompt_len <= block + page:
+        harness.fail(f"--prompt-tokens must exceed {block + page}")
+    first, second, total = page + 10, 2 * page + 30, 2 * page + 62
+    ids, tokenizer = k3.fixed_prompt(prompt_len, args.model)
+    prompt = np.asarray(ids, np.int32)
+    pages = -(-(prompt_len + total + 64) // block) + 1
+    columns = -(-(prompt_len + total + 64) // page)
+    ops = DecodeOps(args.presharded, num_slots=2 * 8 + 1, batch_sizes=(8,))
+    pools = k3.Pools(6 * (pages + 3 * columns) + 1, pages, columns)
+    decoder = k3.decoder(ops, pools, max_num_seqs=8, max_model_len=pages * block)
+    harness.sync()
+    decoder.warmup()
+    sequence: dict[str, np.ndarray] = {}
+
+    def allocate(hit=0, keep=None):
+        """The block tables vLLM allocates for a recompute from a ``hit``-token
+        prefix hit of the request holding ``keep``: MLA pages kept through
+        the logical block holding the hit (a partial one copied on write),
+        fresh after it; KDA state columns null before the hit's, its kept,
+        fresh after it (align mode)."""
+        kept = -(-hit // block)
+        mla = (list(keep[0][:kept]) if hit else []) + pools.fresh(pages - kept)
+        kda = []
+        for g in range(3):
+            table = [0] * columns
+            if hit:
+                table[hit // page - 1] = keep[1][g][hit // page - 1]
+            table[hit // page :] = pools.fresh(columns - hit // page)
+            kda.append(table)
+        return mla, kda
+
+    def row(req, computed, scheduled, tables):
+        known = len(sequence[req])
+        return mk.RequestInput(
+            req_id=req,
+            computed=computed,
+            scheduled=scheduled,
+            token_ids=sequence[req],
+            num_tokens=known,
+            num_prompt_tokens=prompt_len,
+            block_tables=pools.tables(pools.scheduled(tables[0], 0), tables[1]),
+        )
+
+    def step(rows):
+        out = decoder.step(mk.StepInput(rows)).tokens[0].cpu().tolist()
+        return [int(t) for t in out if t >= 0][:1]
+
+    def decode(req, until, tables):
+        """Decode ``req`` until it holds ``until`` outputs, admitting it (its
+        prompt in one step) unless the decoder knows it."""
+        while len(sequence[req]) < prompt_len + until:
+            known = len(sequence[req])
+            computed = 0 if req not in decoder.slot_map else known - 1
+            out = step([row(req, computed, known - computed, tables)])
+            sequence[req] = np.append(sequence[req], out).astype(np.int32)
+
+    def resume(req, hit, tables, forward=True):
+        """``req`` preempted, then resumed from a ``hit``-token prefix hit: the
+        rest recomputed in 512-token chunks, the last one decoding its next
+        output. ``forward``: the runner hands the decoder the preemption."""
+        if forward:
+            decoder.step(mk.StepInput([], (req,)))
+        tables = allocate(hit, tables)
+        computed, known = hit, len(sequence[req])
+        while computed < known:
+            chunk = min(512, known - computed)
+            out = step([row(req, computed, chunk, tables)])
+            computed += chunk
+        sequence[req] = np.append(sequence[req], out).astype(np.int32)
+        return tables
+
+    started = time.perf_counter()
+    sequence["ref"] = prompt.copy()
+    decode("ref", total, allocate())
+    reference = sequence["ref"][prompt_len:].tolist()
+    harness.log(
+        f"reference: {total} outputs in {time.perf_counter() - started:.1f} s: "
+        f"{tokenizer.decode(reference[:24])!r}"
+    )
+    # Preempted twice: resumed from a hit inside the prompt (a state the first
+    # replay wrote), then from one past it (a state only a recompute wrote).
+    hits = (block, (prompt_len + first) // page * page)
+    sequence["pre"] = prompt.copy()
+    tables = allocate()
+    decode("pre", first, tables)
+    tables = resume("pre", hits[0], tables)
+    decode("pre", second, tables)
+    tables = resume("pre", hits[1], tables)
+    decode("pre", total, tables)
+    resumed = sequence["pre"][prompt_len:].tolist()
+    # The control resumes without the decoder hearing of the preemption.
+    sequence["stale"] = prompt.copy()
+    tables = allocate()
+    decode("stale", first, tables)
+    tables = resume("stale", hits[0], tables, forward=False)
+    decode("stale", first + 16, tables)
+    stale = sequence["stale"][prompt_len:].tolist()
+    decoder.forget(("ref", "pre", "stale"))
+    agree, stale_agree = _agree(resumed, reference), _agree(stale, reference)
+    harness.log(
+        f"{prompt_len}-token prompt, preempted after {first} and {second} outputs, "
+        f"resumed from {hits[0]} and {hits[1]} tokens: the first {agree} of "
+        f"{total} outputs agree with the uninterrupted decode; without the "
+        f"preemption signal the first {stale_agree} of {len(stale)}"
+    )
+    records.add(
+        check="resume",
+        prompt_tokens=prompt_len,
+        preempted_after=[first, second],
+        hits=list(hits),
+        agree=[agree, total],
+        stale_agree=[stale_agree, len(stale)],
+    )
+    if agree < total:
+        harness.fail("a resumed request's outputs differ from the uninterrupted decode")
+    if stale_agree == len(stale):
+        harness.fail("the control resumed without the preemption signal still agrees")
 
 
 def _agree(a: list[int], b: list[int]) -> int:

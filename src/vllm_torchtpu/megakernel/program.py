@@ -121,7 +121,8 @@ class StepInput:
 
     # The batch's requests in the runner's batch order (scheduled or not).
     requests: Sequence[RequestInput]
-    # Requests finished since the last step: the program drops their state.
+    # Requests finished or preempted since the last step: the program drops
+    # their state.
     finished: Iterable[str] = ()
     # Copy-on-write block copies (src, dst) to apply before the step.
     copies: Sequence[tuple[int, int]] = ()

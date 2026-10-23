@@ -337,17 +337,19 @@ class KimiDecoder:
         )
 
     def _warm_importer(self) -> None:
-        """Compile the KDA import on the null slot and block."""
+        """Compile the KDA import and export on the null slot and block."""
         assert self._importer is not None
         started = time.perf_counter()
         conv, recurrent = self._importer.import_state(
             *self.ops.slots, torch.zeros(KDA_LAYERS, dtype=torch.int32).to("tpu"), 0
         )
         self.ops.slots = [conv, recurrent]
+        self._importer.export_state(conv, recurrent, np.zeros(KDA_LAYERS, np.int32), 0)
         materialize(recurrent)
+        materialize(self._importer.raw_pools[0])
         if self.rank == 0:
             logger.info(
-                "K3 decode: warmed the KDA import in %.1f s",
+                "K3 decode: warmed the KDA import and export in %.1f s",
                 time.perf_counter() - started,
             )
 
@@ -557,11 +559,14 @@ class KimiDecoder:
         tokens: np.ndarray,
         start: int,
         table: np.ndarray,
+        block_tables: Sequence[np.ndarray],
         group: int = 0,
     ) -> None:
         """Tokens computed on this role (a recompute after a preemption):
         one batch-one plain step per token (on a row of its DP ``group``),
-        their outputs discarded."""
+        their outputs discarded. At each KDA block boundary the slot's state
+        goes into the request's state block there (``block_tables``), which
+        vLLM's prefix cache takes to hold it."""
         batch = self.ops.batch_for(1)
         for offset, token in enumerate(tokens):
             entries = [(slot, True, int(token), start + offset, GREEDY)]
@@ -575,6 +580,13 @@ class KimiDecoder:
             _, self.control = self.ops.plain_step(
                 self.control, batch, self.layout, self.sub_base, False
             )
+            end = start + offset + 1
+            if all(end % size == 0 for _, size in self._kda_groups):
+                kda = kda_blocks_at_length(block_tables, self._kda_groups, end)
+                if kda.all():  # (align mode leaves skipped boundaries null)
+                    assert self._importer is not None
+                    conv, recurrent = self.ops.slots
+                    self._importer.export_state(conv, recurrent, kda, slot)
 
     def forget(self, finished: Iterable[str]) -> None:
         finished = set(finished or ())
@@ -685,6 +697,7 @@ class KimiDecoder:
                         tokens[:replay],
                         request.computed,
                         table,
+                        request.block_tables,
                         self._group_of(request) if self.groups > 1 else 0,
                     )
                 if request.partial:

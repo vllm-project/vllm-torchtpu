@@ -674,6 +674,12 @@ class TpuPlatform(Platform):
 
         # The megakernel program's capabilities (see validate_request), or None.
         cls._megakernel_capabilities = megakernel.capabilities(vllm_config)
+        if megakernel.role(vllm_config) == "decode":
+            # The decoder keeps KDA state in its own slots: vLLM's KDA blocks
+            # hold a request's state where the KV transfer or a recompute
+            # wrote it, never at a block completed while decoding. Retain
+            # only the replay boundary and shared-prefix junctions.
+            vllm_config.cache_config.prefix_cache_retention_interval = 0
 
         from vllm.config import CompilationMode
 
