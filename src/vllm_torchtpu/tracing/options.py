@@ -15,6 +15,8 @@ import os
 import re
 from typing import Any
 
+from vllm.config.profiler import validate_profile_prefix
+
 import vllm_torchtpu.envs as envs
 
 _STANDARD_KEYS = frozenset(
@@ -22,6 +24,16 @@ _STANDARD_KEYS = frozenset(
         "host_tracer_level",
         "device_tracer_level",
         "python_tracer_level",
+    }
+)
+
+_TORCH_PROFILER_KEYS = frozenset(
+    {
+        "record_shapes",
+        "profile_memory",
+        "with_stack",
+        "with_flops",
+        "with_modules",
     }
 )
 
@@ -98,6 +110,29 @@ def get_default_advanced_opts() -> dict[str, Any]:
     }
 
 
+def extract_torch_profiler_kwargs(
+    profiler_kwargs: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Extracts session flags for ``torch.profiler.profile``.
+
+    Args:
+        profiler_kwargs: Per-session options from vLLM, or None for defaults.
+
+    Returns:
+        Only the explicitly supplied PyTorch boolean flags.
+
+    Raises:
+        ValueError: A PyTorch flag is not a boolean.
+    """
+    torch_kwargs: dict[str, Any] = {}
+    for key, value in (profiler_kwargs or {}).items():
+        if key in _TORCH_PROFILER_KEYS:
+            if not isinstance(value, bool):
+                raise ValueError(f"Expected a boolean for '{key}', got {value!r}")
+            torch_kwargs[key] = value
+    return torch_kwargs
+
+
 def resolve_profile_dir_and_opts(
     base_dir: str,
     profile_prefix: str | None = None,
@@ -113,7 +148,8 @@ def resolve_profile_dir_and_opts(
             Otherwise, it acts solely as a subdirectory name appending to base_dir.
         profiler_kwargs: Optional dictionary of profiler options passed via
             start_profile (e.g., {"host_tracer_level": 3,
-            "e2e_enable_fw_throttle": True}).
+            "e2e_enable_fw_throttle_event": True}). Flat TPU options override
+            the same keys in the optional experimental_options dictionary.
 
     Returns:
         A tuple of (profile_dir, standard_opts, advanced_opts) where the opts
@@ -138,11 +174,25 @@ def resolve_profile_dir_and_opts(
             standard_opts.update(parsed_standard)
             advanced_opts.update(parsed_advanced)
         else:
+            validate_profile_prefix(effective_prefix)
             profile_dir = os.path.join(base_dir, effective_prefix)
 
     if profiler_kwargs:
-        for key, val in profiler_kwargs.items():
-            if key == "profile_prefix":
+        experimental = profiler_kwargs.get("experimental_options", {})
+        if not isinstance(experimental, dict):
+            raise ValueError("experimental_options must be a dictionary of TPU options")
+        for key in experimental:
+            if (
+                key in _STANDARD_KEYS
+                or key in _TORCH_PROFILER_KEYS
+                or key in ("profile_prefix", "experimental_options")
+            ):
+                raise ValueError(f"Pass '{key}' outside experimental_options")
+        for key, val in {**experimental, **profiler_kwargs}.items():
+            if (
+                key in ("profile_prefix", "experimental_options")
+                or key in _TORCH_PROFILER_KEYS
+            ):
                 continue
             if isinstance(val, (bool, int)):
                 parsed_val: Any = val

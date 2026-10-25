@@ -1043,11 +1043,15 @@ class TPUWorker(WorkerBase):
             if self.profile_context is not None:
                 logger.warning("Profiler is already running. Ignoring start request.")
                 return
-            from vllm_torchtpu.tracing.options import resolve_profile_dir_and_opts
+            from vllm_torchtpu.tracing.options import (
+                extract_torch_profiler_kwargs,
+                resolve_profile_dir_and_opts,
+            )
 
             profile_dir, standard_opts, advanced_opts = resolve_profile_dir_and_opts(
                 self.profile_dir, profile_prefix, profiler_kwargs=profiler_kwargs
             )
+            torch_profiler_kwargs = extract_torch_profiler_kwargs(profiler_kwargs)
             os.makedirs(profile_dir, exist_ok=True)
             # All ranks capture concurrently, so each writes into its own
             # sandbox under a run directory they agree on; stop merges them.
@@ -1081,6 +1085,7 @@ class TPUWorker(WorkerBase):
                 ],
                 on_trace_ready=handler,
                 experimental_config=config,
+                **torch_profiler_kwargs,
             )
             try:
                 self.profile_context.__enter__()

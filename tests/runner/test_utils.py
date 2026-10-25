@@ -54,6 +54,7 @@ def profiler_fixture(tmp_path):
 
         profiler = PhaseBasedProfiler(
             profile_dir=str(tmp_path),
+            torch_profiler_kwargs={"record_shapes": True},
             standard_opts={
                 "host_tracer_level": 2,
                 "device_tracer_level": 1,
@@ -90,6 +91,7 @@ def test_phased_profiler_full_cycle(profiler_fixture):
     mock_determine_phase.return_value = InferencePhase.PREFILL_HEAVY
     profiler.step(stats)
     mock_profile.assert_called_once()
+    assert mock_profile.call_args.kwargs["record_shapes"] is True
     mock_context.__enter__.assert_called_once()
     assert profiler.profiling_n_steps_left == PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR
     assert profiler.current_phase == "prefill_heavy"

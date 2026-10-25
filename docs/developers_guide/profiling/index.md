@@ -27,6 +27,26 @@ at capture time:
 pip install xprof            # or: pip install tensorboard-plugin-profile
 ```
 
+## Per-session profiler options
+
+In both standard and phased captures, pass PyTorch flags (`record_shapes`,
+`profile_memory`, `with_stack`, `with_flops`, `with_modules`) as booleans
+at the top level of `profiler_kwargs`, alongside tracer levels. TPU-specific
+experimental options can be flat or grouped under `experimental_options`.
+A flat value takes precedence if the same TPU option appears in both places.
+For example, to record tensor shapes and trace two SparseCores:
+
+```python
+llm.start_profile(
+    profiler_kwargs={
+        "record_shapes": True,
+        "experimental_options": {"tpu_num_sparse_cores_to_trace": 2},
+    }
+)
+```
+
+See [server-side capture](server.md) for the HTTP request format.
+
 ## Trace formats
 
 What lands on disk depends on which profiler ran:
