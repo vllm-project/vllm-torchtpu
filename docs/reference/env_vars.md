@@ -243,11 +243,12 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `USE_PHASED_PROFILER` | `False` | Captures separate XProf traces for prefill and decode phases during a single benchmark run. See [Profiling](../developers_guide/profiling/phased.md). |
-| `PYTHON_TRACER_LEVEL` | `1` | Python host call-stack tracing level (`0` = off, `1` = standard, `2` = verbose). |
+| `PYTHON_TRACER_LEVEL` | `1` | Python function call tracing (`0` = off, `1` = on). |
 | `HOST_TRACER_LEVEL` | `2` | XLA runtime host activity tracing level. |
 | `DEVICE_TRACER_LEVEL` | `1` | TPU device TensorCore/SparseCore execution tracing level. |
-| `TPU_TRACE_MODE` | `"TRACE_COMPUTE"` | SparseCore trace mode (`"TRACE_COMPUTE"`, `"TRACE_COMPUTE_AND_DMA"`, etc.). |
+| `TPU_TRACE_MODE` | `"TRACE_COMPUTE"` | TPU trace mode. See [tracing options](../developers_guide/profiling/server.md#dynamic-profiling-options-profiler_kwargs-and-profile_prefix) for supported values. |
 | `TPU_NUM_SPARSE_CORES_TO_TRACE` | `1` | Number of SparseCores to trace when SparseCore tracing is active. |
+| `TPU_NUM_SPARSE_CORE_TILES_TO_TRACE` | `1` | Number of tiles to trace per SparseCore. |
 | `TPU_KERNEL_ITER_MODE` | `False` | Enables fast Pallas kernel hot-reloading without restarting the vLLM server (`TPU_KERNEL_RELOAD_MODULES`). |
 
 ### Parallel configuration at startup

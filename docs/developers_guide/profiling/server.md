@@ -23,70 +23,70 @@ you.
 
 ## Dynamic profiling options (`profiler_kwargs` and `profile_prefix`)
 
-Both the standard server-side profiler and the [phased profiler](phased.md)
-resolve per-session options through
-[`src/vllm_torchtpu/tracing/options.py`](https://github.com/vllm-project/vllm-torchtpu/blob/main/src/vllm_torchtpu/tracing/options.py).
+With **vLLM v0.33.0 or later**, you can change tracing options for one capture
+without restarting the server. Both the standard and [phased](phased.md)
+profilers use the same [option resolver](https://github.com/vllm-project/vllm-torchtpu/blob/main/src/vllm_torchtpu/tracing/options.py).
+On vLLM v0.32.0, `/start_profile` silently ignores `profiler_kwargs` and
+`LLM.start_profile` rejects it. Set the [environment variables](../../reference/env_vars.md#6-profiling-developer-debugging)
+before startup instead.
 
-You can override standard tracer levels:
-
-- `host_tracer_level`
-- `device_tracer_level`
-- `python_tracer_level`
-
-and pass advanced TPU `experimental_options`, such as:
-
-- `tpu_trace_mode`
-- `tpu_num_sparse_cores_to_trace`
-- `tpu_num_sparse_core_tiles_to_trace`
-
-or firmware event flags like:
-
-- `e2e_enable_fw_throttle_event`
-- `e2e_enable_fw_power_level_event`
-- `e2e_enable_fw_thermal_event`
-
-dynamically at `/start_profile` time without restarting `vllm serve`:
-
-- **Online serving (`POST /start_profile`)** — pass a JSON payload (or query
-  parameters). `profile_prefix` names the output subdirectory under
-  `torch_profiler_dir`, and all other keys are forwarded via `profiler_kwargs`:
+**Online serving.** Send a JSON body to `POST /start_profile`. Put tracing
+options inside `profiler_kwargs`: vLLM ignores them at the top level. The
+optional top-level `profile_prefix` names a subdirectory under
+`torch_profiler_dir`. Use 1–128 ASCII characters, starting with a letter or
+digit and followed only by letters, digits, `.`, `_` or `-`.
 
 ```bash
 curl -X POST http://localhost:8000/start_profile \
   -H "Content-Type: application/json" \
   -d '{
-    "profile_prefix": "fw_events_run",
-    "host_tracer_level": 3,
-    "tpu_trace_mode": "TRACE_COMPUTE_AND_SYNC",
-    "e2e_enable_fw_throttle_event": true,
-    "e2e_enable_fw_power_level_event": true,
-    "e2e_enable_fw_thermal_event": true
+    "profile_prefix": "run1",
+    "profiler_kwargs": {
+      "host_tracer_level": 3,
+      "tpu_trace_mode": "TRACE_COMPUTE_AND_SYNC"
+    }
   }'
+#  ... send the traffic you want to trace ...
+curl -X POST http://localhost:8000/stop_profile
 ```
 
-- **Offline Python API (`LLM.start_profile`)** — pass `profile_prefix` and
-  `profiler_kwargs` directly:
+With the server above, this writes to `/tmp/vllm_profile/run1/`. TPU workers
+reject per-session `delay_iterations` and `max_iterations`. For phased captures,
+set [the iteration limits](phased.md#configuration) at server startup.
+
+**Offline Python API.** If you configured profiling when creating `llm`, pass
+the same arguments to `LLM.start_profile`:
 
 ```python
 llm.start_profile(
-    profile_prefix="fw_events_run",
+    profile_prefix="run1",
     profiler_kwargs={
         "host_tracer_level": 3,
         "tpu_trace_mode": "TRACE_COMPUTE_AND_SYNC",
-        "e2e_enable_fw_throttle_event": True,
-        "e2e_enable_fw_power_level_event": True,
-        "e2e_enable_fw_thermal_event": True,
     },
 )
+# ... run the workload ...
+llm.stop_profile()
 ```
 
-- **Legacy string format (`profile_prefix`)** — semicolon-delimited `key:value`
-  pairs in `profile_prefix` (e.g.,
-  `"host_tracer_level:3;e2e_enable_fw_throttle_event:true"`) remain supported
-  and are merged with any options supplied in `profiler_kwargs` (with
-  `profiler_kwargs` taking precedence on key collisions).
+**Tracing options.** Omitted keys inherit the worker's environment settings.
+The defaults below are for `vllm-torchtpu`; see the [XProf option reference](https://openxla.org/xprof/jax_profiling#configuring_profiler_options)
+for the meaning of each value.
 
-Those are two separate steps, and the rest of these guides keep them distinct:
+| `profiler_kwargs` key | Environment variable | Default | Values |
+|---|---|---|---|
+| `host_tracer_level` | `HOST_TRACER_LEVEL` | `2` | `0` (off), `1` (user events), `2` (also high-level XLA), `3` (verbose) |
+| `device_tracer_level` | `DEVICE_TRACER_LEVEL` | `1` | `0` (off), `1` (on) |
+| `python_tracer_level` | `PYTHON_TRACER_LEVEL` | `1` | `0` (off), `1` (on) |
+| `tpu_trace_mode` | `TPU_TRACE_MODE` | `TRACE_COMPUTE` | `TRACE_ONLY_HOST`, `TRACE_ONLY_XLA`, `TRACE_COMPUTE`, `TRACE_COMPUTE_AND_SYNC` |
+| `tpu_num_sparse_cores_to_trace` | `TPU_NUM_SPARSE_CORES_TO_TRACE` | `1` | Number of SparseCores to trace |
+| `tpu_num_sparse_core_tiles_to_trace` | `TPU_NUM_SPARSE_CORE_TILES_TO_TRACE` | `1` | Number of tiles to trace per SparseCore |
+
+You can also pass [firmware event flags](https://openxla.org/xprof/advanced_profiler_options#power_and_thermal_events)
+such as `tpu_e2e_enable_fw_throttle_event`, `tpu_e2e_enable_fw_power_level_event`
+and `tpu_e2e_enable_fw_thermal_event` as booleans in `profiler_kwargs`.
+
+## Configuring and arming the profiler
 
 - **Configured** — the server was started with a profiler kind and a trace
   directory, so the profile endpoints will work. Nothing is being recorded yet.

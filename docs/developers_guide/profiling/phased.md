@@ -55,6 +55,26 @@ curl -X POST http://localhost:8000/start_profile
 curl -X POST http://localhost:8000/stop_profile
 ```
 
+On **vLLM v0.33.0 or later**, you can instead use this request to set
+[tracing options](server.md#dynamic-profiling-options-profiler_kwargs-and-profile_prefix)
+for one capture. The prefix adds a directory above the phase directories,
+for example `/tmp/vllm_phased_profile/run1/prefill_only/`.
+
+```bash
+curl -X POST http://localhost:8000/start_profile \
+  -H "Content-Type: application/json" \
+  -d '{
+    "profile_prefix": "run1",
+    "profiler_kwargs": {"host_tracer_level": 3}
+  }'
+#  ... send the traffic you want to trace ...
+curl -X POST http://localhost:8000/stop_profile
+```
+
+Set `--profiler-config.delay_iterations` and `--profiler-config.max_iterations`
+at server startup, not in the request. The server above still captures up to
+five steps per phase.
+
 `USE_PHASED_PROFILER` must be exported into the server's own environment — it is
 read by the TPU workers, so setting it only in the shell that runs `curl` has no
 effect.

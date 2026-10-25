@@ -162,9 +162,16 @@ post_json(f"{DECODE_HOST}/stop_profile")
 print("Profiling completed. XPlane traces saved on both Prefill and Decode pods!")
 ```
 
+On **vLLM v0.33.0 or later**, you can pass the same optional
+[profiling payload](server.md#dynamic-profiling-options-profiler_kwargs-and-profile_prefix)
+as the second argument to both `post_json` calls for `/start_profile`. If you
+set `"profile_prefix": "run1"`, insert `run1/` after `vllm_profile/` in both
+Step 3 `kubectl cp` source paths: `vllm_profile/run1/prefill_only/` and
+`vllm_profile/run1/decode_only/`.
+
 ## Step 3: Extract and inspect the Prefill and Decode traces
 
-With `USE_PHASED_PROFILER=true`, the Prefill pod writes its captures under
+With `USE_PHASED_PROFILER=true` and no prefix, the Prefill pod writes traces under
 `/usr/vllm/vllm_profile/prefill_only/` and the Decode pod writes its captures
 under `/usr/vllm/vllm_profile/decode_only/`. Copy both directories from their
 respective pods to your local machine:
