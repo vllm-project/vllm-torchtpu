@@ -8770,6 +8770,67 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert "destination" not in worker._failed_recving
 
 
+class TestStage3LatePoll:
+    """late_poll_finished_recving reports accepted loads off the step and
+    hands every other manager record to the next model-runner poll."""
+
+    def _consumer(self):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=2, is_producer=False)
+        engine = MagicMock()
+        worker._raiden_transfer_engine = engine
+        worker._stage3_destination_req_ids = {"src-a": "dst-a", "src-b": "dst-b"}
+        worker._stage3_source_req_ids = {"dst-a": "src-a", "dst-b": "src-b"}
+        worker._stage3_submitted_loads = {"dst-a": 1, "dst-b": 2}
+        worker._stage3_submitted_load_tokens = {"dst-a": 10, "dst-b": 20}
+        worker._stage3_load_start_times = {"dst-a": time.perf_counter()}
+        worker._stage3_controller_accepted = {"dst-a"}
+        worker._stage3_inflight_submits = {"dst-b"}
+        return worker, engine
+
+    def test_reports_accepted_loads_and_keeps_the_rest(self):
+        worker, engine = self._consumer()
+        engine.poll_stats.return_value = (
+            ["sent"],
+            ["src-a", "src-b", "src-x"],
+            ["src-f"],
+        )
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            ready = worker.late_poll_finished_recving()
+        assert ready == {"dst-a"}
+        assert "dst-a" in worker._reported_recving
+        assert "dst-a" in worker._stage3_terminal_loads
+        assert worker._stage3_late_native == [(["sent"], ["src-b", "src-x"], ["src-f"])]
+
+    def test_next_poll_replays_kept_records_first(self):
+        worker, engine = self._consumer()
+        engine.poll_stats.return_value = ([], ["src-a", "src-b"], [])
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            worker.late_poll_finished_recving()
+            engine.poll_stats.return_value = ([], [], [])
+            worker._poll_finished(engine)
+        assert worker._stage3_late_native == []
+        # dst-b's coordination was still in flight: parked, not reported.
+        assert worker._stage3_deferred_native_failures == {"dst-b": False}
+        assert "dst-b" not in worker._done_recving
+
+    def test_regular_poll_does_not_report_a_late_reported_load_again(self):
+        worker, engine = self._consumer()
+        engine.poll_stats.return_value = ([], ["src-a"], [])
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            assert worker.late_poll_finished_recving() == {"dst-a"}
+            engine.poll_stats.return_value = ([], [], [])
+            with patch.object(worker, "_drain_stage3_submit_outcomes"):
+                _, done_recving = worker.get_finished(set())
+        assert done_recving == set()
+
+    def test_producer_reports_nothing(self):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=True)
+        worker._raiden_transfer_engine = MagicMock()
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            assert worker.late_poll_finished_recving() == set()
+        worker._raiden_transfer_engine.poll_stats.assert_not_called()
+
+
 class TestStage3AsyncRegister:
     """_submit_stage3_registration runs the registration off the model-runner
     thread with a thread-private client; get_finished waits for it only
