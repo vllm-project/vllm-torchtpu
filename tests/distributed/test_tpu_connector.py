@@ -8761,3 +8761,103 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert worker.get_block_ids_with_load_errors() == set()
     assert worker.get_transfer_results({"destination"}).failed_recving == set()
     assert "destination" not in worker._failed_recving
+
+
+class TestStage3AsyncRegister:
+    """_submit_stage3_registration runs the registration off the model-runner
+    thread with a thread-private client; get_finished waits for it only
+    when the request has finished."""
+
+    def _producer(self):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=True, pp_size=8)
+        worker._raiden_controller_facade = MagicMock(name="runner-facade")
+        worker._raiden_controller_address = "10.0.0.1:27000"
+        return worker
+
+    def test_registration_waits_for_the_dispatch_gate(self):
+        worker = self._producer()
+        started = threading.Event()
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(
+                worker,
+                "_register_stage3_request_blocks",
+                lambda m, facade=None: started.set(),
+            ),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=MagicMock()
+            ),
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_STAGE3_ASYNC_REGISTER_DELAY_MS",
+                5000.0,
+                create=True,
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            assert not started.wait(0.1)
+            worker._stage3_register_gate.set()
+            assert started.wait(5.0)
+            worker._reap_stage3_registrations({"r1"})
+
+    def test_registration_runs_on_the_side_thread(self):
+        worker = self._producer()
+        seen: list[tuple[str, Any]] = []
+        done = threading.Event()
+
+        def fake_register(metadata, facade=None):
+            seen.append((threading.current_thread().name, facade))
+            done.set()
+
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        side_facade = MagicMock(name="side-facade")
+        with (
+            patch.object(worker, "_register_stage3_request_blocks", fake_register),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=side_facade
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            assert done.wait(5.0)
+            worker._reap_stage3_registrations({"r1"})
+        assert len(seen) == 1
+        assert seen[0][0].startswith("raiden-register")
+        assert seen[0][1] is side_facade
+        assert worker._stage3_register_futures == []
+
+    def test_reap_keeps_pending_registrations_of_other_requests(self):
+        worker = self._producer()
+        release = threading.Event()
+
+        def slow_register(metadata, facade=None):
+            release.wait(5.0)
+
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(worker, "_register_stage3_request_blocks", slow_register),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=MagicMock()
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            worker._reap_stage3_registrations({"other"})
+            assert len(worker._stage3_register_futures) == 1
+            release.set()
+            worker._reap_stage3_registrations({"r1"})
+        assert worker._stage3_register_futures == []
+
+    def test_registration_error_surfaces_on_reap(self):
+        worker = self._producer()
+
+        def bad_register(metadata, facade=None):
+            raise RuntimeError("boom")
+
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(worker, "_register_stage3_request_blocks", bad_register),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=MagicMock()
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            with pytest.raises(RuntimeError, match="boom"):
+                worker._reap_stage3_registrations({"r1"})
