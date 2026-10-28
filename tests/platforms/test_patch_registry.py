@@ -241,6 +241,11 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_deepseek_v2",
     ]
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
+    # The placement wraps the Run:AI iterator the sharded streaming installs.
+    for names in (stages["platform_activation"], stages["worker_init"]):
+        assert names.index("patch_runai_sharded_expert_streaming") < names.index(
+            "install_expert_placement"
+        )
 
 
 def test_plugin_import_sets_environment_before_jax():

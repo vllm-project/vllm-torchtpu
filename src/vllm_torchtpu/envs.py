@@ -135,6 +135,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
+    TPU_EXPERT_PLACEMENT: str = ""
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
@@ -1479,6 +1480,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # independent and padding rows get zero weight, so each row's output
     # equals the larger bucket's bit for bit. Default off.
     "TPU_MOE_TP_DECODE_PAD_ROWS": env_bool("TPU_MOE_TP_DECODE_PAD_ROWS", False),
+    # Path or gs:// URI of a per-layer expert placement JSON applied at load
+    # (expert_placement.py). Empty keeps vLLM's linear placement.
+    "TPU_EXPERT_PLACEMENT": env_str("TPU_EXPERT_PLACEMENT", ""),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.
