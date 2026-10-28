@@ -1,9 +1,21 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import bisect
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import numpy as np
 import torch
@@ -120,8 +132,12 @@ class SequenceLayoutPlan:
             value=-1,
         )
 
-        packed_to_request = self._packed_to_request_major_token_indices
-        request_to_packed = self._request_major_to_packed_token_indices
+        packed_to_request = cast(
+            np.ndarray, self._packed_to_request_major_token_indices
+        )
+        request_to_packed = cast(
+            np.ndarray, self._request_major_to_packed_token_indices
+        )
         num_tokens = request_to_packed.size
         assert num_tokens <= self.global_padded_num_tokens, (
             "Request-major mapping exceeds the PCP global token capacity: "
@@ -302,6 +318,7 @@ class AllSequenceLayoutPlanner:
         target_num_reqs: int,
         padded_num_reqs: int,
     ) -> SequenceLayoutPlan:
+        # pyrefly: ignore[unsupported-delete]
         del (
             scheduler_output,
             start_index,

@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Per-token-bucket specialization of the compiled backbone graph.
 
 vLLM traces the model once with the token dimension dynamic and every guard
@@ -178,12 +190,14 @@ class BucketExecutables:
     """
 
     def __init__(self) -> None:
-        self._runnables: dict[tuple[str, str], tuple[Callable[..., Any], tuple]] = {}
+        self._runnables: dict[
+            tuple[str | None, str], tuple[Callable[..., Any], tuple]
+        ] = {}
         self.refused: set[int] = set()
         self.traces = 0
 
     def get(
-        self, cache_dir: str, key: str, graph: fx.GraphModule
+        self, cache_dir: str | None, key: str, graph: fx.GraphModule
     ) -> Callable[..., Any] | None:
         found = self._runnables.get((cache_dir, key))
         if found is None:
@@ -201,7 +215,7 @@ class BucketExecutables:
 
     def put(
         self,
-        cache_dir: str,
+        cache_dir: str | None,
         key: str,
         graph: fx.GraphModule,
         runnable: Callable[..., Any],
@@ -236,7 +250,7 @@ def warmup() -> Iterator[BucketExecutables]:
 
 
 def runnable_for(
-    cache_dir: str, key: str, graph: fx.GraphModule, size: int | None = None
+    cache_dir: str | None, key: str, graph: fx.GraphModule, size: int | None = None
 ) -> Callable[..., Any] | None:
     """What this compile should use instead of compiling, if anything.
 
@@ -266,6 +280,7 @@ def runnable_for(
         )
 
     logger.info("[shape-variants] %s left to a later trace: %s", key, reason)
+    assert size is not None
     _session.refused.add(size)
 
     def refuse(*_args: Any, **_kwargs: Any) -> Any:
@@ -278,7 +293,7 @@ def runnable_for(
 
 
 def remember(
-    cache_dir: str, key: str, graph: fx.GraphModule, runnable: Callable[..., Any]
+    cache_dir: str | None, key: str, graph: fx.GraphModule, runnable: Callable[..., Any]
 ) -> None:
     """Offer a bucket, freshly compiled or loaded, to the traces that follow."""
     if _session is not None:

@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 from concurrent.futures import Future
 from types import SimpleNamespace
 
@@ -97,6 +109,14 @@ def test_settles_when_the_awaited_step_is_the_newest():
     assert [c[0] for c in executor.calls] == ["pp_push", "pp_settle", "pp_settle"]
 
 
+def test_two_stages_settle_without_pushes():
+    executor = _Executor()
+    wave = pp_push._WaveState(stages=2)
+    assert _futures(executor, wave, 1)[0].result() == 1
+    assert [c[0] for c in executor.calls] == ["pp_settle"]
+    assert not wave.open
+
+
 def test_the_future_forwards_to_the_executors_future():
     executor = _Executor()
     wave = pp_push._WaveState(stages=2)
@@ -131,6 +151,44 @@ def test_waiting_for_the_exception_settles_too():
         is None
     )
     assert [c[0] for c in executor.calls] == ["pp_settle"]
+
+
+def test_lazy_waits_settle_and_never_push():
+    executor = _Executor()
+    wave = pp_push._WaveState(stages=8)
+    wave.lazy = True
+    step = wave.dispatched()
+    wave.dispatched()
+    pending = Future()
+    future = pp_push._PushFuture(pending, executor, wave, step, 1)
+    # a finished step is read without sending anything
+    assert pp_push._PushFuture(_done(1), executor, wave, step, 1).result() == 1
+    assert executor.calls == [] and wave.open
+    # waiting for an unfinished one settles, although a later step exists
+    pending.set_running_or_notify_cancel()
+    with pytest.raises(TimeoutError):
+        future.result(timeout=0)
+    assert [c[0] for c in executor.calls] == ["pp_settle"]
+    assert wave.pushes == 0 and not wave.open
+
+
+def test_push_and_settle_count_the_burst():
+    executor = _Executor()
+    wave = pp_push._WaveState(stages=4)
+    # nothing dispatched: nothing to settle
+    assert wave.settle(executor) is None and executor.calls == []
+    wave.dispatched()
+    step, _ = wave.push(executor)
+    assert step == 2 and wave.steps == 2 and wave.pushes == 1
+    # a push is not a step the scheduler produced
+    assert wave.last_step == 1 and wave.real_steps == 1
+    wave.settle(executor)
+    assert not wave.open and wave.settles == 1
+    reply = {"non_block": True, "unique_reply_rank": 7}
+    assert executor.calls == [("pp_push", reply), ("pp_settle", reply)]
+    # a push alone opens a burst
+    wave.push(executor)
+    assert wave.open
 
 
 def test_rpc_ring_holds_the_pipeline_lookahead():
@@ -245,10 +303,16 @@ def test_each_executor_pushes_for_its_own_pipeline_size(monkeypatch, queue):
     two = _install_on_fake_executor(monkeypatch, stages=2)
     four = type(two)(stages=4)
     pp_push.patch_executor_for_pp_wave(four.vllm_config)
-    # two stages: every launch pairs on its own, so neither push nor settle
+    # two stages: launches pair directly without pushes, but the burst still settles
     assert two.execute_model(_step(16, 1)) == ("forward", 1)
-    assert two.calls == []
+    assert [c[0] for c in two.calls] == ["pp_settle"]
     # four stages: the same lone step settles as well
     assert four.execute_model(_step(16, 1)) == ("forward", 1)
     assert [c[0] for c in four.calls] == ["pp_settle"]
     assert queue(1, 1).kwargs["max_chunks"] == 24
+
+
+def test_pipeline_executor_never_asks_the_workers_for_draft_tokens(monkeypatch, queue):
+    executor = _install_on_fake_executor(monkeypatch, stages=4)
+    assert executor.take_draft_token_ids() is None
+    assert executor.calls == []

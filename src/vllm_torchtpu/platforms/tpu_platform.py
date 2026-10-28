@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 # Ensure environment overrides are applied before any other imports,
 # especially torch_tpu which might read them at import time.
@@ -6,7 +18,7 @@ import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
 import os
 import time
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Protocol, Union, cast
 
 import portpicker
 import torch
@@ -29,15 +41,30 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
-    from vllm.multimodal.processing import ProcessorInputs
+    from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
+
+    class _TpuAttentionBackend(Protocol):
+        """Typing-only view of the TPU classmethods on our attention backends."""
+
+        @staticmethod
+        def get_page_size(vllm_config: VllmConfig) -> int: ...
+
+        @staticmethod
+        def get_min_page_size(vllm_config: VllmConfig) -> int: ...
+
+        @classmethod
+        def get_preferred_block_size(cls, default_block_size: int) -> int: ...
+
 else:
     ModelConfig = None
     VllmConfig = None
-    ProcessorInputs = None
+    EngineInput = None
     PoolingParams = None
     AttentionBackendEnum = None
     SamplingParams = None
@@ -297,7 +324,7 @@ def _validate_phased_profiling_config(vllm_config: "VllmConfig") -> None:
     Both mistakes below produce a run that looks healthy and writes no
     traces, which is only discovered once the benchmark has finished.
     """
-    assert "phased_profiling_dir" not in vllm_config.additional_config, (
+    assert "phased_profiling_dir" not in cast(dict, vllm_config.additional_config), (
         "Legacy additional_config['phased_profiling_dir'] is no longer "
         "supported. Set USE_PHASED_PROFILER=true and "
         "--profiler-config.torch_profiler_dir=<dir> instead."
@@ -309,6 +336,57 @@ def _validate_phased_profiling_config(vllm_config: "VllmConfig") -> None:
             "USE_PHASED_PROFILER is set but there is nowhere to write traces. "
             "Add --profiler-config.profiler=torch with "
             "--profiler-config.torch_profiler_dir=<dir>."
+        )
+
+
+def _validate_lora_config(vllm_config: "VllmConfig") -> None:
+    """Rejects LoRA settings that the TPU LoRA path does not support yet.
+
+    LoRA runs on a single chip with a dense model without speculative decoding.
+    Other settings fail here with the reason.
+    """
+    lora_config = vllm_config.lora_config
+    if lora_config is None:
+        return
+    model_config = vllm_config.model_config
+    parallel_config = vllm_config.parallel_config
+    unsupported = {
+        # RowParallelLinearWithLoRA adds the bias on rank 0 only, so the ranks
+        # would compile different graphs.
+        "tensor_parallel_size > 1": parallel_config.tensor_parallel_size > 1,
+        # Untested; each DP engine has its own LoRA manager.
+        "data_parallel_size > 1": parallel_config.data_parallel_size > 1,
+        # Untested.
+        "pipeline_parallel_size > 1": parallel_config.pipeline_parallel_size > 1,
+        # The LoRA mapping covers every token of the step, but the forward
+        # runs on a local slice of them.
+        "prefill_context_parallel_size > 1": (
+            parallel_config.prefill_context_parallel_size > 1
+        ),
+        # Untested.
+        "decode_context_parallel_size > 1": (
+            parallel_config.decode_context_parallel_size > 1
+        ),
+        # Verify steps sample several tokens per request, which the sampler
+        # mapping does not cover, and the drafter shares the target's
+        # embed_tokens, which LoRA wraps.
+        "speculative decoding": vllm_config.speculative_config is not None,
+        # FusedMoEWithLoRA requires a non-monolithic MoE; every TPU MoE method
+        # is monolithic.
+        "MoE models": model_config.is_moe,
+        # Only meaningful with tensor parallelism.
+        "fully_sharded_loras": lora_config.fully_sharded_loras,
+        # The TPU runner never sets the tower or connector mappings.
+        "enable_tower_connector_lora": lora_config.enable_tower_connector_lora,
+        # The LoRA ops multiply activations by LoRA weights without a cast.
+        f"lora_dtype {lora_config.lora_dtype} differing from the model dtype "
+        f"{model_config.dtype}": lora_config.lora_dtype != model_config.dtype,
+    }
+    rejected = [setting for setting, hit in unsupported.items() if hit]
+    if rejected:
+        raise ValueError(
+            f"LoRA on TPU does not support {'; '.join(rejected)}. Change these "
+            "settings or disable LoRA."
         )
 
 
@@ -392,6 +470,12 @@ class TpuPlatform(Platform):
         "MOE_FUSED_EP_V2_SHARDED_PLAN",
         "MOE_FUSED_EP_ENABLE_W4A8",
         "MOE_FUSED_EP_KERNEL_IMPL",
+        "VLLM_TPU_INDEXER_KV_CACHE_MODE",
+        "TPU_DCP_INDEXER_A2A_MERGE",
+        "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
+        "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
+        "TPU_RAIDEN_GLM_ADMISSION",
+        "TPU_KV_RESHARD_TRANSPORT",
     ]
 
     # The "Platform" base class has import_kernels() that tries to import
@@ -400,6 +484,35 @@ class TpuPlatform(Platform):
     @classmethod
     def import_kernels(cls) -> None:
         return
+
+    @classmethod
+    def import_ir_kernels(cls) -> None:
+        """Register the TPU providers for vLLM IR ops on top of the built-ins.
+
+        ``IrOpPriorityConfig.set_default`` calls this in every worker before
+        installing the priorities from ``get_default_ir_op_priority``.
+        """
+        super().import_ir_kernels()
+        import vllm_torchtpu.layers.adapter.ir_ops  # noqa: F401
+
+    @classmethod
+    def get_default_ir_op_priority(
+        cls, vllm_config: "VllmConfig"
+    ) -> "IrOpPriorityConfig":
+        """Prefer the CUDA-numerics ``tpu`` RMSNorm providers over ``native``.
+
+        See ``vllm_torchtpu/layers/adapter/ir_ops.py``. Users can still force
+        ``native`` through ``--kernel-config`` for A/B comparisons.
+        """
+        from vllm.config.kernel import IrOpPriorityConfig
+
+        from vllm_torchtpu.layers.adapter.ir_ops import TPU_IR_PROVIDER
+
+        return IrOpPriorityConfig.with_default(
+            ["native"],
+            rms_norm=[TPU_IR_PROVIDER, "native"],
+            fused_add_rms_norm=[TPU_IR_PROVIDER, "native"],
+        )
 
     @classmethod
     def device_id_to_physical_device_id(cls, device_id: int) -> int:
@@ -421,14 +534,13 @@ class TpuPlatform(Platform):
         """Local physical chip count on this host, stable across contexts.
 
         Without this override, `device_count()` resolves dynamically to
-        `torch.tpu.device_count()` (see torch_tpu's device module), which
-        returns the *local* chip count outside any torch.distributed group
-        but drops to 1 (chips bound to this rank) once a real multi-host
-        `tpu_dist` process group is active — vLLM workers are one-process-
-        per-chip, so every rank observes exactly 1 there. Callers like
-        MessageQueue.create_from_process_group_single_reader use this value
-        as "how many ranks share this host" (the CUDA convention, where
-        device_count() stays host-wide regardless of the process's own
+        `torch.accelerator.device_count()`, which returns the *local* chip count
+        outside any torch.distributed group but drops to 1 (chips bound to this
+        rank) once a real multi-host `tpu_dist` process group is active — vLLM
+        workers are one-process-per-chip, so every rank observes exactly 1 there.
+        Callers like MessageQueue.create_from_process_group_single_reader use
+        this value as "how many ranks share this host" (the CUDA convention,
+        where device_count() stays host-wide regardless of the process's own
         device binding), so the dynamic proxy silently breaks cross-host
         same-node detection for every rank but the reader itself. Scanning
         /dev/vfio (or /dev/accel*) directly sidesteps the distributed
@@ -437,6 +549,38 @@ class TpuPlatform(Platform):
         from vllm_torchtpu.tpu_info import get_num_chips
 
         return get_num_chips()
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return torch.accelerator.is_available()
+
+    @classmethod
+    def current_device(cls) -> int:
+        return torch.accelerator.current_device_index()
+
+    @classmethod
+    def current_device_index(cls) -> int:
+        return torch.accelerator.current_device_index()
+
+    @classmethod
+    def set_device(cls, device: torch.device | int) -> None:
+        torch.accelerator.set_device_index(device)
+
+    @classmethod
+    def set_device_index(cls, device: torch.device | int) -> None:
+        torch.accelerator.set_device_index(device)
+
+    @classmethod
+    def synchronize(cls, device: torch.device | int | None = None) -> None:
+        torch.accelerator.synchronize(device)
+
+    @classmethod
+    def current_stream(cls, device: torch.device | None = None) -> torch.Stream:
+        return torch.accelerator.current_stream(device)
+
+    @classmethod
+    def set_stream(cls, stream: torch.Stream) -> None:
+        torch.accelerator.set_stream(stream)
 
     @classmethod
     def get_worker_distributed_backend(cls, world_size: int) -> str:
@@ -503,6 +647,8 @@ class TpuPlatform(Platform):
         cls,
         selected_backend: "AttentionBackendEnum",
         attn_selector_config: "AttentionSelectorConfig",
+        # vLLM's selector passes num_heads by keyword; unused here.
+        num_heads: int | None = None,
         **kwargs,
     ) -> str:
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -544,7 +690,9 @@ class TpuPlatform(Platform):
         raise NotImplementedError
 
     @classmethod
-    def get_current_memory_usage(cls, device: torch.device | None = None) -> float:
+    def get_current_memory_usage(
+        cls, device: torch.types.Device | None = None
+    ) -> float:
         if not torch.tpu.is_initialized():
             return 0.0
         free, total = torch.accelerator.get_memory_info(device)
@@ -565,10 +713,6 @@ class TpuPlatform(Platform):
     @classmethod
     def can_update_inplace(cls):
         return False
-
-    @classmethod
-    def get_lora_vocab_padding_size(cls) -> int:
-        return 1
 
     @classmethod
     def inference_mode(cls):
@@ -599,7 +743,7 @@ class TpuPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
-        assert "sharding" not in vllm_config.additional_config, (
+        assert "sharding" not in cast(dict, vllm_config.additional_config), (
             "Legacy additional_config['sharding'] is no longer supported. "
             "Use --data-parallel-size and --enable-expert-parallel instead."
         )
@@ -631,6 +775,7 @@ class TpuPlatform(Platform):
             get_flashinfer_layout_string,
             resolve_kv_cache_layout,
         )
+        from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
@@ -649,6 +794,17 @@ class TpuPlatform(Platform):
         ):
             supported = ["BLHNC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
+        # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
+        if (
+            layout is VllmKVCacheLayout.LBHNC
+            and vllm_config.model_config is not None
+            and vllm_config.model_config.get_head_size() == 64
+        ):
+            raise NotImplementedError(
+                "VLLM_KV_CACHE_LAYOUT=HND selects the SEQ_ALONG_LANE KV cache "
+                "layout, which the head_dim==64 RPA kernel does not "
+                "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
+            )
         kv_cache_layout = get_flashinfer_layout_string(layout)
         pcp_config = PcpStaticSupportValidator.validate_platform_config(
             vllm_config,
@@ -669,6 +825,9 @@ class TpuPlatform(Platform):
 
             patch_executor_for_pp_wave(vllm_config)
             _configure_pipeline_chunks(vllm_config)
+            from vllm_torchtpu.core.pp_lazy_step import patch_engine_core_for_lazy_push
+
+            patch_engine_core_for_lazy_push(vllm_config)
 
         from vllm_torchtpu.megakernel import backend as megakernel
 
@@ -722,13 +881,39 @@ class TpuPlatform(Platform):
         # will compile for.
         if compilation_config.compile_sizes is None:
             scheduler_config = vllm_config.scheduler_config
-            compilation_config.compile_sizes = _get_token_paddings(
-                min_token_size=16,
-                max_token_size=scheduler_config.max_num_batched_tokens,
-                extra_bucket_sizes=envs.TPU_TOKEN_BUCKET_EXTRA,
+            budget = scheduler_config.max_num_batched_tokens
+            extra_bucket_sizes = list(envs.TPU_TOKEN_BUCKET_EXTRA)
+            if envs.TPU_TOKEN_BUCKET_LINEAR:
+                extra_bucket_sizes += _get_linear_token_paddings(
+                    budget,
+                    vllm_config.model_config.max_model_len
+                    + scheduler_config.max_num_seqs,
+                )
+            compilation_config.compile_sizes = cast(
+                list[int | str],
+                _get_token_paddings(
+                    min_token_size=16,
+                    max_token_size=budget,
+                    extra_bucket_sizes=extra_bucket_sizes,
+                ),
             )
         else:
+            # TPU never expands vLLM's "cudagraph_capture_sizes" placeholder
+            # (no static graph mode), and the runner needs integer buckets.
+            if strings := [
+                s for s in compilation_config.compile_sizes if isinstance(s, str)
+            ]:
+                raise ValueError(
+                    f"compile_sizes entries must be integers on TPU, got {strings}. "
+                    "List the token sizes to compile instead."
+                )
             compilation_config.compile_sizes = sorted(compilation_config.compile_sizes)
+
+        if envs.TPU_MOE_SEQUENCE_PARALLEL:
+            _configure_sequence_parallel_moe(vllm_config)
+        # After the sequence-parallel filter, which can drop the largest size.
+        _validate_token_budget_fits_compile_sizes(vllm_config)
+
         # Clear compile_ranges_split_points — TPU always pads to exact
         # compile_sizes so catch-all ranges are never used.
         compilation_config.compile_ranges_split_points = []
@@ -761,7 +946,19 @@ class TpuPlatform(Platform):
                 "Using bfloat16 instead.",
                 model_config.dtype,
             )
+            lora_config = vllm_config.lora_config
+            if lora_config is not None and lora_config.lora_dtype != torch.bfloat16:
+                # vLLM resolves lora_dtype "auto" to the model dtype before this
+                # hook, so "auto" and an explicit value look the same here. The
+                # LoRA weights must be in the dtype the model runs in.
+                logger.warning(
+                    "Using bfloat16 for LoRA instead of %s.", lora_config.lora_dtype
+                )
+                lora_config.lora_dtype = torch.bfloat16
             model_config.dtype = torch.bfloat16
+        # After the bfloat16 switch, so lora_dtype is checked against the
+        # dtype the model runs in.
+        _validate_lora_config(vllm_config)
 
         scheduler_config = vllm_config.scheduler_config
         cache_config = vllm_config.cache_config
@@ -947,15 +1144,16 @@ class TpuPlatform(Platform):
 
         if envs.DP_SCHED_ENABLED and parallel_config.data_parallel_size > 1:
             dp_sched_cls = "vllm_torchtpu.core.tpu_scheduler.TpuDpScheduler"
-            if scheduler_config.scheduler_cls != dp_sched_cls:
-                assert scheduler_config.scheduler_cls is None, (
-                    "Cannot have DP_SCHED_ENABLED enabled and also a custom "
-                    "scheduler being provided."
-                )
+            if scheduler_config.scheduler_cls is None:
                 scheduler_config.scheduler_cls = dp_sched_cls
                 logger.info(
                     "Enabled TpuDpScheduler (DP_SCHED_ENABLED=1) for DP=%d.",
                     parallel_config.data_parallel_size,
+                )
+            elif scheduler_config.scheduler_cls != dp_sched_cls:
+                logger.warning(
+                    "DP scheduler is off: scheduler %s is configured.",
+                    scheduler_config.scheduler_cls,
                 )
 
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -986,9 +1184,23 @@ class TpuPlatform(Platform):
                 )
 
     @classmethod
+    def _find_non_ssm_backend(
+        cls, vllm_config: VllmConfig
+    ) -> "type[AttentionBackend] | None":
+        """First non-SSM attention backend in layer order, or None.
+
+        vLLM v0.31 replaced this helper with `_find_non_ssm_backends`, which
+        lists every distinct backend; the TPU callers need the first one.
+        """
+        backends = cls._find_non_ssm_backends(vllm_config)
+        return backends[0] if backends else None
+
+    @classmethod
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
         cache_config = vllm_config.cache_config
-        backend_cls = cls._find_non_ssm_backend(vllm_config)
+        backend_cls = cast(
+            "type[_TpuAttentionBackend] | None", cls._find_non_ssm_backend(vllm_config)
+        )
 
         if backend_cls is None:
             return
@@ -1067,7 +1279,7 @@ class TpuPlatform(Platform):
     @classmethod
     def validate_request(
         cls,
-        processed_inputs: ProcessorInputs,
+        processed_inputs: EngineInput,
         params: Union["SamplingParams", PoolingParams],
     ) -> None:
         """Raises if this request is unsupported on this platform"""
@@ -1170,6 +1382,47 @@ def _get_exponential_token_paddings(
     return paddings
 
 
+# Linear buckets above a quarter of the token budget, every budget/32 rows:
+# 512 at the 16384 budget the TP8 Qwen3.5 recipes serve. A pass there pads by
+# at most 1/8 instead of up to 1/2 with doubling.
+_LINEAR_BUCKETS_FROM_BUDGET_FRACTION = 4
+_LINEAR_BUCKET_STEPS_PER_BUDGET = 32
+# Each bucket is one more backbone (and MTP drafter) program per rank, and the
+# compiled programs stay resident in host memory: about 13 GB per bucket on
+# TP8 Qwen3.5-397B with MTP, so the 13 buckets at budget/32 drove that pod
+# past its 512 GiB while precompiling. The step widens by whole budget/32
+# multiples until the buckets fit under this cap.
+_MAX_LINEAR_BUCKETS = 7
+
+
+def _get_linear_token_paddings(max_token_size: int, longest_pass: int) -> list[int]:
+    """Multiples of the linear step above max_token_size / 4, up to the
+    longest pass one prompt can make (the model length plus the decode rows
+    riding along) and at most max_token_size. A prompt-sized pass costs per
+    row, so padding it to the next power of two wastes up to half of it.
+    At most _MAX_LINEAR_BUCKETS of them: the step is the smallest multiple
+    of budget/32 that keeps within the cap."""
+    base = max(16, -(-max_token_size // _LINEAR_BUCKET_STEPS_PER_BUDGET // 16) * 16)
+    floor = max_token_size // _LINEAR_BUCKETS_FROM_BUDGET_FRACTION
+    step = base
+    while True:
+        start = floor // step + 1
+        stop = min(-(-longest_pass // step) * step, max_token_size)
+        paddings = list(range(start * step, stop + 1, step))
+        if len(paddings) <= _MAX_LINEAR_BUCKETS:
+            break
+        step += base
+    if paddings:
+        logger.info(
+            "Linear token buckets every %d rows from %d to %d (%d buckets)",
+            step,
+            paddings[0],
+            paddings[-1],
+            len(paddings),
+        )
+    return paddings
+
+
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     """Install the time-budget scheduler for a pipeline and the engine-core
     hook that times the stages. Off when the env disables it, when the DP
@@ -1183,14 +1436,14 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     scheduler_config = vllm_config.scheduler_config
     if not envs.TPU_PP_DYNAMIC_CHUNKS:
         return
-    if envs.DP_SCHED_ENABLED and vllm_config.parallel_config.data_parallel_size > 1:
-        logger.warning("Pipeline chunk sizing is off: the DP scheduler is enabled.")
-        return
     if scheduler_config.scheduler_cls not in (None, SCHEDULER_CLS):
         logger.warning(
             "Pipeline chunk sizing is off: scheduler %s is configured.",
             scheduler_config.scheduler_cls,
         )
+        return
+    if envs.DP_SCHED_ENABLED and vllm_config.parallel_config.data_parallel_size > 1:
+        logger.warning("Pipeline chunk sizing is off: the DP scheduler is enabled.")
         return
     if not scheduler_config.enable_chunked_prefill:
         logger.warning("Pipeline chunk sizing is off: chunked prefill is disabled.")
@@ -1224,3 +1477,130 @@ def _get_token_paddings(
         )
     logger.info("Using token paddings: %s", paddings)
     return paddings
+
+
+def _is_sequence_parallel_bucket(size: int, tp: int) -> bool:
+    # Each rank receives size // tp rows; require 8-token alignment or
+    # validated power-of-two decode sizes (2, 4) with at least 2 rows per rank
+    # to avoid single-token shape specialization in Dynamo.
+    rows, rem = divmod(size, tp)
+    return rem == 0 and (rows % 8 == 0 or rows in (2, 4))
+
+
+def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
+    """Validate architecture and filter compile buckets for sequence-parallel MoE.
+
+    Keeps compile sizes where each tensor-parallel rank receives an 8-token aligned
+    shard or a validated power-of-two decode shard (2, 4 rows).
+    """
+    parallel_config = vllm_config.parallel_config
+    if not parallel_config.use_sequence_parallel_moe:
+        return
+    # The Qwen3.5 MoE drafter forward (Qwen3_5MultiTokenPredictor) already
+    # chunks to the local token shard and all-gathers after the final norm.
+    if (
+        vllm_config.speculative_config is not None
+        and vllm_config.speculative_config.method != "mtp"
+    ):
+        raise ValueError(
+            "TPU_MOE_SEQUENCE_PARALLEL=1 covers only the MTP drafter; "
+            f"got speculative method {vllm_config.speculative_config.method!r}."
+        )
+    archs = vllm_config.model_config.architectures or []
+    if not any(a.startswith("Qwen3_5Moe") for a in archs):
+        raise ValueError(
+            "TPU_MOE_SEQUENCE_PARALLEL=1 is validated only for Qwen3.5 MoE, "
+            f"got {archs}."
+        )
+    if parallel_config.pipeline_parallel_size > 1:
+        raise ValueError(
+            "TPU_MOE_SEQUENCE_PARALLEL=1 does not support pipeline parallelism "
+            f"(pipeline_parallel_size={parallel_config.pipeline_parallel_size})."
+        )
+    if not envs.USE_MOE_FUSED_EP_KERNEL:
+        logger.warning(
+            "TPU_MOE_SEQUENCE_PARALLEL=1 without USE_MOE_FUSED_EP_KERNEL=1 "
+            "moves the same collective bytes as the default path."
+        )
+    tp = parallel_config.tensor_parallel_size
+    cc = vllm_config.compilation_config
+    if cc.compile_sizes is None:
+        return
+    original = [int(s) for s in cc.compile_sizes]
+    kept = [s for s in original if _is_sequence_parallel_bucket(s, tp)]
+    if not kept:
+        raise ValueError(
+            f"TPU_MOE_SEQUENCE_PARALLEL=1 left no valid compile sizes "
+            f"for tp={tp}: {original}"
+        )
+    if max(kept) != max(original):
+        raise ValueError(
+            f"TPU_MOE_SEQUENCE_PARALLEL=1 dropped largest compile size "
+            f"{max(original)} (tp={tp}): {original} -> {kept}. The largest "
+            "compile size must split into 2, 4, or a multiple of 8 rows per "
+            "TP rank."
+        )
+    if dropped := sorted(set(original) - set(kept)):
+        logger.info(
+            "Sequence-parallel MoE dropped compile sizes %s (tp=%d).",
+            dropped,
+            tp,
+        )
+    cc.compile_sizes = cast(list[int | str], kept)
+
+
+def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
+    """Reject a per-step token budget larger than the largest compile size.
+
+    The runner pads every step to a compile size and asserts that one fits.
+    A server whose budget exceeds the largest compile size starts fine and
+    then crashes on the first large step, for example a decode server with
+    compile_sizes [256] and max_num_batched_tokens 16384 that resumes a
+    preempted request and recomputes its full prompt locally. Fail at startup
+    instead, without changing the user's config.
+
+    vLLM's scheduler bounds a step by max_num_batched_tokens and, when it is
+    smaller, by max_num_scheduled_tokens. vLLM fills max_num_scheduled_tokens
+    from max_num_batched_tokens under speculative decoding, so a set value
+    does not mean the user chose it.
+
+    Under prefill context parallelism a compile size counts rows on one rank.
+    The runner deals a step's tokens to ranks in chunks of
+    cp_kv_cache_interleave_size, round-robin from rank 0
+    (pcp_local_token_counts), so rank 0 holds the most rows and is the one
+    that must fit.
+
+    Raises:
+        ValueError: if a step of the full budget could put more rows on one
+            rank than the largest compile size.
+    """
+    cc = vllm_config.compilation_config
+    sc = vllm_config.scheduler_config
+    if not cc.compile_sizes:
+        return
+    pc = vllm_config.parallel_config
+    pcp = max(1, int(pc.prefill_context_parallel_size))
+    interleave = max(1, int(pc.cp_kv_cache_interleave_size)) if pcp > 1 else 1
+    cycle = pcp * interleave
+    largest = max(int(s) for s in cc.compile_sizes)
+    # The largest step whose rank-0 rows fit `largest`.
+    limit = (largest // interleave) * cycle + largest % interleave
+    budget_flag, budget = "--max-num-batched-tokens", sc.max_num_batched_tokens
+    scheduled = sc.max_num_scheduled_tokens
+    if scheduled is not None and scheduled < budget:
+        budget_flag, budget = "--max-num-scheduled-tokens", scheduled
+    if budget <= limit:
+        return
+    # Rank-0 rows of a full-budget step: the smallest compile size that fits.
+    min_compile_size = (budget // cycle) * interleave + min(budget % cycle, interleave)
+    layout = (
+        f", {pcp} prefill context parallel ranks, interleave {interleave}"
+        if pcp > 1
+        else ""
+    )
+    raise ValueError(
+        f"{budget_flag} ({budget}) exceeds the largest step that fits "
+        f"compile_sizes (largest entry {largest}{layout}: {limit} tokens), so "
+        f"a step could have no compiled size to pad to. Set {budget_flag} to "
+        f"at most {limit}, or add a compile size of at least {min_compile_size}."
+    )

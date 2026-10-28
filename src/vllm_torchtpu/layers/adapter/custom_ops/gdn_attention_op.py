@@ -16,7 +16,7 @@ import dataclasses
 import functools
 import itertools
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import jax
 import jax.numpy as jnp
@@ -45,10 +45,7 @@ from vllm_torchtpu.distributed.pcp import (
     get_pcp_rank,
     get_pcp_world_size,
 )
-from vllm_torchtpu.gdn_pool_layout import (
-    DEFAULT_POOLED_GDN_CONV_STATE_DTYPE,
-    unified_kv_layout_enabled_for_architecture,
-)
+from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
@@ -67,13 +64,33 @@ from vllm_torchtpu.layers.core.gdn_attention import (
 from vllm_torchtpu.layers.core.sequence_layout import (
     is_pcp_streaming_attention_metadata,
 )
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.utils import fresh_buffer
 
 _GDN_PCP_AXIS_NAME = "pcp"
 _GDN_TP_AXIS_NAME = "tp"
 _GDN_PCP_TP_STATE_AXIS = (_GDN_TP_AXIS_NAME, _GDN_PCP_AXIS_NAME)
+
+if TYPE_CHECKING:
+
+    class _GdnAttentionMetadata(Protocol):
+        """The per-layer AttentionMetadata fields that GDN reads.
+
+        The runner fills them with torch tensors, while AttentionMetadata
+        annotates them as jax.Array.
+        """
+
+        block_tables: torch.Tensor
+        seq_lens: torch.Tensor
+        query_start_loc: torch.Tensor
+        request_distribution: torch.Tensor
+        mamba_state_indices: torch.Tensor | None
+
+
+logger = init_logger(__name__)
 
 
 def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
@@ -353,6 +370,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     _bm_kernel: bool = False
     _bm_region: tuple[int, BlockMajorPoolLayout] | None = None
 
+    # Narrowed to the layer that _create_conv1d installs.
+    # pyrefly: ignore[bad-override-mutable-attribute]
+    conv1d: GdnColumnParallelLinear
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._create_conv1d()
@@ -362,8 +383,13 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             setattr(self.in_proj_qkvz, KEEP_VLLM_LAYOUT_ATTR, True)
         # Bound by the runner during KV-cache initialization; None until then
         # (warmup/profiling runs check this).
+        # vLLM's MambaBase types kv_cache as tuple[Tensor, ...].
+        # pyrefly: ignore[bad-assignment]
         self.kv_cache = None
-        vllm_config = get_vllm_model_wrapper_context().vllm_config
+        # The wrapper context types vllm_config as object.
+        vllm_config = cast(
+            VllmConfig | None, get_vllm_model_wrapper_context().vllm_config
+        )
         self._bm_kernel = vllm_config is not None and unified_block_major_enabled(
             vllm_config
         )
@@ -390,6 +416,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     def _bm_state_ids(self, ids: torch.Tensor) -> torch.Tensor:
         if not self._bm_kernel:
             return ids
+        assert self._bm_region is not None
         pool_index, layout = self._bm_region
         return flat_manager_ids(ids, pool_index, layout.num_pools)
 
@@ -477,24 +504,14 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()
-        if unified_kv_layout_enabled_for_architecture(self.model_config.architecture):
-            # Declare exactly what the pool physically stores. vLLM sizes the
-            # mamba page from the dtype declared HERE and asserts the padded
-            # page covers it, while the block-slot derivation budgets the page
-            # from DEFAULT_POOLED_GDN_CONV_STATE_DTYPE. Declaring anything
-            # wider is not conservative, it is a contradiction: the two
-            # disagreed once and every hybrid GDN engine failed to start on
-            # that assert.
-            conv_state_dtype = getattr(
-                torch, DEFAULT_POOLED_GDN_CONV_STATE_DTYPE.split(".")[1]
+        # TODO(kyuyeunk): Add support for performant bf16 conv state.
+        if conv_state_dtype != torch.float32:
+            logger.info(
+                "Overriding conv_state_dtype=%s to fp32 due to performance "
+                "implications.",
+                conv_state_dtype,
             )
-        else:
-            # TODO: Support bf16 conv state.
-            # Per-layer cache: unlike the pool, the declared dtype IS the
-            # storage dtype (vLLM strides the raw tensor with it), and this
-            # kernel path still reads fp32 conv state. Nothing pads this
-            # layout, so the wider declaration costs only its own bytes.
-            conv_state_dtype = torch.float32
+        conv_state_dtype = torch.float32
         return conv_state_dtype, temporal_state_dtype
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
@@ -506,13 +523,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         2-D. torch_tpu hands a compiled executable the buffer behind each
         argument and re-materializes a shape-mismatched argument as a
         standalone `tt_jit_as_strided` program before every forward. One
-        contiguous copy at load time removes that per-step program.
+        `fresh_buffer` copy at load time removes that per-step program.
         """
         del act_dtype
         w = self.conv1d.weight
-        self.conv1d.weight.data = torch.empty(
-            w.shape, dtype=w.dtype, device=w.device
-        ).copy_(w)
+        self.conv1d.weight.data = fresh_buffer(w)
 
     def get_state_shape(
         self,
@@ -532,7 +547,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         vllm_context = get_vllm_model_wrapper_context()
         if vllm_context.vllm_config is None:
             return False
-        parallel_config = vllm_context.vllm_config.parallel_config
+        parallel_config = cast(VllmConfig, vllm_context.vllm_config).parallel_config
         return parallel_config.prefill_context_parallel_size > 1
 
     def _build_gdn_op(self, *, pcp_streaming: bool = False):
@@ -555,7 +570,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             )
 
         if pcp_streaming:
-            parallel_config = vllm_context.vllm_config.parallel_config
+            parallel_config = cast(VllmConfig, vllm_context.vllm_config).parallel_config
             interleave_size = parallel_config.cp_kv_cache_interleave_size
             if not isinstance(interleave_size, int) or interleave_size <= 0:
                 raise ValueError(
@@ -687,7 +702,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     def _build_pooled_gdn_op(self, *, block_major: bool = False):
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
-        vllm_config = vllm_context.vllm_config
+        vllm_config = cast(VllmConfig, vllm_context.vllm_config)
         mesh = vllm_context.mesh
         n_kq = self.tp_head_geometry.local_num_kq_heads
         d_k = self.head_k_dim
@@ -836,7 +851,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         local_num_v_heads = self.num_v_heads // self.tp_size
         local_num_kq_heads = self.tp_head_geometry.local_num_kq_heads
         has_conv_bias = self.conv1d.bias is not None
-        parallel_config = vllm_context.vllm_config.parallel_config
+        parallel_config = cast(VllmConfig, vllm_context.vllm_config).parallel_config
         interleave_size = parallel_config.cp_kv_cache_interleave_size
         if not isinstance(interleave_size, int) or interleave_size <= 0:
             raise ValueError(
@@ -859,7 +874,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             )
         derive_gdn_head_geometry(local_num_kq_heads, local_num_v_heads, pcp_size)
 
-        vllm_config = vllm_context.vllm_config
+        vllm_config = cast(VllmConfig, vllm_context.vllm_config)
         d_k = self.head_k_dim
         d_v = self.head_v_dim
         kernel_size = self.conv_kernel_size
@@ -1025,12 +1040,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         elif weight.dtype == torch.float8_e4m3fn:
             if weight_scale is None or weight_scale.dtype != torch.float32:
                 raise RuntimeError("FP8 QKVZ weights require an FP32 scale.")
-            from vllm_torchtpu.kernels.gdn.v3.projection_scale import (
-                projection_scale_layout,
-            )
-
             try:
-                projection_scale_layout(weight.shape, weight_scale.shape)
+                projection_scale.projection_scale_layout(
+                    weight.shape, weight_scale.shape
+                )
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from exc
         else:
@@ -1109,7 +1122,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         num_tokens = hidden_states.size(0)
         kv_cache = self.kv_cache
         if self._has_active_pooled_pcp_state(kv_cache):
-            attn_metadata = get_forward_context().attn_metadata[self.prefix]
+            assert kv_cache is not None
+            attn_metadata = cast(
+                "dict[str, _GdnAttentionMetadata]", get_forward_context().attn_metadata
+            )[self.prefix]
             return self._forward_fused_pooled_pcp(
                 hidden_states,
                 kv_cache[0],
@@ -1156,7 +1172,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             )
             recurrent_state = None
         else:
-            attn_metadata = get_forward_context().attn_metadata[self.prefix]
+            attn_metadata = cast(
+                "dict[str, _GdnAttentionMetadata]", get_forward_context().attn_metadata
+            )[self.prefix]
 
             if len(kv_cache) == 1:
                 # Unified block pool: the attention-shaped pool carries the

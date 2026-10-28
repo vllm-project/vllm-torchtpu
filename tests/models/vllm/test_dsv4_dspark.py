@@ -48,7 +48,6 @@ def test_dspark_draft_model_registration():
 # draft loader skips. Name shapes follow the DeepSeek-V4-Flash-DSpark
 # inventory: three full-layer stages under mtp.{0,1,2}, the combiner on
 # stage 0, the head stack and confidence head on the last stage.
-@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "expert_dtype,name,expected",
     [
@@ -129,31 +128,6 @@ def _tiny_vllm_config():
     return vllm_config
 
 
-@pytest.fixture(scope="module")
-def dist_ctx():
-    import torch.distributed as dist
-    from vllm.distributed import (
-        ensure_model_parallel_initialized,
-        init_distributed_environment,
-    )
-
-    if not dist.is_initialized():
-        import portpicker
-
-        port = portpicker.pick_unused_port()
-        init_distributed_environment(
-            world_size=1,
-            rank=0,
-            local_rank=0,
-            distributed_init_method=f"tcp://127.0.0.1:{port}",
-            backend="gloo",
-        )
-    # GroupCoordinator construction consults the current vLLM config.
-    with set_current_vllm_config(VllmConfig()):
-        ensure_model_parallel_initialized(1, 1)
-    yield
-
-
 def _use_cpu_platform(monkeypatch, request):
     from vllm.platforms import current_platform
 
@@ -174,7 +148,6 @@ def tiny_fc(monkeypatch, request):
         )
 
 
-@pytest.mark.cpu_test
 def test_construction_wiring(tiny_fc):
     model = tiny_fc.model
     # vLLM prefixes continue the target's numbering so the KV-cache layer
@@ -195,7 +168,6 @@ def test_construction_wiring(tiny_fc):
     assert model.main_proj.weight.shape == (HIDDEN, HIDDEN * len(TARGET_LAYER_IDS))
 
 
-@pytest.mark.cpu_test
 def test_block_must_fit_the_sliding_window(monkeypatch, request):
     """The non-causal block mode only reaches keys inside the window's
     key-block walk, so construction rejects a block that cannot fit."""
@@ -210,7 +182,6 @@ def test_block_must_fit_the_sliding_window(monkeypatch, request):
         dspark_mod.DSparkDeepseekV4ForCausalLM(vllm_config=vllm_config, prefix="")
 
 
-@pytest.mark.cpu_test
 def test_weight_load_round_trip(tiny_fc):
     """mtp.* names -> rewrite -> params, reported under the wrapper's prefix."""
     model = tiny_fc.model
