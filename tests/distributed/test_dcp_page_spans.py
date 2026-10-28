@@ -62,7 +62,9 @@ def test_request_blocks_count_logical_blocks_under_dcp(dcp, blocks):
         vllm_config=SimpleNamespace(
             cache_config=SimpleNamespace(block_size=256),
             model_config=SimpleNamespace(max_model_len=131072),
-            parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1, decode_context_parallel_size=dcp
+            ),
         )
     )
     assert TPURaidenConnectorWorker._max_request_blocks(worker) == blocks

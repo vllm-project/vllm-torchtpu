@@ -88,7 +88,9 @@ def test_fp8_manifest_preserves_state_extents_and_distinguishes_encoding():
     regions = {p.tag: p for p in _manifest(True).pools}
     assert regions["gdn.ssm.g0"].live_bytes_per_block == 3 * 128 * 128 * 4
     assert regions["gdn.conv.g0"].base_offset_bytes == 77 * 2560
-    assert regions["gdn.conv.g0"].live_bytes_per_block == 19 * 2560
+    # The pooled FP32 conv taps (8 rows) cover the megakernel's 4 BF16 tap
+    # rows; the 15 draft-ring rows follow them.
+    assert regions["gdn.conv.g0"].live_bytes_per_block == (8 + 15) * 2560
 
 
 @pytest.mark.parametrize("tail", [1, 3, 4, 5, 511, 512])

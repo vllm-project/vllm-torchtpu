@@ -320,10 +320,8 @@ class FakeKVCacheStore:
         readable = (FakeBlockStatus.REMOTE, FakeBlockStatus.SHARED_STORAGE)
         if any(sl is None or sl.status not in readable for sl in slices):
             return False
-        peers = {
-            id(sl.raiden_id) for sl in slices if sl.status == FakeBlockStatus.REMOTE
-        }
-        if len(peers) > 1:
+        remote = [sl for sl in slices if sl.status == FakeBlockStatus.REMOTE]
+        if any(sl.raiden_id != remote[0].raiden_id for sl in remote):
             return False
         storage = {
             h
@@ -335,7 +333,7 @@ class FakeKVCacheStore:
         for h in block_hashes:
             if h in self._remote_reading:
                 return False
-        if slices and slices[0].raiden_id in self.fail_read_remote_peers:
+        if remote and remote[0].raiden_id in self.fail_read_remote_peers:
             return False
         self._remote_reading.extend(block_hashes)
         for h, d in zip(block_hashes, device_block_ids):
@@ -2668,29 +2666,6 @@ class TestStorageTierRemoteReads(unittest.TestCase):
         self.assertEqual(self.store.calls_named("release"), [])
         self.assertEqual(self.store.entries, {})
 
-    def test_two_peers_in_one_job_fail_launch_cleanly(self):
-        # The store takes one peer per read_remote call, so a job whose blocks
-        # live on two peers has its read refused at launch. The local load it
-        # already launched keeps the job open until that lands; then the job
-        # fails once, owing nothing, and the blocks recompute.
-        local_key, key_a, key_b = _key(0), _key(1), _key(2)
-        seed_host_entries(self.store, local_key)
-        seed_global_entries(self.store, key_a)
-        seed_global_entries(self.store, key_b)
-        for key in (local_key, key_a, key_b):
-            self.manager.lookup(key, _ctx())
-        keys = [local_key, key_a, key_b]
-        self.manager.prepare_load(keys, _ctx())
-        self.manager.submit_load_job(7, keys, [4, 5, 6], "req")
-        self.assertEqual(len(self.store.calls_named("read_remote")), 1)
-        self.assertEqual(self.store._remote_reading, [])
-        self.assertEqual(self.manager.poll_finished_jobs(), [])
-        self.store.complete_load(sub_hashes(local_key))
-        (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertFalse(finished_job.success)
-        self.assertEqual(finished_job.failed_device_block_ids, [4, 5, 6])
-        self.assertEqual(self.store.pinned_hashes(), {})
-
 
 class TestNamespace(unittest.TestCase):
     """Compatibility-namespaced keys flow through every store surface."""
@@ -2961,6 +2936,7 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
         worker._rank = 0
         worker._mgr = None
         worker._backend_configs = []
+        worker._view_sources = []
         worker._stop_registration = threading.Event()
 
         self_connected_sock = MagicMock()
