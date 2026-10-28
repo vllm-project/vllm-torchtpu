@@ -250,20 +250,24 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 vllm_config.parallel_config.decode_context_parallel_size,
             )
 
-    def _lookup(self, state):
+    def _lookup(self, state, max_num_new_tokens=None):
         if not self._mixed_partial_tail:
-            return super()._lookup(state)
+            return super()._lookup(state, max_num_new_tokens)
         state.partial_tail_boundary = None
         local_tokens = state.num_locally_computed_tokens
         if local_tokens % self._partial_tail_block_size:
             return 0
-        complete_hit = self._lookup_complete_chunks(state)
+        complete_hit = self._lookup_complete_chunks(state, max_num_new_tokens)
         complete_boundary = local_tokens + (complete_hit or 0)
         attention_boundary = (
             complete_boundary - complete_boundary % self._partial_tail_block_size
         )
         pending = complete_hit is None
         max_tokens = state.req.num_prompt_tokens - 1
+        if max_num_new_tokens is not None:
+            max_tokens = min(max_tokens, local_tokens + max_num_new_tokens)
+        if state.max_load_tokens is not None:
+            max_tokens = min(max_tokens, local_tokens + state.max_load_tokens)
         attention_groups = [
             group
             for group in self.config.kv_group_configs
@@ -275,7 +279,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             boundary = attention_boundary + self._partial_tail_block_size
             results = [
                 self.manager.lookup(
-                    self._make_boundary_key(state.req, group.group_idx, boundary),
+                    self._make_boundary_key(
+                        state.req, group.group_idx, boundary, state.req_context
+                    ),
                     state.req_context,
                 )
                 for group in attention_groups
@@ -295,7 +301,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             max_boundary, complete_boundary, -self.config.tokens_per_hash
         ):
             keys = [
-                self._make_boundary_key(state.req, group.group_idx, boundary)
+                self._make_boundary_key(
+                    state.req, group.group_idx, boundary, state.req_context
+                )
                 for group in self.config.kv_group_configs
             ]
             results = [self.manager.lookup(key, state.req_context) for key in keys]
@@ -332,23 +340,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 return boundary - local_tokens
         return None if pending and not complete_hit else complete_hit
 
-    def _touch(self, state):
-        super()._touch(state)
-        boundary = state.num_locally_computed_tokens
-        if (
-            self._mixed_partial_tail
-            and boundary % self._partial_tail_block_size
-            and boundary % self.config.tokens_per_hash == 0
-        ):
-            self.manager.touch(
-                tuple(
-                    self._make_boundary_key(state.req, group.group_idx, boundary)
-                    for group in self.config.kv_group_configs
-                    if not group.requires_cow_source
-                ),
-                state.req_context,
-            )
-
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         if not self._mixed_partial_tail or not num_external_tokens:
@@ -361,7 +352,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             state.num_locally_computed_tokens,
             cached_tokens,
         )
-        if state.offloading_context.policy == OffloadPolicy.BLOCK_LEVEL:
+        if state.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL:
             for group, group_state in zip(
                 self.config.kv_group_configs, state.group_states
             ):
@@ -471,7 +462,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> dict[int, TransferJob]:
         groups = self.config.kv_group_configs
         keys = [
-            self._make_boundary_key(state.req, group.group_idx, boundary)
+            self._make_boundary_key(
+                state.req, group.group_idx, boundary, state.req_context
+            )
             for group in groups
         ]
         output = self.manager.prepare_store(keys, state.req_context)

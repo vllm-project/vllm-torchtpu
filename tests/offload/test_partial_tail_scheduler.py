@@ -72,7 +72,9 @@ def make_scheduler(dcp=4, recurrent_block_size=4, eagle=False, prompt_tokens=30)
             world_size=dcp, decode_context_parallel_size=dcp
         ),
         speculative_config=None,
-        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, prefix_cache_retention_interval=None
+        ),
     )
     manager = MagicMock(spec=RaidenOffloadingManager)
     manager.on_new_request.return_value = RequestOffloadingContext()
@@ -81,8 +83,15 @@ def make_scheduler(dcp=4, recurrent_block_size=4, eagle=False, prompt_tokens=30)
     manager.prepare_store.side_effect = lambda keys, context: PrepareStoreOutput(
         keys_to_store=list(keys), store_spec=RaidenLoadStoreSpec(keys), evicted_keys=[]
     )
+    tokens_per_block = (4 * dcp, recurrent_block_size, recurrent_block_size)
     spec = SimpleNamespace(
-        tokens_per_block=(4 * dcp, recurrent_block_size, recurrent_block_size),
+        config=SimpleNamespace(
+            groups=[
+                SimpleNamespace(group_id=i, tokens_per_block=size)
+                for i, size in enumerate(tokens_per_block)
+            ]
+        ),
+        tokens_per_block=tokens_per_block,
         tokens_per_hash=4,
         blocks_per_chunk=1,
         offload_prompt_only=True,
@@ -114,7 +123,9 @@ def make_scheduler(dcp=4, recurrent_block_size=4, eagle=False, prompt_tokens=30)
 def step(handoffs=(), scheduled=2, preempted=(), finished=()):
     return SimpleNamespace(
         kv_connector_block_state=KVConnectorBlockState(
-            block_ids={}, boundary_state_offloads={"producer": list(handoffs)}
+            req_ids=set(),
+            resolve_block_ids=lambda req_id: (),
+            boundary_state_offloads={"producer": list(handoffs)},
         ),
         num_scheduled_tokens={"producer": scheduled},
         preempted_req_ids=set(preempted),
@@ -124,7 +135,13 @@ def step(handoffs=(), scheduled=2, preempted=(), finished=()):
 
 def keys(scheduler, request, boundary):
     return [
-        scheduler._make_boundary_key(request, group, boundary) for group in range(3)
+        scheduler._make_boundary_key(
+            request,
+            group,
+            boundary,
+            scheduler._req_status[request.request_id].req_context,
+        )
+        for group in range(3)
     ]
 
 
@@ -296,16 +313,6 @@ def test_tail_cannot_bridge_a_missing_attention_prefix_block():
         LookupResult.HIT if key in stored else LookupResult.MISS
     )
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-
-
-def test_local_partial_hit_refreshes_the_matching_host_attention_tail():
-    scheduler, request = make_scheduler()
-    assert scheduler.get_num_new_matched_tokens(request, 12) == (0, False)
-    scheduler.manager.lookup.assert_not_called()
-    touched = {
-        key for call in scheduler.manager.touch.call_args_list for key in call.args[0]
-    }
-    assert set(keys(scheduler, request, 12)).issubset(touched)
 
 
 def test_ready_tail_is_usable_while_its_full_block_store_is_pending():
