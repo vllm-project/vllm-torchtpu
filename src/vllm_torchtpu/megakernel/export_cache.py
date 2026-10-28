@@ -252,7 +252,7 @@ def prepare_distributed(calls: Sequence[Any]) -> None:
                 continue
             inputs = tuple(tpu_torch_compile.placeholder_like(t) for t in call.operands)
             with execution_mode.set_eager_mode(
-                execution_mode.EagerMode.INTERNAL_COMPILE_FX_GRAPH
+                execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
             ):
                 call.op(*inputs)
     except Exception as exc:
