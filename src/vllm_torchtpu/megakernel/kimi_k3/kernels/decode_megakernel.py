@@ -1040,6 +1040,7 @@ def _run_routed_expert_stream(
                     )
                     selected_rows = jnp.take_along_axis(
                         rows, gather_indices, axis=0, mode="promise_in_bounds",
+                        wrap_negative_indices=False,
                     ).astype(jnp.float32)
                     destination[...] = jnp.where(
                         in_block[:, None], selected_rows, destination[...]
@@ -1047,7 +1048,8 @@ def _run_routed_expert_stream(
             return
 
         # Each gather stays inside one native 16-row BF16 tile. Matching
-        # int16 indices avoid unsupported mixed-width Mosaic gathers.
+        # int16 indices avoid unsupported mixed-width Mosaic gathers; wrapping
+        # negative indices would widen them to int32.
         @pl.loop(0, jnp.sum(valid.astype(jnp.float32)).astype(jnp.int32))
         def copy_row(position):
             index = jnp.sum(
@@ -1060,6 +1062,7 @@ def _run_routed_expert_stream(
             gather_indices = jnp.full((1, expert_input_size), index % 16, jnp.int16)
             selected_row = jnp.take_along_axis(
                 rows, gather_indices, axis=0, mode="promise_in_bounds",
+                wrap_negative_indices=False,
             ).astype(jnp.float32)
             destination[pl.ds(position, 1), :] = selected_row
 
