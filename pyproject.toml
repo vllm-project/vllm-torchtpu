@@ -212,6 +212,12 @@ ignore = [
 "src/vllm_torchtpu/kernels/mla/kv_cache_utils.py" = ["TID251"]
 "src/vllm_torchtpu/kernels/partial_kv_update.py" = ["TID251"]
 "src/vllm_torchtpu/kernels/pool_adapters.py" = ["TID251"]
+# The K3 megakernel backend binds its programs to torch and vLLM; its kernels
+# (megakernel/common/, megakernel/kimi_k3/kernels/) stay JAX and Pallas only.
+"src/vllm_torchtpu/megakernel/{bridge,compilation,dp_blocks,export_cache,loader,program,runner}.py" = [
+    "TID251",
+]
+"src/vllm_torchtpu/megakernel/kimi_k3/*.py" = ["TID251"]
 
 # Pallas runs a kernel closure the moment it is defined: `pl.when` and
 # `pl.loop` trace the body during the decorator call, inside the iteration
@@ -236,6 +242,8 @@ ignore = [
 # command-line tools print to the terminal on purpose.
 "!src/**" = ["T20"]
 "src/vllm_torchtpu/tools/merge_xplane.py" = ["T20"]
+# Opt-in VMEM and pool reports (KernelConfig.vmem_report, a pool's report).
+"src/vllm_torchtpu/megakernel/kimi_k3/kernels/decode_megakernel.py" = ["T20"]
 
 [tool.ruff.format]
 docstring-code-format = true

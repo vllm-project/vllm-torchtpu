@@ -1,5 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """A persistent export cache for the megakernel's torch ops.
 
 torch_tpu exports (traces and lowers) every op on its first call in a process
@@ -10,6 +21,7 @@ under ``<VLLM_XLA_CACHE_PATH>/k3_export`` (keyed in ``_ExportCache._path``),
 and later processes register the module straight from disk.
 """
 
+import contextlib
 import hashlib
 import os
 import pathlib
@@ -54,11 +66,9 @@ def _source_fingerprint() -> str:
 
 
 def _process_rank() -> int:
-    try:
+    with contextlib.suppress(Exception):  # best effort
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             return int(torch.distributed.get_rank())
-    except Exception:  # best effort
-        pass
     return int(jax.process_index())
 
 
