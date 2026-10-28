@@ -334,7 +334,10 @@ def _install(scheduler: Any) -> None:
     manager.block_pool = _GroupView(pool)
 
     def allocate_external_computed_blocks(
-        request_id, num_local_computed_tokens, num_external_computed_tokens
+        request_id,
+        num_local_computed_tokens,
+        num_external_computed_tokens,
+        record_for_zeroing=True,
     ):
         if num_external_computed_tokens <= 0:
             return
@@ -344,6 +347,8 @@ def _install(scheduler: Any) -> None:
         blocks, twins = pool.take_pairs(pool.group, num_new)
         req_blocks.extend(blocks)
         pool.twins.setdefault(request_id, []).extend(twins)
+        if manager._record_new_block_ids and record_for_zeroing:
+            manager.new_block_ids.extend(b.block_id for b in blocks + twins)
 
     manager.allocate_external_computed_blocks = allocate_external_computed_blocks
 
@@ -356,7 +361,10 @@ def _install(scheduler: Any) -> None:
         num_local_computed_tokens,
         num_tokens_main_model,
         apply_admission_cap=False,
+        prefill_end=0,
     ):
+        if coordinator.retention_interval != 0:
+            prefill_end = 0
         group = pool.place(request_id)
         need = [0] * len(pool.queues)
         for i, m in enumerate(managers):
@@ -369,6 +377,7 @@ def _install(scheduler: Any) -> None:
                     num_local_computed_tokens,
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
                 )
             )
         first = request_id not in pool.active
