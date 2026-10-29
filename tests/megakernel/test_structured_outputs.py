@@ -175,6 +175,7 @@ def test_deferred_structured_step_runs_in_sample_tokens():
             for req in ("a", "b")
         },
         scheduler_config=SimpleNamespace(async_scheduling=True),
+        _pp_wave=None,
         vocab_size=vocab_words * 32,
         program=program,
         _is_output_rank=True,

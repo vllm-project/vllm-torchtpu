@@ -55,9 +55,15 @@ class PrefillDraftLatents:
         checkpoint: Path,
         presharded: Path,
         max_position: int,
+        fc_ranks: tuple[int, ...] | None = None,
     ):
+        """``fc_ranks``: the TP32 ranks whose context-projection shards this
+        rank holds (its own by default; a pipeline stage's core holds the
+        ``32 / mesh size`` ranks it stands for)."""
         (self.mla,) = kernel_modules("dspark_mla")
         self.mesh, self.rank, self.axis = mesh, rank, axis
+        self.fc_ranks = (rank,) if fc_ranks is None else tuple(fc_ranks)
+        self.ranks = self.mesh.size
         self.config = self.mla.MlaDraftConfig.from_checkpoint(Path(checkpoint))
         if tuple(self.config.aux_layers) != (3, 24, 48, 72, 90):
             raise NotImplementedError(
@@ -74,7 +80,9 @@ class PrefillDraftLatents:
 
     def load_weights(self) -> None:
         c = self.config
-        shards = self.mla.load_rank_shards(self.directory, self.rank)
+        shards = self.mla.load_rank_shards(
+            self.directory, self.fc_ranks[0], names={"qkv_a", "kv_norm", "context_norm"}
+        )
         lanes = self.mla.LANES
         self.weights["kv_a"] = upload(
             np.ascontiguousarray(shards["qkv_a"][:, :, c.q_lora : c.q_lora + lanes])
@@ -85,15 +93,21 @@ class PrefillDraftLatents:
         )
         self.weights["rope"] = upload(self.mla.rope_table(c, self.max_position + 96))
         fc = upload(
-            np.ascontiguousarray(shards["fc"])
-        )  # [1, 8960, 896]: host h's inputs, lane j's outputs
+            np.stack(
+                [
+                    self.mla.load_rank_shards(self.directory, r, names={"fc"})["fc"]
+                    for r in self.fc_ranks
+                ]
+            )
+        )  # [1, k, 8960, 896]: TP32 rank 8 h + j: host h's inputs, lane j's outputs
         chunk, fc_in = self.mla.CHUNK, self.mla.FC_IN
-        axis = self.axis
+        axis, held = self.axis, len(self.fc_ranks)
 
         def gather(fc):
             import jax
 
-            full = jax.lax.all_gather(fc[0], axis)  # [32, 8960, 896], rank = 8 h + j
+            full = jax.lax.all_gather(fc[0], axis)  # [ranks, k, 8960, 896]
+            full = full.reshape(-1, fc_in, chunk)  # [32, 8960, 896] in TP32 rank order
             full = (
                 full.reshape(4, 8, fc_in, chunk)
                 .transpose(0, 2, 1, 3)
@@ -102,12 +116,12 @@ class PrefillDraftLatents:
             return (full[None],)
 
         op = register_op(
-            "pallas::k3_dspark_mla_gather_context_proj",
+            f"pallas::k3_dspark_mla_gather_context_proj_r{self.ranks}",
             self.mesh,
             gather,
             (P(axis),),
             (P(axis),),
-            export_key=repr(("dspark_mla_gather_fc", fc_in, chunk)),
+            export_key=repr(("dspark_mla_gather_fc", fc_in, chunk, self.ranks, held)),
         )
         (self.weights["context_proj"],) = op(fc)
         if self.rank == 0:
@@ -217,7 +231,7 @@ class PrefillDraftLatents:
             return (jnp.take(latents, inverse, axis=1)[None],)  # window order
 
         self._ops[key] = register_op(
-            f"pallas::k3_dspark_mla_prefill_latents_w{window}",
+            f"pallas::k3_dspark_mla_prefill_latents_r{self.ranks}_w{window}",
             self.mesh,
             body,
             (P(axis),) * 8 + (P(), P()),
@@ -225,6 +239,7 @@ class PrefillDraftLatents:
             export_key=repr(
                 (
                     "dspark_mla_prefill_latents",
+                    self.ranks,
                     window,
                     layers,
                     c.aux_layers,

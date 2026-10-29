@@ -35,7 +35,10 @@ dependencies = [
     # torch==2.13.0 above; a mismatched pair fails at operator-registration time,
     # not at install time.
     "torchvision==0.28.0",
-    "torch_tpu==0.2.0",
+    # A nightly: a pipeline stage that spans several devices (PP x PCP) needs
+    # torch_tpu to compile each process group's programs for the group's own
+    # devices, first shipped in the 0.2.1 nightlies.
+    "torch_tpu==0.2.1.dev20261017150216",
     # High-bandwidth PJRT raw-transfer / KV-cache DMA engine backing the
     # raiden KV connector (disaggregated serving) and host KV offload; the
     # import name is `tpu_sync`. The wheel bundles one extension per

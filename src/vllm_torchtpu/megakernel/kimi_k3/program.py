@@ -36,6 +36,9 @@ SPEC_BATCHES = (1, 2, 4, 8, 16)  # the batched speculation's compiled request co
 # Attention DP2's compiled request counts: half of each are one group's.
 DP_SPEC_BATCHES = (2, 4, 8, 16, 32)
 MAX_STEP_TOKENS = 8192  # the prefill's largest window
+# The prefill as pipeline stages: one host's 8 cores per stage (kimi_k3.stage).
+STAGES = 4
+STAGE_CORES = 8
 # Sampling parameters the ops implement (beyond greedy): temperature, top-p,
 # top-k and a per-request seed, on both roles.
 SAMPLING = frozenset({"temperature", "top_p", "top_k", "seed"})
@@ -172,6 +175,9 @@ def check(config: MegakernelEngineConfig) -> None:
         raise NotImplementedError(
             f"the K3 megakernel serves one role of a P/D pair, not {config.role!r}"
         )
+    if config.pipeline_parallel_size > 1:
+        _check_stage(config)
+        return
     if config.tensor_parallel_size != TP_SIZE:
         raise NotImplementedError(
             f"the K3 megakernel needs --tensor-parallel-size {TP_SIZE}"
@@ -238,6 +244,39 @@ def check(config: MegakernelEngineConfig) -> None:
         )
 
 
+def _check_stage(config: MegakernelEngineConfig) -> None:
+    """:func:`check` for the prefill's pipeline stages."""
+    from vllm_torchtpu.megakernel.kimi_k3.layout import STAGE_SPLIT, cache_layout
+
+    if config.role != "prefill" or (
+        config.pipeline_parallel_size,
+        config.prefill_context_parallel_size,
+        config.tensor_parallel_size,
+        config.decode_context_parallel_size,
+    ) != (STAGES, STAGE_CORES, 1, 1):
+        raise NotImplementedError(
+            f"the K3 prefill runs as {STAGES} pipeline stages: "
+            f"--pipeline-parallel-size {STAGES} --prefill-context-parallel-size "
+            f"{STAGE_CORES} --tensor-parallel-size 1 (a decoder runs one stage)"
+        )
+    # A stage core's block is the decoder's blocks of its four TP32 head shards.
+    tokens = STAGE_SPLIT * cache_layout(config.kv_cache_dtype).tokens_per_block
+    if config.block_size != tokens or config.cp_kv_cache_interleave_size != tokens:
+        raise NotImplementedError(
+            f"the K3 prefill stages with cache dtype {config.kv_cache_dtype} require "
+            f"--block-size {tokens} and --cp-kv-cache-interleave-size {tokens}"
+        )
+    if config.max_num_batched_tokens > MAX_STEP_TOKENS:
+        raise NotImplementedError(
+            f"the K3 prefill takes at most {MAX_STEP_TOKENS} tokens per step: "
+            f"--max-num-batched-tokens <= {MAX_STEP_TOKENS}"
+        )
+    if config.async_scheduling:
+        raise NotImplementedError(
+            "the K3 prefill stages run without async scheduling (--no-async-scheduling)"
+        )
+
+
 def capabilities(config: MegakernelEngineConfig) -> Capabilities:
     check(config)
     dense = spec_tokens_per_batch(config)
@@ -256,6 +295,7 @@ def capabilities(config: MegakernelEngineConfig) -> Capabilities:
         # first tokens, so it only accepts the requests). DSpark's verify ops
         # do not mask: a step with a structured request runs plain instead.
         structured_outputs=True,
+        pipeline=config.pipeline_parallel_size > 1,
     )
 
 
@@ -306,3 +346,23 @@ def build(
         mamba_ssm_cache_dtype=config.mamba_ssm_cache_dtype,
     )
     return KimiDecoder(config, ops, draft, tp_rank=tp_rank)
+
+
+def build_stage(
+    config: MegakernelEngineConfig,
+    presharded: Path,
+    *,
+    stage: int,
+    mesh: Any,
+    core: int,
+    draft: Path | None = None,
+):
+    """The prefill's pipeline stage ``stage`` (:class:`kimi_k3.stage.KimiPrefillStage`)
+    on its cores' ``mesh``, this worker being ``core``; ``draft``: the MLA
+    DSpark draft whose context latents the stages compute."""
+    check(config)
+    from vllm_torchtpu.megakernel.kimi_k3.stage import KimiPrefillStage
+
+    return KimiPrefillStage(
+        config, presharded, stage=stage, mesh=mesh, core=core, draft=draft
+    )

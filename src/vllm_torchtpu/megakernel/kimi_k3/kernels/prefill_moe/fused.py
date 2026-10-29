@@ -974,20 +974,28 @@ def _routed_experts(
     *,
     tokens,
     probabilities_ready,
+    capacity=None,
 ):
-    """Joint GU/SiTU/first-down pipeline followed by remaining columns."""
+    """Joint GU/SiTU/first-down pipeline followed by remaining columns.
+
+    ``capacity``: the most routes the metadata holds (default: every route
+    below 8K tokens, 32768 at 8K); the ring's length is the tables'."""
     columns = 1792 if tokens < 8192 else 896
     tile = 128 if tokens < 8192 else 256
     unroll = 8 if tokens < 8192 else 32
     gu_unroll = 4 if tokens < 8192 else 8
     first_down_unroll = 2 if tokens < 8192 else 8
-    metadata_row_capacity = 0 if tokens < 8192 else 32768
+    if capacity is None:
+        capacity = 0 if tokens < 8192 else 32768
+    metadata_row_capacity = capacity
     ring_dtype = jnp.float32
-    assert tokens in (512, 1024, 2048, 4096, 8192)
+    ranks = tables.shape[-1]
+    stride = 2 + ranks
+    assert tokens % ranks == 0 and tokens <= 16384
     x = jax.ShapeDtypeStruct((tokens * 16, 1536), latent.dtype)
     rows, width = (metadata_row_capacity or x.shape[0], rhs.shape[-1])
     assert rows <= x.shape[0]
-    tm, tn, localrows = (tile, columns, _floordiv_pow2(tokens, 32))
+    tm, tn, localrows = (tile, columns, tokens // ranks)
     assert width % tn == 0
     limit = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.98)
     cfg = k.make_gmm_configs(
@@ -1068,19 +1076,20 @@ def _routed_experts(
             scale=gu.scale.at[layer[0]],
         )
         gu = k.FusedWeightsRef(gate=gu, up=jax.tree.map(lambda r: r.at[..., 1536:], gu))
-        # Six directed rings: [target, source, 32 local-contribution row bases].
-        # One initialization per layer call, reused across all four columns.
+        # Six directed rings: [target, source, one local-contribution row base
+        # per rank]. One initialization per layer call, reused across all
+        # column blocks.
         rank = lax.axis_index("k3_sp")
         for directed in range(6):
             family, direction = _floordiv_pow2(directed, 2), -1 if _mod_pow2(directed, 2) == 0 else 1
             position = tables[family, 0, rank]
-            ring_meta[directed * 34] = tables[family, 1, (position + direction) & 31]
-            ring_meta[directed * 34 + 1] = tables[family, 1, (position - direction) & 31]
-            @pl.loop(0, 32)
+            ring_meta[directed * stride] = tables[family, 1, (position + direction) & (ranks - 1)]
+            ring_meta[directed * stride + 1] = tables[family, 1, (position - direction) & (ranks - 1)]
+            @pl.loop(0, ranks)
             def hop(step, *, family=family, position=position, direction=direction, directed=directed):
-                owner_mesh = tables[family, 1, (position - direction * (step + 1)) & 31]
+                owner_mesh = tables[family, 1, (position - direction * (step + 1)) & (ranks - 1)]
                 owner = tables[family, 2, owner_mesh]
-                ring_meta[directed * 34 + 2 + step] = owner * localrows
+                ring_meta[directed * stride + 2 + step] = owner * localrows
 
         active_ng = k.fill_metadata(counts, offset, metadata, cfgs=cfg)
 
@@ -1163,7 +1172,7 @@ def _routed_experts(
                     sums[...] = jnp.zeros(sums.shape, jnp.float32)
 
             if not first:
-                advance(jnp.minimum(32, (g + 1) * 32 // ng), n - 1, subtotal_vmem, poll_round=g)
+                advance(jnp.minimum(ranks, (g + 1) * ranks // ng), n - 1, subtotal_vmem, poll_round=g)
             current = packed.at[_mod_pow2(g, 2)]
             previous = packed.at[_mod_pow2(g + 1, 2)]
             previous_g = jnp.maximum(g - 1, 0)
@@ -1221,13 +1230,13 @@ def _routed_experts(
             def finish():
                 consume(g, current, loop_unroll=8 if first else unroll)
                 if not first:
-                    advance(jnp.int32(32), n - 1, subtotal_vmem, drain=True)
+                    advance(jnp.int32(ranks), n - 1, subtotal_vmem, drain=True)
                     emit_subtotals(subtotal_vmem)
                     state[0] = 0
 
                     @pl.when(n == width // tn - 1)
                     def last():
-                        advance(jnp.int32(32), n, subtotal_vmem, drain=True)
+                        advance(jnp.int32(ranks), n, subtotal_vmem, drain=True)
 
         (_, gu_ws), gu_ys = k.generate_block_specs(metadata, gu_cfg)
         gu_ws = k.FusedWeightsRef(gate=gu_ws, up=gu_ws)
@@ -1427,7 +1436,7 @@ def _routed_experts(
         payload=pltpu.VMEM((localrows, tn), ring_dtype),
         rx=pltpu.VMEM((2, localrows, tn), ring_dtype),
         state=pltpu.SMEM((1 + 2 * streams,), jnp.int32),
-        ring_meta=pltpu.SMEM((6 * 34,), jnp.int32),
+        ring_meta=pltpu.SMEM((6 * stride,), jnp.int32),
     )
 
 
@@ -1627,11 +1636,14 @@ def _ready_reduce(
     """Same 12-stream protocol with cached descriptors and cheap failed polls.
 
     ring_meta has six directed rings, each with neighbor mesh IDs followed by
-    32 source-row bases. SMEM offsets, not physical VMEM pointers, are cached.
-    Neither a failed receive nor a failed credit poll needs a payload address.
+    one source-row base per rank. SMEM offsets, not physical VMEM pointers,
+    are cached. Neither a failed receive nor a failed credit poll needs a
+    payload address.
     """
     assert buffers == 2
     count = len(streams)
+    n = tables_ref.shape[-1]
+    stride = 2 + n
 
     def remote(stream, rows, cols, target, bank):
         return pltpu.make_async_remote_copy(
@@ -1645,7 +1657,7 @@ def _ready_reduce(
 
     @pl.when(state[0] == 0)
     def initialize():
-        peers = [(ring_meta[d * 34],) for d in range(6)]
+        peers = [(ring_meta[d * stride],) for d in range(6)]
         sem = pltpu.get_barrier_semaphore()
         for peer in peers:
             pl.semaphore_signal(sem, 1, device_id=peer, device_id_type=pl.DeviceIdType.MESH)
@@ -1659,7 +1671,7 @@ def _ready_reduce(
 
         for stream, region in enumerate(streams):
             begin, size, col_begin, width = region
-            base = (stream % 6) * 34
+            base = (stream % 6) * stride
             rows, cols = pl.ds(begin, size), pl.ds(col_begin, width)
             source_rows = pl.ds(pl.multiple_of(ring_meta[base + 2], o_ref.shape[0]) + begin, size)
             target = (ring_meta[base],)
@@ -1674,7 +1686,7 @@ def _ready_reduce(
             if selected is not None and (stream // 6) != selected:
                 continue
             begin, size, col_begin, width = region
-            base = (stream % 6) * 34
+            base = (stream % 6) * stride
             rows, cols = pl.ds(begin, size), pl.ds(col_begin, width)
             units = _floordiv_pow2(size * width * 4, 32)
             step = state[1 + stream]
@@ -1699,7 +1711,7 @@ def _ready_reduce(
                     pl.semaphore_signal(
                         credits.at[stream], 1, device_id=(ring_meta[base + 1],), device_id_type=pl.DeviceIdType.MESH
                     )
-                    state[1 + count + stream] = jnp.where(step == 31, 2, 1)
+                    state[1 + count + stream] = jnp.where(step == n - 1, 2, 1)
 
             @pl.when(state[1 + count + stream] == 1)
             def forward(*, step=step, stream=stream, rows=rows, cols=cols, base=base):
@@ -2142,3 +2154,55 @@ def make_indexed_moe_sp_ring(mesh, *, seq_len=8192):
         return jax.lax.cond(maximum[0] <= 32768, lambda: final, overflow)[None]
 
     return jax.jit(local)
+
+
+def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus, expert_down,
+                        expert_ds, tables, *, tokens, capacity, collective_id=45):
+    """The fused expert pipeline as its own call, inside a ``shard_map``:
+    this core's experts over the window's latent rows ``[tokens, 3584]``
+    (rank-major, as gathered) for its routes, expert-major (``ids``/``probs``
+    ``[capacity / 128, 128]``: each route's token row and weight;
+    ``counts`` per local expert), the weighted sums reduce-scattered over the
+    ring (``tables``). Returns this core's rows' FP32 sums ``[tokens / n,
+    3584]``. ``layer``: ``[1]``, the expert families' layer slot."""
+    ranks = tables.shape[-1]
+    local_rows = tokens // ranks
+    shape = (capacity // 128, 128)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+
+    def kernel(tables_ref, counts_ref, layer_ref, latent_ref, ids_ref, probs_ref, gu, gus, down,
+               ds, out_ref, middle_ref, ids_smem, probs_smem, offset, sems):
+        copies = (pltpu.make_async_copy(ids_ref, ids_smem, sems.at[0]),
+                  pltpu.make_async_copy(probs_ref, probs_smem, sems.at[1]))
+        for copy in copies:
+            copy.start()
+        for copy in copies:
+            copy.wait()
+        offset[0] = 0
+        _routed_experts(
+            latent_ref, gu, gus, down, ds, counts_ref, _FlatMetadata(ids_smem),
+            _FlatMetadata(probs_smem), tables_ref, layer_ref, offset, middle_ref, out_ref,
+            tokens=tokens, probabilities_ready=lambda: None, capacity=capacity,
+        )
+
+    reduced, _ = pl.pallas_call(
+        kernel,
+        out_shape=(jax.ShapeDtypeStruct((local_rows, 3584), jnp.float32),
+                   jax.ShapeDtypeStruct((capacity, 1536), jnp.bfloat16)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=3,
+            in_specs=(hbm,) * 7,
+            out_specs=(hbm, hbm),
+            scratch_shapes=(pltpu.SMEM(shape, jnp.int32), pltpu.SMEM(shape, jnp.float32),
+                            pltpu.SMEM((1,), jnp.int32), pltpu.SemaphoreType.DMA((2,))),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            vmem_limit_bytes=64 * 1024**2,
+            disable_bounds_checks=True,
+            shape_invariant_numerics=False,
+        ),
+        name=f"fused_moe_experts_{tokens}",
+    )(jnp.asarray(tables, jnp.int32), counts, layer, latent.reshape(tokens, 2, 1792), ids, probs,
+      expert_gu, expert_gus, expert_down, expert_ds)
+    return reduced

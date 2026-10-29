@@ -199,10 +199,20 @@ def draft_ring_rows(vllm_config: Any) -> int:
 
 
 def capabilities(vllm_config: Any):
-    """The selected program's :class:`Capabilities` (None: backend not selected)."""
+    """The selected program's :class:`Capabilities` (None: backend not
+    selected). Raises on a pipeline the program cannot be a stage of."""
     if role(vllm_config) is None:
         return None
     from vllm_torchtpu.megakernel.config import MegakernelEngineConfig
     from vllm_torchtpu.megakernel.kimi_k3 import program
 
-    return program.capabilities(MegakernelEngineConfig.from_vllm_config(vllm_config))
+    selected = program.capabilities(
+        MegakernelEngineConfig.from_vllm_config(vllm_config)
+    )
+    pipeline = vllm_config.parallel_config.pipeline_parallel_size > 1
+    if pipeline and not selected.pipeline:
+        raise ValueError(
+            "this megakernel program does not run as a pipeline stage; "
+            "use --pipeline-parallel-size 1"
+        )
+    return selected

@@ -45,6 +45,8 @@ def test_engine_config_passes_state_dtype_to_decoder(monkeypatch, setting, expec
                 tensor_parallel_size=32,
                 decode_context_parallel_size=16,
                 cp_kv_cache_interleave_size=256,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
             ),
             scheduler_config=SimpleNamespace(
                 max_num_seqs=128, max_num_batched_tokens=128, async_scheduling=True

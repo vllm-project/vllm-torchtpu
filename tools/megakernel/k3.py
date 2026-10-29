@@ -63,10 +63,16 @@ class Pools:
     groups: the MLA layers' (``logical()``-token blocks, ``mla_width`` entries a
     row) and three KDA groups (a state column per ``PAGE`` tokens,
     ``state_width`` entries), KDA layer k in group k % 3. Block 0 is the null
-    block."""
+    block. ``draft_layers``: that many more pools, the MLA DSpark draft's
+    layers (after the target's, in the MLA group)."""
 
     def __init__(
-        self, num_blocks: int, mla_width: int, state_width: int, pattern: bool = False
+        self,
+        num_blocks: int,
+        mla_width: int,
+        state_width: int,
+        pattern: bool = False,
+        draft_layers: int = 0,
     ) -> None:
         import torch
 
@@ -101,10 +107,19 @@ class Pools:
                 torch.zeros((num_blocks, *cache.block_shape), dtype=dtype).to("tpu")
                 for _ in range(24)
             ]
+        self.tensors += [
+            torch.zeros((num_blocks, *cache.block_shape), dtype=dtype).to("tpu")
+            for _ in range(draft_layers)
+        ]
         mla_names = [
             f"model.layers.{layer}.self_attn.mla_attn.attn" for layer in layout.MLA
         ]
         kda_names = [f"model.layers.{layer}.self_attn" for layer in layout.KDA]
+        first_draft = len(layout.MLA) + len(layout.KDA)
+        mla_names += [
+            f"model.layers.{first_draft + d}.self_attn.mla_attn.attn"
+            for d in range(draft_layers)
+        ]
         self.caches = {name: self.tensors[m] for m, name in enumerate(mla_names)}
         self.caches.update(
             {name: self.tensors[k // 3] for k, name in enumerate(kda_names)}

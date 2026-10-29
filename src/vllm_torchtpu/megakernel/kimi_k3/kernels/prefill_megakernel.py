@@ -65,6 +65,7 @@ the header); the TP32 rings from ``vllm_torchtpu.kernels.kimi_k3.collectives``.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 from abc import ABC, abstractmethod
@@ -931,6 +932,55 @@ def ring_tables(devices, token_ranks):
     return np.asarray(result, np.int32)
 
 
+# One host's chips, neighbour to neighbour: a pipeline stage's ring visits
+# them in this order, both cores of each in turn.
+HOST_CHIP_CYCLE = ((0, 0), (1, 0), (1, 1), (0, 1))
+
+
+def stage_ring_tables(devices, token_ranks=None):
+    """``ring_tables`` for a pipeline stage over one host's 2x2 chips (8
+    cores). ``devices``: records with chip ``coords`` and ``core_on_chip``
+    in mesh order. The host has a single chip cycle, so the three families
+    are that cycle: each carries a column third, as on the slice."""
+    devices = list(devices)
+    if token_ranks is None:
+        token_ranks = tuple(range(len(devices)))
+    if len(devices) != 8 or sorted(token_ranks) != list(range(8)):
+        raise ValueError("K3 stage rings require one host's 8 cores and a token-owner permutation")
+    xs = sorted({d.coords[0] for d in devices})
+    ys = sorted({d.coords[1] for d in devices})
+    where = {
+        (xs.index(d.coords[0]), ys.index(d.coords[1]), d.core_on_chip): i
+        for i, d in enumerate(devices)
+    }
+    cycle = [(x, y, c) for x, y in HOST_CHIP_CYCLE for c in (0, 1)]
+    if set(where) != set(cycle):
+        raise ValueError("K3 stage rings require one host's 2x2 chips with two cores each")
+    peers = tuple(where[core] for core in cycle)
+    positions = tuple(peers.index(i) for i in range(8))
+    return np.asarray([(positions, peers, tuple(token_ranks))] * 3, np.int32)
+
+
+def mesh_ring_tables(mesh, token_ranks=None):
+    """The ring tables of a flat ``k3_sp`` mesh: the 2x2x4 slice's three
+    cycles at 32 ranks, one host's chip cycle at 8 (a pipeline stage, whose
+    mesh records carry no chip coordinates: the runtime's do)."""
+    devices = list(mesh.devices.flat)
+    if len(devices) == 32:
+        return ring_tables(devices, tuple(range(32)) if token_ranks is None else token_ranks)
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    attributes = {a.id: a for a in tpu_distributed.global_device_attributes()}
+    return stage_ring_tables([attributes[d.id] for d in devices], token_ranks)
+
+
+def check_mesh(mesh, what):
+    """The ranks of a flat ``k3_sp`` mesh: the slice (32) or a stage (8)."""
+    if mesh.size not in (8, 32) or tuple(mesh.axis_names) != ("k3_sp",):
+        raise ValueError(f"{what} requires a flat k3_sp mesh of 32 ranks or a stage of 8")
+    return mesh.size
+
+
 def _regions(rows, width):
     """The ring streams' ``(row, rows, column, columns)`` regions: two groups
     x three cycles x two directions. From 64 rows a stream carries a quarter
@@ -958,21 +1008,28 @@ def _regions(rows, width):
     )
 
 
-# Sequence-parallel ownership: a rank holds ``stripe`` rows of every
-# ``32 * stripe`` tokens. Local row i of rank r is window token
-# (i // stripe) * 32 stripe + r * stripe + i % stripe. The stripe is STRIPE
-# rows; a window under 32 STRIPE tokens (512, 1024) is one block of
-# window / 32-row stripes (``window_stripe``).
+# Sequence-parallel ownership over ``ranks`` ranks (32 on the slice, 8 in a
+# pipeline stage): a rank holds ``stripe`` rows of every ``ranks * stripe``
+# tokens. Local row i of rank r is window token
+# (i // stripe) * ranks stripe + r * stripe + i % stripe. The stripe is
+# STRIPE rows; a window under ranks STRIPE tokens (512, 1024 at 32 ranks) is
+# one block of window / ranks-row stripes (``window_stripe``).
 STRIPE = 64
 SP_BLOCK = 32 * STRIPE
 SMALL_WINDOWS = (512, 1024)
+MAX_WINDOW = {32: 8192, 8: 16384}
 
 
-def check_window(seq_len, what):
+def check_window(seq_len, what, ranks=32):
     """Reject a window the sequence-parallel kernels can't run: 512, 1024,
-    or a multiple of 2048 up to 8192."""
-    if seq_len not in SMALL_WINDOWS and (seq_len % SP_BLOCK or not SP_BLOCK <= seq_len <= 8192):
-        raise ValueError(f"{what} needs T in {SMALL_WINDOWS} or 2048..8192 (a multiple of 2048)")
+    or a multiple of 2048 up to 8192 on the slice; a multiple of 512 up to
+    16384 in a stage."""
+    block = ranks * STRIPE
+    small = SMALL_WINDOWS if ranks == 32 else ()
+    if seq_len not in small and (seq_len % block or not block <= seq_len <= MAX_WINDOW[ranks]):
+        raise ValueError(
+            f"{what} needs T in {small} or {block}..{MAX_WINDOW[ranks]} (a multiple of {block})"
+        )
 
 
 def window_stripe(local_rows):
@@ -980,16 +1037,16 @@ def window_stripe(local_rows):
     return min(STRIPE, local_rows)
 
 
-def sp_token_index(rank, local, stripe):
+def sp_token_index(rank, local, stripe, ranks=32):
     """Window token index of local row(s) ``local`` on rank ``rank``."""
-    return (local // stripe) * 32 * stripe + rank * stripe + local % stripe
+    return (local // stripe) * ranks * stripe + rank * stripe + local % stripe
 
 
-def sp_order(window):
+def sp_order(window, ranks=32):
     """The window token indices in rank-major ownership order: rank r's
-    local rows are ``sp_order(window)[r * window // 32 : (r + 1) * window // 32]``."""
-    stripe = window_stripe(window // 32)
-    return np.arange(window).reshape(-1, 32, stripe).transpose(1, 0, 2).reshape(-1)
+    local rows are ``sp_order(window)[r * window // ranks : (r + 1) * window // ranks]``."""
+    stripe = window_stripe(window // ranks)
+    return np.arange(window).reshape(-1, ranks, stripe).transpose(1, 0, 2).reshape(-1)
 
 
 def _stripe_pieces(begin, size, stripe):
@@ -1023,6 +1080,7 @@ def _reduce_scatter_kernel(
     tile = pl.program_id(0)
     step = pl.program_id(1)
     rank = lax.axis_index("k3_sp")
+    n = tables_ref.shape[-1]
     descriptors = []
     reads = []
     positions = [tables_ref[f, 0, rank] for f in range(3)]
@@ -1034,7 +1092,7 @@ def _reduce_scatter_kernel(
     @pl.when(step == 0)
     def enter():
         peers = [
-            ring_coords((positions[f] + direction) % 32, jnp.int32(f))
+            ring_coords((positions[f] + direction) % n, jnp.int32(f))
             for f in range(3)
             for direction in (-1, 1)
         ]
@@ -1060,10 +1118,10 @@ def _reduce_scatter_kernel(
         family = (stream // 2) % 3
         direction = -1 if stream % 2 == 0 else 1
         position = positions[family]
-        target = ring_coords((position + direction) % 32, jnp.int32(family))
-        source = ring_coords((position - direction) % 32, jnp.int32(family))
+        target = ring_coords((position + direction) % n, jnp.int32(family))
+        source = ring_coords((position - direction) % n, jnp.int32(family))
         owner_mesh = ring_coords(
-            (position - direction * (step + 1)) % 32, jnp.int32(family)
+            (position - direction * (step + 1)) % n, jnp.int32(family)
         )[0]
         owner = tables_ref[family, 2, owner_mesh]
         rows = pl.ds(begin, size)
@@ -1116,7 +1174,7 @@ def _reduce_scatter_kernel(
                 device_id_type=pl.DeviceIdType.MESH,
             )
 
-        @pl.when(step < 31)
+        @pl.when(step < n - 1)
         def forward():
             @pl.when(step >= buffers)
             def acquire():
@@ -1124,7 +1182,7 @@ def _reduce_scatter_kernel(
 
             remote(step).start()
 
-        @pl.when(step == 31)
+        @pl.when(step == n - 1)
         def finish():
             pl.semaphore_wait(credits.at[stream], buffers)
             output = pltpu.make_async_copy(
@@ -1139,8 +1197,9 @@ def _reduce_scatter_kernel(
 def _ring_enter(tables, rank):
     """Meet the six ring neighbours (both directions of the three cycles)
     before the first remote copy: each has entered the kernel."""
+    n = tables.shape[-1]
     positions = [tables[f, 0, rank] for f in range(3)]
-    peers = [tables[f, 1, (positions[f] + d) % 32] for f in range(3) for d in (-1, 1)]
+    peers = [tables[f, 1, (positions[f] + d) % n] for f in range(3) for d in (-1, 1)]
     barrier = pltpu.get_barrier_semaphore()
     for p in peers:
         pl.semaphore_signal(barrier, 1, device_id=(p,), device_id_type=pl.DeviceIdType.MESH)
@@ -1175,12 +1234,13 @@ def _all_gather_kernel(
     tile = pl.program_id(0)
     step = pl.program_id(1)
     rank = lax.axis_index("k3_sp")
+    n = tables.shape[-1]
     positions = [tables[f, 0, rank] for f in range(3)]
     local_first = tile * payload.shape[0]
     stripe = window_stripe(x.shape[0])
 
     def owner(pos, family):
-        return tables[family, 1, pos % 32]
+        return tables[family, 1, pos % n]
 
     def peer(pos, family):
         r = owner(pos, family)
@@ -1231,7 +1291,7 @@ def _all_gather_kernel(
             return [
                 pltpu.make_async_copy(
                     payload.at[pl.ds(row, count), cols],
-                    out.at[pl.ds(sp_token_index(dest, row, stripe), count), cols],
+                    out.at[pl.ds(sp_token_index(dest, local_first + row, stripe, n), count), cols],
                     store_sems.at[s],
                 )
                 for _, row, count in _stripe_pieces(begin, size, stripe)
@@ -1260,7 +1320,7 @@ def _all_gather_kernel(
         for copy in store(step):
             copy.start()
 
-        @pl.when(step < 31)
+        @pl.when(step < n - 1)
         def forward():
             @pl.when(step >= buffers)
             def acquire():
@@ -1268,7 +1328,7 @@ def _all_gather_kernel(
 
             remote(step).start()
 
-        @pl.when(step == 31)
+        @pl.when(step == n - 1)
         def finish():
             for copy in store(step):
                 copy.wait()
@@ -1301,6 +1361,7 @@ def _project_ring_kernel(
     descriptors = []
     reads = []
     rank = lax.axis_index("k3_sp")
+    n = tables_ref.shape[-1]
     positions = [tables_ref[f, 0, rank] for f in range(3)]
     stripe = window_stripe(o_ref.shape[0])
 
@@ -1311,7 +1372,7 @@ def _project_ring_kernel(
     @pl.when(step == 0)
     def enter():
         peers = [
-            ring_coords((positions[f] + direction) % 32, jnp.int32(f))
+            ring_coords((positions[f] + direction) % n, jnp.int32(f))
             for f in range(3)
             for direction in (-1, 1)
         ]
@@ -1330,7 +1391,7 @@ def _project_ring_kernel(
                 )
             pl.semaphore_wait(ready, len(peers))
 
-    @pl.when(step == 0)
+    @pl.when((tile == 0) & (step == 0))
     def load_weight():
         pltpu.async_copy(w_ref, weights, weight_sem).wait()
 
@@ -1341,15 +1402,17 @@ def _project_ring_kernel(
         family = (stream // 2) % 3
         direction = -1 if stream % 2 == 0 else 1
         position = positions[family]
-        target = ring_coords((position + direction) % 32, jnp.int32(family))
-        source = ring_coords((position - direction) % 32, jnp.int32(family))
-        peer = tables_ref[family, 1, (position - direction * (step + 1)) % 32]
+        target = ring_coords((position + direction) % n, jnp.int32(family))
+        source = ring_coords((position - direction) % n, jnp.int32(family))
+        peer = tables_ref[family, 1, (position - direction * (step + 1)) % n]
         owner = tables_ref[family, 2, peer]
         rows = pl.ds(begin, size)
         # The window rows of the owner's stripes (``sp_token_index``).
         read = [
             pltpu.make_async_copy(
-                x_ref.at[pl.ds(sp_token_index(owner, row, stripe), count), :],
+                x_ref.at[
+                    pl.ds(sp_token_index(owner, tile * payload.shape[0] + row, stripe, n), count), :
+                ],
                 inputs.at[stream, pl.ds(offset, count)],
                 local_sems.at[stream],
             )
@@ -1401,7 +1464,7 @@ def _project_ring_kernel(
                 device_id_type=pl.DeviceIdType.MESH,
             )
 
-        @pl.when(step < 31)
+        @pl.when(step < n - 1)
         def forward():
             @pl.when(step >= buffers)
             def acquire():
@@ -1409,7 +1472,7 @@ def _project_ring_kernel(
 
             remote(step).start()
 
-        @pl.when(step == 31)
+        @pl.when(step == n - 1)
         def finish():
             pl.semaphore_wait(credits.at[stream], buffers)
             local_buf.at[rows, cols][...] = payload.at[rows, cols][...].astype(
@@ -1424,28 +1487,27 @@ def _project_ring_kernel(
             output.wait()
 
 
-def project_reduce_scatter(x, w, mesh, tables, *, collective_id):
-    """Fuse a three-head BF16 attention projection with SP32 RS."""
-    if (
-        x.shape[0] != 32
-        or x.shape[1] % 32
-        or x.shape[2] != 384
-        or w.shape != (32, 384, 7168)
-    ):
-        raise ValueError("K3 projection/RS requires SP32 and 3 local heads")
+def project_reduce_scatter(x, w, mesh, tables, *, collective_id, tile_rows=256):
+    """Fuse a BF16 attention output projection (the rank's heads) with the
+    sequence-parallel reduce-scatter, over row tiles of ``tile_rows``."""
+    n = check_mesh(mesh, "K3 projection/RS")
+    width = x.shape[2]
+    if x.shape[0] != n or x.shape[1] % n or width % 128 or w.shape != (n, width, 7168):
+        raise ValueError("K3 projection/RS requires rank-leading [ranks, T, heads * 128] inputs")
     if x.dtype != jnp.bfloat16 or w.dtype != jnp.bfloat16:
         raise ValueError("K3 projection/RS requires BF16 operands")
     tokens = x.shape[1]
-    rows = tokens // 32
-    if rows > 256:
-        raise ValueError("K3 projection/RS needs at most 256 rows per rank")
-    regions = _regions(rows, 7168)
+    rows = tokens // n
+    tile = min(rows, tile_rows)
+    if rows % tile:
+        raise ValueError("K3 projection/RS needs whole row tiles per rank")
+    regions = _regions(tile, 7168)
     streams = len(regions)
     chunk = max(size for _, size, _, _ in regions)
 
     def local(x, w):
-        x = x.reshape(tokens, 384)
-        w = w.reshape(384, 7168)
+        x = x.reshape(tokens, width)
+        w = w.reshape(width, 7168)
         hbm = pl.BlockSpec(memory_space=pltpu.HBM)
         scratch = (
             pltpu.SemaphoreType.DMA((streams,)),
@@ -1453,11 +1515,11 @@ def project_reduce_scatter(x, w, mesh, tables, *, collective_id):
             pltpu.SemaphoreType.DMA((2, streams)),
             pltpu.SemaphoreType.REGULAR((streams,)),
             pltpu.SemaphoreType.DMA,
-            pltpu.VMEM((rows, 7168), jnp.bfloat16),
-            pltpu.VMEM((rows, 7168), jnp.bfloat16),
-            pltpu.VMEM((2, rows, 7168), jnp.bfloat16),
-            pltpu.VMEM((384, 7168), jnp.bfloat16),
-            pltpu.VMEM((streams, chunk, 384), jnp.bfloat16),
+            pltpu.VMEM((tile, 7168), jnp.bfloat16),
+            pltpu.VMEM((tile, 7168), jnp.bfloat16),
+            pltpu.VMEM((2, tile, 7168), jnp.bfloat16),
+            pltpu.VMEM((width, 7168), jnp.bfloat16),
+            pltpu.VMEM((streams, chunk, width), jnp.bfloat16),
             pltpu.SemaphoreType.DMA,
         )
         return pl.pallas_call(
@@ -1468,10 +1530,11 @@ def project_reduce_scatter(x, w, mesh, tables, *, collective_id):
                 in_specs=(hbm, hbm),
                 out_specs=hbm,
                 scratch_shapes=scratch,
-                grid=(1, 32),
+                grid=(rows // tile, n),
             ),
             compiler_params=pltpu.CompilerParams(
-                collective_id=collective_id, vmem_limit_bytes=40 * 1024**2
+                collective_id=collective_id,
+                vmem_limit_bytes=(40 if n == 32 else 64) * 1024**2,
             ),
             name="kimi_attention_project_ring_rs",
         )(jnp.asarray(tables, jnp.int32), x, w)
@@ -2687,15 +2750,26 @@ def _inclusive_cumsum_rows(x):
 def mla_projections(hidden, weights, *, epsilon=1e-5, return_latent=False, query_scale=1.0):
     """MLA Q/K/V projections for a token window (per-rank layout).
 
-    ``hidden``: [T, hidden] BF16. Returns (query [T,3,256] times
-    ``query_scale`` before its BF16 rounding, new_key [T,3,256],
-    new_value [T,3,128], output_gate [T,384]), all BF16; with
+    ``hidden``: [T, hidden] BF16. Returns (query [T,h,256] times
+    ``query_scale`` before its BF16 rounding, new_key [T,h,256],
+    new_value [T,h,128], output_gate [T,128 h]) for the rank's h heads,
+    all BF16; with
     ``return_latent`` also the compressed KV that vLLM's MLA cache stores,
     ``[T, 576]`` BF16: the normalized 512-lane latent then the 64 rope lanes
     (K3's MLA is NoPE; the rope lanes are used unrotated). It is the same on
     every rank.
     """
-    tokens = hidden.shape[0]
+    query_latent, latent = mla_latents(hidden, weights, epsilon=epsilon)
+    query, new_key, new_value = mla_heads(query_latent, latent, weights, query_scale=query_scale)
+    output_gate = _dot(hidden, weights.output_gate_projection).astype(jnp.bfloat16)
+    if return_latent:
+        return query, new_key, new_value, output_gate, latent
+    return query, new_key, new_value, output_gate
+
+
+def mla_latents(hidden, weights, *, epsilon=1e-5):
+    """The row-local half of ``mla_projections``: the normalized query
+    latent ``[T, 1536]`` and the compressed KV ``[T, 576]``, both BF16."""
     query_latent = _dot(hidden, weights.query_down_projection)
     query_latent = (
         query_latent
@@ -2704,9 +2778,6 @@ def mla_projections(hidden, weights, *, epsilon=1e-5, return_latent=False, query
         )
         * weights.query_normalization
     ).astype(jnp.bfloat16)
-    query = (_dot(query_latent, weights.query_up_projection) * query_scale).astype(jnp.bfloat16)
-    query = query.reshape(tokens, _HEADS, 256)
-
     compressed = _dot(hidden, weights.key_value_down_projection).astype(
         jnp.bfloat16
     )
@@ -2718,22 +2789,27 @@ def mla_projections(hidden, weights, *, epsilon=1e-5, return_latent=False, query
         )
         * weights.key_value_normalization
     ).astype(jnp.bfloat16)
-    expanded = _dot(kv_latent, weights.key_value_up_projection).astype(jnp.bfloat16)
-    expanded = expanded.reshape(tokens, _HEADS, 256)
+    return query_latent, jnp.concatenate((kv_latent, compressed[:, 512:576]), axis=1)
+
+
+def mla_heads(query_latent, latent, weights, *, query_scale=1.0):
+    """The per-head half of ``mla_projections``: ``(query, new_key,
+    new_value)`` of the weights' heads from ``mla_latents``' outputs."""
+    tokens = query_latent.shape[0]
+    heads = weights.query_up_projection.shape[-1] // 256
+    query = (_dot(query_latent, weights.query_up_projection) * query_scale).astype(jnp.bfloat16)
+    query = query.reshape(tokens, heads, 256)
+    expanded = _dot(latent[:, :512], weights.key_value_up_projection).astype(jnp.bfloat16)
+    expanded = expanded.reshape(tokens, heads, 256)
     new_key = jnp.concatenate(
         (
             expanded[:, :, :128],
-            jnp.broadcast_to(compressed[:, None, 512:576], (tokens, _HEADS, 64)),
-            jnp.zeros((tokens, _HEADS, 64), jnp.bfloat16),
+            jnp.broadcast_to(latent[:, None, 512:576], (tokens, heads, 64)),
+            jnp.zeros((tokens, heads, 64), jnp.bfloat16),
         ),
         axis=2,
     )
-    new_value = expanded[:, :, 128:]
-    output_gate = _dot(hidden, weights.output_gate_projection).astype(jnp.bfloat16)
-    if return_latent:
-        latent = jnp.concatenate((kv_latent, compressed[:, 512:576]), axis=1)
-        return query, new_key, new_value, output_gate, latent
-    return query, new_key, new_value, output_gate
+    return query, new_key, expanded[:, :, 128:]
 
 
 # ---------------------------------------------------------------------------
@@ -2939,11 +3015,12 @@ def make_mixture_norm_tiled(*, seq_len, tile=256, eps=1e-5, interpret=False):
 
 
 def make_mixture_norm_sp(mesh, *, seq_len, eps=1e-5):
-    """Apply the tiled mixture/RMSNorm to each rank's T/32 local rows."""
-    if mesh.size != 32 or len(mesh.axis_names) != 1 or seq_len % 32:
-        raise ValueError("mixture SP requires a flat TP32 mesh and T divisible by 32")
+    """Apply the tiled mixture/RMSNorm to each rank's T/n local rows."""
+    n = check_mesh(mesh, "mixture SP")
+    if seq_len % n:
+        raise ValueError("mixture SP requires T divisible by the ranks")
     axis_name = mesh.axis_names[0]
-    local_tokens = seq_len // 32
+    local_tokens = seq_len // n
     tile = min(256, local_tokens)
     if local_tokens % tile:
         raise ValueError("local token count must be divisible by the mixture tile")
@@ -3135,14 +3212,16 @@ def kda_prefill_tiled_body(
     ``checkpoint``: ``(rec_out_ref, conv_out_ref)``; also store each
     sequence's state after its checkpoint position (a multiple of ``tile``;
     0: the incoming state).
-    ``tiles``: ``(first_tile, end_tile, first, last)``; run only those tiles,
-    loading the weights when ``first`` and finishing when ``last``.
+    ``tiles``: ``(first_tile, end_tile, first, last[, load])``; run only
+    those tiles, loading the weights when ``first`` (or ``load``, if given)
+    and finishing when ``last``.
     ``block_tiles``: hidden rows arrive in blocks of this many tiles; no load
     crosses a block and a block's stores complete at its last tile.
     ``projection``: ``(weight_ref, weight_vmem, partial_ref, partial_bufs,
     partial_sems)``; also write each tile's BF16 output projection to
-    ``partial_ref`` ``[T, hidden]``, the reduce-scatter's partial sums.
-    Scratch refs follow ``kda_prefill_tiled_scratch_shapes``.
+    ``partial_ref`` ``[T, hidden]``, the reduce-scatter's partial sums
+    (``None``: the attended rows only). Scratch refs follow
+    ``kda_prefill_tiled_scratch_shapes``.
     """
     head_count, channels = _HEADS, _CHANNELS
     width = head_count * channels  # 384
@@ -3152,7 +3231,6 @@ def kda_prefill_tiled_body(
         return segment_ref[index * count + s]
 
     # ---- load the layer weights into VMEM once ----
-    weight_ref, weight_vmem, partial_ref, partial_bufs, partial_sems = projection
     weight_copies = (
         pltpu.make_async_copy(fb_w_ref, fb_w_vmem, weight_sems.at[1]),
         pltpu.make_async_copy(proj_w_ref, proj_w_vmem, weight_sems.at[2]),
@@ -3160,16 +3238,20 @@ def kda_prefill_tiled_body(
         pltpu.make_async_copy(alog_ref, alog_vmem, weight_sems.at[4]),
         pltpu.make_async_copy(dt_ref, dt_vmem, weight_sems.at[5]),
         pltpu.make_async_copy(norm_ref, norm_vmem, weight_sems.at[6]),
-        pltpu.make_async_copy(weight_ref, weight_vmem, weight_sems.at[13]),
     )
-    first_tile, end_tile, first, last = tiles
+    if projection is not None:
+        weight_ref, weight_vmem, partial_ref, partial_bufs, partial_sems = projection
+        weight_copies += (pltpu.make_async_copy(weight_ref, weight_vmem, weight_sems.at[13]),)
+    first_tile, end_tile, first, last = tiles[:4]
 
-    @pl.when(first)
+    @pl.when(tiles[4] if len(tiles) > 4 else first)
     def load_weights():
-        for c in weight_copies:
-            c.start()
-        for c in weight_copies:
-            c.wait()
+        scope = jax.named_scope("kda_weights") if _config().phase_scopes else contextlib.nullcontext()
+        with scope:
+            for c in weight_copies:
+                c.start()
+            for c in weight_copies:
+                c.wait()
 
     def copy_now(pairs, first_semaphore):
         copies = [pltpu.make_async_copy(source, destination, weight_sems.at[first_semaphore + i])
@@ -3214,13 +3296,13 @@ def kda_prefill_tiled_body(
         )
 
     def store_tile(t, buf):
-        return _Copies([
-            pltpu.make_async_copy(
-                out_bufs.at[buf], out_ref.at[pl.ds(t * tile, tile), :], out_sems.at[buf]),
-            pltpu.make_async_copy(
+        copies = [pltpu.make_async_copy(
+            out_bufs.at[buf], out_ref.at[pl.ds(t * tile, tile), :], out_sems.at[buf])]
+        if projection is not None:
+            copies.append(pltpu.make_async_copy(
                 partial_bufs.at[buf], partial_ref.at[pl.ds(t * tile, tile), :],
-                partial_sems.at[buf]),
-        ])
+                partial_sems.at[buf]))
+        return _Copies(copies)
 
     def tile_body(t):
         buf = t % 2
@@ -3350,11 +3432,12 @@ def kda_prefill_tiled_body(
         ).astype(jnp.bfloat16)
         attended = attended.reshape(tile, width)
         out_bufs.at[buf][...] = attended
-        columns = weight_vmem.shape[1] // 4
-        for c in range(4):  # in column quarters: bounded temporaries
-            partial_bufs.at[buf, :, pl.ds(c * columns, columns)][...] = _dot(
-                attended, weight_vmem[:, pl.ds(c * columns, columns)]
-            ).astype(jnp.bfloat16)
+        if projection is not None:
+            columns = weight_vmem.shape[1] // 4
+            for c in range(4):  # in column quarters: bounded temporaries
+                partial_bufs.at[buf, :, pl.ds(c * columns, columns)][...] = _dot(
+                    attended, weight_vmem[:, pl.ds(c * columns, columns)]
+                ).astype(jnp.bfloat16)
 
         pl.when((segment >= 0) & (position > 0)
                 & ((t + 1) * tile == offset + position))(
@@ -3731,8 +3814,8 @@ def _stale_step(q, k, v, carry):
 class CpPrefix(NamedTuple):
     """Context parallel prefixes (vLLM decode context parallelism): each
     rank's pool holds only its share of every sequence's pages (page p on
-    rank p % 32); each MLA layer all-gathers every rank's pages and attends
-    its 3 heads over all of them (see make_mla_attention_layer_sp_ring).
+    rank p % ranks); each MLA layer all-gathers every rank's pages and
+    attends its heads over all of them (see make_mla_attention_layer_sp_ring).
     ``pools``: the op's MLA layers' unified pools, in order (rank-sharded);
     ``ids``: ``[32, 1 + P]`` int32, rank-sharded -- each rank's own prefix
     page count then its pages, sequences end to end; ``local``: ``[32, 2 *
@@ -3763,7 +3846,7 @@ def _prefix_page_gather_kernel(tables, counts_ref, ids_ref, pool_hbm, out_hbm, l
     are needed; a neighbour may run steps ahead, so each step has its own
     receive semaphore. Entry barrier: the neighbours' ``out`` exists; exit
     handshake: no neighbour signals the next call's barrier early."""
-    ranks = 32
+    ranks = tables.shape[-1]
     rows = out_hbm.shape[1] // GATHER_PARTS
     rank = lax.axis_index("k3_sp")
     positions = [tables[f, 0, rank] for f in range(3)]
@@ -4028,9 +4111,7 @@ def mla_flash_prefill_packed(query, key, value, length, segments, *, count, tile
     if query.ndim != 3 or query.shape[2] != 256:
         raise ValueError("query must be [H,T,256]")
     heads, tokens = query.shape[:2]
-    if heads != 3:
-        raise ValueError("the window phase takes this rank's 3 heads")
-    if key.shape != (3, tokens, 256) or value.shape != (3, tokens, 128):
+    if key.shape != (heads, tokens, 256) or value.shape != (heads, tokens, 128):
         raise ValueError("packed MLA keys/values are the window's rows")
     fields = 3 if arena is None else 5
     if segments.shape != (fields * count,):
@@ -4091,11 +4172,19 @@ def _tiles(tokens, capacity, tile):
 
 
 # Half rings for one SP block. Each of the three cycles carries a column
-# third; on each cycle a rank's stripe travels all its rows both
-# ways, HALF_HOPS[+1] = 16 hops forward and 15 back, so a ring takes 17
-# steps instead of the full ring's 32 at the same bytes per link.
-HALF_HOPS = {1: 16, -1: 15}
-HALF_STEPS = 17
+# third; on each cycle of n ranks a rank's stripe travels all its rows both
+# ways, ``half_hops(n)[+1]`` = n / 2 hops forward and n / 2 - 1 back, so a
+# ring takes n / 2 + 1 steps instead of the full ring's n at the same bytes
+# per link (17 instead of 32 on the slice).
+def half_hops(n):
+    return {1: n // 2, -1: n // 2 - 1}
+
+
+def half_steps(n):
+    return n // 2 + 1
+
+
+HALF_STEPS = half_steps(32)
 
 
 def _half_ring_streams(width):
@@ -4116,25 +4205,26 @@ def _half_gather_step(tables_ref, local_ref, window_ref, send_sems, recv_sems, o
     no credits are needed. ``local_ref``: the rank's rows; ``window_ref``:
     the window."""
     rank = jax.lax.axis_index("k3_sp")
+    n = tables_ref.shape[-1]
     positions = [tables_ref[f, 0, rank] for f in range(3)]
     stripe = window_stripe(local_ref.shape[0])
     local_rows = pl.ds(block * stripe, stripe)
 
     def window_rows(family, position):
-        owner = tables_ref[family, 2, tables_ref[family, 1, position % 32]]
-        return pl.ds(block * 32 * stripe + owner * stripe, stripe)
+        owner = tables_ref[family, 2, tables_ref[family, 1, position % n]]
+        return pl.ds(block * n * stripe + owner * stripe, stripe)
 
     @pl.when(step == 0)
     def own_rows():
         copy = pltpu.make_async_copy(
             local_ref.at[local_rows], window_ref.at[window_rows(0, positions[0])], own_sem)
         copy.start()
-        if local_ref.shape[0] not in (16, 32, 64, 128, 256):
+        if local_ref.shape[0] not in (16, 32, 64, 128, 256, 512, 1024, 2048):
             copy.wait()
 
     for stream, (family, direction, col, width) in enumerate(_half_ring_streams(local_ref.shape[1])):
-        cols, hops, position = pl.ds(col, width), HALF_HOPS[direction], positions[family]
-        target = (tables_ref[family, 1, (position + direction) % 32],)
+        cols, hops, position = pl.ds(col, width), half_hops(n)[direction], positions[family]
+        target = (tables_ref[family, 1, (position + direction) % n],)
 
         def send(index, source, family=family, direction=direction, cols=cols,
                  position=position, target=target, stream=stream):
@@ -4162,8 +4252,8 @@ def _half_gather_step(tables_ref, local_ref, window_ref, send_sems, recv_sems, o
     # The local destination is disjoint from every remote stripe. Let the
     # copy run while the half rings progress, then join before KDA consumes
     # this block and before own_sem is reused for the next block.
-    if local_ref.shape[0] in (16, 32, 64, 128, 256):
-        @pl.when(step == HALF_STEPS - 1)
+    if local_ref.shape[0] in (16, 32, 64, 128, 256, 512, 1024, 2048):
+        @pl.when(step == half_steps(n) - 1)
         def finish_local():
             pltpu.make_async_copy(
                 local_ref.at[local_rows], window_ref.at[window_rows(0, positions[0])], own_sem
@@ -4181,29 +4271,49 @@ def _half_reduce_step(
     partial sum for the owner ``hops - step`` positions ahead moves one hop
     a step, gaining this rank's partial; the owner adds both directions'
     sums and its own. ``local_bufs`` / ``received`` ``[2, 2, stripe,
-    hidden]`` (slot, direction) and ``payload`` ``[2, stripe, hidden]``."""
+    hidden]`` (slot, direction) and ``payload`` ``[2, stripe, hidden]``.
+
+    ``partial_ref`` ``[G, T, hidden]``: the partials of G head groups, read
+    into ``local_bufs`` ``[2, 2, G, stripe, hidden]`` and summed in FP32."""
+    planes = partial_ref.ndim == 3
+
+    def own(slot, side, cols):  # this rank's partial: BF16, or the planes' FP32 sum
+        if not planes:
+            return local_bufs.at[slot, side, :, cols][...]
+        total = local_bufs.at[slot, side, 0, :, cols][...].astype(jnp.float32)
+        for g in range(1, partial_ref.shape[0]):
+            total += local_bufs.at[slot, side, g, :, cols][...].astype(jnp.float32)
+        return total
+
+    def stage(slot, side):  # a [stripe, hidden] buffer
+        return local_bufs.at[slot, side, 0] if planes else local_bufs.at[slot, side]
+
     rank = jax.lax.axis_index("k3_sp")
+    n = tables_ref.shape[-1]
     token_owner = tables_ref[0, 2, rank]
     positions = [tables_ref[f, 0, rank] for f in range(3)]
     stripe = payload.shape[1]
-    local_first, window_first = block * stripe, block * 32 * stripe
-    streams = _half_ring_streams(partial_ref.shape[1])
+    local_first, window_first = block * stripe, block * n * stripe
+    streams = _half_ring_streams(partial_ref.shape[-1])
 
     for stream, (family, direction, col, width) in enumerate(streams):
-        cols, hops, position = pl.ds(col, width), HALF_HOPS[direction], positions[family]
+        cols, hops, position = pl.ds(col, width), half_hops(n)[direction], positions[family]
         side = 0 if direction == 1 else 1
-        target = (tables_ref[family, 1, (position + direction) % 32],)
-        source = (tables_ref[family, 1, (position - direction) % 32],)
+        target = (tables_ref[family, 1, (position + direction) % n],)
+        source = (tables_ref[family, 1, (position - direction) % n],)
 
         def read(index, family=family, direction=direction, cols=cols, position=position,
                  hops=hops, side=side, stream=stream):
             # This rank's partial for the owner ``hops - index`` positions ahead.
-            peer = tables_ref[family, 1, (position + direction * (hops - index)) % 32]
-            owner = tables_ref[family, 2, peer]
+            peer = tables_ref[family, 1, (position + direction * (hops - index)) % n]
+            rows = pl.ds(window_first + tables_ref[family, 2, peer] * stripe, stripe)
+            semaphore = read_sems.at[index % 2, stream]
+            if planes:
+                return _Copies([pltpu.make_async_copy(
+                    partial_ref.at[g, rows, cols], local_bufs.at[index % 2, side, g, :, cols],
+                    semaphore) for g in range(partial_ref.shape[0])])
             return pltpu.make_async_copy(
-                partial_ref.at[pl.ds(window_first + owner * stripe, stripe), cols],
-                local_bufs.at[index % 2, side, :, cols], read_sems.at[index % 2, stream],
-            )
+                partial_ref.at[rows, cols], local_bufs.at[index % 2, side, :, cols], semaphore)
 
         def remote(index, cols=cols, side=side, target=target, stream=stream):
             return pltpu.make_async_remote_copy(
@@ -4219,17 +4329,19 @@ def _half_reduce_step(
                        stream=stream, source=source):
             read(step).wait()
             pl.when(step < hops)(lambda: read(step + 1).start())
-            local = local_bufs.at[step % 2, side, :, cols][...]
+            local = own(step % 2, side, cols)
 
             @pl.when(step == 0)
             def seed():
-                payload.at[side, :, cols][...] = local
+                payload.at[side, :, cols][...] = local.astype(jnp.bfloat16)
 
             @pl.when((step > 0) & (step < hops))
             def add():
                 remote(step - 1).wait()  # this rank's last send, and the next sum
-                payload.at[side, :, cols][...] = (
-                    local + received.at[(step - 1) % 2, side, :, cols][...])
+                arrived = received.at[(step - 1) % 2, side, :, cols][...]
+                if planes:
+                    arrived = arrived.astype(jnp.float32)
+                payload.at[side, :, cols][...] = (local + arrived).astype(jnp.bfloat16)
                 pl.semaphore_signal(credits.at[stream], 1, device_id=source,
                                     device_id_type=pl.DeviceIdType.MESH)
 
@@ -4242,13 +4354,13 @@ def _half_reduce_step(
             def last():  # this rank's own sum has arrived
                 remote(step - 1).wait()
 
-    # The backward ring (15 hops) is done after step 15, and its local buffer
-    # [1, 1] is next a partial target at the next block's step 1: read the
-    # whole residual stripe into it one step early, overlapping step 15.
-    prefix_copy = pltpu.make_async_copy(prefix_ref.at[pl.ds(local_first, stripe)], local_bufs.at[1, 1], store_sem)
-    pl.when(step == HALF_STEPS - 2)(prefix_copy.start)
+    # The backward ring (n / 2 - 1 hops) is done after that step, and its
+    # local buffer [1, 1] is next a partial target at the next block's step
+    # 1: read the whole residual stripe into it one step early.
+    prefix_copy = pltpu.make_async_copy(prefix_ref.at[pl.ds(local_first, stripe)], stage(1, 1), store_sem)
+    pl.when(step == half_steps(n) - 2)(prefix_copy.start)
 
-    @pl.when(step == HALF_STEPS - 1)
+    @pl.when(step == half_steps(n) - 1)
     def finish():
         prefix_copy.wait()
         for stream, (family, direction, col, width) in enumerate(streams):
@@ -4259,14 +4371,15 @@ def _half_reduce_step(
             # earlier), this rank's own partial (the forward ring's last
             # read) and the residual, staged in the backward ring's free
             # local buffer.
-            staging = local_bufs.at[1, 1, :, cols]
+            staging = stage(1, 1).at[:, cols]
             valid = sp_token_index(
                 token_owner,
                 local_first + jax.lax.broadcasted_iota(jnp.int32, (stripe, width), 0),
                 stripe,
+                n,
             ) < length_ref[0]
             projection = (
-                local_bufs.at[0, 0, :, cols][...].astype(jnp.float32)
+                own(0, 0, cols).astype(jnp.float32)
                 + received.at[1, 0, :, cols][...].astype(jnp.float32)
                 + received.at[0, 1, :, cols][...].astype(jnp.float32)
             )
@@ -4276,14 +4389,14 @@ def _half_reduce_step(
             residual = jnp.where(replace, jnp.zeros_like(residual), residual)
             staging[...] = (residual + jnp.where(valid, projection, 0)).astype(jnp.bfloat16)
         # Unchanged per-column arithmetic; one write of the whole stripe.
-        output = pltpu.make_async_copy(local_bufs.at[1, 1], output_ref.at[pl.ds(local_first, stripe)], store_sem)
+        output = pltpu.make_async_copy(stage(1, 1), output_ref.at[pl.ds(local_first, stripe)], store_sem)
         output.start()
         output.wait()
         for stream in range(len(streams)):  # the senders' last buffer is free
             pl.semaphore_signal(
                 credits.at[stream], 1,
                 device_id=(tables_ref[streams[stream][0], 1,
-                                      (positions[streams[stream][0]] - streams[stream][1]) % 32],),
+                                      (positions[streams[stream][0]] - streams[stream][1]) % n],),
                 device_id_type=pl.DeviceIdType.MESH)
         for stream in range(len(streams)):
             pl.semaphore_wait(credits.at[stream], 2)
@@ -4322,16 +4435,13 @@ def make_mla_attention_layer_sp_ring(mesh, *, seq_len, segments, prefix_capacity
     """
     if not segments:
         raise ValueError("the MLA layer runs packed windows")
-    if mesh.size != 32 or tuple(mesh.axis_names) != ("k3_sp",):
-        raise ValueError("ring MLA requires a flat k3_sp TP32 mesh")
-    check_window(seq_len, "ring MLA")
-    if token_ranks is None:
-        token_ranks = tuple(range(32))
-    tables = ring_tables(list(mesh.devices.flat), token_ranks)
-    local_tokens = seq_len // 32
+    n = check_mesh(mesh, "ring MLA")
+    check_window(seq_len, "ring MLA", n)
+    tables = mesh_ring_tables(mesh, token_ranks)
+    local_tokens = seq_len // n
 
     def local_packed_cp(full_hidden, weights, segment_desc, length, pool, ids, local):
-        """One rank's view: this rank's 3 heads over every rank's prefix
+        """One rank's view: this rank's heads over every rank's prefix
         pages and the window."""
         local_weights = jax.tree.map(lambda value: value[0], weights)
         projections = ProjectionWeights(
@@ -4343,14 +4453,15 @@ def make_mla_attention_layer_sp_ring(mesh, *, seq_len, segments, prefix_capacity
         real = (jnp.arange(tokens) < length.reshape(()))[None, :, None]
         new_key = jnp.where(real, new_key.transpose(1, 0, 2), 0)
         new_value = jnp.where(real, new_value.transpose(1, 0, 2), 0)
-        query = query.transpose(1, 0, 2)  # [3, T, 256]
+        heads = query.shape[1]
+        query = query.transpose(1, 0, 2)  # [heads, T, 256]
         pages, order = gathered_prefix_pages(pool, ids[0], local[0], tables, "k3_sp", count=segments,
                                              capacity=prefix_capacity)
         arena = expand_prefix_pages(pages, order, projections.key_value_up_projection)
         attended = mla_flash_prefill_packed(
             query, new_key, new_value, length, segment_desc[:5 * segments], count=segments,
             tile=flash_tile, arena=arena)
-        attended = attended.transpose(1, 0, 2).reshape(tokens, 384)
+        attended = attended.transpose(1, 0, 2).reshape(tokens, 128 * heads)
         gate = jax.nn.sigmoid(output_gate.astype(jnp.float32)).astype(jnp.bfloat16)
         return (attended * gate).astype(jnp.bfloat16)[None], latent[None]
 
@@ -4365,13 +4476,14 @@ def make_mla_attention_layer_sp_ring(mesh, *, seq_len, segments, prefix_capacity
         projected = project_reduce_scatter(
             gated, weights["output_projection_repacked"], mesh, tables,
             collective_id=collective_id,
-        ).reshape(32, local_tokens, 7168)
+        ).reshape(n, local_tokens, 7168)
         # Masked residual add inside a shard_map: an auto-sharded iota over the
         # rank axis needs the partitioner's partition-id, which runtimes that
         # only accept manual SPMD programs (torch_tpu's jax_op) reject.
         def residual(prefix, projected, length):
             rank = jax.lax.axis_index("k3_sp")
-            real = sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens)) < length[0]
+            real = sp_token_index(
+                rank, jnp.arange(local_tokens), window_stripe(local_tokens), n) < length[0]
             return (prefix[0] + jnp.where(real[:, None], projected[0], 0))[None]
 
         output = jax.shard_map(
@@ -4392,16 +4504,17 @@ def make_mla_attention_layer_sp_ring(mesh, *, seq_len, segments, prefix_capacity
 
 
 def ring_reduce_scatter_fp32(partials, mesh, tables, *, collective_id=43, dtype=jnp.float32):
-    """Reduce [32,T,D] partials (BF16 or FP32) to [32,T/32,D] token shards;
-    the running sum is ``dtype`` (FP32, or BF16) at every hop."""
-    if mesh.size != 32 or tuple(mesh.axis_names) != ("k3_sp",):
-        raise ValueError("FP32 ring requires a flat k3_sp TP32 mesh")
-    if partials.ndim != 3 or partials.shape[0] != 32 or partials.dtype not in (jnp.float32, jnp.bfloat16):
-        raise ValueError("FP32 ring needs [32,T,D] BF16 or FP32 partials")
+    """Reduce [n,T,D] partials (BF16 or FP32) to [n,T/n,D] token shards in
+    row tiles of at most 256; the running sum is ``dtype`` (FP32, or BF16)
+    at every hop."""
+    n = check_mesh(mesh, "FP32 ring")
+    if partials.ndim != 3 or partials.shape[0] != n or partials.dtype not in (jnp.float32, jnp.bfloat16):
+        raise ValueError("FP32 ring needs [n,T,D] BF16 or FP32 partials")
     tokens, width = partials.shape[1:]
-    if tokens % 32 or tokens // 32 > 256:
-        raise ValueError("FP32 ring needs at most 256 local rows")
-    rows = tokens // 32
+    if tokens % n:
+        raise ValueError("FP32 ring needs whole local rows")
+    local_rows = tokens // n
+    rows = min(local_rows, 256)
     regions = _regions(rows, width)
     streams, buffers = len(regions), 2
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -4422,10 +4535,10 @@ def ring_reduce_scatter_fp32(partials, mesh, tables, *, collective_id=43, dtype=
                 _reduce_scatter_kernel, streams=regions,
                 buffers=buffers,
             ),
-            out_shape=jax.ShapeDtypeStruct((rows, width), dtype),
+            out_shape=jax.ShapeDtypeStruct((local_rows, width), dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
-                grid=(1, 32), in_specs=(hbm,), out_specs=hbm,
+                grid=(local_rows // rows, n), in_specs=(hbm,), out_specs=hbm,
                 scratch_shapes=scratch,
             ),
             compiler_params=pltpu.CompilerParams(
@@ -4575,20 +4688,21 @@ def routed_experts(
 
 
 def _moe_latent_all_gather(latent, tables):
-    """Gather BF16 SP latents in mesh-rank order using the TP32 ring.
+    """Gather BF16 SP latents in mesh-rank order over the ring (n ranks).
 
     The gather's owners are mesh ranks, independent of the routed-output
     ring's token ownership permutation.
     """
     rows, width = latent.shape
+    n = tables.shape[-1]
     regions = _regions(rows, width)
     streams, buffers = len(regions), 2
     return pl.pallas_call(
         functools.partial(_all_gather_kernel, regions=regions, buffers=buffers),
-        out_shape=jax.ShapeDtypeStruct((32 * rows, width), latent.dtype),
+        out_shape=jax.ShapeDtypeStruct((n * rows, width), latent.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            grid=(1, 32),
+            grid=(1, n),
             in_specs=(pl.BlockSpec(memory_space=pltpu.HBM),),
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=(
@@ -4614,23 +4728,25 @@ def moe_local_routed(hidden_local, length, weights, *, axis_name, gather_tables)
     its FP32 half of the TP2 shared expert over its chip's rows (reduced
     across the chip pair in the tail).
 
-    Routing is sequence-parallel (each rank routes its own ``T/32`` rows);
+    Routing is sequence-parallel (each rank routes its own ``T/n`` rows);
     the latent, ids and probabilities are then gathered so that each EP
     shard runs its experts over all tokens (``routed_experts``). The caller's
     reduce-scatter ring sums the partials. ``latent_down`` is [7168,4096] on
-    every rank; 56 local experts (EP16/TP2).
+    every rank; EP x TP2 experts: 56 local experts at 32 ranks (EP16), 224 in
+    a stage of 8 (EP4).
     """
     rank = jax.lax.axis_index(axis_name)
+    n = gather_tables.shape[-1]
     local_tokens, hidden_width = hidden_local.shape
     if hidden_width != 7168:
-        raise ValueError("K3 sequence-parallel MoE expects [T/32,7168]")
+        raise ValueError("K3 sequence-parallel MoE expects [T/n,7168]")
     if weights["latent_down"].shape[-2:] != (7168, 4096):
         raise ValueError("latent projection weights must use replicated SP layout")
     local_experts = weights["expert_gu"].shape[-3]
-    if local_experts != 56:
-        raise ValueError("K3 SP MoE requires EP16/TP2 expert weights")
-    expert_tp = 32 * local_experts // 896
-    tokens = local_tokens * 32
+    if local_experts * n != 896 * 2:
+        raise ValueError("K3 SP MoE requires EP x TP2 expert weights")
+    expert_tp = n * local_experts // 896
+    tokens = local_tokens * n
 
     logits = jax.lax.dot_general(
         hidden_local, weights["router"], (((1,), (0,)), ((), ())),
@@ -4641,7 +4757,7 @@ def moe_local_routed(hidden_local, length, weights, *, axis_name, gather_tables)
     local_probs = jnp.take_along_axis(raw, local_ids, axis=1)
     local_probs /= jnp.maximum(local_probs.sum(axis=1, keepdims=True), 1e-30)
     valid_rows = sp_token_index(
-        rank, jnp.arange(local_tokens), window_stripe(local_tokens)) < length.reshape(())
+        rank, jnp.arange(local_tokens), window_stripe(local_tokens), n) < length.reshape(())
     local_probs = jnp.where(valid_rows[:, None], local_probs, 0)
 
     if weights["latent_down"].ndim == 3:  # the resident family: select the layer in the kernel
@@ -4664,17 +4780,22 @@ def moe_local_routed(hidden_local, length, weights, *, axis_name, gather_tables)
         first_expert=(rank // expert_tp) * local_experts,
         expert_layer=weights.get("expert_layer"),
     )
-    shared = _moe_sp_shared_partial(_moe_sp_shared_rows(hidden_local, axis_name), weights)
+    shared = _moe_sp_shared_partial(_moe_sp_shared_rows(hidden_local, axis_name, n), weights)
     return routed, shared
 
 
-SHARED_PAIRS = tuple((2 * i, 2 * i + 1) for i in range(16))  # the chip-local TP2 groups
+def shared_pairs(n):
+    """The chip-local TP2 groups of an n-rank mesh."""
+    return tuple((2 * i, 2 * i + 1) for i in range(n // 2))
 
 
-def _moe_sp_shared_rows(hidden_local, axis_name):
+SHARED_PAIRS = shared_pairs(32)
+
+
+def _moe_sp_shared_rows(hidden_local, axis_name, n=32):
     """Both cores' token rows of this chip, for the TP2 shared expert."""
     local_tokens = hidden_local.shape[0]
-    return jax.lax.all_gather(hidden_local, axis_name, axis_index_groups=SHARED_PAIRS).reshape(
+    return jax.lax.all_gather(hidden_local, axis_name, axis_index_groups=shared_pairs(n)).reshape(
         2 * local_tokens, 7168)
 
 
@@ -4700,26 +4821,26 @@ def _moe_sp_shared_partial(chip_rows, weights):
                   preferred_element_type=jnp.float32, **layer)
 
 
-def _moe_sp_shared_reduce(partial, axis_name):
+def _moe_sp_shared_reduce(partial, axis_name, n=32):
     return jax.lax.psum_scatter(
-        partial, axis_name, scatter_dimension=0, tiled=True, axis_index_groups=SHARED_PAIRS,
+        partial, axis_name, scatter_dimension=0, tiled=True, axis_index_groups=shared_pairs(n),
     ).astype(jnp.bfloat16)
 
 
 def _moe_sp_tail(routed, shared, prefix_local, length, weights, *,
-                 axis_name, eps, shared_reduced=False):
+                 axis_name, eps, shared_reduced=False, n=32):
     """Finish the routed branch from local reduced MoE rows and add the
     shared expert's rows."""
     rank = jax.lax.axis_index(axis_name)
     local_tokens = prefix_local.shape[0]
     valid_rows = sp_token_index(
-        rank, jnp.arange(local_tokens), window_stripe(local_tokens)) < length.reshape(())
+        rank, jnp.arange(local_tokens), window_stripe(local_tokens), n) < length.reshape(())
     routed = routed.astype(jnp.float32)
     routed *= jax.lax.rsqrt(jnp.mean(routed*routed, axis=1, keepdims=True)+eps)
     routed = (routed * weights["latent_norm"][:, :3584]).astype(jnp.bfloat16)
     up = routed @ weights["latent_up"]
     if not shared_reduced:
-        shared = _moe_sp_shared_reduce(shared, axis_name)
+        shared = _moe_sp_shared_reduce(shared, axis_name, n)
     output = (up + shared).astype(jnp.bfloat16)
     output = jnp.where(valid_rows[:, None], output, 0)
     return (prefix_local + output).astype(jnp.bfloat16)
@@ -4730,15 +4851,12 @@ def make_moe_fused_sp_repacked(mesh, *, seq_len, eps=1e-5, collective_id=42,
     """Build the TP32 MoE layer for repacked projection weights: the local
     routed partials, their reduce-scatter ring, then the latent-up and
     shared-expert tail on each rank's rows."""
-    if tuple(mesh.axis_names) != ("k3_sp",):
-        raise ValueError("MoE Pallas ring reduction needs k3_sp")
-    check_window(seq_len, "MoE Pallas ring reduction")
+    n = check_mesh(mesh, "MoE Pallas ring reduction")
+    check_window(seq_len, "MoE Pallas ring reduction", n)
     axis_name = mesh.axis_names[0]
-    if token_ranks is None:
-        token_ranks = tuple(range(32))
-    tables = ring_tables(list(mesh.devices.flat), token_ranks)
-    gather_tables = ring_tables(list(mesh.devices.flat), tuple(range(32)))
-    local_tokens = seq_len // 32
+    tables = mesh_ring_tables(mesh, token_ranks)
+    gather_tables = mesh_ring_tables(mesh)
+    local_tokens = seq_len // n
 
     def local_partial(hidden, prefix, weights, length):
         local_weights = jax.tree.map(lambda value: value[0], weights)
@@ -4758,7 +4876,7 @@ def make_moe_fused_sp_repacked(mesh, *, seq_len, eps=1e-5, collective_id=42,
         local_weights = jax.tree.map(lambda value: value[0], weights)
         return _moe_sp_tail(
             reduced[0], shared[0], prefix[0], length, local_weights,
-            axis_name=axis_name, eps=eps,
+            axis_name=axis_name, eps=eps, n=n,
         )[None]
 
     tail_op = jax.jit(jax.shard_map(
@@ -4774,7 +4892,7 @@ def make_moe_fused_sp_repacked(mesh, *, seq_len, eps=1e-5, collective_id=42,
             partials, mesh, tables,
             collective_id=collective_id, dtype=jnp.dtype(_config().moe_reduce_dtype),
         )
-        reduced = reduced.reshape(32, local_tokens, 3584)
+        reduced = reduced.reshape(n, local_tokens, 3584)
         return tail_op(reduced, shared, prefix, weights, length)
 
     return jax.jit(run_ring)
@@ -4887,7 +5005,7 @@ def _norm_gather_body(
 ):
     mix_scratch = scratch[:12]
     ring_scratch = scratch[12:]
-    @pl.when(pl.program_id(1) == 0)
+    @pl.when((pl.program_id(0) == 0) & (pl.program_id(1) == 0))
     def normalize():
         mixture_norm_tiled_body(
             active_ref, prefix_ref, blocks_ref, folded_ref, norm_ref,
@@ -4902,43 +5020,40 @@ def _norm_gather_body(
 
 def make_norm_gather_sp(mesh, *, seq_len, token_ranks=None,
                         collective_id=37, eps=1e-5):
-    """Return ``(normalized [32,T/32,H], gathered [T,H])``.
+    """Return ``(normalized [n,T/n,H], gathered [T,H])``.
 
     The first result is token-sharded, and the second is replicated. The
-    caller supplies rank-leading prefix, snapshots, and norm weights.
+    caller supplies rank-leading prefix, snapshots, and norm weights. Ranks
+    gather their rows in tiles of at most 256.
     """
-    if mesh.size != 32 or tuple(mesh.axis_names) != ("k3_sp",):
-        raise ValueError("norm/gather requires a flat k3_sp TP32 mesh")
-    check_window(seq_len, "fused norm/gather")
-    rows, width = seq_len // 32, 7168
-    if token_ranks is None:
-        token_ranks = tuple(range(32))
-    tables = jnp.asarray(
-        ring_tables(list(mesh.devices.flat), token_ranks), jnp.int32,
-    )
-    regions = _regions(rows, width)
+    n = check_mesh(mesh, "norm/gather")
+    check_window(seq_len, "fused norm/gather", n)
+    rows, width = seq_len // n, 7168
+    tile = min(rows, 256)
+    tables = jnp.asarray(mesh_ring_tables(mesh, token_ranks), jnp.int32)
+    regions = _regions(tile, width)
     streams = len(regions)
-    mix_scratch = mixture_norm_tiled_scratch_shapes(width, rows)
+    mix_scratch = mixture_norm_tiled_scratch_shapes(width, tile)
     ring_scratch = (
         pltpu.SemaphoreType.DMA((streams,)),
         pltpu.SemaphoreType.DMA((streams,)),
         pltpu.SemaphoreType.DMA((2, streams)),
         pltpu.SemaphoreType.REGULAR((streams,)),
         pltpu.SemaphoreType.DMA((streams,)),
-        pltpu.VMEM((rows, width), jnp.bfloat16),
-        pltpu.VMEM((2, rows, width), jnp.bfloat16),
+        pltpu.VMEM((tile, width), jnp.bfloat16),
+        pltpu.VMEM((2, tile, width), jnp.bfloat16),
     )
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     call = pl.pallas_call(
         functools.partial(_norm_gather_body, regions=regions, eps=eps,
-                          mix_tile=rows),
+                          mix_tile=tile),
         out_shape=(
             jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
             jax.ShapeDtypeStruct((seq_len, width), jnp.bfloat16),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            grid=(1, 32),
+            grid=(rows // tile, n),
             in_specs=(hbm, hbm, hbm, hbm),
             out_specs=(hbm, hbm),
             scratch_shapes=(*mix_scratch, *ring_scratch),
@@ -5082,9 +5197,9 @@ def _kda_mix_shapes(mix_tile):
     )
 
 
-def _kda_reduce_shapes(stripe):
+def _kda_reduce_shapes(stripe, groups=()):
     return (
-        ((2, 2, stripe, 7168), jnp.bfloat16),  # the local partials (slot, direction)
+        ((2, 2, *groups, stripe, 7168), jnp.bfloat16),  # the local partials (slot, direction)
         ((2, stripe, 7168), jnp.bfloat16),  # payload (direction)
         ((2, 2, stripe, 7168), jnp.bfloat16),  # received (slot, direction)
     )
@@ -5211,18 +5326,20 @@ def make_norm_gather_kda_sp(mesh, *, seq_len, segments, token_ranks=None,
 
 
 def make_dense_ffn_sp(mesh, *, seq_len):
-    """Layer-0 dense FFN over local rows with a TP32 output reduction."""
-    if mesh.size != 32 or len(mesh.axis_names) != 1 or seq_len % 32:
-        raise ValueError("dense FFN SP requires flat TP32 and T divisible by 32")
+    """Layer-0 dense FFN over local rows with a TP output reduction."""
+    n = check_mesh(mesh, "dense FFN SP")
+    if seq_len % n:
+        raise ValueError("dense FFN SP requires T divisible by the ranks")
     axis_name = mesh.axis_names[0]
-    local_tokens = seq_len // 32
+    local_tokens = seq_len // n
+    shard = 1152 * (32 // n)  # the TP32 shards (padded 1056-column slices), concatenated
 
     def local(hidden, prefix, gate_up, down, length):
         x = hidden[0]
         if (x.shape != (local_tokens, 7168)
-                or gate_up[0].shape != (7168, 2304)
-                or down[0].shape != (1152, 7168)):
-            raise ValueError("dense FFN weights must use K3 TP32 shapes")
+                or gate_up[0].shape != (7168, 2 * shard)
+                or down[0].shape != (shard, 7168)):
+            raise ValueError("dense FFN weights must use K3 TP shapes")
         # Rows are sequence-parallel (``sp_token_index`` stripes) while the
         # weights are TP32 over the intermediate dimension, so every rank
         # applies its shard to every rank's rows (gathered in rank order) and
@@ -5243,7 +5360,7 @@ def make_dense_ffn_sp(mesh, *, seq_len):
             partial, axis_name, scatter_dimension=0, tiled=True,
         ).astype(jnp.bfloat16)
         rank = jax.lax.axis_index(axis_name)
-        valid = sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens)) < length[0]
+        valid = sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens), n) < length[0]
         return (prefix[0] + jnp.where(valid[:, None], reduced, 0))[None]
 
     return jax.jit(jax.shard_map(
@@ -5606,12 +5723,14 @@ def make_prefill_stack_sp_indexed(mesh, *, seq_len=8192, depth=93, segments, pre
 # The vocab-sharded embedding and each packed sequence's first-token logits.
 
 
-def make_embedding_sp(mesh, *, seq_len, vocab_per_rank=5120):
-    """Embed rank-local token IDs using a vocab-sharded TP32 table."""
-    if mesh.size != 32 or len(mesh.axis_names) != 1 or seq_len % 32:
-        raise ValueError("embedding SP requires flat TP32 and T divisible by 32")
+def make_embedding_sp(mesh, *, seq_len):
+    """Embed rank-local token IDs using a vocab-sharded table."""
+    n = check_mesh(mesh, "embedding SP")
+    if seq_len % n:
+        raise ValueError("embedding SP requires T divisible by the ranks")
     axis_name = mesh.axis_names[0]
-    local_tokens = seq_len // 32
+    local_tokens = seq_len // n
+    vocab_per_rank = 163840 // n
 
     def local(tokens, embedding, length):
         rank = jax.lax.axis_index(axis_name)
@@ -5627,7 +5746,7 @@ def make_embedding_sp(mesh, *, seq_len, vocab_per_rank=5120):
         hidden = jax.lax.psum_scatter(
             partial, axis_name, scatter_dimension=0, tiled=True
         ).astype(jnp.bfloat16)
-        valid = sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens)) < length[0]
+        valid = sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens), n) < length[0]
         return jnp.where(valid[:, None], hidden, 0)[None]
 
     return jax.jit(jax.shard_map(
@@ -5641,15 +5760,16 @@ def make_prefill_logits_sp(mesh, *, seq_len, layers, segments):
     """Each packed sequence's last-token residual mixture, RMSNorm, and
     vocab-sharded logits: the op takes the ``[3 * segments]`` descriptor
     (offsets, lengths, ...; see kda_prefill_tiled_body) and returns
-    ``[segments, V/32]`` per rank (zero for unused slots).
+    ``[segments, V/n]`` per rank (zero for unused slots).
     """
-    if mesh.size != 32 or len(mesh.axis_names) != 1 or seq_len % 32:
-        raise ValueError("logits SP requires flat TP32 and T divisible by 32")
+    n = check_mesh(mesh, "logits SP")
+    if seq_len % n:
+        raise ValueError("logits SP requires T divisible by the ranks")
     if not 2 <= layers <= 93:
         raise ValueError("K3 layer count must be 2..93")
     axis_name = mesh.axis_names[0]
     active = (layers - 1) // 12 + 1
-    stripe = window_stripe(seq_len // 32)
+    stripe = window_stripe(seq_len // n)
 
     def local_packed(prefix, blocks, output_res, final_norm, lm_head, segment_desc):
         rank = jax.lax.axis_index(axis_name)
@@ -5657,7 +5777,7 @@ def make_prefill_logits_sp(mesh, *, seq_len, layers, segments):
         for s in range(segments):
             used = segment_desc[segments + s] > 0
             last = jnp.maximum(segment_desc[s] + segment_desc[segments + s] - 1, 0)
-            block, within = last // (32 * stripe), last % (32 * stripe)
+            block, within = last // (n * stripe), last % (n * stripe)
             owner, row = within // stripe, block * stripe + within % stripe
             local_prefix = jax.lax.dynamic_slice(prefix[0], (row, 0), (1, 7168))
             local_blocks = jax.lax.dynamic_slice(blocks[0], (0, row, 0), (8, 1, 7168))

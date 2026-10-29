@@ -31,6 +31,12 @@ its :class:`StepInput` and ``sample_tokens`` runs the program with the masks
 With DSpark such a step runs plain too: its drafts stay on the device, so
 vLLM's per-draft rows are unconstrained and only each request's first row
 is used.
+
+Pipeline parallelism: a program that declares ``pipeline`` runs one stage
+(``program.PipelineStage``). Each step it takes the previous stage's
+hand-off from the pipeline wave (``distributed.pp_wave``) and gives the wave
+its own; only the last stage produces tokens, and the earlier stages report
+just their KV-connector progress.
 """
 
 from __future__ import annotations
@@ -42,7 +48,7 @@ from typing import Any, cast
 import numpy as np
 import torch
 from torch_tpu._internal import execution_mode
-from vllm.distributed import get_tensor_model_parallel_rank
+from vllm.distributed import get_pp_group, get_tensor_model_parallel_rank
 from vllm.distributed.kv_transfer import has_kv_transfer_group
 from vllm.forward_context import set_forward_context
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -51,6 +57,7 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.distributed.pp_wave import PPWave
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel import (
     backend,
@@ -62,11 +69,13 @@ from vllm_torchtpu.megakernel.kimi_k3.layout import NUM_LAYERS
 from vllm_torchtpu.megakernel.program import (
     KVGroup,
     MegakernelProgram,
+    PipelineStage,
     RequestInput,
     SamplingSpec,
     StepInput,
+    StepOutput,
 )
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _pp_step
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncPreResults,
     AsyncTPUCopyState,
@@ -117,12 +126,8 @@ def grammar_bitmask_rows(
 
 def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
     """The Kimi-K3 program for the role ``vllm_config`` selects, on TP rank
-    ``tp_rank``."""
+    ``tp_rank`` (under pipeline parallelism, this worker's prefill stage)."""
     hf_config = vllm_config.model_config.hf_text_config
-    if int(vllm_config.parallel_config.pipeline_parallel_size) != 1:
-        raise NotImplementedError(
-            "the K3 megakernel does not support pipeline parallelism"
-        )
     if (
         int(hf_config.num_hidden_layers) != NUM_LAYERS
         or int(hf_config.hidden_size) != k3.HIDDEN_SIZE
@@ -146,6 +151,33 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
                 dcp_group=config.decode_context_parallel_size,
                 moe_reduce_dtype=moe_reduce_dtype,
             )
+        )
+    if config.pipeline_parallel_size > 1:
+        from vllm.distributed import get_pp_group
+        from vllm.distributed.parallel_state import get_pcp_group
+        from vllm.distributed.utils import get_pp_indices
+
+        from vllm_torchtpu.distributed.pcp import get_or_create_pcp_mesh
+        from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_stage import STAGE_LAYERS
+        from vllm_torchtpu.megakernel.kimi_k3.stage import AXIS
+
+        stage = get_pp_group().rank_in_group
+        if get_pp_indices(NUM_LAYERS, stage, config.pipeline_parallel_size) != tuple(
+            STAGE_LAYERS[stage]
+        ):
+            raise NotImplementedError(
+                "the K3 prefill stages hold layers "
+                f"{', '.join(f'{a}-{b - 1}' for a, b in STAGE_LAYERS)}: set "
+                "VLLM_PP_LAYER_PARTITION="
+                + ",".join(str(b - a) for a, b in STAGE_LAYERS)
+            )
+        return k3.build_stage(
+            config,
+            backend.presharded(vllm_config),
+            stage=stage,
+            mesh=get_or_create_pcp_mesh(AXIS),
+            core=get_pcp_group().rank_in_group,
+            draft=backend.draft(vllm_config),
         )
     # The prefill computes the rings of its loader config's draft; the
     # decoder drafts with the speculative config's model (and imports rings).
@@ -199,9 +231,10 @@ class MegakernelModelRunner(TPUModelRunner):
         # The weightless model (its layers declare the KV cache spec), through
         # the megakernel load format.
         super().load_model()
-        # The MLA DSpark draft's latent layers: KV cache layers of both roles.
+        # The MLA DSpark draft's latent layers: KV cache layers of both roles
+        # (of a pipeline's last stage, which writes them).
         draft = backend.mla_draft(self.vllm_config)
-        if draft is not None:
+        if draft is not None and get_pp_group().is_last_rank:
             from vllm_torchtpu.megakernel.kimi_k3.draft_layers import (
                 register_draft_layers,
             )
@@ -283,10 +316,49 @@ class MegakernelModelRunner(TPUModelRunner):
         )
 
     def capture_model(self) -> int:
-        """Compile the program's ops (it warms every shape it will run)."""
+        """Build the pipeline wave on a stage, then compile the program's ops
+        (it warms every shape it will run)."""
         assert self.program is not None
+        if self.parallel_config.pipeline_parallel_size > 1 and self._pp_wave is None:
+            stage = self._stage()
+            self._pp_wave = PPWave(
+                self.device, stage.max_rows(), dict(stage.handoff_template())
+            )
+            self._pp_wave.warmup()
         self.program.warmup()
         return 0
+
+    def _stage(self) -> PipelineStage:
+        assert self.program is not None
+        return cast(PipelineStage, self.program)
+
+    def profile_pipeline_chunks(self) -> dict[str, Any]:
+        """The chunk granularity and this stage's step times for the pipeline
+        chunk scheduler's cost model (see ``TPUModelRunner``)."""
+        from vllm_torchtpu.core.pp_chunks import (
+            chunk_buckets,
+            chunk_granularity,
+            profile_points,
+        )
+
+        capabilities = backend.capabilities(self.vllm_config)
+        assert capabilities is not None
+        tokens = self.scheduler_config.max_num_batched_tokens
+        granularity = chunk_granularity(
+            self.cache_config.block_size, tokens, capabilities.page_aligned_chunks
+        )
+        points = profile_points(
+            [*chunk_buckets(tokens, granularity), tokens], tokens, self.max_model_len
+        )
+        times = self._stage().time_steps(points)
+        return {
+            "granularity": granularity,
+            "samples": [
+                (int(t), int(p), float(ms))
+                for (t, p), ms in zip(points, times, strict=True)
+            ],
+            "schedule": None,
+        }
 
     def _dummy_run(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError(
@@ -347,6 +419,7 @@ class MegakernelModelRunner(TPUModelRunner):
         }
 
     @torch.no_grad()
+    @_pp_step
     def execute_model(
         self, scheduler_output: SchedulerOutput, intermediate_tensors: Any = None
     ) -> Any:
@@ -398,15 +471,38 @@ class MegakernelModelRunner(TPUModelRunner):
                 step_input,
             )
             return None
-        output = self.program.step(step_input)
+        output = self._run_program(step_input)
+        if output is None:
+            # A stage before the last: it reports only its connector progress.
+            self._pp_pending_scheduler_output = scheduler_output
+            return None
         self.execute_model_state = MegakernelStepState(
             scheduler_output, output.tokens, self._num_draft_per_req(step_input)
         )
         return None
 
+    def _run_program(self, step_input: StepInput) -> StepOutput | None:
+        """Run one step, between the pipeline wave's hand-offs on a stage.
+        None on a stage before the last, which produces no tokens."""
+        assert self.program is not None
+        if self._pp_wave is None:
+            return self.program.step(step_input)
+        rows = self._stage().rows(step_input)
+        received = self._pp_wave.start_forward(rows)
+        step_input.hidden = None if received is None else received.tensors
+        output = self.program.step(step_input)
+        if self._pp_is_last:
+            self._pp_wave.end_forward(None, rows)
+            return output
+        self._pp_wave.end_forward(dict(output.hidden or {}), rows)
+        return None
+
+    @_pp_step
     def sample_tokens(self, grammar_output: Any = None) -> Any:
         state = self.execute_model_state
         self.execute_model_state = None
+        if state is None and not self._pp_is_last:
+            return self._sample_tokens_pp_intermediate_stage()
         if not isinstance(state, MegakernelStepState):
             raise RuntimeError("sample_tokens() without a megakernel step")
         if state.step_input is not None:

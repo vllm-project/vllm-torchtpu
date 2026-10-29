@@ -27,6 +27,7 @@ Commands (Kimi-K3; see each module's docstring):
     check greedy --output FILE  prompts replayed on the decoder, then greedy tokens
     check resume                preempted and resumed decodes vs an uninterrupted one
     check masked                grammar-masked (structured outputs) vs unmasked decode
+    stage bench|reference ...   the prefill as four pipeline stages (k3_stage)
     profile decode|prefill ...  the bench's cases with an xprof trace (--trace) and,
                                 with --llo DIR, the compiled LLO of every op (fresh
                                 compile caches, so nothing is skipped)
@@ -48,7 +49,7 @@ import os
 import sys
 import tempfile
 
-from tools.megakernel import bench, check, harness, k3, preshard
+from tools.megakernel import bench, check, harness, k3, k3_stage, preshard
 
 LLO_FLAGS = (
     "--xla_jf_dump_to={dir} --xla_jf_dump_llo_text=true "
@@ -104,6 +105,9 @@ def parser() -> argparse.ArgumentParser:
         commands.add_parser("bench", help="kernel-only timing of the serving ops")
     )
     check.add_arguments(commands.add_parser("check", help="numerics checks"))
+    k3_stage.add_arguments(
+        commands.add_parser("stage", help="the prefill as four pipeline stages")
+    )
     profile = commands.add_parser(
         "profile", help="a bench with an xprof trace and LLO dumps"
     )
@@ -181,12 +185,20 @@ def main(argv: list[str]) -> int:
     )
     records = harness.Records(
         args.json,
-        args.command + " " + (getattr(args, "role", "") or getattr(args, "check", "")),
+        args.command
+        + " "
+        + (
+            getattr(args, "role", "")
+            or getattr(args, "check", "")
+            or getattr(args, "stage_command", "")
+        ),
         config,
     )
     records.context.update(kv_cache_dtype=args.kv_cache_dtype, page_tokens=k3.PAGE)
     if args.command == "check":
         check.run(args, records)
+    elif args.command == "stage":
+        k3_stage.run(args, records)
     else:
         if args.command == "profile" and not args.trace:
             args.trace = args.llo or "profile-traces"

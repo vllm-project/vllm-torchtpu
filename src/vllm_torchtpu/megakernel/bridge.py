@@ -43,6 +43,7 @@ import jax.numpy as jnp
 import numpy as np
 import torch
 from jax._src import core as jax_core
+from jax._src import mesh as mesh_lib
 from jax._src.pallas import core as pallas_core
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -103,11 +104,14 @@ def spmd_safe_axis_index():
         # A Pallas kernel body is being traced (``tracing_grid_env`` sets
         # ``grid_context``) or lowered/interpreted (``grid_env`` pushes the
         # stack). jax 0.11 traces ``core_map`` kernels with neither, only
-        # with their mesh axes bound next to the kernel mesh's.
+        # with their mesh axes bound next to those of the kernel meshes and
+        # the enclosing ``shard_map``'s mesh (a pipeline stage's mesh is not
+        # a kernel mesh).
+        outer = set(_MESH) | set(mesh_lib.get_abstract_mesh().axis_names)
         if (
             pallas_core._pallas_tracing_env.grid_context is not None
             or pallas_core.current_grid_env() is not None
-            or any(name not in _MESH for name in jax_core.get_axis_env().axis_names())
+            or any(name not in outer for name in jax_core.get_axis_env().axis_names())
         ):
             return _STOCK_AXIS_INDEX(axis_name)
 

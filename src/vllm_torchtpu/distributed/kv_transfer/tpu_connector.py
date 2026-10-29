@@ -715,11 +715,22 @@ def _is_kimi(vllm_config: VllmConfig) -> bool:
 
 def _uses_tp_stage3_source(vllm_config: VllmConfig) -> bool:
     """Whether the producer's TP ranks are transfer ranks."""
-    return (_use_raiden_glm_admission() and not _engine_is_pipeline(vllm_config)) or (
+    if _engine_is_pipeline(vllm_config):
+        return False
+    return _use_raiden_glm_admission() or (
         bool(tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER)
         and bool(tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION)
         and _is_kimi(vllm_config)
     )
+
+
+def _kimi_stage_fan_out(vllm_config: VllmConfig) -> int:
+    """Decode ranks one rank of a Kimi PP x PCP producer feeds: its pool
+    blocks stack their MLA pages and KDA state blocks in rank order; 1
+    without a pipeline."""
+    if not _engine_is_pipeline(vllm_config):
+        return 1
+    return _raiden_dst_shards() // _pipeline_stage_pcp_size(vllm_config)
 
 
 def _prefix_aware_load_requested() -> bool:
@@ -1574,6 +1585,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             and _use_raiden_stage3_transport()
             and not _use_raiden_glm_admission()
             and not _use_raiden_dsv4_admission()
+            and not _is_kimi(self.vllm_config)
             and not _uses_tp_stage3_source(self.vllm_config)
             and (
                 _engine_is_pipeline(self.vllm_config)
@@ -2810,8 +2822,6 @@ class TPURaidenConnectorWorker:
                 "KimiK3ForConditionalGeneration or "
                 "KimiLinearForCausalLM"
             )
-        if kimi_admission and _use_per_layer_pool_tags():
-            raise ValueError("Kimi K3 does not support TPU_RAIDEN_POOL_TAGS_PER_LAYER")
         if self._stage3_kimi and (qwen_admission or glm_admission or dsv4_admission):
             raise ValueError(
                 "Kimi K3 requires TPU_RAIDEN_KIMIK3_ADMISSION=1; "
@@ -2911,6 +2921,8 @@ class TPURaidenConnectorWorker:
             manifest = rpm.build_kimi_k3_pool_manifest(
                 **manifest_args,
                 extra_state_rows=megakernel.draft_ring_rows(self.vllm_config),
+                per_layer_tags=_use_per_layer_pool_tags(),
+                sub_blocks=_kimi_stage_fan_out(self.vllm_config),
             )
         else:
             assert head_geometry is not None
@@ -2995,12 +3007,12 @@ class TPURaidenConnectorWorker:
         counts = manifest.tag_counts()
         geometry = manifest.geometry_by_tag()
         if self._stage3_kimi:
-            fa_pool = next(pool for pool in manifest.pools if pool.tag == rpm.TAG_FA)
             self._stage3_row_geometry = {
-                rpm.TAG_FA: (
+                pool.tag: (
                     int(geometry[rpm.TAG_FA]["live_bytes_per_block"]),
-                    int(fa_pool.regions[0].unit_bytes),
+                    int(pool.regions[0].unit_bytes),
                 )
+                for pool in manifest.pools_of_class(rpm.TAG_FA)
             }
 
         gdn_conv_count = sum(
@@ -3475,22 +3487,28 @@ class TPURaidenConnectorWorker:
             config = self.vllm_config.model_config.hf_text_config
             total_heads = int(config.linear_attn_config.get("num_heads", 0))
             source_tp = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+            local_tp = self.tp_size
+            if self.is_producer and _engine_is_pipeline(self.vllm_config):
+                # A PP x PCP rank's state blocks stack those of the decode
+                # ranks it feeds: they compare per decode rank.
+                source_tp = _raiden_dst_shards()
+                local_tp = _pipeline_stage_pcp_size(self.vllm_config)
             if (
                 total_heads <= 0
                 or source_tp <= 0
                 or total_heads % source_tp
-                or source_tp % self.tp_size
+                or source_tp % local_tp
             ):
                 raise ValueError(
                     "Kimi source and destination TP must form complete KDA "
                     f"head shards: heads={total_heads}, "
-                    f"source_tp={source_tp}, destination_tp={self.tp_size}"
+                    f"source_tp={source_tp}, destination_tp={local_tp}"
                 )
             fingerprint, payload = measured_kimi_k3_layout_fingerprint(
                 manifest,
                 page_tokens=page_tokens,
                 state_fragment_heads=total_heads // source_tp,
-                state_fragments=source_tp // self.tp_size,
+                state_fragments=source_tp // local_tp,
             )
             return fingerprint, payload, page_tokens
         if _use_raiden_glm_admission():
@@ -3886,6 +3904,41 @@ class TPURaidenConnectorWorker:
         dp_size = int(parallel_config.data_parallel_size or 1)
         pp_size = _pipeline_parallel_size(self.vllm_config)
         source_parallelism = self._raiden_transfer_parallelism()
+        if self.is_producer and pp_size > 1:
+            # K3's four-stage prefill: every stage-local PCP rank is a source
+            # unit whose blocks stack the MLA pages and KDA state blocks of
+            # the decode TP x DCP ranks it feeds (_kimi_stage_fan_out).
+            dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+            interleave_size = int(parallel_config.cp_kv_cache_interleave_size or 0)
+            if (
+                pp_size == 4
+                and pcp_size == 8
+                and tp_size == 1
+                and dp_size == 1
+                and dcp_size == 1
+                and interleave_size == int(self.vllm_config.cache_config.block_size)
+                and source_parallelism == pp_size * pcp_size
+                and dst_shards == source_parallelism
+                and _raiden_dst_dcp_size(self.vllm_config) * 2 >= dst_shards
+            ):
+                return f"pp{pp_size}pcp{pcp_size}_prefill"
+            dst_dcp = _get_extra_config(self.vllm_config).get(
+                "destination_decode_context_parallel_size", 1
+            )
+            raise ValueError(
+                "Kimi Stage-3 admission topology pp4pcp8_prefill requires "
+                "kv_producer with pipeline_parallel_size=4, "
+                "prefill_context_parallel_size=8, tensor_parallel_size=1, "
+                "data_parallel_size=1, decode_context_parallel_size=1, "
+                "cp_kv_cache_interleave_size equal to block_size, "
+                "TPU_RAIDEN_TRANSFER_PARALLELISM and TPU_RAIDEN_DST_SHARDS 32 "
+                "and destination_decode_context_parallel_size 32 (TP32) or 16 "
+                "(attention DP2): got "
+                f"pp={pp_size}, pcp={pcp_size}, tp={tp_size}, dp={dp_size}, "
+                f"dcp={dcp_size}, interleave={interleave_size}, "
+                f"source_parallelism={source_parallelism}, "
+                f"dst_shards={dst_shards}, dst_dcp={dst_dcp}"
+            )
         expected_tp = source_parallelism if self.is_producer else dst_shards
         if (
             dst_shards <= 0
@@ -4087,9 +4140,7 @@ class TPURaidenConnectorWorker:
             if self._raiden_stage3_enabled():
                 if _use_raiden_dsv4_admission():
                     self._register_stage3_request_blocks_dsv4(metadata)
-                elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
-                    self.vllm_config
-                ):
+                elif _use_raiden_glm_admission() or self._stage3_kimi:
                     self._register_stage3_request_row_spans(metadata)
                 else:
                     self._register_stage3_request_blocks(metadata)
@@ -4583,6 +4634,12 @@ class TPURaidenConnectorWorker:
         # Without the GLM admission a DCP producer sends whole pages, to a
         # destination of the same DCP size or regrouped for another one.
         page_dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+        kimi_stage = self._stage3_kimi and pipeline
+        if kimi_stage:
+            # A Kimi stage's PCP ranks each hold a chunk of every block and a
+            # share of the KDA heads, for the decode ranks they feed.
+            lowering_parallelism = _pipeline_stage_pcp_size(self.vllm_config)
+            lowering_rank = transfer_rank % lowering_parallelism
         for req_id, req_meta in metadata.reqs_to_send.items():
             uuid = int(req_meta.uuid)
             num_tokens = int(req_meta.num_tokens or 0)
@@ -4596,8 +4653,37 @@ class TPURaidenConnectorWorker:
             scheduler_ids = tuple(
                 int(block_id) for block_id in req_meta.local_block_ids
             )
-            transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
-            if dcp_source:
+            transfer_tags = list(tag_geometry)
+            if kimi_stage and page_dst_dcp_size == _raiden_dst_shards():
+                pool_spans = [
+                    lower_dcp_page_spans(
+                        tag=tag,
+                        transfer_rank=lowering_rank,
+                        live_bytes_per_block=tag_geometry[tag][0],
+                        block_ids=list(scheduler_ids),
+                        sub_blocks=_kimi_stage_fan_out(self.vllm_config),
+                    )
+                    for tag in transfer_tags
+                ]
+            elif kimi_stage:
+                # An attention-DP decoder: each DCP group holds every page.
+                fan_out = _kimi_stage_fan_out(self.vllm_config)
+                pool_spans = [
+                    lower_dcp_page_spans_to_dcp(
+                        tag=tag,
+                        transfer_rank=lowering_rank,
+                        live_bytes_per_block=tag_geometry[tag][0],
+                        block_ids=list(scheduler_ids),
+                        src_dcp_size=_raiden_dst_shards(),
+                        dst_dcp_size=page_dst_dcp_size,
+                        dst_units=_raiden_dst_shards(),
+                        num_tokens=num_tokens,
+                        page_tokens=page_tokens // fan_out,
+                        sub_blocks=fan_out,
+                    )
+                    for tag in transfer_tags
+                ]
+            elif dcp_source:
                 pool_spans = [
                     lower_glm_dcp_identity_spans(
                         tag=tag,
@@ -4670,8 +4756,8 @@ class TPURaidenConnectorWorker:
                 pool_spans.extend(
                     self._stage3_state_pool_spans(
                         getattr(req_meta, "mamba_state_block_ids", None),
-                        transfer_rank,
-                        parallelism,
+                        lowering_rank,
+                        lowering_parallelism,
                     )
                 )
             # Every tag stripes identically, so one tag's span count is this
@@ -5144,6 +5230,7 @@ class TPURaidenConnectorWorker:
                 f"groups={self._stage3_state_group_count}"
             )
         from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+            lower_kda_state_fanout_spans,
             lower_kda_state_shard_spans,
         )
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
@@ -5217,7 +5304,15 @@ class TPURaidenConnectorWorker:
                         f"be physical-token aligned ({exact_tag})"
                     )
             admitted_live_bytes = self._stage3_state_live_bytes(exact_tag)
-            if self._stage3_kimi:
+            if self._stage3_kimi and _engine_is_pipeline(self.vllm_config):
+                registration = lower_kda_state_fanout_spans(
+                    tag=exact_tag,
+                    block_id=int(block_id),
+                    transfer_rank=transfer_rank,
+                    fan_out=_kimi_stage_fan_out(self.vllm_config),
+                    regions=self._stage3_state_regions(exact_tag),
+                )
+            elif self._stage3_kimi:
                 dst_shards = tpu_envs.TPU_RAIDEN_DST_SHARDS
                 assert dst_shards is not None
                 registration = lower_kda_state_shard_spans(

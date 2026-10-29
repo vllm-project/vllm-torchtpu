@@ -20,6 +20,10 @@ request lifecycle, the KV connector, async output. They meet at
 :meth:`MegakernelProgram.step`, which takes a :class:`StepInput` (the step's
 scheduled requests as plain host data) and returns the tokens they produced.
 
+A program may also be one stage of a pipeline (:class:`PipelineStage`): each
+stage runs its share of the layers on its own devices, and the runner hands
+the activations from stage to stage between steps.
+
 No vLLM dependencies: the standalone tools drive programs through this
 interface exactly as serving does.
 """
@@ -124,6 +128,8 @@ class Capabilities:
     # ops choose (the prefill declares it to accept the requests; it ignores
     # the masks -- only the decode role's tokens are served)
     structured_outputs: bool = False
+    # runs as one stage of a pipeline (a :class:`PipelineStage`)
+    pipeline: bool = False
 
 
 @dataclasses.dataclass
@@ -142,15 +148,22 @@ class StepInput:
     # ``w`` the allowed-ness of token ``32 * w + j`` (1: allowed); an all-ones
     # row is unconstrained. None: no structured request this step.
     mask: np.ndarray | None = None
+    # A pipeline stage after the first: the previous stage's hand-off for this
+    # step, by name (:meth:`PipelineStage.handoff_template`), the step's
+    # :meth:`PipelineStage.rows` rows each.
+    hidden: Mapping[str, torch.Tensor] | None = None
 
 
 @dataclasses.dataclass
 class StepOutput:
     """The tokens a step produced: row ``i`` of ``tokens`` (device int32
     ``[>= requests, width]``) holds request ``i``'s tokens, ``-1`` padded
-    (all ``-1`` for a request that produced none: a partial prefill chunk)."""
+    (all ``-1`` for a request that produced none: a partial prefill chunk).
+    A pipeline stage before the last produces no tokens but ``hidden``, its
+    hand-off to the next stage (as :attr:`StepInput.hidden`)."""
 
-    tokens: torch.Tensor
+    tokens: torch.Tensor | None
+    hidden: Mapping[str, torch.Tensor] | None = None
 
 
 class MegakernelProgram(Protocol):
@@ -171,4 +184,31 @@ class MegakernelProgram(Protocol):
 
     def step(self, step_input: StepInput) -> StepOutput:
         """Run one step (see :class:`StepInput` and :class:`StepOutput`)."""
+        ...
+
+
+class PipelineStage(MegakernelProgram, Protocol):
+    """A program that runs one stage of a pipeline (its capabilities declare
+    ``pipeline``). Every stage of a step sees the same :class:`StepInput`; a
+    device exchanges its rows of the hand-off with the device in the same
+    position of the neighbouring stages, so the stages agree on which rows a
+    device holds."""
+
+    def handoff_template(self) -> Mapping[str, tuple[tuple[int, ...], torch.dtype]]:
+        """What one row of the hand-off holds: each tensor's per-row shape
+        and dtype, by name."""
+        ...
+
+    def max_rows(self) -> int:
+        """The most hand-off rows a step puts on one device."""
+        ...
+
+    def rows(self, step_input: StepInput) -> int:
+        """The hand-off rows this device holds for ``step_input``."""
+        ...
+
+    def time_steps(self, points: Sequence[tuple[int, int]]) -> list[float]:
+        """Milliseconds this stage takes for a step of ``tokens`` new tokens
+        after ``prefix`` cached ones, for each ``(tokens, prefix)``: the
+        pipeline chunk scheduler fits its step cost model to them."""
         ...

@@ -84,3 +84,26 @@ def cache_layout(dtype: str = "auto") -> KVLayout:
     raise NotImplementedError(
         f"K3 cache dtype {dtype!r} is unsupported; use auto/bfloat16 or fp8/fp8_e4m3"
     )
+
+
+STAGE_SPLIT = 4  # decode blocks per block of a prefill pipeline stage
+
+
+def stage_cache_layout(
+    dtype: str, attention_layers: tuple[int, ...], state_layers: tuple[int, ...]
+) -> KVLayout:
+    """The pools of a prefill pipeline stage holding ``attention_layers`` and
+    ``state_layers``: a block is :data:`STAGE_SPLIT` of :func:`cache_layout`'s
+    blocks, one after another, each in the decode layout -- an MLA page of
+    that many consecutive decode pages; a KDA state block of the core's head
+    shards, those of TP32 ranks ``4 c .. 4 c + 3`` on stage core ``c``
+    (``state_regions`` describe one of them)."""
+    base = cache_layout(dtype)
+    rows, *rest = base.block_shape
+    return dataclasses.replace(
+        base,
+        block_shape=(STAGE_SPLIT * rows, *rest),
+        tokens_per_block=STAGE_SPLIT * base.tokens_per_block,
+        attention_layers=tuple(attention_layers),
+        state_layers=tuple(state_layers),
+    )
