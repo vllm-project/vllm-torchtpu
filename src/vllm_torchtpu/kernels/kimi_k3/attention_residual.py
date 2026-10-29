@@ -20,6 +20,22 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+_TILE_TOKENS = 16
+# Minimum per-rank row count (the padded compile_sizes bucket, or bucket // TP
+# under TPU_K3_SP_PREFILL) from which the fused kernel runs instead of the
+# inline reduction. Measured on TPU v7x only (the generation Kimi-K3 is deployed
+# on, hidden=7168) with 4, 8, 12 and 16 saved blocks. Below 2,048 rows the
+# inline path is faster in most cases: 22 of 28 measured at 16..1024 rows (up
+# to 2.0x) and 28 of 32 at 1152..1920 rows; the kernel is up to 1.3x faster in
+# the rest, at 4 and 16 blocks apart from one tie at 8. From 2,048 rows the
+# kernel is 1.2-2.0x faster at 4, 8 and 16 blocks and 5-10% slower at 12.
+_KERNEL_MIN_TOKENS = 2048
+
+
+def is_supported_by_attention_residual(tokens: int) -> bool:
+    """Return whether ``tokens`` is eligible for the fused Pallas kernel."""
+    return tokens >= _KERNEL_MIN_TOKENS and tokens % _TILE_TOKENS == 0
+
 
 def _mix_kernel(prefix, history, weight, output, *, eps):
     values = jnp.concatenate((history[...], prefix[...][:, None, :]), axis=1).astype(
@@ -50,18 +66,20 @@ def attention_residual(prefix, history, folded_weight, *, eps=1e-5, interpret=Fa
         )
     if history.shape[1] == 0 or tokens == 0:
         return prefix
-    if tokens % 16:
-        raise ValueError("Fused Attention Residual requires 16-token tiles")
+    if tokens % _TILE_TOKENS:
+        raise ValueError(
+            f"Fused Attention Residual requires {_TILE_TOKENS}-token tiles"
+        )
     return pl.pallas_call(
         functools.partial(_mix_kernel, eps=eps),
         out_shape=jax.ShapeDtypeStruct(prefix.shape, prefix.dtype),
-        grid=(tokens // 16,),
+        grid=(tokens // _TILE_TOKENS,),
         in_specs=(
-            pl.BlockSpec((16, hidden), lambda i: (i, 0)),
-            pl.BlockSpec((16, history.shape[1], hidden), lambda i: (i, 0, 0)),
+            pl.BlockSpec((_TILE_TOKENS, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((_TILE_TOKENS, history.shape[1], hidden), lambda i: (i, 0, 0)),
             pl.BlockSpec((hidden,), lambda i: (0,)),
         ),
-        out_specs=pl.BlockSpec((16, hidden), lambda i: (i, 0)),
+        out_specs=pl.BlockSpec((_TILE_TOKENS, hidden), lambda i: (i, 0)),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=63 * 1024**2),
         interpret=interpret,
         name="kimi_attnres_compact_m16",
