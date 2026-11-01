@@ -253,6 +253,13 @@ def sparse_mla_page_size_bytes(
     )
 
 
+def indexer_page_size_bytes(k_cache: DeepseekV32IndexerCache, block_size: int) -> int:
+    """Page bytes of a DSA indexer K cache in its TPU packed layout."""
+    return VllmTPUDeepseekV32IndexerBackend.get_kv_cache_page_size_bytes(
+        block_size, 1, k_cache.head_dim, torch.uint8
+    )
+
+
 def check_kv_caches_cover_block_ids(
     kv_caches: Mapping[str, torch.Tensor | tuple[torch.Tensor, ...]],
     kv_cache_tensors: Iterable[KVCacheTensor],
@@ -327,9 +334,8 @@ class _CompactMambaSizing:
     until the KV budget is known (see
     `KVCacheManager.size_compact_mamba_kv_cache`)."""
 
-    attn_page_size_bytes: int
+    attn_region_page_size_bytes: int
     unpadded_mamba_page_size_bytes: int
-    num_attn_groups: int
     num_mamba_groups: int
     group_size: int
     mamba_num_blocks: int
@@ -341,7 +347,7 @@ class _CompactMambaSizing:
     @property
     def is_attention_free(self) -> bool:
         """True for Mamba-only models with no attention KV groups."""
-        return self.num_attn_groups == 0
+        return self.attn_region_page_size_bytes == 0
 
     @property
     def mamba_per_tensor_bytes(self) -> int:
@@ -362,11 +368,11 @@ class _CompactMambaSizing:
     def attn_blocks_that_fit(self, avail: int) -> int:
         """Attention blocks per layer that fit in `avail` next to the mamba
         slots; zero or negative when none do (or for attention-free models)."""
-        if self.num_attn_groups == 0 or self.attn_page_size_bytes <= 0:
+        if self.attn_region_page_size_bytes <= 0:
             return 0
-        return (avail // self.group_size - self.mamba_per_tensor_bytes) // (
-            self.num_attn_groups * self.attn_page_size_bytes
-        )
+        return (
+            avail // self.group_size - self.mamba_per_tensor_bytes
+        ) // self.attn_region_page_size_bytes
 
 
 _COMPACT_MAMBA_FIT_HINT = (
@@ -742,9 +748,14 @@ class KVCacheManager:
             elif isinstance(attn_module, DeepseekV32IndexerCache):
                 # DSA indexer K cache: the module declares its own uint8 spec
                 # (head_dim fp8 bytes + 1 e8m0 scale byte per token).
-                entry = attn_module.get_kv_cache_spec(self.runner.vllm_config)
-                if entry is not None:
-                    kv_cache_spec[layer_name] = entry
+                indexer_spec = attn_module.get_kv_cache_spec(self.runner.vllm_config)
+                if indexer_spec is not None:
+                    if self.runner._hybrid_uniform_page_size_bytes is not None:
+                        indexer_spec = dataclasses.replace(
+                            cast(AttentionSpec, indexer_spec),
+                            page_size_padded=self.runner._hybrid_uniform_page_size_bytes,
+                        )
+                    kv_cache_spec[layer_name] = indexer_spec
             elif isinstance(attn_module, TpuOwnedKVCache):
                 if has_mamba:
                     # Mamba page padding and the attention budget check count
@@ -1236,7 +1247,8 @@ class KVCacheManager:
         layer position from every group shares each region's block IDs.
         TPU's non-unified path keeps separate typed arrays for those layers.
         Report a uniform page equal to the sum of their physical pages
-        (`num_attn_groups * attn_page + num_mamba_groups * mamba_unpadded`),
+        (`num_attn_groups * attn_page + num_indexer_groups * indexer_page +
+        num_mamba_groups * mamba_unpadded`),
         so the scheduler's block count fits every array within the HBM budget.
         Attention bytes include TPU dtype packing and head/lane padding.
 
@@ -1317,10 +1329,17 @@ class KVCacheManager:
         # spec creation depends on padding). Keep in sync if that
         # heuristic ever changes — it has been stable since the hybrid
         # allocator landed.
+        # DSA indexer K caches are a third layer type (their own vLLM groups)
+        # sharing each region with the attention and mamba layers.
+        indexer_caches = [
+            m for m in layers.values() if isinstance(m, DeepseekV32IndexerCache)
+        ]
         num_attn = len(attn_modules)
         num_mamba = len(mamba_modules)
-        min_count = min(num_attn, num_mamba)
-        max_count = max(num_attn, num_mamba)
+        num_indexer = len(indexer_caches)
+        counts = [num_attn, num_mamba] + ([num_indexer] if num_indexer else [])
+        min_count = min(counts)
+        max_count = max(counts)
 
         # Match vLLM exactly: float comparison, no int() truncation (matters
         # at e.g. min=3, max=4, where 4 < 4.5 but 4 < int(4.5)==4 differs).
@@ -1328,21 +1347,34 @@ class KVCacheManager:
 
         num_attn_groups = (num_attn + group_size - 1) // group_size
         num_mamba_groups = (num_mamba + group_size - 1) // group_size
+        num_indexer_groups = (num_indexer + group_size - 1) // group_size
+        indexer_page = (
+            indexer_page_size_bytes(indexer_caches[0], block_size)
+            if indexer_caches
+            else 0
+        )
+        # Bytes per block of every block-table-indexed layer in one region.
+        attn_region_page_size_bytes = (
+            num_attn_groups * attn_page_size_bytes
+            + num_indexer_groups * indexer_page
+        )
 
         uniform_page_size_bytes = (
-            num_attn_groups * attn_page_size_bytes
-            + num_mamba_groups * unpadded_mamba_page_size
+            attn_region_page_size_bytes + num_mamba_groups * unpadded_mamba_page_size
         )
 
         logger.info(
             "Hybrid KV cache: padding every layer spec to %d bytes "
             "(num_attn_groups=%d × attn_page=%d + "
+            "num_indexer_groups=%d × indexer_page=%d + "
             "num_mamba_groups=%d × mamba_unpadded=%d). This makes vLLM's "
             "num_blocks match per-layer TPU allocation when mamba layers "
             "cannot be truly shared.",
             uniform_page_size_bytes,
             num_attn_groups,
             attn_page_size_bytes,
+            num_indexer_groups,
+            indexer_page,
             num_mamba_groups,
             unpadded_mamba_page_size,
         )
@@ -1358,9 +1390,8 @@ class KVCacheManager:
         # (larger) attention block count is set after the profile run, by
         # `size_compact_mamba_kv_cache`.
         self._maybe_select_compact_mamba_layout(
-            attn_page_size_bytes,
+            attn_region_page_size_bytes,
             int(unpadded_mamba_page_size),
-            num_attn_groups,
             num_mamba_groups,
             group_size,
         )
@@ -1410,9 +1441,8 @@ class KVCacheManager:
             )
         )
         self._maybe_select_compact_mamba_layout(
-            attn_page_size_bytes=0,
+            attn_region_page_size_bytes=0,
             unpadded_mamba_page_size_bytes=max(unpadded_page_sizes),
-            num_attn_groups=0,
             num_mamba_groups=num_mamba_groups,
             group_size=len(mamba_entries),
             mamba_slot_bytes=sum(unpadded_page_sizes),
@@ -1442,9 +1472,8 @@ class KVCacheManager:
 
     def _maybe_select_compact_mamba_layout(
         self,
-        attn_page_size_bytes: int,
+        attn_region_page_size_bytes: int,
         unpadded_mamba_page_size_bytes: int,
-        num_attn_groups: int,
         num_mamba_groups: int,
         group_size: int,
         *,
@@ -1489,11 +1518,13 @@ class KVCacheManager:
         Sizing math
         -----------
         vLLM allocates `group_size` layer regions, each shared across
-        `num_attn_groups` attention layers + `num_mamba_groups` mamba layers.
-        With per-tensor budget `B = avail / group_size` and
-        `N_mamba = max_num_reqs + 1`,
+        `num_attn_groups` attention layers, `num_indexer_groups` DSA indexer
+        K caches and `num_mamba_groups` mamba layers. With per-tensor budget
+        `B = avail / group_size` and `N_mamba = max_num_reqs + 1`,
             N_attn = floor((B - num_mamba_groups × N_mamba × mamba_unpadded)
-                            / (num_attn_groups × attn_page)).
+                            / attn_region_page),
+        where `attn_region_page = num_attn_groups × attn_page +
+        num_indexer_groups × indexer_page`.
 
         We do NOT round to a sharding divisor: our single-process
         TP layout does not shard the mamba/attention block (leading) dim — TP
@@ -1501,11 +1532,11 @@ class KVCacheManager:
         count is valid.
 
         Args:
-            attn_page_size_bytes: TPU-actual bytes per block per attention
-                layer (accounts for dtype packing like fp8).
+            attn_region_page_size_bytes: TPU-actual bytes per block of the
+                attention layers and indexer K caches backed by each
+                KVCacheTensor (accounts for dtype packing like fp8).
             unpadded_mamba_page_size_bytes: bytes per slot per mamba layer
                 (`prod(shape) × dtype_size`, no padding).
-            num_attn_groups: # attention layers backed by each KVCacheTensor.
             num_mamba_groups: # mamba layers backed by each KVCacheTensor.
             group_size: # layer regions vLLM allocates (= layers per
                 kv-cache group); the same value passed to
@@ -1542,9 +1573,8 @@ class KVCacheManager:
         # the state after every speculative window position (see
         # `_init_mamba_slot_pool` for the rollback scheme).
         sizing = _CompactMambaSizing(
-            attn_page_size_bytes=attn_page_size_bytes,
+            attn_region_page_size_bytes=attn_region_page_size_bytes,
             unpadded_mamba_page_size_bytes=unpadded_mamba_page_size_bytes,
-            num_attn_groups=num_attn_groups,
             num_mamba_groups=num_mamba_groups,
             group_size=group_size,
             mamba_num_blocks=(
@@ -1633,13 +1663,12 @@ class KVCacheManager:
         avail: int,
         pinned: bool = False,
     ) -> None:
-        # Total HBM = group_size regions, each holding num_attn_groups
-        # attention blocks + num_mamba_groups mamba slots.
+        # Total HBM = group_size regions, each holding attention and indexer
+        # blocks + num_mamba_groups mamba slots.
         attn_bytes = (
             sizing.group_size
-            * sizing.num_attn_groups
             * attn_num_blocks
-            * sizing.attn_page_size_bytes
+            * sizing.attn_region_page_size_bytes
         )
         mamba_bytes = sizing.mamba_total_bytes
         if sizing.is_attention_free:
