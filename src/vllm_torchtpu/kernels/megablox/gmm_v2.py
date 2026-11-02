@@ -994,6 +994,14 @@ def kernel_main(
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
 
 
+# Chosen from a TPU v7x rows-per-group sweep across sparse bf16-LHS MoE shapes:
+# below 24 rows/group on average (`size_m < 24 * size_lhs_group`), groups are
+# pad-dominated under a 64-row `bucket_base` and starting at `size_lhs_sublane`
+# cuts row padding; at >= 24 rows/group, hot experts regularly exceed 64 rows
+# and keeping `{64, 128, 192, 256}` avoids splitting them across extra M tiles.
+_SPARSE_BF16_LHS_MAX_ROWS_PER_GROUP = 24
+
+
 def calculate_tiling(
     dims: Dimensions,
     lhs_cfgs: InputConfigs,
@@ -1018,14 +1026,17 @@ def calculate_tiling(
     tile_m = bf16_bf16_tile_m // rhs_mod
     if lhs_cfgs.should_quantize:
         tile_m *= 2
-    elif dims.size_group > 1 and dims.size_m < 24 * dims.size_lhs_group:
+    elif (
+        dims.size_group > 1
+        and dims.size_m < _SPARSE_BF16_LHS_MAX_ROWS_PER_GROUP * dims.size_lhs_group
+    ):
         # For sparse multi-group decode batches where LHS stays in bf16
-        # (e.g. subchannel weight-only quantization with < 24 rows/group on
-        # average across size_lhs_group), start bucket_base at the LHS sublane
-        # size (16) so the 4-bucket ladder {16, 32, 48, 64} avoids padding small
-        # expert groups up to 64-row multiples. Dense/prefill batches (>= 24
-        # rows/group) and single-group calls keep the full 64-row bucket_base so
-        # skewed hot experts do not split across extra M tiles.
+        # (e.g. subchannel weight-only quantization below
+        # `_SPARSE_BF16_LHS_MAX_ROWS_PER_GROUP` rows/group across
+        # `size_lhs_group`), start `bucket_base` at the LHS sublane size so the
+        # 4-bucket ladder avoids padding small expert groups up to 64-row
+        # multiples. Denser/prefill batches and single-group calls keep the
+        # 64-row `bucket_base`.
         tile_m = min(tile_m, dims.size_lhs_sublane)
     tile_m = min(tile_m, dims.size_m)
 
