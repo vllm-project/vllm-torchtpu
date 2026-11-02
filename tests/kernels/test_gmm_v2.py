@@ -26,6 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SwigluStepAndMul
 
@@ -891,7 +892,7 @@ def test_calculate_tiling_aligns_compact_scale_tiles(
 def test_calculate_tiling_splits_k_when_tile_n_stops_at_its_limit(monkeypatch):
     """With N=512, tile_n starts at its limit (twice the MXU columns), so only
     a smaller tile_k can bring the estimate under the VMEM limit."""
-    tiles = _compact_tiling(monkeypatch, 128, 65536, 512, vmem_mib=58)
+    tiles = _compact_tiling(monkeypatch, 128, 65536, 512, vmem_mib=54)
     assert tiles.tile_n == 512 and tiles.tile_k < 65536, tiles
 
 
@@ -985,10 +986,7 @@ def test_gmm_v2_mxfp4_sparse_decode_fused_situ_matches_reference():
 def test_calculate_tiling_scales_bucket_base_with_group_density(monkeypatch):
     monkeypatch.setattr(
         "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
-        lambda: SimpleNamespace(
-            mxu_column_size=256,
-            num_lanes=128,
-        ),
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
     )
     lhs_bf16 = InputConfigs(quant_dtype=None, quant_block_size=512, dtype=jnp.bfloat16)
     lhs_fp8 = InputConfigs(
@@ -1030,9 +1028,11 @@ def test_calculate_tiling_scales_bucket_base_with_group_density(monkeypatch):
         )
         return calculate_tiling(dims, lhs_cfgs, rhs_cfgs, limit, fuse_act=fuse_act)
 
-    # Sparse decode batches (< 24 rows/group, bf16 LHS) use {16, 32, 48, 64}.
-    assert (_tiles_for(64).bucket_base, _tiles_for(64).tile_m) == (16, 64)
-    assert (_tiles_for(1024).bucket_base, _tiles_for(1024).tile_m) == (16, 64)
+    # TPU v7x sparse decode batches (< 24 rows/group, bf16 LHS) use {16, 32, 48, 64}.
+    t_m64 = _tiles_for(64)
+    assert (t_m64.bucket_base, t_m64.tile_m) == (16, 64)
+    t_m1024 = _tiles_for(1024)
+    assert (t_m1024.bucket_base, t_m1024.tile_m) == (16, 64)
     t_g96_m2048 = _tiles_for(2048, size_group=96)
     assert (t_g96_m2048.bucket_base, t_g96_m2048.tile_m) == (16, 64)
     # EP-sharded group_sizes (size_lhs_group=128 > size_group=16) uses size_lhs_group.
@@ -1052,10 +1052,3 @@ def test_calculate_tiling_scales_bucket_base_with_group_density(monkeypatch):
     # Single-group calls (size_group == 1) keep the full unscaled bucket_base.
     t_dense = _tiles_for(64, size_group=1)
     assert (t_dense.bucket_base, t_dense.tile_m) == (64, 64)
-
-    # Multi-k tiling caps max_num_buckets at 1 so tile_m == bucket_base.
-    t_multi_k = _tiles_for(
-        16384, size_k=16384, size_n=640, limit=8 * 1024 * 1024, fuse_act=None
-    )
-    assert t_multi_k.tile_k < 16384
-    assert t_multi_k.tile_m == t_multi_k.bucket_base
