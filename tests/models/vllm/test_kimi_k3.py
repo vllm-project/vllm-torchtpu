@@ -70,20 +70,16 @@ from vllm_torchtpu.models.vllm.kimi_k3 import (
     MultiHeadLatentAttention,
     collective_ops,
 )
-<<<<<<< HEAD
+from vllm_torchtpu.models.vllm.kimi_k3 import indexer as kimi_indexer
 from vllm_torchtpu.models.vllm.kimi_k3.collective_ops import (
     SP_AXIS_NAME,
     FusedPrefillCollectives,
     TokenShardCollectives,
 )
-from vllm_torchtpu.models.vllm.kimi_k3.layers import AttentionResidual
+from vllm_torchtpu.models.vllm.kimi_k3.layers import AttentionResidual, SituAndMul
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-=======
-from vllm_torchtpu.models.vllm.kimi_k3 import indexer as kimi_indexer
-from vllm_torchtpu.models.vllm.kimi_k3.layers import AttentionResidual, SituAndMul
->>>>>>> adf12412 ([Model] Add Kimi K3.1 DSA on the Kimi K3 MLA layers)
 
 
 pytestmark = pytest.mark.usefixtures("cpu_model_tests")
@@ -93,11 +89,8 @@ def test_kimi_architectures_are_registered() -> None:
     architectures = {
         "KimiLinearForCausalLM": KimiLinearForCausalLM,
         "KimiK3ForConditionalGeneration": KimiK3ForConditionalGeneration,
-<<<<<<< HEAD
         "K3DSparkModel": K3DSparkForCausalLM,
-=======
         "KimiK31ForConditionalGeneration": KimiK3ForConditionalGeneration,
->>>>>>> adf12412 ([Model] Add Kimi K3.1 DSA on the Kimi K3 MLA layers)
     }
     previous = {
         architecture: ModelRegistry.models.get(architecture)
