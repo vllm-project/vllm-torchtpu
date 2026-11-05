@@ -250,6 +250,7 @@ def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
         ("SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES", None),
         ("TPU_PREFIX_AWARE_SHORT_TOKENS", 0),
         ("TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE", False),
+        ("MOE_ONLINE_FP8_EXCLUDED_EXPERTS", False),
     ],
 )
 def test_migrated_knob_defaults(monkeypatch, name, expected):
@@ -272,3 +273,20 @@ def test_spec_warmup_off_spellings(monkeypatch):
     monkeypatch.setenv("SPEC_WARMUP", "nope")
     with pytest.raises(ValueError, match="SPEC_WARMUP"):
         _ = envs.SPEC_WARMUP
+
+
+def test_moe_online_fp8_excluded_experts_parsing(monkeypatch):
+    """MOE_ONLINE_FP8_EXCLUDED_EXPERTS defaults False and validates booleans."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("MOE_ONLINE_FP8_EXCLUDED_EXPERTS", raising=False)
+    assert envs.MOE_ONLINE_FP8_EXCLUDED_EXPERTS is False
+    for value in ("1", "true", "TRUE", "yes", "on"):
+        monkeypatch.setenv("MOE_ONLINE_FP8_EXCLUDED_EXPERTS", value)
+        assert envs.MOE_ONLINE_FP8_EXCLUDED_EXPERTS is True
+    for value in ("0", "false", "FALSE", "no", "off", ""):
+        monkeypatch.setenv("MOE_ONLINE_FP8_EXCLUDED_EXPERTS", value)
+        assert envs.MOE_ONLINE_FP8_EXCLUDED_EXPERTS is False
+    monkeypatch.setenv("MOE_ONLINE_FP8_EXCLUDED_EXPERTS", "2")
+    with pytest.raises(ValueError, match="MOE_ONLINE_FP8_EXCLUDED_EXPERTS"):
+        _ = envs.MOE_ONLINE_FP8_EXCLUDED_EXPERTS

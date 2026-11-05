@@ -875,17 +875,24 @@ def _quantize_bf16_moe_weights(
     force_fp8: bool = False,
     release_inputs: bool = False,
     pack_for_gmm: bool | None = None,
+    force_per_channel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str, int | None]:
     """Quantize BF16 MoE weights to FP8/FP4 for the TPU kernel.
 
     Same output format as _process_fp8_moe_weights but starts from BF16
     weights instead of dequantizing from FP8 first. `release_inputs` is as
-    for _process_fp8_moe_weights.
+    for _process_fp8_moe_weights. When ``force_per_channel`` is True, uses
+    per-channel ``float8_e4m3fn`` regardless of ``MOE_REQUANTIZE_*`` overrides.
     """
-    desired_quant_dtype, requant_dtype, requant_block_size = _get_moe_quant_config(
-        "[MoE online FP8]: quantizing BF16 MoE weights",
-        force_fp8=force_fp8,
-    )
+    if force_per_channel:
+        desired_quant_dtype = "float8_e4m3fn"
+        requant_dtype = torch.float8_e4m3fn
+        requant_block_size = None
+    else:
+        desired_quant_dtype, requant_dtype, requant_block_size = _get_moe_quant_config(
+            "[MoE online FP8]: quantizing BF16 MoE weights",
+            force_fp8=force_fp8,
+        )
     if (
         hasattr(torch, "float4_e2m1fn_x2")
         and requant_dtype == torch.float4_e2m1fn_x2
@@ -1013,11 +1020,15 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
                 ignored_layers=self.ignored_layers,
                 fused_mapping=self.packed_modules_mapping,
             ):
+                moe_config = self.get_moe_config(layer)
+                if envs.MOE_ONLINE_FP8_EXCLUDED_EXPERTS:
+                    return build_excluded_moe_online_fp8_method(
+                        moe_config, prefix=prefix
+                    )
                 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
                     VllmUnquantizedFusedMoEMethod,
                 )
 
-                moe_config = self.get_moe_config(layer)
                 return VllmUnquantizedFusedMoEMethod(moe_config)
             moe_config = self.get_moe_config(layer)
             return VllmFp8MoEMethodTPU(self, moe_config, prefix=prefix)
@@ -1041,6 +1052,25 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
         return None
 
 
+def build_excluded_moe_online_fp8_method(
+    moe_config,
+    *,
+    prefix: str,
+) -> VllmFp8MoEMethodTPU:
+    """Build a per-channel online-FP8 MoE method for checkpoint-excluded experts."""
+    online_config = VllmFp8Config(
+        is_checkpoint_fp8_serialized=False,
+        activation_scheme="dynamic",
+        weight_block_size=None,
+    )
+    return VllmFp8MoEMethodTPU(
+        online_config,
+        moe_config,
+        force_per_channel=True,
+        online_fp8_excluded_prefix=prefix,
+    )
+
+
 class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
     """
     TPU-native FP8 MoE method.
@@ -1057,14 +1087,26 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
     _num_hidden_layers: int | None = None
     _rhs_quant_dtype: object | None = None
+    _force_per_channel: bool = False
+    _online_fp8_excluded_prefix: str | None = None
 
-    def __init__(self, quant_config: Fp8Config, moe_config, *, prefix: str = ""):
+    def __init__(
+        self,
+        quant_config: Fp8Config,
+        moe_config,
+        *,
+        prefix: str = "",
+        force_per_channel: bool = False,
+        online_fp8_excluded_prefix: str | None = None,
+    ):
         FusedMoEMethodBase.__init__(self, moe_config)
         self.quant_config = quant_config
         self.prefix = prefix
         # Read while the model is built, when the vLLM config is current: the
         # weights may be requantized later, while the checkpoint streams in.
         self._num_hidden_layers = _current_num_hidden_layers()
+        self._force_per_channel = force_per_channel
+        self._online_fp8_excluded_prefix = online_fp8_excluded_prefix
         self.weight_block_size = quant_config.weight_block_size
         self.block_quant = self.weight_block_size is not None
         self.weight_scale_name = (
@@ -1325,6 +1367,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                     force_fp8=force_fp8,
                     release_inputs=True,
                     pack_for_gmm=pack_for_gmm,
+                    force_per_channel=self._force_per_channel,
                 )
             )
 
@@ -1359,14 +1402,24 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         scale_desc = (
             "per-channel" if requant_block_size is None else str(requant_block_size)
         )
-        logger.info_once(
-            "FP8 weights transposed for GMM kernel: "
-            f"w13={list(layer.w13_weight.shape)}, "
-            f"w2={list(layer.w2_weight.shape)}, "
-            f"w13_scale={list(layer.w13_weight_scale_inv.shape)}, "
-            f"w2_scale={list(layer.w2_weight_scale_inv.shape)}, "
-            f"requant_block_size={scale_desc}"
-        )
+        if self._online_fp8_excluded_prefix is not None:
+            logger.info(
+                "MOE_ONLINE_FP8_EXCLUDED_EXPERTS: quantized excluded MoE layer %s "
+                "to %s (w13_scale=%s, w2_scale=%s)",
+                self._online_fp8_excluded_prefix,
+                layer.w13_weight.dtype,
+                tuple(layer.w13_weight_scale_inv.shape),
+                tuple(layer.w2_weight_scale_inv.shape),
+            )
+        else:
+            logger.info_once(
+                "FP8 weights transposed for GMM kernel: "
+                f"w13={list(layer.w13_weight.shape)}, "
+                f"w2={list(layer.w2_weight.shape)}, "
+                f"w13_scale={list(layer.w13_weight_scale_inv.shape)}, "
+                f"w2_scale={list(layer.w2_weight_scale_inv.shape)}, "
+                f"requant_block_size={scale_desc}"
+            )
         # Read back by process_weights_after_loading, which may run long after
         # this (at the end of loading) and must prebuild for these weights.
         setattr(
