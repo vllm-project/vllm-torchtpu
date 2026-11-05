@@ -252,6 +252,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_COOP_MERGE: bool = True
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
     TPU_SC_TOPK_RUNTIME_P: bool = False
+    TPU_SC_TOPK_SPREAD_PICK: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
     TPU_INDEXER_TOPK_SHARED_READ: bool = True
@@ -2308,6 +2309,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_SC_TOPK_COOP_V2's level loop and gather, even on shapes where that
     # path would apply. Bitwise identical. Off by default.
     "TPU_SC_TOPK_RUNTIME_P": env_bool("TPU_SC_TOPK_RUNTIME_P", default=False),
+    # sparsecore_topk_dcp: after each level's histogram exchange, every vector
+    # subcore of the owner rank sums and picks the bucket of its share of the
+    # owned rows (row i on subcore i % 16), instead of the owner subcore doing
+    # all of them one after another while 15 subcores wait. The same integer
+    # sums and picks, so the same columns. Migration switch: delete it, always
+    # spreading the picks, once a serving run shows it no slower at every
+    # prefill size.
+    "TPU_SC_TOPK_SPREAD_PICK": env_bool("TPU_SC_TOPK_SPREAD_PICK", default=False),
     # With TPU_SC_TOPK_DCP_MERGE_FLAT's flat path, buckets T <= 8
     # (streamindex_topk.SMALL_AG_MAX_TOKENS): the DCP
     # indexer's candidate all-gather (dcp x T * k int32 words) as one Pallas
