@@ -710,6 +710,8 @@ def _patch_vllm_offloading_config_build() -> None:
     ``tokens_per_hash`` is ``block_size * dcp``, so the build asserts at engine
     init. Every attention leaf is DCP-sharded on TPU, so such groups span
     ``block_size * dcp`` tokens as well.
+    Each group's ``sliding_window_size_in_chunks`` is recomputed against the
+    logical chunk span for the same reason.
     """
     import math
     import sys
@@ -718,7 +720,11 @@ def _patch_vllm_offloading_config_build() -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
         config as offloading_config_module,
     )
-    from vllm.v1.kv_cache_interface import AttentionSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        UniformTypeKVCacheSpecs,
+        iter_layer_specs,
+    )
 
     if getattr(offloading_config_module, "_tpu_offloading_config_patch", False):
         return
@@ -822,12 +828,25 @@ def _patch_vllm_offloading_config_build() -> None:
         _, tokens_per_hash = kv_cache_utils.resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
         )
+        blocks_per_chunk = config.cache.blocks_per_chunk
+
+        def logical_group(group):
+            tokens_per_block = group.tokens_per_block * pcp
+            group_spec = kv_cache_config.kv_cache_groups[group.group_id].kv_cache_spec
+            layer_spec = next(iter(iter_layer_specs(group_spec)))
+            return replace(
+                group,
+                tokens_per_block=tokens_per_block,
+                sliding_window_size_in_chunks=(
+                    offloading_config_module.get_sliding_window_size_in_chunks(
+                        layer_spec, tokens_per_block * blocks_per_chunk
+                    )
+                ),
+            )
+
         config = replace(
             config,
-            groups=tuple(
-                replace(group, tokens_per_block=group.tokens_per_block * pcp)
-                for group in config.groups
-            ),
+            groups=tuple(logical_group(group) for group in config.groups),
             cache=replace(config.cache, tokens_per_hash=tokens_per_hash),
         )
         for group in config.groups:
@@ -906,7 +925,7 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     from dataclasses import replace
 
     from vllm.utils.math_utils import cdiv
-    from vllm.v1.core import kv_cache_coordinator, kv_cache_utils
+    from vllm.v1.core import kv_cache_coordinator, kv_cache_planning, kv_cache_utils
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
         FullAttentionSpec,
@@ -1061,6 +1080,7 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
             scheduler_block_size,
             hash_block_size,
             metrics_collector=None,
+            num_hash_lookahead_tokens=0,
             num_prefill_lookahead=0,
         ):
             groups = kv_cache_config.kv_cache_groups
@@ -1132,6 +1152,7 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
                 scheduler_block_size,
                 hash_block_size,
                 metrics_collector,
+                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
                 num_prefill_lookahead=num_prefill_lookahead,
             )
 
@@ -1164,26 +1185,25 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     # uniform KV cache spec across groups, raising ValueError when encountering
     # heterogeneous layer configurations (e.g. hybrid attention/Mamba models,
     # pure linear state layers, or disaggregated PCP configurations with
-    # per-group block sizing). We patch it to catch ValueError and return an
-    # empty dict so initialization falls back cleanly to the TPU hybrid/PCP
-    # cache coordinator without crashing.
-    original_promote = getattr(kv_cache_utils, "_promote_local_kv_cache_specs", None)
-    if original_promote is not None and not getattr(
-        original_promote, "_tpu_hybrid_promote_patch", False
-    ):
+    # per-group block sizing). We patch it to catch ValueError and return the
+    # unmodified kv_cache_spec dict so initialization falls back cleanly to the
+    # TPU hybrid/PCP cache coordinator without crashing or logging a false
+    # promotion warning.
+    from vllm.v1.kv_cache_interface import KVCacheSpec
 
-        def patched_promote(specs):
+    original_promote = kv_cache_planning._promote_local_kv_cache_specs
+    if not getattr(original_promote, "_tpu_hybrid_promote_patch", False):
+
+        def patched_promote(
+            kv_cache_spec: dict[str, KVCacheSpec],
+        ) -> dict[str, KVCacheSpec]:
             try:
-                return original_promote(specs)
+                return original_promote(kv_cache_spec)
             except ValueError:
-                return {}
+                return kv_cache_spec
 
         patched_promote._tpu_hybrid_promote_patch = True
-        kv_cache_utils._promote_local_kv_cache_specs = patched_promote
-        for module_name in ("vllm.v1.engine.core", "vllm.v1.core.kv_cache_utils"):
-            mod = sys.modules.get(module_name)
-            if mod is not None and hasattr(mod, "_promote_local_kv_cache_specs"):
-                mod._promote_local_kv_cache_specs = patched_promote
+        kv_cache_planning._promote_local_kv_cache_specs = patched_promote
 
     if not getattr(EngineCoreProc, "_tpu_engine_core_patch_wrapper", False):
         EngineCoreProc._tpu_original_run_engine_core = EngineCoreProc.run_engine_core
@@ -1545,7 +1565,7 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
         self.pcp_world_size = init_args["pcp_world_size"]
         self.block_size = manager.block_size
         self.hash_block_size = hash_block_size
-        manager.use_eagle = 0 in self.eagle_group_ids
+        manager.use_eagle = 0 in self.drop_eagle_group_ids
         if not type(manager).supports_fine_grained_hash_lookup:
             raise ValueError(
                 f"{type(manager).__name__} does not support prefix hits finer "
@@ -1558,7 +1578,7 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
             )
         # EAGLE/MTP drops one hash unit (not a whole block) from each hit; it
         # must still cover the multi-module prefill lookahead.
-        if self.eagle_group_ids and hash_block_size < num_prefill_lookahead:
+        if self.drop_eagle_group_ids and hash_block_size < num_prefill_lookahead:
             raise ValueError(
                 f"prefix_match_unit={hash_block_size} must be >= "
                 f"num_speculative_tokens={num_prefill_lookahead}."
@@ -1581,7 +1601,7 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
             kv_cache_group_ids=[0],
             block_pool=self.block_pool,
             kv_cache_spec=self.kv_cache_spec,
-            drop_eagle_block=0 in self.eagle_group_ids,
+            drop_eagle_block=0 in self.drop_eagle_group_ids,
             alignment_tokens=self.hash_block_size,
             dcp_world_size=self.dcp_world_size,
             pcp_world_size=self.pcp_world_size,
@@ -1852,33 +1872,6 @@ def _patch_dflash_bypass_v2_runner_check() -> None:
     qwen3_dflash._resolve_layer_attention = patched_resolve
     qwen3_dflash._tpu_bypass_v2_runner_patch = True
     logger.info("Applied TPU patch: bypass DFlash V2 runner check on TPU.")
-
-
-def _patch_vllm_config_triton_tpu() -> None:
-    """Bypass V2 model runner Triton check on TPU.
-
-    The config forces use_v2_model_runner=True for hybrid DFlash drafters.
-    When it validates V2, it crashes on TPU because HAS_TRITON is False.
-    TPU uses TPUModelRunner instead, so we can safely bypass this.
-    """
-    from vllm.config.vllm import VllmConfig
-
-    if getattr(VllmConfig, "_tpu_triton_patch_applied", False):
-        return
-
-    original_validate = VllmConfig._validate_v2_model_runner
-
-    def patched_validate(self):
-        if (
-            getattr(self, "device_config", None)
-            and self.device_config.device_type == "tpu"
-        ):
-            return
-        return original_validate(self)
-
-    VllmConfig._validate_v2_model_runner = patched_validate
-    VllmConfig._tpu_triton_patch_applied = True
-    logger.info("Applied TPU patch: bypass V2 model runner Triton check.")
 
 
 def _patch_vllm_force_v1_runner_tpu() -> None:
