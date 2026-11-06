@@ -296,6 +296,12 @@ def _grouped_spec(batch, group, heads, sequence_rows):
     return group == 32 and heads == HEADS_PER_RANK and (batch, sequence_rows) in GROUPED_SPEC_SHAPES
 
 
+def one_sequence_of_eight(rows, sequence_rows) -> bool:
+    """A call of one sequence of 8 rows with no attention DP: Kimi-K3.1's B1x8 at DCP32, whose
+    kernels take their own forms of the select, the attention, the commit and the experts."""
+    return (rows, sequence_rows) == (8, 8) and _config().attention_dp == 1
+
+
 def query_wire_rows(heads, chunk):
     """Rows of a ``[rows, 128]`` BF16 query packet that holds a chunk's rows but its padding row, whole tiles."""
     return -(-heads * (chunk - 1) * (LANES // 128) // 16) * 16
@@ -303,7 +309,8 @@ def query_wire_rows(heads, chunk):
 
 def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
                        cache_dtype=jnp.bfloat16, sequence_rows=1, fp8_wire=False, force_chunks=False,
-                       chunk_rows=None, bf16_operands=False, query_wire_tiles=False):
+                       chunk_rows=None, bf16_operands=False, query_wire_tiles=False, query_relay=False,
+                       combine_columns=False):
     # KernelConfig.dcp_query_wire "fp8": send the receiver's identical FP8 operand and lossless FP32 scale
     # (``fp8_wire``: for any shape, e.g. the MLA DSpark draft's two heads). "bf16" (default): BF16 packets, the
     # receiver quantizing exactly as _pack_fp8_query would (``_store_query``).
@@ -332,14 +339,14 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
              else tpu.VMEM((ring, group, rows, LANES), query_dtype)),
             tpu.VMEM((group, rows, LANES), jnp.bfloat16),
             tpu.VMEM((ring, group, rows, LANES), jnp.bfloat16),
-            tpu.SemaphoreType.DMA((2, ring)),
+            tpu.SemaphoreType.DMA((2, 2 * ring if query_relay else ring)),
             tpu.SemaphoreType.DMA((2, ring)),
         )
     rows = packet_layout(batch, heads)[0] * batch
     return (
         tpu.VMEM((2, group, rows, LANES), query_dtype),
-        tpu.VMEM((group, rows, LANES), jnp.bfloat16),
-        tpu.VMEM((2, group, rows, LANES), jnp.bfloat16),
+        tpu.VMEM((group, *(combine_packet_shape(rows) if combine_columns else (rows, LANES))), jnp.bfloat16),
+        tpu.VMEM((2, group, *(combine_packet_shape(rows) if combine_columns else (rows, LANES))), jnp.bfloat16),
         tpu.SemaphoreType.DMA((2, 2, MAX_GROUPS)),
         tpu.SemaphoreType.DMA((2, 2, MAX_GROUPS)),
     )
@@ -380,7 +387,8 @@ def staged_folds(batch, heads=HEADS_PER_RANK, sequence_rows=1, cache_dtype=jnp.b
 
 def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, group=GROUP,
                    cache_dtype=jnp.bfloat16, page_tokens=PAGE_TOKENS, *, sequence_rows=1,
-                   force_chunks=False, chunk_rows=None, bf16_operands=False):
+                   force_chunks=False, chunk_rows=None, bf16_operands=False, native=False):
+    """``native``: pages staged as ``native_pages`` does, at a shape it does not list."""
     rows = packet_layout(batch, heads)[0] * batch
     tile = head_rows(batch, group, heads)
     packing = 4 // jnp.dtype(cache_dtype).itemsize
@@ -397,7 +405,7 @@ def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, grou
     else:
         span = span * PAGE_TOKENS // page_tokens
     span = max(1, span) * staged_folds(batch, heads, sequence_rows, cache_dtype)
-    pages = ((buffers, span * page_tokens, LANES) if native_pages(batch, heads, sequence_rows, cache_dtype)
+    pages = ((buffers, span * page_tokens, LANES) if native or native_pages(batch, heads, sequence_rows, cache_dtype)
              else (buffers, span * page_tokens // packing, packing, LANES))
     held = chunk_layout(batch, heads, chunk_rows=chunk_rows)[0] if chunked(batch, force_chunks) else batch  # rows whose attention state is live at once
     return (
@@ -417,6 +425,12 @@ def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, grou
         tpu.SMEM((batch if _lookup_rows(batch, heads) else 1,), jnp.int32),
         tpu.VMEM((held, tile, 1), jnp.float32),
     )
+
+
+def combine_packet_shape(rows):
+    """``DcpAttention.combine_columns``: a peer's packet, the 512 latent lanes as four columns of 128 lanes, then
+    the log-sum-exps' tile."""
+    return (LATENT // 128 * rows + 8, 128)
 
 
 def host_combine_scratch(batch, heads=HEADS_PER_RANK, *, index_keys, cache_dtype=jnp.bfloat16, sequence_rows=1) -> tuple:
@@ -875,6 +889,75 @@ class DcpAttention:
                 score, row = carry
                 self._fold_scores(score, self._pages((end - 1) % self.buffers), row - base)
 
+    def _attend_step_pairs(self, first, end, base):
+        """One sequence's cached verify rows, steps ``first .. end - 1``, two steps a loop iteration, so each
+        fold but the last overlaps the next group's QK; a remaining step on its own."""
+        def prepare(step):
+            row, local_step, _ = self._locate(step)
+            self._clean_step(step % self.buffers, row, local_step)
+
+            def holds(r):
+                page = self.position_ref[row + r] // self.page_tokens
+                local_page = page // self.group - local_step * self.span
+                return (page % self.group == self.owner) & (local_page >= 0) & (local_page < self.span)
+
+            @pl.when(holds(0) | holds(self.sequence_rows - 2))
+            def cache_rows():
+                @pl.loop(0, self.sequence_rows - 1)
+                def cache(r):
+                    self._cache_verify_row(step % self.buffers, local_step, row + r)
+
+        def score(step, first_row):
+            row, local_step, _ = self._locate(step)
+            offset = jax.lax.broadcasted_iota(jnp.int32, (1, self.span * self.page_tokens), 1)
+            page = (local_step * self.span + offset // self.page_tokens) * self.group + self.owner
+            token = page * self.page_tokens + offset % self.page_tokens
+            chosen = self.index.step_lanes(local_step * self.span * self.page_tokens)
+            visible = jnp.concatenate([jnp.broadcast_to(
+                (token < self.position_ref[row] + first_row + q)
+                & ((chosen[first_row + q:first_row + q + 1] != 0) | jnp.logical_not(self._sparse(row + first_row + q))),
+                (self.tile, token.shape[1])) for q in range(4)], axis=0)
+            return self._group_scores(self._pages(step % self.buffers), visible, row - base + first_row, 4)
+
+        def fold(step, first_row, value):
+            row, _, _ = self._locate(step)
+            self._group_fold(value, self._pages(step % self.buffers), row - base + first_row, 4)
+
+        @pl.loop(0, (end - first) // 2)
+        def two_steps(iteration):
+            step = first + 2 * iteration
+            self._wait_step(step)
+
+            @pl.when(step + self.buffers - 1 < self.total)
+            def prefetch_first():
+                self._start_step(step + self.buffers - 1)
+
+            self._wait_step(step + 1)
+            prepare(step)
+            prepare(step + 1)
+            first_group = score(step, 0)
+            second_group = score(step, 4)
+            fold(step, 0, first_group)
+            third_group = score(step + 1, 0)
+            fold(step, 4, second_group)
+            fourth_group = score(step + 1, 4)
+            fold(step + 1, 0, third_group)
+            fold(step + 1, 4, fourth_group)
+
+            @pl.when(step + self.buffers < self.total)
+            def prefetch_second():
+                self._start_step(step + self.buffers)
+
+        @pl.when((end - first) % 2 == 1)
+        def last_step():
+            step = end - 1
+            self._wait_step(step)
+            prepare(step)
+            first_group = score(step, 0)
+            second_group = score(step, 4)
+            fold(step, 0, first_group)
+            fold(step, 4, second_group)
+
     def _initial_maximum(self):
         # A sparse row's step may select none of its tokens: a finite start
         # keeps exp(score - maximum) at 0 there rather than NaN.
@@ -1067,10 +1150,34 @@ class DcpAttention:
             lses[held] = (lse_high, lse - lse_high)
             for peer in range(group):
                 heads_of_peer = slice(self.slots * peer, self.slots * (peer + 1))
-                ws.send[self._send_index(peer), target, :] = jnp.concatenate(
-                    (normalized[heads_of_peer], lse_lanes[heads_of_peer]), axis=1).astype(jnp.bfloat16)
+                if self.combine_columns:
+                    for column in range(LATENT // 128):
+                        ws.send[peer, pl.ds(column * self.slots * self.batch + self.slots * held, self.slots), :] = (
+                            normalized[heads_of_peer][:, column * 128:(column + 1) * 128].astype(jnp.bfloat16))
+                else:
+                    ws.send[self._send_index(peer), target, :] = jnp.concatenate(
+                        (normalized[heads_of_peer], lse_lanes[heads_of_peer]), axis=1).astype(jnp.bfloat16)
         if self.lse_in_padding:
             self._pack_lse_rows(lses, first, end)
+        if self.combine_columns:
+            self._pack_lse_after(lses, first, end)
+
+    def _pack_lse_after(self, lses, first, end):
+        """``combine_columns``: every row's log-sum-exps into one packet row after the columns,
+        packet row ``r`` at lane ``r`` (high) and ``64 + r`` (low)."""
+        ws, group, slots = self.ws, self.group, self.slots
+        head_rows = lses[first][0].shape[0]
+        slot_row = jax.lax.broadcasted_iota(jnp.int32, (head_rows, 128), 0)
+        lane = jax.lax.broadcasted_iota(jnp.int32, (head_rows, 128), 1)
+        index = jax.lax.broadcasted_iota(jnp.int32, (group, head_rows), 0)
+        owner = (jax.lax.broadcasted_iota(jnp.int32, (group, head_rows), 1) // slots == index).astype(jnp.bfloat16)
+        spread = jnp.zeros((head_rows, 128), jnp.float32)
+        for held in range(first, end):
+            at = slots * held + slot_row % slots
+            spread = jnp.where(lane == at, lses[held][0], jnp.where(lane == 64 + at, lses[held][1], spread))
+        vectors = jax.lax.dot_general(owner, spread.astype(jnp.bfloat16), (((1, ), (0, )), ((), ())),
+                                      preferred_element_type=jnp.float32)  # [group, 128]
+        ws.send[:, pl.ds(LATENT // 128 * slots * end, 1), :] = vectors[:, None, :].astype(jnp.bfloat16)
 
     def _pack_lse_rows(self, lses, first, end):
         """``lse_in_padding``: each whole sequence's log-sum-exps (rows but its
@@ -1102,10 +1209,16 @@ class DcpAttention:
 
     # Profiling: named scopes inside attend (``trace`` their prefix; None: none).
     trace: str | None = None
+    # The query all-gather crosses to each other chip once; the chip's other rank forwards it
+    # (chunked calls' scratch: query_relay).
+    query_relay: bool = False
     # Explicit-keys sequences whose last row is padding (the MLA DSpark
     # draft): partials carry their log-sum-exps in that row, and the combine
     # moves only the 512 latent lanes (a fifth fewer bytes).
     lse_in_padding: bool = False
+    # A call's packet to a peer holds the 512 latent lanes column by column, 128 lanes at a time, then
+    # one tile with the log-sum-exps (high parts at lane r, low parts at lane 64 + r): 13 tiles, not 15.
+    combine_columns: bool = False
 
     def _combine_lanes(self):
         return pl.ds(0, LATENT if self.lse_in_padding else LANES)
@@ -1195,15 +1308,39 @@ class DcpAttention:
                                            else ws.own_rows[...].astype(jnp.bfloat16))
         else:
             self.index.send_packet(ws.gathered.at[parity, member], ws.own_rows[...], 0, batch)
+        relayed = self.query_relay and len(groups) == 1 and "gather" not in self.skip
+        if relayed and (self.index is None or self.index.packet_fields):
+            raise ValueError("the relayed query all-gather forwards during the score and select on the fields' own all-gather")
         for g in range(len(groups)):
             for peer in range(0 if "gather" in self.skip else group):
-                @pl.when(peer != member)
+                # Relayed: to one rank of each other chip and the chip's other rank, which forwards it there.
+                direct = peer != member
+                if relayed:
+                    direct = direct & ((((peer ^ member) & 1) == 0) | (peer == member ^ 1))
+
+                @pl.when(direct)
                 def send_query(peer=peer, g=g):
                     tpu.make_async_remote_copy(
                         ws.gathered.at[parity, member, rows_of(g)], ws.gathered.at[parity, member, rows_of(g)],
                         ws.gather_semaphores.at[0, parity, g], ws.gather_semaphores.at[1, parity, g],
                         device_id=(base + peer, ), device_id_type=pl.DeviceIdType.MESH,
                     ).start()
+
+        def relay_queries():
+            """Every other chip's packets on this rank's side to the chip's other rank (the
+            second row group's semaphores: the shapes here have one group)."""
+            direct = ws.gathered.at[parity, pl.ds(0, group // 2), rows_of(0)]
+            tpu.make_async_copy(direct, direct, ws.gather_semaphores.at[1, parity, 0]).wait()
+            tpu.make_async_copy(direct, direct, ws.gather_semaphores.at[0, parity, 0]).wait()
+            for peer in range(group):
+                @pl.when((peer != member) & (((peer ^ member) & 1) == 0))
+                def relay(peer=peer):
+                    tpu.make_async_remote_copy(
+                        ws.gathered.at[parity, peer, rows_of(0)], ws.gathered.at[parity, peer, rows_of(0)],
+                        ws.gather_semaphores.at[0, parity, 1], ws.gather_semaphores.at[1, parity, 1],
+                        device_id=(base + (member ^ 1), ), device_id_type=pl.DeviceIdType.MESH,
+                    ).start()
+
         if between is not None:
             between()
         ws.maximum[...] = jnp.full(ws.maximum.shape, self._initial_maximum(), jnp.float32)
@@ -1215,8 +1352,13 @@ class DcpAttention:
             others = ws.gathered.at[parity, pl.ds(0, group - 1), rows_of(g)]
             if "gather" not in self.skip:
                 with self._scope("gather_wait"):
-                    tpu.make_async_copy(others, others, ws.gather_semaphores.at[0, parity, g]).wait()
-                    tpu.make_async_copy(others, others, ws.gather_semaphores.at[1, parity, g]).wait()
+                    if relayed:
+                        forwarded = ws.gathered.at[parity, pl.ds(0, group // 2 - 1), rows_of(0)]
+                        tpu.make_async_copy(forwarded, forwarded, ws.gather_semaphores.at[1, parity, 1]).wait()
+                        tpu.make_async_copy(forwarded, forwarded, ws.gather_semaphores.at[0, parity, 1]).wait()
+                    else:
+                        tpu.make_async_copy(others, others, ws.gather_semaphores.at[0, parity, g]).wait()
+                        tpu.make_async_copy(others, others, ws.gather_semaphores.at[1, parity, g]).wait()
             if self.index is not None and self.index.packet_fields:
                 self.index.take_fields(ws.gathered.at[parity], first, end - first)
 
@@ -1240,6 +1382,9 @@ class DcpAttention:
             if self.heads != HEADS_PER_RANK:
                 self._attend_pipeline(self.starts[first], self.starts[first] if "attend" in self.skip
                                       else self.starts[end], 0)
+            elif self.index is not None and one_sequence_of_eight(self.batch, self.sequence_rows):
+                self._attend_step_pairs(self.starts[first], self.starts[first] if "attend" in self.skip
+                                        else self.starts[end], 0)
             else:
                 @pl.loop(self.starts[first], self.starts[first] if "attend" in self.skip else self.starts[end])
                 def attend(step):
@@ -1247,7 +1392,15 @@ class DcpAttention:
 
             # 3. Normalize and send each owner its heads' rows.
             self._pack_partials(first, end)
-            for peer in range(0 if "combine" in self.skip else group):
+            if self.combine_columns and "combine" not in self.skip:
+                for offset in range(1, group):
+                    peer = member ^ offset
+                    tpu.make_async_remote_copy(
+                        ws.send.at[peer], ws.receive.at[parity, member],
+                        ws.combine_semaphores.at[0, parity, g], ws.combine_semaphores.at[1, parity, g],
+                        device_id=(base + peer, ), device_id_type=pl.DeviceIdType.MESH,
+                    ).start()
+            for peer in range(0 if "combine" in self.skip or self.combine_columns else group):
                 @pl.when(peer != member)
                 def send_partial(peer=peer, g=g):
                     tpu.make_async_remote_copy(
@@ -1256,12 +1409,15 @@ class DcpAttention:
                         ws.combine_semaphores.at[0, parity, g], ws.combine_semaphores.at[1, parity, g],
                         device_id=(base + peer, ), device_id_type=pl.DeviceIdType.MESH,
                     ).start()
-            ws.receive[parity, member, rows_of(g)] = ws.send[member, rows_of(g)]
+            if self.combine_columns:
+                ws.receive[parity, member] = ws.send[member]
+            else:
+                ws.receive[parity, member, rows_of(g)] = ws.send[member, rows_of(g)]
 
         if self.index is not None and not self.index.packet_fields:
             # Kimi-K3.1 with the fields on their own all-gather: the score and the select overlap the query all-gather.
             self.index.receive_fields()
-            self.index.score_and_select()
+            self.index.score_and_select(relay_queries if relayed else None)
         if self.index is None or not self.index.packet_fields:
             for g in range(len(groups)):
                 receive(g)
@@ -1281,7 +1437,8 @@ class DcpAttention:
                     attend_and_send(g)
         with self._scope("combine_wait"):
             for g in range(len(groups)):
-                others = ws.receive.at[parity, pl.ds(0, group - 1), rows_of(g), self._combine_lanes()]
+                others = (ws.receive.at[parity, pl.ds(0, group - 1)] if self.combine_columns
+                          else ws.receive.at[parity, pl.ds(0, group - 1), rows_of(g), self._combine_lanes()])
                 if "combine" not in self.skip:
                     tpu.make_async_copy(others, others, ws.combine_semaphores.at[0, parity, g]).wait()
                     tpu.make_async_copy(others, others, ws.combine_semaphores.at[1, parity, g]).wait()
@@ -1289,8 +1446,20 @@ class DcpAttention:
         merge_scope.__enter__()
 
         # 4. Log-sum-exp merge of the G partials and the new token.
-        partials = ws.receive[parity].astype(jnp.float32)  # [G, rows, 640]
-        lse = partials[:, :, LATENT:LATENT + 1] + partials[:, :, LATENT + 1:LATENT + 2]
+        if self.combine_columns:
+            rows = self.slots * batch
+            packet = ws.receive[parity]  # [G, 4 rows + 8, 128]
+            partials = jnp.concatenate(
+                [packet[:, column * rows:(column + 1) * rows].astype(jnp.float32) for column in range(LATENT // 128)],
+                axis=2)  # [G, rows, 512]
+            vector = packet[:, LATENT // 128 * rows].astype(jnp.float32)  # [G, 128]
+            vector = vector + tpu.roll(vector, 64, 1)
+            packet_row = jax.lax.broadcasted_iota(jnp.int32, (group, rows, 128), 1)
+            packet_lane = jax.lax.broadcasted_iota(jnp.int32, (group, rows, 128), 2)
+            lse = jnp.sum(jnp.where(packet_lane == packet_row, vector[:, None, :], 0.0), axis=2, keepdims=True)
+        else:
+            partials = ws.receive[parity].astype(jnp.float32)  # [G, rows, 640]
+            lse = partials[:, :, LATENT:LATENT + 1] + partials[:, :, LATENT + 1:LATENT + 2]
         if keys is not None:
             assert key_valid is not None
             sequences = batch // self.sequence_rows
@@ -1597,7 +1766,11 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         else:
             self.index.send_packet(ws.gathered.at[slot, member], own, chunk * c, chunk)
         for peer in range(0 if "gather" in self.skip else group):
-            @pl.when(peer != member)
+            direct = peer != member
+            if self.query_relay:
+                direct = direct & ((((peer ^ member) & 1) == 0) | (peer == member ^ 1))
+
+            @pl.when(direct)
             def send(peer=peer):
                 tpu.make_async_remote_copy(
                     ws.gathered.at[slot, member], ws.gathered.at[slot, member],
@@ -1609,6 +1782,24 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         if "gather" in self.skip:
             return
         slot = ring(c)
+        if self.query_relay:
+            # Every other chip's packets on this rank's side to the chip's other rank, then theirs here.
+            second = slot + ring_slots
+            direct = ws.gathered.at[slot, pl.ds(0, group // 2)]
+            tpu.make_async_copy(direct, direct, ws.gather_semaphores.at[1, slot]).wait()
+            tpu.make_async_copy(direct, direct, ws.gather_semaphores.at[0, slot]).wait()
+            for peer in range(group):
+                @pl.when((peer != member) & (((peer ^ member) & 1) == 0))
+                def relay(peer=peer):
+                    tpu.make_async_remote_copy(
+                        ws.gathered.at[slot, peer], ws.gathered.at[slot, peer],
+                        ws.gather_semaphores.at[0, second], ws.gather_semaphores.at[1, second],
+                        device_id=(base + (member ^ 1), ), device_id_type=pl.DeviceIdType.MESH,
+                    ).start()
+            forwarded = ws.gathered.at[slot, pl.ds(0, group // 2 - 1)]
+            tpu.make_async_copy(forwarded, forwarded, ws.gather_semaphores.at[1, second]).wait()
+            tpu.make_async_copy(forwarded, forwarded, ws.gather_semaphores.at[0, second]).wait()
+            return
         others = ws.gathered.at[slot, pl.ds(0, group - 1)]
         tpu.make_async_copy(others, others, ws.gather_semaphores.at[0, slot]).wait()
         tpu.make_async_copy(others, others, ws.gather_semaphores.at[1, slot]).wait()

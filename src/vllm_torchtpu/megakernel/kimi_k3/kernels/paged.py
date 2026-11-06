@@ -53,7 +53,7 @@ def latent_rows_from_handoff(new_keys):
     return jnp.concatenate((new_keys[:, :, 0], new_keys[:, :, 1], new_keys[:, :, 2, :128]), axis=-1)
 
 
-def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, index_keys=None):
+def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, index_keys=None, tile_passes=False):
     """Alias all unified pools in one non-communicating cache commit.
 
     Overlap the layers' native-tile reads. Retire all writes before
@@ -125,7 +125,114 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                     key_copy(layer, False).wait()
                     scale_copy(layer, False).wait()
 
-        @pl.loop(0, batch)
+        def commit_tile_pass(anchor):
+            """Every owned row in row ``anchor``'s tile, together: the same bytes as a row at a
+            time (the rows' tokens differ), with one read and one write of each tile."""
+            position, block = meta[0, anchor], meta[1, anchor]
+            tile = position // tile_tokens
+            taken = [(meta[2, r] != 0) & (meta[1, r] == block) & (meta[0, r] // tile_tokens == tile) for r in range(batch)]
+            first = pl.multiple_of((position % page_tokens // tile_tokens) * 8, 8)
+            token = (packing * jax.lax.broadcasted_iota(jnp.int32, (8, packing, 640), 0)
+                     + jax.lax.broadcasted_iota(jnp.int32, (8, packing, 640), 1))
+            for layer, index in enumerate(pool_map):
+                size = outputs[index].shape[0]
+                target = jnp.where(block < 0, block + size, block)
+
+                @pl.when((target >= 0) & (target < size))
+                def read(index=index, layer=layer, target=target):
+                    tpu.make_async_copy(outputs[index].at[target, pl.ds(first, 8)],
+                                        tiles.at[layer], semaphores.at[layer]).start()
+            for layer, index in enumerate(pool_map):
+                size = outputs[index].shape[0]
+                target = jnp.where(block < 0, block + size, block)
+
+                @pl.when((target >= 0) & (target < size))
+                def update(index=index, layer=layer, target=target):
+                    tpu.make_async_copy(outputs[index].at[target, pl.ds(first, 8)],
+                                        tiles.at[layer], semaphores.at[layer]).wait()
+                    tile_value = tiles[layer]
+                    for r in range(batch):
+                        tile_value = jnp.where((token == meta[0, r] % tile_tokens) & taken[r],
+                                               values[r, layer][None, None, :], tile_value)
+                    tiles[layer] = tile_value
+                    tpu.make_async_copy(tiles.at[layer], outputs[index].at[target, pl.ds(first, 8)],
+                                        semaphores.at[layer]).start()
+            for layer, index in enumerate(pool_map):
+                size = outputs[index].shape[0]
+                target = jnp.where(block < 0, block + size, block)
+
+                @pl.when((target >= 0) & (target < size))
+                def retire(index=index, layer=layer, target=target):
+                    tpu.make_async_copy(tiles.at[layer], outputs[index].at[target, pl.ds(first, 8)],
+                                        semaphores.at[layer]).wait()
+
+        def commit_index_pass(anchor):
+            """Every owned row in row ``anchor``'s key tile and page, together."""
+            position, block = meta[0, anchor], meta[1, anchor]
+            size = cache.shape[0]
+            target = jnp.where(block < 0, block + size, block)
+            slot = position % page_tokens
+            first = pl.multiple_of(slot // scale_rows * scale_rows, scale_rows)
+            tile = position // scale_rows
+            taken = [(meta[2, r] != 0) & (meta[1, r] == block) & (meta[0, r] // scale_rows == tile) for r in range(batch)]
+
+            def key_copy(layer, reading):
+                tile_ref, rows_ = key_tiles.at[layer], cache.at[target, layer, pl.ds(first, scale_rows)]
+                return tpu.make_async_copy(*((rows_, tile_ref) if reading else (tile_ref, rows_)),
+                                           index_semaphores.at[0, layer])
+
+            def scale_copy(layer, reading):
+                tile_ref, rows_ = scale_tiles.at[layer], cache.at[target, layer, pl.ds(page_tokens, scale_rows)]
+                return tpu.make_async_copy(*((rows_, tile_ref) if reading else (tile_ref, rows_)),
+                                           index_semaphores.at[1, layer])
+
+            @pl.when((target >= 0) & (target < size))
+            def commit():
+                for layer in range(layers):
+                    key_copy(layer, True).start()
+                    scale_copy(layer, True).start()
+                shape = (scale_rows, 128)
+                tile_row = jax.lax.broadcasted_iota(jnp.int32, shape, 0)
+                lane = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+                for layer in range(layers):
+                    key_copy(layer, True).wait()
+                    scale_copy(layer, True).wait()
+                    key_value = key_tiles[layer].astype(jnp.int32)
+                    scale_value = scale_tiles[layer].astype(jnp.int32)
+                    for r in range(batch):
+                        at = meta[0, r] % page_tokens
+                        key_value = jnp.where((tile_row == at % scale_rows) & taken[r],
+                                              keys[pl.ds(r, 1), layer, :], key_value)
+                        scale_value = jnp.where((tile_row == at // 128) & (lane == at % 128) & taken[r],
+                                                meta[3 + layer, r], scale_value)
+                    key_tiles[layer] = key_value.astype(jnp.uint8)
+                    scale_tiles[layer] = scale_value.astype(jnp.uint8)
+                    key_copy(layer, False).start()
+                    scale_copy(layer, False).start()
+                for layer in range(layers):
+                    key_copy(layer, False).wait()
+                    scale_copy(layer, False).wait()
+
+        consecutive = jnp.bool_(True)
+        if tile_passes:
+            # Eight consecutive tokens: at most two tiles of latents and two pieces of the index cache.
+            last = batch - 1
+            for r in range(last):
+                consecutive = consecutive & (meta[0, r + 1] == meta[0, r] + 1)
+
+            @pl.when(consecutive)
+            def passes():
+                pl.when(meta[2, 0] != 0)(lambda: commit_tile_pass(0))
+                second = (meta[2, last] != 0) & ((meta[1, last] != meta[1, 0]) | (meta[2, 0] == 0)
+                                                 | (meta[0, last] // tile_tokens != meta[0, 0] // tile_tokens))
+                pl.when(second)(lambda: commit_tile_pass(last))
+                if index_keys is not None:
+                    pl.when(meta[2, 0] != 0)(lambda: commit_index_pass(0))
+                    second_index = (meta[2, last] != 0) & ((meta[1, last] != meta[1, 0]) | (meta[2, 0] == 0)
+                                                           | (meta[0, last] // scale_rows != meta[0, 0] // scale_rows))
+                    pl.when(second_index)(lambda: commit_index_pass(last))
+
+        @pl.loop(0, jnp.where(consecutive, 0, batch) if tile_passes else batch)
         def commit_row(row):
             @pl.when(meta[2, row] != 0)
             def owned_row():
@@ -203,7 +310,7 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
 
 
 def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=mla_dcp.GROUP,
-                       owner_table=None, global_pages=None, index_keys=None):
+                       owner_table=None, global_pages=None, index_keys=None, tile_passes=False):
     """Write each row's new latent into vLLM's unified pools on the rank that
     owns its position (XLA level, inside ``shard_map`` over ``tp``): MLA layer
     ``m``'s row at position ``p`` lands in ``pools[pool_map[m]]`` at token
@@ -233,7 +340,7 @@ def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=
             and all(0 <= index < len(pools) for index in pool_map)
             and all(pool.shape[0] > 0 and pool.shape[1:] == (128, packing, 640)
                     and pool.dtype == pools[0].dtype for pool in pools)):
-        return _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, index_keys)
+        return _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, index_keys, tile_passes)
     pairs = positions[:rows.shape[0]] % page_tokens // packing
     halves = positions[:rows.shape[0]] % packing
     # One scatter per pool for all rows; rows this rank does not own point
@@ -403,7 +510,8 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
             key_bytes, exponents = key_bytes[: group_rows.shape[0]], exponents[: group_rows.shape[0]]
         pool, index_cache = commit_latent_rows(pools, latents, block_tables, positions, dcp_pool_map,
                                                owner_table=dcp_owner_table,
-                                               index_keys=(index_cache, key_bytes, exponents))
+                                               index_keys=(index_cache, key_bytes, exponents),
+                                               tile_passes=mla_dcp.one_sequence_of_eight(batch_size, decode_options.get("sequence_rows", 1)))
         tail = (pool, index_cache, *index_debug)
     else:
         pool = commit_latent_rows(pools, latents, block_tables, positions,

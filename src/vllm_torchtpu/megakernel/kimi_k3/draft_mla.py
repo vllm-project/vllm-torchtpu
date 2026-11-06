@@ -38,6 +38,7 @@ the target's LM head and embedding are the decoder's own.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import time
 from pathlib import Path
 from typing import Any
@@ -368,12 +369,13 @@ class MlaDsparkDraft:
     def _operands(self) -> tuple[torch.Tensor, ...]:
         return tuple(self.weights[n] for n in self.names)
 
-    def _commit(self, pools, latents, tables, positions):
+    def _commit(self, pools, latents, tables, positions, *, requests):
         """Commit ``latents`` ``[layers, T, 640]`` (T rows at ``positions``,
         ``tables`` ``[T, pages]``) to the draft pools on their owners. Under
         attention DP the rows are group-major and each group commits only its
         own: its ranks' pool rows hold other requests' pages for the other
-        groups' block ids."""
+        groups' block ids. ``requests``: the call's; the commit passes over a tile take
+        one request's consecutive tokens."""
         dp = self.attention_dp
         if dp > 1:
             import jax
@@ -384,12 +386,20 @@ class MlaDsparkDraft:
             tables = jax.lax.dynamic_slice_in_dim(tables, group * size, size)
             positions = jax.lax.dynamic_slice_in_dim(positions, group * size, size)
         rows = latents.transpose(1, 0, 2)
+        from vllm_torchtpu.megakernel.kimi_k3 import decode_ops as _decode_ops
+
         return self.paged.commit_latent_rows(
             pools,
             rows,
             tables,
             positions,
             tuple(range(self.config.layers)),
+            tile_passes=(
+                dp == 1
+                and _decode_ops._INDEXER_MODEL
+                and requests == 1
+                and rows.shape[0] == 8
+            ),
             owner_table=self.owner_table,
         )
 
@@ -424,7 +434,11 @@ class MlaDsparkDraft:
             )
             positions = base + jnp.arange(rows, dtype=jnp.int32)
             pools = self._commit(
-                pools, latents, jnp.broadcast_to(table[None], (rows, pages)), positions
+                pools,
+                latents,
+                jnp.broadcast_to(table[None], (rows, pages)),
+                positions,
+                requests=1,
             )
             accepted, bonus = vector[0, dspark.OUT_COUNT], vector[0, dspark.OUT_BONUS]
             row = jnp.arange(rows, dtype=jnp.int32)
@@ -513,7 +527,15 @@ class MlaDsparkDraft:
             attention_dp=dp,
         )
         body = _batched_fn(
-            self.dspark, fused, self._commit, control, names, layers, index, verified, k
+            self.dspark,
+            fused,
+            functools.partial(self._commit, requests=R),
+            control,
+            names,
+            layers,
+            index,
+            verified,
+            k,
         )
         in_specs = (
             (P(AXIS),) * (count + layers) + (P(),) * R + (P(), P(AXIS), P(), P(), P())

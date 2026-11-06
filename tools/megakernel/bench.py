@@ -70,6 +70,12 @@ def add_arguments(parser, profile: bool = False) -> None:
         help="compiled batch sizes (default: the cases' own); a smaller batch "
         "runs padded in the next larger one",
     )
+    decode.add_argument(
+        "--pool-blocks",
+        type=int,
+        default=0,
+        help="KV pool blocks (default: from the table width)",
+    )
     decode.add_argument("--steps", type=int, default=40)
     decode.add_argument("--repeats", type=int, default=3)
     decode.add_argument("--temperature", type=float, default=0.0)
@@ -290,7 +296,7 @@ def run_decode(args, records: harness.Records) -> None:
         )
     # --ingest-cache: three KDA state blocks a row (one per KDA group) after the
     # MLA pages, where each row's state is exported and imported.
-    blocks = mla_blocks + (3 * rows if args.ingest_cache else 0)
+    blocks = (args.pool_blocks or mla_blocks) + (3 * rows if args.ingest_cache else 0)
     sizes = (
         tuple(int(b) for b in args.compiled.split(","))
         if args.compiled

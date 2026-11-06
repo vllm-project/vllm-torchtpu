@@ -466,6 +466,7 @@ def _quantized_expert_dot(
     output_size,
     *,
     block_major=False,
+    dot_pieces=False,
     dot_tile=None,
     active=None,
 ):
@@ -565,18 +566,34 @@ def _quantized_expert_dot(
                 total = total + scaled[block : block + 1]
             accumulator[...] += total
         elif split_small_contraction:
-            left = jnp.where(
-                scale_block_mask[:, None, :],
-                activation[None, :, :],
-                jnp.bfloat16(0),
-            )
-            partial = jax.lax.dot_general(
-                left,
-                values,
-                (((2,), (0,)), ((), ())),
-                preferred_element_type=jnp.float32,
-            )
-            result = jnp.sum(partial * scale[:, None, :], axis=0)
+            if dot_pieces:
+                # Each 128-lane piece its own matrix product: a block's rows are zero on the other. The partials
+                # add in the major-axis sum's order as they are produced.
+                piece_mask = jnp.arange(4)[:, None, None] == jnp.arange(128)[None, None, :] // 32
+                result = None
+                for piece in range(2):
+                    partial = jax.lax.dot_general(
+                        jnp.where(piece_mask, activation[None, :, piece * 128:(piece + 1) * 128], jnp.bfloat16(0)),
+                        values[piece * 128:(piece + 1) * 128],
+                        (((2,), (0,)), ((), ())),
+                        preferred_element_type=jnp.float32,
+                    )
+                    for block in range(4):
+                        term = partial[block] * scale[4 * piece + block : 4 * piece + block + 1]
+                        result = term if result is None else result + term
+            else:
+                left = jnp.where(
+                    scale_block_mask[:, None, :],
+                    activation[None, :, :],
+                    jnp.bfloat16(0),
+                )
+                partial = jax.lax.dot_general(
+                    left,
+                    values,
+                    (((2,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                result = jnp.sum(partial * scale[:, None, :], axis=0)
             accumulator[...] += (
                 result if active is None
                 else jnp.pad(result, ((0, accumulator.shape[0] - active), (0, 0)))
@@ -611,6 +628,38 @@ def _quantized_expert_dot(
             )
 
 
+def _pair_pieces_sum(activation, values, scale):
+    """FP32 sum of one 512 or 256-wide tile's scale blocks at 8 rows.
+
+    A partial vector's sublanes hold the rows, so the sum adds whole vectors, pairing the same
+    blocks as the sum over sublanes, so both forms round identically. Each matrix product takes
+    the 128 lanes of the blocks whose sums come first, its row tiles holding the two blocks of
+    a sum: a block's rows are zero on the others, and the partials add as they are produced.
+    """
+    major = jnp.arange(2)[:, None, None]
+    minor = (jnp.arange(16)[None, :, None] // 8) * 2
+    lane_block = jnp.arange(128)[None, None, :] // 32
+    pieces = ((0, 4), (2, 6), (1, 5), (3, 7)) if activation.shape[1] == 512 else ((0, 2), (1, 3))
+    sums = []
+    for first, second in pieces:
+        lanes = jnp.concatenate(
+            (activation[:, 64 * first:64 * first + 64], activation[:, 64 * second:64 * second + 64]), axis=1)
+        piece_values = jnp.concatenate(
+            (values[64 * first:64 * first + 64], values[64 * second:64 * second + 64]), axis=0)
+        left = jnp.where(major + minor == lane_block, jnp.tile(lanes, (2, 1))[None], jnp.bfloat16(0))
+        partial = jax.lax.dot_general(
+            left, piece_values, (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32,
+        )
+        sums.append([
+            partial[half, :8] * jnp.repeat(scale[2 * first + half : 2 * first + half + 1], 8, axis=0)
+            + partial[half, 8:] * jnp.repeat(scale[2 * second + half : 2 * second + half + 1], 8, axis=0)
+            for half in range(2)
+        ])
+    while len(sums) > 1:
+        sums = [[sums[index][half] + sums[index + 1][half] for half in range(2)] for index in range(0, len(sums), 2)]
+    return sums[0][0] + sums[0][1]
+
+
 def _paired_expert_gate_up(
     source,
     gate_up_vmem,
@@ -622,6 +671,7 @@ def _paired_expert_gate_up(
     *,
     second_source=None,
     active_capacity=None,
+    pair_pieces=False,
 ):
     """Run two resident expert gate/up projections.
 
@@ -679,20 +729,29 @@ def _paired_expert_gate_up(
             active = rows if active_capacity is None else active_capacity
             columns = values.shape[1] // 2
             for half in range(2):
-                partial = jax.lax.dot_general(
-                    left[half * rows:half * rows + active],
-                    values[:, half * columns:(half + 1) * columns],
-                    (((2,), (0,)), ((), ())),
-                    preferred_element_type=jnp.float32,
-                )
-                result = jnp.sum(
-                    partial * scale[None, :, half * columns:(half + 1) * columns], axis=1
-                )
+                if pair_pieces and active == 8 and size in (256, 512):
+                    result = _pair_pieces_sum(
+                        activation[half * rows:half * rows + active],
+                        values[:, half * columns:(half + 1) * columns],
+                        scale[:, half * columns:(half + 1) * columns],
+                    )
+                else:
+                    partial = jax.lax.dot_general(
+                        left[half * rows:half * rows + active],
+                        values[:, half * columns:(half + 1) * columns],
+                        (((2,), (0,)), ((), ())),
+                        preferred_element_type=jnp.float32,
+                    )
+                    result = jnp.sum(
+                        partial * scale[None, :, half * columns:(half + 1) * columns], axis=1
+                    )
                 accumulator[
                     half * rows:(half + 1) * rows,
                     half * columns:(half + 1) * columns,
                 ] += (result if active_capacity is None else
                       jnp.pad(result, ((0, rows - active), (0, 0))))
+        elif pair_pieces and source.shape[0] == 8 and size in (256, 512):
+            accumulator[...] += _pair_pieces_sum(activation, values, scale)
         else:
             partial = jax.lax.dot_general(
                 left,
@@ -708,7 +767,8 @@ def _paired_expert_gate_up(
         tile(start, min(tile_size, contraction_size - start))
 
 
-def _paired_order_expert_gate_up(source, packed, scales, accumulator, contraction_size, tile_size, active=None):
+def _paired_order_expert_gate_up(source, packed, scales, accumulator, contraction_size, tile_size, active=None,
+                                 pair_pieces=False):
     """Project one expert in the paired gate/up's FP32 accumulation order.
 
     Pair membership changes when null routes disappear. Tail and overflow
@@ -723,11 +783,14 @@ def _paired_order_expert_gate_up(source, packed, scales, accumulator, contractio
         exponents = scales[pl.ds(start // 32, size // 32), :].astype(jnp.uint32)
         scale = jax.lax.bitcast_convert_type(exponents << 23, jnp.float32)
         activation = source[:, pl.ds(start, size)].astype(jnp.bfloat16)
-        mask = jnp.arange(size // 32)[:, None] == jnp.arange(size)[None, :] // 32
-        left = jnp.where(mask[None], activation[:, None, :], jnp.bfloat16(0))
-        partial = jax.lax.dot_general(left if active is None else left[:active], values, (((2,), (0,)), ((), ())),
-                                      preferred_element_type=jnp.float32)
-        result = jnp.sum(partial * scale[None], axis=1)
+        if pair_pieces and (activation.shape[0] if active is None else active) == 8 and size in (256, 512):
+            result = _pair_pieces_sum(activation if active is None else activation[:active], values, scale)
+        else:
+            mask = jnp.arange(size // 32)[:, None] == jnp.arange(size)[None, :] // 32
+            left = jnp.where(mask[None], activation[:, None, :], jnp.bfloat16(0))
+            partial = jax.lax.dot_general(left if active is None else left[:active], values, (((2,), (0,)), ((), ())),
+                                          preferred_element_type=jnp.float32)
+            result = jnp.sum(partial * scale[None], axis=1)
         accumulator[...] += (result if active is None
                              else jnp.pad(result, ((0, accumulator.shape[0] - active), (0, 0))))
 
@@ -772,6 +835,7 @@ def _run_routed_expert_stream(
     group_pending_routes,
     progress=None,
     expert_order_once=False,
+    one_sequence=False,
 ):
     """Execute the next route shared by any ready batch rows.
 
@@ -806,11 +870,12 @@ def _run_routed_expert_stream(
             # as other rows enter or leave. Match the paired gate's scale
             # reduction tree, including its final partial tile.
             return _paired_order_expert_gate_up(
-                source, packed, scales, accumulator, contraction_size, MXFP4_PAIR_TILE
+                source, packed, scales, accumulator, contraction_size, MXFP4_PAIR_TILE,
+                pair_pieces=one_sequence,
             )
         return _quantized_expert_dot(
             source, packed, scales, accumulator, contraction_size, output_size,
-            dot_tile=dot_tile, **options,
+            dot_tile=dot_tile, dot_pieces=one_sequence, **options,
         )
     if PHASE_SCOPES:
         # Profiling: time spent waiting for expert weights (e_wait).
@@ -916,6 +981,7 @@ def _run_routed_expert_stream(
         compact_row,
         column,
         slot,
+        known_index=None,
     ):
         """Finish one expert whose route is active for exactly one batch row."""
         gate_up = gate_up_accumulator[
@@ -956,7 +1022,7 @@ def _run_routed_expert_stream(
             .astype(jnp.bfloat16)
             .astype(jnp.float32)
         )
-        row = jnp.sum(jnp.where(active_rows, jnp.arange(batch_size), 0))
+        row = jnp.sum(jnp.where(active_rows, jnp.arange(batch_size), 0)) if known_index is None else known_index
         probability = jnp.sum(
             jnp.where(active_rows, route_probabilities, jnp.float32(0))
         )
@@ -971,7 +1037,7 @@ def _run_routed_expert_stream(
         first_single_source = first_compact_source_vmem
         second_single_source = second_compact_source_vmem
 
-    def stage_singleton_source(active_rows, destination):
+    def stage_singleton_source(active_rows, destination, known_index=None):
         if singleton_block and batch_size % 16 == 0:
             active_index = jnp.sum(jnp.where(active_rows, jnp.arange(batch_size), 0))
             block = source[
@@ -982,7 +1048,8 @@ def _run_routed_expert_stream(
                 jnp.where(within, block, 0.0), axis=0, keepdims=True
             ).astype(destination.dtype)
             return
-        active_index = jnp.sum(jnp.where(active_rows, jnp.arange(batch_size), 0))
+        active_index = (jnp.sum(jnp.where(active_rows, jnp.arange(batch_size), 0))
+                        if known_index is None else known_index)
         for row in range(batch_size):
             @pl.when(active_index == row)
             def copy_indexed_row(row=row):
@@ -1250,7 +1317,7 @@ def _run_routed_expert_stream(
                     expert_gate_up_vmem.at[slot],
                     expert_gate_up_scale_vmem.at[slot],
                     gate_up_accumulator.at[:compact_capacity, : 2 * expert_width],
-                    expert_input_size, MXFP4_PAIR_TILE,
+                    expert_input_size, MXFP4_PAIR_TILE, pair_pieces=one_sequence,
                 )
             else:
                 expert_dot(
@@ -1365,6 +1432,7 @@ def _run_routed_expert_stream(
                 first_slot,
                 second_slot,
                 expert_input_size,
+                pair_pieces=one_sequence,
             )
             finish_shared_expert(first, first_slot, 0)
             finish_shared_expert(
@@ -1390,14 +1458,26 @@ def _run_routed_expert_stream(
         # Each iteration serves every pending route of its two experts, so the
         # loop needs one iteration per two distinct experts, not per two
         # routes (local expert ids are < 128).
-        used = jnp.zeros((1, 128), jnp.bool_)
-        for route_slot in range(selected_expert_count):
-            used |= jnp.any(
-                valid_routes[:, route_slot : route_slot + 1]
-                & (selected_experts[:, route_slot : route_slot + 1] == jnp.arange(128)[None, :]),
-                axis=0,
-                keepdims=True,
-            )
+        if one_sequence:
+            # Each expert's rows as bits: an iteration reads them as one scalar.
+            expert_row_bits = jnp.zeros((1, 128), jnp.int32)
+            row_bit = jax.lax.broadcasted_iota(jnp.int32, (batch_size, 128), 0)
+            for route_slot in range(selected_expert_count):
+                route_match = (
+                    valid_routes[:, route_slot : route_slot + 1]
+                    & (selected_experts[:, route_slot : route_slot + 1] == jnp.arange(128)[None, :])
+                )
+                expert_row_bits |= jnp.sum(jnp.where(route_match, jnp.left_shift(1, row_bit), 0), axis=0, keepdims=True)
+            used = expert_row_bits != 0
+        else:
+            used = jnp.zeros((1, 128), jnp.bool_)
+            for route_slot in range(selected_expert_count):
+                used |= jnp.any(
+                    valid_routes[:, route_slot : route_slot + 1]
+                    & (selected_experts[:, route_slot : route_slot + 1] == jnp.arange(128)[None, :]),
+                    axis=0,
+                    keepdims=True,
+                )
         pair_count = (jnp.sum(used.astype(jnp.int32)) + 1) // 2
     else:
         # Rows advance through their own route order, so one expert can be
@@ -1422,6 +1502,23 @@ def _run_routed_expert_stream(
         if order_once:
             expert_lanes = jnp.arange(128)[None, :]
 
+        def next_used_scalar(words):
+            """The lowest expert in the bit ``words`` (four scalars, 32 experts each), and the rest."""
+            w0, w1, w2, w3 = words
+            at_first = w0 != 0
+            at_second = jnp.logical_not(at_first) & (w1 != 0)
+            at_third = jnp.logical_not(at_first | at_second) & (w2 != 0)
+            word = jnp.where(at_first, w0, jnp.where(at_second, w1, jnp.where(at_third, w2, w3)))
+            base = jnp.where(at_first, 0, jnp.where(at_second, 32, jnp.where(at_third, 64, 96)))
+            low = word & -word
+            has_lowest = word != 0
+            lowest = jnp.where(has_lowest, base + 31 - jax.lax.clz(low), 0)
+            w0 = jnp.where(at_first, w0 ^ low, w0)
+            w1 = jnp.where(at_second, w1 ^ low, w1)
+            w2 = jnp.where(at_third, w2 ^ low, w2)
+            w3 = jnp.where(at_first | at_second | at_third, w3, w3 ^ low)
+            return lowest, has_lowest.astype(jnp.int32), (w0, w1, w2, w3)
+
         def next_used(remaining):
             """The lowest expert in ``remaining`` [1, 128], and the rest."""
             lowest = jnp.min(jnp.where(remaining != 0, expert_lanes.astype(jnp.float32), jnp.inf))
@@ -1436,7 +1533,16 @@ def _run_routed_expert_stream(
             mask = valid_routes & (selected_experts == expert) & has_expert
             return jnp.any(mask, axis=1), mask
 
-        if order_once:
+        if order_once and one_sequence:
+            next_used = next_used_scalar
+            # pyrefly: ignore[unbound-name]
+            lane_word = expert_lanes // 32
+            lane_bit = jnp.left_shift(1, expert_lanes % 32)
+            used_words = tuple(
+                jnp.sum(jnp.where(used & (lane_word == k), lane_bit, 0)) for k in range(4))
+            first_used, has_first_used, remaining_used = next_used(used_words)
+            second_used, has_second_used, remaining_used = next_used(remaining_used)
+        elif order_once:
             first_used, has_first_used, remaining_used = next_used(used.astype(jnp.int32))
             second_used, has_second_used, remaining_used = next_used(remaining_used)
         elif carry_routes:
@@ -1456,8 +1562,22 @@ def _run_routed_expert_stream(
                 has_first, has_second, has_third, has_fourth = (
                     value != 0 for value in (has_first, has_second, has_third, has_fourth)
                 )
-                first_rows, first_slot_mask = expert_masks(first_expert, has_first)
-                second_rows, second_slot_mask = expert_masks(second_expert, has_second)
+                if one_sequence:
+                    # An expert's rows as a scalar bit word: its masks, count and row need no cross-lane work.
+                    row_index = jnp.arange(batch_size)
+
+                    def rows_of_expert(expert, has_expert):
+                        bits = jnp.sum(jnp.where(expert_lanes == expert, expert_row_bits, 0))
+                        bits = jnp.where(has_expert, bits, 0)
+                        rows = (jnp.right_shift(bits, row_index) & 1) != 0
+                        mask = valid_routes & (selected_experts == expert) & has_expert
+                        return bits, rows, mask
+
+                    first_bits, first_rows, first_slot_mask = rows_of_expert(first_expert, has_first)
+                    second_bits, second_rows, second_slot_mask = rows_of_expert(second_expert, has_second)
+                else:
+                    first_rows, first_slot_mask = expert_masks(first_expert, has_first)
+                    second_rows, second_slot_mask = expert_masks(second_expert, has_second)
             else:
                 processed = processed_routes_vmem[:, :selected_expert_count] != 0
                 (
@@ -1523,6 +1643,7 @@ def _run_routed_expert_stream(
                     current_base_slot,
                     current_base_slot + 1,
                     expert_input_size,
+                    pair_pieces=one_sequence,
                 )
                 if not share_full_finish:
                     finish_expert(
@@ -1564,7 +1685,19 @@ def _run_routed_expert_stream(
             # than a full padded MXU tile. At B2/B4 the selection overhead
             # offsets the saved padded work.
             if batch_size >= 8:
-                if order_once:
+                if order_once and one_sequence:
+                    def eight_bit_count(bits):
+                        bits = bits - (jnp.right_shift(bits, 1) & 0x55)
+                        bits = (bits & 0x33) + (jnp.right_shift(bits, 2) & 0x33)
+                        return (bits + jnp.right_shift(bits, 4)) & 0x0f
+
+                    # pyrefly: ignore[unbound-name]
+                    first_row_count = eight_bit_count(first_bits)
+                    # pyrefly: ignore[unbound-name]
+                    second_row_count = eight_bit_count(second_bits)
+                    first_index = 31 - jax.lax.clz(first_bits & -first_bits)
+                    second_index = 31 - jax.lax.clz(second_bits & -second_bits)
+                elif order_once:
                     first_row_count, second_row_count = (
                         jnp.sum(rows.astype(jnp.float32)).astype(jnp.int32) for rows in (first_rows, second_rows)
                     )
@@ -1589,10 +1722,12 @@ def _run_routed_expert_stream(
                     second_copies.gate_up.wait()
                     second_copies.gate_up_scales.wait()
                     stage_singleton_source(
-                        first_rows, first_single_source
+                        first_rows, first_single_source,
+                        first_index if one_sequence and order_once else None,
                     )
                     stage_singleton_source(
-                        second_rows, second_single_source
+                        second_rows, second_single_source,
+                        second_index if one_sequence and order_once else None,
                     )
                     _paired_expert_gate_up(
                         first_single_source,
@@ -1603,6 +1738,7 @@ def _run_routed_expert_stream(
                         current_base_slot + 1,
                         expert_input_size,
                         second_source=second_single_source,
+                        pair_pieces=one_sequence,
                     )
                     finish_singleton_expert(
                         first_rows,
@@ -1611,6 +1747,7 @@ def _run_routed_expert_stream(
                         0,
                         0,
                         current_base_slot,
+                        first_index if one_sequence and order_once else None,
                     )
                     finish_singleton_expert(
                         second_rows,
@@ -1619,6 +1756,7 @@ def _run_routed_expert_stream(
                         1,
                         2 * expert_width,
                         current_base_slot + 1,
+                        second_index if one_sequence and order_once else None,
                     )
 
                 if compact_capacity > 1:
@@ -1648,6 +1786,7 @@ def _run_routed_expert_stream(
                                 expert_input_size,
                                 second_source=second_compact_source_vmem,
                                 active_capacity=capacity,
+                                pair_pieces=one_sequence,
                             )
 
                         if share_compact_finish:
@@ -2172,12 +2311,14 @@ def moe(
     synchronize_devices: bool = True,
     routing_projection_is_prefetched: bool = False,
     group_pending_expert_routes: bool = False,
+    one_sequence: bool = False,
     expert_order_once: bool = False,
     token_scatter_output: bool = False,
     routed_reduce_scatter: bool = False,
     after_experts=None,
     after_routing_scores=None,
     overlap_router_latent: bool = False,
+    latent_input_started=None,
     overlap_shared_reduction: bool = False,
     prepare_weights_vmem=None,
     shared_gate_up_stream=None,
@@ -2454,9 +2595,10 @@ def moe(
         latent_input_copy = tpu.make_async_copy(
             weights.latent_input_projection,
             latent_input_projection_vmem,
-            latent_input_copy_semaphore,
+            latent_input_copy_semaphore if latent_input_started is None else latent_input_started,
         )
-        latent_input_copy.start()
+        if latent_input_started is None:
+            latent_input_copy.start()
         dense_copies = SimpleNamespace(
             gate_up=None
             if shared_gate_up_stream is not None
@@ -3094,6 +3236,7 @@ def moe(
             group_pending_routes=group_pending_expert_routes,
             progress=progress,
             expert_order_once=expert_order_once,
+            one_sequence=one_sequence,
         )
 
     def run_with_shared_progress(progress_state):
@@ -3757,6 +3900,7 @@ def kda(
     weights_are_prefetched: bool = False,
     token_scatter_output: bool = False,
     sequence_rows: int = 1,
+    recurrence_by_head: bool = False,
     wait_for_state=None,
     on_state_updated=None,
     streams: dict | None = None,
@@ -4091,6 +4235,43 @@ def kda(
         else:
             convolution_filter = weights.convolution_filter[...].astype(jnp.float32)
 
+            def run_sequence_by_head(first, history, state, store_history, store_state):
+                """``run_sequence`` with each head's recurrence on its own: the same operations on each
+                element, and what a head holds fits the registers."""
+                window = jnp.concatenate((history, queries_keys_values[first : first + sequence_rows]), axis=0)
+                prepared = []
+                for offset in range(sequence_rows):
+                    row = first + offset
+                    filtered = jax.nn.silu(
+                        jnp.sum(
+                            window[offset : offset + 4].astype(jnp.float32) * convolution_filter,
+                            axis=0,
+                        )
+                    ).astype(jnp.bfloat16)
+                    query = filtered[0].astype(jnp.float32)
+                    key = filtered[1].astype(jnp.float32)
+                    value = filtered[2].astype(jnp.float32)
+                    query *= (
+                        jax.lax.rsqrt(jnp.sum(query * query, axis=-1, keepdims=True) + 1e-6)
+                        * channels_per_head**-0.5
+                    )
+                    key *= jax.lax.rsqrt(jnp.sum(key * key, axis=-1, keepdims=True) + 1e-6)
+                    prepared.append((query, key, value, jnp.exp(decay[row]), jax.nn.sigmoid(update_rate[row])))
+                    store_history(offset, window[offset + 1 : offset + 4])
+                outputs = [[] for _ in range(sequence_rows)]
+                for head in range(head_count):
+                    head_state = state[head].astype(jnp.float32)
+                    for offset, (query, key, value, row_decay, rate) in enumerate(prepared):
+                        head_state = head_state * row_decay[head][:, None]
+                        predicted_value = jnp.sum(key[head][:, None] * head_state, axis=0)
+                        head_update = rate[head] * (value[head] - predicted_value)
+                        head_state = head_state + key[head][:, None] * head_update[None, :]
+                        outputs[offset].append(jnp.sum(query[head][:, None] * head_state, axis=0))
+                        saved_state = head_state.astype(recurrent_state_ref.dtype)
+                        store_state(offset, head, saved_state)
+                        head_state = saved_state.astype(jnp.float32)
+                return [jnp.stack(row_outputs)[None] for row_outputs in outputs]
+
             def run_sequence(first, history, state, store, rows_values=None):
                 """The rows of the sequence at ``first`` from its input conv
                 ``history`` and recurrent ``state``; ``store(offset, history,
@@ -4140,7 +4321,22 @@ def kda(
                     state = saved_state.astype(jnp.float32)
                 return rows
 
-            if state_stream is None:
+            if state_stream is None and recurrence_by_head:
+                def store_history(offset, history):
+                    updated_convolution_history_ref[offset, :, :, :head_count] = history
+
+                def store_state(offset, head, state):
+                    updated_recurrent_state_ref[offset, head] = state
+
+                attended_rows = run_sequence_by_head(
+                    0,
+                    convolution_history_ref[0, :, :, :head_count],
+                    recurrent_state_ref[0],
+                    store_history,
+                    store_state,
+                )
+                attended = jnp.concatenate(attended_rows, axis=0)
+            elif state_stream is None:
                 attended_rows = []
                 for first in range(0, batch_size, sequence_rows):
                     def store(offset, history, state, first=first):
@@ -4384,6 +4580,11 @@ class MultiHeadLatentAttentionWorkspace:
     accumulator_vmem: Any  # [batch_size, 3, 128]
 
 
+def _is_one_sequence(index_keys, rows, sequence_rows) -> bool:
+    """Kimi-K3.1 at :func:`mla_dcp.one_sequence_of_eight`."""
+    return bool(index_keys and mla_dcp.one_sequence_of_eight(rows, sequence_rows))
+
+
 def _bind_host_combine(attention, host_combine, rows, cache_dtype, sequence_rows, index_keys) -> None:
     """The decoder attention's two-stage combine buffers. The stack allocates them by
     ``mla_dcp.host_combine_scratch``; refused if this attention was not handed what it asks for, which would run the
@@ -4546,6 +4747,7 @@ def mla(
                                          skip=dcp_skip,
                                          cache_verify_rows=sequence_rows > 1 and dcp[0].dtype == jnp.float8_e4m3fn)
     _bind_host_combine(dcp_attention, host_combine, batch_size, dcp[0].dtype, sequence_rows, index_keys)
+    dcp_attention.query_relay = dcp_attention.combine_columns = _is_one_sequence(index_keys, batch_size, sequence_rows)
     dcp_attention.prime()
     scorer, ring_in_attention = None, False
     if index is not None:
@@ -4570,8 +4772,8 @@ def mla(
             scratch, batch=rows, local_tokens=local_tokens,
             position_ref=positions if len(passes) == 1 else positions.at[pl.ds(g * rows, rows)],
             owner=dcp_attention.owner, member=dcp_attention.member, base=dcp_attention.base, group=dcp[0].group,
-            page_tokens=dcp[0].page_tokens, form=dsa_select.select_form(rows, local_tokens, len(passes)), skip=dcp_skip,
-            scope=_phase)
+            page_tokens=dcp[0].page_tokens, skip=dcp_skip, scope=_phase,
+            form=dsa_select.select_form(rows, local_tokens, len(passes), sequence_rows))
             for g, scratch in enumerate(passes)]
         scorer.selection = selections[0] if len(selections) == 1 else selections
         dcp_attention.index = scorer
@@ -6204,8 +6406,8 @@ def _dsa_view_shapes(batch_size, local_tokens, page_tokens, index_debug, sequenc
     two passes mark their selections as bit words: two byte masks do not fit its attention allocation."""
     rows = dsa_decode.select_rows(batch_size, local_tokens)
     words = attention_dp > 1 and rows < batch_size
-    select = dsa_select.scratch_shapes(rows, local_tokens, dsa_select.select_form(rows, local_tokens, batch_size // rows),
-                                       words=words)
+    form = dsa_select.select_form(rows, local_tokens, batch_size // rows, sequence_rows)
+    select = dsa_select.scratch_shapes(rows, local_tokens, form, words=words)
     shapes = {**dsa_decode.scratch_shapes(batch_size, local_tokens, page_tokens, index_debug, sequence_rows,
                                           query_head=attention_dp == 1, attention_heads=3 * attention_dp), **select}
     if rows < batch_size:
@@ -6389,6 +6591,8 @@ def _mla_scoped_scratch(
         # reads the span and the buffers from the shape).
         *mla_dcp.scoped_scratch(batch_size, heads=dcp_heads,
                                 cache_dtype=dcp_dtype, page_tokens=dcp_page_tokens, sequence_rows=sequence_rows,
+                                native=(_is_one_sequence(index_scores, batch_size, sequence_rows)
+                                        and dcp_heads == mla_dcp.HEADS_PER_RANK and dcp_dtype == jnp.float8_e4m3fn),
                                 **mla_dcp.target_page_plan(batch_size, dcp_heads, sequence_rows, dcp_dtype)),
         *(dsa_decode.scoped_scratch(batch_size, index_debug, dsa_decode.semaphore_ring(batch_size, sequence_rows))
           if index_scores else ()),
@@ -6801,7 +7005,7 @@ def stack(
     select_rows = dsa_decode.select_rows(group_rows, local_tokens)  # one score-and-select pass's rows
     # The select's row order (dsa_select.sort_rows), off with the check outputs (they keep row order) and under DP.
     order_rows = batch_size if index_keys and not index_debug and attention_dp == 1 else 0
-    select_form = dsa_select.select_form(select_rows, local_tokens, group_rows // select_rows)
+    select_form = dsa_select.select_form(select_rows, local_tokens, group_rows // select_rows, sequence_rows)
     select_names = dsa_select.persistent_names(select_form,
                                                order_rows=order_rows) if index_keys else ()
     own_field_gather = index_keys and not dsa_decode.fields_on_packets(group_rows, sequence_rows)
@@ -6860,6 +7064,8 @@ def stack(
             and residual_reduction_order == "relaxed"
         ),
     )
+    one_sequence = _is_one_sequence(index_keys, batch_size, sequence_rows)
+
     def body(position_ref, state_row_ref, *refs):
         table_ref, *refs = refs
         slots_ref = None
@@ -7807,6 +8013,14 @@ def stack(
         # around the mixture (a control-flow region there costs the scheduler
         # the overlap of the mixture's start and tail with attention work).
         def layer(layer_index, *, dense_layer=False, attention_kind=None):
+            def start_latent_down_early():
+                if one_sequence:
+                    tpu.make_async_copy(layer_weights["latent_down"].at[layer_index - 1], pool_view("latent_down"),
+                                        norm_semaphores.at[4]).start()
+
+            # A KDA layer leaves this weight's pool region free from its start, an MLA layer from its attention's end.
+            if attention_kind == "kda":
+                start_latent_down_early()
             # This layer's attention projections: placed by the arena manager
             # when its copy was issued, else at the start of the pool.
             attention_base = pool.offset("attention") if pool is not None else 0
@@ -8093,6 +8307,7 @@ def stack(
                                     else None
                                 ),
                                 sequence_rows=sequence_rows,
+                                recurrence_by_head=one_sequence,
                                 streams=streams,
                                 shard_index=shard,
                                 attended_out=dp_attended_vmem.at[shard],
@@ -8129,6 +8344,7 @@ def stack(
                             weights_are_prefetched=True,
                             token_scatter_output=attention_token_scatter,
                             sequence_rows=sequence_rows,
+                            recurrence_by_head=one_sequence,
                             wait_for_state=(
                                 wait_for_state if overlap_kda_state_reads else None
                             ),
@@ -8260,6 +8476,7 @@ def stack(
                                     synchronize_devices=False,
                                     weights_are_prefetched=True,
                                     sequence_rows=sequence_rows,
+                                    recurrence_by_head=one_sequence,
                                     streams=streams,
                                     shard_index=shard,
                                     attended_out=dp_attended_vmem.at[shard],
@@ -8324,6 +8541,7 @@ def stack(
                                 synchronize_devices=False,
                                 weights_are_prefetched=True,
                                 sequence_rows=sequence_rows,
+                                recurrence_by_head=one_sequence,
                                 streams=streams,
                                 shard_index=shard,
                                 attended_out=dp_attended_vmem.at[shard],
@@ -8383,6 +8601,7 @@ def stack(
                             weights_are_prefetched=True,
                             token_scatter_output=attention_token_scatter,
                             sequence_rows=sequence_rows,
+                            recurrence_by_head=one_sequence,
                             streams=kda_streams(state_index, attention_base),
                             state_stream=state_stream,
                         )
@@ -8618,6 +8837,7 @@ def stack(
                     run_delta_attention()
                 elif attention_kind == "mla":
                     run_latent_attention()
+                    start_latent_down_early()
                 elif index_keys and batch_size // sequence_rows in _config().kda_branch_first_batches:
                     # The delta-attention branch as the cond's first region: its own predicate, since a negated
                     # one canonicalizes back to the original order.
@@ -8897,13 +9117,16 @@ def stack(
                         batch_size in (6, *SCATTER_BATCHES)
                         and residual_reduction_order == "relaxed"
                     ),
-                    expert_order_once=(
-                        index_keys and attention_dp == 2 and sequence_rows == 4
+                    expert_order_once=index_keys and (
+                        attention_dp == 2 and sequence_rows == 4
                         and batch_size // sequence_rows in _config().expert_order_once_batches
+                        or one_sequence
                     ),
+                    one_sequence=one_sequence,
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
-                    overlap_router_latent=(attention_dp == 2 and batch_size == 128 and sequence_rows == 1),
+                    latent_input_started=norm_semaphores.at[4] if one_sequence else None,
+                    overlap_router_latent=(attention_dp == 2 and batch_size == 128 and sequence_rows == 1) or one_sequence,
                     overlap_shared_reduction=(attention_dp == 2 and batch_size in (64, 128) and sequence_rows == 1),
                     token_scatter_output=moe_token_scatter_output,
                     routed_reduce_scatter=moe_routed_reduce_scatter,
@@ -9196,7 +9419,17 @@ def stack(
             def layer_group(group):
                 first, mla_index = jnp.maximum(1, 4 * group), jnp.minimum(4 * group + 3, 92)
 
-                if kda_copies:
+                if kda_copies and one_sequence:
+                    @pl.when(group < 23)
+                    def kda_copies_of_group():
+                        for copy_index in range(3):
+                            index = 4 * group + copy_index
+
+                            @pl.when(index >= 1)
+                            def kda_copy(index=index):
+                                pool.enter_iteration(index)
+                                layer(index, attention_kind="kda")
+                elif kda_copies:
                     for copy_index in range(3):
                         index = 4 * group + copy_index
 
@@ -9443,7 +9676,7 @@ def stack(
         tpu.SemaphoreType.DMA((2,)),
         tpu.VMEM((pool_bytes // 128, 128), jnp.uint8),
         tpu.SemaphoreType.DMA((6,)),
-        tpu.SemaphoreType.DMA((4,)),
+        tpu.SemaphoreType.DMA((5,) if one_sequence else (4,)),
         *(tpu.VMEM(local_weights[name].shape, local_weights[name].dtype) for name in KDA[4:]),
         *(
             (
@@ -9487,7 +9720,8 @@ def stack(
         ),
         # DCP: buffers group peers' remote copies land in.
         *mla_dcp.persistent_scratch(group_rows, heads=3 * attention_dp,
-                                    cache_dtype=states[2].dtype, sequence_rows=sequence_rows),
+                                    cache_dtype=states[2].dtype, sequence_rows=sequence_rows,
+                                    query_relay=one_sequence, combine_columns=one_sequence),
         # Kimi-K3.1: the select's inboxes and at chunked batches the index fields', which peers write.
         *dsa_persistent,
         *communication_scratch(batch_size, attention_dp)[:-1],

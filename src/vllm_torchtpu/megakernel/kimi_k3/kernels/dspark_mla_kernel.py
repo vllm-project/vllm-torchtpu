@@ -623,6 +623,7 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
             attention.lse_in_padding = block < rows
             attention.group_fold = True
             attention.bf16_operands = bf16_operands
+            attention.query_relay = block < rows and mla_dcp.GROUP == RANKS and c.causal and mla_dcp.one_sequence_of_eight(R * rows, rows)
             if block < rows and mla_dcp.GROUP == RANKS:
                 # Merge each host's partials before crossing hosts (chunked
                 # calls, one request a chunk, even one request).
@@ -800,11 +801,13 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
         # FP8 caches: FP8 query packets (the operand the receiver would
         # quantize to anyway), half the gather's bytes.
         bf16_operands = cache_dtype == jnp.float8_e4m3fn and active().draft_attention_operands == "bf16"
+        query_relay = chunks and c.causal and mla_dcp.one_sequence_of_eight(T, rows)
         persistent = mla_dcp.persistent_scratch(group_rows, mla_dcp.GROUP, heads, cache_dtype=cache_dtype,
                                                 sequence_rows=rows, fp8_wire=active().dcp_query_wire == "fp8",
                                                 force_chunks=chunks, chunk_rows=rows,
                                                 bf16_operands=bf16_operands,
-                                                query_wire_tiles=chunks and (R, rows) in active().draft_query_wire_tiles_shapes)
+                                                query_wire_tiles=chunks and (R, rows) in active().draft_query_wire_tiles_shapes,
+                                                query_relay=query_relay)
         ring = persistent[0].shape[0] if mla_dcp.chunked(group_rows, chunks) else 1
         hosts = RANKS // mla_dcp.HOST_LANES
         scratch = (

@@ -877,7 +877,7 @@ class IndexScorer:
     def _selections(self):
         return self.selection if isinstance(self.selection, (list, tuple)) else [self.selection]
 
-    def score_and_select(self):
+    def score_and_select(self, after_score=None):
         """Score every row, then (with ``index_debug``, after the scores' check
         copy: the select turns them into keys in place) select each row's
         top-k across the group (when the step scores). With two passes
@@ -896,6 +896,8 @@ class IndexScorer:
                     copy = self._debug_copy(outputs, "scores", self.s.scores)
                     copy.start()
                     copy.wait()
+            if after_score is not None:
+                after_score()
             pl.when(self.runs)(lambda selection=selection: selection.run(self.s.scores))
 
     def _by_pass(self, row, pick):
@@ -918,6 +920,13 @@ class IndexScorer:
     def lanes(self, row, first, tokens: int):
         """Row ``row``'s selection of local tokens ``first ..`` (``dsa_select.TopkSelect.lanes``)."""
         return self._by_pass(row, lambda selection, r: selection.lanes(r, first, tokens))
+
+    def step_lanes(self, first):
+        """All eight rows' selections of a fold step (``dsa_select.TopkSelect.step_lanes``)."""
+        selections = self._selections()
+        if len(selections) != 1:
+            raise ValueError("a step's lanes take one select pass")
+        return selections[0].step_lanes(first)
 
     def new_score(self, row):
         """Row ``row``'s new token's score (traced row), lane-broadcast ``[1,
