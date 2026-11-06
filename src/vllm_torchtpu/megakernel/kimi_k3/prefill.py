@@ -36,6 +36,7 @@ every scheduled prompt chunk into vLLM's unified pools for the KV connector:
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -43,6 +44,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 import torch
 from jax.sharding import PartitionSpec as P
@@ -58,6 +60,7 @@ from vllm_torchtpu.megakernel.bridge import (
     stream_to_device,
 )
 from vllm_torchtpu.megakernel.config import MegakernelEngineConfig
+from vllm_torchtpu.megakernel.kimi_k3.config import active as active_config
 from vllm_torchtpu.megakernel.kimi_k3.layout import NUM_LAYERS
 from vllm_torchtpu.megakernel.kimi_k3.pools import (
     CONV_ROWS,
@@ -66,6 +69,7 @@ from vllm_torchtpu.megakernel.kimi_k3.pools import (
     SSM_ROWS,
     bind_raw_pools,
     draft_raw_pools,
+    index_raw_cache,
     kda_blocks_at_column,
     kda_blocks_at_length,
     read_draft_rings,
@@ -94,6 +98,46 @@ PAGE_TOKENS = 256
 SLOTS = 16  # sequences per window, at most (and at most one per page)
 GROUP_PAIRS = 11  # regular 8-layer groups: layers 4..91
 COPY_PAIRS = 8  # copy-on-write block copies per PoolWriter.copy_blocks call
+
+
+def _copy_order(pairs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``pairs`` in an order that copies in turn as if all sources were read
+    first: a pair runs before any pair that overwrites its source."""
+    pending = [pair for pair in pairs if pair[0] != pair[1]]
+    ordered = []
+    while pending:
+        ready = [
+            pair
+            for pair in pending
+            if not any(other[0] == pair[1] for other in pending if other != pair)
+        ]
+        if not ready:
+            raise RuntimeError(f"K3 prefill: block copies form a cycle: {pending}")
+        ordered += ready
+        pending = [pair for pair in pending if pair not in ready]
+    return ordered
+
+
+def _stack_options() -> dict[str, str]:
+    """The compiler options of the prefill's stack ops: XLA effort O2 with
+    ``KernelConfig.mla_sparse_prefill`` ``rows``, else the eager path's own."""
+    if active_config().mla_sparse_prefill != "rows":
+        return {}
+    return {"xla_optimization_level": "O2", "xla_memory_fitting_level": "O2"}
+
+
+def _stack_call(op: Any, *args: Any) -> Any:
+    """``op(*args)`` with the stack ops' compiler options captured when the graph is materialized."""
+    options = _stack_options()
+    if not options:
+        return op(*args)
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+    from torch_tpu._internal.sync import synchronize
+
+    with custom_compiler_options(options):
+        outputs = op(*args)
+        synchronize(list(outputs), wait=False)
+    return outputs
 
 
 def live_slots(used: int, slots: int) -> int:
@@ -289,7 +333,18 @@ class PrefillProgram:
         capacity: int,
         slots: int,
         page_tokens: int = PAGE_TOKENS,
+        dsa: Any = None,
+        synthetic_indexer: tuple[str, int] | None = None,
     ) -> None:
+        """``dsa``: Kimi-K3.1's ``DsaConfig``; its MLA layers key the window
+        and attend each row's selected tokens, with the pre-shard's indexer
+        weights or the ``synthetic_indexer`` ``(mode, seed)``'s."""
+        if dsa is None and synthetic_indexer is not None:
+            raise ValueError("K3 prefill: a synthetic indexer is Kimi-K3.1's")
+        self.dsa, self.synthetic_indexer = dsa, synthetic_indexer
+        self.rope_probe = (
+            synthetic_indexer is not None and synthetic_indexer[0] == "rope-probe"
+        )
         self.windows = tuple(sorted(int(w) for w in windows))
         self.capacity, self.slots = int(capacity), int(slots)
         self.page_tokens = int(page_tokens)
@@ -305,6 +360,15 @@ class PrefillProgram:
             "mla": loader.PREFILL_MLA,
             "moe": tuple(self._kernels.MOE_FAMILIES),
         }
+        indexer: tuple[str, ...] = ()
+        if dsa is not None:
+            from vllm_torchtpu.megakernel.kimi_k3.dsa import STAGE_DSA_FAMILIES
+
+            self.names["dsa"] = STAGE_DSA_FAMILIES
+            indexer = ("dsa",)
+        # The weight groups the group ops and the final op take.
+        self.group_weights = ("common", "kda", "mla", "moe", *indexer)
+        self.final_weights = ("io", "common", "mla", "moe", *indexer)
         self.weights: dict[str, dict[str, torch.Tensor]] = {}
         self._expert_banks: list[dict[str, torch.Tensor]] = []
         self._ops: dict[Any, dict[str, Any]] = {}
@@ -317,6 +381,8 @@ class PrefillProgram:
         iterator = self._rank_loader.iter_prefill_rank(presharded, cache, self.rank)
         self._expert_banks = [{} for _ in _EXPERT_BANK_SIZES]
         iterator = _bank_expert_weights(iterator)
+        if self.dsa is not None:
+            iterator = itertools.chain(iterator, self._indexer(presharded))
 
         def store(group, name, tensor):
             family, marker, index = name.partition("#bank")
@@ -345,15 +411,39 @@ class PrefillProgram:
             else self.weights["moe"]["expert_ds"]
         )
         if self.rank == 0:
+            experts = (
+                "prefill layout"
+                if self._rank_loader.prefill_expert_dir(presharded, self.rank)
+                else "regrouped"
+            )
             logger.info(
-                "K3 prefill: rank 0 weights resident (%.1f GiB) in %.1f s "
-                "from %s; HBM %s",
+                "K3 prefill: rank 0 weights resident (%.1f GiB, experts %s) in "
+                "%.1f s from %s; HBM %s",
                 stats["gib"],
+                experts,
                 stats["wall"],
                 presharded,
                 hbm(self.rank),
             )
         report_load_stats("prefill", self.rank, stats)
+
+    def _indexer(self, presharded):
+        """Kimi-K3.1's indexer families of all 24 MLA layers (``[24, ...]``,
+        every head on every rank): the pre-shard's or the synthetic ones."""
+        from vllm_torchtpu.megakernel.kimi_k3.dsa import (
+            STAGE_DSA_FAMILIES,
+            stage_synthetic_indexer,
+        )
+
+        if self.synthetic_indexer is not None:
+            mode, seed = self.synthetic_indexer
+            families = stage_synthetic_indexer(
+                mode, seed, range(MLA_LAYERS), 1536, 7168, ml_dtypes.bfloat16
+            )
+        else:
+            families = self._rank_loader.stage_indexer(presharded, 0, MLA_LAYERS)
+        for name in STAGE_DSA_FAMILIES:
+            yield "dsa", name, families[name]
 
     def _flat(self, *groups: str, expert_bank: int = 0) -> list[torch.Tensor]:
         experts = self._expert_banks[expert_bank] if self._expert_banks else {}
@@ -397,6 +487,7 @@ class PrefillProgram:
         mesh, ops, kernels = self.mesh, {}, self._kernels
         count = self.window_slots(window)
         sharded, replicated = P(AXIS), P()
+        indexer = dict(dsa=self.dsa, rope_probe=self.rope_probe)
         embedding = self._kernels.make_embedding_sp(mesh, seq_len=window)
         first = self._kernels.make_prefill_stack_sp_indexed(
             mesh,
@@ -407,6 +498,7 @@ class PrefillProgram:
             segments=count,
             prefix_capacity=self.capacity,
             tap_layer=3,  # the MLA DSpark draft's aux layer 3
+            **indexer,
         )
         regular = self._kernels.make_regular_group8_sp_indexed(
             mesh,
@@ -414,6 +506,7 @@ class PrefillProgram:
             mla_flash_tile=256,
             segments=count,
             prefix_capacity=self.capacity,
+            **indexer,
         )
         final = self._kernels.make_final_mla_sp_indexed(
             mesh,
@@ -421,11 +514,15 @@ class PrefillProgram:
             mla_flash_tile=256,
             segments=count,
             prefix_capacity=self.capacity,
+            **indexer,
         )
         logits_op = self._kernels.make_prefill_logits_sp(
             mesh, seq_len=window, layers=NUM_LAYERS, segments=count
         )
-        weight_groups = ("common", "kda", "mla", "moe")
+        weight_groups = self.group_weights
+        indexed = self.dsa is not None
+        mla_states = 3 if indexed else 1  # latents (, key bytes, exponents)
+        index_operands = 1 if indexed else 0  # the index-key cache
         state_sharding = jax.sharding.NamedSharding(mesh, sharded)
 
         def zeros(shape, dtype):
@@ -440,35 +537,47 @@ class PrefillProgram:
             return (sharded,) * (pools + 2)
 
         def split(args, pools: int):
+            """``(arena, index cache operands, the rest)``."""
+            rest = args[pools + 2 :]
             return (
                 kernels.CpPrefix(tuple(args[:pools]), args[pools], args[pools + 1]),
-                args[pools + 2 :],
+                tuple(rest[:index_operands]),
+                rest[index_operands:],
             )
 
+        def mla_families(w):
+            return {**w["mla"], **w.get("dsa", {})}
+
         def run_first(tokens, length, segments, rec, hist, *args):
-            arena, args = split(args, 1)
+            arena, index, args = split(args, 1)
             w, _ = self._unflat(args, "io", *weight_groups)
             hidden = embedding(tokens, w["io"]["embedding"], length)
-            latents = zeros((MLA_LAYERS, window, 576), jnp.bfloat16)
+            mla_state = (zeros((MLA_LAYERS, window, 576), jnp.bfloat16),)
+            if indexed:
+                mla_state += (
+                    zeros((MLA_LAYERS, window, 128), jnp.uint8),
+                    zeros((MLA_LAYERS, window), jnp.uint8),
+                )
             rec_at = zeros((KDA_LAYERS, count, 3, 128, 128), jnp.float32)
             hist_at = zeros((KDA_LAYERS, count, 3, 3, 3, 128), jnp.bfloat16)
             prefix, blocks, kda_state, mla_state, tap = first(
                 hidden,
                 w["common"],
                 w["kda"],
-                w["mla"],
+                mla_families(w),
                 w["moe"],
                 (rec, hist, rec_at, hist_at),
-                (latents,),
+                mla_state,
                 length,
                 segment_desc=segments,
                 arena=arena,
+                index_cache=index,
             )
             return (prefix, blocks, *kda_state, *mla_state, tap)
 
-        # prefix, blocks, rec, hist, rec_at, hist_at, latents
-        state_specs = (sharded,) * 7
-        name = f"k3_prefill_packed{count}c"
+        # prefix, blocks, rec, hist, rec_at, hist_at, then the MLA states
+        state_specs = (sharded,) * (6 + mla_states)
+        name = f"k3_prefill_packed{count}c" + ("_dsa" if indexed else "")
         ops["first"] = register_global_op(
             self._op_name(f"{name}_first", window),
             mesh,
@@ -477,40 +586,32 @@ class PrefillProgram:
             + (replicated,) * 2
             + (sharded,) * 2
             + prefix_specs(1)
+            + (sharded,) * index_operands
             + (sharded,) * self._count("io", *weight_groups),
             state_specs + (sharded,),  # then the stream entering layer 3
             donate_argnums=(3, 4),
             export_key=self._export_key(f"{name}_first", window),
         )
 
-        def run_group(
-            prefix,
-            blocks,
-            rec,
-            hist,
-            rec_at,
-            hist_at,
-            latents,
-            length,
-            pair,
-            segments,
-            *args,
-        ):
-            arena, args = split(args, 2)
+        def run_group(prefix, blocks, rec, hist, rec_at, hist_at, *args):
+            mla_state, args = args[:mla_states], args[mla_states:]
+            length, pair, segments, *args = args
+            arena, index, args = split(args, 2)
             w, _ = self._unflat(args, *weight_groups)
             prefix, blocks, kda_state, mla_state, middle, tap = regular(
                 prefix,
                 blocks,
                 w["common"],
                 w["kda"],
-                w["mla"],
+                mla_families(w),
                 w["moe"],
                 (rec, hist, rec_at, hist_at),
-                (latents,),
+                tuple(mla_state),
                 length,
                 pair,
                 segment_desc=segments,
                 arena=arena,
+                index_cache=index,
             )
             return (prefix, blocks, *kda_state, *mla_state, middle, tap)
 
@@ -521,27 +622,31 @@ class PrefillProgram:
             state_specs
             + (replicated,) * 3
             + prefix_specs(2)
+            + (sharded,) * index_operands
             + (sharded,) * self._count(*weight_groups),
             # then the streams between its two groups and entering its last
             # group's third layer
             state_specs + (sharded,) * 2,
-            donate_argnums=tuple(range(7)),
+            donate_argnums=tuple(range(len(state_specs))),
             export_key=self._export_key(f"{name}_group", window),
         )
 
-        def run_final(prefix, blocks, latents, length, segments, *args):
-            arena, args = split(args, 1)
-            w, _ = self._unflat(args, "io", "common", "mla", "moe")
-            prefix, blocks, (latents,) = final(
+        def run_final(prefix, blocks, *args):
+            mla_state, args = args[:mla_states], args[mla_states:]
+            length, segments, *args = args
+            arena, index, args = split(args, 1)
+            w, _ = self._unflat(args, *self.final_weights)
+            prefix, blocks, mla_state = final(
                 prefix,
                 blocks,
                 w["common"],
-                w["mla"],
+                mla_families(w),
                 w["moe"],
-                (latents,),
+                tuple(mla_state),
                 length,
                 segment_desc=segments,
                 arena=arena,
+                index_cache=index,
             )
             logits = logits_op(
                 prefix,
@@ -559,18 +664,19 @@ class PrefillProgram:
                 out_specs=replicated,
                 check_vma=False,
             )(logits)
-            return logits, latents
+            return (logits, *mla_state)
 
         ops["final"] = register_global_op(
             self._op_name(f"{name}_final", window),
             mesh,
             run_final,
-            (sharded,) * 3
+            (sharded,) * (2 + mla_states)
             + (replicated,) * 2
             + prefix_specs(1)
-            + (sharded,) * self._count("io", "common", "mla", "moe"),
-            (replicated, sharded),
-            donate_argnums=(0, 1, 2),
+            + (sharded,) * index_operands
+            + (sharded,) * self._count(*self.final_weights),
+            (replicated,) + (sharded,) * mla_states,
+            donate_argnums=tuple(range(2 + mla_states)),
             export_key=self._export_key(f"{name}_final", window),
         )
         if not self._pairs:
@@ -597,6 +703,43 @@ class PrefillProgram:
             )
         )
 
+    @staticmethod
+    def stream_sources(layers: Sequence[int]) -> dict[int, tuple[str, int]]:
+        """Where :meth:`run_packed` takes the residual stream entering each of
+        ``layers``: ``("first", 0)`` the first op's tap (layer 3), and of group
+        pair ``p`` (groups ``2p + 1`` and ``2p + 2``, layers ``8p + 4`` ..
+        ``8p + 11``) ``("input", p)`` the stream entering it (copied, as the
+        pair op donates it), ``("middle", p)`` the stream between its groups
+        and ``("tap", p)`` the stream entering its last group's third layer;
+        ``("final", 0)`` the stream entering the final op (layer 92)."""
+        sources = {}
+        for layer in layers:
+            pair, offset = divmod(layer - 4, 8)
+            if layer == 3:
+                sources[layer] = ("first", 0)
+            elif layer == NUM_LAYERS - 1:
+                sources[layer] = ("final", 0)
+            elif 0 <= pair < GROUP_PAIRS and offset in (0, 4, 6):
+                sources[layer] = ({0: "input", 4: "middle", 6: "tap"}[offset], pair)
+            else:
+                raise NotImplementedError(
+                    f"K3 prefill: no op exposes the stream entering layer {layer}"
+                )
+        return sources
+
+    def _stream_copy_op(self, window: int) -> Any:
+        key = ("stream_copy", window)
+        if key not in self._state_ops:
+            self._state_ops[key] = register_op(
+                f"pallas::k3_prefill_stream_copy_w{window}",
+                self.mesh,
+                lambda stream: (stream * jnp.ones((), stream.dtype),),
+                (P(AXIS),),
+                (P(AXIS),),
+                export_key=repr(("stream_copy", window)),
+            )
+        return self._state_ops[key]
+
     def run_packed(
         self,
         shard: torch.Tensor,
@@ -608,6 +751,8 @@ class PrefillProgram:
         ids: torch.Tensor,
         local: torch.Tensor,
         ring: Any = None,
+        index: torch.Tensor | None = None,
+        taps: Sequence[int] = (),
     ):
         """Prefill a packed window: ``shard`` [1, W/32] this rank's token
         ids (its SP stripes, :meth:`sp_order`), ``extent`` [1] the end of
@@ -620,11 +765,29 @@ class PrefillProgram:
         them. Returns ``(logits [slots, VOCAB], latents [1, 24, W, 576],
         recurrent, conv, recurrent_at, conv_at)`` (the states after each
         sequence and at its checkpoint).
-        ``ring(blocks, prefix, middle)`` (the DSpark ring's update, if any)
-        runs on the residual streams before the final op consumes them."""
-        ops = self._build(int(shard.shape[-1]) * 32)
-        tail = (ids, local)
-        *state, tap3 = ops["first"](
+        ``ring(blocks, prefix, middle, streams)`` (the DSpark ring's update or
+        the MLA draft's context latents, if any) runs on the residual streams
+        before the final op consumes them; ``streams`` maps each of ``taps``
+        to this rank's rows of the stream entering it (:meth:`stream_sources`).
+        With ``dsa``, ``index`` is the decode-layout index-key cache (read
+        only) and the window's key bytes ``[1, 24, W, 128]`` and exponents
+        ``[1, 24, W]`` follow the returned states."""
+        if (self.dsa is None) != (index is None):
+            raise ValueError(
+                "K3 prefill: Kimi-K3.1 runs with its index-key cache, Kimi-K3 without"
+            )
+        window = int(shard.shape[-1]) * 32
+        ops = self._build(window)
+        tail = (ids, local) + (() if index is None else (index,))
+        wanted = self.stream_sources(taps)
+        streams: dict[int, torch.Tensor] = {}
+
+        def keep(kind: str, pair: int, stream: torch.Tensor) -> None:
+            for layer, source in wanted.items():
+                if source == (kind, pair):
+                    streams[layer] = stream
+
+        *state, tap3 = _stack_call(ops["first"], 
             shard,
             extent,
             segments,
@@ -632,11 +795,14 @@ class PrefillProgram:
             conv,
             pools[0],
             *tail,
-            *self._flat("io", "common", "kda", "mla", "moe"),
+            *self._flat("io", *self.group_weights),
         )
-        middle = tap90 = None
+        keep("first", 0, tap3)
+        middle = None
         for p, pair in enumerate(self._pairs):
-            *state, middle, tap90 = ops["group"](
+            if ("input", p) in wanted.values():
+                keep("input", p, self._stream_copy_op(window)(state[0])[0])
+            *state, middle, tap = _stack_call(ops["group"], 
                 *state,
                 extent,
                 pair,
@@ -644,23 +810,26 @@ class PrefillProgram:
                 pools[2 * p + 1],
                 pools[2 * p + 2],
                 *tail,
-                *self._flat("common", "kda", "mla", "moe", expert_bank=p + 1),
+                *self._flat(*self.group_weights, expert_bank=p + 1),
             )
-        prefix, blocks, rec, hist, rec_at, hist_at, latents = state
+            keep("middle", p, middle)
+            keep("tap", p, tap)
+        prefix, blocks, rec, hist, rec_at, hist_at, *mla_state = state
+        keep("final", 0, prefix)
         if ring is not None:
-            # The last pair's middle: entering layer 88; its tap: entering 90.
-            ring(blocks, prefix, middle, tap3, tap90)
-        logits, latents = ops["final"](
+            # The last pair's middle: the stream entering layer 88.
+            ring(blocks, prefix, middle, streams)
+        logits, latents, *keys = _stack_call(ops["final"], 
             prefix,
             blocks,
-            latents,
+            *mla_state,
             extent,
             segments,
             pools[MLA_LAYERS - 1],
             *tail,
-            *self._flat("io", "common", "mla", "moe", expert_bank=12),
+            *self._flat(*self.final_weights, expert_bank=12),
         )
-        return logits, latents, rec, hist, rec_at, hist_at
+        return (logits, latents, rec, hist, rec_at, hist_at, *keys)
 
     def zero_state(self) -> tuple[torch.Tensor, torch.Tensor]:
         """One sequence's zero KDA states, ``[1, 69, ...]``."""
@@ -730,6 +899,16 @@ class PrefillProgram:
         return list(zip(out[:count], out[count:]))
 
 
+def _own_pages(table):
+    """``(pages, count)``: the window pages this rank writes (the rest of its
+    ``table`` aims at the null block), in the first ``count`` slots. Kimi-K3.1's
+    commits loop over these; Kimi-K3's over every page of ``table``."""
+    return (
+        jnp.nonzero(table, size=table.shape[0], fill_value=0)[0].astype(jnp.int32),
+        jnp.sum(table != 0).astype(jnp.int32),
+    )
+
+
 class PoolWriter:
     """Writes packed windows' latent pages and KDA states into vLLM's unified
     pools, and reads KDA states back (a prefix hit's).
@@ -738,7 +917,9 @@ class PoolWriter:
     ``mla_raw[m]`` / ``kda_raw[k]`` index them for MLA layer ``m`` and KDA
     layer ``k`` (``pools.bind_raw_pools``). KDA heads are written in
     vLLM TP-rank order (``state_perm``, from the kernel's mesh order) and
-    read back in mesh order.
+    read back in mesh order. ``index``: Kimi-K3.1's index-key cache
+    (``pools.index_raw_cache``, the decoder's layout), written with the
+    latents and copied with the pools' blocks.
     """
 
     def __init__(
@@ -749,12 +930,26 @@ class PoolWriter:
         mla_raw: list[int],
         kda_raw: list[int],
         state_perm: list[tuple[int, int]] | None,
+        index: torch.Tensor | None = None,
     ) -> None:
         self.mesh, self.rank = mesh, rank
         self.raw_pools = raw_pools
+        from vllm_torchtpu.megakernel.kimi_k3.kernels.dsa_cache import index_block_shape
         from vllm_torchtpu.megakernel.kimi_k3.layout import cache_layout
 
         self.layout = cache_layout(str(raw_pools[0].dtype))
+        self.index = index
+        if index is not None:
+            shape = (
+                raw_pools[0].shape[0],
+                MLA_LAYERS,
+                *index_block_shape(self.layout.tokens_per_block),
+            )
+            if tuple(index.shape) != shape or index.dtype != torch.uint8:
+                raise RuntimeError(
+                    f"K3 prefill: expected the index-key cache {shape} uint8; found "
+                    f"{tuple(index.shape)} {index.dtype}"
+                )
         self.mla_raw, self._kda_raw = tuple(mla_raw), tuple(kda_raw)
         self._perm = (
             None
@@ -767,9 +962,14 @@ class PoolWriter:
         """The 24 MLA layers' pools, MLA layer m's at m."""
         return [self.raw_pools[self.mla_raw[m]] for m in range(MLA_LAYERS)]
 
-    def _adopt(self, new) -> list[torch.Tensor]:
+    def _pools(self) -> list[torch.Tensor]:
+        """The tensors a block copy covers: the unified pools, then the
+        index-key cache (its axis 0 is the block id too)."""
+        return self.raw_pools + ([] if self.index is None else [self.index])
+
+    def _adopt(self, new, olds=None) -> list[torch.Tensor]:
         new = [new] if isinstance(new, torch.Tensor) else list(new)
-        for old, fresh in zip(self.raw_pools, new, strict=True):
+        for old, fresh in zip(olds or self.raw_pools, new, strict=True):
             if fresh is not old:
                 # Donated in place: keep the connector's tensor identity.
                 old.set_(fresh)
@@ -782,17 +982,25 @@ class PoolWriter:
         per call; spare slots copy the null block onto itself."""
         for first in range(0, len(pairs), COPY_PAIRS):
             chunk = list(pairs[first : first + COPY_PAIRS])
+            if self.index is not None:
+                chunk = _copy_order(chunk)
             chunk += [(0, 0)] * (COPY_PAIRS - len(chunk))
             source = torch.tensor([a for a, _ in chunk], dtype=torch.int32).to("tpu")
             destination = torch.tensor([b for _, b in chunk], dtype=torch.int32).to(
                 "tpu"
             )
-            self._adopt(self._copy_op()(*self.raw_pools, source, destination))
+            self._adopt(
+                self._copy_op()(*self._pools(), source, destination), self._pools()
+            )
         return self.raw_pools
 
     def _copy_op(self) -> Any:
         if "copy" not in self._ops:
-            num_raw = len(self.raw_pools)
+            num_raw = len(self._pools())
+            # A scatter over the uint8 index-key cache holds a program temp the
+            # size of that cache (about 15% of the KV bytes); copying the pairs
+            # in turn holds none.
+            in_turn = self.index is not None
 
             def body(*args):
                 raws, source, destination = (
@@ -800,7 +1008,19 @@ class PoolWriter:
                     args[num_raw],
                     args[num_raw + 1],
                 )
-                return tuple(raw.at[destination].set(raw[source]) for raw in raws)
+                if not in_turn:
+                    return tuple(raw.at[destination].set(raw[source]) for raw in raws)
+                return jax.lax.fori_loop(
+                    0,
+                    COPY_PAIRS,
+                    lambda i, raws: tuple(
+                        jax.lax.dynamic_update_index_in_dim(
+                            raw, raw[source[i]], destination[i], 0
+                        )
+                        for raw in raws
+                    ),
+                    raws,
+                )
 
             self._ops["copy"] = register_op(
                 f"pallas::k3_prefill_copy_blocks_r{num_raw}",
@@ -809,7 +1029,7 @@ class PoolWriter:
                 (P(AXIS),) * num_raw + (P(), P()),
                 (P(AXIS),) * num_raw,
                 donate_argnums=tuple(range(num_raw)),
-                export_key=repr(("copy_blocks", num_raw, COPY_PAIRS)),
+                export_key=repr(("copy_blocks", num_raw, COPY_PAIRS, in_turn)),
             )
         return self._ops["copy"]
 
@@ -866,9 +1086,11 @@ class PoolWriter:
         kda_blocks: torch.Tensor,
         blocks_at: torch.Tensor,
         rings: tuple[list, list] | None = None,
+        keys: Sequence[torch.Tensor] = (),
     ) -> list[torch.Tensor]:
         """A packed window's writes (:meth:`PrefillProgram.run_packed`'s
-        outputs): window page ``p``'s latent rows into block ``table[0, p]``
+        outputs): window page ``p``'s latent rows (with ``keys``, Kimi-K3.1's
+        key bytes and exponents, its index page too) into block ``table[0, p]``
         (``[1, W / page]``, this rank's own table: the null block for pages it
         does not own or not to write), then sequence ``s``'s KDA states at its
         checkpoint into ``blocks_at[s * 69:(s + 1) * 69]`` and its final ones
@@ -893,11 +1115,48 @@ class PoolWriter:
                 blocks_at,
             )
         )
+        if keys:
+            if self.index is None:
+                raise RuntimeError("K3 prefill: index keys without an index-key cache")
+            self._adopt(self._index_op(window)(*keys, self.index, table), [self.index])
         if rings is not None:
             after, at = rings
             self._write_rings(at[:count], blocks_at)
             self._write_rings(after[:count], kda_blocks)
         return self.raw_pools
+
+    def _index_op(self, window: int) -> Any:
+        """``(key bytes [1, 24, W, 128], exponents [1, 24, W], index, table) ->
+        index``: window page ``p``'s index page into ``index[table[p], m]``
+        (``dsa_prefill.commit_index_pages``)."""
+        key = ("index", window)
+        if key not in self._ops:
+            from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_prefill
+
+            page_tokens = self.layout.tokens_per_block
+
+            def body(key_bytes, exponents, index, table):
+                return (
+                    dsa_prefill.commit_index_pages(
+                        index,
+                        key_bytes[0],
+                        exponents[0],
+                        table[0],
+                        page_tokens,
+                        own_pages=_own_pages(table[0]),
+                    ),
+                )
+
+            self._ops[key] = register_op(
+                f"pallas::k3_prefill_write_index_w{window}",
+                self.mesh,
+                body,
+                (P(AXIS),) * 4,
+                (P(AXIS),),
+                donate_argnums=(2,),
+                export_key=repr(("write_index", window, page_tokens)),
+            )
+        return self._ops[key]
 
     def _write_op(self, window: int, slots: int, count: int) -> Any:
         """:meth:`write_packed`'s op for a ``window`` of ``slots`` sequence
@@ -925,6 +1184,7 @@ class PoolWriter:
                         jax.lax.ppermute(x, AXIS, perm)
                         for x in (recurrent, conv, recurrent_at, conv_at)
                     )
+                own = None if self.index is None else _own_pages(table)
                 for m in range(MLA_LAYERS):
                     index = mla_raw[m]
                     rows = (
@@ -933,7 +1193,8 @@ class PoolWriter:
                         .reshape(pages, *self.layout.block_shape)
                     )
 
-                    def write_page(p, pool, rows=rows):
+                    def write_page(i, pool, rows=rows):
+                        p = i if own is None else own[0][i]
                         return jax.lax.dynamic_update_index_in_dim(
                             pool,
                             jax.lax.dynamic_index_in_dim(rows, p, keepdims=False),
@@ -941,7 +1202,9 @@ class PoolWriter:
                             axis=0,
                         )
 
-                    raws[index] = jax.lax.fori_loop(0, pages, write_page, raws[index])
+                    raws[index] = jax.lax.fori_loop(
+                        0, pages if own is None else own[1], write_page, raws[index]
+                    )
                 # Checkpoints first (a sequence without one aims it at the null block).
                 raws = self._write_kda(raws, recurrent_at, conv_at, blocks_at, count)
                 raws = self._write_kda(raws, recurrent, conv, kda_blocks, count)
@@ -1185,7 +1448,14 @@ class KimiPrefiller:
             -(-(capacity // DCP_SIZE + SLOTS * self.page_tokens) // 1024) * 1024
         )
         self.slots = min(config.max_num_seqs, SLOTS)
-        self.program = PrefillProgram(windows, capacity, self.slots, self.page_tokens)
+        self.program = PrefillProgram(
+            windows,
+            capacity,
+            self.slots,
+            self.page_tokens,
+            dsa=config.dsa,
+            synthetic_indexer=config.synthetic_indexer,
+        )
         self.rank = self.program.rank
         self._requests: dict[str, _Request] = {}
         self._zero_pair: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -1219,6 +1489,7 @@ class KimiPrefiller:
                     self.presharded,
                     config.max_model_len,
                 )
+                self.program.stream_sources(self.draft_latents.tapped)
             else:
                 from vllm_torchtpu.megakernel.kimi_k3.draft_ring import PrefillRing
 
@@ -1229,6 +1500,10 @@ class KimiPrefiller:
                     draft_checkpoint,
                     self.presharded,
                 )
+
+    def _taps(self) -> tuple[int, ...]:
+        """The layers whose entering streams the MLA draft's latents read."""
+        return () if self.draft_latents is None else self.draft_latents.tapped
 
     def load_weights(self) -> None:
         if self._loaded:
@@ -1256,8 +1531,19 @@ class KimiPrefiller:
         raw_pools, mla_raw, kda_raw, mla_names, kda_names = bind_raw_pools(
             caches, self.config.kv_cache_dtype
         )
+        index = index_raw_cache(caches)
+        if (index is None) != (self.config.dsa is None):
+            raise RuntimeError(
+                "K3 prefill: Kimi-K3.1 needs its index-key cache, Kimi-K3 has none"
+            )
         self._writer = PoolWriter(
-            self.program.mesh, self.rank, raw_pools, mla_raw, kda_raw, self._state_perm
+            self.program.mesh,
+            self.rank,
+            raw_pools,
+            mla_raw,
+            kda_raw,
+            self._state_perm,
+            index,
         )
         if self.draft_latents is not None:
             self.draft_latents.bind(draft_raw_pools(caches))
@@ -1556,10 +1842,10 @@ class KimiPrefiller:
                     piece.start, piece.end
                 )
 
-            def ring_hook(blocks, prefix, middle, tap3, tap90):
+            def ring_hook(blocks, prefix, middle, streams):
                 assert self.draft_latents is not None
                 ring_out["draft"] = self.draft_latents.latents(
-                    window, blocks, tap3, tap90, draft_positions, order
+                    window, blocks, streams, draft_positions, order
                 )
 
         if self.ring is not None:
@@ -1583,7 +1869,7 @@ class KimiPrefiller:
             # The ring update takes rows in ownership order.
             positions, sequences = positions[order], sequences[order]
 
-            def ring_hook(blocks, prefix, middle, *taps):
+            def ring_hook(blocks, prefix, middle, streams):
                 ring_out["after"], ring_out["at"] = self.ring.update(
                     blocks, prefix, middle, positions, sequences, ends, stops, rings
                 )
@@ -1595,7 +1881,7 @@ class KimiPrefiller:
             .to("tpu")
         )
         extent = members[-1][1] + members[-1][0].length
-        logits, latents, recurrent, conv, recurrent_at, conv_at = (
+        logits, latents, recurrent, conv, recurrent_at, conv_at, *keys = (
             self.program.run_packed(
                 shard,
                 _device_i32([extent]),
@@ -1606,6 +1892,8 @@ class KimiPrefiller:
                 ids,
                 local_bases,
                 ring_hook,
+                index=self._writer.index,
+                taps=self._taps(),
             )
         )
         self._writer.write_packed(
@@ -1618,6 +1906,7 @@ class KimiPrefiller:
             torch.cat(finals),
             torch.cat(ats),
             (ring_out["after"], ring_out["at"]) if "after" in ring_out else None,
+            keys=keys,
         )
         if "draft" in ring_out:
             assert self.draft_latents is not None and self._writer is not None
@@ -1697,8 +1986,9 @@ class KimiPrefiller:
         def i32(*shape):
             return torch.empty(shape, dtype=torch.int32)
 
-        def add(op, operands, priority=0):
-            calls.append(CompileCall(op, tuple(operands), {}, priority=priority))
+        def add(op, operands, priority=0, stack=False):
+            options = _stack_options() if stack else {}
+            calls.append(CompileCall(op, tuple(operands), options, priority=priority))
 
         cache = None  # a draft ring's cache, [1, layers, window, 128] per rank
         if ring is not None:
@@ -1719,9 +2009,16 @@ class KimiPrefiller:
                 (1, KDA_LAYERS, count, 3, 3, 3, 128), dtype=torch.bfloat16
             )
             latents = torch.empty((1, MLA_LAYERS, window, 576), dtype=torch.bfloat16)
-            state = (stream, blocks, recurrent, conv, recurrent, conv, latents)
+            keys = ()  # Kimi-K3.1's window key bytes and exponents
+            if program.dsa is not None:
+                keys = (
+                    torch.empty((1, MLA_LAYERS, window, 128), dtype=torch.uint8),
+                    torch.empty((1, MLA_LAYERS, window), dtype=torch.uint8),
+                )
+            state = (stream, blocks, recurrent, conv, recurrent, conv, latents, *keys)
             extent, segments = i32(1), i32(5 * count)
             tail = (i32(1, 1 + self.cp_capacity // self.page_tokens), i32(1, 2 * count))
+            tail += () if writer.index is None else (writer.index,)
             add(
                 ops["first"],
                 (
@@ -1732,9 +2029,10 @@ class KimiPrefiller:
                     conv,
                     mla[0],
                     *tail,
-                    *program._flat("io", "common", "kda", "mla", "moe"),
+                    *program._flat("io", *program.group_weights),
                 ),
                 priority=window,
+                stack=True,
             )
             add(
                 ops["group"],
@@ -1746,9 +2044,10 @@ class KimiPrefiller:
                     mla[1],
                     mla[2],
                     *tail,
-                    *program._flat("common", "kda", "mla", "moe", expert_bank=1),
+                    *program._flat(*program.group_weights, expert_bank=1),
                 ),
                 priority=window,
+                stack=True,
             )
             add(
                 ops["final"],
@@ -1756,19 +2055,31 @@ class KimiPrefiller:
                     stream,
                     blocks,
                     latents,
+                    *keys,
                     extent,
                     segments,
                     mla[MLA_LAYERS - 1],
                     *tail,
-                    *program._flat("io", "common", "mla", "moe", expert_bank=12),
+                    *program._flat(*program.final_weights, expert_bank=12),
                 ),
                 priority=window,
+                stack=True,
             )
+            if keys:
+                add(
+                    writer._index_op(window),
+                    (*keys, writer.index, i32(1, window // self.page_tokens)),
+                )
             one = (recurrent[:, :, 0], conv[:, :, 0])
             add(
                 program._state_op("stack", count), (one[0],) * count + (one[1],) * count
             )
             add(program._state_op("split", count), (recurrent, conv))
+            if any(
+                kind == "input"
+                for kind, _ in program.stream_sources(self._taps()).values()
+            ):
+                add(program._stream_copy_op(window), (stream,))
             if ring is not None:
                 add(
                     ring._update_op(window, count),
@@ -1818,7 +2129,7 @@ class KimiPrefiller:
                 writer._read_rings_op(ring.config, self.slots),
                 (*pools, hit, i32(self.slots)),
             )
-        add(writer._copy_op(), (*pools, i32(COPY_PAIRS), i32(COPY_PAIRS)))
+        add(writer._copy_op(), (*writer._pools(), i32(COPY_PAIRS), i32(COPY_PAIRS)))
         logits = torch.empty((self.config.max_num_seqs, VOCAB), dtype=torch.float32)
         for sampled in (False, True):
             add(self._sampler_op(sampled), (logits, i32(self.config.max_num_seqs, 5)))
@@ -1870,7 +2181,7 @@ class KimiPrefiller:
                     blocks,
                     prefix,
                     middle,
-                    *taps,
+                    streams,
                     none=none,
                     ring_out=ring_out,
                     count=count,
@@ -1893,8 +2204,7 @@ class KimiPrefiller:
                     blocks,
                     prefix,
                     middle,
-                    tap3,
-                    tap90,
+                    streams,
                     window=window,
                     order=order,
                     ring_out=ring_out,
@@ -1903,13 +2213,12 @@ class KimiPrefiller:
                     ring_out["draft"] = self.draft_latents.latents(
                         window,
                         blocks,
-                        tap3,
-                        tap90,
+                        streams,
                         np.full(window, -1, np.int32),
                         order,
                     )
 
-            logits, latents, recurrent, conv, recurrent_at, conv_at = (
+            logits, latents, recurrent, conv, recurrent_at, conv_at, *keys = (
                 self.program.run_packed(
                     torch.zeros((1, window // 32), dtype=torch.int32).to("tpu"),
                     _device_i32([1]),
@@ -1920,6 +2229,8 @@ class KimiPrefiller:
                     _rank_zeros_i32(1 + self.cp_capacity // self.page_tokens),
                     _rank_zeros_i32(2 * count),
                     ring_hook,
+                    index=writer.index,
+                    taps=self._taps(),
                 )
             )
             outputs += [logits, self.program.split_states(recurrent, conv)[0][0]]
@@ -1936,6 +2247,7 @@ class KimiPrefiller:
                     (ring_out["after"], ring_out["at"])
                     if "after" in ring_out
                     else None,
+                    keys=keys,
                 )
             if "draft" in ring_out:
                 assert self.draft_latents is not None

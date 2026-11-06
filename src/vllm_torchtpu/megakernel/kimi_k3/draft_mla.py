@@ -57,6 +57,19 @@ from vllm_torchtpu.megakernel.bridge import (
 from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 from vllm_torchtpu.megakernel.kimi_k3.program import TP_SIZE, kernel_modules
 
+
+def _effort_options() -> dict[str, str]:
+    from vllm_torchtpu.megakernel.kimi_k3.decode_ops import decode_effort_options
+
+    return decode_effort_options()
+
+
+def _call_with_effort(op: Any, *args: Any, **kwargs: Any) -> Any:
+    from vllm_torchtpu.megakernel.kimi_k3.decode_ops import call_with_effort
+
+    return call_with_effort(op, *args, **kwargs)
+
+
 logger = init_logger(__name__)
 
 AXIS = "tp"
@@ -538,7 +551,8 @@ class MlaDsparkDraft:
 
     def step_single(self, state, aux, logits, ids, control_state, decisions, control):
         op = self._build_single(control)
-        out = op(
+        out = _call_with_effort(
+            op,
             *self._operands(),
             *self.pools,
             aux,
@@ -563,7 +577,8 @@ class MlaDsparkDraft:
         for index in self.parts(verified, self.attention_dp, rows_per):
             R = len(index)
             op = self._build_batched(control, index, verified, rows_per)
-            out = op(
+            out = _call_with_effort(
+                op,
                 *self._operands(),
                 *self.pools,
                 *(states[j].vector for j in index),
@@ -632,7 +647,7 @@ class MlaDsparkDraft:
                         state_,
                         decisions,
                     ),
-                    {},
+                    _effort_options(),
                     priority=2 * rows,
                 )
             )
@@ -648,7 +663,7 @@ class MlaDsparkDraft:
                             *((vector,) * len(index)),
                             *tail(rows, 4 * rows + requests * control.pages, requests),
                         ),
-                        {},
+                        _effort_options(),
                         priority=2 * rows,
                     )
                 )

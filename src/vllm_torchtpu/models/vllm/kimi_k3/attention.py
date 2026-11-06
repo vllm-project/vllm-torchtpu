@@ -376,6 +376,12 @@ class MultiHeadLatentAttention(nn.Module):
             gate_is_fused=self.mla_gate_is_fused,
             non_causal_multi_token_decode=non_causal_multi_token_decode,
         )
+        if getattr(config, "dsa_config", None) is not None:
+            from vllm_torchtpu.models.vllm.kimi_k3.k31 import KimiIndexer
+
+            # Registered after mla_attn: the platform sizes blocks from the
+            # first attention layer it finds.
+            self.indexer = KimiIndexer(vllm_config, f"{prefix}.indexer")
 
     def prepare_sp_mla_gate(self):
         """Refresh the TP2 MLA gate buffer after checkpoint loading or reload."""

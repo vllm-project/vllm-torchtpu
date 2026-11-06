@@ -103,7 +103,6 @@ across restarts, so a warm restart skips most of the startup compilation.
 | DSpark draft schedule | `num_speculative_tokens_per_batch_size` in the decode's `--speculative-config`: each `[low, high, drafts]` entry sets how many drafts batch sizes `low`..`high` verify. Supported: 3 or 7 drafts at batches 1-8, 3 at batches 9-16, 0 anywhere. The decoder rejects any other schedule at startup. |
 | FP8 KV cache | `--kv-cache-dtype fp8 --block-size 512 --cp-kv-cache-interleave-size 512` on both roles. It changes the arithmetic and may change generated tokens, so evaluate quality before using it by default. |
 | Attention DP2 | `"attention_dp": 2` in the decode's loader config. It runs attention as two 16-rank groups, which allows larger speculative batches (3 drafts up to 32 requests). |
-| BF16 prefill MoE reduction | `TPU_K3_MOE_REDUCE_DTYPE=bfloat16` on the prefill. It halves the MoE ring traffic but rounds at every hop. The default is `float32`. |
 | Synthetic acceptance (benchmarking) | With `"rejection_sample_method": "synthetic"` in `--speculative-config`, add e.g. `"synthetic_acceptance_lengths": {"3": 2.5, "7": 3.5}` to the decode's loader config. This sets a mean acceptance length per draft width. The 7-draft value must match `synthetic_acceptance_length`. |
 
 ## Limits

@@ -21,19 +21,38 @@ Commands (Kimi-K3; see each module's docstring):
     bench decode --batches 1,8,16 --contexts 1152,32768 [--dspark [CKPT]] \\
         [--mix 1152x4,131072x4]
     bench prefill --prompts 8192x1,2048x4,3000x1@32768
+    bench dsa-micro --cases copy,barrier --rows 1,8,32,64
+                                Kimi-K3.1 DSA decode microbenchmarks (no weights)
     check spec                  DSpark against plain decode, batch transitions,
                                 seeded sampling
     check handoff               prefill -> pools -> decode against a decode-only replay
     check greedy --output FILE  prompts replayed on the decoder, then greedy tokens
     check resume                preempted and resumed decodes vs an uninterrupted one
     check masked                grammar-masked (structured outputs) vs unmasked decode
+    check dsa-keys              Kimi-K3.1 index keys vs their latent rows (--dsa-config,
+                                --synthetic-indexer rope-probe)
+    check dsa-encode            Kimi-K3.1 in-kernel FP8 encodings (keys and queries)
+                                on each rank's chip vs XLA on the host
+    check dsa-scores --parts inputs
+                                Kimi-K3.1 decode indexer's check outputs vs the JAX
+                                reference (--dsa-config, --synthetic-indexer random)
+    check arena-order           the prefill arena keeps each page's token order (the
+                                Kimi-K3.1 selection's contract; no weights)
     stage bench|reference ...   the prefill as four pipeline stages (k3_stage)
+    stage dsa-micro --prompts 8192x1 --rows 1024 --candidates 8192,147456
+                                Kimi-K3.1 prefill DSA scoring and selection per
+                                stage core (stage_dsa_micro; no weights)
     profile decode|prefill ...  the bench's cases with an xprof trace (--trace) and,
                                 with --llo DIR, the compiled LLO of every op (fresh
                                 compile caches, so nothing is skipped)
-    preshard k3|prefill|dspark --output DIR   kernel-layout checkpoints and projections
+    preshard k3|prefill|dspark|indexer --output DIR   kernel-layout checkpoints and
+                                projections (indexer: added to an existing k3 cache)
     preshard verify             a rebuilt sample of one rank against an existing
                                 pre-shard
+    preshard verify-indexer     a sample of ranks' indexer files against the checkpoint
+    preshard verify-prefill     the prefill projection cache at a few layers
+    preshard prefill-experts    the TP32 prefill's expert files, from a pre-shard
+    preshard serve-view         link pre-shards written in separate places
 
 From the login node the tool runs itself as 32 processes (8 per host) on the
 allocation ``--jobid`` (default ``$JOBID``). ``--set`` overrides a
@@ -70,6 +89,11 @@ def parser() -> argparse.ArgumentParser:
         help="the four-host allocation to run on",
     )
     top.add_argument(
+        "--host-worlds",
+        action="store_true",
+        help="run every host as its own 8-process world (stage commands: host i runs stage i)",
+    )
+    top.add_argument(
         "--venv",
         default=os.environ.get("K3_VENV_DIR", sys.prefix),
         help="the Python environment the workers run (default: this one)",
@@ -100,6 +124,26 @@ def parser() -> argparse.ArgumentParser:
         choices=("auto", "bfloat16", "fp8", "fp8_e4m3"),
         help="cache encoding, as vLLM's --kv-cache-dtype (FP8 uses 512-token pages)",
     )
+    top.add_argument(
+        "--dsa-config",
+        default="",
+        help="a Kimi-K3.1 model directory (or config.json): decode with its DSA "
+        "indexer",
+    )
+    top.add_argument(
+        "--synthetic-indexer",
+        default=None,
+        choices=("random", "rope-probe"),
+        help="with --dsa-config: synthetic index-key weights instead of the "
+        "pre-shard's own",
+    )
+    top.add_argument("--indexer-seed", type=int, default=0)
+    top.add_argument(
+        "--dsa-topk",
+        type=int,
+        default=0,
+        help="with --dsa-config: the index_topk to run (0: the config's)",
+    )
     commands = top.add_subparsers(dest="command", required=True)
     bench.add_arguments(
         commands.add_parser("bench", help="kernel-only timing of the serving ops")
@@ -120,10 +164,22 @@ def parser() -> argparse.ArgumentParser:
     return top
 
 
-def kernel_config(overrides: list[str]):
+def bench_defaults(args) -> dict[str, str]:
+    """What a bench's kernel config takes from its model and role, as serving does
+    (``runner``); ``--set`` overrides it for an A/B."""
+    if args.command != "bench":
+        return {}
+    if not args.dsa_config:
+        return {"dcp_query_wire": "fp8"}
+    if args.role == "prefill":
+        return {"mla_sparse_prefill": "rows"}
+    return {}
+
+
+def kernel_config(overrides: list[str], defaults: dict[str, str] | None = None):
     from vllm_torchtpu.megakernel.kimi_k3 import config
 
-    fields = {}
+    fields = dict(defaults or {})
     for item in overrides:
         name, _, value = item.partition("=")
         if not value or name not in config.KernelConfig.__dataclass_fields__:
@@ -138,7 +194,11 @@ def main(argv: list[str]) -> int:
     args = parser().parse_args(argv)
     if args.command == "preshard":
         return run_preshard(argv, args)
-    if not args.presharded:
+    if not args.presharded and not (
+        (args.command == "bench" and args.role == "dsa-micro")
+        or (args.command == "stage" and args.stage_command == "dsa-micro")
+        or (args.command == "check" and args.check == "arena-order")
+    ):
         raise SystemExit("set --presharded to the TP32 pre-shard directory")
     if not harness.is_worker():
         if not args.jobid:
@@ -169,7 +229,7 @@ def main(argv: list[str]) -> int:
             # The kernel builders run only while their ops are traced; an
             # exported op loaded from the cache would record nothing.
             env["VLLM_XLA_CACHE_PATH"] = ""
-        return harness.launch(argv, args.jobid, args.venv, env)
+        return harness.launch(argv, args.jobid, args.venv, env, host_worlds=args.host_worlds)
     harness.init()
     coverage = None
     if args.coverage and harness.rank() == 0:
@@ -178,7 +238,14 @@ def main(argv: list[str]) -> int:
         coverage = LineCoverage(args.coverage)
         coverage.start()  # before the kernels import: their module-level lines count
     k3.configure_cache(args.kv_cache_dtype)
-    config = kernel_config(args.set)  # before any kernel module is imported
+    k3.configure_dsa(
+        args.dsa_config,
+        args.synthetic_indexer,
+        args.indexer_seed,
+        args.dsa_topk or None,
+    )
+    # Before any kernel module is imported.
+    config = kernel_config(args.set, bench_defaults(args))
     harness.log(
         f"kernel config {config.key()}"
         + (f" ({', '.join(args.set)})" if args.set else " (defaults)")
@@ -195,6 +262,8 @@ def main(argv: list[str]) -> int:
         config,
     )
     records.context.update(kv_cache_dtype=args.kv_cache_dtype, page_tokens=k3.PAGE)
+    if k3.DSA is not None:
+        records.context.update(synthetic_indexer=k3.indexer_mode() or "pre-shard")
     if args.command == "check":
         check.run(args, records)
     elif args.command == "stage":

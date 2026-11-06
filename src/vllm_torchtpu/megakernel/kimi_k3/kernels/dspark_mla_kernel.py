@@ -27,11 +27,12 @@ eight verify rows each, on the decoder's 32-rank mesh:
    projection (each rank computes one 128-lane tile and the ranks exchange
    them; the context rows' kv_a for every layer once, before the layers),
    q_a_layernorm,
-   this rank's two heads' q_b, RoPE, the absorbed queries; the block and
-   context rows' latents; DCP attention (``mla_dcp.DcpAttention``) over the
-   draft pools' pages before the verify's first position, with the
-   request's new keys (its accepted context rows and its block rows,
-   non-causal); W_UV, o_proj (reduce-scattered), the MLP.
+   this rank's heads' q_b (two for K3, three for K3.1), RoPE, the absorbed
+   queries; the block and context rows' latents; DCP attention
+   (``mla_dcp.DcpAttention``) over the draft pools' pages before the
+   verify's first position, with the request's new keys (its accepted
+   context rows and its block rows: all of them, or with ``causal`` those
+   up to the query row); W_UV, o_proj (reduce-scattered), the MLP.
 4. **Drafts.** The draft's final norm, the target's LM head (vocabulary
    sharded) and exact left-to-right Markov sampling.
 
@@ -52,6 +53,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu
 
 from vllm_torchtpu.megakernel.common import collectives32
+from vllm_torchtpu.megakernel.kimi_k3.config import active
 
 from . import mla_dcp
 from .decode_megakernel import PHASE_SCOPES, _dot, _phase_end, _phase_start
@@ -79,7 +81,6 @@ from .dspark_mla import (
     CHUNK,
     CONTEXT_TILES,
     FC_IN,
-    HEADS_PER_RANK,
     LANES,
     MLP_PADDED,
     QKV_TILES,
@@ -101,6 +102,21 @@ WEIGHT_NAMES = VMEM_NAMES + HBM_NAMES
 SMALL_NAMES = ("aux", "previous") + VMEM_NAMES
 
 
+def compact_vmem(c: MlaDraftConfig, rows: int) -> bool:
+    """Whether a fused draft over ``rows`` verify rows keeps the aux rows and
+    the Markov ``w2t`` only in the phases that read them (the fc and the LM
+    head + Markov scoped regions), not for the whole kernel: the 32- and
+    64-row programs of three heads per rank, which do not fit VMEM otherwise."""
+    return c.heads_per_rank > 2 and rows > 16
+
+
+def streamed_weights(c: MlaDraftConfig, rows: int) -> bool:
+    """Whether ``o`` and ``down`` stream one 896-column chunk at a time
+    through two VMEM slots rather than staying whole: above 32 rows, and
+    above 8 with three heads per rank (whole, they take 12.8 MB of VMEM)."""
+    return rows > 32 or (c.heads_per_rank > 2 and rows > 8)
+
+
 class _Scalars:
     """An SMEM ref viewed from ``offset``; ``rows`` > 1 maps index ``i`` to
     entry ``i // rows`` (every row of a request reads its request's)."""
@@ -118,23 +134,27 @@ def _rope(x_bf16, rot_bf16, cos32, sin32):
     return _bf16(_f32(x_bf16) * cos32 + rotated * sin32)
 
 
-def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: int, owner_table, plan: dict, dp: int = 1):
+def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: int, owner_table, plan: dict, dp: int = 1,
+               compact: bool = False, bf16_operands: bool = False):
     R = requests
     T = R * rows
     L = c.layers
-    heads = HEADS_PER_RANK * dp  # the held TP32 shards' heads (attention DP)
+    per = c.heads_per_rank
+    heads = per * dp  # the held TP32 shards' heads (attention DP)
     group_requests, group_rows = R // dp, T // dp
-    q_shard = HEADS_PER_RANK * (c.nope + TILE)  # a shard's q_b columns: nopes, then ropes padded to a tile
+    slots = mla_dcp.packet_layout(group_rows, heads)[0]  # a row's packet rows in the DCP attention
+    q_shard = per * (c.nope + TILE)  # a shard's q_b columns: nopes, then ropes padded to a tile
     vocab = c.vocab // RANKS
     hidden = c.hidden
     eps = c.eps
     scale = c.softmax_scale
     drafts_count = rows - 1  # verify rows after the anchor
-    streamed = T > 32  # o / down stream one 896-column chunk at a time (VMEM)
+    streamed = streamed_weights(c, T)  # o / down stream one 896-column chunk at a time (VMEM)
     streamed_o = streamed or dp > 1
     KEYS = 2 * rows
     n_persist = len(mla_dcp.PERSISTENT_NAMES)
     n_scoped = len(mla_dcp.SCOPED_NAMES)
+    small_names = tuple(n for n in SMALL_NAMES if not (compact and n == "aux"))
 
     SEM_FC, SEM_W2T, SEM_OWN, SEM_LM = 1, 8, 9, 11  # 10: unused
     SEM_EMBED = 12  # + j
@@ -154,8 +174,8 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
         refs = refs[L:]
         tokens_out, latents_out = refs[:2]
         scratch = refs[2:]
-        small = dict(zip(SMALL_NAMES, scratch[: len(SMALL_NAMES)], strict=True))
-        scratch = scratch[len(SMALL_NAMES):]
+        small = dict(zip(small_names, scratch[: len(small_names)], strict=True))
+        scratch = scratch[len(small_names):]
         persistent = scratch[:n_persist]
         dcp_scoped = scratch[n_persist:n_persist + n_scoped]
         (
@@ -300,13 +320,16 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
         # ---------------- prologue ----------------
         collectives32.barrier()
         sources = {"aux": aux_hbm, "previous": previous_hbm, **{n: weights[n] for n in VMEM_NAMES}}
-        small_copies = [tpu.make_async_copy(sources[n], small[n], small_sems.at[i]) for i, n in enumerate(SMALL_NAMES)]
+        small_copies = [tpu.make_async_copy(sources[n], small[n], small_sems.at[SMALL_NAMES.index(n)])
+                        for n in small_names]
         for item in small_copies:
             item.start()
         logits_copy = copy(logits_hbm, logits_vmem, 0)
         logits_copy.start()
-        w2t_copy = copy(weights["w2t"], w2t_buf, SEM_W2T)
-        w2t_copy.start()
+        w2t_copy = None
+        if not compact:
+            w2t_copy = copy(weights["w2t"], w2t_buf, SEM_W2T)
+            w2t_copy.start()
         tile_copies = [tile_copy(weights["qkv_tile"].at[0], 0), tile_copy(weights["context_tile"], 1)]
         for item in tile_copies:
             item.start()
@@ -372,11 +395,17 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
         tokens_v[...] = result
 
         # Each request's new keys: context rows up to its accepted count, its
-        # block rows (non-causal); the padding block row is no key. (Attention
-        # DP: the rank's group's requests, whose rows it attends.)
-        key_lane = jax.lax.broadcasted_iota(jnp.int32, (R, 1, KEYS), 2)
+        # block rows (``causal``: those up to the query row, one mask row per
+        # packet row); the padding block row is no key. (Attention DP: the
+        # rank's group's requests, whose rows it attends.)
+        mask_rows = slots * rows if c.causal else 1
+        key_lane = jax.lax.broadcasted_iota(jnp.int32, (R, mask_rows, KEYS), 2)
+        block_key = (key_lane >= rows) & (key_lane < rows + block)
+        if c.causal:
+            query_row = jax.lax.broadcasted_iota(jnp.int32, (R, mask_rows, KEYS), 1) // slots
+            block_key = block_key & (key_lane - rows <= query_row)
         valid_vmem[...] = own_group((((key_lane < rows) & (key_lane <= count[:, None, None]))
-                                     | ((key_lane >= rows) & (key_lane < rows + block))).astype(jnp.int32))
+                                     | block_key).astype(jnp.int32))
 
         # ---------------- Markov w1 rows, RoPE rows, anchor embeddings ----------------
         w1_copies: list[list[Any]] = [[None] * R, [None] * R]
@@ -422,7 +451,6 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
 
         # ---------------- context features ----------------
         scope = _phase_start("d_context")
-        aux_ref = small["aux"]  # [aux layers, T, hidden]
         spans = []
         for h in range(4):
             start, stop = h * FC_IN, (h + 1) * FC_IN
@@ -438,10 +466,16 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
         fc_parts = 2
         part_rows = FC_IN // fc_parts
 
-        def fc_phase(fc_buf):
+        def fc_phase(fc_buf, aux_ref):  # aux_ref: [aux layers, T, hidden]
+            aux_copy = None
+            if compact:
+                aux_copy = tpu.make_async_copy(aux_hbm, aux_ref, small_sems.at[SMALL_NAMES.index("aux")])
+                aux_copy.start()
             for p in range(fc_parts):
                 item = copy(weights["fc"].at[pl.ds(p * part_rows, part_rows)], fc_buf, SEM_FC)
                 item.start()
+                if aux_copy is not None and p == 0:
+                    aux_copy.wait()
                 item.wait()
                 for h in range(4):
                     @pl.when(host == h)
@@ -457,7 +491,11 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
                         if total is not None:
                             fc_part[...] = total
 
-        pl.run_scoped(fc_phase, tpu.VMEM((part_rows, CHUNK), jnp.bfloat16))
+        fc_buf = tpu.VMEM((part_rows, CHUNK), jnp.bfloat16)
+        if compact:
+            pl.run_scoped(fc_phase, fc_buf, tpu.VMEM((len(c.aux_layers), T, hidden), jnp.bfloat16))
+        else:
+            pl.run_scoped(lambda buf: fc_phase(buf, small["aux"]), fc_buf)
         context = _rms_norm(_bf16(host_reduce_gather(fc_part[...], 0)), small["context_norm"][...], eps)  # [T, 7168]
 
         _phase_end(scope)
@@ -564,10 +602,10 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
             pending["w_uk"].wait()
             queries = []
             for head in range(heads):
-                shard, within = divmod(head, HEADS_PER_RANK)
+                shard, within = divmod(head, per)
                 nope = shard * q_shard + within * c.nope
                 q_abs = _bf16(_dot(q[:, nope:nope + c.nope], w_uk_buf[head]))  # [group rows, 512]
-                pe = shard * q_shard + HEADS_PER_RANK * c.nope + within * 128
+                pe = shard * q_shard + per * c.nope + within * 128
                 q_pe = _rope(q[:, pe:pe + c.rope], small["rot"][...], cos_query, sin_query)
                 queries.append(jnp.concatenate(
                     (_f32(q_abs) * scale, _f32(q_pe) * scale, jnp.zeros((group_rows, LANES - c.latent), jnp.float32)),
@@ -584,6 +622,7 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
             # sends 512 lanes, not 640.
             attention.lse_in_padding = block < rows
             attention.group_fold = True
+            attention.bf16_operands = bf16_operands
             if block < rows and mla_dcp.GROUP == RANKS:
                 # Merge each host's partials before crossing hosts (chunked
                 # calls, one request a chunk, even one request).
@@ -650,52 +689,68 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
                     copies[k % 2] = chunk_copy(k + 2)
                 logits_vmem[:, pl.ds(k * LM_CHUNK, LM_CHUNK)] = logits
 
-        pl.run_scoped(lm_phase, tpu.VMEM((hidden, LM_CHUNK), jnp.bfloat16), tpu.VMEM((hidden, LM_CHUNK), jnp.bfloat16))
-
-        _phase_end(scope)
-
         # ---------------- exact Markov sampling ----------------
-        scope = _phase_start("d_markov")
-        w2t_copy.wait()
-        vocab_lane = jax.lax.broadcasted_iota(jnp.int32, (1, vocab), 1)
-        tokens = tokens_v[...]
-        token_lane = jax.lax.broadcasted_iota(jnp.int32, (R, 128), 1)
-        rank_iota = jax.lax.broadcasted_iota(jnp.int32, (RANKS, R, 128), 0)
-        previous = anchor_token
-        for slot in range(block):
-            for item in w1_copies[slot % 2]:
-                item.wait()
-            bias = _dot(w1_rows_for(previous, slot % 2), w2t_buf[...])  # [R, 5120]
-            scores = jnp.concatenate([logits_vmem[j * rows + slot:j * rows + slot + 1, :] for j in range(R)], axis=0) + bias
-            best_value = jnp.max(scores, axis=1, keepdims=True)
-            best_id = jnp.min(jnp.where(scores == best_value, vocab_lane, vocab), axis=1, keepdims=True)
-            row = jnp.where(token_lane == 0, jax.lax.bitcast_convert_type(best_value, jnp.int32),
-                            jnp.where(token_lane == 1, best_id + rank * vocab, 0))
-            gathered = tiny_exchange(row, slot % 2)
-            maxima = jax.lax.bitcast_convert_type(gathered[:, :, 0:1], jnp.float32)
-            top = jnp.max(maxima, axis=0, keepdims=True)
-            win = jnp.min(jnp.where(maxima == top, rank_iota[:, :, 0:1], RANKS), axis=0, keepdims=True)
-            token = jnp.sum(jnp.where(rank_iota == win, gathered, 0), axis=0)[:, 1:2]  # [R, 1]
-            tokens = jnp.where(token_lane == OUT_DRAFTS + slot, token, tokens)
-            previous = token[:, 0]
-            if slot + 1 < block:
-                start_w1(previous, (slot + 1) % 2)
-        tokens_v[...] = tokens
-        out = tpu.make_async_copy(tokens_v, tokens_out, small_sems.at[0])
-        out.start()
-        out.wait()
-        latents_copy.wait()
-        _phase_end(scope)
+        def sample(w2t_ref):
+            vocab_lane = jax.lax.broadcasted_iota(jnp.int32, (1, vocab), 1)
+            tokens = tokens_v[...]
+            token_lane = jax.lax.broadcasted_iota(jnp.int32, (R, 128), 1)
+            rank_iota = jax.lax.broadcasted_iota(jnp.int32, (RANKS, R, 128), 0)
+            previous = anchor_token
+            for slot in range(block):
+                for item in w1_copies[slot % 2]:
+                    item.wait()
+                bias = _dot(w1_rows_for(previous, slot % 2), w2t_ref[...])  # [R, 5120]
+                scores = jnp.concatenate([logits_vmem[j * rows + slot:j * rows + slot + 1, :] for j in range(R)], axis=0) + bias
+                best_value = jnp.max(scores, axis=1, keepdims=True)
+                best_id = jnp.min(jnp.where(scores == best_value, vocab_lane, vocab), axis=1, keepdims=True)
+                row = jnp.where(token_lane == 0, jax.lax.bitcast_convert_type(best_value, jnp.int32),
+                                jnp.where(token_lane == 1, best_id + rank * vocab, 0))
+                gathered = tiny_exchange(row, slot % 2)
+                maxima = jax.lax.bitcast_convert_type(gathered[:, :, 0:1], jnp.float32)
+                top = jnp.max(maxima, axis=0, keepdims=True)
+                win = jnp.min(jnp.where(maxima == top, rank_iota[:, :, 0:1], RANKS), axis=0, keepdims=True)
+                token = jnp.sum(jnp.where(rank_iota == win, gathered, 0), axis=0)[:, 1:2]  # [R, 1]
+                tokens = jnp.where(token_lane == OUT_DRAFTS + slot, token, tokens)
+                previous = token[:, 0]
+                if slot + 1 < block:
+                    start_w1(previous, (slot + 1) % 2)
+            tokens_v[...] = tokens
+            out = tpu.make_async_copy(tokens_v, tokens_out, small_sems.at[0])
+            out.start()
+            out.wait()
+            latents_copy.wait()
+
+        def markov(w2t_ref, w2t_copy):
+            scope = _phase_start("d_markov")
+            w2t_copy.wait()
+            sample(w2t_ref)
+            _phase_end(scope)
+
+        lm_buffers = (tpu.VMEM((hidden, LM_CHUNK), jnp.bfloat16), tpu.VMEM((hidden, LM_CHUNK), jnp.bfloat16))
+        if compact:
+            def lm_and_markov(chunk_a, chunk_b, w2t_scoped):
+                w2t_in = copy(weights["w2t"], w2t_scoped, SEM_W2T)
+                w2t_in.start()
+                lm_phase(chunk_a, chunk_b)
+                _phase_end(scope)
+                markov(w2t_scoped, w2t_in)
+
+            pl.run_scoped(lm_and_markov, *lm_buffers, tpu.VMEM((c.markov_rank, vocab), jnp.bfloat16))
+        else:
+            pl.run_scoped(lm_phase, *lm_buffers)
+            _phase_end(scope)
+            markov(w2t_buf, w2t_copy)
 
     return body
 
 
 def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: int | None = None,
-                      rows: int = ROWS, owner_table=None, attention_dp: int = 1):
+                      rows: int = ROWS, owner_table=None, attention_dp: int = 1, compact: bool | None = None):
     """The per-shard fused draft (call inside a TP32 ``shard_map``):
     ``(weights, pools, aux, logits, previous, positions0, forced_counts,
     forced_anchors, tables)`` -> ``(vectors [R, 128] int32, latents [layers,
-    T, 640] bf16)``.
+    T, 640] bf16)``. ``compact`` (default :func:`compact_vmem`): the aux
+    rows and ``w2t`` live only in the phases that read them.
 
     Under ``attention_dp`` (DCP over each group, ``mla_dcp.GROUP``) the first
     ``R / dp`` requests are group 0's, and so on: a rank attends its group's
@@ -721,9 +776,13 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
     dp = attention_dp
     if R % dp or mla_dcp.GROUP * dp != RANKS:
         raise ValueError(f"attention DP{dp}: {R} requests over DCP{mla_dcp.GROUP} groups")
-    heads, group_rows = HEADS_PER_RANK * dp, T // dp
+    per = c.heads_per_rank
+    heads, group_rows = per * dp, T // dp
+    mask_rows = mla_dcp.packet_layout(group_rows, heads)[0] * rows if c.causal else 1
+    compact = compact_vmem(c, T) if compact is None else compact
+    small_names = tuple(n for n in SMALL_NAMES if not (compact and n == "aux"))
     packed = T * CHUNK // 256
-    streamed = T > 32
+    streamed = streamed_weights(c, T)
 
     def call(weights, pools, aux, logits, previous, position, forced_count, forced_anchor, tables):
         pools = tuple(pools)
@@ -732,21 +791,29 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
         page_tokens = pools[0].shape[1] * pools[0].shape[2]
         chunks = block < rows and mla_dcp.GROUP == RANKS  # the two-stage combine (see the body)
         plan = mla_dcp.page_plan(group_rows, heads, rows, cache_dtype, force_chunks=chunks)
+        if dp > 1 and group_rows == 32 and cache_dtype == jnp.float8_e4m3fn and active().dcp_query_wire == "bf16":
+            # Attention DP's 32-row groups (B16 x 4): the BF16 query slots take
+            # a page step's VMEM (the draft ran out by 0.53 MiB with three).
+            plan = {**plan, "buffers": plan["buffers"] - 1}
         scalars = jnp.concatenate((position, forced_count, forced_anchor, tables.reshape(-1))).astype(jnp.int32)
         small_shapes = {"aux": aux, "previous": previous, **weights}
         # FP8 caches: FP8 query packets (the operand the receiver would
         # quantize to anyway), half the gather's bytes.
+        bf16_operands = cache_dtype == jnp.float8_e4m3fn and active().draft_attention_operands == "bf16"
         persistent = mla_dcp.persistent_scratch(group_rows, mla_dcp.GROUP, heads, cache_dtype=cache_dtype,
-                                                sequence_rows=rows, fp8_wire=True, force_chunks=chunks, chunk_rows=rows)
+                                                sequence_rows=rows, fp8_wire=active().dcp_query_wire == "fp8",
+                                                force_chunks=chunks, chunk_rows=rows,
+                                                bf16_operands=bf16_operands,
+                                                query_wire_tiles=chunks and (R, rows) in active().draft_query_wire_tiles_shapes)
         ring = persistent[0].shape[0] if mla_dcp.chunked(group_rows, chunks) else 1
         hosts = RANKS // mla_dcp.HOST_LANES
         scratch = (
-            *(tpu.VMEM(small_shapes[n].shape, small_shapes[n].dtype) for n in SMALL_NAMES),
+            *(tpu.VMEM(small_shapes[n].shape, small_shapes[n].dtype) for n in small_names),
             *persistent,
             *mla_dcp.scoped_scratch(group_rows, plan["span"], plan["buffers"], heads=heads, group=mla_dcp.GROUP,
                                     cache_dtype=cache_dtype, page_tokens=page_tokens, sequence_rows=rows,
-                                    force_chunks=chunks, chunk_rows=rows),
-            tpu.VMEM((c.q_lora, dp * HEADS_PER_RANK * (c.nope + TILE)), jnp.bfloat16),  # q_buf
+                                    force_chunks=chunks, chunk_rows=rows, bf16_operands=bf16_operands),
+            tpu.VMEM((c.q_lora, heads * (c.nope + TILE)), jnp.bfloat16),  # q_buf
             tpu.VMEM((heads, c.nope, c.kv_lora), jnp.bfloat16),  # w_uk_buf
             tpu.VMEM((heads, c.kv_lora, c.v_head), jnp.bfloat16),  # w_uv_buf
             tpu.VMEM((2, heads * c.v_head, CHUNK) if streamed or dp > 1 else (heads * c.v_head, c.hidden),
@@ -754,7 +821,7 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
             tpu.VMEM((c.hidden, MLP_PADDED), jnp.bfloat16),  # gate_buf
             tpu.VMEM((c.hidden, MLP_PADDED), jnp.bfloat16),  # up_buf
             tpu.VMEM((2, MLP_PADDED, CHUNK) if streamed else (MLP_PADDED, c.hidden), jnp.bfloat16),  # down_buf
-            tpu.VMEM((c.markov_rank, c.vocab // RANKS), jnp.bfloat16),  # w2t_buf
+            tpu.VMEM((8, 128) if compact else (c.markov_rank, c.vocab // RANKS), jnp.bfloat16),  # w2t_buf
             tpu.VMEM((2, R, 16, c.markov_rank), jnp.bfloat16),  # w1_blk
             tpu.VMEM((16, c.hidden), jnp.bfloat16),  # embed_blk
             tpu.VMEM((R, ROW_PACKED, 128), jnp.float32),  # bcast_buf
@@ -769,20 +836,20 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
             tpu.VMEM((2, RANKS, R, 128), jnp.int32),  # tiny_recv
             tpu.VMEM((RANKS, 8, 128), jnp.int32),  # argmax_recv: rows along lanes
             tpu.VMEM((R // dp, 2 * rows, LANES), jnp.float32),  # keys_vmem (the group's requests)
-            tpu.VMEM((R // dp, 1, 2 * rows), jnp.int32),  # valid_vmem
+            tpu.VMEM((R // dp, mask_rows, 2 * rows), jnp.int32),  # valid_vmem
             tpu.VMEM((c.layers, T, LANES), jnp.bfloat16),  # latents_vmem
             tpu.VMEM((2, c.hidden, TILE), jnp.bfloat16),  # tile_buf: q_a | kv_a projection tiles
             tpu.VMEM((2, RANKS, T * TILE // 256, 128), jnp.float32),  # tile_recv (packed BF16)
             # The two-stage DCP combine (chunked calls; see mla_dcp.host_combine).
-            tpu.VMEM((ring, hosts, HEADS_PER_RANK * rows, mla_dcp.LANES), jnp.bfloat16),  # stage2_recv
-            tpu.VMEM((hosts, HEADS_PER_RANK * rows, mla_dcp.LANES), jnp.bfloat16),  # stage2_send
+            tpu.VMEM((ring, hosts, per * rows, mla_dcp.LANES), jnp.bfloat16),  # stage2_recv
+            tpu.VMEM((hosts, per * rows, mla_dcp.LANES), jnp.bfloat16),  # stage2_send
             tpu.SemaphoreType.DMA((2, ring)),  # stage2_sems
             tpu.SemaphoreType.DMA((19 + 5 * R,)),
             tpu.SemaphoreType.DMA((len(SMALL_NAMES),)),
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
         )
-        body = _make_body(c, block, R, rows, pages, owner_table, plan, dp)
+        body = _make_body(c, block, R, rows, pages, owner_table, plan, dp, compact, bf16_operands)
         operands = (aux, logits, previous, *[weights[n] for n in WEIGHT_NAMES], *pools)
         in_specs = [pl.BlockSpec(memory_space=tpu.HBM) for _ in operands]
         return pl.pallas_call(

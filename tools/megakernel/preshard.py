@@ -16,7 +16,13 @@
     preshard k3 --output DIR [--checkpoint DIR] [--ranks 0,1,..] [--in-flight 4]
     preshard prefill --output DIR --checkpoint DIR
     preshard dspark --output DIR [--draft DIR] [--max-position 16384]
+    preshard prefill-experts --source DIR --output DIR [--ranks 0-31] [--verify]
+    preshard indexer --output DIR --checkpoint DIR [--ranks 0,1,..]
+    preshard serve-view --ranks DIR --extras DIR --output DIR
     preshard verify [--against DIR] [--rank R] [--layers 1,46,92]
+    preshard verify-prefill --against DIR --checkpoint DIR [--layers 1,46,92]
+    preshard verify-indexer --against DIR --checkpoint DIR [--ranks 0,5]
+                            [--layers 3,92]
 
 The HF checkpoint is organized by layer (every expert of a layer spread over
 97 safetensors shards), so loading it directly reads nearly all 1.5 TB on
@@ -40,10 +46,60 @@ From the login node it runs on the allocation as one process per host (each
 converts the eight ranks whose devices it owns; no TPU is used). ``dspark``
 writes the speculator's shards (``kernels.dspark.save_kernel_shards``) into
 ``DIR/dspark-<revision[:8]>``, where ``DsparkDraft`` looks for them, and
-runs where it is started. ``verify`` rebuilds a sample of one rank (every
-dense family at the given layers, the expert families at the given layers,
-and the speculator's rank file) and compares it byte for byte with an
-existing pre-shard.
+runs where it is started. ``prefill-experts`` writes, per TP32 prefill rank,
+the expert families the prefill loads (EP16/TP2: half its EP8 group's
+experts over two TP4 quarters, ``rank_loader.join_quarters``) into
+``DIR/prefill-experts/rankNN`` in the decode files' layer ranges, so the
+prefill reads one contiguous file per part instead of regrouping two
+quarters' strided halves; a pre-shard (or a view of one) with that directory
+loads them (``rank_loader.prefill_expert_dir``). It reads each source quarter
+file once for the two prefill ranks it feeds, runs where it is started (one
+host, no TPU), and ``--verify`` instead compares the written ranks byte for
+byte with the regrouping loader's arrays.
+``indexer`` adds Kimi-K3.1's indexer to the rank directories ``k3`` wrote from the
+same checkpoint: ``DIR/rank00/indexer.bin`` (``kimi_k3.dsa.PRESHARD_INDEXER``) and
+its entries in ``index.json``, leaving everything else as it is. It runs where it is
+started,
+reads each tensor once and refuses a rank that already has them. ``verify``
+rebuilds a sample of one rank (every dense family at the given layers, the expert
+families at the given layers, the indexer families if the rank has them, and with
+``--draft`` the speculator's rank file) and compares it byte for byte with an
+existing pre-shard; ``verify-indexer`` does so for the indexer families alone over
+several ranks; ``verify-prefill`` for the prefill projection cache at the given
+layers. ``serve-view`` links rank directories from one pre-shard and the prefill
+cache, prefill experts and speculator shards from another into a new directory,
+for pre-shards written in separate places.
+
+From a Hugging Face snapshot to the serving directory, on an allocation J of four
+hosts, from a checkout of this tree. Each step reads only the snapshots and, after
+the first, ``$OUT``; no TPU is used. Everything lands in ``$OUT``, which is the
+serving directory as written (``--model-loader-extra-config`` key ``presharded``),
+so no view is needed.
+
+    cd <this tree>; export PYTHONPATH=$PWD/src VENV=<the serving venv>
+    SNAP=/mnt/models/hub/models--Inferact--Kimi-K3.1-Pro/snapshots/<revision>
+    DRAFT=/mnt/models/hub/models--Inferact--Kimi-K3.1-DSpark/snapshots/<revision>
+    OUT=/mnt/models/<new directory>/<revision>
+    MK=("$VENV/bin/python" -u -m tools.megakernel)
+    ALLOC=("${MK[@]}" --jobid J --venv "$VENV" preshard)
+    HOST=(srun --jobid=J --overlap -N1 -n1 --chdir="$PWD" "${MK[@]}" preshard)
+    FROM=(--checkpoint "$SNAP")
+
+    # Rank directories, one process per host (run from the login node).
+    "${ALLOC[@]}" k3 "${FROM[@]}" --output "$OUT"
+    # K3.1's indexer into those rank directories (K3 has none: skip).
+    "${HOST[@]}" indexer "${FROM[@]}" --output "$OUT"
+    # The prefill projection cache, on the first host (run from the login node).
+    "${ALLOC[@]}" prefill "${FROM[@]}" --output "$OUT"
+    # The speculator's shards.
+    "${HOST[@]}" dspark --draft "$DRAFT" --output "$OUT"
+    # The TP32 prefill's expert files, from the rank directories.
+    "${HOST[@]}" prefill-experts --source "$OUT" --output "$OUT"
+    # Checks: byte for byte against the snapshots and the regrouping loader.
+    "${HOST[@]}" verify --against "$OUT" "${FROM[@]}" --draft "$DRAFT"
+    "${HOST[@]}" verify-indexer --against "$OUT" "${FROM[@]}"
+    "${HOST[@]}" verify-prefill --against "$OUT" "${FROM[@]}"
+    "${HOST[@]}" prefill-experts --source "$OUT" --output "$OUT" --ranks 0,5 --verify
 """
 
 from __future__ import annotations
@@ -95,17 +151,76 @@ def add_arguments(parser) -> None:
         default=16384,
         help="RoPE table length (the loader regenerates it)",
     )
+    experts = sub.add_parser(
+        "prefill-experts", help="the TP32 prefill's expert families, from a pre-shard"
+    )
+    experts.add_argument(
+        "--source", required=True, help="the TP32 pre-shard (preshard k3)"
+    )
+    experts.add_argument("--output", required=True)
+    experts.add_argument(
+        "--ranks", default="0-31", help="prefill ranks to write (a-b or a,b,..)"
+    )
+    experts.add_argument(
+        "--in-flight", type=int, default=4, help="quarter pairs converted concurrently"
+    )
+    experts.add_argument(
+        "--verify",
+        action="store_true",
+        help="compare the written ranks with the regrouping loader instead of writing",
+    )
+    indexer = sub.add_parser(
+        "indexer", help="add the Kimi-K3.1 indexer to an existing rank cache"
+    )
+    indexer.add_argument("--checkpoint", required=True, help="the Kimi-K3.1 checkpoint")
+    indexer.add_argument("--output", required=True, help="the rank cache (from k3)")
+    indexer.add_argument("--ranks", default="", help="ranks to add (default: all)")
+    view = sub.add_parser(
+        "serve-view", help="link pre-shards written in separate places into one"
+    )
+    view.add_argument("--ranks", required=True, help="has layout.json and rankNN")
+    view.add_argument(
+        "--extras",
+        required=True,
+        help="has prefill-sp-cache, prefill-experts and dspark-*",
+    )
+    view.add_argument("--output", required=True, help="a new directory")
+    verify_prefill_parser = sub.add_parser(
+        "verify-prefill", help="compare a pre-shard's prefill projection cache"
+    )
+    verify_prefill_parser.add_argument(
+        "--against", required=True, help="the pre-shard to compare"
+    )
+    verify_prefill_parser.add_argument(
+        "--checkpoint", required=True, help="the checkpoint"
+    )
+    verify_prefill_parser.add_argument(
+        "--layers", default="1,46,92", help="checkpoint layers to compare"
+    )
     verify = sub.add_parser(
         "verify", help="rebuild a sample and compare it with a pre-shard"
     )
     verify.add_argument("--against", required=True, help="the pre-shard to compare")
     verify.add_argument("--checkpoint", required=True, help="the Kimi-K3 checkpoint")
     verify.add_argument(
-        "--draft", required=True, help="the DSpark speculator checkpoint"
+        "--draft", default="", help="the DSpark speculator checkpoint (none: skipped)"
     )
     verify.add_argument("--rank", type=int, default=5)
     verify.add_argument(
         "--layers", default="1,46,92", help="checkpoint layers to compare"
+    )
+    verify_indexer = sub.add_parser(
+        "verify-indexer", help="compare a sample of a rank cache's indexer files"
+    )
+    verify_indexer.add_argument(
+        "--against", required=True, help="the pre-shard to compare"
+    )
+    verify_indexer.add_argument(
+        "--checkpoint", required=True, help="the Kimi-K3.1 checkpoint"
+    )
+    verify_indexer.add_argument("--ranks", default="0,5,17,31")
+    verify_indexer.add_argument(
+        "--layers", default="3,47,92", help="checkpoint MLA layers to compare"
     )
 
 
@@ -286,6 +401,114 @@ def write_k3(args, log) -> None:
     log(f"ranks {ranks} converted in {time.perf_counter() - started:.0f} s")
 
 
+INDEXER_TENSORS = (
+    "wq_b.weight",
+    "wk.weight",
+    "weights_proj.weight",
+    "k_norm.weight",
+    "k_norm.bias",
+)
+
+
+def indexer_tensor(load, checkpoint, layer: int, name: str) -> np.ndarray:
+    """A tensor of ``INDEXER_TENSORS`` at checkpoint MLA ``layer``."""
+    from vllm_torchtpu.megakernel.kimi_k3.dsa import INDEX_DIM, INDEX_HEADS
+
+    config = checkpoint.config
+    shape = {
+        "wq_b.weight": (INDEX_HEADS * INDEX_DIM, config.q_rank),
+        "wk.weight": (INDEX_DIM, config.dim),
+        "weights_proj.weight": (INDEX_HEADS, config.dim),
+    }.get(name, (INDEX_DIM,))
+    key = f"{load.PREFIX}layers.{layer}.self_attn.indexer.{name}"
+    if key not in checkpoint.index:
+        raise SystemExit(f"{checkpoint.path} has no {key}: not a Kimi-K3.1 checkpoint")
+    value = checkpoint.read(key)
+    if value.shape != shape or value.dtype != load.BF16:
+        raise ValueError((key, value.shape, value.dtype))
+    return value
+
+
+def indexer_values(load, checkpoint, layer: int) -> tuple[np.ndarray, ...]:
+    return tuple(
+        indexer_tensor(load, checkpoint, layer, name) for name in INDEXER_TENSORS
+    )
+
+
+def _check_indexer_target(output: Path, ranks, checkpoint: str) -> None:
+    """Refuse, before writing anything, a cache that holds another checkpoint's
+    weights, a rank without its cache and a rank that has an indexer already."""
+    from vllm_torchtpu.megakernel.kimi_k3 import dsa
+
+    layout = output / "layout.json"
+    if not layout.is_file():
+        raise SystemExit(f"{layout} is missing: write the rank cache first (k3)")
+    source = json.loads(layout.read_text()).get("checkpoint", "")
+    if Path(source).resolve() != Path(checkpoint).resolve():
+        raise SystemExit(f"{output} holds the weights of {source}, not {checkpoint}")
+    for rank in ranks:
+        rank_dir = output / f"rank{rank:02d}"
+        if not (rank_dir / "index.json").is_file():
+            raise SystemExit(f"{rank_dir} is not complete: no index.json")
+        families = json.loads((rank_dir / "index.json").read_text())["families"]
+        if (rank_dir / dsa.INDEXER_FILE).exists() or set(dsa.PRESHARD_INDEXER) & set(
+            families
+        ):
+            raise SystemExit(f"{rank_dir} already has an indexer: not overwriting it")
+
+
+def write_rank_indexer(rank_dir: Path, values: list[dict]) -> None:
+    """Add a rank's indexer (per MLA layer, ``dsa.rank_indexer_values``) to its
+    directory: the file, then its index entries. Readers see either index."""
+    from vllm_torchtpu.megakernel.kimi_k3 import dsa
+
+    index = json.loads((rank_dir / "index.json").read_text())
+    partial = rank_dir / (dsa.INDEXER_FILE + ".partial")
+    offset = 0
+    with open(partial, "wb") as out:
+        for name in dsa.PRESHARD_INDEXER:
+            value = np.stack([layer[name] for layer in values])
+            out.write(value.tobytes())
+            index["families"][name] = {
+                "file": dsa.INDEXER_FILE,
+                "offset": offset,
+                "shape": list(value.shape),
+                "dtype": str(value.dtype),
+            }
+            offset += value.nbytes
+    os.replace(partial, rank_dir / dsa.INDEXER_FILE)
+    partial = rank_dir / "index.json.partial"
+    partial.write_text(json.dumps(index, indent=1))
+    os.replace(partial, rank_dir / "index.json")
+
+
+def write_indexer(args, log) -> None:
+    from vllm_torchtpu.megakernel.kimi_k3 import dsa
+
+    load, _ = _modules()
+    checkpoint = load.Checkpoint(args.checkpoint)
+    output = Path(args.output)
+    ranks = (
+        [int(r) for r in args.ranks.split(",")]
+        if args.ranks
+        else list(range(dsa.INDEXER_RANKS))
+    )
+    _check_indexer_target(output, ranks, args.checkpoint)
+    started = time.perf_counter()
+    ids = load._family_layers(checkpoint.config, "m_ka", LAYERS)
+    with ThreadPoolExecutor(checkpoint.READ_THREADS) as pool:
+        tensors = list(
+            pool.map(lambda layer: indexer_values(load, checkpoint, layer), ids)
+        )
+    log(f"{len(ids)} MLA layers read after {time.perf_counter() - started:.0f} s")
+    for rank in ranks:
+        write_rank_indexer(
+            output / f"rank{rank:02d}",
+            [dsa.rank_indexer_values(*layer, rank) for layer in tensors],
+        )
+        log(f"rank {rank}: indexer added after {time.perf_counter() - started:.0f} s")
+
+
 def _mla_module():
     import importlib
 
@@ -395,6 +618,143 @@ def draft_directory(output: str, draft: str) -> Path:
     return Path(output) / f"dspark-{Path(draft).resolve().name[:8]}"
 
 
+def _rank_list(text: str) -> list[int]:
+    ranks = set()
+    for item in text.split(","):
+        lo, _, hi = item.partition("-")
+        ranks.update(range(int(lo), int(hi or lo) + 1))
+    return sorted(ranks)
+
+
+EXPERT_CHUNK_LAYERS = 2  # layers of both source quarters held per write
+
+
+def write_prefill_experts(args, log) -> None:
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import rank_loader as rl
+
+    source, ranks = Path(args.source), set(_rank_list(args.ranks))
+    root = Path(args.output) / rl.PREFILL_EXPERTS
+    # Each quarter pair feeds the two prefill ranks of its parity, one per half.
+    pairs = sorted({rl.prefill_quarters(rank)[0] for rank in ranks})
+    started = time.perf_counter()
+
+    def convert(quarters) -> int:
+        sources = [rl.RankDir(source, q, LAYERS) for q in quarters]
+        targets = {
+            rl.prefill_quarters(rank)[1]: rank
+            for rank in range(32)
+            if rl.prefill_quarters(rank)[0] == quarters and rank in ranks
+        }
+        index = {
+            part: {
+                "format": FORMAT,
+                "rank": rank,
+                "layers": LAYERS,
+                "source": str(source),
+                "quarters": list(quarters),
+                "part": part,
+                "families": {},
+            }
+            for part, rank in targets.items()
+        }
+        for part, rank in targets.items():
+            (root / f"rank{rank:02d}").mkdir(parents=True, exist_ok=True)
+        written = 0
+        for name in EXPERT_FAMILIES:
+            spec = sources[0].spec(name)
+            shape, dtype = tuple(spec["shape"]), rl._dtype(spec["dtype"])
+            experts, per_layer = shape[1] // 2, int(np.prod(shape[1:])) * dtype.itemsize
+            for filename, (lo, hi) in zip(spec["files"], spec["layer_ranges"]):
+                with contextlib.ExitStack() as stack:
+                    handles = {
+                        part: stack.enter_context(
+                            open(root / f"rank{rank:02d}" / filename, "xb")
+                        )
+                        for part, rank in targets.items()
+                    }
+                    for a in range(lo, hi, EXPERT_CHUNK_LAYERS):
+                        b = min(hi, a + EXPERT_CHUNK_LAYERS)
+                        quarter_layers = [
+                            rl.read_array(
+                                d.path / filename,
+                                (a - lo) * per_layer,
+                                (b - a, *shape[1:]),
+                                dtype,
+                            )
+                            for d in sources
+                        ]
+                        for part, handle in handles.items():
+                            joined = rl.join_quarters(
+                                name,
+                                [
+                                    q[:, part * experts : (part + 1) * experts]
+                                    for q in quarter_layers
+                                ],
+                            )
+                            handle.write(joined.tobytes())
+                            written += joined.nbytes
+            for part in targets:
+                joined_shape = list(
+                    rl.join_quarters(
+                        name,
+                        [np.empty((1, experts, *shape[2:]), np.uint8)] * len(quarters),
+                    ).shape
+                )
+                index[part]["families"][name] = {
+                    "shape": [shape[0], *joined_shape[1:]],
+                    "dtype": spec["dtype"],
+                    "files": spec["files"],
+                    "layer_ranges": spec["layer_ranges"],
+                }
+        for (
+            part,
+            rank,
+        ) in targets.items():  # last: the loader takes a rank once its index exists
+            (root / f"rank{rank:02d}" / "index.json").write_text(
+                json.dumps(index[part], indent=2) + "\n"
+            )
+        log(
+            f"prefill experts of quarters {quarters} -> ranks "
+            f"{sorted(targets.values())}: "
+            f"{written / 2**30:.1f} GiB after {time.perf_counter() - started:.0f} s"
+        )
+        return written
+
+    with ThreadPoolExecutor(max(1, args.in_flight)) as pool:
+        total = sum(pool.map(convert, pairs))
+    elapsed = time.perf_counter() - started
+    log(
+        f"prefill experts of {len(ranks)} ranks written to {root}: "
+        f"{total / 2**30:.1f} GiB "
+        f"in {elapsed:.0f} s ({total / elapsed / 1e9:.2f} GB/s)"
+    )
+
+
+def verify_prefill_experts(args, log) -> bool:
+    """Every file of the given prefill ranks against the regrouping loader."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import rank_loader as rl
+
+    source, ok = Path(args.source), True
+    for rank in _rank_list(args.ranks):
+        prefill = rl.RankDir(Path(args.output) / rl.PREFILL_EXPERTS, rank, LAYERS)
+        own = rl.RankDir(source, rank, LAYERS)
+        rl.check_prefill_layout(prefill, own)
+        quarters, part, parts = rl.prefill_quarters(rank)
+        quarter_dirs = [rl.RankDir(source, q, LAYERS) for q in quarters]
+        for name in EXPERT_FAMILIES:
+            regrouped = own.regrouped_expert_parts(name, quarter_dirs, part, parts)
+            for (label, _, want), (_, _, got) in zip(
+                regrouped, prefill.expert_parts(name), strict=True
+            ):
+                same = np.array_equal(want().view(np.uint8), got().view(np.uint8))
+                ok = ok and same
+                log(
+                    f"verify prefill rank {rank} {label}: "
+                    f"{'identical' if same else 'MISMATCH'}"
+                )
+    return ok
+
+
 def write_dspark(args, log) -> None:
     _, dspark = _modules()
     started = time.perf_counter()
@@ -415,12 +775,140 @@ def _stored(path: Path, offset: int, count: int, dtype) -> np.ndarray:
     ).view(dtype)
 
 
+def _identical(rebuilt: np.ndarray, stored: np.ndarray) -> bool:
+    return (
+        rebuilt.dtype == stored.dtype
+        and rebuilt.size == stored.size
+        and np.array_equal(
+            rebuilt.reshape(-1).view(np.uint8), stored.reshape(-1).view(np.uint8)
+        )
+    )
+
+
+def compare_indexer(
+    load, checkpoint, rank_dir, rank, families, layers, compare
+) -> None:
+    """``compare`` each of ``rank``'s stored indexer families at the checkpoint
+    MLA ``layers`` with the checkpoint's."""
+    from vllm_torchtpu.megakernel.kimi_k3 import dsa
+
+    ids = load._family_layers(checkpoint.config, "m_ka", LAYERS)
+    for layer in layers:
+        rebuilt = dsa.rank_indexer_values(
+            *indexer_values(load, checkpoint, layer), rank
+        )
+        for name in dsa.PRESHARD_INDEXER:
+            spec = families[name]
+            per_item = int(np.prod(spec["shape"][1:]))
+            stored = _stored(
+                rank_dir / spec["file"],
+                spec["offset"] + ids.index(layer) * per_item * load.BF16.itemsize,
+                per_item,
+                load.BF16,
+            )
+            compare(f"{name} rank {rank} layer {layer}", rebuilt[name], stored)
+
+
+def verify_prefill(args, log) -> bool:
+    """Rebuild the prefill projection cache at ``--layers`` and compare it byte
+    for byte with ``--against``."""
+    load, _ = _modules()
+    checkpoint = load.Checkpoint(args.checkpoint)
+    cache = Path(args.against) / "prefill-sp-cache"
+    families = json.loads((cache / "layout.json").read_text())["families"]
+    ok = True
+    for layer in (int(item) for item in args.layers.split(",")):
+        for name, value in prefill_projection_values(load, checkpoint, layer).items():
+            family = families[name]
+            shape = tuple(family["shape"][1:])
+            if value.shape != shape:
+                raise ValueError((name, layer, value.shape, shape))
+            count = int(np.prod(shape))
+            stored = _stored(
+                cache / family["file"],
+                (layer - 1) * count * value.dtype.itemsize,
+                count,
+                value.dtype,
+            )
+            same = _identical(value, stored.reshape(shape))
+            log(f"prefill {name} layer {layer}: {'identical' if same else 'DIFFERENT'}")
+            ok = ok and same
+    return ok
+
+
+def write_serve_view(args, log) -> None:
+    ranks, extras = Path(args.ranks).resolve(), Path(args.extras).resolve()
+    layout = json.loads((ranks / "layout.json").read_text())
+    links = [ranks / "layout.json"]
+    links += [ranks / f"rank{rank:02d}" for rank in range(layout["ranks"])]
+    links += [extras / "prefill-sp-cache", extras / "prefill-experts"]
+    drafts = sorted(extras.glob("dspark-*"))
+    if not drafts:
+        raise SystemExit(f"no dspark-* directory in {extras}")
+    links += drafts
+    missing = [str(path) for path in links if not path.exists()]
+    if missing:
+        raise SystemExit(f"missing from the view: {missing}")
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=False)
+    for path in links:
+        os.symlink(path, output / path.name)
+    log(f"serving view with {len(links)} links at {output}")
+
+
+def verify_indexer(args, log) -> bool:
+    """Compare ``--ranks``' stored indexer files at ``--layers`` with the
+    checkpoint, and their sizes with their indexes."""
+    from vllm_torchtpu.megakernel.kimi_k3 import dsa
+
+    load, _ = _modules()
+    checkpoint = load.Checkpoint(args.checkpoint)
+    ids = load._family_layers(checkpoint.config, "m_ka", LAYERS)
+    layers = [int(x) for x in args.layers.split(",")]
+    if not set(layers) <= set(ids):
+        raise SystemExit(f"--layers takes MLA layers ({ids}), not {layers}")
+    ok = True
+
+    def compare(what: str, rebuilt: np.ndarray, stored: np.ndarray) -> None:
+        nonlocal ok
+        same = _identical(rebuilt, stored)
+        ok &= same
+        log(f"{what}: {'identical' if same else 'DIFFERS'}")
+
+    for rank in (int(r) for r in args.ranks.split(",")):
+        rank_dir = Path(args.against) / f"rank{rank:02d}"
+        families = json.loads((rank_dir / "index.json").read_text())["families"]
+        if not set(dsa.PRESHARD_INDEXER) <= set(families):
+            log(f"rank {rank}: no indexer families")
+            ok = False
+            continue
+        size = (rank_dir / dsa.INDEXER_FILE).stat().st_size
+        indexed = sum(
+            int(np.prod(families[name]["shape"])) * load.BF16.itemsize
+            for name in dsa.PRESHARD_INDEXER
+        )
+        if size != indexed:
+            log(f"rank {rank}: {dsa.INDEXER_FILE} holds {size} bytes, not {indexed}")
+            ok = False
+        compare_indexer(load, checkpoint, rank_dir, rank, families, layers, compare)
+    log(f"verify indexer: {'all identical' if ok else 'MISMATCH'}")
+    return ok
+
+
 def verify(args, log) -> bool:
     """Compare a rebuilt sample of ``--rank`` with ``--against``."""
+    from vllm_torchtpu.megakernel.kimi_k3 import dsa
+
     load, dspark = _modules()
     checkpoint = load.Checkpoint(args.checkpoint)
     rank_dir = Path(args.against) / f"rank{args.rank:02d}"
-    families = json.loads((rank_dir / "index.json").read_text())["families"]
+    every_family = json.loads((rank_dir / "index.json").read_text())["families"]
+    # The optional indexer families are compared on their own, below.
+    families = {
+        name: spec
+        for name, spec in every_family.items()
+        if name not in dsa.PRESHARD_INDEXER
+    }
     shapes = load.selected_local_shapes(
         LAYERS, checkpoint.config.dim, vocab=checkpoint.config.vocab
     )
@@ -442,13 +930,7 @@ def verify(args, log) -> bool:
 
     def compare(what: str, rebuilt: np.ndarray, stored: np.ndarray) -> None:
         nonlocal ok
-        same = (
-            rebuilt.dtype == stored.dtype
-            and rebuilt.size == stored.size
-            and np.array_equal(
-                rebuilt.reshape(-1).view(np.uint8), stored.reshape(-1).view(np.uint8)
-            )
-        )
+        same = _identical(rebuilt, stored)
         ok &= same
         log(
             f"{what}: {'identical' if same else 'DIFFERS'} "
@@ -504,14 +986,29 @@ def verify(args, log) -> bool:
             )
             compare(f"{name} layer {layer}", rebuilt[name], stored)
 
-    directory = draft_directory(args.against, args.draft)
-    index = json.loads((directory / "index.json").read_text())
-    shards = draft_shards(dspark, args.draft, 16384)
-    raw = np.fromfile(directory / f"rank{args.rank:02d}.bin", dtype=np.uint8)
-    for name, spec in index["arrays"].items():
-        count = int(np.prod(spec["shape"])) * np.dtype(spec["dtype"]).itemsize
-        stored = raw[spec["offset"] : spec["offset"] + count].view(spec["dtype"])
-        compare(f"dspark {name}", np.ascontiguousarray(shards[name][args.rank]), stored)
+    if set(dsa.PRESHARD_INDEXER) <= set(every_family):
+        ids = load._family_layers(checkpoint.config, "m_ka", LAYERS)
+        compare_indexer(
+            load,
+            checkpoint,
+            rank_dir,
+            args.rank,
+            every_family,
+            [x for x in layers if x in ids] or ids[:1],
+            compare,
+        )
+
+    if args.draft:
+        directory = draft_directory(args.against, args.draft)
+        index = json.loads((directory / "index.json").read_text())
+        shards = draft_shards(dspark, args.draft, 16384)
+        raw = np.fromfile(directory / f"rank{args.rank:02d}.bin", dtype=np.uint8)
+        for name, spec in index["arrays"].items():
+            count = int(np.prod(spec["shape"])) * np.dtype(spec["dtype"]).itemsize
+            stored = raw[spec["offset"] : spec["offset"] + count].view(spec["dtype"])
+            compare(
+                f"dspark {name}", np.ascontiguousarray(shards[name][args.rank]), stored
+            )
     log(f"verify rank {args.rank}: {'all identical' if ok else 'MISMATCH'}")
     return ok
 
@@ -524,6 +1021,18 @@ def run(args, log) -> int:
             write_prefill(args, log)
     elif args.target == "dspark":
         write_dspark(args, log)
+    elif args.target == "prefill-experts":
+        if args.verify:
+            return 0 if verify_prefill_experts(args, log) else 1
+        write_prefill_experts(args, log)
+    elif args.target == "indexer":
+        write_indexer(args, log)
+    elif args.target == "serve-view":
+        write_serve_view(args, log)
+    elif args.target == "verify-indexer":
+        return 0 if verify_indexer(args, log) else 1
+    elif args.target == "verify-prefill":
+        return 0 if verify_prefill(args, log) else 1
     else:
         return 0 if verify(args, log) else 1
     return 0

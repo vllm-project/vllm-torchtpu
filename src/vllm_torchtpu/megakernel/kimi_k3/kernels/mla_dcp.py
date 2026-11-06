@@ -66,6 +66,7 @@ from jax.experimental.pallas import tpu
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.kimi_k3.config import active as _config
+from vllm_torchtpu.megakernel.kimi_k3.dsa import INDEX_TOPK
 
 PAGE_TOKENS = 256
 LANES = 640  # latent 512 | rope 64 | zero 64
@@ -94,11 +95,15 @@ def chunk_layout(batch: int, heads: int = HEADS_PER_RANK, *, chunk_rows: int | N
     4 at B32 with three heads per rank, 3 for 8-row chunks, else 2
     (``persistent_scratch`` uses 4 for FP8 query packets). ``chunk_rows``
     overrides the width and keeps at least three slots for a staged combine."""
-    wide = batch <= 16 or batch in (32, 48, 64) and not (batch == 64 and heads == 6)
+    bf16_wire = _config().dcp_query_wire == "bf16"
+    wide = batch <= 16 or batch in (32, 48, 64) and not (batch == 64 and heads == 6) and not (
+        batch == 48 and heads == 6 and bf16_wire)
     if heads == DP4_HEADS:
         wide = batch <= 24
     rows = chunk_rows if chunk_rows is not None else 8 if wide else 4
     ring = 4 if batch == 32 and heads == HEADS_PER_RANK else 3 if wide or chunk_rows is not None else 2
+    if batch == 48 and heads == 6 and bf16_wire:
+        ring = _config().dcp_ring_slots_b96
     if rows not in (4, 8) or batch % rows or rows > MAX_ROWS or ring not in (2, 3, 4):
         raise ValueError(f"DCP chunks: {rows} rows must divide the batch {batch} (<= {MAX_ROWS}), ring 2, 3 or 4")
     return rows, ring
@@ -106,6 +111,7 @@ def chunk_layout(batch: int, heads: int = HEADS_PER_RANK, *, chunk_rows: int | N
 GROUP = _config().dcp_group
 GLOBAL_PAGES = _config().dcp_tables == "global"
 SPAN = 4  # pages per step
+SELECT_CALL_TOKENS = 1024  # dsa_select.TopkSelect.lanes' tokens a call (through IndexScorer.lanes)
 BUFFERS = 4  # steps in flight
 
 
@@ -118,7 +124,7 @@ def page_plan(batch: int, heads: int = HEADS_PER_RANK, sequence_rows: int = 1,
     and DP4's FP8 B128, whose long-context page reads outrun three; FP8 B64 and B96
     stage twice the span, see ``staged_folds``). Verifies above four rows:
     half the span, twice the buffers (4 at B64 and attention DP's B32), 3/4
-    chunked."""
+    chunked; two fewer at the 8-row verifies with the BF16 query wire."""
     if batch <= 4:
         return {"span": SPAN, "buffers": BUFFERS}
     if sequence_rows == 1:
@@ -127,7 +133,29 @@ def page_plan(batch: int, heads: int = HEADS_PER_RANK, sequence_rows: int = 1,
         return {"span": SPAN, "buffers": 3 if chunked(batch) and not deep else BUFFERS}
     span = max(1, SPAN // 2)
     buffers = 4 if batch == 64 or (batch == 32 and heads != HEADS_PER_RANK) else BUFFERS * SPAN // span
+    if batch == 8 and cache_dtype == jnp.float8_e4m3fn and _config().dcp_query_wire == "bf16":
+        # The 8-row verifies' BF16 query slots take the VMEM of two page steps
+        # (their register spills exceed the reserve otherwise).
+        buffers -= 2
     return {"span": span, "buffers": buffers if not chunked(batch, force_chunks) else max(2, buffers * 3 // 4)}
+
+
+# Page steps in flight of the DCP32 decoder stack's verifies of 8-row sequences
+# with BF16 query packets, by rows a call (see target_page_plan).
+BF16_VERIFY8_STEPS = {16: 4, 64: 2}
+
+
+def target_page_plan(batch: int, heads: int = HEADS_PER_RANK, sequence_rows: int = 1,
+                     cache_dtype=jnp.bfloat16) -> dict:
+    """:func:`page_plan` for the decoder stack. Its B2 x 8 and B8 x 8 verifies
+    with BF16 query packets run out of VMEM at compile with page_plan's steps
+    in flight, so they keep fewer (prefetch depth only: outputs are
+    bit-identical)."""
+    plan = page_plan(batch, heads, sequence_rows, cache_dtype)
+    if (heads == HEADS_PER_RANK and sequence_rows == 8 and batch in BF16_VERIFY8_STEPS
+            and cache_dtype == jnp.float8_e4m3fn and _config().dcp_query_wire == "bf16"):
+        return {**plan, "buffers": BF16_VERIFY8_STEPS[batch]}
+    return plan
 
 
 MAX_GROUPS = 2  # row groups of a call (see packet_layout)
@@ -268,11 +296,17 @@ def _grouped_spec(batch, group, heads, sequence_rows):
     return group == 32 and heads == HEADS_PER_RANK and (batch, sequence_rows) in GROUPED_SPEC_SHAPES
 
 
+def query_wire_rows(heads, chunk):
+    """Rows of a ``[rows, 128]`` BF16 query packet that holds a chunk's rows but its padding row, whole tiles."""
+    return -(-heads * (chunk - 1) * (LANES // 128) // 16) * 16
+
+
 def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
                        cache_dtype=jnp.bfloat16, sequence_rows=1, fp8_wire=False, force_chunks=False,
-                       chunk_rows=None):
-    # Send the receiver's identical FP8 operand and lossless FP32 scale
-    # (``fp8_wire``: for any shape, e.g. the MLA DSpark draft's two heads).
+                       chunk_rows=None, bf16_operands=False, query_wire_tiles=False):
+    # KernelConfig.dcp_query_wire "fp8": send the receiver's identical FP8 operand and lossless FP32 scale
+    # (``fp8_wire``: for any shape, e.g. the MLA DSpark draft's two heads). "bf16" (default): BF16 packets, the
+    # receiver quantizing exactly as _pack_fp8_query would (``_store_query``).
     # Plain attention DP2 holds six heads for B/2 rows, DP4 twelve for B/4.
     # Speculative attention
     # retains full-precision owner queries for its causal new-token fold.
@@ -280,8 +314,9 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
         (batch in (32, 64) and heads == HEADS_PER_RANK)
         or (group == 16 and batch in (16, 32, 48, 64) and heads == 6)
         or (group == 8 and batch in (16, 24, 32) and heads == DP4_HEADS))
-    query_dtype = (jnp.uint8 if cache_dtype == jnp.float8_e4m3fn
-                   and (plain or fp8_wire or _grouped_spec(batch, group, heads, sequence_rows))
+    # ``bf16_operands`` (DcpAttention.bf16_operands): BF16 query packets.
+    query_dtype = (jnp.uint8 if _config().dcp_query_wire == "fp8" and cache_dtype == jnp.float8_e4m3fn
+                   and not bf16_operands and (plain or fp8_wire or _grouped_spec(batch, group, heads, sequence_rows))
                    else jnp.bfloat16)
     if chunked(batch, force_chunks):
         chunk, ring = chunk_layout(batch, heads, chunk_rows=chunk_rows)
@@ -292,7 +327,9 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
             # at 128 rows.
             ring = 4
         return (
-            tpu.VMEM((ring, group, rows, LANES), query_dtype),
+            (tpu.VMEM((ring, group, query_wire_rows(heads, chunk), 128), jnp.bfloat16)
+             if query_wire_tiles and query_dtype == jnp.bfloat16
+             else tpu.VMEM((ring, group, rows, LANES), query_dtype)),
             tpu.VMEM((group, rows, LANES), jnp.bfloat16),
             tpu.VMEM((ring, group, rows, LANES), jnp.bfloat16),
             tpu.SemaphoreType.DMA((2, ring)),
@@ -343,7 +380,7 @@ def staged_folds(batch, heads=HEADS_PER_RANK, sequence_rows=1, cache_dtype=jnp.b
 
 def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, group=GROUP,
                    cache_dtype=jnp.bfloat16, page_tokens=PAGE_TOKENS, *, sequence_rows=1,
-                   force_chunks=False, chunk_rows=None):
+                   force_chunks=False, chunk_rows=None, bf16_operands=False):
     rows = packet_layout(batch, heads)[0] * batch
     tile = head_rows(batch, group, heads)
     packing = 4 // jnp.dtype(cache_dtype).itemsize
@@ -364,7 +401,7 @@ def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, grou
              else (buffers, span * page_tokens // packing, packing, LANES))
     held = chunk_layout(batch, heads, chunk_rows=chunk_rows)[0] if chunked(batch, force_chunks) else batch  # rows whose attention state is live at once
     return (
-        tpu.VMEM((held, tile, LANES), cache_dtype),
+        tpu.VMEM((held, tile, LANES), jnp.bfloat16 if bf16_operands else cache_dtype),
         tpu.VMEM(pages, cache_dtype),
         tpu.SemaphoreType.DMA((buffers, )),
         tpu.VMEM((held, tile, 1), jnp.float32),
@@ -380,6 +417,28 @@ def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, grou
         tpu.SMEM((batch if _lookup_rows(batch, heads) else 1,), jnp.int32),
         tpu.VMEM((held, tile, 1), jnp.float32),
     )
+
+
+def host_combine_scratch(batch, heads=HEADS_PER_RANK, *, index_keys, cache_dtype=jnp.bfloat16, sequence_rows=1) -> tuple:
+    """The two-stage combine's buffers (``DcpAttention.host_combine``: stage-two
+    receive, send, DMA semaphores) for a call of ``batch`` rows, or ``()`` where
+    the call keeps the one-stage combine. Two stages: Kimi-K3.1 (``index_keys``)
+    at DCP32, ``KernelConfig.dcp_host_combine_shapes``, chunked calls, plain rows
+    or cached FP8 verify sequences."""
+    cached = sequence_rows > 1 and cache_dtype == jnp.float8_e4m3fn
+    if (not index_keys or _config().attention_dp != 1
+            or (batch // sequence_rows, sequence_rows) not in _config().dcp_host_combine_shapes):
+        return ()
+    if not (GROUP == 4 * HOST_LANES and chunked(batch) and (sequence_rows == 1 or cached)):
+        return ()
+    ring = persistent_scratch(batch, heads=heads, cache_dtype=cache_dtype, sequence_rows=sequence_rows)[0].shape[0]
+    rows = packet_layout(batch, heads)[0] * chunk_layout(batch, heads)[0]
+    hosts = GROUP // HOST_LANES
+    return (tpu.VMEM((ring, hosts, rows, LANES), jnp.bfloat16), tpu.VMEM((hosts, rows, LANES), jnp.bfloat16),
+            tpu.SemaphoreType.DMA((2, ring)))
+
+
+HOST_COMBINE_NAMES = ("dcp stage-two receive", "dcp stage-two send", "dcp stage-two semaphores")
 
 
 def head_rows(batch, group=GROUP, heads=HEADS_PER_RANK):
@@ -424,6 +483,11 @@ class DcpAttention:
         self.sequence_rows = sequence_rows
         self.chunk_rows = chunk_rows
         self.cache_verify_rows = cache_verify_rows
+        # Kimi-K3.1's indexer (dsa_decode.IndexScorer, set by the MLA layer):
+        # index fields on the query packets (unchunked) or their own all-gather,
+        # every row scored, then one select, before the attention; rows of more
+        # than INDEX_TOPK tokens fold only their selected tokens (_sparse).
+        self.index: Any = None
         self.heads = heads
         self.slots, self.groups = packet_layout(batch, heads)
         self.group = cache.group
@@ -472,6 +536,12 @@ class DcpAttention:
         if self.sequence_rows == 1:
             return self.position_ref[row]
         return self.position_ref[row // self.sequence_rows * self.sequence_rows]
+
+    def _sparse(self, row):
+        """Whether ``row`` (traced) folds only its selected tokens: Kimi-K3.1's
+        rows of more than ``INDEX_TOPK`` tokens (a traced bool; False for
+        Kimi-K3)."""
+        return self.index is not None and self.position_ref[row] + 1 > INDEX_TOPK
 
     def _locate(self, step):
         if _lookup_rows(self.batch, self.heads):
@@ -607,14 +677,37 @@ class DcpAttention:
         token = page * self.page_tokens + offset % self.page_tokens
         if _grouped_spec(self.batch, self.group, self.heads, self.sequence_rows):
             for first in range(0, self.sequence_rows, 4):
-                query = jax.lax.broadcasted_iota(jnp.int32, (4 * self.tile, 1), 0) // self.tile
-                visible = token < self.position_ref[row] + first + query
+                if self.index is None:
+                    query = jax.lax.broadcasted_iota(jnp.int32, (4 * self.tile, 1), 0) // self.tile
+                    visible = token < self.position_ref[row] + first + query
+                else:  # Kimi-K3.1: each verify row its own selection
+                    visible = jnp.concatenate([jnp.broadcast_to(
+                        (token < self.position_ref[row] + first + q) & self._chosen(row + first + q, local_step),
+                        (self.tile, token.shape[1])) for q in range(4)], axis=0)
                 score = self._group_scores(load, visible, row - base + first, 4)
                 self._group_fold(score, load, row - base + first, 4)
         else:
             @pl.loop(0, self.sequence_rows)
             def query(r):
-                self._fold_pages(load, token < self.position_ref[row + r], row - base + r)
+                visible = token < self.position_ref[row + r]
+                if self.index is not None:
+                    visible = visible & self._chosen(row + r, local_step)
+                self._fold_pages(load, visible, row - base + r)
+
+    def _chosen(self, row, local_step):
+        """Kimi-K3.1: ``[1, span tokens]`` bool, whether ``row`` (traced) folds
+        each token of local step ``local_step``: its selection on a sparse row,
+        every token otherwise. The select reads at most ``SELECT_CALL_TOKENS``
+        a call (a staged 2048-token step reads two)."""
+        step_tokens = self.span * self.page_tokens
+        call = min(step_tokens, SELECT_CALL_TOKENS)
+        if call == step_tokens:
+            chosen = self.index.lanes(row, local_step * self.span * self.page_tokens, step_tokens)
+        else:
+            start = local_step * step_tokens
+            chosen = jnp.concatenate(
+                [self.index.lanes(row, start + first, call) for first in range(0, step_tokens, call)], axis=1)
+        return (chosen != 0) | jnp.logical_not(self._sparse(row))
 
     def _step_pages(self, step):
         """Step ``step``'s row, the mask of its visible tokens and a reader of
@@ -624,6 +717,8 @@ class DcpAttention:
         global_page = (local_step * self.span + offset // self.page_tokens) * self.group + self.owner
         token = global_page * self.page_tokens + offset % self.page_tokens
         visible = token < self._limit(row)
+        if self.index is not None and not self.cache_verify_rows:  # cached verify rows mask their own
+            visible = visible & self._chosen(row, local_step)
         slot = step % self.buffers
         self._clean_step(slot, row, local_step)
         return row, visible, self._pages(slot)
@@ -643,11 +738,11 @@ class DcpAttention:
         return packed
 
     def _attend_range(self, first, end, base):
-        # FP8-query plain decode at B32/B64 (and DP2's 32 local rows), and staged
+        # FP8-operand plain decode at B32/B64 (and DP2's 32 local rows), and staged
         # steps: rows with a partial last step fold its 1 .. span - 1 pages with
         # static tail shapes.
         if ((self.folds == 1 and (
-                self.sequence_rows != 1 or (self.heads != HEADS_PER_RANK and not (self.group == 16 and self.heads == 6 and self.batch == 32)) or self.batch not in (32, 64) or self.ws.gathered.dtype != jnp.uint8
+                self.sequence_rows != 1 or (self.heads != HEADS_PER_RANK and not (self.group == 16 and self.heads == 6 and self.batch == 32)) or self.batch not in (32, 64) or not self._fp8_operands
                 or (self.span != 2 and not (_config().mla_decode_ktile == 2048 and self.span == 4))))
                 or "attend" in self.skip or "pagecompute" in self.skip):
             return self._attend_pipeline(first, end, base)
@@ -780,6 +875,24 @@ class DcpAttention:
                 score, row = carry
                 self._fold_scores(score, self._pages((end - 1) % self.buffers), row - base)
 
+    def _initial_maximum(self):
+        # A sparse row's step may select none of its tokens: a finite start
+        # keeps exp(score - maximum) at 0 there rather than NaN.
+        return -jnp.inf if self.index is None else NEG
+
+    def _new_selected_rows(self, first, rows: int):
+        """Kimi-K3.1: ``[slots rows, 1]`` bool, packet row ``slots j + h`` the
+        new-token flag of batch row ``first + j`` (``first`` may be traced;
+        ``dsa_decode.IndexScorer.rows_selected_new``)."""
+        packet_row = jax.lax.broadcasted_iota(jnp.int32, (self.slots * rows, 1), 0) // self.slots
+        index = self.index
+        assert index is not None
+        selected = index.rows_selected_new(first, rows)
+        flags = jnp.zeros((self.slots * rows, 1), jnp.int32)
+        for j in range(rows):
+            flags = jnp.where(packet_row == j, selected[j:j + 1], flags)
+        return flags != 0
+
     def _store_query(self, held, query):
         """Quantize once per query, outside the streamed page loop.
 
@@ -787,7 +900,7 @@ class DcpAttention:
         one scale, so the QK dot needs only one FP32 multiply per score row.
         Padding heads are zero and get scale one. KV uses scale one.
         """
-        if self.fp8:
+        if self._fp8_operands:
             maximum = jnp.max(jnp.abs(query), axis=1, keepdims=True)
             scale = jnp.where(maximum > 0, maximum / 448.0, 1.0)
             self.ws.queries[held] = (query / scale).astype(jnp.float8_e4m3fn)
@@ -795,14 +908,27 @@ class DcpAttention:
         else:
             self.ws.queries[held] = query.astype(jnp.bfloat16)
 
+    @property
+    def _fp8_operands(self):
+        return self.fp8 and not self.bf16_operands
+
+    def _operand(self, pages):
+        """FP8 pages as the BF16 operand of BF16 queries (exact)."""
+        return pages.astype(jnp.bfloat16) if self.fp8 and self.bf16_operands else pages
+
+    def _clean(self, query):
+        """A query from BF16 packets without Kimi-K3.1's index fields."""
+        return query if self.index is None else self.index.clean(query)
+
     def _group_scores(self, load, visible, held, count):
         """QK for adjacent queries, with independent head rows and scales."""
         query = jnp.concatenate([self.ws.queries[held + i] for i in range(count)], axis=0)
-        scales = jnp.concatenate([self.ws.query_scale[held + i] for i in range(count)], axis=0)
-        latent = load(pl.ds(0, LANES))
+        latent = self._operand(load(pl.ds(0, LANES)))
         score = jax.lax.dot_general(query, latent, (((1,), (1,)), ((), ())),
                                     preferred_element_type=jnp.float32)
-        return jnp.where(visible, score * scales, -jnp.inf)
+        if self._fp8_operands:
+            score = score * jnp.concatenate([self.ws.query_scale[held + i] for i in range(count)], axis=0)
+        return jnp.where(visible, score, -jnp.inf)
 
     def _group_fold(self, score, load, held, count):
         """Fold grouped PV back into each query's own online state."""
@@ -812,10 +938,13 @@ class DcpAttention:
         scale = jnp.exp(previous - new_maximum)
         probabilities = jnp.exp(score - new_maximum)
         totals = jnp.sum(probabilities, axis=1, keepdims=True)
-        high = (probabilities * 256).astype(jnp.float8_e4m3fn)
-        values = load(pl.ds(0, LATENT))
-        weighted = jax.lax.dot_general(high, values, (((1,), (0,)), ((), ())),
-                                      preferred_element_type=jnp.float32) * (1.0 / 256)
+        values = self._operand(load(pl.ds(0, LATENT)))
+        if self._fp8_operands:
+            weighted = jax.lax.dot_general((probabilities * 256).astype(jnp.float8_e4m3fn), values,
+                                           (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32) * (1.0 / 256)
+        else:
+            weighted = jax.lax.dot_general(probabilities.astype(jnp.bfloat16), values, (((1,), (0,)), ((), ())),
+                                           preferred_element_type=jnp.float32)
         for i in range(count):
             rows = slice(i * self.tile, (i + 1) * self.tile)
             ws.denominator[held + i] = ws.denominator[held + i] * scale[rows] + totals[rows]
@@ -831,12 +960,12 @@ class DcpAttention:
         """State row ``held``'s masked scores of a step's pages."""
         # Heads-major (flash-attention layout): scores [head_rows head slots,
         # span * page_tokens tokens] = Q C^T, so the probabilities feed P V as is.
-        latent = load(pl.ds(0, LANES))
+        latent = self._operand(load(pl.ds(0, LANES)))
         if tail_tokens:
             latent = latent[:tail_tokens]
         score = jax.lax.dot_general(self.ws.queries[held], latent, (((1, ), (1, )), ((), ())),
                                     preferred_element_type=jnp.float32)
-        if self.fp8:
+        if self._fp8_operands:
             score = score * self.ws.query_scale[held]
         if tail_tokens:
             score = jnp.pad(score, ((0, 0), (0, self.span * self.page_tokens - tail_tokens)), constant_values=-jnp.inf)
@@ -865,15 +994,15 @@ class DcpAttention:
         ws.denominator[held] = ws.denominator[held] * scale + jnp.sum(probabilities, axis=1, keepdims=True)
         ws.maximum[held] = new_maximum
         # Keep FP32 probabilities for the denominator; use scaled E4M3 for PV.
-        high = ((probabilities * 256).astype(jnp.float8_e4m3fn) if self.fp8
+        high = ((probabilities * 256).astype(jnp.float8_e4m3fn) if self._fp8_operands
                 else probabilities.astype(jnp.bfloat16))
-        values = values()
+        values = self._operand(values())
         if tail_tokens:
             values = values[:tail_tokens]
             high = high[:, :tail_tokens]
         weighted = jax.lax.dot_general(high, values, (((1, ), (0, )), ((), ())),
                                        preferred_element_type=jnp.float32)
-        if self.fp8:
+        if self._fp8_operands:
             weighted = weighted * (1.0 / 256)
         ws.accumulator[held] = ws.accumulator[held] * scale + weighted
 
@@ -994,6 +1123,9 @@ class DcpAttention:
     # FP8 explicit-keys sequences: QK/PV for several rows in one
     # dot (the grouped path's arithmetic, per row as the ungrouped fold).
     group_fold = False
+    # FP8 caches: BF16 queries and probabilities against the pages converted
+    # to BF16 (scratch: bf16_operands), not E4M3 operands.
+    bf16_operands = False
     _lane_major = False  # packing for host_combine: send packet of peer p at (p % 8) hosts + p // 8
 
     def _send_index(self, peer):
@@ -1058,8 +1190,11 @@ class DcpAttention:
             return pl.ds(self.slots * first, self.slots * (end - first))
 
         # 1. q all-gather into slot `member` of every peer, group by group.
-        ws.gathered[parity, member] = (_pack_fp8_query(ws.own_rows[...]) if ws.gathered.dtype == jnp.uint8
-                                       else ws.own_rows[...].astype(jnp.bfloat16))
+        if self.index is None:
+            ws.gathered[parity, member] = (_pack_fp8_query(ws.own_rows[...]) if ws.gathered.dtype == jnp.uint8
+                                           else ws.own_rows[...].astype(jnp.bfloat16))
+        else:
+            self.index.send_packet(ws.gathered.at[parity, member], ws.own_rows[...], 0, batch)
         for g in range(len(groups)):
             for peer in range(0 if "gather" in self.skip else group):
                 @pl.when(peer != member)
@@ -1071,19 +1206,22 @@ class DcpAttention:
                     ).start()
         if between is not None:
             between()
-        ws.maximum[...] = jnp.full(ws.maximum.shape, -jnp.inf, jnp.float32)
+        ws.maximum[...] = jnp.full(ws.maximum.shape, self._initial_maximum(), jnp.float32)
         ws.denominator[...] = jnp.zeros(ws.denominator.shape, jnp.float32)
         ws.accumulator[...] = jnp.zeros(ws.accumulator.shape, jnp.float32)
 
-        for g, (first, end) in enumerate(groups):
+        def receive(g):
+            first, end = groups[g]
             others = ws.gathered.at[parity, pl.ds(0, group - 1), rows_of(g)]
             if "gather" not in self.skip:
                 with self._scope("gather_wait"):
                     tpu.make_async_copy(others, others, ws.gather_semaphores.at[0, parity, g]).wait()
                     tpu.make_async_copy(others, others, ws.gather_semaphores.at[1, parity, g]).wait()
-            local_scope = self._scope("local")
-            local_scope.__enter__()
-            for b in range(first, end):
+            if self.index is not None and self.index.packet_fields:
+                self.index.take_fields(ws.gathered.at[parity], first, end - first)
+
+        def build(g):
+            for b in range(*groups[g]):
                 # [G, slots, 640] -> [slots G, 640] (slot `slots` d + h is member
                 # d's head h), padded to the tile's rows.
                 gathered = ws.gathered[parity, :, pl.ds(self.slots * b, self.slots), :].reshape(heads, LANES)
@@ -1093,8 +1231,10 @@ class DcpAttention:
                     ws.queries[b] = jnp.pad(query, padding)
                     ws.query_scale[b] = jnp.pad(scale, padding, constant_values=1)
                 else:
-                    self._store_query(b, jnp.pad(gathered.astype(jnp.float32), padding))
+                    self._store_query(b, jnp.pad(self._clean(gathered.astype(jnp.float32)), padding))
 
+        def attend_and_send(g):
+            first, end = groups[g]
             # 2. Local attention over this rank's pages (the group's steps).
             # Attention DP's group rows pipeline the fold as chunked calls do.
             if self.heads != HEADS_PER_RANK:
@@ -1117,7 +1257,28 @@ class DcpAttention:
                         device_id=(base + peer, ), device_id_type=pl.DeviceIdType.MESH,
                     ).start()
             ws.receive[parity, member, rows_of(g)] = ws.send[member, rows_of(g)]
-            local_scope.__exit__(None, None, None)
+
+        if self.index is not None and not self.index.packet_fields:
+            # Kimi-K3.1 with the fields on their own all-gather: the score and the select overlap the query all-gather.
+            self.index.receive_fields()
+            self.index.score_and_select()
+        if self.index is None or not self.index.packet_fields:
+            for g in range(len(groups)):
+                receive(g)
+                with self._scope("local"):
+                    build(g)
+                    attend_and_send(g)
+        else:
+            # Kimi-K3.1: every group's queries land and every row scores, then one select over all rows, before the
+            # first group attends.
+            for g in range(len(groups)):
+                receive(g)
+                with self._scope("local"):
+                    build(g)
+            self.index.score_and_select()
+            for g in range(len(groups)):
+                with self._scope("local"):
+                    attend_and_send(g)
         with self._scope("combine_wait"):
             for g in range(len(groups)):
                 others = ws.receive.at[parity, pl.ds(0, group - 1), rows_of(g), self._combine_lanes()]
@@ -1134,18 +1295,25 @@ class DcpAttention:
             assert key_valid is not None
             sequences = batch // self.sequence_rows
             rows = self.slots * self.sequence_rows
+            tile = 8 * 4 // ws.receive.dtype.itemsize
+
+            def sequence_partials(first):
+                # A sequence that starts inside a tile of the receive buffer (six head slots: 24 rows) is read
+                # from that tile's start and sliced in FP32.
+                off = first % tile
+                if not off:
+                    return ws.receive.at[parity, :, pl.ds(first, rows)]
+                return ws.receive[parity, :, pl.ds(first - off, off + rows)].astype(jnp.float32)[:, off:off + rows]
+
             merged = jnp.concatenate([
-                _merge_received_keys(ws.receive.at[parity, :, pl.ds(rows * s, rows)],
+                _merge_received_keys(sequence_partials(rows * s),
                                      ws.own_rows[pl.ds(rows * s, rows), :], keys[s], key_valid[s], group,
                                      lse_rows=self.slots if self.lse_in_padding else 0)
                 for s in range(sequences)], axis=0)
         elif self.sequence_rows == 1 or self.cache_verify_rows:
             new_score = jnp.sum(ws.own_rows[...] * ws.new_rows[...], axis=1, keepdims=True)  # [rows, 1]
-            top = jnp.maximum(jnp.max(lse, axis=0), new_score)
-            weights = jnp.exp(lse - top[None])
-            new_weight = jnp.exp(new_score - top)
-            merged = (jnp.sum(weights * partials[:, :, :LATENT], axis=0)
-                      + new_weight * ws.new_rows[:, :LATENT]) / (jnp.sum(weights, axis=0) + new_weight)
+            flag = None if self.index is None else self._new_selected_rows(0, batch)
+            merged = _merge_partials(partials, lse, new_score, ws.new_rows, flag)
         else:
             # Row b's head slots also attend the new tokens of rows j <= b of
             # its sequence (every rank holds all rows' new latents).
@@ -1171,16 +1339,39 @@ class DcpAttention:
         return result
 
 
-def _merge_received(received, own_rows, new_rows, group, *, unroll=1):
+def _merge_partials(partials, lse, new_score, new_rows, new_selected=None):
+    """Log-sum-exp merge of the peers' partials ``partials`` [G, rows, 640]
+    (``lse`` [G, rows, 1]) with the new token (``new_score`` [rows, 1] its
+    score, ``new_rows`` [rows, 640] its latent per head slot): [rows, 512].
+    ``new_selected`` ([rows, 1] bool, Kimi-K3.1): a sparse row's new token
+    only where set."""
+    if new_selected is None:
+        top = jnp.maximum(jnp.max(lse, axis=0), new_score)
+        weights = jnp.exp(lse - top[None])
+        new_weight = jnp.exp(new_score - top)
+    else:
+        top = jnp.maximum(jnp.max(lse, axis=0), jnp.where(new_selected, new_score, NEG))
+        weights = jnp.exp(lse - top[None])
+        new_weight = jnp.where(new_selected, jnp.exp(new_score - top), 0.0)
+    return (jnp.sum(weights * partials[:, :, :LATENT], axis=0)
+            + new_weight * new_rows[:, :LATENT]) / (jnp.sum(weights, axis=0) + new_weight)
+
+
+def _merge_received(received, own_rows, new_rows, group, *, unroll=1, new_selected=None):
     """Log-sum-exp merge of the ``group`` peers' partials in ``received``
     [G, rows, 640] (a ref: normalized outputs, lse hi/lo in lanes 512:514)
     with the new token (``own_rows`` the rows' queries, ``new_rows`` its
     latent per head slot): [rows, 512]. Online over the peers in a loop
     (``unroll`` peers a step), so few peers' [rows, 640] are live at a time
-    (bounds register pressure)."""
+    (bounds register pressure). ``new_selected`` ([rows, 1] bool, Kimi-K3.1):
+    the new token only where set."""
     top = jnp.sum(own_rows * new_rows, axis=1, keepdims=True)  # [rows, 1]: the new token's score
     accumulator = new_rows[:, :LATENT]
     denominator = jnp.ones_like(top)
+    if new_selected is not None:
+        top = jnp.where(new_selected, top, NEG)
+        accumulator = jnp.where(new_selected, accumulator, 0.0)
+        denominator = jnp.where(new_selected, denominator, 0.0)
 
     def fold(peer, carry):
         top, accumulator, denominator = carry
@@ -1250,6 +1441,16 @@ def _lse_packet(normalized, lse, lse_rows):
     return packet.astype(jnp.bfloat16)
 
 
+def _lse_lanes_packet(normalized, lse):
+    """``[rows, 640]`` BF16 packet of a partial as ``_pack_partials`` writes
+    one: normalized outputs, the lse's high and low BF16 parts in lanes 512
+    and 513."""
+    high = lse.astype(jnp.bfloat16).astype(jnp.float32)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (lse.shape[0], LANES - LATENT), 1)
+    lanes = jnp.where(lane == 0, high, jnp.where(lane == 1, lse - high, 0.0))
+    return jnp.concatenate((normalized, lanes), axis=1).astype(jnp.bfloat16)
+
+
 def _merge_received_keys(received, own_rows, keys, key_valid, group, *, lse_rows=0):
     """``_merge_received`` with explicit new keys: every row (head slot)
     attends the valid ones of ``keys`` [K, 640] (``key_valid`` [1, K] nonzero;
@@ -1266,8 +1467,8 @@ def _merge_received_keys(received, own_rows, keys, key_valid, group, *, lse_rows
         # row's head slots) hold the others' lse, packet row r at lane r.
         rows = received.shape[1]
         pad = rows - lse_rows
-        vector = (received[:, pad, pl.ds(0, 128)].astype(jnp.float32)
-                  + received[:, pad + 1, pl.ds(0, 128)].astype(jnp.float32))  # [G, 128]
+        vector = (received[:, pad, 0:128].astype(jnp.float32)
+                  + received[:, pad + 1, 0:128].astype(jnp.float32))  # [G, 128]
         row = jax.lax.broadcasted_iota(jnp.int32, (group, rows, 128), 1)
         lane = jax.lax.broadcasted_iota(jnp.int32, (group, rows, 128), 2)
         lse = jnp.sum(jnp.where(lane == row, vector[:, None, :], 0.0), axis=2, keepdims=True)  # [G, rows, 1]
@@ -1287,13 +1488,14 @@ def _merge_received_keys(received, own_rows, keys, key_valid, group, *, lse_rows
     return accumulator / denominator
 
 
-def _pack_fp8_query(query):
+def _pack_fp8_query(query, fields=None):
     """FP8 query bytes plus a lossless FP32 scale in padding lanes 576:580.
 
     Round to BF16 first, matching the BF16 query path. Integer transport
     preserves every scale bit, including bytes that would encode NaNs if
     treated as FP8 values. The owner's FP32 query stays live separately for
-    the new-token score.
+    the new-token score. ``fields`` (Kimi-K3.1, ``[rows, 640]`` byte values):
+    its index fields, which take lanes 584:640 (``dsa_decode``).
     """
     query = query.astype(jnp.bfloat16).astype(jnp.float32)
     maximum = jnp.max(jnp.abs(query), axis=1, keepdims=True)
@@ -1304,7 +1506,10 @@ def _pack_fp8_query(query):
     bits = jax.lax.bitcast_convert_type(scale, jnp.uint32)
     lanes = jax.lax.broadcasted_iota(jnp.int32, query.shape, 1)
     scale_bytes = (bits >> (((lanes - 576) % 4) * 8)) & 255
-    return jnp.where(lanes < 576, payload, scale_bytes).astype(jnp.uint8)
+    packed = jnp.where(lanes < 576, payload, scale_bytes)
+    if fields is not None:
+        packed = jnp.where(lanes >= 584, fields.astype(jnp.uint32), packed)
+    return packed.astype(jnp.uint8)
 
 
 def _unpack_fp8_query(packet):
@@ -1329,6 +1534,8 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     merged: every peer has then sent that chunk's partials, so it has read the
     slot's queries. The chunk loop is rolled, so code and spills stay O(1) in
     the batch."""
+    if self.index is not None and self.index.packet_fields:
+        raise ValueError("chunked K3.1 attention takes the index fields from their own all-gather, not the packets")
     ws, group, member, base, batch = self.ws, self.group, self.member, self.base, self.batch
     chunk, slots = chunk_layout(batch, self.heads, chunk_rows=self.chunk_rows)[0], self.slots
     if keys is not None and chunk != self.sequence_rows:
@@ -1341,8 +1548,11 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     lookahead = 2 if ring_slots == 4 and not hier else 1
     self._lane_major = hier
     if hier:
-        if group != 4 * HOST_LANES or not self.lse_in_padding or keys is None or "combine" in self.skip:
-            raise ValueError("host_combine: DCP32 explicit-keys sequences with lse_in_padding")
+        keyed = keys is not None and self.lse_in_padding
+        rowwise = keys is None and not self.lse_in_padding and (self.sequence_rows == 1 or self.cache_verify_rows)
+        if group != 4 * HOST_LANES or "combine" in self.skip or not (keyed or rowwise):
+            raise ValueError("host_combine: DCP32 explicit-keys sequences with lse_in_padding, or plain or cached "
+                             "verify rows")
         stage2_recv, stage2_send, stage2_sems = self.host_combine
         hosts = group // HOST_LANES
         host, lane = member // HOST_LANES, member % HOST_LANES
@@ -1369,11 +1579,23 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     def ring(c):
         return (layer * count + c) % ring_slots
 
+    wire_tiles = ws.gathered.shape[-1] == 128
+    query_tiles = LANES // 128
+    if wire_tiles and not self.lse_in_padding:
+        raise ValueError("the query packet in tiles leaves out the padding row")
+
     def send_queries(c):
         slot = ring(c)
         own = ws.own_rows[c, :rows, :]
-        ws.gathered[slot, member] = (_pack_fp8_query(own) if ws.gathered.dtype == jnp.uint8
-                                     else own.astype(jnp.bfloat16))
+        if wire_tiles:
+            sent = slots * (chunk - 1)
+            ws.gathered[slot, member, : sent * query_tiles, :] = (
+                own[:sent].reshape(sent * query_tiles, 128).astype(jnp.bfloat16))
+        elif self.index is None:
+            ws.gathered[slot, member] = (_pack_fp8_query(own) if ws.gathered.dtype == jnp.uint8
+                                         else own.astype(jnp.bfloat16))
+        else:
+            self.index.send_packet(ws.gathered.at[slot, member], own, chunk * c, chunk)
         for peer in range(0 if "gather" in self.skip else group):
             @pl.when(peer != member)
             def send(peer=peer):
@@ -1434,14 +1656,18 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         """Stage two of chunk ``c``: merge the host's eight partials of each
         owner on this lane, send each owner its merged partial."""
         slot = ring(c)
-        # Every block's lse at once (packet row r at lane r of its padding rows).
-        pad = rows - self.slots
-        tails = ws.receive[slot, :, pl.ds(pad, 2), pl.ds(0, 128)].astype(jnp.float32)  # [32, 2, 128]
-        vectors = tails[:, 0:1, :] + tails[:, 1:2, :]  # [32, 1, 128]
-        packet_row = jax.lax.broadcasted_iota(jnp.int32, (group, rows, 128), 1)
-        packet_lane = jax.lax.broadcasted_iota(jnp.int32, (group, rows, 128), 2)
-        lses = jnp.sum(jnp.where(packet_lane == packet_row, vectors, 0.0), axis=2, keepdims=True)  # [32, rows, 1]
-        lses = jnp.where(packet_row[:, :, :1] < pad, lses, NEG)
+        if self.lse_in_padding:
+            # Every block's lse at once (packet row r at lane r of its padding rows).
+            pad = rows - self.slots
+            tails = ws.receive[slot, :, pl.ds(pad, 2), pl.ds(0, 128)].astype(jnp.float32)  # [32, 2, 128]
+            vectors = tails[:, 0:1, :] + tails[:, 1:2, :]  # [32, 1, 128]
+            packet_row = jax.lax.broadcasted_iota(jnp.int32, (group, rows, 128), 1)
+            packet_lane = jax.lax.broadcasted_iota(jnp.int32, (group, rows, 128), 2)
+            lses = jnp.sum(jnp.where(packet_lane == packet_row, vectors, 0.0), axis=2, keepdims=True)  # [32, rows, 1]
+            lses = jnp.where(packet_row[:, :, :1] < pad, lses, NEG)
+        else:  # each packet row's lse, high and low parts in lanes 512 and 513
+            tails = ws.receive[slot, :, :, pl.ds(LATENT, 128)].astype(jnp.float32)  # [32, rows, 128]
+            lses = tails[:, :, 0:1] + tails[:, :, 1:2]
         for owner_host in range(hosts):
             sources = [source * hosts + owner_host for source in range(HOST_LANES)]
             top = lses[sources[0]]
@@ -1454,7 +1680,9 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
                 total = total + weight
                 term = weight * ws.receive[slot, index, :, pl.ds(0, LATENT)].astype(jnp.float32)
                 accumulator = term if accumulator is None else accumulator + term
-            stage2_send[owner_host] = _lse_packet(accumulator / total, top + jnp.log(total), self.slots)
+            normalized, lse = accumulator / total, top + jnp.log(total)
+            stage2_send[owner_host] = (_lse_packet(normalized, lse, self.slots) if self.lse_in_padding
+                                       else _lse_lanes_packet(normalized, lse))
         for k in range(1, hosts):
             owner_host = (host + k) % hosts
             tpu.make_async_remote_copy(
@@ -1472,11 +1700,13 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         if "merge" in self.skip:
             return
         if self.sequence_rows == 1 or self.cache_verify_rows:
-            # Attention DP2's and DP4's B128 and FP8 B96 merge four peers a step.
+            # Attention DP2's and DP4's B128 and FP8 B96 merge four peers a step; two stages merge the hosts'.
+            received, sources = (stage2_recv.at[ring(c)], hosts) if hier else (ws.receive.at[ring(c)], group)
             ws.merged[c, :rows, :] = _merge_received(
-                ws.receive.at[ring(c)], ws.own_rows[c, :rows, :], ws.new_rows[c, :rows, :], group,
+                received, ws.own_rows[c, :rows, :], ws.new_rows[c, :rows, :], sources,
                 unroll=4 if self.heads == 6 and (batch == 64 or batch == 48 and self.fp8) else
-                4 if self.heads == DP4_HEADS and (batch == 32 or batch == 24 and self.fp8) else 1)
+                4 if self.heads == DP4_HEADS and (batch == 32 or batch == 24 and self.fp8) else 1,
+                new_selected=None if self.index is None else self._new_selected_rows(chunk * c, chunk))
             return
         if keys is not None:
             assert key_valid is not None
@@ -1498,6 +1728,9 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         send_queries(initial)
     if between is not None:
         between()
+    if self.index is not None:  # Kimi-K3.1: every row scores, then one select over all rows
+        self.index.receive_fields()
+        self.index.score_and_select()
 
     @pl.loop(0, count)
     def chunk_step(c):
@@ -1521,18 +1754,23 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
             wait_gather(c)
         local_scope = self._scope("local")
         local_scope.__enter__()
-        for j in range(0 if "build" in self.skip else chunk):
+        for j in range(0 if "build" in self.skip else chunk - 1 if wire_tiles else chunk):
             # [G, slots, 640] -> [slots G, 640] (slot `slots` d + h is member d's head h),
             # padded to the tile's rows.
-            gathered = ws.gathered[ring(c), :, pl.ds(slots * j, slots), :].reshape(heads, LANES)
             padding = ((0, self.tile - heads), (0, 0))
+            if wire_tiles:
+                first_row = slots * j * query_tiles
+                gathered = ws.gathered[ring(c), :, first_row : first_row + slots * query_tiles, :]
+                self._store_query(j, jnp.pad(self._clean(gathered.astype(jnp.float32).reshape(heads, LANES)), padding))
+                continue
+            gathered = ws.gathered[ring(c), :, pl.ds(slots * j, slots), :].reshape(heads, LANES)
             if ws.gathered.dtype == jnp.uint8:
                 query, scale = _unpack_fp8_query(gathered)
                 ws.queries[j] = jnp.pad(query, padding)
                 ws.query_scale[j] = jnp.pad(scale, padding, constant_values=1)
             else:
-                self._store_query(j, jnp.pad(gathered.astype(jnp.float32), padding))
-        ws.maximum[...] = jnp.full(ws.maximum.shape, -jnp.inf, jnp.float32)
+                self._store_query(j, jnp.pad(self._clean(gathered.astype(jnp.float32)), padding))
+        ws.maximum[...] = jnp.full(ws.maximum.shape, self._initial_maximum(), jnp.float32)
         ws.denominator[...] = jnp.zeros(ws.denominator.shape, jnp.float32)
         ws.accumulator[...] = jnp.zeros(ws.accumulator.shape, jnp.float32)
         first = chunk * c

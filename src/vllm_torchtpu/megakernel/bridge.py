@@ -33,6 +33,7 @@ No vLLM dependencies: the standalone tools use this module as serving does.
 from __future__ import annotations
 
 import contextlib
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -332,12 +333,18 @@ def stream_to_device(iterator, store) -> dict[str, float]:
 
 def report_load_stats(label: str, position: int, stats: dict[str, float]) -> None:
     """Gather every rank's weight-load stats; mesh position 0 logs
-    min/median/max (the default process group: one per device)."""
+    min/median/max (the default process group: one per device) and, per
+    host, its mesh positions and slowest wall (one slow host gates a load)."""
     gathered: list[Any] = [None] * torch.distributed.get_world_size()
-    torch.distributed.all_gather_object(gathered, (position, stats))
+    torch.distributed.all_gather_object(
+        gathered, (position, stats, socket.gethostname())
+    )
     if position != 0:
         return
     rows = sorted(gathered, key=lambda item: item[1]["wall"])
+    hosts: dict[str, list[tuple[int, float]]] = {}
+    for where, row, host in gathered:
+        hosts.setdefault(host, []).append((where, row["wall"]))
 
     def spread(key):
         values = sorted(item[1][key] for item in rows)
@@ -354,6 +361,15 @@ def report_load_stats(label: str, position: int, stats: dict[str, float]) -> Non
         spread("upload"),
         rows[-1][0],
         rows[-1][1]["gib"],
+    )
+    logger.info(
+        "K3 %s weights per host (mesh positions: slowest wall s): %s",
+        label,
+        "; ".join(
+            f"{host} {min(p for p, _ in items)}-{max(p for p, _ in items)}: "
+            f"{max(w for _, w in items):.1f}"
+            for host, items in sorted(hosts.items(), key=lambda kv: min(kv[1])[0])
+        ),
     )
 
 

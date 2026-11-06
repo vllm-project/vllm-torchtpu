@@ -30,15 +30,22 @@ from typing import Any
 
 LOAD_FORMAT = "megakernel"
 # Model architectures with a megakernel program.
-ARCHITECTURES = ("KimiK3ForConditionalGeneration", "KimiLinearForCausalLM")
+K31_ARCHITECTURE = "KimiK31ForConditionalGeneration"
+ARCHITECTURES = (
+    "KimiK3ForConditionalGeneration",
+    K31_ARCHITECTURE,
+    "KimiLinearForCausalLM",
+)
 # --model-loader-extra-config keys, by role.
 _LOADER_KEYS = {
-    "prefill": {"presharded", "draft"},
+    "prefill": {"presharded", "draft", "synthetic_indexer", "indexer_seed"},
     "decode": {
         "presharded",
         "attention_dp",
         "shared_blocks",
         "synthetic_acceptance_lengths",
+        "synthetic_indexer",
+        "indexer_seed",
     },
 }
 
@@ -176,6 +183,27 @@ def synthetic_acceptance_lengths(vllm_config: Any) -> dict[int, float] | None:
             'lengths, e.g. {"3": 2.87, "7": 3.78}'
         )
     return {int(width): float(length) for width, length in value.items()}
+
+
+def synthetic_indexer(vllm_config: Any) -> tuple[str, int] | None:
+    """Kimi-K3.1's synthetic indexer weights ``(mode, seed)`` (loader keys
+    ``synthetic_indexer`` and ``indexer_seed``; None when not given)."""
+    selected = role(vllm_config)
+    if selected is None:
+        return None
+    value = _loader_config(vllm_config, selected)
+    mode = value.get("synthetic_indexer")
+    if mode is None:
+        if "indexer_seed" in value:
+            raise ValueError("indexer_seed needs synthetic_indexer")
+        return None
+    from vllm_torchtpu.megakernel.kimi_k3.dsa import SYNTHETIC_INDEXERS
+
+    if mode not in SYNTHETIC_INDEXERS:
+        raise ValueError(
+            f"synthetic indexer {mode!r} is not one of {SYNTHETIC_INDEXERS}"
+        )
+    return str(mode), int(value.get("indexer_seed", 0))
 
 
 def draft_ring_rows(vllm_config: Any) -> int:

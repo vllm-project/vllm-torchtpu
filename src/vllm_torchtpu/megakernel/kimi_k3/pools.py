@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 import jax
@@ -38,12 +38,14 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.megakernel.kimi_k3.kernels.dsa_cache import index_block_shape
 from vllm_torchtpu.megakernel.kimi_k3.layout import (
     CONV_HEAD_ROWS,
     CONV_TAPS,
     HEAD_DIM,
     KDA_HEADS,
     LAYOUT,
+    STAGE_SPLIT,
     cache_layout,
 )
 from vllm_torchtpu.megakernel.kimi_k3.program import TP_SIZE
@@ -155,6 +157,115 @@ def draft_raw_pools(caches: Mapping[str, Any]) -> list[torch.Tensor]:
     return [_raw_tensor(cache) for _, cache in layers]
 
 
+# Kimi-K3.1's index-key cache: one block-major tensor bound under every MLA
+# layer's index-cache name (as a unified pool is under its four layers).
+INDEX_CACHE = ".self_attn.indexer.k_cache"
+
+
+def index_raw_cache(caches: Mapping[str, Any]) -> torch.Tensor | None:
+    """The index-key cache ``[blocks, 24, tokens + 32, 128]`` (block ``b``'s
+    page of kernel MLA layer ``m`` at ``[b, m]``), or None (Kimi-K3)."""
+    found = {
+        mla_state_index(layer_index(name)): _raw_tensor(cache)
+        for name, cache in caches.items()
+        if name.endswith(INDEX_CACHE)
+    }
+    if not found:
+        return None
+    # One object, not just one storage: the decoder adopts each step's cache
+    # into it in place (set_), which other views of the storage would miss.
+    tensors = {id(tensor): tensor for tensor in found.values()}
+    if len(found) != MLA_LAYERS or len(tensors) != 1:
+        raise RuntimeError(
+            f"expected one index-key cache under all {MLA_LAYERS} MLA layers, "
+            f"found {len(found)} layers over {len(tensors)} tensors"
+        )
+    (tensor,) = tensors.values()
+    if tensor.dim() != 4 or tensor.shape[1] != MLA_LAYERS:
+        raise RuntimeError(
+            f"the index-key cache must be [blocks, {MLA_LAYERS}, rows, 128], "
+            f"not {tuple(tensor.shape)}"
+        )
+    return tensor
+
+
+def index_cache_names(names: Iterable[str]) -> list[str]:
+    """The index-key cache names among ``names``, by layer."""
+    return sorted((n for n in names if n.endswith(INDEX_CACHE)), key=layer_index)
+
+
+def index_cache_rows(block_size: int, kv_cache_dtype: str) -> int:
+    """Rows of one MLA layer's index page in a ``block_size``-token block:
+    the decoder's page (its tokens then 32 scale rows) for each decode page
+    the block holds -- one on the decoder, ``STAGE_SPLIT`` on a prefill stage."""
+    page = cache_layout(kv_cache_dtype).tokens_per_block
+    if block_size not in (page, STAGE_SPLIT * page):
+        raise ValueError(
+            f"index pages fill {page}- or {STAGE_SPLIT * page}-token blocks, "
+            f"not {block_size}"
+        )
+    return block_size // page * index_block_shape(page)[0]
+
+
+def allocate_index_cache(
+    num_blocks: int,
+    names: Sequence[str],
+    block_size: int,
+    kv_cache_dtype: str,
+    device: Any,
+) -> dict[str, torch.Tensor]:
+    """One zeroed ``[num_blocks, len(names), rows, 128]`` uint8 index-key
+    cache under every name (layer slot = the name's order by layer)."""
+    ordered = index_cache_names(names)
+    rows = index_cache_rows(block_size, kv_cache_dtype)
+    tensor = torch.zeros(
+        (num_blocks, len(ordered), rows, 128), dtype=torch.uint8, device=device
+    )
+    return {name: tensor for name in ordered}
+
+
+def index_block_budget(
+    available_bytes: int,
+    block_bytes: int,
+    layers: int,
+    block_size: int,
+    kv_cache_dtype: str,
+) -> int:
+    """Blocks that fit ``available_bytes`` when a block takes ``block_bytes``
+    of unified pages and the index pages of ``layers`` MLA layers."""
+    index_bytes = index_cache_rows(block_size, kv_cache_dtype) * 128
+    return int(available_bytes) // (int(block_bytes) + layers * index_bytes)
+
+
+def stage_index_cache(
+    caches: Mapping[str, Any], mla_layers: Sequence[int]
+) -> torch.Tensor | None:
+    """A prefill stage's index-key cache ``[blocks, len(mla_layers), rows,
+    128]`` (slot ``j``: the stage's ``j``-th MLA layer), or None (Kimi-K3)."""
+    held = set(mla_layers)
+    found = {
+        layer_index(name): _raw_tensor(cache)
+        for name, cache in caches.items()
+        if name.endswith(INDEX_CACHE) and layer_index(name) in held
+    }
+    if not found:
+        return None
+    # One object, as index_raw_cache: the stage adopts its copies with set_.
+    tensors = {id(tensor): tensor for tensor in found.values()}
+    if len(found) != len(held) or len(tensors) != 1:
+        raise RuntimeError(
+            f"expected one index-key cache under the stage's {len(held)} MLA "
+            f"layers, found {len(found)} layers over {len(tensors)} tensors"
+        )
+    (tensor,) = tensors.values()
+    if tensor.dim() != 4 or tensor.shape[1] != len(held):
+        raise RuntimeError(
+            f"the stage's index-key cache must be [blocks, {len(held)}, rows, "
+            f"128], not {tuple(tensor.shape)}"
+        )
+    return tensor
+
+
 def bind_raw_pools(
     caches: Mapping[str, Any],
     kv_cache_dtype: str | None = None,
@@ -179,7 +290,8 @@ def bind_raw_pools(
     layers = sorted(
         (layer_index(name), name, cache)
         for name, cache in caches.items()
-        if layer_index(name) < DRAFT_LAYER0  # draft layers: draft_raw_pools
+        # draft layers: draft_raw_pools; index keys: index_raw_cache
+        if layer_index(name) < DRAFT_LAYER0 and not name.endswith(INDEX_CACHE)
     )
     mla = [(layer, name, cache) for layer, name, cache in layers if is_mla_layer(layer)]
     kda = [

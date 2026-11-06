@@ -709,6 +709,7 @@ def _use_raiden_dsv4_admission() -> bool:
 def _is_kimi(vllm_config: VllmConfig) -> bool:
     return getattr(vllm_config.model_config, "architecture", None) in (
         "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
         "KimiLinearForCausalLM",
     )
 
@@ -731,6 +732,22 @@ def _kimi_stage_fan_out(vllm_config: VllmConfig) -> int:
     if not _engine_is_pipeline(vllm_config):
         return 1
     return _raiden_dst_shards() // _pipeline_stage_pcp_size(vllm_config)
+
+
+def _kimi_row_geometry(manifest: Any) -> dict[str, tuple[int, int]]:
+    """(live bytes per block, unit bytes) of each Kimi pool tag the row-span
+    lowering moves: the FA tags, then Kimi-K3.1's index-key tags."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+    geometry = manifest.geometry_by_tag()
+    return {
+        pool.tag: (
+            int(geometry[tag]["live_bytes_per_block"]),
+            int(pool.regions[0].unit_bytes),
+        )
+        for tag in (rpm.TAG_FA, rpm.TAG_DSA_IDX)
+        for pool in manifest.pools_of_class(tag)
+    }
 
 
 def _prefix_aware_load_requested() -> bool:
@@ -2819,13 +2836,24 @@ class TPURaidenConnectorWorker:
         if kimi_admission and not self._stage3_kimi:
             raise ValueError(
                 "TPU_RAIDEN_KIMIK3_ADMISSION requires "
-                "KimiK3ForConditionalGeneration or "
+                "KimiK3ForConditionalGeneration, "
+                "KimiK31ForConditionalGeneration or "
                 "KimiLinearForCausalLM"
             )
         if self._stage3_kimi and (qwen_admission or glm_admission or dsv4_admission):
             raise ValueError(
                 "Kimi K3 requires TPU_RAIDEN_KIMIK3_ADMISSION=1; "
                 "Qwen, GLM and DSv4 admission cannot admit Kimi"
+            )
+        if getattr(
+            self.vllm_config.model_config, "architecture", None
+        ) == "KimiK31ForConditionalGeneration" and not (
+            kimi_admission and self._raiden_stage3_enabled()
+        ):
+            raise NotImplementedError(
+                "Kimi-K3.1's index-key cache moves only in the Stage-3 Raiden "
+                "transfer (TPU_KV_RESHARD_TRANSPORT=raiden with "
+                "TPU_RAIDEN_KIMIK3_ADMISSION=1)"
             )
         if qwen_admission or kimi_admission:
             self._admit_raiden_hybrid_kv_cache(runner)
@@ -3007,13 +3035,7 @@ class TPURaidenConnectorWorker:
         counts = manifest.tag_counts()
         geometry = manifest.geometry_by_tag()
         if self._stage3_kimi:
-            self._stage3_row_geometry = {
-                pool.tag: (
-                    int(geometry[rpm.TAG_FA]["live_bytes_per_block"]),
-                    int(pool.regions[0].unit_bytes),
-                )
-                for pool in manifest.pools_of_class(rpm.TAG_FA)
-            }
+            self._stage3_row_geometry = _kimi_row_geometry(manifest)
 
         gdn_conv_count = sum(
             count
@@ -3509,6 +3531,7 @@ class TPURaidenConnectorWorker:
                 page_tokens=page_tokens,
                 state_fragment_heads=total_heads // source_tp,
                 state_fragments=source_tp // local_tp,
+                sub_blocks=_kimi_stage_fan_out(self.vllm_config),
             )
             return fingerprint, payload, page_tokens
         if _use_raiden_glm_admission():
@@ -5172,6 +5195,35 @@ class TPURaidenConnectorWorker:
             raise RuntimeError("Stage-3 admitted manifest contains no FA pools")
         return tags
 
+    def _stage3_index_registration_tags(self) -> list[str]:
+        """Kimi-K3.1 index-key pool tags this rank declares after its FA tags:
+        the class tag, or one per MLA layer under per-layer tags; none
+        without an index-key cache."""
+        if not self._stage3_kimi:
+            return []
+        manifest = self._raiden_manifest
+        if manifest is None:
+            raise RuntimeError(
+                "Stage-3 registration requires the admitted pool manifest"
+            )
+        tags = [pool.tag for pool in manifest.pools_of_class("dsa.idx")]
+        if not tags or _use_per_layer_pool_tags():
+            return tags
+        return ["dsa.idx"]
+
+    def _stage3_index_skip_bytes(self, skip_tokens: int) -> int:
+        """Destination bytes of the index-key pages a prefix hit covers: whole
+        decode pages, as the scheduler aligns the hit to them."""
+        assert self._raiden_manifest is not None
+        page_bytes = int(
+            self._raiden_manifest.geometry_by_tag()["dsa.idx"]["live_bytes_per_block"]
+        )
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        dcp_size = int(
+            self.vllm_config.parallel_config.decode_context_parallel_size or 1
+        )
+        return skip_tokens // dcp_size // page_tokens * page_bytes
+
     def _stage3_state_registration_tags(self) -> list[tuple[str, int]]:
         """(exact state tag, mamba group ordinal) pairs this rank declares:
         one per state class and group, or one per state pool under
@@ -5927,16 +5979,20 @@ class TPURaidenConnectorWorker:
                     transfer_tags.append(pool.tag)
                     dst_blocks.extend(pages)
                     dst_counts.append(len(pages))
+                index_tags = []
             else:
                 if _use_raiden_glm_admission():
                     transfer_tags = list(self._stage3_row_geometry)
+                    index_tags = []
                 else:
                     transfer_tags = self._stage3_fa_registration_tags()
+                    index_tags = self._stage3_index_registration_tags()
+                transfer_tags = transfer_tags + index_tags
                 dst_blocks = self._stage3_physical_blocks(local_blocks) * len(
                     transfer_tags
                 )
                 dst_counts = [len(local_blocks)] * len(transfer_tags)
-            fa_tag_count = len(transfer_tags)
+            fa_tag_count = len(transfer_tags) - len(index_tags)
             mamba_state_block_ids = req_meta.mamba_state_block_ids
             if self._stage3_state_group_count:
                 if (
@@ -5961,8 +6017,13 @@ class TPURaidenConnectorWorker:
             clip_kwargs: dict[str, Any] = {}
             if skip_tokens > 0:
                 fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
-                clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
-                    len(transfer_tags) - fa_tag_count
+                index_skip_bytes = (
+                    self._stage3_index_skip_bytes(skip_tokens) if index_tags else 0
+                )
+                clip_kwargs["dst_skip_bytes"] = (
+                    [fa_skip_bytes] * fa_tag_count
+                    + [index_skip_bytes] * len(index_tags)
+                    + [0] * (len(transfer_tags) - fa_tag_count - len(index_tags))
                 )
             dst_mem_type = self._raiden_hbm_memory_type()
         except Exception as exc:  # pylint: disable=broad-except
@@ -6492,12 +6553,14 @@ class TPURaidenConnectorWorker:
             # order fixes the H2D order ranks executor-side (the first
             # tag = group 0 uploads first). Each tag replays over the
             # same destination pages.
-            transfer_tags = (
-                list(self._stage3_row_geometry)
-                if _use_raiden_glm_admission()
-                else self._stage3_fa_registration_tags()
-            )
+            if _use_raiden_glm_admission():
+                transfer_tags = list(self._stage3_row_geometry)
+                index_tags = []
+            else:
+                transfer_tags = self._stage3_fa_registration_tags()
+                index_tags = self._stage3_index_registration_tags()
             fa_tag_count = len(transfer_tags)
+            transfer_tags = transfer_tags + index_tags
             dst_blocks = self._stage3_physical_blocks(local_blocks) * len(transfer_tags)
             dst_counts = [len(local_blocks)] * len(transfer_tags)
             mamba_state_block_ids = getattr(req_meta, "mamba_state_block_ids", None)
@@ -6524,8 +6587,13 @@ class TPURaidenConnectorWorker:
             clip_kwargs: dict[str, Any] = {}
             if skip_tokens > 0:
                 fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
-                clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
-                    len(transfer_tags) - fa_tag_count
+                index_skip_bytes = (
+                    self._stage3_index_skip_bytes(skip_tokens) if index_tags else 0
+                )
+                clip_kwargs["dst_skip_bytes"] = (
+                    [fa_skip_bytes] * fa_tag_count
+                    + [index_skip_bytes] * len(index_tags)
+                    + [0] * (len(transfer_tags) - fa_tag_count - len(index_tags))
                 )
             dst_mem_type = self._raiden_hbm_memory_type()
             start_submit = time.perf_counter()
@@ -7189,17 +7257,21 @@ class TPURaidenConnectorWorker:
         for pool in manifest.pools:
             tag = str(pool.tag)
             storage = int(pool.storage_index)
+            # Layers of one kv-cache group share a block table; a layer
+            # outside every group is its own table.
+            layer_name = str(pool.layer_name)
+            table = group_of_layer.get(layer_name, layer_name)
             if tag.startswith(rpm.TAG_FA):
                 blocks = fa_pages
+            elif self._stage3_kimi and tag.startswith(rpm.TAG_DSA_IDX):
+                # Kimi-K3.1's index-key pages sit under the MLA block ids.
+                blocks = fa_pages
+                table = rpm.TAG_DSA_IDX
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
                 blocks = 1
             else:
                 full_mirror.add(storage)
                 continue
-            # Layers of one kv-cache group share a block table; a layer
-            # outside every group is its own table.
-            layer_name = str(pool.layer_name)
-            table = group_of_layer.get(layer_name, layer_name)
             tables = tables_by_storage.setdefault(storage, {})
             tables[table] = max(tables.get(table, 0), blocks)
         hints: list[int] = []

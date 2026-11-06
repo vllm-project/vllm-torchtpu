@@ -4204,3 +4204,197 @@ class TestDivergedHybridHitLookup(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestKimiIndexKeyCache(unittest.TestCase):
+    """Kimi-K3.1's index-key cache is one more block array beside the unified
+    pools, under the MLA block ids: its geometry comes from the configs, the
+    host pool is sized with it, the namespace is salted with it, and the
+    worker registers it at its own row width with the pools' block count."""
+
+    def test_geometry_from_the_configs(self):
+        import torch
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+        from vllm_torchtpu.megakernel.kimi_k3 import pools
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        def config(architecture, block_size, dtype="fp8"):
+            vllm_config = MagicMock()
+            vllm_config.model_config.architecture = architecture
+            vllm_config.cache_config.cache_dtype = dtype
+            spec = MLAAttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=576, dtype=torch.uint8
+            )
+            kv_cache_config = SimpleNamespace(
+                kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            )
+            return vllm_config, kv_cache_config
+
+        decode = rs.kimi_index_geometry(*config(rs.KIMI_K31_ARCHITECTURE, 512))
+        self.assertEqual(decode.rows, pools.index_cache_rows(512, "fp8"))
+        self.assertEqual(decode.layers, pools.MLA_LAYERS)
+        stage = rs.kimi_index_geometry(*config(rs.KIMI_K31_ARCHITECTURE, 2048))
+        self.assertEqual(stage.rows, 4 * decode.rows)
+        self.assertIsNone(rs.kimi_index_geometry(*config("KimiK3ForCausalLM", 512)))
+
+    def test_all_ranks_bytes_per_block(self):
+        from vllm_torchtpu.offload.raiden_store import KimiIndexGeometry
+
+        geometry = KimiIndexGeometry(rows=544, layers=24)
+        # TP32 decoder: every rank holds a page of every MLA layer.
+        self.assertEqual(geometry.all_ranks_bytes_per_block(32, 1), 32 * 24 * 544 * 128)
+        # PP4 x PCP8 prefill: a stage's 8 ranks hold its 6 layers' pages.
+        self.assertEqual(geometry.all_ranks_bytes_per_block(32, 4), 8 * 24 * 544 * 128)
+
+    def test_host_capacity_counts_the_index_pages(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        geometry = rs.KimiIndexGeometry(rows=4, layers=2)
+        with patch.object(rs, "kimi_index_geometry", return_value=geometry):
+            spec = _build_spec({"cpu_bytes_to_use": 1 << 20})
+        self.assertIs(spec.kimi_index, geometry)
+        # 4 ranks x (4096 pool bytes + 2 layers x 4 rows x 128 index bytes).
+        self.assertEqual(
+            spec.offload_logical_blocks_capacity, (1 << 20) // (4 * (4096 + 1024))
+        )
+
+    def test_namespace_is_salted_by_the_index_geometry(self):
+        from vllm_torchtpu.offload.raiden_store import (
+            KimiIndexGeometry,
+            derive_offload_namespace,
+        )
+
+        c = MagicMock()
+        c.model_config.model = "m"
+        c.model_config.revision = "r"
+        c.model_config.quantization = None
+        c.cache_config.prefix_caching_hash_algo = "sha256"
+        kwargs = dict(
+            kernel_block_size=256,
+            per_block_shape=(256, 8, 2, 128),
+            kv_dtype="bfloat16",
+            device_block_size=1280,
+            world_size=4,
+            num_kv_cache_groups=4,
+            num_kv_cache_tensors=24,
+        )
+        plain = derive_offload_namespace(c, **kwargs)
+        self.assertEqual(plain, derive_offload_namespace(c, **kwargs, kimi_index=None))
+        index = derive_offload_namespace(
+            c, **kwargs, kimi_index=KimiIndexGeometry(rows=544, layers=24)
+        )
+        self.assertNotEqual(plain, index)
+        self.assertNotEqual(
+            index,
+            derive_offload_namespace(
+                c, **kwargs, kimi_index=KimiIndexGeometry(rows=288, layers=24)
+            ),
+        )
+
+    def test_worker_registers_the_index_array_at_its_row_width(self):
+        import torch
+        from vllm.v1.kv_offload.base import (
+            CanonicalKVCacheRef,
+            CanonicalKVCaches,
+            CanonicalKVCacheTensor,
+        )
+
+        from vllm_torchtpu.offload.raiden_store import RaidenStoreOffloadingWorker
+
+        registered: list[dict] = []
+
+        class RecordingKVCacheManager:
+            def __init__(self, **kwargs):
+                registered.append(kwargs)
+
+        impl = SimpleNamespace(
+            KVCacheStore=object,
+            RaidenId=lambda *args: args,
+            BlockStatus=FakeBlockStatus,
+            RaidenBlockId=FakeRaidenBlockId,
+        )
+        # A kernel block is 16 x 2 x 2 x 8 bf16 values; a scheduler page holds
+        # four (device block 64 tokens, kernel block 16). The index page is
+        # 3 layers x 4 rows x 128 bytes, a quarter of it per kernel row.
+        blocks = 2
+        page_bytes = 4 * 16 * 2 * 2 * 8 * 2
+        index_bytes = 3 * 4 * 128
+        pool = torch.zeros(blocks, page_bytes, dtype=torch.int8)
+        index = torch.zeros(blocks, index_bytes, dtype=torch.int8)
+        kv_caches = CanonicalKVCaches(
+            tensors=[
+                CanonicalKVCacheTensor(tensor=pool, page_size_bytes=page_bytes),
+                CanonicalKVCacheTensor(tensor=index, page_size_bytes=index_bytes),
+            ],
+            group_data_refs=[
+                [
+                    CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_bytes),
+                    CanonicalKVCacheRef(tensor_idx=1, page_size_bytes=index_bytes),
+                ]
+            ],
+        )
+        with (
+            _fake_tpu_sync(impl, kv_cache_manager_cls=RecordingKVCacheManager),
+            patch(
+                "vllm_torchtpu.offload.raiden_store.resolve_kernel_geometry",
+                return_value=(16, (16, 2, 2, 8), torch.bfloat16, 64),
+            ),
+            patch.object(
+                RaidenStoreOffloadingWorker, "_controller_reachable", return_value=True
+            ),
+        ):
+            worker = RaidenStoreOffloadingWorker(
+                kv_caches,
+                vllm_config=MagicMock(),
+                kv_cache_config=MagicMock(),
+                host_blocks_to_allocate=8,
+                controller_address="127.0.0.1:1",
+                rank=0,
+                index_arrays=[1],
+            )
+            worker._register_thread.join(timeout=10.0)
+        self.addCleanup(worker.shutdown)
+        (kwargs,) = registered
+        (pool_view,), (index_view,) = kwargs["kv_caches"]
+        self.assertEqual(tuple(pool_view.shape), (4 * blocks, 16, 2, 2, 8))
+        self.assertEqual(pool_view.dtype, torch.bfloat16)
+        # The same block count (kernel rows), the index's own row width.
+        self.assertEqual(tuple(index_view.shape), (4 * blocks, index_bytes // 4))
+        self.assertEqual(
+            index_view.untyped_storage().data_ptr(), index.untyped_storage().data_ptr()
+        )
+        index[1, index_bytes // 4 + 3] = 5  # block 1, its second kernel row
+        self.assertEqual(index_view[4 + 1, 3].item(), 5)
+
+    def test_worker_refuses_an_index_array_under_a_block_major_bundle(self):
+        import torch
+        from vllm.v1.kv_offload.base import CanonicalKVCaches, CanonicalKVCacheTensor
+
+        from vllm_torchtpu.offload.raiden_store import RaidenStoreOffloadingWorker
+
+        kv_caches = CanonicalKVCaches(
+            tensors=[
+                CanonicalKVCacheTensor(
+                    tensor=torch.zeros(2, 64, dtype=torch.int8), page_size_bytes=64
+                )
+            ],
+            group_data_refs=[[]],
+        )
+        with (
+            patch(
+                "vllm_torchtpu.offload.raiden_store.resolve_kernel_geometry",
+                return_value=(16, (16, 2), torch.int8, 16),
+            ),
+            self.assertRaisesRegex(NotImplementedError, "block-major"),
+        ):
+            RaidenStoreOffloadingWorker(
+                kv_caches,
+                vllm_config=MagicMock(),
+                kv_cache_config=MagicMock(),
+                host_blocks_to_allocate=8,
+                controller_address="127.0.0.1:1",
+                rank=0,
+                block_major_contract=MagicMock(),
+                index_arrays=[0],
+            )

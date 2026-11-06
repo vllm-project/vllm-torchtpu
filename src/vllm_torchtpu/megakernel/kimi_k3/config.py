@@ -26,6 +26,8 @@ from typing import Any
 
 from vllm_torchtpu.megakernel.config import set_active_kernel_config
 
+LOAD_FIELDS = ("read_streams", "load_inflight_gb")
+
 
 @dataclasses.dataclass(frozen=True)
 class KernelConfig:
@@ -37,10 +39,66 @@ class KernelConfig:
     # Block tables: "local" (vLLM's rank-local DCP tables) or "global" (global
     # page ids).
     dcp_tables: str = "local"
-    # MLA decode key tile (tokens per page fold). 2048 is opt-in and applies
-    # only to FP8 plain decode at attention_dp=2, dcp_group=16 with 32 rows per
-    # DP group (B64); everything else uses 1024.
+    # MLA decode key tile (tokens per page fold). 2048 applies only to FP8 plain
+    # decode at attention_dp=2, dcp_group=16 with 32 rows per DP group (B64);
+    # everything else uses 1024.
     mla_decode_ktile: int = 1024
+    # Kimi-K3.1 at DCP32, at these shapes (requests, rows per sequence): the target's
+    # chunked DCP attention combines in two stages (each host merges its partials,
+    # BF16, before one exchange across hosts).
+    dcp_host_combine_shapes: tuple[tuple[int, int], ...] = ((4, 4), (8, 4), (4, 8))
+    # The compile sizes (requests: rows / rows per sequence) whose decode layer's
+    # attention cond has the delta-attention (KDA) branch as its first region and
+    # the latent-attention (MLA) branch second: the same computation, another code
+    # order in the rolled layer loop.
+    kda_branch_first_batches: tuple[int, ...] = (1, 2, 4)
+    # The attention output's reduce-scatter and host all-reduce in one hop at
+    # attention DP2 with four row owners, at these rows of a DP group (0: none): each
+    # rank pair's BF16 partial of a row goes straight to the row's owners, which sum
+    # host by host as the two hops do. The same values; only BF16 partials on the wire.
+    attention_output_one_hop_rows: tuple[int, ...] = (16, 32)
+    # Attention DP2's verify at these rows of a DP group runs its KDA as one body for
+    # both held shards (traced index), not two unrolled ones: half the KDA code in the
+    # layer loop. The same values. 0: none.
+    kda_rolled_shard_rows: tuple[int, ...] = (16, 32)
+    # Attention DP2's verify at these rows of a DP group runs one KDA body for the
+    # state stream's row chunks (traced chunk index, projections staged by chunk).
+    # The same values. 0: none.
+    kda_rolled_chunk_rows: tuple[int, ...] = (16, 32)
+    # The decoder's rolled layers at these compile sizes (requests: rows / rows per
+    # sequence) in two loops, the KDA layers of each group nested before its MLA layer,
+    # each kind with its own copy of the layer code: a KDA layer's code runs without
+    # jumping over the MLA attention. The same values. 0: none.
+    layer_kind_loops_batches: tuple[int, ...] = (2, 8, 16, 64, 96, 128)
+    # With layer_kind_loops_batches, at these compile sizes each of a group's three KDA
+    # layers has its own copy of the code (no nested loop), so every overlay in a group
+    # follows the one before it. The same values; more code. 0: none.
+    layer_kda_copies_batches: tuple[int, ...] = (2, 8, 16, 64, 96, 128)
+    # At DCP32, at these compile sizes: layer_kind_loops_batches and
+    # layer_kda_copies_batches together. The same values; more code.
+    layer_copies_dcp32_batches: tuple[int, ...] = (1, 2, 4, 8)
+    # Plain attention DP2 at B96 with the BF16 query wire: the query and partial-output
+    # ring slots (2, 3 or 4; 4 sends a chunk's queries ahead). The same values.
+    dcp_ring_slots_b96: int = 3
+    # At DCP32, in verifies at these compile sizes: the latent all-gather starts before
+    # the route's scores.
+    dcp32_latent_gather_first_verify_batches: tuple[int, ...] = (8,)
+    # Attention DP2 in four-row verifies, at these compile sizes (requests: rows / rows
+    # per sequence): the row all-gathers before attention and before the MoE send every
+    # two rows as they are mixed and normalized, not all rows after. The same values.
+    dp_rows_sent_as_ready_batches: tuple[int, ...] = (8, 16)
+    # At DCP32, at these compile sizes (0: none): the same row sends in four-row
+    # verifies with four row owners.
+    dcp32_rows_sent_as_ready_batches: tuple[int, ...] = (4,)
+    # The DCP query all-gathers' wire (target and MLA DSpark draft): "bf16"
+    # sends the BF16-rounded queries and Kimi-K3.1's index fields (FP8 values,
+    # exact in BF16) and each receiver quantizes the queries to FP8 exactly as
+    # the sender would; "fp8" sends FP8 query/scale packets and FP8 field codes.
+    dcp_query_wire: str = "bf16"
+    # Kimi-K3.1 attention DP2 in four-row verifies, at these compile sizes: the expert
+    # order comes once per layer from the used experts and each pair computes only its
+    # own masks, not the next experts over every pending route. The same values.
+    expert_order_once_batches: tuple[int, ...] = (8, 16)
     # Routed experts (MXFP4, the pre-shard format).
     mxfp4_block: int = 2048
     mxfp4_pair_tile: int = 512
@@ -57,6 +115,9 @@ class KernelConfig:
     compact_overflow: bool = True
     b4_attention_gather: bool = True
     fused_cache_commit: bool = True
+    # Kimi-K3.1: the fused cache commit also writes the index keys (key row
+    # and exponent byte); off: two XLA scatters after it.
+    fused_index_commit: bool = True
     decode_no_hlo_calls: bool = True  # no deduplicated HLO calls at B8..B128, DP B2/B4
     shard_routing: bool = False
     kda_staged: bool = False
@@ -66,14 +127,86 @@ class KernelConfig:
     vmem_spill_reserve_mb: float = 5.0
     internal_scratch_kb: int = 0
     bounds_checks: bool = False
+    # The MLA DSpark draft's DCP32 BF16 query all-gather at these (requests, rows a
+    # request): only the block's rows, in whole [16, 128] tiles, not every row in a
+    # slice of padded tiles. The same values.
+    draft_query_wire_tiles_shapes: tuple[tuple[int, int], ...] = (
+        (2, 4),
+        (4, 4),
+        (8, 4),
+    )
+    # The MLA DSpark draft's DCP attention over an FP8 cache: "fp8" quantizes
+    # the queries per head row and the probabilities as the target's verify
+    # does; "bf16" keeps both BF16 against the FP8 pages (converted exactly).
+    draft_attention_operands: str = "fp8"
     # Prefill attention.
     # Prefill MLA flash tiles (queries x keys per step).
     mla_flash_qtile: int = 1024
     mla_flash_ktile: int = 2048
-    # Both prefill MoE rings: BF16 halves transfer bytes, rounding every hop.
-    # FP32 runs the fused MoE at every window; BF16 the packed MoE at 4K/8K
-    # and the SparseCore gather/combine below 4K.
-    moe_reduce_dtype: str = "float32"
+    # The most row-tokens (rows x local tokens) one decode score-and-select
+    # pass holds scores for; a call of dsa_select_split_rows or more rows above
+    # it scores and selects its rows in two halves. 64 rows at 688K tokens of
+    # context fit the attention allocation's free VMEM. 32 rows fit at every
+    # table width.
+    dsa_select_row_tokens: int = 64 * 22528
+    dsa_select_split_rows: int = 48
+    # Kimi-K3.1's select at 16 rows and more: virtual rows in descending
+    # order of their sequences' positions (one permutation a step), so each
+    # 8-row block's passes run to bounds of similar rows.
+    dsa_select_sort: bool = True
+    # Kimi-K3.1's select at eight rows: each round's digit counts go out as
+    # 16-bit halves of int32 lanes (half the bytes) in a flat exchange, the
+    # receiver unpacking every member's packet before the sum; while a row's
+    # local tokens (and so every count) stay below 2^16, else int32 counts in
+    # the host exchange.
+    dsa_select_pack16: bool = True
+    # Kimi-K3.1's select: stop the rounds once every row is decided (the count
+    # at or above the lower edge of its current bin is exactly k, so every key
+    # in the bin is selected), checked from the round that has resolved 20 bits.
+    dsa_select_stop: bool = True
+    # Kimi-K3.1's select at eight rows and below (packed counts): key planes a
+    # loop trip. 2 or 4 also make the targets and shift once a block, count an
+    # odd plane in a tail, and fold the 8-bit fields into 16-bit lane pairs
+    # before the row sums.
+    dsa_select_count_unroll: int = 2
+    # Kimi-K3.1's select at 16 and 32 rows: 0 is a compare per threshold; 2 or
+    # 4 count the digits in packed 8-bit counters (four a lane), that many key
+    # planes a loop trip (as dsa_select_count_unroll at 2 or 4).
+    dsa_select_packed_unroll: int = 4
+    # Kimi-K3.1's indexer at calls of eight rows, at these compile sizes (requests:
+    # rows / rows per sequence; B1x8, B2x4 at DCP32, B4x4 at attention DP2): the index fields on
+    # their own all-gather (as chunked calls), not on the query packets, so the score
+    # and the select overlap the query all-gather. The same values.
+    dsa_fields_own_gather_batches: tuple[int, ...] = (1, 2, 4)
+    # The decode scorer's new tokens: in groups of 8 rows in the scoring order
+    # (a call of a multiple of 8 rows whose verify sequences divide 8), one MXU
+    # dot of the group's queries against its 8 new keys scores every row's own
+    # and earlier rows' tokens; off, each row scores them with one dot per
+    # token. The scores are the same bits either way.
+    dsa_group_new_tokens: bool = True
+    # The decode scorer's cached pages, block-major (calls of 8 rows and up
+    # with grouped new tokens): a loop step scores one page of each of up to 8
+    # verify sequences (or two pages of a call's only sequence), every read
+    # before any store, so the MXU feed of one page overlaps the drain of
+    # another; one store per 8-row tile. The scores are the same bits.
+    dsa_score_block_major: bool = True
+    # The decode scorer at calls of four rows of one verify sequence, at these compile
+    # sizes (attention DP2 B2x4, two parts a row): block-major cached pages and one MXU
+    # dot for the four new keys, as dsa_score_block_major at eight rows. The same bits.
+    dsa_score_four_rows_batches: tuple[int, ...] = (2,)
+    # Kimi-K3.1's prefill attention: "off" expands the arena per head and
+    # masks the flash kernel by the selection; "rows" attends a rank's own rows
+    # at all 96 heads over their selected tokens (stages and the TP32 slice,
+    # which then hold every head's query and KV up-projections).
+    mla_sparse_prefill: str = "off"
+    # "rows": windows whose longest context (cached + new tokens) is at most
+    # this many tokens take the masked flash instead (0: never); windows of
+    # up to 2048 tokens, then wider ones.
+    mla_sparse_dense_below: int = 57344
+    mla_sparse_dense_below_wide: int = 32768
+    # Kimi-K3.1's decoder stack and draft ops' XLA optimization and memory fitting effort
+    # ("O0".."O3"; empty: the eager default).
+    decode_compile_effort: str = "O2"
     # Weight loading.
     read_streams: int = 4
     load_inflight_gb: float = 16.0
@@ -88,8 +221,14 @@ class KernelConfig:
     vmem_pad_kb: int = 0
 
     def __post_init__(self) -> None:
-        if self.moe_reduce_dtype not in ("float32", "bfloat16"):
-            raise ValueError("moe_reduce_dtype is float32 or bfloat16")
+        if self.dsa_select_count_unroll not in (1, 2, 4):
+            raise ValueError("dsa_select_count_unroll is 1, 2 or 4")
+        if self.dsa_select_packed_unroll not in (0, 2, 4):
+            raise ValueError("dsa_select_packed_unroll is 0, 2 or 4")
+        if self.mla_sparse_prefill not in ("off", "rows"):
+            raise ValueError("mla_sparse_prefill is off or rows")
+        if self.draft_attention_operands not in ("fp8", "bf16"):
+            raise ValueError("draft_attention_operands is fp8 or bf16")
         if self.mla_decode_ktile not in (1024, 2048):
             raise ValueError("mla_decode_ktile supports 1024 or experimental 2048")
         if self.mla_decode_ktile == 2048 and (
@@ -100,8 +239,14 @@ class KernelConfig:
             )
 
     def key(self) -> str:
-        """A stable digest of every field, for caches of compiled kernels."""
-        blob = json.dumps(dataclasses.asdict(self), sort_keys=True, default=list)
+        """A stable digest of every field that shapes a kernel, for caches of
+        compiled kernels (the weight-loading settings change none)."""
+        fields = {
+            name: value
+            for name, value in dataclasses.asdict(self).items()
+            if name not in LOAD_FIELDS
+        }
+        blob = json.dumps(fields, sort_keys=True, default=list)
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
     def replace(self, **fields: Any) -> "KernelConfig":
@@ -132,7 +277,8 @@ def _coerce(config: KernelConfig, name: str, value: Any) -> Any:
     if name == "weight_streams":
         return tuple(sorted((k, tuple(v)) for k, v in json.loads(value).items()))
     if isinstance(current, tuple):
-        return tuple(filter(None, value.split(",")))
+        items = tuple(filter(None, value.split(",")))
+        return tuple(int(item) for item in items) if current and isinstance(current[0], int) else items
     return value
 
 

@@ -11,6 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Packed EP16/TP2 prefill MoE kernels: the FP32-reduction schedule for
-512- through 8192-token windows (``fused``), the BF16-reduction layer for
-4096- and 8192-token windows (``layer``) and the Pallas pieces they share."""
+"""Packed EP16/TP2 prefill MoE kernels: the schedule for 512- through
+8192-token windows (``fused``), its 8K route overflow path (``layer``) and
+the Pallas pieces they share."""

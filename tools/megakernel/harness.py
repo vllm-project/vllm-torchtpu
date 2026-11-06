@@ -35,6 +35,14 @@ T0 = time.perf_counter()
 REPO = Path(__file__).resolve().parents[2]
 LOCAL_WORLD = 8
 WORKER_ENV = "MEGAKERNEL_TOOL_WORKER"
+# Set to a host's index in its job when each host runs its own 8-process world.
+HOST_WORLD_ENV = "MEGAKERNEL_TOOL_HOST_WORLD"
+
+
+def host_world() -> int | None:
+    """This worker's host index when every host runs its own world."""
+    world = os.environ.get(HOST_WORLD_ENV)
+    return None if world is None else int(world)
 
 
 def is_worker() -> bool:
@@ -56,7 +64,9 @@ def log_host(msg: str) -> None:
 
 def log(msg: str) -> None:
     if rank() == 0:
-        print(f"[{time.perf_counter() - T0:7.1f}s r{rank():02d}] {msg}", flush=True)
+        world = os.environ.get(HOST_WORLD_ENV)
+        tag = f"r{rank():02d}" + (f" w{world}" if world is not None else "")
+        print(f"[{time.perf_counter() - T0:7.1f}s {tag}] {msg}", flush=True)
 
 
 def launch(
@@ -65,9 +75,12 @@ def launch(
     venv: str,
     extra_env: dict[str, str],
     per_host: int = LOCAL_WORLD,
+    host_worlds: bool = False,
 ) -> int:
     """Run ``python -m tools.megakernel argv`` on the four hosts of ``jobid``,
-    ``per_host`` processes each (default one per TPU device)."""
+    ``per_host`` processes each (default one per TPU device); with
+    ``host_worlds``, every host as its own world of ``per_host`` processes
+    (``host_world()`` its index), all at once."""
     nodelist = subprocess.run(
         ["squeue", "-j", jobid, "-h", "-o", "%N"], capture_output=True, text=True
     ).stdout.strip()
@@ -99,23 +112,50 @@ def launch(
             "JAX_PLATFORMS": env.get("JAX_PLATFORMS", ""),
         }
     )
-    command = [
-        "srun",
-        f"--jobid={jobid}",
-        "--overlap",
-        "--nodes=4",
-        f"--ntasks={4 * per_host}",
-        f"--ntasks-per-node={per_host}",
-        "--kill-on-bad-exit=1",
-        "--unbuffered",
-        "--export=ALL",
-        f"--chdir={REPO}",
-        f"{venv}/bin/python",
-        "-m",
-        "tools.megakernel",
-        *argv,
-    ]
-    return subprocess.call(command, env=env)
+    # Kernel bodies carry their source paths into the compile cache key: keep
+    # only the part from the package down, so every checkout shares entries.
+    env.setdefault(
+        "JAX_HLO_SOURCE_FILE_CANONICALIZATION_REGEX", ".*/(?=vllm_torchtpu/)"
+    )
+    # torch_tpu pins its premapped (DMA-mapped) host pool to 0 when unset, and
+    # every weight upload then takes libtpu's staged-copy path. Serving sizes
+    # it with the Raiden stack (env_override); the tool's loads need it too.
+    env.setdefault("TPU_PREMAPPED_BUFFER_SIZE", str(8 << 30))
+    tool = [f"--chdir={REPO}", f"{venv}/bin/python", "-m", "tools.megakernel", *argv]
+    common = ["srun", f"--jobid={jobid}", "--overlap", "--kill-on-bad-exit=1", "--unbuffered", "--export=ALL"]
+    if not host_worlds:
+        command = common + ["--nodes=4", f"--ntasks={4 * per_host}", f"--ntasks-per-node={per_host}"] + tool
+        return subprocess.call(command, env=env)
+    port = int(env["MASTER_PORT"])
+    worlds = []
+    for index, (host, ip) in enumerate(zip(hosts, ips, strict=True)):
+        world_env = dict(env, TP32_HOST_IPS=ip, MASTER_PORT=str(port + 7 * index), **{HOST_WORLD_ENV: str(index)})
+        command = common + ["--nodes=1", f"--nodelist={host}", f"--ntasks={per_host}"] + tool
+        worlds.append(subprocess.Popen(command, env=world_env))
+    return max(world.wait() for world in worlds)
+
+
+def configure_logging() -> None:
+    """Print the kernels' ``vllm.*`` INFO lines (load and warmup times).
+    vLLM 0.33 configures its loggers only when an engine starts; older
+    versions did on import, which this leaves as it is."""
+    import logging
+
+    import vllm.logger  # noqa: F401  -- older versions configure here
+
+    vllm_logger = logging.getLogger("vllm")
+    if vllm_logger.handlers:
+        return
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(
+        logging.Formatter(
+            "%(levelname)s %(asctime)s [%(filename)s:%(lineno)d] %(message)s",
+            "%m-%d %H:%M:%S",
+        )
+    )
+    vllm_logger.addHandler(handler)
+    vllm_logger.setLevel(logging.INFO)
+    vllm_logger.propagate = False
 
 
 def init() -> None:
@@ -132,15 +172,22 @@ def init() -> None:
             "NODE_RANK": os.environ["SLURM_NODEID"],
             "TPU_NUM_HOSTS": str(len(host_ips)),
             "MASTER_ADDR": host_ips[0],
-            "TORCH_TPU_TOPOLOGY": "2,2,4,2",
+            "TORCH_TPU_TOPOLOGY": f"2,2,{len(host_ips)},2",
             "TORCH_TPU_SLICEBUILDER_ADDRESSES": ",".join(
                 f"{ip}:{base_port + i}" for ip in host_ips for i in range(LOCAL_WORLD)
             ),
         }
     )
     os.environ.setdefault("TORCH_TPU_XPROF_SESSION_ID", os.environ["TP32_SESSION"])
+    # The package's env_override sets environment variables and libtpu flags
+    # on import: before the PjRt client exists, as in serving. Later, libtpu
+    # ignores the flags and adding variables races its threads' getenv.
     import torch
     import torch_tpu  # noqa: F401
+
+    import vllm_torchtpu  # noqa: F401
+
+    configure_logging()
 
     log("torch_tpu imported")
     torch.distributed.init_process_group(

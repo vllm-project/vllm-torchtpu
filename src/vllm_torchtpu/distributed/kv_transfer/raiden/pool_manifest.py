@@ -1009,6 +1009,13 @@ def build_qwen35_pool_manifest(
 # own dtypes inside the pool (gdn_pool_layout), whichever of these it has.
 _KIMI_POOL_DTYPE_TAGS = frozenset({"bfloat16", "float8_e4m3fn"})
 
+# Kimi-K3.1's index-key cache: one block-major uint8 tensor bound under every
+# MLA layer's index name, outside the KV cache groups.
+KIMI_INDEX_SUFFIX = ".self_attn.indexer.k_cache"
+# A decode index page: its tokens' 128-byte keys, then 32 rows of scales.
+KIMI_INDEX_ROW_BYTES = 128
+KIMI_INDEX_SCALE_ROWS = 32
+
 
 def build_kimi_k3_pool_manifest(
     *,
@@ -1028,8 +1035,21 @@ def build_kimi_k3_pool_manifest(
     with them (see ``_pooled_kda_regions``); both peers must agree.
     ``per_layer_tags`` suffixes every tag with the layer index, as in
     ``build_qwen35_pool_manifest``. ``sub_blocks``: every block stacks that
-    many decode-sized blocks (see ``_pooled_kda_regions``).
+    many decode-sized blocks (see ``_pooled_kda_regions``). Kimi-K3.1's
+    index-key cache adds one ``dsa.idx`` pool per MLA layer (see
+    ``_kimi_index_entries``).
     """
+    index_caches = {
+        name: cache
+        for name, cache in named_kv_caches.items()
+        if name.endswith(KIMI_INDEX_SUFFIX)
+    }
+    named_kv_caches = {
+        name: cache
+        for name, cache in named_kv_caches.items()
+        if name not in index_caches
+    }
+    fa_block_sizes: set[int] = set()
     entries: list[tuple[Any, PoolEntry]] = []
     for layer_name in _ordered_layers(named_kv_caches):
         cache = named_kv_caches[layer_name]
@@ -1095,6 +1115,7 @@ def build_kimi_k3_pool_manifest(
             }
             suffix = ""
             tags = (TAG_FA,)
+            fa_block_sizes.add(rows * packing)
         for tag in tags:
             offset, regions = layouts[tag]
             entries.append(
@@ -1112,6 +1133,20 @@ def build_kimi_k3_pool_manifest(
                     ),
                 )
             )
+    if index_caches:
+        if len(fa_block_sizes) != 1:
+            raise ManifestError(
+                "Kimi-K3.1's index-key cache needs one MLA block size, found "
+                f"{sorted(fa_block_sizes)}"
+            )
+        (fa_block_size,) = fa_block_sizes
+        entries += _kimi_index_entries(
+            index_caches,
+            raw_tensors,
+            fa_page_tokens=fa_block_size // sub_blocks,
+            sub_blocks=sub_blocks,
+            num_blocks=entries[0][1].num_blocks,
+        )
     if per_layer_tags:
         tagged = []
         for tensor, entry in entries:
@@ -1124,6 +1159,70 @@ def build_kimi_k3_pool_manifest(
             tagged.append((tensor, entry))
         entries = tagged
     return _bind_pool_manifest(entries, raw_tensors)
+
+
+def _kimi_index_entries(
+    index_caches: Mapping[str, Any],
+    raw_tensors: Sequence[Any],
+    fa_page_tokens: int,
+    sub_blocks: int,
+    num_blocks: int,
+) -> list[tuple[Any, PoolEntry]]:
+    """One ``dsa.idx`` pool per MLA layer of Kimi-K3.1's index-key cache.
+
+    The cache is one ``[blocks, layers, sub_blocks * (P + 32), 128]`` uint8
+    tensor: block ``b``'s row holds each layer's ``sub_blocks`` decode pages
+    of ``P = fa_page_tokens`` key rows and 32 scale rows, in layer order.
+    """
+    names = _ordered_layers(index_caches)
+    tensors = {id(cache): cache for cache in index_caches.values()}
+    if len(tensors) != 1:
+        raise ManifestError(
+            "Kimi-K3.1's index-key cache must be one tensor under every MLA "
+            f"layer, found {len(tensors)}"
+        )
+    (tensor,) = tensors.values()
+    if _raw_index_for(tensor, raw_tensors) is None:
+        raise ManifestError(
+            "Kimi-K3.1's index-key cache is not among the raw KV tensors"
+        )
+    shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
+    page_rows = fa_page_tokens + KIMI_INDEX_SCALE_ROWS
+    expected = (
+        num_blocks,
+        len(names),
+        sub_blocks * page_rows,
+        KIMI_INDEX_ROW_BYTES,
+    )
+    if (
+        fa_page_tokens <= 0
+        or _dtype_tag(tensor) != "uint8"
+        or _element_size(tensor) != 1
+        or shape != expected
+    ):
+        raise ManifestError(
+            f"Kimi-K3.1's index-key cache must be uint8 {list(expected)}, "
+            f"got {_dtype_tag(tensor)} {list(shape)}"
+        )
+    rows = shape[2]
+    page_bytes = page_rows * KIMI_INDEX_ROW_BYTES
+    region = RegionSpec("idx_pages", 0, page_bytes, page_bytes, sub_blocks)
+    return [
+        (
+            tensor,
+            PoolEntry(
+                tag=TAG_DSA_IDX,
+                layer_name=name,
+                storage_index=-1,
+                base_offset_bytes=slot * rows * KIMI_INDEX_ROW_BYTES,
+                block_stride_bytes=len(names) * rows * KIMI_INDEX_ROW_BYTES,
+                num_blocks=num_blocks,
+                regions=(region,),
+                dtype_tag="uint8",
+            ),
+        )
+        for slot, name in enumerate(names)
+    ]
 
 
 def _pool_layer_index(

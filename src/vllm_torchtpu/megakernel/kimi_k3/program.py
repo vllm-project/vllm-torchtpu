@@ -165,6 +165,30 @@ def check(config: MegakernelEngineConfig) -> None:
     """Raise ``NotImplementedError`` for a configuration the K3 programs
     do not implement."""
     recurrent_state_dtype(config.mamba_ssm_cache_dtype)
+    if config.dsa is not None:
+        if config.synthetic_indexer is None and not config.presharded_indexer:
+            raise NotImplementedError(
+                "Kimi-K3.1 needs indexer weights: a pre-shard with the "
+                "indexer families, or synthetic_indexer in "
+                "--model-loader-extra-config"
+            )
+        if config.attention_dp > 2:
+            raise NotImplementedError("Kimi-K3.1 (DSA) decodes at attention DP1 or DP2")
+        drafts = config.num_speculative_tokens or 0
+        rows = config.max_num_seqs * (1 + drafts)
+        if config.attention_dp > 1 and not drafts and rows > 128:
+            raise NotImplementedError(
+                "Kimi-K3.1 (DSA) decodes at most 128 plain rows at attention DP2"
+            )
+        most = 128 if drafts <= 3 else 64
+        if config.attention_dp > 1 and drafts and (rows > most or 64 < rows < 128):
+            # Verify rows count as rows: a DP group's 64 verify rows of up to
+            # 4 a sequence select in two passes. 48 verify rows a group are not
+            # built or checked.
+            raise NotImplementedError(
+                "Kimi-K3.1 (DSA) decodes at most 64 rows at attention DP2 "
+                "(128 with 1-3 drafts)"
+            )
     if config.role == "prefill" and config.mamba_ssm_cache_dtype == "bfloat16":
         raise NotImplementedError(
             "K3 megakernel --mamba-ssm-cache-dtype bfloat16 is decode-only; "
@@ -344,6 +368,8 @@ def build(
         num_slots=Control.total_slots(sub_base) if draft else sub_base,
         batch_sizes=decode_batch_sizes(config.max_num_seqs),
         mamba_ssm_cache_dtype=config.mamba_ssm_cache_dtype,
+        dsa=config.dsa,
+        synthetic_indexer=config.synthetic_indexer,
     )
     return KimiDecoder(config, ops, draft, tp_rank=tp_rank)
 

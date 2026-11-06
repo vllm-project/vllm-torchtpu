@@ -97,8 +97,12 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+    KIMI_INDEX_SUFFIX,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.raiden_store import (
+    KIMI_INDEX_ROW_BYTES,
     AdmissionOp,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
@@ -631,6 +635,31 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         super().update_connector_output(connector_output)
 
 
+def _check_kimi_index(tensors: list[torch.Tensor], spec, num_blocks: int) -> None:
+    """Kimi-K3.1's index-key cache must be the one tensor the spec sized the
+    host pool for: ``[num_blocks, stage MLA layers, rows, 128]`` uint8, the
+    stages splitting the model's MLA layers."""
+    geometry = spec.kimi_index
+    if geometry is None or len(tensors) != 1:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: expected one Kimi-K3.1 index-key "
+            f"cache tensor sized by the spec, got {len(tensors)} "
+            f"(geometry {geometry})"
+        )
+    (tensor,) = tensors
+    expected = (
+        num_blocks,
+        geometry.layers // spec.pp_size,
+        geometry.rows,
+        KIMI_INDEX_ROW_BYTES,
+    )
+    if tensor.dtype != torch.uint8 or tuple(tensor.shape) != expected:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: Kimi-K3.1's index-key cache must be "
+            f"uint8 {list(expected)}, got {tensor.dtype} {list(tensor.shape)}"
+        )
+
+
 class TPURaidenOffloadingConnector(OffloadingConnector):
     """Top-level facade connector for the store-backed (V2) raiden KV offload path."""
 
@@ -749,16 +778,27 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         vLLM's generic per-layer registration does not support the TPU
         unified block pool layout or Mamba tensor lists, so this
         implementation deduplicates the UBP backing storages and exposes
-        each as an `int8` byte view.
+        each as an `int8` byte view. Kimi-K3.1's index-key cache (one
+        block-major tensor under every MLA layer's index name and the MLA
+        block ids) is one more such array, of its own row width: a stored or
+        loaded block carries its index pages with its latent pages.
         """
         assert self.connector_worker is not None
+        spec = self.connector_worker.spec
         num_blocks = self.connector_worker.kv_cache_config.num_blocks
+        # GLM's DSA indexer shares the cache name and registers as a layer of
+        # its own geometry; only Kimi-K3.1's sits beside the unified pools.
+        kimi_index = any(name.endswith(KIMI_INDEX_SUFFIX) for name in kv_caches) and (
+            self._vllm_config.model_config.architecture
+            == "KimiK31ForConditionalGeneration"
+        )
 
         pool_storages: dict[int, tuple[torch.UntypedStorage, torch.device]] = {}
         # The runner's own tensor per pool storage, which anything touching a
         # pool after startup goes through (see `view_on_current_storage`).
         pool_sources: dict[int, torch.Tensor] = {}
-        for layer_kv_cache in kv_caches.values():
+        index_storages: set[int] = set()
+        for name, layer_kv_cache in kv_caches.items():
             state_tensors = (
                 [layer_kv_cache]
                 if isinstance(layer_kv_cache, torch.Tensor)
@@ -768,6 +808,12 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 storage = tensor.untyped_storage()
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
                 pool_sources.setdefault(storage.data_ptr(), tensor)
+                if kimi_index and name.endswith(KIMI_INDEX_SUFFIX):
+                    index_storages.add(storage.data_ptr())
+        if kimi_index:
+            _check_kimi_index(
+                [pool_sources[ptr] for ptr in index_storages], spec, num_blocks
+            )
 
         pool_tensors: list[CanonicalKVCacheTensor] = []
         for storage, device in pool_storages.values():
@@ -790,7 +836,10 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
 
         # Retain pool tensor references to dispatch their writes during save fences.
         self._pool_sync_tensors = list(pool_sources.values())
-        self.connector_worker.spec.pool_sources = list(pool_sources.values())
+        spec.pool_sources = list(pool_sources.values())
+        spec.index_arrays = [
+            idx for idx, ptr in enumerate(pool_storages) if ptr in index_storages
+        ]
 
         # One ref list per offloaded group, as vLLM's own registration builds:
         # groups that are not prefix-cacheable are not offloaded.

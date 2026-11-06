@@ -62,6 +62,7 @@ from vllm_torchtpu.megakernel.kimi_k3.pools import (
     KdaImporter,
     SlotMap,
     draft_raw_pools,
+    index_raw_cache,
     kda_blocks_at_length,
     tp_rank_permutation,
 )
@@ -218,6 +219,9 @@ class KimiDecoder:
         num_blocks = self._importer.bind(caches, self.config.kv_cache_dtype)
         self._num_blocks = num_blocks
         self.ops.use_unified_pools(self._importer.raw_pools, self._importer.mla_raw)
+        index = index_raw_cache(caches)
+        if index is not None or self.ops.dsa is not None:
+            self.ops.use_index_cache(index)
         if self.draft is not None and hasattr(self.draft, "bind_pools"):
             assert self.ops.pool_map is not None
             # The MLA draft: the target's LM head and embedding, and pools
@@ -300,17 +304,18 @@ class KimiDecoder:
             raise RuntimeError(
                 f"K3 decode: KDA state blocks {kda.tolist()} are not shared blocks"
             )
-        # The decoder has no position-0 reset. Under attention DP the importer
-        # clears the slot (from the null blocks) on the request's group only.
-        if not kda.any() and self.groups == 1:
-            for state in self.ops.slots:
-                state[0, slot].zero_()
-            return
+        # The decoder has no position-0 reset: the importer clears the slot
+        # from the null blocks (under attention DP on the request's group
+        # only), the warmed import program for every slot. Zeroing the slot
+        # in place would compile an eager op per slot index and give the next
+        # step's state operands a history the warmup did not compile.
         assert self._importer is not None
         started = time.perf_counter()
         kda_blocks = torch.from_numpy(kda).to("tpu")
         conv, recurrent = self._importer.import_state(*self.ops.slots, kda_blocks, slot)
         self.ops.slots = [conv, recurrent]
+        if not kda.any() and self.groups == 1:
+            return
         if self._ring:
             # The DSpark ring the prefill wrote beside the state (cold unless
             # it wrote one for exactly these tokens): the request's first

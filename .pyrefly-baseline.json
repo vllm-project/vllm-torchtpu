@@ -626,16 +626,6 @@
       "concise_description": "Object of class `DcpAttention` has no attribute `_attend_chunked`"
     },
     {
-      "path": "src/vllm_torchtpu/megakernel/kimi_k3/kernels/paged.py",
-      "name": "bad-unpacking",
-      "concise_description": "Cannot unpack tuple[Unknown, tuple[Unknown, Unknown, Unknown, Unknown]] | tuple[Unknown, Unknown, tuple[Unknown, Unknown, Unknown, Unknown]] (of size 2) into 3 values"
-    },
-    {
-      "path": "src/vllm_torchtpu/megakernel/kimi_k3/kernels/paged.py",
-      "name": "bad-unpacking",
-      "concise_description": "Cannot unpack tuple[Unknown, tuple[Unknown, Unknown, Unknown, Unknown]] | tuple[Unknown, Unknown, tuple[Unknown, Unknown, Unknown, Unknown]] (of size 3) into 2 values"
-    },
-    {
       "path": "src/vllm_torchtpu/megakernel/kimi_k3/kernels/prefill_megakernel.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `int | None` is not assignable to parameter `step` with type `SupportsIndex` in function `range.__new__`"

@@ -51,12 +51,17 @@ from torch_tpu._internal import execution_mode
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_rank
 from vllm.distributed.kv_transfer import has_kv_transfer_group
 from vllm.forward_context import set_forward_context
+from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheSpec,
+    MambaSpec,
+    MLAAttentionSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 import vllm_torchtpu.distributed.utils as dist_utils
-from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.pp_wave import PPWave
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel import (
@@ -64,6 +69,7 @@ from vllm_torchtpu.megakernel import (
     loader,  # noqa: F401  (registers the load format)
 )
 from vllm_torchtpu.megakernel.config import MegakernelEngineConfig
+from vllm_torchtpu.megakernel.kimi_k3 import pools
 from vllm_torchtpu.megakernel.kimi_k3 import program as k3
 from vllm_torchtpu.megakernel.kimi_k3.layout import NUM_LAYERS
 from vllm_torchtpu.megakernel.program import (
@@ -137,10 +143,17 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
     if spec is not None and spec.method != "dspark":
         raise NotImplementedError("the K3 decoder speculates with DSpark only")
     config = MegakernelEngineConfig.from_vllm_config(vllm_config)
-    moe_reduce_dtype = tpu_envs.TPU_K3_MOE_REDUCE_DTYPE
+    k31 = config.dsa is not None
+    k31_prefill = k31 and config.role == "prefill"
+    sparse_prefill = "rows" if k31_prefill else "off"
+    query_wire = "bf16" if k31 else "fp8"
     if config.attention_dp > 1:
         k3.check(config)
-    if config.attention_dp > 1 or moe_reduce_dtype != "float32":
+    if (
+        config.attention_dp > 1
+        or sparse_prefill != "off"
+        or query_wire != "bf16"
+    ):
         from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 
         # Kernel modules read the config at import: install it before the
@@ -149,7 +162,8 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
             kernel_config.KernelConfig(
                 attention_dp=config.attention_dp,
                 dcp_group=config.decode_context_parallel_size,
-                moe_reduce_dtype=moe_reduce_dtype,
+                mla_sparse_prefill=sparse_prefill,
+                dcp_query_wire=query_wire,
             )
         )
     if config.pipeline_parallel_size > 1:
@@ -259,12 +273,85 @@ class MegakernelModelRunner(TPUModelRunner):
         """The layers' spec without the state blocks ``MambaSpec`` reserves
         per draft token: the program verifies drafts in its own ops, so no
         request's recurrent state is ever held in them."""
-        return {
+        specs = {
             name: dataclasses.replace(spec, num_speculative_blocks=0)
             if isinstance(spec, MambaSpec)
             else spec
             for name, spec in super().get_kv_cache_spec().items()
         }
+        self._reserve_index_cache(specs)
+        return specs
+
+    def _reserve_index_cache(self, specs: dict[str, KVCacheSpec]) -> None:
+        """Leave room in the KV budget for Kimi-K3.1's index-key cache: per
+        block, one index page per MLA layer beside the block's unified pages,
+        which vLLM sizes by its widest group of layers (the MLA DSpark
+        draft's latent layers join the target's MLA layers there)."""
+        context = self.vllm_config.compilation_config.static_forward_context
+        names = pools.index_cache_names(context)
+        if not names or self.cache_config.num_gpu_blocks_override is not None:
+            return
+        spec = next(
+            (s for s in specs.values() if isinstance(s, MLAAttentionSpec)), None
+        )
+        if spec is None:
+            raise RuntimeError("Kimi-K3.1's index-key cache needs MLA layers")
+        groups = get_kv_cache_groups(self.vllm_config, dict(specs))
+        block_bytes = max(
+            sum(
+                (
+                    group.kv_cache_spec.kv_cache_specs[name]
+                    if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+                    else group.kv_cache_spec
+                ).page_size_bytes
+                for name in group.layer_names
+            )
+            for group in groups
+        )
+        self.cache_config.num_gpu_blocks_override = pools.index_block_budget(
+            self.cache_config.kv_cache_memory_bytes,
+            block_bytes,
+            len(names),
+            spec.block_size,
+            self.cache_config.cache_dtype,
+        )
+
+    def extra_kv_cache_tensors(self, kv_cache_config: Any) -> dict[str, torch.Tensor]:
+        """Kimi-K3.1's index-key cache, one block-major tensor bound under
+        every MLA layer's index name; none for Kimi-K3."""
+        context = self.vllm_config.compilation_config.static_forward_context
+        names = pools.index_cache_names(context)
+        if not names:
+            return {}
+        blocks = {
+            int(group.kv_cache_spec.block_size)
+            for group in kv_cache_config.kv_cache_groups
+            if isinstance(group.kv_cache_spec, MLAAttentionSpec)
+        }
+        if len(blocks) != 1:
+            raise RuntimeError(
+                "Kimi-K3.1's index-key cache needs one MLA block size, found "
+                f"{sorted(blocks)}"
+            )
+        (block,) = blocks
+        dtype = self.cache_config.cache_dtype
+        index_bytes = (
+            kv_cache_config.num_blocks
+            * len(names)
+            * pools.index_cache_rows(block, dtype)
+            * 128
+        )
+        if self.kv_cache_raw_tensors:
+            used = sum(t.nbytes for t in self.kv_cache_raw_tensors) + index_bytes
+            if used > self.cache_config.kv_cache_memory_bytes:
+                raise RuntimeError(
+                    f"the unified pools and Kimi-K3.1's index-key cache take {used} "
+                    f"bytes, above the KV budget of "
+                    f"{self.cache_config.kv_cache_memory_bytes}"
+                )
+        return pools.allocate_index_cache(
+            kv_cache_config.num_blocks, names, block, dtype, self.device
+        )
 
     def initialize_kv_cache(self, kv_cache_config: Any) -> None:
         super().initialize_kv_cache(kv_cache_config)

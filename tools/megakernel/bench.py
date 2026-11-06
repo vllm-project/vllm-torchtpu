@@ -29,19 +29,26 @@ is one step of ``N`` prompts of ``LEN`` new tokens, ``LENxN@PREFIX`` appends
 them to a page-aligned cached prefix. Each line names the compiled windows the
 case packs into.
 
-``--trace DIR`` (both): rank 0 saves an xprof trace of each case's last repeat.
+**DSA microbenchmarks** (``bench dsa-micro``): the costs a Kimi-K3.1 sparse
+attention path adds to a decode step, timed one JAX body at a time by
+``dsa_micro.time_detail``'s device-loop slope (see ``dsa_micro``).
+
+``--trace DIR`` (decode and prefill): rank 0 saves an xprof trace of each
+case's last repeat.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import statistics
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 import numpy as np
 
-from tools.megakernel import harness, k3
+from tools.megakernel import dsa_micro, harness, k3
 
 
 def add_arguments(parser, profile: bool = False) -> None:
@@ -54,7 +61,14 @@ def add_arguments(parser, profile: bool = False) -> None:
     decode.add_argument(
         "--mix",
         default="",
-        help="also one mixed batch, rows by context: e.g. 1152x4,131072x4",
+        help="also mixed batches, rows by context: e.g. 1152x4,131072x4; "
+        "several batches separated by '/'",
+    )
+    decode.add_argument(
+        "--compiled",
+        default="",
+        help="compiled batch sizes (default: the cases' own); a smaller batch "
+        "runs padded in the next larger one",
     )
     decode.add_argument("--steps", type=int, default=40)
     decode.add_argument("--repeats", type=int, default=3)
@@ -101,6 +115,55 @@ def add_arguments(parser, profile: bool = False) -> None:
         default="",
         help="file: rank 0 saves each case's timed greedy tokens [steps, batch] (npz)",
     )
+    decode.add_argument(
+        "--token-file",
+        default="",
+        help="int32 .npy of real text: each row first decodes a prompt of its "
+        "context from it (its own offset; the text repeats past its end), so "
+        "the caches hold real latents and index keys; default: synthetic "
+        "pattern pools at the context",
+    )
+    decode.add_argument(
+        "--ingest-cache",
+        default="",
+        help="with --token-file: a directory (network storage) for each case's "
+        "ingested pools, index keys and KDA states: the first run saves them "
+        "after the prompts' replay, later runs with the same key reload them "
+        "instead of replaying (plain decode; the same token streams)",
+    )
+    decode.add_argument(
+        "--ingest-key",
+        choices=("full", "base"),
+        default="full",
+        help="with --ingest-cache: full keys the saved state by the kernel config "
+        "and decode code too; base leaves them out so flag arms of one tree "
+        "share one ingest, valid only for arms whose ingested state is "
+        "bit-identical to the saving run's",
+    )
+    decode.add_argument(
+        "--fragment-pages",
+        action="store_true",
+        help="each row's pages in a fixed random order of the pool's blocks "
+        "(serving's free-list order) instead of ascending",
+    )
+    decode.add_argument(
+        "--table-pages",
+        type=int,
+        default=0,
+        help="block-table width (default: from the longest context)",
+    )
+    decode.add_argument(
+        "--compact-tables",
+        action="store_true",
+        help="each row holds only the blocks its context needs, not a whole "
+        "table's: pools of mixes at 64 rows and up fit HBM",
+    )
+    decode.add_argument(
+        "--reset-repeats",
+        action="store_true",
+        help="each repeat resets the rows at their context: the same tokens every "
+        "repeat, about 1.5 us of noise per step instead of 0.1 ms",
+    )
     prefill = sub.add_parser("prefill", help="the prefill stack")
     prefill.add_argument(
         "--prompts",
@@ -115,6 +178,10 @@ def add_arguments(parser, profile: bool = False) -> None:
         help="a .npy of int32 token ids: each prompt is a random slice of it "
         "(real text) instead of uniform random ids",
     )
+    if not profile:
+        dsa_micro.add_arguments(
+            sub.add_parser("dsa-micro", help="the DSA decode microbenchmarks")
+        )
     for role in (decode, prefill):
         role.add_argument(
             "--trace",
@@ -161,7 +228,10 @@ def _trace(directory: str, tag: str, last: bool):
 
 
 def run(args, records: harness.Records) -> None:
-    (run_decode if args.role == "decode" else run_prefill)(args, records)
+    if args.role == "dsa-micro":
+        dsa_micro.run(args, records)
+    else:
+        (run_decode if args.role == "decode" else run_prefill)(args, records)
 
 
 def run_decode(args, records: harness.Records) -> None:
@@ -172,31 +242,72 @@ def run_decode(args, records: harness.Records) -> None:
     from vllm_torchtpu.megakernel.kimi_k3 import config
     from vllm_torchtpu.megakernel.kimi_k3.decode_ops import Control, DecodeOps
 
-    batches = [int(b) for b in args.batches.split(",")]
+    batches = [int(b) for b in args.batches.split(",") if b]
     contexts = [int(c) for c in args.contexts.split(",")]
-    mix = [
-        int(part.split("x")[0])
-        for part in filter(None, args.mix.split(","))
-        for _ in range(int(part.split("x")[1]))
+    mixes = [
+        [
+            int(part.split("x")[0])
+            for part in filter(None, one.split(","))
+            for _ in range(int(part.split("x")[1]))
+        ]
+        for one in filter(None, args.mix.split("/"))
     ]
-    cases = [(batch, context) for context in contexts for batch in batches] + (
-        [(len(mix), mix)] if mix else []
-    )
-    max_context = max(contexts + mix)
+    mix_labels = list(filter(None, args.mix.split("/")))
+    cases = [(batch, context) for context in contexts for batch in batches] + [
+        (len(mix), mix) for mix in mixes
+    ]
+    max_context = max(contexts + [c for mix in mixes for c in mix])
     rows = max(batch for batch, _ in cases)
     max_num_seqs = args.max_num_seqs or rows
     sub_base = 2 * max_num_seqs + 1
-    pages = -(-(max_context + 8 * args.steps * args.repeats + 64) // k3.logical()) + 1
+
+    def pages_for(context):
+        return -(-(context + 8 * args.steps * args.repeats + 64) // k3.logical()) + 1
+
+    pages = args.table_pages or pages_for(max_context)
     # Under attention DP a rank's pools hold only its own group's requests.
     dp = config.active().attention_dp
-    blocks = 1 + -(-rows // dp) * pages
-    sizes = tuple(sorted({b for b, _ in cases if b > 1} | {1}))
+    mla_blocks = 1 + -(-rows // dp) * pages
+
+    def row_starts(per_row):
+        """The first block index of each row slot (rows ``r // dp``) at the
+        blocks its longest row needs."""
+        slots = -(-len(per_row) // dp)
+        needs = [
+            max(pages_for(c) for c in per_row[s * dp : (s + 1) * dp])
+            for s in range(slots)
+        ]
+        return np.concatenate(([0], np.cumsum(needs))).astype(int), needs
+
+    if args.compact_tables:
+        layouts = [row_starts(mix) for mix in mixes] + [
+            row_starts([c] * b) for b, c in cases if not isinstance(c, list)
+        ]
+        mla_blocks = 1 + max(int(starts[-1]) for starts, _ in layouts)
+    if args.ingest_cache and (not args.token_file or args.dspark):
+        raise SystemExit(
+            "--ingest-cache takes --token-file and plain decode (no --dspark)"
+        )
+    # --ingest-cache: three KDA state blocks a row (one per KDA group) after the
+    # MLA pages, where each row's state is exported and imported.
+    blocks = mla_blocks + (3 * rows if args.ingest_cache else 0)
+    sizes = (
+        tuple(int(b) for b in args.compiled.split(","))
+        if args.compiled
+        else tuple(sorted({b for b, _ in cases if b > 1} | {1}))
+    )
     ops = DecodeOps(
         args.presharded,
         num_slots=Control.total_slots(sub_base) if args.dspark else sub_base,
         batch_sizes=sizes,
+        **k3.decode_ops_options(),
     )
-    pools = k3.Pools(blocks, pages, 1, pattern=True)
+    corpus = np.load(args.token_file).astype(np.int32) if args.token_file else None
+    pools = k3.Pools(blocks, pages, 1, pattern=corpus is None)
+    # Block ids by (row group, page): ascending, or one fixed shuffle of the blocks.
+    block_ids = 1 + np.arange(mla_blocks - 1, dtype=np.int32)
+    if args.fragment_pages:
+        block_ids = np.random.default_rng(0).permutation(block_ids)
 
     # Serving's DSpark schedule: seven drafts through batch four, three
     # through eight, none above. --spec-drafts: that many at every batch;
@@ -254,35 +365,147 @@ def run_decode(args, records: harness.Records) -> None:
     )
     sampling = (args.temperature, 0.95 if args.temperature > 0 else 1.0, 0, 7)
 
-    def rows_for(batch, context, first, tag):
+    def kda_blocks(r):
+        return tuple(int(mla_blocks + 3 * r + g) for g in range(3))
+
+    def rows_for(batch, context, first, tag, resumed=None):
         """The step's requests: on the first, each reset at its context with
-        a clean KDA state; then continuing (the device holds their inputs)."""
+        a clean KDA state; then continuing (the device holds their inputs).
+        ``resumed``: the rows' first tokens of a reloaded ingest, each row
+        resuming after its context from its state blocks."""
         per_row = context if isinstance(context, list) else [context] * batch
+        starts, needs = row_starts(per_row) if args.compact_tables else (None, None)
         out = []
         for r in range(batch):
-            table = pools.scheduled([1 + r // dp * pages + p for p in range(pages)], r)
+            if args.compact_tables:
+                slot = r // dp
+                row_pages = [
+                    block_ids[starts[slot] + min(p, needs[slot] - 1)]
+                    for p in range(pages)
+                ]
+            else:
+                row_pages = [block_ids[r // dp * pages + p] for p in range(pages)]
+            table = pools.scheduled(row_pages, r)
             speculating = draft is not None and drafts_at(batch) and not first
             query = drafts_at(batch) + 1 if speculating else 1
             tokens = [1000 + 37 * r] if first else np.zeros(query, np.int32)
             computed = per_row[r] - 1 if first else 0
+            if resumed is not None:
+                out.append(
+                    k3.request(
+                        f"{tag}-{r}",
+                        [int(resumed[r])],
+                        table,
+                        sampling,
+                        per_row[r],
+                        kda=kda_blocks(r),
+                    )
+                )
+                continue
+            if first and corpus is not None:  # a real prompt of the row's context
+                start = 7919 * r % corpus.size
+                tokens = np.resize(np.roll(corpus, -start), per_row[r])
+                computed = 0
             out.append(k3.request(f"{tag}-{r}", tokens, table, sampling, computed))
         return mk.StepInput(out)
+
+    ingest = None
+    if args.ingest_cache:
+        token_file = Path(args.token_file)
+        ingest = k3.IngestCache(
+            args.ingest_cache,
+            {
+                "presharded": str(args.presharded),
+                "layout": (Path(args.presharded) / "layout.json").read_text(),
+                "token_file": [
+                    str(token_file.resolve()),
+                    token_file.stat().st_size,
+                    hashlib.sha256(np.ascontiguousarray(corpus).tobytes()).hexdigest(),
+                ],
+                "pages": pages,
+                "blocks": blocks,
+                "rows": rows,
+                "dp": dp,
+                "fragment_pages": bool(args.fragment_pages),
+                "block_ids": hashlib.sha256(block_ids.tobytes()).hexdigest(),
+                "max_num_seqs": max_num_seqs,
+                "sizes": sizes,
+                "temperature": args.temperature,
+            },
+            scope=args.ingest_key,
+        )
+        harness.log(
+            f"ingest cache: {ingest.scope} key, {ingest.root}"
+            + (
+                " (valid only for arms whose ingested state is bit-identical"
+                " to the saving run's)"
+                if ingest.scope == "base"
+                else ""
+            )
+        )
+
+    def first_step(batch, context, tag):
+        """The case's first step and the warm step after it, or with a saved
+        ingest one step that resumes the rows (the fresh run's second)."""
+        per_row = context if isinstance(context, list) else [context] * batch
+        if ingest is not None and ingest.ready(tag):
+            started = time.perf_counter()
+            resumed = ingest.load(tag, pools)
+            harness.log(
+                f"{tag}: ingest loaded from {ingest.root} in "
+                f"{time.perf_counter() - started:.1f} s"
+            )
+            bridge.materialize(
+                decoder.step(rows_for(batch, context, True, tag, resumed)).tokens
+            )
+            return
+        started = time.perf_counter()
+        first = decoder.step(rows_for(batch, context, True, tag)).tokens
+        if ingest is not None:
+            first = first[:batch, 0].cpu().numpy()
+            harness.log(
+                f"{tag}: {sum(per_row)} prompt tokens ingested in "
+                f"{time.perf_counter() - started:.1f} s"
+            )
+            started = time.perf_counter()
+            # Each row's state after its context into its own blocks (as a
+            # transfer leaves it).
+            from vllm_torchtpu.megakernel.kimi_k3.pools import kda_blocks_at_length
+
+            for r in range(batch):
+                tables = (
+                    rows_for(batch, context, False, tag, first).requests[r].block_tables
+                )
+                kda = kda_blocks_at_length(tables, decoder._kda_groups, per_row[r])
+                slot = decoder.slot_map.allocate(f"{tag}-{r}")
+                decoder._importer.export_state(*decoder.ops.slots, kda, slot)
+            ingest.save(tag, pools, first)
+            harness.log(
+                f"{tag}: ingest saved to {ingest.root} in "
+                f"{time.perf_counter() - started:.1f} s"
+            )
+        bridge.materialize(decoder.step(rows_for(batch, context, False, tag)).tokens)
 
     results = []
     streams = {}
     for batch, context in cases:
-        label = context if not isinstance(context, list) else "mix " + args.mix
-        tag = f"b{batch}c{context if not isinstance(context, list) else 'mix'}"
+        mixed = isinstance(context, list)
+        label = "mix " + mix_labels[mixes.index(context)] if mixed else context
+        tag = f"b{batch}mix{mixes.index(context)}" if mixed else f"b{batch}c{context}"
         # First step: rows reset at the context.
-        decoder.step(rows_for(batch, context, True, tag))
-        bridge.materialize(decoder.step(rows_for(batch, context, False, tag)).tokens)
+        first_step(batch, context, tag)
         times, outs = [], []
+        name = tag
         for repeat in range(args.repeats):
+            if args.reset_repeats:
+                decoder.forget([f"{name}-{r}" for r in range(batch)])
+                name = f"{tag}r{repeat}"
+                first_step(batch, context, name)
             with _trace(args.trace, tag, repeat == args.repeats - 1):
                 started = time.perf_counter()
                 for _ in range(args.steps):
                     outs.append(
-                        decoder.step(rows_for(batch, context, False, tag)).tokens
+                        decoder.step(rows_for(batch, context, False, name)).tokens
                     )
                 bridge.materialize(outs[-1])
                 times.append(1e3 * (time.perf_counter() - started) / args.steps)
@@ -314,7 +537,7 @@ def run_decode(args, records: harness.Records) -> None:
         results.append((batch, label, ms))
         if args.save_tokens:
             streams[tag] = torch.stack([o[:batch, 0] for o in outs]).cpu().numpy()
-        decoder.forget([f"{tag}-{r}" for r in range(batch)])
+        decoder.forget([f"{name}-{r}" for r in range(batch)])
     if args.save_tokens and harness.rank() == 0:
         np.savez(args.save_tokens, **streams)
     harness.log("summary: " + "; ".join(f"B{b}@{c}={ms:.2f}ms" for b, c, ms in results))

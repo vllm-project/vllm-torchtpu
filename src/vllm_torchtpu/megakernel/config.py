@@ -69,6 +69,13 @@ class MegakernelEngineConfig:
     # A pipeline stage's program: stages, and the stage's context-parallel ranks.
     pipeline_parallel_size: int = 1
     prefill_context_parallel_size: int = 1
+    # Kimi-K3.1's sparse attention (``kimi_k3.dsa.DsaConfig``); None for K3.
+    dsa: Any = None
+    # ``(mode, seed)``: Kimi-K3.1's synthetic indexer weights instead of the
+    # pre-shard's.
+    synthetic_indexer: tuple[str, int] | None = None
+    # Whether the pre-shard carries Kimi-K3.1's indexer weights.
+    presharded_indexer: bool = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config: Any) -> MegakernelEngineConfig:
@@ -113,7 +120,41 @@ class MegakernelEngineConfig:
             attention_dp=backend.attention_dp(vllm_config),
             pipeline_parallel_size=int(parallel.pipeline_parallel_size),
             prefill_context_parallel_size=int(parallel.prefill_context_parallel_size),
+            dsa=_dsa_config(vllm_config),
+            synthetic_indexer=backend.synthetic_indexer(vllm_config),
+            presharded_indexer=_presharded_indexer(vllm_config),
         )
+
+
+def _dsa_config(vllm_config: Any) -> Any:
+    """The text config's DSA configuration, if the model has one."""
+    model_config = vllm_config.model_config
+    text = getattr(model_config, "hf_text_config", None)
+    dsa_config = getattr(text, "dsa_config", None)
+    architectures = (
+        getattr(getattr(model_config, "hf_config", None), "architectures", None) or []
+    )
+    if (backend.K31_ARCHITECTURE in architectures) != (dsa_config is not None):
+        raise ValueError(
+            "Kimi-K3.1 needs both KimiK31ForConditionalGeneration and "
+            "text_config.dsa_config"
+        )
+    if dsa_config is None:
+        return None
+    from vllm_torchtpu.megakernel.kimi_k3.dsa import DsaConfig
+
+    return DsaConfig.from_text_config(text)
+
+
+def _presharded_indexer(vllm_config: Any) -> bool:
+    """Whether a Kimi-K3.1 pre-shard carries its indexer weights."""
+    if _dsa_config(vllm_config) is None:
+        return False
+    # Not rank_loader's: kernel modules read the kernel config at import,
+    # which the runner installs only after this engine config exists.
+    from vllm_torchtpu.megakernel.kimi_k3.dsa import presharded_has_indexer
+
+    return presharded_has_indexer(backend.presharded(vllm_config))
 
 
 def _rates_by_width(

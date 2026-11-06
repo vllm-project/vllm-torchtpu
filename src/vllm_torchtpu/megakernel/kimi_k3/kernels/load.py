@@ -447,7 +447,7 @@ class Checkpoint:
 def selected_local_shapes(layers=93, hidden=7168, *, vocab=163840):
     """Per-rank shapes of the kernel layout.
 
-    TP4/EP8 packed routed experts, output-sharded host-local ``latent_up``,
+    Packed routed experts sharded EP8 x TP4, output-sharded host-local ``latent_up``,
     compact shared experts, split KDA gate projection, and paired attention
     output projections.
     """

@@ -17,9 +17,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.megakernel.kimi_k3 import config
 from vllm_torchtpu.megakernel.kimi_k3.kernels import prefill_megakernel as kernels
-from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe import fused, layer
+from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe import fused
 from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe.moe_down_valu import (
     down_valu_compact,
 )
@@ -28,31 +27,14 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.parametrize("window", [512, 1024, 2048, 4096, 8192])
-@pytest.mark.parametrize("reduce_dtype", ["float32", "bfloat16"])
-def test_dispatch_by_window_and_reduce_dtype(monkeypatch, window, reduce_dtype):
-    cfg = config.KernelConfig(moe_reduce_dtype=reduce_dtype)
-    monkeypatch.setattr(config, "active", lambda: cfg)
-    monkeypatch.setattr(
-        kernels,
-        "_make_indexed_moe_sp_ring_reference",
-        lambda mesh, *, seq_len: ("reference", seq_len),
-    )
+def test_dispatch_by_window(monkeypatch, window):
     monkeypatch.setattr(
         fused,
         "make_indexed_moe_sp_ring",
         lambda mesh, *, seq_len: ("fused", seq_len),
     )
-    monkeypatch.setattr(
-        layer,
-        "make_indexed_moe_sp_ring",
-        lambda mesh, *, seq_len: ("bf16", seq_len),
-    )
     result = kernels.make_indexed_moe_sp_ring(None, seq_len=window)
-    if reduce_dtype == "float32":
-        expected = "fused"
-    else:
-        expected = "bf16" if window in (4096, 8192) else "reference"
-    assert result == (expected, window)
+    assert result == ("fused", window)
 
 
 @pytest.mark.parametrize("peak", [0, 32768, 32769, 131072])
@@ -106,13 +88,6 @@ def test_metadata_overflow_is_uniform_and_uncapped(monkeypatch, peak):
             32768 if compact else 0,
         ],
     )
-
-
-def test_direct_fused_factory_rejects_bf16(monkeypatch):
-    cfg = config.KernelConfig(moe_reduce_dtype="bfloat16")
-    monkeypatch.setattr(kernels, "_config", lambda: cfg)
-    with pytest.raises(ValueError, match="FP32"):
-        fused.make_indexed_moe_sp_ring(None, seq_len=4096)
 
 
 @pytest.mark.parametrize("tokens", [512, 1024, 2048, 4096, 8192])

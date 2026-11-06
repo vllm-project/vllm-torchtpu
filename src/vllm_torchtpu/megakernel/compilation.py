@@ -13,6 +13,7 @@
 # limitations under the License.
 """Compile independent torch_tpu graphs before their ordered warmup execution."""
 
+import socket
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -29,7 +30,61 @@ class CompileCall:
     priority: int = 0  # Larger independent graphs are submitted first.
 
 
+_HOST_GROUP: tuple[int, int] | None = None
+
+
+def _host_group() -> tuple[int, int] | None:
+    """``(index, count)`` of this worker among the workers on its host (all
+    ranks of the default process group take part), or None without one."""
+    import torch
+
+    global _HOST_GROUP
+    if _HOST_GROUP is None:
+        if not (
+            torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            return None
+        hosts: list[Any] = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(hosts, socket.gethostname())
+        mine = hosts[torch.distributed.get_rank()]
+        local = [r for r, host in enumerate(hosts) if host == mine]
+        _HOST_GROUP = (local.index(torch.distributed.get_rank()), len(local))
+    return _HOST_GROUP
+
+
 def compile_ops(calls: Iterable[CompileCall]) -> None:
+    """Compile ``calls`` once per host, then populate every worker's eager
+    executable cache from the host's.
+
+    Every worker passes the same programs (each executable serves all ranks
+    of its mesh). The workers of a host first compile disjoint round-robin
+    shares of them, which fill the host's compile cache, and after a barrier
+    each compiles the full list, which then loads from that cache instead of
+    eight workers compiling every program. Every rank of the default process
+    group must call this.
+    """
+    import torch
+
+    calls = list(calls)
+    group = _host_group()
+    if group is not None:
+        index, count = group
+        failure: BaseException | None = None
+        try:
+            _compile(calls[index::count])
+        except BaseException as exc:
+            failure = exc
+        errors: list[Any] = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(
+            errors, None if failure is None else repr(failure)
+        )
+        if any(error is not None for error in errors):
+            raise RuntimeError(f"host-shared compile failed: {errors}") from failure
+    _compile(calls)
+
+
+def _compile(calls: list[CompileCall]) -> None:
     """Populate the eager executable cache with at most eight pending compiles.
 
     Graphs are built on the caller's thread from fresh placeholders, so

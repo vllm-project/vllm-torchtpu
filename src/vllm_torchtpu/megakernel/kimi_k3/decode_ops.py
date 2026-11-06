@@ -46,9 +46,11 @@ from vllm_torchtpu.megakernel.bridge import (
     stream_to_device,
 )
 from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+from vllm_torchtpu.megakernel.kimi_k3.dsa import unpack_mla_norms
 from vllm_torchtpu.megakernel.kimi_k3.layout import CONV_HEAD_ROWS, NUM_LAYERS
 from vllm_torchtpu.megakernel.kimi_k3.pools import (
     KDA_LAYERS,
+    MLA_LAYERS,
     group_slots,
 )
 from vllm_torchtpu.megakernel.kimi_k3.program import TP_SIZE, VOCAB, kernel_modules
@@ -103,6 +105,32 @@ def dp_group_rows(batch_size: int, attention_dp: int) -> np.ndarray:
     ).astype(np.int32)
 
 
+# Whether this process decodes Kimi-K3.1 (DecodeOps with an indexer).
+_INDEXER_MODEL = False
+
+
+def decode_effort_options() -> dict[str, str]:
+    """The options of ``KernelConfig.decode_compile_effort``, Kimi-K3.1 only."""
+    effort = kernel_config.active().decode_compile_effort
+    if not (effort and _INDEXER_MODEL):
+        return {}
+    return {"xla_optimization_level": effort, "xla_memory_fitting_level": effort}
+
+
+def call_with_effort(op: Any, *args: Any, **kwargs: Any) -> Any:
+    """``op(...)`` materialized under ``decode_effort_options``."""
+    options = decode_effort_options()
+    if not options:
+        return op(*args, **kwargs)
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+    from torch_tpu._internal.sync import synchronize
+
+    with custom_compiler_options(options):
+        outputs = op(*args, **kwargs)
+        synchronize(list(outputs), wait=False)
+    return outputs
+
+
 def decode_options(batch_size: int) -> dict:
     """The kernel's tuned decode recipe for ``batch_size`` rows: from B8,
     rows are token-scattered over sequence-parallel owners with the routed
@@ -147,12 +175,23 @@ class DecodeOps:
     ``slots`` are the KDA state slots ``[conv, recurrent]``; MLA layer ``m``'s
     latent pages are in ``unified_pools[pool_map[m]]`` (blocks per
     ``layout.cache_layout()``), block-table entry ``j`` holding each rank's
-    page of logical block ``j``. Plain decode donates pools and slots. A
+    page of logical block ``j``. Kimi-K3.1's index keys are in
+    ``index_cache``, block ``b``'s page of MLA layer ``m`` at ``[b, m]``, which
+    the plain step donates too. Plain decode donates pools and slots. A
     verifier donates the pools but keeps the input state banks alive until the
     post-acceptance commit donates and re-adopts them.
     """
 
+    # Checks: the plain step also returns each row's top id and top-2 logit
+    # gap (sampling.top2) in ``logit_margins_out``.
+    logit_margins: bool = False
+    logit_margins_out: Any = None
+
     VERIFY_ROWS = 8  # speculative verify: the anchor and 7 drafts of one sequence
+    # Checks only: the plain step also returns the indexer's outputs, the
+    # last step's kept here.
+    index_debug = False
+    index_debug_outputs: tuple = ()
 
     def __init__(
         self,
@@ -160,14 +199,36 @@ class DecodeOps:
         num_slots: int,
         batch_sizes: tuple[int, ...] = (1,),
         mamba_ssm_cache_dtype: str = "auto",
+        dsa: Any = None,
+        synthetic_indexer: tuple[str, int] | None = None,
+        index_debug: bool = False,
+        logit_margins: bool = False,
     ) -> None:
         from vllm_torchtpu.megakernel.kimi_k3.program import recurrent_state_dtype
 
+        (self.paged, self.rank_loader) = kernel_modules("paged", "rank_loader")
+        if (
+            dsa is not None
+            and synthetic_indexer is None
+            and not self.rank_loader.has_indexer(presharded)
+        ):
+            raise NotImplementedError(
+                "K3.1 decode needs index-key weights: a pre-shard with the "
+                "indexer families, or synthetic_indexer"
+            )
+        if dsa is None and synthetic_indexer is not None:
+            raise ValueError("synthetic_indexer is Kimi-K3.1's: pass dsa with it")
+        if index_debug and dsa is None:
+            raise ValueError("index_debug is Kimi-K3.1's: pass dsa with it")
+        self.index_debug = index_debug
+        self.logit_margins = logit_margins
+        self.dsa, self.synthetic_indexer = dsa, synthetic_indexer
+        global _INDEXER_MODEL
+        _INDEXER_MODEL = dsa is not None
         self.recurrent_dtype = getattr(
             torch, recurrent_state_dtype(mamba_ssm_cache_dtype)
         )
         self.presharded = Path(presharded)
-        (self.paged, self.rank_loader) = kernel_modules("paged", "rank_loader")
         self.mesh, self.rank = kernel_mesh(AXIS, TP_SIZE)
         self.attention_dp = kernel_config.active().attention_dp
         if self.attention_dp > 1:
@@ -179,6 +240,7 @@ class DecodeOps:
         self.slots: list[torch.Tensor] = []
         self.unified_pools: list[torch.Tensor] = []  # bound by use_unified_pools
         self.pool_map: tuple[int, ...] | None = None  # MLA layer -> unified pool index
+        self.index_cache: torch.Tensor | None = None  # bound by use_index_cache
         # Mesh position -> page owner (vLLM TP rank).
         self.owner_table: tuple[int, ...] | None = None
         self._ops: dict[Any, Any] = {}  # the step ops (over the bound pools)
@@ -213,6 +275,8 @@ class DecodeOps:
                 presharded,
                 self.rank,
                 attention_dp=self.attention_dp,
+                synthetic_indexer=self.synthetic_indexer,
+                indexer=self.dsa is not None,
             ),
             lambda _group, name, tensor: self.weights.__setitem__(name, tensor),
         )
@@ -272,16 +336,44 @@ class DecodeOps:
                         f"once: {self.owner_table}"
                     )
 
+    def use_index_cache(self, cache: torch.Tensor | None) -> None:
+        """Commit Kimi-K3.1's index keys into ``cache`` ``[blocks, 24, tokens
+        + 32, 128]`` uint8 (``pools.index_raw_cache``), addressed by the MLA
+        block tables."""
+        from vllm_torchtpu.megakernel.kimi_k3.kernels.dsa_cache import (
+            index_block_shape,
+        )
+
+        if self._ops:
+            raise RuntimeError(
+                "K3 decode: bind the index cache before building the step ops"
+            )
+        if self.dsa is None:
+            raise RuntimeError("K3 decode: an index cache needs a K3.1 (DSA) decoder")
+        latent = self.unified_pools[0].shape
+        expected = (latent[0], MLA_LAYERS, *index_block_shape(latent[1] * latent[2]))
+        if (
+            cache is None
+            or tuple(cache.shape) != expected
+            or cache.dtype != torch.uint8
+        ):
+            raise RuntimeError(f"K3 decode: expected a uint8 index cache {expected}")
+        self.index_cache = cache
+
     def _operands(self) -> tuple[torch.Tensor, ...]:
         return (
             *(self.weights[n] for n in self.names),
             *self.slots,
             *self.unified_pools,
+            *(() if self.index_cache is None else (self.index_cache,)),
         )
 
     def _adopt(self, conv, recurrent, pools) -> None:
         self.slots = [conv, recurrent]
-        for old, fresh in zip(self.unified_pools, pools, strict=True):
+        donated = self.unified_pools + (
+            [] if self.index_cache is None else [self.index_cache]
+        )
+        for old, fresh in zip(donated, pools, strict=True):
             if fresh is not old:
                 old.set_(fresh)  # keep vLLM's and the connector's tensor identity
 
@@ -295,9 +387,13 @@ class DecodeOps:
         the operand is the control and the rows' grammar bitmasks packed by
         :meth:`_build_mask_pack` (one operand: Torch ops take at most 64),
         and the op chooses among the allowed tokens (xgrammar's bitmask: bit
-        ``j`` of word ``w`` is token ``32 * w + j``'s allowed-ness). Returns
-        ``(tokens [batch, VERIFY_ROWS] (column 0; the rest -1), control,
-        slots, pools)``."""
+        ``j`` of word ``w`` is token ``32 * w + j``'s allowed-ness).
+        Kimi-K3.1's packed MLA norms are split back for the decoder
+        (:func:`dsa.unpack_mla_norms`), and its index cache, the operand after
+        the pools, is donated and returned with the rows' index keys
+        committed. Returns ``(tokens [batch, VERIFY_ROWS] (column 0; the rest
+        -1), control, slots, pools)``, then the index cache and, with
+        ``index_debug``, the indexer's check outputs."""
         key = ("owned", batch, control.key(), sub_base, sampled, masked)
         if key in self._ops:
             return self._ops[key]
@@ -311,15 +407,26 @@ class DecodeOps:
         paged, names = self.paged, self.names
         count = len(names)
         options = decode_options(batch)
+        debug = 0
+        if self.index_debug:
+            from vllm_torchtpu.megakernel.kimi_k3.kernels.dsa_decode import (
+                DEBUG_OUTPUTS,
+            )
+
+            options, debug = {**options, "index_debug": True}, len(DEBUG_OUTPUTS)
         pool_map, owner_table = self.pool_map, self.owner_table
         pools = len(self.unified_pools)
+        index = int(self.index_cache is not None)
         width = self.VERIFY_ROWS
 
         def body(*args):
-            weights = {name: args[i][0] for i, name in enumerate(names)}
+            weights = unpack_mla_norms(
+                {name: args[i][0] for i, name in enumerate(names)}
+            )
             conv, recurrent = args[count][0], args[count + 1][0]
             pool = args[count + 2 : count + 2 + pools]
-            state = args[count + 2 + pools]
+            index_cache = args[count + 2 + pools] if index else None
+            state = args[count + 2 + pools + index]
             mask = None
             if masked:
                 state, mask = (
@@ -328,7 +435,7 @@ class DecodeOps:
                 )
             slot, token, position, row, plan, tables = control.inputs(state, batch)
             state_slot = control.state_slot(slot, row)
-            logits, conv, recurrent, pool = paged.decode_paged(
+            logits, conv, recurrent, pool, *committed = paged.decode_paged(
                 weights,
                 conv,
                 recurrent,
@@ -341,6 +448,7 @@ class DecodeOps:
                 layers=NUM_LAYERS,
                 dcp_pool_map=pool_map,
                 dcp_owner_table=owner_table,
+                index_cache=index_cache,
                 **options,
             )
             if masked:
@@ -359,13 +467,23 @@ class DecodeOps:
                 chosen = jnp.where(temperature > 0, draws, chosen)
             emitted = jnp.full((batch, width), -1, jnp.int32).at[:, 0].set(chosen)
             state = control.advance(state, batch, slot, chosen, position + 1, row)
-            return (emitted, state, conv[None], recurrent[None], *pool)
+            return (
+                emitted,
+                state,
+                conv[None],
+                recurrent[None],
+                *pool,
+                *committed,
+                *((sampling.top2(logits),) if self.logit_margins else ()),
+            )
 
-        in_specs = (P(AXIS),) * (count + 2 + pools) + (P(),)
-        out_specs = (P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * pools
+        in_specs = (P(AXIS),) * (count + 2 + pools + index) + (P(),)
+        out_specs = (P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * (pools + index + debug)
+        out_specs += (P(),) if self.logit_margins else ()
         name = (
             f"pallas::k3_decode_owned_b{batch}"
             f"{'_sampled' if sampled else ''}{'_masked' if masked else ''}"
+            f"{'_margins' if self.logit_margins else ''}"
         )
         export_key = repr(
             (
@@ -381,6 +499,9 @@ class DecodeOps:
                 sampled,
             )
             + (("masked",) if masked else ())
+            + (("index_cache",) if index else ())
+            + (("index_debug",) if debug else ())
+            + (("logit_margins",) if self.logit_margins else ())
         )
         self._ops[key] = register_op(
             name,
@@ -388,7 +509,7 @@ class DecodeOps:
             body,
             in_specs,
             out_specs,
-            donate_argnums=tuple(range(count, count + 2 + pools)),
+            donate_argnums=tuple(range(count, count + 2 + pools + index)),
             export_key=export_key,
         )
         return self._ops[key]
@@ -492,9 +613,10 @@ class DecodeOps:
     def _compiler_options(rows: int) -> dict[str, str]:
         config = kernel_config.active()
         dp_rows = rows in (2, 4) and config.attention_dp > 1
+        effort = decode_effort_options()
         if (rows in (8, 16, 32, 64, 96, 128) or dp_rows) and config.decode_no_hlo_calls:
-            return {"xla_tpu_enable_deduplicated_calls": "DISABLED"}
-        return {}
+            return {"xla_tpu_enable_deduplicated_calls": "DISABLED", **effort}
+        return effort
 
     def _build_mask_pack(self, control: Any, batch: int) -> Any:
         """Keep the masked plain step within Torch's 64-operand limit: pack
@@ -533,8 +655,12 @@ class DecodeOps:
         if mask is not None:
             (state,) = self._build_mask_pack(control, batch)(state, mask)
         outputs = self._run(op, batch, *self._operands(), state)
-        emitted, state, conv, recurrent, *pools = outputs
-        self._adopt(conv, recurrent, pools)
+        emitted, state, conv, recurrent, *rest = outputs
+        if self.logit_margins:
+            self.logit_margins_out, rest = rest[-1], rest[:-1]
+        donated = len(self.unified_pools) + (self.index_cache is not None)
+        self.index_debug_outputs = tuple(rest[donated:])
+        self._adopt(conv, recurrent, rest[:donated])
         return emitted, state
 
     @staticmethod
@@ -568,7 +694,9 @@ class DecodeOps:
         ``[1, rows, V/32]``), the aux hidden states ``[L, rows, hidden]``
         (replicated), acceptance decisions, persistent KDA banks and pools.
         Temporary post-states stay inside the op. The input banks are donated
-        only to the non-communicating commit after all native readers finish."""
+        only to the non-communicating commit after all native readers finish.
+        Kimi-K3.1's index cache follows the pools in and out, every row's index
+        key committed."""
         key = ("verify", aux_layers, control.key(), synthetic_rates)
         if key in self._ops:
             return self._ops[key]
@@ -586,12 +714,16 @@ class DecodeOps:
         )
         pool_map, owner_table = self.pool_map, self.owner_table
         pools = len(self.unified_pools)
+        index = int(self.index_cache is not None)
 
         def body(*args):
-            weights = {name: args[i][0] for i, name in enumerate(names)}
+            weights = unpack_mla_norms(
+                {name: args[i][0] for i, name in enumerate(names)}
+            )
             conv, recurrent = args[count][0], args[count + 1][0]
             pool = args[count + 2 : count + 2 + pools]
-            (packet,) = args[count + 2 + pools :]
+            index_cache = args[count + 2 + pools] if index else None
+            (packet,) = args[count + 2 + pools + index :]
             ids, plan, modes = self._unpack_verify_metadata(packet, control, 1)
             old_conv, old_recurrent = conv, recurrent
             tokens, positions, slots = (
@@ -600,7 +732,7 @@ class DecodeOps:
                 ids[2 * rows : 3 * rows],
             )
             state_row, table = ids[3 * rows], ids[3 * rows + 1 :]
-            logits, aux, conv, recurrent, pool = paged.decode_paged(
+            logits, aux, conv, recurrent, pool, *committed = paged.decode_paged(
                 weights,
                 conv,
                 recurrent,
@@ -614,6 +746,7 @@ class DecodeOps:
                 dcp_pool_map=pool_map,
                 dcp_owner_table=owner_table,
                 state_row=state_row,
+                index_cache=index_cache,
                 **options,
             )
             decisions, conv, recurrent = self._finish_verify(
@@ -631,10 +764,18 @@ class DecodeOps:
                 synthetic_rates,
                 True,
             )
-            return (logits[None], aux, decisions, conv[None], recurrent[None], *pool)
+            return (
+                logits[None],
+                aux,
+                decisions,
+                conv[None],
+                recurrent[None],
+                *pool,
+                *committed,
+            )
 
-        in_specs = (P(AXIS),) * (count + 2 + pools) + (P(),)
-        out_specs = (P(AXIS), P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * pools
+        in_specs = (P(AXIS),) * (count + 2 + pools + index) + (P(),)
+        out_specs = (P(AXIS), P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * (pools + index)
         export_key = repr(
             (
                 "verify",
@@ -647,6 +788,7 @@ class DecodeOps:
                 pool_map,
                 owner_table,
             )
+            + (("index_cache",) if index else ())
         )
         self._ops[key] = register_op(
             f"pallas::k3_decode_verify{rows}",
@@ -654,7 +796,7 @@ class DecodeOps:
             body,
             in_specs,
             out_specs,
-            donate_argnums=tuple(range(count, count + 2 + pools)),
+            donate_argnums=tuple(range(count, count + 2 + pools + index)),
             export_key=export_key,
         )
         return self._ops[key]
@@ -688,7 +830,9 @@ class DecodeOps:
 
         Under attention DP the first ``requests / dp`` requests are group 0's,
         and so on: the op moves each group's rows onto the batch rows the
-        group attends (``dp_group_rows``) and the logits and aux rows back."""
+        group attends (``dp_group_rows``) and the logits and aux rows back.
+        Kimi-K3.1's index cache follows the pools in and out, as in
+        :meth:`_build_verify`."""
         key = ("verify", aux_layers, requests, rows_per, control.key(), synthetic_rates)
         if key in self._ops:
             return self._ops[key]
@@ -704,16 +848,20 @@ class DecodeOps:
         )
         pool_map, owner_table = self.pool_map, self.owner_table
         pools = len(self.unified_pools)
+        index = int(self.index_cache is not None)
         placed = order = None
         if self.attention_dp > 1:
             placed = dp_group_rows(rows, self.attention_dp)
             order = np.argsort(placed)
 
         def body(*args):
-            weights = {name: args[i][0] for i, name in enumerate(names)}
+            weights = unpack_mla_norms(
+                {name: args[i][0] for i, name in enumerate(names)}
+            )
             conv, recurrent = args[count][0], args[count + 1][0]
             pool = args[count + 2 : count + 2 + pools]
-            (packet,) = args[count + 2 + pools :]
+            index_cache = args[count + 2 + pools] if index else None
+            (packet,) = args[count + 2 + pools + index :]
             ids, plan, modes = self._unpack_verify_metadata(packet, control, requests)
             old_conv, old_recurrent = conv, recurrent
             tokens, positions, slots = (
@@ -725,7 +873,7 @@ class DecodeOps:
             operands = (tokens, positions, tables, slots)
             if order is not None:
                 operands = tuple(operand[order] for operand in operands)
-            logits, aux, conv, recurrent, pool = paged.decode_paged(
+            logits, aux, conv, recurrent, pool, *committed = paged.decode_paged(
                 weights,
                 conv,
                 recurrent,
@@ -735,6 +883,7 @@ class DecodeOps:
                 layers=NUM_LAYERS,
                 dcp_pool_map=pool_map,
                 dcp_owner_table=owner_table,
+                index_cache=index_cache,
                 **options,
             )
             if placed is not None:
@@ -754,10 +903,18 @@ class DecodeOps:
                 synthetic_rates,
                 False,
             )
-            return (logits[None], aux, decisions, conv[None], recurrent[None], *pool)
+            return (
+                logits[None],
+                aux,
+                decisions,
+                conv[None],
+                recurrent[None],
+                *pool,
+                *committed,
+            )
 
-        in_specs = (P(AXIS),) * (count + 2 + pools) + (P(),)
-        out_specs = (P(AXIS), P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * pools
+        in_specs = (P(AXIS),) * (count + 2 + pools + index) + (P(),)
+        out_specs = (P(AXIS), P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * (pools + index)
         export_key = repr(
             (
                 "verify_batched",
@@ -771,6 +928,7 @@ class DecodeOps:
                 pool_map,
                 owner_table,
             )
+            + (("index_cache",) if index else ())
         )
         self._ops[key] = register_op(
             f"pallas::k3_decode_verify{requests}x{rows_per}",
@@ -778,7 +936,7 @@ class DecodeOps:
             body,
             in_specs,
             out_specs,
-            donate_argnums=tuple(range(count, count + 2 + pools)),
+            donate_argnums=tuple(range(count, count + 2 + pools + index)),
             export_key=export_key,
         )
         return self._ops[key]

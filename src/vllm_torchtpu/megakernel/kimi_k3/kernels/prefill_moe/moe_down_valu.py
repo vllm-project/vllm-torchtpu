@@ -21,8 +21,8 @@
 While the MXU produces tile n, VALU accumulates tile n-1 in packed token
 layout. Completed column-block subtotals feed the ring directly from VMEM;
 the previous block's ring advances between tiles of the next down block.
-Products and local subtotals round to BF16; token weighting uses FP32 and
-the ring uses ``ring_dtype``.
+Products and local subtotals round to BF16; token weighting and the ring use
+FP32.
 """
 
 import dataclasses
@@ -155,17 +155,16 @@ def down_valu(
     stream_metadata=False,
     metadata_cache_rows=0,
     metadata_row_capacity=0,
-    ring_dtype=jnp.float32,
 ):
     """Complete BF16 products are immediately combined with FP32 routing weights.
 
     Destination metadata follows expert-major product rows. There is one writer
     per local token accumulator. Columns share one bounded accumulator; only
     complete local subtotals are rounded to BF16 for the ring, whose running
-    sum and reduced output are ``ring_dtype``.
+    sum and reduced output are FP32.
     """
     assert tile in (64, 128, 256) and unroll > 0
-    assert tokens in (4096, 8192)
+    assert tokens == 8192
     rows, width = (metadata_row_capacity or x.shape[0], rhs.shape[-1])
     assert rows <= x.shape[0]
     tm, tn, localrows = (tile, columns, tokens // 32)
@@ -428,7 +427,7 @@ def down_valu(
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     call = pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((localrows, width), ring_dtype),
+        out_shape=jax.ShapeDtypeStruct((localrows, width), jnp.float32),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4 if stream_metadata else 6,
             in_specs=((hbm, hbm) if stream_metadata else ())
@@ -448,8 +447,8 @@ def down_valu(
                 pltpu.SemaphoreType.DMA((2, streams)),
                 pltpu.SemaphoreType.REGULAR((streams,)),
                 pltpu.SemaphoreType.DMA,
-                pltpu.VMEM((localrows, tn), ring_dtype),
-                pltpu.VMEM((2, localrows, tn), ring_dtype),
+                pltpu.VMEM((localrows, tn), jnp.float32),
+                pltpu.VMEM((2, localrows, tn), jnp.float32),
                 pltpu.SMEM((1,), jnp.int32),
                 pltpu.VMEM((tokens, tn), x.dtype),
                 pltpu.SMEM((2, route_span), jnp.int32) if stream_metadata else None,

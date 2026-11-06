@@ -196,10 +196,19 @@ class VmemPool:
             tuple(self.queue),
         )
 
-    def loop(self, lower, upper):
+    def enter_iteration(self, index):
+        """A loop body's iteration run outside :meth:`loop`, at ``index``: as
+        :meth:`loop` does on entering its body."""
+        for entry in self.entries.values():
+            entry.predicate = None
+            if entry.state == "queued":
+                entry.index = index
+
+    def loop(self, lower, upper, *, final=True):
         """``pl.loop`` decorator; the body must end in the state it began in.
         Loads carried in from the previous iteration run unconditionally
-        (the iteration exists), so their predicates are dropped."""
+        (the iteration exists), so their predicates are dropped. ``final``:
+        no iteration follows this loop's last (False: a nested loop)."""
         def decorator(body):
             entry_signature = self.signature()
 
@@ -222,7 +231,7 @@ class VmemPool:
             pl.loop(lower, upper)(traced)
             # The last iteration's requests were for a layer that does not
             # exist; nothing may wait for them.
-            self.finished = True
+            self.finished = final
 
         return decorator
 

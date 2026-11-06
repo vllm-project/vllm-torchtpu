@@ -32,7 +32,10 @@ Key components and mechanisms:
 - Model and parallelism support: Supports dense full-attention (single KV group)
   and hybrid attention+Mamba models on the TPU unified block pool. Supports
   Prefill Context Parallelism (PCP) across ranks and Data Parallelism (DP)
-  with independent per-engine controller ports and job names.
+  with independent per-engine controller ports and job names. Kimi-K3.1's
+  index-key cache, a block-major tensor beside the unified pools under the
+  MLA block ids, is one more block array: a block's index pages are stored and
+  loaded with its latent pages (``KimiIndexGeometry``).
 
 - Two-phase admission: `insert` atomically pins the whole batch, then a
   post-admission `lookup` (stable under the job's own pins) picks out the
@@ -211,6 +214,61 @@ def iter_leaf_kv_cache_specs(kv_cache_spec):
             yield from iter_leaf_kv_cache_specs(leaf)
     else:
         yield kv_cache_spec
+
+
+KIMI_K31_ARCHITECTURE = "KimiK31ForConditionalGeneration"
+# A row of Kimi-K3.1's index-key cache: one token's FP8 key, or 128 scale bytes.
+KIMI_INDEX_ROW_BYTES = 128
+
+
+@dataclass(frozen=True)
+class KimiIndexGeometry:
+    """Kimi-K3.1's index-key cache per block: ``layers`` MLA layers of the
+    model, each an index page of ``rows`` 128-byte rows per rank-local block
+    (``megakernel.kimi_k3.pools.index_cache_rows``). A rank holds the pages
+    of its pipeline stage's MLA layers."""
+
+    rows: int
+    layers: int
+
+    @property
+    def layer_bytes(self) -> int:
+        return self.rows * KIMI_INDEX_ROW_BYTES
+
+    def all_ranks_bytes_per_block(self, world_size: int, pp_size: int) -> int:
+        """Index bytes behind one block on all ranks: each of a stage's
+        ``world_size / pp_size`` ranks holds a page of every MLA layer of the
+        stage, and the stages split the model's MLA layers."""
+        return world_size // pp_size * self.layers * self.layer_bytes
+
+
+def kimi_index_geometry(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+) -> KimiIndexGeometry | None:
+    """Kimi-K3.1's index-key cache geometry, from the configs alone (the
+    scheduler sees no tensors); None for every other model."""
+    if vllm_config.model_config.architecture != KIMI_K31_ARCHITECTURE:
+        return None
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from vllm_torchtpu.megakernel.kimi_k3 import pools
+
+    block_sizes = {
+        int(leaf.block_size)
+        for group in kv_cache_config.kv_cache_groups
+        for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec)
+        if isinstance(leaf, MLAAttentionSpec)
+    }
+    if len(block_sizes) != 1:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: Kimi-K3.1's index-key cache needs one "
+            f"MLA block size, found {sorted(block_sizes)}"
+        )
+    (block_size,) = block_sizes
+    return KimiIndexGeometry(
+        rows=pools.index_cache_rows(block_size, vllm_config.cache_config.cache_dtype),
+        layers=pools.MLA_LAYERS,
+    )
 
 
 def has_multi_shapes_kv_caches(vllm_config: VllmConfig) -> bool:
@@ -1447,6 +1505,7 @@ def derive_offload_namespace(
     cp_geometry: tuple[int, ...] = (),
     block_major_contract: BlockMajorContract | None = None,
     offloaded_group_ids: tuple[int, ...] | None = None,
+    kimi_index: KimiIndexGeometry | None = None,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1461,6 +1520,7 @@ def derive_offload_namespace(
       (pcp_size, dcp_size, interleave_size) which alters rank-local token placement.
     - Hash scheme: prefix caching algorithm and namespace version salt.
     - Layout contract: block-major layout version, row bytes, and logical fingerprint.
+    - Kimi-K3.1's index-key cache: its page rows and layers, when stored.
 
     Returns:
         A 16-byte SHA-256 digest unique to this engine and layout configuration.
@@ -1512,6 +1572,14 @@ def derive_offload_namespace(
         # a group never stores its keys, so a peer expecting them would miss
         # on every block.
         material_fields += ("tpu-raiden-offload-ns3-groups", offloaded_group_ids)
+    if kimi_index is not None:
+        # Entries without the index pages must never load into an engine
+        # that selects with them.
+        material_fields += (
+            "tpu-raiden-offload-ns4-kimi-index",
+            kimi_index.rows,
+            kimi_index.layers,
+        )
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -1752,6 +1820,9 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         rank: int,
         block_major_contract: BlockMajorContract | None = None,
         pool_sources: list[torch.Tensor] | None = None,
+        # Canonical arrays outside the unified pools (Kimi-K3.1's index-key
+        # cache): whole scheduler blocks of their own row width.
+        index_arrays: Sequence[int] = (),
         # This rank's storage-tier config, from
         # `build_worker_storage_backend_config`. Empty registers no storage
         # backend, which is right only when the store has no storage tier:
@@ -1771,7 +1842,9 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         assert device_block_size % kernel_block_size == 0
         device_block_size_factor = device_block_size // kernel_block_size
 
+        index_array_set = set(index_arrays)
         if is_multi_shapes_geometry(per_block_shape):
+            assert not index_array_set, "index arrays are unified-pool companions"
             # Branch for models whose kv cache consists of multiple tensors
             # with different shapes. The resolved shapes describe those
             # arrays but do not tile a common row, so registration walks the
@@ -1804,6 +1877,11 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         )
 
         if block_major_contract is not None:
+            if index_array_set:
+                raise NotImplementedError(
+                    "TPURaidenOffloadingConnector: Kimi-K3.1's index-key cache "
+                    "has no block-major bundle"
+                )
             # Block-major registration: Register the entire multi-layer bundle as a
             # single canonical storage ([kernel_blocks, F, *R]). Raiden views the bundle
             # as 1 block array, executing 1 hardware DMA per block transfer rather than
@@ -1831,7 +1909,29 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         # Rebuild typed tensor views shaped by physical kernel blocks from the
         # underlying storage, ensuring leading dimensions match DMA tile layouts.
         device_tensors: list[torch.Tensor] = []
-        for kv_cache_tensor in kv_caches.tensors:
+        for array, kv_cache_tensor in enumerate(kv_caches.tensors):
+            if array in index_array_set:
+                # The same block ids, at its own row width: kernel row k of
+                # scheduler block b is bytes [k, k + 1) / factor of b's row.
+                int8_view = kv_cache_tensor.tensor
+                page_size_bytes = kv_cache_tensor.page_size_bytes
+                assert page_size_bytes % device_block_size_factor == 0, (
+                    f"index page of {page_size_bytes} bytes does not split into "
+                    f"{device_block_size_factor} kernel rows"
+                )
+                assert (
+                    int8_view.numel() * int8_view.element_size()
+                    == int8_view.shape[0] * page_size_bytes
+                ), "index array is not whole scheduler blocks"
+                device_tensors.append(
+                    torch.empty(0, dtype=torch.int8, device=int8_view.device)
+                    .set_(int8_view.untyped_storage())
+                    .view(
+                        int8_view.shape[0] * device_block_size_factor,
+                        page_size_bytes // device_block_size_factor,
+                    )
+                )
+                continue
             # Verify that one canonical scheduler page equals exactly
             # device_block_size_factor physical kernel rows. For hybrid models
             # using the unified pool, this confirms that all group pages are
@@ -2483,6 +2583,10 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         self.block_major_contract = resolve_block_major_contract(
             vllm_config, kv_cache_config
         )
+        # Kimi-K3.1's index-key cache travels as one more block array (see
+        # KimiIndexGeometry); the connector names its canonical array.
+        self.kimi_index = kimi_index_geometry(vllm_config, kv_cache_config)
+        self.index_arrays: list[int] = []
 
         # Verify CP scaling invariant: scheduler chunks at the logical all-CP-rank
         # block span, whereas KV cache specs are rank-local. Ensure tokens_per_block
@@ -2530,6 +2634,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             bytes_per_block_all_ranks = (
                 config.worker_kv_bytes_per_block * self.world_size
             )
+        if self.kimi_index is not None:
+            # The index-key cache is outside the KV cache tensors vLLM sizes.
+            bytes_per_block_all_ranks += self.kimi_index.all_ranks_bytes_per_block(
+                self.world_size, parallel.pp_size
+            )
         assert bytes_per_block_all_ranks > 0
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // bytes_per_block_all_ranks
@@ -2570,6 +2679,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             cp_geometry=cp_geometry,
             block_major_contract=self.block_major_contract,
             offloaded_group_ids=tuple(group.group_id for group in config.groups),
+            kimi_index=self.kimi_index,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
@@ -2740,6 +2850,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 rank=rank,
                 block_major_contract=self.block_major_contract,
                 pool_sources=self.pool_sources,
+                index_arrays=self.index_arrays,
                 backend_configs=backend_configs,
             )
         return self._worker

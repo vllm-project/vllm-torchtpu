@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Numerics checks of the K3 programs (``check spec`` / ``check handoff`` /
-``check packing`` / ``check greedy`` / ``check resume``).
+``check packing`` / ``check greedy`` / ``check resume`` / ``check masked`` /
+``check dsa-keys`` / ``check dsa-encode`` / ``check dsa-scores`` /
+``check arena-order`` / ``check dsa-select``).
 
 **spec** drives the decoder (``KimiDecoder``) as the runner does, over stand-in
 unified pools, and checks greedy DSpark against plain greedy decode (the streams
@@ -41,6 +43,8 @@ one-window packing must stay as close as the four-to-a-window reference.
 **greedy** replays the fixed prompt and four short prompts on the decoder, then
 writes each request's greedy tokens and text to ``--output`` (JSON): two kernel
 configs' files compare a layout change (e.g. attention DP) on real text.
+``--batch`` sets the decoder's batch size (B8 by default); above B8 windows of
+the fixed prompt fill the batch.
 
 **resume** decodes a request, preempts it (the decoder is told, as the runner
 tells it of a preempted request) and resumes it as vLLM does -- a prefix hit at
@@ -53,6 +57,47 @@ without the preemption signal must not.
 all-ones mask must reproduce the unmasked tokens exactly, random masks must
 never yield a disallowed token, and a mask allowing a single token must force
 it, greedy or sampled, wherever in the vocabulary the token lives.
+
+**dsa-keys** (Kimi-K3.1: ``--dsa-config`` with ``--synthetic-indexer
+rope-probe``, BF16 pages) decodes the fixed prompt, then recomputes every
+committed index key from its latent row -- under the rope-probe indexer the key
+is the LayerNorm of the row's rope lanes and their negation -- and compares the
+FP8 bytes and scale exponents; each rank checks the positions it owns.
+``--batch`` as in **greedy**.
+
+**dsa-encode** runs the decode kernel's FP8 encodings (the index key's and,
+with the query floor, the index query's) as one collective-free Pallas call on
+every rank's own chip over every finite BF16 value and every BF16 amax, and
+compares them with XLA's on the host CPU.
+
+**dsa-scores** (Kimi-K3.1, ``--synthetic-indexer random``) decodes the fixed
+prompt with the decoder's check outputs on (``--batch`` as in **dsa-keys**),
+then checks the last step's indexer against the JAX reference, the parts named
+by ``--parts``: ``inputs`` requires each MLA layer's input and q-down latent to
+be equal on every rank, and each row's committed index key to be the reference
+key of that input within one FP8 step (the in-kernel LayerNorm may round
+differently, so a few keys may differ by a step). Each rank checks its own.
+``queries`` and ``scores`` check the scorer's query values and head weights,
+and each row's scores over its own pages (``run_dsa_scores``).
+
+**arena-order** (no weights) expands stand-in pages of the ``--kv-cache-dtype``
+pool layout into a prefill arena (``expand_prefix_pages``) on every rank's own
+chip, each token's rope lanes holding its page slot and position, and checks
+that arena row ``c`` is token ``c % P`` of slot ``order[1 + c // P]``: the
+order Kimi-K3.1's prefill selection names arena columns by.
+
+**dsa-select** (Kimi-K3.1, ``--synthetic-indexer random``) decodes
+``--long-rows`` prompts of distinct lengths above ``INDEX_TOPK`` (cut from the
+fixed prompt) beside short windows that fill ``--batch``, with the decoder's
+check outputs on, then checks the last step's select, the parts named by
+``--parts``: ``select`` requires each long row's masks over the DCP group plus
+its new-token flag to be ``dsa_reference.decode_selection`` of the kernel's
+own scores exactly, ``INDEX_TOPK`` tokens, and each short row's masks empty
+with its flag set; ``attend`` requires each sampled row's merged attention
+output to be ``dsa_reference.latent_attention`` of its absorbed queries over
+the tokens the masks select (a short row: every token) and, when flagged, the
+new token (``run_dsa_select``). ``--tie-keys`` repeats a few index keys over
+the cache after the first step, so that rows tie at their top-k.
 """
 
 from __future__ import annotations
@@ -116,6 +161,19 @@ def add_arguments(parser) -> None:
     greedy.add_argument("--prompt-tokens", type=int, default=5000)
     greedy.add_argument("--generate", type=int, default=128)
     greedy.add_argument("--output", required=True)
+    greedy.add_argument(
+        "--batch",
+        type=int,
+        default=8,
+        help="the decoder's batch size: the five prompts (the first --batch of "
+        "them below B5); a batch above B8 is filled with windows of the fixed "
+        "prompt, a request per row",
+    )
+    greedy.add_argument(
+        "--margins",
+        action="store_true",
+        help="also record each step's top-2 logit gap per request (near-ties)",
+    )
     resume = sub.add_parser(
         "resume", help="preempted and resumed decodes against an uninterrupted one"
     )
@@ -137,7 +195,91 @@ def add_arguments(parser) -> None:
         "decoder (masked steps fall back to plain ones) and check speculation "
         "around a run of masked steps",
     )
-    for check in (spec, handoff, packing, greedy, resume, masked):
+    keys = sub.add_parser(
+        "dsa-keys", help="K3.1 index keys (rope-probe) against their latent rows"
+    )
+    keys.add_argument(
+        "--prompt-tokens",
+        type=int,
+        default=0,
+        help="the prompt (default: one DCP block and 16 tokens, so that every "
+        "rank owns a position)",
+    )
+    keys.add_argument("--generate", type=int, default=16)
+    keys.add_argument(
+        "--batch",
+        type=int,
+        default=8,
+        help="the decoder's batch size; a batch above B8 is filled with windows "
+        "of the fixed prompt, a request per row",
+    )
+    scores = sub.add_parser(
+        "dsa-scores", help="K3.1's indexer inputs, queries and scores against JAX"
+    )
+    scores.add_argument(
+        "--prompt-tokens",
+        type=int,
+        default=0,
+        help="the first request's prompt (default: one DCP block and 16 tokens, so "
+        "that every rank owns a position)",
+    )
+    scores.add_argument("--generate", type=int, default=4)
+    scores.add_argument(
+        "--batch",
+        type=int,
+        default=1,
+        help="the decoder's batch size; a batch above B1 is filled with windows "
+        "of the fixed prompt, a request per row",
+    )
+    scores.add_argument(
+        "--parts",
+        default=",".join(DSA_SCORE_PARTS),
+        help="what to check, comma-separated: " + ", ".join(DSA_SCORE_PARTS),
+    )
+    select = sub.add_parser(
+        "dsa-select", help="K3.1's top-k select across the DCP group against JAX"
+    )
+    select.add_argument(
+        "--prompt-tokens",
+        type=int,
+        default=0,
+        help="the first long row's prompt, the n-th 977 n tokens shorter (default: "
+        "one DCP block and 16 tokens)",
+    )
+    select.add_argument("--generate", type=int, default=4)
+    select.add_argument("--batch", type=int, default=8, help="the decoder's batch size")
+    select.add_argument(
+        "--token-file",
+        default="",
+        help="a .npy of int32 token ids: the prompts' text instead of the fixed "
+        "prompt (longer real contexts)",
+    )
+    select.add_argument(
+        "--long-rows",
+        type=int,
+        default=2,
+        help="rows with a prompt from the fixed text; windows of it fill the batch",
+    )
+    select.add_argument(
+        "--parts",
+        default=",".join(DSA_SELECT_PARTS),
+        help="what to check, comma-separated: " + ", ".join(DSA_SELECT_PARTS),
+    )
+    select.add_argument(
+        "--tie-keys",
+        type=int,
+        default=0,
+        help="after the first step, give every index-cache token slot one of this "
+        "many keys (the same on every rank), so the long rows tie at their top-k "
+        "(default 0: the decoded keys)",
+    )
+    sub.add_parser(
+        "dsa-encode", help="K3.1's in-kernel FP8 encodings under Mosaic against XLA"
+    )
+    sub.add_parser(
+        "arena-order", help="the prefill arena's token order within each page"
+    )
+    for check in (spec, handoff, packing, greedy, resume, masked, keys, scores, select):
         check.add_argument(
             "--model",
             required=True,
@@ -153,7 +295,27 @@ def run(args, records: harness.Records) -> None:
         "greedy": run_greedy,
         "resume": run_resume,
         "masked": run_masked,
+        "dsa-keys": run_dsa_keys,
+        "dsa-encode": run_dsa_encode,
+        "dsa-scores": run_dsa_scores,
+        "arena-order": run_arena_order,
+        "dsa-select": run_dsa_select,
     }[args.check](args, records)
+
+
+def batch_prompts(prompts: list, ids, batch: int, fill_above: int = 8) -> list:
+    """A check's ``prompts`` for a decoder of ``batch`` rows: cut to the
+    batch and, above ``fill_above`` rows, filled to it with distinct windows of
+    the token list ``ids`` (window ``n`` from token ``61 n``, ``32 + n`` tokens
+    long) so every row decodes a request of its own."""
+    if batch <= fill_above:
+        return prompts[:batch]
+    extra = batch - len(prompts)
+    if len(ids) < 62 * extra + 32:
+        harness.fail(f"B{batch} needs a prompt of {62 * extra + 32} tokens")
+    return prompts + [
+        np.asarray(ids[61 * n : 62 * n + 32], np.int32) for n in range(1, extra + 1)
+    ]
 
 
 def run_greedy(args, records: harness.Records) -> None:
@@ -174,17 +336,25 @@ def run_greedy(args, records: harness.Records) -> None:
             "Once upon a time, in a small village by the sea,",
         )
     ]
+    prompts = batch_prompts(prompts, all_ids, args.batch)
     pages = -(-(args.prompt_tokens + args.generate + 64) // k3.logical()) + 1
     # One batch size for every config (under attention DP the five prompts
     # need B8): the replay's single rows and the batch run the same kernel.
-    ops = DecodeOps(args.presharded, num_slots=2 * 8 + 1, batch_sizes=(8,))
+    ops = DecodeOps(
+        args.presharded,
+        num_slots=2 * args.batch + 1,
+        batch_sizes=(args.batch,),
+        logit_margins=args.margins,
+        **k3.decode_ops_options(),
+    )
     pools = k3.Pools(len(prompts) * pages + 1, pages, 1)
     decoder = k3.decoder(
         ops,
         pools,
-        max_num_seqs=8,
+        max_num_seqs=args.batch,
         max_model_len=pages * k3.logical(),
     )
+    tops = []  # with --margins: each step's [rows, 2] (top id, top-2 gap)
     harness.sync()
     decoder.warmup()
     tables = [
@@ -193,7 +363,10 @@ def run_greedy(args, records: harness.Records) -> None:
     ]
 
     def step(requests):
-        return decoder.step(mk.StepInput(requests)).tokens
+        tokens = decoder.step(mk.StepInput(requests)).tokens
+        if args.margins:
+            tops.append(ops.logit_margins_out.cpu().numpy())
+        return tokens
 
     started = time.perf_counter()
     outs = [
@@ -213,6 +386,14 @@ def run_greedy(args, records: harness.Records) -> None:
         }
         for ids, stream in zip(prompts, streams, strict=True)
     ]
+    if args.margins:
+        rows = request_rows(len(prompts), tops[0].shape[0], ops.attention_dp)
+        for n, item in enumerate(result):
+            top = np.stack([t[rows[n]] for t in tops])
+            item["margins"] = [round(float(m), 4) for m in top[:, 1]]
+            item["margin_id_mismatches"] = int(
+                (top[:, 0].astype(np.int64) != np.asarray(item["tokens"])).sum()
+            )
     if harness.rank() == 0:
         with open(args.output, "w") as stream:
             json.dump(result, stream, indent=1)
@@ -220,7 +401,1145 @@ def run_greedy(args, records: harness.Records) -> None:
         harness.log(
             f"r{n} ({item['prompt_tokens']} prompt tokens): {item['text'][:160]!r}"
         )
-    records.add(check="greedy", requests=len(prompts), generate=args.generate)
+    records.add(
+        check="greedy",
+        batch=args.batch,
+        requests=len(prompts),
+        generate=args.generate,
+    )
+
+
+def request_rows(requests: int, batch: int, attention_dp: int) -> list[int]:
+    """The plain step's batch row of each request the checks admit in order:
+    request ``n`` itself, or under attention DP group ``n % dp``'s row ``n //
+    dp`` (``Pools.scheduled``; the decoder fills a group's rows in order,
+    ``decode_ops.dp_group_rows``)."""
+    if attention_dp == 1:
+        return list(range(requests))
+    from vllm_torchtpu.megakernel.kimi_k3.decode_ops import dp_group_rows
+
+    order, per = dp_group_rows(batch, attention_dp), batch // attention_dp
+    return [
+        int(order[(n % attention_dp) * per + n // attention_dp])
+        for n in range(requests)
+    ]
+
+
+def key_steps(got, got_exponent, want, want_exponent):
+    """``(same, beyond, difference)`` per encoded index key (numpy ``got`` and
+    ``want`` uint8 ``[..., 128]``, their exponent bytes ``[...]``): ``same``
+    where the bytes and the exponent are equal, ``difference`` the largest
+    dequantized difference, and ``beyond`` where it exceeds 32 units of the
+    coarser scale (one FP8 step in its top binade) or is not finite. JAX runs
+    on the default device."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    got, want = np.asarray(got), np.asarray(want)
+    got_exponent, want_exponent = np.asarray(got_exponent), np.asarray(want_exponent)
+    difference = np.abs(
+        np.asarray(
+            dsa_cache.dequantize_index_keys(jnp.asarray(got), jnp.asarray(got_exponent))
+            - dsa_cache.dequantize_index_keys(
+                jnp.asarray(want), jnp.asarray(want_exponent)
+            )
+        )
+    ).max(-1)
+    same = (want == got).all(-1) & (want_exponent == got_exponent)
+    # In float64: finite for every exponent byte, so infinite keys exceed it.
+    step = 32 * np.exp2(
+        np.maximum(got_exponent, want_exponent).astype(np.float64) - 127
+    )
+    return same, ~(difference <= step), difference
+
+
+def index_key_mismatches(latent, index, blocks, slots, page, eps):
+    """``(differing, beyond_a_step, worst)`` over the keys at ``(blocks, slots)``
+    of one layer under the rope-probe indexer: ``latent`` is the layer's BF16
+    pool, ``index`` the layer's pages of the index-key cache over all blocks
+    (``[blocks, tokens + 32, 128]``, numpy). A key differs if its FP8 bytes or
+    scale exponent are not those of the LayerNorm of ``[rope, -rope]`` of its
+    latent row's rope lanes; ``beyond_a_step`` counts those off by more than 32
+    units of the coarser scale (one FP8 step in its top binade) or not finite
+    (a NaN byte or an infinite scale), ``worst`` is the largest dequantized
+    difference (NaN if any is). The reference runs on the host CPU: a worker's
+    TPU devices belong to the torch_tpu runtime."""
+    import jax
+    import jax.numpy as jnp
+    import torch
+
+    from tools.megakernel import dsa_reference as ref
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    block, token = (torch.as_tensor(a, dtype=torch.int64) for a in (blocks, slots))
+    rope = latent[block, token // 2, token % 2, 512:576]  # two tokens a latent row
+    rope = torch.cat((rope, -rope), dim=-1).float().numpy()
+    got = index[blocks, slots]
+    got_exponent = index[blocks, page + slots // 128, slots % 128]
+    with jax.default_device(jax.devices("cpu")[0]):
+        key = ref.key_from_projection(
+            jnp.asarray(rope).astype(jnp.bfloat16), jnp.ones(128), jnp.zeros(128), eps
+        )
+        want, want_exponent = dsa_cache.quantize_index_keys(key)
+        same, beyond, difference = key_steps(got, got_exponent, want, want_exponent)
+    return (
+        int((~same).sum()),
+        int(beyond.sum()),
+        float(difference.max(initial=0.0)),
+    )
+
+
+def run_dsa_keys(args, records: harness.Records) -> None:
+    """Kimi-K3.1 index keys under the rope-probe synthetic indexer (BF16
+    pages): a committed key is the FP8 encoding of LayerNorm([k_pe, -k_pe])
+    of its committed latent row's rope lanes. Every rank checks the positions
+    it owns."""
+    import torch
+
+    from vllm_torchtpu.megakernel import program as mk
+    from vllm_torchtpu.megakernel.kimi_k3 import layout
+    from vllm_torchtpu.megakernel.kimi_k3.decode_ops import DecodeOps
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    if k3.indexer_mode() != "rope-probe" or k3.CACHE_DTYPE not in ("auto", "bfloat16"):
+        harness.fail(
+            "check dsa-keys needs --dsa-config, --synthetic-indexer rope-probe "
+            "and BF16 pages"
+        )
+    prompt_tokens = args.prompt_tokens or k3.logical() + 16
+    ids, _ = k3.fixed_prompt(prompt_tokens, args.model)
+    prompts = batch_prompts([np.asarray(ids, np.int32)], ids, args.batch)
+    pages = -(-(prompt_tokens + args.generate + 64) // k3.logical()) + 1
+    ops = DecodeOps(
+        args.presharded,
+        num_slots=2 * args.batch + 1,
+        batch_sizes=(args.batch,),
+        **k3.decode_ops_options(),
+    )
+    pools = k3.Pools(len(prompts) * pages + 1, pages, 1)
+    decoder = k3.decoder(
+        ops, pools, max_num_seqs=args.batch, max_model_len=pages * k3.logical()
+    )
+    # Fail before the long decode if the host reference cannot run.
+    index_key_mismatches(
+        torch.zeros((1, 128, 2, 640), dtype=torch.bfloat16),
+        np.zeros((1, *dsa_cache.index_block_shape(k3.PAGE)), np.uint8),
+        np.zeros(1, np.int64),
+        np.zeros(1, np.int64),
+        k3.PAGE,
+        k3.DSA[0].norm_eps,
+    )
+    harness.sync()
+    decoder.warmup()
+    tables = [
+        pools.scheduled(np.arange(1 + n * pages, 1 + (n + 1) * pages), n)
+        for n in range(len(prompts))
+    ]
+    decoder.step(
+        mk.StepInput([k3.request(f"r{n}", p, tables[n]) for n, p in enumerate(prompts)])
+    )
+    for _ in range(args.generate - 1):
+        decoder.step(
+            mk.StepInput(
+                [k3.request(f"r{n}", [0], tables[n]) for n in range(len(prompts))]
+            )
+        )
+    # Positions written: each prompt and its generated inputs. The fixtures'
+    # pages are owned by mesh position (no owner table).
+    page, group = k3.PAGE, k3.logical() // k3.PAGE
+    rank = ops.rank
+    blocks, slots = [], []
+    for prompt, table in zip(prompts, tables, strict=True):
+        total = len(prompt) + args.generate - 1
+        positions = np.asarray(
+            [p for p in range(total) if (p // page) % group == rank], np.int64
+        )
+        blocks.append(table[positions // page // group])
+        slots.append(positions % page)
+    blocks, slots = np.concatenate(blocks), np.concatenate(slots)
+    if not len(slots):
+        harness.fail(f"rank {rank} owns no position: raise --prompt-tokens")
+    eps = k3.DSA[0].norm_eps
+    bad = beyond = 0
+    worst = 0.0
+    index = ops.index_cache.cpu().numpy()
+    for m in range(len(layout.MLA)):
+        latent = ops.unified_pools[ops.pool_map[m]].cpu()
+        differ, over, largest = index_key_mismatches(
+            latent, index[:, m], blocks, slots, page, eps
+        )
+        bad, beyond = bad + differ, beyond + over
+        worst = float(np.maximum(worst, largest))  # NaN-propagating
+    checked = len(slots) * len(layout.MLA)
+    message = (
+        f"dsa-keys: {checked - bad}/{checked} keys byte-identical, {beyond} more "
+        f"than one FP8 step off, worst dequantized difference {worst:.3g}"
+    )
+    harness.log_host(f"r{rank:02d} {message}")  # every rank reports its own
+    records.add(
+        check="dsa-keys",
+        batch=args.batch,
+        requests=len(prompts),
+        checked=checked,
+        mismatched=bad,
+        beyond=beyond,
+        worst=worst,
+    )
+    # LayerNorm reductions may round differently in-kernel than in XLA: allow
+    # rare one-step FP8 differences, never a wrong slot (a zero or foreign key).
+    if bad > checked // 100 or beyond:
+        harness.fail(message)
+
+
+ENCODE_ROWS = 512  # keys per grid step of the encode check (whole BF16 tiles)
+ARENA_SLOTS = 8  # gathered page slots of the arena-order check
+
+
+def arena_order_pages(page_rows: int, packing: int, dtype) -> np.ndarray:
+    """``[ARENA_SLOTS, page_rows, packing, 640]`` stand-in pool pages: token
+    ``r * packing + i`` of slot ``s`` at ``[s, r, i]``, its rope lanes
+    512:516 holding ``s`` and its position's three base-8 digits (exact in
+    FP8 and BF16), every other lane zero."""
+    pages = np.zeros((ARENA_SLOTS, page_rows, packing, 640), np.float32)
+    token = np.arange(page_rows * packing).reshape(page_rows, packing)
+    pages[..., 512] = np.arange(ARENA_SLOTS)[:, None, None]
+    for d in range(3):
+        pages[..., 513 + d] = token // 8 ** (2 - d) % 8
+    return pages.astype(dtype)
+
+
+def arena_order_mismatches(
+    rope: np.ndarray, order: np.ndarray, page_tokens: int
+) -> int:
+    """Arena rows of the first ``order[0]`` pages whose rope lanes 0:4
+    (``rope``, ``[rows, 4]``) do not name token ``c % page_tokens`` of slot
+    ``order[1 + c // page_tokens]``."""
+    rows = int(order[0]) * page_tokens
+    c = np.arange(rows)
+    token = c % page_tokens
+    want = np.stack(
+        [order[1 + c // page_tokens]] + [token // 8 ** (2 - d) % 8 for d in range(3)],
+        -1,
+    )
+    return int((rope[:rows].astype(np.float32) != want).any(-1).sum())
+
+
+def run_arena_order(args, records: harness.Records) -> None:
+    """``expand_prefix_pages`` under Mosaic on every rank's own chip over
+    :func:`arena_order_pages` in a shuffled slot order with two pages unused:
+    each arena row's rope lanes (key lanes 128:132 of every head) against
+    :func:`arena_order_mismatches`' order."""
+    import jax.numpy as jnp
+    import ml_dtypes
+    import torch
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.megakernel import bridge
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import prefill_megakernel as kernels
+    from vllm_torchtpu.megakernel.kimi_k3.layout import cache_layout
+
+    cache = cache_layout(k3.CACHE_DTYPE)
+    page_rows, packing, _ = cache.block_shape
+    page_tokens = page_rows * packing
+    dtype = getattr(ml_dtypes, cache.dtype)
+    pages = arena_order_pages(page_rows, packing, dtype)
+    order = np.asarray([ARENA_SLOTS - 2, 5, 2, 7, 0, 3, 6, 1, 4], np.int32)
+    up = np.zeros((512, 3 * 256), ml_dtypes.bfloat16)
+
+    def body(pages, order, up):
+        keys, _ = kernels.expand_prefix_pages(pages[0], order[0], up[0])
+        return (keys[0][:, :, 128:132].astype(jnp.float32)[None],)
+
+    mesh, rank = bridge.kernel_mesh("tp", 32)
+    op = bridge.register_op(
+        f"pallas::k31_arena_order_check_{cache.dtype}",
+        mesh,
+        body,
+        (P("tp"),) * 3,
+        (P("tp"),),
+    )
+    if pages.dtype.itemsize == 1:  # torch takes no FP8 numpy arrays: their bytes
+        device_pages = bridge.upload(pages.view(np.uint8)).view(
+            getattr(torch, cache.dtype)
+        )
+    else:
+        device_pages = bridge.upload(pages)
+    keys = op(device_pages, bridge.upload(order), bridge.upload(up))[0]
+    keys = keys[0].cpu().numpy()  # [heads, arena rows, 4]
+    bad = sum(arena_order_mismatches(head, order, page_tokens) for head in keys)
+    rows = int(order[0]) * page_tokens * keys.shape[0]
+    message = f"arena-order: {rows - bad}/{rows} arena rows in page token order"
+    harness.log_host(f"r{rank:02d} {message}")  # every rank reports its own
+    records.add(check="arena-order", rows=rows, misplaced=bad)
+    if bad:
+        harness.fail(message)
+
+
+def reference_encodings(keys):
+    """The in-kernel encodings of BF16 ``keys`` [n, 128] computed by XLA on the
+    host CPU: ``dsa_cache.index_key_rows``' codes and exponents, and
+    ``encode_index_keys``' values with the query floor and its exponent in
+    every lane (writable numpy copies; BF16 values as FP32)."""
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        keys = jnp.asarray(keys)
+        codes, exponents = dsa_cache.index_key_rows(keys)
+        values, exponent = dsa_cache.encode_index_keys(
+            keys, floor=dsa_cache.QUERY_AMAX_FLOOR
+        )
+        return (
+            np.array(codes, np.float32),
+            np.array(exponents, np.float32),
+            np.array(values),
+            np.array(jnp.broadcast_to(exponent, values.shape)),
+        )
+
+
+def encode_mismatches(keys, codes, exponents, values, value_exponents):
+    """``(key rows, query rows)`` of BF16 ``keys`` [n, 128] whose in-kernel
+    encodings differ from XLA's on the host CPU: the key's ``codes`` and
+    ``exponents`` (``dsa_cache.index_key_rows``) against
+    ``quantize_index_keys``; the query ``values`` and ``value_exponents``
+    (``encode_index_keys`` with the query floor, the exponent in every lane)
+    against ``quantize_index_queries``."""
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        keys = jnp.asarray(keys)
+        got_bytes, got_exponent = (
+            np.asarray(a)
+            for a in dsa_cache.index_key_bytes(
+                jnp.asarray(codes, jnp.bfloat16), jnp.asarray(exponents, jnp.bfloat16)
+            )
+        )
+        want_bytes, want_exponent = (
+            np.asarray(a) for a in dsa_cache.quantize_index_keys(keys)
+        )
+        want_values, want_scale = (
+            np.asarray(a) for a in dsa_cache.quantize_index_queries(keys)
+        )
+        exponent = np.asarray(value_exponents, np.int32)
+        scale = np.asarray(dsa_cache.power_of_two(jnp.asarray(exponent[:, 0]) - 127))
+    key_rows = (got_bytes != want_bytes).any(-1) | (got_exponent != want_exponent)
+    value_rows = (
+        np.ascontiguousarray(values, np.float32).view(np.uint32)
+        != want_values.view(np.uint32)
+    ).any(-1)  # bit for bit: -0 differs from +0
+    query_rows = (
+        value_rows | (scale != want_scale) | (exponent != exponent[:, :1]).any(-1)
+    )
+    return int(key_rows.sum()), int(query_rows.sum())
+
+
+def run_dsa_encode(args, records: harness.Records) -> None:
+    """The decode kernel's FP8 encodings under Mosaic, each rank on its own
+    chip with no collectives: ``dsa_cache.index_key_rows`` and
+    ``encode_index_keys`` with the query floor over every finite BF16 value
+    and every BF16 amax, against XLA on the host CPU."""
+    import jax
+    import jax.numpy as jnp
+    import torch
+    from jax.experimental import pallas as pl
+    from jax.sharding import PartitionSpec as P
+
+    from tools.megakernel import dsa_reference as ref
+    from vllm_torchtpu.megakernel import bridge
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    keys = np.concatenate((ref.finite_bf16_keys(), ref.every_amax_keys()))
+    rows = -(-len(keys) // ENCODE_ROWS) * ENCODE_ROWS
+    keys = np.concatenate((keys, np.zeros((rows - len(keys), 128), keys.dtype)))
+
+    def kernel(keys_ref, codes_ref, exponents_ref, values_ref, value_exponents_ref):
+        codes_ref[...], exponents_ref[...] = dsa_cache.index_key_rows(keys_ref[...])
+        values, exponent = dsa_cache.encode_index_keys(
+            keys_ref[...], floor=dsa_cache.QUERY_AMAX_FLOOR
+        )
+        values_ref[...] = values
+        value_exponents_ref[...] = jnp.broadcast_to(exponent, values.shape)
+
+    block = pl.BlockSpec((ENCODE_ROWS, 128), lambda i: (i, 0))
+    shapes = (
+        jax.ShapeDtypeStruct((rows, 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, 128), jnp.float32),
+        jax.ShapeDtypeStruct((rows, 128), jnp.int32),
+    )
+
+    def body(local):
+        outputs = pl.pallas_call(
+            kernel,
+            grid=(rows // ENCODE_ROWS,),
+            in_specs=[block],
+            out_specs=[block] * 4,
+            out_shape=shapes,
+            name="k31_encode_check",
+        )(local[0])
+        return tuple(output[None] for output in outputs)
+
+    mesh, rank = bridge.kernel_mesh("tp", 32)
+    op = bridge.register_op(
+        "pallas::k31_encode_check", mesh, body, (P("tp"),), (P("tp"),) * 4
+    )
+
+    def host(tensor):
+        tensor = tensor[0].cpu()
+        return (tensor.float() if tensor.dtype == torch.bfloat16 else tensor).numpy()
+
+    outputs = [host(tensor) for tensor in op(bridge.upload(keys))]
+    key_rows, query_rows = encode_mismatches(keys, *outputs)
+    message = (
+        f"dsa-encode: keys {rows - key_rows}/{rows} rows exact, "
+        f"queries {rows - query_rows}/{rows} rows exact"
+    )
+    harness.log_host(f"r{rank:02d} {message}")  # every rank reports its own
+    records.add(check="dsa-encode", rows=rows, key_rows=key_rows, query_rows=query_rows)
+    if key_rows or query_rows:
+        harness.fail(message)
+
+
+DSA_SCORE_PARTS = ("inputs", "queries", "scores")
+DSA_SELECT_PARTS = ("select", "attend")
+ATTEND_LAYERS = (0, 12, 23)  # the MLA layers the attend part samples
+TIE_SEED = 7  # tie_index_keys' keys
+
+
+def dp_requests(rank: int, rows: int, group: int) -> tuple[list[int], int, int]:
+    """``(requests, member, dp)``: the checks' requests ``rank``'s attention
+    DP group decodes, in group-row order, and ``rank``'s member index in its
+    ``group``-rank DCP group. ``Pools.scheduled`` puts request ``n`` in DP
+    group ``n % dp`` and the decoder places a group's requests in its rows
+    in order, so group row ``q`` holds request ``g + q dp``. At DP1: every
+    request, and the rank."""
+    from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+
+    dp = kernel_config.active().attention_dp
+    return list(range(rank // group, rows, dp)), rank % group, dp
+
+
+def row_tokens(position: int, rank: int, page: int, group: int):
+    """``(cached, new)`` of a row at ``position`` on ``rank`` (local page
+    ``j`` is global page ``j group + rank``, local or global tables): the
+    local indices of its cached tokens below ``position``, ascending, and the
+    new token's local index if this rank owns its page, else None."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    tokens = np.arange(page)
+    cached = [
+        j * page + tokens[(j * group + rank) * page + tokens < position]
+        for j in range(dsa_decode.local_pages(position, rank, page, group))
+    ]
+    new = None
+    if position // page % group == rank:
+        new = position // page // group * page + position % page
+    return (np.concatenate(cached) if cached else np.zeros(0, np.int64)), new
+
+
+def masked_tokens(position: int, rank: int, page: int, group: int):
+    """The local indices of a row's score entries the scores contract
+    (``dsa_decode``) holds at -inf: ``[L, L rounded up to 128)`` with ``L =
+    dsa_decode.local_length(position, rank, page, group)``. Every later entry
+    is arbitrary (unwritten; stale VMEM on TPU), so the select bounds each row
+    by ``L``, not by the context length; with a row split into parts of ``P``
+    local tokens (``P`` from ``dsa_decode.score_shape``), part ``p``'s bound
+    is ``clip(L - p P, 0, P)``."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    length = int(dsa_decode.local_length(position, rank, page, group))
+    return np.arange(length, -(-length // 128) * 128)
+
+
+def key_step_mismatch(got, got_exponent, want, want_exponent):
+    """``(differs, beyond)`` of one committed index key (``got`` [128] uint8
+    and its exponent byte) against the expected encoding (:func:`key_steps`):
+    it differs unless both are equal, and is beyond when the dequantized keys
+    are more than one FP8 step apart or not finite."""
+    same, beyond, _ = key_steps(got, got_exponent, want, want_exponent)
+    return bool(not same), bool(beyond)
+
+
+def query_pair_mismatches(queries, weights, want_queries, want_weights):
+    """``(differing, beyond)`` over (row, head) pairs of the kernel's FP8
+    query values ``[n, 32, 128]`` and head weights ``[n, 32]`` against the
+    reference's: a pair differs unless both are bit-identical, and is beyond
+    when ``|q w - q_ref w_ref|`` exceeds an eighth (one E4M3 step at its
+    coarsest) of the pair's largest ``|q_ref w_ref|``; a power-of-two scale
+    moved between ``q`` and ``w`` stays within."""
+    queries = np.asarray(queries, np.float64)
+    want_queries = np.asarray(want_queries, np.float64)
+    weights = np.asarray(weights, np.float64)
+    want_weights = np.asarray(want_weights, np.float64)
+    got = queries * weights[..., None]
+    want = want_queries * want_weights[..., None]
+    same = (queries == want_queries).all(-1) & (weights == want_weights)
+    bound = np.abs(want).max(-1, keepdims=True) / 8
+    beyond = ~(np.abs(got - want) <= bound).all(-1)
+    return int((~same).sum()), int(beyond.sum())
+
+
+SCORE_TOLERANCE = 1e-5  # max |s - ref| / max |ref| per layer and row
+
+
+def index_keys_at(index, table, layer, tokens, page):
+    """FP32 keys ``[n, 128]`` of a row's local ``tokens`` in MLA layer
+    ``layer``'s pages of the index cache ``index`` ``[blocks, 24, page + 32,
+    128]`` (numpy; ``table`` the row's local block table)."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    tokens = np.asarray(tokens, np.int64)
+    blocks, slots = np.asarray(table)[tokens // page], tokens % page
+    key_bytes = index[blocks, layer, slots]
+    exponents = index[blocks, layer, page + slots // 128, slots % 128]
+    return np.asarray(
+        dsa_cache.dequantize_index_keys(jnp.asarray(key_bytes), jnp.asarray(exponents))
+    )
+
+
+def score_errors(scores, queries, weights, keys):
+    """``max |s - ref| / max |ref|`` (FP64) of a row's kernel ``scores [n]``
+    against ``dsa_reference.scores`` of its query values ``[32, 128]``, head
+    weights ``[32]`` and ``keys [n, 128]``; ``inf`` for a non-finite score."""
+    import jax.numpy as jnp
+
+    from tools.megakernel import dsa_reference as ref
+
+    want = np.asarray(
+        ref.scores(
+            jnp.asarray(queries, jnp.float32)[None],
+            jnp.asarray(weights, jnp.float32)[None],
+            jnp.asarray(keys),
+        )
+    )[0].astype(np.float64)
+    got = np.asarray(scores, np.float64)
+    if not np.isfinite(got).all():
+        return float("inf")
+    largest = max(float(np.abs(want).max(initial=0.0)), 1e-30)
+    return float(np.abs(got - want).max(initial=0.0)) / largest
+
+
+def selection_mismatches(masks, new_selected, want_masks, want_new):
+    """``(missing, extra)``: selected tokens of the reference (``want``) the
+    kernel's members' ``masks`` lack, and the kernel's the reference lacks,
+    over every member and row; the new token's flags count as one token."""
+    missing = extra = 0
+    for got, want in zip(masks, want_masks, strict=True):
+        got, want = np.asarray(got, bool), np.asarray(want, bool)
+        missing += int((want & ~got).sum())
+        extra += int((got & ~want).sum())
+    got_new, want_new = np.asarray(new_selected, bool), np.asarray(want_new, bool)
+    return missing + int((want_new & ~got_new).sum()), extra + int(
+        (got_new & ~want_new).sum()
+    )
+
+
+def attention_error(merged, want):
+    """``max |merged - want| / max |want|`` in FP64 over the whole arrays
+    (:func:`dsa_micro.fold_errors`' output term); ``inf`` if ``merged`` is not
+    finite."""
+    from tools.megakernel import dsa_micro
+
+    merged, want = np.asarray(merged, np.float64), np.asarray(want, np.float64)
+    if not np.isfinite(merged).all():
+        return float("inf")
+    flat, lse = (1, -1, merged.shape[-1]), np.zeros((1, 1))
+    return float(
+        dsa_micro.fold_errors(merged.reshape(flat), lse, want.reshape(flat), lse)[0][0]
+    )
+
+
+def attend_summary(merged, want, tolerance: float, samples) -> dict:
+    """``attend_samples`` (the heads), ``attend_worst`` (the largest
+    :func:`attention_error` of a head), ``attend_worst_at`` (that head's
+    sample), ``attend_over`` (heads above ``tolerance``) and the long rows'
+    heads whose new token the select took (``attend_flagged``) or left
+    (``attend_unflagged``) of sampled merged outputs ``merged [..., 512]``
+    against the reference's ``want``; ``samples`` holds a head's ``(rank,
+    layer, row, head, long, flagged)`` in ``merged``'s order."""
+    merged = np.asarray(merged).reshape(-1, np.shape(merged)[-1])
+    want = np.asarray(want).reshape(merged.shape)
+    if len(samples) != len(merged):
+        raise ValueError(f"{len(samples)} samples for {len(merged)} heads")
+    errors = [attention_error(got[None], ref[None]) for got, ref in zip(merged, want)]
+    worst = "none"
+    if errors:
+        rank, layer, row, head, long, flagged = samples[int(np.argmax(errors))]
+        worst = (
+            f"r{rank:02d} layer {layer} row {row} head {head} "
+            f"{'long' if long else 'short'} {'flagged' if flagged else 'unflagged'}"
+        )
+    return {
+        "attend_samples": len(errors),
+        "attend_worst": max(errors, default=0.0),
+        "attend_worst_at": worst,
+        "attend_over": sum(not error <= tolerance for error in errors),
+        "attend_flagged": sum(s[4] and s[5] for s in samples),
+        "attend_unflagged": sum(s[4] and not s[5] for s in samples),
+    }
+
+
+def tie_index_keys(index, page: int, patterns: int):
+    """numpy: ``index`` ``[blocks, layers, page + 32, 128]`` uint8 with every
+    token slot ``s`` of every block and layer holding the ``s % patterns``-th
+    of ``patterns`` seeded keys (bytes and exponent, the same on every rank):
+    a row's cached tokens then score at most ``patterns`` values."""
+    import jax
+    import jax.numpy as jnp
+    import ml_dtypes
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    rng = np.random.default_rng(TIE_SEED)
+    keys = rng.standard_normal((patterns, 128), np.float32) * np.exp2(
+        rng.integers(-4, 5, (patterns, 1))
+    ).astype(np.float32)
+    with jax.default_device(jax.devices("cpu")[0]):
+        key_bytes, exponent = (
+            np.asarray(a)
+            for a in dsa_cache.quantize_index_keys(
+                jnp.asarray(keys.astype(ml_dtypes.bfloat16))
+            )
+        )
+    slots = np.arange(page)
+    out = np.array(index, np.uint8)
+    out[:, :, slots] = key_bytes[slots % patterns]
+    out[:, :, page + slots // 128, slots % 128] = exponent.reshape(-1)[slots % patterns]
+    return out
+
+
+def needs_tie_quota(values, k: int) -> bool:
+    """Whether a row's candidate scores ``values`` take a tie quota at their
+    ``k``-th highest: more than ``k`` of them reach it (the select's tie
+    round)."""
+    values = np.asarray(values)
+    if len(values) <= k:
+        return False
+    tau = np.sort(values)[::-1][k - 1]
+    return bool((values >= tau).sum() > k)
+
+
+def select_row_summary(masks, new_selected, want_masks, want_new, *, sparse: bool):
+    """One row's selection against the reference's: ``masks`` and
+    ``want_masks`` per member, bool ``[T]`` (its local tokens; the new token
+    never among them), ``new_selected`` and ``want_new`` the new token's
+    flags. ``missing`` and ``extra`` as :func:`selection_mismatches`;
+    ``count_bad`` 1 when a ``sparse`` row's masks and flag do not hold
+    ``INDEX_TOPK`` tokens; ``short_bad`` 1 when a row within the top-k has a
+    selected token in a mask (it folds every token) or its flag clear."""
+    from vllm_torchtpu.megakernel.kimi_k3 import dsa
+
+    missing, extra = selection_mismatches(masks, new_selected, want_masks, want_new)
+    held = sum(int(np.asarray(mask, bool).sum()) for mask in masks)
+    return {
+        "missing": missing,
+        "extra": extra,
+        "count_bad": int(sparse and held + bool(new_selected) != dsa.INDEX_TOPK),
+        "short_bad": int(not sparse and (held > 0 or not new_selected)),
+    }
+
+
+def _index_debug_decode(args, prompts, pages, after_first=None):
+    """Decode ``prompts`` (a request per row of ``args.batch``) for
+    ``args.generate`` steps with the decoder's check outputs on: ``(ops,
+    tables, debug)``, ``debug`` the last step's outputs by
+    ``dsa_decode.DEBUG_OUTPUTS`` name (numpy; BF16 as FP32).
+    ``after_first(ops)`` runs after the first step. The checks key a rank's
+    pages by its mesh position: a decoder with an owner table is refused."""
+    import torch
+
+    from vllm_torchtpu.megakernel import program as mk
+    from vllm_torchtpu.megakernel.kimi_k3.decode_ops import DecodeOps
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    ops = DecodeOps(
+        args.presharded,
+        num_slots=2 * args.batch + 1,
+        batch_sizes=(args.batch,),
+        index_debug=True,
+        **k3.decode_ops_options(),
+    )
+    pools = k3.Pools(len(prompts) * pages + 1, pages, 1)
+    decoder = k3.decoder(
+        ops, pools, max_num_seqs=args.batch, max_model_len=pages * k3.logical()
+    )
+    if ops.owner_table is not None:
+        harness.fail(
+            "the DSA checks own pages by mesh position, not by an owner table "
+            f"{ops.owner_table}"
+        )
+    harness.sync()
+    decoder.warmup()
+    tables = [
+        pools.scheduled(np.arange(1 + n * pages, 1 + (n + 1) * pages), n)
+        for n in range(len(prompts))
+    ]
+    decoder.step(
+        mk.StepInput([k3.request(f"r{n}", p, tables[n]) for n, p in enumerate(prompts)])
+    )
+    if after_first is not None:
+        after_first(ops)
+    for _ in range(args.generate - 1):
+        decoder.step(
+            mk.StepInput(
+                [k3.request(f"r{n}", [0], tables[n]) for n in range(len(prompts))]
+            )
+        )
+    debug = {
+        name: (tensor.float() if tensor.dtype == torch.bfloat16 else tensor)
+        .cpu()
+        .numpy()
+        for name, tensor in zip(
+            dsa_decode.DEBUG_OUTPUTS, ops.index_debug_outputs, strict=True
+        )
+    }
+    return ops, tables, debug
+
+
+def run_dsa_scores(args, records: harness.Records) -> None:
+    """Kimi-K3.1's indexer in the decode kernel against the JAX reference
+    (``--synthetic-indexer random``), from the last step's check outputs
+    (``DecodeOps(index_debug=True)``); that step must score (a row's context
+    above ``INDEX_TOPK``), and every row decodes a request of its own.
+    ``inputs``: each MLA layer's input ``x`` and q-down latent ``q_c`` equal
+    on every rank, and each row's committed key the reference key of ``x`` (0
+    beyond one FP8 step, at most max(16, 1%) differing); every rank checks its
+    own positions. ``queries``: the scorer's FP8 query values and head weights
+    equal on every rank, against ``dsa_reference.index_query`` of the kernel's
+    ``x`` and ``q_c`` with the synthetic heads (0 pairs beyond one step, at
+    most 5% differing). The kernel forms its queries from its own q-down
+    latent, so this part also checks the ``q_c`` output: one never written
+    puts every pair beyond. ``scores``: the kernel's scores of each row's
+    local tokens below its position and of its new token on the owner,
+    against ``dsa_reference.scores`` of the kernel's own queries and weights
+    and the committed keys (within ``SCORE_TOLERANCE``), and its
+    :func:`masked_tokens` -inf."""
+    import hashlib
+    import json
+
+    import jax
+    import jax.numpy as jnp
+    import torch
+
+    from tools.megakernel import dsa_reference as ref
+    from vllm_torchtpu.megakernel.kimi_k3 import dsa, layout
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache, dsa_decode
+
+    parts = set(args.parts.split(","))
+    if not parts <= set(DSA_SCORE_PARTS):
+        harness.fail(f"--parts takes {', '.join(DSA_SCORE_PARTS)}, not {args.parts}")
+    if k3.DSA is None or k3.indexer_mode() not in ("random", None):
+        harness.fail(
+            "check dsa-scores needs --dsa-config, and --synthetic-indexer random "
+            "or a pre-shard with the indexer weights"
+        )
+    prompt_tokens = args.prompt_tokens or k3.logical() + 16
+    ids, _ = k3.fixed_prompt(prompt_tokens, args.model)
+    # Attention DP groups score apart (request n is in group n % dp): each
+    # gets a long prompt of its own, 977 tokens shorter per group.
+    dp = dp_requests(0, args.batch, k3.logical() // k3.PAGE)[2]
+    longs = [np.asarray(ids[: len(ids) - 977 * g], np.int32) for g in range(dp)]
+    prompts = batch_prompts(longs, ids, args.batch, fill_above=dp)
+    # The last step's inputs sit at these positions; the op's check outputs are
+    # that step's.
+    positions = [len(prompt) + args.generate - 2 for prompt in prompts]
+    if min(positions[:dp]) + 1 <= dsa.INDEX_TOPK:
+        harness.fail(
+            f"check dsa-scores needs a last step that scores: a context above "
+            f"{dsa.INDEX_TOPK} tokens (raise --prompt-tokens or --generate)"
+        )
+    pages = -(-(prompt_tokens + args.generate + 64) // k3.logical()) + 1
+    ops, tables, debug = _index_debug_decode(args, prompts, pages)
+    index = ops.index_cache.cpu().numpy()
+    rank, rows, layers = ops.rank, len(prompts), len(layout.MLA)
+    page, group = k3.PAGE, k3.logical() // k3.PAGE
+    eps, hidden = k3.DSA[0].norm_eps, debug["x"].shape[-1]
+    weights = IndexerWeights(args.presharded, rank, layers, hidden)
+    # Attention DP: the debug rows are the group's; its pages are on its ranks.
+    requests, member, dp = dp_requests(rank, rows, group)
+    held, data_group = len(requests), rank // group
+    tables = [np.asarray(table) % index.shape[0] for table in tables]
+
+    def replicated(*arrays):
+        """Whether every rank of this rank's DP group holds the same
+        ``arrays`` (a collective)."""
+        mine = hashlib.md5(
+            b"".join(np.ascontiguousarray(a).tobytes() for a in arrays)
+        ).hexdigest()
+        every = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(every, (data_group, mine))
+        return len({h for g, h in every if g == data_group}) == 1
+
+    summary, ok = {}, True
+    with jax.default_device(jax.devices("cpu")[0]):
+        if "inputs" in parts:
+            weight, bias = weights.key_norm()
+            checked = differing = beyond = 0
+            for m in range(layers):
+                wk = jnp.asarray(weights.key_projection(m))
+                for q, b in enumerate(requests):
+                    position = positions[b]
+                    if position // page % group != member:
+                        continue
+                    x = jnp.asarray(debug["x"][m, q : q + 1], jnp.bfloat16)
+                    key = ref.index_key(
+                        x, wk, jnp.asarray(weight[m]), jnp.asarray(bias[m]), eps
+                    )
+                    want, want_exponent = (
+                        np.asarray(a)[0] for a in dsa_cache.quantize_index_keys(key)
+                    )
+                    block, slot = tables[b][position // page // group], position % page
+                    differs, far = key_step_mismatch(
+                        index[block, m, slot],
+                        index[block, m, page + slot // 128, slot % 128],
+                        want,
+                        want_exponent,
+                    )
+                    checked, differing = checked + 1, differing + differs
+                    beyond += far
+            same = replicated(debug["x"][:, :held], debug["q_c"][:, :held])
+            summary.update(
+                keys=checked,
+                keys_differing=differing,
+                keys_beyond=beyond,
+                inputs_replicated=same,
+            )
+            ok = ok and same and not beyond and differing <= max(16, checked // 100)
+        if "queries" in parts:
+            pairs = differing = beyond = 0
+            for m in range(layers):
+                wq = weights.query_heads(m)
+                wv = weights.weight_rows(m).T
+                want_q, want_w = ref.index_query(
+                    jnp.asarray(debug["q_c"][m, :held], jnp.bfloat16),
+                    jnp.asarray(wq),
+                    jnp.asarray(debug["x"][m, :held], jnp.bfloat16),
+                    jnp.asarray(np.ascontiguousarray(wv)),
+                )
+                found = query_pair_mismatches(
+                    debug["queries"][m, :held],
+                    debug["weights"][m, :held, :, 0],
+                    np.asarray(want_q),
+                    np.asarray(want_w),
+                )
+                pairs, differing = pairs + held * dsa.INDEX_HEADS, differing + found[0]
+                beyond += found[1]
+            same = replicated(
+                debug["queries"][:, :held], debug["weights"][:, :held, :, 0]
+            )
+            summary.update(
+                pairs=pairs,
+                pairs_differing=differing,
+                pairs_beyond=beyond,
+                queries_replicated=same,
+            )
+            ok = ok and same and not beyond and differing <= pairs // 20
+        if "scores" in parts:
+            worst, over, masked_bad, scored = 0.0, 0, 0, 0
+            for m in range(layers):
+                by_row = dsa_decode.scores_by_row(debug["scores"][m], args.batch // dp)
+                for q, b in enumerate(requests):
+                    position = positions[b]
+                    cached, new = row_tokens(position, member, page, group)
+                    tokens = cached if new is None else np.append(cached, new)
+                    if len(tokens):
+                        keys = index_keys_at(index, tables[b], m, tokens, page)
+                        error = score_errors(
+                            by_row[q, tokens],
+                            debug["queries"][m, q],
+                            debug["weights"][m, q, :, 0],
+                            keys,
+                        )
+                        worst, scored = max(worst, error), scored + 1
+                        over += not error <= SCORE_TOLERANCE
+                    masked = masked_tokens(position, member, page, group)
+                    masked_bad += int((by_row[q, masked] != -np.inf).sum())
+            summary.update(
+                score_rows=scored,
+                scores_over=over,
+                score_worst=worst,
+                masked_not_inf=masked_bad,
+            )
+            ok = ok and not over and not masked_bad
+    summary["pass"] = bool(ok)
+    harness.log_host(f"r{rank:02d} dsa-scores {json.dumps(summary)}")
+    records.add(check="dsa-scores", batch=args.batch, parts=sorted(parts), **summary)
+    if not ok:
+        harness.fail(f"dsa-scores: {summary}")
+
+
+class IndexerWeights:
+    """The indexer weights of the checks' JAX reference, per MLA layer: the
+    synthetic indexer's (``--synthetic-indexer random``, drawn from its seed)
+    or, without one, the pre-shard's own, every rank's index head read from
+    its rank directory (``rank_loader.RankDir.read_indexer``)."""
+
+    def __init__(self, presharded, rank: int, layers: int, hidden: int):
+        import ml_dtypes
+
+        from vllm_torchtpu.megakernel.kimi_k3 import dsa
+
+        self.dsa, self.layers, self.hidden = dsa, layers, hidden
+        self.bf16 = ml_dtypes.bfloat16
+        self.seed = None if k3.DSA[1] is None else k3.DSA[1][1]
+        if self.seed is not None:
+            return
+        from vllm_torchtpu.megakernel.kimi_k3.kernels.rank_loader import RankDir
+
+        own = RankDir(presharded, rank).read_indexer(
+            names=("index_wk", "index_knorm_weight", "index_knorm_bias")
+        )
+        heads = [
+            RankDir(presharded, r).read_indexer(names=("index_wq", "index_wv"))
+            for r in range(dsa.INDEX_HEADS)
+        ]
+        self.wk = own["index_wk"]
+        self.norm = (own["index_knorm_weight"], own["index_knorm_bias"])
+        self.wq = np.concatenate([h["index_wq"] for h in heads], axis=-1)
+        self.wv = np.concatenate([h["index_wv"] for h in heads], axis=1)
+
+    def key_norm(self):
+        """``(weight, bias)`` ``[layers, 1, 128]``."""
+        if self.seed is None:
+            return self.norm
+        return self.dsa.synthetic_key_norm(self.seed, self.layers, self.bf16)
+
+    def key_projection(self, m: int):
+        """``[hidden, 128]``: ``wk`` transposed."""
+        if self.seed is None:
+            return self.wk[m]
+        return self.dsa.synthetic_key_projection(self.seed, m, self.hidden, self.bf16)
+
+    def query_heads(self, m: int):
+        """``[q_lora, 32 * 128]``: every head's ``wq_b`` rows, transposed."""
+        if self.seed is None:
+            return self.wq[m]
+        return self.dsa.synthetic_query_heads(
+            self.seed, m, self.dsa.QUERY_NORM_LANES, self.bf16
+        )
+
+    def weight_rows(self, m: int):
+        """``[32, hidden]``: ``weights_proj``."""
+        if self.seed is None:
+            return self.wv[m]
+        return self.dsa.synthetic_weight_rows(self.seed, m, self.hidden, self.bf16)
+
+
+def run_dsa_select(args, records: harness.Records) -> None:
+    """Kimi-K3.1's select and sparse attention in the decode kernel against
+    the JAX reference (``--synthetic-indexer random``), from the last step's
+    check outputs: rows ``n < --long-rows`` decode the fixed prompt's first
+    ``prompt_tokens - 977 n`` tokens, the others short windows of it. Every
+    rank gathers each MLA layer's long rows' scores and masks over its local
+    tokens below ``dsa_decode.local_length`` (past it the mask words are not
+    written in a step) from every member. ``select``: checks them, with its
+    own new-token flag, against ``dsa_reference.decode_selection`` of those
+    scores (:func:`select_row_summary`); each short row's own masks must be
+    empty and its flag set. ``attend``: in the ``ATTEND_LAYERS``, for the long
+    rows and the first short row, every rank gathers the cache-dtype latent
+    rows each member's masks select (a short row: every token below its
+    position), and checks its heads' merged outputs against
+    ``dsa_reference.latent_attention`` of its absorbed queries over them and,
+    if flagged, the new token's BF16 latent row as the kernel merges it (the
+    ``new_latent`` output, not its committed cache-dtype row)
+    (:func:`attend_summary`, within ``dsa_micro.FOLD_TOLERANCE``). Every
+    summary counts ``tie_rows``, the long rows whose top-k took a tie quota
+    (:func:`needs_tie_quota`); ``--tie-keys`` makes them (:func:`tie_index_keys`
+    after the first step)."""
+    import json
+
+    import torch
+
+    from tools.megakernel import dsa_micro
+    from tools.megakernel import dsa_reference as ref
+    from vllm_torchtpu.megakernel.kimi_k3 import dsa, layout
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode, dsa_select
+
+    parts = set(args.parts.split(","))
+    if not parts <= set(DSA_SELECT_PARTS):
+        harness.fail(f"--parts takes {', '.join(DSA_SELECT_PARTS)}, not {args.parts}")
+    if k3.DSA is None or k3.indexer_mode() not in ("random", None):
+        harness.fail(
+            "check dsa-select needs --dsa-config, and --synthetic-indexer random "
+            "or a pre-shard with the indexer weights"
+        )
+    prompt_tokens = args.prompt_tokens or k3.logical() + 16
+    if args.token_file:
+        ids = np.load(args.token_file).astype(np.int32)[:prompt_tokens].tolist()
+    else:
+        ids, _ = k3.fixed_prompt(prompt_tokens, args.model)
+    if len(ids) < prompt_tokens:
+        harness.fail(
+            f"check dsa-select: the prompt text holds {len(ids)} tokens, fewer "
+            f"than --prompt-tokens {prompt_tokens}"
+        )
+    long_rows = min(args.long_rows, args.batch)
+    lengths = [prompt_tokens - 977 * n for n in range(long_rows)]
+    if not lengths or lengths[-1] + args.generate - 1 <= dsa.INDEX_TOPK:
+        harness.fail(
+            f"check dsa-select needs long rows whose last step's context exceeds "
+            f"{dsa.INDEX_TOPK} tokens: {lengths} prompt tokens"
+        )
+    prompts = batch_prompts(
+        [np.asarray(ids[:n], np.int32) for n in lengths], ids, args.batch, fill_above=1
+    )
+    positions = [len(prompt) + args.generate - 2 for prompt in prompts]
+    pages = -(-(prompt_tokens + args.generate + 64) // k3.logical()) + 1
+    page, group = k3.PAGE, k3.logical() // k3.PAGE
+
+    def tie(ops):
+        tied = tie_index_keys(ops.index_cache.cpu().numpy(), page, args.tie_keys)
+        ops.index_cache.set_(torch.from_numpy(tied).to(ops.index_cache.device))
+
+    ops, tables, debug = _index_debug_decode(
+        args, prompts, pages, after_first=tie if args.tie_keys else None
+    )
+    rank, layers = ops.rank, len(layout.MLA)
+    # Attention DP: the debug rows are the group's; its DCP group is its ranks.
+    requests, member, dp = dp_requests(rank, len(prompts), group)
+    data_group, row_of = rank // group, {b: q for q, b in enumerate(requests)}
+    longs = [b for b in requests if b < long_rows]
+    shorts = [b for b in requests if b >= long_rows]
+    if not longs:
+        harness.fail(f"check dsa-select: DP group {data_group} decodes no long row")
+    tables = [np.asarray(table) % ops.index_cache.shape[0] for table in tables]
+    lengths = [
+        [int(dsa_decode.local_length(p, o, page, group)) for p in positions]
+        for o in range(group)
+    ]
+    mine, totals = [], dict.fromkeys(("missing", "extra", "count_bad", "short_bad"), 0)
+    for m in range(layers):
+        by_row = dsa_decode.scores_by_row(debug["scores"][m], args.batch // dp)
+        masks = dsa_select.unpack_mask(
+            debug["mask"][m], args.batch // dp, by_row.shape[1]
+        )
+        masks = {b: masks[row_of[b], : lengths[member][b]] for b in requests}
+        mine.append(
+            {b: (by_row[row_of[b], : lengths[member][b]], masks[b]) for b in longs}
+        )
+        for b in shorts:
+            found = select_row_summary(
+                [masks[b]],
+                debug["new_selected"][m, row_of[b], 0] != 0,
+                [np.zeros_like(masks[b])],
+                True,
+                sparse=False,
+            )
+            totals = {key: totals[key] + found[key] for key in totals}
+    gathered = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(gathered, (data_group, member, mine))
+    # By DCP member (the page owner) in this rank's DP group, not by process.
+    every = {o: theirs for g, o, theirs in gathered if g == data_group}
+    if sorted(every) != list(range(group)):
+        harness.fail(
+            f"check dsa-select runs on the {group} DCP ranks, not {sorted(every)}"
+        )
+    tokens = max(lengths[o][b] for o in range(group) for b in longs)
+    tie_rows = 0
+    peaks = []  # per long row and layer: the most selected tokens one member holds
+    for m in range(layers):
+        local = []
+        for o in range(group):
+            scores = np.full((len(longs), tokens), np.nan, np.float32)
+            for i, b in enumerate(longs):
+                scores[i, : lengths[o][b]] = every[o][m][b][0]
+            local.append(scores)
+        for b in longs:
+            values = np.concatenate([every[o][m][b][0] for o in range(group)])
+            tie_rows += needs_tie_quota(values, dsa.INDEX_TOPK)
+        if "select" not in parts:
+            continue
+        want, want_new = ref.decode_selection(
+            local, [positions[b] for b in longs], page_tokens=page, group=group
+        )
+        for i, b in enumerate(longs):
+            got = []
+            for o in range(group):
+                held = np.zeros(tokens, bool)
+                held[: lengths[o][b]] = every[o][m][b][1]
+                got.append(held)
+            peaks.append(max(int(h.sum()) for h in got))
+            found = select_row_summary(
+                got,
+                debug["new_selected"][m, row_of[b], 0] != 0,
+                [want[o][i] for o in range(group)],
+                want_new[i],
+                sparse=True,
+            )
+            totals = {key: totals[key] + found[key] for key in totals}
+    summary = {"rows": layers * len(requests), **totals}
+    ok = not any(totals.values())
+    if peaks:
+        # Per-member shares of the top-k: what a one-round merge's per-member
+        # candidate count must cover.
+        peak = np.asarray(peaks)
+        summary.update(
+            member_peak_max=int(peak.max()),
+            member_peak_p50=float(np.percentile(peak, 50)),
+            member_peak_p90=float(np.percentile(peak, 90)),
+            member_peak_p99=float(np.percentile(peak, 99)),
+            **{
+                f"rows_peak_over_{n}": int((peak > n).sum())
+                for n in (96, 128, 192, 256, 384, 512)
+            },
+        )
+    if "attend" in parts:
+        dtypes = {ops.unified_pools[ops.pool_map[m]].dtype for m in ATTEND_LAYERS}
+        if len(dtypes) != 1:
+            harness.fail(f"check dsa-select: MLA pools of dtypes {dtypes}")
+        fp8 = dtypes.pop() != torch.bfloat16
+        kv = "fp8" if fp8 else "bf16"
+        sampled = [*longs, *shorts[:1]]
+        sent = {}
+        for m in ATTEND_LAYERS:
+            pool = ops.unified_pools[ops.pool_map[m]].cpu()
+            bits = pool.view(torch.uint8 if fp8 else torch.int16).numpy()
+            bits = bits.view(np.uint8 if fp8 else np.uint16)
+            for b in sampled:
+                cached, _ = row_tokens(positions[b], member, page, group)
+                held = np.flatnonzero(mine[m][b][1]) if b < long_rows else cached
+                sent[m, b] = dsa_micro.latent_values(bits, tables, b, held, kv)
+        gathered = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(gathered, (data_group, member, sent))
+        received = {o: theirs for g, o, theirs in gathered if g == data_group}
+        merged, want, samples = [], [], []
+        for m in ATTEND_LAYERS:
+            for b in sampled:
+                rows = np.concatenate([received[o][m, b] for o in range(group)])
+                handoff = debug["new_latent"][m, row_of[b], :3].reshape(-1)
+                new = handoff[: dsa_micro.LATENT_LANES]
+                flagged = bool(debug["new_selected"][m, row_of[b], 0] != 0)
+                absorbed = debug["absorbed"][m, :, row_of[b]]
+                want.append(
+                    ref.latent_attention(absorbed, rows, new if flagged else None)[0]
+                )
+                merged.append(debug["merged"][m, :, row_of[b]])
+                samples += [
+                    (rank, m, b, h, b < long_rows, flagged)
+                    for h in range(len(absorbed))
+                ]
+        found = attend_summary(
+            np.stack(merged),
+            np.stack(want),
+            dsa_micro.FOLD_TOLERANCE[kv][0],
+            samples,
+        )
+        summary.update(found)
+        ok = ok and not found["attend_over"]
+    summary["tie_rows"] = tie_rows
+    summary["pass"] = bool(ok)
+    harness.log_host(f"r{rank:02d} dsa-select {json.dumps(summary)}")
+    records.add(check="dsa-select", batch=args.batch, parts=sorted(parts), **summary)
+    if not summary["pass"]:
+        harness.fail(f"dsa-select: {summary}")
 
 
 def run_resume(args, records: harness.Records) -> None:
@@ -620,6 +1939,7 @@ def run_spec(args, records: harness.Records) -> None:
         args.presharded,
         num_slots=Control.total_slots(2 * most + 1),
         batch_sizes=decode_batch_sizes(most),
+        **k3.decode_ops_options(),
     )
     pools = k3.Pools((10 + max([0, *large])) * pages + 1, pages, 1)
     draft = draft_class(args.dspark)(

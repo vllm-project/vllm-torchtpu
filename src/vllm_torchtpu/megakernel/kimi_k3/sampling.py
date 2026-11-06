@@ -74,6 +74,20 @@ def greedy(local_logits: jax.Array) -> jax.Array:
     return jnp.take_along_axis(ids, winner[None], axis=0)[0]
 
 
+def top2(local_logits: jax.Array) -> jax.Array:
+    """``[rows, 2]`` FP32: each row's top vocabulary id over the full
+    vocabulary and the gap between its two largest logits (a check's
+    near-tie measure)."""
+    rows, width = local_logits.shape
+    rank = jax.lax.axis_index(AXIS)
+    values, ids = jax.lax.top_k(local_logits.astype(jnp.float32), 2)
+    values = jax.lax.all_gather(values, AXIS, axis=1, tiled=True)
+    ids = jax.lax.all_gather(ids + rank * width, AXIS, axis=1, tiled=True)
+    best, order = jax.lax.top_k(values, 2)
+    first = jnp.take_along_axis(ids, order[:, :1], axis=1)[:, 0]
+    return jnp.stack((first.astype(jnp.float32), best[:, 0] - best[:, 1]), axis=1)
+
+
 def _local_top_k(logits):
     """Exact top-128 via two narrower selections, with a single top_k's tie order.
 

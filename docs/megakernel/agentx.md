@@ -2,6 +2,8 @@
 
 These commands reproduce the nine TPU v7x points of the Kimi-K3 AgentX results on [InferenceX](https://inferencex.semianalysis.com/inference/kimi-k3). Each point serves Kimi-K3 on the megakernel backend as one prefill instance and one decode instance (1P1D), each on its own TPU v7x 2x2x4 slice (4 hosts, 16 chips, 32 devices), and runs the one-hour AgentX benchmark at the point's concurrency. Points 1 to 6 decode with DSpark speculative decoding and the MLA draft `Inferact/Kimi-K3-DSpark`, with synthetic acceptance at fixed mean acceptance lengths, so throughput does not depend on the prompts. Points 7 to 9 decode without speculation. Every command runs from the image `vllm/vllm-torchtpu:nightly-20261019-k3-megakernel-c78529c`, which has vLLM, this plugin, the Rust frontend `vllm-rs`, `vllm-router` and the tpu-sync binaries.
 
+The prefill commands set `TPU_K3_MOE_REDUCE_DTYPE=bfloat16` because this image reads it and the results were measured with it. Later code has no such setting and ignores it: its prefill MoE reduce-scatter ring is FP32 only, so these commands reproduce the results on this image only.
+
 Assume every host has the same `/models` (shared storage, or a copy on each host): the `moonshotai/Kimi-K3` checkpoint in `/models/Kimi-K3` and the `Inferact/Kimi-K3-DSpark` draft in `/models/Kimi-K3-DSpark`. Each prefill host needs 384 GiB (points 1 to 4) or 512 GiB (points 5 to 9) of free DRAM for the host KV store. Each decode host needs 384 GiB of free DRAM for its own host KV store (points 1 and 2) or 512 GiB for its store server (points 3 to 9).
 
 Set these on every host:

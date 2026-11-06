@@ -16,7 +16,8 @@
 Every prompt token the prefill runs gets, in each of the draft's five layers,
 the latent ``[kv_a_layernorm(kv[:512]) | rope(kv[512:576])]`` of ``kv =
 kv_a(context_norm(context_proj(aux)))``, ``aux`` the residual streams
-entering target layers 3, 24, 48, 72 and 90 (``kernels.dspark_mla``). Each
+entering the draft's aux layers (K3: 3, 24, 48, 72, 90; K3.1: 76, 80, 84, 88,
+92; ``kernels.dspark_mla``). Each
 sequence-parallel rank projects its own window rows (replicated weights:
 ``context_proj`` gathered once from the draft's kernel shards), the ranks'
 latents are gathered into window order, and every rank writes the window
@@ -39,9 +40,14 @@ from vllm_torchtpu.megakernel.kimi_k3.program import kernel_modules
 
 logger = init_logger(__name__)
 
-# The aux streams' order in the context projection's input: the taps of
-# target layers 3, 24, 48, 72, 90.
-BLOCK_TAPS = {24: 2, 48: 4, 72: 6}  # AttnRes block snapshots (layer // 12)
+ATTN_RES_BLOCK = 12
+SNAPSHOTS = 8  # the AttnRes block snapshots the prefill keeps (layers 0, 12, .., 84)
+
+
+def is_snapshot(layer: int) -> bool:
+    """Whether the stream entering ``layer`` is a block snapshot (``blocks``
+    slot ``layer // 12``) rather than a tapped stream."""
+    return layer % ATTN_RES_BLOCK == 0 and layer // ATTN_RES_BLOCK < SNAPSHOTS
 
 
 class PrefillDraftLatents:
@@ -65,11 +71,6 @@ class PrefillDraftLatents:
         self.fc_ranks = (rank,) if fc_ranks is None else tuple(fc_ranks)
         self.ranks = self.mesh.size
         self.config = self.mla.MlaDraftConfig.from_checkpoint(Path(checkpoint))
-        if tuple(self.config.aux_layers) != (3, 24, 48, 72, 90):
-            raise NotImplementedError(
-                "the K3 prefill taps aux layers 3, 24, 48, 72, 90, not "
-                f"{self.config.aux_layers}"
-            )
         self.directory = (
             Path(presharded) / f"dspark-{Path(checkpoint).resolve().name[:8]}"
         )
@@ -173,41 +174,41 @@ class PrefillDraftLatents:
         )
         return self._ops[key]
 
+    @property
+    def tapped(self) -> tuple[int, ...]:
+        """The aux layers whose streams :meth:`latents` takes (the others are
+        block snapshots)."""
+        return tuple(layer for layer in self.config.aux_layers if not is_snapshot(layer))
+
     def _latents_op(self, window: int) -> Any:
         key = ("latents", window)
         if key in self._ops:
             return self._ops[key]
         mla, c, axis = self.mla, self.config, self.axis
         layers = c.layers
+        tapped = self.tapped
 
-        def body(
-            blocks,
-            tap3,
-            tap90,
-            context_proj,
-            kv_a,
-            kv_norm,
-            context_norm,
-            rope,
-            positions,
-            inverse,
-        ):
+        def body(blocks, *args):
             import jax
             import jax.numpy as jnp
 
+            taps, args = args[: len(tapped)], args[len(tapped) :]
+            context_proj, kv_a, kv_norm, context_norm, rope, positions, inverse = args
             rank = jax.lax.axis_index(axis)
             local = blocks.shape[2]
             own = jnp.maximum(
                 jax.lax.dynamic_slice_in_dim(positions, rank * local, local), 0
             )
-            streams = {
-                3: tap3[0],
-                90: tap90[0],
-                **{layer: blocks[0, b] for layer, b in BLOCK_TAPS.items()},
-            }
+            streams = dict(zip(tapped, (tap[0] for tap in taps), strict=True))
             features = jnp.concatenate(
-                [streams[layer] for layer in c.aux_layers], axis=-1
-            )  # [local, 35840]
+                [
+                    blocks[0, layer // ATTN_RES_BLOCK]
+                    if is_snapshot(layer)
+                    else streams[layer]
+                    for layer in c.aux_layers
+                ],
+                axis=-1,
+            )  # [local, aux layers x hidden]
             context = jnp.dot(
                 features, context_proj[0], preferred_element_type=jnp.float32
             ).astype(jnp.bfloat16)
@@ -234,7 +235,7 @@ class PrefillDraftLatents:
             f"pallas::k3_dspark_mla_prefill_latents_r{self.ranks}_w{window}",
             self.mesh,
             body,
-            (P(axis),) * 8 + (P(), P()),
+            (P(axis),) * (6 + len(tapped)) + (P(), P()),
             (P(axis),),
             export_key=repr(
                 (
@@ -250,16 +251,22 @@ class PrefillDraftLatents:
         return self._ops[key]
 
     def latents(
-        self, window: int, blocks, tap3, tap90, positions: np.ndarray, order: np.ndarray
+        self,
+        window: int,
+        blocks,
+        streams: dict[int, Any],
+        positions: np.ndarray,
+        order: np.ndarray,
     ):
         """The window's draft latents ``[1, layers, W, 576]`` (window order, every
-        rank): ``positions`` the window rows' positions in window order (-1:
-        padding), ``order`` the ranks' rows (``PrefillProgram.sp_order``)."""
+        rank): ``blocks`` the block snapshots, ``streams`` this rank's rows of
+        the stream entering each :attr:`tapped` layer (``[1, W / ranks,
+        hidden]``), ``positions`` the window rows' positions in window order
+        (-1: padding), ``order`` the ranks' rows (``PrefillProgram.sp_order``)."""
         inverse = np.argsort(order).astype(np.int32)
         (latents,) = self._latents_op(window)(
             blocks,
-            tap3,
-            tap90,
+            *(streams[layer] for layer in self.tapped),
             *(
                 self.weights[n]
                 for n in ("context_proj", "kv_a", "kv_norm", "context_norm", "rope")

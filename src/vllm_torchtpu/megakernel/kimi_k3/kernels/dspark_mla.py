@@ -11,13 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MLA DSpark draft model for Kimi K3 (``Inferact/Kimi-K3-DSpark``).
+"""MLA DSpark draft model for Kimi K3 and K3.1 (``Inferact/Kimi-K3-DSpark``,
+``Inferact/Kimi-K3.1-DSpark``).
 
 A DSpark block drafter whose attention is DeepSeek-style MLA, like the
-target's but with RoPE: 5 dense layers, 64 heads (q_lora 1536, kv_lora 512,
-nope 128, rope 64, v 128, no output gate), YaRN RoPE (factor 32), a low-rank
-Markov head, the target's embedding and LM head (the checkpoint has none of
-its own LM head; vLLM ignores its embedding too).
+target's but with RoPE: 5 dense layers, 64 (K3) or 96 (K3.1) heads (q_lora
+1536, kv_lora 512, nope 128, rope 64, v 128, no output gate), YaRN RoPE
+(factor 32), a low-rank Markov head, the target's embedding and LM head (the
+checkpoint has none of its own LM head; vLLM ignores its embedding too).
 
 Context: every token the target ran has, in each draft layer, the latent
 ``[kv_a_layernorm(kv[:512]) | rope(kv[512:576])]`` of ``kv =
@@ -30,8 +31,9 @@ request's group, whose ranks attend it with their two held shards' heads).
 
 Block: the anchor (the last verified token) and ``block - 1`` mask tokens at
 the positions after it; every block row attends every context token before
-the anchor and every block row (non-causal), and predicts the token one
-position after itself. Drafts are sampled left to right with the Markov bias
+the anchor and every block row (K3: non-causal) or the block rows up to
+itself (K3.1: ``dflash_config.causal``), and predicts the token one position
+after itself. Drafts are sampled left to right with the Markov bias
 ``markov_w2 @ markov_w1[previous token]``.
 """
 
@@ -74,6 +76,17 @@ class MlaDraftConfig:
     rope_beta_slow: float = 1.0
     rope_mscale: float = 1.0
     rope_mscale_all_dim: float = 1.0
+    # ``rope_parameters.attn_factor``: scales cos/sin with the YaRN mscale
+    # (K3.1: 1 / mscale, so cos/sin are unscaled), as vLLM's and SGLang's
+    # deepseek_yarn RoPE apply it.
+    rope_attn_factor: float = 1.0
+    # Block rows attend the block rows up to themselves (``dflash_config.
+    # causal``), else every block row.
+    causal: bool = False
+
+    @property
+    def heads_per_rank(self) -> int:
+        return self.heads // RANKS
 
     @property
     def qk_head(self) -> int:
@@ -109,6 +122,13 @@ class MlaDraftConfig:
             raise ValueError(f"unsupported draft RoPE {rope}")
         if raw.get("draft_vocab_size", raw["vocab_size"]) != raw["vocab_size"]:
             raise ValueError("the draft vocabulary must be the target's")
+        if not raw.get("rope_interleave", True):
+            raise ValueError("the MLA DSpark draft rotates interleaved pairs (rope_interleave)")
+        if any(kind != "full_attention" for kind in raw.get("layer_types") or ()):
+            raise ValueError(f"the MLA DSpark draft has full attention layers only: {raw['layer_types']}")
+        causal = raw.get("is_causal")
+        if causal is None:
+            causal = (raw.get("dflash_config") or {}).get("causal", False)
         return cls(
             hidden=raw["hidden_size"],
             layers=raw["num_hidden_layers"],
@@ -132,6 +152,8 @@ class MlaDraftConfig:
             rope_beta_slow=float(rope.get("beta_slow", 1)),
             rope_mscale=float(rope.get("mscale", 1)),
             rope_mscale_all_dim=float(rope.get("mscale_all_dim", 0)),
+            rope_attn_factor=float(rope.get("attn_factor", 1.0)),
+            causal=bool(causal),
         )
 
 
@@ -216,7 +238,8 @@ def rope_inv_freq(c: MlaDraftConfig) -> np.ndarray:
 def rope_mscale(c: MlaDraftConfig) -> float:
     def get(scale, mscale):
         return 1.0 if scale <= 1 else 0.1 * mscale * math.log(scale) + 1.0
-    return float(get(c.rope_factor, c.rope_mscale) / get(c.rope_factor, c.rope_mscale_all_dim))
+    return float(get(c.rope_factor, c.rope_mscale) / get(c.rope_factor, c.rope_mscale_all_dim)
+                 * c.rope_attn_factor)
 
 
 def apply_rope(x, cos, sin):
@@ -238,11 +261,10 @@ def rms_norm(x, weight, eps):
 
 
 # --------------------------------------------------------------------------
-# Kernel layout (TP32: two heads per rank)
+# Kernel layout (TP32: ``heads / 32`` heads per rank, two for K3, three for K3.1)
 
 RANKS = 32
 ROWS = 8  # block rows per request in the kernel (block <= 8; the rest are padding)
-HEADS_PER_RANK = 2
 LANES = 640  # a latent row: c_kv 512 | k_pe 64 | zero 64 (the pools' layout)
 QKV_A = 1536 + LANES  # fused q_a | kv_a (padded) columns
 MLP_PADDED = 512  # 448 MLP channels per rank padded to whole lane tiles
@@ -297,12 +319,13 @@ def rope_rotation(c: MlaDraftConfig) -> np.ndarray:
 def kernel_weight_shards(c: MlaDraftConfig, weights: dict[str, Any], *, ranks: int = RANKS) -> dict[str, np.ndarray]:
     """Per-rank ``[ranks, ...]`` arrays (replicated ones as broadcast views)
     in the kernel's layout from checkpoint-named arrays. Rank ``r`` holds heads
-    ``2r, 2r + 1``."""
+    ``h r .. h r + h - 1`` (``h`` heads per rank)."""
     import ml_dtypes
 
     bf16 = ml_dtypes.bfloat16
-    if c.heads != HEADS_PER_RANK * ranks or c.intermediate % ranks or c.vocab % ranks:
-        raise ValueError("the MLA draft kernel needs 64 heads and dims dividing 32 ranks")
+    if c.heads % ranks or c.intermediate % ranks or c.vocab % ranks:
+        raise ValueError("the MLA draft kernel needs heads and dims dividing 32 ranks")
+    per = c.heads // ranks
     w = {name: np.asarray(value) for name, value in weights.items()}
     mlp = c.intermediate // ranks
     vocab = c.vocab // ranks
@@ -333,25 +356,25 @@ def kernel_weight_shards(c: MlaDraftConfig, weights: dict[str, Any], *, ranks: i
     for l in range(L):
         kv_norm[l, 0, :c.kv_lora] = layer("self_attn.kv_a_layernorm.weight", l)
     shards["kv_norm"] = replicated(kv_norm.astype(bf16))
-    q_width = HEADS_PER_RANK * c.qk_head
+    q_width = per * c.qk_head
 
     def q_b(l, r):
-        """This rank's heads' q_b columns: nope 0 | nope 1 | rope 0, rope 1
-        each padded to 128 lanes (every slice starts on a lane tile)."""
-        value = layer("self_attn.q_b_proj.weight", l)[r * q_width:(r + 1) * q_width].T  # [1536, 2 x 192]
-        heads = value.reshape(c.q_lora, HEADS_PER_RANK, c.qk_head)
+        """This rank's heads' q_b columns: every head's nope, then every
+        head's rope padded to 128 lanes (every slice starts on a lane tile)."""
+        value = layer("self_attn.q_b_proj.weight", l)[r * q_width:(r + 1) * q_width].T  # [1536, per x 192]
+        heads = value.reshape(c.q_lora, per, c.qk_head)
         rope = np.pad(heads[:, :, c.nope:], ((0, 0), (0, 0), (0, 128 - c.rope)))
         return np.concatenate((heads[:, :, :c.nope].reshape(c.q_lora, -1), rope.reshape(c.q_lora, -1)), axis=1)
 
-    shards["q_b"] = per_rank(q_b).astype(bf16)  # [1536, 512]
+    shards["q_b"] = per_rank(q_b).astype(bf16)  # [1536, per x 256]
 
     def kv_b(l, r):
         return layer("self_attn.kv_b_proj.weight", l).reshape(c.heads, c.nope + c.v_head, c.kv_lora)[
-            r * HEADS_PER_RANK:(r + 1) * HEADS_PER_RANK]
+            r * per:(r + 1) * per]
 
-    shards["w_uk"] = per_rank(lambda l, r: kv_b(l, r)[:, :c.nope, :]).astype(bf16)  # [2, 128, 512]
-    shards["w_uv"] = per_rank(lambda l, r: np.transpose(kv_b(l, r)[:, c.nope:, :], (0, 2, 1))).astype(bf16)  # [2, 512, 128]
-    o_width = HEADS_PER_RANK * c.v_head
+    shards["w_uk"] = per_rank(lambda l, r: kv_b(l, r)[:, :c.nope, :]).astype(bf16)  # [per, 128, 512]
+    shards["w_uv"] = per_rank(lambda l, r: np.transpose(kv_b(l, r)[:, c.nope:, :], (0, 2, 1))).astype(bf16)  # [per, 512, 128]
+    o_width = per * c.v_head
     shards["o"] = per_rank(
         lambda l, r: permute_chunks(layer("self_attn.o_proj.weight", l)[:, r * o_width:(r + 1) * o_width].T, r)
     ).astype(bf16)
@@ -376,7 +399,7 @@ def kernel_weight_shards(c: MlaDraftConfig, weights: dict[str, Any], *, ranks: i
         fc[(r % 8) * CHUNK:(r % 8 + 1) * CHUNK, (r // 8) * FC_IN:(r // 8 + 1) * FC_IN].T for r in range(ranks)
     ]).astype(bf16)
     w2 = w["markov_head.markov_w2.weight"].reshape(ranks, vocab, c.markov_rank)
-    shards["w2t"] = np.ascontiguousarray(np.transpose(w2, (0, 2, 1))).astype(bf16)  # [ranks, 256, 5120]
+    shards["w2t"] = np.ascontiguousarray(np.transpose(w2, (0, 2, 1))).astype(bf16)  # [ranks, markov rank, 5120]
     shards["w1"] = replicated(w["markov_head.markov_w1.weight"].astype(bf16))
     shards["rot"] = replicated(rope_rotation(c).astype(bf16))
     return shards

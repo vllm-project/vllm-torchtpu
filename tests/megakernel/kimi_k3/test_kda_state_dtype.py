@@ -39,6 +39,7 @@ def test_engine_config_passes_state_dtype_to_decoder(monkeypatch, setting, expec
     monkeypatch.setattr(backend, "role", lambda _: "decode")
     monkeypatch.setattr(backend, "attention_dp", lambda _: 2)
     monkeypatch.setattr(backend, "synthetic_acceptance_lengths", lambda _: None)
+    monkeypatch.setattr(backend, "synthetic_indexer", lambda _: None)
     config = MegakernelEngineConfig.from_vllm_config(
         SimpleNamespace(
             parallel_config=SimpleNamespace(

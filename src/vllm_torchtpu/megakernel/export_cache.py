@@ -22,6 +22,7 @@ and later processes register the module straight from disk.
 """
 
 import contextlib
+import datetime
 import hashlib
 import os
 import pathlib
@@ -200,6 +201,23 @@ class _ExportCache:
         )
 
 
+_HOST_GROUP: Any = None
+
+
+def _host_group() -> Any:
+    """A CPU (gloo) group over every worker for the export's object
+    gathers: a worker still loading weights or compiling keeps the others
+    waiting on the host, not inside a device collective, whose hardware
+    timeout halts the chip. Made on first use, which every worker reaches
+    in the same order (the gathers are collective)."""
+    global _HOST_GROUP
+    if _HOST_GROUP is None:
+        _HOST_GROUP = torch.distributed.new_group(
+            backend="gloo", timeout=datetime.timedelta(hours=1)
+        )
+    return _HOST_GROUP
+
+
 def prepare_distributed(calls: Sequence[Any]) -> None:
     """Export rank-invariant programs on different workers.
 
@@ -237,7 +255,7 @@ def prepare_distributed(calls: Sequence[Any]) -> None:
         else None
     )
     gathered: list[Any] = [None] * world
-    torch.distributed.all_gather_object(gathered, signatures)
+    torch.distributed.all_gather_object(gathered, signatures, group=_host_group())
     if any(signature is None for signature in gathered):
         return
     if any(signature != signatures for signature in gathered):
@@ -258,7 +276,9 @@ def prepare_distributed(calls: Sequence[Any]) -> None:
     except Exception as exc:
         failure = exc
     torch.distributed.all_gather_object(
-        gathered, None if failure is None else f"rank {rank}: {failure!r}"
+        gathered,
+        None if failure is None else f"rank {rank}: {failure!r}",
+        group=_host_group(),
     )
     if any(error is not None for error in gathered):
         raise RuntimeError(f"distributed export failed: {gathered}") from failure
