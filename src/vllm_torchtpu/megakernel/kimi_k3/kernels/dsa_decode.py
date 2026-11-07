@@ -554,6 +554,7 @@ class IndexScratch:
     select: Any = None
     field_inbox: Any = None
     field_semaphores: Any = None
+    gather: Any = None  # dsa_gather.GatherScratch: the gathered fold's lists
 
 
 class IndexScorer:
@@ -899,6 +900,12 @@ class IndexScorer:
             if after_score is not None:
                 after_score()
             pl.when(self.runs)(lambda selection=selection: selection.run(self.s.scores))
+            if self.s.gather is not None:
+                from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+                with self.scope("index_gather_lists"):
+                    pl.when(self.runs)(lambda selection=selection, g=g: dsa_gather.compact(
+                        selection, self.s.gather, g * self.select_rows, self.sequence_rows))
 
     def _by_pass(self, row, pick):
         """``pick(selection, pass row)`` for ``row`` (traced): of its pass's

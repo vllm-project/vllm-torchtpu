@@ -746,6 +746,13 @@ class TopkSelect:
         chunks = [_group_sum(x, self.parts) for x in chunks]
         return chunks[0] if len(chunks) == 1 else jnp.concatenate(chunks, axis=1)
 
+    def plane_bits(self, s, block):
+        """Int32 ``[8, 128]`` 0/1: plane ``s``'s selection of the virtual rows
+        ``block`` (``s`` below the block's plane bound, traced)."""
+        if self.word_mode:
+            return jax.lax.shift_right_logical(self.s.words[s // 32, block, :], s % 32) & 1
+        return jax.lax.shift_right_logical(self.s.mask[s // 4, block, :], 8 * (s % 4)) & 255
+
     def _block_planes(self, b):
         """8-row block ``b``'s largest plane bound (traced ``b``)."""
         return self.s.smem[BLOCK_PLANES + b]

@@ -1,0 +1,176 @@
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Kimi-K3.1's gathered-fold lists (dsa_gather) in interpret mode."""
+
+import numpy as np
+import pytest
+
+
+class _Selection:
+    """The attributes dsa_gather.compact reads of a TopkSelect."""
+
+    def __init__(self, mask_ref, bounds_ref, vrows, words):
+        self.mask_ref, self.bounds_ref, self.vrows, self.words = (
+            mask_ref,
+            bounds_ref,
+            vrows,
+            words,
+        )
+        self.parts, self.blocks = 1, vrows // 8
+
+    def plane_bits(self, s, block):
+        import jax
+
+        if self.words:
+            return (
+                jax.lax.shift_right_logical(self.mask_ref[s // 32, block, :], s % 32)
+                & 1
+            )
+        return (
+            jax.lax.shift_right_logical(self.mask_ref[s // 4, block, :], 8 * (s % 4))
+            & 255
+        )
+
+    def _block_planes(self, b):
+        return self.bounds_ref[b]
+
+
+def _reference(mask, bounds, capacity, sequence_rows=1):
+    """Per virtual row: (codes, bits, count) of the distinct sublane rows its
+    sequence (``sequence_rows`` aligned rows) selects, with its own tokens."""
+    vrows = mask.shape[0]
+    codes = np.zeros((vrows, capacity), np.int64)
+    bits = np.zeros((vrows, capacity), np.int64)
+    counts = np.zeros(vrows, np.int64)
+    for v in range(vrows):
+        first = v // sequence_rows * sequence_rows
+        union = mask[first : first + sequence_rows, : 128 * bounds[v // 8]].any(axis=0)
+        rows = np.unique(np.flatnonzero(union) // 4)
+        tokens = np.flatnonzero(mask[v, : 128 * bounds[v // 8]])
+        word = np.zeros(len(rows), np.int64)
+        np.bitwise_or.at(word, np.searchsorted(rows, tokens // 4), 1 << (tokens % 4))
+        counts[v] = len(rows)
+        n = min(len(rows), capacity)
+        codes[v, :n] = ((rows[:n] // 128) << 7) | (rows[:n] % 128)
+        bits[v, :n] = word[:n]
+    return codes, bits, counts
+
+
+@pytest.mark.parametrize("words,sequence_rows", [(False, 1), (True, 1), (False, 4)])
+def test_compact_lists_each_rows_selected_sublane_rows(words, sequence_rows):
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+    vrows, planes, capacity = 16, 96, dsa_gather.capacity(sequence_rows)
+    rng = np.random.default_rng(0)
+    mask = np.zeros((vrows, planes * 128), np.uint8)
+    for v in range(vrows):
+        count = [0, 1, 40, 300, 128, 900, 5, 2048][
+            v % 8
+        ]  # 900 and 2048: past the capacity
+        mask[
+            v,
+            rng.choice(
+                planes * 128 if v % 3 else 4000, min(count, 4000), replace=False
+            ),
+        ] = 1
+    bounds = np.array(
+        [planes, 45], np.int32
+    )  # block 1 marks only its first 45 planes (not whole trips)
+    mask[8:, 128 * bounds[1] :] = 0
+    if words:
+        bits = mask.reshape(vrows, planes // 32, 32, 128).astype(np.uint32)
+        packed = (bits << np.arange(32, dtype=np.uint32)[None, None, :, None]).sum(
+            axis=2, dtype=np.uint32
+        )
+        packed = packed.transpose(1, 0, 2).view(np.int32)
+    else:
+        planes_major = mask.reshape(vrows, planes // 4, 4, 128).astype(np.uint32)
+        packed = (
+            planes_major << (8 * np.arange(4, dtype=np.uint32))[None, None, :, None]
+        ).sum(axis=2, dtype=np.uint32)
+        packed = packed.transpose(1, 0, 2).view(np.int32)
+
+    def kernel(bounds_ref, mask_ref, words_out, counts_out, smem_out, *scratch):
+        lists = dsa_gather.GatherScratch.of(scratch)
+        dsa_gather.compact(
+            _Selection(mask_ref, bounds_ref, vrows, words), lists, 0, sequence_rows
+        )
+        words_out[...] = lists.codes[...]
+        counts_out[...] = lists.counts[...]
+        for v in range(vrows):
+            smem_out[v] = lists.smem_counts[v, 0] * 65536 + (
+                lists.smem_codes[v, 1] & 0xFFFF
+            )
+
+    vmem, smem = (
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+    )
+    words, counts, check = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((vrows, capacity), jnp.int32),
+            jax.ShapeDtypeStruct((vrows, 128), jnp.int32),
+            jax.ShapeDtypeStruct((vrows,), jnp.int32),
+        ),
+        in_specs=[smem, vmem],
+        out_specs=(vmem, vmem, smem),
+        scratch_shapes=dsa_gather.scoped_scratch(vrows, sequence_rows),
+        interpret=pltpu.InterpretParams(),
+    )(jnp.asarray(bounds), jnp.asarray(packed))
+    want_codes, want_bits, want_counts = _reference(
+        mask, bounds, capacity, sequence_rows
+    )
+    words = np.asarray(words)
+    codes, bits = words & (2**dsa_gather.CODE_BITS - 1), words >> dsa_gather.CODE_BITS
+    np.testing.assert_array_equal(np.asarray(counts)[:, 0], want_counts)
+    held = np.minimum(want_counts, capacity)
+    for v in range(vrows):
+        np.testing.assert_array_equal(
+            np.asarray(codes)[v, : held[v]], want_codes[v, : held[v]], err_msg=str(v)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(bits)[v, : held[v]], want_bits[v, : held[v]], err_msg=str(v)
+        )
+        assert not np.asarray(bits)[v, held[v] :].any()
+    np.testing.assert_array_equal(
+        np.asarray(check), want_counts * 65536 + want_codes[:, 1]
+    )
+
+
+def test_token_lanes_spread_each_rows_bits():
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+    bits = np.random.default_rng(1).integers(0, 16, (1, 128)).astype(np.int32)
+
+    def kernel(bits_ref, lanes_out):
+        lanes_out[...] = dsa_gather.token_lanes(bits_ref[...])
+
+    lanes = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((1, 512), jnp.int32),
+        interpret=pltpu.InterpretParams(),
+    )(jnp.asarray(bits))
+    want = (bits[0][:, None] >> np.arange(4)[None, :]) & 1
+    np.testing.assert_array_equal(np.asarray(lanes)[0], want.reshape(-1))

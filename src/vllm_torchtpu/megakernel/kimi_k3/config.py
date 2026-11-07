@@ -173,6 +173,18 @@ class KernelConfig:
     # 4 count the digits in packed 8-bit counters (four a lane), that many key
     # planes a loop trip (as dsa_select_count_unroll at 2 or 4).
     dsa_select_packed_unroll: int = 4
+    # Kimi-K3.1's gathered sparse fold (kernels/dsa_gather.py): a sparse row of at
+    # least dsa_gather_min_pages local pages whose selection lists at most
+    # dsa_gather_capacity sublane rows folds only those rows; other rows fold
+    # their pages masked. Attention DP plain decode of eight group rows and up,
+    # FP8. Another fold partition: not bit-identical to the masked fold.
+    dsa_gather: bool = True
+    dsa_gather_min_pages: int = 8
+    dsa_gather_capacity: int = 256
+    # Also verify sequences (four rows, cached FP8 verify): one list a sequence,
+    # the union of its rows' selections, of at most dsa_gather_verify_capacity rows.
+    dsa_gather_verify: bool = True
+    dsa_gather_verify_capacity: int = 512
     # Kimi-K3.1's indexer at calls of eight rows, at these compile sizes (requests:
     # rows / rows per sequence; B1x8, B2x4 at DCP32, B4x4 at attention DP2): the index fields on
     # their own all-gather (as chunked calls), not on the query packets, so the score
@@ -278,7 +290,11 @@ def _coerce(config: KernelConfig, name: str, value: Any) -> Any:
         return tuple(sorted((k, tuple(v)) for k, v in json.loads(value).items()))
     if isinstance(current, tuple):
         items = tuple(filter(None, value.split(",")))
-        return tuple(int(item) for item in items) if current and isinstance(current[0], int) else items
+        return (
+            tuple(int(item) for item in items)
+            if current and isinstance(current[0], int)
+            else items
+        )
     return value
 
 

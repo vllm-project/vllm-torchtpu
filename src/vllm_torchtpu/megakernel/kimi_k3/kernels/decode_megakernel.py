@@ -35,6 +35,7 @@ from vllm_torchtpu.megakernel.kimi_k3.config import active as _config
 from vllm_torchtpu.megakernel.kimi_k3.kernels import (
     dsa_cache,
     dsa_decode,
+    dsa_gather,
     dsa_select,
     mla_dcp,
 )
@@ -5062,6 +5063,7 @@ def mla_dcp_shards(
         raise ValueError("K3.1's verify rows attend cached FP8 sequences only")
     # Kimi-K3.1's verify rows each attend their own selection, earlier verify tokens included (as at DP1).
     dcp_attention = mla_dcp.DcpAttention(*dcp, position_ref, rows, skip=dcp_skip, heads=3 * shards,
+                                         gather=index is not None and index.gather is not None,
                                          sequence_rows=sequence_rows,
                                          cache_verify_rows=index is not None and sequence_rows > 1)
     dcp_attention.prime()
@@ -6564,6 +6566,7 @@ def _mla_scoped_scratch(
     dcp_page_tokens=256,
     index_scores: bool = False,
     index_debug: bool = False,
+    index_gather: bool = False,
 ):
     """Transient MLA resources allocated once around each layer invocation
     (placeholders for the workspace's cache fields, ``mla_dcp.scoped_scratch``
@@ -6597,6 +6600,7 @@ def _mla_scoped_scratch(
         *(dsa_decode.scoped_scratch(batch_size, index_debug, dsa_decode.semaphore_ring(batch_size, sequence_rows))
           if index_scores else ()),
         *(dsa_select.scoped_scratch() if index_scores else ()),
+        *(dsa_gather.scoped_scratch(batch_size, sequence_rows) if index_gather else ()),
         # The two-stage combine's buffers, last.
         *mla_dcp.host_combine_scratch(batch_size, dcp_heads, index_keys=index_scores, cache_dtype=dcp_dtype,
                                       sequence_rows=sequence_rows),
@@ -6973,6 +6977,11 @@ def stack(
     # projection (see mla). m_qb's index-query head (columns 768:896) stays out
     # of the pool too, and m_knorm widens by the key LayerNorm and weights_proj row.
     index_keys = local_weights["m_ka"].shape[-1] == 640 + 128
+    # Kimi-K3.1's gathered fold (KernelConfig.dsa_gather): FP8 attention DP of 8 group rows and up, plain
+    # or (dsa_gather_verify) four-row verify sequences.
+    index_gather = bool(index_keys and _config().dsa_gather and attention_dp > 1
+                        and (sequence_rows == 1 or (sequence_rows == 4 and _config().dsa_gather_verify))
+                        and states[2].dtype == jnp.float8_e4m3fn and group_rows >= 8)
     # Kimi-K3.1's B32x4 at attention DP2: the BF16 query wire leaves 0.64 MiB too little VMEM.
     # The routed send side shares the attention projection's staging: every peer's staging
     # writes of a layer land before this rank's routed send starts, and a peer's next ones
@@ -7051,6 +7060,7 @@ def stack(
         dcp_heads=3 * attention_dp,
         index_scores=index_keys,
         index_debug=index_debug,
+        index_gather=index_gather,
     )
     moe_scoped_scratch = _moe_scoped_scratch(
         local_weights,
@@ -7289,6 +7299,10 @@ def stack(
             if index_debug:
                 debug = (dict(zip(dsa_decode.DEBUG_OUTPUTS, debug_refs, strict=True)),
                          {name: view(name, base) for name in dsa_decode.DEBUG_VIEWS})
+            gather = None
+            if index_gather:
+                count = len(dsa_gather.SCOPED_NAMES)
+                scoped, gather = scoped[:-count], dsa_gather.GatherScratch.of(scoped[-count:])
             scoped, select_smem = scoped[:-len(dsa_select.SCOPED_NAMES)], scoped[-len(dsa_select.SCOPED_NAMES):]
             order = (select_wires[select_names.index("dsa select order")]
                      if "dsa select order" in select_names else None)
@@ -7308,7 +7322,7 @@ def stack(
                 view("queries", base), view("weights", base),
                 view("fields", base, jnp.int32 if uint8_packets else None), view("scores", base), *scoped,
                 debug=debug, new_scores=view("new_scores", base), select=select, field_inbox=field_inbox,
-                field_semaphores=field_semaphores)
+                field_semaphores=field_semaphores, gather=gather)
 
         def expert_views(base=0):
             if alias_expert_scales:
@@ -8663,7 +8677,8 @@ def stack(
                         workspace, host_combine = workspace[:-host_combine_count], workspace[-host_combine_count:]
                     dsa_scoped = ()
                     if index_keys:
-                        dsa_count = len(dsa_decode.SCOPED_NAMES) + len(dsa_select.SCOPED_NAMES)
+                        dsa_count = (len(dsa_decode.SCOPED_NAMES) + len(dsa_select.SCOPED_NAMES)
+                                     + (len(dsa_gather.SCOPED_NAMES) if index_gather else 0))
                         workspace, dsa_scoped = workspace[:-dsa_count], workspace[-dsa_count:]
                     count = len(mla_dcp.SCOPED_NAMES)
                     workspace, dcp_scoped = workspace[:-count], workspace[-count:]
@@ -9787,6 +9802,7 @@ def stack(
                         "softmax maximum", "softmax denominator", "accumulator",
                         *mla_dcp.SCOPED_NAMES,
                         *(dsa_decode.SCOPED_NAMES + dsa_select.SCOPED_NAMES if index_keys else ()),
+                        *(dsa_gather.SCOPED_NAMES if index_gather else ()),
                         *(mla_dcp.HOST_COMBINE_NAMES if host_combine_count else ()),
                     ),
                     mla_scoped_scratch,
