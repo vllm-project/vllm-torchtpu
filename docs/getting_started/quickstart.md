@@ -76,20 +76,20 @@ for output in outputs:
     print(f"Generated: {output.outputs[0].text!r}\n")
 ```
 
-Or run the repository's CLI example script directly:
+Or use the offline inference CLI included in the repository:
 
 ```bash
-python examples/offline_inference.py \
+python tools/offline_inference.py \
   --model meta-llama/Llama-3.2-1B-Instruct \
   --tensor-parallel-size 1 \
   --max-model-len 1024
 ```
 
 <details markdown="1">
-<summary>Full Source: <code>examples/offline_inference.py</code></summary>
+<summary>Full Source: <code>tools/offline_inference.py</code></summary>
 
 ```python
----8<--- "examples/offline_inference.py"
+---8<--- "tools/offline_inference.py"
 ```
 
 </details>

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for the chat-template default in examples/offline_inference.py."""
+"""Unit tests for the chat-template default in tools/offline_inference.py."""
 
 import importlib.util
 from pathlib import Path
@@ -22,7 +22,7 @@ import pytest
 
 
 def _load_offline_inference():
-    path = Path(__file__).resolve().parents[2] / "examples" / "offline_inference.py"
+    path = Path(__file__).resolve().parents[2] / "tools" / "offline_inference.py"
     spec = importlib.util.spec_from_file_location("offline_inference", path)
     assert spec is not None
     module = importlib.util.module_from_spec(spec)
