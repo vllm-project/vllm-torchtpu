@@ -824,7 +824,12 @@ class DcpAttention:
         def visible(first_page, tokens):
             offset = jax.lax.broadcasted_iota(jnp.int32, (1, tokens), 1)
             global_page = (local_step * self.span + first_page + offset // self.page_tokens) * self.group + self.owner
-            return global_page * self.page_tokens + offset % self.page_tokens < limit
+            seen = global_page * self.page_tokens + offset % self.page_tokens < limit
+            if self.index is None:
+                return seen
+            # Kimi-K3.1: a sparse row folds only its selected tokens, as _step_pages masks a whole step.
+            chosen = self.index.lanes(row, (local_step * self.span + first_page) * self.page_tokens, tokens)
+            return seen & ((chosen != 0) | jnp.logical_not(self._sparse(row)))
 
         @pl.when(pages >= part_pages)
         def whole():
