@@ -44,7 +44,7 @@ with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
     tpu_generations: Any = importlib.import_module("tpu_generations")
 
 _INTEGRATION_SCRIPT_RE = re.compile(
-    r"(?:scripts/vllm/integration|examples/disagg)/[\w.\-]+"
+    r"(?:scripts/vllm/integration|tools/disagg)/[\w.\-]+"
 )
 _MANIFEST_RE = re.compile(r"--manifest\s+(\S+)")
 _UNIT_TEST_PATTERN = "tests/**/{test_*,*_test}.py"
@@ -305,7 +305,7 @@ class SelectPrTestsTest(unittest.TestCase):
             # Deleted, but another test still runs it by filename.
             "tests/foo/test_gone.py",
             "tests/conftest.py",
-            "examples/disagg/launch.sh",
+            "tools/disagg/launch.sh",
             ".buildkite/ci_paths.yaml",
             ".buildkite/scripts/select_pr_tests.py",
             "mkdocs.yml.bak",
@@ -739,15 +739,16 @@ class SelectPrTestsTest(unittest.TestCase):
         # steps, so no other selectable step (integration) may run one: not in
         # its commands or test plugin settings, the manifests they submit, or
         # the scripts they call.
-        # Scripts are followed by full path (scripts/vllm/integration/...,
-        # examples/...) and by name, as helpers in the same directory are
-        # called (${script_dir}/<name>, $HERE/<name>). A test file is caught
-        # by path (tests/...) or by module (import tests.foo).
+        # Follow scripts by full path and by name, since helpers in the same
+        # directory are called via ${script_dir}/<name> or $HERE/<name>.
+        # Detect test files by path (tests/...) or module (import tests.foo).
         config = sp.load_config(_REPO_ROOT)
         tests_ref = re.compile(
             r"(?<![\w.-])tests(?:/|\.[A-Za-z_])|\bfrom\s+tests\s+import\b"
         )
-        script_ref = re.compile(r"(?:scripts/vllm/integration|examples)/[\w./\-]*\w")
+        script_ref = re.compile(
+            r"(?:scripts/vllm/integration|tools|examples)/[\w./\-]*\w"
+        )
 
         def code(text: str) -> str:
             return re.sub(r"(^|\s)#.*", "", text, flags=re.M)
