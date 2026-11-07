@@ -214,14 +214,20 @@ SELECT_FORMS: dict[int, SelectForm] = {
     48: SelectForm(4, "flat", "cumulative", "after"),
     64: SelectForm(4, "flat", "cumulative", "after"),
 }
+# 16-rank DCP groups (attention DP2): 4-bit digits at four and eight rows. DCP32 keeps SELECT_FORMS'.
+DCP16_FORMS: dict[int, SelectForm] = {
+    4: SelectForm(4, "flat", "packed", "before"),
+    8: SelectForm(4, "flat", "packed", "after"),
+}
 
 
 def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: int = 1) -> SelectForm:
     """The form of a call of ``rows`` rows of at most ``local_tokens`` local
     tokens of sequences of ``sequence_rows``, one of ``passes`` back-to-back calls a layer:
-    ``SELECT_FORMS[rows]``, or with ``KernelConfig.dsa_select_pack16`` at eight
-    rows (one virtual row a row) the flat exchange of 16-bit counts while the
-    local tokens, and so every member's count, stay below 2^16; with
+    ``SELECT_FORMS[rows]`` (``DCP16_FORMS[rows]`` in 16-rank DCP groups), or
+    with ``KernelConfig.dsa_select_pack16`` at eight rows (one virtual row a
+    row) the flat exchange of 16-bit counts while the local tokens, and so
+    every member's count, stay below 2^16; with
     ``KernelConfig.dsa_select_stop`` the stop once every row is decided
     (``even`` when passes follow each other with no exchange between them);
     ``KernelConfig.dsa_select_packed_unroll`` packed counts at 16 and 32 rows,
@@ -230,6 +236,8 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     round's window and the exchange through the chip's other rank."""
     stop = "off" if not STOP else "any" if passes == 1 else "even"
     window = stop == "any" and mla_dcp.one_sequence_of_eight(rows, sequence_rows)
+    if mla_dcp.GROUP == 16 and rows in DCP16_FORMS:
+        return dataclasses.replace(DCP16_FORMS[rows], stop=stop, unroll=COUNT_UNROLL)
     if PACK16 and rows == 8 and local_tokens < 2**16:
         return SelectForm(8, "chip" if window else "flat", "packed", "after", "pack16", stop, COUNT_UNROLL,
                           window=window, compact=COMPACT_SLOTS if window else 0)

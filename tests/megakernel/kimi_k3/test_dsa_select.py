@@ -207,6 +207,29 @@ def test_select_on_8_interpreted_ranks_is_the_reference(races):
     _select_on_ranks(8, SELECT_POINTS, races=races)
 
 
+@pytest.mark.parametrize("stop", ["off", "any"])
+def test_dcp16_forms_on_8_interpreted_ranks_are_the_reference(stop):
+    """The 4-bit forms of 16-rank DCP groups at four and eight rows."""
+    import dataclasses
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
+
+    for rows, form in dsa_select.DCP16_FORMS.items():
+        points = [point for point in SELECT_POINTS + STOP_POINTS if point[0] == rows]
+        _select_on_ranks(8, points, form=dataclasses.replace(form, stop=stop))
+
+
+def test_dcp16_groups_take_their_forms(monkeypatch):
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select, mla_dcp
+
+    monkeypatch.setattr(mla_dcp, "GROUP", 16)
+    for rows in (4, 8):
+        assert dsa_select.select_form(rows, 4096) == dsa_select.DCP16_FORMS[rows]
+    assert dsa_select.select_form(16, 4096) == dsa_select.SELECT_FORMS[16]
+    monkeypatch.setattr(mla_dcp, "GROUP", 32)
+    assert dsa_select.select_form(4, 4096) == dsa_select.SELECT_FORMS[4]
+
+
 WORD_POINTS = [
     # rows, page tokens, positions (cycled), scores: one virtual row a row
     (8, 512, [12287, 100, 4000, 2049, 7000, 12000, 3000, 2048], "normal"),
