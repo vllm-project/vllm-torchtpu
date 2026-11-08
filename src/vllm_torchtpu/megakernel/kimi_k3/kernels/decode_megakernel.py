@@ -837,6 +837,7 @@ def _run_routed_expert_stream(
     progress=None,
     expert_order_once=False,
     one_sequence=False,
+    plan_sixteen_rows=False,
 ):
     """Execute the next route shared by any ready batch rows.
 
@@ -1067,7 +1068,9 @@ def _run_routed_expert_stream(
             for word in range(-(-batch_size // 32))
         ]
 
-    reuse_row_plan = stage_blocks and batch_size in (32, 64, 96, 128)
+    # B16's row plan is opt-in (``plan_sixteen_rows``): Kimi-K3's B16 program
+    # takes more instruction-overlay waits with it.
+    reuse_row_plan = stage_blocks and (batch_size in (32, 64, 96, 128) or batch_size == 16 and plan_sixteen_rows)
 
     def compact_row_positions(active_rows):
         # Counts and row indices are < 128, hence exact in FP32. This avoids
@@ -1094,59 +1097,14 @@ def _run_routed_expert_stream(
         return indices, jnp.any(selected, axis=1)
 
     def stage_planned_rows(row_plan, destination):
+        # A one-hot product selects the planned rows (exact: one BF16 term per
+        # entry, zero rows past the plan) without a scalar read and a gather
+        # per row.
         indices, valid = row_plan
-        if batch_size in (64, 96, 128):
-            # A one-hot product selects the planned rows (exact: one BF16
-            # term per entry, zero rows past the plan) without a scalar
-            # read and a gather per row.
-            one_hot = (
-                (indices[:, None] == jnp.arange(batch_size)[None, :]) & valid[:, None]
-            ).astype(jnp.bfloat16)
-            destination[...] = _dot(one_hot, source[:, :expert_input_size])
-            return
-        destination[...] = jnp.zeros(destination.shape, destination.dtype)
-
-        if batch_size == 32:
-            @pl.loop(0, batch_size // 16)
-            def stage_block(block):
-                in_block = valid & (indices // 16 == block)
-
-                @pl.when(jnp.any(in_block))
-                def copy_block():
-                    rows = source[
-                        pl.ds(pl.multiple_of(block * 16, 16), 16), :expert_input_size
-                    ]
-                    gather_indices = jnp.broadcast_to(
-                        (indices % 16).astype(jnp.int16)[:, None],
-                        (compact_capacity, expert_input_size),
-                    )
-                    selected_rows = jnp.take_along_axis(
-                        rows, gather_indices, axis=0, mode="promise_in_bounds",
-                        wrap_negative_indices=False,
-                    ).astype(jnp.float32)
-                    destination[...] = jnp.where(
-                        in_block[:, None], selected_rows, destination[...]
-                    )
-            return
-
-        # Each gather stays inside one native 16-row BF16 tile. Matching
-        # int16 indices avoid unsupported mixed-width Mosaic gathers; wrapping
-        # negative indices would widen them to int32.
-        @pl.loop(0, jnp.sum(valid.astype(jnp.float32)).astype(jnp.int32))
-        def copy_row(position):
-            index = jnp.sum(
-                jnp.where(jnp.arange(compact_capacity) == position,
-                          indices.astype(jnp.float32), 0.0)
-            ).astype(jnp.int32)
-            rows = source[
-                pl.ds(pl.multiple_of(index // 16 * 16, 16), 16), :expert_input_size
-            ]
-            gather_indices = jnp.full((1, expert_input_size), index % 16, jnp.int16)
-            selected_row = jnp.take_along_axis(
-                rows, gather_indices, axis=0, mode="promise_in_bounds",
-                wrap_negative_indices=False,
-            ).astype(jnp.float32)
-            destination[pl.ds(position, 1), :] = selected_row
+        one_hot = (
+            (indices[:, None] == jnp.arange(batch_size)[None, :]) & valid[:, None]
+        ).astype(jnp.bfloat16)
+        destination[...] = _dot(one_hot, source[:, :expert_input_size])
 
     def stage_compact_rows(active_rows, destination, offset=0, row_plan=None):
         """Copy active rows offset .. offset + C - 1 (in row order) into
@@ -2314,6 +2272,7 @@ def moe(
     group_pending_expert_routes: bool = False,
     one_sequence: bool = False,
     expert_order_once: bool = False,
+    plan_sixteen_rows: bool = False,
     token_scatter_output: bool = False,
     routed_reduce_scatter: bool = False,
     after_experts=None,
@@ -3238,6 +3197,7 @@ def moe(
             progress=progress,
             expert_order_once=expert_order_once,
             one_sequence=one_sequence,
+            plan_sixteen_rows=plan_sixteen_rows,
         )
 
     def run_with_shared_progress(progress_state):
@@ -9143,6 +9103,7 @@ def stack(
                         and batch_size // sequence_rows in _config().expert_order_once_batches
                         or one_sequence
                     ),
+                    plan_sixteen_rows=index_keys,
                     one_sequence=one_sequence,
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
