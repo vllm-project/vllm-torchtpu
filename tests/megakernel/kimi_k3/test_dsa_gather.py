@@ -174,3 +174,61 @@ def test_token_lanes_spread_each_rows_bits():
     )(jnp.asarray(bits))
     want = (bits[0][:, None] >> np.arange(4)[None, :]) & 1
     np.testing.assert_array_equal(np.asarray(lanes)[0], want.reshape(-1))
+
+
+def test_gathered_64_row_calls_take_three_ring_slots():
+    """Gathered plain B128 and B32x4 verifies (64 group rows, six heads) hold
+    three query/partial ring slots and fewer page steps; the verifies keep
+    each row's new-token latent once. Other calls keep their plans."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import mla_dcp
+
+    fp8 = jnp.float8_e4m3fn
+    for sequence_rows, buffers in ((1, 3), (4, 2)):
+        ring = mla_dcp.persistent_scratch(
+            64, 16, 6, cache_dtype=fp8, sequence_rows=sequence_rows, gathered=True
+        )
+        assert ring[0].shape[0] == ring[2].shape[0] == 3
+        plan = mla_dcp.target_page_plan(64, 6, sequence_rows, fp8, gathered=True)
+        assert plan["buffers"] == buffers
+        assert (
+            mla_dcp.persistent_scratch(
+                64, 16, 6, cache_dtype=fp8, sequence_rows=sequence_rows
+            )[0].shape[0]
+            == 2
+        )
+        assert mla_dcp.target_page_plan(64, 6, sequence_rows, fp8) == mla_dcp.page_plan(
+            64, 6, sequence_rows, fp8
+        )
+    # The DSpark draft's chunk_rows calls keep their own ring.
+    draft = dict(cache_dtype=fp8, sequence_rows=4, force_chunks=True, chunk_rows=4)
+    assert (
+        mla_dcp.persistent_scratch(64, 16, 6, gathered=True, **draft)[0].shape
+        == mla_dcp.persistent_scratch(64, 16, 6, **draft)[0].shape
+    )
+    assert (
+        mla_dcp.persistent_scratch(48, 16, 6, cache_dtype=fp8, gathered=True)[0].shape[
+            0
+        ]
+        == 3
+    )  # B96 as before
+    compact = mla_dcp.scoped_scratch(
+        64,
+        2,
+        2,
+        heads=6,
+        group=16,
+        cache_dtype=fp8,
+        page_tokens=512,
+        sequence_rows=4,
+        compact_new_rows=True,
+    )
+    full = mla_dcp.scoped_scratch(
+        64, 2, 2, heads=6, group=16, cache_dtype=fp8, page_tokens=512, sequence_rows=4
+    )
+    assert compact[7].shape == (16, 8, mla_dcp.LANES) and full[7].shape == (
+        16,
+        24,
+        mla_dcp.LANES,
+    )

@@ -6596,7 +6596,10 @@ def _mla_scoped_scratch(
                                 cache_dtype=dcp_dtype, page_tokens=dcp_page_tokens, sequence_rows=sequence_rows,
                                 native=(_is_one_sequence(index_scores, batch_size, sequence_rows)
                                         and dcp_heads == mla_dcp.HEADS_PER_RANK and dcp_dtype == jnp.float8_e4m3fn),
-                                **mla_dcp.target_page_plan(batch_size, dcp_heads, sequence_rows, dcp_dtype)),
+                                compact_new_rows=mla_dcp.gathered_ring(batch_size, dcp_heads, sequence_rows,
+                                                                       index_gather),
+                                **mla_dcp.target_page_plan(batch_size, dcp_heads, sequence_rows, dcp_dtype,
+                                                           gathered=index_gather)),
         *(dsa_decode.scoped_scratch(batch_size, index_debug, dsa_decode.semaphore_ring(batch_size, sequence_rows))
           if index_scores else ()),
         *(dsa_select.scoped_scratch() if index_scores else ()),
@@ -6982,6 +6985,9 @@ def stack(
     index_gather = bool(index_keys and _config().dsa_gather and attention_dp > 1
                         and (sequence_rows == 1 or (sequence_rows == 4 and _config().dsa_gather_verify))
                         and states[2].dtype == jnp.float8_e4m3fn and group_rows >= 8)
+    if sequence_rows > 1 and mla_dcp.gathered_ring(group_rows, 3 * attention_dp, sequence_rows, index_gather):
+        # The verifies' three DCP ring slots leave the KDA state chunks of four rows the VMEM.
+        kda_row_chunk = 4
     # Kimi-K3.1's B32x4 at attention DP2: the BF16 query wire leaves 0.64 MiB too little VMEM.
     # The routed send side shares the attention projection's staging: every peer's staging
     # writes of a layer land before this rank's routed send starts, and a peer's next ones
@@ -9736,7 +9742,8 @@ def stack(
         # DCP: buffers group peers' remote copies land in.
         *mla_dcp.persistent_scratch(group_rows, heads=3 * attention_dp,
                                     cache_dtype=states[2].dtype, sequence_rows=sequence_rows,
-                                    query_relay=one_sequence, combine_columns=one_sequence),
+                                    query_relay=one_sequence, combine_columns=one_sequence,
+                                    gathered=index_gather),
         # Kimi-K3.1: the select's inboxes and at chunked batches the index fields', which peers write.
         *dsa_persistent,
         *communication_scratch(batch_size, attention_dp)[:-1],

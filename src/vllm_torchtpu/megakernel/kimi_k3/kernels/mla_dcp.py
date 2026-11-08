@@ -145,13 +145,24 @@ def page_plan(batch: int, heads: int = HEADS_PER_RANK, sequence_rows: int = 1,
 BF16_VERIFY8_STEPS = {16: 4, 64: 2}
 
 
+def gathered_ring(batch: int, heads: int, sequence_rows: int, gathered: bool) -> bool:
+    """Kimi-K3.1's gathered fold at attention DP2's 64 group rows (plain B128, B32 x 4 verifies): three
+    query/partial ring slots instead of two, so each chunk's combine is waited a chunk after its send. The
+    gathered fold reads few pages a row, so the decoder stack keeps fewer page steps in flight for the VMEM
+    (:func:`target_page_plan`)."""
+    return gathered and heads == 6 and batch == 64 and sequence_rows in (1, 4)
+
+
 def target_page_plan(batch: int, heads: int = HEADS_PER_RANK, sequence_rows: int = 1,
-                     cache_dtype=jnp.bfloat16) -> dict:
+                     cache_dtype=jnp.bfloat16, *, gathered: bool = False) -> dict:
     """:func:`page_plan` for the decoder stack. Its B2 x 8 and B8 x 8 verifies
     with BF16 query packets run out of VMEM at compile with page_plan's steps
     in flight, so they keep fewer (prefetch depth only: outputs are
-    bit-identical)."""
+    bit-identical); so do :func:`gathered_ring`'s calls (``gathered``: the
+    call runs the gathered fold): three steps plain, two in verifies."""
     plan = page_plan(batch, heads, sequence_rows, cache_dtype)
+    if gathered_ring(batch, heads, sequence_rows, gathered) and cache_dtype == jnp.float8_e4m3fn:
+        return {**plan, "buffers": 3 if sequence_rows == 1 else 2}
     if (heads == HEADS_PER_RANK and sequence_rows == 8 and batch in BF16_VERIFY8_STEPS
             and cache_dtype == jnp.float8_e4m3fn and _config().dcp_query_wire == "bf16"):
         return {**plan, "buffers": BF16_VERIFY8_STEPS[batch]}
@@ -310,7 +321,7 @@ def query_wire_rows(heads, chunk):
 def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
                        cache_dtype=jnp.bfloat16, sequence_rows=1, fp8_wire=False, force_chunks=False,
                        chunk_rows=None, bf16_operands=False, query_wire_tiles=False, query_relay=False,
-                       combine_columns=False):
+                       combine_columns=False, gathered=False):
     # KernelConfig.dcp_query_wire "fp8": send the receiver's identical FP8 operand and lossless FP32 scale
     # (``fp8_wire``: for any shape, e.g. the MLA DSpark draft's two heads). "bf16" (default): BF16 packets, the
     # receiver quantizing exactly as _pack_fp8_query would (``_store_query``).
@@ -333,6 +344,8 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
             # Attention DP's verifies keep one chunk: two change their outputs
             # at 128 rows.
             ring = 4
+        elif gathered_ring(batch, heads, sequence_rows, gathered) and chunk_rows is None:
+            ring = 3
         return (
             (tpu.VMEM((ring, group, query_wire_rows(heads, chunk), 128), jnp.bfloat16)
              if query_wire_tiles and query_dtype == jnp.bfloat16
@@ -387,8 +400,9 @@ def staged_folds(batch, heads=HEADS_PER_RANK, sequence_rows=1, cache_dtype=jnp.b
 
 def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, group=GROUP,
                    cache_dtype=jnp.bfloat16, page_tokens=PAGE_TOKENS, *, sequence_rows=1,
-                   force_chunks=False, chunk_rows=None, bf16_operands=False, native=False):
-    """``native``: pages staged as ``native_pages`` does, at a shape it does not list."""
+                   force_chunks=False, chunk_rows=None, bf16_operands=False, native=False, compact_new_rows=False):
+    """``native``: pages staged as ``native_pages`` does, at a shape it does not list. ``compact_new_rows``
+    (chunked verifies): each row's new-token latent once (``[chunks, 8, 640]``), not once a head slot."""
     rows = packet_layout(batch, heads)[0] * batch
     tile = head_rows(batch, group, heads)
     packing = 4 // jnp.dtype(cache_dtype).itemsize
@@ -416,7 +430,8 @@ def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, grou
         tpu.VMEM((held, tile, 1), jnp.float32),
         tpu.VMEM((held, tile, LATENT), jnp.float32),
         *((tpu.VMEM(chunk_rows_shape(batch, LANES, heads, chunk_rows=chunk_rows), jnp.float32),
-           tpu.VMEM(chunk_rows_shape(batch, LANES, heads, chunk_rows=chunk_rows), jnp.float32),
+           tpu.VMEM(_compact_rows_shape(batch, heads, chunk_rows) if compact_new_rows and sequence_rows > 1
+                    else chunk_rows_shape(batch, LANES, heads, chunk_rows=chunk_rows), jnp.float32),
            tpu.VMEM(chunk_rows_shape(batch, LATENT, heads, chunk_rows=chunk_rows), jnp.float32)) if chunked(batch, force_chunks) else
           (tpu.VMEM((rows, LANES), jnp.float32),
            tpu.VMEM((rows, LANES), jnp.float32),
@@ -459,6 +474,12 @@ def head_rows(batch, group=GROUP, heads=HEADS_PER_RANK):
     """Rows of a step's score tile: the group's head slots, rounded up to 16."""
     slots = packet_layout(batch, heads)[0] * group
     return -(-slots // 16) * 16
+
+
+def _compact_rows_shape(batch, heads, chunk_rows):
+    """``scoped_scratch``'s compact new-token latents: ``[chunks, rows padded to 8, 640]``."""
+    chunk = chunk_layout(batch, heads, chunk_rows=chunk_rows)[0]
+    return (batch // chunk, -(-chunk // 8) * 8, LANES)
 
 
 def chunk_rows_shape(batch, lanes, heads=HEADS_PER_RANK, *, chunk_rows=None):
@@ -710,7 +731,7 @@ class DcpAttention:
         def write():
             if chunked(self.batch, self.force_chunked):
                 chunk = chunk_layout(self.batch, self.heads, chunk_rows=self.chunk_rows)[0]
-                latent = self.ws.new_rows[row // chunk, self.slots * (row % chunk)]
+                latent = self.ws.new_rows[row // chunk, self._new_slot(row % chunk)]
             else:
                 latent = self.ws.new_rows[self.slots * row]
             offset = local_page * self.page_tokens + position % self.page_tokens
@@ -1002,7 +1023,7 @@ class DcpAttention:
                 def write(at=at):
                     if chunked(self.batch, self.force_chunked):
                         chunk = chunk_layout(self.batch, self.heads, chunk_rows=self.chunk_rows)[0]
-                        latent = self.ws.new_rows[(row + r) // chunk, self.slots * ((row + r) % chunk)]
+                        latent = self.ws.new_rows[(row + r) // chunk, self._new_slot((row + r) % chunk)]
                     else:
                         latent = self.ws.new_rows[self.slots * (row + r)]
                     first = pl.multiple_of(at // 8 * 8, 8)
@@ -1520,6 +1541,22 @@ class DcpAttention:
 
     def _combine_lanes(self):
         return pl.ds(0, LATENT if self.lse_in_padding else LANES)
+
+    def _compact_new_rows(self):
+        """Chunked new-token latents held once a row (``scoped_scratch``'s ``compact_new_rows``)."""
+        chunk = chunk_layout(self.batch, self.heads, chunk_rows=self.chunk_rows)[0]
+        return self.ws.new_rows.shape[-2] < -(-self.slots * chunk // 8) * 8
+
+    def _new_slot(self, j):
+        """Row ``j`` of a chunk in the chunked new-token latents."""
+        return j if self._compact_new_rows() else self.slots * j
+
+    def _new_rows_of(self, c, chunk):
+        """Chunk ``c``'s new-token latent of every packet row, ``[slots x chunk, 640]``."""
+        if not self._compact_new_rows():
+            return self.ws.new_rows[c, :self.slots * chunk, :]
+        rows = self.ws.new_rows[c, :chunk, :]
+        return jnp.concatenate([jnp.broadcast_to(rows[j:j + 1], (self.slots, LANES)) for j in range(chunk)], axis=0)
 
     # Chunked explicit-keys calls (lse_in_padding, DCP32): the combine in two
     # stages, (stage-2 receive [ring, hosts, rows, 640], stage-2 send [hosts,
@@ -2040,8 +2077,13 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     for b in range(batch):
         c, j = divmod(b, chunk)
         ws.own_rows[c, pl.ds(slots * j, self.heads), :] = queries[b]
-        ws.new_rows[c, pl.ds(slots * j, self.heads), :] = jnp.broadcast_to(
-            new_latents[b][None, :], (self.heads, LANES))
+        if self._compact_new_rows():
+            if self.heads != slots:
+                raise ValueError("compact new-token latents need one packet slot a head")
+            ws.new_rows[c, pl.ds(j, 1), :] = new_latents[b][None, :].astype(jnp.float32)
+        else:
+            ws.new_rows[c, pl.ds(slots * j, self.heads), :] = jnp.broadcast_to(
+                new_latents[b][None, :], (self.heads, LANES))
     # Page steps before each row (scalars), for a chunk's step range.
     steps = [(self.counts[b] + self.span - 1) // self.span for b in range(batch)]
 
@@ -2200,7 +2242,7 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
             # Attention DP2's and DP4's B128 and FP8 B96 merge four peers a step; two stages merge the hosts'.
             received, sources = (stage2_recv.at[ring(c)], hosts) if hier else (ws.receive.at[ring(c)], group)
             ws.merged[c, :rows, :] = _merge_received(
-                received, ws.own_rows[c, :rows, :], ws.new_rows[c, :rows, :], sources,
+                received, ws.own_rows[c, :rows, :], self._new_rows_of(c, chunk), sources,
                 unroll=4 if self.heads == 6 and (batch == 64 or batch == 48 and self.fp8) else
                 4 if self.heads == DP4_HEADS and (batch == 32 or batch == 24 and self.fp8) else 1,
                 new_selected=None if self.index is None else self._new_selected_rows(chunk * c, chunk))
@@ -2215,7 +2257,7 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
             return
         # Whole sequences per chunk: fold each row's earlier in-step tokens too.
         latents = jnp.concatenate(
-            [ws.new_rows[c, pl.ds(slots * j, 1), :] for j in range(chunk)], axis=0)  # [chunk, 640]
+            [ws.new_rows[c, pl.ds(self._new_slot(j), 1), :] for j in range(chunk)], axis=0)  # [chunk, 640]
         ws.merged[c, :rows, :] = _merge_received_sequences(
             ws.receive.at[ring(c)], ws.own_rows[c, :rows, :], latents, group, slots,
             self.sequence_rows,
