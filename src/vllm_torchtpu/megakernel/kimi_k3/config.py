@@ -51,7 +51,7 @@ class KernelConfig:
     # attention cond has the delta-attention (KDA) branch as its first region and
     # the latent-attention (MLA) branch second: the same computation, another code
     # order in the rolled layer loop.
-    kda_branch_first_batches: tuple[int, ...] = (1, 2, 4)
+    kda_branch_first_batches: tuple[int, ...] = (1, 2, 4, 32)
     # The attention output's reduce-scatter and host all-reduce in one hop at
     # attention DP2 with four row owners, at these rows of a DP group (0: none): each
     # rank pair's BF16 partial of a row goes straight to the row's owners, which sum
