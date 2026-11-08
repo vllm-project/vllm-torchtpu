@@ -176,7 +176,7 @@ class KernelConfig:
     # Kimi-K3.1's gathered sparse fold (kernels/dsa_gather.py): a sparse row of at
     # least dsa_gather_min_pages local pages whose selection lists at most
     # dsa_gather_capacity sublane rows folds only those rows; other rows fold
-    # their pages masked. Attention DP plain decode of eight group rows and up,
+    # their pages masked. Attention DP plain decode of four group rows and up,
     # FP8. Another fold partition: not bit-identical to the masked fold.
     dsa_gather: bool = True
     dsa_gather_min_pages: int = 8

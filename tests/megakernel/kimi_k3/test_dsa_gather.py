@@ -232,3 +232,71 @@ def test_gathered_64_row_calls_take_three_ring_slots():
         24,
         mla_dcp.LANES,
     )
+
+
+def test_compact_two_part_rows_list_each_rows_halves_in_order():
+    """Four rows of two parts (virtual rows 2 r, 2 r + 1: the first and second
+    half of the local tokens) list each row's selection over both halves."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+    part, capacity = 48, dsa_gather.capacity(1)
+    rng = np.random.default_rng(1)
+    rows = np.zeros((4, 2 * part * 128), np.uint8)
+    for r, (count, span) in enumerate(
+        [(200, 2 * part * 128), (60, part * 128), (2048, 2 * part * 128), (0, 1)]
+    ):
+        rows[r, rng.choice(span, count, replace=False)] = 1
+    mask = np.zeros((8, part * 128), np.uint8)
+    for r in range(4):
+        mask[2 * r], mask[2 * r + 1] = rows[r, : part * 128], rows[r, part * 128 :]
+    planes_major = mask.reshape(8, part // 4, 4, 128).astype(np.uint32)
+    packed = (
+        planes_major << (8 * np.arange(4, dtype=np.uint32))[None, None, :, None]
+    ).sum(axis=2, dtype=np.uint32)
+    packed = packed.transpose(1, 0, 2).view(np.int32)
+    bounds = np.array([part], np.int32)
+
+    def kernel(bounds_ref, mask_ref, words_out, counts_out, *scratch):
+        selection = _Selection(mask_ref, bounds_ref, 8, False)
+        selection.parts, selection.planes = 2, part
+        lists = dsa_gather.GatherScratch.of(scratch)
+        dsa_gather.compact(selection, lists, 0, 1)
+        words_out[...] = lists.codes[...]
+        counts_out[...] = lists.counts[...]
+
+    vmem, smem = (
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+    )
+    words, counts = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((8, capacity), jnp.int32),
+            jax.ShapeDtypeStruct((8, 128), jnp.int32),
+        ),
+        in_specs=[smem, vmem],
+        out_specs=(vmem, vmem),
+        scratch_shapes=dsa_gather.scoped_scratch(8, 1),
+        interpret=pltpu.InterpretParams(),
+    )(jnp.asarray(bounds), jnp.asarray(packed))
+    full = np.zeros((8, 2 * part * 128), np.uint8)
+    full[:4] = rows
+    want_codes, want_bits, want_counts = _reference(
+        full, np.array([2 * part]), capacity
+    )
+    words = np.asarray(words)
+    codes, bits = words & (2**dsa_gather.CODE_BITS - 1), words >> dsa_gather.CODE_BITS
+    np.testing.assert_array_equal(np.asarray(counts)[:, 0], want_counts)
+    held = np.minimum(want_counts, capacity)
+    for v in range(8):
+        np.testing.assert_array_equal(
+            codes[v, : held[v]], want_codes[v, : held[v]], err_msg=str(v)
+        )
+        np.testing.assert_array_equal(
+            bits[v, : held[v]], want_bits[v, : held[v]], err_msg=str(v)
+        )

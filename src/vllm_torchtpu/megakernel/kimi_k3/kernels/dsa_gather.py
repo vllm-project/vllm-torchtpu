@@ -130,14 +130,21 @@ def _halves(y, lane):
 
 def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int = 1) -> None:
     """``selection``'s lists into virtual rows ``offset ..`` of ``scratch``
-    (``offset`` a multiple of 8; one part a row). With ``sequence_rows`` 4
+    (``offset`` a multiple of 8; one part a row, or two in one 8-row block:
+    row ``r``'s list on slot ``r``, its first half then its second). With ``sequence_rows`` 4
     (a verify sequence's rows on 4 aligned slots) every row of a sequence
     lists the union of their selections, with its own token masks."""
-    if selection.parts != 1:
-        raise ValueError("gather lists take one part a row (calls of eight rows and up)")
+    if selection.parts not in (1, 2) or (selection.parts == 2 and (sequence_rows != 1 or selection.blocks != 1)):
+        raise ValueError("gather lists take one part a row, or two in one 8-row block of single rows")
     if sequence_rows not in (1, 4):
         raise ValueError("gather lists take single rows or four-row verify sequences")
     units, flag_bits = _selectors()
+    parts = selection.parts
+    if parts == 2:  # row r <- virtual row 2 r + p, rows 4..7 empty
+        row = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, SUBLANES), 0)
+        col = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, SUBLANES), 1)
+        pick = [jnp.where((row < SUBLANES // 2) & (col == 2 * row + p), 1.0, 0.0).astype(jnp.bfloat16)
+                for p in range(2)]
     tiles = scratch.codes.shape[1] // LANES
     if sequence_rows > 1:
         row = jax.lax.broadcasted_iota(jnp.int32, (TRIP * SUBLANES, TRIP * SUBLANES), 0)
@@ -151,11 +158,22 @@ def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int =
         zero = jnp.zeros((SUBLANES, LANES), jnp.int32)
         position = [t * LANES + jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, LANES), 1) for t in range(tiles)]
 
+        def plane_mask(s):
+            if parts == 1:
+                return jnp.where(s < bound, selection.plane_bits(jnp.minimum(s, bound - 1), block), 0)
+            # Two parts a row (rows of the call's single block): row r's plane s is plane s of virtual row 2 r
+            # (its first half of the local tokens), then plane s - P of virtual row 2 r + 1.
+            second = s >= selection.planes
+            q = s - jnp.where(second, selection.planes, 0)
+            bits = jnp.where(q < bound, selection.plane_bits(jnp.minimum(q, bound - 1), block), 0)
+            picker = jnp.where(second, pick[1], pick[0])
+            return jax.lax.dot(picker, bits.astype(jnp.bfloat16), preferred_element_type=jnp.float32).astype(jnp.int32)
+
         def trip(i, carry):
             run, fields = carry
             # TRIP planes' masks in one MXU dot (an 8-row tile each), then their running counts in order.
             planes = [TRIP * i + u for u in range(TRIP)]
-            masks = [jnp.where(s < bound, selection.plane_bits(jnp.minimum(s, bound - 1), block), 0) for s in planes]
+            masks = [plane_mask(s) for s in planes]
             stacked = jnp.concatenate(masks, axis=0).astype(jnp.bfloat16)
             y = jax.lax.dot(stacked, units, preferred_element_type=jnp.float32).astype(jnp.int32)
             if sequence_rows > 1:  # a sequence's union: its rows' masks summed on the MXU, then the sum's units
@@ -182,8 +200,10 @@ def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int =
             return run, fields
 
         bound = selection._block_planes(b)
+        # Two parts: a row has second-half planes only when its first half is full.
+        span = bound if parts == 1 else jnp.where(bound >= selection.planes, selection.planes + bound, bound)
         fields = [[zero] * 7 for _ in range(tiles)]
-        run, fields = jax.lax.fori_loop(0, (bound + TRIP - 1) // TRIP, trip,
+        run, fields = jax.lax.fori_loop(0, (span + TRIP - 1) // TRIP, trip,
                                         (jnp.zeros((SUBLANES, 1), jnp.int32), fields))
         for t in range(tiles):
             plane_index, base, flag_word, *token_words = fields[t]

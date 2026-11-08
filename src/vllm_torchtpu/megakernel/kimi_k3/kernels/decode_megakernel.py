@@ -6941,10 +6941,11 @@ def stack(
     # of the pool too, and m_knorm widens by the key LayerNorm and weights_proj row.
     index_keys = local_weights["m_ka"].shape[-1] == 640 + 128
     # Kimi-K3.1's gathered fold (KernelConfig.dsa_gather): FP8 attention DP of 8 group rows and up, plain
-    # or (dsa_gather_verify) four-row verify sequences.
+    # or (dsa_gather_verify) four-row verify sequences, and plain calls of four group rows.
     index_gather = bool(index_keys and _config().dsa_gather and attention_dp > 1
                         and (sequence_rows == 1 or (sequence_rows == 4 and _config().dsa_gather_verify))
-                        and states[2].dtype == jnp.float8_e4m3fn and group_rows >= 8)
+                        and states[2].dtype == jnp.float8_e4m3fn
+                        and (group_rows >= 8 or group_rows == 4 and sequence_rows == 1))
     if sequence_rows > 1 and mla_dcp.gathered_ring(group_rows, 3 * attention_dp, sequence_rows, index_gather):
         # The verifies' three DCP ring slots leave the KDA state chunks of four rows the VMEM.
         kda_row_chunk = 4
