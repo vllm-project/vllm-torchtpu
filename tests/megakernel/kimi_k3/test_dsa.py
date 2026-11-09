@@ -2159,11 +2159,12 @@ def test_index_keys_keep_k3s_decode_vmem_plan(monkeypatch, batch, cache_dtype):
     """K3.1's indexer weights and buffers overlay the projection/expert pool:
     every scoped region's VMEM is Kimi-K3's; the persistent key-value
     normalization slot (m_knorm, now with the key LayerNorm and the index
-    head's weights_proj row) grows, the select's inboxes (and at chunked
-    batches the index fields' inbox) are added and the pool shrinks by at
-    most their bytes, the MLA region adds the indexer's and the select's SMEM
-    and semaphores (no VMEM), and the stack reads one more operand (the
-    index cache)."""
+    head's weights_proj row) grows, plain B32's query relay doubles the DCP
+    gather semaphores, plain B32's and B16's combine packets are by columns, the
+    select's inboxes (and at chunked batches the index fields' inbox) are
+    added and the pool shrinks by at most their bytes,
+    the MLA region adds the indexer's and the select's SMEM and semaphores
+    (no VMEM), and the stack reads one more operand (the index cache)."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode, dsa_select, mla_dcp
 
     k3, _, k3_calls = decode_vmem_plans(monkeypatch, batch, cache_dtype, k31=False)
@@ -2185,8 +2186,20 @@ def test_index_keys_keep_k3s_decode_vmem_plan(monkeypatch, batch, cache_dtype):
             a[0]: (b, a) for a, b in zip(kept, k3_persistent, strict=True) if a != b
         }
         k3_pool, pool = grown.pop("projection_expert_pool", (None, None))
+        relayed = {"dcp gather semaphores": ((2, 4), (2, 8))} if batch == 32 else {}
+        ring = {16: 3, 32: 4}.get(batch)
+        columns = (
+            {
+                "dcp send packets": ((32, 24, 640), (32, 104, 128)),
+                "dcp received packets": ((ring, 32, 24, 640), (ring, 32, 104, 128)),
+            }
+            if ring
+            else {}
+        )
         assert {name: (b[1], a[1]) for name, (b, a) in grown.items()} == {
-            "m_knorm": ((2, 1, 512), (2, 1, 7936))
+            "m_knorm": ((2, 1, 512), (2, 1, 7936)),
+            **relayed,
+            **columns,
         }
         if pool is not None:  # the managed arena's growth gives up the new bytes
             assert 0 < k3_pool[3] - pool[3] <= sum(e[3] for e in added)

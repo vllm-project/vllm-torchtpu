@@ -161,12 +161,15 @@ def fields_on_packets(batch: int, sequence_rows: int = 1) -> bool:
     return not (mla_dcp.chunked(batch) or own)
 
 
-def select_rows(batch: int, local_tokens: int) -> int:
+def select_rows(batch: int, local_tokens: int, sequence_rows: int = 1) -> int:
     """The rows one score-and-select pass holds: ``batch``, or half of it when
     ``batch`` rows of ``local_tokens`` scores exceed
     ``KernelConfig.dsa_select_row_tokens`` (the halves are whole 8-row tiles
-    and whole verify sequences; decode_megakernel._dsa_layout)."""
+    and whole verify sequences; decode_megakernel._dsa_layout), but one pass at
+    DCP32's B16x4 verify at any table width."""
     config = _config()
+    if mla_dcp.verify_shape(batch, sequence_rows) == (16, 4):
+        return batch
     if batch >= config.dsa_select_split_rows and batch * local_tokens > config.dsa_select_row_tokens:
         return batch // 2
     return batch
@@ -197,7 +200,7 @@ def ring_slots(batch: int, local_tokens: int, sequence_rows: int = 1) -> int:
     """Index pages the scorer's ring holds: ``RING_SLOTS``, or block-major
     (:func:`block_units`) a slot per item of each step in flight and the one
     scored."""
-    units = block_units(select_rows(batch, local_tokens), sequence_rows)
+    units = block_units(select_rows(batch, local_tokens, sequence_rows), sequence_rows)
     return units * (block_steps_ahead(units) + 1) if units else RING_SLOTS
 
 
@@ -207,7 +210,7 @@ def ring_in_attention(batch: int, local_tokens: int, sequence_rows: int = 1) -> 
     B: block-major in one score-and-select pass, where the select first writes
     its views after the scorer's last read of the ring; primed once the down
     dots are done."""
-    rows = select_rows(batch, local_tokens)
+    rows = select_rows(batch, local_tokens, sequence_rows)
     return rows == batch and block_units(rows, sequence_rows) > 0
 
 
@@ -359,16 +362,50 @@ def read_field_packet(packet, *, roll=pltpu.roll):
     return values, head_weight(v, lane_value(65))
 
 
-def field_persistent_scratch(batch: int, group: int, heads: int = 1) -> tuple:
+def field_packed(batch: int, sequence_rows: int, group: int, heads: int) -> bool:
+    """Whether a call's field packet is :func:`packed_field_packet`: DCP32's B16x4 verify and
+    plain B32 (32 ranks, one index head a rank)."""
+    return (mla_dcp.verify_shape(batch, sequence_rows) == (16, 4)
+            or (batch, sequence_rows, group, heads) == (32, 1, 32, 1) and _config().attention_dp == 1)
+
+
+def packed_field_packet(values, v, exponent, *, roll=pltpu.roll):
+    """The fields' all-gather packet in int32 ``[B / 2 + 8, 128]``: row ``r`` of the
+    first ``B / 2`` holds row ``r``'s :func:`field_packet` lanes below 64 in its lanes
+    below 64 and row ``B / 2 + r``'s in its lanes from 64; the next row holds every
+    row's ``v`` bits at lane ``row`` and its ``exponent`` at lane ``64 + row``."""
+    batch = values.shape[0]
+    bits = jax.lax.shift_right_logical(jax.lax.bitcast_convert_type(
+        values.astype(jnp.bfloat16).astype(jnp.float32), jnp.int32), 16)
+    lane = jax.lax.broadcasted_iota(jnp.int32, values.shape, 1)
+    row = jax.lax.broadcasted_iota(jnp.int32, values.shape, 0)
+    words = jnp.where(lane < 64, bits | jnp.left_shift(roll(bits, 64, 1), 16), 0)
+    rows = words[:batch // 2] + roll(words[batch // 2:], 64, 1)
+    last = jnp.sum(jnp.where(lane == row, jax.lax.bitcast_convert_type(v, jnp.int32),
+                             jnp.where(lane == 64 + row, exponent, 0)), axis=0, keepdims=True)
+    return jnp.concatenate((rows, last, jnp.zeros((7, 128), jnp.int32)), axis=0)
+
+
+def field_relay(batch: int, sequence_rows: int, group: int, heads: int) -> bool:
+    """Whether a call relays the fields' all-gather through the chip's other rank: the
+    verifies of four-row sequences and plain B32 (32 ranks, one index head a rank) at DCP32."""
+    return (mla_dcp.verify_shape(batch, sequence_rows) in ((2, 4), (4, 4), (8, 4), (16, 4))
+            or (batch, sequence_rows, group, heads) == (32, 1, 32, 1) and _config().attention_dp == 1)
+
+
+def field_persistent_scratch(batch: int, group: int, heads: int = 1, *, relay: bool = False,
+                             packed: bool = False) -> tuple:
     """The fields' all-gather buffers (``FIELD_NAMES``), which peers write: the
     inbox ``[group, heads * batch, 128]`` int32 (slot ``member`` each member's
     :func:`field_packet` rows, head ``k``'s at rows ``k * batch ..``; attention
-    DP2 has two index heads a rank) and its received / sent DMA semaphores."""
+    DP2 has two index heads a rank) and its received / sent DMA semaphores, a
+    second pair with ``relay`` (:func:`field_relay`)."""
     if heads not in (1, 2):
         raise ValueError(f"the index fields' all-gather carries one or two heads a rank, not {heads}")
     if batch % 8:
         raise ValueError(f"the index fields' all-gather takes whole 8-row tiles, not {batch} rows")
-    return pltpu.VMEM((group, heads * batch, 128), jnp.int32), pltpu.SemaphoreType.DMA((2,))
+    return (pltpu.VMEM((group, batch // 2 + 8 if packed else heads * batch, 128), jnp.int32),
+            pltpu.SemaphoreType.DMA((4 if relay else 2,)))
 
 
 def scratch_shapes(batch: int, local_tokens: int, page_tokens: int, debug: bool, sequence_rows: int = 1, *,
@@ -392,7 +429,7 @@ def scratch_shapes(batch: int, local_tokens: int, page_tokens: int, debug: bool,
         "weights": ((batch, INDEX_HEADS, INDEX_DIM), jnp.float32),
         # Chunked batches send the fields on their own all-gather: one tile, unused.
         "fields": ((8 if mla_dcp.chunked(batch) else batch, FIELD_SLOTS, 128), jnp.float32),
-        "scores": (score_shape(local_tokens, select_rows(batch, local_tokens)), jnp.float32),
+        "scores": (score_shape(local_tokens, select_rows(batch, local_tokens, sequence_rows)), jnp.float32),
         "new_scores": ((-(-batch // 8) * 8, 128), jnp.float32),
     }
     if debug:
@@ -615,7 +652,8 @@ class IndexScorer:
         # dsa_select.sort_rows's order (SMEM [3, batch]): rows on virtual rows by slot; None: by row.
         self.order = order
         self.packet_fields = fields_on_packets(batch, sequence_rows)
-        if scratch.field_inbox is not None and scratch.field_inbox.shape[:2] != (group, batch * heads):
+        if (scratch.field_inbox is not None and not field_packed(batch, sequence_rows, group, heads)
+                and scratch.field_inbox.shape[:2] != (group, batch * heads)):
             raise ValueError(f"the field inbox {scratch.field_inbox.shape[:2]} is not {group} members' "
                              f"{batch * heads} rows")
         self.selection: Any = None  # one TopkSelect per pass of select_rows rows (a list when there are two)
@@ -696,6 +734,9 @@ class IndexScorer:
         if len(heads) != self.heads:
             raise ValueError(f"{len(heads)} heads' fields for a rank of {self.heads} index heads")
         if not self.packet_fields:
+            if field_packed(self.batch, self.sequence_rows, self.group, self.heads):
+                self.s.field_inbox[self.member] = packed_field_packet(*heads[0])
+                return
             packets = [field_packet(*head) for head in heads]
             self.s.field_inbox[self.member] = packets[0] if self.heads == 1 else jnp.concatenate(packets, axis=0)
             return
@@ -712,6 +753,16 @@ class IndexScorer:
 
         @pl.when(self.active)
         def _():
+            if field_relay(self.batch, self.sequence_rows, self.group, self.heads):
+                for peer in range(self.group):
+                    @pl.when((peer != self.member) & ((((peer ^ self.member) & 1) == 0) | (peer == self.member ^ 1)))
+                    def send(peer=peer):
+                        pltpu.make_async_remote_copy(
+                            inbox.at[self.member], inbox.at[self.member], semaphores.at[1], semaphores.at[0],
+                            device_id=(self.base + peer,), device_id_type=pl.DeviceIdType.MESH,
+                        ).start()
+                return
+
             @pl.loop(1, self.group)
             def send(offset):
                 peer = (self.member + offset) % self.group
@@ -732,9 +783,49 @@ class IndexScorer:
         with self.scope("index_fields"):
             @pl.when(self.active)
             def _():
-                peers = inbox.at[pl.ds(0, members - 1)]
-                pltpu.make_async_copy(peers, peers, semaphores.at[0]).wait()
-                pltpu.make_async_copy(peers, peers, semaphores.at[1]).wait()
+                if field_relay(self.batch, self.sequence_rows, self.group, self.heads):
+                    direct = inbox.at[pl.ds(0, members // 2)]
+                    pltpu.make_async_copy(direct, direct, semaphores.at[0]).wait()
+                    pltpu.make_async_copy(direct, direct, semaphores.at[1]).wait()
+                    for peer in range(members):
+                        @pl.when((peer != self.member) & (((peer ^ self.member) & 1) == 0))
+                        def relay(peer=peer):
+                            pltpu.make_async_remote_copy(
+                                inbox.at[peer], inbox.at[peer], semaphores.at[3], semaphores.at[2],
+                                device_id=(self.base + (self.member ^ 1),), device_id_type=pl.DeviceIdType.MESH,
+                            ).start()
+                    forwarded = inbox.at[pl.ds(0, members // 2 - 1)]
+                    pltpu.make_async_copy(forwarded, forwarded, semaphores.at[2]).wait()
+                    pltpu.make_async_copy(forwarded, forwarded, semaphores.at[3]).wait()
+                else:
+                    peers = inbox.at[pl.ds(0, members - 1)]
+                    pltpu.make_async_copy(peers, peers, semaphores.at[0]).wait()
+                    pltpu.make_async_copy(peers, peers, semaphores.at[1]).wait()
+
+                if field_packed(self.batch, self.sequence_rows, self.group, self.heads):
+                    half = self.batch // 2
+
+                    def read_rows(upper):
+                        @pl.loop(0, half)
+                        def packed_row(r):
+                            packet = inbox[:, pl.ds(r, 1), :].reshape(members, 128)
+                            if upper:
+                                packet = pltpu.roll(packet, 64, 1)
+                            at = r + half if upper else r
+                            lane = jax.lax.broadcasted_iota(jnp.int32, packet.shape, 1)
+                            low = jax.lax.bitcast_convert_type(jnp.left_shift(packet, 16), jnp.float32)
+                            high = jax.lax.bitcast_convert_type(packet & jnp.int32(-65536), jnp.float32)
+                            values = jnp.where(lane < 64, low, pltpu.roll(high, 64, 1))
+                            last = inbox[:, pl.ds(half, 1), :].reshape(members, 128)
+                            v = jax.lax.bitcast_convert_type(
+                                jnp.sum(jnp.where(lane == at, last, 0), axis=1, keepdims=True), jnp.float32)
+                            exponent = jnp.sum(jnp.where(lane == 64 + at, last, 0), axis=1, keepdims=True)
+                            self.s.queries[at] = values.astype(jnp.bfloat16)
+                            self.s.weights[at] = jnp.broadcast_to(head_weight(v, exponent), values.shape)
+
+                    read_rows(False)
+                    read_rows(True)
+                    return
 
                 @pl.loop(0, self.batch)
                 def row(r):
@@ -936,9 +1027,9 @@ class IndexScorer:
         place in the select's position order."""
         return row if self.order is None else self.order[0, row]
 
-    def lanes(self, row, first, tokens: int):
+    def lanes(self, row, first, tokens: int, *, whole_tiles: bool = False):
         """Row ``row``'s selection of local tokens ``first ..`` (``dsa_select.TopkSelect.lanes``)."""
-        return self._by_pass(row, lambda selection, r: selection.lanes(r, first, tokens))
+        return self._by_pass(row, lambda selection, r: selection.lanes(r, first, tokens, whole_tiles=whole_tiles))
 
     def step_lanes(self, first):
         """All eight rows' selections of a fold step (``dsa_select.TopkSelect.step_lanes``)."""

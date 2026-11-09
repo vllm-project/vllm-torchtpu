@@ -81,7 +81,8 @@ class KernelConfig:
     # ring slots (2, 3 or 4; 4 sends a chunk's queries ahead). The same values.
     dcp_ring_slots_b96: int = 3
     # At DCP32, in verifies at these compile sizes: the latent all-gather starts before
-    # the route's scores.
+    # the route's scores. Kimi-K3.1's B8x4 verify, whose router overlaps the latent
+    # gather, starts it after the score send.
     dcp32_latent_gather_first_verify_batches: tuple[int, ...] = (8,)
     # Attention DP2 in four-row verifies, at these compile sizes (requests: rows / rows
     # per sequence): the row all-gathers before attention and before the MoE send every
@@ -134,6 +135,7 @@ class KernelConfig:
         (2, 4),
         (4, 4),
         (8, 4),
+        (16, 4),
     )
     # The MLA DSpark draft's DCP attention over an FP8 cache: "fp8" quantizes
     # the queries per head row and the probabilities as the target's verify
@@ -147,7 +149,7 @@ class KernelConfig:
     # pass holds scores for; a call of dsa_select_split_rows or more rows above
     # it scores and selects its rows in two halves. 64 rows at 688K tokens of
     # context fit the attention allocation's free VMEM. 32 rows fit at every
-    # table width.
+    # table width. Kimi-K3.1's DCP32 B16x4 verify runs one pass at every table width.
     dsa_select_row_tokens: int = 64 * 22528
     dsa_select_split_rows: int = 48
     # Kimi-K3.1's select at 16 rows and more: virtual rows in descending
