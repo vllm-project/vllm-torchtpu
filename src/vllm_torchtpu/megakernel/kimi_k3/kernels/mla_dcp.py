@@ -313,6 +313,12 @@ def one_sequence_of_eight(rows, sequence_rows) -> bool:
     return (rows, sequence_rows) == (8, 8) and _config().attention_dp == 1
 
 
+def two_sequences_of_eight(rows, sequence_rows) -> bool:
+    """A call of two sequences of 8 rows with no attention DP: Kimi-K3.1's B2x8 at DCP32, whose
+    select takes the 8-row window form."""
+    return (rows, sequence_rows) == (16, 8) and _config().attention_dp == 1
+
+
 def query_wire_rows(heads, chunk):
     """Rows of a ``[rows, 128]`` BF16 query packet that holds a chunk's rows but its padding row, whole tiles."""
     return -(-heads * (chunk - 1) * (LANES // 128) // 16) * 16

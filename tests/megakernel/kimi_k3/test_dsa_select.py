@@ -263,6 +263,50 @@ def test_pack16_select_on_8_interpreted_ranks_is_the_reference(races):
     _select_on_ranks(8, PACK16_POINTS, races=races, form=_pack16_form())
 
 
+def _two_sequences(first, second):
+    """Positions of two 8-row sequences (rows 0-7, then 8-15), each at consecutive positions."""
+    return [first + i for i in range(8)] + [second + i for i in range(8)]
+
+
+# Two sequences of 8 rows (B2x8) in the 8-row window form; each sequence fills one 8-row block.
+TWO_SEQUENCE_POINTS = [
+    (16, 512, _two_sequences(149984, 299968), "normal"),  # both long, different lengths
+    (16, 512, _two_sequences(2992, 299968), "normal"),  # a short first sequence: block 1 holds most candidates
+    (16, 512, _two_sequences(1000, 299968), "normal"),  # an early first sequence (at most k tokens)
+    (16, 256, _two_sequences(5000, 40000), "exact"),  # the tie round over both blocks
+]
+
+
+def _window_form():
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
+
+    return dsa_select.SelectForm(8, "chip", "packed", "after", "pack16", "any", 2, window=True,
+                                 compact=dsa_select.COMPACT_SLOTS)
+
+
+@pytest.mark.parametrize("point", range(len(TWO_SEQUENCE_POINTS)))
+def test_window_form_at_two_sequences_of_eight_is_the_reference(point):
+    _select_on_ranks(8, [TWO_SEQUENCE_POINTS[point]], form=_window_form())
+
+
+def test_window_form_at_two_sequences_of_eight_with_races_is_the_reference():
+    _select_on_ranks(8, [TWO_SEQUENCE_POINTS[1]], races=True, form=_window_form())
+
+
+def test_two_sequences_of_eight_take_the_window_form(monkeypatch):
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
+
+    monkeypatch.setattr(dsa_select, "PACK16", True)
+    monkeypatch.setattr(dsa_select, "STOP", True)
+    monkeypatch.setattr(dsa_select, "COUNT_UNROLL", 2)
+    form = dsa_select.select_form(16, 4096, 1, 8)
+    assert (form.bits, form.exchange, form.wire, form.window) == (8, "chip", "pack16", True)
+    assert form.compact == dsa_select.COMPACT_SLOTS
+    # Other 16-row calls keep the 16-row form.
+    for args in ((16, 4096, 1, 1), (16, 4096, 1, 4), (16, 4096, 2, 8), (16, 2**16, 1, 8)):
+        assert not dsa_select.select_form(*args).window
+
+
 def test_pack16_form_needs_a_flat_exchange_of_packed_counts():
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
 

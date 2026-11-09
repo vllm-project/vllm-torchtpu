@@ -234,19 +234,21 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     (``even`` when passes follow each other with no exchange between them);
     ``KernelConfig.dsa_select_packed_unroll`` packed counts at 16 and 32 rows,
     and ``KernelConfig.dsa_select_count_unroll`` the unroll of the forms of
-    eight rows and below; one sequence of eight rows (:func:`mla_dcp.one_sequence_of_eight`) the first
-    round's window and the exchange through the chip's other rank; plain decode of
+    eight rows and below; one or two sequences of eight rows (:func:`mla_dcp.one_sequence_of_eight`,
+    :func:`mla_dcp.two_sequences_of_eight`) the 8-row pack16 form with the first round's window and
+    the exchange through the chip's other rank; plain decode of
     ``KernelConfig.dsa_select_window_rows`` rows and more in 16-rank DCP groups the
     first round's window, then 4-bit digits."""
     stop = "off" if not STOP else "any" if passes == 1 else "even"
-    window = stop == "any" and mla_dcp.one_sequence_of_eight(rows, sequence_rows)
+    window = stop == "any" and (mla_dcp.one_sequence_of_eight(rows, sequence_rows)
+                                or mla_dcp.two_sequences_of_eight(rows, sequence_rows))
     window_rows = _config().dsa_select_window_rows
     if window_rows and mla_dcp.GROUP == 16 and rows >= window_rows and sequence_rows == 1 and stop != "off":
         return SelectForm(4, "flat", "packed", "after", "int32", stop, PACKED_UNROLL or 4, window=True,
                           compact=_config().dsa_select_window_slots)
     if mla_dcp.GROUP == 16 and rows in DCP16_FORMS:
         return dataclasses.replace(DCP16_FORMS[rows], stop=stop, unroll=COUNT_UNROLL)
-    if PACK16 and rows == 8 and local_tokens < 2**16:
+    if PACK16 and (rows == 8 or window) and local_tokens < 2**16:
         return SelectForm(8, "chip" if window else "flat", "packed", "after", "pack16", stop, COUNT_UNROLL,
                           window=window, compact=COMPACT_SLOTS if window else 0)
     if PACKED_UNROLL and rows in (16, 24, 32):
