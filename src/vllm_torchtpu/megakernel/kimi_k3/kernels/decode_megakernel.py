@@ -5319,7 +5319,8 @@ def mla_dcp_shards(
             scratch, batch=pass_rows, local_tokens=local_tokens,
             position_ref=position_ref if len(passes) == 1 else position_ref.at[pl.ds(g * pass_rows, pass_rows)],
             owner=dcp_attention.owner, member=dcp_attention.member, base=dcp_attention.base, group=dcp[0].group,
-            page_tokens=dcp[0].page_tokens, form=dsa_select.select_form(pass_rows, local_tokens, len(passes)),
+            page_tokens=dcp[0].page_tokens,
+            form=dsa_select.select_form(pass_rows, local_tokens, len(passes), sequence_rows),
             skip=dcp_skip, scope=_phase)
             for g, scratch in enumerate(passes)]
         scorer.selection = selections[0] if len(selections) == 1 else selections

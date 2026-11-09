@@ -173,6 +173,16 @@ class KernelConfig:
     # 4 count the digits in packed 8-bit counters (four a lane), that many key
     # planes a loop trip (as dsa_select_count_unroll at 2 or 4).
     dsa_select_packed_unroll: int = 4
+    # Kimi-K3.1's plain-decode select in 16-rank DCP groups (attention DP2) at
+    # this many rows and more (0: off): a first round over the 64-bin window of
+    # the scores' exponents, the keys in each row's bin compacted, then 4-bit
+    # digits over the candidates (dsa_select module docstring); one pass or
+    # halves. Verify steps keep their forms (B32x4 at 1M tables lacks the VMEM).
+    dsa_select_window_rows: int = 16
+    # Candidate planes a row keeps per lane in that form (a lane with more
+    # counts every plane): two passes' select state over half of the index
+    # weights holds 8 at B96 and B128 with 1M-token tables.
+    dsa_select_window_slots: int = 8
     # Kimi-K3.1's gathered sparse fold (kernels/dsa_gather.py): a sparse row of at
     # least dsa_gather_min_pages local pages whose selection lists at most
     # dsa_gather_capacity sublane rows folds only those rows; other rows fold

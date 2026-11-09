@@ -644,3 +644,30 @@ def test_persistent_scratch_matches_its_names():
     assert len(dsa_select.persistent_names(host, 8)) == 4
     with pytest.raises(ValueError, match="power of two"):
         dsa_select.persistent_names(dsa_select.SELECT_FORMS[1], 24)
+
+
+# The first round over the window at 16 and 32 rows (attention DP2's forms with
+# dsa_select_window_rows): normal scores, rounded ones (many keys in a bin: the
+# compaction's full-count fallback) and threshold ties, short rows mixed in.
+WINDOW_POINTS = [
+    (16, 256, [6000, 2000, 9000, 4097], "normal"),
+    (16, 256, [6000, 2000, 9000, 4097], "ties"),
+    (16, 512, [5000, 2047, 2048, 9999], "exact"),
+    (32, 512, [9000, 3000, 30000, 2100], "normal"),
+    (32, 512, [9000, 3000, 30000, 2100], "ties"),
+]
+
+
+@pytest.mark.parametrize("stop,slots", [("any", 8), ("even", 8), ("any", 2)])
+def test_window_select_at_16_and_32_rows_is_the_reference(stop, slots):
+    """4-bit digits after a first round over the window, the candidates compacted
+    in every 8-row block, one pass (stop after any round) or halves (after an
+    even number), and two slots (most lanes over them: every plane counted):
+    exact, ties included."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
+
+    form = dsa_select.SelectForm(
+        4, "flat", "packed", "after", "int32", stop, 4, window=True, compact=slots
+    )
+    for point in WINDOW_POINTS:
+        _select_on_ranks(8, [point], form=form)
