@@ -46,7 +46,13 @@ class KernelConfig:
     # Kimi-K3.1 at DCP32, at these shapes (requests, rows per sequence): the target's
     # chunked DCP attention combines in two stages (each host merges its partials,
     # BF16, before one exchange across hosts).
-    dcp_host_combine_shapes: tuple[tuple[int, int], ...] = ((4, 4), (8, 4), (4, 8))
+    dcp_host_combine_shapes: tuple[tuple[int, int], ...] = (
+        (4, 4),
+        (8, 4),
+        (4, 8),
+        (16, 4),
+        (32, 1),
+    )
     # The compile sizes (requests: rows / rows per sequence) whose decode layer's
     # attention cond has the delta-attention (KDA) branch as its first region and
     # the latent-attention (MLA) branch second: the same computation, another code

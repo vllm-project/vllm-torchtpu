@@ -4862,12 +4862,11 @@ def _query_relay(index_keys, rows, sequence_rows) -> bool:
 
 
 def _combine_columns(index_keys, rows, sequence_rows, cache_dtype) -> bool:
-    """Kimi-K3.1 at DCP32: the combine's packet by columns (``DcpAttention.combine_columns``). B16x4's chunked
-    merge reads columns only for cached verify rows, which need an FP8 cache, and plain B32's and B16's for their plain rows."""
+    """Kimi-K3.1 at DCP32: the combine's packet by columns (``DcpAttention.combine_columns``). Plain B16's
+    one-stage merge reads columns for its plain rows."""
     shape = mla_dcp.verify_shape(rows, sequence_rows)
     return bool(index_keys) and (shape in ((1, 8), (2, 4))
-                                 or shape == (16, 4) and cache_dtype == jnp.float8_e4m3fn
-                                 or (rows, sequence_rows) in ((32, 1), (16, 1)) and _config().attention_dp == 1)
+                                 or (rows, sequence_rows) == (16, 1) and _config().attention_dp == 1)
 
 
 def _early_fields(group, rows, sequence_rows) -> bool:
@@ -4894,7 +4893,7 @@ def _bind_host_combine(attention, host_combine, rows, cache_dtype, sequence_rows
         raise ValueError(f"host combine: {len(host_combine or ())} buffers for an attention that takes {len(wanted)}")
     if host_combine:
         attention.host_combine = tuple(host_combine)
-        attention.lse_row = mla_dcp.verify_shape(rows, sequence_rows) in ((4, 4), (8, 4))
+        attention.lse_row = mla_dcp.verify_shape(rows, sequence_rows) in ((4, 4), (8, 4), (16, 4))
 
 
 def mla(

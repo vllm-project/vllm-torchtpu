@@ -2160,7 +2160,7 @@ def test_index_keys_keep_k3s_decode_vmem_plan(monkeypatch, batch, cache_dtype):
     every scoped region's VMEM is Kimi-K3's; the persistent key-value
     normalization slot (m_knorm, now with the key LayerNorm and the index
     head's weights_proj row) grows, plain B32's query relay doubles the DCP
-    gather semaphores, plain B32's and B16's combine packets are by columns, the
+    gather semaphores, plain B16's combine packets are by columns, the
     select's inboxes (and at chunked batches the index fields' inbox) are
     added and the pool shrinks by at most their bytes,
     the MLA region adds the indexer's and the select's SMEM and semaphores
@@ -2187,13 +2187,12 @@ def test_index_keys_keep_k3s_decode_vmem_plan(monkeypatch, batch, cache_dtype):
         }
         k3_pool, pool = grown.pop("projection_expert_pool", (None, None))
         relayed = {"dcp gather semaphores": ((2, 4), (2, 8))} if batch == 32 else {}
-        ring = {16: 3, 32: 4}.get(batch)
         columns = (
             {
                 "dcp send packets": ((32, 24, 640), (32, 104, 128)),
-                "dcp received packets": ((ring, 32, 24, 640), (ring, 32, 104, 128)),
+                "dcp received packets": ((3, 32, 24, 640), (3, 32, 104, 128)),
             }
-            if ring
+            if batch == 16
             else {}
         )
         assert {name: (b[1], a[1]) for name, (b, a) in grown.items()} == {
