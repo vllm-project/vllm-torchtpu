@@ -2468,6 +2468,7 @@ def moe(
     group_pending_expert_routes: bool = False,
     one_sequence: bool = False,
     expert_order_scalar: bool = False,
+    parity_routed_gather: bool = False,
     expert_order_once: bool = False,
     expert_pieces: bool = False,
     output_gather: bool = False,
@@ -3277,9 +3278,10 @@ def moe(
             finish_shared_reduction(shared_transport_payload)
         _phase_end(t2)
 
-        if reduce_scatter_routed_output and one_sequence:
-            # Each lane's host sum of its token goes to all 31 peers in one
-            # stage; every rank adds the four host sums of every token.
+        if reduce_scatter_routed_output and parity_routed_gather:
+            # Each lane's host sums go to the 15 peers of its lane parity; every
+            # rank adds the four host sums of its parity's tokens and swaps them
+            # with its partner lane.
             t3 = _phase_start("t3_routed_local")
             lane = rank % 8
             for offset in range(7, 0, -1):
@@ -3327,9 +3329,13 @@ def moe(
                 .astype(jnp.bfloat16)
                 .astype(jnp.float32)
             )
-            assert lane_payload <= 16  # the staging rows end before the partner rows at 16
+            # The partner rows start after the staging rows, on a whole tile.
+            partner_row = max(16, -(-lane_payload // 8) * 8)
+            assert partner_row + 4 * lane_payload <= expert_local_reduction_vmem.shape[1]
+            assert 4 * lane_payload <= expert_host_reduction_vmem.shape[1]
+            assert batch_size == 8 * tokens_per_lane
             partner_view = expert_local_reduction_vmem.at[
-                lane, pl.ds(16, 4 * lane_payload), :
+                lane, pl.ds(partner_row, 4 * lane_payload), :
             ]
             encode_expert(parity_tokens, partner_view)
             partner_copy = tpu.make_async_remote_copy(
@@ -3346,20 +3352,23 @@ def moe(
             partner_tokens = tpu.bitcast(
                 jax.lax.bitcast_convert_type(
                     expert_local_reduction_vmem[
-                        lane ^ 1, pl.ds(16, 4 * lane_payload), :
+                        lane ^ 1, pl.ds(partner_row, 4 * lane_payload), :
                     ],
                     jnp.uint32,
                 ),
                 jnp.bfloat16,
-            ).astype(jnp.float32).reshape(4, expert_output_size)
+            ).astype(jnp.float32).reshape(4 * tokens_per_lane, expert_output_size)
             even = lane % 2 == 0
+            # Lane l holds tokens l * tokens_per_lane + t; parity block k is lane 2k + parity.
             for k in range(4):
-                reduced_expert_outputs[2 * k, :expert_output_size] = jnp.where(
-                    even, parity_tokens[k], partner_tokens[k]
-                )
-                reduced_expert_outputs[2 * k + 1, :expert_output_size] = jnp.where(
-                    even, partner_tokens[k], parity_tokens[k]
-                )
+                for t in range(tokens_per_lane):
+                    held = k * tokens_per_lane + t
+                    reduced_expert_outputs[2 * k * tokens_per_lane + t, :expert_output_size] = jnp.where(
+                        even, parity_tokens[held], partner_tokens[held]
+                    )
+                    reduced_expert_outputs[(2 * k + 1) * tokens_per_lane + t, :expert_output_size] = jnp.where(
+                        even, partner_tokens[held], parity_tokens[held]
+                    )
             _phase_end(t5)
             t6 = _phase_start("t6_shared_host")
             finish_shared_host_reduction(
@@ -9901,6 +9910,7 @@ def stack(
                     ),
                     plan_sixteen_rows=index_keys,
                     one_sequence=one_sequence,
+                    parity_routed_gather=one_sequence or verify_shape == (2, 8),
                     expert_order_scalar=attention_dp == 1,
                     expert_pieces=verify_shape in ((1, 8), (2, 4), (8, 4), (16, 4)) or plain32,
                     output_gather=verify_shape in ((8, 4), (16, 4)) or plain32,
