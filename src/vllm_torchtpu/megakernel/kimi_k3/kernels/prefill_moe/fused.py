@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fused EP16/TP2 prefill MoE for 512- through 8192-token windows.
+"""Fused EP16/TP2 (or EP8/TP4) prefill MoE for 512- through 8192-token windows.
 
 Schedule:
   1. Router/latent/shared projections overlap the incremental Top16, route sort,
@@ -40,6 +40,34 @@ from jax.sharding import PartitionSpec as P
 
 from .. import prefill_megakernel as k
 from .indexed_ragged_gmm import _PackedRows
+
+
+@dataclasses.dataclass(frozen=True)
+class _Experts:
+    """A rank's routed-expert layout: ``local`` experts of a group shared by
+    ``ranks`` ranks, each holding a ``middle``-wide slice of the intermediate."""
+
+    local: int
+    middle: int
+
+    @property
+    def groups(self) -> int:
+        return 896 // self.local
+
+    @property
+    def ranks(self) -> int:
+        return 32 // self.groups
+
+
+EP16 = _Experts(local=56, middle=1536)
+EP8 = _Experts(local=112, middle=768)
+
+
+def experts_for(expert_parallel: int) -> _Experts:
+    """The layout of ``prefill_expert_parallel`` 16 or 8."""
+    if expert_parallel not in (8, 16):
+        raise ValueError("Fused prefill MoE supports EP16/TP2 and EP8/TP4")
+    return EP16 if expert_parallel == 16 else EP8
 
 
 def _floordiv_pow2(value, divisor):
@@ -193,6 +221,7 @@ def _metadata_steps(
     tokens,
     rank,
     counts_ready,
+    experts=EP16,
 ):
     """Build stable local routing metadata, yielding one prep/sort chunk at a time.
 
@@ -202,12 +231,13 @@ def _metadata_steps(
     """
     bits = (tokens * 16 - 1).bit_length()
     shape = (128, 16) if tokens < 4096 else (16, 128)
-    expert_index = jnp.arange(56, dtype=jnp.int32)
-    group_index = jnp.arange(16, dtype=jnp.int32)
+    local_experts, groups_count = experts.local, experts.groups
+    expert_index = jnp.arange(local_experts, dtype=jnp.int32)
+    group_index = jnp.arange(groups_count, dtype=jnp.int32)
     lanes = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
     rows = jax.lax.broadcasted_iota(jnp.int32, shape, 0)
-    total_counts = jnp.zeros((56,), jnp.int32)
-    total_groups = jnp.zeros((16,), jnp.int32)
+    total_counts = jnp.zeros((local_experts,), jnp.int32)
+    total_groups = jnp.zeros((groups_count,), jnp.int32)
     for chunk in range(_floordiv_pow2(tokens, 128)):
         if tokens < 4096:
             records = wire[pl.ds(chunk * 32, 32), :].reshape(128, 32)
@@ -224,9 +254,9 @@ def _metadata_steps(
                 wire[pl.ds(rank_base + _floordiv_pow2(tokens, 256) + chunk_base, 16), :],
                 jnp.float32,
             )
-        local = ids - (_floordiv_pow2(rank, 2) * 56)
-        valid = (probs != 0) & (local >= 0) & (local < 56)
-        local = jnp.where(valid, local, 56)
+        local = ids - (_floordiv_pow2(rank, experts.ranks) * local_experts)
+        valid = (probs != 0) & (local >= 0) & (local < local_experts)
+        local = jnp.where(valid, local, local_experts)
         original_position = chunk * 2048 + rows * shape[1] + lanes
         packed = (local << bits) | original_position
         keys[pl.ds(chunk * 16, 16), :] = packed.reshape(16, 128)
@@ -235,15 +265,15 @@ def _metadata_steps(
         local_flat = local.reshape(16, 128)
         ids_flat = ids.reshape(16, 128)
         live_flat = probs.reshape(16, 128) != 0
-        tile_counts = jnp.zeros((56,), jnp.int32)
-        for expert in range(56):
+        tile_counts = jnp.zeros((local_experts,), jnp.int32)
+        for expert in range(local_experts):
             count = jnp.sum((local_flat == expert).astype(jnp.int32))
             tile_counts = jnp.where(expert_index == expert, count, tile_counts)
         total_counts += tile_counts
         if tokens == 8192:
-            tile_groups = jnp.zeros((16,), jnp.int32)
-            groups = ids_flat // 56
-            for group in range(16):
+            tile_groups = jnp.zeros((groups_count,), jnp.int32)
+            groups = ids_flat // local_experts
+            for group in range(groups_count):
                 count = jnp.sum((live_flat & (groups == group)).astype(jnp.int32))
                 tile_groups = jnp.where(group_index == group, count, tile_groups)
             total_groups += tile_groups
@@ -639,6 +669,7 @@ def _prologue(
     *,
     counts_ready,
     metadata_ready,
+    experts=EP16,
 ):
     """Router, latent projection and shared experts, with incremental collectives.
 
@@ -715,6 +746,7 @@ def _prologue(
                     tokens=rows * 32,
                     rank=rank,
                     counts_ready=counts_ready,
+                    experts=experts,
                 )
 
         def metadata_progress():
@@ -975,6 +1007,7 @@ def _routed_experts(
     tokens,
     probabilities_ready,
     capacity=None,
+    experts=EP16,
 ):
     """Joint GU/SiTU/first-down pipeline followed by remaining columns.
 
@@ -992,7 +1025,8 @@ def _routed_experts(
     ranks = tables.shape[-1]
     stride = 2 + ranks
     assert tokens % ranks == 0 and tokens <= 16384
-    x = jax.ShapeDtypeStruct((tokens * 16, 1536), latent.dtype)
+    mid = experts.middle
+    x = jax.ShapeDtypeStruct((tokens * 16, mid), latent.dtype)
     rows, width = (metadata_row_capacity or x.shape[0], rhs.shape[-1])
     assert rows <= x.shape[0]
     tm, tn, localrows = (tile, columns, tokens // ranks)
@@ -1034,7 +1068,7 @@ def _routed_experts(
     )
     gu_cfg = dataclasses.replace(
         gu_cfg,
-        tiles=dataclasses.replace(gu_cfg.tiles, tile_m=tm, tile_n=1536, tile_k=3584),
+        tiles=dataclasses.replace(gu_cfg.tiles, tile_m=tm, tile_n=mid, tile_k=3584),
     )
     assert gu_cfg.dims.size_lhs_sublane == sub
     for config in (cfg, gu_cfg):
@@ -1075,7 +1109,7 @@ def _routed_experts(
             weight=gu.weight.at[layer[0]].bitcast(jnp.float4_e2m1fn),
             scale=gu.scale.at[layer[0]],
         )
-        gu = k.FusedWeightsRef(gate=gu, up=jax.tree.map(lambda r: r.at[..., 1536:], gu))
+        gu = k.FusedWeightsRef(gate=gu, up=jax.tree.map(lambda r: r.at[..., mid:], gu))
         # Six directed rings: [target, source, one local-contribution row base
         # per rank]. One initialization per layer call, reused across all
         # column blocks.
@@ -1145,7 +1179,7 @@ def _routed_experts(
             def tail(i):
                 update(i)
 
-        gu_panels = pl.cdiv(3072, pltpu.get_tpu_info().mxu_column_size)
+        gu_panels = pl.cdiv(2 * mid, pltpu.get_tpu_info().mxu_column_size)
         moved_rows = gu_panels * gu_unroll
 
         def gu_work(g, panel):
@@ -1243,7 +1277,7 @@ def _routed_experts(
 
         @functools.partial(
             pl.run_scoped,
-            gu_partial=pltpu.VMEM((sub, 1536), gu_cfg.out_dtype),
+            gu_partial=pltpu.VMEM((sub, mid), gu_cfg.out_dtype),
             acts=pltpu.VMEM((2, tm, 2, 1792), latent.dtype),
             act_sems=pltpu.SemaphoreType.DMA((2,)),
         )
@@ -1323,7 +1357,7 @@ def _routed_experts(
                 in_specs=(joint_gu_ws, joint_down_ws),
                 out_specs=gu_ys,
             )
-            refs = (gu, w, middle.reshape(-1, sub, 1536))
+            refs = (gu, w, middle.reshape(-1, sub, mid))
             scratches = (metadata, gu_partial, acts, act_sems)
             if tokens == 8192:
                 # The 8K schedule already fills VMEM; retain its compact buffers.
@@ -1400,7 +1434,7 @@ def _routed_experts(
                 grid=(width // tn - 1, ng, 1),
                 in_specs=(xs, shifted_ws),
                 out_specs=(),
-            )(middle.reshape(-1, sub, 1536), w, scratches=(metadata,))
+            )(middle.reshape(-1, sub, mid), w, scratches=(metadata,))
 
     def run(**scratch):
         kernel(
@@ -1885,6 +1919,7 @@ def _layer_kernel(
     fallback_counts=None,
     fallback_shared=None,
     maximum=None,
+    experts=EP16,
 ):
     """One launch owns all compute, metadata and communication on the fast path.
 
@@ -1946,6 +1981,7 @@ def _layer_kernel(
                 maximum,
                 counts_ready=counts_ready,
                 metadata_ready=metadata_ready,
+                experts=experts,
             )
             count_copy().wait()
             if tokens == 8192:
@@ -2000,6 +2036,7 @@ def _layer_kernel(
                 s["reduced"],
                 tokens=tokens,
                 probabilities_ready=probabilities_ready,
+                experts=experts,
             )
             _epilogue(
                 control, s["reduced"], s["shared"], norm, latent_up, prefix, output
@@ -2019,8 +2056,8 @@ def _layer_kernel(
             shared=vmem((rows, 7168), jnp.bfloat16),
             reduced=vmem((rows, 3584), jnp.float32),
             probs_v=vmem(shape, jnp.float32) if tokens < 8192 else None,
-            counts_v=vmem((56,), jnp.int32),
-            counts=smem((56,), jnp.int32),
+            counts_v=vmem((experts.local,), jnp.int32),
+            counts=smem((experts.local,), jnp.int32),
             maximum=smem((1,), jnp.int32) if tokens == 8192 else None,
             ids=smem((_floordiv_pow2(capacity, 128), 128), jnp.int32),
             probs=smem((_floordiv_pow2(capacity, 128), 128), jnp.float32),
@@ -2036,7 +2073,8 @@ def _layer_kernel(
 
 
 def make_indexed_moe_sp_ring(mesh, *, seq_len=8192):
-    """Build the fused EP16/TP2 prefill MoE for a supported serving window.
+    """Build the fused EP16/TP2 (EP8/TP4: ``prefill_expert_parallel`` 8)
+    prefill MoE for a supported serving window.
 
     Inputs follow the prefill layer interface: rank-sharded normalized hidden
     states, residual prefix, resident weight families, valid length and family
@@ -2051,6 +2089,7 @@ def make_indexed_moe_sp_ring(mesh, *, seq_len=8192):
         raise ValueError("Fused prefill MoE requires a flat 32-rank k3_sp mesh")
     from .layer import routed_experts_prepared
 
+    experts = experts_for(k._config().prefill_expert_parallel)
     rows = _floordiv_pow2(seq_len, 32)
     tables = k.ring_tables(list(mesh.devices.flat), tuple(range(32)))
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -2059,7 +2098,7 @@ def make_indexed_moe_sp_ring(mesh, *, seq_len=8192):
     workspace_shapes = [
         ((rows, 7168), bf16),
         ((seq_len, 2, 1792), bf16),
-        ((seq_len * 16, 1536), bf16),
+        ((seq_len * 16, experts.middle), bf16),
     ]
     output_specs = [hbm] * 3
     if seq_len == 8192:
@@ -2068,13 +2107,15 @@ def make_indexed_moe_sp_ring(mesh, *, seq_len=8192):
         workspace_shapes += [
             (shape, jnp.int32),
             (shape, jnp.float32),
-            ((56,), jnp.int32),
+            ((experts.local,), jnp.int32),
             ((rows, 7168), bf16),
             ((1,), jnp.int32),
         ]
         output_specs += [hbm] * 4 + [pl.BlockSpec()]
+    # EP16 traces the same kernel as before the layout was a parameter.
+    body = _layer_kernel if experts == EP16 else functools.partial(_layer_kernel, experts=experts)
     kernel = pl.pallas_call(
-        _layer_kernel,
+        body,
         out_shape=tuple(jax.ShapeDtypeStruct(s, d) for s, d in workspace_shapes),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,

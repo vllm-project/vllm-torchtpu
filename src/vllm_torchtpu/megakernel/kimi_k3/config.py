@@ -147,6 +147,10 @@ class KernelConfig:
     # the queries per head row and the probabilities as the target's verify
     # does; "bf16" keeps both BF16 against the FP8 pages (converted exactly).
     draft_attention_operands: str = "fp8"
+    # The prefill's routed experts: 16 is EP16/TP2 (56 experts a rank, its
+    # own regrouped copy); 8 is EP8/TP4 (112 experts a rank), the decoder's
+    # tensors, as the aggregate engine's prefill runs them.
+    prefill_expert_parallel: int = 16
     # Prefill attention.
     # Prefill MLA flash tiles (queries x keys per step).
     mla_flash_qtile: int = 1024
@@ -255,6 +259,8 @@ class KernelConfig:
             raise ValueError("dsa_select_count_unroll is 1, 2 or 4")
         if self.dsa_select_packed_unroll not in (0, 2, 4):
             raise ValueError("dsa_select_packed_unroll is 0, 2 or 4")
+        if self.prefill_expert_parallel not in (8, 16):
+            raise ValueError("prefill_expert_parallel is 8 or 16")
         if self.mla_sparse_prefill not in ("off", "rows"):
             raise ValueError("mla_sparse_prefill is off or rows")
         if self.draft_attention_operands not in ("fp8", "bf16"):
@@ -276,6 +282,9 @@ class KernelConfig:
             for name, value in dataclasses.asdict(self).items()
             if name not in LOAD_FIELDS
         }
+        if fields["prefill_expert_parallel"] == 16:
+            # The P/D digests from before the field existed.
+            del fields["prefill_expert_parallel"]
         blob = json.dumps(fields, sort_keys=True, default=list)
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 

@@ -144,7 +144,9 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
         raise NotImplementedError("the K3 decoder speculates with DSpark only")
     config = MegakernelEngineConfig.from_vllm_config(vllm_config)
     k31 = config.dsa is not None
-    k31_prefill = k31 and config.role == "prefill"
+    # The aggregate engine runs a prefill too, beside the decoder.
+    aggregate = config.role == "aggregate"
+    k31_prefill = k31 and config.role in ("prefill", "aggregate")
     sparse_prefill = "rows" if k31_prefill else "off"
     query_wire = "bf16" if k31 else "fp8"
     if config.attention_dp > 1:
@@ -153,6 +155,7 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
         config.attention_dp > 1
         or sparse_prefill != "off"
         or query_wire != "bf16"
+        or aggregate
     ):
         from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 
@@ -164,6 +167,8 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
                 dcp_group=config.decode_context_parallel_size,
                 mla_sparse_prefill=sparse_prefill,
                 dcp_query_wire=query_wire,
+                # The aggregate prefill shares the decoder's EP8 experts.
+                prefill_expert_parallel=8 if aggregate else 16,
             )
         )
     if config.pipeline_parallel_size > 1:
@@ -197,7 +202,7 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
     # decoder drafts with the speculative config's model (and imports rings).
     if config.role == "prefill":
         draft = backend.draft(vllm_config)
-    else:
+    else:  # decode, aggregate: the speculative config's model
         draft = Path(str(spec.model)) if spec is not None else None
     return k3.build(config, backend.presharded(vllm_config), draft, tp_rank=tp_rank)
 
@@ -505,6 +510,17 @@ class MegakernelModelRunner(TPUModelRunner):
             for i, request in enumerate(step_input.requests)
         }
 
+    def _num_draft_per_req_scheduled(
+        self, step_input: StepInput, scheduler_output: SchedulerOutput
+    ) -> dict[int, int]:
+        """Drafts each request verifies this step, from the scheduler's draft
+        slots (an aggregate step also holds prompt chunks)."""
+        spec = scheduler_output.scheduled_spec_decode_tokens or {}
+        return {
+            i: len(spec.get(request.req_id, ()))
+            for i, request in enumerate(step_input.requests)
+        }
+
     @torch.no_grad()
     @_pp_step
     def execute_model(
@@ -541,8 +557,13 @@ class MegakernelModelRunner(TPUModelRunner):
             self._flush_disjoint_async_results()
         step_input = self._prepare_step_input(scheduler_output)
         assert self.program is not None
+        drafts = (
+            self._num_draft_per_req_scheduled(step_input, scheduler_output)
+            if self.megakernel_role == "aggregate"
+            else self._num_draft_per_req(step_input)
+        )
         if (
-            self.megakernel_role == "decode"
+            self.megakernel_role in ("decode", "aggregate")
             and scheduler_output.has_structured_output_requests
         ):
             # A structured request decodes this step: the grammar bitmask
@@ -552,10 +573,7 @@ class MegakernelModelRunner(TPUModelRunner):
             # launches ahead of the previous step's host-side output
             # processing).
             self.execute_model_state = MegakernelStepState(
-                scheduler_output,
-                None,
-                self._num_draft_per_req(step_input),
-                step_input,
+                scheduler_output, None, drafts, step_input
             )
             return None
         output = self._run_program(step_input)
@@ -564,7 +582,7 @@ class MegakernelModelRunner(TPUModelRunner):
             self._pp_pending_scheduler_output = scheduler_output
             return None
         self.execute_model_state = MegakernelStepState(
-            scheduler_output, output.tokens, self._num_draft_per_req(step_input)
+            scheduler_output, output.tokens, drafts
         )
         return None
 

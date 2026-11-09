@@ -3818,7 +3818,9 @@ def test_program_build_hands_the_decoder_its_synthetic_indexer(monkeypatch):
             seen.update(kwargs)
 
     monkeypatch.setattr(decode_ops, "DecodeOps", Ops)
-    monkeypatch.setattr(decode, "KimiDecoder", lambda config, ops, draft, tp_rank: ops)
+    monkeypatch.setattr(
+        decode, "KimiDecoder", lambda config, ops, draft, tp_rank, **_: ops
+    )
     config = _k31_config(
         role="decode",
         tensor_parallel_size=32,

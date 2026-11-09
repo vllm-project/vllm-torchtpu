@@ -100,3 +100,81 @@ def test_fused_validity_matches_sequence_parallel_ownership(tokens):
             owned = (owned + np.arange(stripe)[None, :]).reshape(rows, 1)
             actual = fused._stripe_validity(rows, jnp.int32(live), jnp.int32(rank))
             np.testing.assert_array_equal(actual, owned < live)
+
+
+def _wire(ids, probs, tokens):
+    """The all-gathered route wire as _metadata_steps reads it."""
+    if tokens < 4096:
+        records = np.concatenate((ids, probs.view(np.int32)), axis=1)  # [T, 32]
+        return records.reshape(tokens // 4, 128)
+    per_rank = tokens // 32
+    planes = []
+    for r in range(32):
+        rows = slice(r * per_rank, (r + 1) * per_rank)
+        planes.append(ids[rows].reshape(-1, 128))
+        planes.append(probs[rows].view(np.int32).reshape(-1, 128))
+    return np.concatenate(planes, axis=0)
+
+
+@pytest.mark.parametrize("ep, rank", [(16, 0), (16, 7), (8, 0), (8, 13), (8, 31)])
+def test_metadata_matches_reference_at_ep16_and_ep8(ep, rank):
+    """The fused MoE's routing metadata for a rank's local experts: EP16 (56
+    experts a rank pair) and the aggregate engine's EP8 (112 a group of four)."""
+    import jax
+    from jax.experimental import pallas as pl
+
+    tokens = 512
+    experts = fused.experts_for(ep)
+    rng = np.random.default_rng(31 * ep + rank)
+    ids = np.stack([rng.choice(896, 16, replace=False) for _ in range(tokens)])
+    ids = ids.astype(np.int32)
+    probs = rng.random((tokens, 16)).astype(np.float32) + 0.01
+    probs[rng.random((tokens, 16)) < 0.05] = 0.0  # padding rows' routes
+
+    def kernel(wire_ref, keys, probabilities, token_ids, counts):
+        for _ in fused._metadata_steps(
+            wire_ref,
+            keys,
+            probabilities,
+            token_ids,
+            counts,
+            None,
+            tokens=tokens,
+            rank=rank,
+            counts_ready=lambda: None,
+            experts=experts,
+        ):
+            pass
+
+    shape = (tokens // 8, 128)
+    out = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct(shape, jnp.int32),
+            jax.ShapeDtypeStruct(shape, jnp.float32),
+            jax.ShapeDtypeStruct(shape, jnp.int32),
+            jax.ShapeDtypeStruct((experts.local,), jnp.int32),
+        ),
+        interpret=True,
+    )(jnp.asarray(_wire(ids, probs, tokens)))
+    _, probabilities, token_ids, counts = (np.asarray(o) for o in out)
+    local = ids - rank // experts.ranks * experts.local
+    valid = (probs != 0) & (local >= 0) & (local < experts.local)
+    np.testing.assert_array_equal(
+        counts, np.bincount(local[valid], minlength=experts.local)
+    )
+    # Expert-major, then token-major order of the live routes.
+    order = sorted(
+        (int(local[t, j]), t * 16 + j)
+        for t in range(tokens)
+        for j in range(16)
+        if valid[t, j]
+    )
+    live = len(order)
+    np.testing.assert_array_equal(
+        token_ids.reshape(-1)[:live], [position // 16 for _, position in order]
+    )
+    np.testing.assert_array_equal(
+        probabilities.reshape(-1)[:live],
+        [probs.reshape(-1)[position] for _, position in order],
+    )

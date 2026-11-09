@@ -48,6 +48,24 @@ PREFILL_IO = ("embedding", "lm_head", "output_res", "final_norm")
 PREFILL_KDA = ("k_gate", "k_fb", "k_projection", "k_conv", "k_a_log", "k_dt", "k_norm", "k_o")
 PREFILL_MLA = ("m_qa", "m_qb", "m_ka", "m_kb", "m_gate", "m_qnorm", "m_knorm", "m_o")
 PREFILL_MOE_DENSE = ("router", "router_bias", "latent_norm")
+# Prefill families that are the decoder's tensors as loaded (EP8 experts; k_o
+# and m_o differ, and the latent and shared projections come from the SP cache).
+PREFILL_SHARED = (PREFILL_IO + PREFILL_COMMON
+                  + tuple(n for n in PREFILL_KDA if n != "k_o")
+                  + tuple(n for n in PREFILL_MLA if n != "m_o")
+                  + PREFILL_MOE_DENSE + EXPERT_FAMILIES)
+# Kimi-K3.1's decoder holds these MLA families in another form: index-key
+# columns appended to m_ka and m_qb, m_qnorm and m_knorm packed as m_norms.
+K31_DECODE_ONLY = ("m_ka", "m_qb", "m_qnorm", "m_knorm")
+
+
+def prefill_shared_families(dsa: bool, sparse_rows: bool) -> tuple[str, ...]:
+    """The prefill families an aggregate engine takes from its decoder:
+    :data:`PREFILL_SHARED`, without :data:`K31_DECODE_ONLY` for Kimi-K3.1
+    (``dsa``) and without m_qb and m_kb when the prefill holds every head
+    (``mla_sparse_prefill`` rows)."""
+    other = set(K31_DECODE_ONLY if dsa else ()) | ({"m_qb", "m_kb"} if sparse_rows else set())
+    return tuple(n for n in PREFILL_SHARED if n not in other)
 
 
 def _dtype(name: str) -> np.dtype:
@@ -465,6 +483,7 @@ def _every_head(presharded, layers: int, name: str, span: tuple[int, int] | None
 
 def iter_prefill_rank(presharded, projection_cache, rank: int, *,
                       layers: int = 93, span: tuple[int, int] | None = None,
+                      skip: frozenset = frozenset(),
                       ) -> Iterator[tuple[str, str, np.ndarray]]:
     """The prefill stack's weights for ``rank``.
 
@@ -472,9 +491,23 @@ def iter_prefill_rank(presharded, projection_cache, rank: int, *,
     (per-rank arrays, without the rank axis); expert families first, per
     file, as EP16/TP2 parts regrouped from the EP8 group's shards. With
     ``span`` = (first, last), only those layers' slots of every family and no
-    vocabulary or layer-0 FFN shards (a layer probe).
+    vocabulary or layer-0 FFN shards (a layer probe). Families in ``skip`` (a
+    subset of :data:`PREFILL_SHARED`) are not read: the caller holds them.
+    At ``prefill_expert_parallel`` 8 the experts must be skipped (the
+    decoder's EP8 tensors).
     """
+    if not skip <= set(PREFILL_SHARED):
+        raise ValueError(f"prefill families {sorted(skip - set(PREFILL_SHARED))} cannot be shared")
+    shared_experts = bool(skip & set(EXPERT_FAMILIES))
+    if shared_experts and not set(EXPERT_FAMILIES) <= skip:
+        raise ValueError("the four expert families are shared together")
+    if shared_experts != (_config().prefill_expert_parallel == 8):
+        raise ValueError("the prefill shares the decoder's experts exactly at prefill_expert_parallel 8")
+    if _config().mla_sparse_prefill == "rows" and skip & {"m_qb", "m_kb"}:
+        raise ValueError("at mla_sparse_prefill rows the prefill holds every head of m_qb and m_kb")
     if span is not None:
+        if skip:
+            raise ValueError("a layer probe shares no families")
         yield from _iter_prefill_rank_span(presharded, projection_cache, rank, *span, layers=layers)
         return
     rank_dir = RankDir(presharded, rank, layers)
@@ -500,8 +533,10 @@ def iter_prefill_rank(presharded, projection_cache, rank: int, *,
     # group's quarters (same host).
     names = sorted(EXPERT_FAMILIES, key=lambda n: -_family_bytes(rank_dir.spec(n)))
     prefill_dir = prefill_expert_dir(presharded, rank, layers)
-    if prefill_dir is not None:
-        jobs: list[tuple] = [job for name in names for job in prefill_dir.expert_parts(name)]
+    if shared_experts:
+        jobs: list[tuple] = []
+    elif prefill_dir is not None:
+        jobs = [job for name in names for job in prefill_dir.expert_parts(name)]
     else:
         quarters, part, parts = prefill_quarters(rank)
         quarter_dirs = [RankDir(presharded, q, layers) for q in quarters]
@@ -518,15 +553,21 @@ def iter_prefill_rank(presharded, projection_cache, rank: int, *,
         families = split_kda_projection(value)
         del value
         for name in PREFILL_IO:
-            yield "io", name, families[name]
+            if name not in skip:
+                yield "io", name, families[name]
         for name in PREFILL_COMMON:
-            yield "common", name, families[name]
+            if name not in skip:
+                yield "common", name, families[name]
         for name in PREFILL_KDA:
+            if name in skip:
+                continue
             family = families[name]
             if name == "k_o":
                 family = _sequence_parallel_output(family, peer_dir, "k_o", rank)
             yield "kda", name, family
         for name in PREFILL_MLA:
+            if name in skip:
+                continue
             family = families[name]
             if name == "m_o":
                 family = _sequence_parallel_output(family, peer_dir, "m_o", rank)
@@ -534,7 +575,8 @@ def iter_prefill_rank(presharded, projection_cache, rank: int, *,
                 family = _every_head(presharded, layers, name)
             yield "mla", name, family
         for name in PREFILL_MOE_DENSE:
-            yield "moe", name, families[name]
+            if name not in skip:
+                yield "moe", name, families[name]
         del families
 
 
