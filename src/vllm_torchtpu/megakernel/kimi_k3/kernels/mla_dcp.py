@@ -319,6 +319,16 @@ def two_sequences_of_eight(rows, sequence_rows) -> bool:
     return (rows, sequence_rows) == (16, 8) and _config().attention_dp == 1
 
 
+def verify_shape(rows, sequence_rows):
+    """A verify call's (requests, rows a sequence) with no attention DP, which picks a kernel's
+    form at Kimi-K3.1's DCP32 shapes; None for any other call."""
+    return (rows // sequence_rows, sequence_rows) if sequence_rows > 1 and _config().attention_dp == 1 else None
+
+
+# Kimi-K3.1's DCP32 verify shapes in serving (:func:`verify_shape`).
+VERIFY_SHAPES = ((1, 8), (2, 4), (2, 8), (4, 4), (8, 4), (16, 4))
+
+
 def query_wire_rows(heads, chunk):
     """Rows of a ``[rows, 128]`` BF16 query packet that holds a chunk's rows but its padding row, whole tiles."""
     return -(-heads * (chunk - 1) * (LANES // 128) // 16) * 16

@@ -7318,7 +7318,8 @@ def stack(
     # The select's row order (dsa_select.sort_rows), off with the check outputs (they keep row order) and under DP.
     order_rows = batch_size if index_keys and not index_debug and attention_dp == 1 else 0
     select_form = dsa_select.select_form(select_rows, local_tokens, group_rows // select_rows, sequence_rows)
-    if select_form.window:
+    if select_form.window and not (mla_dcp.verify_shape(group_rows, sequence_rows) in ((2, 4), (4, 4), (8, 4), (16, 4))
+                                   or (group_rows, sequence_rows) == (32, 1)):
         # The window form holds one sequence per 8-row block, so sorting cannot tighten a block's planes.
         order_rows = 0
     select_names = dsa_select.persistent_names(select_form,

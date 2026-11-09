@@ -27,7 +27,9 @@ synthetic contexts are not representative.
 **Prefill** times :class:`KimiPrefiller.step` per ``--prompts`` case: ``LENxN``
 is one step of ``N`` prompts of ``LEN`` new tokens, ``LENxN@PREFIX`` appends
 them to a page-aligned cached prefix. Each line names the compiled windows the
-case packs into.
+case packs into. Capacity is the longest case's, or ``--max-model-len`` (serving's)
+when that is larger; the sequence slots are the most prompts of a case, or
+``--max-num-seqs`` when that is larger.
 
 **DSA microbenchmarks** (``bench dsa-micro``): the costs a Kimi-K3.1 sparse
 attention path adds to a decode step, timed one JAX body at a time by
@@ -179,6 +181,19 @@ def add_arguments(parser, profile: bool = False) -> None:
     )
     prefill.add_argument("--repeats", type=int, default=3)
     prefill.add_argument(
+        "--max-model-len",
+        type=int,
+        default=0,
+        help="the program's max model length, as serving's (default: the longest case)",
+    )
+    prefill.add_argument(
+        "--max-num-seqs",
+        type=int,
+        default=0,
+        help="the program's sequence slots, as serving's (default: the case with "
+        "the most prompts)",
+    )
+    prefill.add_argument(
         "--token-file",
         default="",
         help="a .npy of int32 token ids: each prompt is a random slice of it "
@@ -293,6 +308,12 @@ def run_decode(args, records: harness.Records) -> None:
     if args.ingest_cache and (not args.token_file or args.dspark):
         raise SystemExit(
             "--ingest-cache takes --token-file and plain decode (no --dspark)"
+        )
+    if args.pool_blocks and args.pool_blocks < mla_blocks:
+        raise SystemExit(
+            f"--pool-blocks {args.pool_blocks} is below the {mla_blocks} blocks the"
+            " tables address (1 + rows per DP group x table pages, or the compact"
+            " layout)"
         )
     # --ingest-cache: three KDA state blocks a row (one per KDA group) after the
     # MLA pages, where each row's state is exported and imported.
@@ -575,11 +596,12 @@ def run_prefill(args, records: harness.Records) -> None:
         cases.append((length, count, prefix))
     max_seqs = max(count for _, count, _ in cases)
     totals = [length + prefix for length, _, prefix in cases]
-    max_model_len = -(-max(totals) // k3.LOGICAL) * k3.LOGICAL
+    longest_len = max(*totals, args.max_model_len)
+    max_model_len = -(-longest_len // k3.LOGICAL) * k3.LOGICAL
     prefiller = k3_program.build(
         k3.engine_config(
             "prefill",
-            max_num_seqs=max_seqs,
+            max_num_seqs=max(max_seqs, args.max_num_seqs),
             max_model_len=max_model_len,
             max_num_batched_tokens=k3_program.MAX_STEP_TOKENS,
         ),
