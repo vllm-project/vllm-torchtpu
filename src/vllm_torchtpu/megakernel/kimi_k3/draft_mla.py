@@ -421,6 +421,34 @@ class MlaDsparkDraft:
             aux, logits, previous, ids, state, decisions = args[count + layers :]
             tokens, base, slot = ids[:rows], ids[rows], ids[2 * rows]
             table = ids[3 * rows + 1 : 3 * rows + 1 + pages]
+            if self.config.causal:
+                vector, latents, emitted, following_ids, state = fused(
+                    weights,
+                    pools,
+                    aux,
+                    logits,
+                    previous,
+                    ids=ids,
+                    decisions=decisions,
+                    ids_offsets=(rows, 3 * rows + 1),
+                    state=state,
+                    epilogue=(control.slots, control.plan_start + control.RESET),
+                )
+                positions = base + jnp.arange(rows, dtype=jnp.int32)
+                pools = self._commit(
+                    pools,
+                    latents,
+                    jnp.broadcast_to(table[None], (rows, pages)),
+                    positions,
+                    requests=1,
+                )
+                plan, _ = control.fields(state, 1)
+                head = jnp.concatenate((following_ids, plan.reshape(-1)))
+                packets = tuple(
+                    jnp.concatenate((head, jnp.full((1,), mode, jnp.int32)))
+                    for mode in (0, 1)
+                )
+                return (vector, *pools, emitted, following_ids, state, *packets)
             vector, latents = fused(
                 weights,
                 pools,
@@ -470,7 +498,12 @@ class MlaDsparkDraft:
             return (vector, *pools, emitted[None], following_ids, state)
 
         in_specs = (P(AXIS),) * (count + layers) + (P(), P(AXIS), P(), P(), P(), P())
-        out_specs = (P(),) + (P(AXIS),) * layers + (P(), P(), P())
+        out_specs = (
+            (P(),)
+            + (P(AXIS),) * layers
+            + (P(), P(), P())
+            + (P(), P()) * self.config.causal
+        )
         self._ops[key] = register_op(
             "pallas::k3_dspark_mla_draft_single",
             self.mesh,
@@ -487,6 +520,7 @@ class MlaDsparkDraft:
                     dataclasses.astuple(self.config),
                     self.owner_table,
                 )
+                + (("verify_packets",) if self.config.causal else ())
             ),
         )
         return self._ops[key]
@@ -586,9 +620,15 @@ class MlaDsparkDraft:
         )
         layers = self.config.layers
         vector, pools = out[0], out[1 : 1 + layers]
-        emitted, following, control_state = out[1 + layers :]
+        emitted, following, control_state, *packets = out[1 + layers :]
         self._adopt(pools)
-        return _settled(MlaDraftState(vector)), emitted, following, control_state
+        return (
+            _settled(MlaDraftState(vector)),
+            emitted,
+            following,
+            control_state,
+            *packets,
+        )
 
     def step_batched(
         self, states, aux, logits, ids, control_state, decisions, control, rows_per

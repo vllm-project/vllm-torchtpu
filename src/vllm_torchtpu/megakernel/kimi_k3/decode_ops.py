@@ -802,16 +802,25 @@ class DecodeOps:
         return self._ops[key]
 
     def verify_packed(
-        self, ids, aux_layers, control, state, modes, synthetic_rates=None
+        self, ids, aux_layers, control, state, modes, synthetic_rates=None, packet=None
     ):
         """Verify, decide acceptance and commit states before returning to Torch."""
-        (packet,) = self._build_verify_metadata(control, 1)(ids, state, modes)
+        if packet is None:
+            (packet,) = self._build_verify_metadata(control, 1)(ids, state, modes)
         op = self._build_verify(tuple(aux_layers), control, synthetic_rates)
         sharded, aux, decisions, conv, recurrent, *pools = self._run(
             op, self.VERIFY_ROWS, *self._operands(), packet
         )
         self._adopt(conv, recurrent, pools)
         return sharded, aux, decisions
+
+    @staticmethod
+    def _one_sequence(single: bool, rows: int, rows_per: int) -> bool:
+        """Kimi-K3.1's single verify of one sequence of eight rows."""
+        (mla_dcp,) = kernel_modules("mla_dcp")
+        return bool(
+            single and _INDEXER_MODEL and mla_dcp.one_sequence_of_eight(rows, rows_per)
+        )
 
     def _build_verify_batched(
         self,
@@ -1011,6 +1020,7 @@ class DecodeOps:
 
         requests = modes.shape[0]
         rows_per = tokens.shape[0] // requests
+        one_sequence = self._one_sequence(single, tokens.shape[0], rows_per)
         decisions = sampling.verify_acceptance(
             logits,
             tokens.reshape(requests, rows_per),
@@ -1019,6 +1029,7 @@ class DecodeOps:
             control.sampling(plan),
             synthetic_rates=synthetic_rates,
             single=single,
+            flat_gather=one_sequence,
         )
         targets = slots.reshape(requests, rows_per)[:, 0]
         # The native custom call finishes before this consumer can write the
@@ -1047,7 +1058,13 @@ class DecodeOps:
             sources = jnp.concatenate([rows + k * group_rows for k in range(dp)])
             targets = jnp.concatenate([local + k * bank for k in range(dp)])
         conv, recurrent = self.paged._commit_kda_states(
-            conv, recurrent, new_conv, new_recurrent, targets, source_rows=sources
+            conv,
+            recurrent,
+            new_conv,
+            new_recurrent,
+            targets,
+            source_rows=sources,
+            **({"pieces": 23} if one_sequence else {}),
         )
         return decisions, conv, recurrent
 

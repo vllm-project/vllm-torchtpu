@@ -878,6 +878,18 @@ class IndexScorer:
     def _selections(self):
         return self.selection if isinstance(self.selection, (list, tuple)) else [self.selection]
 
+    def set_round_hook(self, hook):
+        """``hook`` runs while the select's first exchange is in flight (once a step that selects)."""
+        for selection in self._selections():
+            selection.round_hook = hook
+
+    def round_hook_runs(self):
+        """Whether the select runs the round hook: it selects, through at least one exchange stage."""
+        selection = self._selections()[0]
+        if not selection.stages:
+            return jnp.bool_(False)
+        return self.runs if selection.runs is None else self.runs & selection.runs
+
     def score_and_select(self, after_score=None):
         """Score every row, then (with ``index_debug``, after the scores' check
         copy: the select turns them into keys in place) select each row's

@@ -120,6 +120,7 @@ class KimiDecoder:
         self.spec_req: str | None = None
         self.draft_state = None
         self.next_ids: torch.Tensor | None = None
+        self.next_packets: list[torch.Tensor] = []
         # Rings the prefill computed, per request, for its first speculation.
         self._offered: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         # With a draft, the schedule (vLLM's per-batch-size draft count,
@@ -555,6 +556,7 @@ class KimiDecoder:
         if self.spec_req is not None and self.draft_state is not None:
             self._drafts[self.spec_req] = self.draft_state
         self.spec_req, self.draft_state, self.next_ids = None, None, None
+        self.next_packets = []
 
     def _sync_plan(self, entries, tables) -> bool:
         """Upload the plan for ``entries`` unless the device holds it; returns
@@ -617,6 +619,7 @@ class KimiDecoder:
             self._fresh.pop(req, None)
         if self.spec_req in finished:
             self.spec_req, self.draft_state, self.next_ids = None, None, None
+            self.next_packets = []
 
     # ------------------------------------------------------------ attention DP
     def _mla_table(self, request: RequestInput):
@@ -832,16 +835,24 @@ class KimiDecoder:
             )
         # Accept drafts only when the rows carry this request's real drafts
         # and the scheduler scheduled them all.
-        mode = self._modes[1 if continuing and request.scheduled == self.WIDTH else 0]
+        accept = int(continuing and request.scheduled == self.WIDTH)
+        packets = self.next_packets if continuing and not changed else []
         sharded, aux, decisions = self.ops.verify_packed(
             ids,
             self.draft.aux_layers,
             self.layout,
             self.control,
-            mode,
+            self._modes[accept],
             self.draft._synthetic_rates(self.WIDTH - 1),
+            packets[accept] if packets else None,
         )
-        self.draft_state, emitted, self.next_ids, self.control = self.draft.step_single(
+        (
+            self.draft_state,
+            emitted,
+            self.next_ids,
+            self.control,
+            *self.next_packets,
+        ) = self.draft.step_single(
             self.draft_state,
             aux,
             sharded,
@@ -1028,14 +1039,16 @@ class KimiDecoder:
                     self._modes[min(step, 1)],
                     self.draft._synthetic_rates(self.WIDTH - 1),
                 )
-                self.draft_state, emitted, ids, self.control = self.draft.step_single(
-                    self.draft_state,
-                    aux,
-                    sharded,
-                    ids,
-                    self.control,
-                    decisions,
-                    self.layout,
+                self.draft_state, emitted, ids, self.control, *_ = (
+                    self.draft.step_single(
+                        self.draft_state,
+                        aux,
+                        sharded,
+                        ids,
+                        self.control,
+                        decisions,
+                        self.layout,
+                    )
                 )
             materialize(emitted)
 

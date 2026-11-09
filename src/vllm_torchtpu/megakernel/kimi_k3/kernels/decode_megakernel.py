@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, Literal
 
@@ -156,6 +157,7 @@ def _route_hidden_states(
     after_scores=None,
     after_score_send=None,
     live_rows=None,
+    lane_picks=False,
 ):
     """Project and select local expert routes through one shared B1/B2 path.
 
@@ -163,7 +165,12 @@ def _route_hidden_states(
     512-score halves directly in that padded workspace, then every top-k
     iteration advances all batch rows together. Selected local routes are
     returned as [batch_size, top_k] values for scalar SMEM materialization by
-    the caller.
+    the caller. ``lane_picks``: the scores stay in registers, one 128-lane
+    vreg per part, and each pick's mask comes from the winning lane and part,
+    so no lane permute sits between two picks. The parts meet in the tree
+    Mosaic lowers ``jnp.argmax`` over seven parts to, ties to the first
+    operand, then one argmax over the lanes, so the picks and their ties are
+    the same.
     """
     rank = jax.lax.axis_index("tp")
     batch_size = hidden_states.shape[0]
@@ -215,20 +222,49 @@ def _route_hidden_states(
     probability_totals = jnp.zeros((batch_size,), jnp.float32)
     expert_ids = jnp.arange(expert_count)[None, :]
     route_slots = jnp.arange(selected_expert_count)[None, :]
+    parts, probability_parts, lane = [], [], None
+    if lane_picks:
+        parts = [routing_scores_vmem[:, pl.ds(k * 128, 128)] for k in range(7)]
+        probability_parts = [uncorrected_probabilities[:, k * 128:(k + 1) * 128] for k in range(len(parts))]
+        lane = jax.lax.broadcasted_iota(jnp.int32, parts[0].shape, 1)
     # Only top-k rank is sequential. Every score reduction and ownership
     # operation carries the leading batch dimension with no per-row control.
     for selection in range(selected_expert_count):
-        winners = jnp.argmax(
-            routing_scores_vmem[:, :expert_count], axis=1
-        ).astype(jnp.int32)
-        winner_mask = expert_ids == winners[:, None]
-        probabilities = jnp.sum(
-            jnp.where(winner_mask, uncorrected_probabilities, 0), axis=1
-        )
-        probability_totals += probabilities
-        routing_scores_vmem[:, :expert_count] = jnp.where(
-            winner_mask, -jnp.inf, routing_scores_vmem[:, :expert_count]
-        )
+        if lane is not None:
+            def pick(x, x_part, y, y_part):
+                take = x >= y
+                return jnp.where(take, x, y), jnp.where(take, x_part, y_part)
+
+            def part(k):
+                return jnp.full(lane.shape, k, jnp.int32)
+
+            first, first_part = pick(parts[0], part(0), parts[3], part(3))
+            second, second_part = pick(parts[1], part(1), parts[4], part(4))
+            third, third_part = pick(parts[2], part(2), parts[5], part(5))
+            first, first_part = pick(first, first_part, parts[6], part(6))
+            first, first_part = pick(first, first_part, second, second_part)
+            best, best_part = pick(first, first_part, third, third_part)
+            hit = lane == jnp.argmax(best, axis=1).astype(jnp.int32)[:, None]
+            masks = [hit & (best_part == k) for k in range(len(parts))]
+            parts = [jnp.where(mask, -jnp.inf, part) for mask, part in zip(masks, parts)]
+            winners = jnp.sum(jnp.where(hit, best_part * 128 + lane, 0), axis=1)
+            probabilities = jnp.sum(
+                functools.reduce(jnp.add, [jnp.where(mask, part, 0.0) for mask, part in zip(masks, probability_parts)]),
+                axis=1,
+            )
+            probability_totals += probabilities
+        else:
+            winners = jnp.argmax(
+                routing_scores_vmem[:, :expert_count], axis=1
+            ).astype(jnp.int32)
+            winner_mask = expert_ids == winners[:, None]
+            probabilities = jnp.sum(
+                jnp.where(winner_mask, uncorrected_probabilities, 0), axis=1
+            )
+            probability_totals += probabilities
+            routing_scores_vmem[:, :expert_count] = jnp.where(
+                winner_mask, -jnp.inf, routing_scores_vmem[:, :expert_count]
+            )
 
         counts_before_selection = local_route_counts
         owned_locally = (
@@ -636,6 +672,8 @@ def _pair_pieces_sum(activation, values, scale):
     blocks as the sum over sublanes, so both forms round identically. Each matrix product takes
     the 128 lanes of the blocks whose sums come first, its row tiles holding the two blocks of
     a sum: a block's rows are zero on the others, and the partials add as they are produced.
+    ``values(u)``: the tile's FP8 rows ``[64 u, 64 u + 64)``; ``scale(block)``: the block's scale
+    row on all 8 sublanes.
     """
     major = jnp.arange(2)[:, None, None]
     minor = (jnp.arange(16)[None, :, None] // 8) * 2
@@ -645,20 +683,75 @@ def _pair_pieces_sum(activation, values, scale):
     for first, second in pieces:
         lanes = jnp.concatenate(
             (activation[:, 64 * first:64 * first + 64], activation[:, 64 * second:64 * second + 64]), axis=1)
-        piece_values = jnp.concatenate(
-            (values[64 * first:64 * first + 64], values[64 * second:64 * second + 64]), axis=0)
+        piece_values = jnp.concatenate((values(first), values(second)), axis=0)
         left = jnp.where(major + minor == lane_block, jnp.tile(lanes, (2, 1))[None], jnp.bfloat16(0))
         partial = jax.lax.dot_general(
             left, piece_values, (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32,
         )
         sums.append([
-            partial[half, :8] * jnp.repeat(scale[2 * first + half : 2 * first + half + 1], 8, axis=0)
-            + partial[half, 8:] * jnp.repeat(scale[2 * second + half : 2 * second + half + 1], 8, axis=0)
+            partial[half, :8] * scale(2 * first + half) + partial[half, 8:] * scale(2 * second + half)
             for half in range(2)
         ])
     while len(sums) > 1:
         sums = [[sums[index][half] + sums[index + 1][half] for half in range(2)] for index in range(0, len(sums), 2)]
     return sums[0][0] + sums[0][1]
+
+
+PAIR_PIECES_CHUNK = 256
+
+
+def _pair_pieces_columns(activation, parts, start, size, add, staged):
+    """:func:`_pair_pieces_sum` of one tile, ``PAIR_PIECES_CHUNK`` output columns at a time.
+
+    ``parts``: ``(packed, scales)`` refs of the column groups in output order; the tile's
+    weights are rows ``[start, start + size)``. A chunk's values are converted a 64-row unit
+    at a time from the packed words, so values, partials and sums stay in registers; every
+    output column's products and sums are unchanged. ``add(column, width, result)``
+    accumulates each chunk. ``staged``: per part, the tile's FP32 scales [chunks, blocks, width]
+    (:func:`_stage_tile_scales`), read a row on all 8 sublanes by one stride-0 load.
+    """
+    column = 0
+    for (packed, _), scale_ref in zip(parts, staged):
+        columns = packed.shape[-1]
+        width = _pieces_chunk_width(columns)
+        for offset in range(0, columns, width):
+            def unit(u, packed=packed, offset=offset, width=width):
+                return tpu.bitcast(
+                    packed[pl.ds(start // 8 + 8 * u, 8), pl.ds(offset, width)], jnp.float4_e2m1fn
+                ).astype(jnp.float8_e4m3fn)
+
+            def scale(block, scale_ref=scale_ref, chunk=offset // width):
+                return scale_ref[chunk, pl.ds(block, 8, stride=0), :]
+
+            add(column + offset, width, _pair_pieces_sum(activation, unit, scale))
+        column += columns
+
+
+def _pieces_chunk_width(columns):
+    return PAIR_PIECES_CHUNK if columns % PAIR_PIECES_CHUNK == 0 else columns
+
+
+def _stage_tile_scales(parts, staged, start, size):
+    """Write each part's FP32 scales of tile rows ``[start, start + size)`` into ``staged[part]``, a chunk each."""
+    for index, (_, scales) in enumerate(parts):
+        width = _pieces_chunk_width(scales.shape[-1])
+        for chunk in range(scales.shape[-1] // width):
+            exponents = scales[pl.ds(start // 32, size // 32), pl.ds(chunk * width, width)].astype(jnp.uint32)
+            staged[index, chunk, pl.ds(0, size // 32), :] = jax.lax.bitcast_convert_type(exponents << 23, jnp.float32)
+
+
+def _pieces_tiles(parts, contraction_size, tile_size, pieces_tile):
+    """Run ``pieces_tile(start, size, staged)`` over the tiles; tile scales alternate between two VMEM buffers."""
+    def run(staged):
+        for index, start in enumerate(range(0, contraction_size, tile_size)):
+            size = min(tile_size, contraction_size - start)
+            buffer = staged.at[index % 2]
+            _stage_tile_scales(parts, buffer, start, size)
+            pieces_tile(start, size, [buffer.at[part] for part in range(len(parts))])
+
+    columns = parts[0][0].shape[-1]
+    width = _pieces_chunk_width(columns)
+    pl.run_scoped(run, tpu.VMEM((2, len(parts), columns // width, tile_size // 32, width), jnp.float32))
 
 
 def _paired_expert_gate_up(
@@ -681,6 +774,25 @@ def _paired_expert_gate_up(
     each diagonal's scale reduction and tile accumulation order.
     """
     accumulator[...] = jnp.zeros(accumulator.shape, jnp.float32)
+    parts = [(gate_up_vmem.at[slot], gate_up_scale_vmem.at[slot]) for slot in (first_slot, second_slot)]
+
+    def pieces_tile(start, size, staged):
+        if second_source is None:
+            def add(column, width, result):
+                accumulator[:, pl.ds(column, width)] += result
+
+            _pair_pieces_columns(source[:, pl.ds(start, size)].astype(jnp.bfloat16), parts, start, size, add, staged)
+            return
+        rows = source.shape[0]
+        active = rows if active_capacity is None else active_capacity
+        columns = gate_up_vmem.shape[-1]
+        for half, rows_source in enumerate((source, second_source)):
+            def add(column, width, result, half=half):
+                accumulator[half * rows:(half + 1) * rows, pl.ds(half * columns + column, width)] += (
+                    result if active_capacity is None else jnp.pad(result, ((0, rows - active), (0, 0))))
+
+            activation = rows_source[:, pl.ds(start, size)].astype(jnp.bfloat16)[:active]
+            _pair_pieces_columns(activation, parts[half:half + 1], start, size, add, staged[half:half + 1])
 
     def tile(start, size):
         packed = jnp.concatenate(
@@ -730,29 +842,20 @@ def _paired_expert_gate_up(
             active = rows if active_capacity is None else active_capacity
             columns = values.shape[1] // 2
             for half in range(2):
-                if pair_pieces and active == 8 and size in (256, 512):
-                    result = _pair_pieces_sum(
-                        activation[half * rows:half * rows + active],
-                        values[:, half * columns:(half + 1) * columns],
-                        scale[:, half * columns:(half + 1) * columns],
-                    )
-                else:
-                    partial = jax.lax.dot_general(
-                        left[half * rows:half * rows + active],
-                        values[:, half * columns:(half + 1) * columns],
-                        (((2,), (0,)), ((), ())),
-                        preferred_element_type=jnp.float32,
-                    )
-                    result = jnp.sum(
-                        partial * scale[None, :, half * columns:(half + 1) * columns], axis=1
-                    )
+                partial = jax.lax.dot_general(
+                    left[half * rows:half * rows + active],
+                    values[:, half * columns:(half + 1) * columns],
+                    (((2,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                result = jnp.sum(
+                    partial * scale[None, :, half * columns:(half + 1) * columns], axis=1
+                )
                 accumulator[
                     half * rows:(half + 1) * rows,
                     half * columns:(half + 1) * columns,
                 ] += (result if active_capacity is None else
                       jnp.pad(result, ((0, rows - active), (0, 0))))
-        elif pair_pieces and source.shape[0] == 8 and size in (256, 512):
-            accumulator[...] += _pair_pieces_sum(activation, values, scale)
         else:
             partial = jax.lax.dot_general(
                 left,
@@ -764,6 +867,11 @@ def _paired_expert_gate_up(
 
     # Narrow scaled partials (MXFP4_PAIR_TILE) shorten register live ranges.
     tile_size = MXFP4_PAIR_TILE
+    if pair_pieces and all(min(tile_size, contraction_size - start) in (256, 512)
+                           for start in range(0, contraction_size, tile_size)) and (
+            source.shape[0] if second_source is None or active_capacity is None else active_capacity) == 8:
+        _pieces_tiles(parts, contraction_size, tile_size, pieces_tile)
+        return
     for start in range(0, contraction_size, tile_size):
         tile(start, min(tile_size, contraction_size - start))
 
@@ -777,6 +885,19 @@ def _paired_order_expert_gate_up(source, packed, scales, accumulator, contractio
     order so an unrelated row cannot change a live expert's rounded result.
     """
     accumulator[...] = jnp.zeros(accumulator.shape, jnp.float32)
+    if pair_pieces and (source.shape[0] if active is None else active) == 8 and all(
+            min(tile_size, contraction_size - start) in (256, 512) for start in range(0, contraction_size, tile_size)):
+        def pieces_tile(start, size, staged):
+            def add(column, width, result):
+                accumulator[:, pl.ds(column, width)] += (
+                    result if active is None else jnp.pad(result, ((0, accumulator.shape[0] - active), (0, 0))))
+
+            activation = source[:, pl.ds(start, size)].astype(jnp.bfloat16)
+            _pair_pieces_columns(activation if active is None else activation[:active], [(packed, scales)], start,
+                                 size, add, staged)
+
+        _pieces_tiles([(packed, scales)], contraction_size, tile_size, pieces_tile)
+        return
     for start in range(0, contraction_size, tile_size):
         size = min(tile_size, contraction_size - start)
         values = tpu.bitcast(packed[pl.ds(start // 8, size // 8), :],
@@ -784,14 +905,11 @@ def _paired_order_expert_gate_up(source, packed, scales, accumulator, contractio
         exponents = scales[pl.ds(start // 32, size // 32), :].astype(jnp.uint32)
         scale = jax.lax.bitcast_convert_type(exponents << 23, jnp.float32)
         activation = source[:, pl.ds(start, size)].astype(jnp.bfloat16)
-        if pair_pieces and (activation.shape[0] if active is None else active) == 8 and size in (256, 512):
-            result = _pair_pieces_sum(activation if active is None else activation[:active], values, scale)
-        else:
-            mask = jnp.arange(size // 32)[:, None] == jnp.arange(size)[None, :] // 32
-            left = jnp.where(mask[None], activation[:, None, :], jnp.bfloat16(0))
-            partial = jax.lax.dot_general(left if active is None else left[:active], values, (((2,), (0,)), ((), ())),
-                                          preferred_element_type=jnp.float32)
-            result = jnp.sum(partial * scale[None], axis=1)
+        mask = jnp.arange(size // 32)[:, None] == jnp.arange(size)[None, :] // 32
+        left = jnp.where(mask[None], activation[:, None, :], jnp.bfloat16(0))
+        partial = jax.lax.dot_general(left if active is None else left[:active], values, (((2,), (0,)), ((), ())),
+                                      preferred_element_type=jnp.float32)
+        result = jnp.sum(partial * scale[None], axis=1)
         accumulator[...] += (result if active is None
                              else jnp.pad(result, ((0, accumulator.shape[0] - active), (0, 0))))
 
@@ -975,6 +1093,49 @@ def _run_routed_expert_stream(
             .astype(jnp.float32)
             * output_weights[:, None]
         )
+
+    def finish_expert_pair(first, second):
+        gate_up = gate_up_accumulator[:, : 4 * expert_width].astype(jnp.bfloat16).astype(jnp.float32)
+        for k in range(2):
+            middle = _gated_activation(
+                gate_up[:, 2 * k * expert_width : (2 * k + 1) * expert_width],
+                gate_up[:, (2 * k + 1) * expert_width : (2 * k + 2) * expert_width],
+            )
+            gate_up_accumulator[:, k * expert_width : (k + 1) * expert_width] = middle.astype(jnp.float32)
+        for _, _, copies, _ in (first, second):
+            copies.down.wait()
+            copies.down_scales.wait()
+
+        def run(second_accumulator):
+            accumulators = (down_accumulator, second_accumulator)
+            for k, (_, _, _, slot) in enumerate((first, second)):
+                expert_dot(
+                    gate_up_accumulator.at[:, k * expert_width : (k + 1) * expert_width],
+                    expert_down_vmem.at[slot],
+                    expert_down_scale_vmem.at[slot],
+                    accumulators[k],
+                    expert_width,
+                    expert_output_size,
+                    block_major=batch_size >= 8,
+                )
+            for k, (active_rows, current_slot_mask, _, _) in enumerate((first, second)):
+                route_probabilities = jnp.sum(
+                    jnp.where(
+                        current_slot_mask,
+                        selected_probabilities,
+                        jnp.float32(0),
+                    ),
+                    axis=1,
+                ) / probability_totals
+                output_weights = jnp.where(active_rows, route_probabilities, jnp.float32(0))
+                expert_output[:, :expert_output_size] += (
+                    accumulators[k][...]
+                    .astype(jnp.bfloat16)
+                    .astype(jnp.float32)
+                    * output_weights[:, None]
+                )
+
+        pl.run_scoped(run, tpu.VMEM(down_accumulator.shape, jnp.float32))
 
     def finish_singleton_expert(
         active_rows,
@@ -1604,7 +1765,12 @@ def _run_routed_expert_stream(
                     expert_input_size,
                     pair_pieces=one_sequence,
                 )
-                if not share_full_finish:
+                if not share_full_finish and one_sequence:
+                    finish_expert_pair(
+                        (first_rows, first_slot_mask, first_copies, current_base_slot),
+                        (second_rows, second_slot_mask, second_copies, current_base_slot + 1),
+                    )
+                elif not share_full_finish:
                     finish_expert(
                         first_rows,
                         first_slot_mask,
@@ -2703,6 +2869,7 @@ def moe(
                     overlap_router_score_exchange if overlap_router_latent else None
                 ),
                 live_rows=live_rows,
+                lane_picks=one_sequence,
             )
         )
         selected_experts_vmem[...] = jnp.pad(
@@ -3077,6 +3244,97 @@ def moe(
             finish_shared_reduction(shared_transport_payload)
         _phase_end(t2)
 
+        if reduce_scatter_routed_output and one_sequence:
+            # Each lane's host sum of its token goes to all 31 peers in one
+            # stage; every rank adds the four host sums of every token.
+            t3 = _phase_start("t3_routed_local")
+            lane = rank % 8
+            for offset in range(7, 0, -1):
+                expert_shard_copy(offset).wait()
+            owned_shard = expert_shard_send_view(lane)[...]
+            expert_shard_receive_view(lane)[...] = owned_shard
+            staging = expert_local_reduction_vmem.at[lane, :lane_payload, :]
+            encode_expert(
+                decode_expert(
+                    expert_local_reduction_vmem[:, :lane_payload, :]
+                ),
+                staging,
+            )
+            slot = expert_host_reduction_vmem.at[
+                rank // 8, : 4 * lane_payload, :
+            ].reshape(4, lane_payload, 128).at[lane // 2]
+            _phase_end(t3)
+            t4 = _phase_start("t4_routed_host")
+            own_copy = tpu.make_async_copy(staging, slot, send_semaphores.at[8])
+            own_copy.start()
+            copies = [
+                tpu.make_async_remote_copy(
+                    staging,
+                    slot,
+                    send_semaphores.at[7],
+                    receive_semaphores.at[7],
+                    device_id=(rank ^ offset,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                for offset in range(30, 0, -2)
+            ]
+            for copy in copies:
+                copy.start()
+            own_copy.wait()
+            for copy in copies:
+                copy.wait_recv()
+            for copy in copies:
+                copy.wait_send()
+            _phase_end(t4)
+            t5 = _phase_start("t5_routed_gather")
+            parity_tokens = (
+                decode_expert(
+                    expert_host_reduction_vmem[:, : 4 * lane_payload, :]
+                )
+                .astype(jnp.bfloat16)
+                .astype(jnp.float32)
+            )
+            assert lane_payload <= 16  # the staging rows end before the partner rows at 16
+            partner_view = expert_local_reduction_vmem.at[
+                lane, pl.ds(16, 4 * lane_payload), :
+            ]
+            encode_expert(parity_tokens, partner_view)
+            partner_copy = tpu.make_async_remote_copy(
+                partner_view,
+                partner_view,
+                send_semaphores.at[9],
+                receive_semaphores.at[9],
+                device_id=(rank ^ 1,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            partner_copy.start()
+            partner_copy.wait_recv()
+            partner_copy.wait_send()
+            partner_tokens = tpu.bitcast(
+                jax.lax.bitcast_convert_type(
+                    expert_local_reduction_vmem[
+                        lane ^ 1, pl.ds(16, 4 * lane_payload), :
+                    ],
+                    jnp.uint32,
+                ),
+                jnp.bfloat16,
+            ).astype(jnp.float32).reshape(4, expert_output_size)
+            even = lane % 2 == 0
+            for k in range(4):
+                reduced_expert_outputs[2 * k, :expert_output_size] = jnp.where(
+                    even, parity_tokens[k], partner_tokens[k]
+                )
+                reduced_expert_outputs[2 * k + 1, :expert_output_size] = jnp.where(
+                    even, partner_tokens[k], parity_tokens[k]
+                )
+            _phase_end(t5)
+            t6 = _phase_start("t6_shared_host")
+            finish_shared_host_reduction(
+                shared_transport_payload, reduced_shared_outputs
+            )
+            _phase_end(t6)
+            reduction_phase[0] += 2
+            return
         if reduce_scatter_routed_output:
             t3 = _phase_start("t3_routed_local")
             lane = rank % 8
@@ -3873,6 +4131,7 @@ def kda(
     rolled_chunk_rows: tuple[int, ...] = (),
     projected_rows=None,
     first_call: bool | None = None,
+    after_output_weights=None,
 ) -> None:
     """Execute one Kimi Delta Attention layer inside a Pallas program.
 
@@ -4418,6 +4677,7 @@ def kda(
             weight_stream=output_stream,
             staging=communication_workspace.projection_staging_vmem,
             gather_wire=communication_workspace.attention_gather_vmem,
+            after_weights=after_output_weights,
         )
 
     pl.run_scoped(
@@ -4541,6 +4801,16 @@ class MultiHeadLatentAttentionWorkspace:
     accumulator_vmem: Any  # [batch_size, 3, 128]
 
 
+class _VmemPick:
+    """A value read on demand from VMEM, for consumers that read ``ref[...]`` and check ``shape``."""
+
+    def __init__(self, shape, read):
+        self.shape, self.read = shape, read
+
+    def __getitem__(self, index):
+        return self.read()
+
+
 def _is_one_sequence(index_keys, rows, sequence_rows) -> bool:
     """Kimi-K3.1 at :func:`mla_dcp.one_sequence_of_eight`."""
     return bool(index_keys and mla_dcp.one_sequence_of_eight(rows, sequence_rows))
@@ -4578,6 +4848,7 @@ def mla(
     streams: dict | None = None,
     index: dsa_decode.IndexScratch | None = None,
     host_combine: tuple | None = None,
+    hand_out: Callable[[], None] | None = None,
 ) -> None:
     """Execute one multi-head latent-attention layer inside a Pallas program.
 
@@ -4828,6 +5099,8 @@ def mla(
             if scorer.s.debug is not None:
                 scorer.s.debug[1]["query_latent"][pl.ds(0, batch_size)] = query_latent
 
+    if hand_out is not None:
+        hand_out()
     _phase_end(mla_scope.pop())
     mla_scope.append(_phase_start("q7_mla_attend"))
     workspace.maximum_vmem[...] = jnp.full(
@@ -5195,7 +5468,7 @@ def _project_attention_2d(
     attended, weight, out, comm, local, host_reduction, feature_backing,
     output_backing,
     sends, recvs, phase, dot, *, token_scatter_output=False, weight_stream=None,
-    staging=None, gather_wire=None,
+    staging=None, gather_wire=None, after_weights=None,
 ):
     """``weight_stream`` (optional) is a row ChunkedWeightStream of ``weight``
     whose positions 0 and 1 are this rank's and its pair peer's feature rows."""
@@ -5232,6 +5505,8 @@ def _project_attention_2d(
             weight_stream.wait(1)
             peer_weight = weight_stream.view(1)[...]
         comm[:,:half] += dot(features[:,pl.ds(peer_lane*width,width)],peer_weight)
+        if after_weights is not None:
+            after_weights()
         if token_scatter_output or ordered_full_output:
             assert batch_size in (4, *SCATTER_BATCHES)
             tokens_per_pair = batch_size // 4
@@ -5876,6 +6151,61 @@ def _all_reduce_rows(partial, local, hosts, sends, recvs):
     encode(decode(local[:, :payload, :]), hosts.at[host])
     exchange(hosts, host, range(3, 0, -1), 8, 6)
     return decode(hosts[:, :payload, :])
+
+
+def _reduce_owned_rows(partial, local, hosts, sends, recvs):
+    """:func:`_all_reduce_rows` for the rows of this rank's owner pair only: lanes 2q and 2q + 1 hold rows
+    ``q * owned`` to ``(q + 1) * owned``. Each lane sends every other local lane the packet of that lane's rows,
+    then the host sum of its own rows to the same lane of the other hosts. The BF16 roundings and the order of
+    every sum are those of the whole-batch reduction."""
+    rank = jax.lax.axis_index("tp")
+    lane, host = rank % 8, rank // 8
+    batch_size, hidden = partial.shape
+    owned = batch_size // 4
+    rows = owned * hidden // 128
+    payload = rows // 2
+    assert rows % 2 == 0 and 2 * payload <= local.shape[1] and payload <= hosts.shape[1]
+
+    def encode(value, destination):
+        packed = tpu.bitcast(value.reshape(rows, 128).astype(jnp.bfloat16), jnp.uint32)
+        destination[...] = jax.lax.bitcast_convert_type(packed, jnp.float32)
+
+    def decode(buffer):
+        decoded = tpu.bitcast(
+            jax.lax.bitcast_convert_type(buffer, jnp.uint32), jnp.bfloat16
+        ).astype(jnp.float32)
+        return jnp.sum(decoded, axis=0).reshape(owned, hidden)
+
+    for owner in range(4):
+        encode(partial[owner * owned : (owner + 1) * owned], local.at[owner, pl.ds(payload, payload), :])
+    local[lane, pl.ds(0, payload), :] = local[lane // 2, pl.ds(payload, payload), :]
+    copies = []
+    for offset in range(7, 0, -1):
+        copy = tpu.make_async_remote_copy(
+            local.at[(lane ^ offset) // 2, pl.ds(payload, payload), :],
+            local.at[lane, pl.ds(0, payload), :],
+            sends.at[offset - 1],
+            recvs.at[offset - 1],
+            device_id=(rank ^ offset,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+        copy.start()
+        copies.append(copy)
+    for copy in copies:
+        copy.wait()
+    encode(decode(local[:, pl.ds(0, payload), :]), hosts.at[host, pl.ds(0, payload), :])
+    view = hosts.at[host, pl.ds(0, payload), :]
+    copies = []
+    for offset in range(3, 0, -1):
+        copy = tpu.make_async_remote_copy(
+            view, view, sends.at[6 + offset], recvs.at[6 + offset],
+            device_id=(rank ^ (8 * offset),), device_id_type=pl.DeviceIdType.MESH,
+        )
+        copy.start()
+        copies.append(copy)
+    for copy in copies:
+        copy.wait()
+    return decode(hosts[:, pl.ds(0, payload), :])
 
 
 def _gather_sp8_local_rows(row, out, local, sends, recvs):
@@ -6682,6 +7012,7 @@ def stack(
     live_rows=None,
     index_cache=None,
     index_debug: bool = False,
+    embedding_owners=None,
 ):
     """Fuse the decoder layers while keeping a native batch tile in VMEM.
 
@@ -6728,6 +7059,10 @@ def stack(
     if include_layer_zero and any(name not in weights for name in DENSE):
         raise ValueError("include_layer_zero needs the dense MLP weights")
     select_state_row = state_row is not None
+    embedding_send = embedding_owners is not None
+    if embedding_send:
+        # ``embedding``: this rank's rows as BF16 column halves in 32-bit words; ``embedding_owners``: each row's rank.
+        prefix = jax.ShapeDtypeStruct((batch_size, 2 * embedding.shape[1]), jnp.bfloat16)
     if block_tables is None or dcp_pool_map is None:
         raise ValueError("The stack takes block_tables and dcp_pool_map (vLLM's unified pools)")
     pool_map = tuple(dcp_pool_map)
@@ -7042,6 +7377,21 @@ def stack(
         ),
     )
     one_sequence = _is_one_sequence(index_keys, batch_size, sequence_rows)
+    if one_sequence:
+        # The MLA norm rows as one FP32 [MLA layers, query + key lanes] operand under both names: an exact convert of
+        # the packed parameter, whose two BF16 slices took a relayout copy each.
+        mla_norms = jnp.concatenate([weights[name] for name in ("m_qnorm", "m_knorm")], axis=-1)
+        mla_norms = mla_norms.reshape(mla_norms.shape[0], mla_norms.shape[-1]).astype(jnp.float32)
+        weights = {**weights, "m_qnorm": mla_norms, "m_knorm": mla_norms}
+        local_weights = {**local_weights, **{name: jax.ShapeDtypeStruct(local_weights[name].shape, jnp.float32)
+                                             for name in ("m_qnorm", "m_knorm")}}
+        # KDA's decay rates and time-step biases as views in their parameters' own layouts, [3, 1, KDA layers] and
+        # [3, KDA layers, 128]: the per-layer operands took a relayout copy each.
+        weights = {**weights, "k_a_log": jnp.transpose(weights["k_a_log"], (1, 2, 0)),
+                   "k_dt": jnp.transpose(weights["k_dt"], (1, 0, 2))}
+        local_weights = {**local_weights,
+                         "k_a_log": jax.ShapeDtypeStruct(weights["k_a_log"].shape, jnp.float32),
+                         "k_dt": jax.ShapeDtypeStruct((3, 1, weights["k_dt"].shape[-1]), jnp.float32)}
 
     def body(position_ref, state_row_ref, *refs):
         table_ref, *refs = refs
@@ -7345,6 +7695,32 @@ def stack(
             convolution_history_vmem,
             recurrent_state_vmem,
         )
+        def kda_auxiliary_source(name, state_index):
+            if one_sequence and name == "k_a_log":
+                return layer_weights[name]
+            if one_sequence and name == "k_dt":
+                return layer_weights[name].at[:, pl.ds(state_index, 1)]
+            return layer_weights[name].at[state_index]
+
+        def kda_auxiliary_weights(state_index):
+            if not one_sequence:
+                return auxiliary_vmem[:4]
+
+            def decay_rate():
+                rates = auxiliary_vmem[1][...]
+                lanes = jax.lax.broadcasted_iota(jnp.int32, rates.shape, 2)
+                return jnp.sum(jnp.where(lanes == state_index, rates, 0.0), axis=2)
+
+            def time_step_bias():
+                return jnp.concatenate([auxiliary_vmem[2][head] for head in range(3)], axis=0)
+
+            return (
+                auxiliary_vmem[0],
+                _VmemPick((3, 1), decay_rate),
+                _VmemPick((3, auxiliary_vmem[2].shape[-1]), time_step_bias),
+                auxiliary_vmem[3],
+            )
+
         metadata_vmem = (
             query_norms_vmem,
             key_value_norms_vmem,
@@ -7396,7 +7772,7 @@ def stack(
         if attention_dp_ownership:
             pl.run_scoped(load_prefix, tpu.VMEM(prefix_ref.shape, prefix_ref.dtype),
                           tpu.SemaphoreType.DMA)
-        else:
+        elif not embedding_send:
             pl.run_scoped(functools.partial(load_prefix, prefix_vmem), tpu.SemaphoreType.DMA)
         blocks_vmem[...] = jnp.zeros(blocks_vmem.shape, blocks_vmem.dtype)
         def initialize_blocks(embedding_ref):
@@ -7435,8 +7811,8 @@ def stack(
         # That layer seeds snapshot zero from prefix before any later read.
         # Keep all snapshot slots zero-initialized so masked arithmetic stays
         # finite; only omit the redundant embedding DMA and row insertion.
-        if not (include_layer_zero and attention_dp == 2
-                and batch_size in (64, 128) and sequence_rows == 1):
+        if not embedding_send and not (include_layer_zero and attention_dp == 2
+                                       and batch_size in (64, 128) and sequence_rows == 1):
             pl.run_scoped(
                 staged_blocks,
                 tpu.VMEM(embedding_ref.shape, embedding_ref.dtype),
@@ -7745,6 +8121,14 @@ def stack(
                 pair_semaphores=communication_workspace.pair_semaphores,
             )
 
+        def mla_norm_row(name, index):
+            ref = layer_weights[name]
+            if len(ref.shape) == 3:
+                return ref.at[index]
+            query = dsa.QUERY_NORM_LANES
+            lanes = pl.ds(0, query) if name == "m_qnorm" else pl.ds(query, ref.shape[-1] - query)
+            return ref.at[pl.ds(index, 1), lanes]
+
         def prefetch_norms(index):
             destinations = (
                 attention_residual_vmem,
@@ -7912,7 +8296,7 @@ def stack(
             def prefetch_kda_auxiliary():
                 state_index = index - index // 4
                 sources = tuple(
-                    layer_weights[name].at[state_index] for name in KDA[4:]
+                    kda_auxiliary_source(name, state_index) for name in KDA[4:]
                 )
                 destinations = list(auxiliary_vmem[: len(sources)])
                 if persist_kda_state:
@@ -7940,7 +8324,7 @@ def stack(
             def prefetch_mla_norms():
                 for slot, name in enumerate(("m_qnorm", "m_knorm")):
                     tpu.make_async_copy(
-                        layer_weights[name].at[index // 4],
+                        mla_norm_row(name, index // 4),
                         metadata_vmem[slot].at[buffer_slot],
                         metadata_semaphores.at[buffer_slot, slot],
                     ).start()
@@ -7979,13 +8363,108 @@ def stack(
                     )
         else:
             prefetch_router(jnp.int32(1), initialize_padding=True)
-        prefetch_norms(jnp.int32(first_layer))
-        if pool is not None:
-            request_attention(jnp.int32(first_layer))
+        def first_copies():
+            prefetch_norms(jnp.int32(first_layer))
+            if pool is not None:
+                request_attention(jnp.int32(first_layer))
+            else:
+                prefetch_attention(jnp.int32(first_layer))
+            prefetch_auxiliary(jnp.int32(first_layer))
+            prefetch_metadata(jnp.int32(first_layer), mixture_metadata=not include_layer_zero)
+
+        def exchange_embedding(staged, slots, piece, inbox, semaphores):
+            """Each row's owner scatters its column pieces, and each piece's rank sends it to the others, while the
+            first weights load."""
+            copy = tpu.make_async_copy(embedding_ref, staged, semaphores.at[0])
+            copy.start()
+            copy.wait()
+            rank = jax.lax.axis_index("tp")
+            width = slots.shape[2]
+            pieces = inbox.shape[0]
+            owners = [state_row_ref[1 + row] for row in range(batch_size)]
+            owner = functools.reduce(jnp.logical_or, [row_owner == rank for row_owner in owners])
+
+            def scatter_copy(index):
+                return tpu.make_async_remote_copy(
+                    staged.at[:, pl.ds(index * width, width)], slots.at[rank], semaphores.at[1], semaphores.at[2],
+                    device_id=(index,), device_id_type=pl.DeviceIdType.MESH)
+
+            def gather_copy(offset):
+                return tpu.make_async_remote_copy(
+                    piece, inbox.at[rank], semaphores.at[3], semaphores.at[4],
+                    device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH)
+
+            @pl.when(owner)
+            def scatter():
+                for index in range(pieces):
+                    @pl.when(index != rank)
+                    def send(index=index):
+                        scatter_copy(index).start()
+
+                    @pl.when(index == rank)
+                    def keep(index=index):
+                        slots[index] = staged[:, index * width : (index + 1) * width]
+
+            first_copies()
+            holder = rank < pieces
+
+            for row in range(batch_size):
+                new = functools.reduce(
+                    jnp.logical_and, [owners[row] != rank, *(owners[row] != owners[earlier] for earlier in range(row))])
+
+                @pl.when(holder & new)
+                def receive_piece():
+                    scatter_copy(0).wait_recv()
+
+            @pl.when(holder)
+            def assemble_and_send():
+                for row in range(batch_size):
+                    piece[pl.ds(row, 1)] = slots[owners[row], pl.ds(row, 1)]
+                inbox[rank] = piece[...]
+
+                def start(index, carry):
+                    gather_copy(31 - index).start()
+                    return carry
+
+                jax.lax.fori_loop(0, 31, start, 0)
+
+            @pl.when(owner)
+            def scattered():
+                for index in range(pieces):
+                    @pl.when(index != rank)
+                    def done(index=index):
+                        scatter_copy(index).wait_send()
+
+            def receive(index, carry):
+                gather_copy(1).wait_recv()
+                return carry
+
+            jax.lax.fori_loop(0, jnp.where(holder, pieces - 1, pieces), receive, 0)
+
+            @pl.when(holder)
+            def gathered():
+                def finish(index, carry):
+                    gather_copy(31 - index).wait_send()
+                    return carry
+
+                jax.lax.fori_loop(0, 31, finish, 0)
+
+            half = pieces * width
+            for index in range(pieces):
+                words = inbox[index]
+                columns = pl.ds(index * width, width)
+                prefix_vmem[:, columns] = jax.lax.bitcast_convert_type(words << 16, jnp.float32).astype(jnp.bfloat16)
+                prefix_vmem[:, pl.ds(half + index * width, width)] = jax.lax.bitcast_convert_type(
+                    words & jnp.uint32(0xFFFF0000), jnp.float32).astype(jnp.bfloat16)
+            initialize_blocks(prefix_vmem)
+
+        if embedding_send:
+            pl.run_scoped(exchange_embedding, tpu.VMEM(embedding_ref.shape, jnp.uint32),
+                          tpu.VMEM((32, batch_size, 128), jnp.uint32), tpu.VMEM((batch_size, 128), jnp.uint32),
+                          tpu.VMEM((embedding_ref.shape[1] // 128, batch_size, 128), jnp.uint32),
+                          tpu.SemaphoreType.DMA((5,)))
         else:
-            prefetch_attention(jnp.int32(first_layer))
-        prefetch_auxiliary(jnp.int32(first_layer))
-        prefetch_metadata(jnp.int32(first_layer), mixture_metadata=not include_layer_zero)
+            first_copies()
         if pool is not None and not include_layer_zero:
             request_router(jnp.int32(1))
 
@@ -8200,10 +8679,81 @@ def stack(
 
             _phase_end(layer_scope.pop())
 
+            dense_plan = []
+
+            def dense_stream():
+                """Layer 0's dense MLP weights as row blocks through ``dense_slabs`` pool slabs: claims the slabs and
+                starts the first copies on the first call."""
+                if dense_plan:
+                    return dense_plan[0]
+                gu_ref, down_ref = dense_refs["dense_gu"], dense_refs["dense_down"]
+                k_block, down_block = 1024, 384
+                gu_width = gu_ref.shape[1]
+                gu_blocks = hidden_size // k_block
+                down_blocks = down_ref.shape[0] // down_block
+                assert gu_ref.shape == (gu_blocks * k_block, gu_width)
+                assert down_ref.shape == (down_blocks * down_block, hidden_size)
+                assert gu_width == 2 * down_blocks * down_block
+                slab_rows = max(
+                    pool_alias.storage_size((k_block, gu_width), gu_ref.dtype),
+                    pool_alias.storage_size((down_block, hidden_size), down_ref.dtype),
+                ) // 128
+                slabs = dense_slabs
+                assert slabs * slab_rows <= projection_expert_pool_vmem.shape[0]
+                total = gu_blocks + down_blocks
+                slab_base = 0
+                if pool is not None:
+                    slab_base = pool.allocate("dense", slabs * slab_rows * 128) // 128
+                    pool.acquire("dense")
+
+                def slab(index, shape, dtype):
+                    return pool_alias.view(
+                        projection_expert_pool_vmem.at[
+                            pl.ds(slab_base + index * slab_rows, pool_alias.storage_size(shape, dtype) // 128), :
+                        ],
+                        shape,
+                        dtype,
+                    )
+
+                def block_copy(k):
+                    s = k % slabs
+                    if k < gu_blocks:
+                        return tpu.make_async_copy(
+                            gu_ref.at[pl.ds(k * k_block, k_block), :],
+                            slab(s, (k_block, gu_width), gu_ref.dtype),
+                            dense_semaphores.at[s],
+                        )
+                    r = k - gu_blocks
+                    return tpu.make_async_copy(
+                        down_ref.at[pl.ds(r * down_block, down_block), :],
+                        slab(s, (down_block, hidden_size), down_ref.dtype),
+                        dense_semaphores.at[s],
+                    )
+
+                for k in range(min(slabs, total)):
+                    block_copy(k).start()
+                dense_plan.append(SimpleNamespace(
+                    gu_ref=gu_ref, down_ref=down_ref, k_block=k_block, down_block=down_block, gu_width=gu_width,
+                    gu_blocks=gu_blocks, slabs=slabs, total=total, slab=slab, block_copy=block_copy))
+                return dense_plan[0]
+
+            attention_released = []
+
+            def release_attention_for_dense():
+                """One sequence of eight: the attention weights are consumed, so the dense slabs start loading."""
+                assert not attention_released and pool is not None
+                pool.release("attention")
+                attention_released.append(True)
+                dense_stream()
+
+            output_weights_hook = (
+                release_attention_for_dense if dense_layer and one_sequence and pool is not None else None
+            )
+
             def run_delta_attention():
                 state_index = layer_index - layer_index // 4
                 auxiliary_sources = tuple(
-                    layer_weights[name].at[state_index] for name in KDA[4:]
+                    kda_auxiliary_source(name, state_index) for name in KDA[4:]
                 )
                 pending = tuple(
                     tpu.make_async_copy(
@@ -8289,6 +8839,7 @@ def stack(
                                 ),
                                 sequence_rows=sequence_rows,
                                 recurrence_by_head=one_sequence,
+                                after_output_weights=output_weights_hook,
                                 streams=streams,
                                 shard_index=shard,
                                 attended_out=dp_attended_vmem.at[shard],
@@ -8314,7 +8865,7 @@ def stack(
                                 kda_projection_vmem[2],
                                 layer_weights["k_o"].at[state_index],
                                 kda_projection_vmem[3],
-                                *auxiliary_vmem[:4],
+                                *kda_auxiliary_weights(state_index),
                                 pool_semaphores,
                             ),
                             convolution_history_ref=history_vmem,
@@ -8326,6 +8877,7 @@ def stack(
                             token_scatter_output=attention_token_scatter,
                             sequence_rows=sequence_rows,
                             recurrence_by_head=one_sequence,
+                            after_output_weights=output_weights_hook,
                             wait_for_state=(
                                 wait_for_state if overlap_kda_state_reads else None
                             ),
@@ -8458,6 +9010,7 @@ def stack(
                                     weights_are_prefetched=True,
                                     sequence_rows=sequence_rows,
                                     recurrence_by_head=one_sequence,
+                                    after_output_weights=output_weights_hook,
                                     streams=streams,
                                     shard_index=shard,
                                     attended_out=dp_attended_vmem.at[shard],
@@ -8523,6 +9076,7 @@ def stack(
                                 weights_are_prefetched=True,
                                 sequence_rows=sequence_rows,
                                 recurrence_by_head=one_sequence,
+                                after_output_weights=output_weights_hook,
                                 streams=streams,
                                 shard_index=shard,
                                 attended_out=dp_attended_vmem.at[shard],
@@ -8571,7 +9125,7 @@ def stack(
                                 kda_projection_vmem[2],
                                 layer_weights["k_o"].at[state_index],
                                 kda_projection_vmem[3],
-                                *auxiliary_vmem[:4],
+                                *kda_auxiliary_weights(state_index),
                                 pool_semaphores,
                             ),
                             convolution_history_ref=convolution_ref.at[:, state_index],
@@ -8583,6 +9137,7 @@ def stack(
                             token_scatter_output=attention_token_scatter,
                             sequence_rows=sequence_rows,
                             recurrence_by_head=one_sequence,
+                            after_output_weights=output_weights_hook,
                             streams=kda_streams(state_index, attention_base),
                             state_stream=state_stream,
                         )
@@ -8651,12 +9206,12 @@ def stack(
                     workspace, dcp_scoped = workspace[:-count], workspace[-count:]
                     metadata_copies = (
                         tpu.make_async_copy(
-                            layer_weights["m_qnorm"].at[state_index],
+                            mla_norm_row("m_qnorm", state_index),
                             query_norm_vmem,
                             layer_metadata_semaphores.at[0],
                         ),
                         tpu.make_async_copy(
-                            layer_weights["m_knorm"].at[state_index],
+                            mla_norm_row("m_knorm", state_index),
                             key_value_norm_vmem,
                             layer_metadata_semaphores.at[1],
                         ),
@@ -8759,7 +9314,17 @@ def stack(
                             sequence_rows=sequence_rows,
                             index=mla_options["index"],
                         )
-                    else:
+                    def hand_out_copies(semaphores):
+                        return (
+                            tpu.make_async_copy(
+                                new_key_vmem, key_output_ref.at[:, state_index], semaphores.at[0]
+                            ),
+                            tpu.make_async_copy(
+                                new_value_vmem, value_output_ref.at[:, state_index], semaphores.at[1]
+                            ),
+                        )
+
+                    def attend_mla(hand_out=None):
                         mla(
                             position_ref,
                             normalized_vmem,
@@ -8773,27 +9338,36 @@ def stack(
                                 mla_dcp.DcpWorkspace(*dcp_persistent, *dcp_scoped),
                             ),
                             host_combine=host_combine,
+                            hand_out=hand_out,
                             **mla_options,
                         )
 
-                    commit_scope = _phase_start("q8_mla_commit")
-                    # The pool stays read-only: hand this layer's new rows out.
-                    def hand_out_rows(semaphores):
-                        copies = (
-                            tpu.make_async_copy(
-                                new_key_vmem, key_output_ref.at[:, state_index], semaphores.at[0]
-                            ),
-                            tpu.make_async_copy(
-                                new_value_vmem, value_output_ref.at[:, state_index], semaphores.at[1]
-                            ),
-                        )
-                        for copy in copies:
-                            copy.start()
-                        for copy in copies:
-                            copy.wait()
+                    if attention_dp == 1 and one_sequence:
+                        # The new rows are final once the indexer has read them: they leave during the attention.
+                        def attend_and_hand_out(semaphores):
+                            copies = hand_out_copies(semaphores)
+                            attend_mla(lambda: [copy.start() for copy in copies])
+                            commit_scope = _phase_start("q8_mla_commit")
+                            for copy in copies:
+                                copy.wait()
+                            _phase_end(commit_scope)
 
-                    pl.run_scoped(hand_out_rows, tpu.SemaphoreType.DMA((2,)))
-                    _phase_end(commit_scope)
+                        pl.run_scoped(attend_and_hand_out, tpu.SemaphoreType.DMA((2,)))
+                    else:
+                        if attention_dp == 1:
+                            attend_mla()
+
+                        commit_scope = _phase_start("q8_mla_commit")
+                        # The pool stays read-only: hand this layer's new rows out.
+                        def hand_out_rows(semaphores):
+                            copies = hand_out_copies(semaphores)
+                            for copy in copies:
+                                copy.start()
+                            for copy in copies:
+                                copy.wait()
+
+                        pl.run_scoped(hand_out_rows, tpu.SemaphoreType.DMA((2,)))
+                        _phase_end(commit_scope)
 
                 pl.run_scoped(
                     compute,
@@ -8826,7 +9400,7 @@ def stack(
                     jax.lax.cond((layer_index % 4 != 3) & (layer_index != 92), run_delta_attention, run_latent_attention)
                 else:
                     jax.lax.cond((layer_index % 4 == 3) | (layer_index == 92), run_latent_attention, run_delta_attention)
-            if pool is not None:
+            if pool is not None and not attention_released:
                 pool.release("attention")
             post_scope = _phase_start("q9_post_mix")
             with _phase("q9a_post_norm_wait"):
@@ -9141,52 +9715,10 @@ def stack(
                 segments), the down projection over 384-row blocks of
                 ``dense_down``; TP32 sum with the shared-expert transport;
                 output in the mixture's layout."""
-                gu_ref, down_ref = dense_refs["dense_gu"], dense_refs["dense_down"]
-                k_block, down_block = 1024, 384
-                gu_width = gu_ref.shape[1]
-                gu_blocks = hidden_size // k_block
-                down_blocks = down_ref.shape[0] // down_block
-                assert gu_ref.shape == (gu_blocks * k_block, gu_width)
-                assert down_ref.shape == (down_blocks * down_block, hidden_size)
-                assert gu_width == 2 * down_blocks * down_block
-                slab_rows = max(
-                    pool_alias.storage_size((k_block, gu_width), gu_ref.dtype),
-                    pool_alias.storage_size((down_block, hidden_size), down_ref.dtype),
-                ) // 128
-                slabs = dense_slabs
-                assert slabs * slab_rows <= projection_expert_pool_vmem.shape[0]
-                total = gu_blocks + down_blocks
-                slab_base = 0
-                if pool is not None:
-                    slab_base = pool.allocate("dense", slabs * slab_rows * 128) // 128
-                    pool.acquire("dense")
-
-                def slab(index, shape, dtype):
-                    return pool_alias.view(
-                        projection_expert_pool_vmem.at[
-                            pl.ds(slab_base + index * slab_rows, pool_alias.storage_size(shape, dtype) // 128), :
-                        ],
-                        shape,
-                        dtype,
-                    )
-
-                def block_copy(k):
-                    s = k % slabs
-                    if k < gu_blocks:
-                        return tpu.make_async_copy(
-                            gu_ref.at[pl.ds(k * k_block, k_block), :],
-                            slab(s, (k_block, gu_width), gu_ref.dtype),
-                            dense_semaphores.at[s],
-                        )
-                    r = k - gu_blocks
-                    return tpu.make_async_copy(
-                        down_ref.at[pl.ds(r * down_block, down_block), :],
-                        slab(s, (down_block, hidden_size), down_ref.dtype),
-                        dense_semaphores.at[s],
-                    )
-
-                for k in range(min(slabs, total)):
-                    block_copy(k).start()
+                stream = dense_stream()
+                gu_ref, down_ref, k_block, down_block = stream.gu_ref, stream.down_ref, stream.k_block, stream.down_block
+                gu_width, gu_blocks, slabs, total = stream.gu_width, stream.gu_blocks, stream.slabs, stream.total
+                slab, block_copy = stream.slab, stream.block_copy
 
                 def stream_blocks(projection_vmem=None, accumulator_vmem=None):
                     # Above B8 the unrolled partial sums spill; accumulate
@@ -9277,6 +9809,15 @@ def stack(
                         communication_workspace.shared_host_reduction_vmem,
                         communication_workspace.send_semaphores,
                         communication_workspace.receive_semaphores,sp_owners)
+                elif one_sequence:
+                    assert moe_token_scatter_output and sp_owners == 4 and owned_rows == 2
+                    owned_rows_vmem[...] = _reduce_owned_rows(
+                        accumulator,
+                        communication_workspace.shared_local_reduction_vmem,
+                        communication_workspace.shared_host_reduction_vmem,
+                        communication_workspace.send_semaphores,
+                        communication_workspace.receive_semaphores,
+                    ).astype(jnp.bfloat16)
                 else:
                     reduced = jnp.concatenate(
                         [reduce_half(first) for first in range(0, batch_size, 8)],
@@ -9398,20 +9939,31 @@ def stack(
         if (index_keys and pool is not None and layers == 93
                 and (compile_size in _config().layer_kind_loops_batches if attention_dp > 1 else kda_copies)):
             # Layers 1 2, M 3, 4 5 6, M 7, ... 88 89 90, M 91, M 92: the KDA layers of each group, then its MLA layer.
-            @pool.loop(0, 24)
+            # One sequence of eight: layers 1 2, M 3 run before the loop and M 92 after it, so no iteration skips a
+            # layer's code. Each KDA layer keeps a region of its own (a runtime-true test), so each MLA layer starts a
+            # block as in the loop: in one block with the KDA layer before it, its q-down dot gets other MXU
+            # contraction splits, another FP32 sum order.
+            peeled = kda_copies and one_sequence
+
+            def own_region(index, kind):
+                @pl.when(communication_workspace.reduction_phase[0] >= 0)
+                def run_layer():
+                    pool.enter_iteration(index)
+                    layer(index, attention_kind=kind)
+
+            if peeled:
+                for index in (1, 2):
+                    own_region(jnp.int32(index), "kda")
+                pool.enter_iteration(jnp.int32(3))
+                layer(jnp.int32(3), attention_kind="mla")
+
+            @pool.loop(1 if peeled else 0, 23 if peeled else 24, final=not peeled)
             def layer_group(group):
                 first, mla_index = jnp.maximum(1, 4 * group), jnp.minimum(4 * group + 3, 92)
 
-                if kda_copies and one_sequence:
-                    @pl.when(group < 23)
-                    def kda_copies_of_group():
-                        for copy_index in range(3):
-                            index = 4 * group + copy_index
-
-                            @pl.when(index >= 1)
-                            def kda_copy(index=index):
-                                pool.enter_iteration(index)
-                                layer(index, attention_kind="kda")
+                if peeled:
+                    for copy_index in range(3):
+                        own_region(4 * group + copy_index, "kda")
                 elif kda_copies:
                     for copy_index in range(3):
                         index = 4 * group + copy_index
@@ -9427,6 +9979,10 @@ def stack(
 
                 pool.enter_iteration(mla_index)
                 layer(mla_index, attention_kind="mla")
+            if peeled:
+                pool.enter_iteration(jnp.int32(92))
+                layer(jnp.int32(92), attention_kind="mla")
+                pool.finished = True
             if pool.report:
                 print(pool.timeline(), flush=True)
         elif pool is not None:
@@ -9535,7 +10091,7 @@ def stack(
             blocks_output_ref[...] = blocks_vmem[...].astype(jnp.bfloat16)
 
     args = (
-        prefix,
+        embedding if embedding_send else prefix,
         embedding,
         *(weights[name] for name in NAMES + EPILOGUE + dense_names),
         *states,
@@ -9546,6 +10102,9 @@ def stack(
         if select_state_row
         else jnp.zeros((1,), jnp.int32)
     )
+    if embedding_send:
+        state_row_scalar = jnp.concatenate(
+            (state_row_scalar, jnp.asarray(embedding_owners, jnp.int32).reshape(batch_size)))
     # (With state_slots the inputs are the whole slot arrays; the updated
     # states are per row.)
     state_output_shapes = (
@@ -9582,7 +10141,7 @@ def stack(
         for name in pooled_expert_names
     )
     # Above B64 three slabs keep the arena at the expert slots' size (VMEM).
-    dense_slabs = 4 if batch_size <= 64 else 3
+    dense_slabs = 5 if one_sequence else 4 if batch_size <= 64 else 3
     dense_slab_bytes = (
         max(
             pool_alias.storage_size((1024, weights["dense_gu"].shape[1]), weights["dense_gu"].dtype),
@@ -9685,7 +10244,7 @@ def stack(
             jnp.bfloat16,
         ),
         tpu.SemaphoreType.DMA((1,)),
-        tpu.SemaphoreType.DMA((4,)),
+        tpu.SemaphoreType.DMA((dense_slabs,)),
         tpu.SemaphoreType.DMA((_stream_semaphore_count(stream_config),)),
         *(
             (
@@ -10009,7 +10568,22 @@ def decode_local(
     rank = jax.lax.axis_index("tp")
     vocabulary = weights["embedding"].shape[0]
 
-    if batched_decoder_boundaries:
+    embedding_owners = None
+    if index_cache is not None and mla_dcp.one_sequence_of_eight(batch_size, sequence_rows):
+        # The stack takes each row from its owner: zero rows elsewhere (signed zeros cleared, as the TP sum clears
+        # them), BF16 column halves packed in 32-bit words.
+        local_ids = tokens - rank * vocabulary
+        local_embeddings = weights["embedding"][jnp.clip(local_ids, 0, vocabulary - 1)]
+        local_embeddings = jnp.where(
+            ((local_ids >= 0) & (local_ids < vocabulary))[:, None] & (local_embeddings != 0),
+            local_embeddings,
+            jnp.zeros((), local_embeddings.dtype),
+        )
+        bits = jax.lax.bitcast_convert_type(local_embeddings, jnp.uint16).astype(jnp.uint32)
+        half = bits.shape[1] // 2
+        embedding = (bits[:, half:] << 16) | bits[:, :half]
+        embedding_owners = jnp.clip(tokens // vocabulary, 0, 31)
+    elif batched_decoder_boundaries:
         local_ids = tokens - rank * vocabulary
         local_embeddings = weights["embedding"][
             jnp.clip(local_ids, 0, vocabulary - 1)
@@ -10094,6 +10668,7 @@ def decode_local(
             live_rows=live_rows,
             index_cache=index_cache,
             index_debug=index_debug,
+            embedding_owners=embedding_owners,
         )
     )
 

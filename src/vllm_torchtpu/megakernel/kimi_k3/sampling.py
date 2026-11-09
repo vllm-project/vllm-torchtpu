@@ -45,8 +45,56 @@ def _nucleus_accept():
     return dspark.nucleus_accept
 
 
-def greedy(local_logits: jax.Array) -> jax.Array:
-    """``[rows]`` int32 argmax over the full vocabulary."""
+def _flat_gather32(packet: jax.Array) -> jax.Array:
+    """``[TP_SIZE, n]`` all-gather of an FP32 ``[n]`` packet (n <= 128): an
+    entry barrier, then this rank's ``[8, 128]`` tile to every peer of the
+    32."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.common import collectives32
+
+    (n,) = packet.shape
+    tile = jnp.zeros((8, 128), jnp.float32).at[0, :n].set(packet)
+
+    def body(tile_ref, out_ref, sends, recvs):
+        rank = jax.lax.axis_index(AXIS)
+        collectives32.barrier()
+        out_ref[rank] = tile_ref[...]
+        copies = [
+            pltpu.make_async_remote_copy(
+                out_ref.at[rank],
+                out_ref.at[rank],
+                sends.at[o],
+                recvs.at[o],
+                device_id=(rank ^ o,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            for o in range(1, TP_SIZE)
+        ]
+        for item in copies:
+            item.start()
+        for item in copies:
+            item.wait()
+
+    gathered = pl.pallas_call(
+        body,
+        out_shape=jax.ShapeDtypeStruct((TP_SIZE, 8, 128), jnp.float32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=(
+            pltpu.SemaphoreType.DMA((TP_SIZE,)),
+            pltpu.SemaphoreType.DMA((TP_SIZE,)),
+        ),
+        compiler_params=pltpu.CompilerParams(collective_id=27),
+        name="greedy_flat_gather",
+    )(tile)
+    return gathered[:, 0, :n]
+
+
+def greedy(local_logits: jax.Array, flat_gather: bool = False) -> jax.Array:
+    """``[rows]`` int32 argmax over the full vocabulary. ``flat_gather``:
+    gather the packets with :func:`_flat_gather32` (K3.1's single verify)."""
     rows, width = local_logits.shape
     rank = jax.lax.axis_index(AXIS)
     local_id = jnp.argmax(local_logits, axis=1).astype(jnp.int32)
@@ -62,9 +110,12 @@ def greedy(local_logits: jax.Array) -> jax.Array:
         packet = jnp.concatenate(
             (local_max.astype(jnp.float32), global_id.astype(jnp.float32))
         )
-        gathered = jax.lax.all_gather(packet, AXIS, axis=0, tiled=True).reshape(
-            -1, 2, rows
-        )
+        if flat_gather and 2 * rows <= 128 and TP_SIZE == 32:
+            gathered = _flat_gather32(packet).reshape(-1, 2, rows)
+        else:
+            gathered = jax.lax.all_gather(packet, AXIS, axis=0, tiled=True).reshape(
+                -1, 2, rows
+            )
         maxima, ids = gathered[:, 0], gathered[:, 1].astype(jnp.int32)
     else:
         maxima, ids = jax.lax.all_gather(
@@ -331,6 +382,7 @@ def verify_acceptance(
     *,
     synthetic_rates=None,
     single=False,
+    flat_gather=False,
 ):
     """Replicated [requests, 2] accepted-count/bonus before KDA state commit.
 
@@ -351,7 +403,7 @@ def verify_acceptance(
         forced = jnp.where(modes == 0, 0, drawn).astype(jnp.int32)
 
     def greedy_decision(_):
-        targets = greedy(local_logits).reshape(requests, rows)
+        targets = greedy(local_logits, flat_gather).reshape(requests, rows)
         match = tokens[:, 1:] == targets[:, :-1]
         first = jnp.min(jnp.where(match, rows - 1, jnp.arange(rows - 1)), axis=1)
         count = jnp.where(forced >= 0, forced, first)

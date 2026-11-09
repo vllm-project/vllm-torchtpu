@@ -146,7 +146,8 @@ WINDOW_BINS = 64
 WINDOW_NEGATIVE = 20
 WINDOW_SHIFT = 22
 WINDOW_LOW = 120 << 23
-COMPACT_SLOTS = 8  # the planes of SelectForm.compact in the forms select_form gives
+COMPACT_SLOTS = 16  # the planes of SelectForm.compact in the forms select_form gives
+CANDIDATE_PLANES_SLOT = 12  # the select scalars' entry of the largest candidate count a lane (SelectForm.compact)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -340,7 +341,7 @@ def _select_stages(exchange: str, group: int) -> list[tuple[int, int]]:
 
 
 def _inbox_exchange(me, inbox, sems, packet, parity, slots: int, stride: int, slot, base=None,
-                    wait_sent: bool = True):
+                    wait_sent: bool = True, during=None, far_first: bool = False):
     """One exchange stage: ``packet`` goes into ``slot`` (returned) of this
     rank's persistent ``inbox [parity, slots, ...]`` and, by one remote DMA
     each, of its ``slots - 1`` peers', mesh ranks ``base + (me ^ (offset *
@@ -350,10 +351,11 @@ def _inbox_exchange(me, inbox, sems, packet, parity, slots: int, stride: int, sl
     remote copies' ``send_sem`` and ``recv_sem``). ``packet`` None: it is in
     the slot already. ``wait_sent`` False leaves the wait for this rank's
     sends to the caller (:func:`_wait_sent`), before it next writes the slot
-    or ends."""
+    or ends. ``during`` runs between the sends and the waits. ``far_first``: the
+    sends go in descending offset, the farthest peers first."""
     if packet is not None:
         inbox[parity, slot] = packet
-    for offset in range(1, slots):
+    for offset in (range(slots - 1, 0, -1) if far_first else range(1, slots)):
         peer = me ^ (offset * stride)
         pltpu.make_async_remote_copy(
             inbox.at[parity, slot],
@@ -363,6 +365,8 @@ def _inbox_exchange(me, inbox, sems, packet, parity, slots: int, stride: int, sl
             device_id=(peer if base is None else base + peer,),
             device_id_type=pl.DeviceIdType.MESH,
         ).start()
+    if during is not None:
+        during()
     peers = inbox.at[parity, pl.ds(0, slots - 1)]
     pltpu.make_async_copy(peers, peers, sems.at[1, parity]).wait()
     if wait_sent:
@@ -380,29 +384,31 @@ def _wait_sent(stages, stage_wires, parity):
 
 
 def _exchange_sum(me, stages, stage_wires, packet, parity, lower_too: bool, slot, base=None,
-                  wait_sent: bool = True, unpack=None):
+                  wait_sent: bool = True, unpack=None, during=None, far_first: bool = False):
     """``(sum over ranks, sum over lower slots)`` of ``packet`` through
     ``stages`` (:func:`_select_stages`) and their ``(inbox, sems)`` wires, one
     :func:`_inbox_exchange` into slot ``slot(slots, stride)`` and a sum of the
     slots each; without stages ``(packet, 0)``. No barrier between rounds (the
     module docstring). ``unpack`` (one stage only): each member's packet is
-    summed as ``unpack(packet)`` (the sum only)."""
+    summed as ``unpack(packet)`` (the sum only). ``during`` runs while the last stage is in flight."""
     if unpack is not None:
         if lower_too:
             raise ValueError("select: unpacked sums take no lower sums")
         for (slots, stride), (inbox, sems) in zip(stages[:-1], stage_wires[:-1]):
-            mine = _inbox_exchange(me, inbox, sems, packet, parity, slots, stride, slot(slots, stride), base, wait_sent)
+            mine = _inbox_exchange(me, inbox, sems, packet, parity, slots, stride, slot(slots, stride), base, wait_sent,
+                                   far_first=far_first)
             packet = inbox[parity, mine] + inbox[parity, slots - 1 - mine]
         (slots, stride), (inbox, sems) = stages[-1], stage_wires[-1]
-        _inbox_exchange(me, inbox, sems, packet, parity, slots, stride, slot(slots, stride), base, wait_sent)
+        _inbox_exchange(me, inbox, sems, packet, parity, slots, stride, slot(slots, stride), base, wait_sent,
+                        during, far_first)
         zero = jnp.zeros_like(unpack(packet))
         return jax.lax.fori_loop(0, slots, lambda i, total: total + unpack(inbox[parity, i]), zero), zero
     if not stage_wires:
         return packet, jnp.zeros_like(packet)
     lower = jnp.zeros_like(packet)
-    for (slots, stride), (inbox, sems) in zip(stages, stage_wires):
+    for k, ((slots, stride), (inbox, sems)) in enumerate(zip(stages, stage_wires)):
         mine = _inbox_exchange(me, inbox, sems, packet, parity, slots, stride, slot(slots, stride), base,
-                               wait_sent)
+                               wait_sent, during if k == len(stages) - 1 else None, far_first)
 
         def add(i, carry, inbox=inbox, mine=mine):
             total, below = carry
@@ -652,6 +658,7 @@ class TopkSelect:
         self.tie_packet = _packet_shape(self.vrows, self.tie_width)
         self.scope = scope or (lambda name: contextlib.nullcontext())
         self.runs = position_ref[0] < 0 if "index_select" in skip else None
+        self.round_hook = None  # runs once, while the first round's exchange is in flight
         if rounds_cap and (form.stop == "off" or not form.first_stop < rounds_cap <= form.rounds):
             raise ValueError(f"select: a rounds cap of {rounds_cap} needs a stop form whose checks reach it, not {form}")
         self.rounds_cap = rounds_cap
@@ -859,7 +866,7 @@ class TopkSelect:
             def per_block(b, _):
                 block = pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES)
                 base = base_ref[block, :] ^ INT32_MIN
-                planes = slots or self._block_planes(b)
+                planes = self.s.smem[CANDIDATE_PLANES_SLOT] if slots else self._block_planes(b)
                 first = c * chunk // 4
                 if self.form.window and not window:
                     left = self._state(OFFSET)[block, :]
@@ -941,9 +948,11 @@ class TopkSelect:
         member = self.member
         # This parity's slot was last sent from two rounds ago: those sends must be done before it is rewritten.
         pl.when(j >= 2)(lambda: _wait_sent(self.stages, wires, j % 2))
+        hook = self.round_hook
         total, _ = _exchange_sum(member, self.stages, wires, packet, j % 2, False,
                                  lambda slots, stride: (member // stride) % slots, self.base, wait_sent=False,
-                                 unpack=unpack)
+                                 unpack=unpack, during=None if hook is None else lambda: pl.when(j == 0)(hook),
+                                 far_first=self.form.window)
         if self.sum_first:
             counts = self._from_row_packet(total)
         elif self.pack16:
@@ -979,12 +988,13 @@ class TopkSelect:
         base = self._state(BASE)[block, :] ^ INT32_MIN
         left = self._state(OFFSET)[block, :]
         widths = jnp.minimum(left, 31)
+        assert self.vrows == SUBLANES and BLOCK_PLANES + 1 <= CANDIDATE_PLANES_SLOT < COMPACT_SLOT
 
         def step(s, carry):
             count, held = carry
             key = keys[s, block, :]
             inside = jax.lax.shift_right_logical(key - base, widths) == 0
-            held = tuple(jnp.where(inside & (count == k), key, value) for k, value in enumerate(held))
+            held = tuple(jnp.where(inside, newer, value) for newer, value in zip((key, *held[:-1]), held))
             return count + inside.astype(jnp.int32), held
 
         count, held = self._plane_loop(0, self._block_planes(0), step, (
@@ -992,6 +1002,7 @@ class TopkSelect:
         for k, value in enumerate(held):
             self._state(STATE_PLANES + k)[block, :] = value
         self.s.smem[COMPACT_SLOT] = jnp.max(((count > slots) | (left >= 32)).astype(jnp.int32))
+        self.s.smem[CANDIDATE_PLANES_SLOT] = jnp.max(jnp.minimum(count, slots))
 
     def _decide_window(self, j, chosen, below, at):
         """Each row's digit ``chosen`` with the first round over the window: from
@@ -1241,6 +1252,12 @@ class TopkSelect:
                             self.s.smem[STOP_SLOT] = (j >= self.rounds_cap - 1).astype(jnp.int32)
                         else:
                             self.s.smem[STOP_SLOT] = decided
+
+                if form.window:
+                    @pl.when((self.s.smem[STOP_SLOT] == 0) & (j > 0) & (j < form.rounds - 1)
+                             & (self.s.smem[COMPACT_SLOT] != 0))
+                    def _():
+                        self._compact(keys)
 
             jax.lax.fori_loop(0, form.rounds, stopping_round, None)
         # The last two rounds' sends (one of each parity; the first stop check follows the third round).

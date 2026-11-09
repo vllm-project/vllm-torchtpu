@@ -600,11 +600,20 @@ class DcpAttention:
             count = jnp.where(later, self.counts[b], count)
         return row, step - first, count
 
+    def _rows_split(self) -> bool:
+        """One sequence of eight with column packets: rows 0-3 attend every step and their partials leave while
+        rows 4-7 attend the steps again; the page ring then numbers the second pass's steps from ``total``."""
+        return self.combine_columns and one_sequence_of_eight(self.batch, self.sequence_rows)
+
     def _start_step(self, step):
         """The step's ``span`` page DMAs; pages past the row's last re-read its
         last page (masked by position)."""
-        row, local_step, count = self._locate(step)
-        slot = step % self.buffers
+        if self._rows_split():
+            slot = step % self.buffers
+            row, local_step, count = self._locate(jnp.where(step >= self.total, step - self.total, step))
+        else:
+            row, local_step, count = self._locate(step)
+            slot = step % self.buffers
         if self.gather:
             listed = self._listed(row)
             pl.when(listed)(lambda: self._start_gather_step(row, local_step, count, slot))
@@ -1196,12 +1205,15 @@ class DcpAttention:
                 score, row = carry
                 self._fold_scores(score, self._pages((end - 1) % self.buffers), row - base)
 
-    def _attend_step_pairs(self, first, end, base):
-        """One sequence's cached verify rows, steps ``first .. end - 1``, two steps a loop iteration, so each
-        fold but the last overlaps the next group's QK; a remaining step on its own."""
-        def prepare(step):
+    def _attend_step_pairs(self, first, end, base, between):
+        """One sequence's cached verify rows, steps ``first .. end - 1``: rows 0-3 over every step, then
+        ``between``, then rows 4-7 over every step again (ring steps ``total`` on, :meth:`_start_step`). Two steps
+        a loop iteration, so each fold but the last overlaps the next step's QK; a remaining step on its own."""
+        ring = 2 * self.total
+
+        def prepare(step, at):
             row, local_step, _ = self._locate(step)
-            self._clean_step(step % self.buffers, row, local_step)
+            self._clean_step(at % self.buffers, row, local_step)
 
             def holds(r):
                 page = self.position_ref[row + r] // self.page_tokens
@@ -1212,9 +1224,9 @@ class DcpAttention:
             def cache_rows():
                 @pl.loop(0, self.sequence_rows - 1)
                 def cache(r):
-                    self._cache_verify_row(step % self.buffers, local_step, row + r)
+                    self._cache_verify_row(at % self.buffers, local_step, row + r)
 
-        def score(step, first_row):
+        def score(step, at, first_row):
             row, local_step, _ = self._locate(step)
             offset = jax.lax.broadcasted_iota(jnp.int32, (1, self.span * self.page_tokens), 1)
             page = (local_step * self.span + offset // self.page_tokens) * self.group + self.owner
@@ -1224,46 +1236,51 @@ class DcpAttention:
                 (token < self.position_ref[row] + first_row + q)
                 & ((chosen[first_row + q:first_row + q + 1] != 0) | jnp.logical_not(self._sparse(row + first_row + q))),
                 (self.tile, token.shape[1])) for q in range(4)], axis=0)
-            return self._group_scores(self._pages(step % self.buffers), visible, row - base + first_row, 4)
+            return self._group_scores(self._pages(at % self.buffers), visible, row - base + first_row, 4)
 
-        def fold(step, first_row, value):
+        def fold(step, at, first_row, value):
             row, _, _ = self._locate(step)
-            self._group_fold(value, self._pages(step % self.buffers), row - base + first_row, 4)
+            self._group_fold(value, self._pages(at % self.buffers), row - base + first_row, 4)
 
-        @pl.loop(0, (end - first) // 2)
-        def two_steps(iteration):
-            step = first + 2 * iteration
-            self._wait_step(step)
+        def rows_pass(first_row, shift):
+            @pl.loop(0, (end - first) // 2)
+            def two_steps(iteration):
+                step = first + 2 * iteration
+                at = step + shift
+                self._wait_step(at)
 
-            @pl.when(step + self.buffers - 1 < self.total)
-            def prefetch_first():
-                self._start_step(step + self.buffers - 1)
+                @pl.when(at + self.buffers - 1 < ring)
+                def prefetch_first():
+                    self._start_step(at + self.buffers - 1)
 
-            self._wait_step(step + 1)
-            prepare(step)
-            prepare(step + 1)
-            first_group = score(step, 0)
-            second_group = score(step, 4)
-            fold(step, 0, first_group)
-            third_group = score(step + 1, 0)
-            fold(step, 4, second_group)
-            fourth_group = score(step + 1, 4)
-            fold(step + 1, 0, third_group)
-            fold(step + 1, 4, fourth_group)
+                self._wait_step(at + 1)
+                prepare(step, at)
+                prepare(step + 1, at + 1)
+                first_scores = score(step, at, first_row)
+                second_scores = score(step + 1, at + 1, first_row)
+                fold(step, at, first_row, first_scores)
+                fold(step + 1, at + 1, first_row, second_scores)
 
-            @pl.when(step + self.buffers < self.total)
-            def prefetch_second():
-                self._start_step(step + self.buffers)
+                @pl.when(at + self.buffers < ring)
+                def prefetch_second():
+                    self._start_step(at + self.buffers)
 
-        @pl.when((end - first) % 2 == 1)
-        def last_step():
-            step = end - 1
-            self._wait_step(step)
-            prepare(step)
-            first_group = score(step, 0)
-            second_group = score(step, 4)
-            fold(step, 0, first_group)
-            fold(step, 4, second_group)
+            @pl.when((end - first) % 2 == 1)
+            def last_step():
+                step = end - 1
+                at = step + shift
+                self._wait_step(at)
+
+                @pl.when(at + self.buffers - 1 < ring)
+                def prefetch_first():
+                    self._start_step(at + self.buffers - 1)
+
+                prepare(step, at)
+                fold(step, at, first_row, score(step, at, first_row))
+
+        rows_pass(0, 0)
+        between()
+        rows_pass(4, self.total)
 
     def _initial_maximum(self):
         # A sparse row's step may select none of its tokens: a finite start
@@ -1455,8 +1472,16 @@ class DcpAttention:
         """Rows ``first..end``: normalized outputs and log-sum-exps into each
         peer's send packet (BF16; the lse as a high and a low part)."""
         ws, group = self.ws, self.group
+        split = self._rows_split()
         lses = {}
-        for held in range(first, end):
+        for held in range(0 if split and end == self.batch else first, end):
+            if held < first:
+                total_weight = ws.denominator[held]
+                has = total_weight > 0
+                lse = jnp.where(has, ws.maximum[held] + jnp.log(jnp.where(has, total_weight, 1.0)), NEG)
+                lse_high = lse.astype(jnp.bfloat16).astype(jnp.float32)
+                lses[held] = (lse_high, lse - lse_high)
+                continue
             total_weight = ws.denominator[held]  # [head_rows, 1]
             row_maximum = ws.maximum[held]
             has = total_weight > 0
@@ -1471,15 +1496,17 @@ class DcpAttention:
                 heads_of_peer = slice(self.slots * peer, self.slots * (peer + 1))
                 if self.combine_columns:
                     for column in range(LATENT // 128):
-                        ws.send[peer, pl.ds(column * self.slots * self.batch + self.slots * held, self.slots), :] = (
+                        at = (held // 4 * (LATENT // 128 * self.slots * 4) + column * self.slots * 4
+                              + self.slots * (held % 4)) if split else column * self.slots * self.batch + self.slots * held
+                        ws.send[peer, pl.ds(at, self.slots), :] = (
                             normalized[heads_of_peer][:, column * 128:(column + 1) * 128].astype(jnp.bfloat16))
                 else:
                     ws.send[self._send_index(peer), target, :] = jnp.concatenate(
                         (normalized[heads_of_peer], lse_lanes[heads_of_peer]), axis=1).astype(jnp.bfloat16)
         if self.lse_in_padding:
             self._pack_lse_rows(lses, first, end)
-        if self.combine_columns:
-            self._pack_lse_after(lses, first, end)
+        if self.combine_columns and not (split and end != self.batch):
+            self._pack_lse_after(lses, 0 if split else first, end)
 
     def _pack_lse_after(self, lses, first, end):
         """``combine_columns``: every row's log-sum-exps into one packet row after the columns,
@@ -1595,8 +1622,9 @@ class DcpAttention:
         self._prime()
 
     def _prime(self):
+        ring = 2 * self.total if self._rows_split() else self.total
         for step in range(self.buffers - 1):
-            @pl.when(step < self.total)
+            @pl.when(step < ring)
             def prime(step=step):
                 self._start_step(step)
 
@@ -1718,14 +1746,32 @@ class DcpAttention:
 
         def attend_and_send(g):
             first, end = groups[g]
+            if self._rows_split():
+                half_rows = LATENT // 128 * self.slots * 4
+
+                def send_rows(half):
+                    self._pack_partials(4 * half, 4 * half + 4)
+                    if "combine" in self.skip:
+                        return
+                    rows = pl.ds(0, half_rows) if half == 0 else pl.ds(half_rows, ws.send.shape[1] - half_rows)
+                    for offset in range(group - 1, 0, -1):
+                        peer = member ^ offset
+                        tpu.make_async_remote_copy(
+                            ws.send.at[peer, rows], ws.receive.at[parity, member, rows],
+                            ws.combine_semaphores.at[0, parity, g], ws.combine_semaphores.at[1, parity, g],
+                            device_id=(base + peer, ), device_id_type=pl.DeviceIdType.MESH,
+                        ).start()
+
+                self._attend_step_pairs(self.starts[first], self.starts[first] if "attend" in self.skip
+                                        else self.starts[end], 0, lambda: send_rows(0))
+                send_rows(1)
+                ws.receive[parity, member] = ws.send[member]
+                return
             # 2. Local attention over this rank's pages (the group's steps).
             # Attention DP's group rows pipeline the fold as chunked calls do.
             if self.heads != HEADS_PER_RANK:
                 self._attend_pipeline(self.starts[first], self.starts[first] if "attend" in self.skip
                                       else self.starts[end], 0)
-            elif self.index is not None and one_sequence_of_eight(self.batch, self.sequence_rows):
-                self._attend_step_pairs(self.starts[first], self.starts[first] if "attend" in self.skip
-                                        else self.starts[end], 0)
             else:
                 @pl.loop(self.starts[first], self.starts[first] if "attend" in self.skip else self.starts[end])
                 def attend(step):
@@ -1755,16 +1801,34 @@ class DcpAttention:
             else:
                 ws.receive[parity, member, rows_of(g)] = ws.send[member, rows_of(g)]
 
+        early = (self.index is not None and not self.index.packet_fields and len(groups) == 1
+                 and one_sequence_of_eight(self.batch, self.sequence_rows))
         if self.index is not None and not self.index.packet_fields:
             # Kimi-K3.1 with the fields on their own all-gather: the score and the select overlap the query all-gather.
             self.index.receive_fields()
-            self.index.score_and_select(relay_queries if relayed else None)
+            round_hook = None
+            if early:
+                def receive_and_build():
+                    if relayed:
+                        relay_queries()
+                    receive(0)
+                    with self._scope("local"):
+                        build(0)
+
+                # One sequence of eight: the queries land and build during the select's first exchange.
+                round_hook = receive_and_build
+                self.index.set_round_hook(round_hook)
+            self.index.score_and_select(relay_queries if relayed and not early else None)
             self.plan_gather()
+            if round_hook is not None:
+                pl.when(jnp.logical_not(self.index.round_hook_runs()))(round_hook)
         if self.index is None or not self.index.packet_fields:
             for g in range(len(groups)):
-                receive(g)
+                if not early:
+                    receive(g)
                 with self._scope("local"):
-                    build(g)
+                    if not early:
+                        build(g)
                     attend_and_send(g)
         else:
             # Kimi-K3.1: every group's queries land and every row scores, then one select over all rows, before the
@@ -1792,9 +1856,15 @@ class DcpAttention:
         if self.combine_columns:
             rows = self.slots * batch
             packet = ws.receive[parity]  # [G, 4 rows + 8, 128]
-            partials = jnp.concatenate(
-                [packet[:, column * rows:(column + 1) * rows].astype(jnp.float32) for column in range(LATENT // 128)],
-                axis=2)  # [G, rows, 512]
+            if self._rows_split():
+                quarter = self.slots * 4
+                partials = jnp.concatenate([jnp.concatenate(
+                    [packet[:, (4 * half + column) * quarter:(4 * half + column + 1) * quarter].astype(jnp.float32)
+                     for column in range(LATENT // 128)], axis=2) for half in range(2)], axis=1)
+            else:
+                partials = jnp.concatenate(
+                    [packet[:, column * rows:(column + 1) * rows].astype(jnp.float32)
+                     for column in range(LATENT // 128)], axis=2)  # [G, rows, 512]
             vector = packet[:, LATENT // 128 * rows].astype(jnp.float32)  # [G, 128]
             vector = vector + tpu.roll(vector, 64, 1)
             packet_row = jax.lax.broadcasted_iota(jnp.int32, (group, rows, 128), 1)

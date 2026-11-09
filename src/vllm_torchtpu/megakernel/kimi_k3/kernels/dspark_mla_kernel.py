@@ -100,6 +100,7 @@ HBM_NAMES = ("qkv_tile", "context_tile", "q_b", "w_uk", "w_uv", "o", "gate", "up
              "lm_head", "embed")
 WEIGHT_NAMES = VMEM_NAMES + HBM_NAMES
 SMALL_NAMES = ("aux", "previous") + VMEM_NAMES
+LAYER_NORM_NAMES = ("ln1", "ln2", "q_norm", "kv_norm")
 
 
 def compact_vmem(c: MlaDraftConfig, rows: int) -> bool:
@@ -135,7 +136,7 @@ def _rope(x_bf16, rot_bf16, cos32, sin32):
 
 
 def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: int, owner_table, plan: dict, dp: int = 1,
-               compact: bool = False, bf16_operands: bool = False):
+               compact: bool = False, bf16_operands: bool = False, ids_offsets=None, epilogue=None):
     R = requests
     T = R * rows
     L = c.layers
@@ -166,7 +167,8 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
     SEM_LM2 = 16 + 5 * R
     SEM_O2, SEM_DOWN2 = 17 + 5 * R, 18 + 5 * R  # streamed o / down: the second chunk slot
 
-    def body(scalars, aux_hbm, logits_hbm, previous_hbm, *refs):
+    position_at, table_at = ids_offsets if ids_offsets is not None else (0, 3 * R)
+    def body(scalars, aux_hbm, logits_hbm, previous_hbm, *refs, decisions=None):
         refs = list(refs)
         weights = dict(zip(WEIGHT_NAMES, refs[: len(WEIGHT_NAMES)], strict=True))
         refs = refs[len(WEIGHT_NAMES):]
@@ -177,6 +179,10 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
         small = dict(zip(small_names, scratch[: len(small_names)], strict=True))
         scratch = scratch[len(small_names):]
         persistent = scratch[:n_persist]
+
+        def layer_norm(name, layer):
+            ref = small[name]
+            return ref[layer:layer + 1] if len(ref.shape) == 2 else ref[layer]
         dcp_scoped = scratch[n_persist:n_persist + n_scoped]
         (
             q_buf, w_uk_buf, w_uv_buf, o_buf, gate_buf, up_buf, down_buf, w2t_buf, w1_blk, embed_blk,
@@ -207,9 +213,13 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
             zeros = jnp.zeros_like(value)
             return jnp.concatenate([jnp.where(data_group == g, value, zeros) for g in range(dp)], axis=0)
 
-        new_position = jnp.stack([scalars[j] for j in range(R)])  # [R]: the verify's first position
-        forced_count = jnp.stack([scalars[R + j] for j in range(R)])
-        forced_anchor = jnp.stack([scalars[2 * R + j] for j in range(R)])
+        new_position = jnp.stack([scalars[position_at + j] for j in range(R)])  # [R]: the verify's first position
+        if decisions is not None:
+            forced_count = jnp.stack([decisions[j, 0] for j in range(R)])
+            forced_anchor = jnp.stack([decisions[j, 1] for j in range(R)])
+        else:
+            forced_count = jnp.stack([scalars[R + j] for j in range(R)])
+            forced_anchor = jnp.stack([scalars[2 * R + j] for j in range(R)])
 
         # ---------------- DMA and collective helpers ----------------
         def copy(src, dst, sem):
@@ -519,7 +529,7 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
 
         def latent_rows(kv_bf16, layer, cos32, sin32):
             """``[T, 640]`` BF16 cache rows: kv_a_layernorm(c_kv) | RoPE(k_pe) | 0."""
-            c_kv = _rms_norm(kv_bf16[:, :c.kv_lora], small["kv_norm"][layer][:, :c.kv_lora], eps)
+            c_kv = _rms_norm(kv_bf16[:, :c.kv_lora], layer_norm("kv_norm", layer)[:, :c.kv_lora], eps)
             k_pe = _rope(kv_bf16[:, c.kv_lora:c.latent], small["rot"][...], cos32, sin32)
             return jnp.concatenate((c_kv, k_pe, jnp.zeros((T, LANES - c.latent), jnp.bfloat16)), axis=1)
 
@@ -542,7 +552,7 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
             page_owner = page_owner % mla_dcp.GROUP if dp > 1 else page_owner
         cache = mla_dcp.DcpCache(
             pool_ref=pools,
-            table_ref=_Scalars(scalars, 3 * R),
+            table_ref=_Scalars(scalars, table_at),
             pages=pages,
             layer=jnp.int32(0),
             group=mla_dcp.GROUP,
@@ -578,7 +588,7 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
         _phase_end(scope)
         for layer in range(L):
             scope = _phase_start("d_qkv")
-            h = _rms_norm(x, small["ln1"][layer], eps)
+            h = _rms_norm(x, layer_norm("ln1", layer), eps)
             slot = layer % 2
             tile_copies[slot].wait()
             tiles = gather_tiles(_bf16(_dot(h, tile_buf[slot])), (layer + 1) % 2, QKV_TILES)
@@ -587,7 +597,7 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
                 tile_copies[slot].start()
             q_a = _bf16(jnp.concatenate(tiles[:Q_TILES], axis=1))  # [T, 1536]
             block_kv = _bf16(jnp.concatenate(tiles[Q_TILES:], axis=1))  # [T, 640]
-            q_c = own_group(_rms_norm(q_a, small["q_norm"][layer], eps))  # [group rows, 1536]
+            q_c = own_group(_rms_norm(q_a, layer_norm("q_norm", layer), eps))  # [group rows, 1536]
             block_latents = own_group(latent_rows(block_kv, layer, cos_block, sin_block))
             context_latents = own_group(latents_vmem[layer])
             for j in range(group_requests):
@@ -616,7 +626,8 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
             scope = _phase_start("d_attend")
             attention = mla_dcp.DcpAttention(
                 dataclasses.replace(cache, layer=jnp.int32(layer)), workspace,
-                _Scalars(scalars, first_request, rows), group_rows, sequence_rows=rows, heads=heads, chunk_rows=rows,
+                _Scalars(scalars, position_at + first_request if position_at else first_request, rows), group_rows,
+                sequence_rows=rows, heads=heads, chunk_rows=rows,
             )
             # The block's padding row carries the partials' lse: the combine
             # sends 512 lanes, not 640.
@@ -650,7 +661,7 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
 
             _phase_end(scope)
             scope = _phase_start("d_mlp")
-            h2 = _rms_norm(x, small["ln2"][layer], eps)
+            h2 = _rms_norm(x, layer_norm("ln2", layer), eps)
             pending["gate"].wait()
             pending["up"].wait()
             gate = _f32(_bf16(_dot(h2, gate_buf[...])))
@@ -742,7 +753,49 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
             _phase_end(scope)
             markov(w2t_buf, w2t_copy)
 
-    return body
+    if ids_offsets is None:
+        return body
+
+    def ids_body(scalars, decisions, *refs):
+        if epilogue is None:
+            return body(scalars, *refs, decisions=decisions)
+        state_in, refs = refs[0], refs[1:]
+        slots_count, reset, ids_size, state_size = epilogue
+        k = 3 + len(WEIGHT_NAMES) + L + 2
+        emitted_out, following_out, state_out = refs[k:k + 3]
+        vector_smem, epilogue_sems = refs[-2:]
+        body(scalars, *refs[:k], *refs[k + 3:-2], decisions=decisions)
+        read = tpu.make_async_copy(refs[k - 2], vector_smem, epilogue_sems.at[0])
+        read.start()
+        read.wait()
+        accepted, bonus = vector_smem[0, OUT_COUNT], vector_smem[0, OUT_BONUS]
+        base, slot = scalars[rows], scalars[2 * rows]
+        for r in range(rows):
+            emitted_out[0, r] = jnp.where(r < accepted, scalars[min(r + 1, rows - 1)],
+                                          jnp.where(r == accepted, bonus, -1))
+        following_out[0] = bonus
+        for r in range(rows - 1):
+            following_out[1 + r] = vector_smem[0, OUT_DRAFTS + r]
+        for r in range(rows):
+            following_out[rows + r] = base + accepted + 1 + r
+        for r in range(2 * rows, 3 * rows):
+            following_out[r] = scalars[r]
+        following_out[3 * rows] = accepted
+
+        @pl.loop(3 * rows + 1, ids_size)
+        def copy_ids(i):
+            following_out[i] = scalars[i]
+
+        @pl.loop(0, state_size)
+        def copy_state(i):
+            state_out[i] = state_in[i]
+
+        state_out[slot] = bonus
+        state_out[slots_count + slot] = base + accepted + 1
+        state_out[2 * slots_count + slot] = accepted
+        state_out[reset] = jnp.where(slot != 0, 0, state_out[reset])
+
+    return ids_body
 
 
 def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: int | None = None,
@@ -785,8 +838,15 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
     packed = T * CHUNK // 256
     streamed = streamed_weights(c, T)
 
-    def call(weights, pools, aux, logits, previous, position, forced_count, forced_anchor, tables):
+    def call(weights, pools, aux, logits, previous, position=None, forced_count=None, forced_anchor=None, tables=None, *,
+             ids=None, decisions=None, ids_offsets=None, state=None, epilogue=None):
+        """``ids`` and ``decisions`` (one request): the step's ids vector and its ``[1, 2]`` decisions as the scalar
+        operands, the position at ``ids[ids_offsets[0]]`` and the table from ``ids[ids_offsets[1]]``."""
         pools = tuple(pools)
+        if c.causal and mla_dcp.one_sequence_of_eight(T, rows):
+            # [layers, lanes]: the parameter's own layout (the [layers, 1, lanes] operand took a relayout copy).
+            weights = {**weights, **{n: weights[n].reshape(weights[n].shape[0], weights[n].shape[-1])
+                                     for n in LAYER_NORM_NAMES}}
         logits = logits.reshape(T, c.vocab // RANKS).astype(jnp.float32)
         cache_dtype = pools[0].dtype
         page_tokens = pools[0].shape[1] * pools[0].shape[2]
@@ -796,7 +856,16 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
             # Attention DP's 32-row groups (B16 x 4): the BF16 query slots take
             # a page step's VMEM (the draft ran out by 0.53 MiB with three).
             plan = {**plan, "buffers": plan["buffers"] - 1}
-        scalars = jnp.concatenate((position, forced_count, forced_anchor, tables.reshape(-1))).astype(jnp.int32)
+        if ids is not None:
+            assert decisions is not None
+            scalar_operands = (ids.astype(jnp.int32), decisions.astype(jnp.int32))
+            if state is not None:
+                scalar_operands += (state.astype(jnp.int32),)
+        else:
+            assert tables is not None
+            scalar_operands = (
+                jnp.concatenate((position, forced_count, forced_anchor, tables.reshape(-1))).astype(jnp.int32),
+            )
         small_shapes = {"aux": aux, "previous": previous, **weights}
         # FP8 caches: FP8 query packets (the operand the receiver would
         # quantize to anyway), half the gather's bytes.
@@ -852,7 +921,18 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
         )
-        body = _make_body(c, block, R, rows, pages, owner_table, plan, dp, compact, bf16_operands)
+        epilogue_shape = None
+        if ids is not None and state is not None:
+            assert epilogue is not None
+            epilogue_shape = (*epilogue, ids.shape[0], state.shape[0])
+        body = _make_body(c, block, R, rows, pages, owner_table, plan, dp, compact, bf16_operands,
+                          ids_offsets if ids is not None else None, epilogue_shape)
+        extra_shapes, extra_specs = (), ()
+        if ids is not None and state is not None:
+            extra_shapes = (jax.ShapeDtypeStruct((1, rows), jnp.int32), jax.ShapeDtypeStruct(ids.shape, jnp.int32),
+                            jax.ShapeDtypeStruct(state.shape, jnp.int32))
+            extra_specs = (pl.BlockSpec(memory_space=tpu.SMEM),) * 3
+            scratch = (*scratch, tpu.SMEM((R, 128), jnp.int32), tpu.SemaphoreType.DMA((1,)))
         operands = (aux, logits, previous, *[weights[n] for n in WEIGHT_NAMES], *pools)
         in_specs = [pl.BlockSpec(memory_space=tpu.HBM) for _ in operands]
         return pl.pallas_call(
@@ -861,13 +941,14 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
             out_shape=(
                 jax.ShapeDtypeStruct((R, 128), jnp.int32),
                 jax.ShapeDtypeStruct((c.layers, T, LANES), jnp.bfloat16),
+                *extra_shapes,
             ),
             grid_spec=tpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=1, in_specs=in_specs,
-                out_specs=[pl.BlockSpec(memory_space=tpu.HBM), pl.BlockSpec(memory_space=tpu.HBM)],
+                num_scalar_prefetch=len(scalar_operands), in_specs=in_specs,
+                out_specs=[pl.BlockSpec(memory_space=tpu.HBM), pl.BlockSpec(memory_space=tpu.HBM), *extra_specs],
                 scratch_shapes=scratch,
             ),
             compiler_params=tpu.CompilerParams(collective_id=26, vmem_limit_bytes=64 * 1024**2),
-        )(scalars, *operands)
+        )(*scalar_operands, *operands)
 
     return call

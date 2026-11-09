@@ -49,7 +49,7 @@ Where each batch matters, from the K3 submission runs, as a share of busy decode
 | c48, DP2, 3 drafts | 32 | 0.2% | | | | | | 86% | | | |
 | c72, DP2, plain | 128 | 0.4% | | | | | | | | 43% | 37% |
 
-At c48 with a decode cap of 32 the real count is mostly 17-32, median 24, so B32 is padded. These runs serve 7 drafts only at B1, so the B2x8, B4x8 and B8x8 rows below are not what those recipes serve. A c48 DCP32 plain point at decode max-num-seqs 64 also exists; no row here covers it.
+At c48 with a decode cap of 32 the real count is mostly 17-32, median 24, so B32 is padded. At c8 to c32 these runs serve 7 drafts only at B1, and a K3 c4 recipe also serves B2x8. No recipe serves B1x4, B4x8 or B8x8. A c48 DCP32 plain point at decode max-num-seqs 64 also exists; no row here covers it.
 
 ## Decode shapes
 
@@ -96,7 +96,7 @@ New tokens per request in K3 runs: p10 0.5K, p25 0.8-1K, p50 1.7-2.4K, p75 3.6-4
 - Set these once:
 
 ```zsh
-export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --tpu_hbm_report_enable=false --enable_runtime_uptime_telemetry=false --xla_tpu_dvfs_p_state=7 --xla_tpu_sink_dma_done=true"
+export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --tpu_hbm_report_enable=false --enable_runtime_uptime_telemetry=false --xla_tpu_dvfs_p_state=7"
 JOB=<job id>
 VENV=$PWD/.venv
 SNAPSHOT=<Kimi-K3.1-Pro snapshot>
@@ -127,6 +127,8 @@ Set `LAYOUT`, `BATCHES`, `CONTEXTS`, `COMPILED`, `EXTRA` and `DRAFTS` from the t
 
 ## Decode commands
 
+Decode adds one flag, as the decode role serves: `export LIBTPU_INIT_ARGS="$LIBTPU_INIT_ARGS --xla_tpu_sink_dma_done=true"`. Prefill does not use it.
+
 ```zsh
 .venv/bin/python -u -m tools.megakernel --jobid "$JOB" --venv "$VENV" \
   --presharded "$PRESHARD" --kv-cache-dtype fp8 --dsa-config "$SNAPSHOT" --json results.jsonl $=LAYOUT \
@@ -148,12 +150,16 @@ Set `LAYOUT`, `BATCHES`, `CONTEXTS`, `COMPILED`, `EXTRA` and `DRAFTS` from the t
 | B8x4, B16x4 | DP2 x DCP16 | 3 | `B16 B8` | 8,16 | 1152 | `--table-pages 128` | 1025 |
 | B32x4 | DP2 x DCP16 | 3 | `B32` | 32 | 1152 | | 1409 |
 | B32x4 at 1M | DP2 x DCP16 | 3 | `B32M1` | 32 | 1036864 | | 2049 |
-| B1x4, B16x4 | DCP32 | 3 | `B1 B16` | 1,16 | 1028672 | | 1025 |
+| B16x4 | DCP32 | 3 | `B16` | 2,4,8,16 | 1028672 | | 1025 |
+| B1x4 | DCP32 | 3 | `B1` | 1,16 | 1028672 | `--pool-blocks 1025` | 1025 |
 | B2x4, B4x4, B8x4 | DCP32 | 3 | `B2 B4 B8` | 2,4,8 | 1028672 | | 513 |
-| B1x8 | DCP32 | 7 | `B1` | 1,8 | 1028672 | | 513 |
-| B2x8, B4x8, B8x8 | DCP32 | 7 | `B2 B4 B8` | 2,4,8 | 1028672 | | 513 |
+| B1x8 | DCP32 | 7 | `B1 B1C8` | 1 | 1028672 | `--pool-blocks 513` | 513 |
+| B2x8 | DCP32 | 7 | `B2` | 1,2 | 1028672 | `--pool-blocks 513` | 513 |
+| B4x8, B8x8 | DCP32 | 7 | `B4 B8` | 2,4,8 | 1028672 | | 513 |
 | Plain B8, B16, B32 | DP2 x DCP16 | 0 | `B8 B16 B32` | 8,16,32 | 1036864 | | 2049 |
 | Plain B64, B96, B128 | DP2 x DCP16 | 0 | `B64 B96 B128` | 64,96,128 | 1152 | `--table-pages 128 --compact-tables` | 1067 |
+
+Without `--pool-blocks` the pool follows the rows in the mix. These compile lists follow the K3 recipes, and the bench runs one draft width per process, so B1x8 and the 3-draft rows do not share a process as they do in serving.
 
 `--contexts 1028672` gives 64-page tables at DCP32 and `--contexts 1036864` gives 128-page tables at DP2, serving's widths at `--max-model-len 1048576`. Check the pool on the decode log line "K3 decode: ... (N blocks)".
 

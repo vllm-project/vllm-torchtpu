@@ -71,6 +71,7 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
     count = len(pools)
     scale_rows = dsa_cache.SCALE_ROWS
     index_cache = key_bytes = None
+    rolled = tile_passes and index_keys is not None
     if index_keys is not None:
         index_cache, key_bytes, exponents = index_keys
         if index_cache.shape[2] - scale_rows != page_tokens or index_cache.shape[1] != layers:
@@ -213,6 +214,59 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                     key_copy(layer, False).wait()
                     scale_copy(layer, False).wait()
 
+        def commit_index_pass_rolled(anchor):
+            """``commit_index_pass`` with the layers in loops; ``keys`` is ``[layers, batch, 128]``."""
+            position, block = meta[0, anchor], meta[1, anchor]
+            size = cache.shape[0]
+            target = jnp.where(block < 0, block + size, block)
+            slot = position % page_tokens
+            first = pl.multiple_of(slot // scale_rows * scale_rows, scale_rows)
+            tile = position // scale_rows
+            taken = [(meta[2, r] != 0) & (meta[1, r] == block) & (meta[0, r] // scale_rows == tile) for r in range(batch)]
+
+            def key_copy(layer, reading):
+                tile_ref, rows_ = key_tiles.at[layer], cache.at[target, layer, pl.ds(first, scale_rows)]
+                return tpu.make_async_copy(*((rows_, tile_ref) if reading else (tile_ref, rows_)),
+                                           index_semaphores.at[0, layer])
+
+            def scale_copy(layer, reading):
+                tile_ref, rows_ = scale_tiles.at[layer], cache.at[target, layer, pl.ds(page_tokens, scale_rows)]
+                return tpu.make_async_copy(*((rows_, tile_ref) if reading else (tile_ref, rows_)),
+                                           index_semaphores.at[1, layer])
+
+            @pl.when((target >= 0) & (target < size))
+            def commit():
+                @pl.loop(0, layers)
+                def read(layer):
+                    key_copy(layer, True).start()
+                    scale_copy(layer, True).start()
+
+                shape = (scale_rows, 128)
+                tile_row = jax.lax.broadcasted_iota(jnp.int32, shape, 0)
+                lane = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+
+                @pl.loop(0, layers)
+                def update(layer):
+                    key_copy(layer, True).wait()
+                    scale_copy(layer, True).wait()
+                    key_value = key_tiles[layer].astype(jnp.int32)
+                    scale_value = scale_tiles[layer].astype(jnp.int32)
+                    for r in range(batch):
+                        at = meta[0, r] % page_tokens
+                        key_value = jnp.where((tile_row == at % scale_rows) & taken[r],
+                                              keys[layer, pl.ds(r, 1), :], key_value)
+                        scale_value = jnp.where((tile_row == at // 128) & (lane == at % 128) & taken[r],
+                                                meta[3 + layer, r], scale_value)
+                    key_tiles[layer] = key_value.astype(jnp.uint8)
+                    scale_tiles[layer] = scale_value.astype(jnp.uint8)
+                    key_copy(layer, False).start()
+                    scale_copy(layer, False).start()
+
+                @pl.loop(0, layers)
+                def retire(layer):
+                    key_copy(layer, False).wait()
+                    scale_copy(layer, False).wait()
+
         consecutive = jnp.bool_(True)
         if tile_passes:
             # Eight consecutive tokens: at most two tiles of latents and two pieces of the index cache.
@@ -220,11 +274,34 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
             for r in range(last):
                 consecutive = consecutive & (meta[0, r + 1] == meta[0, r] + 1)
 
-            @pl.when(consecutive)
-            def passes():
-                pl.when(meta[2, 0] != 0)(lambda: commit_tile_pass(0))
+            if rolled:
                 second = (meta[2, last] != 0) & ((meta[1, last] != meta[1, 0]) | (meta[2, 0] == 0)
                                                  | (meta[0, last] // tile_tokens != meta[0, 0] // tile_tokens))
+                second_index = (meta[2, last] != 0) & ((meta[1, last] != meta[1, 0]) | (meta[2, 0] == 0)
+                                                       | (meta[0, last] // scale_rows != meta[0, 0] // scale_rows))
+
+                def anchor(p):
+                    return jnp.where(consecutive, jnp.where(p == 0, 0, last), p)
+
+                def chosen(p, later):
+                    return jnp.where(consecutive, jnp.where(p == 0, meta[2, 0] != 0, later), meta[2, anchor(p)] != 0)
+
+                trips = jnp.where(consecutive, 2, batch)
+
+                @pl.loop(0, trips)
+                def tile_anchor(p):
+                    pl.when(chosen(p, second))(lambda: commit_tile_pass(anchor(p)))
+
+                @pl.loop(0, trips)
+                def index_anchor(p):
+                    pl.when(chosen(p, second_index))(lambda: commit_index_pass_rolled(anchor(p)))
+                return
+
+            @pl.when(consecutive)
+            def passes():
+                second = (meta[2, last] != 0) & ((meta[1, last] != meta[1, 0]) | (meta[2, 0] == 0)
+                                                 | (meta[0, last] // tile_tokens != meta[0, 0] // tile_tokens))
+                pl.when(meta[2, 0] != 0)(lambda: commit_tile_pass(0))
                 pl.when(second)(lambda: commit_tile_pass(last))
                 if index_keys is not None:
                     pl.when(meta[2, 0] != 0)(lambda: commit_index_pass(0))
@@ -305,7 +382,9 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
             scratch_shapes=index_scratch + scratch),
         input_output_aliases={3 + i: i for i in range(count + 1)},
         name='kimi_commit_unified_pools_index')(
-            metadata, rows.astype(dtype), key_bytes[:batch].astype(jnp.int32), *pools, index_cache)
+            metadata, rows.astype(dtype),
+            key_bytes[:batch].astype(jnp.int32).transpose(1, 0, 2) if rolled else key_bytes[:batch].astype(jnp.int32),
+            *pools, index_cache)
     return tuple(outputs[:count]), outputs[count]
 
 
@@ -357,7 +436,7 @@ def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=
     return tuple(pools)
 
 
-def _commit_kda_states(conv_slots, recurrent_slots, conv, recurrent, slots, source_rows=None):
+def _commit_kda_states(conv_slots, recurrent_slots, conv, recurrent, slots, source_rows=None, pieces=1):
     """Copy complete KDA rows back without XLA's per-row scatter loop.
 
     Row writes finish in input order, including repeated null-slot indices.
@@ -368,6 +447,54 @@ def _commit_kda_states(conv_slots, recurrent_slots, conv, recurrent, slots, sour
     batch = slots.shape[0]
     selected = source_rows is not None
     prefetch = 2 if selected else 1
+    layers = recurrent.shape[1]
+    if pieces > 1 and selected and batch == 1 and layers % pieces == 0:
+        span = layers // pieces
+
+        def piece_body(indices, sources, old_conv, old_state, new_conv, new_state, out_conv, out_state,
+                       conv_buffer, state_buffer, semaphores):
+            source, target = sources[0], indices[0]
+            conv_read = tpu.make_async_copy(new_conv.at[pl.ds(source, 1)], conv_buffer, semaphores.at[0])
+            conv_read.start()
+
+            def state_read(p):
+                return tpu.make_async_copy(new_state.at[pl.ds(source, 1), pl.ds(p * span, span)],
+                                           state_buffer.at[:, pl.ds(p * span, span)], semaphores.at[2 + p])
+
+            def state_write(p):
+                return tpu.make_async_copy(state_buffer.at[:, pl.ds(p * span, span)],
+                                           out_state.at[pl.ds(target, 1), pl.ds(p * span, span)],
+                                           semaphores.at[2 + pieces + p])
+
+            for p in range(pieces):
+                state_read(p).start()
+            conv_read.wait()
+            conv_write = tpu.make_async_copy(conv_buffer, out_conv.at[pl.ds(target, 1)], semaphores.at[1])
+            conv_write.start()
+            for p in range(pieces):
+                state_read(p).wait()
+                state_write(p).start()
+            conv_write.wait()
+            for p in range(pieces):
+                state_write(p).wait()
+
+        return pl.pallas_call(
+            piece_body,
+            name="kda_selected_state_commit",
+            out_shape=(jax.ShapeDtypeStruct(conv_slots.shape, conv_slots.dtype),
+                       jax.ShapeDtypeStruct(recurrent_slots.shape, recurrent_slots.dtype)),
+            input_output_aliases={prefetch: 0, prefetch + 1: 1},
+            grid_spec=tpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=prefetch,
+                in_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * 4,
+                out_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * 2,
+                scratch_shapes=(
+                    tpu.VMEM((1, *conv.shape[1:]), conv.dtype),
+                    tpu.VMEM((1, *recurrent.shape[1:]), recurrent.dtype),
+                    tpu.SemaphoreType.DMA((2 + 2 * pieces,)),
+                ),
+            ),
+        )(slots, source_rows, conv_slots, recurrent_slots, tpu.with_memory_space_constraint(conv, tpu.HBM), recurrent)
 
     def body(indices, *args):
         sources, args = (args[0], args[1:]) if selected else (None, args)
