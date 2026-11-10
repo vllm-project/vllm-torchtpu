@@ -1266,6 +1266,51 @@ class TestSchedulerFenceFlow(unittest.TestCase):
         self.assertEqual(meta.finished_load_jobs, {3: "r1"})
         self.assertEqual(meta.failed_load_req_ids, {"r1"})
 
+    def _attach_scheduler(self, sched):
+        scheduler = MagicMock()
+        scheduler.requests = {"r1": object()}
+        sched._scheduler = scheduler
+        sched._jobs = {}
+        sched._req_status = {}
+        sched._pending_failed_jobs = []
+        return scheduler
+
+    def _load_then_finish(self, success):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+            OffloadingConnectorScheduler,
+        )
+
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        seed_host_entries(store, _key(0))
+        manager.prepare_load([_key(0)], _ctx("r1"))
+        sched = self._make_scheduler(manager)
+        self._build_meta(
+            sched, self._stock_meta(load_jobs={3: self._load_job([_key(0)], [10])})
+        )
+        scheduler = self._attach_scheduler(sched)
+        store.complete_load(sub_hashes(_key(0)), success=success)
+        with patch.object(OffloadingConnectorScheduler, "update_connector_output"):
+            meta = self._build_meta(sched, self._stock_meta())
+        return meta, scheduler
+
+    def test_direct_completion_finishes_a_load_on_the_scheduler(self):
+        # With the scheduler attached by the schedule-start poll, a finished
+        # load completes on the scheduler at once instead of being echoed.
+        meta, scheduler = self._load_then_finish(success=True)
+        self.assertEqual(meta.finished_load_jobs, {})
+        self.assertEqual(meta.failed_load_req_ids, set())
+        (call,) = scheduler._update_from_kv_xfer_finished.call_args_list
+        self.assertEqual(call.args[0].finished_recving, {"r1"})
+
+    def test_direct_completion_reports_a_failed_load_by_request(self):
+        # A failed load is never completed directly: it travels through the
+        # worker echo and reaches the scheduler as a failed request.
+        meta, scheduler = self._load_then_finish(success=False)
+        self.assertEqual(meta.finished_load_jobs, {3: "r1"})
+        self.assertEqual(meta.failed_load_req_ids, {"r1"})
+        scheduler._update_from_kv_xfer_finished.assert_not_called()
+
     def test_flush_cancels_fence_pending_store(self):
         store = FakeKVCacheStore()
         manager = make_manager(store)
@@ -1701,9 +1746,9 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
         return sched, scheduler
 
     def test_poll_waits_for_a_load_parked_in_kv_holding_waiting(self):
-        from vllm_torchtpu import envs as tpu_envs
+        from vllm_torchtpu.offload import raiden_connector
 
-        with patch.object(tpu_envs, "VLLM_TPU_RAIDEN_LOAD_WAIT_MS", 0.5, create=True):
+        with patch.object(raiden_connector, "_LOAD_WAIT_MS", 0.5):
             sched, scheduler = self._poll_sched(waiting=True)
             _, early, waited_reqs, waited = sched.poll_and_complete_transfers(scheduler)
             self.assertEqual((early, waited_reqs, waited), (0, 0, True))

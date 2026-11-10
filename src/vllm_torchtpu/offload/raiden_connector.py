@@ -109,6 +109,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# How long poll_and_complete_transfers waits for a pending host-tier load when
+# a request is blocked on one (at least 5 ms when nothing else is running).
+_LOAD_WAIT_MS = 1.5
+
 
 def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
     """Asynchronously dispatches graph execution for KV pool buffers without blocking.
@@ -314,7 +318,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 for r in scheduler.kv_holding_waiting
             )
             if has_waiting_remote:
-                wait_ms = float(tpu_envs.VLLM_TPU_RAIDEN_LOAD_WAIT_MS)
+                wait_ms = _LOAD_WAIT_MS
                 if wait_ms > 0.0:
                     if not getattr(scheduler, "running", None):
                         wait_ms = max(wait_ms, 5.0)
