@@ -6108,9 +6108,11 @@ def make_embedding_sp(mesh, *, seq_len):
         table = embedding[0]
         if table.shape != (vocab_per_rank, 7168):
             raise ValueError("embedding table has wrong per-rank shape")
+        # One rank holds each token's row and the rest add zeros, so a BF16
+        # reduce-scatter is exact.
         partial = jnp.where(
             matched[:, None], table[jnp.clip(local_ids, 0, vocab_per_rank - 1)], 0
-        ).astype(jnp.float32)
+        ).astype(jnp.bfloat16)
         hidden = jax.lax.psum_scatter(
             partial, axis_name, scatter_dimension=0, tiled=True
         ).astype(jnp.bfloat16)
