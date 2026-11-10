@@ -282,6 +282,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/pcp_kv_gather.py",
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
+    # The gated-norm FP8 bridge, behind a torch custom-op boundary.
+    "vllm_torchtpu/layers/adapter/gated_norm_quant_op.py",
     # The small-collective bridge, whose kernels sit behind torch custom-op
     # boundaries.
     "vllm_torchtpu/layers/adapter/small_all_reduce_op.py",
