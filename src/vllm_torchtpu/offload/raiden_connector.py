@@ -106,6 +106,34 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _connector_option(extra_config: Mapping[str, Any], key: str, default: Any) -> Any:
+    """Reads an opt-in option from this connector's kv_connector_extra_config.
+
+    An absent key returns ``default``, which keeps the connector's default
+    behaviour. The value must have the default's type exactly (a JSON boolean
+    for a bool, a non-negative JSON integer for an int), so a typo fails at
+    start-up instead of silently leaving the option off.
+
+    Options:
+      max_async_loads (int, default 0 = no cap): host-tier loads in flight
+        before a request with a host-tier hit is deferred to a later step.
+      fence_after_draft (bool, default false): record a step's store fences
+        one get_finished() call later, after the draft model's KV writes.
+    """
+    value = extra_config.get(key, default)
+    if isinstance(default, bool):
+        ok = isinstance(value, bool)
+    else:
+        ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    if not ok:
+        raise ValueError(
+            f"kv_connector_extra_config[{key!r}] must be a "
+            f"{'boolean' if isinstance(default, bool) else 'non-negative integer'}, "
+            f"got {value!r}"
+        )
+    return value
+
+
 def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
     """Asynchronously dispatches graph execution for KV pool buffers without blocking.
 
@@ -220,6 +248,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        self._max_async_load_reqs: int = _connector_option(
+            spec.extra_config, "max_async_loads", 0
+        )
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -401,13 +432,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 req_status.update_num_hit_chunks(num_computed_tokens)
                 self._touch(req_status)
             return 0, False
-        max_loads = getattr(self, "_max_async_load_reqs", None)
-        if max_loads is None:
-            try:
-                max_loads = int(os.environ.get("TPU_OFFLOAD_MAX_ASYNC_LOAD_REQS", "4"))
-            except ValueError:
-                max_loads = 4
-            self._max_async_load_reqs = max_loads
+        max_loads = getattr(self, "_max_async_load_reqs", 0)
         if max_loads > 0:
             active_loads = sum(1 for js in self._jobs.values() if not js.is_store)
             if active_loads >= max_loads:
@@ -675,21 +700,21 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             # In-flight fence events awaiting device retirement before acknowledging
             # store jobs, recorded as pairs of (fence_job_ids, event).
             self._pending_fences: list[tuple[set[int], torch.Event]] = []
-            # QX_OFFLOAD_FENCE_AFTER_DRAFT=1: the runner calls get_finished()
-            # after the target forward but BEFORE the speculative (MTP/eagle)
-            # draft propose, which writes the draft layer's KV into the same
-            # pool blocks. Deferring the fence for a step's store jobs to the
-            # next get_finished() call orders it after every KV write of that
-            # step, draft included.
-            self._fence_after_draft: bool = (
-                os.environ.get("QX_OFFLOAD_FENCE_AFTER_DRAFT", "0") == "1"
+            # fence_after_draft: the runner calls get_finished() after the
+            # target forward but BEFORE the speculative (MTP/eagle) draft
+            # propose, which writes the draft layer's KV into the same pool
+            # blocks. Deferring the fence for a step's store jobs to the next
+            # get_finished() call orders it after every KV write of that step,
+            # draft included.
+            self._fence_after_draft: bool = _connector_option(
+                spec.extra_config, "fence_after_draft", False
             )
             self._deferred_fence_ids: set[int] = set()
             if self._fence_after_draft:
                 logger.info(
-                    "TPURaidenOffloadingConnector: QX_OFFLOAD_FENCE_AFTER_DRAFT=1: "
-                    "store fences are recorded one get_finished() call later so "
-                    "they order after the step's draft (MTP) KV writes"
+                    "TPURaidenOffloadingConnector: fence_after_draft: store "
+                    "fences are recorded one get_finished() call later so they "
+                    "order after the step's draft (MTP) KV writes"
                 )
 
     # -- scheduler-side hooks ----------------------------------------------
