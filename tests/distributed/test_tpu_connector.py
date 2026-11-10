@@ -8928,13 +8928,14 @@ class TestStage3AsyncRegister:
 
 
 class TestStage3ConnectorOptions:
-    """async_complete and async_register are opt-in
+    """async_complete, async_register and late_poll are opt-in
     kv_connector_extra_config options: unset, the connector behaves as before."""
 
     def test_options_default_off(self):
         worker = _make_raiden_worker(is_producer=True)
         assert not worker._async_complete
         assert not worker._async_register
+        assert not worker.late_poll_enabled
 
     def test_options_follow_the_connector_extra_config(self):
         producer = _make_raiden_worker(

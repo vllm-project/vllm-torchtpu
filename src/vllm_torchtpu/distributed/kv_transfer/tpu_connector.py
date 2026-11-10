@@ -2706,6 +2706,7 @@ class TPURaidenConnectorWorker:
         options = read_options(RaidenTransferOptions, _get_extra_config(vllm_config))
         self._async_complete = options.async_complete
         self._async_register = options.async_register
+        self.late_poll_enabled = _connector_option(vllm_config, "late_poll")
         for name, on in (
             ("async_complete", self._async_complete),
             ("async_register", self._async_register),
