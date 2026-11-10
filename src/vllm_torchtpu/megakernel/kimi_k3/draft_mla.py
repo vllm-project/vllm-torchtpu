@@ -24,11 +24,11 @@ its target pages; a request without them (no prefill-written context) drafts
 from what it has, which is only slower (the emitted tokens are the
 target's). The draft's per-request state is its last output vector.
 
-A fused call drafts at most 64 rows; a wider verify drafts in parts
-(:meth:`MlaDsparkDraft.parts`). Under attention DP2 a request's pages are on
-its DP group's ranks, which attend its rows with their two held TP32 shards'
-heads (``dspark_mla.held_shards``) and alone commit its latents; each part
-takes as many requests of each group.
+A fused call drafts at most 64 rows (under attention DP2, 32 rows of 8-row
+verify sequences); a wider verify drafts in parts (:meth:`MlaDsparkDraft.parts`).
+Under attention DP2 a request's pages are on its DP group's ranks, which attend
+its rows with their two held TP32 shards' heads (``dspark_mla.held_shards``) and
+alone commit its latents; each part takes as many requests of each group.
 
 The kernel-layout shards (``kernels.dspark_mla.save_kernel_shards``) are in
 the pre-shard directory, ``dspark-<the draft revision's first 8 characters>``;
@@ -76,6 +76,9 @@ logger = init_logger(__name__)
 AXIS = "tp"
 TARGET_WEIGHTS = {"lm_head": "lm_head", "embed": "embedding"}
 MAX_ROWS = 64
+# Under attention DP2 a fused call of 8-row sequences drafts at most 32 rows: 64 rows of
+# them (B8 x 8) need more VMEM than the draft kernel has.
+MAX_DP_ROWS_OF_EIGHT = 32
 
 
 @dataclasses.dataclass
@@ -528,11 +531,13 @@ class MlaDsparkDraft:
     @staticmethod
     def parts(requests: int, dp: int = 1, rows_per: int = 8) -> list[tuple[int, ...]]:
         """The verify's requests each fused call drafts: at most
-        ``MAX_ROWS // rows_per``; under attention DP (``dp``) as many of each group's
-        (group ``g``'s are the verify's ``g``-th share), group-major as the
+        ``MAX_ROWS // rows_per`` (``MAX_DP_ROWS_OF_EIGHT // rows_per`` for 8-row
+        sequences under attention DP); under attention DP (``dp``) as many of each
+        group's (group ``g``'s are the verify's ``g``-th share), group-major as the
         kernel attends them."""
         share = requests // dp
-        per = min(requests, MAX_ROWS // rows_per) // dp
+        max_rows = MAX_DP_ROWS_OF_EIGHT if dp > 1 and rows_per == 8 else MAX_ROWS
+        per = min(requests, max_rows // rows_per) // dp
         return [
             tuple(g * share + first + i for g in range(dp) for i in range(per))
             for first in range(0, share, per)

@@ -214,6 +214,29 @@ def test_mla_drafting_in_parts_matches_one_call(verified, dp):
     np.testing.assert_array_equal(part_state, whole[3])
 
 
+@pytest.mark.parametrize(
+    "verified,dp,rows_per,calls",
+    [
+        (8, 1, 8, 1),
+        (2, 2, 8, 1),
+        (4, 2, 8, 1),
+        (8, 2, 8, 2),
+        (16, 2, 4, 1),
+        (32, 2, 4, 2),
+    ],
+)
+def test_mla_draft_parts_fit_the_kernel(verified, dp, rows_per, calls):
+    """A fused MLA draft call takes at most 64 rows, and under attention DP2 at most
+    32 rows of 8-row sequences (B8 x 8 drafts in two calls of four requests)."""
+    parts = MlaDsparkDraft.parts(verified, dp, rows_per)
+    assert len(parts) == calls
+    assert all(
+        len(index) * rows_per <= (32 if dp > 1 and rows_per == 8 else 64)
+        for index in parts
+    )
+    assert sorted(j for index in parts for j in index) == list(range(verified))
+
+
 def _config(attention_dp, schedule, max_num_seqs=32):
     return MegakernelEngineConfig(
         role="decode",

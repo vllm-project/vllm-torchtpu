@@ -146,9 +146,9 @@ Decode adds one flag, as the decode role serves: `export LIBTPU_INIT_ARGS="$LIBT
 
 | Rows | Layout | Drafts | `$BATCHES` | `$COMPILED` | `$CONTEXTS` | `$EXTRA` | Pool blocks |
 |---|---|---|---|---|---|---|---|
-| B2x4, B4x4 | DP2 x DCP16 | 3 | `B2 B4 B8 B16` | 2,4,8,16 | 1152 | | 689 |
+| B2x4, B4x4 | DP2 x DCP16 | 3 | `B2 B4 B8 B16` | 2,4,8,16 | 1152 | `--table-pages 128` | 1025 |
 | B8x4, B16x4 | DP2 x DCP16 | 3 | `B16 B8` | 8,16 | 1152 | `--table-pages 128` | 1025 |
-| B32x4 | DP2 x DCP16 | 3 | `B32` | 32 | 1152 | | 1409 |
+| B32x4 | DP2 x DCP16 | 3 | `B32` | 32 | 1152 | `--table-pages 128` | 2049 |
 | B32x4 at 1M | DP2 x DCP16 | 3 | `B32M1` | 32 | 1036864 | | 2049 |
 | B16x4 | DCP32 | 3 | `B16` | 2,4,8,16 | 1028672 | | 1025 |
 | B1x4 | DCP32 | 3 | `B1` | 1,16 | 1028672 | `--pool-blocks 1025` | 1025 |
@@ -159,7 +159,7 @@ Decode adds one flag, as the decode role serves: `export LIBTPU_INIT_ARGS="$LIBT
 | Plain B8, B16, B32 | DP2 x DCP16 | 0 | `B8 B16 B32` | 8,16,32 | 1036864 | | 2049 |
 | Plain B64, B96, B128 | DP2 x DCP16 | 0 | `B64 B96 B128` | 64,96,128 | 1152 | `--table-pages 128 --compact-tables` | 1067 |
 
-Without `--pool-blocks` the pool follows the rows in the mix. These compile lists follow the K3 recipes, and the bench runs one draft width per process, so B1x8 and the 3-draft rows do not share a process as they do in serving.
+Without `--pool-blocks` the pool follows the rows in the mix. DP2 x DCP16 3-draft verifies score whole pages, as serving's 128-page tables give them: at `--contexts 1152` without `--table-pages 128` the decoder refuses them at export. These compile lists follow the K3 recipes, and the bench runs one draft width per process, so B1x8 and the 3-draft rows do not share a process as they do in serving.
 
 `--contexts 1028672` gives 64-page tables at DCP32 and `--contexts 1036864` gives 128-page tables at DP2, serving's widths at `--max-model-len 1048576`. Check the pool on the decode log line "K3 decode: ... (N blocks)".
 
