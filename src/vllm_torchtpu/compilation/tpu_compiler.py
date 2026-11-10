@@ -279,6 +279,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/pcp_kv_gather.py",
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
+    # The fused QK-norm/RoPE bridge, behind a torch custom-op boundary.
+    "vllm_torchtpu/layers/adapter/fused_qk_norm_rope.py",
     # The small-collective bridge, whose kernels sit behind torch custom-op
     # boundaries.
     "vllm_torchtpu/layers/adapter/small_all_reduce_op.py",
