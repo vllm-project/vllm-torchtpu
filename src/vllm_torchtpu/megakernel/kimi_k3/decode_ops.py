@@ -1064,6 +1064,7 @@ class DecodeOps:
             new_recurrent,
             targets,
             source_rows=sources,
+            null_period=conv.shape[0] // dp if kernel_config.active().kda_skip_null_commits else None,
             **({"pieces": 23} if one_sequence else {}),
         )
         return decisions, conv, recurrent

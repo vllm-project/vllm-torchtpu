@@ -128,6 +128,11 @@ class KernelConfig:
     decode_no_hlo_calls: bool = True  # no deduplicated HLO calls at B8..B128, DP B2/B4
     shard_routing: bool = False
     kda_staged: bool = False
+    # DP1/DP2 plain decode above B16: the stack writes KDA post-states into
+    # their slots (no separate commit); null-slot rows are skipped.
+    kda_inplace_writes: bool = True
+    # The KDA state commits skip rows whose target is a null slot (padding).
+    kda_skip_null_commits: bool = True
     weight_streams: tuple[tuple[str, tuple], ...] = ()  # (weight, (axis, streams))
     # VMEM and compiler settings.
     vmem_limit_mb: int = 64
