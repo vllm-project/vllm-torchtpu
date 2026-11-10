@@ -14,8 +14,8 @@ DSpark here uses synthetic acceptance (`rejection_sample_method: synthetic`): th
 | `$PLUGIN_SRC` | `src/` of the vllm-torchtpu checkout at this change (put first on `PYTHONPATH`) |
 | `$VLLM_RS_BIN` | vLLM's Rust frontend binary `vllm-rs`, built from the `rust/` directory of vLLM v0.32.0 |
 | `$ROUTER_BIN` | `vllm-router` from vllm-project/router |
-| `$MODEL_DIR` | Hugging Face snapshot of `Inferact/Kimi-K3.1-Pro` at revision `c838af699812a11ecfed65f1af5dd7472df1e0f5` |
-| `$DSPARK_DIR` | Hugging Face snapshot of the DSpark head `Inferact/Kimi-K3.1-DSpark` at revision `76783d739c6d6776dc5c0dae1f4f84a1c057e1a2` |
+| `$MODEL_DIR` | Hugging Face snapshot of [`moonshotai/Kimi-K3.1-Pro`](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) |
+| `$DSPARK_DIR` | Hugging Face snapshot of the DSpark head [`Inferact/Kimi-K3.1-Pro-DSpark-preview`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) |
 | `$PRESHARDED_DIR` | Kimi-K3.1-Pro weights presharded for TP32 (below) |
 | `$HF_HUB_CACHE_DIR` | Hugging Face hub cache that holds the model, tokenizer and AgentX dataset |
 | `$HF_HOME_DIR` | `HF_HOME` for the servers (module caches) |
@@ -26,7 +26,7 @@ DSpark here uses synthetic acceptance (`rejection_sample_method: synthetic`): th
 
 ## Presharded weights
 
-The megakernel backend loads weights from a per-rank TP32 layout. Write it once from the Hugging Face checkpoints with the plugin's tool, run from the plugin checkout; it uses only the CPU. `preshard k3` writes the rank cache: run it on each of the 4 hosts of one slice, 8 ranks per host. Then, on one host, `preshard indexer` adds the Kimi-K3.1 indexer to the rank cache, `preshard prefill` and `preshard prefill-experts` write the prefill's projection cache and expert families, and `preshard dspark` writes the DSpark head into `$PRESHARDED_DIR/dspark-76783d73`, where the decode looks for it.
+The megakernel backend loads weights from a per-rank TP32 layout. Write it once from the Hugging Face checkpoints with the plugin's tool, run from the plugin checkout; it uses only the CPU. `preshard k3` writes the rank cache: run it on each of the 4 hosts of one slice, 8 ranks per host. Then, on one host, `preshard indexer` adds the Kimi-K3.1 indexer to the rank cache, `preshard prefill` and `preshard prefill-experts` write the prefill's projection cache and expert families, and `preshard dspark` writes the DSpark head into `$PRESHARDED_DIR/dspark-<the first 8 characters of the name of $DSPARK_DIR>`, where the decode looks for it.
 
 ```bash
 cd "$PLUGIN_SRC/.."
@@ -153,7 +153,7 @@ The servers run without a reasoning parser or a tool-call parser: AgentX replays
 
 ```bash
 COMMON_ARGS=(
-  --served-model-name Inferact/Kimi-K3.1-Pro
+  --served-model-name moonshotai/Kimi-K3.1-Pro
   --tensor-parallel-size 32 --enable-expert-parallel
   --nnodes 4 --node-rank "$NODE_RANK" --master-addr "$HEAD_IP"
   --distributed-timeout-seconds 1800
@@ -226,7 +226,7 @@ Smoke test:
 ```bash
 curl --silent --show-error --fail-with-body --max-time 600 \
   --header 'Content-Type: application/json' \
-  --data '{"model":"Inferact/Kimi-K3.1-Pro","messages":[{"role":"user","content":"What is 2+2? Answer with one number."}],"max_tokens":64,"temperature":0}' \
+  --data '{"model":"moonshotai/Kimi-K3.1-Pro","messages":[{"role":"user","content":"What is 2+2? Answer with one number."}],"max_tokens":64,"temperature":0}' \
   "http://$PREFILL_HEAD_IP:18888/v1/chat/completions"
 ```
 
@@ -251,7 +251,7 @@ AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT=1800 \
 aiperf profile \
   --scenario inferencex-agentx-mvp \
   --url http://localhost:18888 --endpoint /v1/chat/completions \
-  --endpoint-type chat --streaming --model Inferact/Kimi-K3.1-Pro \
+  --endpoint-type chat --streaming --model moonshotai/Kimi-K3.1-Pro \
   --concurrency 32 --benchmark-duration 3600 \
   --stats-interval 30 --random-seed 42 \
   --failed-request-threshold 0.10 \
