@@ -162,6 +162,16 @@ class KernelConfig:
     # table width. Kimi-K3.1's DCP32 B16x4 verify runs one pass at every table width.
     dsa_select_row_tokens: int = 64 * 22528
     dsa_select_split_rows: int = 48
+    # Kimi-K3.1's plain decode under attention DP, at calls that split in halves:
+    # (DP group rows, local tokens a row) of a one-pass form the stack also
+    # compiles, and a step whose rows all fit it runs it (a device-side choice
+    # between the two kernels); the same selection. Its views hold the scores, a
+    # byte mask and the index ring, so its width is set per row count here, not
+    # by dsa_select_row_tokens. Empty: halves only.
+    dsa_select_capped_tokens: tuple[tuple[int, int], ...] = (
+        (48, 43520),
+        (64, 22528),
+    )
     # Kimi-K3.1's select at 16 rows and more: virtual rows in descending
     # order of their sequences' positions (one permutation a step), so each
     # 8-row block's passes run to bounds of similar rows.

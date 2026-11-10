@@ -166,13 +166,45 @@ def select_rows(batch: int, local_tokens: int, sequence_rows: int = 1) -> int:
     ``batch`` rows of ``local_tokens`` scores exceed
     ``KernelConfig.dsa_select_row_tokens`` (the halves are whole 8-row tiles
     and whole verify sequences; decode_megakernel._dsa_layout), but one pass at
-    DCP32's B16x4 verify at any table width."""
+    DCP32's B16x4 verify at any table width and within the width of the
+    one-pass form (:func:`capped_tokens`)."""
     config = _config()
     if mla_dcp.verify_shape(batch, sequence_rows) == (16, 4):
+        return batch
+    if local_tokens <= _capped_width(batch, sequence_rows):
         return batch
     if batch >= config.dsa_select_split_rows and batch * local_tokens > config.dsa_select_row_tokens:
         return batch // 2
     return batch
+
+
+def _capped_width(batch: int, sequence_rows: int) -> int:
+    """``KernelConfig.dsa_select_capped_tokens``' local tokens for plain-decode
+    calls of ``batch`` rows under attention DP; 0 for others."""
+    config = _config()
+    if config.attention_dp == 1 or sequence_rows != 1:
+        return 0
+    return dict(config.dsa_select_capped_tokens).get(batch, 0)
+
+
+def capped_tokens(batch: int, local_tokens: int, page_tokens: int, sequence_rows: int = 1) -> int:
+    """``KernelConfig.dsa_select_capped_tokens``: the local tokens a row the
+    one-pass form of a plain-decode call under attention DP holds, where
+    :func:`select_rows` splits ``batch`` rows of ``local_tokens`` in halves;
+    0 elsewhere. Only a step whose rows all fit it (:func:`fits_capped`) runs it."""
+    tokens = _capped_width(batch, sequence_rows)
+    if select_rows(batch, local_tokens, sequence_rows) == batch:
+        return 0
+    if tokens % page_tokens:
+        raise ValueError(f"the one-pass form's {tokens} local tokens are not whole {page_tokens}-token pages")
+    return tokens
+
+
+def fits_capped(positions, tokens: int, page_tokens: int, group: int):
+    """Whether every row at ``positions`` (traced) holds at most ``tokens``
+    local tokens (a multiple of ``page_tokens``) on every member: member 0
+    holds the most pages of a row."""
+    return local_pages(jnp.max(positions) + 1, 0, page_tokens, group) * page_tokens <= tokens
 
 
 def block_units(rows: int, sequence_rows: int) -> int:
@@ -572,7 +604,9 @@ class IndexScratch:
     by ``DEBUG_OUTPUTS`` name (HBM) and the views by ``DEBUG_VIEWS`` name;
     ``new_scores`` the view of the new tokens' scores; ``select`` the
     select's buffers (``dsa_select.SelectScratch``); at chunked batches
-    ``field_inbox`` and ``field_semaphores`` (:func:`field_persistent_scratch`)."""
+    ``field_inbox`` and ``field_semaphores`` (:func:`field_persistent_scratch`);
+    ``tokens`` the local tokens a row the views were sized for (the table's, or
+    :func:`capped_tokens`)."""
 
     cache: Any
     query_head: Any
@@ -592,6 +626,7 @@ class IndexScratch:
     field_inbox: Any = None
     field_semaphores: Any = None
     gather: Any = None  # dsa_gather.GatherScratch: the gathered fold's lists
+    tokens: int = 0
 
 
 class IndexScorer:

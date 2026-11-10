@@ -5081,7 +5081,7 @@ def mla(
             counts=[dcp_attention.counts[b] if b % sequence_rows == 0 else 0 for b in range(batch_size)],
             member=dcp_attention.member, base=dcp_attention.base, skip=dcp_skip, scope=_phase,
             sequence_rows=sequence_rows, order=order)
-        local_tokens = (-(-dcp[0].pages // dcp[0].group) if dcp[0].global_pages else dcp[0].pages) * dcp[0].page_tokens
+        local_tokens = index.tokens
         # One select per score-and-select pass (dsa_decode.select_rows): all rows, or each half.
         rows = batch_size // len(passes)
         positions = position_ref if order is None else order.at[2]
@@ -5406,7 +5406,7 @@ def mla_dcp_shards(
             counts=[dcp_attention.counts[b] if b % sequence_rows == 0 else 0 for b in range(rows)],
             member=dcp_attention.member, base=dcp_attention.base, skip=dcp_skip, scope=_phase,
             sequence_rows=sequence_rows, heads=shards, table_row=dcp[0].table_row)
-        local_tokens = (-(-dcp[0].pages // dcp[0].group) if dcp[0].global_pages else dcp[0].pages) * dcp[0].page_tokens
+        local_tokens = index.tokens
         # One select per score-and-select pass (dsa_decode.select_rows): the group's rows, or each half.
         passes = index.select if isinstance(index.select, tuple) else (index.select,)
         pass_rows = rows // len(passes)
@@ -6866,6 +6866,14 @@ def _pool_layout(
     return layout
 
 
+def _table_tokens(block_tables, pool) -> tuple[int, int]:
+    """``(page_tokens, local_tokens)`` of ``[batch, pages]`` tables over a unified ``pool``: a row's local tokens
+    are the most local pages any rank holds (local tables: every entry; global tables: rank 0's ceil(entries /
+    GROUP))."""
+    pages, page_tokens = int(block_tables.shape[1]), pool.shape[-3] * pool.shape[-2]
+    return page_tokens, (-(-pages // mla_dcp.GROUP) if mla_dcp.GLOBAL_PAGES else pages) * page_tokens
+
+
 def _dsa_view_shapes(batch_size, local_tokens, page_tokens, index_debug, sequence_rows=1, attention_dp=1):
     """Kimi-K3.1's indexer and select views by name (``dsa_decode.scratch_shapes``, ``dsa_select.scratch_shapes``
     for one pass of ``dsa_decode.select_rows`` rows of a DP group's ``batch_size``); with two passes (DP1 at 1M,
@@ -7191,6 +7199,7 @@ def stack(
     index_cache=None,
     index_debug: bool = False,
     embedding_owners=None,
+    index_tokens: int = 0,
 ):
     """Fuse the decoder layers while keeping a native batch tile in VMEM.
 
@@ -7230,7 +7239,11 @@ def stack(
     index-key cache ``[blocks, 24, tokens + 32, 128]`` uint8, a read-only
     operand after the states (the op commits the new keys after the stack).
     ``index_debug`` adds the indexer's check outputs after the seven
-    (``dsa_decode.DEBUG_OUTPUTS``, per MLA layer).
+    (``dsa_decode.DEBUG_OUTPUTS``, per MLA layer). ``index_tokens``: the
+    local tokens a row the indexer's views hold, ``dsa_decode.capped_tokens``
+    (one pass where the table's width would split the select in halves),
+    valid only for steps whose rows all fit them (``dsa_decode.fits_capped``;
+    :func:`decode_local` chooses); default the table's.
     """
     if not 1 <= batch_size <= MAX_BATCH:
         raise ValueError(f"The fused decoder stack supports batch sizes from 1 to {MAX_BATCH}")
@@ -7260,10 +7273,7 @@ def stack(
     # holds only its own rows of its DP group.
     attention_dp_ownership = attention_dp > 1
     paged_pages = int(block_tables.shape[1])
-    page_tokens = states[2].shape[-3] * states[2].shape[-2]
-    # A row's local tokens: the most local pages any rank holds (local tables: every entry; global tables: rank 0's
-    # ceil(entries / GROUP)).
-    local_tokens = (-(-paged_pages // mla_dcp.GROUP) if mla_dcp.GLOBAL_PAGES else paged_pages) * page_tokens
+    page_tokens, local_tokens = _table_tokens(block_tables, states[2])
     if select_state_row and sequence_rows != batch_size:
         raise ValueError("state_row selection needs one sequence per tile")
     first_layer = 0 if include_layer_zero else 1
@@ -7362,6 +7372,10 @@ def stack(
     if batch_size % commit_rows:
         raise ValueError("mla_commit_tile_size must divide the batch")
     group_rows = batch_size // attention_dp
+    if index_tokens and index_tokens != dsa_decode.capped_tokens(group_rows, local_tokens, page_tokens, sequence_rows):
+        raise ValueError(f"index_tokens {index_tokens} is not the capped one-pass form's (dsa_decode.capped_tokens)")
+    # The local tokens a row the indexer's views hold.
+    index_tokens = index_tokens or local_tokens
     # Each local row owner holds tokens_per_pair rows; group d attends r of them.
     group_rows_per_pair = group_rows // sp_owners
     # The residual-stream rows a rank holds under DP row ownership: its own r,
@@ -7472,7 +7486,7 @@ def stack(
     )
     if index_keys and not POOLED_WEIGHTS:
         raise NotImplementedError("K3.1 index keys need pooled weights")
-    index_region_b_bytes = (_dsa_region_b_bytes(group_rows, local_tokens, page_tokens, sequence_rows, attention_dp)
+    index_region_b_bytes = (_dsa_region_b_bytes(group_rows, index_tokens, page_tokens, sequence_rows, attention_dp)
                             if index_keys and attention_dp > 1 else 0)
     if index_keys and (local_weights["m_qb"].shape[-1] != (768 + 128) * attention_dp
                        or local_weights["m_knorm"].shape[-1] != 768 + hidden_size * attention_dp):
@@ -7491,10 +7505,10 @@ def stack(
     if index_keys and local_tokens // page_tokens > dsa_select.MAX_PAGES:
         raise ValueError(f"K3.1 decode supports tables of at most {dsa_select.MAX_PAGES} local pages a row")
     # The indexer scores and selects a DP group's rows over its DCP group, in one pass or two (dsa_decode.select_rows).
-    select_rows = dsa_decode.select_rows(group_rows, local_tokens, sequence_rows)  # one score-and-select pass's rows
+    select_rows = dsa_decode.select_rows(group_rows, index_tokens, sequence_rows)  # one score-and-select pass's rows
     # The select's row order (dsa_select.sort_rows), off with the check outputs (they keep row order) and under DP.
     order_rows = batch_size if index_keys and not index_debug and attention_dp == 1 else 0
-    select_form = dsa_select.select_form(select_rows, local_tokens, group_rows // select_rows, sequence_rows)
+    select_form = dsa_select.select_form(select_rows, index_tokens, group_rows // select_rows, sequence_rows)
     if select_form.window and not (mla_dcp.verify_shape(group_rows, sequence_rows) in ((2, 4), (4, 4), (8, 4), (16, 4))
                                    or (group_rows, sequence_rows) == (32, 1)):
         # The window form holds one sequence per 8-row block, so sorting cannot tighten a block's planes.
@@ -7504,7 +7518,7 @@ def stack(
     own_field_gather = index_keys and not dsa_decode.fields_on_packets(group_rows, sequence_rows)
     dsa_names = (*select_names, *(dsa_decode.FIELD_NAMES if own_field_gather else ()))
     dsa_persistent = (
-        *(dsa_select.persistent_scratch(select_rows, local_tokens, page_tokens, mla_dcp.GROUP,
+        *(dsa_select.persistent_scratch(select_rows, index_tokens, page_tokens, mla_dcp.GROUP,
                                         select_form, order_rows=order_rows)
           if index_keys else ()),
         *(dsa_decode.field_persistent_scratch(
@@ -7793,7 +7807,7 @@ def stack(
 
         def index_scratch(base, scoped):
             """K3.1's indexer buffers of an MLA layer whose attention weights are at ``base`` (``_dsa_layout``)."""
-            shapes = _dsa_view_shapes(group_rows, local_tokens, page_tokens, index_debug, sequence_rows, attention_dp)
+            shapes = _dsa_view_shapes(group_rows, index_tokens, page_tokens, index_debug, sequence_rows, attention_dp)
             uint8_packets = dcp_persistent[0].dtype == jnp.uint8
 
             def view(name, offset, dtype=None):
@@ -7827,11 +7841,11 @@ def stack(
             select = select[0] if len(select) == 1 else tuple(select)
             return dsa_decode.IndexScratch(
                 index_ref, view("query_head", 0) if attention_dp == 1 else None,
-                view("ring", base if dsa_decode.ring_in_attention(group_rows, local_tokens, sequence_rows) else 0),
+                view("ring", base if dsa_decode.ring_in_attention(group_rows, index_tokens, sequence_rows) else 0),
                 view("queries", base), view("weights", base),
                 view("fields", base, jnp.int32 if uint8_packets else None), view("scores", base), *scoped,
                 debug=debug, new_scores=view("new_scores", base), select=select, field_inbox=field_inbox,
-                field_semaphores=field_semaphores, gather=gather)
+                field_semaphores=field_semaphores, gather=gather, tokens=index_tokens)
 
         def expert_views(base=0):
             if alias_expert_scales:
@@ -10373,7 +10387,7 @@ def stack(
         jax.ShapeDtypeStruct(
             (max(1, len(aux_hidden_layers)), batch_size, hidden_size), jnp.bfloat16
         ),
-        *(dsa_decode.debug_shapes(group_rows, hidden_size, local_tokens, MLA_LAYERS,
+        *(dsa_decode.debug_shapes(group_rows, hidden_size, index_tokens, MLA_LAYERS,
                                   cache_handoff_head_count, 3 * attention_dp) if index_debug else ()),
     )
     pooled_expert_names = (
@@ -10405,7 +10419,7 @@ def stack(
     attention_extra = 0
     if index_keys and POOLED_WEIGHTS:
         # An attention allocation at least as long as the indexer views past the MLA output weights.
-        views = _dsa_layout(pool_layout, pool_weights, batch_size=group_rows, local_tokens=local_tokens,
+        views = _dsa_layout(pool_layout, pool_weights, batch_size=group_rows, local_tokens=index_tokens,
                             page_tokens=page_tokens, index_debug=index_debug,
                             index_key_weight_bytes=index_key_weight_bytes, sequence_rows=sequence_rows,
                             attention_dp=attention_dp, allow_overflow=True)
@@ -10695,7 +10709,7 @@ def stack(
             print(f"arena with spare VMEM: {pool_layout['arena_bytes'] / 2**20:.2f} MiB", flush=True)
     dsa_layout = None
     if index_keys:  # after the arena's last growth: region B moves with it
-        dsa_layout = _dsa_layout(pool_layout, pool_weights, batch_size=group_rows, local_tokens=local_tokens,
+        dsa_layout = _dsa_layout(pool_layout, pool_weights, batch_size=group_rows, local_tokens=index_tokens,
                                  page_tokens=page_tokens, index_debug=index_debug,
                                  index_key_weight_bytes=index_key_weight_bytes, sequence_rows=sequence_rows,
                                  attention_dp=attention_dp)
@@ -10873,6 +10887,56 @@ def decode_local(
     prefix = embedding
     convolution_states, recurrent_states = states[:2]
     cache_states = tuple(states[2:])
+    call = functools.partial(
+        stack,
+        prefix,
+        embedding,
+        weights,
+        (
+            convolution_states,
+            recurrent_states,
+            *cache_states,
+        ),
+        positions,
+        batch_size=batch_size,
+        layers=layers,
+        eps=eps,
+        residual_reduction_order=residual_reduction_order,
+        mla_cache_batch_tile_size=mla_cache_batch_tile_size,
+        alias_expert_scales=alias_expert_scales,
+        attention_token_scatter=attention_token_scatter,
+        moe_token_scatter_output=moe_token_scatter_output,
+        moe_routed_reduce_scatter=moe_routed_reduce_scatter,
+        sequence_parallel_pre_attention=sequence_parallel_pre_attention,
+        gate_first_kda_projection=gate_first_kda_projection,
+        sequence_rows=sequence_rows,
+        aux_hidden_layers=aux_hidden_layers,
+        aux_capture=aux_capture,
+        include_layer_zero=True,
+        state_row=state_row,
+        attention_dp=attention_dp,
+        attention_projection_schedule=attention_projection_schedule,
+        mla_commit_tile_size=mla_commit_tile_size,
+        sequence_parallel_size=sequence_parallel_size,
+        block_tables=block_tables,
+        dcp_pool_map=dcp_pool_map,
+        dcp_owner_table=dcp_owner_table,
+        state_slots=state_slots,
+        live_rows=live_rows,
+        index_cache=index_cache,
+        index_debug=index_debug,
+        embedding_owners=embedding_owners,
+    )
+    capped = page_tokens = 0
+    if index_cache is not None and not index_debug:
+        page_tokens, local_tokens = _table_tokens(block_tables, cache_states[0])
+        capped = dsa_decode.capped_tokens(batch_size // attention_dp, local_tokens, page_tokens, sequence_rows)
+    if capped:
+        # The predicate reads every row's position, so every rank runs the same kernel.
+        fits = dsa_decode.fits_capped(positions, capped, page_tokens, mla_dcp.GROUP)
+        outputs = jax.lax.cond(fits, lambda: call(index_tokens=capped), call)
+    else:
+        outputs = call()
     (
         prefix,
         blocks,
@@ -10882,47 +10946,7 @@ def decode_local(
         new_values,
         aux_hidden,
         *index_debug_outputs,
-    ) = (
-        stack(
-            prefix,
-            embedding,
-            weights,
-            (
-                convolution_states,
-                recurrent_states,
-                *cache_states,
-            ),
-            positions,
-            batch_size=batch_size,
-            layers=layers,
-            eps=eps,
-            residual_reduction_order=residual_reduction_order,
-            mla_cache_batch_tile_size=mla_cache_batch_tile_size,
-            alias_expert_scales=alias_expert_scales,
-            attention_token_scatter=attention_token_scatter,
-            moe_token_scatter_output=moe_token_scatter_output,
-            moe_routed_reduce_scatter=moe_routed_reduce_scatter,
-            sequence_parallel_pre_attention=sequence_parallel_pre_attention,
-            gate_first_kda_projection=gate_first_kda_projection,
-            sequence_rows=sequence_rows,
-            aux_hidden_layers=aux_hidden_layers,
-            aux_capture=aux_capture,
-            include_layer_zero=True,
-            state_row=state_row,
-            attention_dp=attention_dp,
-            attention_projection_schedule=attention_projection_schedule,
-            mla_commit_tile_size=mla_commit_tile_size,
-            sequence_parallel_size=sequence_parallel_size,
-            block_tables=block_tables,
-            dcp_pool_map=dcp_pool_map,
-            dcp_owner_table=dcp_owner_table,
-            state_slots=state_slots,
-            live_rows=live_rows,
-            index_cache=index_cache,
-            index_debug=index_debug,
-            embedding_owners=embedding_owners,
-        )
-    )
+    ) = outputs
 
     if sequence_parallel_pre_attention and batched_decoder_boundaries:
         logits = jnp.dot(

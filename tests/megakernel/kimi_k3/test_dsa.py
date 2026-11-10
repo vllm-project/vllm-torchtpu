@@ -1996,8 +1996,8 @@ def _dp2_stack_traces(
     """Trace K3.1's decode stack body at attention DP2 x DCP16 for each
     batch, with ``sequence_rows`` > 1 a verify of that many rows a sequence
     and ``pages`` table pages a row (default ``decode_step``'s), and return
-    each batch's select rows a pass (run in a fresh process: kernel modules
-    read the kernel config at import)."""
+    each batch's select rows a pass of every stack it traces, sorted (run in a
+    fresh process: kernel modules read the kernel config at import)."""
     import warnings
 
     from jax.experimental import pallas as pl
@@ -2024,8 +2024,8 @@ def _dp2_stack_traces(
         )
 
         def recording(*args, batch=batch, **kwargs):
-            passes[batch] = dsa_decode.select_rows(
-                kwargs["batch_size"], kwargs["local_tokens"]
+            passes.setdefault(batch, {})[kwargs["local_tokens"]] = (
+                dsa_decode.select_rows(kwargs["batch_size"], kwargs["local_tokens"])
             )
             return layout(*args, **kwargs)
 
@@ -2048,9 +2048,9 @@ def _dp2_stack_traces(
         finally:
             pl.pallas_call = pallas_call
             decode_megakernel._dsa_layout = layout
-        assert traced == [batch], (batch, traced)
+        assert traced == [batch] * len(passes[batch]), (batch, traced)
         print(f"B{batch} traced", flush=True)
-    return passes
+    return {batch: tuple(sorted(rows.values())) for batch, rows in passes.items()}
 
 
 @pytest.mark.parametrize(
@@ -2143,7 +2143,79 @@ def test_k31_decode_stack_body_traces_two_pass_verify_at_attention_dp2(pages):
     code = (
         "from tests.megakernel.kimi_k3.test_dsa import _dp2_stack_traces; "
         f"passes = _dp2_stack_traces((128,), 'fp8', False, 4, pages={pages}); "
-        "assert passes == {128: 32}, passes"
+        "assert passes == {128: (32,)}, passes"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-3000:]
+
+
+def test_capped_pass_takes_its_width_where_attention_dp_splits(monkeypatch):
+    """KernelConfig.dsa_select_capped_tokens: a plain-decode call under
+    attention DP that splits in halves at its table width has a one-pass form
+    of its row count's width (one pass at that width and below); calls that
+    already run one pass, row counts without a width, verifies, DP1 and an
+    empty setting have none. A step runs it only while member 0's pages of its
+    longest row (every member's most) fit."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    dp2 = dsa_decode._config().replace(
+        attention_dp=2,
+        dcp_group=16,
+        dsa_select_capped_tokens=((48, 43520), (64, 22528)),
+    )
+    monkeypatch.setattr(dsa_decode, "_config", lambda: dp2)
+    wide = 128 * 512
+    assert dsa_decode.capped_tokens(64, wide, 512) == 22528
+    assert dsa_decode.capped_tokens(48, wide, 512) == 43520
+    for rows, tokens in ((48, 43520), (64, 22528)):
+        assert dsa_decode.select_rows(rows, wide) == rows // 2
+        assert dsa_decode.select_rows(rows, tokens) == rows
+        assert dsa_decode.select_rows(rows, tokens - 512) == rows
+        assert dsa_decode.capped_tokens(rows, tokens, 512) == 0
+    assert dsa_decode.capped_tokens(48, 60 * 512, 512) == 0
+    assert dsa_decode.capped_tokens(32, wide, 512) == 0
+    assert dsa_decode.capped_tokens(64, wide, 512, sequence_rows=8) == 0
+    assert dsa_decode.select_rows(64, wide, sequence_rows=8) == 32
+    off = dp2.replace(dsa_select_capped_tokens=())
+    monkeypatch.setattr(dsa_decode, "_config", lambda: off)
+    assert dsa_decode.capped_tokens(64, wide, 512) == 0
+    assert dsa_decode.select_rows(48, 60 * 512) == 24
+    dp1 = dp2.replace(attention_dp=1, dcp_group=32)
+    monkeypatch.setattr(dsa_decode, "_config", lambda: dp1)
+    assert dsa_decode.capped_tokens(64, wide, 512) == 0
+
+    last = 16 * 22528  # tokens of the longest row that fits
+    for longest, fits in ((last, True), (last + 1, False), (2049, True)):
+        positions = jnp.array([0, longest - 1, 5], jnp.int32)
+        assert bool(dsa_decode.fits_capped(positions, 22528, 512, 16)) == fits
+        assert (
+            max(
+                dsa_decode.local_length(longest - 1, owner, 512, 16)
+                for owner in range(16)
+            )
+            <= 22528
+        ) == fits
+
+
+def test_k31_decode_stack_traces_a_capped_one_pass_beside_the_halves_at_dp2():
+    """B96 and B128 at attention DP2 over 128 pages a row (65536 local tokens,
+    halves of 24 and 32 rows) also trace the capped one-pass stack (48 and 64
+    rows), whose views fit the attention allocation; the op chooses between the
+    two on the device. B64 keeps its one stack. In a subprocess (the kernel
+    config is process-wide)."""
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[3]
+    path = [str(root / "src"), str(root), os.environ.get("PYTHONPATH", "")]
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join(path)}
+    code = (
+        "from tests.megakernel.kimi_k3.test_dsa import _dp2_stack_traces; "
+        "passes = _dp2_stack_traces((64, 96, 128), 'fp8', False, pages=128); "
+        "assert passes == {64: (32,), 96: (24, 48), 128: (32, 64)}, passes"
     )
     done = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True
