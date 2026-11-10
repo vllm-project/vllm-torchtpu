@@ -1643,9 +1643,9 @@ def test_pools_fill_the_index_cache_with_this_ranks_keys_only_under_pattern(
     monkeypatch.setattr(
         torch.Tensor,
         "to",
-        lambda self, *args, **kwargs: self
-        if args == ("tpu",)
-        else to(self, *args, **kwargs),
+        lambda self, *args, **kwargs: (
+            self if args == ("tpu",) else to(self, *args, **kwargs)
+        ),
     )
     monkeypatch.setattr(bridge, "kernel_mesh", lambda axis, world_size=None: (None, 7))
     monkeypatch.setattr(tool_k3, "DSA", (dsa.DsaConfig(), ("random", 0)))
@@ -2197,6 +2197,140 @@ def test_capped_pass_takes_its_width_where_attention_dp_splits(monkeypatch):
             )
             <= 22528
         ) == fits
+
+
+MOE_FORMS = (
+    "expert_order_once",
+    "expert_order_scalar",
+    "paired_staging",
+    "output_gather",
+    "expert_pieces",
+    "overlap_router_latent",
+    "overlap_shared_reduction",
+)
+
+
+def _dp2_plain_forms(batches):
+    """The forms K3.1's plain decode stack takes at attention DP2 x DCP16 for
+    each batch, from a trace: the ``decode_megakernel.moe`` keywords of
+    ``MOE_FORMS`` that are set, then ``early_fields`` and ``live_rows`` where
+    ``mla_dcp_shards`` takes them and ``gather_relay`` where the pre-attention
+    row gather relays (run in a fresh process: kernel modules read the kernel
+    config at import)."""
+    import warnings
+
+    from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+
+    kernel_config.install(kernel_config.KernelConfig(attention_dp=2, dcp_group=16))
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as stack
+
+    warnings.filterwarnings("ignore", "The decoder's VMEM plan leaves less")
+    wrapped = (
+        "moe",
+        "mla_dcp_shards",
+        "_gather_local_pair_rows",
+        "_gather_sp8_local_rows",
+    )
+    originals = {name: getattr(stack, name) for name in wrapped}
+    forms = {}
+
+    def recording(name, batch):
+        def record(*args, **kwargs):
+            taken = forms.setdefault(batch, set())
+            if name == "moe":
+                taken.update(form for form in MOE_FORMS if kwargs.get(form))
+            elif name == "mla_dcp_shards":
+                if kwargs.get("early_fields"):
+                    taken.add("early_fields")
+                if kwargs.get("live_ref") is not None:
+                    taken.add("live_rows")
+            elif kwargs.get("packed_relay") or kwargs.get("relay"):
+                taken.add("gather_relay")
+            return originals[name](*args, **kwargs)
+
+        return record
+
+    for batch in batches:
+        step, operands = decode_step(batch, "fp8", True, attention_dp=2)
+        for name in wrapped:
+            setattr(stack, name, recording(name, batch))
+        try:
+            jax.eval_shape(step, *operands)
+        finally:
+            for name, original in originals.items():
+                setattr(stack, name, original)
+    return {batch: tuple(sorted(taken)) for batch, taken in forms.items()}
+
+
+def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
+    """Plain decode at attention DP2 takes DCP32's forms where they pay: the
+    expert order once per layer in scalar words and paired one-hot staging at
+    B32-B128; gate/up products per 128 lanes at B32-B128; output rows by gather
+    and the index fields ahead of the kv-down dot at B32 and B64; the router's
+    score swap over the latent gather at B32 and B128; the shared expert's
+    reduction during the routed experts, padding rows skipping attention and
+    the pre-attention row gather through the chip's other rank at B64-B128.
+    In a subprocess (the kernel config is process-wide)."""
+    import ast
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[3]
+    path = [str(root / "src"), str(root), os.environ.get("PYTHONPATH", "")]
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join(path)}
+    code = (
+        "from tests.megakernel.kimi_k3.test_dsa import _dp2_plain_forms; "
+        "print(repr(_dp2_plain_forms((32, 64, 96, 128))))"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-3000:]
+    every = ("expert_order_once", "expert_order_scalar", "paired_staging")
+    wide = ("gather_relay", "live_rows", "overlap_shared_reduction")
+    forms = {
+        32: (
+            *every,
+            "early_fields",
+            "expert_pieces",
+            "output_gather",
+            "overlap_router_latent",
+        ),
+        64: (
+            *every,
+            *wide,
+            "early_fields",
+            "expert_pieces",
+            "output_gather",
+        ),
+        96: (*every, *wide, "expert_pieces"),
+        128: (*every, *wide, "expert_pieces", "overlap_router_latent"),
+    }
+    assert ast.literal_eval(done.stdout.strip().splitlines()[-1]) == {
+        batch: tuple(sorted(names)) for batch, names in forms.items()
+    }
+
+
+def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
+    """dsa_decode.field_relay: DCP32's four-row verifies and plain B32 (one index
+    head a rank), and attention DP2's plain B128 (64 group rows over a DCP16
+    group, two index heads a rank); not DP2's other plain calls or verifies."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode, mla_dcp
+
+    dp2 = dsa_decode._config().replace(attention_dp=2, dcp_group=16)
+    for module in (dsa_decode, mla_dcp):
+        monkeypatch.setattr(module, "_config", lambda: dp2)
+    assert dsa_decode.field_relay(64, 1, 16, 2)
+    for rows in (16, 32, 48):
+        assert not dsa_decode.field_relay(rows, 1, 16, 2)
+    assert not dsa_decode.field_relay(64, 4, 16, 2)
+    dp1 = dp2.replace(attention_dp=1, dcp_group=32)
+    for module in (dsa_decode, mla_dcp):
+        monkeypatch.setattr(module, "_config", lambda: dp1)
+    assert dsa_decode.field_relay(32, 1, 32, 1)
+    assert dsa_decode.field_relay(64, 4, 32, 1)
+    assert not dsa_decode.field_relay(64, 1, 32, 1)
 
 
 def test_k31_decode_stack_traces_a_capped_one_pass_beside_the_halves_at_dp2():

@@ -420,9 +420,11 @@ def packed_field_packet(values, v, exponent, *, roll=pltpu.roll):
 
 def field_relay(batch: int, sequence_rows: int, group: int, heads: int) -> bool:
     """Whether a call relays the fields' all-gather through the chip's other rank: the
-    verifies of four-row sequences and plain B32 (32 ranks, one index head a rank) at DCP32."""
+    verifies of four-row sequences and plain B32 (32 ranks, one index head a rank) at DCP32,
+    and attention DP2's plain B128 (64 group rows, 16 ranks, two index heads a rank)."""
     return (mla_dcp.verify_shape(batch, sequence_rows) in ((2, 4), (4, 4), (8, 4), (16, 4))
-            or (batch, sequence_rows, group, heads) == (32, 1, 32, 1) and _config().attention_dp == 1)
+            or (batch, sequence_rows, group, heads) == (32, 1, 32, 1) and _config().attention_dp == 1
+            or (batch, sequence_rows, group, heads) == (64, 1, 16, 2) and _config().attention_dp == 2)
 
 
 def field_persistent_scratch(batch: int, group: int, heads: int = 1, *, relay: bool = False,
