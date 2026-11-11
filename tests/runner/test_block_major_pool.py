@@ -650,6 +650,7 @@ def test_register_kv_caches_canonicalizes_the_merged_pool(monkeypatch):
             _init_worker=lambda canonical: captured.setdefault("c", canonical),
         ),
         _vllm_config=None,  # single-shape layout: the K/V leaf check returns early
+        _skip_draft_kv=False,
     )
     TPURaidenOffloadingConnector.register_kv_caches(fake, out.kv_caches)
     canonical = captured["c"]

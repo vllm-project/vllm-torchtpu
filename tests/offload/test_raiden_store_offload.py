@@ -3472,6 +3472,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 kv_cache_config=worker_config, _init_worker=captured.append
             ),
             _vllm_config=MagicMock(),
+            _skip_draft_kv=False,
         )
         registered = []
         with (
