@@ -220,6 +220,8 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
+    compiled_extract_draft_token_ids,
+    compiled_subtract_num_rejected_tokens,
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
@@ -3828,10 +3830,6 @@ class TPUModelRunner(GPUModelRunner):
             and self._pre_async_results.spec_decode_num_rejected_tokens is not None
             and self._pre_async_results.req_id_to_index_copy
         ):
-            from vllm_torchtpu.runner.tpu_runner_async_output import (
-                subtract_num_rejected_tokens,
-            )
-
             seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
             pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
             acc = 0
@@ -3843,7 +3841,7 @@ class TPUModelRunner(GPUModelRunner):
                     seq_idx_np[i] = pos
                     pos_idx_np[acc : acc + n_sched] = pos
                 acc += n_sched
-            seq_lens, self.position_ids = subtract_num_rejected_tokens(
+            seq_lens, self.position_ids = compiled_subtract_num_rejected_tokens(
                 seq_lens,
                 self.position_ids,
                 self._pre_async_results.spec_decode_num_rejected_tokens,
@@ -4716,11 +4714,7 @@ class TPUModelRunner(GPUModelRunner):
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
             ):
-                from vllm_torchtpu.runner.tpu_runner_async_output import (
-                    extract_draft_token_ids,
-                )
-
-                spec_decode_metadata.draft_token_ids = extract_draft_token_ids(
+                spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
                     input_ids,
                     spec_decode_metadata.final_logits_indices,
                     spec_decode_metadata.target_logits_indices,
@@ -6326,23 +6320,12 @@ class TPUModelRunner(GPUModelRunner):
                     next_tokens_tpu = next_tokens_tpu_chunks[0]
                 else:
                     next_tokens_tpu = torch.cat(next_tokens_tpu_chunks, dim=0)
-                # Bound the async-spec source length so the torch.compiled
-                # _substitute_placeholder_token (next step) sees a fixed shape
-                # instead of recompiling per real num_reqs. Append-pad to the
-                # max stride-(1+K) span: the substitution only reads
-                # [position*stride .. +n_sched-1] for real reqs (positions <
-                # num_reqs), so the appended tail is never indexed -- real
-                # positions are unchanged. Spec only (stride 1+K); pure-non-spec
-                # async keeps its stride-1 source + existing precompile.
+                # Spec only (stride 1+K); pure-non-spec async keeps its
+                # stride-1 source + existing precompile.
                 if spec_num_rejected is not None:
-                    assert self.speculative_config is not None
-                    bound = self.max_num_reqs * (
-                        1 + self.speculative_config.num_speculative_tokens
+                    next_tokens_tpu, spec_num_rejected = self._park_async_spec_source(
+                        next_tokens_tpu, spec_num_rejected
                     )
-                    if next_tokens_tpu.shape[0] < bound:
-                        next_tokens_tpu = torch.nn.functional.pad(
-                            next_tokens_tpu, (0, bound - next_tokens_tpu.shape[0])
-                        )
                 self._pre_async_results = AsyncPreResults(
                     req_ids=req_ids,
                     next_tokens_tpu=next_tokens_tpu,
@@ -7760,6 +7743,144 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(out.logprobs)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
+    def _park_async_spec_source(
+        self, next_tokens: torch.Tensor, num_rejected: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The async-spec source and rejected counts a step parks for the
+        next step, at one fixed length however many chunks and rows it had.
+
+        The torch.compiled `_substitute_placeholder_token` and
+        `compiled_subtract_num_rejected_tokens` of the next step then see one shape
+        instead of recompiling per real num_reqs. Both are append-padded:
+        the substitution only reads [position*stride .. +n_sched-1] for real
+        requests (positions < num_reqs), and the subtract reads the counts by
+        request position, so the tail is never indexed and real positions
+        are unchanged. The source is padded to `_async_spec_source_rows`
+        windows of stride 1+K, the counts to `_async_spec_source_rows`.
+        """
+        assert self.speculative_config is not None
+        rows = self._async_spec_source_rows()
+        bound = rows * (1 + self.speculative_config.num_speculative_tokens)
+        if next_tokens.shape[0] < bound:
+            next_tokens = torch.nn.functional.pad(
+                next_tokens, (0, bound - next_tokens.shape[0])
+            )
+        elif next_tokens._base is not None:
+            # A full single chunk parks the flattened view of its source; the
+            # precompile warms a plain tensor, and a view input compiles
+            # another program per bucket.
+            next_tokens = next_tokens.clone()
+        if num_rejected.shape[0] < rows:
+            num_rejected = torch.nn.functional.pad(
+                num_rejected, (0, rows - num_rejected.shape[0])
+            )
+        return next_tokens, num_rejected
+
+    def _chunk_request_capacities(self) -> list[int]:
+        """Requests one target chunk holds: max-model-len chunks and, if
+        configured, most-model-len chunks."""
+        capacities = [self.num_reqs_max_model_len]
+        if self.most_model_len is not None:
+            assert self.num_reqs_most_model_len is not None
+            capacities.append(self.num_reqs_most_model_len)
+        return sorted(set(capacities))
+
+    def _async_spec_source_rows(self) -> int:
+        """Request rows the async-spec step parks for the next step (the
+        substitution source and the rejected counts), one fixed count.
+
+        Each chunk contributes its padded request count, so a step split into
+        several chunks can park more than max_num_reqs rows. Bounded by the
+        most chunks a step holds times the largest chunk pad."""
+        max_seqs = int(self.scheduler_config.max_num_seqs)
+        capacities = self._chunk_request_capacities()
+        num_chunks = cdiv(max_seqs, min(capacities))
+        chunk_pad = max(
+            _get_padded_num_reqs_with_upper_limit(c, self.max_num_reqs)
+            for c in capacities
+        )
+        return max(self.max_num_reqs, num_chunks * chunk_pad)
+
+    def _async_spec_glue_shapes(
+        self,
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        """Static shapes of the async-spec glue around the verify forward:
+        `(num_tokens, chunk_reqs)` for `compiled_subtract_num_rejected_tokens`
+        and `(num_tokens, padded_logits_length)` for
+        `compiled_extract_draft_token_ids`.
+
+        A step's token bucket and its request side vary independently (a
+        prefill chunk of any length rides along with any number of verify
+        requests), so this is the full product, restricted to logits
+        lengths that fit both the token bucket and a full chunk of verify
+        windows. A verify step has at least two logits rows (one draft and
+        its bonus), so a logits length of 1 is never warmed: the extract
+        would read past it."""
+        assert self.speculative_config is not None
+        K = self.speculative_config.num_speculative_tokens
+        pads = list(self.num_tokens_paddings)
+        capacities = self._chunk_request_capacities()
+        max_logits = min(max(capacities) * (1 + K), pads[-1])
+        max_logits_len = _get_padded_token_len(pads, max_logits)
+        subtract = [(t, c) for t in pads for c in capacities]
+        extract = [
+            (t, length)
+            for t in pads
+            for length in pads
+            if 2 <= length <= min(t, max_logits_len)
+        ]
+        return subtract, extract
+
+    @torch.no_grad()
+    def _precompile_async_spec_glue(self) -> None:
+        """Warm `compiled_subtract_num_rejected_tokens` and
+        `compiled_extract_draft_token_ids` at every shape in
+        `_async_spec_glue_shapes`. Neither holds a collective, so both sweeps
+        rotate per local rank (`_rotate_precompile_sweep`).
+
+        Both read the step's token axis next to a request-side shape. The
+        real spec-decode warmup only pairs large token buckets with a single
+        request, so a step that brings a long prefill chunk next to a batch
+        of verify requests would compile them mid-serving, and each such
+        compile allocates HBM scratch next to a full KV cache."""
+        if not (self.scheduler_config.async_scheduling and self._is_async_drafter):
+            return
+        subtract, extract = self._async_spec_glue_shapes()
+        rows = self._async_spec_source_rows()
+        device = self.device
+
+        def zeros(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, dtype=torch.int32).to(device)
+
+        with self._precompile_timed("async spec glue"):
+            num_rejected = zeros(rows)
+            for num_tokens, chunk_reqs in _rotate_precompile_sweep(
+                subtract, "async_spec_subtract"
+            ):
+                positions = (
+                    zeros(3, num_tokens) if self.uses_mrope else zeros(num_tokens)
+                )
+                out = compiled_subtract_num_rejected_tokens(
+                    zeros(chunk_reqs),
+                    positions,
+                    num_rejected,
+                    zeros(chunk_reqs),
+                    zeros(num_tokens),
+                )
+                synchronize_tensors(list(out))
+            for num_tokens, logits_len in _rotate_precompile_sweep(
+                extract, "async_spec_extract"
+            ):
+                out = compiled_extract_draft_token_ids(
+                    zeros(num_tokens), zeros(logits_len), zeros(logits_len)
+                )
+                synchronize_tensors(out)
+            logger.info(
+                "  -- subtract shapes: %d, extract shapes: %d",
+                len(subtract),
+                len(extract),
+            )
+
     def _precompile_spec_logprobs(self) -> None:
         """Warm the logprobs graphs of a spec-decode verify step.
 
@@ -7804,9 +7925,9 @@ class TPUModelRunner(GPUModelRunner):
             return
         # next_tokens source shapes the runtime produces: [num_reqs, 1] buckets
         # from non-spec sampling (kept 2D to avoid an eager view program), plus
-        # the bounded 1D stride-(1+K) span async eagle3 parks
-        # (max_num_reqs*(1+K); see sample_tokens) so spec substitute doesn't
-        # recompile per real num_reqs.
+        # the bounded 1D stride-(1+K) span an async drafter parks
+        # (`_async_spec_source_rows()` * (1+K); see `_park_async_spec_source`)
+        # so spec substitute doesn't recompile per real num_reqs.
         next_shapes: list[tuple[int, ...]] = [
             (nlen, 1) for nlen in self.num_reqs_paddings
         ]
@@ -7814,7 +7935,7 @@ class TPUModelRunner(GPUModelRunner):
             assert self.speculative_config is not None
             next_shapes.append(
                 (
-                    self.max_num_reqs
+                    self._async_spec_source_rows()
                     * (1 + self.speculative_config.num_speculative_tokens),
                 )
             )
@@ -8209,6 +8330,7 @@ class TPUModelRunner(GPUModelRunner):
                 self._async_drafter.precompile()
                 self._precompile_rejection_sampler()
                 self._precompile_spec_logprobs()
+                self._precompile_async_spec_glue()
                 # The isolated precompiles above emit standalone fused
                 # programs; the real per-step propose+verify+sampling
                 # dispatch fuses them differently, so the first real
@@ -8666,11 +8788,14 @@ class TPUModelRunner(GPUModelRunner):
         clean batch. execute_model / sample_tokens
         branch internally on async_scheduling, so this same body warms whichever
         mode the process is configured for: in async it auto-routes through the
-        real async dispatch (the unified device-seeded propose,
-        _assemble_async_spec_substitution, cross-step subtract/extract), which
-        an isolated precompile likewise can't
-        reproduce. The contiguous prefill + >=2 decode steps form the async
-        cross-step chain (step N reads the AsyncPreResults parked by step N-1).
+        real async dispatch (the unified device-seeded propose and
+        _assemble_async_spec_substitution), which an isolated precompile
+        likewise can't reproduce. The cross-step subtract/extract are compiled
+        programs keyed on shapes alone, so `_precompile_async_spec_glue` warms
+        them at every step shape, reading sources parked at one fixed length
+        (`_async_spec_source_rows()`, `_park_async_spec_source`). The
+        contiguous prefill + >=2 decode steps form the async cross-step chain
+        (step N reads the AsyncPreResults parked by step N-1).
 
         Bounded + value-insensitive: only shapes matter, so token/position VALUES
         are irrelevant. Wrapped so any failure degrades to "no warmup" (the first
