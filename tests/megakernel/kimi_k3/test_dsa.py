@@ -2205,14 +2205,21 @@ MOE_FORMS = (
     "paired_staging",
     "output_gather",
     "expert_pieces",
+    "expert_pieces_short_rows",
     "overlap_router_latent",
     "overlap_shared_reduction",
 )
 
 
-def _dp2_plain_forms(batches):
-    """The forms K3.1's plain decode stack takes at attention DP2 x DCP16 for
-    each batch, from a trace: the ``decode_megakernel.moe`` keywords of
+# The verifies' expert forms at attention DP2: the order once a layer, read as
+# scalar words, and gate/up products per 128 lanes.
+ORDERED = ("expert_order_once", "expert_order_scalar", "expert_pieces")
+
+
+def _dp2_plain_forms(batches, sequence_rows=1):
+    """The forms K3.1's decode stack takes at attention DP2 x DCP16 for each
+    batch (rows; with ``sequence_rows`` > 1 a verify of that many rows a
+    sequence), from a trace: the ``decode_megakernel.moe`` keywords of
     ``MOE_FORMS`` that are set, then ``early_fields`` and ``live_rows`` where
     ``mla_dcp_shards`` takes them and ``gather_relay`` where the pre-attention
     row gather relays (run in a fresh process: kernel modules read the kernel
@@ -2251,7 +2258,10 @@ def _dp2_plain_forms(batches):
         return record
 
     for batch in batches:
-        step, operands = decode_step(batch, "fp8", True, attention_dp=2)
+        options = {"sequence_rows": sequence_rows} if sequence_rows > 1 else None
+        step, operands = decode_step(
+            batch, "fp8", True, attention_dp=2, options=options
+        )
         for name in wrapped:
             setattr(stack, name, recording(name, batch))
         try:
@@ -2312,10 +2322,88 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
     }
 
 
+@pytest.mark.parametrize(
+    "sequence_rows, forms",
+    [
+        (
+            1,
+            {
+                2: ("overlap_router_latent",),
+                4: (
+                    "expert_pieces",
+                    "expert_pieces_short_rows",
+                    "overlap_router_latent",
+                ),
+                8: (*ORDERED, "overlap_router_latent"),
+                16: (*ORDERED, "output_gather", "overlap_router_latent"),
+            },
+        ),
+        (
+            4,
+            {
+                8: (*ORDERED, "overlap_router_latent"),
+                16: (
+                    *ORDERED,
+                    "early_fields",
+                    "output_gather",
+                    "overlap_router_latent",
+                ),
+                32: (
+                    *ORDERED,
+                    "early_fields",
+                    "output_gather",
+                    "overlap_router_latent",
+                ),
+                64: (*ORDERED, "live_rows", "output_gather"),
+                128: (*ORDERED, "live_rows", "output_gather"),
+            },
+        ),
+        (
+            8,
+            {
+                16: (
+                    *ORDERED,
+                    "early_fields",
+                    "output_gather",
+                    "overlap_router_latent",
+                ),
+                32: (*ORDERED, "output_gather", "overlap_router_latent"),
+                64: (*ORDERED, "output_gather"),
+            },
+        ),
+    ],
+)
+def test_k31_dp2_small_shapes_take_their_forms_by_batch(sequence_rows, forms):
+    """Below plain B32 attention DP2 runs plain B2-B16, 3-draft verifies of 2 to 32
+    requests and 7-draft verifies of 2 to 8: each takes the forms that pay at its
+    rows (``forms``: rows -> forms). In a subprocess (the kernel config is
+    process-wide)."""
+    import ast
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[3]
+    path = [str(root / "src"), str(root), os.environ.get("PYTHONPATH", "")]
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join(path)}
+    code = (
+        "from tests.megakernel.kimi_k3.test_dsa import _dp2_plain_forms; "
+        f"print(repr(_dp2_plain_forms({tuple(forms)!r}, {sequence_rows})))"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-3000:]
+    assert ast.literal_eval(done.stdout.strip().splitlines()[-1]) == {
+        rows: tuple(sorted(names)) for rows, names in forms.items()
+    }
+
+
 def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     """dsa_decode.field_relay: DCP32's four-row verifies and plain B32 (one index
-    head a rank), and attention DP2's plain B128 (64 group rows over a DCP16
-    group, two index heads a rank); not DP2's other plain calls or verifies."""
+    head a rank), and attention DP2's plain B128 and B16x4/B32x4 verifies (64 or 32
+    group rows over a DCP16 group, two index heads a rank); not DP2's other plain
+    calls or verifies."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode, mla_dcp
 
     dp2 = dsa_decode._config().replace(attention_dp=2, dcp_group=16)
@@ -2324,7 +2412,10 @@ def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     assert dsa_decode.field_relay(64, 1, 16, 2)
     for rows in (16, 32, 48):
         assert not dsa_decode.field_relay(rows, 1, 16, 2)
-    assert not dsa_decode.field_relay(64, 4, 16, 2)
+    for rows in (32, 64):
+        assert dsa_decode.field_relay(rows, 4, 16, 2)
+    for rows, sequence_rows in ((4, 4), (8, 4), (16, 4), (8, 8), (16, 8), (32, 8)):
+        assert not dsa_decode.field_relay(rows, sequence_rows, 16, 2)
     dp1 = dp2.replace(attention_dp=1, dcp_group=32)
     for module in (dsa_decode, mla_dcp):
         monkeypatch.setattr(module, "_config", lambda: dp1)

@@ -102,10 +102,10 @@ class KernelConfig:
     # exact in BF16) and each receiver quantizes the queries to FP8 exactly as
     # the sender would; "fp8" sends FP8 query/scale packets and FP8 field codes.
     dcp_query_wire: str = "bf16"
-    # Kimi-K3.1 attention DP2 in four-row verifies, at these compile sizes: the expert
+    # Kimi-K3.1 attention DP2 in DSpark verifies, at these compile sizes: the expert
     # order comes once per layer from the used experts and each pair computes only its
     # own masks, not the next experts over every pending route. The same values.
-    expert_order_once_batches: tuple[int, ...] = (8, 16)
+    expert_order_once_batches: tuple[int, ...] = (2, 4, 8, 16, 32)
     # Routed experts (MXFP4, the pre-shard format).
     mxfp4_block: int = 2048
     mxfp4_pair_tile: int = 512

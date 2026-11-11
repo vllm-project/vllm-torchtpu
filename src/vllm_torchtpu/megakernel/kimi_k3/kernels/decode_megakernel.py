@@ -708,8 +708,12 @@ def _pair_pieces_columns(activation, parts, start, size, add, staged):
     at a time from the packed words, so values, partials and sums stay in registers; every
     output column's products and sums are unchanged. ``add(column, width, result)``
     accumulates each chunk. ``staged``: per part, the tile's FP32 scales [chunks, blocks, width]
-    (:func:`_stage_tile_scales`), read a row on all 8 sublanes by one stride-0 load.
+    (:func:`_stage_tile_scales`), read a row on all 8 sublanes by one stride-0 load. Fewer than 8
+    activation rows run as 8, the others zero, and ``add`` takes the live rows' sums.
     """
+    rows = activation.shape[0]
+    if rows < 8:
+        activation = jnp.pad(activation, ((0, 8 - rows), (0, 0)))
     column = 0
     for (packed, _), scale_ref in zip(parts, staged):
         columns = packed.shape[-1]
@@ -723,7 +727,8 @@ def _pair_pieces_columns(activation, parts, start, size, add, staged):
             def scale(block, scale_ref=scale_ref, chunk=offset // width):
                 return scale_ref[chunk, pl.ds(block, 8, stride=0), :]
 
-            add(column + offset, width, _pair_pieces_sum(activation, unit, scale))
+            result = _pair_pieces_sum(activation, unit, scale)
+            add(column + offset, width, result if rows == 8 else result[:rows])
         column += columns
 
 
@@ -766,8 +771,10 @@ def _paired_expert_gate_up(
     second_source=None,
     active_capacity=None,
     pair_pieces=False,
+    short_pieces=False,
 ):
-    """Run two resident expert gate/up projections.
+    """Run two resident expert gate/up projections (``pair_pieces``: per 128 lanes at 8 rows;
+    with ``short_pieces`` also below 8, padded to 8).
 
     With separate compact MXFP4 sources, only the matching row/weight
     products are consumed. Keep cross-expert entries zero while preserving
@@ -869,7 +876,8 @@ def _paired_expert_gate_up(
     tile_size = MXFP4_PAIR_TILE
     if pair_pieces and all(min(tile_size, contraction_size - start) in (256, 512)
                            for start in range(0, contraction_size, tile_size)) and (
-            source.shape[0] if second_source is None or active_capacity is None else active_capacity) == 8:
+            source.shape[0] if second_source is None or active_capacity is None else active_capacity) in (
+                (1, 2, 3, 4, 5, 6, 7, 8) if short_pieces else (8,)):
         _pieces_tiles(parts, contraction_size, tile_size, pieces_tile)
         return
     for start in range(0, contraction_size, tile_size):
@@ -877,7 +885,7 @@ def _paired_expert_gate_up(
 
 
 def _paired_order_expert_gate_up(source, packed, scales, accumulator, contraction_size, tile_size, active=None,
-                                 pair_pieces=False):
+                                 pair_pieces=False, short_pieces=False):
     """Project one expert in the paired gate/up's FP32 accumulation order.
 
     Pair membership changes when null routes disappear. Tail and overflow
@@ -885,7 +893,8 @@ def _paired_order_expert_gate_up(source, packed, scales, accumulator, contractio
     order so an unrelated row cannot change a live expert's rounded result.
     """
     accumulator[...] = jnp.zeros(accumulator.shape, jnp.float32)
-    if pair_pieces and (source.shape[0] if active is None else active) == 8 and all(
+    if pair_pieces and (source.shape[0] if active is None else active) in (
+            (1, 2, 3, 4, 5, 6, 7, 8) if short_pieces else (8,)) and all(
             min(tile_size, contraction_size - start) in (256, 512) for start in range(0, contraction_size, tile_size)):
         def pieces_tile(start, size, staged):
             def add(column, width, result):
@@ -957,6 +966,7 @@ def _run_routed_expert_stream(
     one_sequence=False,
     expert_order_scalar=False,
     expert_pieces=False,
+    expert_pieces_short_rows=False,
     output_gather=False,
     paired_staging=False,
     plan_sixteen_rows=False,
@@ -995,7 +1005,7 @@ def _run_routed_expert_stream(
             # reduction tree, including its final partial tile.
             return _paired_order_expert_gate_up(
                 source, packed, scales, accumulator, contraction_size, MXFP4_PAIR_TILE,
-                pair_pieces=expert_pieces,
+                pair_pieces=expert_pieces, short_pieces=expert_pieces_short_rows,
             )
         return _quantized_expert_dot(
             source, packed, scales, accumulator, contraction_size, output_size,
@@ -1462,7 +1472,7 @@ def _run_routed_expert_stream(
                     expert_gate_up_vmem.at[slot],
                     expert_gate_up_scale_vmem.at[slot],
                     gate_up_accumulator.at[:compact_capacity, : 2 * expert_width],
-                    expert_input_size, MXFP4_PAIR_TILE, pair_pieces=expert_pieces,
+                    expert_input_size, MXFP4_PAIR_TILE, pair_pieces=expert_pieces, short_pieces=expert_pieces_short_rows,
                 )
             else:
                 expert_dot(
@@ -1577,7 +1587,7 @@ def _run_routed_expert_stream(
                 first_slot,
                 second_slot,
                 expert_input_size,
-                pair_pieces=expert_pieces,
+                pair_pieces=expert_pieces, short_pieces=expert_pieces_short_rows,
             )
             finish_shared_expert(first, first_slot, 0)
             finish_shared_expert(
@@ -1788,7 +1798,7 @@ def _run_routed_expert_stream(
                     current_base_slot,
                     current_base_slot + 1,
                     expert_input_size,
-                    pair_pieces=expert_pieces,
+                    pair_pieces=expert_pieces, short_pieces=expert_pieces_short_rows,
                 )
                 if not share_full_finish and one_sequence:
                     finish_expert_pair(
@@ -1888,7 +1898,7 @@ def _run_routed_expert_stream(
                         current_base_slot + 1,
                         expert_input_size,
                         second_source=second_single_source,
-                        pair_pieces=expert_pieces,
+                        pair_pieces=expert_pieces, short_pieces=expert_pieces_short_rows,
                     )
                     finish_singleton_expert(
                         first_rows,
@@ -1939,7 +1949,7 @@ def _run_routed_expert_stream(
                                 expert_input_size,
                                 second_source=second_compact_source_vmem,
                                 active_capacity=capacity,
-                                pair_pieces=expert_pieces,
+                                pair_pieces=expert_pieces, short_pieces=expert_pieces_short_rows,
                             )
 
                         if share_compact_finish:
@@ -2472,6 +2482,7 @@ def moe(
     parity_routed_gather: bool = False,
     expert_order_once: bool = False,
     expert_pieces: bool = False,
+    expert_pieces_short_rows: bool = False,
     output_gather: bool = False,
     paired_staging: bool = False,
     plan_sixteen_rows: bool = False,
@@ -3501,6 +3512,7 @@ def moe(
             one_sequence=one_sequence,
             expert_order_scalar=expert_order_scalar,
             expert_pieces=expert_pieces,
+            expert_pieces_short_rows=expert_pieces_short_rows,
             output_gather=output_gather,
             paired_staging=paired_staging,
             plan_sixteen_rows=plan_sixteen_rows,
@@ -7705,6 +7717,11 @@ def stack(
     plain16 = bool(index_keys) and (batch_size, sequence_rows) == (16, 1) and attention_dp == 1
     # Kimi-K3.1's plain decode under attention DP2 at 32 to 128 rows.
     plain_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows == 1 and batch_size in (32, 64, 96, 128)
+    # Kimi-K3.1's DSpark verifies under attention DP2: 3 drafts (2 to 32 requests), 7 drafts (2 to 8).
+    verify4_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows == 4
+    verify8_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows == 8
+    # Kimi-K3.1's plain decode under attention DP2 below 32 rows.
+    small_plain_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows == 1 and batch_size in (2, 4, 8, 16)
     # Kimi-K3.1's DCP32 B4x4 verify: one copy of the owner pair's mixture rows (snapshot rows at a traced
     # leading index, the prefix row picked from the four owners'), not four. The KDA layers' first rows then
     # share the KDA body's code overlay, which loads during the previous layer's MoE.
@@ -9684,8 +9701,9 @@ def stack(
                             epsilon=eps,
                             sequence_rows=sequence_rows,
                             index=mla_options["index"],
-                            early_fields=plain_dp2 and batch_size in (32, 64),
-                            live_ref=live_ref if plain_dp2 and batch_size > 32 else None,
+                            early_fields=(plain_dp2 and batch_size in (32, 64) or verify4_dp2 and batch_size in (16, 32)
+                                          or verify8_dp2 and batch_size == 16),
+                            live_ref=live_ref if plain_dp2 and batch_size > 32 or verify4_dp2 and batch_size >= 64 else None,
                         )
                     def hand_out_copies(semaphores):
                         return (
@@ -10049,24 +10067,30 @@ def stack(
                         and residual_reduction_order == "relaxed"
                     ),
                     expert_order_once=index_keys and (
-                        attention_dp == 2 and sequence_rows == 4
+                        (verify4_dp2 or verify8_dp2)
                         and batch_size // sequence_rows in _config().expert_order_once_batches
                         or verify_shape in mla_dcp.VERIFY_SHAPES or plain32 or plain_dp2
+                        or small_plain_dp2 and batch_size >= 8
                     ),
                     plan_sixteen_rows=index_keys,
                     one_sequence=one_sequence,
                     parity_routed_gather=one_sequence or verify_shape in ((2, 8), (4, 4)),
-                    expert_order_scalar=attention_dp == 1 or plain_dp2,
+                    expert_order_scalar=attention_dp == 1 or plain_dp2 or verify4_dp2 or verify8_dp2
+                    or small_plain_dp2 and batch_size >= 8,
                     expert_pieces=verify_shape in ((1, 8), (2, 4), (4, 4), (8, 4), (16, 4)) or plain32
-                    or plain_dp2,
-                    output_gather=verify_shape in ((4, 4), (8, 4), (16, 4)) or plain32 or plain_dp2 and batch_size in (32, 64),
+                    or plain_dp2 or verify4_dp2 or verify8_dp2 or small_plain_dp2 and batch_size >= 4,
+                    expert_pieces_short_rows=small_plain_dp2 and batch_size == 4,
+                    output_gather=verify_shape in ((4, 4), (8, 4), (16, 4)) or plain32 or plain_dp2 and batch_size in (32, 64)
+                    or verify4_dp2 and batch_size >= 16 or verify8_dp2 or small_plain_dp2 and batch_size == 16,
                     paired_staging=plain_dp2,
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
                     latent_input_started=norm_semaphores.at[4] if one_sequence else None,
                     overlap_router_latent=((attention_dp == 2 and batch_size == 128 and sequence_rows == 1)
                                            or verify_shape in ((1, 8), (2, 4), (8, 4)) or plain32
-                                           or plain_dp2 and batch_size == 32),
+                                           or plain_dp2 and batch_size == 32
+                                           or verify4_dp2 and batch_size <= 32 or verify8_dp2 and batch_size <= 32
+                                           or small_plain_dp2),
                     overlap_shared_reduction=((attention_dp == 2 and batch_size in (64, 128) and sequence_rows == 1)
                                               or verify_shape == (16, 4) or plain_dp2 and batch_size == 96),
                     token_scatter_output=moe_token_scatter_output,
