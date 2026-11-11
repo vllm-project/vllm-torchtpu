@@ -347,3 +347,57 @@ def test_geometry_on_worker_and_flattened_scheduler_config(layout):
             MagicMock(), scheduler
         )
     assert (worker_geometry, scheduler_geometry) == _EXPECTED_GEOMETRY[layout]
+
+
+@pytest.mark.parametrize("int4", [True, False])
+def test_draft_kv_layer_names_minimax_m3(int4):
+    # The DSpark drafter's sliding-window K/V leaves next to the MLA caches.
+    config = _minimax_m3(int4=int4)
+    assert raiden_store.draft_kv_layer_names(config) == {
+        "draft_model.layers.0.self_attn.attn",
+        "draft_model.layers.1.self_attn.attn",
+    }
+
+
+@pytest.mark.parametrize("layout", ["deepseek_v3", "deepseek_v3_eagle", "llama"])
+def test_draft_kv_layer_names_without_sliding_window_drafter(layout):
+    assert raiden_store.draft_kv_layer_names(_LAYOUTS[layout]) == set()
+
+
+def test_draft_kv_bytes_recorded_with_the_total():
+    worker = _minimax_m3(int4=True)
+    with (
+        patch.object(raiden_store, "_all_ranks_kv_bytes_per_block", None),
+        patch.object(raiden_store, "_all_ranks_draft_kv_bytes_per_block", None),
+    ):
+        total = raiden_store.record_all_ranks_kv_bytes_per_block([worker] * 8)
+        draft = raiden_store.all_ranks_draft_kv_bytes_per_block()
+    (group,) = worker.kv_cache_groups
+    leaves = group.kv_cache_spec.kv_cache_specs
+    per_worker = sum(
+        leaves[name].page_size_bytes
+        for name in raiden_store.draft_kv_layer_names(worker)
+    )
+    assert draft == 8 * per_worker
+    assert 0 < draft < total
+
+
+def test_skip_draft_kv_salts_the_namespace():
+    cfg = MagicMock()
+    cfg.model_config.model = "m"
+    cfg.model_config.revision = "r"
+    cfg.model_config.quantization = None
+    cfg.cache_config.prefix_caching_hash_algo = "sha256"
+    kwargs = dict(
+        kernel_block_size=128,
+        per_block_shape=(128, 1, 512),
+        kv_dtype="uint8",
+        device_block_size=128,
+        world_size=8,
+        num_kv_cache_groups=1,
+        num_kv_cache_tensors=8,
+    )
+    base = raiden_store.derive_offload_namespace(cfg, **kwargs)
+    skipped = raiden_store.derive_offload_namespace(cfg, **kwargs, skip_draft_kv=True)
+    assert base != skipped
+    assert base == raiden_store.derive_offload_namespace(cfg, **kwargs)
