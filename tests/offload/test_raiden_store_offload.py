@@ -5496,5 +5496,211 @@ class TestPrepareLoadKeySources(unittest.TestCase):
         )
 
 
+class TestExternalPrefixProbe(unittest.TestCase):
+    """count_resident_prefix and the scheduler's side-effect-free peek."""
+
+    def setUp(self):
+        self.store = FakeKVCacheStore()
+        self.manager = make_manager(self.store)
+
+    def test_counts_leading_host_keys_without_pins(self):
+        for n in (0, 1, 3):
+            seed_host_entries(self.store, _key(n))
+        keys = [_key(n) for n in range(4)]
+        self.assertEqual(self.manager.count_resident_prefix(keys), 2)
+        self.assertEqual(self.manager.count_resident_prefix([]), 0)
+        self.assertTrue(all(e.pin_count == 0 for e in self.store.entries.values()))
+        lookups = [c for c in self.store.calls if c.name == "lookup"]
+        # Doubling batches: key 0, then keys 1-2, which stops at key 2.
+        self.assertEqual(
+            [len(c.args[0]) for c in lookups],
+            [len(sub_hashes(_key(0))), 2 * len(sub_hashes(_key(0)))],
+        )
+        self.assertTrue(all(not c.args[2] for c in lookups))  # pin_found=False
+
+    def test_cold_prompt_costs_one_small_probe(self):
+        keys = [_key(n) for n in range(64)]
+        self.assertEqual(self.manager.count_resident_prefix(keys), 0)
+        lookups = [c for c in self.store.calls if c.name == "lookup"]
+        self.assertEqual([len(c.args[0]) for c in lookups], [len(sub_hashes(keys[0]))])
+
+    def test_doubling_batches_count_a_long_resident_run(self):
+        for n in range(11):
+            seed_host_entries(self.store, _key(n))
+        keys = [_key(n) for n in range(20)]
+        self.assertEqual(self.manager.count_resident_prefix(keys), 11)
+        self.assertEqual(self.manager.count_resident_prefix(keys[:11]), 11)
+
+    def test_save_in_flight_counts_and_failed_residue_stops(self):
+        for h in sub_hashes(_key(0)):
+            self.store.entries[h] = _Entry(status=FakeBlockStatus.HBM)
+            self.manager._hash_to_admission[h] = object()
+        for h in sub_hashes(_key(1)):
+            self.store.entries[h] = _Entry(status=FakeBlockStatus.HBM)
+        seed_host_entries(self.store, _key(2))
+        keys = [_key(0), _key(1), _key(2)]
+        self.assertEqual(self.manager.count_resident_prefix(keys), 1)
+
+    def test_partial_key_is_not_counted(self):
+        seed_host_entries(self.store, _key(0))
+        seed_host_entries(self.store, _key(1))
+        del self.store.entries[sub_hashes(_key(1))[3]]
+        self.assertEqual(self.manager.count_resident_prefix([_key(0), _key(1)]), 1)
+
+    def _scheduler(self, groups):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched.config = SimpleNamespace(kv_group_configs=groups)
+        sched._raiden_manager = self.manager
+        return sched
+
+    @staticmethod
+    def _group(
+        group_idx=0, sliding=None, eagle=False, tokens_per_chunk=128, hashes_per_chunk=1
+    ):
+        return SimpleNamespace(
+            group_idx=group_idx,
+            tokens_per_chunk=tokens_per_chunk,
+            hashes_per_chunk=hashes_per_chunk,
+            sliding_window_size_in_chunks=sliding,
+            is_eagle_group=eagle,
+        )
+
+    @staticmethod
+    def _request(num_tokens, num_hashes, skip=False):
+        return SimpleNamespace(
+            num_tokens=num_tokens,
+            block_hashes=[_key(n) for n in range(num_hashes)],
+            skip_reading_external_kv=skip,
+        )
+
+    def test_peek_counts_from_local_boundary(self):
+        # Keys are (block hash, group) as the offloading scheduler builds them.
+        for n in range(6):
+            seed_host_entries(self.store, _group_key(n, 0))
+        sched = self._scheduler([self._group()])
+        req = self._request(num_tokens=8 * 128 + 5, num_hashes=8)
+        # Local hit covers 2 chunks; host holds chunks 2..5 -> 4 chunks more.
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 256), 4 * 128)
+        # Local hit already past the host run.
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 7 * 128), 0)
+        self.assertTrue(all(e.pin_count == 0 for e in self.store.entries.values()))
+
+    def test_peek_caps_at_num_tokens_minus_one(self):
+        for n in range(4):
+            seed_host_entries(self.store, _group_key(n, 0))
+        sched = self._scheduler([self._group()])
+        req = self._request(num_tokens=4 * 128, num_hashes=4)
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 0), 4 * 128 - 1)
+
+    def test_peek_conservative_cases(self):
+        for n in range(4):
+            seed_host_entries(self.store, _group_key(n, 0))
+        req = self._request(num_tokens=1000, num_hashes=4)
+        # A windowed group (sliding window, or Mamba with a one-chunk
+        # window) after a prefix group: 0, with no store probe at all.
+        for window in (4, 1):
+            self.store.calls.clear()
+            windowed = self._scheduler([self._group(), self._group(1, sliding=window)])
+            self.assertEqual(windowed.peek_external_prefix_tokens(req, 0), 0)
+            self.assertEqual([c for c in self.store.calls if c.name == "lookup"], [])
+        eagle_only = self._scheduler([self._group(eagle=True)])
+        self.assertEqual(eagle_only.peek_external_prefix_tokens(req, 0), 0)
+        skip = self._request(num_tokens=1000, num_hashes=4, skip=True)
+        full = self._scheduler([self._group()])
+        self.assertEqual(full.peek_external_prefix_tokens(skip, 0), 0)
+        # Two prefix groups: the shorter run bounds the hit.
+        seed_host_entries(self.store, _group_key(0, 1))
+        two = self._scheduler([self._group(), self._group(1)])
+        self.assertEqual(two.peek_external_prefix_tokens(req, 0), 128)
+
+    def test_peek_keys_each_chunk_by_its_last_hash(self):
+        # Four hashes per 128-token chunk (fine prefix hashes): the store
+        # holds each chunk under its last hash only.
+        for chunk in range(5):
+            seed_host_entries(self.store, _group_key(4 * chunk + 3, 0))
+        sched = self._scheduler([self._group(hashes_per_chunk=4)])
+        req = self._request(num_tokens=6 * 128 + 5, num_hashes=4 * 6)
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 2 * 128), 3 * 128)
+        # A local hit inside a chunk still counts the host chunks from that
+        # chunk on (here to the end of chunk 4): vLLM >= 0.34 hands the
+        # connector the block-aligned hit, and a longer host hit replaces the
+        # local tail.
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 128 + 1), 511)
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 2 * 128 + 32), 352)
+
+    def test_peek_groups_with_different_chunk_sizes(self):
+        # Group 0: one hash per 128-token chunk, chunks 0..5 on the host.
+        # Group 1: 256-token chunks keyed by their second hash, chunks 0..1.
+        for n in range(6):
+            seed_host_entries(self.store, _group_key(n, 0))
+        for chunk in range(2):
+            seed_host_entries(self.store, _group_key(2 * chunk + 1, 1))
+        sched = self._scheduler(
+            [
+                self._group(),
+                self._group(1, tokens_per_chunk=256, hashes_per_chunk=2),
+            ]
+        )
+        req = self._request(num_tokens=8 * 128 + 5, num_hashes=8)
+        # Group 1 ends at 512 tokens, group 0 at 768: the shorter bounds it.
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 0), 512)
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 256), 256)
+
+    def test_peek_takes_a_vllm_request(self):
+        # The probe reads the scheduler's own Request type: a field vLLM drops
+        # or renames must fail here, not silently disable the probe.
+        from vllm import SamplingParams
+        from vllm.v1.request import Request
+
+        for n in range(4):
+            seed_host_entries(self.store, _group_key(n, 0))
+        sched = self._scheduler([self._group()])
+
+        def request(**params):
+            req = Request("r", list(range(4 * 128 + 5)), SamplingParams(**params), None)
+            req.block_hashes = [_key(n) for n in range(4)]
+            return req
+
+        self.assertEqual(sched.peek_external_prefix_tokens(request(), 0), 4 * 128)
+        skip = request(skip_reading_prefix_cache=True)
+        self.assertEqual(sched.peek_external_prefix_tokens(skip, 0), 0)
+
+    def test_connector_implements_protocol(self):
+        from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+        conn = object.__new__(TPURaidenOffloadingConnector)
+        self.assertIsInstance(conn, ExternalPrefixProbe)
+        conn.connector_scheduler = None
+        self.assertEqual(conn.peek_external_prefix_tokens(object(), 0), 0)
+
+        # A scheduler-side connector forwards to its scheduler's peek.
+        for n in range(4):
+            seed_host_entries(self.store, _group_key(n, 0))
+        conn.connector_scheduler = self._scheduler([self._group()])
+        req = self._request(num_tokens=8 * 128 + 5, num_hashes=8)
+        self.assertEqual(conn.peek_external_prefix_tokens(req, 128), 3 * 128)
+
+    def test_peek_matches_the_real_schedulers_matched_tokens(self):
+        """On the real Raiden scheduler (its own group configs and the pinned
+        offloading lookup), the peek reports what `get_num_new_matched_tokens`
+        then loads, and leaves no pins."""
+        block = 16
+        manager = make_global_manager(self.store)
+        sched = _make_real_scheduler(manager, block_size=block)
+        req = _make_hashed_request("req", 6 * block + 1, block)
+        sched.on_new_request(req)
+        for i in (1, 2, 3):
+            seed_host_entries(self.store, make_offload_key(req.block_hashes[i], 0))
+
+        peek = sched.peek_external_prefix_tokens(req, block)
+        self.assertTrue(all(e.pin_count == 0 for e in self.store.entries.values()))
+        ext_tokens, _ = sched.get_num_new_matched_tokens(req, block)
+        self.assertEqual(ext_tokens, 3 * block)
+        self.assertEqual(peek, ext_tokens)
+
+
 if __name__ == "__main__":
     unittest.main()
