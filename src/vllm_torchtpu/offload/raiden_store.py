@@ -85,7 +85,7 @@ import socket
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -125,6 +125,10 @@ from vllm_torchtpu.offload.block_major_layout import (
     resolve_block_major_contract,
 )
 from vllm_torchtpu.offload.metrics import SubBlockSourceCounts
+from vllm_torchtpu.offload.raiden_staging import (
+    STAGING_BLOCKS_KEY,
+    parse_staging_blocks,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -189,6 +193,15 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
     return sum(
         _group_kv_bytes_per_block(kv_cache_config.kv_cache_groups[group_id])
         for group_id in get_offloading_group_ids(kv_cache_config)
+    )
+
+
+def parse_skip_draft_kv(extra_config: Mapping[str, Any]) -> bool:
+    """`kv_connector_extra_config["skip_draft_kv"]`, default false."""
+    return _parse_storage_flag(
+        extra_config.get("skip_draft_kv"),
+        default=False,
+        what="kv_connector_extra_config.skip_draft_kv",
     )
 
 
@@ -284,6 +297,29 @@ def all_ranks_draft_kv_bytes_per_block() -> int:
         for leaf in _require_all_ranks_leaf_kv_cache_specs()
         if is_draft_kv_leaf(leaf)
     )
+
+
+def iter_named_kv_leaves(
+    layer_names: Iterable[str], kv_cache_spec: Any
+) -> Iterator[tuple[str, Any]]:
+    """Yield `(layer_name, leaf spec)` behind `kv_cache_spec`, the spec of
+    `layer_names`: a `UniformTypeKVCacheSpecs` names its own per-layer
+    leaves, any other spec is the leaf of every name."""
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        yield from kv_cache_spec.kv_cache_specs.items()
+    else:
+        for name in layer_names:
+            yield name, kv_cache_spec
+
+
+def iter_kv_cache_config_leaves(
+    kv_cache_config: KVCacheConfig,
+) -> Iterator[tuple[str, Any]]:
+    """Yield `(layer_name, leaf spec)` over every group of `kv_cache_config`."""
+    for group in kv_cache_config.kv_cache_groups:
+        yield from iter_named_kv_leaves(group.layer_names, group.kv_cache_spec)
 
 
 def iter_leaf_kv_cache_specs(kv_cache_spec):
@@ -1343,6 +1379,21 @@ class RaidenOffloadingManager(OffloadingManager):
         for sub_hash in sub_hashes:
             self._hash_to_admission[sub_hash] = admission
 
+    def abandon_load(self, keys: list[OffloadKey]) -> None:
+        """Give back what `prepare_load` took for keys that will never load.
+
+        Staged loads launch in parts (`raiden_staging`); when one part fails,
+        the parts not yet launched are dropped. Their local sub-hashes still
+        hold the lookup pins and their peer or storage sub-hashes still have
+        stashed slices: release the one, forget the other.
+        """
+        local: list[bytes] = []
+        for sub_hash in self._expand_keys(list(keys)):
+            if self._pending_remote_slices.pop(sub_hash, None) is None:
+                local.append(sub_hash)
+        if local:
+            self._store.release(local)
+
     def on_store_job_cancelled(self, keys: list[OffloadKey]) -> None:
         """A fence-pending (never admitted) store job was cancelled."""
         self._inflight_store_keys.difference_update(keys)
@@ -1635,6 +1686,7 @@ def derive_offload_namespace(
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
     skip_draft_kv: bool = False,
+    staged_rows: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1714,6 +1766,10 @@ def derive_offload_namespace(
     if skip_draft_kv:
         # Host blocks without the drafter's arrays are a different layout.
         material_fields += ("tpu-raiden-offload-ns4-skip-draft-kv",)
+    if staged_rows:
+        # Staged multi-shape offload (`raiden_staging`): a host block is one
+        # row of every page back to back, not one slot per array.
+        material_fields += ("tpu-raiden-offload-ns5-staged-rows",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -2038,20 +2094,13 @@ def _iter_named_kv_leaves(
 ) -> Iterator[tuple[str, FullAttentionSpec]]:
     """Yield `(layer_name, spec)` for each full-attention, non-MLA (K/V)
     layer of `kv_cache_config`."""
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        named = (
-            spec.kv_cache_specs.items()
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else ((name, spec) for name in group.layer_names)
-        )
-        for name, leaf in named:
-            if isinstance(leaf, FullAttentionSpec) and not isinstance(
-                leaf, MLAAttentionSpec
-            ):
-                yield name, leaf
+    for name, leaf in iter_kv_cache_config_leaves(kv_cache_config):
+        if isinstance(leaf, FullAttentionSpec) and not isinstance(
+            leaf, MLAAttentionSpec
+        ):
+            yield name, leaf
 
 
 def draft_kv_layer_names(kv_cache_config: KVCacheConfig) -> set[str]:
@@ -2899,11 +2948,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # request; the target output is unaffected. Workers skip registering
         # those arrays (TPURaidenOffloadingConnector.register_kv_caches), so
         # the host bytes per block shrink by the same amount on every rank.
-        self.skip_draft_kv = _parse_storage_flag(
-            self.extra_config.get("skip_draft_kv"),
-            default=False,
-            what="kv_connector_extra_config.skip_draft_kv",
-        )
+        self.skip_draft_kv = parse_skip_draft_kv(self.extra_config)
         if self.skip_draft_kv:
             if vllm_config.speculative_config is None:
                 raise ValueError(
@@ -2934,6 +2979,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 )
             bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
+        self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // bytes_per_block_all_ranks
         )
@@ -2958,6 +3004,19 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # makes per-replica -- set it explicitly whenever another party must
         # resolve this pool's spec.
         self.kv_pool_group = str(self.extra_config.get("kv_pool_group", ""))
+
+        # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
+        # block moves as one DMA of a staging row instead of one per array.
+        self.staging_blocks = parse_staging_blocks(self.extra_config)
+        if self.staging_blocks:
+            if not is_multi_shapes_geometry(per_block_shape):
+                raise ValueError(
+                    f"TPURaidenOffloadingConnector: {STAGING_BLOCKS_KEY} is for "
+                    "multi-shape KV caches; this layout registers one array "
+                    "per block already (see VLLM_TPU_BLOCK_MAJOR_KV)"
+                )
+            assert self.block_major_contract is None
+            assert self.device_block_size_factor == 1, self.device_block_size_factor
 
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
@@ -2985,6 +3044,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 else (speculative_config.model, speculative_config.revision)
             ),
             skip_draft_kv=self.skip_draft_kv,
+            staged_rows=self.staging_blocks > 0,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
