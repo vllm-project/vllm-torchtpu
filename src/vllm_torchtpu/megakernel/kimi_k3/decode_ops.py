@@ -523,12 +523,14 @@ class DecodeOps:
         spec_shapes: tuple[tuple[int, int], ...],
         synthetic_rates=None,
         masked_ops: bool = False,
+        block: bool = False,
     ) -> list:
         """The configured primary decoder graphs, using shape-only operands.
         ``synthetic_rates``: the rates, or ``drafts -> rates`` (per draft
         width), the verify ops are built with. ``masked_ops``: also compile
         the grammar-masked plain steps (structured outputs; with DSpark, the
-        steps where a structured request decodes)."""
+        steps where a structured request decodes). ``block``: also compile
+        the block verify ops."""
         from vllm_torchtpu.megakernel.compilation import CompileCall
 
         operands = self._operands()
@@ -594,14 +596,34 @@ class DecodeOps:
                 if callable(synthetic_rates)
                 else synthetic_rates
             )
-            op = (
-                self._build_verify(aux_layers, control, rates)
-                if single
-                else self._build_verify_batched(
-                    aux_layers, requests, rows_per, control, rates
+            size = ids_size + requests * (control.FIELDS + 1)
+            for sampled in (False, True)[: 1 + block]:
+                op = (
+                    self._build_verify(aux_layers, control, rates, sampled)
+                    if single
+                    else self._build_verify_batched(
+                        aux_layers, requests, rows_per, control, rates, sampled
+                    )
                 )
-            )
-            add(op, rows, ids_size + requests * (control.FIELDS + 1))
+                if not sampled:
+                    add(op, rows, size)
+                    continue
+                bank = (1, control.slots, self.VERIFY_ROWS - 1, VOCAB // TP_SIZE)
+                calls.append(
+                    CompileCall(
+                        self._build_verify_metadata(control, requests, rows_per),
+                        (
+                            torch.empty(ids_size, dtype=torch.int32),
+                            torch.empty(control.size, dtype=torch.int32),
+                            torch.empty(requests, dtype=torch.int32),
+                            torch.empty(bank, dtype=torch.float32),
+                        ),
+                        {},
+                        priority=0,
+                    )
+                )
+                drafts = requests * (rows_per - 1) * (VOCAB // TP_SIZE)
+                add(op, rows, (1, drafts + size), True)
 
         if spec_alone:
             add_verify(1, self.VERIFY_ROWS, single=True)
@@ -684,7 +706,7 @@ class DecodeOps:
         return op(*args)
 
     def _build_verify(
-        self, aux_layers: tuple[int, ...], control, synthetic_rates=None
+        self, aux_layers: tuple[int, ...], control, synthetic_rates=None, block=False
     ) -> Any:
         """The speculative verify: one sequence's ``VERIFY_ROWS`` tokens at
         consecutive positions (kernel ``sequence_rows``), each row with its
@@ -696,8 +718,10 @@ class DecodeOps:
         Temporary post-states stay inside the op. The input banks are donated
         only to the non-communicating commit after all native readers finish.
         Kimi-K3.1's index cache follows the pools in and out, every row's index
-        key committed."""
+        key committed. ``block``: block verification, the packet leading with
+        the draft scores."""
         key = ("verify", aux_layers, control.key(), synthetic_rates)
+        key += ("block",) if block else ()
         if key in self._ops:
             return self._ops[key]
         rows, paged, names = self.VERIFY_ROWS, self.paged, self.names
@@ -724,6 +748,7 @@ class DecodeOps:
             pool = args[count + 2 : count + 2 + pools]
             index_cache = args[count + 2 + pools] if index else None
             (packet,) = args[count + 2 + pools + index :]
+            packet, drafts = self._split_block_packet(packet, 1, rows, block)
             ids, plan, modes = self._unpack_verify_metadata(packet, control, 1)
             old_conv, old_recurrent = conv, recurrent
             tokens, positions, slots = (
@@ -763,6 +788,7 @@ class DecodeOps:
                 modes,
                 synthetic_rates,
                 True,
+                drafts,
             )
             return (
                 logits[None],
@@ -774,7 +800,9 @@ class DecodeOps:
                 *committed,
             )
 
-        in_specs = (P(AXIS),) * (count + 2 + pools + index) + (P(),)
+        in_specs = (P(AXIS),) * (count + 2 + pools + index) + (
+            P(AXIS) if block else P(),
+        )
         out_specs = (P(AXIS), P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * (pools + index)
         export_key = repr(
             (
@@ -789,9 +817,10 @@ class DecodeOps:
                 owner_table,
             )
             + (("index_cache",) if index else ())
+            + (("block",) if block else ())
         )
         self._ops[key] = register_op(
-            f"pallas::k3_decode_verify{rows}",
+            f"pallas::k3_decode_verify{rows}{'_block' if block else ''}",
             self.mesh,
             body,
             in_specs,
@@ -802,12 +831,23 @@ class DecodeOps:
         return self._ops[key]
 
     def verify_packed(
-        self, ids, aux_layers, control, state, modes, synthetic_rates=None, packet=None
+        self,
+        ids,
+        aux_layers,
+        control,
+        state,
+        modes,
+        synthetic_rates=None,
+        packet=None,
+        bank=None,
     ):
         """Verify, decide acceptance and commit states before returning to Torch."""
+        block = bank is not None
         if packet is None:
-            (packet,) = self._build_verify_metadata(control, 1)(ids, state, modes)
-        op = self._build_verify(tuple(aux_layers), control, synthetic_rates)
+            (packet,) = self._build_verify_metadata(
+                control, 1, self.VERIFY_ROWS if block else 0
+            )(ids, state, modes, *((bank,) if block else ()))
+        op = self._build_verify(tuple(aux_layers), control, synthetic_rates, block)
         sharded, aux, decisions, conv, recurrent, *pools = self._run(
             op, self.VERIFY_ROWS, *self._operands(), packet
         )
@@ -829,6 +869,7 @@ class DecodeOps:
         rows_per: int,
         control,
         synthetic_rates=None,
+        block=False,
     ) -> Any:
         """A speculative verify of ``requests`` sequences of ``rows_per``
         tokens each (kernel ``sequence_rows``): each group starts from its
@@ -843,6 +884,7 @@ class DecodeOps:
         Kimi-K3.1's index cache follows the pools in and out, as in
         :meth:`_build_verify`."""
         key = ("verify", aux_layers, requests, rows_per, control.key(), synthetic_rates)
+        key += ("block",) if block else ()
         if key in self._ops:
             return self._ops[key]
         rows, paged, names = requests * rows_per, self.paged, self.names
@@ -871,6 +913,7 @@ class DecodeOps:
             pool = args[count + 2 : count + 2 + pools]
             index_cache = args[count + 2 + pools] if index else None
             (packet,) = args[count + 2 + pools + index :]
+            packet, drafts = self._split_block_packet(packet, requests, rows_per, block)
             ids, plan, modes = self._unpack_verify_metadata(packet, control, requests)
             old_conv, old_recurrent = conv, recurrent
             tokens, positions, slots = (
@@ -911,6 +954,7 @@ class DecodeOps:
                 modes,
                 synthetic_rates,
                 False,
+                drafts,
             )
             return (
                 logits[None],
@@ -922,7 +966,9 @@ class DecodeOps:
                 *committed,
             )
 
-        in_specs = (P(AXIS),) * (count + 2 + pools + index) + (P(),)
+        in_specs = (P(AXIS),) * (count + 2 + pools + index) + (
+            P(AXIS) if block else P(),
+        )
         out_specs = (P(AXIS), P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * (pools + index)
         export_key = repr(
             (
@@ -938,9 +984,10 @@ class DecodeOps:
                 owner_table,
             )
             + (("index_cache",) if index else ())
+            + (("block",) if block else ())
         )
         self._ops[key] = register_op(
-            f"pallas::k3_decode_verify{requests}x{rows_per}",
+            f"pallas::k3_decode_verify{requests}x{rows_per}{'_block' if block else ''}",
             self.mesh,
             body,
             in_specs,
@@ -960,11 +1007,15 @@ class DecodeOps:
         state,
         modes,
         synthetic_rates=None,
+        bank=None,
     ):
         """Batched verify/accept/commit with only persistent state live out."""
-        (packet,) = self._build_verify_metadata(control, requests)(ids, state, modes)
+        block = bank is not None
+        (packet,) = self._build_verify_metadata(
+            control, requests, rows_per if block else 0
+        )(ids, state, modes, *((bank,) if block else ()))
         op = self._build_verify_batched(
-            tuple(aux_layers), requests, rows_per, control, synthetic_rates
+            tuple(aux_layers), requests, rows_per, control, synthetic_rates, block
         )
         sharded, aux, decisions, conv, recurrent, *pools = self._run(
             op, requests * rows_per, *self._operands(), packet
@@ -972,21 +1023,33 @@ class DecodeOps:
         self._adopt(conv, recurrent, pools)
         return sharded, aux, decisions
 
-    def _build_verify_metadata(self, control, requests):
-        """Keep the verifier within Torch's 64-operand limit."""
+    def _build_verify_metadata(self, control, requests, rows_per=0):
+        """Keep the verifier within Torch's 64-operand limit. With ``rows_per``,
+        the packet leads with the requests' draft scores from the bank."""
         key = ("verify_metadata", control.key(), requests)
+        key += (rows_per,) if rows_per else ()
         if key not in self._ops:
 
-            def body(ids, state, modes):
+            def body(ids, state, modes, *bank):
                 plan, _ = control.fields(state, requests)
-                return (jnp.concatenate((ids, plan.reshape(-1), modes)),)
+                packet = jnp.concatenate((ids, plan.reshape(-1), modes))
+                if not rows_per:
+                    return (packet,)
+                drafts = bank[0][0][plan[:, control.SLOT], : rows_per - 1]
+                bits = jax.lax.bitcast_convert_type(drafts, jnp.int32)
+                return (jnp.concatenate((bits.reshape(-1), packet))[None],)
 
+            name = (
+                f"pallas::k3_block_packet_{requests}x{rows_per}"
+                if rows_per
+                else f"pallas::k3_verify_metadata_{requests}"
+            )
             self._ops[key] = register_op(
-                f"pallas::k3_verify_metadata_{requests}",
+                name,
                 self.mesh,
                 body,
-                (P(), P(), P()),
-                (P(),),
+                (P(), P(), P()) + ((P(AXIS),) if rows_per else ()),
+                (P(AXIS) if rows_per else P(),),
                 export_key=repr(key),
             )
         return self._ops[key]
@@ -999,6 +1062,16 @@ class DecodeOps:
             packet[-size:-requests].reshape(requests, control.FIELDS),
             packet[-requests:],
         )
+
+    @staticmethod
+    def _split_block_packet(packet, requests, rows_per, block):
+        """``packet``'s metadata and, with ``block``, its draft scores."""
+        if not block:
+            return packet, None
+        width = VOCAB // TP_SIZE
+        size = requests * (rows_per - 1) * width
+        drafts = jax.lax.bitcast_convert_type(packet[0, :size], jnp.float32)
+        return packet[0, size:], drafts.reshape(requests, rows_per - 1, width)
 
     def _finish_verify(
         self,
@@ -1015,22 +1088,34 @@ class DecodeOps:
         modes,
         synthetic_rates,
         single,
+        drafts=None,
     ):
         from vllm_torchtpu.megakernel.kimi_k3 import sampling
 
         requests = modes.shape[0]
         rows_per = tokens.shape[0] // requests
         one_sequence = self._one_sequence(single, tokens.shape[0], rows_per)
-        decisions = sampling.verify_acceptance(
-            logits,
-            tokens.reshape(requests, rows_per),
-            positions.reshape(requests, rows_per)[:, 0],
-            modes,
-            control.sampling(plan),
-            synthetic_rates=synthetic_rates,
-            single=single,
-            flat_gather=one_sequence,
-        )
+        if drafts is not None:
+            decisions = sampling.block_verify(
+                logits,
+                drafts,
+                tokens.reshape(requests, rows_per),
+                positions.reshape(requests, rows_per)[:, 0],
+                modes,
+                control.sampling(plan),
+                synthetic_rates=synthetic_rates,
+            )
+        else:
+            decisions = sampling.verify_acceptance(
+                logits,
+                tokens.reshape(requests, rows_per),
+                positions.reshape(requests, rows_per)[:, 0],
+                modes,
+                control.sampling(plan),
+                synthetic_rates=synthetic_rates,
+                single=single,
+                flat_gather=one_sequence,
+            )
         targets = slots.reshape(requests, rows_per)[:, 0]
         # The native custom call finishes before this consumer can write the
         # donated banks. It never aliases its temporary outputs to the banks.

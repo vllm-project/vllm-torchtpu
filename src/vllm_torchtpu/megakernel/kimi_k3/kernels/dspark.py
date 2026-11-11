@@ -206,6 +206,49 @@ def nucleus_accept(values, ids, lse, drafts, forced_count, top_p, uniforms):
     return count, bonus.astype(jnp.int32)
 
 
+def _shift_right(x, shift: int):
+    return jax.lax.shift_right_logical(x, jnp.full_like(x, shift))
+
+
+def _rotate_left(x, shift: int):
+    return (x << shift) | _shift_right(x, 32 - shift)
+
+
+def _murmur3_mix(h, key):
+    key = _rotate_left(key * (0xCC9E2D51 - 2**32), 15) * 0x1B873593
+    return _rotate_left(h ^ key, 13) * 5 + (0xE6546B64 - 2**32)
+
+
+# Upstream offsets the draft rows' noise positions by this; the target's by 0.
+DRAFT_NOISE_OFFSET = 1 << 30
+
+
+def noise_key(seed: jax.Array, position: jax.Array) -> jax.Array:
+    """Upstream vLLM's ``murmur3_hash32`` state (``gpu/sample/gumbel.py``)."""
+    seed = jnp.asarray(seed, jnp.int32)
+    h = _murmur3_mix(jnp.zeros_like(seed), seed)
+    h = _murmur3_mix(h, jnp.zeros_like(seed))
+    return _murmur3_mix(h, jnp.asarray(position, jnp.int32))
+
+
+def gumbel(key: jax.Array, ids: jax.Array) -> jax.Array:
+    """Upstream vLLM's Gumbel noise of token ``ids`` (``gpu/sample/gumbel.py``)."""
+    h = _murmur3_mix(key, ids) ^ 16
+    h = (h ^ _shift_right(h, 16)) * (0x85EBCA6B - 2**32)
+    h = (h ^ _shift_right(h, 13)) * (0xC2B2AE35 - 2**32)
+    h = h ^ _shift_right(h, 16)
+    high = _shift_right(h, 16).astype(jnp.float32)
+    low = (h & 0xFFFF).astype(jnp.float32)
+    u = high * 1.52587890625e-05 + (low + 0.5) * 2.3283064365386963e-10
+    series = 1.0 / 8.0
+    for degree in range(7, 0, -1):
+        series = 1.0 / degree + u * series
+    log_complement = jnp.where(
+        u < 0.25, -u * series, jnp.log(jnp.maximum(1.0 - u, 5.960464477539063e-08))
+    )
+    return -jnp.log(-log_complement)
+
+
 def load_checkpoint_weights(directory: Path, c: DraftConfig | None = None):
     """Read the safetensors file into checkpoint-named bf16 arrays."""
     from safetensors.numpy import load_file

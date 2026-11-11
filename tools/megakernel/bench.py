@@ -82,6 +82,9 @@ def add_arguments(parser, profile: bool = False) -> None:
     decode.add_argument("--repeats", type=int, default=3)
     decode.add_argument("--temperature", type=float, default=0.0)
     decode.add_argument(
+        "--top-p", type=float, help="default: 0.95 at temperature > 0, else 1.0"
+    )
+    decode.add_argument(
         "--max-num-seqs",
         type=int,
         default=0,
@@ -117,6 +120,11 @@ def add_arguments(parser, profile: bool = False) -> None:
         help="with --dspark: this many drafts at every batch, any size (e.g. "
         "attention DP2's batched verify + draft); default: --drafts or "
         "serving's schedule",
+    )
+    decode.add_argument(
+        "--block-verification",
+        action="store_true",
+        help="with --dspark: probabilistic drafts with block verification",
     )
     decode.add_argument(
         "--save-tokens",
@@ -361,6 +369,7 @@ def run_decode(args, records: harness.Records) -> None:
             checkpoint=args.dspark,
             presharded=args.presharded,
             synthetic_rates_by_width=rates,
+            **({"block_verification": True} if args.block_verification else {}),
         )
     schedule = None
     if draft is not None and args.spec_drafts:
@@ -390,7 +399,10 @@ def run_decode(args, records: harness.Records) -> None:
     harness.log(
         f"warm: {len(pools.tensors)} pools of {blocks} blocks, batch sizes {sizes}"
     )
-    sampling = (args.temperature, 0.95 if args.temperature > 0 else 1.0, 0, 7)
+    top_p = args.top_p
+    if top_p is None:
+        top_p = 0.95 if args.temperature > 0 else 1.0
+    sampling = (args.temperature, top_p, 0, 7)
 
     def kda_blocks(r):
         return tuple(int(mla_blocks + 3 * r + g) for g in range(3))
@@ -557,6 +569,7 @@ def run_decode(args, records: harness.Records) -> None:
             context=label,
             dspark=dspark,
             temperature=args.temperature,
+            top_p=top_p,
             ms=round(ms, 3),
             tokens_per_s=round(rate, 1),
             repeats=[round(t, 3) for t in times],

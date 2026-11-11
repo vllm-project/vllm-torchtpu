@@ -96,6 +96,40 @@ def _settled(state: MlaDraftState) -> MlaDraftState:
     return state
 
 
+def _draft_noise(control: Any, plan: Any) -> Any:
+    """The sampled draft's noise operand: FP32 temperature bits, then seeds."""
+    import jax
+    import jax.numpy as jnp
+
+    temperature, _, _, seed = control.sampling(plan)
+    temperature = jnp.where(temperature > 0, temperature, 0.0).astype(jnp.float32)
+    return jnp.concatenate((jax.lax.bitcast_convert_type(temperature, jnp.int32), seed))
+
+
+def _bank_scores(bank: Any, scores: Any, slots: Any, rows: int) -> Any:
+    """``bank`` with each request's draft scores at its control slot.
+
+    One select over the bank: a scatter lowers to a loop over the requests.
+    """
+    import jax.numpy as jnp
+
+    requests, drafts = slots.shape[0], bank.shape[2]
+    scores = scores.reshape(requests, rows, scores.shape[-1])[:, : rows - 1]
+    scores = jnp.pad(scores, ((0, 0), (0, drafts - rows + 1), (0, 0)))
+    writer = jnp.max(
+        jnp.where(
+            jnp.arange(bank.shape[1])[:, None] == slots[None, :],
+            jnp.arange(requests)[None, :],
+            -1,
+        ),
+        axis=1,
+    )
+    written = (writer[:, None] >= 0) & (jnp.arange(drafts)[None, :] < rows - 1)
+    return jnp.where(
+        written[None, :, :, None], scores[jnp.maximum(writer, 0)][None], bank
+    )
+
+
 def _batched_fn(
     dspark: Any,
     fused: Any,
@@ -106,12 +140,13 @@ def _batched_fn(
     index: tuple[int, ...],
     verified: int,
     rows_per: int,
+    sampled: bool = False,
 ) -> Any:
     """The batched draft op's global-view function for the requests
     ``index`` of a verify of ``verified`` requests (``MlaDsparkDraft.parts``):
     their rows of the verify's operands, one ``fused`` call, ``commit`` of
     their context latents, then their control entries. Module-level so tests
-    can drive it with stubs."""
+    can drive it with stubs. ``sampled``: Gumbel-max drafts."""
     width, pages = dspark.ROWS, control.pages
     count = len(names)
     R, k = len(index), rows_per
@@ -128,7 +163,7 @@ def _batched_fn(
         previous = jnp.concatenate(
             args[count + layers : count + layers + R], axis=0
         )  # [R, 128]
-        aux, logits, ids, state, decisions = args[count + layers + R :]
+        aux, logits, ids, state, decisions = args[count + layers + R :][:5]
         n = verified * k  # the verify's rows
         tokens, positions = ids[:n], ids[n : 2 * n]
         indices = ids[3 * n : 4 * n]
@@ -141,7 +176,7 @@ def _batched_fn(
             tables = tables[picked]
             plan, decisions = plan[picked], decisions[picked]
         bases = positions.reshape(R, k)[:, 0]
-        vectors, latents = fused(
+        vectors, latents, *scores = fused(
             weights,
             pools,
             aux,
@@ -151,6 +186,7 @@ def _batched_fn(
             decisions[:, 0],
             decisions[:, 1],
             tables,
+            **({"noise": _draft_noise(control, plan)} if sampled else {}),
         )
         row_positions = (
             bases[:, None] + jnp.arange(k, dtype=jnp.int32)[None, :]
@@ -168,6 +204,7 @@ def _batched_fn(
             jnp.where(row == accepted_all[:, None], bonus_all[:, None], -1),
         ).astype(jnp.int32)
         slots = plan[:, control.SLOT]
+        bank = (_bank_scores(args[-1], scores[0], slots, k),) if sampled else ()
         writer = jnp.max(
             jnp.where(
                 jnp.arange(control.slots)[:, None] == slots[None, :],
@@ -203,7 +240,13 @@ def _batched_fn(
                 state[control.plan_start + verified * control.FIELDS :],
             )
         )
-        return (*(vectors[j : j + 1] for j in range(R)), *pools, emitted, state)
+        return (
+            *(vectors[j : j + 1] for j in range(R)),
+            *pools,
+            emitted,
+            state,
+            *bank,
+        )
 
     return fn
 
@@ -220,12 +263,15 @@ class MlaDsparkDraft:
         presharded: Path,
         synthetic_rates: tuple[float, ...] | None = None,
         synthetic_rates_by_width: dict[int, tuple[float, ...]] | None = None,
+        block_verification: bool = False,
     ):
         (self.dspark, self.mla, self.kernel, self.paged) = kernel_modules(
             "dspark", "dspark_mla", "dspark_mla_kernel", "paged"
         )
         self.synthetic_rates = synthetic_rates
         self.synthetic_rates_by_width = synthetic_rates_by_width
+        self.block_verification = block_verification
+        self.bank: torch.Tensor | None = None
         self.config = self.mla.MlaDraftConfig.from_checkpoint(Path(checkpoint))
         self.mesh, self.rank = kernel_mesh(AXIS, TP_SIZE)
         self.attention_dp = kernel_config.active().attention_dp
@@ -406,26 +452,39 @@ class MlaDsparkDraft:
             owner_table=self.owner_table,
         )
 
-    def _build_single(self, control: Any) -> Any:
-        key = ("single", control.key())
+    def _build_single(self, control: Any, sampled: bool = False) -> Any:
+        key = ("single", control.key()) + (("sampled",) if sampled else ())
         if key in self._ops:
             return self._ops[key]
         dspark, rows, names = self.dspark, self.dspark.ROWS, self.names
         count, layers, pages = len(names), self.config.layers, control.pages
         fused = self.kernel.fused_draft_local(
-            self.config, requests=1, pages=pages, owner_table=self.owner_table
+            self.config,
+            requests=1,
+            pages=pages,
+            owner_table=self.owner_table,
+            sampled=sampled,
         )
 
         def body(*args):
+            import jax
             import jax.numpy as jnp
 
             weights = {name: args[i][0] for i, name in enumerate(names)}
             pools = args[count : count + layers]
-            aux, logits, previous, ids, state, decisions = args[count + layers :]
+            aux, logits, previous, ids, state, decisions = args[count + layers :][:6]
             tokens, base, slot = ids[:rows], ids[rows], ids[2 * rows]
+            plan_slots = (
+                control.fields(state, 1)[0][:, control.SLOT] if sampled else None
+            )
             table = ids[3 * rows + 1 : 3 * rows + 1 + pages]
+            noise = (
+                {"noise": _draft_noise(control, control.fields(state, 1)[0])}
+                if sampled
+                else {}
+            )
             if self.config.causal:
-                vector, latents, emitted, following_ids, state = fused(
+                vector, latents, emitted, following_ids, state, *scores = fused(
                     weights,
                     pools,
                     aux,
@@ -436,6 +495,7 @@ class MlaDsparkDraft:
                     ids_offsets=(rows, 3 * rows + 1),
                     state=state,
                     epilogue=(control.slots, control.plan_start + control.RESET),
+                    **noise,
                 )
                 positions = base + jnp.arange(rows, dtype=jnp.int32)
                 pools = self._commit(
@@ -447,12 +507,32 @@ class MlaDsparkDraft:
                 )
                 plan, _ = control.fields(state, 1)
                 head = jnp.concatenate((following_ids, plan.reshape(-1)))
+                if sampled:
+                    bits = jax.lax.bitcast_convert_type(
+                        scores[0][: rows - 1], jnp.int32
+                    )
+                    head = jnp.concatenate((bits.reshape(-1), head))
                 packets = tuple(
                     jnp.concatenate((head, jnp.full((1,), mode, jnp.int32)))
                     for mode in (0, 1)
                 )
-                return (vector, *pools, emitted, following_ids, state, *packets)
-            vector, latents = fused(
+                if sampled:
+                    packets = tuple(packet[None] for packet in packets)
+                bank = (
+                    (_bank_scores(args[-1], scores[0], plan_slots, rows),)
+                    if sampled
+                    else ()
+                )
+                return (
+                    vector,
+                    *pools,
+                    emitted,
+                    following_ids,
+                    state,
+                    *packets,
+                    *bank,
+                )
+            vector, latents, *scores = fused(
                 weights,
                 pools,
                 aux,
@@ -462,6 +542,7 @@ class MlaDsparkDraft:
                 decisions[:, 0],
                 decisions[:, 1],
                 table[None],
+                **noise,
             )
             positions = base + jnp.arange(rows, dtype=jnp.int32)
             pools = self._commit(
@@ -498,22 +579,33 @@ class MlaDsparkDraft:
             state = state.at[2 * control.slots + slot].set(accepted)
             reset = control.plan_start + control.RESET
             state = state.at[reset].set(jnp.where(slot != 0, 0, state[reset]))
-            return (vector, *pools, emitted[None], following_ids, state)
+            bank = (
+                (_bank_scores(args[-1], scores[0], plan_slots, rows),)
+                if sampled
+                else ()
+            )
+            return (vector, *pools, emitted[None], following_ids, state, *bank)
 
-        in_specs = (P(AXIS),) * (count + layers) + (P(), P(AXIS), P(), P(), P(), P())
+        in_specs = (
+            (P(AXIS),) * (count + layers)
+            + (P(), P(AXIS), P(), P(), P(), P())
+            + (P(AXIS),) * sampled
+        )
         out_specs = (
             (P(),)
             + (P(AXIS),) * layers
             + (P(), P(), P())
-            + (P(), P()) * self.config.causal
+            + ((P(AXIS) if sampled else P()),) * (2 * self.config.causal)
+            + (P(AXIS),) * sampled
         )
         self._ops[key] = register_op(
-            "pallas::k3_dspark_mla_draft_single",
+            f"pallas::k3_dspark_mla_draft_single{'_sampled' if sampled else ''}",
             self.mesh,
             body,
             in_specs,
             out_specs,
-            donate_argnums=tuple(range(count, count + layers)),
+            donate_argnums=tuple(range(count, count + layers))
+            + (count + layers + 6,) * sampled,
             export_key=repr(
                 (
                     "dspark_mla_single",
@@ -524,6 +616,7 @@ class MlaDsparkDraft:
                     self.owner_table,
                 )
                 + (("verify_packets",) if self.config.causal else ())
+                + (("sampled",) if sampled else ())
             ),
         )
         return self._ops[key]
@@ -544,11 +637,17 @@ class MlaDsparkDraft:
         ]
 
     def _build_batched(
-        self, control: Any, index: tuple[int, ...], verified: int, rows_per: int
+        self,
+        control: Any,
+        index: tuple[int, ...],
+        verified: int,
+        rows_per: int,
+        sampled: bool = False,
     ) -> Any:
         """The draft after a batched verify of ``verified`` requests for its
         requests ``index`` (``parts``)."""
         key = ("batched", control.key(), index, verified, rows_per)
+        key += ("sampled",) if sampled else ()
         if key in self._ops:
             return self._ops[key]
         names = self.names
@@ -564,6 +663,7 @@ class MlaDsparkDraft:
             rows=k,
             owner_table=self.owner_table,
             attention_dp=dp,
+            sampled=sampled,
         )
         body = _batched_fn(
             self.dspark,
@@ -575,19 +675,25 @@ class MlaDsparkDraft:
             index,
             verified,
             k,
+            sampled,
         )
         in_specs = (
-            (P(AXIS),) * (count + layers) + (P(),) * R + (P(), P(AXIS), P(), P(), P())
+            (P(AXIS),) * (count + layers)
+            + (P(),) * R
+            + (P(), P(AXIS), P(), P(), P())
+            + (P(AXIS),) * sampled
         )
-        out_specs = (P(),) * R + (P(AXIS),) * layers + (P(), P())
+        out_specs = (P(),) * R + (P(AXIS),) * layers + (P(), P()) + (P(AXIS),) * sampled
         part = "" if whole else f"_part{index[0]}of{verified}"
+        part += "_sampled" if sampled else ""
         self._ops[key] = register_op(
             f"pallas::k3_dspark_mla_draft_r{R}x{k}{part}",
             self.mesh,
             body,
             in_specs,
             out_specs,
-            donate_argnums=tuple(range(count, count + layers)),
+            donate_argnums=tuple(range(count, count + layers))
+            + (count + layers + R + 5,) * sampled,
             export_key=repr(
                 (
                     "dspark_mla_batched",
@@ -601,6 +707,7 @@ class MlaDsparkDraft:
                     dataclasses.astuple(self.config),
                     self.owner_table,
                 )
+                + (("sampled",) if sampled else ())
             ),
         )
         return self._ops[key]
@@ -610,8 +717,17 @@ class MlaDsparkDraft:
             if fresh is not old:
                 old.set_(fresh)
 
-    def step_single(self, state, aux, logits, ids, control_state, decisions, control):
-        op = self._build_single(control)
+    def draft_bank(self, control: Any) -> torch.Tensor:
+        """The sampled drafts' scores per control slot, for block verification."""
+        shape = (1, control.slots, self.dspark.ROWS - 1, self.config.vocab // TP_SIZE)
+        if self.bank is None or tuple(self.bank.shape) != shape:
+            self.bank = torch.zeros(shape, dtype=torch.float32).to("tpu")
+        return self.bank
+
+    def step_single(
+        self, state, aux, logits, ids, control_state, decisions, control, sampled=False
+    ):
+        op = self._build_single(control, sampled)
         out = _call_with_effort(
             op,
             *self._operands(),
@@ -622,10 +738,15 @@ class MlaDsparkDraft:
             ids,
             control_state,
             decisions,
+            *((self.draft_bank(control),) if sampled else ()),
         )
         layers = self.config.layers
         vector, pools = out[0], out[1 : 1 + layers]
         emitted, following, control_state, *packets = out[1 + layers :]
+        if sampled:
+            *packets, bank = packets
+            if bank is not self.bank:
+                self.bank.set_(bank)
         self._adopt(pools)
         return (
             _settled(MlaDraftState(vector)),
@@ -636,14 +757,23 @@ class MlaDsparkDraft:
         )
 
     def step_batched(
-        self, states, aux, logits, ids, control_state, decisions, control, rows_per
+        self,
+        states,
+        aux,
+        logits,
+        ids,
+        control_state,
+        decisions,
+        control,
+        rows_per,
+        sampled=False,
     ):
         verified, layers = len(states), self.config.layers
         new: list[Any] = [None] * verified
         emitted, order = [], []
         for index in self.parts(verified, self.attention_dp, rows_per):
             R = len(index)
-            op = self._build_batched(control, index, verified, rows_per)
+            op = self._build_batched(control, index, verified, rows_per, sampled)
             out = _call_with_effort(
                 op,
                 *self._operands(),
@@ -654,9 +784,12 @@ class MlaDsparkDraft:
                 ids,
                 control_state,
                 decisions,
+                *((self.draft_bank(control),) if sampled else ()),
             )
             vectors, pools = out[:R], out[R : R + layers]
-            part_emitted, control_state = out[R + layers :]
+            part_emitted, control_state = out[R + layers : R + layers + 2]
+            if sampled and out[-1] is not self.bank:
+                self.bank.set_(out[-1])
             self._adopt(pools)
             for j, vector in zip(index, vectors, strict=True):
                 new[j] = _settled(MlaDraftState(vector))
@@ -683,6 +816,7 @@ class MlaDsparkDraft:
         operands = self._operands()
         vector = torch.empty((1, 128), dtype=torch.int32)
         state = torch.empty(control.size, dtype=torch.int32)
+        bank = (1, control.slots, self.dspark.ROWS - 1, c.vocab // TP_SIZE)
 
         def tail(rows, ids_size, requests):
             return (
@@ -696,42 +830,50 @@ class MlaDsparkDraft:
             )
 
         calls = []
-        if spec_alone:
-            rows = self.dspark.ROWS
-            aux, logits, ids, state_, decisions = tail(
-                rows, 3 * rows + 1 + rows * control.pages, 1
-            )
-            calls.append(
-                CompileCall(
-                    self._build_single(control),
-                    (
-                        *operands,
-                        *self.pools,
-                        aux,
-                        logits,
-                        vector,
-                        ids,
-                        state_,
-                        decisions,
-                    ),
-                    _effort_options(),
-                    priority=2 * rows,
+        for sampled in (False, True)[: 1 + self.block_verification]:
+            scores = (torch.empty(bank, dtype=torch.float32),) if sampled else ()
+            if spec_alone:
+                rows = self.dspark.ROWS
+                aux, logits, ids, state_, decisions = tail(
+                    rows, 3 * rows + 1 + rows * control.pages, 1
                 )
-            )
-        for requests, spec_rows in spec_shapes:
-            rows = requests * spec_rows
-            for index in self.parts(requests, self.attention_dp, spec_rows):
                 calls.append(
                     CompileCall(
-                        self._build_batched(control, index, requests, spec_rows),
+                        self._build_single(control, sampled),
                         (
                             *operands,
                             *self.pools,
-                            *((vector,) * len(index)),
-                            *tail(rows, 4 * rows + requests * control.pages, requests),
+                            aux,
+                            logits,
+                            vector,
+                            ids,
+                            state_,
+                            decisions,
+                            *scores,
                         ),
                         _effort_options(),
                         priority=2 * rows,
                     )
                 )
+            for requests, spec_rows in spec_shapes:
+                rows = requests * spec_rows
+                for index in self.parts(requests, self.attention_dp, spec_rows):
+                    calls.append(
+                        CompileCall(
+                            self._build_batched(
+                                control, index, requests, spec_rows, sampled
+                            ),
+                            (
+                                *operands,
+                                *self.pools,
+                                *((vector,) * len(index)),
+                                *tail(
+                                    rows, 4 * rows + requests * control.pages, requests
+                                ),
+                                *scores,
+                            ),
+                            _effort_options(),
+                            priority=2 * rows,
+                        )
+                    )
         return calls

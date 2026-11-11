@@ -58,6 +58,7 @@ from vllm_torchtpu.megakernel.kimi_k3.config import active
 from . import mla_dcp
 from .decode_megakernel import PHASE_SCOPES, _dot, _phase_end, _phase_start
 from .dspark import (
+    DRAFT_NOISE_OFFSET,
     NEG,
     OUT_BONUS,
     OUT_COUNT,
@@ -74,6 +75,8 @@ from .dspark import (
     _f32,
     _rms_norm,
     _select_rows,
+    gumbel,
+    noise_key,
     pack,
     unpack,
 )
@@ -92,6 +95,7 @@ from .dspark_mla import (
 
 LM_CHUNK = 256
 LM_CHUNKS = 20  # 20 * 256 = 5120 vocabulary rows per rank
+NOISE_LANES = 1024
 ROW_PACKED = 7168 // 256  # 28 FP32 rows hold one BF16 [1, 7168] row
 Q_TILES = QKV_TILES - CONTEXT_TILES  # the q_a tiles; then kv_a's
 
@@ -136,7 +140,8 @@ def _rope(x_bf16, rot_bf16, cos32, sin32):
 
 
 def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: int, owner_table, plan: dict, dp: int = 1,
-               compact: bool = False, bf16_operands: bool = False, ids_offsets=None, epilogue=None):
+               compact: bool = False, bf16_operands: bool = False, ids_offsets=None, epilogue=None,
+               sampled: bool = False):
     R = requests
     T = R * rows
     L = c.layers
@@ -168,7 +173,7 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
     SEM_O2, SEM_DOWN2 = 17 + 5 * R, 18 + 5 * R  # streamed o / down: the second chunk slot
 
     position_at, table_at = ids_offsets if ids_offsets is not None else (0, 3 * R)
-    def body(scalars, aux_hbm, logits_hbm, previous_hbm, *refs, decisions=None):
+    def body(scalars, aux_hbm, logits_hbm, previous_hbm, *refs, decisions=None, noise=None, scores_out=None):
         refs = list(refs)
         weights = dict(zip(WEIGHT_NAMES, refs[: len(WEIGHT_NAMES)], strict=True))
         refs = refs[len(WEIGHT_NAMES):]
@@ -220,6 +225,11 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
         else:
             forced_count = jnp.stack([scalars[R + j] for j in range(R)])
             forced_anchor = jnp.stack([scalars[2 * R + j] for j in range(R)])
+        if sampled:
+            assert noise is not None
+            assert vocab % NOISE_LANES == 0
+            temperature = jax.lax.bitcast_convert_type(jnp.stack([noise[j] for j in range(R)]), jnp.float32)[:, None]
+            seeds = jnp.stack([noise[R + j] for j in range(R)])  # [R]
 
         # ---------------- DMA and collective helpers ----------------
         def copy(src, dst, sem):
@@ -714,8 +724,29 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
                     item.wait()
                 bias = _dot(w1_rows_for(previous, slot % 2), w2t_ref[...])  # [R, 5120]
                 scores = jnp.concatenate([logits_vmem[j * rows + slot:j * rows + slot + 1, :] for j in range(R)], axis=0) + bias
-                best_value = jnp.max(scores, axis=1, keepdims=True)
-                best_id = jnp.min(jnp.where(scores == best_value, vocab_lane, vocab), axis=1, keepdims=True)
+                if sampled:
+                    for j in range(R):
+                        logits_vmem[j * rows + slot:j * rows + slot + 1, :] = scores[j:j + 1]
+                    key = noise_key(seeds, anchor_position + slot + DRAFT_NOISE_OFFSET)[:, None]
+                    divisor = jnp.where(temperature > 0, temperature, 1.0)
+
+                    # A rolled loop: unrolled, the lane hashes stay live across slots and spill.
+                    def noised_max(chunk, best, *, slot=slot, key=key, divisor=divisor):
+                        lo = pl.multiple_of(chunk * NOISE_LANES, NOISE_LANES)
+                        lanes = jax.lax.broadcasted_iota(jnp.int32, (1, NOISE_LANES), 1) + lo
+                        part = jnp.concatenate(
+                            [logits_vmem[pl.ds(j * rows + slot, 1), pl.ds(lo, NOISE_LANES)] for j in range(R)], axis=0)
+                        part = jnp.where(temperature > 0, part / divisor + gumbel(key, lanes + rank * vocab), part)
+                        value = jnp.max(part, axis=1, keepdims=True)
+                        index = jnp.min(jnp.where(part == value, lanes, vocab), axis=1, keepdims=True)
+                        return jnp.maximum(value, best[0]), jnp.where(value > best[0], index, best[1])
+
+                    best_value, best_id = jax.lax.fori_loop(
+                        0, vocab // NOISE_LANES, noised_max,
+                        (jnp.full((R, 1), -jnp.inf, jnp.float32), jnp.zeros((R, 1), jnp.int32)))
+                else:
+                    best_value = jnp.max(scores, axis=1, keepdims=True)
+                    best_id = jnp.min(jnp.where(scores == best_value, vocab_lane, vocab), axis=1, keepdims=True)
                 row = jnp.where(token_lane == 0, jax.lax.bitcast_convert_type(best_value, jnp.int32),
                                 jnp.where(token_lane == 1, best_id + rank * vocab, 0))
                 gathered = tiny_exchange(row, slot % 2)
@@ -731,6 +762,10 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
             out = tpu.make_async_copy(tokens_v, tokens_out, small_sems.at[0])
             out.start()
             out.wait()
+            if sampled:
+                out = tpu.make_async_copy(logits_vmem, scores_out, small_sems.at[0])
+                out.start()
+                out.wait()
             latents_copy.wait()
 
         def markov(w2t_ref, w2t_copy):
@@ -754,18 +789,30 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
             _phase_end(scope)
             markov(w2t_buf, w2t_copy)
 
+    k = 3 + len(WEIGHT_NAMES) + L + 2  # the operands, then the tokens and latents outputs
+
+    def sampled_body(scalars, noise, *refs, decisions=None):
+        return body(scalars, *refs[:k], *refs[k + 1:], decisions=decisions, noise=noise, scores_out=refs[k])
+
     if ids_offsets is None:
-        return body
+        return sampled_body if sampled else body
 
     def ids_body(scalars, decisions, *refs):
         if epilogue is None:
+            if sampled:
+                return sampled_body(scalars, *refs, decisions=decisions)
             return body(scalars, *refs, decisions=decisions)
         state_in, refs = refs[0], refs[1:]
+        noise = scores_out = None
+        if sampled:
+            noise, refs = refs[0], refs[1:]
         slots_count, reset, ids_size, state_size = epilogue
-        k = 3 + len(WEIGHT_NAMES) + L + 2
         emitted_out, following_out, state_out = refs[k:k + 3]
         vector_smem, epilogue_sems = refs[-2:]
-        body(scalars, *refs[:k], *refs[k + 3:-2], decisions=decisions)
+        tail = refs[k + 3:-2]
+        if sampled:
+            scores_out, tail = tail[0], tail[1:]
+        body(scalars, *refs[:k], *tail, decisions=decisions, noise=noise, scores_out=scores_out)
         read = tpu.make_async_copy(refs[k - 2], vector_smem, epilogue_sems.at[0])
         read.start()
         read.wait()
@@ -800,7 +847,8 @@ def _make_body(c: MlaDraftConfig, block: int, requests: int, rows: int, pages: i
 
 
 def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: int | None = None,
-                      rows: int = ROWS, owner_table=None, attention_dp: int = 1, compact: bool | None = None):
+                      rows: int = ROWS, owner_table=None, attention_dp: int = 1, compact: bool | None = None,
+                      sampled: bool = False):
     """The per-shard fused draft (call inside a TP32 ``shard_map``):
     ``(weights, pools, aux, logits, previous, positions0, forced_counts,
     forced_anchors, tables)`` -> ``(vectors [R, 128] int32, latents [layers,
@@ -818,7 +866,9 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
     ``[aux layers, T, hidden]`` and ``logits`` ``[R, rows, vocab / 32]`` the
     verify's (``T = rows * R``; four or eight rows per request); ``previous``
     ``[R, 128]`` the last vectors; ``positions0`` ``[R]`` each verify's first position;
-    ``forced_*`` ``[R]`` (``>= 0``: given); ``tables`` ``[R, pages]``."""
+    ``forced_*`` ``[R]`` (``>= 0``: given); ``tables`` ``[R, pages]``.
+    ``sampled``: ``noise`` ``[2R]`` (temperature bits, then seeds) gives
+    Gumbel-max drafts, and the call also returns their scores ``[T, vocab / 32]``."""
     block = c.block if block is None else block
     if rows not in (4, ROWS):
         raise ValueError("the fused MLA draft takes 4 or 8 rows per request")
@@ -840,7 +890,7 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
     streamed = streamed_weights(c, T)
 
     def call(weights, pools, aux, logits, previous, position=None, forced_count=None, forced_anchor=None, tables=None, *,
-             ids=None, decisions=None, ids_offsets=None, state=None, epilogue=None):
+             ids=None, decisions=None, ids_offsets=None, state=None, epilogue=None, noise=None):
         """``ids`` and ``decisions`` (one request): the step's ids vector and its ``[1, 2]`` decisions as the scalar
         operands, the position at ``ids[ids_offsets[0]]`` and the table from ``ids[ids_offsets[1]]``."""
         pools = tuple(pools)
@@ -867,6 +917,9 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
             scalar_operands = (
                 jnp.concatenate((position, forced_count, forced_anchor, tables.reshape(-1))).astype(jnp.int32),
             )
+        if sampled:
+            assert noise is not None
+            scalar_operands += (noise.astype(jnp.int32),)
         small_shapes = {"aux": aux, "previous": previous, **weights}
         # FP8 caches: FP8 query packets (the operand the receiver would
         # quantize to anyway), half the gather's bytes.
@@ -928,7 +981,7 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
             assert epilogue is not None
             epilogue_shape = (*epilogue, ids.shape[0], state.shape[0])
         body = _make_body(c, block, R, rows, pages, owner_table, plan, dp, compact, bf16_operands,
-                          ids_offsets if ids is not None else None, epilogue_shape)
+                          ids_offsets if ids is not None else None, epilogue_shape, sampled)
         extra_shapes, extra_specs = (), ()
         if ids is not None and state is not None:
             extra_shapes = (jax.ShapeDtypeStruct((1, rows), jnp.int32), jax.ShapeDtypeStruct(ids.shape, jnp.int32),
@@ -944,10 +997,12 @@ def fused_draft_local(c: MlaDraftConfig, *, requests: int, pages: int, block: in
                 jax.ShapeDtypeStruct((R, 128), jnp.int32),
                 jax.ShapeDtypeStruct((c.layers, T, LANES), jnp.bfloat16),
                 *extra_shapes,
+                *((jax.ShapeDtypeStruct((T, c.vocab // RANKS), jnp.float32),) if sampled else ()),
             ),
             grid_spec=tpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=len(scalar_operands), in_specs=in_specs,
-                out_specs=[pl.BlockSpec(memory_space=tpu.HBM), pl.BlockSpec(memory_space=tpu.HBM), *extra_specs],
+                out_specs=[pl.BlockSpec(memory_space=tpu.HBM), pl.BlockSpec(memory_space=tpu.HBM), *extra_specs,
+                           *((pl.BlockSpec(memory_space=tpu.HBM),) if sampled else ())],
                 scratch_shapes=scratch,
             ),
             compiler_params=tpu.CompilerParams(collective_id=26, vmem_limit_bytes=64 * 1024**2),

@@ -84,8 +84,8 @@ def logical() -> int:
 
 def fixed_prompt(count: int, checkpoint: str):
     """``(tokens, tokenizer)``: the first ``count`` tokens of a fixed text, the
-    model repository's own Python sources (``checkpoint``: the Kimi-K3
-    checkpoint directory)."""
+    model repository's own Python sources repeated as often as ``count`` needs
+    (``checkpoint``: the Kimi-K3 checkpoint directory)."""
     from vllm_torchtpu.megakernel.kimi_k3.program import kernel_modules
 
     (load,) = kernel_modules("load")
@@ -93,7 +93,8 @@ def fixed_prompt(count: int, checkpoint: str):
     text = "".join(
         Path(path).read_text() for path in sorted(glob.glob(f"{checkpoint}/*.py"))
     )
-    return tokenizer.encode(text, disallowed_special=())[:count], tokenizer
+    tokens = tokenizer.encode(text, disallowed_special=())
+    return (tokens * -(-count // len(tokens)))[:count], tokenizer
 
 
 def synthetic_index_keys(
@@ -290,6 +291,7 @@ def engine_config(
     num_speculative_tokens: int = 0,
     num_speculative_tokens_per_batch_size: tuple[tuple[int, int, int], ...]
     | None = None,
+    block_verification: bool = False,
 ):
     """The serving configuration's megakernel view, for the TP32 / DCP32
     deployment (DCP over each group under the installed kernel config's
@@ -313,6 +315,7 @@ def engine_config(
         dsa=None if DSA is None else DSA[0],
         synthetic_indexer=None if DSA is None else DSA[1],
         presharded_indexer=DSA is not None and DSA[1] is None,
+        block_verification=block_verification,
     )
 
 
@@ -338,6 +341,7 @@ def decoder(
         max_num_batched_tokens=512,
         num_speculative_tokens=7 if schedule else 0,
         num_speculative_tokens_per_batch_size=schedule,
+        block_verification=getattr(draft, "block_verification", False),
     )
     decoder = KimiDecoder(config, ops, draft if schedule else None, tp_rank=ops.rank)
     decoder.bind_kv_caches(pools.caches, pools.groups)

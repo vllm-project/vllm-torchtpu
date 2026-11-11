@@ -76,6 +76,8 @@ class MegakernelEngineConfig:
     synthetic_indexer: tuple[str, int] | None = None
     # Whether the pre-shard carries Kimi-K3.1's indexer weights.
     presharded_indexer: bool = False
+    # Probabilistic drafts with vLLM's block verification.
+    block_verification: bool = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config: Any) -> MegakernelEngineConfig:
@@ -123,7 +125,22 @@ class MegakernelEngineConfig:
             dsa=_dsa_config(vllm_config),
             synthetic_indexer=backend.synthetic_indexer(vllm_config),
             presharded_indexer=_presharded_indexer(vllm_config),
+            block_verification=_block_verification(spec),
         )
+
+
+def _block_verification(spec: Any) -> bool:
+    """Whether ``spec`` asks for probabilistic drafts with block verification."""
+    if spec is None:
+        return False
+    block = spec.rejection_sample_method == "block"
+    if block != (spec.draft_sample_method == "probabilistic"):
+        raise NotImplementedError(
+            "the megakernel needs draft_sample_method='probabilistic' and "
+            "rejection_sample_method='block' together (got "
+            f"{spec.draft_sample_method!r} and {spec.rejection_sample_method!r})"
+        )
+    return block
 
 
 def _dsa_config(vllm_config: Any) -> Any:

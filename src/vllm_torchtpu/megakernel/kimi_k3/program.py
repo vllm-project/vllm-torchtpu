@@ -375,8 +375,12 @@ def build_decoder(
     draft = None
     if draft_checkpoint is not None and dense is not None and any(dense):
         from vllm_torchtpu.megakernel.kimi_k3.draft import draft_class
+        from vllm_torchtpu.megakernel.kimi_k3.draft_mla import MlaDsparkDraft
 
-        draft = draft_class(draft_checkpoint)(
+        kind = draft_class(draft_checkpoint)
+        if config.block_verification and kind is not MlaDsparkDraft:
+            raise NotImplementedError("block verification needs the MLA DSpark draft")
+        draft = kind(
             max_position=config.max_model_len + 16,
             checkpoint=str(draft_checkpoint),
             presharded=Path(presharded),
@@ -384,6 +388,7 @@ def build_decoder(
             synthetic_rates_by_width=dict(config.synthetic_acceptance_rates_by_width)
             if config.synthetic_acceptance_rates_by_width is not None
             else None,
+            **({"block_verification": True} if config.block_verification else {}),
         )
     # Speculative post-states are temporary; acceptance commits one state
     # into each regular request slot (decode_ops.Control).

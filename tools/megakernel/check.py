@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Numerics checks of the K3 programs (``check spec`` / ``check handoff`` /
-``check packing`` / ``check greedy`` / ``check resume`` / ``check masked`` /
-``check dsa-keys`` / ``check dsa-encode`` / ``check dsa-scores`` /
-``check arena-order`` / ``check dsa-select``).
+``check block`` / ``check packing`` / ``check greedy`` / ``check resume`` /
+``check masked`` / ``check dsa-keys`` / ``check dsa-encode`` /
+``check dsa-scores`` / ``check arena-order`` / ``check dsa-select``).
 
 **spec** drives the decoder (``KimiDecoder``) as the runner does, over stand-in
 unified pools, and checks greedy DSpark against plain greedy decode (the streams
@@ -31,6 +31,15 @@ each request from the prefill's first token, against a decode-only replay: the
 first tokens must match (later ones may part at a near-tie). With ``--dspark``
 each imported draft ring must hold the prompt's last positions, and decoding
 from it is compared with a cold ring in tokens per step.
+
+**block** (the MLA DSpark draft) decodes with sampled drafts and block
+verification at each speculative batch size, with seven and with three drafts.
+Each batch runs five times: all greedy; mixed (temperature 1, temperature 1
+with top-p 0.95 and top-k 50, temperature 0.7, greedy); mixed again; mixed with
+some requests reseeded; mixed in reverse order. The second run must repeat the
+first, only reseeded requests may change, greedy requests must give the
+all-greedy tokens (also in reverse order), every output row must be valid and
+each kind of request must accept drafts.
 
 **packing** prefills sixteen prompts of mixed lengths, four continuing cached
 prefixes, into separate pool blocks three times: each alone, packed at most
@@ -147,6 +156,14 @@ def add_arguments(parser) -> None:
         help="the DSpark speculator checkpoint: hand the draft ring over too",
     )
     handoff.add_argument("--speculate-steps", type=int, default=64)
+    block = sub.add_parser(
+        "block", help="sampled drafts and block verification at every decode batch"
+    )
+    block.add_argument("--prompt-tokens", type=int, default=128)
+    block.add_argument("--steps", type=int, default=16)
+    block.add_argument(
+        "--dspark", required=True, help="the MLA DSpark speculator checkpoint"
+    )
     packing = sub.add_parser(
         "packing", help="prompts packed into one prefill window against each alone"
     )
@@ -279,7 +296,18 @@ def add_arguments(parser) -> None:
     sub.add_parser(
         "arena-order", help="the prefill arena's token order within each page"
     )
-    for check in (spec, handoff, packing, greedy, resume, masked, keys, scores, select):
+    for check in (
+        spec,
+        handoff,
+        block,
+        packing,
+        greedy,
+        resume,
+        masked,
+        keys,
+        scores,
+        select,
+    ):
         check.add_argument(
             "--model",
             required=True,
@@ -291,6 +319,7 @@ def run(args, records: harness.Records) -> None:
     {
         "spec": run_spec,
         "handoff": run_handoff,
+        "block": run_block,
         "packing": run_packing,
         "greedy": run_greedy,
         "resume": run_resume,
@@ -2756,6 +2785,202 @@ def _handoff_rings(
             tokens_per_step_cold=rates["cold"],
         )
     return ok
+
+
+# ``check block``'s requests by request index mod 4: (temperature, top_p, top_k).
+_BLOCK_KINDS = (
+    ("temperature 1", (1.0, 1.0, 0)),
+    ("temperature 1, top-p 0.95, top-k 50", (1.0, 0.95, 50)),
+    ("temperature 0.7", (0.7, 1.0, 0)),
+    ("greedy", (0.0, 1.0, 0)),
+)
+
+
+def run_block(args, records: harness.Records) -> None:
+    import torch
+
+    from vllm_torchtpu.megakernel import program as mk
+    from vllm_torchtpu.megakernel.kimi_k3 import config
+    from vllm_torchtpu.megakernel.kimi_k3 import program as k3_program
+    from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
+        Control,
+        DecodeOps,
+        decode_batch_sizes,
+    )
+    from vllm_torchtpu.megakernel.kimi_k3.draft import draft_class
+    from vllm_torchtpu.megakernel.kimi_k3.draft_mla import MlaDsparkDraft
+
+    if draft_class(args.dspark) is not MlaDsparkDraft:
+        harness.fail("block verification needs the MLA DSpark draft")
+    dp = config.active().attention_dp
+    most = 32 if dp > 1 else 16
+    count, steps = args.prompt_tokens, args.steps
+    ids, _ = k3.fixed_prompt(count + 97 * most, args.model)
+    prompts = [np.asarray(ids[97 * n : 97 * n + count], np.int32) for n in range(most)]
+    pages = -(-(count + 8 * (steps + 1) + 64) // k3.logical()) + 1
+    ops = DecodeOps(
+        args.presharded,
+        num_slots=Control.total_slots(2 * most + 1),
+        batch_sizes=decode_batch_sizes(most),
+        **k3.decode_ops_options(),
+    )
+    pools = k3.Pools(most * pages + 1, pages, 1)
+    draft = MlaDsparkDraft(
+        max_position=pages * k3.logical() + 16,
+        checkpoint=args.dspark,
+        presharded=args.presharded,
+        block_verification=True,
+    )
+    # The i-th request admitted to a batch takes table i (and under attention
+    # DP its group, i % 2).
+    tables = [
+        pools.scheduled(
+            np.arange(1 + i * pages, 1 + (i + 1) * pages, dtype=np.int32), i
+        )
+        for i in range(most)
+    ]
+    cases = {
+        7: (((1, 8, 7), (9, most, 0)), (1, 2, 3, 4, 8)),
+        3: (((1, most, 3),), (1, 2, 3, 4, 8, 12, 16, *((24, 32) if dp > 1 else ()))),
+    }
+    harness.log(
+        f"attention DP{dp} x DCP{config.active().dcp_group}: {count}-token prompts, "
+        f"{steps} steps after each"
+    )
+
+    def run(decoder, b, tag, order, reseeded=frozenset(), greedy=False):
+        """Tokens and tokens per step by request, and whether all rows are valid."""
+        k = decoder.spec_tokens[b] + 1
+        rows = [
+            (
+                f"{tag}-{b}-{n}",
+                n,
+                (
+                    *_BLOCK_KINDS[3 if greedy else n % 4][1],
+                    1000 + n + 7919 * (n in reseeded),
+                ),
+            )
+            for n in order
+        ]
+        first = [
+            k3.request(name, prompts[n], tables[i], spec)
+            for i, (name, n, spec) in enumerate(rows)
+        ]
+        following = [
+            k3.request(name, np.zeros(k), tables[i], spec)
+            for i, (name, _, spec) in enumerate(rows)
+        ]
+        outs = [decoder.step(mk.StepInput(first)).tokens[:b]]
+        for _ in range(steps):
+            outs.append(decoder.step(mk.StepInput(following)).tokens[:b])
+        decoder.forget([name for name, _, _ in rows])
+        stacked = torch.stack(outs).cpu().numpy()  # [steps + 1, b, 8]
+        given = stacked >= 0
+        valid = bool(
+            given[:, :, 0].all()
+            and (given[:, :, 1:] <= given[:, :, :-1]).all()
+            and (stacked < k3_program.VOCAB).all()
+        )
+        streams = {
+            n: [int(t) for t in stacked[:, i].reshape(-1) if t >= 0]
+            for i, n in enumerate(order)
+        }
+        rates = {
+            n: float((stacked[1:, i] >= 0).sum(axis=1).mean())
+            for i, n in enumerate(order)
+        }
+        return streams, rates, valid
+
+    # Every decoder binds the pools before any builds the step ops.
+    decoders = {
+        drafts: k3.decoder(
+            ops,
+            pools,
+            max_num_seqs=most,
+            max_model_len=pages * k3.logical(),
+            draft=draft,
+            schedule=schedule,
+        )
+        for drafts, (schedule, _) in cases.items()
+    }
+    harness.sync()
+    failures = []
+    for drafts, (_, sizes) in cases.items():
+        decoder = decoders[drafts]
+        started = time.perf_counter()
+        decoder.warmup()
+        harness.log(f"{drafts} drafts: warm in {time.perf_counter() - started:.0f} s")
+        for b in sizes:
+            k = decoder.spec_tokens[b] + 1
+            forward = list(range(b))
+            reseeded = frozenset(n for n in forward if n % 2 or b == 1)
+            # An all-greedy batch runs the base (greedy verify) programs.
+            greedy, greedy_rates, *valid = run(
+                decoder, b, f"greedy{drafts}", forward, greedy=True
+            )
+            mixed, rates, *ok = run(decoder, b, f"mixed{drafts}", forward)
+            valid += ok
+            again, _, *ok = run(decoder, b, f"again{drafts}", forward)
+            valid += ok
+            other, _, *ok = run(decoder, b, f"reseeded{drafts}", forward, reseeded)
+            valid += ok
+            backward, _, *ok = run(decoder, b, f"reversed{drafts}", forward[::-1])
+            valid += ok
+            greedy_requests = [n for n in forward if n % 4 == 3]
+            # Each gate: a run and the requests whose tokens must equal mixed's.
+            equal = {
+                "repeats": (again, forward),
+                "others_unchanged": (
+                    other,
+                    [n for n in forward if n not in reseeded or n % 4 == 3],
+                ),
+                "greedy_rows": (greedy, greedy_requests),
+            }
+            gates = {
+                gate: all(got[n] == mixed[n] for n in names)
+                for gate, (got, names) in equal.items()
+            }
+            gates["reverse_order"] = all(
+                _agree(backward[n], mixed[n]) == min(len(backward[n]), len(mixed[n]))
+                for n in greedy_requests
+            )
+            gates["reseeded_differs"] = any(
+                other[n] != mixed[n] for n in reseeded if n % 4 != 3
+            )
+            gates["valid_rows"] = all(valid)
+            per_step = {"all greedy": float(np.mean(list(greedy_rates.values())))}
+            for kind, (name, _) in enumerate(_BLOCK_KINDS):
+                values = [rates[n] for n in forward if n % 4 == kind]
+                if values:
+                    per_step[f"mixed {name}"] = float(np.mean(values))
+            gates["accepts_drafts"] = all(value > 1 for value in per_step.values())
+            label = f"{drafts} drafts at B{b} ({b}x{k})"
+            failures += [f"{label} {gate}" for gate, ok in gates.items() if not ok]
+            harness.log(
+                f"{label}: in reverse order, tokens agreeing with mixed: "
+                + ", ".join(
+                    f"request {n} {_agree(backward[n], mixed[n])} of "
+                    f"{len(backward[n])} / {len(mixed[n])}"
+                    for n in forward
+                )
+            )
+            harness.log(
+                f"{label}: "
+                + ", ".join(f"{gate} {ok}" for gate, ok in gates.items())
+                + "; tokens per request step: "
+                + "; ".join(f"{name} {value:.2f}" for name, value in per_step.items())
+            )
+            records.add(
+                case="block",
+                attention_dp=dp,
+                drafts=drafts,
+                batch=b,
+                verify_rows=k,
+                **gates,
+                tokens_per_step=per_step,
+            )
+    if failures:
+        harness.fail("block check: " + "; ".join(failures))
 
 
 # Pages per ``check packing`` prompt when the window has two pages a sequence

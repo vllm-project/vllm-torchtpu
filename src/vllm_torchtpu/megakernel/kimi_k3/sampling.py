@@ -46,16 +46,20 @@ def _nucleus_accept():
 
 
 def _flat_gather32(packet: jax.Array) -> jax.Array:
-    """``[TP_SIZE, n]`` all-gather of an FP32 ``[n]`` packet (n <= 128): an
-    entry barrier, then this rank's ``[8, 128]`` tile to every peer of the
-    32."""
+    """``[TP_SIZE, n]`` all-gather of an FP32 ``[n]`` packet: an entry
+    barrier, then this rank's ``[8 * ceil(n / 1024), 128]`` tile to every
+    peer of the 32."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
     from vllm_torchtpu.megakernel.common import collectives32
 
     (n,) = packet.shape
-    tile = jnp.zeros((8, 128), jnp.float32).at[0, :n].set(packet)
+    sublanes = 8 * pl.cdiv(n, 8 * 128)
+    if n <= 128:
+        tile = jnp.zeros((8, 128), jnp.float32).at[0, :n].set(packet)
+    else:
+        tile = jnp.pad(packet, (0, sublanes * 128 - n)).reshape(sublanes, 128)
 
     def body(tile_ref, out_ref, sends, recvs):
         rank = jax.lax.axis_index(AXIS)
@@ -79,7 +83,7 @@ def _flat_gather32(packet: jax.Array) -> jax.Array:
 
     gathered = pl.pallas_call(
         body,
-        out_shape=jax.ShapeDtypeStruct((TP_SIZE, 8, 128), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct((TP_SIZE, sublanes, 128), jnp.float32),
         in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
         scratch_shapes=(
@@ -89,7 +93,9 @@ def _flat_gather32(packet: jax.Array) -> jax.Array:
         compiler_params=pltpu.CompilerParams(collective_id=27),
         name="greedy_flat_gather",
     )(tile)
-    return gathered[:, 0, :n]
+    if n <= 128:
+        return gathered[:, 0, :n]
+    return gathered.reshape(TP_SIZE, sublanes * 128)[:, :n]
 
 
 def greedy(local_logits: jax.Array, flat_gather: bool = False) -> jax.Array:
@@ -371,6 +377,327 @@ def accept_batched(
         top_p,
         draws,
     )
+
+
+def _umulhi(a, b):
+    """High 32 bits of the uint32 products ``a * b``."""
+    a_lo, a_hi = a & 0xFFFF, a >> 16
+    b_lo, b_hi = b & 0xFFFF, b >> 16
+    low, middle_a, middle_b = a_lo * b_lo, a_hi * b_lo, a_lo * b_hi
+    carry = (low >> 16) + (middle_a & 0xFFFF) + (middle_b & 0xFFFF)
+    return a_hi * b_hi + (middle_a >> 16) + (middle_b >> 16) + (carry >> 16)
+
+
+def philox_uniform(seed: jax.Array, offset: jax.Array) -> jax.Array:
+    """Upstream vLLM's ``tl_rand32(seed, offset, includes_zero=False)``."""
+    k0 = jnp.asarray(seed).astype(jnp.uint32)
+    c0 = jnp.asarray(offset).astype(jnp.uint32)
+    c0, k0 = jnp.broadcast_arrays(c0, k0)
+    c1 = c2 = c3 = k1 = jnp.zeros_like(c0)
+    round_a, round_b = jnp.uint32(0xD2511F53), jnp.uint32(0xCD9E8D57)
+    for _ in range(10):
+        old_c0, old_c2 = c0, c2
+        c0 = _umulhi(round_b, old_c2) ^ c1 ^ k0
+        c2 = _umulhi(round_a, old_c0) ^ c3 ^ k1
+        c1, c3 = round_b * old_c2, round_a * old_c0
+        k0, k1 = k0 + jnp.uint32(0x9E3779B9), k1 + jnp.uint32(0xBB67AE85)
+    bits = jax.lax.bitcast_convert_type(c0, jnp.int32)
+    bits = jnp.where(bits < 0, -bits - 1, bits)
+    smallest = 4.6566127342e-10
+    return jnp.maximum(bits.astype(jnp.float32) * smallest, smallest)
+
+
+def _gathered_lse(maxima, sums):
+    best = jnp.max(maxima, axis=0)
+    return best + jnp.log(jnp.sum(jnp.exp(maxima - best[None]) * sums, axis=0))
+
+
+def _order_keys(values):
+    """UINT32 keys that order like the FP32 ``values`` (-0.0 as 0.0)."""
+    bits = jax.lax.bitcast_convert_type(jnp.where(values == 0, 0.0, values), jnp.int32)
+    bits = jnp.where(bits < 0, ~bits, bits | jnp.int32(-(2**31)))
+    return jax.lax.bitcast_convert_type(bits, jnp.uint32)
+
+
+def _first_key_below(keys, weights, limit, all_ranks=False):
+    """Each row's smallest key ``t`` with ``sum(weights[keys > t]) < limit``,
+    summed over every rank's keys when ``all_ranks``."""
+    key = jnp.zeros(keys.shape[:1], jnp.uint32)
+    steps = jnp.arange(1, 16, dtype=jnp.uint32)
+    for shift in range(28, -1, -4):
+        thresholds = key[:, None] + (steps << shift)[None] - jnp.uint32(1)
+        above = keys[:, None, :] > thresholds[:, :, None]
+        mass = jnp.sum(jnp.where(above, weights[:, None, :], 0.0), axis=2)
+        if all_ranks:
+            mass = _gather(mass.reshape(-1)).sum(0).reshape(mass.shape)
+        digit = jnp.sum(mass >= limit[:, None], axis=1).astype(jnp.uint32)
+        key = key + (digit << shift)
+    return key
+
+
+def _exact_floor(scaled, top_p, top_k):
+    """Each row's smallest logit in vLLM's top-k then top-p set, from all logits."""
+    rows = scaled.shape[0]
+    keys = _order_keys(scaled)
+    cut = top_k > 0
+    kth = jax.lax.cond(
+        jnp.any(cut),
+        lambda: _first_key_below(
+            keys,
+            jnp.ones_like(scaled),
+            jnp.clip(top_k, 1, scaled.shape[1] * TP_SIZE).astype(jnp.float32),
+            all_ranks=True,
+        ),
+        lambda: jnp.zeros_like(keys[:, 0]),
+    )
+    values = jnp.where(cut[:, None] & (keys < kth[:, None]), -jnp.inf, scaled)
+    local_max = jnp.max(values, axis=1)
+    shift = jnp.where(local_max > -jnp.inf, local_max, 0.0)
+    sums = jnp.sum(jnp.exp(values - shift[:, None]), axis=1)
+    gathered = _gather(jnp.concatenate((local_max, sums)))
+    lse = _gathered_lse(gathered[:, :rows], gathered[:, rows:])
+    floor = _first_key_below(
+        keys, jnp.exp(values - lse[:, None]), top_p, all_ranks=True
+    )
+    floor = jnp.where(top_p < 1.0, floor, jnp.uint32(0))
+    keep = (keys >= floor[:, None]) & (values > -jnp.inf)
+    return jnp.min(_gather(jnp.min(jnp.where(keep, values, jnp.inf), axis=1)), axis=0)
+
+
+def _target_floor(scaled, sampled, top_p, top_k):
+    """Each row's smallest logit in vLLM's top-k then top-p set, else -inf."""
+    limited = sampled & ((top_p < 1.0) | (top_k > 0))
+
+    def restrict(scaled):
+        rows = scaled.shape[0]
+        local_max = jnp.max(scaled, axis=1)
+        local_lse = jnp.log(jnp.sum(jnp.exp(scaled - local_max[:, None]), axis=1))
+        keys = _order_keys(scaled)
+        cut = _first_key_below(
+            keys, jnp.ones_like(scaled), jnp.full((rows,), CANDIDATES, jnp.float32)
+        )
+        above = keys > cut[:, None]
+        slot = jnp.where(above, jnp.cumsum(above, axis=1, dtype=jnp.int32) - 1, -1)
+        slots = jnp.arange(CANDIDATES, dtype=jnp.int32)
+        picked = jnp.max(
+            jnp.where(
+                slot[:, None, :] == slots[None, :, None], scaled[:, None, :], -jnp.inf
+            ),
+            axis=2,
+        )
+        bits = jax.lax.bitcast_convert_type(cut, jnp.int32)
+        bits = jnp.where(bits < 0, bits & jnp.int32(2**31 - 1), ~bits)
+        kth = jax.lax.bitcast_convert_type(bits, jnp.float32)
+        count = jnp.sum(above, axis=1)
+        values = jnp.where(slots[None] < count[:, None], picked, kth[:, None])
+        gathered = _gather(jnp.concatenate((local_max, local_lse, values.reshape(-1))))
+        maxima, lses = gathered[:, :rows], gathered[:, rows : 2 * rows]
+        best = jnp.max(maxima, axis=0)
+        lse = best + jnp.log(jnp.sum(jnp.exp(maxima - best[None] + lses), axis=0))
+        values = gathered[:, 2 * rows :].reshape(TP_SIZE, rows, CANDIDATES)
+        sent_min = jnp.min(values, axis=2).T
+        values = jnp.transpose(values, (1, 0, 2)).reshape(rows, TP_SIZE * CANDIDATES)
+        keys = _order_keys(values)
+        cut = top_k > 0
+        # Keep ties at the k-th largest value, matching vLLM's sampler.
+        kth = jax.lax.cond(
+            jnp.any(cut),
+            lambda: _first_key_below(
+                keys,
+                jnp.ones_like(values),
+                jnp.clip(top_k, 1, values.shape[1]).astype(jnp.float32),
+            ),
+            lambda: jnp.zeros_like(keys[:, 0]),
+        )
+        values = jnp.where(cut[:, None] & (keys < kth[:, None]), -jnp.inf, values)
+        lse = jnp.where(cut, jax.nn.logsumexp(values, axis=1), lse)
+        floor = _first_key_below(keys, jnp.exp(values - lse[:, None]), top_p)
+        floor = jnp.where(top_p < 1.0, floor, jnp.uint32(0))
+        keep = (keys >= floor[:, None]) & (values > -jnp.inf)
+        threshold = jnp.min(jnp.where(keep, values, jnp.inf), axis=1)
+        # Each rank sent its largest values, so a rank whose smallest one is below
+        # the k-th value (or the floor) sent every token of the row's set.
+        kept_min = jnp.min(jnp.where(values > -jnp.inf, values, jnp.inf), axis=1)
+        bound = jnp.where(cut, kept_min, threshold)
+        exact = ~limited | jnp.all(sent_min < bound[:, None], axis=1)
+        threshold = jax.lax.cond(
+            jnp.all(exact),
+            lambda: threshold,
+            lambda: jnp.where(exact, threshold, _exact_floor(scaled, top_p, top_k)),
+        )
+        return jnp.where(limited, threshold, -jnp.inf)
+
+    return jax.lax.cond(
+        jnp.any(limited),
+        restrict,
+        lambda s: jnp.full(s.shape[:1], -jnp.inf, jnp.float32),
+        scaled,
+    )
+
+
+def _gather(packet):
+    """``[TP_SIZE, n]`` all-gather of an FP32 ``[n]`` packet."""
+    if TP_SIZE == 32:
+        return _flat_gather32(packet)
+    return jax.lax.all_gather(packet, AXIS, axis=0)
+
+
+def block_verify(
+    local_logits,
+    draft_scores,
+    tokens,
+    positions,
+    modes,
+    parameters,
+    *,
+    synthetic_rates=None,
+):
+    """Upstream vLLM's block verification of probabilistic drafts.
+
+    As ``rejection_sample_method="block"`` in
+    ``vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py``; greedy
+    rows take the target argmax.
+
+    Args:
+        local_logits: ``[requests * rows, V / 32]`` target logits.
+        draft_scores: ``[requests, rows - 1, V / 32]`` draft logits.
+        tokens: ``[requests, rows]`` the anchor, then the drafts.
+        positions: ``[requests]`` the anchor positions.
+        modes: ``[requests]``, 0 for placeholder drafts.
+        parameters: temperature, top-p, top-k and seed per request.
+        synthetic_rates: forced counts, as in :func:`verify_acceptance`.
+
+    Returns:
+        ``[requests, 2]`` accepted count and bonus token, replicated.
+    """
+    (dspark,) = kernel_modules("dspark")
+    requests, rows = tokens.shape
+    width = local_logits.shape[-1]
+    temperature, top_p, top_k, seed = parameters
+    sampled = temperature > 0
+    rank = jax.lax.axis_index(AXIS)
+    raw = local_logits.astype(jnp.float32)
+    safe = jnp.where(sampled, temperature, 1.0)
+    scaled = raw / jnp.repeat(safe, rows)[:, None]
+    floor = _target_floor(
+        scaled,
+        jnp.repeat(sampled, rows),
+        jnp.repeat(top_p, rows),
+        jnp.repeat(top_k, rows),
+    )
+    target = jnp.where(scaled < floor[:, None], -jnp.inf, scaled).reshape(
+        requests, rows, width
+    )
+    draft = draft_scores.astype(jnp.float32) / safe[:, None, None]
+    drafts = jnp.where(modes[:, None] != 0, tokens[:, 1:], -1)
+    valid = drafts >= 0
+    ids = jax.lax.broadcasted_iota(jnp.int32, (1, 1, width), 2) + rank * width
+    hit = ids == drafts[:, :, None]
+
+    t_max = jnp.max(target, axis=2)
+    s_max = jnp.max(draft, axis=2)
+    # A rank can hold no token of a row's top-k or top-p set.
+    t_shift = jnp.where(t_max > -jnp.inf, t_max, 0.0)
+    stats = (
+        t_max,
+        jnp.sum(jnp.exp(target - t_shift[:, :, None]), axis=2),
+        s_max,
+        jnp.sum(jnp.exp(draft - s_max[:, :, None]), axis=2),
+        jnp.max(jnp.where(hit, target[:, :-1], -jnp.inf), axis=2),
+        jnp.max(jnp.where(hit, draft, -jnp.inf), axis=2),
+    )
+    gathered = _gather(jnp.concatenate([value.reshape(-1) for value in stats]))
+    full, short = requests * rows, requests * (rows - 1)
+    sizes = (full, full, short, short, short, short)
+    t_max, t_sum, s_max, s_sum, t_at, s_at = (
+        gathered[:, sum(sizes[:k]) : sum(sizes[: k + 1])] for k in range(6)
+    )
+    target_lse = _gathered_lse(t_max, t_sum).reshape(requests, rows)
+    draft_lse = _gathered_lse(s_max, s_sum).reshape(requests, rows - 1)
+    target_logp = jnp.max(t_at, axis=0).reshape(requests, rows - 1)
+    draft_logp = jnp.max(s_at, axis=0).reshape(requests, rows - 1) - draft_lse
+    target_logp = target_logp - target_lse[:, :-1]
+    log_p, cumulative = jnp.zeros((requests,), jnp.float32), []
+    for j in range(rows - 1):
+        step = jnp.minimum(log_p + (target_logp[:, j] - draft_logp[:, j]), 0.0)
+        log_p = jnp.where(valid[:, j], step, log_p)
+        cumulative.append(log_p)
+    cumulative = jnp.stack(cumulative, axis=1)
+    log_p_before = jnp.concatenate(
+        (jnp.zeros((requests, 1), jnp.float32), cumulative[:, :-1]), axis=1
+    )
+
+    target_logprobs = target[:, :-1] - target_lse[:, :-1, None]
+    draft_logprobs = draft - draft_lse[:, :, None]
+    mass = jnp.sum(
+        jnp.maximum(
+            jnp.exp(log_p_before)[:, :, None] * jnp.exp(target_logprobs)
+            - jnp.exp(draft_logprobs),
+            0.0,
+        ),
+        axis=2,
+    )
+    mass = jnp.where(valid & (jnp.arange(rows - 1)[None, :] >= 1), mass, 0.0)
+    shifted = target_logprobs + log_p_before[:, :, None]
+    ratio = jnp.exp(draft_logprobs - shifted)
+    residual = jnp.where(ratio < 1.0, shifted + jnp.log1p(-ratio), -jnp.inf)
+    residual = jnp.where(valid[:, :, None], residual, target[:, :-1])
+    candidates = jnp.concatenate((residual, target[:, -1:]), axis=1)
+    row_positions = positions[:, None] + jnp.arange(rows, dtype=jnp.int32)[None, :]
+    noise = dspark.gumbel(
+        dspark.noise_key(seed[:, None], row_positions)[:, :, None], ids
+    )
+    candidates = jnp.where(
+        sampled[:, None, None],
+        candidates + noise,
+        raw.reshape(requests, rows, width),
+    )
+    local_id = jnp.argmax(candidates, axis=2).astype(jnp.int32)
+    local_best = jnp.take_along_axis(candidates, local_id[:, :, None], axis=2)[:, :, 0]
+    winners = (mass, local_best, (local_id + rank * width).astype(jnp.float32))
+    gathered = _gather(jnp.concatenate([value.reshape(-1) for value in winners]))
+    mass, maxima, winners = (
+        gathered[:, :short],
+        gathered[:, short : short + full],
+        gathered[:, short + full :],
+    )
+    mass = jnp.sum(mass, axis=0).reshape(requests, rows - 1)
+    winner_rank = jnp.argmax(maxima, axis=0)
+    winners = jnp.take_along_axis(winners.astype(jnp.int32), winner_rank[None], axis=0)[
+        0
+    ].reshape(requests, rows)
+
+    uniform = philox_uniform(seed[:, None], row_positions[:, :-1])
+    joint = jnp.exp(cumulative)
+    next_mass = jnp.concatenate(
+        (mass[:, 1:], jnp.zeros((requests, 1), jnp.float32)), axis=1
+    )
+    next_valid = jnp.concatenate((valid[:, 1:], jnp.zeros((requests, 1), bool)), axis=1)
+    denominator = next_mass + 1.0 - joint
+    positive = denominator > 0.0
+    h = jnp.where(
+        next_valid,
+        jnp.where(positive, next_mass / jnp.where(positive, denominator, 1.0), 1.0),
+        joint,
+    )
+    verifying = jnp.cumprod(valid.astype(jnp.int32), axis=1) > 0
+    ends = jnp.where(
+        verifying & (uniform <= h), jnp.arange(1, rows, dtype=jnp.int32)[None, :], 0
+    )
+    match = valid & (drafts == winners[:, :-1])
+    greedy_count = jnp.min(
+        jnp.where(match, rows - 1, jnp.arange(rows - 1)[None, :]), axis=1
+    )
+    count = jnp.where(sampled, jnp.max(ends, axis=1), greedy_count).astype(jnp.int32)
+    if synthetic_rates is not None:
+        drawn = jax.vmap(
+            lambda seed, pos: dspark.synthetic_count(
+                synthetic_rates[: rows - 1], seed, pos
+            )
+        )(seed, positions)
+        count = jnp.where(modes == 0, 0, drawn).astype(jnp.int32)
+    bonus = jnp.take_along_axis(winners, count[:, None], axis=1)[:, 0]
+    return jnp.stack((count, bonus), axis=1)
 
 
 def verify_acceptance(

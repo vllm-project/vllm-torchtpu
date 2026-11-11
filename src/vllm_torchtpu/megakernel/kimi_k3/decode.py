@@ -115,6 +115,7 @@ class KimiDecoder:
         pools_in_tp_order: bool = False,
     ) -> None:
         self.config, self.ops, self.draft = config, ops, draft
+        self.block = config.block_verification and draft is not None
         # True: the pools hold what this engine's prefill wrote, in vLLM TP-rank
         # order (KDA heads and page owners); False: the connector's mesh order.
         self.pools_in_tp_order = pools_in_tp_order
@@ -725,6 +726,7 @@ class KimiDecoder:
                 # Only its old group held its state: placed in another group
                 # (after a preemption), it starts there as a new request.
                 self.slot_map.release([request.req_id])
+                self._fresh.pop(request.req_id, None)
             fresh = request.req_id not in self.slot_map
             slot = self.slot_map.allocate(request.req_id, group)
             if fresh:
@@ -866,6 +868,7 @@ class KimiDecoder:
         # and the scheduler scheduled them all.
         accept = int(continuing and request.scheduled == self.WIDTH)
         packets = self.next_packets if continuing and not changed else []
+        block = self.block and sampled
         sharded, aux, decisions = self.ops.verify_packed(
             ids,
             self.draft.aux_layers,
@@ -874,6 +877,7 @@ class KimiDecoder:
             self._modes[accept],
             self.draft._synthetic_rates(self.WIDTH - 1),
             packets[accept] if packets else None,
+            bank=self.draft.draft_bank(self.layout) if block else None,
         )
         (
             self.draft_state,
@@ -889,6 +893,7 @@ class KimiDecoder:
             self.control,
             decisions,
             self.layout,
+            sampled=block,
         )
         if self.device_plan is not None:
             self.device_plan = self.layout.consumed(self.device_plan, 1)
@@ -935,6 +940,7 @@ class KimiDecoder:
         (ids,) = self._enter_batched(compiled, k)(
             self.control, *(s.vector for s in states), modes_t
         )
+        block = self.block and sampled
         sharded, aux, decisions = self.ops.verify_batched(
             ids,
             self.draft.aux_layers,
@@ -944,9 +950,18 @@ class KimiDecoder:
             self.control,
             modes_t,
             self.draft._synthetic_rates(k - 1),
+            bank=self.draft.draft_bank(self.layout) if block else None,
         )
         states, emitted, self.control = self.draft.step_batched(
-            states, aux, sharded, ids, self.control, decisions, self.layout, k
+            states,
+            aux,
+            sharded,
+            ids,
+            self.control,
+            decisions,
+            self.layout,
+            k,
+            sampled=block,
         )
         for row, (_, request) in zip(rows, decoding, strict=True):
             self._drafts[request.req_id] = states[row]
@@ -1006,6 +1021,7 @@ class KimiDecoder:
                 self.spec_shapes,
                 self.draft._synthetic_rates if self.draft is not None else None,
                 masked_ops=True,
+                block=self.block,
             )
             if self.draft is not None:
                 calls.extend(
@@ -1060,6 +1076,7 @@ class KimiDecoder:
                     (ids,) = self._enter()(
                         self.control, self.draft_state.vector, self._modes[1]
                     )
+                block = self.block and sampled
                 sharded, aux, decisions = self.ops.verify_packed(
                     ids,
                     self.draft.aux_layers,
@@ -1067,6 +1084,7 @@ class KimiDecoder:
                     self.control,
                     self._modes[min(step, 1)],
                     self.draft._synthetic_rates(self.WIDTH - 1),
+                    bank=self.draft.draft_bank(self.layout) if block else None,
                 )
                 self.draft_state, emitted, ids, self.control, *_ = (
                     self.draft.step_single(
@@ -1077,6 +1095,7 @@ class KimiDecoder:
                         self.control,
                         decisions,
                         self.layout,
+                        sampled=block,
                     )
                 )
             materialize(emitted)
@@ -1100,6 +1119,7 @@ class KimiDecoder:
                 (ids,) = self._enter_batched(requests, rows_per)(
                     self.control, *(s.vector for s in states), modes
                 )
+                block = self.block and sampled
                 sharded, aux, decisions = self.ops.verify_batched(
                     ids,
                     self.draft.aux_layers,
@@ -1109,6 +1129,7 @@ class KimiDecoder:
                     self.control,
                     modes,
                     self.draft._synthetic_rates(rows_per - 1),
+                    bank=self.draft.draft_bank(self.layout) if block else None,
                 )
                 states, emitted, self.control = self.draft.step_batched(
                     states,
@@ -1119,6 +1140,7 @@ class KimiDecoder:
                     decisions,
                     self.layout,
                     rows_per,
+                    sampled=block,
                 )
             materialize(emitted)
             return states
