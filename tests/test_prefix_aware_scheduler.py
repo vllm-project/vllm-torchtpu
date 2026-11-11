@@ -16,6 +16,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 
@@ -42,6 +43,8 @@ def _make_request(
         else prefix_cache_hit_limit,
         block_hashes=[object()],
     )
+    # Same as vllm.v1.request.Request.skip_reading_external_kv.
+    request.skip_reading_external_kv = request.prefix_cache_hit_limit is not None
 
     def get_max_cache_hit_length(bound: int | None = None) -> int:
         # Same as vllm.v1.request.Request.get_max_cache_hit_length.
@@ -238,3 +241,117 @@ def test_coordinator_failure_falls_back_to_fcfs():
     assert q is not None
     assert [r.request_id for r in q] == ["r1", "r2"]
     assert s._paw_scoring_broken is True
+
+
+class _Probe:
+    """An ExternalPrefixProbe connector with a fixed host-resident map."""
+
+    def __init__(self, external: dict[str, int]):
+        self.external = external
+        self.calls: list[tuple[str, int]] = []
+
+    def peek_external_prefix_tokens(self, request, num_local_tokens):
+        self.calls.append((request.request_id, num_local_tokens))
+        return self.external.get(request.request_id, 0)
+
+
+def test_probe_protocol_recognized():
+    from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
+
+    assert isinstance(_Probe({}), ExternalPrefixProbe)
+    assert not isinstance(object(), ExternalPrefixProbe)
+
+
+def test_connector_resident_prefix_counts_as_warm():
+    now = time.time()
+    r_local = _make_request("local", num_tokens=10_000, arrival_time=now - 10)
+    r_host = _make_request("host", num_tokens=10_000, arrival_time=now - 5)
+    s = _make_scheduler([r_local, r_host], {"local": 5_000, "host": 1_000})
+    probe = _Probe({"host": 8_000})
+    s._paw_probe = probe
+
+    q = s._select_waiting_queue_for_scheduling()
+    assert q is not None
+    # host: 1k local + 8k loadable = 9k warm beats local's 5k.
+    assert [r.request_id for r in q] == ["host", "local"]
+    assert ("host", 1_000) in probe.calls
+
+
+def test_connector_probe_is_cached_and_clamped():
+    now = time.time()
+    r1 = _make_request("r1", num_tokens=1_000, arrival_time=now - 10)
+    r2 = _make_request("r2", num_tokens=1_000, arrival_time=now - 5)
+    s = _make_scheduler([r1, r2], {"r1": 100, "r2": 0})
+    probe = _Probe({"r2": 50_000})
+    s._paw_probe = probe
+
+    # Clamped to the longest cache hit: the prompt minus its last token.
+    assert s._prefix_warmth(r2) == 999
+    s._prefix_warmth(r2)
+    assert len(probe.calls) == 1
+    s._paw_step += 100  # refresh window passed
+    s._prefix_warmth(r2)
+    assert len(probe.calls) == 2
+
+
+def test_connector_probe_reruns_when_the_local_hit_or_hashes_change():
+    now = time.time()
+    r1 = _make_request("r1", num_tokens=1_000, arrival_time=now - 10)
+    warmth = {"r1": 100}
+    s = _make_scheduler([r1], warmth)
+    probe = _Probe({"r1": 300})
+    s._paw_probe = probe
+
+    assert s._prefix_warmth(r1) == 400
+    # More of the prompt got cached locally: probed again from the new hit.
+    warmth["r1"] = 200
+    assert s._prefix_warmth(r1) == 500
+    assert probe.calls == [("r1", 100), ("r1", 200)]
+    # A new block hash (the prompt grew): probed again.
+    r1.block_hashes.append(object())
+    s._prefix_warmth(r1)
+    assert probe.calls[-1] == ("r1", 200) and len(probe.calls) == 3
+    # Unchanged inside the refresh window: cached.
+    s._prefix_warmth(r1)
+    assert len(probe.calls) == 3
+
+
+def test_external_warmth_respects_the_cache_hit_limit():
+    now = time.time()
+    # A prompt-scoring request (positive hit limit) reads no external KV,
+    # so the connector's estimate is not counted.
+    r1 = _make_request(
+        "r1", num_tokens=1_000, arrival_time=now - 10, prefix_cache_hit_limit=100
+    )
+    s = _make_scheduler([r1], {"r1": 100})
+    probe = _Probe({"r1": 900})
+    s._paw_probe = probe
+    assert s._prefix_warmth(r1) == 100
+    assert probe.calls == []
+
+
+@pytest.mark.parametrize(
+    "connector, on",
+    [(_Probe({}), True), (object(), False), (None, False)],
+)
+def test_init_detects_the_probe_on_the_connector(connector, on):
+    def base_init(self, *args, **kwargs):
+        self.connector = connector
+
+    with patch.object(AsyncScheduler, "__init__", base_init):
+        s = PrefixAwareScheduler()
+    assert (s._paw_probe is connector) if on else (s._paw_probe is None)
+
+
+def test_connector_probe_failure_disables_probe():
+    now = time.time()
+    r1 = _make_request("r1", num_tokens=1_000, arrival_time=now - 10)
+    s = _make_scheduler([r1], {"r1": 100})
+
+    class _Broken:
+        def peek_external_prefix_tokens(self, request, num_local_tokens):
+            raise RuntimeError("boom")
+
+    s._paw_probe = _Broken()
+    assert s._prefix_warmth(r1) == 100
+    assert s._paw_probe is None
