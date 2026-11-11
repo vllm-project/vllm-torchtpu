@@ -399,13 +399,38 @@ class MlaDsparkDraft:
     # ------------------------------------------------------------ state
     def new_state(self, anchor: int | torch.Tensor) -> MlaDraftState:
         """A state whose next verify is ``anchor`` with placeholder drafts."""
-        vector = torch.full((1, 128), -1, dtype=torch.int32).to("tpu")
         if not isinstance(anchor, torch.Tensor):
             anchor = torch.tensor([int(anchor)], dtype=torch.int32).to("tpu")
-        anchor = anchor.reshape(1).to(torch.int32)
-        vector[0, : self.dspark.ROWS - 1] = anchor
-        vector[0, self.dspark.OUT_BONUS] = anchor[0]
-        return _settled(MlaDraftState(vector.clone()))
+        vector = self._new_vector_op()(anchor.reshape(1).to(torch.int32))[0]
+        return _settled(MlaDraftState(vector))
+
+    def _new_vector_op(self) -> Any:
+        """Op: ``anchor [1] -> vector [1, 128]``, replicated like the draft
+        ops' output vectors. With host-side writes instead, a joining request
+        made the batched ops compile new programs."""
+        key = ("new_vector",)
+        if key not in self._ops:
+            dspark = self.dspark
+
+            def body(anchor):
+                import jax.numpy as jnp
+
+                vector = jnp.full((1, 128), -1, dtype=jnp.int32)
+                vector = vector.at[0, : dspark.ROWS - 1].set(anchor[0])
+                vector = vector.at[0, dspark.OUT_BONUS].set(anchor[0])
+                return (vector,)
+
+            self._ops[key] = register_op(
+                "pallas::k3_dspark_mla_new_vector",
+                self.mesh,
+                body,
+                (P(),),
+                (P(),),
+                export_key=repr(
+                    ("dspark_mla_new_vector", dspark.ROWS, dspark.OUT_BONUS)
+                ),
+            )
+        return self._ops[key]
 
     def from_ring(
         self, *args
