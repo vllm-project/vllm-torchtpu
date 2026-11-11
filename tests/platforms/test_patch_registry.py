@@ -258,6 +258,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         for stage in get_args(reg.Stage)
     }
     assert stages["import"] == ["_patch_jax_pallas_fori_lowering"]
+    assert stages["plugin_load"] == ["_patch_vllm_gqa_dcp_limit"]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
         "_patch_vllm_hybrid_pcp_block_sizes",
