@@ -1,0 +1,34 @@
+# KV Cache Offloading Configuration
+
+`TPURaidenOffloadingConnector` reads its settings from `kv_connector_extra_config`, alone or as a child of `TPUMultiConnector`. This page lists the keys that change how blocks move between HBM and the host DRAM pool. For the metrics of the offload tiers, see [KV Cache Offloading Metrics](kv_offload_metrics.md).
+
+## `staging_blocks`
+
+| Type | Default | Applies to |
+| :--- | :--- | :--- |
+| int | `0` (off) | Multi-shape KV caches |
+
+A multi-shape KV cache (for example, per layer a sparse-attention K/V array, an index-key array and the drafter's K/V) is many separate HBM arrays. Without staging, Raiden registers each array and moves one DMA per array and block. With `staging_blocks: N`, each rank allocates `N` block-major HBM staging rows. A row holds every page of one block back to back. A store packs the block's pages into a row on device and Raiden saves the row. A load lands in a row and the pages are unpacked into the destination block. Each block then moves as one DMA.
+
+```bash
+vllm serve ... --kv-transfer-config '{
+  "kv_connector": "TPURaidenOffloadingConnector",
+  "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "cpu_bytes_to_use": 200000000000,
+    "staging_blocks": 128
+  }
+}'
+```
+
+What it costs and changes:
+
+- **HBM on every rank.** One row is the rank's offloaded page bytes of one block (without the drafter's arrays when `skip_draft_kv` is set), rounded up to a multiple of 4096 bytes. The rows take `N` times that on each rank. The KV cache budget reserves them before it sizes the KV pool (`TPUModelRunner.post_profile_hbm_reserves`), so the pool has that much less HBM for KV blocks. The startup log line `staged offload on: ... MiB HBM of ... MiB reserved` gives the figure.
+- **Transfer size.** Stores and loads are split into parts of at most `N / 2` blocks, so a load can start while stores hold the other rows. Loads take free rows before stores. Every 60 seconds the scheduler logs a `Raiden staged offload` line with the parts moved, the store parts that were dropped because their blocks were reused while they still waited for rows (a part of a store job that vLLM creates and flushes in the same step never waited and is not counted), the store parts cancelled after their pack, and the free rows. A steady count of dropped parts means `N` is too small for the store traffic.
+- **Offload namespace.** A staged host block is one row, not one slot per array, so staging changes the offload namespace. An engine with staging does not hit host, peer or storage blocks that an engine without staging wrote, and the reverse.
+- **Memory limits.** These are open follow-ups, tracked in RFC [#4169](https://github.com/vllm-project/vllm-torchtpu/issues/4169):
+  - The HBM reserve counts the rows only. The pack and unpack programs also build gathered temporaries, up to their largest bucket of `bucket_len(N)` block-row pairs (precompile and a step that moves more than one part reach it), and the reserve leaves those out.
+  - The reserve applies only when the KV cache budget is profiled. With `--kv-cache-memory-bytes` or `--num-gpu-blocks-override`, the KV pool size is set directly and the rows are not taken out of it, so leave room for them yourself.
+  - The host pool is sized from the unpadded payload of a block, but each rank registers padded rows. The pool can thus pin up to 4095 bytes per block and rank more than `cpu_bytes_to_use`.
+- **Layouts it refuses.** The connector raises at startup when the layout registers one array per block already (a single-shape cache, see `VLLM_TPU_BLOCK_MAJOR_KV`). The runner raises when the layout reads the KV cache budget while it builds its KV cache specs (hybrid attention plus Mamba).
