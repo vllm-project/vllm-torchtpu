@@ -2207,6 +2207,7 @@ MOE_FORMS = (
     "expert_pieces",
     "expert_pieces_short_rows",
     "overlap_router_latent",
+    "parity_routed_gather",
     "overlap_shared_reduction",
 )
 
@@ -2334,19 +2335,25 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
                     "expert_pieces_short_rows",
                     "overlap_router_latent",
                 ),
-                8: (*ORDERED, "overlap_router_latent"),
-                16: (*ORDERED, "output_gather", "overlap_router_latent"),
+                8: (*ORDERED, "overlap_router_latent", "parity_routed_gather"),
+                16: (
+                    *ORDERED,
+                    "output_gather",
+                    "overlap_router_latent",
+                    "parity_routed_gather",
+                ),
             },
         ),
         (
             4,
             {
-                8: (*ORDERED, "overlap_router_latent"),
+                8: (*ORDERED, "overlap_router_latent", "parity_routed_gather"),
                 16: (
                     *ORDERED,
                     "early_fields",
                     "output_gather",
                     "overlap_router_latent",
+                    "parity_routed_gather",
                 ),
                 32: (
                     *ORDERED,
@@ -2366,6 +2373,7 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
                     "early_fields",
                     "output_gather",
                     "overlap_router_latent",
+                    "parity_routed_gather",
                 ),
                 32: (*ORDERED, "output_gather", "overlap_router_latent"),
                 64: (*ORDERED, "output_gather"),
