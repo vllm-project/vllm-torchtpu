@@ -104,6 +104,7 @@ nav:
   - 'Reference':
     - 'Environment Variables': reference/env_vars.md
     - 'KV Cache Offloading Metrics': reference/kv_offload_metrics.md
+    - 'KV Cache Offloading Configuration': reference/kv_offload_config.md
   - 'Roadmap': roadmap.md
 
 validation:

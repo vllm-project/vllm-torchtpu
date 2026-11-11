@@ -3434,7 +3434,12 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         self.assertNotEqual(before.key_namespace, after.key_namespace)
 
     def _register(
-        self, worker_config, dense_backend=None, arrays=(), skip_draft_kv=False
+        self,
+        worker_config,
+        dense_backend=None,
+        arrays=(),
+        skip_draft_kv=False,
+        staging_blocks=0,
     ):
         """Allocate `worker_config` as the TPU runner does (`arrays` replaces
         the arrays of some layers by name), register it with the connector
@@ -3471,24 +3476,49 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         kv_caches.update(arrays)
 
         captured = []
-        connector = SimpleNamespace(
-            connector_worker=SimpleNamespace(
-                kv_cache_config=worker_config,
-                spec=SimpleNamespace(skip_draft_kv=skip_draft_kv),
-                _init_worker=captured.append,
-            ),
-            _vllm_config=MagicMock(),
+        connector = object.__new__(TPURaidenOffloadingConnector)
+        connector.connector_worker = SimpleNamespace(
+            kv_cache_config=worker_config,
+            spec=SimpleNamespace(skip_draft_kv=skip_draft_kv),
+            _init_worker=captured.append,
         )
+        connector._vllm_config = MagicMock()
+        connector._staging_blocks = staging_blocks
         registered = []
-        with (
-            patch.object(
-                rs.RaidenStoreOffloadingWorker,
-                "_init_registration",
-                lambda self, tensors, *args: registered.append(tensors),
-            ),
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", None),
-            _full_attention_backend_patches(dense_backend=dense_backend),
-        ):
+        with contextlib.ExitStack() as stack:
+            if staging_blocks:
+                from tests.offload.test_raiden_staging import _torch_programs
+                from vllm_torchtpu.offload import raiden_connector, raiden_staging
+
+                def cpu_buffer(*args, **kwargs):
+                    return raiden_staging.StagingBuffer(
+                        *args, programs=_torch_programs, **kwargs
+                    )
+
+                stack.enter_context(
+                    patch.object(raiden_connector, "StagingBuffer", cpu_buffer)
+                )
+                stack.enter_context(
+                    patch.object(
+                        raiden_connector,
+                        "staging_hbm_reserve_bytes",
+                        return_value=1 << 40,
+                    )
+                )
+                stack.enter_context(patch("vllm_torchtpu.utils.synchronize_tensors"))
+            stack.enter_context(
+                patch.object(
+                    rs.RaidenStoreOffloadingWorker,
+                    "_init_registration",
+                    lambda self, tensors, *args: registered.append(tensors),
+                )
+            )
+            stack.enter_context(
+                patch.object(rs, "_all_ranks_leaf_kv_cache_specs", None)
+            )
+            stack.enter_context(
+                _full_attention_backend_patches(dense_backend=dense_backend)
+            )
             rs.record_all_ranks_leaf_kv_cache_specs([worker_config] * 4)
             TPURaidenOffloadingConnector.register_kv_caches(connector, kv_caches)
             (canonical,) = captured
@@ -3518,6 +3548,25 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
             [cache.untyped_storage().data_ptr() for cache in kv_caches.values()],
         )
         self.assertEqual(sum(t.page_size_bytes for t in canonical.tensors), 262144)
+
+    def test_staging_registers_the_one_staging_tensor(self):
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+        from vllm_torchtpu.offload.raiden_staging import padded_row_bytes
+
+        rows = 8
+        canonical, kv_caches, registered = self._register(
+            self._worker_config(),
+            dense_backend=PallasAttentionBackend,
+            staging_blocks=rows,
+        )
+        # Raiden sees only the staging rows, every array's page of a block in
+        # one row, instead of one tensor per array.
+        row_bytes = padded_row_bytes(sum(self.PAGES))
+        (tensor,) = canonical.tensors
+        self.assertEqual(tuple(tensor.tensor.shape), (rows, row_bytes))
+        self.assertEqual(tensor.page_size_bytes, row_bytes)
+        (device_tensors,) = registered
+        self.assertEqual([tuple(t.shape) for t in device_tensors], [(rows, row_bytes)])
 
     def test_skip_draft_kv_registers_only_the_target_arrays(self):
         from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
@@ -5219,6 +5268,7 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
             enable_kv_cache_events=False, self_describing_kv_events=False
         ),
         get_manager=lambda: manager,
+        staging_blocks=0,
     )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
