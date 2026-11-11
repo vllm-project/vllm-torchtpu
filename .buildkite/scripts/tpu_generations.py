@@ -44,6 +44,11 @@ class TpuGeneration:
     # (vllm_torchtpu.tpu_info); run_eval_flow.sh also picks the chip's perf
     # baselines with it.
     accelerator_type: str
+    # The most TPU jobs one author's PR builds may have in flight on this
+    # generation, which has its own concurrency group (bootstrap.py,
+    # pr_concurrency_group). None is bootstrap.py's PR_TPU_JOBS_PER_AUTHOR;
+    # set it lower for a small fleet.
+    pr_tpu_jobs_per_author: int | None = None
 
     @property
     def key_prefix(self) -> str:
@@ -93,6 +98,12 @@ TPU_GENERATION_FILES: Mapping[str, tuple[TpuGeneration, ...]] = {
 }
 # The generations those files go up for without TPU_ALL_EXTRA.
 DEFAULT_TPU_GENERATIONS: tuple[TpuGeneration, ...] = (TPU_V7X,)
+# The generation of the files that go up once, with tpu7x shapes written in
+# them (pipeline_dev.yml and pipeline_dynamic.yml, by the dev bootstrap). Its
+# PR jobs keep the author's concurrency group as it is, so they share one cap
+# with those files' jobs; every other generation gets a group of its own
+# (bootstrap.py, pr_concurrency_group).
+BASE_TPU_GENERATION = TPU_V7X
 # The generation whose nightly tests-lane steps a verified commit pair needs
 # passed. pipeline_verify.yml's nightly report waits on those steps by key, and
 # nightly_report.sh asks for the key prefix (`bootstrap.py verified-key-prefix`).

@@ -50,9 +50,10 @@ _REPO_ROOT = _SCRIPT_DIR.parents[1]
 _CREDENTIAL_HELPER = pathlib.Path("/etc/buildkite-agent/git-credential-github-app")
 _GITHUB_API_URL = "https://api.github.com"
 
-# Max TPU jobs one author's PR builds may have in flight on kube (~2 PRs at ~19
-# jobs); extra jobs wait in Buildkite as `limited` and take no Kueue slot, while
-# nightly, post-merge, and release builds run uncapped.
+# Max TPU jobs one author's PR builds may have in flight on kube per TPU
+# generation (~2 PRs at ~19 jobs), each generation in its own concurrency group
+# (see pr_concurrency_group); extra jobs wait in Buildkite as `limited` and take
+# no Kueue slot, while nightly, post-merge, and release builds run uncapped.
 PR_TPU_JOBS_PER_AUTHOR = 40
 
 _CI_MERGE_BOT_LOGIN = "github-actions[bot]"
@@ -1180,6 +1181,21 @@ def upload_generations(
     )
 
 
+def pr_concurrency_group(
+    group: str | None, generation: tpu_generations.TpuGeneration | None
+) -> str | None:
+    """Return the concurrency group of `generation`'s PR TPU steps.
+
+    BASE_TPU_GENERATION (or no generation) keeps `group`; any other generation
+    gets `<group>/<name>`, so each generation has its own per-author cap. A
+    suffix, not a prefix: PR_TPU_CONCURRENCY_GROUP may be any string a manual
+    build sets. No group (e.g. the merge queue) stays none.
+    """
+    if not group or generation in (None, tpu_generations.BASE_TPU_GENERATION):
+        return group
+    return f"{group}/{generation.name}"
+
+
 def upload_stages(
     stages: Sequence[Sequence[str]],
     env: Mapping[str, str] | None = None,
@@ -1294,12 +1310,18 @@ def upload_stages(
             ):
                 print(f"Skipping {upload} (already uploaded for {stage_key})")
                 continue
+            jobs_per_author = PR_TPU_JOBS_PER_AUTHOR
+            if generation and generation.pr_tpu_jobs_per_author:
+                jobs_per_author = generation.pr_tpu_jobs_per_author
             upload_with_priority(
                 lane_file,
                 repo_root=repo_root,
                 job_priority=job_priority,
                 nightly=nightly,
-                pr_tpu_concurrency_group=concurrency_group,
+                pr_tpu_concurrency_group=pr_concurrency_group(
+                    concurrency_group, generation
+                ),
+                pr_tpu_jobs_per_author=jobs_per_author,
                 env=child_env,
                 tpu_generation=generation,
             )
