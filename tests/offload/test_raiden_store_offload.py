@@ -3473,6 +3473,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
             ),
             _vllm_config=MagicMock(),
             _skip_draft_kv=False,
+            _staging_blocks=0,
         )
         registered = []
         with (
@@ -5051,6 +5052,7 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
             enable_kv_cache_events=False, self_describing_kv_events=False
         ),
         get_manager=lambda: manager,
+        staging_blocks=0,
     )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(

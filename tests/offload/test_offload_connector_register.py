@@ -51,7 +51,10 @@ def _fake_connector(num_groups: int, offloaded_group_ids=None):
         _init_worker=captured.append,
     )
     return SimpleNamespace(
-        connector_worker=worker, _vllm_config=None, _skip_draft_kv=False
+        connector_worker=worker,
+        _vllm_config=None,
+        _skip_draft_kv=False,
+        _staging_blocks=0,
     ), captured
 
 
