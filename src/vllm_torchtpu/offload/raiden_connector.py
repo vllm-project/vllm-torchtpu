@@ -242,6 +242,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
             and not any(group.is_eagle_group for group in groups)
         )
+        # vLLM's own partial tail (uniform block sizes) looks for a tail only in
+        # the block after the hit; walk host-resident attention blocks to a
+        # later tail, as the mixed layout does.
+        self._walk_partial_tails = self._mixed_partial_tail or (
+            self.config.supports_partial_tail and len(attention_sizes) == 1
+        )
+        if self._walk_partial_tails:
+            self._partial_tail_block_size = min(attention_sizes)
         self._deferred_tail_states: dict[str, dict[tuple[int, int], int]] = {}
         if self._mixed_partial_tail:
             self.config = self.config._replace(supports_partial_tail=True)
@@ -255,7 +263,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
 
     def _lookup(self, state, max_num_new_tokens=None):
-        if not self._mixed_partial_tail:
+        if not self._walk_partial_tails:
             return super()._lookup(state, max_num_new_tokens)
         state.partial_tail_boundary = None
         local_tokens = state.num_locally_computed_tokens
@@ -346,7 +354,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
-        if not self._mixed_partial_tail or not num_external_tokens:
+        if not self._walk_partial_tails or not num_external_tokens:
             return
         state = self._req_status[request.request_id]
         cached_tokens = state.num_locally_computed_tokens + num_external_tokens

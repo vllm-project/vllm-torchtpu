@@ -13,7 +13,7 @@
 # limitations under the License.
 """Unit tests for _patch_vllm_offload_all_ranks_kv_bytes.
 
-The patch records the sum of every worker's KV bytes per block where the
+The patch records the all-ranks KV bytes per block where the
 per-worker KV cache configs pass by: the engine core's scheduler-config
 derivation and the worker wrapper's config hand-off.
 """
@@ -44,7 +44,7 @@ def test_engine_core_records_before_deriving_the_scheduler_config():
     ):
         _patch_vllm_offload_all_ranks_kv_bytes()
         engine_core_module.generate_scheduler_kv_cache_config(configs)
-        assert raiden_store.all_ranks_kv_bytes_per_block() == 4096
+        assert raiden_store.all_ranks_kv_bytes_per_block() == 6144
         orig.assert_called_once_with(configs)
 
 
@@ -61,7 +61,7 @@ def test_worker_wrapper_records_before_handing_over_its_config():
         patch("vllm.v1.worker.worker_base.set_current_vllm_config"),
     ):
         wrapper.initialize_from_config(configs)
-        assert raiden_store.all_ranks_kv_bytes_per_block() == 4096
+        assert raiden_store.all_ranks_kv_bytes_per_block() == 6144
     assert seen == [configs[1]]
 
 

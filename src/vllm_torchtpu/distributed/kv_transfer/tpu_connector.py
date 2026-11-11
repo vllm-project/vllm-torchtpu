@@ -53,6 +53,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorRole,
+    KVConnectorTransferResults,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -1051,13 +1052,39 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.get_finished(finished_req_ids)
 
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
+        """Reports failed loads per request on multi-group KV layouts."""
+        finished_sending, finished_recving = self.get_finished(finished_req_ids)
+        take_failed = getattr(self.connector_worker, "take_failed_recving", None)
+        failed_recving = take_failed() if take_failed is not None else set()
+        # vLLM fails by request id only requests still waiting for remote KV,
+        # so an inline load keeps the block-id path.
+        if (
+            len(self._kv_cache_config.kv_cache_groups) <= 1
+            or dist_utils.get_raiden_inline_load()
+        ):
+            failed_recving = set()
+        return KVConnectorTransferResults(
+            finished_sending=set(finished_sending or ()),
+            finished_recving=set(finished_recving or ()),
+            failed_recving=failed_recving,
+        )
+
     def get_block_ids_with_load_errors(self) -> set[int]:
         # Surface KV-load failures so the scheduler recomputes the affected
         # blocks instead of running with absent KV. Only the Raiden worker
         # tracks these; other backends fall back to the base (no errors).
         worker = self.connector_worker
         fn = getattr(worker, "get_block_ids_with_load_errors", None)
-        return fn() if fn is not None else set()
+        block_ids = fn() if fn is not None else set()
+        if (
+            len(self._kv_cache_config.kv_cache_groups) <= 1
+            or dist_utils.get_raiden_inline_load()
+        ):
+            return block_ids
+        return set()
 
     def get_block_ids_with_load_errors_group_index(self) -> int | None:
         """Scopes Stage-3 load errors to the one transferred FA group."""
@@ -1596,13 +1623,16 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         step first waits for the next batch's forward (and, with a drafter,
         for every KV write) before it registers, so the consumer's load
         parks on the deferred-submit path for a whole prefill step. GLM,
-        DSv4 and Kimi-K3 producers keep finish-time registration."""
+        DSv4 and non-pipeline Kimi-K3 producers keep finish-time
+        registration."""
         return (
             self.is_producer
             and _use_raiden_stage3_transport()
             and not _use_raiden_glm_admission()
             and not _use_raiden_dsv4_admission()
-            and not _is_kimi(self.vllm_config)
+            and (
+                not _is_kimi(self.vllm_config) or _engine_is_pipeline(self.vllm_config)
+            )
             and not _uses_tp_stage3_source(self.vllm_config)
             and (
                 _engine_is_pipeline(self.vllm_config)
@@ -2747,6 +2777,8 @@ class TPURaidenConnectorWorker:
         self._load_block_ids: dict[str, list[int]] = {}
         # Block ids of failed loads, drained by get_block_ids_with_load_errors().
         self._failed_block_ids: set[int] = set()
+        # Failed loads reported as finished, drained by take_failed_recving().
+        self._failed_recving_to_report: set[str] = set()
         kv_transfer_config = vllm_config.kv_transfer_config
         self._stage3_fail_uncertain_loads_early = (
             kv_transfer_config is not None
@@ -4273,7 +4305,7 @@ class TPURaidenConnectorWorker:
         prompt-completing forward and delays the finish response by the
         same amount, so it widens the race only for finish-time
         registration (TPU_RAIDEN_STAGE3_REGISTER_AHEAD=0, GLM, DSv4,
-        Kimi-K3)."""
+        non-pipeline Kimi-K3)."""
         delay_s = dist_utils.get_stage3_test_registration_delay_s()
         if delay_s > 0 and metadata.reqs_to_send:
             logger.warning(
@@ -4283,6 +4315,30 @@ class TPURaidenConnectorWorker:
                 sorted(metadata.reqs_to_send),
             )
             time.sleep(delay_s)
+
+    def _release_stage3_ahead_registrations(
+        self, metadata: TPUConnectorMetadata, facade: Any, transfer_rank: int
+    ) -> None:
+        """Releases ahead registrations the scheduler withdrew, unreported."""
+        for req_id, uuid in metadata.reqs_to_release.items():
+            registration = self._stage3_registered_sends.get(req_id)
+            if registration is None or registration.uuid != int(uuid):
+                continue
+            del self._stage3_registered_sends[req_id]
+            self._stage3_status_probe_next.pop(req_id, None)
+            facade.release_request_blocks(req_id=req_id, uuid=int(uuid))
+            logger.info(
+                "%s",
+                json.dumps(
+                    {
+                        "event": "raiden_stage3_registration_released",
+                        "req_id": req_id,
+                        "uuid": int(uuid),
+                        "transfer_rank": transfer_rank,
+                    },
+                    sort_keys=True,
+                ),
+            )
 
     def _register_stage3_request_blocks(self, metadata: TPUConnectorMetadata) -> None:
         """Registers only this PCP rank's interleaved physical source blocks."""
@@ -4320,28 +4376,7 @@ class TPURaidenConnectorWorker:
             self._stage3_reported_sends.discard(req_id)
             self._stage3_prune_state_send_tracking(req_id)
 
-        # Retires this stage's registration of a uuid the scheduler published
-        # ahead of the finish and did not hand to a consumer; no
-        # finished_sending is reported for it.
-        for req_id, uuid in metadata.reqs_to_release.items():
-            registration = self._stage3_registered_sends.get(req_id)
-            if registration is None or registration.uuid != int(uuid):
-                continue
-            del self._stage3_registered_sends[req_id]
-            self._stage3_status_probe_next.pop(req_id, None)
-            facade.release_request_blocks(req_id=req_id, uuid=int(uuid))
-            logger.info(
-                "%s",
-                json.dumps(
-                    {
-                        "event": "raiden_stage3_registration_released",
-                        "req_id": req_id,
-                        "uuid": int(uuid),
-                        "transfer_rank": transfer_rank,
-                    },
-                    sort_keys=True,
-                ),
-            )
+        self._release_stage3_ahead_registrations(metadata, facade, transfer_rank)
 
         for req_id, req_meta in metadata.reqs_to_send.items():
             uuid = int(req_meta.uuid)
@@ -4632,6 +4667,8 @@ class TPURaidenConnectorWorker:
             self._stage3_reported_sends.discard(req_id)
             self._stage3_prune_state_send_tracking(req_id)
 
+        self._release_stage3_ahead_registrations(metadata, facade, transfer_rank)
+
         tag_geometry = self._stage3_row_geometry
         page_tokens = int(self.vllm_config.cache_config.block_size)
         # A pipeline stage holds every token of its own layers: it owns every
@@ -4857,11 +4894,14 @@ class TPURaidenConnectorWorker:
                     uuid,
                 )
                 continue
+            # No TTL and no status probe until finished_req_ids names it.
+            registered_ahead = getattr(req_meta, "registered_ahead", False) is True
             self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
                 uuid=uuid,
                 local_block_ids=registered_ids,
                 num_tokens=num_tokens,
-                expiration_time=expiration_time,
+                expiration_time=(float("inf") if registered_ahead else expiration_time),
+                finish_pending=registered_ahead,
             )
             if not has_work:
                 # No pages owned: terminal immediately, no transfer.
@@ -6696,6 +6736,7 @@ class TPURaidenConnectorWorker:
         )
         self._suppress_done_recving.difference_update(recv_finished)
         self._reported_recving.update(done_recving)
+        self._failed_recving_to_report.update(done_recving & self._failed_recving)
         if done_recving:
             logger.debug(
                 "TPURaidenConnectorWorker rank%d --> reporting done_recving=%s",
@@ -7045,6 +7086,12 @@ class TPURaidenConnectorWorker:
         # with reporting the req as finished in get_finished() in the same pass.
         failed = self._failed_block_ids
         self._failed_block_ids = set()
+        return failed
+
+    def take_failed_recving(self) -> set[str]:
+        """Drains the failed loads that get_finished() reported as finished."""
+        failed = self._failed_recving_to_report
+        self._failed_recving_to_report = set()
         return failed
 
     def _wait_for_recving(self, req_ids: set[str]) -> None:

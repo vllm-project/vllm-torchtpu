@@ -300,13 +300,11 @@ def _check_stage(config: MegakernelEngineConfig) -> None:
             f"the K3 prefill takes at most {MAX_STEP_TOKENS} tokens per step: "
             f"--max-num-batched-tokens <= {MAX_STEP_TOKENS}"
         )
-    if config.async_scheduling:
-        raise NotImplementedError(
-            "the K3 prefill stages run without async scheduling (--no-async-scheduling)"
-        )
 
 
 def capabilities(config: MegakernelEngineConfig) -> Capabilities:
+    from vllm_torchtpu.megakernel.kimi_k3.layout import cache_layout
+
     check(config)
     dense = spec_tokens_per_batch(config)
     speculating = dense is not None and any(dense)
@@ -328,6 +326,9 @@ def capabilities(config: MegakernelEngineConfig) -> Capabilities:
         # do not mask: a step with a structured request runs plain instead.
         structured_outputs=True,
         pipeline=config.pipeline_parallel_size > 1,
+        prefill_chunk_alignment=cache_layout(config.kv_cache_dtype).tokens_per_block
+        if config.pipeline_parallel_size > 1
+        else None,
     )
 
 

@@ -3159,8 +3159,8 @@ def _build_spec(
     vllm_config.parallel_config.data_parallel_rank = dp_rank_local
     vllm_config.parallel_config.data_parallel_rank_local = dp_rank_local
     kv_cache_config = SimpleNamespace(
+        **vars(_worker_config(4096)),
         kv_cache_groups=kv_cache_groups or [SimpleNamespace(kv_cache_spec=object())],
-        kv_cache_tensors=[object()],
     )
     with (
         patch.object(
@@ -3201,7 +3201,7 @@ class TestOffloadedGroupSubset(unittest.TestCase):
 
 class TestAllRanksKvBytesPerBlock(unittest.TestCase):
     """Host capacity is sized from the bytes behind one block on every rank:
-    the recorded sum over the per-worker configs, or one worker's bytes times
+    the recorded figure over the per-worker configs, or one worker's bytes times
     the world size when nothing is recorded on a single stage."""
 
     def setUp(self):
@@ -3211,14 +3211,14 @@ class TestAllRanksKvBytesPerBlock(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_records_the_sum_over_unequal_workers(self):
+    def test_records_the_largest_over_unequal_workers(self):
         from vllm_torchtpu.offload import raiden_store as rs
 
         total = rs.record_all_ranks_kv_bytes_per_block(
             [_worker_config(1024), _worker_config(3072, num_blocks=2)]
         )
-        self.assertEqual(total, 4096)
-        self.assertEqual(rs.all_ranks_kv_bytes_per_block(), 4096)
+        self.assertEqual(total, 6144)
+        self.assertEqual(rs.all_ranks_kv_bytes_per_block(), 6144)
 
     def test_falls_back_to_groups_without_tensors(self):
         from vllm_torchtpu.offload import raiden_store as rs
@@ -3235,7 +3235,7 @@ class TestAllRanksKvBytesPerBlock(unittest.TestCase):
         )
         self.assertEqual(rs.record_all_ranks_kv_bytes_per_block([cfg]), 512)
 
-    def test_capacity_uses_the_recorded_sum(self):
+    def test_capacity_uses_the_recorded_largest(self):
         from vllm_torchtpu.offload import raiden_store as rs
 
         # Two stages of 4 ranks: one stage holds twice the bytes per block.
@@ -3243,7 +3243,7 @@ class TestAllRanksKvBytesPerBlock(unittest.TestCase):
             [_worker_config(4096)] * 4 + [_worker_config(8192)] * 4
         )
         spec = _build_spec({"cpu_bytes_to_use": 1 << 20}, pp_size=2)
-        self.assertEqual(spec.offload_logical_blocks_capacity, (1 << 20) // 49152)
+        self.assertEqual(spec.offload_logical_blocks_capacity, (1 << 20) // (8 * 8192))
 
     def test_single_stage_without_a_record_uses_the_world_size(self):
         spec = _build_spec({"cpu_bytes_to_use": 1 << 20})

@@ -70,7 +70,6 @@ from vllm_torchtpu.megakernel.kimi_k3.pools import (
     INDEX_CACHE,
     SSM_ROWS,
     is_mla_layer,
-    kda_blocks_at_column,
     kda_blocks_at_length,
     layer_index,
     stage_index_cache,
@@ -79,6 +78,7 @@ from vllm_torchtpu.megakernel.kimi_k3.prefill import (
     COPY_PAIRS,
     SLOTS,
     Piece,
+    _copy_order,
     _device_i32,
     pack_windows,
 )
@@ -106,6 +106,13 @@ DECODE_PAGE_ROWS = LAYOUT.block_shape[0]
 # snapshots; K3.1: 76, 80 and 88 (groups 19, 20, 22) are tapped, 84 is a
 # snapshot, 92 is the final op's input.
 FINAL_LAYER = 92
+
+
+def handoff_rows(x: torch.Tensor, start: int, rows: int) -> torch.Tensor:
+    """Returns rows ``start`` to ``start + rows`` of inter-stage tensor ``x``."""
+    window = x[start : start + rows]
+    # A view's slice compiles into its reader, a program warm-up never builds.
+    return window if rows == x.shape[0] else window.clone()
 
 
 def draft_taps(aux_layers: Sequence[int]) -> tuple[int, ...]:
@@ -969,9 +976,9 @@ class KimiPrefillStage:
                     piece.start, piece.end
                 )
             handed = {
-                layer: step_input.hidden[name][
-                    start : start + window // CORES
-                ].unsqueeze(0)
+                layer: handoff_rows(
+                    step_input.hidden[name], start, window // CORES
+                ).unsqueeze(0)
                 for name, layer in self.handoff_taps.items()
             }
             streams = {
@@ -1031,18 +1038,17 @@ class KimiPrefillStage:
     def _request(self, row: RequestInput, piece: Piece) -> _StageRequest:
         state = self._requests.get(row.req_id)
         if state is None or state.start != piece.start:
-            if piece.start % self.page_tokens:
+            if piece.start % self.decode_page:
                 raise RuntimeError(
-                    f"K3 prefill stage: request {row.req_id} continues mid-chunk at "
-                    f"token {piece.start}; the stages need chunks of whole blocks"
+                    f"K3 prefill stage: request {row.req_id} resumes at token "
+                    f"{piece.start}; expected a {self.decode_page}-token page boundary"
                 )
             state = _StageRequest(row.req_id, piece.start)
             if piece.start and row.req_id not in self._null:
-                # A prefix-cache hit: vLLM's align mode keeps the KDA state
-                # after column p's tokens in column p of the state groups.
-                column = piece.start // self._kda_groups[0][1] - 1
                 state.state = self._read_states(
-                    kda_blocks_at_column(row.block_tables, self._kda_groups, column)
+                    kda_blocks_at_length(
+                        row.block_tables, self._kda_groups, piece.start
+                    )
                 )
             self._requests[row.req_id] = state
         return state
@@ -1115,7 +1121,7 @@ class KimiPrefillStage:
         """The previous stage's hand-off rows ``start`` on as a window's
         ``prefix`` and ``blocks``."""
         rows = window // CORES
-        prefix = hidden[HIDDEN_STATES][start : start + rows].unsqueeze(0)
+        prefix = handoff_rows(hidden[HIDDEN_STATES], start, rows).unsqueeze(0)
         snapshots = [
             hidden[SNAPSHOT.format(i)][start : start + rows]
             for i in range(HANDOFF_SNAPSHOTS)
@@ -1135,10 +1141,11 @@ class KimiPrefillStage:
         table = [0] * (window // self.decode_page)
         for piece, offset in members:
             row = rows[piece.row].block_tables[self._mla_group]
+            prefix_pages = piece.start // self.decode_page
             owned = [
                 split * int(row[k // CORES]) + i
-                for k in range(self.core, piece.start // self.page_tokens, CORES)
-                for i in range(split)
+                for k in range(self.core, -(-prefix_pages // split), CORES)
+                for i in range(min(split, prefix_pages - k * split))
             ]
             bases.append(cursor)
             counts.append(len(owned) * self.decode_page)
@@ -1310,6 +1317,8 @@ class KimiPrefillStage:
         """vLLM's copy-on-write block copies, ``COPY_PAIRS`` per call."""
         for first in range(0, len(pairs), COPY_PAIRS):
             chunk = list(pairs[first : first + COPY_PAIRS])
+            if self._index is not None:
+                chunk = _copy_order(chunk)
             chunk += [(0, 0)] * (COPY_PAIRS - len(chunk))
             self._adopt(
                 self._copy_op()(
@@ -1323,6 +1332,7 @@ class KimiPrefillStage:
     def _copy_op(self) -> Any:
         if "copy" not in self._ops:
             num_raw = len(self._pools())
+            in_turn = self._index is not None
 
             def body(*args):
                 raws, source, destination = (
@@ -1330,7 +1340,19 @@ class KimiPrefillStage:
                     args[num_raw],
                     args[num_raw + 1],
                 )
-                return tuple(raw.at[destination].set(raw[source]) for raw in raws)
+                if not in_turn:
+                    return tuple(raw.at[destination].set(raw[source]) for raw in raws)
+                return jax.lax.fori_loop(
+                    0,
+                    COPY_PAIRS,
+                    lambda i, raws: tuple(
+                        jax.lax.dynamic_update_index_in_dim(
+                            raw, raw[source[i]], destination[i], 0
+                        )
+                        for raw in raws
+                    ),
+                    raws,
+                )
 
             self._ops["copy"] = register_op(
                 f"pallas::k3_prefill_stage{self.stage}_copy_blocks_r{num_raw}",

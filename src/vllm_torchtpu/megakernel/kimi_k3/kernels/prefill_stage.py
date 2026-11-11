@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -61,6 +62,7 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels.rank_loader import (
     STAGE_HEAD_GROUPS,
     stage_slots,
 )
+from vllm_torchtpu.megakernel.kimi_k3.layout import STAGE_SPLIT
 
 STAGE_LAYERS = ((0, 24), (24, 48), (48, 72), (72, 93))
 GROUP_HEADS = 3  # heads per head group: one TP32 rank's shard
@@ -522,16 +524,22 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 # the token gathers (both exact over the same selection); the own-row words exchanged as the
                 # default path exchanges them.
                 def dense_rows(_):
+                    page = pool.shape[-3] * pool.shape[-2]
+                    room = min(prefix_capacity, -(-segments * (dense_below + page) // 4096) * 4096)
+                    share = min(ids.shape[-1] - 1, -(-(room // n + segments * STAGE_SPLIT * page) // page))
+                    words = cast(jax.Array, select["select"])
+                    if room < prefix_capacity:
+                        words = jnp.concatenate((words[:, :room // 32], words[:, prefix_capacity // 32:]), axis=1)
                     exchanged = dsa_prefill_select.gather_words(
-                        select["select"], desc5, count=segments, capacity=prefix_capacity, tokens=seq_len,
+                        words, desc5, count=segments, capacity=room, tokens=seq_len,
                         ranks=n, stripe=stripe)
                     # The pages gathered again as pages: viewing the flat token rows as pages copies the whole
                     # table, and its layout then slows the sparse path's gathers.
-                    held, _ = k.gathered_prefix_pages(pool, ids[0], desc[0], tables, "k3_sp", count=segments,
-                                                      capacity=prefix_capacity)
+                    held, held_order = k.gathered_prefix_pages(pool, ids[0][:1 + share], desc[0], tables, "k3_sp",
+                                                              count=segments, capacity=room)
                     attended = k.mla_flash_prefill_packed(
                         query.transpose(1, 0, 2), new_key, new_value, length, desc5, count=segments,
-                        tile=flash_tile, arena=k.expand_prefix_pages(held, order, up), select=exchanged,
+                        tile=flash_tile, arena=k.expand_prefix_pages(held, held_order, up), select=exchanged,
                         dense=select["dense"], select_transposed=True)
                     attended = attended.transpose(1, 0, 2).reshape(rows // stripe, n, stripe, heads * 128)
                     attended = attended.transpose(1, 0, 2, 3).reshape(n, rows, heads * 128)

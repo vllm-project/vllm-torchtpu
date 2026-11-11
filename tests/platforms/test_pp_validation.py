@@ -71,6 +71,26 @@ def _multi(*children):
 HYBRID_24 = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(24)]
 
 
+def test_async_pipeline_admits_only_requests_that_end_at_the_first_token(monkeypatch):
+    from vllm.v1.engine.core import EngineCore
+
+    from vllm_torchtpu import _patch_vllm_pp_async_admission
+
+    admitted = []
+    monkeypatch.setattr(
+        EngineCore, "preprocess_add_request", lambda _, req: admitted.append(req)
+    )
+    _patch_vllm_pp_async_admission()
+    engine = SimpleNamespace(vllm_config=_config(pp=4, async_scheduling=True))
+    params = SimpleNamespace(max_tokens=1)
+    request = SimpleNamespace(request_id="req", sampling_params=params)
+    EngineCore.preprocess_add_request(engine, request)
+    params.max_tokens = 8
+    with pytest.raises(ValueError, match="req asks for max_tokens 8"):
+        EngineCore.preprocess_add_request(engine, request)
+    assert admitted == [request]
+
+
 def test_single_stage_accepts_everything():
     validate_pipeline_parallel_config(
         _config(pp=1, async_scheduling=True, speculative=object(), kv_transfer=object())

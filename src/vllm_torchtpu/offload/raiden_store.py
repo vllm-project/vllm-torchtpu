@@ -159,9 +159,9 @@ def _get_ephemeral_port_range(
     return _DEFAULT_EPHEMERAL_PORT_RANGE
 
 
-# Host bytes behind one offloaded block, summed over every worker rank, as
-# recorded from the per-worker KV cache configs before the offloading spec is
-# built (see ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
+# Host bytes behind one offloaded block on all worker ranks, as recorded from
+# the per-worker KV cache configs before the offloading spec is built (see
+# ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
 _all_ranks_kv_bytes_per_block: int | None = None
 
 
@@ -187,16 +187,17 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
 
 
 def record_all_ranks_kv_bytes_per_block(kv_cache_configs: Sequence[Any]) -> int:
-    """Sum the per-worker bytes per block over all workers and remember it.
+    """Record the largest per-worker bytes per block times the worker count.
 
     Every process that builds the offloading spec (the engine core and each
     worker) sees the same list, so each computes the same host capacity.
-    Under pipeline parallelism the stages hold different layers, and the sum
-    over the per-worker configs is what one worker's figure times the world
-    size cannot give.
+    Every rank allocates one block count at its own bytes per block, so the
+    rank that holds the most sizes it.
     """
     global _all_ranks_kv_bytes_per_block
-    total = sum(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
+    total = len(kv_cache_configs) * max(
+        _worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs
+    )
     _all_ranks_kv_bytes_per_block = total
     return total
 
@@ -1828,6 +1829,9 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         # backend, which is right only when the store has no storage tier:
         # with one, every save needs every worker to write its shard.
         backend_configs: Sequence[object] = (),
+        # Pool bytes per block this rank holds less than the largest stage;
+        # None off pipeline parallelism.
+        pipeline_pad_bytes_per_block: int | None = None,
     ):
         import numpy as np
         import torch
@@ -1909,6 +1913,7 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         # Rebuild typed tensor views shaped by physical kernel blocks from the
         # underlying storage, ensuring leading dimensions match DMA tile layouts.
         device_tensors: list[torch.Tensor] = []
+        index_tensors: list[torch.Tensor] = []
         for array, kv_cache_tensor in enumerate(kv_caches.tensors):
             if array in index_array_set:
                 # The same block ids, at its own row width: kernel row k of
@@ -1923,7 +1928,7 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
                     int8_view.numel() * int8_view.element_size()
                     == int8_view.shape[0] * page_size_bytes
                 ), "index array is not whole scheduler blocks"
-                device_tensors.append(
+                index_view = (
                     torch.empty(0, dtype=torch.int8, device=int8_view.device)
                     .set_(int8_view.untyped_storage())
                     .view(
@@ -1931,6 +1936,10 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
                         page_size_bytes // device_block_size_factor,
                     )
                 )
+                if pipeline_pad_bytes_per_block is None:
+                    device_tensors.append(index_view)
+                else:
+                    index_tensors.append(index_view)
                 continue
             # Verify that one canonical scheduler page equals exactly
             # device_block_size_factor physical kernel rows. For hybrid models
@@ -1965,6 +1974,21 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
                 .set_(int8_view.untyped_storage())
                 .view((num_kernel_blocks,) + per_block_shape)
             )
+
+        if pipeline_pad_bytes_per_block is not None:
+            # The store needs the same block arrays on every rank: pad a
+            # smaller stage with views of its own pools, index arrays last.
+            pool_page_bytes = device_block_size_factor * bytes_per_kernel_block
+            assert pipeline_pad_bytes_per_block % pool_page_bytes == 0
+            pools = list(device_tensors)
+            for pad in range(pipeline_pad_bytes_per_block // pool_page_bytes):
+                pool = pools[pad % len(pools)]
+                device_tensors.append(
+                    torch.empty(0, dtype=pool.dtype, device=pool.device)
+                    .set_(pool.untyped_storage())
+                    .view(pool.shape)
+                )
+            device_tensors.extend(index_tensors)
 
         self._init_registration(
             device_tensors, host_blocks_to_allocate, controller_address, rank
@@ -2619,7 +2643,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
 
         # Calculate host block capacity from total bytes per logical block across
         # all worker ranks, sizing both manager and worker pools consistently.
-        # The recorded sum over the per-worker configs covers pipeline stages
+        # The recorded figure over the per-worker configs covers pipeline stages
         # that hold different layers; without it, every rank holds the same
         # bytes only on a single stage.
         bytes_per_block_all_ranks = all_ranks_kv_bytes_per_block()
@@ -2841,6 +2865,12 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     coords.pp_rank,
                     self.storage_config.root_dir,
                 )
+            pipeline_pad_bytes_per_block = None
+            if self.pp_size > 1:
+                largest = all_ranks_kv_bytes_per_block() // self.world_size
+                pipeline_pad_bytes_per_block = largest - _worker_kv_bytes_per_block(
+                    self.kv_cache_config
+                )
             self._worker = RaidenStoreOffloadingWorker(
                 kv_caches,
                 vllm_config=self.vllm_config,
@@ -2852,5 +2882,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 pool_sources=self.pool_sources,
                 index_arrays=self.index_arrays,
                 backend_configs=backend_configs,
+                pipeline_pad_bytes_per_block=pipeline_pad_bytes_per_block,
             )
         return self._worker

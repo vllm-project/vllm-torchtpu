@@ -254,3 +254,20 @@ def test_stage_writes_window_keys_into_the_index_pages_beside_the_latents(
     index[1, :, rows : 2 * rows] = 0
     index[3, :, 2 * rows : 3 * rows] = 0
     assert not index.any()
+
+
+def test_each_window_of_a_step_lands_in_a_buffer_of_its_own(monkeypatch):
+    from vllm_torchtpu.distributed.pp_wave import HIDDEN_STATES
+    from vllm_torchtpu.megakernel.kimi_k3 import stage as stage_module
+
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *args, **kwargs: self)
+    names = [HIDDEN_STATES] + [stage_module.SNAPSHOT.format(i) for i in range(6)]
+    hidden = {name: torch.randn(704, 7168, dtype=torch.bfloat16) for name in names}
+    handed, start = hidden[HIDDEN_STATES], 0
+    for rows in (64, 512, 128):
+        prefix, _ = object.__new__(stage_module.KimiPrefillStage)._land(
+            hidden, rows * 8, start
+        )
+        assert torch.equal(prefix[0], handed[start : start + rows])
+        assert prefix.data_ptr() != handed[start].data_ptr()
+        start += rows

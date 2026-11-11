@@ -137,8 +137,7 @@ def _patch_vllm_hybrid_kv_load_failure_recovery() -> None:
 
 
 def _model_needs_page_aligned_chunks(vllm_config) -> bool:
-    """Whether prefill chunks must end on physical KV blocks (a megakernel
-    program that declares it: the K3 prefill writes and attends whole pages)."""
+    """Whether the program writes and attends whole kernel KV pages."""
     from vllm_torchtpu.megakernel import backend
 
     capabilities = backend.capabilities(vllm_config)
@@ -268,8 +267,7 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
         # A scheduler block wider than the prefill budget (DCP/PCP: 256 x
         # ranks tokens) leaves chunks inside it wherever the shared token
         # budget cuts them. A program that declares ``page_aligned_chunks``
-        # keeps those ends on the physical block; the prompt's last chunk stays
-        # exempt, as upstream.
+        # keeps those ends on kernel pages; the prompt's last chunk stays exempt.
         needs_pages = getattr(self, "_tpu_page_aligned_chunks", None)
         if needs_pages is None:
             needs_pages = _model_needs_page_aligned_chunks(self.vllm_config)
@@ -277,6 +275,11 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
         if not needs_pages:
             return num_new_tokens
         page = physical_cache_config.block_size
+        if (
+            self.mamba_partial_cache_hit
+            and self.vllm_config.parallel_config.pipeline_parallel_size > 1
+        ):
+            page = min(page, self.hash_block_size)
         start = (
             request.num_computed_tokens
             + num_new_local_computed_tokens
@@ -869,7 +872,7 @@ def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
     config and keeps only that one; each worker is handed the whole list and
     keeps its own entry. The Raiden offloading spec sizes the host capacity
     from the bytes behind one block on all ranks, which under pipeline
-    parallelism differ between stages, so both places record the sum first.
+    parallelism differ between stages, so both places record it first.
     """
     from vllm.v1.engine import core as engine_core_module
     from vllm.v1.worker.worker_base import WorkerWrapperBase
@@ -1913,6 +1916,10 @@ def _patch_vllm_force_v1_runner_tpu() -> None:
             "dspark speculative decoding",
             "mixed sliding/full dflash drafts",
         }
+        transfer = self.kv_transfer_config
+        if transfer is not None and transfer.kv_role == "kv_producer":
+            # vLLM's limit is structured decoding; a P/D prefill does not decode.
+            implemented.add("pipeline parallelism with async scheduling")
         return [feature for feature in unsupported if feature not in implemented]
 
     VllmConfig._get_v1_model_runner_unsupported_features = patched_unsupported
@@ -1993,10 +2000,105 @@ def _patch_vllm_block_pool_lifo_free() -> None:
     logger.info("Applied LIFO free-block patch (pre-vllm#48017 order) to BlockPool")
 
 
+def _patch_vllm_superseded_cow_sources_first() -> None:
+    """Reuse a partial prefix-cache hit's copy source before other cached blocks.
+
+    A request that hits a partly filled cached block copies it to a private
+    block and extends the copy. The source keeps its hash, and freeing its copy
+    retention returns it to the most-recently-used end of the free queue, so
+    every continued turn parks its stale tail blocks (MLA and each KDA state
+    group) ahead of useful prefixes. Once the step that ran the copy has
+    returned, move a still-free cached source to the front, keeping its hash
+    until the block is reused. Moving it earlier lets a host load of a newly
+    allocated block overwrite it before the copy reads it.
+    """
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    if KVCacheManager.__dict__.get("_tpu_superseded_cow_patch", False):
+        return
+    original_take = KVCacheManager.take_kv_cache_block_copies
+    original_schedule = Scheduler.schedule
+    original_update = Scheduler.update_from_output
+
+    def take_kv_cache_block_copies(self):
+        copies, retained = original_take(self)
+        sources = self.__dict__.setdefault("_tpu_copy_sources", [])
+        sources.extend(
+            (block, block.block_hash)
+            for block in retained[0::2]
+            if block.block_hash is not None
+        )
+        return copies, retained
+
+    def schedule(self, *args, **kwargs):
+        output = original_schedule(self, *args, **kwargs)
+        sources = self.kv_cache_manager.__dict__.pop("_tpu_copy_sources", None)
+        if sources:
+            self.__dict__.setdefault("_tpu_copy_sources_by_step", {})[id(output)] = (
+                sources
+            )
+        return output
+
+    def update_from_output(self, scheduler_output, model_runner_output):
+        result = original_update(self, scheduler_output, model_runner_output)
+        by_step = self.__dict__.get("_tpu_copy_sources_by_step")
+        sources = by_step.pop(id(scheduler_output), None) if by_step else None
+        if sources:
+            pool = self.kv_cache_manager.block_pool
+            for block, block_hash in sources:
+                if (
+                    block.ref_cnt == 0
+                    and block.block_hash == block_hash
+                    and block.pool in (None, pool)
+                ):
+                    pool.free_block_queue.remove(block)
+                    pool.free_block_queue.prepend_n([block])
+        return result
+
+    KVCacheManager.take_kv_cache_block_copies = take_kv_cache_block_copies
+    KVCacheManager._tpu_superseded_cow_patch = True
+    Scheduler.schedule = schedule
+    Scheduler.update_from_output = update_from_output
+    logger.info("Applied TPU patch: copy-on-write sources reused first after the copy.")
+
+
 def _patch_vllm_abort_on_preemption() -> None:
     from vllm_torchtpu.core.abort_on_preemption import patch_scheduler_init
 
     patch_scheduler_init()
+
+
+def _patch_vllm_pp_async_admission() -> None:
+    """Fail a request that would decode on a pipeline with async scheduling."""
+    from vllm.v1.engine.core import EngineCore
+
+    marker = "_tpu_pp_async_admission_patch"
+    original = EngineCore.preprocess_add_request
+    if original.__dict__.get(marker, False):
+        return
+
+    def preprocess_add_request(self, request):
+        # Stages before the last get no sampled tokens under async scheduling.
+        # The engine core sends an error output for this request only.
+        params = request.sampling_params
+        if (
+            self.vllm_config.parallel_config.pipeline_parallel_size > 1
+            and self.vllm_config.scheduler_config.async_scheduling
+            and params is not None
+            and params.max_tokens is not None
+            and params.max_tokens > 1
+        ):
+            raise ValueError(
+                f"request {request.request_id} asks for max_tokens "
+                f"{params.max_tokens}: a pipeline with async scheduling serves "
+                "P/D prefill requests (max_tokens 1) only"
+            )
+        return original(self, request)
+
+    preprocess_add_request.__dict__[marker] = True
+    EngineCore.preprocess_add_request = preprocess_add_request
+    logger.info("Applied TPU patch: PP async scheduling admission.")
 
 
 def _patch_vllm_same_step_prefix_hits() -> None:

@@ -130,6 +130,8 @@ class Capabilities:
     structured_outputs: bool = False
     # runs as one stage of a pipeline (a :class:`PipelineStage`)
     pipeline: bool = False
+    # Kernel page alignment when it differs from the allocated KV block size.
+    prefill_chunk_alignment: int | None = None
 
 
 @dataclasses.dataclass

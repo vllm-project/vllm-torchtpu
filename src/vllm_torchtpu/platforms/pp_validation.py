@@ -143,9 +143,13 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         # The raiden connectors lower each PCP worker's chunks of the
         # stage's layers.
         unsupported = "KV transfer connectors with context-parallel stages"
-    elif vllm_config.scheduler_config.async_scheduling:
+    elif vllm_config.scheduler_config.async_scheduling and (
+        vllm_config.kv_transfer_config is None
+        or vllm_config.kv_transfer_config.kv_role != "kv_producer"
+    ):
         # Stages before the last never see the sampled tokens the async
-        # placeholder substitution reads from the device.
+        # placeholder substitution reads from the device. A P/D prefill
+        # samples only its last token there.
         unsupported = "async scheduling"
         remedy = " Pass --no-async-scheduling."
     elif (spec := vllm_config.speculative_config) is not None and (

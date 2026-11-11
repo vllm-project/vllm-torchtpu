@@ -3031,7 +3031,7 @@ class TestTPURaidenConnectorWorker:
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION", True),
         ):
             assert scheduler.get_finished_count() == 32
-            assert not scheduler._stage3_register_ahead_enabled()
+            assert scheduler._stage3_register_ahead_enabled()
 
     def test_kimi_pp4_pcp8_rank_fans_its_blocks_out(self):
         from .raiden_test_utils import kimi_pool_manifest
@@ -4216,6 +4216,29 @@ class TestTPURaidenConnectorWorker:
             req_id="src-fail", uuid=999
         )
         facade.start_transfer.assert_not_called()
+
+    @pytest.mark.parametrize("inline", [False, True])
+    def test_stage3_multi_group_load_failure_reaches_the_scheduler(self, inline):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+        worker._raiden_transfer_engine = _FakeRaidenEngine()
+        worker._raiden_transfer_engine.poll_results = []
+        worker._load_block_ids["dst-fail"] = [7, 8]
+        worker._record_stage3_load_failure("dst-fail", [7, 8])
+        with (
+            patch(f"{_MOD}.TPURaidenConnectorWorker", return_value=worker),
+            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
+            patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=inline),
+        ):
+            connector = TPUConnector(
+                _make_vllm_config(),
+                KVConnectorRole.WORKER,
+                _make_stage3_hybrid_kv_cache_config(),
+            )
+            results = connector.get_transfer_results(set())
+            block_ids = connector.get_block_ids_with_load_errors()
+        assert results.finished_recving == {"dst-fail"}
+        assert results.failed_recving == (set() if inline else {"dst-fail"})
+        assert block_ids == ({7, 8} if inline else set())
 
     def test_stage3_source_binding_conflict_fails_the_load(self):
         worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)

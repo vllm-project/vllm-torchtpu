@@ -13,11 +13,13 @@
 # limitations under the License.
 """Hand one pipeline stage's activations to the next over ICI.
 
-The op is an XLA collective-permute over a mesh of the pipeline group's
-devices: every stage's block lands on the stage after it, and the last stage's
-block lands on the first stage, which ignores it, so the permutation is one
-closed cycle. Every stage must call it at the same point in its launch
-sequence; ``pp_wave`` arranges that.
+The op is an XLA collective-permute over a mesh of the whole slice's devices:
+every stage's block lands on the stage after it, and the last stage's block
+lands on the first stage, which ignores it, so the permutation is one closed
+cycle. Every stage must call it at the same point in its launch sequence;
+``pp_wave`` arranges that. The mesh spans the slice because libtpu aborts when
+its tier-3 cache loads a subslice program whose origin has a nonzero x or y
+chip coordinate.
 """
 
 import inspect
@@ -44,7 +46,7 @@ _OPS: dict[tuple, object] = {}
 
 
 def get_or_create_pp_mesh() -> Mesh:
-    """A JAX mesh over the pipeline group's devices in device-id order.
+    """A JAX mesh over the slice's devices in device-id order.
 
     The runtime addresses collective peers by device order, so mesh positions
     follow device ids; ``pp_positions()`` maps pipeline ranks onto them.
@@ -59,9 +61,15 @@ def get_or_create_pp_mesh() -> Mesh:
     rank_to_device = _collect_rank_to_device_id(
         group, _get_current_global_rank(), _get_tpu_global_device_id()
     )
-    devices_by_id = {int(device.id): device for device in jax.devices()}
     device_ids = sorted(rank_to_device[rank] for rank in ranks)
-    _MESH = Mesh(np.asarray([devices_by_id[d] for d in device_ids]), axis_names=(AXIS,))
+    devices = sorted(jax.devices(), key=lambda device: int(device.id))
+    grid = np.asarray([int(device.id) for device in devices]).reshape(len(ranks), -1)
+    if device_ids not in grid.T.tolist():
+        raise NotImplementedError(
+            f"the pipeline group's devices {device_ids} are not a column of the "
+            f"slice's {len(devices)} devices in id order, {len(ranks)} rows"
+        )
+    _MESH = Mesh(np.asarray(devices), axis_names=(AXIS,))
     _POS_OF_RANK = tuple(device_ids.index(rank_to_device[rank]) for rank in ranks)
     logger.info(
         "PP hand-off mesh (device order): %s",
@@ -97,7 +105,12 @@ def pp_permute_op(mesh: Mesh, num_tensors: int = 1):
     if op is not None:
         return op
     pos = pp_positions()
-    perm = [(pos[r], pos[(r + 1) % len(pos)]) for r in range(len(pos))]
+    width = mesh.devices.size // len(pos)
+    perm = [
+        (pos[r] * width + column, pos[(r + 1) % len(pos)] * width + column)
+        for column in range(width)
+        for r in range(len(pos))
+    ]
     spec = PartitionSpec(AXIS)
 
     if num_tensors == 1:
