@@ -4,7 +4,7 @@ This recipe serves Kimi-K3.1-Pro with one aggregate instance on one TPU7x 2x2x4 
 
 **Hardware:** one TPU7x 2x2x4 slice (4 hosts with 4 chips each). The hosts of the slice must reach each other over the data network. `$PRESHARDED_DIR`, `$MODEL_DIR`, `$DSPARK_DIR` and the caches must be visible on every host (shared storage, or a copy on each host).
 
-DSpark here uses synthetic acceptance (`rejection_sample_method: synthetic`): the decoder accepts drafts at a fixed mean length per draft width (3.78 with 7 drafts) instead of verifying them against the target, so throughput does not depend on the prompts. Remove those fields to verify drafts for real.
+DSpark here uses synthetic acceptance (`rejection_sample_method: synthetic`): the decoder accepts drafts at a fixed mean length per draft width (3.69 with 7 drafts) instead of verifying them against the target, so throughput does not depend on the prompts. Remove those fields to verify drafts for real.
 
 ## Placeholders
 
@@ -100,8 +100,8 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="$CACHE_ROOT/aggregate/torch_tpu_t
 The server runs without a reasoning parser or a tool-call parser: AgentX replays fixed trajectories and does not use parsed reasoning or tool calls. Host 0 serves the API; hosts 1 to 3 run headless.
 
 ```bash
-LOADER_CFG=$(printf '{"presharded":"%s","synthetic_acceptance_lengths":{"7":3.78}}' "$PRESHARDED_DIR")
-SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.78}' "$DSPARK_DIR")
+LOADER_CFG=$(printf '{"presharded":"%s","synthetic_acceptance_lengths":{"7":3.69}}' "$PRESHARDED_DIR")
+SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.69}' "$DSPARK_DIR")
 if [ "$NODE_RANK" = 0 ]; then HOST_ARGS=(--host 0.0.0.0 --port 8000); else HOST_ARGS=(--headless); fi
 "$VENV/bin/vllm" serve "$MODEL_DIR" \
   --served-model-name moonshotai/Kimi-K3.1-Pro \
@@ -152,6 +152,8 @@ aiperf profile \
 ## Reference numbers
 
 Measured result of the one-hour AgentX benchmark with this recipe. P90 interactivity is 1000 / P90 TPOT in ms (aiperf `inter_token_latency`). P90 E2E latency is aiperf's P90 `request_latency`, from request sent to last token. Total tok/s is input plus output tokens per second; per chip divides it by the 16 chips of the 2x2x4 slice.
+
+These reference numbers are stale: the run used the earlier synthetic acceptance lengths (3.78 with 7 drafts), not this recipe's 3.69.
 
 | AgentX concurrency | Decode | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|

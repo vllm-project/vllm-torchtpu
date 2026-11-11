@@ -4,7 +4,7 @@ This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instan
 
 **Hardware:** each instance needs its own TPU7x 2x2x4 slice (4 hosts with 4 chips each), so one 1P1D replica needs two slices. The hosts of a slice must reach each other over the data network, and the prefill and decode slices must reach each other for the KV transfer and the host KV store. In addition to what the servers use, each prefill host needs 384 GiB of host memory for the prefill's KV store and each decode host needs 512 GiB for its store node. `$PRESHARDED_DIR`, `$MODEL_DIR`, `$DSPARK_DIR` and the caches must be visible on every host (shared storage, or a copy on each host).
 
-DSpark here uses synthetic acceptance (`rejection_sample_method: synthetic`): the decoder accepts drafts at a fixed mean length per draft width (3.78 with 7 drafts, 2.87 with 3 drafts) instead of verifying them against the target, so throughput does not depend on the prompts. Remove those fields to verify drafts for real.
+DSpark here uses synthetic acceptance (`rejection_sample_method: synthetic`): the decoder accepts drafts at a fixed mean length per draft width (3.69 with 7 drafts, 2.88 with 3 drafts) instead of verifying them against the target, so throughput does not depend on the prompts. Remove those fields to verify drafts for real.
 
 ## Placeholders
 
@@ -193,8 +193,8 @@ KV_TRANSFER_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_modu
 On each decode host, with the shared and decode environments. The decode has only the Raiden transfer connector:
 
 ```bash
-LOADER_CFG=$(printf '{"presharded":"%s","synthetic_acceptance_lengths":{"3":2.87,"7":3.78}}' "$PRESHARDED_DIR")
-SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,1,7],[2,8,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.78}' "$DSPARK_DIR")
+LOADER_CFG=$(printf '{"presharded":"%s","synthetic_acceptance_lengths":{"3":2.88,"7":3.69}}' "$PRESHARDED_DIR")
+SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,1,7],[2,8,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.69}' "$DSPARK_DIR")
 KV_TRANSFER_CFG='{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_consumer"}'
 "$VENV/bin/vllm" serve "$MODEL_DIR" --port 19540 "${COMMON_ARGS[@]}" \
   --load-format megakernel --model-loader-extra-config "$LOADER_CFG" \
@@ -267,6 +267,8 @@ aiperf profile \
 ## Reference numbers
 
 Measured result of the one-hour AgentX benchmark with this recipe. P90 interactivity is 1000 / P90 TPOT in ms (aiperf `inter_token_latency`). P90 E2E latency is aiperf's P90 `request_latency`, from request sent to last token. Total tok/s is input plus output tokens per second; per chip divides it by the 32 chips of the two 2x2x4 slices.
+
+These reference numbers are stale: the run used the earlier synthetic acceptance lengths (3.78 with 7 drafts, 2.87 with 3 drafts), not this recipe's 3.69 and 2.88.
 
 | AgentX concurrency | Decode | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
