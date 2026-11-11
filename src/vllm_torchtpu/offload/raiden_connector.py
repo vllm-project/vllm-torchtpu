@@ -51,7 +51,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import VllmConfig
@@ -110,6 +110,7 @@ from vllm_torchtpu.offload.raiden_store import (
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
     check_kv_leaves_registered,
+    draft_kv_layer_names,
 )
 
 if TYPE_CHECKING:
@@ -532,10 +533,30 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             for name, layer_kv_cache in kv_caches.items()
             if isinstance(layer_kv_cache, torch.Tensor)
         }
+        # skip_draft_kv: the drafter's arrays stay out of the host store (the
+        # spec already sized the host pool without them).
+        spec = cast(TPURaidenStoreOffloadingSpec, self.connector_worker.spec)
+        skipped_layers = (
+            draft_kv_layer_names(kv_cache_config) if spec.skip_draft_kv else set()
+        )
+        missing = sorted(
+            name
+            for name in skipped_layers
+            if (entry := kv_caches.get(name)) is None
+            or (entry.numel() == 0 if isinstance(entry, torch.Tensor) else not entry)
+        )
+        if missing:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: skip_draft_kv found drafter "
+                f"layers {missing} in the KV config but not in kv_caches"
+            )
         check_kv_leaves_registered(self._vllm_config, kv_cache_config, layer_page_bytes)
 
         pool_storages: dict[int, tuple[torch.UntypedStorage, torch.device]] = {}
-        for layer_kv_cache in kv_caches.values():
+        skipped_storages: set[int] = set()
+        # Offloaded layers per storage, to name them if a drafter shares one.
+        storage_layers: dict[int, list[str]] = {}
+        for layer_name, layer_kv_cache in kv_caches.items():
             state_tensors = (
                 [layer_kv_cache]
                 if isinstance(layer_kv_cache, torch.Tensor)
@@ -543,7 +564,19 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             )
             for tensor in state_tensors:
                 storage = tensor.untyped_storage()
+                if layer_name in skipped_layers:
+                    skipped_storages.add(storage.data_ptr())
+                    continue
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
+                storage_layers.setdefault(storage.data_ptr(), []).append(layer_name)
+        shared = skipped_storages & pool_storages.keys()
+        if shared:
+            sharing = sorted({n for ptr in shared for n in storage_layers[ptr]})
+            raise ValueError(
+                "TPURaidenOffloadingConnector: skip_draft_kv needs the drafter's "
+                f"K/V in arrays of their own; drafter layers {sorted(skipped_layers)} "
+                f"share storage with offloaded layers {sharing}"
+            )
 
         pool_tensors: list[CanonicalKVCacheTensor] = []
         for storage, device in pool_storages.values():
