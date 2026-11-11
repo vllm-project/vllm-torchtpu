@@ -293,6 +293,35 @@ def test_window_form_at_two_sequences_of_eight_with_races_is_the_reference():
     _select_on_ranks(8, [TWO_SEQUENCE_POINTS[1]], races=True, form=_window_form())
 
 
+def _four_sequences(*starts):
+    """Positions of four 4-row sequences (B4x4: rows 0-3, 4-7, 8-11, 12-15), each
+    at consecutive positions; two sequences share each 8-row block."""
+    return [start + i for start in starts for i in range(4)]
+
+
+# Four sequences of 4 rows (B4x4) in the 8-row window form: each 8-row block holds
+# two sequences of different lengths (not multiples of the window or of a page).
+FOUR_SEQUENCE_POINTS = [
+    # short + long; early (at most k tokens) + mid
+    (16, 512, _four_sequences(2992, 299968, 1000, 40001), "normal"),
+    # long + short; long + one below k
+    (16, 512, _four_sequences(299968, 4099, 131071, 2047), "normal"),
+    # the tie round over mixed blocks
+    (16, 256, _four_sequences(5000, 40000, 9999, 2049), "exact"),
+    # rounded ties
+    (16, 256, _four_sequences(31337, 6000, 2100, 98303), "ties"),
+]
+
+
+@pytest.mark.parametrize("point", range(len(FOUR_SEQUENCE_POINTS)))
+def test_window_form_at_four_sequences_of_four_is_the_reference(point):
+    _select_on_ranks(8, [FOUR_SEQUENCE_POINTS[point]], form=_window_form())
+
+
+def test_window_form_at_four_sequences_of_four_with_races_is_the_reference():
+    _select_on_ranks(8, [FOUR_SEQUENCE_POINTS[0]], races=True, form=_window_form())
+
+
 def test_two_sequences_of_eight_take_the_window_form(monkeypatch):
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
 
@@ -302,9 +331,15 @@ def test_two_sequences_of_eight_take_the_window_form(monkeypatch):
     form = dsa_select.select_form(16, 4096, 1, 8)
     assert (form.bits, form.exchange, form.wire, form.window) == (8, "chip", "pack16", True)
     assert form.compact == dsa_select.COMPACT_SLOTS
+    # So does B4x4 (four sequences of four rows, two in each 8-row block).
+    assert dsa_select.select_form(16, 4096, 1, 4) == form
     # Other 16-row calls keep the 16-row form.
-    for args in ((16, 4096, 1, 1), (16, 4096, 1, 4), (16, 4096, 2, 8), (16, 2**16, 1, 8)):
+    for args in ((16, 4096, 1, 1), (16, 4096, 2, 8)):
         assert not dsa_select.select_form(*args).window
+    # At 2^16 local tokens both take the 16-row window form: 16-bit counts would overflow.
+    for args in ((16, 2**16, 1, 8), (16, 2**16, 1, 4)):
+        form = dsa_select.select_form(*args)
+        assert (form.bits, form.wire, form.window) == (4, "int32", True)
 
 
 def test_pack16_form_needs_a_flat_exchange_of_packed_counts():

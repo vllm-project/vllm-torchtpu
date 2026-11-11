@@ -244,13 +244,15 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     ``KernelConfig.dsa_select_packed_unroll`` packed counts at 16 and 32 rows, and at 64 with the window,
     and ``KernelConfig.dsa_select_count_unroll`` the unroll of the forms of
     eight rows and below; one or two sequences of eight rows (:func:`mla_dcp.one_sequence_of_eight`,
-    :func:`mla_dcp.two_sequences_of_eight`) the 8-row pack16 form with the first round's window and
-    the exchange through the chip's other rank; at Kimi-K3.1's other DCP32 verify shapes
+    :func:`mla_dcp.two_sequences_of_eight`) and Kimi-K3.1's DCP32 B4x4 verify the 8-row pack16 form with
+    the first round's window and the exchange through the chip's other rank (the select works row by
+    row, so an 8-row block may hold two sequences); at Kimi-K3.1's other DCP32 verify shapes
     (:func:`mla_dcp.verify_shape`) and at plain B32 with no attention DP the first round's window; plain
     decode of ``KernelConfig.dsa_select_window_rows`` rows and more in 16-rank DCP groups the first
     round's window, then 4-bit digits over the candidates."""
     stop = "off" if not STOP else "any" if passes == 1 else "even"
-    two_eights = mla_dcp.two_sequences_of_eight(rows, sequence_rows)
+    two_eights = (mla_dcp.two_sequences_of_eight(rows, sequence_rows)
+                  or mla_dcp.verify_shape(rows, sequence_rows) == (4, 4))
     window = stop == "any" and (mla_dcp.one_sequence_of_eight(rows, sequence_rows) or two_eights
                                 or mla_dcp.verify_shape(rows, sequence_rows) in mla_dcp.VERIFY_SHAPES
                                 or (rows, sequence_rows) == (32, 1) and _config().attention_dp == 1)
