@@ -10055,11 +10055,11 @@ def stack(
                     ),
                     plan_sixteen_rows=index_keys,
                     one_sequence=one_sequence,
-                    parity_routed_gather=one_sequence or verify_shape == (2, 8),
+                    parity_routed_gather=one_sequence or verify_shape in ((2, 8), (4, 4)),
                     expert_order_scalar=attention_dp == 1 or plain_dp2,
-                    expert_pieces=verify_shape in ((1, 8), (2, 4), (8, 4), (16, 4)) or plain32
+                    expert_pieces=verify_shape in ((1, 8), (2, 4), (4, 4), (8, 4), (16, 4)) or plain32
                     or plain_dp2,
-                    output_gather=verify_shape in ((8, 4), (16, 4)) or plain32 or plain_dp2 and batch_size in (32, 64),
+                    output_gather=verify_shape in ((4, 4), (8, 4), (16, 4)) or plain32 or plain_dp2 and batch_size in (32, 64),
                     paired_staging=plain_dp2,
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
