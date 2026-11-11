@@ -5230,6 +5230,7 @@ def mla(
     dcp_skip = _config().dcp_skip
     dcp_attention = mla_dcp.DcpAttention(*dcp, position_ref, batch_size, sequence_rows=sequence_rows,
                                          skip=dcp_skip,
+                                         gather=index is not None and index.gather is not None,
                                          cache_verify_rows=sequence_rows > 1 and dcp[0].dtype == jnp.float8_e4m3fn,
                                          live_ref=live_ref if index_keys and (
                                              mla_dcp.verify_shape(batch_size, sequence_rows) in ((8, 4), (16, 4))
@@ -7731,8 +7732,9 @@ def stack(
     # of the pool too, and m_knorm widens by the key LayerNorm and weights_proj row.
     index_keys = local_weights["m_ka"].shape[-1] == 640 + 128
     # Kimi-K3.1's gathered fold (KernelConfig.dsa_gather): FP8 attention DP of 8 group rows and up, plain
-    # or (dsa_gather_verify) four-row verify sequences, and plain calls of four group rows.
-    index_gather = bool(index_keys and _config().dsa_gather and attention_dp > 1
+    # or (dsa_gather_verify) four-row verify sequences, and plain calls of four group rows; DCP32's B4x4-B16x4 verifies.
+    dcp32_gather = mla_dcp.verify_shape(batch_size, sequence_rows) in ((4, 4), (8, 4), (16, 4))
+    index_gather = bool(index_keys and _config().dsa_gather and (attention_dp > 1 or dcp32_gather)
                         and (sequence_rows == 1 or (sequence_rows == 4 and _config().dsa_gather_verify))
                         and states[2].dtype == jnp.float8_e4m3fn
                         and (group_rows >= 8 or group_rows == 4 and sequence_rows == 1))

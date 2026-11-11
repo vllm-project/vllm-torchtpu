@@ -1239,7 +1239,8 @@ class DcpAttention:
         instead, before issuing the separate half-width QK/PV."""
         if self.sequence_rows > 1 or "pagecompute" in self.skip:
             if (self.cache_verify_rows and self.index is not None and "pagecompute" not in self.skip
-                    and verify_shape(self.batch, self.sequence_rows) == (8, 4)):
+                    and verify_shape(self.batch, self.sequence_rows) == (8, 4)
+                    and not self.gather):  # the pairs fold whole pages, not gathered lists
                 self._attend_step_pairs_of_four(first, end, base)
                 return
             pl.loop(first, end)(lambda step: self._attend_step(step, base=base))
