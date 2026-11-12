@@ -119,18 +119,19 @@ def _copy_order(pairs: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 def _stack_options() -> dict[str, str]:
-    """The compiler options of the prefill's stack ops: XLA effort O2 with
-    ``KernelConfig.mla_sparse_prefill`` ``rows``, else the eager path's own."""
-    if active_config().mla_sparse_prefill != "rows":
-        return {}
-    return {"xla_optimization_level": "O2", "xla_memory_fitting_level": "O2"}
+    """The compiler options of the prefill's stack ops: XLA's deduplicated
+    calls off, and XLA effort O2 with ``KernelConfig.mla_sparse_prefill``
+    ``rows``."""
+    # As decode_no_hlo_calls does for the decoder.
+    options = {"xla_tpu_enable_deduplicated_calls": "DISABLED"}
+    if active_config().mla_sparse_prefill == "rows":
+        options |= {"xla_optimization_level": "O2", "xla_memory_fitting_level": "O2"}
+    return options
 
 
 def _stack_call(op: Any, *args: Any) -> Any:
     """``op(*args)`` with the stack ops' compiler options captured when the graph is materialized."""
     options = _stack_options()
-    if not options:
-        return op(*args)
     from torch_tpu._internal.compiler_options import custom_compiler_options
     from torch_tpu._internal.sync import synchronize
 
