@@ -1246,6 +1246,9 @@ def _run_routed_expert_stream(
     # B16's row plan is opt-in (``plan_sixteen_rows``): Kimi-K3's B16 program
     # takes more instruction-overlay waits with it.
     reuse_row_plan = stage_blocks and (batch_size in (32, 64, 96, 128) or batch_size == 16 and plan_sixteen_rows)
+    # 128 rows with the gathered output update: a compact group updates only the 8-row output tiles that hold its
+    # rows (add_live_tiles).
+    live_tiles = reuse_row_plan and batch_size == 128 and compact_capacity == 8 and output_gather
 
     def compact_row_positions(active_rows):
         # Counts and row indices are < 128, hence exact in FP32. This avoids
@@ -1365,7 +1368,7 @@ def _run_routed_expert_stream(
 
             position = position + bit
 
-    def compact_route_data(active_rows, current_slot_mask, offset=0, row_plan=None):
+    def compact_route_data(active_rows, current_slot_mask, offset=0, row_plan=None) -> tuple[Any, ...]:
         route_probabilities = jnp.sum(
             jnp.where(current_slot_mask, selected_probabilities, jnp.float32(0)),
             axis=1,
@@ -1377,6 +1380,11 @@ def _run_routed_expert_stream(
             selected = (jnp.arange(batch_size)[:, None] == indices[None, :]) & valid[None, :]
             selector = selected.astype(jnp.bfloat16)
             in_pass = jnp.any(selected, axis=1)
+            if live_tiles:
+                # Each slot's route weight (one nonzero term, exact) for the live-tile update.
+                slot_weights = jnp.sum(jnp.where(selected, route_probabilities[:, None], jnp.float32(0)), axis=0)
+                return selector, jnp.where(in_pass, route_probabilities, jnp.float32(0)), (
+                    indices, valid.astype(jnp.int32), slot_weights)
         else:
             before = compact_row_positions(active_rows)
             selector = (
@@ -1385,6 +1393,35 @@ def _run_routed_expert_stream(
             ).astype(jnp.bfloat16)
             in_pass = active_rows & (before >= offset) & (before < offset + compact_capacity)
         return selector, jnp.where(in_pass, route_probabilities, jnp.float32(0))
+
+    def add_live_tiles(down_rows, indices, valid, slot_weights):
+        """A compact group's output update at 128 rows over only the 8-row output tiles that hold its rows,
+        from its row plan: one scalar word of the live tiles, then per set bit the tile rows' compact
+        positions and route weights. Each updated row's gather, product and sum are those of the whole-batch
+        update; the other rows would add their row times zero. ``valid``: int32 (a bool vector does not cross
+        the callers' loop regions)."""
+        valid = valid != 0
+        tile_of = indices // 8
+        slots = jnp.arange(compact_capacity)
+        repeated = jnp.any(
+            (slots[None, :] < slots[:, None]) & (tile_of[None, :] == tile_of[:, None]) & valid[None, :], axis=1)
+        word = jnp.sum(jnp.where(valid & ~repeated, jnp.left_shift(1, tile_of), 0))
+        down = down_rows.astype(jnp.float32)
+
+        def update(remaining):
+            tile = 31 - jax.lax.clz(remaining & -remaining)
+            first = pl.multiple_of(tile * 8, 8)
+            hit = (indices[None, :] == first + jnp.arange(8)[:, None]) & valid[None, :]
+            position = jnp.sum(jnp.where(hit, slots[None, :], 0), axis=1)
+            selected = jnp.take_along_axis(
+                down, jnp.broadcast_to(position[:, None], (8, expert_output_size)),
+                axis=0, mode="promise_in_bounds", wrap_negative_indices=False,
+            )
+            weights = jnp.sum(jnp.where(hit, slot_weights[None, :], jnp.float32(0)), axis=1)
+            expert_output[pl.ds(first, 8), :expert_output_size] += selected * weights[:, None]
+            return remaining & (remaining - 1)
+
+        jax.lax.while_loop(lambda remaining: remaining != 0, update, word)
 
     def finish_compact_expert(
         active_rows, current_slot_mask, copies, first_row, column, slot,
@@ -1421,7 +1458,10 @@ def _run_routed_expert_stream(
         )
         if route_data is None:
             route_data = compact_route_data(active_rows, current_slot_mask, offset)
-        selector, output_weights = route_data
+        if live_tiles and capacity is None:
+            add_live_tiles(down_accumulator[:compact_capacity].astype(jnp.bfloat16), *route_data[2])
+            return
+        selector, output_weights = route_data[:2]
         down_rows = down_accumulator[:compact_capacity].astype(jnp.bfloat16)
         if output_gather:
             # Each output row gathers its compact row: a row out of this pass takes row 0 at weight zero.
@@ -2084,14 +2124,14 @@ def _run_routed_expert_stream(
                     @pl.when(multi_pair | multi_tail)
                     @_scoped("e_multi_finish")
                     def execute_compact_finish():
-                        first_selector, first_weights = compact_route_data(first_rows, first_slot_mask, row_plan=first_plan)
-                        second_selector, second_weights = compact_route_data(second_rows, second_slot_mask, row_plan=second_plan)
+                        first_route = compact_route_data(first_rows, first_slot_mask, row_plan=first_plan)
+                        second_route = compact_route_data(second_rows, second_slot_mask, row_plan=second_plan)
                         def finish_selected():
                             @pl.loop(0, jnp.where(has_second, 2, 1))
                             def selected_expert(index):
                                 first = index == 0
-                                selector = jnp.where(first, first_selector, second_selector)
-                                output_weights = jnp.where(first, first_weights, second_weights)
+                                route_data = jax.tree.map(
+                                    lambda one, other: jnp.where(first, one, other), first_route, second_route)
                                 expert = jnp.where(first, first_expert, second_expert)
                                 slot = current_base_slot + index
                                 copies = copy_expert(expert, slot)
@@ -2099,7 +2139,7 @@ def _run_routed_expert_stream(
                                 def finish_at(capacity):
                                     finish_compact_expert(None, None, copies, index * compact_capacity,
                                                           index * 2 * expert_width, slot,
-                                                          route_data=(selector, output_weights),
+                                                          route_data=route_data,
                                                           capacity=capacity)
 
                                 finish_at(None)
