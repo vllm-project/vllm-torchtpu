@@ -385,8 +385,20 @@ class PrefillProgram:
         they are. Shared experts (EP8) stay one 92-layer family, unbanked."""
         cache = presharded / "prefill-sp-cache"
         shared = dict(shared or {})
+        output_ranks = None
+        if active_config().kda_output_group:
+            groups = self._kernels.kda_output_groups(
+                list(self.mesh.devices.flat), active_config().kda_output_group
+            )
+            output_ranks = tuple(
+                int(r) for r in groups[:, np.argwhere(groups == self.rank)[0, 1]]
+            )
         iterator = self._rank_loader.iter_prefill_rank(
-            presharded, cache, self.rank, skip=frozenset(shared)
+            presharded,
+            cache,
+            self.rank,
+            skip=frozenset(shared),
+            kda_output_ranks=output_ranks,
         )
         self._expert_banks = []
         if not set(_EXPERT_FAMILIES) <= set(shared):

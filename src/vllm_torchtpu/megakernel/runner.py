@@ -169,6 +169,7 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
                 dcp_query_wire=query_wire,
                 # The aggregate prefill shares the decoder's EP8 experts.
                 prefill_expert_parallel=8 if aggregate else 16,
+                **(kernel_config.AGGREGATE_PREFILL if aggregate else {}),
             )
         )
     if config.pipeline_parallel_size > 1:

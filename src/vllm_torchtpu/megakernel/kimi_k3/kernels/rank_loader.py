@@ -227,6 +227,54 @@ class RankDir:
             yield f"{name}@{index}/{count}", (hi - lo) * nbytes, reader
 
 
+LATENT_TP2 = {"latent_down": 1792, "latent_up": 3584}  # a core's columns under moe_latent_tp2
+
+
+def latent_half(read, name, parity):
+    """``KernelConfig.moe_latent_tp2``: the core's ``parity`` half of the
+    columns of the latent projection ``name`` (``read()``'s array; latent_down
+    keeps only the 3584 latent columns of its 4096)."""
+    width = LATENT_TP2[name]
+    return np.ascontiguousarray(read()[..., parity * width:(parity + 1) * width])
+
+
+def b3_layout(name, halves, parity):
+    """``expert_down`` or ``expert_ds`` in the B3 layout (``KernelConfig.moe_b3``)
+    of a core of ``parity``: the chip's two EP16/TP2 ``halves`` (the even core's,
+    then the odd core's; K halves of the same 56 experts) joined along K, then
+    the core's half of the output columns. The E8M0 scales pack four K blocks
+    of a column into a little-endian uint32 (``[.., 96, 1792]`` uint8 to
+    ``[.., 24, 1792]`` uint32): the bytes the kernel's word reads expect, in a
+    second-minor dimension the XLA layout tiles as the kernel does."""
+    joined = np.concatenate(halves, axis=2)
+    half = joined.shape[-1] // 2
+    joined = joined[..., parity * half:(parity + 1) * half]
+    if name == "expert_down":
+        return np.ascontiguousarray(joined)
+    layers, experts, blocks, columns = joined.shape
+    words = joined.reshape(layers, experts, blocks // 4, 4, columns).transpose(0, 1, 2, 4, 3)
+    return np.ascontiguousarray(words).view(np.uint32).reshape(layers, experts, blocks // 4, columns)
+
+
+def b3_parts(name, pair_dirs, parity, piece=4):
+    """``(label, nbytes, reader)`` parts of ``expert_down`` or ``expert_ds`` in
+    the B3 layout (:func:`b3_layout`) from the chip's two prefill expert
+    directories ``pair_dirs`` (even core first), ``piece`` layers a part so
+    that each read stays a bounded host buffer."""
+    spec = pair_dirs[0].spec(name)
+    shape, dtype = tuple(spec["shape"]), _dtype(spec["dtype"])
+    per_layer = int(np.prod(shape[1:])) * dtype.itemsize
+    pieces = [(filename, first, a, min(a + piece, last))
+              for filename, (first, last) in zip(spec["files"], spec["layer_ranges"])
+              for a in range(first, last, piece)]
+    for index, (filename, first, a, b) in enumerate(pieces):
+        def reader(filename=filename, first=first, a=a, b=b):
+            halves = [read_array(d.path / filename, (a - first) * per_layer, (b - a, *shape[1:]), dtype)
+                      for d in pair_dirs]
+            return b3_layout(name, halves, parity)
+        yield f"{name}@{index}/{len(pieces)}", 3 * (b - a) * per_layer, reader
+
+
 def join_quarters(name, quarters):
     """An expert family's TP4 ``quarters`` of the same experts joined: gate
     quarters then up quarters along N (``expert_gu``, ``expert_gus``), down
@@ -469,6 +517,49 @@ def _sequence_parallel_output(own: np.ndarray, peer_dir: RankDir, name: str, ran
     return np.ascontiguousarray(np.concatenate([h[:, rows] for h in halves], axis=-1))
 
 
+def kda_output_family(presharded, layers: int, ranks: tuple[int, ...], columns: int) -> np.ndarray:
+    """``k_o`` at ``KernelConfig.kda_output_group``: the o_proj contraction
+    rows of the TP32 ranks ``ranks`` (384 each, in order) in column chunks,
+    ``[kda layers, 7168 // columns, 384 * len(ranks), columns]``, from the
+    decode shards' paired-rank halves (rank ``t``'s rows are rows ``t % 2``
+    of the 768 in both files of the pair ``t // 2``). Each file's family is
+    read whole: network storage serves one large read many times faster
+    than a read per layer."""
+    count, pair_rows, half = RankDir(presharded, 0, layers).spec("k_o")["shape"]
+    out = np.empty((count, 2 * half // columns, 384 * len(ranks), columns), _dtype("bfloat16"))
+    wanted: dict[int, list[tuple[int, int]]] = {}
+    for index, rank in enumerate(ranks):
+        wanted.setdefault(rank // 2, []).append((index, rank % 2))
+
+    def fill(job):
+        pair, side = job
+        family = RankDir(presharded, 2 * pair + side, layers).read_dense("k_o")
+        chunks = slice(side * half // columns, (side + 1) * half // columns)
+        for index, part in wanted[pair]:
+            rows = family[:, part * 384:(part + 1) * 384]
+            out[:, chunks, index * 384:(index + 1) * 384] = rows.reshape(count, 384, -1, columns).transpose(0, 2, 1, 3)
+
+    with ThreadPoolExecutor(16) as pool:
+        list(pool.map(fill, [(pair, side) for pair in wanted for side in range(2)]))
+    return out
+
+
+def _rows_output(presharded, layers: int, rank: int, span: tuple[int, int] | None = None) -> np.ndarray:
+    """The MLA output projection at ``KernelConfig.mla_output_group`` 1 or 2: ``[L, 12288, 7168 / G]``, every
+    head's features (in rank order, ``m_o``'s K order) over the whole output (G = 1) or over the output column half
+    of this rank's chip core (G = 2: the half its decode shard holds). Chip pair p's decode shards hold its six heads'
+    features over one output half each."""
+    def shard(source):
+        rank_dir = RankDir(presharded, source, layers)
+        return rank_dir.read_dense("m_o") if span is None else rank_dir.read_dense_layers("m_o", *span)
+
+    if _config().mla_output_group == 1:
+        pairs = [np.concatenate([shard(2 * p), shard(2 * p + 1)], axis=-1) for p in range(16)]
+    else:
+        pairs = [shard(2 * p + rank % 2) for p in range(16)]
+    return np.ascontiguousarray(np.concatenate(pairs, axis=1))
+
+
 def _every_head(presharded, layers: int, name: str, span: tuple[int, int] | None = None) -> np.ndarray:
     """Every TP32 rank's head columns of the MLA family ``name`` (``m_qb`` or
     ``m_kb``) side by side, in rank order (the heads' order of ``m_o``): a
@@ -484,6 +575,7 @@ def _every_head(presharded, layers: int, name: str, span: tuple[int, int] | None
 def iter_prefill_rank(presharded, projection_cache, rank: int, *,
                       layers: int = 93, span: tuple[int, int] | None = None,
                       skip: frozenset = frozenset(),
+                      kda_output_ranks: tuple[int, ...] | None = None,
                       ) -> Iterator[tuple[str, str, np.ndarray]]:
     """The prefill stack's weights for ``rank``.
 
@@ -494,7 +586,8 @@ def iter_prefill_rank(presharded, projection_cache, rank: int, *,
     vocabulary or layer-0 FFN shards (a layer probe). Families in ``skip`` (a
     subset of :data:`PREFILL_SHARED`) are not read: the caller holds them.
     At ``prefill_expert_parallel`` 8 the experts must be skipped (the
-    decoder's EP8 tensors).
+    decoder's EP8 tensors). ``kda_output_ranks``: ``k_o`` is those TP ranks'
+    rows (:func:`kda_output_family`, ``KernelConfig.kda_output_group``).
     """
     if not skip <= set(PREFILL_SHARED):
         raise ValueError(f"prefill families {sorted(skip - set(PREFILL_SHARED))} cannot be shared")
@@ -506,8 +599,8 @@ def iter_prefill_rank(presharded, projection_cache, rank: int, *,
     if _config().mla_sparse_prefill == "rows" and skip & {"m_qb", "m_kb"}:
         raise ValueError("at mla_sparse_prefill rows the prefill holds every head of m_qb and m_kb")
     if span is not None:
-        if skip:
-            raise ValueError("a layer probe shares no families")
+        if skip or kda_output_ranks is not None:
+            raise ValueError("a layer probe shares no families and holds its own k_o")
         yield from _iter_prefill_rank_span(presharded, projection_cache, rank, *span, layers=layers)
         return
     rank_dir = RankDir(presharded, rank, layers)
@@ -535,8 +628,16 @@ def iter_prefill_rank(presharded, projection_cache, rank: int, *,
     prefill_dir = prefill_expert_dir(presharded, rank, layers)
     if shared_experts:
         jobs: list[tuple] = []
+    elif prefill_dir is not None and _config().moe_b3:
+        # B3: the down projection by output columns, from the chip's two cores' files.
+        pair_dirs = [prefill_expert_dir(presharded, r, layers) for r in (rank & ~1, rank | 1)]
+        jobs = [job for name in names
+                for job in (b3_parts(name, pair_dirs, parity) if name in ("expert_down", "expert_ds")
+                            else prefill_dir.expert_parts(name))]
     elif prefill_dir is not None:
         jobs = [job for name in names for job in prefill_dir.expert_parts(name)]
+    elif _config().moe_b3:
+        raise ValueError("moe_b3 builds its down layout from the pre-shard's prefill expert files")
     else:
         quarters, part, parts = prefill_quarters(rank)
         quarter_dirs = [RankDir(presharded, q, layers) for q in quarters]
@@ -545,6 +646,8 @@ def iter_prefill_rank(presharded, projection_cache, rank: int, *,
     for name, source in (("latent_down", "latent_down"), ("latent_up", "latent_up"),
                          ("shared_gu", f"shared_gu_{parity}"), ("shared_down", f"shared_down_{parity}")):
         nbytes, fn = cached(source)
+        if _config().moe_latent_tp2 and name in LATENT_TP2:
+            fn = functools.partial(latent_half, fn, name, parity)
         jobs.append((name, nbytes, fn))
     for key, value in _budgeted(jobs):
         if key != "dense":
@@ -562,14 +665,18 @@ def iter_prefill_rank(presharded, projection_cache, rank: int, *,
             if name in skip:
                 continue
             family = families[name]
-            if name == "k_o":
+            if name == "k_o" and kda_output_ranks is not None:
+                family = kda_output_family(presharded, layers, kda_output_ranks, _config().kda_output_columns)
+            elif name == "k_o":
                 family = _sequence_parallel_output(family, peer_dir, "k_o", rank)
             yield "kda", name, family
         for name in PREFILL_MLA:
             if name in skip:
                 continue
             family = families[name]
-            if name == "m_o":
+            if name == "m_o" and _config().mla_output_group:
+                family = _rows_output(presharded, layers, rank)
+            elif name == "m_o":
                 family = _sequence_parallel_output(family, peer_dir, "m_o", rank)
             elif name in ("m_qb", "m_kb") and _config().mla_sparse_prefill == "rows":
                 family = _every_head(presharded, layers, name)
@@ -756,14 +863,22 @@ def _iter_prefill_rank_span(presharded, projection_cache, rank: int, first: int,
         quarter_dirs = [RankDir(presharded, group + q, layers)
                         for q in (2 * parity, 2 * parity + 1)]
         part = (rank // 2) % 2
+        b3 = ("expert_down", "expert_ds") if _config().moe_b3 else ()
         for name in EXPERT_FAMILIES:
-            experts = rank_dir.expert_layers(name, moe_lo, moe_hi, quarter_dirs)
+            # B3: the whole K (all four quarters), then the core's output columns.
+            dirs = [RankDir(presharded, group + q, layers) for q in range(4)] if name in b3 else quarter_dirs
+            experts = rank_dir.expert_layers(name, moe_lo, moe_hi, dirs)
             half = experts.shape[1] // 2
-            yield "moe", name, np.ascontiguousarray(experts[:, part * half:(part + 1) * half])
+            experts = experts[:, part * half:(part + 1) * half]
+            yield "moe", name, b3_layout(name, [experts], parity) if name in b3 else np.ascontiguousarray(experts)
         for name, source in (("latent_down", "latent_down"), ("latent_up", "latent_up"),
                              ("shared_gu", f"shared_gu_{parity}"),
                              ("shared_down", f"shared_down_{parity}")):
-            yield "moe", name, cached(source, moe_lo, moe_hi)
+            read = functools.partial(cached, source, moe_lo, moe_hi)
+            if _config().moe_latent_tp2 and name in LATENT_TP2:
+                yield "moe", name, latent_half(read, name, parity)
+            else:
+                yield "moe", name, read()
         for name in PREFILL_MOE_DENSE:
             yield "moe", name, rank_dir.read_dense_layers(name, moe_lo, moe_hi)
 
@@ -791,7 +906,9 @@ def _iter_prefill_rank_span(presharded, projection_cache, rank: int, first: int,
     mla_lo, mla_hi = slots["mla"]
     if mla_hi > mla_lo:
         for name in PREFILL_MLA:
-            if name == "m_o":
+            if name == "m_o" and _config().mla_output_group:
+                yield "mla", name, _rows_output(presharded, layers, rank, (mla_lo, mla_hi))
+            elif name == "m_o":
                 yield "mla", name, sp_output(name, mla_lo, mla_hi)
             elif name in ("m_qb", "m_kb") and _config().mla_sparse_prefill == "rows":
                 yield "mla", name, _every_head(presharded, layers, name, (mla_lo, mla_hi))
