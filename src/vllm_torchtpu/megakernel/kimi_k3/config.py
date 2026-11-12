@@ -66,11 +66,11 @@ class KernelConfig:
     # Attention DP2's verify at these rows of a DP group runs its KDA as one body for
     # both held shards (traced index), not two unrolled ones: half the KDA code in the
     # layer loop. The same values. 0: none.
-    kda_rolled_shard_rows: tuple[int, ...] = (16, 32, 48)
+    kda_rolled_shard_rows: tuple[int, ...] = (16, 32, 48, 64)
     # Attention DP2's verify at these rows of a DP group runs one KDA body for the
     # state stream's row chunks (traced chunk index, projections staged by chunk).
     # The same values. 0: none.
-    kda_rolled_chunk_rows: tuple[int, ...] = (16, 32, 48)
+    kda_rolled_chunk_rows: tuple[int, ...] = (16, 32, 48, 64)
     # The decoder's rolled layers at these compile sizes (requests: rows / rows per
     # sequence) in two loops, the KDA layers of each group nested before its MLA layer,
     # each kind with its own copy of the layer code: a KDA layer's code runs without
@@ -93,7 +93,7 @@ class KernelConfig:
     # Attention DP2 in four-row verifies, at these compile sizes (requests: rows / rows
     # per sequence): the row all-gathers before attention and before the MoE send every
     # two rows as they are mixed and normalized, not all rows after. The same values.
-    dp_rows_sent_as_ready_batches: tuple[int, ...] = (8, 16)
+    dp_rows_sent_as_ready_batches: tuple[int, ...] = (8, 16, 32)
     # At DCP32, at these compile sizes (0: none): the same row sends in four-row
     # verifies with four row owners.
     dcp32_rows_sent_as_ready_batches: tuple[int, ...] = (4,)
@@ -202,11 +202,11 @@ class KernelConfig:
     # 4 count the digits in packed 8-bit counters (four a lane), that many key
     # planes a loop trip (as dsa_select_count_unroll at 2 or 4).
     dsa_select_packed_unroll: int = 4
-    # Kimi-K3.1's plain-decode select in 16-rank DCP groups (attention DP2) at
-    # this many rows and more (0: off): a first round over the 64-bin window of
-    # the scores' exponents, the keys in each row's bin compacted, then 4-bit
-    # digits over the candidates (dsa_select module docstring); one pass or
-    # halves. Verify steps keep their forms (B32x4 at 1M tables lacks the VMEM).
+    # Kimi-K3.1's select in 16-rank DCP groups (attention DP2) at this many rows
+    # and more, plain decode and four-row verifies (0: off): a first round over
+    # the 64-bin window of the scores' exponents, the keys in each row's bin
+    # compacted, then 4-bit digits over the candidates (dsa_select module
+    # docstring); one pass or halves.
     dsa_select_window_rows: int = 16
     # Candidate planes a row keeps per lane in that form (a lane with more
     # counts every plane): two passes' select state over half of the index

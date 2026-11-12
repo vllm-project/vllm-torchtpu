@@ -8335,7 +8335,7 @@ def stack(
 
         rows_as_ready = (
             index_keys and attention_dp == 2 and attention_dp_ownership
-            and not sp8_residual and not kda_shard_swap and dp_held_rows in (4, 8) and sequence_rows == 4
+            and not sp8_residual and not kda_shard_swap and dp_held_rows in (4, 8, 16) and sequence_rows == 4
             and batch_size // sequence_rows in _config().dp_rows_sent_as_ready_batches
         )
         rows_as_ready_pieces = dp_held_rows // 2
