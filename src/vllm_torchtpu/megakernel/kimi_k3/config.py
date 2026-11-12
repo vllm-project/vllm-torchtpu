@@ -66,20 +66,20 @@ class KernelConfig:
     # Attention DP2's verify at these rows of a DP group runs its KDA as one body for
     # both held shards (traced index), not two unrolled ones: half the KDA code in the
     # layer loop. The same values. 0: none.
-    kda_rolled_shard_rows: tuple[int, ...] = (16, 32)
+    kda_rolled_shard_rows: tuple[int, ...] = (16, 32, 48)
     # Attention DP2's verify at these rows of a DP group runs one KDA body for the
     # state stream's row chunks (traced chunk index, projections staged by chunk).
     # The same values. 0: none.
-    kda_rolled_chunk_rows: tuple[int, ...] = (16, 32)
+    kda_rolled_chunk_rows: tuple[int, ...] = (16, 32, 48)
     # The decoder's rolled layers at these compile sizes (requests: rows / rows per
     # sequence) in two loops, the KDA layers of each group nested before its MLA layer,
     # each kind with its own copy of the layer code: a KDA layer's code runs without
     # jumping over the MLA attention. The same values. 0: none.
-    layer_kind_loops_batches: tuple[int, ...] = (2, 8, 16, 64, 96, 128)
+    layer_kind_loops_batches: tuple[int, ...] = (2, 8, 16, 24, 64, 96, 128)
     # With layer_kind_loops_batches, at these compile sizes each of a group's three KDA
     # layers has its own copy of the code (no nested loop), so every overlay in a group
     # follows the one before it. The same values; more code. 0: none.
-    layer_kda_copies_batches: tuple[int, ...] = (2, 8, 16, 64, 96, 128)
+    layer_kda_copies_batches: tuple[int, ...] = (2, 8, 16, 24, 64, 96, 128)
     # At DCP32, at these compile sizes: layer_kind_loops_batches and
     # layer_kda_copies_batches together. The same values; more code.
     layer_copies_dcp32_batches: tuple[int, ...] = (1, 2, 4, 8)
@@ -105,7 +105,7 @@ class KernelConfig:
     # Kimi-K3.1 attention DP2 in DSpark verifies, at these compile sizes: the expert
     # order comes once per layer from the used experts and each pair computes only its
     # own masks, not the next experts over every pending route. The same values.
-    expert_order_once_batches: tuple[int, ...] = (2, 4, 8, 16, 32)
+    expert_order_once_batches: tuple[int, ...] = (2, 4, 8, 16, 24, 32)
     # Routed experts (MXFP4, the pre-shard format).
     mxfp4_block: int = 2048
     mxfp4_pair_tile: int = 512
@@ -167,15 +167,17 @@ class KernelConfig:
     # table width. Kimi-K3.1's DCP32 B16x4 verify runs one pass at every table width.
     dsa_select_row_tokens: int = 64 * 22528
     dsa_select_split_rows: int = 48
-    # Kimi-K3.1's plain decode under attention DP, at calls that split in halves:
-    # (DP group rows, local tokens a row) of a one-pass form the stack also
-    # compiles, and a step whose rows all fit it runs it (a device-side choice
-    # between the two kernels); the same selection. Its views hold the scores, a
-    # byte mask and the index ring, so its width is set per row count here, not
-    # by dsa_select_row_tokens. Empty: halves only.
-    dsa_select_capped_tokens: tuple[tuple[int, int], ...] = (
+    # Kimi-K3.1 under attention DP, at calls that split in halves: (DP group rows,
+    # local tokens a row) of a one-pass form the stack also compiles for plain
+    # decode, (DP group rows, local tokens a row, rows a sequence) for verifies,
+    # and a step whose rows all fit it runs it (a device-side choice between the
+    # two kernels); the same selection. Its views hold the scores, a byte mask and
+    # the index ring, so its width is set per row count here, not by
+    # dsa_select_row_tokens. Empty: halves only.
+    dsa_select_capped_tokens: tuple[tuple[int, ...], ...] = (
         (48, 43520),
         (64, 22528),
+        (48, 43520, 4),
     )
     # Kimi-K3.1's select at 16 rows and more: virtual rows in descending
     # order of their sequences' positions (one permutation a step), so each

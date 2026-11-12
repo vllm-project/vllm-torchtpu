@@ -140,10 +140,6 @@ def test_engine_config_reads_dsa():
             "at most 64 rows at attention DP2",
         ),
         (
-            dict(attention_dp=2, num_speculative_tokens=3, max_num_seqs=24),
-            "at most 64 rows at attention DP2",
-        ),
-        (
             dict(attention_dp=2, num_speculative_tokens=7, max_num_seqs=16),
             "at most 64 rows at attention DP2",
         ),
@@ -2152,10 +2148,11 @@ def test_k31_decode_stack_body_traces_two_pass_verify_at_attention_dp2(pages):
 
 
 def test_capped_pass_takes_its_width_where_attention_dp_splits(monkeypatch):
-    """KernelConfig.dsa_select_capped_tokens: a plain-decode call under
-    attention DP that splits in halves at its table width has a one-pass form
-    of its row count's width (one pass at that width and below); calls that
-    already run one pass, row counts without a width, verifies, DP1 and an
+    """KernelConfig.dsa_select_capped_tokens: a call under attention DP that
+    splits in halves at its table width has a one-pass form of its row count's
+    width (one pass at that width and below): plain decode, and verifies whose
+    entry names their rows a sequence (B24 x 4's 48 group rows of 4); calls that
+    already run one pass, row counts without a width, other verifies, DP1 and an
     empty setting have none. A step runs it only while member 0's pages of its
     longest row (every member's most) fit."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
@@ -2163,7 +2160,7 @@ def test_capped_pass_takes_its_width_where_attention_dp_splits(monkeypatch):
     dp2 = dsa_decode._config().replace(
         attention_dp=2,
         dcp_group=16,
-        dsa_select_capped_tokens=((48, 43520), (64, 22528)),
+        dsa_select_capped_tokens=((48, 43520), (64, 22528), (48, 43520, 4)),
     )
     monkeypatch.setattr(dsa_decode, "_config", lambda: dp2)
     wide = 128 * 512
@@ -2178,6 +2175,9 @@ def test_capped_pass_takes_its_width_where_attention_dp_splits(monkeypatch):
     assert dsa_decode.capped_tokens(32, wide, 512) == 0
     assert dsa_decode.capped_tokens(64, wide, 512, sequence_rows=8) == 0
     assert dsa_decode.select_rows(64, wide, sequence_rows=8) == 32
+    assert dsa_decode.capped_tokens(48, wide, 512, sequence_rows=4) == 43520
+    assert dsa_decode.select_rows(48, 43520, sequence_rows=4) == 48
+    assert dsa_decode.capped_tokens(64, 43520, 512, sequence_rows=4) == 0
     off = dp2.replace(dsa_select_capped_tokens=())
     monkeypatch.setattr(dsa_decode, "_config", lambda: off)
     assert dsa_decode.capped_tokens(64, wide, 512) == 0
@@ -2362,6 +2362,7 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
                     "overlap_router_latent",
                 ),
                 64: (*ORDERED, "live_rows", "output_gather"),
+                96: (*ORDERED, "live_rows", "output_gather"),
                 128: (*ORDERED, "live_rows", "output_gather"),
             },
         ),
@@ -2383,8 +2384,8 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
 )
 def test_k31_dp2_small_shapes_take_their_forms_by_batch(sequence_rows, forms):
     """Below plain B32 attention DP2 runs plain B2-B16, 3-draft verifies of 2 to 32
-    requests and 7-draft verifies of 2 to 8: each takes the forms that pay at its
-    rows (``forms``: rows -> forms). In a subprocess (the kernel config is
+    requests (B24 x 4 too) and 7-draft verifies of 2 to 8: each takes the forms that
+    pay at its rows (``forms``: rows -> forms). In a subprocess (the kernel config is
     process-wide)."""
     import ast
     import os
@@ -2409,9 +2410,9 @@ def test_k31_dp2_small_shapes_take_their_forms_by_batch(sequence_rows, forms):
 
 def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     """dsa_decode.field_relay: DCP32's four-row verifies and plain B32 (one index
-    head a rank), and attention DP2's plain B128 and B16x4/B32x4 verifies (64 or 32
-    group rows over a DCP16 group, two index heads a rank); not DP2's other plain
-    calls or verifies."""
+    head a rank), and attention DP2's plain B128 and B16x4/B24x4/B32x4 verifies (64, 48
+    or 32 group rows over a DCP16 group, two index heads a rank); not DP2's other
+    plain calls or verifies."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode, mla_dcp
 
     dp2 = dsa_decode._config().replace(attention_dp=2, dcp_group=16)
@@ -2420,7 +2421,7 @@ def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     assert dsa_decode.field_relay(64, 1, 16, 2)
     for rows in (16, 32, 48):
         assert not dsa_decode.field_relay(rows, 1, 16, 2)
-    for rows in (32, 64):
+    for rows in (32, 48, 64):
         assert dsa_decode.field_relay(rows, 4, 16, 2)
     for rows, sequence_rows in ((4, 4), (8, 4), (16, 4), (8, 8), (16, 8), (32, 8)):
         assert not dsa_decode.field_relay(rows, sequence_rows, 16, 2)
@@ -2432,11 +2433,21 @@ def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     assert not dsa_decode.field_relay(64, 1, 32, 1)
 
 
-def test_k31_decode_stack_traces_a_capped_one_pass_beside_the_halves_at_dp2():
+@pytest.mark.parametrize(
+    "sequence_rows, passes",
+    [
+        (1, {64: (32,), 96: (24, 48), 128: (32, 64)}),
+        (4, {64: (32,), 96: (24, 48), 128: (32,)}),
+    ],
+)
+def test_k31_decode_stack_traces_a_capped_one_pass_beside_the_halves_at_dp2(
+    sequence_rows, passes
+):
     """B96 and B128 at attention DP2 over 128 pages a row (65536 local tokens,
     halves of 24 and 32 rows) also trace the capped one-pass stack (48 and 64
     rows), whose views fit the attention allocation; the op chooses between the
-    two on the device. B64 keeps its one stack. In a subprocess (the kernel
+    two on the device. B64 keeps its one stack. Of the verifies, B24 x 4 (96
+    rows) traces both and B32 x 4 its halves only. In a subprocess (the kernel
     config is process-wide)."""
     import os
     import subprocess
@@ -2447,8 +2458,9 @@ def test_k31_decode_stack_traces_a_capped_one_pass_beside_the_halves_at_dp2():
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join(path)}
     code = (
         "from tests.megakernel.kimi_k3.test_dsa import _dp2_stack_traces; "
-        "passes = _dp2_stack_traces((64, 96, 128), 'fp8', False, pages=128); "
-        "assert passes == {64: (32,), 96: (24, 48), 128: (32, 64)}, passes"
+        "passes = _dp2_stack_traces((64, 96, 128), 'fp8', False, "
+        f"sequence_rows={sequence_rows}, pages=128); "
+        f"assert passes == {passes!r}, passes"
     )
     done = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True

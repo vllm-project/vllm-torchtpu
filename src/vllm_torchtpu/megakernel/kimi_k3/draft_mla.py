@@ -650,14 +650,18 @@ class MlaDsparkDraft:
     def parts(requests: int, dp: int = 1, rows_per: int = 8) -> list[tuple[int, ...]]:
         """The verify's requests each fused call drafts: at most
         ``MAX_ROWS // rows_per`` (``MAX_DP_ROWS_OF_EIGHT // rows_per`` for 8-row
-        sequences under attention DP); under attention DP (``dp``) as many of each
-        group's (group ``g``'s are the verify's ``g``-th share), group-major as the
-        kernel attends them."""
+        sequences under attention DP), the last part the rest; under attention DP
+        (``dp``) as many of each group's (group ``g``'s are the verify's ``g``-th
+        share), group-major as the kernel attends them."""
         share = requests // dp
         max_rows = MAX_DP_ROWS_OF_EIGHT if dp > 1 and rows_per == 8 else MAX_ROWS
         per = min(requests, max_rows // rows_per) // dp
         return [
-            tuple(g * share + first + i for g in range(dp) for i in range(per))
+            tuple(
+                g * share + first + i
+                for g in range(dp)
+                for i in range(min(per, share - first))
+            )
             for first in range(0, share, per)
         ]
 

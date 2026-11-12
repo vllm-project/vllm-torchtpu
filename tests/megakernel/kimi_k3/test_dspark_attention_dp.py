@@ -222,12 +222,14 @@ def test_mla_drafting_in_parts_matches_one_call(verified, dp):
         (4, 2, 8, 1),
         (8, 2, 8, 2),
         (16, 2, 4, 1),
+        (24, 2, 4, 2),
         (32, 2, 4, 2),
     ],
 )
 def test_mla_draft_parts_fit_the_kernel(verified, dp, rows_per, calls):
     """A fused MLA draft call takes at most 64 rows, and under attention DP2 at most
-    32 rows of 8-row sequences (B8 x 8 drafts in two calls of four requests)."""
+    32 rows of 8-row sequences (B8 x 8 drafts in two calls of four requests); B24 x 4
+    drafts 16 requests, then the other 8, as many of each group's."""
     parts = MlaDsparkDraft.parts(verified, dp, rows_per)
     assert len(parts) == calls
     assert all(
@@ -235,6 +237,11 @@ def test_mla_draft_parts_fit_the_kernel(verified, dp, rows_per, calls):
         for index in parts
     )
     assert sorted(j for index in parts for j in index) == list(range(verified))
+    share = verified // dp
+    for index in parts:
+        assert [j // share for j in index] == sorted(
+            list(range(dp)) * (len(index) // dp)
+        )
 
 
 def _config(attention_dp, schedule, max_num_seqs=32):
@@ -251,6 +258,43 @@ def _config(attention_dp, schedule, max_num_seqs=32):
         num_speculative_tokens_per_batch_size=schedule,
         attention_dp=attention_dp,
     )
+
+
+# Group loads -> the verify a step takes.
+_K31_PICKS = {(1, 0): 2, (4, 4): 8, (8, 8): 16, (9, 8): 24, (12, 5): 24, (12, 12): 24}
+
+
+@pytest.mark.parametrize(
+    "dsa, max_num_seqs, batches, picks",
+    [
+        (True, 32, (2, 4, 8, 16, 24, 32), {**_K31_PICKS, (13, 11): 32, (16, 16): 32}),
+        (True, 24, (2, 4, 8, 16, 24), _K31_PICKS),
+        (True, 16, (2, 4, 8, 16), {(4, 4): 8, (8, 8): 16, (9, 7): 0}),
+        (False, 32, (2, 4, 8, 16, 32), {(8, 8): 16, (9, 8): 32, (12, 12): 32}),
+        (False, 24, (2, 4, 8, 16, 32), {(9, 8): 32, (12, 12): 32}),
+    ],
+)
+def test_attention_dp2_verify_batches_hold_the_fuller_group(
+    dsa, max_num_seqs, batches, picks
+):
+    """Under attention DP2 the decoder compiles each verify size some batch needs,
+    from the one holding its even split to the one holding its fuller group, and a
+    step takes the smallest whose group share holds the fuller group (0: none, it
+    decodes plainly): Kimi-K3.1's 24-request verify (48 rows a group) takes 17 to
+    24 requests with at most 12 a group; Kimi-K3 keeps 32."""
+    config = _config(2, ((1, max_num_seqs, 3),), max_num_seqs)
+    ops = types.SimpleNamespace(
+        num_slots=Control.total_slots(2 * max_num_seqs + 1),
+        attention_dp=2,
+        rank=0,
+        batch_sizes=(2, 4, 8, 16, 32),
+        dsa=object() if dsa else None,
+    )
+    decoder = KimiDecoder(config, ops, types.SimpleNamespace(), tp_rank=0)
+    assert decoder.spec_shapes == tuple((b, 4) for b in batches)
+    for (first, second), compiled in picks.items():
+        groups = [0] * first + [1] * second
+        assert decoder._spec_batch(first + second, 4, groups) == compiled
 
 
 def test_attention_dp2_speculates_up_to_32_requests():

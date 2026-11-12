@@ -179,17 +179,19 @@ def select_rows(batch: int, local_tokens: int, sequence_rows: int = 1) -> int:
 
 
 def _capped_width(batch: int, sequence_rows: int) -> int:
-    """``KernelConfig.dsa_select_capped_tokens``' local tokens for plain-decode
-    calls of ``batch`` rows under attention DP; 0 for others."""
+    """``KernelConfig.dsa_select_capped_tokens``' local tokens for calls of
+    ``batch`` rows of ``sequence_rows`` a sequence under attention DP; 0 for
+    others."""
     config = _config()
-    if config.attention_dp == 1 or sequence_rows != 1:
+    if config.attention_dp == 1:
         return 0
-    return dict(config.dsa_select_capped_tokens).get(batch, 0)
+    widths = {(rows, *(more or (1,))): tokens for rows, tokens, *more in config.dsa_select_capped_tokens}
+    return widths.get((batch, sequence_rows), 0)
 
 
 def capped_tokens(batch: int, local_tokens: int, page_tokens: int, sequence_rows: int = 1) -> int:
     """``KernelConfig.dsa_select_capped_tokens``: the local tokens a row the
-    one-pass form of a plain-decode call under attention DP holds, where
+    one-pass form of a call under attention DP holds, where
     :func:`select_rows` splits ``batch`` rows of ``local_tokens`` in halves;
     0 elsewhere. Only a step whose rows all fit it (:func:`fits_capped`) runs it."""
     tokens = _capped_width(batch, sequence_rows)
@@ -421,11 +423,11 @@ def packed_field_packet(values, v, exponent, *, roll=pltpu.roll):
 def field_relay(batch: int, sequence_rows: int, group: int, heads: int) -> bool:
     """Whether a call relays the fields' all-gather through the chip's other rank: the
     verifies of four-row sequences and plain B32 (32 ranks, one index head a rank) at DCP32,
-    and attention DP2's plain B128 and B16x4 and B32x4 verifies (64 or 32 group rows, 16
-    ranks, two index heads a rank)."""
+    and attention DP2's plain B128 and B16x4, B24x4 and B32x4 verifies (64, 48 or 32 group
+    rows, 16 ranks, two index heads a rank)."""
     return (mla_dcp.verify_shape(batch, sequence_rows) in ((2, 4), (4, 4), (8, 4), (16, 4))
             or (batch, sequence_rows, group, heads) == (32, 1, 32, 1) and _config().attention_dp == 1
-            or (batch, sequence_rows, group, heads) in ((64, 1, 16, 2), (32, 4, 16, 2), (64, 4, 16, 2))
+            or (batch, sequence_rows, group, heads) in ((64, 1, 16, 2), (32, 4, 16, 2), (48, 4, 16, 2), (64, 4, 16, 2))
             and _config().attention_dp == 2)
 
 

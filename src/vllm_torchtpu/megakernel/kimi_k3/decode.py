@@ -67,9 +67,9 @@ from vllm_torchtpu.megakernel.kimi_k3.pools import (
     tp_rank_permutation,
 )
 from vllm_torchtpu.megakernel.kimi_k3.program import (
-    DP_SPEC_BATCHES,
     SPEC_BATCHES,
     VOCAB,
+    dp_spec_batches,
     kernel_modules,
     spec_tokens_per_batch,
     supports_spec_tokens,
@@ -146,15 +146,19 @@ class KimiDecoder:
         self.spec_tokens = (spec_tokens_per_batch(config) or ()) if draft else ()
         self.groups = int(ops.attention_dp)
         shapes = set()
+        dp_batches = dp_spec_batches(ops.dsa is not None)
         for b, k in enumerate(self.spec_tokens):
             if k and self.groups > 1:
                 # Each group's requests fill half of a compiled batch: from b
-                # split evenly to all of them in one group (up to its cap).
+                # split evenly to all of them in one group (up to its cap), so
+                # every size from the one holding the even split to the one
+                # holding the fullest group.
                 fuller = (-(-b // 2), min(b, config.max_num_seqs // self.groups))
-                for compiled in DP_SPEC_BATCHES:
+                for compiled in dp_batches:
+                    below = max((s for s in dp_batches if s < compiled), default=0)
                     if (
                         2 * fuller[0] <= compiled
-                        and compiled // 4 < fuller[1]
+                        and below // 2 < fuller[1]
                         and compiled <= max(ops.batch_sizes)
                         and supports_spec_tokens(compiled, k, self.groups)
                     ):

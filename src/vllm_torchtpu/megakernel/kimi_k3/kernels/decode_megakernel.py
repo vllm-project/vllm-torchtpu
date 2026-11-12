@@ -10846,8 +10846,10 @@ def stack(
         )
         shortfall = max(0, -(-(demand - pool_layout["arena_bytes"]) // 4096) * 4096)
         available = (VMEM_LIMIT_BYTES - VMEM_SPILL_RESERVE_BYTES - vmem_peak) // 4096 * 4096
-        # B128's register spills exceed the reserve: its arena does not grow.
-        spare = shortfall if shortfall <= available and batch_size < 128 else 0
+        # B128's and the 96-row verify's register spills exceed the reserve:
+        # their arenas do not grow.
+        grows = batch_size < 128 and not (sequence_rows > 1 and batch_size > 64)
+        spare = shortfall if shortfall <= available and grows else 0
         if spare > 0:
             pool_layout = _pool_layout(
                 pool_weights, alias_expert_scales=alias_expert_scales, pooled=POOLED_WEIGHTS,

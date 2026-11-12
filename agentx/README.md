@@ -6,7 +6,7 @@ These are the decode and prefill shapes we use to benchmark megakernel step time
 
 Serving runs compiled programs of fixed sizes, so every step falls into a bucket, and each shape below stands for one bucket:
 
-- **Decode batch sizes.** A step runs in the next compiled batch size: at DCP32, 1, 2, 4, 8, 16; at attention DP2, 2, 4, 8, 16, 32, and without drafts also 64, 96, 128. So 3 requests run in the 4-request program and 9-15 in the 16. At attention DP2 the bucket is the smallest size of at least 2 x the larger DP group's load, so imbalance between groups pads further.
+- **Decode batch sizes.** A step runs in the next compiled batch size: at DCP32, 1, 2, 4, 8, 16; at attention DP2, 2, 4, 8, 16, 32 (Kimi-K3.1 with drafts also 24), and without drafts also 64, 96, 128. So 3 requests run in the 4-request program and 9-15 in the 16. At attention DP2 the bucket is the smallest size of at least 2 x the larger DP group's load, so imbalance between groups pads further.
 - **Padded slots.** The spare rows still cost time: in the K3 submission runs they are 11% of request slots at c8, 18% at c16, 19% at c32, 21% at c48 with drafts and 20% at c72, as lower bounds at attention DP2. To time a real count inside a bucket, pass a smaller `--mix` with a larger `--compiled`.
 - **Prefill windows.** A step packs new tokens into a compiled window of 512, 1,024, 2,048, 4,096 or 8,192 tokens, so a prompt's length decides its bucket. The prefill bench names the windows each case compiled.
 - **Contexts.** Context length has no bucket in the program, apart from table width. Each batch's list is that batch's real spread, so do not replace a mix with one uniform context.
@@ -35,6 +35,7 @@ Results at these shapes must follow these rules. They are the first-week rules f
 - **Decode, B1 to B32.** From our Kimi K3 AgentX submission runs at c1, c4, c8, c16, c32 and c48. A request counts as decoding from its first to its last token, with context equal to its input plus the part of its output done so far. For the seconds when B requests were decoding, the sorted contexts were averaged per position, weighted across the concurrencies where B occurs.
 - **Decode, B64, B96, B128.** The same method on Kimi K3 runs at c72 to c96, which spend most of their decode time in those programs. B64 re-checks on the submission's c72 run. No stored run holds per-step batch contents, and the absolute total context is not validated.
 - **B32 at 1M.** The B32 mix with its longest request at 1000K, to exercise 1M tables.
+- **B24.** The B32 mix without every 4th request, which keeps its spread. No stored run holds per-step batch contents; the c48 runs' median count is 24.
 - **Prefill.** New tokens on a cached prefix at the sizes K3 runs show, plus a cold window and a two-piece window.
 
 Where each batch matters, from the K3 submission runs, as a share of busy decode time:
@@ -49,7 +50,7 @@ Where each batch matters, from the K3 submission runs, as a share of busy decode
 | c48, DP2, 3 drafts | 32 | 0.2% | | | | | | 86% | | | |
 | c72, DP2, plain | 128 | 0.4% | | | | | | | | 43% | 37% |
 
-At c48 with a decode cap of 32 the real count is mostly 17-32, median 24, so B32 is padded. At c8 to c32 these runs serve 7 drafts only at B1, and a K3 c4 recipe also serves B2x8. No recipe serves B1x4, B4x8 or B8x8. A c48 DCP32 plain point at decode max-num-seqs 64 also exists; no row here covers it.
+At c48 with a decode cap of 32 the real count is mostly 17-32, median 24, so B32 is padded. Kimi-K3.1 runs 17-24 requests with at most 12 in each DP group in the 24-request program. At c8 to c32 these runs serve 7 drafts only at B1, and a K3 c4 recipe also serves B2x8. No recipe serves B1x4, B4x8 or B8x8. A c48 DCP32 plain point at decode max-num-seqs 64 also exists; no row here covers it.
 
 ## Decode shapes
 
@@ -62,6 +63,7 @@ A shape is a batch of B requests at k drafts, so the verify step processes B x (
 | B4 | 96K, 138K, 198K, 377K |
 | B8 | 63K, 92K, 118K, 144K, 170K, 215K, 334K, 579K |
 | B16 | 44K, 62K, 77K, 90K, 100K, 109K, 120K, 131K, 145K, 159K, 178K, 199K, 227K, 288K, 461K, 661K |
+| B24 | 16K, 25K, 33K, 46K, 51K, 57K, 68K, 74K, 81K, 95K, 102K, 111K, 130K, 141K, 152K, 179K, 192K, 203K, 229K, 244K, 267K, 393K, 499K, 610K |
 | B32 | 16K, 25K, 33K, 39K, 46K, 51K, 57K, 62K, 68K, 74K, 81K, 88K, 95K, 102K, 111K, 119K, 130K, 141K, 152K, 166K, 179K, 192K, 203K, 216K, 229K, 244K, 267K, 313K, 393K, 499K, 610K, 699K |
 | B32 at 1M | as B32, with 699K replaced by 1000K |
 | B64 | 5K, 6K, 9K, 12K, 16K, 19K, 24K, 29K, 33K, 37K, 39K, 42K, 44K, 47K, 50K, 53K, 56K, 59K, 62K, 66K, 70K, 73K, 77K, 81K, 85K, 88K, 91K, 94K, 97K, 99K, 102K, 104K, 107K, 110K, 113K, 116K, 120K, 124K, 128K, 132K, 137K, 142K, 148K, 155K, 160K, 166K, 173K, 180K, 187K, 194K, 204K, 213K, 222K, 234K, 248K, 263K, 284K, 314K, 357K, 405K, 472K, 546K, 610K, 690K |
@@ -113,6 +115,7 @@ B2="147 302"
 B4="96 138 198 377"
 B8="63 92 118 144 170 215 334 579"
 B16="44 62 77 90 100 109 120 131 145 159 178 199 227 288 461 661"
+B24="16 25 33 46 51 57 68 74 81 95 102 111 130 141 152 179 192 203 229 244 267 393 499 610"
 B32="16 25 33 39 46 51 57 62 68 74 81 88 95 102 111 119 130 141 152 166 179 192 203 216 229 244 267 313 393 499 610 699"
 B32M1="16 25 33 39 46 51 57 62 68 74 81 88 95 102 111 119 130 141 152 166 179 192 203 216 229 244 267 313 393 499 610 1000"
 B64="5 6 9 12 16 19 24 29 33 37 39 42 44 47 50 53 56 59 62 66 70 73 77 81 85 88 91 94 97 99 102 104 107 110 113 116 120 124 128 132 137 142 148 155 160 166 173 180 187 194 204 213 222 234 248 263 284 314 357 405 472 546 610 690"
@@ -148,6 +151,7 @@ Decode adds one flag, as the decode role serves: `export LIBTPU_INIT_ARGS="$LIBT
 |---|---|---|---|---|---|---|---|
 | B2x4, B4x4 | DP2 x DCP16 | 3 | `B2 B4 B8 B16` | 2,4,8,16 | 1152 | `--table-pages 128` | 1025 |
 | B8x4, B16x4 | DP2 x DCP16 | 3 | `B16 B8` | 8,16 | 1152 | `--table-pages 128` | 1025 |
+| B24x4, Kimi-K3.1 | DP2 x DCP16 | 3 | `B24` | 24 | 1152 | `--table-pages 128` | 1537 |
 | B32x4 | DP2 x DCP16 | 3 | `B32` | 32 | 1152 | `--table-pages 128` | 2049 |
 | B32x4 at 1M | DP2 x DCP16 | 3 | `B32M1` | 32 | 1036864 | | 2049 |
 | B16x4 | DCP32 | 3 | `B16` | 2,4,8,16 | 1028672 | | 1025 |

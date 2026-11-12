@@ -36,6 +36,8 @@ DRAFT_TOKENS = 7  # DSpark: the verify is the anchor and 7 drafts
 SPEC_BATCHES = (1, 2, 4, 8, 16)  # the batched speculation's compiled request counts
 # Attention DP2's compiled request counts: half of each are one group's.
 DP_SPEC_BATCHES = (2, 4, 8, 16, 32)
+# Kimi-K3.1's (DSA): also 24 requests, 48 verify rows a group.
+DSA_DP_SPEC_BATCHES = (2, 4, 8, 16, 24, 32)
 MAX_STEP_TOKENS = 8192  # the prefill's largest window
 # The prefill as pipeline stages: one host's 8 cores per stage (kimi_k3.stage).
 STAGES = 4
@@ -48,8 +50,14 @@ _SPEC_SUPPORT = (
     f"3 or {DRAFT_TOKENS} drafts at batches 1-8, and 3 at batches "
     f"9-{max(SPEC_BATCHES)} (attention DP2: 9-{max(DP_SPEC_BATCHES)}) through "
     f"the compiled speculation batches {SPEC_BATCHES} (attention DP2: "
-    f"{DP_SPEC_BATCHES}; up to --max-num-seqs), 0 anywhere"
+    f"{DP_SPEC_BATCHES}, Kimi-K3.1 {DSA_DP_SPEC_BATCHES}; up to --max-num-seqs), "
+    "0 anywhere"
 )
+
+
+def dp_spec_batches(dsa: bool) -> tuple[int, ...]:
+    """Attention DP2's compiled speculation request counts (``dsa``: Kimi-K3.1's)."""
+    return DSA_DP_SPEC_BATCHES if dsa else DP_SPEC_BATCHES
 
 
 def kernel_modules(*names: str) -> list[Any]:
@@ -182,10 +190,9 @@ def check(config: MegakernelEngineConfig) -> None:
                 "Kimi-K3.1 (DSA) decodes at most 128 plain rows at attention DP2"
             )
         most = 128 if drafts <= 3 else 64
-        if config.attention_dp > 1 and drafts and (rows > most or 64 < rows < 128):
+        if config.attention_dp > 1 and drafts and rows > most:
             # Verify rows count as rows: a DP group's 64 verify rows of up to
-            # 4 a sequence select in two passes. 48 verify rows a group are not
-            # built or checked.
+            # 4 a sequence select in two passes.
             raise NotImplementedError(
                 "Kimi-K3.1 (DSA) decodes at most 64 rows at attention DP2 "
                 "(128 with 1-3 drafts)"
