@@ -317,6 +317,12 @@ PATCHES = (
         model_config=True,
         vllm_config=True,
     ),
+    Patch(
+        "vllm_torchtpu.models.gemma4.patch:maybe_patch_gemma4_gated_mlp_fp8",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
 )
 
 _applied: set[str] = set()
