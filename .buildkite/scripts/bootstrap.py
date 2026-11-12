@@ -43,6 +43,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import cap_pr_tpu_concurrency
+import select_pr_tests
 import tpu_generations
 
 _SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -62,6 +63,9 @@ _MQ_EXTRAS_ATTEMPTS = 3
 _MQ_EXTRAS_RETRY_SECONDS = 10
 # History depths tried, in order, until a PR's merge-base with its base is found.
 _PR_FETCH_DEPTHS = (20, 200, 1000)
+# Step key -> skip reason (JSON) that diff-aware selection hands from
+# `run_bootstrap` to the uploads of every stage.
+_DIFF_AWARE_SKIP_ENV = "CI_DIFF_AWARE_SKIP"
 _LABEL_EXTRAS = {"run-perf-eval": "perf-eval", "run-full-ci": "nightly-suite"}
 _PR_SUITE_LABELS = ("skip-tpu-ci", *_LABEL_EXTRAS)
 # The TPU generation extras are not merge extras: their v6e steps are expected
@@ -810,7 +814,9 @@ def _git(
 
 def _diff_names(*diff_specs: Sequence[str], env: Mapping[str, str]) -> list[str]:
     for args in diff_specs:
-        diff = _git("diff", "--name-only", *args, env=env)
+        # --no-renames lists a moved file's old path too, so moving a file out
+        # of shared code still counts as a change to shared code.
+        diff = _git("diff", "--name-only", "--no-renames", *args, env=env)
         if diff.returncode == 0 and (
             files := [line for line in diff.stdout.splitlines() if line]
         ):
@@ -1044,6 +1050,26 @@ def _merge_queue_pr_extras(
     return latest_extras, latest_actor, None
 
 
+def _diff_aware_skips(env: Mapping[str, str]) -> dict[str, str]:
+    """Step key -> skip reason that `run_bootstrap` chose, from the environment."""
+    raw = env.get(_DIFF_AWARE_SKIP_ENV, "")
+    if not raw:
+        return {}
+    try:
+        skips = json.loads(raw)
+    except ValueError:
+        skips = None
+    if not isinstance(skips, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in skips.items()
+    ):
+        print(
+            f"WARNING: ignoring malformed {_DIFF_AWARE_SKIP_ENV}; skipping nothing",
+            file=sys.stderr,
+        )
+        return {}
+    return skips
+
+
 def upload_with_priority(
     yaml_file: str,
     *,
@@ -1055,7 +1081,8 @@ def upload_with_priority(
     env: Mapping[str, str],
     tpu_generation: tpu_generations.TpuGeneration | None = None,
 ) -> None:
-    """Upload one pipeline YAML file with priority and optional PR TPU capping.
+    """Upload one pipeline YAML file with priority, diff-aware skips, and
+    optional PR TPU capping.
 
     `tpu_generation` is the upload's TPU generation, for a file that goes up
     once per generation: the file reads its variables, and its key and label
@@ -1070,8 +1097,9 @@ def upload_with_priority(
     print(f"--- :pipeline: Uploading {upload} with priority {job_priority}")
     raw_yaml = (repo_root / yaml_file).read_text(encoding="utf-8")
     payload = prepare_upload_yaml(raw_yaml, job_priority=job_priority, nightly=nightly)
+    skips = {} if nightly else _diff_aware_skips(env)
 
-    if tpu_generation is None and not pr_tpu_concurrency_group:
+    if tpu_generation is None and not pr_tpu_concurrency_group and not skips:
         _agent("pipeline", "upload", input_text=payload, env=env)
         return
 
@@ -1103,6 +1131,31 @@ def upload_with_priority(
                 problem = (
                     f"expected JSON object from --dry-run, got {type(parsed).__name__}"
                 )
+
+    # Steps diff-aware selection does not need are marked `skip:`, before a TPU
+    # generation stamps its prefixes on the keys the skips name. If that fails
+    # the file goes up without the skips rather than failing the build.
+    if skips:
+        marked = None
+        if pipeline is not None:
+            # On a copy: a mark that fails part-way leaves `pipeline` as it was.
+            candidate = json.loads(json.dumps(pipeline))
+            try:
+                marked = select_pr_tests.mark_skipped(
+                    candidate.get("steps") or [], skips
+                )
+            except Exception as exc:
+                problem = str(exc)
+            else:
+                pipeline = candidate
+        if marked is None:
+            print(
+                f"WARNING: could not apply diff-aware skips to {upload} "
+                f"({problem}); uploading it without them",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Diff-aware selection skipped {marked} step(s) of {upload}")
 
     if tpu_generation is not None:
         if pipeline is None:
@@ -1246,6 +1299,7 @@ def upload_stages(
                 "JOB_PRIORITY",
                 "NIGHTLY",
                 "PR_TPU_CONCURRENCY_GROUP",
+                _DIFF_AWARE_SKIP_ENV,
             )
             if child_env.get(k)
         }
@@ -1310,6 +1364,64 @@ def upload_stages(
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
+
+
+def _diff_aware_selection(
+    ctx: BuildContext,
+    suite: Suite,
+    changed_files: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    repo_root: pathlib.Path,
+) -> select_pr_tests.Selection | None:
+    """Run diff-aware test selection for a plain PR or main merge-queue build.
+
+    Records the result (meta-data `diff-aware`, plus an annotation when
+    anything would be skipped) and returns it; returns None when the build is
+    not eligible, the mode is off, or selection fails (every step then runs).
+    """
+    if suite is not _PR_SUITES["pr"] or not changed_files:
+        return None
+    if not (ctx.is_pr or ctx.is_merge_queue):
+        return None
+    raw_mode = env.get("CI_DIFF_AWARE_MODE", "")
+    mode = select_pr_tests.parse_mode(raw_mode)
+    if mode == "off":
+        return None
+    print("--- :mag: Diff-aware test selection")
+    if raw_mode.strip() and raw_mode.strip().lower() != mode:
+        print(f"CI_DIFF_AWARE_MODE={raw_mode!r} is not a mode; using {mode}")
+    try:
+        config = select_pr_tests.load_config(repo_root)
+        selection = select_pr_tests.select(
+            changed_files, config, mode=mode, repo_root=repo_root
+        )
+    except Exception as exc:  # never fail or narrow a build on a selector bug
+        note = f"Diff-aware test selection failed; running every step: {exc}"
+        print(f"WARNING: {note}", file=sys.stderr)
+        _agent(
+            "annotate", "--style", "warning", "--context", "diff-aware", note, env=env
+        )
+        return None
+    print(selection.summary())
+    _agent(
+        "meta-data",
+        "set",
+        "diff-aware",
+        json.dumps(selection.record(), sort_keys=True),
+        env=env,
+    )
+    if selection.would_skip:
+        _agent(
+            "annotate",
+            "--style",
+            "info",
+            "--context",
+            "diff-aware",
+            selection.summary(),
+            env=env,
+        )
+    return selection
 
 
 def run_bootstrap(
@@ -1502,7 +1614,14 @@ def run_bootstrap(
             env=child_env,
         )
 
-    # 5. Env exports (NIGHTLY, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
+    # 5. Diff-aware test selection, then env exports (CI_DIFF_AWARE_SKIP,
+    # NIGHTLY, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
+    selection = _diff_aware_selection(
+        ctx, suite, changed_files, env=child_env, repo_root=repo_root
+    )
+    child_env.pop(_DIFF_AWARE_SKIP_ENV, None)  # only this build's selection counts
+    if selection is not None and (skips := selection.skip_reasons()):
+        child_env[_DIFF_AWARE_SKIP_ENV] = json.dumps(skips, sort_keys=True)
     if nightly:
         child_env["NIGHTLY"] = "1"
     # upload_stages, here and in a later stage's uploader, reads the generations
