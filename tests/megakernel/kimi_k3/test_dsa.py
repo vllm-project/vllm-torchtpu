@@ -172,10 +172,19 @@ def test_program_check_rejects_unimplemented_dsa(change, message):
 
 
 @pytest.mark.parametrize(
-    "seqs, drafts",
-    [(16, 0), (64, 0), (96, 0), (128, 0), (16, 3), (32, 3), (8, 7)],
+    "seqs, drafts, schedule",
+    [
+        (16, 0, None),
+        (64, 0, None),
+        (96, 0, None),
+        (128, 0, None),
+        (16, 3, None),
+        (32, 3, None),
+        (8, 7, None),
+        (128, 7, ((1, 2, 7), (3, 32, 3), (33, 128, 0))),
+    ],
 )
-def test_program_check_takes_dsa_decode_at_attention_dp2(seqs, drafts):
+def test_program_check_takes_dsa_decode_at_attention_dp2(seqs, drafts, schedule):
     """Plain decode at attention DP2 to 128 rows; DSpark verify to 64 rows, 128
     with 3 drafts."""
     from vllm_torchtpu.megakernel.config import MegakernelEngineConfig
@@ -194,6 +203,7 @@ def test_program_check_takes_dsa_decode_at_attention_dp2(seqs, drafts):
             dsa=dsa.DsaConfig(),
             synthetic_indexer=("random", 0),
             num_speculative_tokens=drafts,
+            num_speculative_tokens_per_batch_size=schedule,
         )
     )
 

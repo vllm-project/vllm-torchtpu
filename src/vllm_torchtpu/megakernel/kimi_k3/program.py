@@ -184,19 +184,27 @@ def check(config: MegakernelEngineConfig) -> None:
         if config.attention_dp > 2:
             raise NotImplementedError("Kimi-K3.1 (DSA) decodes at attention DP1 or DP2")
         drafts = config.num_speculative_tokens or 0
-        rows = config.max_num_seqs * (1 + drafts)
-        if config.attention_dp > 1 and not drafts and rows > 128:
-            raise NotImplementedError(
-                "Kimi-K3.1 (DSA) decodes at most 128 plain rows at attention DP2"
-            )
-        most = 128 if drafts <= 3 else 64
-        if config.attention_dp > 1 and drafts and rows > most:
-            # Verify rows count as rows: a DP group's 64 verify rows of up to
-            # 4 a sequence select in two passes.
-            raise NotImplementedError(
-                "Kimi-K3.1 (DSA) decodes at most 64 rows at attention DP2 "
-                "(128 with 1-3 drafts)"
-            )
+        if config.attention_dp > 1:
+            # Each draft count's widest speculating batch: a per-batch-size
+            # schedule speculates only up to its ranges' batch sizes.
+            if drafts and config.num_speculative_tokens_per_batch_size:
+                dense = spec_tokens_per_batch(config) or ()
+                widest = {k: b for b, k in enumerate(dense) if k}
+            else:
+                widest = {drafts: config.max_num_seqs} if drafts else {}
+            for k, b in widest.items():
+                rows = b * (1 + k)
+                if rows > (128 if k <= 3 else 64):
+                    # Verify rows count as rows: a DP group's 64 verify rows of
+                    # up to 4 a sequence select in two passes.
+                    raise NotImplementedError(
+                        "Kimi-K3.1 (DSA) decodes at most 64 rows at attention DP2 "
+                        "(128 with 1-3 drafts)"
+                    )
+            if config.max_num_seqs > 128:
+                raise NotImplementedError(
+                    "Kimi-K3.1 (DSA) decodes at most 128 plain rows at attention DP2"
+                )
     if (
         config.role in ("prefill", "aggregate")
         and config.mamba_ssm_cache_dtype == "bfloat16"
