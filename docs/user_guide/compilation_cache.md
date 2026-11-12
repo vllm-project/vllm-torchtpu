@@ -45,6 +45,10 @@ What this costs an operator:
 - **Disk**: each placement gets its own cache directory, so the cache grows with every placement seen. A slice with H hosts can have up to H! placements: 2 on a 2-host slice, 24 on a 4-host slice.
 - **Single host**: the placement on one host does not change between starts, so it compiles once.
 
+3. **`TPU_ARTIFACT_STORE`** (opt-in content-addressed store, under `VLLM_CACHE_ROOT/tpu_artifact_store`):
+    - **Purpose**: Replays a compiled bucket when vLLM's `torch_compile_cache/<hash>` directory misses only because a vLLM env var or a traced file changed. Each artifact is keyed by the TPU compilation hash, vLLM's config hash, the graph fingerprint, the concrete inputs and the per-bucket key.
+    - **Scope**: Hard links to the artifacts in `torch_compile_cache`, so it adds no disk on the run that writes it; it is not evicted. Off by default; see `TPU_ARTIFACT_STORE` in [Environment Variables](../reference/env_vars.md).
+
 ## Compilation Debugging & Telemetry
 
 ### `VLLM_XLA_CHECK_RECOMPILATION` (Runtime Recompilation Detector)
