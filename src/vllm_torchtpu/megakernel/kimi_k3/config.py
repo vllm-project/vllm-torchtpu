@@ -106,6 +106,17 @@ class KernelConfig:
     # order comes once per layer from the used experts and each pair computes only its
     # own masks, not the next experts over every pending route. The same values.
     expert_order_once_batches: tuple[int, ...] = (2, 4, 8, 16, 24, 32)
+    # Attention DP2 at these shapes (requests, rows per sequence), with eight-row
+    # compact overflow passes: an expert of more than eight rows runs sixteen rows a
+    # pass, its two eight-row halves sharing each converted gate/up tile. The
+    # same values. Off at 128 rows, where the larger expert loop takes
+    # instruction-overlay waits.
+    expert_sixteen_row_pass_shapes: tuple[tuple[int, int], ...] = (
+        (16, 4),
+        (24, 4),
+        (64, 1),
+        (96, 1),
+    )
     # Routed experts (MXFP4, the pre-shard format).
     mxfp4_block: int = 2048
     mxfp4_pair_tile: int = 512
@@ -332,6 +343,14 @@ def _coerce(config: KernelConfig, name: str, value: Any) -> Any:
         return float(value)
     if name == "weight_streams":
         return tuple(sorted((k, tuple(v)) for k, v in json.loads(value).items()))
+    if str(KernelConfig.__dataclass_fields__[name].type).startswith(
+        "tuple[tuple[int, int]"
+    ):
+        # Shapes as "requests x rows,...", e.g. "32x4,64x1".
+        return tuple(
+            tuple(int(n) for n in item.split("x"))
+            for item in filter(None, value.split(","))
+        )
     if isinstance(current, tuple):
         items = tuple(filter(None, value.split(",")))
         return (

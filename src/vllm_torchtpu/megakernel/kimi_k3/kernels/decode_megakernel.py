@@ -666,7 +666,8 @@ def _quantized_expert_dot(
 
 
 def _pair_pieces_sum(activation, values, scale):
-    """FP32 sum of one 512 or 256-wide tile's scale blocks at 8 rows.
+    """FP32 sum of one 512 or 256-wide tile's scale blocks at 8 rows (a tuple of 8-row activations: one sum
+    each, every piece's values and scales read once for all of them).
 
     A partial vector's sublanes hold the rows, so the sum adds whole vectors, pairing the same
     blocks as the sum over sublanes, so both forms round identically. Each matrix product takes
@@ -675,26 +676,40 @@ def _pair_pieces_sum(activation, values, scale):
     ``values(u)``: the tile's FP8 rows ``[64 u, 64 u + 64)``; ``scale(block)``: the block's scale
     row on all 8 sublanes.
     """
+    activations = activation if isinstance(activation, tuple) else (activation,)
     major = jnp.arange(2)[:, None, None]
     minor = (jnp.arange(16)[None, :, None] // 8) * 2
     lane_block = jnp.arange(128)[None, None, :] // 32
-    pieces = ((0, 4), (2, 6), (1, 5), (3, 7)) if activation.shape[1] == 512 else ((0, 2), (1, 3))
-    sums = []
+    pieces = ((0, 4), (2, 6), (1, 5), (3, 7)) if activations[0].shape[1] == 512 else ((0, 2), (1, 3))
+    sums = [[] for _ in activations]
     for first, second in pieces:
-        lanes = jnp.concatenate(
-            (activation[:, 64 * first:64 * first + 64], activation[:, 64 * second:64 * second + 64]), axis=1)
-        piece_values = jnp.concatenate((values(first), values(second)), axis=0)
-        left = jnp.where(major + minor == lane_block, jnp.tile(lanes, (2, 1))[None], jnp.bfloat16(0))
-        partial = jax.lax.dot_general(
-            left, piece_values, (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32,
-        )
-        sums.append([
-            partial[half, :8] * scale(2 * first + half) + partial[half, 8:] * scale(2 * second + half)
-            for half in range(2)
-        ])
-    while len(sums) > 1:
-        sums = [[sums[index][half] + sums[index + 1][half] for half in range(2)] for index in range(0, len(sums), 2)]
-    return sums[0][0] + sums[0][1]
+        piece_values, scales = None, {}
+
+        def piece_scale(block, scales=scales):
+            if block not in scales:
+                scales[block] = scale(block)
+            return scales[block]
+
+        for rows, rows_sums in zip(activations, sums):
+            lanes = jnp.concatenate(
+                (rows[:, 64 * first:64 * first + 64], rows[:, 64 * second:64 * second + 64]), axis=1)
+            if piece_values is None:
+                piece_values = jnp.concatenate((values(first), values(second)), axis=0)
+            left = jnp.where(major + minor == lane_block, jnp.tile(lanes, (2, 1))[None], jnp.bfloat16(0))
+            partial = jax.lax.dot_general(
+                left, piece_values, (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32,
+            )
+            rows_sums.append([
+                partial[half, :8] * piece_scale(2 * first + half) + partial[half, 8:] * piece_scale(2 * second + half)
+                for half in range(2)
+            ])
+    results = []
+    for rows_sums in sums:
+        while len(rows_sums) > 1:
+            rows_sums = [[rows_sums[index][half] + rows_sums[index + 1][half] for half in range(2)]
+                         for index in range(0, len(rows_sums), 2)]
+        results.append(rows_sums[0][0] + rows_sums[0][1])
+    return tuple(results) if isinstance(activation, tuple) else results[0]
 
 
 PAIR_PIECES_CHUNK = 256
@@ -709,9 +724,17 @@ def _pair_pieces_columns(activation, parts, start, size, add, staged):
     output column's products and sums are unchanged. ``add(column, width, result)``
     accumulates each chunk. ``staged``: per part, the tile's FP32 scales [chunks, blocks, width]
     (:func:`_stage_tile_scales`), read a row on all 8 sublanes by one stride-0 load. Fewer than 8
-    activation rows run as 8, the others zero, and ``add`` takes the live rows' sums.
+    activation rows run as 8, the others zero, and ``add`` takes the live rows' sums. A tuple of 8-row
+    activations and of ``add`` functions shares each chunk's values (:func:`_pair_pieces_sum`).
     """
-    rows = activation.shape[0]
+    if isinstance(activation, tuple):
+        def add_each(column, width, results, adds=add):
+            for each, result in zip(adds, results):
+                each(column, width, result)
+
+        rows, add = 8, add_each
+    else:
+        rows = activation.shape[0]
     if rows < 8:
         activation = jnp.pad(activation, ((0, 8 - rows), (0, 0)))
     column = 0
@@ -885,14 +908,19 @@ def _paired_expert_gate_up(
 
 
 def _paired_order_expert_gate_up(source, packed, scales, accumulator, contraction_size, tile_size, active=None,
-                                 pair_pieces=False, short_pieces=False):
+                                 pair_pieces=False, short_pieces=False, second_source=None, second_accumulator=None):
     """Project one expert in the paired gate/up's FP32 accumulation order.
 
     Pair membership changes when null routes disappear. Tail and overflow
     projections must retain the paired tile's scale reduction and accumulation
     order so an unrelated row cannot change a live expert's rounded result.
+    ``second_source``: eight more rows into ``second_accumulator``, each tile's weights converted once for both;
+    every row's products and sums are those of its own eight-row projection.
     """
     accumulator[...] = jnp.zeros(accumulator.shape, jnp.float32)
+    if second_source is not None:
+        assert second_accumulator is not None, "a second source needs its accumulator"
+        second_accumulator[...] = jnp.zeros(second_accumulator.shape, jnp.float32)
     if pair_pieces and (source.shape[0] if active is None else active) in (
             (1, 2, 3, 4, 5, 6, 7, 8) if short_pieces else (8,)) and all(
             min(tile_size, contraction_size - start) in (256, 512) for start in range(0, contraction_size, tile_size)):
@@ -902,11 +930,21 @@ def _paired_order_expert_gate_up(source, packed, scales, accumulator, contractio
                     result if active is None else jnp.pad(result, ((0, accumulator.shape[0] - active), (0, 0))))
 
             activation = source[:, pl.ds(start, size)].astype(jnp.bfloat16)
+            if second_source is not None:
+                def add_second(column, width, result, second=second_accumulator):
+                    assert second is not None
+                    second[:, pl.ds(column, width)] += result
+
+                _pair_pieces_columns((activation, second_source[:, pl.ds(start, size)].astype(jnp.bfloat16)),
+                                     [(packed, scales)], start, size, (add, add_second), staged)
+                return
             _pair_pieces_columns(activation if active is None else activation[:active], [(packed, scales)], start,
                                  size, add, staged)
 
         _pieces_tiles([(packed, scales)], contraction_size, tile_size, pieces_tile)
         return
+    if second_source is not None:
+        raise ValueError("A second eight-row source needs the pieces form")
     for start in range(0, contraction_size, tile_size):
         size = min(tile_size, contraction_size - start)
         values = tpu.bitcast(packed[pl.ds(start // 8, size // 8), :],
@@ -970,6 +1008,7 @@ def _run_routed_expert_stream(
     output_gather=False,
     paired_staging=False,
     plan_sixteen_rows=False,
+    sixteen_row_passes=False,
 ):
     """Execute the next route shared by any ready batch rows.
 
@@ -1494,14 +1533,14 @@ def _run_routed_expert_stream(
     share_full_finish = share_compact_finish and not compact_only
 
     def run_expert_in_passes(active_rows, current_slot_mask, copies, row_count, slot, paired_gate=False):
-        """One expert with more than C rows, C rows per pass."""
+        """One expert with more than C rows, C rows per pass (``sixteen_row_passes``: 2 C, two C-row halves
+        sharing each converted gate/up tile, each half's products and finish those of its own C-row pass)."""
         copies.gate_up.wait()
         copies.gate_up_scales.wait()
         copies.down.wait()
         copies.down_scales.wait()
 
         before = compact_row_positions(active_rows) if reuse_row_plan else None
-        @pl.loop(0, (row_count + compact_capacity - 1) // compact_capacity)
         def run_pass(index):
             offset = index * compact_capacity
             row_plan = compact_row_plan(active_rows, offset, before) if reuse_row_plan else None
@@ -1530,6 +1569,41 @@ def _run_routed_expert_stream(
                 offset=offset, wait_down=False,
                 route_data=compact_route_data(active_rows, current_slot_mask, offset, row_plan),
             )
+
+        def run_pass_halves(index):
+            offset = index * 2 * compact_capacity
+            plans = [compact_row_plan(active_rows, offset + half * compact_capacity, before) for half in range(2)]
+            stage_planned_pair(*plans)
+            _paired_order_expert_gate_up(
+                first_compact_source_vmem,
+                expert_gate_up_vmem.at[slot],
+                expert_gate_up_scale_vmem.at[slot],
+                gate_up_accumulator.at[:compact_capacity, : 2 * expert_width],
+                expert_input_size, MXFP4_PAIR_TILE, pair_pieces=True,
+                second_source=second_compact_source_vmem,
+                second_accumulator=gate_up_accumulator.at[compact_capacity:2 * compact_capacity, : 2 * expert_width],
+            )
+            for half in range(2):
+                def finish_half(half=half):
+                    finish_compact_expert(
+                        active_rows, current_slot_mask, copies, half * compact_capacity, 0, slot,
+                        offset=offset + half * compact_capacity, wait_down=False,
+                        route_data=compact_route_data(
+                            active_rows, current_slot_mask, offset + half * compact_capacity, plans[half]),
+                    )
+
+                if half:
+                    pl.when(row_count > offset + compact_capacity)(finish_half)
+                else:
+                    finish_half()
+
+        if sixteen_row_passes and paired_gate and expert_pieces and reuse_row_plan and compact_capacity == 8:
+            # An expert of at most C rows (a pass pair's partner) keeps its one C-row pass.
+            pl.when(row_count <= compact_capacity)(lambda: run_pass(0))
+            pl.when(row_count > compact_capacity)(
+                lambda: pl.loop(0, (row_count + 2 * compact_capacity - 1) // (2 * compact_capacity))(run_pass_halves))
+            return
+        pl.loop(0, (row_count + compact_capacity - 1) // compact_capacity)(run_pass)
 
     valid_routes = route_slots < local_route_counts[:, None]
     routes_are_shared = (not group_pending_routes) & jnp.all(
@@ -2526,6 +2600,7 @@ def moe(
     output_gather: bool = False,
     paired_staging: bool = False,
     plan_sixteen_rows: bool = False,
+    sixteen_row_passes: bool = False,
     token_scatter_output: bool = False,
     routed_reduce_scatter: bool = False,
     after_experts=None,
@@ -3556,6 +3631,7 @@ def moe(
             output_gather=output_gather,
             paired_staging=paired_staging,
             plan_sixteen_rows=plan_sixteen_rows,
+            sixteen_row_passes=sixteen_row_passes,
         )
 
     def run_with_shared_progress(progress_state):
@@ -10124,6 +10200,8 @@ def stack(
                     output_gather=verify_shape in ((4, 4), (8, 4), (16, 4)) or plain32 or plain_dp2 and batch_size in (32, 64)
                     or verify4_dp2 and batch_size >= 16 or verify8_dp2 or small_plain_dp2 and batch_size == 16,
                     paired_staging=plain_dp2,
+                    sixteen_row_passes=attention_dp == 2
+                    and (batch_size // sequence_rows, sequence_rows) in _config().expert_sixteen_row_pass_shapes,
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
                     latent_input_started=norm_semaphores.at[4] if one_sequence else None,
