@@ -266,6 +266,70 @@ class KernelConfig:
     # up to 2048 tokens, then wider ones.
     mla_sparse_dense_below: int = 57344
     mla_sparse_dense_below_wide: int = 32768
+    # "rows" at sparse windows: each rank receives only the cached latents its
+    # rows selected (kernels/dsa_prefix_exchange.py), not every rank's prefix
+    # pages. "auto" where the window's cached tokens are at least
+    # dsa_prefill_exchange_ratio times a rank's real rows times index_topk
+    # (decided at run time; on at long prefixes), "on" at every sparse window.
+    # The same values.
+    dsa_prefill_exchange: str = "auto"
+    dsa_prefill_exchange_ratio: float = 3.0
+    # The prefill MoE's routed experts at EP16 (B3): the chip's two cores split
+    # the down projection by its output columns (1792 each, over the whole
+    # K = 3072, from the loader's join of the chip's two prefill expert files)
+    # instead of by K, and each 16-core parity ring reduces the FP32 sums
+    # unrounded. moe_b3_columns (windows below 8192 tokens) and
+    # moe_b3_columns_8k: the column blocks whose rings overlap the next block's
+    # products. Each route's product rounds to BF16 once: official_equivalent.
+    moe_b3: bool = True
+    moe_b3_columns: str = "896,896"
+    moe_b3_columns_8k: str = "512,512,512,256"
+    # The prefill MoE's latent_down and latent_up split over the chip's two
+    # cores by output columns (5.0 GiB less HBM a core). The same whole-K
+    # products, but up to 2048-token windows accumulate other FP32 partial sums
+    # in the MXU result buffer: official_equivalent.
+    moe_latent_tp2: bool = True
+    # C3, on B3 at windows up to moe_c3_window tokens (at most 4096): no
+    # combine ring; each route's BF16 down product goes to its token's owner,
+    # which adds the token's 16 routes times their weights in FP32 in top-16
+    # order. official_equivalent.
+    moe_c3: bool = True
+    moe_c3_window: int = 1024
+    # The prefill KDA output projection. 0: each rank projects its 3 heads at
+    # every window row (K = 384) and BF16 partial sums meet on half rings. G (2,
+    # 4, 8 or 16 physical cores; 2: a chip): each rank sends its o rows to the
+    # group member holding its heads' o_proj rows (12288 / G of them, in
+    # kda_output_columns chunks), which projects the group's rows at
+    # K = 12288 / G; the FP32 partials add within the group and round once:
+    # official_equivalent. G = 2 holds 5.3 GiB more HBM a core.
+    kda_output_group: int = 2
+    kda_output_columns: int = 512
+    # kda_output_group's weight chunks in flight or held (at least 2).
+    kda_output_depth: int = 3
+    # The KDA layer's weight copies start under block 0's all-gather, not
+    # before the first tile. The same values.
+    kda_weight_prefetch: bool = True
+    # kda_output_group: each KDA tile sends its o rows from TC VMEM once they
+    # are computed, not from HBM after the block. The same values.
+    kda_output_early: bool = True
+    # The KDA tiles forward the window all-gather's arrived hops at this many
+    # points of a tile (1: after the projections and short convolution, 2: also
+    # after the state-independent chunk work; 0: only between tiles). The same
+    # values.
+    kda_ring_poll: int = 1
+    # The slice prefill's MLA output projection. 0: each rank projects its
+    # three heads at every window row and a BF16 reduce-scatter ring sums the
+    # partials. 1 or 2: the gated attention output goes to rows (a rank's rows
+    # at all 96 heads), projected at K = 12288 in one FP32-accumulated dot
+    # rounded once (official), then to the rows' sequence-parallel owners. 1
+    # holds the whole o_proj, 2 a core's half of its output columns, projecting
+    # both cores' rows (1.8 GiB more HBM a core).
+    mla_output_group: int = 2
+    # mla_output_group with "rows": the rows a rank selects for and attends
+    # follow the sequence-parallel stripe ("always"), ROW_STRIPE ("never"), or
+    # the former where its busiest rank holds no more real rows ("balanced", a
+    # switch on the window's length).
+    mla_output_sp_rows: str = "balanced"
     # Kimi-K3.1's decoder stack and draft ops' XLA optimization and memory fitting effort
     # ("O0".."O3"; empty: the eager default).
     decode_compile_effort: str = "O2"
@@ -291,6 +355,24 @@ class KernelConfig:
             raise ValueError("prefill_expert_parallel is 8 or 16")
         if self.mla_sparse_prefill not in ("off", "rows"):
             raise ValueError("mla_sparse_prefill is off or rows")
+        if self.dsa_prefill_exchange not in ("off", "on", "auto"):
+            raise ValueError("dsa_prefill_exchange is off, on or auto")
+        if self.moe_b3 and self.prefill_expert_parallel != 16:
+            raise ValueError("moe_b3 is the EP16/TP2 layout's (EP8: AGGREGATE_PREFILL)")
+        if self.moe_c3 and not self.moe_b3:
+            raise ValueError("moe_c3 runs on moe_b3's column split")
+        if self.kda_output_depth < 2:
+            raise ValueError("kda_output_depth is at least 2")
+        if self.kda_ring_poll not in (0, 1, 2):
+            raise ValueError("kda_ring_poll is 0, 1 or 2")
+        if self.kda_output_group not in (0, 2, 4, 8, 16):
+            raise ValueError("kda_output_group is 0, 2, 4, 8 or 16")
+        if self.kda_output_columns % 128 or 3584 % self.kda_output_columns:
+            raise ValueError("kda_output_columns is a multiple of 128 dividing 3584")
+        if self.mla_output_group not in (0, 1, 2):
+            raise ValueError("mla_output_group is 0, 1 or 2")
+        if self.mla_output_sp_rows not in ("never", "always", "balanced"):
+            raise ValueError("mla_output_sp_rows is never, always or balanced")
         if self.draft_attention_operands not in ("fp8", "bf16"):
             raise ValueError("draft_attention_operands is fp8 or bf16")
         if self.mla_decode_ktile not in (1024, 2048):
@@ -313,6 +395,28 @@ class KernelConfig:
         if fields["prefill_expert_parallel"] == 16:
             # The P/D digests from before the field existed.
             del fields["prefill_expert_parallel"]
+        prefill_only = (
+            "moe_b3",
+            "moe_b3_columns",
+            "moe_b3_columns_8k",
+            "moe_latent_tp2",
+            "moe_c3",
+            "moe_c3_window",
+            "kda_output_group",
+            "kda_output_columns",
+            "kda_ring_poll",
+            "kda_output_depth",
+            "kda_weight_prefetch",
+            "kda_output_early",
+            "mla_output_group",
+            "mla_output_sp_rows",
+            "dsa_prefill_exchange",
+            "dsa_prefill_exchange_ratio",
+        )
+        for name in prefill_only:
+            if fields[name] == KernelConfig.__dataclass_fields__[name].default:
+                # Decode kernels do not read these: keep their digests.
+                del fields[name]
         blob = json.dumps(fields, sort_keys=True, default=list)
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
@@ -360,6 +464,23 @@ def _coerce(config: KernelConfig, name: str, value: Any) -> Any:
         )
     return value
 
+
+# The aggregate engine's prefill (prefill_expert_parallel 8, beside the
+# decoder) keeps the former form of every prefill switch whose default changed:
+# B3 and C3 are EP16's, and the other switches' HBM and timing were budgeted
+# and measured for the disaggregated prefill only.
+AGGREGATE_PREFILL: dict[str, Any] = dict(
+    moe_b3=False,
+    moe_c3=False,
+    moe_latent_tp2=False,
+    kda_output_group=0,
+    kda_output_depth=2,
+    kda_output_early=False,
+    kda_weight_prefetch=False,
+    kda_ring_poll=0,
+    mla_output_group=0,
+    dsa_prefill_exchange="off",
+)
 
 _ACTIVE: KernelConfig | None = None
 

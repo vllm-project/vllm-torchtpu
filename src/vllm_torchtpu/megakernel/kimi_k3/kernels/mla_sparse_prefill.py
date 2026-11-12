@@ -40,6 +40,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
+from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_prefix_exchange
+
 CHUNK = 32  # key columns per selection word
 LANES = 640  # latent 512 | rope 64 | zero 64
 LATENT = 512
@@ -291,7 +293,8 @@ def mla_sparse_rows(query, keys, counts, *, rows: int = 2):
 
 def attend_rows(query, window_latent, key_value_up, pages, order, select, *, capacity: int, gather,
                 runs: int = 64, transposed: bool = False, topk: int = 2048, rows: int = 2, compact: str = "xla",
-                words_as_written: bool = False, spread_empty: bool = False, spans=None, compact_cost: bool = False):
+                words_as_written: bool = False, spread_empty: bool = False, spans=None, compact_cost: bool = False,
+                prefix=None):
     """Each row's attention over its selected tokens by per-row token gathers:
     ``[R, H, 128]`` BF16. ``gather(table, indices, end)`` gathers the FP8 table
     rows of ``indices[:end]`` (the SparseCore's ``ragged_gather_v2``; the rows
@@ -306,7 +309,9 @@ def attend_rows(query, window_latent, key_value_up, pages, order, select, *, cap
     ``spread_empty``: :func:`sparse_core_table_rows`', for rows without keys
     between rows with keys. ``spans``: :func:`row_spans`' of the rows.
     ``compact_cost``: the compaction states a cost, so the scheduler overlaps
-    it with the page gather."""
+    it with the page gather. ``prefix`` (``compact="sparse_core"``): ``pages``
+    is an exchanged table (``dsa_prefix_exchange``, token rows with
+    ``table_extra`` rows after them) and ``prefix`` its ``(need, rows)``."""
     count, heads, _ = query.shape
     if count % rows:
         raise ValueError("whole kernel steps must divide the rows")
@@ -326,7 +331,7 @@ def attend_rows(query, window_latent, key_value_up, pages, order, select, *, cap
         counts = jnp.minimum(jnp.sum(jax.lax.population_count(words), axis=1).astype(jnp.int32), topk)
         index = sparse_core_table_rows(words, order, capacity=capacity, base=base, zero=zero, tile=topk,
                                        spread_empty=spread_empty, spans=spans,
-                                       cost=compact_cost)[0].reshape(count, topk)
+                                       cost=compact_cost, prefix=prefix)[0].reshape(count, topk)
     else:
         columns, counts = selected_columns(select, topk=topk, transposed=transposed, capacity=capacity,
                                            cached=cached)
@@ -347,7 +352,7 @@ def attend_rows(query, window_latent, key_value_up, pages, order, select, *, cap
 
 
 def _table_rows_kernel(*refs, blocks: int, width: int, tile: int, capacity: int, base: int, zero: int,
-                       workers: int, subcores: int, spread_empty: bool, span_block: int = 0):
+                       workers: int, subcores: int, spread_empty: bool, span_block: int = 0, prefix: bool = False):
     """:func:`sparse_core_table_rows` on one vector subcore: whole rows; a
     row's words into VMEM, every set bit's gather-table row appended (lowest
     set bit first, so a wave of 16 words takes as many steps as its fullest
@@ -357,7 +362,10 @@ def _table_rows_kernel(*refs, blocks: int, width: int, tile: int, capacity: int,
     instead (its keys are never used, and repeated reads of the zero rows are
     the SparseCore's slow path). ``span_block`` (with a spans operand after the
     offsets): only the row's arena waves ``[lo, hi)`` and the window words are
-    read and scanned, in copies of this many words."""
+    read and scanned, in copies of this many words. ``prefix``: the slots
+    operand is the table's need words then its row prefixes (``dsa_prefix_exchange``), and
+    an arena column ``c`` is table row ``prefix[c // 32] + popcount(need[c //
+    32] & ((1 << c % 32) - 1))``."""
     if span_block:
         words_hbm, offsets_hbm, spans_hbm, slots_hbm, out_hbm, words_vmem, slots_vmem, out_vmem, scalar_vmem = refs
     else:
@@ -408,8 +416,16 @@ def _table_rows_kernel(*refs, blocks: int, width: int, tile: int, capacity: int,
                         bit = bit | jnp.where((low & mask) != 0, shift, 0)
                     column = first + bit
                     arena = column < capacity
-                    slot = plsc.load_gather(slots_vmem, [jnp.where(arena, column // page, 0)], mask=live & arena)
-                    row = jnp.where(arena, slot * page + column % page, base + column - capacity)
+                    if prefix:
+                        at = jnp.where(arena, column // CHUNK, 0)
+                        need = plsc.load_gather(slots_vmem, [at], mask=live & arena)
+                        start = plsc.load_gather(slots_vmem, [at + slots_vmem.shape[0] // 2], mask=live & arena)
+                        slot_row = start + dsa_prefix_exchange.popcount(need & (low - 1))
+                    else:
+                        slot = plsc.load_gather(slots_vmem, [jnp.where(arena, column // page, 0)],
+                                                mask=live & arena)
+                        slot_row = slot * page + column % page
+                    row = jnp.where(arena, slot_row, base + column - capacity)
                     plsc.store_compressed(out_vmem.at[pl.ds(count, SC_LANES)], row, mask=live)
                     return word & (word - 1), count + plsc.all_reduce_population_count(live)[0]
 
@@ -458,7 +474,7 @@ COMPACT_COST_SCALE = 64
 
 
 def sparse_core_table_rows(words, order, *, capacity: int, base: int, zero: int, tile: int,
-                           spread_empty: bool = False, spans=None, cost: bool = False):
+                           spread_empty: bool = False, spans=None, cost: bool = False, prefix=None):
     """Gather-table rows (:func:`gather_table`) of each row's selected columns
     (``words`` ``[B, W]``, ``W`` a multiple of 16, at most ``tile`` bits per
     row) on the SparseCores, without XLA gathers: ``(rows [B * tile], offsets
@@ -468,7 +484,9 @@ def sparse_core_table_rows(words, order, *, capacity: int, base: int, zero: int,
     + c % 512`` and a window column at ``base + c - capacity``. ``spread_empty``:
     see :func:`_table_rows_kernel`. ``spans`` (:func:`row_spans`): the arena
     waves read per row, outside of which its arena words must be zero (default:
-    all). ``cost``: the call states a cost estimate."""
+    all). ``cost``: the call states a cost estimate. ``prefix``: ``(need,
+    rows)`` of an exchanged table (``dsa_prefix_exchange.plan``) in place of
+    ``order``'s pages."""
     words = jnp.pad(words, ((0, 0), (0, -words.shape[1] % SC_LANES)))
     blocks, width = words.shape
     span_block = 0
@@ -480,14 +498,18 @@ def sparse_core_table_rows(words, order, *, capacity: int, base: int, zero: int,
     ends = jnp.cumsum(tiles) * tile
     offsets = ends - tiles * tile
     pages = capacity // (PAGE_CHUNKS * CHUNK)
-    slots = jnp.pad(order[1:1 + pages].astype(jnp.int32), (0, -pages % SC_LANES))
+    if prefix is None:
+        slots = jnp.pad(order[1:1 + pages].astype(jnp.int32), (0, -pages % SC_LANES))
+    else:
+        slots = jnp.concatenate(prefix).astype(jnp.int32)
     info = pltpu.get_tpu_info().sparse_core
     mesh = plsc.VectorSubcoreMesh(num_cores=info.num_cores, num_subcores=info.num_subcores,
                                   core_axis_name="core", subcore_axis_name="subcore")
     rows = pl.kernel(
         functools.partial(_table_rows_kernel, blocks=blocks, width=width, tile=tile, capacity=capacity,
                           base=base, zero=zero, workers=info.num_cores * info.num_subcores,
-                          subcores=info.num_subcores, spread_empty=spread_empty, span_block=span_block),
+                          subcores=info.num_subcores, spread_empty=spread_empty, span_block=span_block,
+                          prefix=prefix is not None),
         out_type=jax.ShapeDtypeStruct((blocks * tile,), jnp.int32),
         compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, needs_layout_passes=False),
         scratch_types=(pltpu.VMEM((width,), jnp.int32), pltpu.VMEM((slots.shape[0],), jnp.int32),

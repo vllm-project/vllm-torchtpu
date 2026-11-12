@@ -41,10 +41,10 @@ def kda_normalize_query_key(query, key, channels):
     return query, key
 
 
-def kda_decay(decay_lower_bound, decay_rate, raw_gate, time_step_bias):
+def kda_decay(decay_lower_bound, decay_rate, raw_gate, time_step_bias, sigmoid=jax.nn.sigmoid):
     """KDA's per-channel log decay, ``lower_bound * sigmoid(rate * (gate +
     bias))``; ``decay_rate`` is ``exp(A_log)``, broadcast by the caller."""
-    return decay_lower_bound * jax.nn.sigmoid(decay_rate * (raw_gate + time_step_bias))
+    return decay_lower_bound * sigmoid(decay_rate * (raw_gate + time_step_bias))
 
 
 def e8m0_scale(exponents):
