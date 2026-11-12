@@ -249,7 +249,7 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     row, so an 8-row block may hold two sequences); at Kimi-K3.1's other DCP32 verify shapes
     (:func:`mla_dcp.verify_shape`) and at plain B32 with no attention DP the first round's window; calls
     of ``KernelConfig.dsa_select_window_rows`` rows and more in 16-rank DCP groups (plain decode and
-    four-row verifies) the first round's window, then 4-bit digits over the candidates."""
+    verifies) the first round's window, then 4-bit digits over the candidates."""
     stop = "off" if not STOP else "any" if passes == 1 else "even"
     two_eights = (mla_dcp.two_sequences_of_eight(rows, sequence_rows)
                   or mla_dcp.verify_shape(rows, sequence_rows) == (4, 4))
@@ -257,7 +257,7 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
                                 or mla_dcp.verify_shape(rows, sequence_rows) in mla_dcp.VERIFY_SHAPES
                                 or (rows, sequence_rows) == (32, 1) and _config().attention_dp == 1)
     window_rows = _config().dsa_select_window_rows
-    if window_rows and mla_dcp.GROUP == 16 and rows >= window_rows and sequence_rows in (1, 4) and stop != "off":
+    if window_rows and mla_dcp.GROUP == 16 and rows >= window_rows and stop != "off":
         return SelectForm(4, "flat", "packed", "after", "int32", stop, PACKED_UNROLL or 4, window=True,
                           compact=_config().dsa_select_window_slots)
     if mla_dcp.GROUP == 16 and rows in DCP16_FORMS:

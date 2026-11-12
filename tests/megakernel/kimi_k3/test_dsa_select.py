@@ -231,9 +231,9 @@ def test_dcp16_groups_take_their_forms(monkeypatch):
 
 
 def test_dcp16_verifies_take_the_window_form(monkeypatch):
-    """Attention DP2's 4-row verifies of 16 group rows and more take the window
-    form, as plain decode does: one pass, or halves stopping after an even number
-    of rounds."""
+    """Attention DP2's 4- and 8-row verifies of 16 group rows and more take the
+    window form, as plain decode does: one pass, or halves stopping after an even
+    number of rounds."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select, mla_dcp
 
     monkeypatch.setattr(mla_dcp, "GROUP", 16)
@@ -243,7 +243,7 @@ def test_dcp16_verifies_take_the_window_form(monkeypatch):
         form = dsa_select.select_form(rows, 2**16, passes, 4)
         assert (form.window, form.bits, form.stop) == (True, 4, stop)
         assert form == dsa_select.select_form(rows, 2**16, passes, 1)
-    assert not dsa_select.select_form(32, 2**16, 1, 8).window
+        assert form == dsa_select.select_form(rows, 2**16, passes, 8)
 
 
 WORD_POINTS = [
