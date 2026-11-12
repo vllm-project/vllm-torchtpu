@@ -151,6 +151,10 @@ Removed context-parallel variables. Startup fails while any of them is set:
 | `TPU_MOE_REQUANT_CHUNK_BYTES` | `1073741824` (1 GiB) | Float32 bytes one load-time MoE requantization chunk materializes on the device. Must be > 0. Lower it if requantization runs out of device memory after loading. |
 | `VLLM_TPU_MXFP4_DEVICE_DEQUANT` | `True` | Performs MXFP4 weight dequantization on TPU device during load rather than on CPU. |
 
+### Fused gated-MLP FP8 (`additional_config`)
+
+`--additional-config '{"tpu_fused_gated_mlp_fp8": true}'` (default `false`) fuses gated-MLP activation (`GeluAndMul(approximate="tanh")` / `SiluAndMul`) with dynamic per-row FP8 activation quantization in a single Pallas kernel ahead of per-channel or per-tensor FP8 `down_proj` on TPU v7x for allowlisted dense MLPs (`Gemma4MLP` on `Gemma4ForCausalLM`, buckets `>= 128` tokens and `> TPU_FP8_LINEAR_W8A16_MAX_ROWS`; excludes `draft_model.*` layers). A non-bool value raises `ValueError`. Off by default until `TP=2, DP=4` evals and `TP>=4` performance are validated.
+
 ### Dense sequence parallelism
 
 `--additional-config '{"tpu_dense_sequence_parallel": true}'` (default `false`) enables sequence parallelism for dense tensor-parallel decoder layers (the dense counterpart of `TPU_MOE_SEQUENCE_PARALLEL`), wired for dense Gemma 4 with per-channel or per-tensor FP8 linears. On padded buckets with `>= 128` tokens per TP rank (`>= 1024` at `TP=8`), row-parallel outputs are reduce-scattered along tokens, norms and dynamic FP8 row quantization run on each rank's token shard, and 1-byte FP8 rows plus `float32` row scales are all-gathered into the next linear. A non-bool value fails at startup; startup also rejects `TP=1`, pipeline parallelism, context parallelism (`PCP` / `DCP`), LoRA, and any speculative decoding method other than `ngram`. Non-Gemma 4 models log a warning and ignore the setting. Off by default until KV-shared, MoE, PLE, and unquantized Gemma 4 variants are supported.
