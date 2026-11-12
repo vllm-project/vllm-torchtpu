@@ -18,8 +18,17 @@ IEEE division) where the model runs eager, and FLA's Triton kernels (ex2.approx 
 0.11 and libtpu 0.0.50 the default lowerings fall short of the eager class: in Pallas, ``jax.nn.sigmoid`` and ``jax.nn.silu``
 lower to ``0.5 + vsigshft``, which loses all relative precision on the negative half axis; ``jnp.exp`` lowers to
 ``vexp2(RN(x * log2e))``, whose one rounding the exponent amplifies (about 16 ulp on [-20, 20], 64 ulp on [-104, 88]); ``a / b``
-lowers to ``vrcp`` and ``vmul`` (2.3 ulp, 29% not correctly rounded). XLA's ``jax.nn.sigmoid`` expands to ``1 / (1 + exp(-x))``
-with the same ``vexp2``. The TensorCore has no F32 FMA, so the functions here use F32 multiply-adds and integer bit operations.
+lowers to ``vrcp`` and ``vmul`` (at most 2.5 ulp, about 29% not correctly rounded). XLA's ``jax.nn.sigmoid`` expands to
+``1 / (1 + exp(-x))`` with the same ``vexp2``. The TensorCore has no F32 FMA, so the functions here use F32 multiply-adds and
+integer bit operations.
+
+The correctly rounded division is stricter than needed. JAX treats TPU's ``a * vrcp(b)`` division as expected
+(jax-ml/jax#35425); with it, :func:`sigmoid` would be at most 3.7754 ulp over all F32, and the logits move only as much as for
+an F32 summation-order change. The correction is kept because it costs nothing measurable here: with plain division in its three
+uses (the sigmoid's reciprocal, the router's renormalization and the mixtures' softmax), the nine README prefill shapes
+summed to 1911.6 ms against 1911.9 ms, each within 0.6 ms, so these divisions are off the critical path. In an isolated Pallas
+loop :func:`divide` costs about 7 times as much as ``a / b``: 13.6 ns per TC VREG, against 1.9 ns. Where a division is on a
+VALU-bound critical path, plain division is acceptable, as :func:`situ_sigmoid` does.
 
 Each function was verified on device by exhaustive sweeps (every F32 or every BF16 input pattern) against the official maxima
 measured on an NVIDIA B300: torch.sigmoid at most 3.4326 ulp over all F32 (2.2263 over BF16 inputs), and the fused SituAndMul
