@@ -40,12 +40,19 @@ TODO(https://github.com/vllm-project/vllm/issues/72040): with the probe as a
 `KVConnectorBase_V1` method, a multi-connector can answer for its children, so
 this limit goes away together with `ExternalPrefixProbe`.
 
-Enable with:
-    --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
+PrefixAwarePipelineChunkScheduler applies the same admission order on top of
+TpuPipelineChunkScheduler, so a pipeline-parallel deployment keeps its
+pipeline chunk sizing (``TPU_PP_LONE_PROMPT_CHUNKS``,
+``TPU_PP_EQUAL_COST_CHUNKS``).
+
+Enable with ``--scheduler-cls`` set to
+``vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``, or, with
+``--pipeline-parallel-size`` above 1, to
+``vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwarePipelineChunkScheduler``.
 """
 
 from itertools import islice
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -61,6 +68,14 @@ from vllm_torchtpu.additional_config_flags import (
     additional_config_bool,
 )
 from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
+from vllm_torchtpu.core.pp_chunk_scheduler import TpuPipelineChunkScheduler
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    _WarmthMixinBase = Scheduler
+else:
+    _WarmthMixinBase = object
 
 logger = init_logger("vllm." + __name__)
 
@@ -76,8 +91,12 @@ _TIER_NORMAL = 2
 _EXTERNAL_PROBE_REFRESH_STEPS = 8
 
 
-class PrefixAwareScheduler(AsyncScheduler):
-    """Admit ready requests prioritizing fewest uncached prompt tokens."""
+class _PrefixAwareWarmthMixin(_WarmthMixinBase):
+    """Admit ready requests prioritizing fewest uncached prompt tokens.
+
+    Listed before a vLLM scheduler class, whose ``schedule`` then runs with
+    the warmest request at the head of the waiting queue.
+    """
 
     #: Lookahead window of ready requests to evaluate for cached prefix length.
     WINDOW = 64
@@ -104,7 +123,8 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._paw_external_cache = {}
 
         logger.info(
-            "PrefixAwareScheduler ACTIVE (window=%d, connector warmth=%s)",
+            "%s ACTIVE (window=%d, connector warmth=%s)",
+            type(self).__name__,
             self.WINDOW,
             self._paw_probe is not None,
         )
@@ -128,7 +148,8 @@ class PrefixAwareScheduler(AsyncScheduler):
             if not self._paw_scoring_broken:
                 self._paw_scoring_broken = True
                 logger.exception(
-                    "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
+                    "%s: warmth scoring failed; falling back to FCFS.",
+                    type(self).__name__,
                 )
             return 0
         return local + self._external_warmth(request, local)
@@ -158,8 +179,8 @@ class PrefixAwareScheduler(AsyncScheduler):
             external = int(probe.peek_external_prefix_tokens(request, local))
         except Exception:
             logger.exception(
-                "PrefixAwareScheduler: connector warmth probe failed; "
-                "ranking by local warmth only."
+                "%s: connector warmth probe failed; ranking by local warmth only.",
+                type(self).__name__,
             )
             self._paw_probe = None
             return 0
@@ -225,3 +246,14 @@ class PrefixAwareScheduler(AsyncScheduler):
                 self._paw_cold_tokens / max(self._paw_prompt_tokens, 1),
                 len(queue),
             )
+
+
+class PrefixAwareScheduler(_PrefixAwareWarmthMixin, AsyncScheduler):
+    """Warmest-first admission over vLLM's AsyncScheduler."""
+
+
+class PrefixAwarePipelineChunkScheduler(
+    _PrefixAwareWarmthMixin, TpuPipelineChunkScheduler
+):
+    """Warmest-first admission over TpuPipelineChunkScheduler, which sizes
+    prefill chunks for a pipeline."""
