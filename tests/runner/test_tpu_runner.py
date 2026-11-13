@@ -2900,6 +2900,7 @@ class TestUnifiedReadOffsetMigration:
             "_pad_dev_to_bucket",
             "_expand_pool_split",
             "_spec_seed_sources",
+            "_spec_seed_copies",
             "_mamba_column_stride",
         ):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))

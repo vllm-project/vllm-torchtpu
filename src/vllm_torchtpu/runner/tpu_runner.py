@@ -189,6 +189,7 @@ from vllm_torchtpu.runner import (
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
+    spec_seed_rows,
     thinking_budget_tracker,
     token_id_logprobs,
 )
@@ -379,6 +380,7 @@ _reset_read_offsets_compiled = tpu_compile(_reset_read_offsets_impl)
 _update_read_offsets_compiled = tpu_compile(_update_read_offsets_impl)
 _rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
+_spec_seed_rows_compiled = tpu_compile(spec_seed_rows.spec_seed_rows_impl)
 
 
 def _reset_read_offsets(
@@ -2450,7 +2452,7 @@ class TPUModelRunner(GPUModelRunner):
         # checkpoint the request is about to resume from — which becomes
         # checkpoint 0 of the new group, so the read offset resets to 0.
         # That index lives in the device-resident read-offset buffer, hence
-        # the device-side gather in `_spec_seed_sources`.
+        # the device-side gather in `_spec_seed_sources` / `_spec_seed_copies`.
         window = self._mamba_ckpt_window
         spec_seed = self.mamba_slot_read_offsets is not None and window > 1
 
@@ -2458,6 +2460,14 @@ class TPUModelRunner(GPUModelRunner):
         # the same buffers are seeded by one program.
         per_raw: dict[
             tuple[int, ...], tuple[list[torch.Tensor], list[int], list[int]]
+        ] = {}
+        # SharedFeatures.spec_seed_rows_compiled: speculative crossings of
+        # every group on the same buffers, as `spec_seed_rows.spec_row` rows: one
+        # upload and one program per buffer set. Off: each group's sources
+        # are selected eagerly (`_spec_seed_sources`) and concatenated.
+        fused_seed = spec_seed and model_features.current().spec_seed_rows_compiled
+        per_raw_spec: dict[
+            tuple[int, ...], tuple[list[torch.Tensor], list[list[int]]]
         ] = {}
         per_raw_dev: dict[
             tuple[int, ...],
@@ -2472,6 +2482,7 @@ class TPUModelRunner(GPUModelRunner):
             bt = self.input_batch.block_table[gid].get_cpu_tensor()
             row_width = bt.shape[1]
             pairs: list[tuple[int, int]] = []
+            spec_rows: list[list[int]] = []
             state_srcs: list[int] = []
             new_owners: list[bool] = []
             ckpt_rows: list[list[int]] = []
@@ -2482,8 +2493,7 @@ class TPUModelRunner(GPUModelRunner):
                     continue
                 pairs.append((src, dst))
                 if spec_seed:
-                    state_srcs.append(src)
-                    new_owners.append(req_ids[row] not in self._mamba_offset_seeded)
+                    new_owner = req_ids[row] not in self._mamba_offset_seeded
                     # The pre-crossing group's checkpoint blocks. A column
                     # the manager has not filled reads past the row or lands
                     # on the null block; either way fall back to the state
@@ -2495,8 +2505,20 @@ class TPUModelRunner(GPUModelRunner):
                         col = prev + t
                         ckpt = int(bt[row, col]) if col < row_width else 0
                         row_ckpts.append(ckpt if ckpt != 0 else src)
-                    ckpt_rows.append(row_ckpts)
+                    if fused_seed:
+                        spec_rows.append(
+                            spec_seed_rows.spec_row(src, new_owner, dst, row_ckpts)
+                        )
+                    else:
+                        state_srcs.append(src)
+                        new_owners.append(new_owner)
+                        ckpt_rows.append(row_ckpts)
             if not pairs:
+                continue
+            if fused_seed:
+                spec_dsts.extend(d for _, d in pairs)
+                key = tuple(id(raw) for raw in raws)
+                per_raw_spec.setdefault(key, (raws, []))[1].extend(spec_rows)
                 continue
             if spec_seed:
                 dsts_g = [d for _, d in pairs]
@@ -2522,6 +2544,13 @@ class TPUModelRunner(GPUModelRunner):
             entry = per_raw.setdefault(key, (raws, [], []))
             entry[1].extend(p[0] for p in pairs)
             entry[2].extend(p[1] for p in pairs)
+
+        # Select the sources before `_rollback_offsets_seed` zeroes the
+        # destinations' offsets, as the eager path does above: a destination
+        # block can be another crossing's state block.
+        for raws, rows in per_raw_spec.values():
+            src_t, dst_t = self._spec_seed_copies(rows, window)
+            self._pending_mamba_state_copies.append((raws, src_t, dst_t))
 
         if spec_seed and spec_dsts:
             # The seeded checkpoint is checkpoint 0 of the new group.
@@ -2631,6 +2660,25 @@ class TPUModelRunner(GPUModelRunner):
         new_owner_t = stage_h2d_upload(self, torch.tensor(new_owners, dtype=torch.bool))
         off = torch.where(new_owner_t, 0, off)
         return ckpt_t.gather(1, off.unsqueeze(1)).squeeze(1)
+
+    def _spec_seed_copies(
+        self, rows: list[list[int]], window: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Seed-copy (src, dst) for speculative crossings in one upload and one
+        program (SharedFeatures.spec_seed_rows_compiled, `spec_seed_rows`)."""
+        offsets = self.mamba_slot_read_offsets
+        assert offsets is not None
+        split = self._pool_block_split
+        out_len = self._bucket_len(len(rows) * split)
+        packed = stage_h2d_upload(
+            self, spec_seed_rows.pack_rows(rows, out_len, split, window)
+        )
+        fn = (
+            _spec_seed_rows_compiled
+            if packed.device.type == "tpu"
+            else spec_seed_rows.spec_seed_rows_impl
+        )
+        return fn(offsets, packed, split, out_len)
 
     def _mamba_column_stride(self) -> int:
         """Logical (whole-sequence) tokens per mamba block-table column, the
@@ -9027,6 +9075,20 @@ class TPUModelRunner(GPUModelRunner):
                 _rollback_offsets_seed_compiled(offsets, dst)
                 _rollback_offsets_migrate_compiled(offsets, src, dst)
                 n *= 4
+            window = self._mamba_ckpt_window
+            if (
+                window > 1
+                and self._mamba_copy_plan
+                and model_features.current().spec_seed_rows_compiled
+            ):
+                split = self._pool_block_split
+                spec_limit = self._bucket_len(num_groups * self.max_num_reqs * split)
+                out_len = 8
+                while out_len <= spec_limit:
+                    shape = spec_seed_rows.packed_shape(out_len, split, window)
+                    packed = torch.zeros(shape, dtype=torch.long).to(offsets.device)
+                    _spec_seed_rows_compiled(offsets, packed, split, out_len)
+                    out_len *= 4
 
     def _precompile_spec_boundary_copies(self) -> None:
         """Run the boundary copies at every entries shape
