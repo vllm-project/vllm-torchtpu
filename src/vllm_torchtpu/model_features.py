@@ -53,6 +53,18 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Runner (spec decode, hybrid models with a checkpoint window): select
+    # every group's speculative seed-copy sources and fan them out over the
+    # pool split in one compiled program per buffer set (one upload) instead
+    # of an eager gather chain per group.
+    # Off by default: it adds one compiled program per buffer set, timed only
+    # on Qwen4Exp. TODO(DRZDONG): make it the default and delete this field
+    # and the eager selection `TPUModelRunner._spec_seed_sources` (whose
+    # source rule `spec_seed_rows.spec_seed_rows_impl` repeats) once a
+    # same-rig TPU run of a second hybrid model with MTP (Qwen3.5) shows a
+    # decode step time with the field on no higher than with it off.
+    spec_seed_rows_compiled: bool = False
+
     # Runner: reuse the previous step's per-request sampling-parameter uploads
     # (temperature, top_k, top_p) while their values are unchanged, instead of
     # three host-to-device copies per sampled chunk.
