@@ -2544,10 +2544,24 @@ class TestMambaSlotReadOffsets:
     def _make_runner(self, num_blocks=8):
         runner = MagicMock(spec=TPUModelRunner)
         runner.mamba_slot_read_offsets = torch.zeros(num_blocks, dtype=torch.int32)
+        runner.device = torch.device("cpu")
+        runner._num_reqs_device = {}
+        runner._num_reqs_tensor = TPUModelRunner._num_reqs_tensor.__get__(runner)
         runner._update_mamba_slot_read_offsets = (
             TPUModelRunner._update_mamba_slot_read_offsets.__get__(runner)
         )
         return runner
+
+    def test_num_reqs_tensor_caches_one_tensor_per_value(self):
+        """The fused update's 0-d `num_reqs` is uploaded once per value."""
+        runner = self._make_runner()
+        two = runner._num_reqs_tensor(2)
+        assert two.dtype == torch.int32 and two.shape == () and int(two) == 2
+        assert runner._num_reqs_tensor(2) is two
+        three = runner._num_reqs_tensor(3)
+        assert three is not two and int(three) == 3
+        assert runner._num_reqs_tensor(3) is three
+        assert set(runner._num_reqs_device) == {2, 3}
 
     def test_noop_when_offsets_disabled(self):
         """No slot buffer (spec decode disabled) -> nothing to scatter."""
