@@ -53,6 +53,16 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Runner: reuse the previous step's per-request sampling-parameter uploads
+    # (temperature, top_k, top_p) while their values are unchanged, instead of
+    # three host-to-device copies per sampled chunk.
+    # Off by default: it adds a host compare per chunk and keeps the last
+    # uploads alive, timed only on the models that ask for it.
+    # TODO(DRZDONG): make it the default and remove this field once a
+    # same-rig TPU step-time run of a model that does not ask for it shows no
+    # regression.
+    sampling_params_reuse: bool = False
+
     # Runner (async spec decode, hybrid models): compute the post-verify mamba
     # read offsets of every group in one compiled program
     # (_update_read_offsets_compiled) instead of ~10 eager ops; the values
