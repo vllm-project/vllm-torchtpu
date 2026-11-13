@@ -55,6 +55,7 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels import (
     dsa_cache,
     dsa_prefill,
     dsa_prefill_select,
+    dsa_prefix_exchange,
     mla_sparse_prefill,
 )
 from vllm_torchtpu.megakernel.kimi_k3.kernels import prefill_megakernel as k
@@ -352,7 +353,7 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
     def selected(_):
         words = dsa_prefill_select.select_words(
             q, weights, window_keys, index_pages, order, desc, length, positions, count=segments,
-            capacity=capacity, topk=topk)
+            capacity=capacity, topk=topk, words_int32=own_rows)
         if own_rows:
             return words
         return dsa_prefill_select.gather_words(words, desc, count=segments, capacity=capacity, tokens=seq_len,
@@ -360,7 +361,7 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
 
     def skipped(_):
         shape = (dsa_prefill_select.word_columns(capacity, seq_len), query_rows)
-        return jnp.zeros(shape[::-1] if own_rows else shape, jnp.uint32)
+        return jnp.zeros(shape[::-1] if own_rows else shape, jnp.int32 if own_rows else jnp.uint32)
 
     words = jax.lax.cond(dense, skipped, selected, None)
     selection = dict(select=words, dense=dense.astype(jnp.int32).reshape(1), select_transposed=not own_rows)
@@ -470,8 +471,16 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
         mode = "off" if dsa is None else k._config().mla_sparse_prefill
         # The sparse attention gathers token rows: the arena as rows, the window's rows after it.
         flat = mla_sparse_prefill.table_extra(seq_len) if mode == "rows" and not debug else None
-        pages, order = k.gathered_prefix_pages(pool, ids[0], desc[0], tables, "k3_sp",
-                                               count=segments, capacity=prefix_capacity, flat_extra=flat)
+        page_tokens = pool.shape[-3] * pool.shape[-2]
+        if flat is None:
+            pages, order = k.gathered_prefix_pages(pool, ids[0], desc[0], tables, "k3_sp",
+                                                   count=segments, capacity=prefix_capacity)
+            every = None
+        else:
+            # Each branch gathers its own prefix rows.
+            pages, every = None, jax.lax.all_gather(desc[0], "k3_sp")
+            order = k.prefix_page_order(every, count=segments, page_tokens=page_tokens, slots=ids[0].shape[0],
+                                        capacity=prefix_capacity)
         up = projections.key_value_up_projection
         if mode == "rows":  # every head is loaded; the checks and the head-layout tail take this rank's
             heads //= n
@@ -502,7 +511,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
         compact = "sparse_core" if jax.default_backend() == "tpu" else "xla"
         token = functools.partial(
             mla_sparse_prefill.attend_rows, window_latent=jnp.where(real[0], latent, 0),
-            key_value_up=projections.key_value_up_projection, pages=pages, order=order,
+            key_value_up=projections.key_value_up_projection, order=order,
             capacity=prefix_capacity, gather=_sparse_gather_to, runs=segments * n, compact=compact)
         if mode == "rows":
             # This rank's rows at every head, straight to its output projection.
@@ -513,9 +522,50 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
             else:
                 words, transposed = _sparse_words(select, desc5, length, positions=positions, **sparse)
 
-            def sparse_rows(_):
+            def exchanged_prefix(spans):
+                """The cached latents this rank's rows selected (``dsa_prefix_exchange``) and their ``prefix``."""
+                assert dsa is not None and flat is not None
+                plan = dsa_prefix_exchange.plan(words, every, spans, count=segments, capacity=prefix_capacity,
+                                                page_tokens=page_tokens)
+                held = dsa_prefix_exchange.local_rows(pool, ids[0])
+                sc = pltpu.get_tpu_info().sparse_core
+                block = sc.num_lanes * k.SPARSE_GATHER_SUBCHUNKS * sc.num_cores * sc.num_subcores
+                index = dsa_prefix_exchange.send_rows(
+                    plan["needs"], plan["sends"], local=held.shape[0],
+                    out_rows=-(-n * (held.shape[0] + segments * dsa_prefix_exchange.ALIGN) // block) * block)
+                # The gather reads whole index blocks past its end: distinct valid rows there.
+                slot = jnp.arange(index.shape[0], dtype=jnp.int32)
+                index = jnp.where(slot < plan["send_total"], index, slot % held.shape[0])
+                send = k._ragged_gather_v2(held, index, jnp.int32(0), plan["send_total"],
+                                           k.SPARSE_GATHER_SUBCHUNKS)
+                table_rows = dsa_prefix_exchange.table_rows(rows, dsa.index_topk, prefix_capacity, segments, n)
+                table = dsa_prefix_exchange.exchange(send, plan["send_plan"], plan["recv_plan"], count=segments,
+                                                     ranks=n, table_rows=table_rows + flat)
+                return table, (plan["need"], plan["prefix"])
+
+            def sparse_rows(_, exchange=False):
                 own = (k._dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
-                return token(own.reshape(rows, -1, 256), select=words, transposed=transposed).reshape(rows, -1)
+                if pages is not None:  # debug
+                    return token(own.reshape(rows, -1, 256), pages=pages, select=words,
+                                 transposed=transposed).reshape(rows, -1)
+                spans = mla_sparse_prefill.row_spans(desc5, length, positions, count=segments)
+                prefix = None
+                if exchange:
+                    table, prefix = exchanged_prefix(spans)
+                else:
+                    table = k.gathered_prefix_pages(pool, ids[0], desc[0], tables, "k3_sp", count=segments,
+                                                    capacity=prefix_capacity, flat_extra=flat, every=every)[0]
+                return token(own.reshape(rows, -1, 256), pages=table, select=words, transposed=transposed,
+                             words_as_written=True, spread_empty=True, compact_cost=True, spans=spans,
+                             prefix=prefix).reshape(rows, -1)
+
+            def sparse_any(_):
+                """Exchanges the selected latents unless dsa_prefill_exchange is "off": an SP8 rank's rows
+                would need 1.5M-token prefixes to meet the slice's "auto" ratio at 2048-token windows."""
+                choice = k._config().dsa_prefill_exchange if jax.default_backend() == "tpu" else "off"
+                if choice == "off" or pages is not None:
+                    return sparse_rows(None)
+                return sparse_rows(None, exchange=True)
 
             config = k._config()
             dense_below = config.mla_sparse_dense_below if seq_len <= 2048 else config.mla_sparse_dense_below_wide
@@ -547,9 +597,9 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                     return attended.transpose(1, 0, 2).reshape(rows, n * heads * 128)
 
                 context = jnp.max(desc5[4 * segments:] + desc5[segments:2 * segments])
-                mine = jax.lax.cond(context <= dense_below, dense_rows, sparse_rows, None)
+                mine = jax.lax.cond(context <= dense_below, dense_rows, sparse_any, None)
             else:
-                mine = sparse_rows(None)
+                mine = sparse_any(None)
             if not debug:
                 return _stage_mla_output(mine, gate, w, prefix, length, rows, stripe, n, latent, keys)
             # The checks read every window row at this rank's heads: the all-to-all below, reversed.
@@ -561,7 +611,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 query.transpose(1, 0, 2), new_key, new_value, length, segment_desc[:5 * segments],
                 count=segments, tile=flash_tile, arena=arena, **select)
         if debug:
-            assert arena is not None  # the checks' dense reference
+            assert arena is not None and pages is not None  # the checks' dense reference
             words = select["select"]
             if select["select_transposed"]:
                 # The kernel leaves the words above the window's cached total unwritten.
