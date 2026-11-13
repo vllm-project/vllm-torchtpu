@@ -42,6 +42,12 @@ class SharedFeatures:
     ``bool``).
     """
 
+    # Runner (async spec decode, hybrid models): compute the post-verify mamba
+    # read offsets of every group in one compiled program
+    # (_update_read_offsets_compiled) instead of ~10 eager ops; the values
+    # written are unchanged.
+    fused_read_offset_update: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
