@@ -42,6 +42,12 @@ class SharedFeatures:
     ``bool``).
     """
 
+    # Runner (spec decode, hybrid models with a checkpoint window): select
+    # every group's speculative seed-copy sources and fan them out over the
+    # pool split in one compiled program per buffer set (one upload) instead
+    # of an eager gather chain per group.
+    spec_seed_rows_compiled: bool = False
+
     # Runner: reuse the previous step's per-request sampling-parameter uploads
     # (temperature, top_k, top_p) while their values are unchanged, instead of
     # three host-to-device copies per sampled chunk.
