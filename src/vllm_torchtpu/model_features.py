@@ -88,6 +88,11 @@ class SharedFeatures:
     # `configure` applies it.
     gil_switch_interval_us: int = 0
 
+    # Runner: reuse the previous step's per-request sampling-parameter uploads
+    # (temperature, top_k, top_p) while their values are unchanged, instead of
+    # three host-to-device copies per sampled chunk.
+    sampling_params_reuse: bool = False
+
     # Runner (async spec decode, hybrid models): compute the post-verify mamba
     # read offsets of every group in one compiled program
     # (_update_read_offsets_compiled) instead of ~10 eager ops; the values
