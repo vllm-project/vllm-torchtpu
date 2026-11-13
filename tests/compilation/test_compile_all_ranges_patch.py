@@ -25,12 +25,18 @@ import time
 from types import SimpleNamespace
 
 import pytest
+import torch
+import torch.fx as fx
 from vllm.compilation import piecewise_backend
 from vllm.config.utils import Range
 from vllm.distributed import parallel_state
 
 from vllm_torchtpu import _patch_vllm_compile_all_ranges
 from vllm_torchtpu.compilation import peer_replay, shape_variants, tpu_compiler
+
+# A real (rank-independent) graph for the test backends: peer replay checks
+# each backend's graph for rank-dependent ops.
+_GRAPH = fx.symbolic_trace(torch.nn.Identity())
 
 SIZES = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 
@@ -82,8 +88,10 @@ def _compile(
     local_rank,
     ranks_per_host=8,
     disable_cache=False,
+    error=None,
 ):
-    """(range end, peer wait in seconds) per compile, in order."""
+    """(range end, peer wait in seconds) per compile, in order. A given
+    `error` is raised by the first compile."""
     _host(monkeypatch, ranks_per_host)
     monkeypatch.setenv("LOCAL_RANK", str(local_rank))
     calls = []
@@ -92,11 +100,13 @@ def _compile(
         calls.append(
             (compile_range.end, getattr(tpu_compiler._peer_wait, "timeout_s", 0.0))
         )
+        if error is not None:
+            raise error
         return lambda *a: a
 
     # In vLLM's order: smallest range first.
     backend = SimpleNamespace(
-        graph=object(),
+        graph=_GRAPH,
         vllm_config=None,
         range_entries={
             Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
@@ -296,6 +306,7 @@ def _compile_deferred(
     disable_cache=False,
     num_subgraphs=1,
     routed=None,
+    graphs=None,
 ):
     """Run compile_deferred over several traces' accepted buckets.
 
@@ -303,7 +314,7 @@ def _compile_deferred(
     compiled module whose routed call traced it (``_tpu_serves``, set by
     defer()) and the buckets that module serves. The bucket filter removes the
     other buckets before defer() runs, so the trace holds entries only for its
-    module's buckets.
+    module's buckets. ``graphs[i]`` is trace ``i``'s graph (default `_GRAPH`).
     """
     _host(monkeypatch, ranks_per_host)
     monkeypatch.setenv("LOCAL_RANK", str(local_rank))
@@ -330,7 +341,7 @@ def _compile_deferred(
                 entries[Range(s, s)] = entry
             backends.append(
                 SimpleNamespace(
-                    graph=object(),
+                    graph=_GRAPH if graphs is None else graphs[trace_idx],
                     vllm_config=None,
                     range_entries=entries,
                     _tpu_trace=trace_idx,
@@ -494,7 +505,7 @@ def test_peer_replay_claims_list_schedules_and_respects_claim_wait(
             return lambda *a: a
 
         backend = SimpleNamespace(
-            graph=object(),
+            graph=_GRAPH,
             vllm_config=vllm_config,
             range_entries={
                 Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
@@ -560,7 +571,7 @@ def test_peer_replay_claims_falls_back_to_rotated_without_fingerprint(
         }
     )
     backend = SimpleNamespace(
-        graph=object(),
+        graph=_GRAPH,
         vllm_config=vllm_config,
         range_entries={
             Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
@@ -616,7 +627,7 @@ def test_peer_replay_claims_falls_back_on_oserror(
         }
     )
     backend = SimpleNamespace(
-        graph=object(),
+        graph=_GRAPH,
         vllm_config=vllm_config,
         range_entries={
             Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
@@ -867,7 +878,7 @@ def test_peer_replay_prunes_each_cache_root_once_per_process(
 
     for root in ("profile_cache", "torch_compile_cache"):
         backend = SimpleNamespace(
-            graph=object(),
+            graph=_GRAPH,
             vllm_config=vllm_config,
             range_entries={
                 Range(16, 16): piecewise_backend.RangeEntry(compile_range=Range(16, 16))
@@ -929,7 +940,7 @@ def test_claims_profile_cache_compiles_without_peer_claims(
         compilation_config=SimpleNamespace(cache_dir=str(profile_dir)),
     )
     backend = SimpleNamespace(
-        graph=object(),
+        graph=_GRAPH,
         vllm_config=vllm_config,
         range_entries={
             Range(16, 16): piecewise_backend.RangeEntry(compile_range=Range(16, 16))
@@ -954,3 +965,146 @@ def test_claims_profile_cache_compiles_without_peer_claims(
 
     assert claimed_calls == []
     assert len(compiled_ranges) == 1
+
+
+# --- rank-dependent graphs: their artifacts are rank-salted, no peer replays them ---
+
+
+def test_rank_dependent_graph_compiles_every_range_without_waiting(
+    compile_all_ranges, monkeypatch
+):
+    from vllm_torchtpu.compilation import graph_fingerprint
+
+    monkeypatch.setattr(graph_fingerprint, "graph_is_rank_dependent", lambda g: True)
+    agreed = []
+    monkeypatch.setattr(
+        tpu_compiler, "agree_all_ranks", lambda ok: agreed.append(ok) or ok
+    )
+    for rank in range(8):
+        calls = _compile(compile_all_ranges, monkeypatch, rank)
+        assert all(wait == 0.0 for _, wait in calls)
+        assert sorted(end for end, _ in calls) == SIZES
+    assert agreed == [True] * 8
+
+
+def test_rank_dependent_failure_on_another_rank_fails_here(
+    compile_all_ranges, monkeypatch
+):
+    from vllm_torchtpu.compilation import graph_fingerprint
+
+    monkeypatch.setattr(graph_fingerprint, "graph_is_rank_dependent", lambda g: True)
+    monkeypatch.setattr(tpu_compiler, "agree_all_ranks", lambda ok: False)
+    with pytest.raises(RuntimeError, match="another rank"):
+        _compile(compile_all_ranges, monkeypatch, 0)
+
+
+def test_rank_dependent_failure_here_votes_false_and_reraises(
+    compile_all_ranges, monkeypatch
+):
+    """This rank's own compile fails: it tells the other ranks once (so they
+    fail too instead of waiting) and raises its own error, not the generic
+    one."""
+    from vllm_torchtpu.compilation import graph_fingerprint
+
+    monkeypatch.setattr(graph_fingerprint, "graph_is_rank_dependent", lambda g: True)
+    agreed = []
+    monkeypatch.setattr(
+        tpu_compiler, "agree_all_ranks", lambda ok: agreed.append(ok) or ok
+    )
+    error = RuntimeError("single-rank VMEM OOM")
+    with pytest.raises(RuntimeError) as raised:
+        _compile(compile_all_ranges, monkeypatch, 0, error=error)
+    assert raised.value is error
+    assert agreed == [False]
+
+
+def test_deferred_splits_only_the_rank_dependent_traces_off(
+    compile_all_ranges, monkeypatch
+):
+    """compile_deferred brings several traces' buckets in one call: a
+    rank-dependent trace's buckets are compiled on every rank, and the other
+    traces' buckets keep one owner per host."""
+    from vllm_torchtpu.compilation import graph_fingerprint
+
+    rank_graph = fx.symbolic_trace(torch.nn.Identity())
+    monkeypatch.setattr(
+        graph_fingerprint, "graph_is_rank_dependent", lambda g: g is rank_graph
+    )
+    agreed = []
+    monkeypatch.setattr(
+        tpu_compiler, "agree_all_ranks", lambda ok: agreed.append(ok) or ok
+    )
+    dependent = [16, 32, 64]
+    owned = []
+    for rank in range(8):
+        calls, _, _ = _compile_deferred(
+            monkeypatch, rank, graphs=(rank_graph, _GRAPH, _GRAPH)
+        )
+        accepted = calls[:9]
+        assert sorted(end for end, wait in accepted if end in dependent) == dependent
+        assert all(wait == 0.0 for end, wait in accepted if end in dependent)
+        owned += [end for end in _owned(accepted) if end not in dependent]
+    assert agreed == [True] * 8
+    assert sorted(owned) == [s for s in SIZES if s not in dependent]
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_agree_all_ranks_uses_the_tp_group_under_pipeline_parallel(
+    monkeypatch, pp_size
+):
+    """Only the last pipeline stage compiles the drafter, so a world
+    collective there would wait for ranks that never join it; the ranks of a
+    TP group compile the same graphs, so they agree among themselves."""
+    import torch.distributed as dist
+
+    reduced = []
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(
+        dist, "all_reduce", lambda flag, op, group: reduced.append(group)
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_pp_group", lambda: SimpleNamespace(world_size=pp_size)
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_world_group",
+        lambda: SimpleNamespace(world_size=8, cpu_group="world"),
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=4, cpu_group="tp"),
+    )
+
+    assert tpu_compiler.agree_all_ranks(True) is True
+    assert reduced == (["tp"] if pp_size > 1 else ["world"])
+
+
+@pytest.mark.parametrize("peer_vote", [0, 1])
+def test_agree_all_ranks_returns_the_min_over_the_ranks(monkeypatch, peer_vote):
+    """One peer's False fails every rank: a MIN all-reduce whose result (not
+    this rank's own vote) is returned."""
+    import torch.distributed as dist
+
+    ops = []
+
+    def all_reduce(flag, op, group):
+        ops.append(op)
+        flag.fill_(min(int(flag.item()), peer_vote))
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(
+        parallel_state, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_world_group",
+        lambda: SimpleNamespace(world_size=8, cpu_group="world"),
+    )
+
+    assert tpu_compiler.agree_all_ranks(True) is bool(peer_vote)
+    assert tpu_compiler.agree_all_ranks(False) is False
+    assert ops == [dist.ReduceOp.MIN, dist.ReduceOp.MIN]
