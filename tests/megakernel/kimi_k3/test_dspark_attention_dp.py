@@ -23,7 +23,13 @@ import pytest
 
 from vllm_torchtpu.megakernel.config import MegakernelEngineConfig
 from vllm_torchtpu.megakernel.kimi_k3.decode import KimiDecoder
-from vllm_torchtpu.megakernel.kimi_k3.decode_ops import Control, dp_group_rows
+from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
+    Control,
+    DecodeOps,
+    decode_batch_sizes,
+    dp_batch_sizes,
+    dp_group_rows,
+)
 from vllm_torchtpu.megakernel.kimi_k3.draft import DsparkDraft, _batched_fn
 from vllm_torchtpu.megakernel.kimi_k3.draft_mla import MlaDsparkDraft
 from vllm_torchtpu.megakernel.kimi_k3.draft_mla import _batched_fn as _mla_batched_fn
@@ -295,6 +301,48 @@ def test_attention_dp2_verify_batches_hold_the_fuller_group(
     for (first, second), compiled in picks.items():
         groups = [0] * first + [1] * second
         assert decoder._spec_batch(first + second, 4, groups) == compiled
+
+
+@pytest.mark.parametrize(
+    "dsa, compiled, picks",
+    [
+        (
+            True,
+            (2, 4, 8, 16, 32, 48, 64, 96, 128),
+            {
+                (1, 0): 2,
+                (9, 8): 32,
+                (16, 16): 32,
+                (17, 3): 48,
+                (24, 24): 48,
+                (25, 24): 64,
+            },
+        ),
+        (False, (2, 4, 8, 16, 32, 64, 96, 128), {(12, 12): 32, (24, 24): 64}),
+    ],
+)
+def test_attention_dp2_plain_steps_pad_to_the_fuller_group(dsa, compiled, picks):
+    """A plain step under attention DP2 runs the smallest compiled batch whose
+    half holds the fuller group, each group's requests on its rows of every
+    local row owner (dp_group_rows): Kimi-K3.1 also compiles B48 (24 requests a
+    group, 6 an owner); Kimi-K3 and attention DP4 keep theirs."""
+    sizes = dp_batch_sizes(decode_batch_sizes(128), 2, dsa)
+    assert sizes == compiled
+    assert dp_batch_sizes(decode_batch_sizes(128), 4, dsa) == (32, 64, 96, 128)
+    ops = types.SimpleNamespace(batch_sizes=sizes)
+    ops.batch_for = lambda rows: DecodeOps.batch_for(ops, rows)
+    decoder = types.SimpleNamespace(groups=2, ops=ops)
+    decoder._group_rows = lambda batch, group: KimiDecoder._group_rows(
+        decoder, batch, group
+    )
+    for (first, second), want in picks.items():
+        groups = [0] * first + [1] * second
+        entries = [(i + 1, True, 0, 0, None) for i in range(first + second)]
+        tables = [np.zeros(2, np.int32)] * len(groups)
+        batch, _, _, rows = KimiDecoder._place(decoder, groups, entries, tables, 2)
+        assert batch == want
+        order = dp_group_rows(batch, 2).tolist()
+        assert rows == order[:first] + order[batch // 2 : batch // 2 + second]
 
 
 def test_attention_dp2_speculates_up_to_32_requests():

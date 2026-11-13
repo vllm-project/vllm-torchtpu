@@ -121,7 +121,8 @@ class KernelConfig:
     mxfp4_block: int = 2048
     mxfp4_pair_tile: int = 512
     mxfp4_static_tile: int = 0
-    # None: 1024 at B96, 512 at power-of-two B1-B128, else unsplit (0).
+    # None: 1024 at B96, 512 at power-of-two B1-B128 and attention DP2's B48,
+    # else unsplit (0).
     mxfp4_dot_tile: int | None = None
     pooled_weights: bool = True
     shared_shards: bool | None = None  # None: at B128

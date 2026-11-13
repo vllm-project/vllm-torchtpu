@@ -72,13 +72,19 @@ def decode_batch_sizes(max_num_seqs: int) -> tuple[int, ...]:
 
 # Attention DP's compiled plain-decode batches (DP row ownership).
 DP_BATCH_SIZES = (2, 4, 8, 16, 32, 64, 96, 128)
+# Kimi-K3.1's (DSA) at attention DP2: also 48 (24 rows a group).
+DSA_DP2_BATCH_SIZES = (2, 4, 8, 16, 32, 48, 64, 96, 128)
 
 
-def dp_batch_sizes(requested: tuple[int, ...], attention_dp: int) -> tuple[int, ...]:
+def dp_batch_sizes(
+    requested: tuple[int, ...], attention_dp: int, dsa: bool = False
+) -> tuple[int, ...]:
     """Attention DP's compiled sizes for ``requested`` batches: the
-    ``DP_BATCH_SIZES`` (from B32 with DP4) from the one holding the smallest
-    requested batch to the one holding the largest; a step pads to the next."""
-    sizes = tuple(b for b in DP_BATCH_SIZES if attention_dp == 2 or b >= 32)
+    ``DP_BATCH_SIZES`` (from B32 with DP4; ``DSA_DP2_BATCH_SIZES`` for
+    Kimi-K3.1, ``dsa``, at DP2) from the one holding the smallest requested
+    batch to the one holding the largest; a step pads to the next."""
+    sizes = DSA_DP2_BATCH_SIZES if dsa and attention_dp == 2 else DP_BATCH_SIZES
+    sizes = tuple(b for b in sizes if attention_dp == 2 or b >= 32)
     first = sum(b < min(requested) for b in sizes)
     last = sum(b < max(requested) for b in sizes)
     return sizes[first : last + 1]
@@ -164,7 +170,9 @@ def decode_options(batch_size: int) -> dict:
         "attention_token_scatter": scatter,
         "moe_token_scatter_output": scatter,
         "moe_routed_reduce_scatter": batch_size
-        in (6, 8, 12, 16, 20, 24, 28, 32, 64, 96, 128),
+        in (6, 8, 12, 16, 20, 24, 28, 32, 64, 96, 128)
+        or dp > 1
+        and batch_size == 48,
         "sequence_parallel_pre_attention": scatter,
     }
 
@@ -232,7 +240,9 @@ class DecodeOps:
         self.mesh, self.rank = kernel_mesh(AXIS, TP_SIZE)
         self.attention_dp = kernel_config.active().attention_dp
         if self.attention_dp > 1:
-            batch_sizes = dp_batch_sizes(batch_sizes, self.attention_dp)
+            batch_sizes = dp_batch_sizes(
+                batch_sizes, self.attention_dp, dsa is not None
+            )
         self.batch_sizes = tuple(sorted(batch_sizes))
         self.num_slots = num_slots
         self.weights: dict[str, torch.Tensor] = {}
@@ -634,7 +644,7 @@ class DecodeOps:
     @staticmethod
     def _compiler_options(rows: int) -> dict[str, str]:
         config = kernel_config.active()
-        dp_rows = rows in (2, 4) and config.attention_dp > 1
+        dp_rows = rows in (2, 4, 48) and config.attention_dp > 1
         effort = decode_effort_options()
         if (rows in (8, 16, 32, 64, 96, 128) or dp_rows) and config.decode_no_hlo_calls:
             return {"xla_tpu_enable_deduplicated_calls": "DISABLED", **effort}
@@ -688,7 +698,7 @@ class DecodeOps:
     @staticmethod
     def _run(op: Any, rows: int, *args: Any) -> Any:
         """``op(*args)`` for a ``rows``-row step: at 8, 16, 32, 64, 96 and 128 rows
-        (and attention DP's 2 and 4) with XLA's deduplicated calls off
+        (and attention DP's 2, 4 and 48) with XLA's deduplicated calls off
         (``KernelConfig.decode_no_hlo_calls``)."""
         options = DecodeOps._compiler_options(rows)
         if options:
@@ -1149,7 +1159,9 @@ class DecodeOps:
             new_recurrent,
             targets,
             source_rows=sources,
-            null_period=conv.shape[0] // dp if kernel_config.active().kda_skip_null_commits else None,
+            null_period=conv.shape[0] // dp
+            if kernel_config.active().kda_skip_null_commits
+            else None,
             **({"pieces": 23} if one_sequence else {}),
         )
         return decisions, conv, recurrent

@@ -583,7 +583,7 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     dp = decode_options.get("attention_dp", 1)
     if index_cache is not None and (batch_size % dp or (
             batch_size // dp not in dsa_decode.BATCH_CLASSES
-            and not (dp == 2 and batch_size // dp == dsa_decode.ATTENTION_DP2_ROWS))):
+            and not (dp == 2 and batch_size // dp in dsa_decode.ATTENTION_DP2_ROWS))):
         raise NotImplementedError(f"K3.1 index keys: {dsa_decode.BATCH_CLASSES} rows a DP group")
     group_rows = None
     state_index = slots
@@ -606,7 +606,7 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     # DP4 at B32..B128). DP indices already include each held head shard's
     # bank offset.
     in_place = ((state_row is not None or batch_size > 4) and dp == 1
-                or dp == 2 and batch_size in (2, 4, 8, 16, 32, 64, 96, 128)
+                or dp == 2 and batch_size in (2, 4, 8, 16, 32, 48, 64, 96, 128)
                 or dp == 4 and batch_size in (32, 64, 96, 128))
     if in_place:
         conv, recurrent = conv_slots, recurrent_slots

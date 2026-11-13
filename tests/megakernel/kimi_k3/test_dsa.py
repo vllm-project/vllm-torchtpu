@@ -2287,11 +2287,13 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
     """Plain decode at attention DP2 takes DCP32's forms where they pay: the
     expert order once per layer in scalar words and paired one-hot staging at
     B32-B128; gate/up products per 128 lanes at B32-B128; output rows by gather
-    and the index fields ahead of the kv-down dot at B32 and B64; the router's
+    and the index fields ahead of the kv-down dot at B32-B64; the router's
     score swap over the latent gather at B32 and B128; the shared expert's
-    reduction during the routed experts, padding rows skipping attention and
-    the pre-attention row gather through the chip's other rank at B64-B128.
-    In a subprocess (the kernel config is process-wide)."""
+    reduction during the routed experts and padding rows skipping attention at
+    B48-B128; the pre-attention row gather through the chip's other rank at
+    B64-B128 (B48's six rows an owner are not whole halves of its wire). B48
+    takes the forms of B64. In a subprocess (the kernel config is
+    process-wide)."""
     import ast
     import os
     import subprocess
@@ -2302,7 +2304,7 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join(path)}
     code = (
         "from tests.megakernel.kimi_k3.test_dsa import _dp2_plain_forms; "
-        "print(repr(_dp2_plain_forms((32, 64, 96, 128))))"
+        "print(repr(_dp2_plain_forms((32, 48, 64, 96, 128))))"
     )
     done = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True
@@ -2317,6 +2319,14 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
             "expert_pieces",
             "output_gather",
             "overlap_router_latent",
+        ),
+        48: (
+            *every,
+            "early_fields",
+            "expert_pieces",
+            "live_rows",
+            "output_gather",
+            "overlap_shared_reduction",
         ),
         64: (
             *every,

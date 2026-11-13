@@ -89,7 +89,11 @@ def _scoped(name):
 
 # Largest supported decode batch; SCATTER_BATCHES lists the token-scatter batches.
 MAX_BATCH = 128
-SCATTER_BATCHES = (8, 12, 16, 20, 24, 28, 32, 64, 96, 128)
+# Kimi-K3.1's attention DP2 plain decode also compiles B48
+# (decode_ops.DSA_DP2_BATCH_SIZES), with the forms of B64 where its rows
+# allow them.
+DP2_PLAIN_BATCHES = (48,) if _config().attention_dp == 2 else ()
+SCATTER_BATCHES = tuple(sorted({8, 12, 16, 20, 24, 28, 32, 64, 96, 128, *DP2_PLAIN_BATCHES}))
 
 
 def _bf16_rows_view(ref, rows, width):
@@ -1024,18 +1028,18 @@ def _run_routed_expert_stream(
     dot_tile = (
         MXFP4_DOT_TILE if MXFP4_DOT_TILE is not None
         else 1024 if batch_size == 96
-        else 512 if batch_size in (1, 2, 4, 8, 16, 32, 64, 128) else 0
+        else 512 if batch_size in (1, 2, 4, 8, 16, 32, 64, 128, *DP2_PLAIN_BATCHES) else 0
     )
     # Aligned block staging avoids a separate source-slice branch for every
     # batch row. On by default at B16-B128; KernelConfig.singleton_block
     # and stage_blocks override it.
     singleton_block = (
         SINGLETON_BLOCK if SINGLETON_BLOCK is not None
-        else batch_size in (16, 32, 64, 96, 128)
+        else batch_size in (16, 32, 64, 96, 128, *DP2_PLAIN_BATCHES)
     )
     stage_blocks = (
         STAGE_BLOCKS if STAGE_BLOCKS is not None
-        else batch_size in (16, 32, 64, 96, 128)
+        else batch_size in (16, 32, 64, 96, 128, *DP2_PLAIN_BATCHES)
     )
     def expert_dot(source, packed, scales, accumulator, contraction_size, output_size, **options):
         if batch_size > 1 and contraction_size == expert_input_size:
@@ -1284,7 +1288,8 @@ def _run_routed_expert_stream(
 
     # B16's row plan is opt-in (``plan_sixteen_rows``): Kimi-K3's B16 program
     # takes more instruction-overlay waits with it.
-    reuse_row_plan = stage_blocks and (batch_size in (32, 64, 96, 128) or batch_size == 16 and plan_sixteen_rows)
+    reuse_row_plan = stage_blocks and (batch_size in (32, 64, 96, 128, *DP2_PLAIN_BATCHES)
+                                       or batch_size == 16 and plan_sixteen_rows)
     # 128 rows with the gathered output update: a compact group updates only the 8-row output tiles that hold its
     # rows (add_live_tiles).
     live_tiles = reuse_row_plan and batch_size == 128 and compact_capacity == 8 and output_gather
@@ -1527,7 +1532,7 @@ def _run_routed_expert_stream(
         compact_overflow and down_accumulator.shape[0] < batch_size
     )
     share_compact_finish = (
-        SHARED_EXPERT_FINISHERS and batch_size in (16, 32, 64, 96, 128) and compact_capacity == 8
+        SHARED_EXPERT_FINISHERS and batch_size in (16, 32, 64, 96, 128, *DP2_PLAIN_BATCHES) and compact_capacity == 8
         and (not compact_only or compact_overflow)
     )
     share_full_finish = share_compact_finish and not compact_only
@@ -1759,7 +1764,7 @@ def _run_routed_expert_stream(
         # Other batch/routing combinations use the selector loop.
         carry_routes = (
             (batch_size in (2, 4) and not group_pending_routes)
-            or (batch_size in (8, 16, 32, 64, 96, 128) and group_pending_routes)
+            or (batch_size in (8, 16, 32, 64, 96, 128, *DP2_PLAIN_BATCHES) and group_pending_routes)
         )
         def pack(choice):
             return tuple(value.astype(jnp.int32) for value in choice)
@@ -2297,8 +2302,14 @@ def communication_scratch(batch_size: int = 1, attention_dp: int = 1) -> tuple[A
     wide_reduction_rows = max(wide_reduction_rows, 4 * batch_size)
     host_reduction_rows = max(host_reduction_rows, 4 * batch_size)
     if attention_dp > 1:
-        # The DP MoE-input gather's 4 * DP row wires use lanes 4..7.
+        # The DP MoE-input gather's 4 * DP row wires use lanes 4..7, each lane
+        # whole wire slots of a rank's rows (_gather_dp_moe_rows; none at DP2's
+        # B2 and B4, whose one row owner holds every row).
         wide_reduction_rows = max(wide_reduction_rows, 7 * batch_size)
+        stride = -(-(batch_size // (4 * attention_dp) * 7168 // 128) // 16) * 16
+        if stride:
+            unit = math.lcm(8, stride // math.gcd(stride, 16))
+            wide_reduction_rows = -(-wide_reduction_rows // unit) * unit
     # The eight-lane routed reduce-scatter pads the batch to whole tokens per lane.
     padded_tokens = 8 * -(-batch_size // 8) if batch_size in (6, *SCATTER_BATCHES) else batch_size
     expert_reduction_rows = max(32, 14 * padded_tokens)
@@ -3872,7 +3883,7 @@ def _dp_dcp_weight_streams(dp: int, group_rows: int) -> dict[str, tuple[int, int
     elif group_rows <= 8:
         depths = (13, 12)
     else:
-        depths = {16: (10, 9), 32: (7, 7)}.get(group_rows, (4, 4))
+        depths = {16: (10, 9), 24: (7, 7), 32: (7, 7)}.get(group_rows, (4, 4))
     streams = {"k_projection": (13 * dp, depths[0]), "m_qa": (12, depths[1]), "m_kb": (dp, dp)}
     if dp == 2 and group_rows == 1:
         streams.update(m_qb=(dp, dp), m_gate=(dp, dp))
@@ -6961,7 +6972,7 @@ B16_COMPACT_EXPERTS = _config().b16_compact_experts
 def _compact_rows(batch_size):
     if batch_size == 16 and B16_COMPACT_EXPERTS and not COMPACT_ONLY:
         return 8
-    return COMPACT_ROWS if batch_size >= 32 else 0
+    return COMPACT_ROWS if batch_size >= 32 or batch_size in DP2_PLAIN_BATCHES else 0
 
 
 COMPACT_ONLY = _config().compact_only
@@ -7004,7 +7015,7 @@ def _shared_shards(batch_size):
 def _use_compact_overflow(batch_size, *, group_pending_routes):
     return (
         COMPACT_OVERFLOW and not COMPACT_ONLY and SHARED_EXPERT_FINISHERS
-        and (batch_size in (32, 64, 96, 128) or (batch_size == 16 and B16_COMPACT_EXPERTS))
+        and (batch_size in (32, 64, 96, 128, *DP2_PLAIN_BATCHES) or (batch_size == 16 and B16_COMPACT_EXPERTS))
         and COMPACT_ROWS == 8
         and group_pending_routes
     )
@@ -7597,7 +7608,7 @@ def stack(
     if attention_dp not in (1, 2, 4):
         raise ValueError("Attention DP supports dp=1, dp=2 or dp=4")
     if attention_dp > 1 and not (
-        batch_size in (2, 4, 8, 16, 32, 64, 96, 128)
+        batch_size in (2, 4, 8, 16, 32, 64, 96, 128, *DP2_PLAIN_BATCHES)
         and batch_size % (sp_owners * attention_dp) == 0
         and sequence_parallel_pre_attention
         and (batch_size // attention_dp) % sequence_rows == 0
@@ -7611,7 +7622,7 @@ def stack(
         )
     if attention_dp > 1 and (
         batch_size not in (32, 64, 96, 128)
-        and not (attention_dp == 2 and batch_size in (2, 4, 8, 16))
+        and not (attention_dp == 2 and batch_size in (2, 4, 8, 16, *DP2_PLAIN_BATCHES))
     ):
         raise ValueError("Attention DP supports DP2 at B2..B128 or DP4 at B32..B128")
     # The new-row hand-out's padded head count (cache_handoff_head_count)
@@ -7696,7 +7707,7 @@ def stack(
     slot_reads = state_slots is not None
     if slot_reads and not (
             attention_dp == 1 and (select_state_row or not persist_kda_state)
-            or attention_dp == 2 and batch_size in (2, 4, 8, 16, 32, 64, 96, 128)
+            or attention_dp == 2 and batch_size in (2, 4, 8, 16, 32, 64, 96, 128, *DP2_PLAIN_BATCHES)
             or attention_dp == 4 and batch_size in (32, 64, 96, 128)):
         raise ValueError(
             "state_slots needs DP1 with state_row or batch > 4, DP2 at B2..B128 or DP4 at B32..B128")
@@ -7832,7 +7843,11 @@ def stack(
     plain32 = bool(index_keys) and (batch_size, sequence_rows) == (32, 1) and attention_dp == 1
     plain16 = bool(index_keys) and (batch_size, sequence_rows) == (16, 1) and attention_dp == 1
     # Kimi-K3.1's plain decode under attention DP2 at 32 to 128 rows.
-    plain_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows == 1 and batch_size in (32, 64, 96, 128)
+    plain_dp2 = (bool(index_keys) and attention_dp == 2 and sequence_rows == 1
+                 and batch_size in (32, 64, 96, 128, *DP2_PLAIN_BATCHES))
+    # The compile size (requests) whose KernelConfig forms by compile size a call takes: plain B48 those of B64, the
+    # program it replaces.
+    compile_size = 64 if plain_dp2 and batch_size == 48 else batch_size // sequence_rows
     # Kimi-K3.1's DSpark verifies under attention DP2: 3 drafts (2 to 32 requests), 7 drafts (2 to 8).
     verify4_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows == 4
     verify8_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows == 8
@@ -8422,6 +8437,14 @@ def stack(
                 # Preserve the 16-row normalization geometry. Unowned rows
                 # are not communicated or consumed by any later computation.
                 normalize(sp8_rows_vmem, scale)
+                return
+            if batch_size == 48:
+                # B64's native 16-row operand, padded in registers (owned_rows_vmem holds 12 rows).
+                rows = jnp.concatenate(
+                    (dp_owned_vmem[...], jnp.zeros((16 - group_rows_per_pair, hidden_size), jnp.bfloat16)))
+                value = rows.astype(jnp.float32)
+                normalized = value * jax.lax.rsqrt(jnp.mean(value * value, axis=1, keepdims=True) + eps) * scale[...]
+                dp_owned_vmem[...] = normalized.astype(jnp.bfloat16)[:group_rows_per_pair]
                 return
             if batch_size != 64:
                 normalize(dp_owned_vmem, scale)
@@ -9817,7 +9840,8 @@ def stack(
                             epsilon=eps,
                             sequence_rows=sequence_rows,
                             index=mla_options["index"],
-                            early_fields=(plain_dp2 and batch_size in (32, 64) or verify4_dp2 and batch_size in (16, 32)
+                            early_fields=(plain_dp2 and batch_size in (32, 48, 64)
+                                          or verify4_dp2 and batch_size in (16, 32)
                                           or verify8_dp2 and batch_size == 16),
                             live_ref=live_ref if plain_dp2 and batch_size > 32 or verify4_dp2 and batch_size >= 64 else None,
                         )
@@ -9902,7 +9926,7 @@ def stack(
                 elif attention_kind == "mla":
                     run_latent_attention()
                     start_latent_down_early()
-                elif index_keys and batch_size // sequence_rows in _config().kda_branch_first_batches:
+                elif index_keys and compile_size in _config().kda_branch_first_batches:
                     # The delta-attention branch as the cond's first region: its own predicate, since a negated
                     # one canonicalizes back to the original order.
                     jax.lax.cond((layer_index % 4 != 3) & (layer_index != 92), run_delta_attention, run_latent_attention)
@@ -10197,11 +10221,12 @@ def stack(
                     expert_pieces=verify_shape in ((1, 8), (2, 4), (4, 4), (8, 4), (16, 4)) or plain32
                     or plain_dp2 or verify4_dp2 or verify8_dp2 or small_plain_dp2 and batch_size >= 4,
                     expert_pieces_short_rows=small_plain_dp2 and batch_size == 4,
-                    output_gather=verify_shape in ((4, 4), (8, 4), (16, 4)) or plain32 or plain_dp2 and batch_size in (32, 64)
+                    output_gather=verify_shape in ((4, 4), (8, 4), (16, 4)) or plain32
+                    or plain_dp2 and batch_size in (32, 48, 64)
                     or verify4_dp2 and batch_size >= 16 or verify8_dp2 or small_plain_dp2 and batch_size == 16,
                     paired_staging=plain_dp2,
                     sixteen_row_passes=attention_dp == 2
-                    and (batch_size // sequence_rows, sequence_rows) in _config().expert_sixteen_row_pass_shapes,
+                    and (compile_size, sequence_rows) in _config().expert_sixteen_row_pass_shapes,
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
                     latent_input_started=norm_semaphores.at[4] if one_sequence else None,
@@ -10210,7 +10235,7 @@ def stack(
                                            or plain_dp2 and batch_size == 32
                                            or verify4_dp2 and batch_size <= 32 or verify8_dp2 and batch_size <= 32
                                            or small_plain_dp2),
-                    overlap_shared_reduction=((attention_dp == 2 and batch_size in (64, 128) and sequence_rows == 1)
+                    overlap_shared_reduction=((attention_dp == 2 and batch_size in (48, 64, 128) and sequence_rows == 1)
                                               or verify_shape == (16, 4) or plain_dp2 and batch_size == 96),
                     token_scatter_output=moe_token_scatter_output,
                     routed_reduce_scatter=moe_routed_reduce_scatter,
@@ -10460,7 +10485,6 @@ def stack(
 
         if include_layer_zero:
             layer(jnp.int32(0), dense_layer=True)
-        compile_size = batch_size // sequence_rows
         kda_copies = (compile_size in _config().layer_kda_copies_batches if attention_dp > 1
                       else compile_size in _config().layer_copies_dcp32_batches or verify_shape == (16, 4) or plain32
                       or plain16)
