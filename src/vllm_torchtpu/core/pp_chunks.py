@@ -147,6 +147,9 @@ class StepCostModel:
     granularity: int
     # (pairs, bq, bkv) the attention kernel schedules per step, or None.
     schedule: tuple[int, int, int] | None = None
+    # (page, limit) of the stage windows: each sequence takes whole pages of
+    # rows and a step stays within ``limit`` rows, or None.
+    rows: tuple[int, int] | None = None
 
     @classmethod
     def fit(
@@ -280,4 +283,7 @@ class StepCostModel:
         if self.schedule is not None:
             pairs, bq, bkv = self.schedule
             text += f", at most {pairs} attention pairs ({bq}x{bkv}) per step"
+        if self.rows is not None:
+            page, limit = self.rows
+            text += f", at most {limit} window rows per step in {page}-token pages"
         return text

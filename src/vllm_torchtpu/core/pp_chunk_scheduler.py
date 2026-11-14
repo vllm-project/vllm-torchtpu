@@ -31,6 +31,7 @@ arrives after the engine core has built its executor and scheduler; until
 then chunks are cut by token count alone.
 """
 
+import dataclasses
 import math
 from typing import Any, cast
 
@@ -72,6 +73,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._step_squares = 0.0
         self._step_prefill_tokens = 0
         self._step_schedule = 0
+        self._step_rows = 0
         self._seeded: set[str] = set()
         self._clips = 0
         self._waits = 0
@@ -81,6 +83,18 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._cost = model
         self._pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
         logger.info("Pipeline chunk scheduler: %s", model.describe())
+
+    def _add_rows(self, tokens: int) -> None:
+        if self._cost is not None and self._cost.rows is not None:
+            page = self._cost.rows[0]
+            self._step_rows += -(-tokens // page) * page
+
+    def _row_room(self) -> int | None:
+        """Tokens a sequence added to the step can take without pushing the
+        step's rows past the window limit (a page multiple), or None."""
+        if self._cost is None or self._cost.rows is None:
+            return None
+        return max(self._cost.rows[1] - self._step_rows, 0)
 
     def _account(self, tokens: int, prefix: int) -> None:
         self._step_tokens += tokens
@@ -93,6 +107,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._step_squares = 0.0
         self._step_prefill_tokens = 0
         self._step_schedule = 0
+        self._step_rows = 0
         self._seeded = set()
         self._step_limit = self._pending_step_limit()
         # Every running request past its prefill with a token left to
@@ -103,6 +118,7 @@ class TpuPipelineChunkScheduler(Scheduler):
             computed = request.num_computed_tokens
             if computed >= _prefill_end(request) and request.num_tokens > computed:
                 self._account(1, computed)
+                self._add_rows(1)
                 self._seeded.add(request.request_id)
         return super().schedule(throttle_prefills)
 
@@ -175,7 +191,13 @@ class TpuPipelineChunkScheduler(Scheduler):
         )
         if start >= _prefill_end(request):
             if request.request_id not in self._seeded:
+                room = self._row_room()
+                if room is not None and num_new_tokens > room:
+                    # A step at its row limit has no window for one more page.
+                    self._waits += 1
+                    num_new_tokens = room
                 self._account(num_new_tokens, start)
+                self._add_rows(num_new_tokens)
             return num_new_tokens
         if self._cost is not None and num_new_tokens > 0:
             cap = self._cost.chunk(
@@ -204,6 +226,13 @@ class TpuPipelineChunkScheduler(Scheduler):
                     self._step_tokens,
                 )
             num_new_tokens = cap
+        room = self._row_room()
+        if room is not None and num_new_tokens > room:
+            if room == 0:
+                self._waits += 1
+            else:
+                self._clips += 1
+            num_new_tokens = room
         if self._mamba_split and num_new_tokens > 0:
             num_new_tokens = super()._mamba_block_aligned_split(
                 request,
@@ -212,6 +241,7 @@ class TpuPipelineChunkScheduler(Scheduler):
                 num_external_computed_tokens,
             )
         self._account(num_new_tokens, start)
+        self._add_rows(num_new_tokens)
         self._step_prefill_tokens += num_new_tokens
         if self._cost is not None:
             self._step_schedule += self._cost.pairs(num_new_tokens, start)
@@ -236,6 +266,10 @@ def profile_and_install_cost_model(scheduler: Any, executor: Any) -> None:
         # Each worker reports its kernel schedule as (pairs, bq, bkv).
         cast(tuple[int, int, int], min(schedules)) if schedules else None,
     )
+    layouts = [tuple(report["rows"]) for report in reports if report.get("rows")]
+    if layouts:
+        rows = (max(page for page, _ in layouts), min(limit for _, limit in layouts))
+        model = dataclasses.replace(model, rows=rows)
     scheduler.install_cost_model(model)
 
 

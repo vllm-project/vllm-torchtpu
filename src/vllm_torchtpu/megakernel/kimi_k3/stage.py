@@ -80,6 +80,8 @@ from vllm_torchtpu.megakernel.kimi_k3.prefill import (
     Piece,
     _copy_order,
     _device_i32,
+    arena_groups,
+    group_descriptor,
     pack_windows,
 )
 from vllm_torchtpu.megakernel.kimi_k3.program import VOCAB, kernel_modules
@@ -183,6 +185,7 @@ class StagePrefillProgram:
         self._ops: dict[int, dict[str, Any]] = {}
         self._groups: dict[int, torch.Tensor] = {}
         self._index_slots: dict[int, torch.Tensor] = {}
+        self._one: torch.Tensor | None = None
 
     def load_weights(self, presharded) -> None:
         presharded = Path(presharded)
@@ -285,7 +288,17 @@ class StagePrefillProgram:
         def group_body(builder):
             def run(prefix, blocks, rec, hist, rec_at, hist_at, *args):
                 mla_state, args = args[:mla_states], args[mla_states:]
-                length, group, segments, pool, ids, local, *args = args
+                (
+                    length,
+                    group,
+                    segments,
+                    pool,
+                    ids,
+                    local,
+                    arena_desc,
+                    arena_count,
+                    *args,
+                ) = args
                 index, args = tuple(args[:index_operands]), args[index_operands:]
                 w, _ = self._unflat(args, *self.group_weights)
                 prefix, blocks, kda_state, mla_state, routes, *tap = builder(
@@ -302,6 +315,7 @@ class StagePrefillProgram:
                     segments,
                     arena(pool, ids, local),
                     index,
+                    (arena_desc, arena_count),
                 )
                 return (prefix, blocks, *kda_state, *mla_state, routes, *tap)
 
@@ -314,6 +328,7 @@ class StagePrefillProgram:
             state_specs
             + (replicated,) * 3
             + (sharded,) * 3
+            + (replicated,) * 2
             + index_specs
             + (sharded,) * self._count(*self.group_weights)
         )
@@ -370,7 +385,9 @@ class StagePrefillProgram:
 
             def run_final(prefix, blocks, *args):
                 mla_state, args = args[:mla_states], args[mla_states:]
-                length, segments, pool, ids, local, *args = args
+                length, segments, pool, ids, local, arena_desc, arena_count, *args = (
+                    args
+                )
                 index, args = tuple(args[:index_operands]), args[index_operands:]
                 w, _ = self._unflat(args, *self.final_weights)
                 logits, mla_state, routes = final(
@@ -385,6 +402,7 @@ class StagePrefillProgram:
                     arena(pool, ids, local),
                     w["io"],
                     index,
+                    (arena_desc, arena_count),
                 )
                 return logits, *mla_state, routes
 
@@ -395,6 +413,7 @@ class StagePrefillProgram:
                 (sharded,) * (2 + mla_states)
                 + (replicated,) * 2
                 + (sharded,) * 3
+                + (replicated,) * 2
                 + index_specs
                 + (sharded,) * self._count(*self.final_weights),
                 (replicated,) + (sharded,) * (mla_states + 1),
@@ -402,6 +421,22 @@ class StagePrefillProgram:
             )
         self._ops[window] = ops
         return ops
+
+    def _one_arena(self, window: int, segments, ids, local):
+        """The arena-group operands of a window whose one arena holds every
+        cached prefix: group 0 is the window's own, the others unused."""
+        count = self.window_slots(window)
+
+        def groups(x):
+            rest = torch.zeros(
+                (x.shape[0], count - 1, x.shape[1]), dtype=x.dtype, device=x.device
+            )
+            return torch.cat([x[:, None], rest], dim=1)
+
+        if self._one is None:
+            self._one = torch.ones(1, dtype=torch.int32).to("tpu")
+        desc = segments[: 5 * count][None].expand(count, -1).contiguous()
+        return groups(ids), groups(local), desc, self._one
 
     def _slot(self, slot: int) -> torch.Tensor:
         if slot not in self._index_slots:
@@ -461,6 +496,8 @@ class StagePrefillProgram:
         states=None,
         index=None,
         index_slots=None,
+        arena_desc=None,
+        arena_count=None,
     ):
         """One packed window through the stage: ``tokens`` (the first
         stage: this core's token ids in SP order, ``[1, W/8]``) or the
@@ -473,8 +510,16 @@ class StagePrefillProgram:
         :meth:`zero_states`, ``logits`` from the last stage only, ``routes``
         the busiest chip's route count per op (fused MoE: above
         ``prefill_stage.MOE_CAPACITY``, routes were dropped), ``taps`` the
-        DSpark aux streams this stage computes, by layer (with ``taps``)."""
+        DSpark aux streams this stage computes, by layer (with ``taps``).
+        ``arena_desc``/``arena_count``: the window's arena groups (``[count,
+        5 * count]`` descriptors, the number in use), ``ids``/``local`` then
+        each group's (``[1, count, ...]``); None: one arena holds the
+        window's cached prefixes."""
         ops = self.build(window, page_tokens)
+        if arena_desc is None:
+            ids, local, arena_desc, arena_count = self._one_arena(
+                window, segments, ids, local
+            )
         if (self.dsa is None) != (index is None) or (index is None) != (
             index_slots is None
         ):
@@ -505,6 +550,8 @@ class StagePrefillProgram:
                 pools[mla],
                 ids,
                 local,
+                arena_desc,
+                arena_count,
                 *(indexed[mla] if indexed else ()),
                 *self._flat(*self.group_weights),
             )
@@ -525,6 +572,8 @@ class StagePrefillProgram:
                 pools[-1],
                 ids,
                 local,
+                arena_desc,
+                arena_count,
                 *(indexed[-1] if indexed else ()),
                 *self._flat(*self.final_weights),
             )
@@ -596,7 +645,9 @@ class KimiPrefillStage:
         self.page_tokens = config.block_size  # one core's chunk
         self.decode_page = self.page_tokens // STAGE_SPLIT
         self.slots = min(config.max_num_seqs, SLOTS)
-        needed = config.max_num_batched_tokens + self.slots * (self.decode_page - 1)
+        needed = config.max_num_batched_tokens
+        if not config.step_rows_bounded:
+            needed += self.slots * (self.decode_page - 1)
         if needed > STAGE_WINDOWS[-1]:
             raise NotImplementedError(
                 f"K3 prefill stage: a step of {config.max_num_batched_tokens} tokens "
@@ -636,6 +687,14 @@ class KimiPrefillStage:
             synthetic_indexer=config.synthetic_indexer,
         )
         self.last = bool(self.program.plan["final"])
+        from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+
+        # The "rows" sparse attention runs a window's cached prefixes in arena
+        # groups (prefill_stage.make_mla_layer_stage), so a step never splits.
+        self.arena_groups = (
+            config.dsa is not None
+            and kernel_config.active().mla_sparse_prefill == "rows"
+        )
         # The first stage's taps ride the hand-offs to the last stage: each
         # entry's layer.
         stage_plan = self.program._stage_kernels.stage_plan
@@ -698,6 +757,10 @@ class KimiPrefillStage:
 
     def rows(self, step_input: StepInput) -> int:
         return sum(window for window, _ in self._plan(step_input.requests)) // CORES
+
+    def row_layout(self) -> tuple[int, int]:
+        budget = self.config.max_num_batched_tokens
+        return self.decode_page, max(w for w in self.windows if w <= budget)
 
     def time_steps(self, points: Sequence[tuple[int, int]]) -> list[float]:
         """Each point's step time on this stage: the median of three null
@@ -837,10 +900,12 @@ class KimiPrefillStage:
 
     # ------------------------------------------------------------ steps
     def _plan(self, rows: Sequence[RequestInput]):
-        """The step's windows, ``[(size, [(piece, offset)])]``: several when
-        the sequences' cached prefixes overflow one window's arena. They run
-        one after another and hand on their rows end to end, at most the
-        largest window's (one sequence per window if packing exceeds it)."""
+        """The step's windows, ``[(size, [(piece, offset)])]``: one, whose
+        cached prefixes run in arena groups, or without them (not the "rows"
+        sparse attention) several when the sequences' cached prefixes
+        overflow one window's arena. They run one after another and hand on
+        their rows end to end, at most the largest window's (one sequence
+        per window if packing exceeds it)."""
         pieces = [
             Piece(i, row.computed, row.end, None, self.decode_page)
             for i, row in enumerate(rows)
@@ -849,7 +914,8 @@ class KimiPrefillStage:
         if not pieces:
             return []
         largest = self.windows[-1]
-        packed = pack_windows(pieces, self.windows, self.slots, self.capacity)
+        capacity = len(pieces) * self.capacity if self.arena_groups else self.capacity
+        packed = pack_windows(pieces, self.windows, self.slots, capacity)
         if sum(window for window, _ in packed) > largest:
             packed = pack_windows(pieces, self.windows, 1, self.capacity)
         if sum(window for window, _ in packed) > largest:
@@ -935,7 +1001,20 @@ class KimiPrefillStage:
             + [0] * unused
         )
         finals += [np.zeros(len(self._kda_groups), np.int32)] * unused
-        ids, local, table = self._cp_operands(rows, window, members, count)
+        groups = (
+            arena_groups(
+                [piece.start for piece, _ in members], self.capacity, self.decode_page
+            )
+            if self.arena_groups
+            else [list(range(len(members)))]
+        )
+        if len(groups) == 1:
+            ids, local, table = self._cp_operands(rows, window, members, count)
+            arena = {}
+        else:
+            ids, local, table, arena = self._group_operands(
+                rows, window, members, count, groups
+            )
         initial = self.program.zero_states(window)
         if any(state.state is not None for state in states):
             initial[0], initial[1] = self._stack_states(states, count)
@@ -964,6 +1043,7 @@ class KimiPrefillStage:
             index_slots=None
             if self._index is None
             else [self._index_slot[layer] for layer in sorted(self._index_slot)],
+            **arena,
             **inputs,
         )
         recurrent, conv, _, _, latents, *keys = out
@@ -1137,11 +1217,41 @@ class KimiPrefillStage:
         ids), each sequence's base and token count in them (``[1, 2 *
         count]``), and the decode page each window page writes (``[1, W /
         decode page]``; the null block for pages of other cores)."""
+        ids, local, table = self._cp_lists(rows, window, members, count)
+        return _device_i32([ids]), _device_i32([local]), _device_i32([table])
+
+    def _group_operands(self, rows, window: int, members, count: int, groups):
+        """:meth:`_cp_operands` of a window whose cached prefixes run in
+        arena ``groups`` (lists of member indices): each group's prefix
+        pages and bases (``[1, count, ...]``, the others' prefixes left out),
+        the write table, and the program's ``arena_desc``/``arena_count``."""
+        ids, local, descs = [], [], []
+        for group in groups:
+            mine, bases, table = self._cp_lists(
+                rows, window, members, count, set(group)
+            )
+            ids.append(mine)
+            local.append(bases)
+            descs.append(group_descriptor(window, count, members, group))
+        unused = count - len(groups)
+        ids += [[0] * len(ids[0])] * unused
+        local += [[0] * len(local[0])] * unused
+        descs += [descs[0]] * unused
+        arena = dict(
+            arena_desc=_device_i32(descs), arena_count=_device_i32([len(groups)])
+        )
+        return _device_i32([ids]), _device_i32([local]), _device_i32([table]), arena
+
+    def _cp_lists(self, rows, window: int, members, count: int, include=None):
+        """:meth:`_cp_operands` as lists; with ``include`` (member indices),
+        only those members' prefix pages."""
         split, own, bases, counts, cursor = STAGE_SPLIT, [], [], [], 0
         table = [0] * (window // self.decode_page)
-        for piece, offset in members:
+        for index, (piece, offset) in enumerate(members):
             row = rows[piece.row].block_tables[self._mla_group]
             prefix_pages = piece.start // self.decode_page
+            if include is not None and index not in include:
+                prefix_pages = 0
             owned = [
                 split * int(row[k // CORES]) + i
                 for k in range(self.core, -(-prefix_pages // split), CORES)
@@ -1166,7 +1276,7 @@ class KimiPrefillStage:
         unused = count - len(members)
         ids = [len(own)] + own + [0] * (self.cp_pages - len(own))
         local = bases + [cursor] * unused + counts + [0] * unused
-        return _device_i32([ids]), _device_i32([local]), _device_i32([table])
+        return ids, local, table
 
     def _write(
         self,

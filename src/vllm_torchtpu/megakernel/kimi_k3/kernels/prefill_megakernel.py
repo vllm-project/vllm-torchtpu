@@ -1306,6 +1306,9 @@ def _all_gather_kernel(
     local_first = tile * payload.shape[0]
     stripe = window_stripe(x.shape[0])
 
+    def part(rows, cols):  # a packed latent ([rows, 2, 1792]) moves both halves with each column range
+        return (rows, slice(None), cols) if len(x.shape) == 3 else (rows, cols)
+
     def owner(pos, family):
         return tables[family, 1, pos % n]
 
@@ -1320,8 +1323,8 @@ def _all_gather_kernel(
         for s, (begin, size, col, width) in enumerate(regions):
             rows, cols = pl.ds(begin, size), pl.ds(col, width)
             pltpu.make_async_copy(
-                x.at[pl.ds(local_first + begin, size), cols],
-                payload.at[rows, cols],
+                x.at[part(pl.ds(local_first + begin, size), cols)],
+                payload.at[part(rows, cols)],
                 load_sems.at[s],
             ).start()
 
@@ -1335,8 +1338,8 @@ def _all_gather_kernel(
 
         def remote(index):
             return pltpu.make_async_remote_copy(
-                payload.at[rows, cols],
-                received.at[index % buffers, rows, cols],
+                payload.at[part(rows, cols)],
+                received.at[(index % buffers, *part(rows, cols))],
                 send_sems.at[s],
                 recv_sems.at[index % buffers, s],
                 device_id=target,
@@ -1348,11 +1351,8 @@ def _all_gather_kernel(
             dest = tables[family, 2, owner_mesh]
             if not striped:
                 return [pltpu.make_async_copy(
-                    payload.at[pl.ds(begin, size), cols],
-                    out.at[
-                        pl.ds(dest * x.shape[0] + tile * payload.shape[0] + begin, size),
-                        cols,
-                    ],
+                    payload.at[part(pl.ds(begin, size), cols)],
+                    out.at[part(pl.ds(dest * x.shape[0] + tile * payload.shape[0] + begin, size), cols)],
                     store_sems.at[s],
                 )]
             return [
@@ -1367,8 +1367,8 @@ def _all_gather_kernel(
         @pl.when(step == 0)
         def seed():
             pltpu.make_async_copy(
-                x.at[pl.ds(local_first + begin, size), cols],
-                payload.at[rows, cols],
+                x.at[part(pl.ds(local_first + begin, size), cols)],
+                payload.at[part(rows, cols)],
                 load_sems.at[s],
             ).wait()
 
@@ -1377,9 +1377,7 @@ def _all_gather_kernel(
             remote(step - 1).wait()
             for copy in store(step - 1):
                 copy.wait()
-            payload.at[rows, cols][...] = received.at[(step - 1) % buffers, rows, cols][
-                ...
-            ]
+            payload.at[part(rows, cols)][...] = received.at[((step - 1) % buffers, *part(rows, cols))][...]
             pl.semaphore_signal(
                 credits.at[s], 1, device_id=source, device_id_type=pl.DeviceIdType.MESH
             )
@@ -3050,6 +3048,133 @@ def mixture_norm_tiled_body(
         store_output(n_tiles - 2, (n_tiles - 2) % 2).wait()
 
 
+def mixture_norm_resident_body(
+    active_ref, prefix_ref, blocks_ref, folded_ref, norm_ref, output_ref,
+    prefix_bufs,  # [2, tile, H] BF16
+    block_bufs,  # [2, 8, tile, H] BF16: a tile's active blocks, double-buffered across tiles
+    output_bufs,  # [2, tile, H] BF16
+    numerator_buf,  # [tile, H] FP32
+    folded_buf,  # [1, H] FP32
+    norm_buf,  # [1, H] BF16
+    prefix_sems, block_sems, output_sems, weight_sems,
+    *,
+    tile,
+    eps,
+):
+    """``mixture_norm_tiled_body``'s arithmetic with each active block read
+    once per tile into VMEM (not twice, each copy waited at once): the next
+    tile's prefix and blocks load during this tile's work."""
+    tokens, hidden = prefix_ref.shape
+    n_tiles = tokens // tile
+    active_count = active_ref[0]
+
+    weights = (
+        pltpu.make_async_copy(folded_ref, folded_buf, weight_sems.at[0]),
+        pltpu.make_async_copy(norm_ref, norm_buf, weight_sems.at[1]),
+    )
+    for copy in weights:
+        copy.start()
+    for copy in weights:
+        copy.wait()
+    folded = folded_buf[...]
+    norm = norm_buf[...]
+
+    def load_prefix(t, slot):
+        return pltpu.make_async_copy(
+            prefix_ref.at[pl.ds(t * tile, tile), :], prefix_bufs.at[slot], prefix_sems.at[slot])
+
+    def load_block(t, slot, block):
+        return pltpu.make_async_copy(
+            blocks_ref.at[block, pl.ds(t * tile, tile), :], block_bufs.at[slot, block],
+            block_sems.at[slot, block])
+
+    def each_block(action):
+        for block in range(8):
+            pl.when(block < active_count)(functools.partial(action, block))
+
+    def store_output(t, slot):
+        return pltpu.make_async_copy(
+            output_bufs.at[slot], output_ref.at[pl.ds(t * tile, tile), :], output_sems.at[slot])
+
+    load_prefix(0, 0).start()
+    each_block(lambda block: load_block(0, 0, block).start())
+
+    def tile_body(t):
+        slot = t % 2
+        load_prefix(t, slot).wait()
+        each_block(lambda block: load_block(t, slot, block).wait())
+
+        @pl.when(t >= 2)
+        def wait_previous_output():
+            store_output(t - 2, slot).wait()
+
+        @pl.when(t + 1 < n_tiles)
+        def prefetch_next():
+            load_prefix(t + 1, 1 - slot).start()
+            each_block(lambda block: load_block(t + 1, 1 - slot, block).start())
+
+        prefix = prefix_bufs.at[slot][...].astype(jnp.float32)
+        prefix_score = jnp.sum(prefix * folded, axis=1)
+        prefix_score *= jax.lax.rsqrt(jnp.mean(prefix * prefix, axis=1) + eps)
+
+        def values_of(block):
+            return block_bufs.at[slot, block][...].astype(jnp.float32)
+
+        lane = jax.lax.broadcasted_iota(jnp.int32, (tile, 128), 1)
+        scores = numerator_buf.at[:, pl.ds(0, 128)]
+        scores[...] = jnp.where(lane == 8, prefix_score[:, None], -jnp.inf)
+
+        for block in range(8):
+            @pl.when(block < active_count)
+            def score_block(block=block):
+                values = values_of(block)
+                score = jnp.sum(values * folded, axis=1)
+                score *= jax.lax.rsqrt(jnp.mean(values * values, axis=1) + eps)
+                scores[...] = jnp.where(lane == block, score[:, None], scores[...])
+
+        panel = scores[...]
+        live = panel > -jnp.inf
+        exps = jnp.where(live, precision.by_rows(precision.exp, panel - jnp.max(panel, axis=1, keepdims=True)), 0.0)
+        probabilities = precision.by_rows(precision.divide, exps, jnp.broadcast_to(jnp.sum(exps, axis=1, keepdims=True), exps.shape))
+        numerator_buf[...] = jnp.zeros((tile, hidden), jnp.float32)
+
+        for block in range(8):
+            @pl.when(block < active_count)
+            def add_block(block=block):
+                numerator_buf[...] += probabilities[:, block:block + 1] * values_of(block)
+
+        mixed = (numerator_buf[...] + probabilities[:, 8:9] * prefix).astype(jnp.bfloat16)
+        mixed = mixed.astype(jnp.float32)
+        normalized = (
+            mixed
+            * jax.lax.rsqrt(jnp.mean(mixed * mixed, axis=1, keepdims=True) + eps)
+            * norm
+        ).astype(jnp.bfloat16)
+        output_bufs.at[slot][...] = normalized
+        store_output(t, slot).start()
+
+    pl.loop(0, n_tiles)(tile_body)
+    store_output(n_tiles - 1, (n_tiles - 1) % 2).wait()
+    if n_tiles > 1:
+        store_output(n_tiles - 2, (n_tiles - 2) % 2).wait()
+
+
+def mixture_norm_resident_scratch_shapes(hidden_size, tile):
+    """Scratch specs in the order expected by ``mixture_norm_resident_body``."""
+    return (
+        pltpu.VMEM((2, tile, hidden_size), jnp.bfloat16),
+        pltpu.VMEM((2, 8, tile, hidden_size), jnp.bfloat16),
+        pltpu.VMEM((2, tile, hidden_size), jnp.bfloat16),
+        pltpu.VMEM((tile, hidden_size), jnp.float32),
+        pltpu.VMEM((1, hidden_size), jnp.float32),
+        pltpu.VMEM((1, hidden_size), jnp.bfloat16),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2, 8)),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    )
+
+
 def mixture_norm_tiled_scratch_shapes(hidden_size, tile):
     """Scratch specs in the order expected by ``mixture_norm_tiled_body``."""
     return (
@@ -3093,13 +3218,13 @@ def make_mixture_norm_tiled(*, seq_len, tile=256, eps=1e-5, interpret=False):
         if active.shape != (1,) or active.dtype != jnp.int32:
             raise ValueError("active must be int32 with shape [1]")
         call = pl.pallas_call(
-            functools.partial(mixture_norm_tiled_body, tile=tile, eps=eps),
+            functools.partial(mixture_norm_resident_body, tile=tile, eps=eps),
             out_shape=jax.ShapeDtypeStruct(prefix.shape, jnp.bfloat16),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
                 in_specs=[pl.BlockSpec(memory_space=pltpu.HBM) for _ in range(4)],
                 out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-                scratch_shapes=mixture_norm_tiled_scratch_shapes(hidden, tile),
+                scratch_shapes=mixture_norm_resident_scratch_shapes(hidden, tile),
             ),
             name="mixture_norm_tiled",
             interpret=interpret,
@@ -3117,7 +3242,7 @@ def make_mixture_norm_sp(mesh, *, seq_len, eps=1e-5):
         raise ValueError("mixture SP requires T divisible by the ranks")
     axis_name = mesh.axis_names[0]
     local_tokens = seq_len // n
-    tile = min(256, local_tokens)
+    tile = min(128, local_tokens)  # resident blocks: 2 x 8 x tile rows in VMEM
     if local_tokens % tile:
         raise ValueError("local token count must be divisible by the mixture tile")
     op = make_mixture_norm_tiled(seq_len=local_tokens, tile=tile, eps=eps)
@@ -5624,19 +5749,23 @@ def routed_experts(
     )
 
 
-def _moe_latent_all_gather(latent, tables):
+def _moe_latent_all_gather(latent, tables, *, packed=False):
     """Gather BF16 SP latents in mesh-rank order over the ring (n ranks).
 
     The gather's owners are mesh ranks, independent of the routed-output
-    ring's token ownership permutation.
+    ring's token ownership permutation. ``packed``: gather the rows as
+    ``[rows, 2, 1792]``, the expert kernel's row-contiguous layout, so its
+    input needs no relayout of the gathered window.
     """
     rows, width = latent.shape
     n = tables.shape[-1]
-    regions = _regions(rows, width)
+    shape = (rows, 2, width // 2) if packed else (rows, width)
+    latent = latent.reshape(shape)
+    regions = _regions(rows, shape[-1])
     streams, buffers = len(regions), 2
     return pl.pallas_call(
         functools.partial(_all_gather_kernel, regions=regions, buffers=buffers),
-        out_shape=jax.ShapeDtypeStruct((n * rows, width), latent.dtype),
+        out_shape=jax.ShapeDtypeStruct((n * rows, *shape[1:]), latent.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(1, n),
@@ -5648,8 +5777,8 @@ def _moe_latent_all_gather(latent, tables):
                 pltpu.SemaphoreType.DMA((buffers, streams)),
                 pltpu.SemaphoreType.REGULAR((streams,)),
                 pltpu.SemaphoreType.DMA((streams,)),
-                pltpu.VMEM((rows, width), latent.dtype),
-                pltpu.VMEM((buffers, rows, width), latent.dtype),
+                pltpu.VMEM(shape, latent.dtype),
+                pltpu.VMEM((buffers, *shape), latent.dtype),
             ),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -5734,6 +5863,51 @@ def _moe_sp_shared_rows(hidden_local, axis_name, n=32):
     local_tokens = hidden_local.shape[0]
     return jax.lax.all_gather(hidden_local, axis_name, axis_index_groups=shared_pairs(n)).reshape(
         2 * local_tokens, 7168)
+
+
+def _pair_rows_kernel(x, out, rows_vmem, partner_vmem, sems):
+    """This core's rows into its half of the chip pair's ``[2, rows, width]``,
+    here and on its chip partner. Through VMEM: a same-core HBM-to-HBM copy
+    runs at ~32 GB/s, a VMEM copy to the partner's VMEM over the on-chip link."""
+    rank = lax.axis_index("k3_sp")
+    half = rank % 2
+    partner = rank + 1 - 2 * half
+    load = pltpu.make_async_copy(x, rows_vmem, sems.at[0])
+    load.start()
+    barrier = pltpu.get_barrier_semaphore()
+    pl.semaphore_signal(barrier, 1, device_id=(partner,), device_id_type=pl.DeviceIdType.MESH)
+    pl.semaphore_wait(barrier, 1)
+    load.wait()
+    send = pltpu.make_async_remote_copy(rows_vmem, partner_vmem, sems.at[1], sems.at[2], device_id=(partner,),
+                                        device_id_type=pl.DeviceIdType.MESH)
+    send.start()
+    mine = pltpu.make_async_copy(rows_vmem, out.at[half], sems.at[3])
+    mine.start()
+    send.wait()
+    theirs = pltpu.make_async_copy(partner_vmem, out.at[1 - half], sems.at[4])
+    theirs.start()
+    mine.wait()
+    theirs.wait()
+
+
+def _moe_sp_pair_rows(hidden_local):
+    """``_moe_sp_shared_rows`` on a stage mesh (axis ``k3_sp``): the chip's
+    two cores exchange their rows by direct copies, not an XLA all-gather."""
+    rows, width = hidden_local.shape
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    pair = pl.pallas_call(
+        _pair_rows_kernel,
+        out_shape=jax.ShapeDtypeStruct((2, rows, width), hidden_local.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0, in_specs=(hbm,), out_specs=hbm,
+            scratch_shapes=(pltpu.VMEM((rows, width), hidden_local.dtype),
+                            pltpu.VMEM((rows, width), hidden_local.dtype), pltpu.SemaphoreType.DMA((5,))),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=48, vmem_limit_bytes=2 * rows * width * hidden_local.dtype.itemsize + 8 * 1024**2),
+        name="kimi_prefill_moe_pair_rows",
+    )(hidden_local)
+    return pair.reshape(2 * rows, width)
 
 
 def _moe_sp_shared_partial(chip_rows, weights):

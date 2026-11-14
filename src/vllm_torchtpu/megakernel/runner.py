@@ -451,6 +451,7 @@ class MegakernelModelRunner(TPUModelRunner):
                 for (t, p), ms in zip(points, times, strict=True)
             ],
             "schedule": None,
+            "rows": self._stage().row_layout(),
         }
 
     def _dummy_run(self, *args: Any, **kwargs: Any) -> Any:

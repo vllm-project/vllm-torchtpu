@@ -276,6 +276,54 @@ def pack_windows(
     return packed
 
 
+def arena_groups(cached: Sequence[int], capacity: int, page: int) -> list[list[int]]:
+    """Consecutive groups of a window's sequences (their cached prefix
+    tokens ``cached``, in window order) whose prefixes, each rounded up to
+    whole ``page``-token pages, fit one ``capacity``-token arena."""
+    groups: list[list[int]] = [[]]
+    room = capacity
+    for index, tokens in enumerate(cached):
+        need = -(-tokens // page) * page
+        if need > capacity:
+            raise ValueError(
+                f"a {tokens}-token prefix exceeds the {capacity}-token arena"
+            )
+        if need > room and groups[-1]:
+            groups.append([])
+            room = capacity
+        groups[-1].append(index)
+        room -= need
+    return groups
+
+
+def group_descriptor(
+    window: int, count: int, members, group: Sequence[int]
+) -> list[int]:
+    """The window descriptor (offsets, lengths, checkpoints, bases, cached
+    tokens) of one arena group: its sequences as in the window, their
+    prefixes end to end from 0, the other sequences without rows or prefix."""
+    offsets, lengths, bases, cached, base = [], [], [], [], 0
+    for index, (piece, offset) in enumerate(members):
+        inside = index in group
+        offsets.append(offset)
+        lengths.append(piece.length if inside else 0)
+        bases.append(base)
+        cached.append(piece.start if inside else 0)
+        base += piece.start if inside else 0
+    unused = count - len(members)
+    return (
+        offsets
+        + [window] * unused
+        + lengths
+        + [0] * unused
+        + [0] * count
+        + bases
+        + [base] * unused
+        + cached
+        + [0] * unused
+    )
+
+
 # Expert families follow the first (layers 1..3), eleven regular groups, and
 # final layer. Keeping those resident banks separate avoids addressing a 92-layer
 # expert operand in every fused MoE call. No padding or device-side copies.

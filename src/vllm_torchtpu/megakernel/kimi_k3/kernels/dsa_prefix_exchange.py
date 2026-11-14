@@ -54,6 +54,7 @@ SC_LANES = 16
 SPAN = 2048  # need words a SparseCore copy brings in
 BIG = 1024  # rows of the exchange's repeated copy; smaller shares in power-of-two copies down to ALIGN
 COLLECTIVE = 52
+SPMEM_WORDS = 1 << 21  # a SparseCore's SPMEM in int32 words, shared by its vector subcores' scratch
 
 
 def popcount(x):
@@ -177,7 +178,7 @@ def local_rows(pool, ids):
 
 
 def _send_rows_kernel(needs_hbm, items_hbm, out_hbm, words_vmem, out_vmem, item_vmem, *, items: int, arena_words: int,
-                      local: int, workers: int, subcores: int):
+                      local: int, workers: int, subcores: int, stream: bool):
     """:func:`send_rows` on one vector subcore: whole items (a receiver and a
     sequence), each a run of need words scanned in copies of :data:`SPAN`
     words, every set bit's local row appended (lowest set bit first), padded
@@ -224,23 +225,63 @@ def _send_rows_kernel(needs_hbm, items_hbm, out_hbm, words_vmem, out_vmem, item_
                 waves = jnp.minimum(SPAN, size - k * SPAN) // SC_LANES
                 return jax.lax.fori_loop(0, waves, chunk, count)
 
-            count = jax.lax.fori_loop(0, (size + SPAN - 1) // SPAN, block, jnp.int32(0))
+            if not stream:
+                count = jax.lax.fori_loop(0, (size + SPAN - 1) // SPAN, block, jnp.int32(0))
 
-            @pl.loop(count // SC_LANES, padded // SC_LANES)
-            def fill(k):
+                @pl.loop(count // SC_LANES, padded // SC_LANES)
+                def fill(k):
+                    at = pl.ds(k * SC_LANES, SC_LANES)
+                    position = k * SC_LANES + lane
+                    out_vmem[at] = jnp.where(position >= count, jnp.minimum(position, local - 1), out_vmem[at])
+
+                size_bit = 1 << (local + ALIGN).bit_length()
+                while size_bit >= ALIGN:
+                    @pl.when(padded & size_bit != 0)
+                    def _(size_bit=size_bit):
+                        at = pl.multiple_of(padded & ~(2 * size_bit - 1), ALIGN)
+                        pltpu.sync_copy(out_vmem.at[pl.ds(at, size_bit)],
+                                        out_hbm.at[pl.ds(pl.multiple_of(offset + at, ALIGN), size_bit)])
+
+                    size_bit //= 2
+                return
+
+            # A block appends at most SPAN * CHUNK rows: after each, its whole ALIGN-row groups go out and the rest
+            # moves to the front, so the buffer holds one block's rows, not the arena's.
+            def write(rows, written):
+                size_bit = SPAN * CHUNK
+                while size_bit >= ALIGN:
+                    @pl.when(rows & size_bit != 0)
+                    def _(size_bit=size_bit):
+                        at = pl.multiple_of(rows & ~(2 * size_bit - 1), ALIGN)
+                        pltpu.sync_copy(out_vmem.at[pl.ds(at, size_bit)],
+                                        out_hbm.at[pl.ds(pl.multiple_of(offset + written + at, ALIGN), size_bit)])
+
+                    size_bit //= 2
+
+            def block_out(k, state):
+                count, written = state
+                count = block(k, count)
+                whole = pl.multiple_of(count & ~(ALIGN - 1), ALIGN)
+                write(whole, written)
+
+                @pl.when(whole > 0)
+                def _():
+                    low = out_vmem[pl.ds(whole, SC_LANES)]
+                    high = out_vmem[pl.ds(whole + SC_LANES, SC_LANES)]
+                    out_vmem[pl.ds(0, SC_LANES)] = low
+                    out_vmem[pl.ds(SC_LANES, SC_LANES)] = high
+
+                return count - whole, written + whole
+
+            count, written = jax.lax.fori_loop(0, (size + SPAN - 1) // SPAN, block_out, (jnp.int32(0), jnp.int32(0)))
+
+            @pl.loop(count // SC_LANES, (padded - written) // SC_LANES)
+            def tail(k):
                 at = pl.ds(k * SC_LANES, SC_LANES)
                 position = k * SC_LANES + lane
-                out_vmem[at] = jnp.where(position >= count, jnp.minimum(position, local - 1), out_vmem[at])
+                out_vmem[at] = jnp.where(position >= count, jnp.minimum(written + position, local - 1), out_vmem[at])
 
-            size_bit = 1 << (local + ALIGN).bit_length()
-            while size_bit >= ALIGN:
-                @pl.when(padded & size_bit != 0)
-                def _(size_bit=size_bit):
-                    at = pl.multiple_of(padded & ~(2 * size_bit - 1), ALIGN)
-                    pltpu.sync_copy(out_vmem.at[pl.ds(at, size_bit)],
-                                    out_hbm.at[pl.ds(pl.multiple_of(offset + at, ALIGN), size_bit)])
-
-                size_bit //= 2
+            write(padded - written, written)
 
 
 def send_rows(needs, sends, *, local: int, out_rows: int):
@@ -254,12 +295,16 @@ def send_rows(needs, sends, *, local: int, out_rows: int):
     mesh = plsc.VectorSubcoreMesh(num_cores=info.num_cores, num_subcores=info.num_subcores,
                                   core_axis_name="core", subcore_axis_name="subcore")
     flat_items = jnp.pad(sends.reshape(items, -1), ((0, 0), (0, SC_LANES - sends.shape[-1]))).reshape(-1)
+    # A whole arena's rows per subcore fit SPMEM up to about a 1M-token context over 8 ranks; beyond, stream them.
+    words = sum(-(-n // 128) * 128 for n in (local + 2 * ALIGN, SPAN, SC_LANES))
+    stream = words * info.num_subcores > SPMEM_WORDS
     return pl.kernel(
         functools.partial(_send_rows_kernel, items=items, arena_words=arena_words, local=local,
-                          workers=info.num_cores * info.num_subcores, subcores=info.num_subcores),
+                          workers=info.num_cores * info.num_subcores, subcores=info.num_subcores, stream=stream),
         out_type=jax.ShapeDtypeStruct((out_rows,), jnp.int32),
         compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, needs_layout_passes=False),
-        scratch_types=(pltpu.VMEM((SPAN,), jnp.int32), pltpu.VMEM((local + 2 * ALIGN,), jnp.int32),
+        scratch_types=(pltpu.VMEM((SPAN,), jnp.int32),
+                       pltpu.VMEM(((SPAN * CHUNK if stream else local) + 2 * ALIGN,), jnp.int32),
                        pltpu.VMEM((SC_LANES,), jnp.int32)),
         mesh=mesh,
         name="kimi_prefix_send_rows",

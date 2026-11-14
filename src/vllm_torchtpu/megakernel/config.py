@@ -69,6 +69,9 @@ class MegakernelEngineConfig:
     # A pipeline stage's program: stages, and the stage's context-parallel ranks.
     pipeline_parallel_size: int = 1
     prefill_context_parallel_size: int = 1
+    # The pipeline chunk scheduler keeps each step's page-padded rows within the
+    # token budget, so the stage needs no window above it.
+    step_rows_bounded: bool = False
     # Kimi-K3.1's sparse attention (``kimi_k3.dsa.DsaConfig``); None for K3.
     dsa: Any = None
     # ``(mode, seed)``: Kimi-K3.1's synthetic indexer weights instead of the
@@ -122,6 +125,7 @@ class MegakernelEngineConfig:
             attention_dp=backend.attention_dp(vllm_config),
             pipeline_parallel_size=int(parallel.pipeline_parallel_size),
             prefill_context_parallel_size=int(parallel.prefill_context_parallel_size),
+            step_rows_bounded=_pipeline_chunks(vllm_config),
             dsa=_dsa_config(vllm_config),
             synthetic_indexer=backend.synthetic_indexer(vllm_config),
             presharded_indexer=_presharded_indexer(vllm_config),
@@ -219,3 +223,9 @@ def set_active_kernel_config(config: KernelConfig) -> None:
 def get_active_kernel_config() -> KernelConfig | None:
     """The active model's kernel config (None: none is installed)."""
     return _ACTIVE
+
+
+def _pipeline_chunks(vllm_config: Any) -> bool:
+    from vllm_torchtpu.core.pp_chunk_scheduler import uses_dynamic_chunks
+
+    return uses_dynamic_chunks(vllm_config)

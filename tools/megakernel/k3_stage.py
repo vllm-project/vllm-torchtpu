@@ -185,6 +185,26 @@ def add_arguments(parser) -> None:
         help="prefix arena tokens, at least (default: the cases' prefixes)",
     )
     bench.add_argument(
+        "--arena-groups",
+        action="store_true",
+        help="keep the prefix arena at --capacity and run a case whose prefixes "
+        "overflow it in arena groups, as the serving stages do",
+    )
+    bench.add_argument(
+        "--group-split",
+        type=int,
+        default=0,
+        help="with --arena-groups: cases of more sequences run their first N "
+        "sequences and the rest as two arena groups, whether or not one arena "
+        "holds them (equivalence checks on the same compiled path)",
+    )
+    bench.add_argument(
+        "--same-tokens",
+        action="store_true",
+        help="every case takes the first case's token ids (cases of equal lengths "
+        "then differ only in their prefixes)",
+    )
+    bench.add_argument(
         "--serving-windows",
         action="store_true",
         help="run each case in the serving stages' window (powers of two), not "
@@ -2025,6 +2045,52 @@ def _log_run_differences(mine: list, name: str, tag: str) -> None:
             )
 
 
+def _bench_arena_groups(
+    core, pieces, page, cslots, capacity, chunk, window, desc, ids, local, split=0
+):
+    """A bench case's arena-group operands (``KimiPrefillStage``'s): ``(ids,
+    local, program.run keywords)``; the case's own ``ids``/``local`` and no
+    keywords when one arena holds its prefixes."""
+    import torch
+
+    from vllm_torchtpu.megakernel.kimi_k3.prefill import arena_groups
+
+    groups = arena_groups([prefix for _, prefix in pieces], capacity, page)
+    if split and len(pieces) > split:
+        groups = [list(range(split)), list(range(split, len(pieces)))]
+    if len(groups) == 1:
+        return ids, local, {}
+    group_ids, group_local, descs = [], [], []
+    for group in groups:
+        prefixes = [p if i in group else 0 for i, (_, p) in enumerate(pieces)]
+        share = capacity // CORES + cslots * page * chunk
+        mine, bases, _ = _pieces_arena(
+            core, CORES, prefixes, page, cslots, share, chunk
+        )
+        group_ids.append(mine[0])
+        group_local.append(bases[0])
+        d = desc.copy()
+        base = 0
+        for i, (length, prefix) in enumerate(pieces):
+            inside = i in group
+            d[cslots + i] = length if inside else 0
+            d[3 * cslots + i] = base
+            d[4 * cslots + i] = prefix if inside else 0
+            base += prefix if inside else 0
+        d[3 * cslots + len(pieces) : 4 * cslots] = base
+        descs.append(d)
+    for _ in range(cslots - len(groups)):
+        group_ids.append(np.zeros_like(group_ids[0]))
+        group_local.append(np.zeros_like(group_local[0]))
+        descs.append(descs[0])
+    harness.log_host(f"arena groups {groups} of capacity {capacity}")
+    keywords = dict(
+        arena_desc=torch.from_numpy(np.stack(descs)).to("tpu"),
+        arena_count=torch.tensor([len(groups)], dtype=torch.int32).to("tpu"),
+    )
+    return np.stack(group_ids)[None], np.stack(group_local)[None], keywords
+
+
 def run_bench(args, records: harness.Records) -> None:
     import torch
 
@@ -2044,7 +2110,11 @@ def run_bench(args, records: harness.Records) -> None:
     slots = max(len(pieces) for pieces in cases)
     capacity = max(
         [args.capacity]
-        + [sum(prefix for _, prefix in pieces) for pieces in cases]
+        + (
+            []
+            if args.arena_groups
+            else [sum(prefix for _, prefix in pieces) for pieces in cases]
+        )
         + [page * CORES]
     )
     capacity = -(-capacity // (page * CORES)) * page * CORES
@@ -2095,10 +2165,27 @@ def run_bench(args, records: harness.Records) -> None:
             capacity // CORES + cslots * page * chunk,
             chunk,
         )
+        arena = {}
+        if args.arena_groups:
+            ids, local, arena = _bench_arena_groups(
+                core,
+                pieces,
+                page,
+                cslots,
+                capacity,
+                chunk,
+                window,
+                desc,
+                ids,
+                local,
+                args.group_split,
+            )
         local_rows = window // CORES
         order = kernels.sp_order(window, CORES)
         tokens = np.full(window, 0, np.int32)
-        rng = np.random.default_rng(args.seed * 1000 + case)
+        rng = np.random.default_rng(
+            args.seed * 1000 + (0 if args.same_tokens else case)
+        )
         for offset, length in zip(desc[:cslots], lengths):
             tokens[offset : offset + length] = rng.integers(0, VOCAB - 1024, length)
         device = dict(
@@ -2154,6 +2241,7 @@ def run_bench(args, records: harness.Records) -> None:
                     device["local"],
                     tokens=device["tokens"],
                     **indexed,
+                    **arena,
                     **inputs,
                 )
                 bridge.materialize(logits if logits is not None else prefix_out)

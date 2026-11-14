@@ -209,6 +209,13 @@ class PipelineStage(MegakernelProgram, Protocol):
         """The hand-off rows this device holds for ``step_input``."""
         ...
 
+    def row_layout(self) -> tuple[int, int] | None:
+        """``(page, limit)``: each sequence of a step takes whole ``page``-token
+        rows of the step's window, and a step whose rows stay within ``limit``
+        runs in a window of at most ``limit`` tokens. None when a step's window
+        follows its token count alone."""
+        ...
+
     def time_steps(self, points: Sequence[tuple[int, int]]) -> list[float]:
         """Milliseconds this stage takes for a step of ``tokens`` new tokens
         after ``prefix`` cached ones, for each ``(tokens, prefix)``: the

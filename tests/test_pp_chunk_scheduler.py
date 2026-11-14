@@ -64,6 +64,7 @@ def _scheduler(
     scheduler._step_prefill_tokens = 0
     scheduler._step_schedule = 0
     scheduler._seeded = set()
+    scheduler._step_rows = 0
     scheduler._clips = 0
     scheduler._waits = 0
     return scheduler
@@ -171,6 +172,75 @@ def test_a_decode_admitted_after_the_seed_is_counted_when_visited():
     assert scheduler._clips == 0
     assert scheduler._step_tokens == 4097
     assert scheduler._step_pairs == pytest.approx(8192.0)
+
+
+def test_no_step_takes_more_padded_rows_than_the_row_limit():
+    import dataclasses
+    import random
+
+    rng = random.Random(0)
+    for trial in range(200):
+        page, limit = 512, rng.choice((4096, 8192, 16384))
+        cost = dataclasses.replace(_model(attn=1e-12, slack=10.0), rows=(page, limit))
+        scheduler = _scheduler(cost=cost)
+        for i in range(rng.randint(1, 6)):
+            if rng.random() < 0.3:
+                scheduler._mamba_block_aligned_split(_decode(f"d{trial}-{i}"), 1)
+            else:
+                prompt = rng.randint(1, 40000)
+                computed = rng.randint(0, prompt - 1)
+                request = _request(computed, prompt, f"p{trial}-{i}")
+                scheduler._mamba_block_aligned_split(
+                    request, min(prompt - computed, limit)
+                )
+            assert scheduler._step_rows <= limit
+
+
+def test_every_step_runs_in_one_stage_window_of_arena_groups():
+    import dataclasses
+    import random
+
+    from vllm_torchtpu.megakernel.kimi_k3.prefill import (
+        Piece,
+        arena_groups,
+        group_descriptor,
+        pack_windows,
+    )
+
+    windows = (512, 1024, 2048, 4096, 8192)
+    page, capacity, slots = 256, 1 << 20, 8
+    rng = random.Random(1)
+    split = 0
+    for trial in range(300):
+        cost = dataclasses.replace(
+            _model(attn=1e-12, slack=10.0), rows=(page, windows[-1])
+        )
+        scheduler = _scheduler(cost=cost)
+        pieces = []
+        for i in range(rng.randint(1, slots)):
+            computed = rng.randint(100_000, 700_000)
+            prompt = computed + rng.randint(1, 4096)
+            want = min(prompt - computed, rng.choice((256, 1024, 4096)))
+            request = _request(computed, prompt, f"p{trial}-{i}")
+            got = scheduler._mamba_block_aligned_split(request, want)
+            if got:
+                pieces.append(Piece(len(pieces), computed, computed + got, None, page))
+        if not pieces:
+            continue
+        packed = pack_windows(pieces, windows, slots, len(pieces) * capacity)
+        assert len(packed) == 1
+        window, members = packed[0]
+        groups = arena_groups([piece.start for piece, _ in members], capacity, page)
+        assert sorted(i for group in groups for i in group) == list(range(len(members)))
+        split += len(groups) > 1
+        lengths = [0] * slots
+        for group in groups:
+            desc = group_descriptor(window, slots, members, group)
+            assert desc[4 * slots - 1] + desc[5 * slots - 1] <= capacity
+            for s in range(slots):
+                lengths[s] += desc[slots + s]
+        assert lengths[: len(members)] == [piece.length for piece, _ in members]
+    assert split > 0
 
 
 def test_a_resumed_request_replaying_output_is_sized_like_prefill():
