@@ -62,7 +62,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 import vllm_torchtpu.distributed.utils as dist_utils
-from vllm_torchtpu.distributed.pp_wave import PPWave
+from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.pp_push import ring_handoff
+from vllm_torchtpu.distributed.pp_ring import PPRing, hbm_reserve_bytes
+from vllm_torchtpu.distributed.pp_wave import HIDDEN_STATES, PPWave
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel import (
     backend,
@@ -208,8 +211,55 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
     return k3.build(config, backend.presharded(vllm_config), draft, tp_rank=tp_rank)
 
 
+def _packed_layout(
+    template: dict[str, tuple[tuple[int, ...], torch.dtype]],
+) -> list[tuple[str, int]]:
+    """Each hand-off tensor's key and width, in order, inside the packed
+    row tensor; the tensors share one dtype."""
+    if len({dtype for _, dtype in template.values()}) != 1:
+        raise ValueError(f"a packed hand-off needs one dtype, got {template}")
+    return [(key, shape[0]) for key, (shape, _) in template.items()]
+
+
+def _packed_template(
+    template: dict[str, tuple[tuple[int, ...], torch.dtype]],
+) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
+    """The hand-off as one ``[rows, sum of widths]`` tensor."""
+    dtype = next(iter(template.values()))[1]
+    width = sum(shape[0] for shape, _ in template.values())
+    return {HIDDEN_STATES: ((width,), dtype)}
+
+
+def _pack_handoff(
+    layout: list[tuple[str, int]] | None, hidden: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    """A stage's hand-off tensors as the ring's one tensor (the ring posts a
+    receive per tensor, and a device holds 7 at most); as is with the wave
+    (``layout`` None)."""
+    if layout is None:
+        return hidden
+    return {HIDDEN_STATES: torch.cat([hidden[key] for key, _ in layout], dim=-1)}
+
+
+def _unpack_handoff(
+    layout: list[tuple[str, int]] | None, tensors: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    """:func:`_pack_handoff` reversed: column views of the received tensor."""
+    if layout is None:
+        return tensors
+    packed, out, at = tensors[HIDDEN_STATES], {}, 0
+    for key, width in layout:
+        out[key] = packed[:, at : at + width]
+        at += width
+    return out
+
+
 class MegakernelModelRunner(TPUModelRunner):
     """See the module docstring."""
+
+    # With the ring hand-off: each stage hand-off tensor's key and width in
+    # the packed tensor the ring carries (None with the wave).
+    _pp_packed: list[tuple[str, int]] | None = None
 
     def __init__(
         self, vllm_config: Any, device: Any, *args: Any, **kwargs: Any
@@ -409,17 +459,35 @@ class MegakernelModelRunner(TPUModelRunner):
         )
 
     def capture_model(self) -> int:
-        """Build the pipeline wave on a stage, then compile the program's ops
-        (it warms every shape it will run)."""
+        """Build the pipeline hand-off on a stage (TPU_PP_HANDOFF), then
+        compile the program's ops (it warms every shape it will run)."""
         assert self.program is not None
         if self.parallel_config.pipeline_parallel_size > 1 and self._pp_wave is None:
             stage = self._stage()
-            self._pp_wave = PPWave(
-                self.device, stage.max_rows(), dict(stage.handoff_template())
-            )
+            template = dict(stage.handoff_template())
+            if ring_handoff():
+                self._pp_packed = _packed_layout(template)
+                self._pp_wave = PPRing(
+                    self.device,
+                    stage.max_rows(),
+                    _packed_template(template),
+                    depth=envs.TPU_PP_RING_DEPTH,
+                )
+            else:
+                self._pp_wave = PPWave(self.device, stage.max_rows(), template)
             self._pp_wave.warmup()
         self.program.warmup()
         return 0
+
+    def pp_handoff_hbm_reserve_bytes(self) -> int:
+        """The ring hand-off's buffers (``pp_ring.hbm_reserve_bytes``) at the
+        stage's rows and its packed hand-off; 0 without a pipeline or with
+        the wave."""
+        if self.parallel_config.pipeline_parallel_size <= 1 or not ring_handoff():
+            return 0
+        stage = self._stage()
+        packed = _packed_template(dict(stage.handoff_template()))
+        return hbm_reserve_bytes(stage.max_rows(), packed, envs.TPU_PP_RING_DEPTH, 0)
 
     def _stage(self) -> PipelineStage:
         assert self.program is not None
@@ -596,12 +664,16 @@ class MegakernelModelRunner(TPUModelRunner):
             return self.program.step(step_input)
         rows = self._stage().rows(step_input)
         received = self._pp_wave.start_forward(rows)
-        step_input.hidden = None if received is None else received.tensors
+        if received is not None:
+            step_input.hidden = _unpack_handoff(self._pp_packed, received.tensors)
+        else:
+            step_input.hidden = None
         output = self.program.step(step_input)
         if self._pp_is_last:
             self._pp_wave.end_forward(None, rows)
             return output
-        self._pp_wave.end_forward(dict(output.hidden or {}), rows)
+        outgoing = _pack_handoff(self._pp_packed, dict(output.hidden or {}))
+        self._pp_wave.end_forward(outgoing, rows)
         return None
 
     @_pp_step

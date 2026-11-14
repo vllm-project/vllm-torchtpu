@@ -27,8 +27,11 @@ pytestmark = pytest.mark.cpu_test
 
 @pytest.fixture(autouse=True)
 def fake_rings(monkeypatch):
-    """Keeps the ring widening off vLLM's MessageQueue."""
+    """Keeps the ring widening off vLLM's MessageQueue; lazy push applies to
+    the lockstep hand-off."""
     from vllm.distributed.device_communicators import shm_broadcast
+
+    monkeypatch.setenv("TPU_PP_HANDOFF", "wave")
 
     monkeypatch.setattr(pp_push, "_ring_chunks_needed", 0)
     monkeypatch.setattr(shm_broadcast, "MessageQueue", type("_Queue", (), {}))
@@ -554,6 +557,34 @@ def test_the_patch_needs_the_flag_and_more_than_two_stages(monkeypatch):
     pp_lazy_step.patch_engine_core_for_lazy_push(_config(2))
     pp_lazy_step.patch_engine_core_for_lazy_push(None)
     assert not hasattr(FakeCore, "_tpu_pp_lazy_patch")
+
+
+def test_the_ring_hand_off_never_installs_the_lazy_loop(monkeypatch):
+    from vllm.v1.engine import core as engine_core
+
+    class FakeCore:
+        pass
+
+    warnings = []
+    monkeypatch.setattr(
+        pp_lazy_step,
+        "logger",
+        SimpleNamespace(warning_once=lambda *args: warnings.append(args)),
+    )
+    monkeypatch.setattr(engine_core, "EngineCore", FakeCore)
+    monkeypatch.setattr(pp_lazy_step.envs, "TPU_PP_LAZY_PUSH", True)
+    monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
+    pp_lazy_step.patch_engine_core_for_lazy_push(_config(4))
+    assert not hasattr(FakeCore, "_tpu_pp_lazy_patch")
+    # the flag the user set is reported, not dropped
+    assert warnings == [
+        (
+            (
+                "PP lazy push is off: the stages hand off point to point "
+                "(TPU_PP_HANDOFF=ring)."
+            ),
+        )
+    ]
 
 
 def test_lazy_push_is_off_in_setups_it_does_not_cover(monkeypatch):

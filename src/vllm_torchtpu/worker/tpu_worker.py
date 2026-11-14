@@ -533,21 +533,20 @@ class TPUWorker(WorkerBase):
 
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
         # an offload spec with a host<->device transfer staging buffer, or a
-        # P/D disagg connector with NCCL receive buffers. vLLM's normal
-        # accounting misses those bytes. Ask the active connector how much
-        # to reserve and subtract from the KV-cache budget. Returns 0 if no
-        # connector needs a reserve. The connector owns the size formula.
-        kv_connector_hbm_reserve = utils.estimate_kv_connector_hbm_reserve(
-            self.vllm_config
-        )
+        # P/D disagg connector with NCCL receive buffers, and the pipeline ring
+        # hand-off allocates its buffers after profile_run too. vLLM's normal
+        # accounting misses those bytes, so subtract them from the KV-cache
+        # budget.
+        reserves = self.model_runner.post_profile_hbm_reserves()
         available = utils.min_across_ep_dp(
-            self.parallel_config, budget.available - kv_connector_hbm_reserve
+            self.parallel_config, budget.available - sum(reserves)
         )
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
         total_hbm_limit_cap_gb = round(budget.cap / utils.GBYTES, 2)
         total_hbm_used_gb = round(budget.total_used / utils.GBYTES, 2)
-        kv_connector_hbm_reserve_gb = round(kv_connector_hbm_reserve / utils.GBYTES, 2)
+        kv_connector_hbm_reserve_gb = round(reserves.kv_connector / utils.GBYTES, 2)
+        pp_handoff_hbm_reserve_gb = round(reserves.pp_handoff / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -555,17 +554,21 @@ class TPUWorker(WorkerBase):
             "total_hbm_limit_cap_gb=%rGiB | "
             "total_hbm_used_gb=%rGiB | "
             "kv_connector_hbm_reserve_gb=%rGiB | "
+            "pp_handoff_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB",
             total_hbm_limit_gb,
             total_hbm_limit_cap_gb,
             total_hbm_used_gb,
             kv_connector_hbm_reserve_gb,
+            pp_handoff_hbm_reserve_gb,
             total_hbm_avail_gb,
         )
 
         if available <= 0:
             raise ValueError(
-                f"{total_hbm_used_gb=}GiB exceeds "
+                f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
+                f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
+                f"{pp_handoff_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider "
                 f"increasing --gpu-memory-utilization from "

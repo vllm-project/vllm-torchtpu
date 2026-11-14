@@ -138,6 +138,7 @@ def _stage_runner(wave, last):
         _stage=lambda: program,
         _pp_wave=wave,
         _pp_is_last=last,
+        _pp_packed=None,
     )
 
 
@@ -179,6 +180,8 @@ def test_capture_model_builds_the_wave_from_the_program(monkeypatch):
     import torch
 
     from vllm_torchtpu.megakernel import runner
+
+    monkeypatch.setenv("TPU_PP_HANDOFF", "wave")
 
     order = []
 
@@ -231,7 +234,9 @@ def test_the_chunk_profile_times_the_program(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
         cache_config=SimpleNamespace(block_size=2048),
         max_model_len=65536,
-        _stage=lambda: SimpleNamespace(time_steps=time_steps),
+        _stage=lambda: SimpleNamespace(
+            time_steps=time_steps, row_layout=lambda: (512, 8192)
+        ),
     )
     report = MegakernelModelRunner.profile_pipeline_chunks(instance)
     # An eighth of the step, rounded up to whole KV blocks.
@@ -240,6 +245,29 @@ def test_the_chunk_profile_times_the_program(monkeypatch):
     assert [(t, p) for t, p, _ in report["samples"]] == timed
     assert (8192, 0) in timed
     assert all(ms == (t + p) / 1000 for t, p, ms in report["samples"])
+    assert report["rows"] == (512, 8192)
+
+
+def test_the_ring_carries_a_stage_hand_off_packed_into_one_tensor():
+    import torch
+
+    from vllm_torchtpu.megakernel import runner
+
+    template = {
+        "hidden_states": ((4,), torch.bfloat16),
+        "residual_snapshot_0": ((4,), torch.bfloat16),
+        "residual_snapshot_1": ((4,), torch.bfloat16),
+    }
+    layout = runner._packed_layout(template)
+    packed_template = runner._packed_template(template)
+    assert packed_template == {"hidden_states": ((12,), torch.bfloat16)}
+    hidden = {key: torch.full((3, 4), float(i)) for i, key in enumerate(template)}
+    packed = runner._pack_handoff(layout, hidden)
+    assert list(packed) == ["hidden_states"]
+    assert packed["hidden_states"].shape == (3, 12)
+    back = runner._unpack_handoff(layout, packed)
+    assert all(torch.equal(back[key], hidden[key]) for key in template)
+    assert runner._pack_handoff(None, hidden) is hidden
 
 
 def test_a_program_that_is_no_pipeline_stage_refuses_a_pipeline(monkeypatch):
