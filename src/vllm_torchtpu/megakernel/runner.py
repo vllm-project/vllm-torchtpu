@@ -244,12 +244,13 @@ def _pack_handoff(
 def _unpack_handoff(
     layout: list[tuple[str, int]] | None, tensors: dict[str, torch.Tensor]
 ) -> dict[str, torch.Tensor]:
-    """:func:`_pack_handoff` reversed: column views of the received tensor."""
+    """:func:`_pack_handoff` reversed, copied: a column view would compile
+    into its reader, a program the warm-up never builds."""
     if layout is None:
         return tensors
     packed, out, at = tensors[HIDDEN_STATES], {}, 0
     for key, width in layout:
-        out[key] = packed[:, at : at + width]
+        out[key] = packed[:, at : at + width].contiguous()
         at += width
     return out
 

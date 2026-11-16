@@ -580,8 +580,8 @@ def test_the_ring_hand_off_never_installs_the_lazy_loop(monkeypatch):
     assert warnings == [
         (
             (
-                "PP lazy push is off: the stages hand off point to point "
-                "(TPU_PP_HANDOFF=ring)."
+                "PP lazy push is off: it applies to the lockstep hand-off only "
+                "(set TPU_PP_HANDOFF=wave to use it)."
             ),
         )
     ]

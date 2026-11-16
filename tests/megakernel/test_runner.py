@@ -267,6 +267,7 @@ def test_the_ring_carries_a_stage_hand_off_packed_into_one_tensor():
     assert packed["hidden_states"].shape == (3, 12)
     back = runner._unpack_handoff(layout, packed)
     assert all(torch.equal(back[key], hidden[key]) for key in template)
+    assert all(back[key].is_contiguous() for key in template)
     assert runner._pack_handoff(None, hidden) is hidden
 
 

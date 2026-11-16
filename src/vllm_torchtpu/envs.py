@@ -810,7 +810,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PP_CHUNK_SLACK": lambda: float(os.getenv("TPU_PP_CHUNK_SLACK", "0.1")),
     # Pipeline parallelism over more than two stages: the engine core pushes
     # the pipeline only when stage 0 would otherwise idle and drops empty
-    # steps, so requests share the pipeline (core/pp_lazy_step.py).
+    # steps, so requests share the pipeline (core/pp_lazy_step.py); wave only.
     "TPU_PP_LAZY_PUSH": env_bool("TPU_PP_LAZY_PUSH", default=False),
     # How pipeline stages hand activations on: "wave" runs one collective
     # launch on every stage per forward (distributed/pp_wave.py), "ring"

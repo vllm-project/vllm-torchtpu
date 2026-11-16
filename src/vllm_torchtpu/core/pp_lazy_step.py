@@ -451,8 +451,8 @@ def patch_engine_core_for_lazy_push(vllm_config: Any) -> None:
         return
     if ring_handoff():
         logger.warning_once(
-            "PP lazy push is off: the stages hand off point to point "
-            "(TPU_PP_HANDOFF=ring)."
+            "PP lazy push is off: it applies to the lockstep hand-off only "
+            "(set TPU_PP_HANDOFF=wave to use it)."
         )
         return
     from vllm.v1.engine.core import EngineCore
