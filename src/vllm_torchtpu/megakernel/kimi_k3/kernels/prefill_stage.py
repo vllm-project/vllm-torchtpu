@@ -498,7 +498,8 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                                               seq_len=seq_len, capacity=prefix_capacity)
 
             def exchanged_prefix(spans):
-                """The cached latents this rank's rows selected (``dsa_prefix_exchange``) and their ``prefix``."""
+                """The cached latents this rank's rows selected (``dsa_prefix_exchange``), their ``prefix`` and
+                the table's rows in use."""
                 assert dsa is not None
                 plan = dsa_prefix_exchange.plan(words, every, spans, count=segments, capacity=prefix_capacity,
                                                 page_tokens=page_tokens)
@@ -516,20 +517,20 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                 table_rows = dsa_prefix_exchange.table_rows(rows, dsa.index_topk, prefix_capacity, segments, n)
                 table = dsa_prefix_exchange.exchange(send, plan["send_plan"], plan["recv_plan"], count=segments,
                                                      ranks=n, table_rows=table_rows + flat)
-                return table, (plan["need"], plan["prefix"])
+                return table, (plan["need"], plan["prefix"]), jnp.sum(plan["recv_plan"])
 
             def sparse_rows(_, exchange=False):
                 own = (k._dot(query_latent, projections.query_up_projection) * k.SCALE_LOG2).astype(jnp.bfloat16)
                 spans = mla_sparse_prefill.row_spans(desc5, length, positions, count=segments)
-                prefix = None
+                prefix = used = None
                 if exchange:
-                    table, prefix = exchanged_prefix(spans)
+                    table, prefix, used = exchanged_prefix(spans)
                 else:
                     table = k.gathered_prefix_pages(pool, ids0, desc0, tables, "k3_sp", count=segments,
                                                     capacity=prefix_capacity, flat_extra=flat, every=every)[0]
                 return token(own.reshape(rows, -1, 256), pages=table, select=words, transposed=transposed,
                              words_as_written=True, spread_empty=True, compact_cost=True, spans=spans,
-                             prefix=prefix).reshape(rows, -1)
+                             prefix=prefix, used_rows=used).reshape(rows, -1)
 
             def sparse_any(_):
                 """Exchanges the selected latents unless dsa_prefill_exchange is "off": an SP8 rank's rows

@@ -196,6 +196,13 @@ def table_extra(tokens: int) -> int:
     return tokens + ZERO_ROWS
 
 
+def window_rows(window_latent):
+    """FP8 ``[T + ZERO_ROWS, 640]``: the window's latents as FP8 (the pool
+    writer's rounding), zero past lane 576, then :data:`ZERO_ROWS` zero rows."""
+    window = jnp.pad(window_latent, ((0, ZERO_ROWS), (0, LANES - window_latent.shape[1])))
+    return window.astype(jnp.float8_e4m3fn)
+
+
 def gather_table(pages, window_latent):
     """``(table, window_base)``: FP8 ``[S * 512 + T + ZERO_ROWS, 640]`` token
     rows, the gathered FP8 pages' tokens (row ``s * 512 + t`` is token ``t``
@@ -205,8 +212,7 @@ def gather_table(pages, window_latent):
     128, 4, 640]``, or already token rows ``[S * 512 + table_extra(T), 640]``
     (``gathered_prefix_pages(flat_extra=table_extra(T))``) whose last rows
     take the window and the zeros in place."""
-    window = jnp.pad(window_latent, ((0, ZERO_ROWS), (0, LANES - window_latent.shape[1])))
-    window = window.astype(jnp.float8_e4m3fn)
+    window = window_rows(window_latent)
     if pages.ndim == 2:
         base = pages.shape[0] - window.shape[0]
         return jax.lax.dynamic_update_slice(pages, window, (base, 0)), base
@@ -215,19 +221,24 @@ def gather_table(pages, window_latent):
     return jnp.concatenate((arena, window), axis=0), slots * 512
 
 
+PLANES = LANES // 128  # 128-lane planes of a key row
+
+
 def _row_kernel(count_ref, *refs):
     """``rows`` rows per step: each row's queries over its gathered keys
-    ``[topk, 640]`` (FP8), its first ``count`` valid, in one softmax pass
-    (``S = Q K^T``; the denominators from ones in lanes 576:). ``refs``: the
-    queries ``q_nope W_UK^T`` FP32 ``[H, 512]`` and ``[q_rope | 0]`` ``[H,
-    128]``, the keys, the output. The nope part goes in two BF16 parts (its
-    rounding, then the FP32 remainder), so the scores lose no BF16 rounding of
-    it. A row of no keys (``count`` zero: past the window's tokens) gives zeros
-    without reading its keys, which the gather may leave unwritten."""
+    ``[topk, 640]`` (FP8: the row gather's rows, or :func:`token_keys`' five
+    int32 ``[topk / 4, 128]`` byte planes, each bitcast to 128 FP8 lanes), its
+    first ``count`` valid, in one softmax pass (``S = Q K^T``; the denominators
+    from ones in lanes 576:). ``refs``: the queries ``q_nope W_UK^T`` FP32
+    ``[H, 512]`` and ``[q_rope | 0]`` ``[H, 128]``, the keys, the output. The
+    nope part goes in two BF16 parts (its rounding, then the FP32 remainder),
+    so the scores lose no BF16 rounding of it. A row of no keys (``count``
+    zero: past the window's tokens) gives zeros without reading its keys,
+    which the gather may leave unwritten."""
     keys_ref, out_ref = refs[-2:]
     step = pl.program_id(0)
     rows = out_ref.shape[0]
-    topk = keys_ref.shape[0] // rows
+    topk = keys_ref.shape[0] // rows if len(keys_ref.shape) == 2 else keys_ref.shape[2] * 4
     for r in range(rows):
         count = count_ref[step * rows + r]
 
@@ -244,7 +255,11 @@ def _attend_row(refs, r, count, topk):
     """:func:`_row_kernel`'s row ``r`` of its step: its first ``count`` keys."""
     keys_ref, out_ref = refs[-2:]
     contract = (((1,), (1,)), ((), ()))
-    keys = keys_ref[pl.ds(r * topk, topk)].astype(jnp.bfloat16)
+    if len(keys_ref.shape) == 2:
+        keys = keys_ref[pl.ds(r * topk, topk)].astype(jnp.bfloat16)
+    else:
+        keys = jnp.concatenate([pltpu.bitcast(keys_ref[r, p], jnp.float8_e4m3fn).astype(jnp.bfloat16)
+                                for p in range(PLANES)], axis=1)
     lane = jax.lax.broadcasted_iota(jnp.int32, keys.shape, 1)
     keys = jnp.where(lane < USED, keys, jnp.ones((), keys.dtype))
     nope = refs[0][r]
@@ -269,20 +284,25 @@ def _attend_row(refs, r, count, topk):
 def mla_sparse_rows(query, keys, counts, *, rows: int = 2):
     """``[R, H, 512]`` FP32: each row's queries over its gathered keys (``[R
     topk, 640]`` FP8, the gather's rows as they come: row ``r``'s from ``r
-    topk``, its first ``counts[r]`` valid). ``query``: the pair of
-    :func:`absorb_parts`, absorbed and scaled (scored in two BF16 parts)."""
+    topk``, its first ``counts[r]`` valid; or int32 ``[R, 5, topk / 4, 128]``,
+    :func:`token_keys`' planes, each a free bitcast of the FP8 keys' 128 lanes).
+    ``query``: the pair of :func:`absorb_parts`, absorbed and scaled (scored in
+    two BF16 parts)."""
     total, heads, _ = query[0].shape
-    topk = keys.shape[0] // total
     if total % rows:
         raise ValueError("rows must divide the query rows")
     specs = [pl.BlockSpec((rows, heads, part.shape[-1]), lambda i, *_: (i, 0, 0)) for part in query]
+    if keys.ndim == 2:
+        keys_spec = pl.BlockSpec((rows * (keys.shape[0] // total), LANES), lambda i, *_: (i, 0))
+    else:
+        keys_spec = pl.BlockSpec((rows, *keys.shape[1:]), lambda i, *_: (i, 0, 0, 0))
     return pl.pallas_call(
         _row_kernel,
         out_shape=jax.ShapeDtypeStruct((total, heads, LATENT), jnp.float32),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(total // rows,),
-            in_specs=[*specs, pl.BlockSpec((rows * topk, LANES), lambda i, *_: (i, 0))],
+            in_specs=[*specs, keys_spec],
             out_specs=pl.BlockSpec((rows, heads, LATENT), lambda i, *_: (i, 0, 0)),
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
@@ -291,10 +311,229 @@ def mla_sparse_rows(query, keys, counts, *, rows: int = 2):
     )(counts.astype(jnp.int32), *query, keys)
 
 
+ROPE_PLANE = (USED - LATENT) // 4  # rope lanes per byte plane
+TOKEN_BLOCK = 512  # table rows per copy of the token table's writer
+TOKEN_STREAMS = 4  # the token gather's index chunks of 16 in flight
+
+
+def _delta_swap(x, y, shift: int, mask: int):
+    t = (jax.lax.shift_right_logical(x, shift) ^ y) & mask
+    return x ^ (t << shift), y ^ t
+
+
+def _byte_planes(words):
+    """The 4 x 4 byte transpose of four int32 arrays: byte ``k`` of output
+    ``b`` is byte ``b`` of input ``k``."""
+    d0, d1, d2, d3 = words
+    d0, d2 = _delta_swap(d0, d2, 16, 0xFFFF)
+    d1, d3 = _delta_swap(d1, d3, 16, 0xFFFF)
+    d0, d1 = _delta_swap(d0, d1, 8, 0x00FF00FF)
+    d2, d3 = _delta_swap(d2, d3, 8, 0x00FF00FF)
+    return d0, d1, d2, d3
+
+
+def _token_rows_kernel(used_ref, table_hbm, window_hbm, latent_hbm, rope_hbm, inp, latent, rope, sems, *,
+                       block: int, base: int, window_block: int):
+    """:func:`token_rows_table`: copies of ``block`` FP8 rows into VMEM, each
+    word row's four tokens byte-transposed into their latent rows and rope
+    units, written back while the next copy is in flight; the table's rows
+    ``[0, used)``, then the window's (its last copy moved back to end at the
+    window's end)."""
+
+    def relayout(slot, rows):
+        quarter = rows // 4
+
+        def words(lane):
+            return pltpu.bitcast(inp[slot, pl.ds(0, rows), pl.ds(lane, 128)], jnp.int32)
+
+        planes = _byte_planes([words(128 * b) for b in range(4)])
+        for k in range(4):
+            latent[slot, pl.ds(k, quarter, stride=4), :] = planes[k]
+        tail = words(LATENT)
+        ropes = _byte_planes([tail if b == 0 else pltpu.roll(tail, 128 - ROPE_PLANE * b, 1) for b in range(4)])
+        lane = jax.lax.broadcasted_iota(jnp.int32, tail.shape, 1) // ROPE_PLANE
+        units = ropes[0]
+        for k in range(1, 4):
+            units = jnp.where(lane == k, pltpu.roll(ropes[k], ROPE_PLANE * k, 1), units)
+        rope[slot, pl.ds(0, quarter)] = units
+
+    def run(source, count, start, dest, rows):
+        quarter = rows // 4
+
+        def read(q, slot):
+            return pltpu.make_async_copy(source.at[pl.ds(start(q), rows)], inp.at[slot, pl.ds(0, rows)],
+                                         sems.at[0, slot])
+
+        def write(q, slot):
+            at = dest(q)
+            return (pltpu.make_async_copy(latent.at[slot, pl.ds(0, rows)], latent_hbm.at[pl.ds(at, rows)],
+                                          sems.at[1, slot]),
+                    pltpu.make_async_copy(rope.at[slot, pl.ds(0, quarter)],
+                                          rope_hbm.at[pl.ds(pl.multiple_of(at // 4, 8), quarter)],
+                                          sems.at[2, slot]))
+
+        @pl.when(count > 0)
+        def _():
+            read(0, 0).start()
+
+        @pl.loop(0, count)
+        def _(q):
+            slot = q % 2
+            read(q, slot).wait()
+
+            @pl.when(q + 1 < count)
+            def _():
+                read(q + 1, 1 - slot).start()
+
+            @pl.when(q >= 2)
+            def _():
+                for copy in write(q - 2, slot):
+                    copy.wait()
+
+            relayout(slot, rows)
+            for copy in write(q, slot):
+                copy.start()
+
+        @pl.when(count >= 2)
+        def _():
+            for copy in write(count - 2, count % 2):
+                copy.wait()
+
+        @pl.when(count >= 1)
+        def _():
+            for copy in write(count - 1, (count - 1) % 2):
+                copy.wait()
+
+    def table_row(q):
+        return pl.multiple_of(q * block, block)
+
+    run(table_hbm, (used_ref[0] + block - 1) // block, table_row, table_row, block)
+    window = window_hbm.shape[0]
+
+    def window_row(q):
+        return pl.multiple_of(jnp.minimum(q * window_block, window - window_block), 32)
+
+    run(window_hbm, -(-window // window_block), window_row, lambda q: pl.multiple_of(base + window_row(q), 32),
+        window_block)
+
+
+def token_rows_table(table, window, used):
+    """The token table of an exchanged FP8 table ``[S, 640]`` whose last
+    ``W`` rows take ``window`` (FP8 ``[W, 640]``, :func:`window_rows`), from
+    the table's rows ``[0, used)`` and the window (the other rows unwritten):
+    ``(latent, rope)``, int32 ``[S, 128]`` with row ``t`` token ``t``'s latent
+    in byte planes (byte ``b`` of word ``j`` is lane ``128 b + j``), and int32
+    ``[S / 4, 128]`` with lanes ``[16 k, 16 k + 16)`` of row ``u`` token ``4 u +
+    k``'s rope in byte planes (byte ``b`` of word ``j`` is lane ``512 + 16 b +
+    j``). Every byte is copied as it is."""
+    block = TOKEN_BLOCK
+    rows = table.shape[0]
+    window_block = min(block, window.shape[0])
+    if window.shape[0] % 32 or (rows - window.shape[0]) % 32 or rows < window.shape[0] + block:
+        raise ValueError("the token table's copies are whole FP8 row tiles inside the table")
+    return pl.pallas_call(
+        functools.partial(_token_rows_kernel, block=block, base=rows - window.shape[0], window_block=window_block),
+        out_shape=(jax.ShapeDtypeStruct((rows, 128), jnp.int32), jax.ShapeDtypeStruct((rows // 4, 128), jnp.int32)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.HBM)],
+            out_specs=(pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.HBM)),
+            scratch_shapes=(pltpu.VMEM((2, block, LANES), table.dtype), pltpu.VMEM((2, block, 128), jnp.int32),
+                            pltpu.VMEM((2, block // 4, 128), jnp.int32), pltpu.SemaphoreType.DMA((3, 2))),
+        ),
+        name="kimi_prefill_token_rows",
+    )(jnp.reshape(used, (1,)).astype(jnp.int32), table, window)
+
+
+def _token_keys_kernel(latent_hbm, rope_hbm, index_hbm, valid_hbm, out_hbm, *, subcores: int, workers: int,
+                       steps: int, topk: int):
+    """:func:`token_keys` on one vector subcore: whole query rows (``topk``
+    indices) in turn; each step gathers :data:`TOKEN_STREAMS` chunks of 16
+    tokens' latent rows and rope units and byte-transposes each four tokens
+    into one word row of the five FP8 planes."""
+    worker = jax.lax.axis_index("core") * subcores + jax.lax.axis_index("subcore")
+    streams = TOKEN_STREAMS
+    chunk = streams * SC_LANES
+    word_rows = chunk // 4
+
+    def outer(index_ref, valid_ref):
+        query = pl.program_id(0) * workers + worker
+
+        def window(r, s):
+            return index_ref[pl.ds((r * streams + s) * SC_LANES, SC_LANES)]
+
+        def body(*refs):
+            latents, ropes, out_ref = refs[:streams], refs[streams:2 * streams], refs[-1]
+
+            @plsc.parallel_loop(0, 128, step=SC_LANES)
+            def _(c):
+                for s in range(streams):
+                    for g in range(4):
+                        planes = _byte_planes([latents[s][pl.ds(4 * g + k, 1), pl.ds(c, SC_LANES)]
+                                               for k in range(4)])
+                        for b in range(4):
+                            out_ref[0, b, pl.ds(4 * s + g, 1), pl.ds(c, SC_LANES)] = planes[b]
+
+            for s in range(streams):
+                for g in range(4):
+                    planes = _byte_planes([ropes[s][pl.ds(4 * g + k, 1), :] for k in range(4)])
+                    for b in range(4):
+                        out_ref[0, 4, pl.ds(4 * s + g, 1), pl.ds(ROPE_PLANE * b, ROPE_PLANE)] = planes[b]
+            out_ref[0, 4, :, pl.ds(4 * ROPE_PLANE, 128 - 4 * ROPE_PLANE)] = jnp.zeros(
+                (word_rows, 128 - 4 * ROPE_PLANE), jnp.int32)
+
+        latent_specs = tuple(pl.BlockSpec((pl.Indirect(SC_LANES), 128), lambda r, s=s: (window(r, s), 0))
+                             for s in range(streams))
+        rope_specs = tuple(
+            pl.BlockSpec((pl.Indirect(SC_LANES), ROPE_PLANE),
+                         lambda r, s=s: ((window(r, s) >> 2) * (128 // ROPE_PLANE) + (window(r, s) & 3), 0))
+            for s in range(streams))
+        out_spec = pl.BlockSpec((1, PLANES, word_rows, 128), lambda r: (query, 0, r, 0))
+
+        @pl.when(query * topk < valid_ref[pl.ds(0, SC_LANES)][0])
+        def _():
+            pltpu.emit_pipeline(body, grid=(steps,), in_specs=latent_specs + rope_specs, out_specs=(out_spec,))(
+                *([latent_hbm] * streams), *([rope_hbm] * streams), out_hbm)
+
+    pltpu.emit_pipeline(
+        outer,
+        grid=(index_hbm.shape[0] // (topk * workers),),
+        in_specs=(pl.BlockSpec((topk,), lambda q: (q * workers + worker,)),
+                  pl.BlockSpec((SC_LANES,), lambda q: (0,))),
+    )(index_hbm, valid_hbm)
+
+
+def token_keys(tables, index, end, *, topk: int = 2048):
+    """int32 ``[N / topk, 5, topk / 4, 128]``: the token table's
+    (:func:`token_rows_table`) rows ``index[:end]`` (``[N]``, ``end`` a multiple
+    of ``topk``) on the SparseCores, each query row's ``topk`` keys as five
+    128-lane planes of their FP8 rows (:func:`gather_table`'s packing; a plane
+    is a free bitcast of FP8 ``[topk, 128]``; lanes 576: zero), each token's 576
+    bytes read once; query rows from ``end`` on may stay unwritten."""
+    latent, rope = tables
+    info = pltpu.get_tpu_info().sparse_core
+    workers = info.num_cores * info.num_subcores
+    if index.shape[0] % (topk * workers) or topk % (TOKEN_STREAMS * SC_LANES):
+        raise ValueError("the token gather takes whole query rows on every subcore")
+    mesh = plsc.VectorSubcoreMesh(num_cores=info.num_cores, num_subcores=info.num_subcores,
+                                  core_axis_name="core", subcore_axis_name="subcore")
+    return pl.kernel(
+        functools.partial(_token_keys_kernel, subcores=info.num_subcores, workers=workers,
+                          steps=topk // (TOKEN_STREAMS * SC_LANES), topk=topk),
+        out_type=jax.ShapeDtypeStruct((index.shape[0] // topk, PLANES, topk // 4, 128), jnp.int32),
+        compiler_params=pltpu.CompilerParams(use_tc_tiling_on_sc=False, needs_layout_passes=True,
+                                             disable_bounds_checks=True),
+        mesh=mesh,
+        cost_estimate=pl.CostEstimate(flops=0, transcendentals=0,
+                                      bytes_accessed=index.shape[0] * (USED + LANES)),
+        name="kimi_token_keys",
+    )(latent, rope.reshape(-1, ROPE_PLANE), index.astype(jnp.int32), jnp.full((SC_LANES,), end, jnp.int32))
+
+
 def attend_rows(query, window_latent, key_value_up, pages, order, select, *, capacity: int, gather,
                 runs: int = 64, transposed: bool = False, topk: int = 2048, rows: int = 2, compact: str = "xla",
                 words_as_written: bool = False, spread_empty: bool = False, spans=None, compact_cost: bool = False,
-                prefix=None):
+                prefix=None, used_rows=None):
     """Each row's attention over its selected tokens by per-row token gathers:
     ``[R, H, 128]`` BF16. ``gather(table, indices, end)`` gathers the FP8 table
     rows of ``indices[:end]`` (the SparseCore's ``ragged_gather_v2``; the rows
@@ -311,13 +550,23 @@ def attend_rows(query, window_latent, key_value_up, pages, order, select, *, cap
     ``compact_cost``: the compaction states a cost, so the scheduler overlaps
     it with the page gather. ``prefix`` (``compact="sparse_core"``): ``pages``
     is an exchanged table (``dsa_prefix_exchange``, token rows with
-    ``table_extra`` rows after them) and ``prefix`` its ``(need, rows)``."""
+    ``table_extra`` rows after them) and ``prefix`` its ``(need, rows)``.
+    ``used_rows`` (with ``prefix``): the exchanged table's rows in use; the
+    keys then come from its token table (:func:`token_rows_table`,
+    :func:`token_keys`) in place of ``gather``: the same bytes."""
     count, heads, _ = query.shape
     if count % rows:
         raise ValueError("whole kernel steps must divide the rows")
     q = absorb_parts(query, key_value_up)
     cached = order[0] * PAGE_CHUNKS * CHUNK
-    table, base = gather_table(pages, window_latent)
+    if used_rows is None:
+        table, base = gather_table(pages, window_latent)
+    else:
+        if prefix is None or pages.ndim != 2:
+            raise ValueError("used_rows needs prefix and a flat exchanged table")
+        window = window_rows(window_latent)
+        base = pages.shape[0] - window.shape[0]
+        table, gather = token_rows_table(pages, window, used_rows), token_keys
     zero = base + window_latent.shape[0]
     if compact == "sparse_core":
         if words_as_written:
