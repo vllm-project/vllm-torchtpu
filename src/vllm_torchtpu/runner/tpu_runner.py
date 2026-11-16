@@ -91,6 +91,7 @@ from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -425,6 +426,12 @@ def _spec_logprob_row_tokens(
     return out[:num_rows, None]
 
 
+# The input ids reaching async substitution can carry the forward's
+# mark_dynamic stamp, which outranks dynamic=False and recompiled the same shape
+# mid-run; strip it with an owned alias (not eagle3's `a[:]` view): the program
+# mutates the ids in place, and the caller gets its own tensor back, so the
+# forward receives exactly the object it passed in.
+@static_shape_args_owned
 @helper_compile("substitute_placeholder_token")
 def _substitute_placeholder_token(
     input_ids: torch.Tensor,
