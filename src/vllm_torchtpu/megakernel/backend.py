@@ -44,6 +44,7 @@ _LOADER_KEYS = {
         "presharded",
         "attention_dp",
         "shared_blocks",
+        "routed_expert_fp8_activations",
         "synthetic_acceptance_lengths",
         "synthetic_indexer",
         "indexer_seed",
@@ -166,6 +167,20 @@ def attention_dp(vllm_config: Any) -> int:
     if role(vllm_config) != "decode":
         return 1
     return int(_loader_config(vllm_config, "decode").get("attention_dp", 1))
+
+
+def routed_expert_fp8_activations(vllm_config: Any) -> bool:
+    """Whether the decoder runs its routed experts with the new routed expert
+    stream, which quantizes activations to FP8 per row
+    (``routed_expert_fp8_activations`` in the decode role's loader config,
+    default on). Off falls back to Kimi's expert loop over the native layout.
+    The aggregate engine always keeps Kimi's loop, so only the decode role takes
+    the key."""
+    if role(vllm_config) != "decode":
+        return True
+    return bool(
+        _loader_config(vllm_config, "decode").get("routed_expert_fp8_activations", True)
+    )
 
 
 def shared_blocks(vllm_config: Any) -> int | None:

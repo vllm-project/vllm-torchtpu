@@ -78,6 +78,27 @@ def test_role_rejects_kv_both_and_unknown_aggregate_keys():
     assert backend.draft(config) is None
 
 
+def test_routed_expert_fp8_activations_loader_key():
+    off = {"presharded": "/p", "routed_expert_fp8_activations": False}
+    assert backend.routed_expert_fp8_activations(_vllm_config("kv_consumer"))
+    assert not backend.routed_expert_fp8_activations(_vllm_config("kv_consumer", off))
+    # the prefill role holds its own experts and the aggregate engine always
+    # keeps Kimi's expert loop: neither takes the key
+    with pytest.raises(ValueError, match="prefill role"):
+        backend.presharded(_vllm_config("kv_producer", off))
+    with pytest.raises(ValueError, match="aggregate role"):
+        backend.role(_vllm_config(None, off))
+    assert backend.routed_expert_fp8_activations(_vllm_config("kv_producer"))
+    # the removed bf16 option is no longer a key
+    with pytest.raises(ValueError, match="decode role"):
+        backend.presharded(
+            _vllm_config(
+                "kv_consumer",
+                {"presharded": "/p", "routed_expert_bf16_activations": True},
+            )
+        )
+
+
 def test_backend_not_selected():
     config = _vllm_config()
     config.load_config.load_format = "auto"
@@ -334,6 +355,9 @@ def test_shared_families_are_the_decoders_arrays(monkeypatch, preshard, k31):
     root, cache = preshard
     _use_config(monkeypatch, prefill_expert_parallel=16)
     prefill = {n: v for _, n, v in rank_loader.iter_prefill_rank(root, cache, 0)}
+    # the toy pre-shard's experts have no repacked shapes: load the decoder's
+    # native experts (expert families are skipped below)
+    _use_config(monkeypatch, prefill_expert_parallel=8)
     decode = {
         _base(n): v
         for _, n, v in rank_loader.iter_decode_rank(
@@ -352,6 +376,24 @@ def test_shared_families_are_the_decoders_arrays(monkeypatch, preshard, k31):
     if k31:
         for name in rank_loader.K31_DECODE_ONLY:
             assert name not in decode or decode[name].shape != prefill[name].shape
+
+
+def test_expert_jobs_are_repacked_unless_the_prefill_shares_experts(monkeypatch):
+    monkeypatch.setattr(
+        rank_loader.routed_expert_layout,
+        "repack_jobs",
+        lambda *args: iter([("repacked", 1, None)]),
+    )
+    rank_dir = types.SimpleNamespace(
+        spec=lambda name: {"shape": [1, 2], "dtype": "uint32"},
+        expert_parts=lambda name: iter([(f"native:{name}", 1, None)]),
+    )
+    _use_config(monkeypatch, prefill_expert_parallel=16)
+    assert [job[0] for job in rank_loader._expert_jobs(rank_dir)] == ["repacked"]
+    _use_config(monkeypatch, prefill_expert_parallel=8)
+    assert {job[0] for job in rank_loader._expert_jobs(rank_dir)} == {
+        f"native:{name}" for name in rank_loader.EXPERT_FAMILIES
+    }
 
 
 def test_aggregate_hands_the_decoders_tensors_to_the_prefill(monkeypatch):

@@ -66,6 +66,9 @@ class MegakernelEngineConfig:
     # Decoder attention data parallelism: groups of TP / attention_dp ranks,
     # each decoding its own requests with DCP over the group.
     attention_dp: int = 1
+    # False: the decoder keeps Kimi's expert loop over the native layout instead
+    # of the new routed expert stream (see ``kimi_k3.kernels.routed_expert_layout``).
+    routed_expert_fp8_activations: bool = True
     # A pipeline stage's program: stages, and the stage's context-parallel ranks.
     pipeline_parallel_size: int = 1
     prefill_context_parallel_size: int = 1
@@ -123,6 +126,9 @@ class MegakernelEngineConfig:
                 spec, backend.synthetic_acceptance_lengths(vllm_config)
             ),
             attention_dp=backend.attention_dp(vllm_config),
+            routed_expert_fp8_activations=backend.routed_expert_fp8_activations(
+                vllm_config
+            ),
             pipeline_parallel_size=int(parallel.pipeline_parallel_size),
             prefill_context_parallel_size=int(parallel.prefill_context_parallel_size),
             step_rows_bounded=_pipeline_chunks(vllm_config),

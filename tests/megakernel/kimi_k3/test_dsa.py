@@ -2010,7 +2010,12 @@ def _dp2_stack_traces(
 
     from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 
-    kernel_config.install(kernel_config.KernelConfig(attention_dp=2, dcp_group=16))
+    # native-layout expert fixtures, so Kimi's expert loop (see conftest.py)
+    kernel_config.install(
+        kernel_config.KernelConfig(
+            attention_dp=2, dcp_group=16, routed_expert_fp8_activations=False
+        )
+    )
     from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel, dsa_decode
 
     warnings.filterwarnings("ignore", "The decoder's VMEM plan leaves less")

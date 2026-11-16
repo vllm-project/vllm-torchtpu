@@ -39,6 +39,8 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels import (
     dsa_gather,
     dsa_select,
     mla_dcp,
+    routed_expert_layout,
+    routed_expert_stream,
 )
 from vllm_torchtpu.megakernel.kimi_k3.layout import CONV_HEAD_ROWS
 
@@ -58,6 +60,25 @@ class _PaddedBf16Rows(pool_alias.Reinterpret):
 
 # Named phase scopes for XProf custom-call tracing (KernelConfig.phase_scopes=True).
 PHASE_SCOPES = _config().phase_scopes
+LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beats the direct one (14.2 -> 9.7 us at 64, 25.0 -> 14.4 at 128)
+
+
+# Routed experts over the repacked weight layout (KernelConfig.routed_expert_stream; off for the aggregate engine): expert_gu (E, 2, 480, 768) and expert_down (E, 2, 56, 3584)
+# carry their own scales and expert_gus / expert_ds are placeholders; the stream of routed_expert_stream.py replaces Kimi's expert loop.
+ROUTED_EXPERT_STREAM = _config().routed_expert_stream
+ROUTED_EXPERT_SLOTS = _config().routed_expert_slots  # expert ring slots (VMEM) of the repacked layout
+
+
+def _loop_shape(rows, cols):
+    """Shape of a Kimi expert-loop scratch buffer (accumulators, compact sources); the new routed expert stream does not use them."""
+    return (8, 128) if ROUTED_EXPERT_STREAM else (rows, cols)
+
+
+def _expert_dims(gate_up_shape, down_shape):
+    """(expert_input_size, expert_width) of an expert weight family's per-layer shapes."""
+    if ROUTED_EXPERT_STREAM:
+        return routed_expert_layout.K, routed_expert_layout.NSL * routed_expert_layout.WS
+    return gate_up_shape[1] * 8, down_shape[1] * 8
 
 
 def _phase(name):
@@ -2568,7 +2589,7 @@ class MixtureOfExpertsWorkspace:
     output_send_semaphores: Any  # [2] or [7]
     output_receive_semaphores: Any  # [2] or [7]
     latent_send_semaphores: Any  # [2]
-    latent_receive_semaphores: Any  # [2]
+    latent_receive_semaphores: Any  # [6]: stage * 2 + parity (the direct gather uses [parity])
     # Sharded routing only: this pair's selection rows and everyone's.
     selection_source_vmem: Any = None  # [batch_size / 4, 128] FP32
     selections_vmem: Any = None  # [batch_size, 128] FP32
@@ -2646,8 +2667,9 @@ def moe(
     expert_output_size = weights.expert_down_projection.shape[-1]
     local_expert_count = weights.expert_gate_up_projection.shape[0]
     expert_tensor_parallel = 32 * local_expert_count // expert_count
-    expert_width = weights.expert_down_projection.shape[1] * 8
-    expert_input_size = weights.expert_gate_up_projection.shape[1] * 8
+    expert_input_size, expert_width = _expert_dims(
+        weights.expert_gate_up_projection.shape, weights.expert_down_projection.shape
+    )
     shared_width = weights.shared_down_projection.shape[0]
     expert_prefetch_slot_count = 4
 
@@ -2690,7 +2712,7 @@ def moe(
     if expert_input_size % 512 or expert_output_size % 128:
         raise ValueError("Expert dimensions must satisfy MXFP4 alignment")
 
-    if (
+    if not ROUTED_EXPERT_STREAM and (
         weights.expert_gate_up_projection.shape[1:]
         != (expert_input_size // 8, 2 * expert_width)
         or weights.expert_gate_up_scales.shape[1:]
@@ -2698,7 +2720,7 @@ def moe(
         or weights.expert_gate_up_scales.dtype != jnp.uint8
     ):
         raise ValueError("MXFP4 gate/up weights have inconsistent shapes")
-    if (
+    if not ROUTED_EXPERT_STREAM and (
         weights.expert_down_projection.shape[1] * 8 != expert_width
         or weights.expert_down_scales.dtype != jnp.uint8
     ):
@@ -2728,20 +2750,20 @@ def moe(
         (workspace.routed_outputs_vmem.shape, (batch_size, latent_size)),
         (
             workspace.gate_up_accumulator_vmem.shape,
-            (accumulator_rows[0], 4 * expert_width),
+            _loop_shape(accumulator_rows[0], 4 * expert_width),
         ),
         (
             workspace.down_accumulator_vmem.shape,
-            (accumulator_rows[1], expert_output_size),
+            _loop_shape(accumulator_rows[1], expert_output_size),
         ),
         (workspace.processed_routes_vmem.shape, (batch_size, 128)),
         (
             workspace.first_compact_source_vmem.shape,
-            (max(1, _compact_rows(batch_size)), expert_input_size),
+            _loop_shape(max(1, _compact_rows(batch_size)), expert_input_size),
         ),
         (
             workspace.second_compact_source_vmem.shape,
-            (max(1, _compact_rows(batch_size)), expert_input_size),
+            _loop_shape(max(1, _compact_rows(batch_size)), expert_input_size),
         ),
     )
     if any(actual != expected for actual, expected in expected_workspace_shapes):
@@ -2872,11 +2894,56 @@ def moe(
             view, view, latent_receive_semaphores.at[latent_slot]
         ).wait()
 
+    # The staged latent gather (config.latent_gather_staged; ranks are 8 * host + 2 * chip + core): the 31 shards reach every rank in three
+    # forwarding stages, each one shard-wide DMA straight into its natural lane slot, with its own receive semaphore. Stage 1 sends my
+    # shard along the z line (the same chip and core on the other three hosts), stage 2 sends the four shards of my z column to the other
+    # three chips of my host (same core), stage 3 sends the 16 shards of my core class to the sibling core. Stage 2 runs at the end of
+    # the routing and stage 3 inside the expert stream (routed_expert_stream's ``advance_latent``), both after the receives they forward.
+    staged_gather = (
+        ROUTED_EXPERT_STREAM and _config().latent_gather_staged and overlap_router_latent and overlap_latent_gather
+        and batch_size >= LATENT_STAGED_MIN_ROWS
+    )
+
+    def latent_shard_copy(shard, peer, stage):
+        view = latent_vmem.at[:, pl.ds(shard * 128, 128)]
+        return tpu.make_async_remote_copy(
+            view,
+            view,
+            latent_send_semaphores.at[latent_slot],
+            latent_receive_semaphores.at[2 * stage + latent_slot],
+            device_id=(peer,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def wait_latent_shards(count, semaphore):
+        view = latent_vmem.at[:, : count * 128]
+        tpu.make_async_copy(view, view, semaphore).wait()
+
+    def latent_gather_stage_two():  # my z column's other three shards have landed: forward the column to my host-mates
+        wait_latent_shards(3, latent_receive_semaphores.at[latent_slot])
+        for z in range(4):
+            for offset in (2, 4, 6):
+                latent_shard_copy(8 * z + jax.lax.rem(rank, 8), rank ^ offset, 1).start()
+
+    def latent_gather_stage_three():  # my host's columns have landed: send my core class to the sibling core
+        wait_latent_shards(12, latent_receive_semaphores.at[2 + latent_slot])
+        for z in range(4):
+            for t in range(4):
+                latent_shard_copy(8 * z + 2 * t + jax.lax.rem(rank, 2), rank ^ 1, 2).start()
+
+    def wait_for_latent_gather_staged():
+        wait_latent_shards(16, latent_receive_semaphores.at[4 + latent_slot])
+        wait_latent_shards(31, latent_send_semaphores.at[latent_slot])
+
     def start_latent_gather(latent_input_projection_vmem, latent_input_copy):
         latent_input_copy.wait()
         latent_vmem[:, pl.ds(rank * 128, 128)] = _dot(
             hidden, latent_input_projection_vmem[...]
         ).astype(jnp.bfloat16)
+        if staged_gather:
+            for offset in (8, 16, 24):
+                latent_shard_copy(rank, rank ^ offset, 0).start()
+            return
         for offset in (
             31, 30, 29, 27, 23, 15, 28, 26, 25, 22, 21, 19,
             14, 13, 11, 7, 24, 20, 18, 17, 12, 10, 9, 6, 5, 3,
@@ -2930,29 +2997,35 @@ def moe(
             # grouped execution. Its weight slots can only be populated once
             # all routes are known; otherwise a wait can consume another
             # expert's correctly sized DMA without detecting the mismatch.
-            if group_pending_expert_routes:
+            # The new routed expert stream owns the ring slots and their semaphores; at its one-row batch size it relies on this
+            # hook to start the first loads (routed_expert_stream._stream_single), at every other size it starts its own.
+            if group_pending_expert_routes or (
+                ROUTED_EXPERT_STREAM and batch_size != routed_expert_stream.EARLY_START_ROWS
+            ):
                 return
             del unused_selected_experts
             nonlocal shared_route_prefix, prefetched_expert_count
             shared_route_prefix *= jnp.all(winners == winners[0]).astype(
                 jnp.int32
             )
+            slot_limit = (
+                ROUTED_EXPERT_SLOTS if ROUTED_EXPERT_STREAM else expert_prefetch_slot_count
+            )
             should_prefetch = (
                 shared_route_prefix
                 * owned_locally.astype(jnp.int32)[0]
-                * (
-                    route_counts[0] < expert_prefetch_slot_count
-                ).astype(jnp.int32)
+                * (route_counts[0] < slot_limit).astype(jnp.int32)
             )
 
             @pl.when(should_prefetch != 0)
             def start_expert_copy():
-                _start_async_copies(
-                    copy_expert(
-                        winners[0] % local_expert_count,
-                        route_counts[0],
-                    )
+                copies = copy_expert(
+                    winners[0] % local_expert_count,
+                    route_counts[0],
                 )
+                if ROUTED_EXPERT_STREAM:  # the scales ride in the weights' DMAs
+                    copies = SimpleNamespace(gate_up=copies.gate_up, down=copies.down)
+                _start_async_copies(copies)
 
             prefetched_expert_count += should_prefetch
 
@@ -3060,14 +3133,18 @@ def moe(
             selected_probability_totals[:, None],
             probability_totals_vmem.shape,
         )
-        _start_initial_expert_weight_copies(
-            selected_experts,
-            local_route_counts,
-            copy_expert,
-            slot_count=expert_prefetch_slot_count,
-            already_started=prefetched_expert_count,
-            group_pending_routes=group_pending_expert_routes,
-        )
+        if staged_gather:
+            with _phase("f4_latent_stage_two"):
+                latent_gather_stage_two()
+        if not ROUTED_EXPERT_STREAM:  # the new routed expert stream issues its own first copies
+            _start_initial_expert_weight_copies(
+                selected_experts,
+                local_route_counts,
+                copy_expert,
+                slot_count=expert_prefetch_slot_count,
+                already_started=prefetched_expert_count,
+                group_pending_routes=group_pending_expert_routes,
+            )
 
         if not overlap_latent_gather:
             start_latent_gather(
@@ -3130,6 +3207,11 @@ def moe(
     # The routed payload is eight contiguous token shards: each local lane
     # reduces one, then a local all-gather restores the batch for latent-up.
     reduce_scatter_routed_output = routed_reduce_scatter
+    # The routed tail's forwarding exchange (config.routed_tail_forward): see the field's comment.
+    forward_tail = (
+        ROUTED_EXPERT_STREAM and _config().routed_tail_forward and routed_reduce_scatter and not parity_routed_gather
+        and overlap_shared_reduction and routed_send_vmem is not None and batch_size == 8 * tokens_per_lane
+    )
     shared_shard_width = 1024
     shared_shard_rows = shared_shard_width // 128
     shared_shard_payload = shared_shard_rows // 2
@@ -3391,14 +3473,22 @@ def moe(
         if reduce_scatter_routed_output:
             t1 = _phase_start("t1_routed_send")
             routed_scatter_storage = routed_send_storage()
-            if batch_size < 8 * tokens_per_lane:
-                # Zero the padding tokens of the last lanes.
-                routed_scatter_storage[...] = jnp.zeros(
-                    routed_scatter_storage.shape, jnp.float32
-                )
-            encode_expert(local_expert_outputs, routed_scatter_storage)
-            for offset in range(7, 0, -1):
-                expert_shard_copy(offset).start()
+            if forward_tail:
+                # Shard t (the tokens of lane t) in slot (t & 1) * 4 + t // 2: each core's shards are contiguous by lane parity.
+                for t in range(8):
+                    encode_expert(
+                        local_expert_outputs[t * tokens_per_lane : (t + 1) * tokens_per_lane],
+                        routed_scatter_storage.reshape(8, lane_payload, 128).at[(t & 1) * 4 + t // 2],
+                    )
+            else:
+                if batch_size < 8 * tokens_per_lane:
+                    # Zero the padding tokens of the last lanes.
+                    routed_scatter_storage[...] = jnp.zeros(
+                        routed_scatter_storage.shape, jnp.float32
+                    )
+                encode_expert(local_expert_outputs, routed_scatter_storage)
+                for offset in range(7, 0, -1):
+                    expert_shard_copy(offset).start()
             _phase_end(t1)
         else:
             encode_expert(
@@ -3516,6 +3606,91 @@ def moe(
             _phase_end(t6)
             reduction_phase[0] += 2
             return
+        if forward_tail:
+            # Slots are by lane parity: the shard of lane l is slot (l & 1) * 4 + l // 2. Receive slots: the sibling's four shards land in
+            # this core's parity block of expert_local_reduction_vmem, the chip stage's three in the other block (by sending chip).
+            lane = rank % 8
+            chip, parity = lane // 2, lane % 2
+            block, other = parity * 4, (1 - parity) * 4
+            send_slots = routed_send_storage().reshape(8, lane_payload, 128)
+            receive_slots = expert_local_reduction_vmem
+
+            def encode_shard_value(value):
+                return jax.lax.bitcast_convert_type(tpu.bitcast(value.astype(jnp.bfloat16), jnp.uint32), jnp.float32)
+
+            def decode_shard(value):
+                return tpu.bitcast(jax.lax.bitcast_convert_type(value, jnp.uint32), jnp.bfloat16).astype(jnp.float32)
+
+            def tail_copy(source, target, peer, semaphore):
+                return tpu.make_async_remote_copy(
+                    source, target, send_semaphores.at[semaphore], receive_semaphores.at[semaphore],
+                    device_id=(peer,), device_id_type=pl.DeviceIdType.MESH,
+                )
+
+            def finish_copies(copies):
+                for copy in copies:
+                    copy.start()
+                for copy in copies:
+                    copy.wait_recv()
+                for copy in copies:
+                    copy.wait_send()
+
+            t3 = _phase_start("t3_routed_local")
+            # Die-to-die: the four shards that belong to the sibling's lanes.
+            finish_copies([tail_copy(
+                send_slots.at[pl.ds(other, 4)], receive_slots.at[pl.ds(other, 4), :lane_payload, :], rank ^ 1, 10,
+            )])
+            for q in range(4):
+                send_slots.at[block + q][...] = encode_shard_value(
+                    decode_shard(send_slots[block + q]) + decode_shard(receive_slots[block + q, :lane_payload, :])
+                )
+            # Chip to chip: the pair sum for each other chip's lane of this parity, into that chip's other-block slot (by my chip).
+            finish_copies([
+                tail_copy(
+                    send_slots.at[block + (chip ^ (offset // 2))], receive_slots.at[other + chip, :lane_payload, :], rank ^ offset, 11,
+                )
+                for offset in (2, 4, 6)
+            ])
+            host_sum = decode_shard(send_slots[block + chip])
+            for offset in (2, 4, 6):
+                host_sum = host_sum + decode_shard(receive_slots[other + (chip ^ (offset // 2)), :lane_payload, :])
+            expert_host_reduction_vmem.at[rank // 8, :lane_payload, :][...] = encode_shard_value(host_sum)
+            _phase_end(t3)
+            t4 = _phase_start("t4_routed_host")
+            for offset in range(3, 0, -1):
+                expert_copy(lane_payload, offset, True).start()
+            for offset in range(3, 0, -1):
+                expert_copy(lane_payload, offset, True).wait()
+            _phase_end(t4)
+            t5 = _phase_start("t5_routed_gather")
+            own_slot = block + chip
+            encode_expert(
+                decode_expert(expert_host_reduction_vmem[:, :lane_payload, :]),
+                send_slots.at[own_slot],
+            )
+            chip_copies = [
+                tail_copy(send_slots.at[own_slot], send_slots.at[own_slot], rank ^ offset, 12) for offset in (2, 4, 6)
+            ]
+            for copy in chip_copies:
+                copy.start()
+            with _phase("t6_shared_during_routed_gather"):
+                finish_shared_host_reduction(shared_transport_payload, reduced_shared_outputs)
+            for copy in chip_copies:
+                copy.wait_recv()
+            for copy in chip_copies:
+                copy.wait_send()
+            finish_copies([tail_copy(
+                send_slots.at[pl.ds(block, 4)], send_slots.at[pl.ds(block, 4)], rank ^ 1, 13,
+            )])
+            for lane_index in range(8):
+                reduced_expert_outputs[
+                    lane_index * tokens_per_lane : (lane_index + 1) * tokens_per_lane, :expert_output_size
+                ] = decode_shard(send_slots[(lane_index & 1) * 4 + lane_index // 2]).reshape(
+                    tokens_per_lane, expert_output_size
+                )
+            _phase_end(t5)
+            reduction_phase[0] += 2
+            return
         if reduce_scatter_routed_output:
             t3 = _phase_start("t3_routed_local")
             lane = rank % 8
@@ -3602,17 +3777,34 @@ def moe(
         reduction_phase[0] += 2
 
 
-    if shared_sharded:
-        assert reduce_scatter_shared_output
-        begin_shared_reduction(
-            routed_outputs_vmem[:, :shared_width].astype(jnp.bfloat16)
-        )
-    else:
-        begin_shared_reduction(shared_outputs_vmem[...])
-    if overlap_latent_gather:
+    def start_shared_reduction():
+        if shared_sharded:
+            assert reduce_scatter_shared_output
+            begin_shared_reduction(
+                routed_outputs_vmem[:, :shared_width].astype(jnp.bfloat16)
+            )
+        else:
+            begin_shared_reduction(shared_outputs_vmem[...])
+
+    # With the staged latent gather the shared reduction starts after the gather: its sends (about 1.8 MB a core to the host's other cores)
+    # would otherwise share the host's links with the gather's host stage and slow it by 3-4x; the reduction has the whole expert loop.
+    if not staged_gather:
+        start_shared_reduction()
+    if overlap_latent_gather and not ROUTED_EXPERT_STREAM:  # Kimi's loop reads the latent from its first step
         wait_for_latent_gather()
+    # The new stream waits for the gather itself, right before its first read of the latent (after its routing-only setup).
+    stream_options = (
+        {
+            "before_latent": wait_for_latent_gather_staged if staged_gather else wait_for_latent_gather if overlap_latent_gather else None,
+            "advance_latent": latent_gather_stage_three if staged_gather else None,
+            "after_latent": start_shared_reduction if staged_gather else None,
+        }
+        if ROUTED_EXPERT_STREAM
+        else {}
+    )
+
     def run_expert_stream(progress):
-        _run_routed_expert_stream(
+        (routed_expert_stream.run_routed_expert_stream if ROUTED_EXPERT_STREAM else _run_routed_expert_stream)(
             latent_vmem,
             selected_experts_vmem[:, :selected_expert_count],
             selected_probabilities_vmem[:, :selected_expert_count],
@@ -3643,6 +3835,7 @@ def moe(
             paired_staging=paired_staging,
             plan_sixteen_rows=plan_sixteen_rows,
             sixteen_row_passes=sixteen_row_passes,
+            **stream_options,
         )
 
     def run_with_shared_progress(progress_state):
@@ -7035,7 +7228,7 @@ MLA_EXTRA_WEIGHTS = ("m_qb", "m_kb", "m_gate")
 
 def _expert_slot_shape(value_shape):
     """VMEM shape of an expert family's weight slots: four experts."""
-    return (4, *value_shape[1:])
+    return (ROUTED_EXPERT_SLOTS if ROUTED_EXPERT_STREAM else 4, *value_shape[1:])
 
 
 def _pool_layout(
@@ -7346,8 +7539,7 @@ def _moe_scoped_scratch(
     gate_up = local_weights["expert_gu"]
     down = local_weights["expert_down"]
     latent_size = local_weights["latent_norm"].shape[-1]
-    expert_input_size = gate_up.shape[1] * 8
-    expert_width = down.shape[1] * 8
+    expert_input_size, expert_width = _expert_dims(gate_up.shape, down.shape)
     expert_output_size = down.shape[-1]
     accumulator_rows = _expert_accumulator_rows(
         batch_size, group_pending_routes=group_pending_routes
@@ -7378,13 +7570,13 @@ def _moe_scoped_scratch(
         tpu.VMEM((batch_size, 1024), jnp.float32),
         tpu.VMEM((batch_size, 1024 if _shared_shards(batch_size) else 7168), jnp.float32),
         tpu.VMEM((batch_size, latent_size), jnp.float32),
-        tpu.VMEM((accumulator_rows[0], 4 * expert_width), jnp.float32),
-        tpu.VMEM((accumulator_rows[1], expert_output_size), jnp.float32),
+        tpu.VMEM(_loop_shape(accumulator_rows[0], 4 * expert_width), jnp.float32),
+        tpu.VMEM(_loop_shape(accumulator_rows[1], expert_output_size), jnp.float32),
         tpu.VMEM((batch_size, 128), jnp.int32),
         *(
-            (tpu.VMEM((_compact_rows(batch_size), expert_input_size), jnp.float32),) * 2
+            (tpu.VMEM(_loop_shape(_compact_rows(batch_size), expert_input_size), jnp.float32),) * 2
             if _compact_rows(batch_size)
-            else (tpu.VMEM((1, expert_input_size), jnp.bfloat16),) * 2
+            else (tpu.VMEM(_loop_shape(1, expert_input_size), jnp.bfloat16),) * 2
         ),
         tpu.SemaphoreType.DMA((10,)),
         tpu.SemaphoreType.DMA((10,)),
@@ -7392,7 +7584,7 @@ def _moe_scoped_scratch(
         tpu.SemaphoreType.DMA((7,) if token_scatter_output else (2,)),
         tpu.SemaphoreType.DMA((7,) if token_scatter_output else (2,)),
         tpu.SemaphoreType.DMA((2,)),
-        tpu.SemaphoreType.DMA((2,)),
+        tpu.SemaphoreType.DMA((6,)),  # the latent gather's receives: 3 stages x 2 parities (see LATENT_GATHER_STAGES)
         *(
             (
                 tpu.VMEM((batch_size // 4, 128), jnp.float32),

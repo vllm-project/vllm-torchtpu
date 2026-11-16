@@ -159,6 +159,7 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
         or sparse_prefill != "off"
         or query_wire != "bf16"
         or aggregate
+        or not config.routed_expert_fp8_activations
     ):
         from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 
@@ -172,6 +173,7 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
                 dcp_query_wire=query_wire,
                 # The aggregate prefill shares the decoder's EP8 experts.
                 prefill_expert_parallel=8 if aggregate else 16,
+                routed_expert_fp8_activations=config.routed_expert_fp8_activations,
                 **(kernel_config.AGGREGATE_PREFILL if aggregate else {}),
             )
         )

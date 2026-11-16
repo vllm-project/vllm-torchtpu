@@ -14,6 +14,7 @@
 """The kernel forms these tests' fixed scratch and expectations are written for:
 the select and scorer without the serving defaults, which the tests that need them
 ask for by parameter or in a process of their own."""
+
 from vllm_torchtpu.megakernel.kimi_k3 import config
 
 config.install(
@@ -29,5 +30,10 @@ config.install(
         dsa_score_block_major=False,
         dsa_fields_own_gather_batches=(),
         dsa_score_four_rows_batches=(),
+        # these tests' expert fixtures are Kimi's native layout, read by Kimi's
+        # expert loop (the fallback of routed_expert_fp8_activations); the
+        # repacked layout and the new routed expert stream (the default) are
+        # tested in test_routed_expert_layout.py
+        routed_expert_fp8_activations=False,
     )
 )

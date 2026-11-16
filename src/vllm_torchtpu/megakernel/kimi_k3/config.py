@@ -27,6 +27,7 @@ from typing import Any
 from vllm_torchtpu.megakernel.config import set_active_kernel_config
 
 LOAD_FIELDS = ("read_streams", "load_inflight_gb")
+ROUTED_EXPERT_FIELDS = ("routed_expert_slots", "routed_expert_fp8_activations", "latent_gather_staged", "routed_tail_forward")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -340,6 +341,32 @@ class KernelConfig:
     # Kimi-K3.1's decoder stack and draft ops' XLA optimization and memory fitting effort
     # ("O0".."O3"; empty: the eager default).
     decode_compile_effort: str = "O2"
+    # The decoder's routed experts run over the repacked layout and the new
+    # routed expert stream (kernels/routed_expert_layout.py and
+    # kernels/routed_expert_stream.py) when routed_expert_fp8_activations is on
+    # and the prefill holds its own experts (prefill_expert_parallel 16).
+    # Otherwise Kimi's expert loop runs over the native layout. The new stream
+    # quantizes the expert dots' activations to FP8 per row, which changes the
+    # arithmetic: turn the flag off to fall back to the old path if that, or
+    # anything else in the new stream, is in question. The aggregate engine
+    # (prefill_expert_parallel 8) shares the decoder's native experts with its
+    # prefill and always keeps Kimi's loop.
+    # routed_expert_slots: experts in the new stream's VMEM ring (3 fits every
+    # batch; 4 is 0.1-0.3% faster at B32 and below).
+    routed_expert_fp8_activations: bool = True
+    routed_expert_slots: int = 3
+    # latent_gather_staged: the MoE's latent all-gather (one 128-lane shard a rank into every rank's copy of the batch's latent rows) is
+    # forwarded in three stages (the same shard on the other hosts, then the host's chips, then the sibling core) instead of 31 direct
+    # copies, from 64 rows up (below that the direct copies are faster); only with the new routed expert stream, which runs the stages'
+    # progress points. At 128 rows a gather takes 14.4 us against 25.0 us direct (one-kernel benchmark, 32 cores).
+    latent_gather_staged: bool = True
+    # routed_tail_forward: the routed output's reduction (the MoE's tail) exchanges through the sibling core first. Reduce-scatter: the
+    # sibling swaps the four shards that belong to the other core's lanes (die-to-die), each core sums its four pairs and sends three
+    # single shards to the same-parity cores of the host's other chips; then the cross-host exchange as before; all-gather: the three
+    # same-parity cores of the other chips, then four shards to the sibling. Each shard crosses a chip-to-chip link once, not twice.
+    # The pairs are summed and rounded to BF16 an extra time (the flat path rounds each core's whole partial once). Needs the new
+    # routed expert stream, overlapped shared reduction and a batch above 32 that fills all eight lanes (B128: 16 tokens a lane).
+    routed_tail_forward: bool = True
     # Weight loading.
     read_streams: int = 4
     load_inflight_gb: float = 16.0
@@ -360,6 +387,8 @@ class KernelConfig:
             raise ValueError("dsa_select_packed_unroll is 0, 2 or 4")
         if self.prefill_expert_parallel not in (8, 16):
             raise ValueError("prefill_expert_parallel is 8 or 16")
+        if self.routed_expert_slots not in (3, 4):
+            raise ValueError("routed_expert_slots is 3 or 4")
         if self.mla_sparse_prefill not in ("off", "rows"):
             raise ValueError("mla_sparse_prefill is off or rows")
         if self.dsa_prefill_exchange not in ("off", "on", "auto"):
@@ -390,6 +419,15 @@ class KernelConfig:
             raise ValueError(
                 "mla_decode_ktile=2048 requires attention_dp=2 and dcp_group=16"
             )
+
+    @property
+    def routed_expert_stream(self) -> bool:
+        """Whether the decoder holds its routed experts in the repacked layout
+        and runs the new routed expert stream: unless
+        ``routed_expert_fp8_activations`` is off (the fallback to Kimi's loop),
+        or the prefill shares the decoder's experts
+        (``prefill_expert_parallel`` 8), which the repack would change."""
+        return self.routed_expert_fp8_activations and self.prefill_expert_parallel == 16
 
     def key(self) -> str:
         """A stable digest of every field that shapes a kernel, for caches of
@@ -423,6 +461,11 @@ class KernelConfig:
         for name in prefill_only:
             if fields[name] == KernelConfig.__dataclass_fields__[name].default:
                 # Decode kernels do not read these: keep their digests.
+                del fields[name]
+        if not self.routed_expert_stream:
+            # The aggregate engine's digests from before the routed expert
+            # fields existed (they change no kernel there).
+            for name in ROUTED_EXPERT_FIELDS:
                 del fields[name]
         blob = json.dumps(fields, sort_keys=True, default=list)
         return hashlib.sha256(blob.encode()).hexdigest()[:16]

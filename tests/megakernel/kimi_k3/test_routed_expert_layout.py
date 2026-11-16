@@ -1,0 +1,263 @@
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Repacked layout of the routed experts: repack, loader jobs, config (no TPU)."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from vllm_torchtpu.megakernel.kimi_k3.config import KernelConfig
+from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout as layout
+
+pytestmark = pytest.mark.cpu_test
+
+LAYERS, EXPERTS_UNDER_TEST = 2, 3
+
+
+def _native(rng, layers=LAYERS, experts=EXPERTS_UNDER_TEST):
+    k, ws = layout.K, layout.WS
+    gate_up = rng.integers(
+        0, 2**32, (layers, experts, k // 8, 2 * layout.NSL * ws), dtype=np.uint32
+    )
+    gate_up_scales = rng.integers(
+        100, 140, (layers, experts, k // 32, 2 * layout.NSL * ws), dtype=np.uint8
+    )
+    down = rng.integers(
+        0, 2**32, (layers, experts, layout.NSL * ws // 8, k), dtype=np.uint32
+    )
+    down_scales = rng.integers(
+        100, 140, (layers, experts, layout.NSL * ws // 32, k), dtype=np.uint8
+    )
+    return gate_up, gate_up_scales, down, down_scales
+
+
+def _unpack_scales(rows, used):
+    """Inverse of the byte-major packing: u32 rows -> u8 rows, natural order."""
+    return np.concatenate(
+        [((rows >> (8 * j)) & 0xFF).astype(np.uint8) for j in range(4)], axis=-2
+    )
+
+
+def test_repack_gate_up_round_trips():
+    rng = np.random.default_rng(0)
+    gate_up, scales, _, _ = _native(rng)
+    out = layout.repack_gate_up(gate_up, scales)
+    assert out.shape == (
+        LAYERS,
+        EXPERTS_UNDER_TEST,
+        *layout.repacked_gate_up_shape(1)[1:],
+    )
+    assert out.dtype == np.uint32
+    ws, k = layout.WS, layout.K
+    for h in range(layout.NSL):
+        gate, up = (
+            slice(h * ws, (h + 1) * ws),
+            slice(layout.NSL * ws + h * ws, layout.NSL * ws + (h + 1) * ws),
+        )
+        entry = out[:, :, h]
+        np.testing.assert_array_equal(entry[:, :, : k // 8, :ws], gate_up[..., gate])
+        np.testing.assert_array_equal(entry[:, :, : k // 8, ws:], gate_up[..., up])
+        for half, cols in ((slice(0, ws), gate), (slice(ws, 2 * ws), up)):
+            rows = entry[:, :, k // 8 : k // 8 + layout.NB128_GU, half]
+            np.testing.assert_array_equal(
+                _unpack_scales(rows, layout.NB128_GU), scales[..., cols]
+            )
+        assert not entry[
+            :, :, k // 8 + layout.NB128_GU :, :
+        ].any()  # reserved scale rows stay zero
+
+
+def test_repack_down_round_trips():
+    rng = np.random.default_rng(1)
+    _, _, down, scales = _native(rng)
+    out = layout.repack_down(down, scales)
+    assert out.shape == (LAYERS, EXPERTS_UNDER_TEST, *layout.repacked_down_shape(1)[1:])
+    packed_rows, blocks = layout.WS // 8, layout.WS // 32
+    for h in range(layout.NSL):
+        entry = out[:, :, h]
+        np.testing.assert_array_equal(
+            entry[:, :, :packed_rows],
+            down[:, :, h * packed_rows : (h + 1) * packed_rows],
+        )
+        rows = entry[:, :, packed_rows : packed_rows + layout.NB128_DN]
+        np.testing.assert_array_equal(
+            _unpack_scales(rows, layout.NB128_DN),
+            scales[:, :, h * blocks : (h + 1) * blocks],
+        )
+        assert not entry[:, :, packed_rows + layout.NB128_DN :].any()
+
+
+def test_scale_byte_order_is_byte_major():
+    """Byte j of scale row r is natural block rows * j + r (the kernel's contract)."""
+    scales = np.zeros((1, 1, 4 * layout.NB128_DN, 1), np.uint8)
+    scales[0, 0, :, 0] = np.arange(4 * layout.NB128_DN)
+    packed = layout._pack_bytes(scales, layout.NB128_DN)
+    for r in range(layout.NB128_DN):
+        for j in range(4):
+            assert (
+                int(packed[0, 0, r, 0]) >> (8 * j)
+            ) & 0xFF == layout.NB128_DN * j + r
+
+
+class _FakeRankDir:
+    """A pre-shard rank directory: two layer files for gate/up, one for the rest."""
+
+    path = Path("/fake")
+
+    def __init__(self, arrays):
+        gate_up, gate_up_scales, down, down_scales = arrays
+        layers, experts = gate_up.shape[:2]
+        self.store = {
+            "gu.bin": gate_up,
+            "gus.bin": gate_up_scales,
+            "down.bin": down,
+            "ds.bin": down_scales,
+        }
+        half = layers // 2
+
+        def family(file, array, ranges):
+            return {
+                "shape": list(array.shape),
+                "dtype": str(array.dtype),
+                "files": [file]
+                if len(ranges) == 1
+                else [f"{file}.{i}" for i in range(len(ranges))],
+                "layer_ranges": ranges,
+            }
+
+        self.specs = {
+            "expert_gu": family("gu.bin", gate_up, [(0, half), (half, layers)]),
+            "expert_gus": family("gus.bin", gate_up_scales, [(0, layers)]),
+            "expert_down": family("down.bin", down, [(0, layers)]),
+            "expert_ds": family("ds.bin", down_scales, [(0, layers)]),
+        }
+        self.store.update({"gu.bin.0": gate_up[:half], "gu.bin.1": gate_up[half:]})
+
+    def spec(self, name):
+        return self.specs[name]
+
+
+def _fake_readers(rank_dir):
+    def read_into(path, offset, out):
+        name = Path(path).name
+        part = rank_dir.store[name]
+        assert offset == 0 and part.shape == out.shape, (name, part.shape, out.shape)
+        out[...] = part
+        return out
+
+    def read_array(path, offset, shape, dtype):
+        flat = rank_dir.store[Path(path).name].reshape(-1)
+        count = int(np.prod(shape))
+        return flat[
+            offset // np.dtype(dtype).itemsize : offset // np.dtype(dtype).itemsize
+            + count
+        ].reshape(shape)
+
+    return read_into, read_array
+
+
+def test_repack_jobs_cover_every_family_repacked(monkeypatch):
+    monkeypatch.setattr(layout, "EXPERTS", EXPERTS_UNDER_TEST)
+    rng = np.random.default_rng(2)
+    arrays = _native(rng)
+    rank_dir = _FakeRankDir(arrays)
+    read_into, read_array = _fake_readers(rank_dir)
+    jobs = list(layout.repack_jobs(rank_dir, read_into, read_array, np.dtype))
+    labels = [label for label, _, _ in jobs]
+    assert labels == [
+        "expert_gu@0/2",
+        "expert_gu@1/2",
+        "expert_down@0/1",
+        "expert_gus@0/1",
+        "expert_ds@0/1",
+    ]
+    repack_gate_up = np.concatenate(
+        [reader() for label, _, reader in jobs if label.startswith("expert_gu@")]
+    )
+    np.testing.assert_array_equal(
+        repack_gate_up, layout.repack_gate_up(arrays[0], arrays[1])
+    )
+    repack_down = next(
+        reader() for label, _, reader in jobs if label.startswith("expert_down@")
+    )
+    np.testing.assert_array_equal(repack_down, layout.repack_down(arrays[2], arrays[3]))
+    for label, nbytes, reader in jobs:
+        if label.startswith("expert_gus") or label.startswith("expert_ds"):
+            placeholder = reader()
+            assert placeholder.shape == (
+                LAYERS,
+                EXPERTS_UNDER_TEST,
+                *layout.PLACEHOLDER_SCALE_SHAPE,
+            )
+            assert (
+                placeholder.dtype == np.uint8
+                and (placeholder == layout.PLACEHOLDER_SCALE_VALUE).all()
+            )
+        assert nbytes > 0
+
+
+def test_new_stream_is_default_unless_switched_off_or_the_prefill_shares_experts():
+    assert KernelConfig().routed_expert_stream
+    assert not KernelConfig(routed_expert_fp8_activations=False).routed_expert_stream
+    assert not KernelConfig(prefill_expert_parallel=8).routed_expert_stream
+
+
+def test_config_digests():
+    # where the new stream is off, the digest is the one from before the routed
+    # expert fields existed: they change no kernel there
+    for off in (
+        {"prefill_expert_parallel": 8},
+        {"routed_expert_fp8_activations": False},
+    ):
+        assert (
+            KernelConfig(**off).key()
+            == KernelConfig(**off, routed_expert_slots=4).key()
+        )
+    base = KernelConfig()
+    assert KernelConfig(routed_expert_fp8_activations=False).key() != base.key()
+    assert base.key() != KernelConfig(routed_expert_slots=4).key()
+
+
+def test_config_validation():
+    with pytest.raises(ValueError, match="routed_expert_slots"):
+        KernelConfig(routed_expert_slots=2)
+
+
+def test_config_override_parsing():
+    config = KernelConfig().replace(
+        routed_expert_slots="4", routed_expert_fp8_activations="false"
+    )
+    assert (config.routed_expert_slots, config.routed_expert_fp8_activations) == (
+        4,
+        False,
+    )
+    assert not config.routed_expert_stream
+
+
+def test_repacked_dimensions_match_the_stream_contract():
+    assert layout.repacked_gate_up_shape() == (112, 2, 480, 768)
+    assert layout.repacked_down_shape() == (112, 2, 56, 3584)
+    assert (layout.NB128_GU, layout.NB128_DN) == (28, 3)
+    assert layout.GU_ROWS - layout.K // 8 == layout.GU_SCALE_ROWS
+    assert layout.DN_ROWS - layout.WS // 8 == layout.DN_SCALE_ROWS
+
+
+def test_repack_jobs_reject_other_expert_shapes(monkeypatch):
+    monkeypatch.setattr(layout, "EXPERTS", EXPERTS_UNDER_TEST)
+    arrays = list(_native(np.random.default_rng(3)))
+    arrays[0] = arrays[0][:, :, :, : arrays[0].shape[-1] // 2]  # a narrower gate/up
+    rank_dir = _FakeRankDir(tuple(arrays))
+    with pytest.raises(ValueError, match="new routed expert stream supports"):
+        list(layout.repack_jobs(rank_dir, *_fake_readers(rank_dir), np.dtype))

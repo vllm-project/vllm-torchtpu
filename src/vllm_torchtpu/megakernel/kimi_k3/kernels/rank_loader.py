@@ -39,6 +39,7 @@ import numpy as np
 
 from vllm_torchtpu.megakernel.kimi_k3 import dsa
 from vllm_torchtpu.megakernel.kimi_k3.config import active as _config
+from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout
 
 CHUNK = 64 << 20
 EXPERT_FAMILIES = ("expert_gu", "expert_gus", "expert_down", "expert_ds")
@@ -388,7 +389,10 @@ def _family_bytes(spec) -> int:
 
 
 def _expert_jobs(rank_dir: RankDir):
-    """Expert families largest first, one job per file."""
+    """Expert families largest first, one job per file; repacked (``routed_expert_layout``) when ``KernelConfig.routed_expert_stream``."""
+    if _config().routed_expert_stream:
+        yield from routed_expert_layout.repack_jobs(rank_dir, read_into, read_array, _dtype)
+        return
     experts = sorted(EXPERT_FAMILIES, key=lambda n: -_family_bytes(rank_dir.spec(n)))
     for name in experts:
         yield from rank_dir.expert_parts(name)
