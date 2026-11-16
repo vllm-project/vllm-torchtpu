@@ -341,6 +341,708 @@ def test_minimax_h3_static_timestep_classes_equivalence():
         torch.testing.assert_close(stat_u[static_inv], ref_u[ref_inv], rtol=0, atol=0)
 
 
+def test_block_sparse_attention_pallas_interpret_parity():
+    pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from vllm_torchtpu.kernels.diffusion_attention.block_sparse import (
+        block_sparse_attention_bshd,
+        sol_routing_stats,
+    )
+
+    rng = np.random.default_rng(7)
+    bsz, seq_len, heads, dim = 1, 512, 2, 128
+    valid_len = 480
+    prefix_tokens = 140
+    block = 128
+    scale = dim**-0.5
+
+    q_t = torch.from_numpy(
+        rng.standard_normal((bsz, seq_len, heads, dim)).astype(np.float32) * 0.5
+    ).to(torch.bfloat16)
+    k_t = torch.from_numpy(
+        rng.standard_normal((bsz, seq_len, heads, dim)).astype(np.float32) * 0.5
+    ).to(torch.bfloat16)
+    v_t = torch.from_numpy(
+        rng.standard_normal((bsz, seq_len, heads, dim)).astype(np.float32) * 0.5
+    ).to(torch.bfloat16)
+
+    # PyTorch exact masked reference over valid_len tokens
+    qf = q_t.float().permute(0, 2, 1, 3)  # [B, H, S, D]
+    kf = k_t.float().permute(0, 2, 1, 3)
+    vf = v_t.float().permute(0, 2, 1, 3)
+    scores = torch.matmul(qf, kf.transpose(-2, -1)) * scale
+    valid_k = torch.arange(seq_len) < valid_len
+    scores = scores.masked_fill(~valid_k[None, None, None, :], -1e30)
+    probs = torch.softmax(scores, dim=-1)
+    ref_out = torch.matmul(probs, vf).permute(0, 2, 1, 3).to(torch.bfloat16)
+
+    q_j = jnp.asarray(q_t.float().numpy(), dtype=jnp.bfloat16)
+    k_j = jnp.asarray(k_t.float().numpy(), dtype=jnp.bfloat16)
+    v_j = jnp.asarray(v_t.float().numpy(), dtype=jnp.bfloat16)
+
+    # 1. Dense parity (max_density=1.0) against exact masked softmax over valid_len
+    got_dense_j = block_sparse_attention_bshd(
+        q_j,
+        k_j,
+        v_j,
+        scale=scale,
+        valid_len=valid_len,
+        prefix_tokens=prefix_tokens,
+        block=block,
+        max_density=1.0,
+        sink_stride=4,
+        interpret=True,
+    )
+    got_dense = torch.from_numpy(np.asarray(got_dense_j, dtype=np.float32)).to(
+        torch.bfloat16
+    )
+    assert_parity(
+        got_dense[:, :valid_len],
+        ref_out[:, :valid_len],
+        name="block_sparse_dense_parity",
+        max_rel_l2=1e-2,
+        max_abs=2e-2,
+    )
+
+    # 2. Sparse routing (max_density=0.5, prefix=140 -> 2 prefix blocks = 256 rows):
+    #    Prefix query blocks [0:256] MUST match exact dense attention!
+    got_sparse_j = block_sparse_attention_bshd(
+        q_j,
+        k_j,
+        v_j,
+        scale=scale,
+        valid_len=valid_len,
+        prefix_tokens=prefix_tokens,
+        block=block,
+        max_density=0.5,
+        sink_stride=4,
+        interpret=True,
+    )
+    got_sparse = torch.from_numpy(np.asarray(got_sparse_j, dtype=np.float32)).to(
+        torch.bfloat16
+    )
+    assert torch.isfinite(got_sparse.float()).all()
+    assert_parity(
+        got_sparse[:, :256],
+        ref_out[:, :256],
+        name="block_sparse_prefix_parity",
+        max_rel_l2=1e-2,
+        max_abs=2e-2,
+    )
+
+    # 3. Verify 768p 5s T2VA routing density at S=37,760 with block=1024, sink_stride=8
+    seg_c1 = (jnp.arange(37760, dtype=jnp.int32) >= 37719).astype(jnp.int32)
+    q_c1 = jnp.ones((1, 37760, 128), dtype=jnp.bfloat16) * 0.1
+    stats = sol_routing_stats(
+        q_c1,
+        q_c1,
+        seg_c1,
+        block=1024,
+        prefix_tokens=412,
+        max_density=0.25,
+        sink_stride=8,
+    )
+    assert stats["n_b"] == 37
+    assert stats["k_cap"] == 10
+    assert 0.20 <= float(stats["density"]) <= 0.30
+
+
+def test_block_sparse_attention_rejects_vsa_gate_compress():
+    from vllm_torchtpu.omni.attention import TpuBlockSparseAttentionImpl
+
+    impl = object.__new__(TpuBlockSparseAttentionImpl)
+    q = torch.zeros(1, 8, 2, 128, dtype=torch.bfloat16)
+    meta = SimpleNamespace(
+        attn_mask=None, extra={"gate_compress": torch.zeros(1, 8, 2, 128)}
+    )
+    with pytest.raises(NotImplementedError, match="gate_compress"):
+        impl.forward(q, q, q, meta)
+
+
+def test_block_sparse_attention_pallas_interpret_batched_gqa_parity():
+    pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from vllm_torchtpu.kernels.diffusion_attention.block_sparse import (
+        block_sparse_attention_bshd,
+    )
+
+    rng = np.random.default_rng(11)
+    bsz, seq_len, heads, kv_heads, dim = 2, 512, 4, 2, 128
+    valid_len = 448
+    block = 128
+    scale = dim**-0.5
+
+    def rand(shape):
+        return torch.from_numpy(rng.standard_normal(shape).astype(np.float32) * 0.5).to(
+            torch.bfloat16
+        )
+
+    q_t = rand((bsz, seq_len, heads, dim))
+    k_t = rand((bsz, seq_len, kv_heads, dim))
+    v_t = rand((bsz, seq_len, kv_heads, dim))
+
+    def reference(valid: int) -> torch.Tensor:
+        rep = heads // kv_heads
+        qf = q_t.float().permute(0, 2, 1, 3)
+        kf = k_t.float().repeat_interleave(rep, dim=2).permute(0, 2, 1, 3)
+        vf = v_t.float().repeat_interleave(rep, dim=2).permute(0, 2, 1, 3)
+        scores = torch.matmul(qf, kf.transpose(-2, -1)) * scale
+        valid_k = torch.arange(seq_len) < valid
+        scores = scores.masked_fill(~valid_k[None, None, None, :], -1e30)
+        out = torch.matmul(torch.softmax(scores, dim=-1), vf)
+        return out.permute(0, 2, 1, 3).to(torch.bfloat16)
+
+    got_j = block_sparse_attention_bshd(
+        jnp.asarray(q_t.float().numpy(), dtype=jnp.bfloat16),
+        jnp.asarray(k_t.float().numpy(), dtype=jnp.bfloat16),
+        jnp.asarray(v_t.float().numpy(), dtype=jnp.bfloat16),
+        scale=scale,
+        valid_len=valid_len,
+        prefix_tokens=0,
+        block=block,
+        max_density=1.0,
+        sink_stride=4,
+        interpret=True,
+    )
+    got = torch.from_numpy(np.asarray(got_j, dtype=np.float32)).to(torch.bfloat16)
+    assert got.shape == (bsz, seq_len, heads, dim)
+    assert_parity(
+        got[:, :valid_len],
+        reference(valid_len)[:, :valid_len],
+        name="block_sparse_batched_gqa_parity",
+        max_rel_l2=1e-2,
+        max_abs=2e-2,
+    )
+
+    # Must-fail control: the same tolerance rejects a reference that attends
+    # to the padded tail, so the parity check can detect a masking bug.
+    wrong = reference(seq_len)[:, :valid_len].float()
+    diff = (got[:, :valid_len].float() - wrong).norm() / wrong.norm()
+    assert float(diff) > 1e-2
+
+
+def _m0_outlier_case(jnp, interpret: bool):
+    """Head 1 has two keys ~200 log2 units above the self-block row max.
+
+    bf16 rounds 39.6 to 39.5, so their true softmax weights are about 5.9:1
+    (2.55 log2 units apart); a clamp at M0_SHIFT + M0_CLAMP flattens them to 1:1.
+    """
+    from vllm_torchtpu.kernels.diffusion_attention import block_sparse as bs
+
+    rng = np.random.default_rng(3)
+    h, s, d, blk = 2, 512, 128, 128
+    scale = d**-0.5
+    q = rng.standard_normal((h, s, d)).astype(np.float32) * 0.5
+    k = rng.standard_normal((h, s, d)).astype(np.float32) * 0.5
+    v = rng.standard_normal((h, s, d)).astype(np.float32)
+    q[1, 300] = 0.0
+    q[1, 300, 0] = 40.0
+    k[1, 10] = 0.0
+    k[1, 10, 0] = 40.0
+    k[1, 20] = 0.0
+    k[1, 20, 0] = 39.6
+    qj, kj, vj = (jnp.asarray(x, dtype=jnp.bfloat16) for x in (q, k, v))
+    seg = jnp.zeros((s,), jnp.int32)
+
+    qf, kf, vf = (np.asarray(x, dtype=np.float32) for x in (qj, kj, vj))
+    sc = np.einsum("hsd,htd->hst", qf, kf) * scale
+    sc -= sc.max(-1, keepdims=True)
+    p = np.exp(sc)
+    ref = np.einsum("hst,htd->hsd", p / p.sum(-1, keepdims=True), vf)
+
+    def run():
+        return np.asarray(
+            bs.sol_block_sparse_attention_hsd(
+                qj,
+                kj,
+                vj,
+                seg,
+                scale=scale,
+                block=blk,
+                max_density=1.0,
+                sink_stride=4,
+                interpret=interpret,
+            ),
+            dtype=np.float32,
+        )
+
+    safe = bs.m0_safe_heads(qj, kj, seg, seg, score_scale=scale * bs.LOG2_E, block=blk)
+    return bs, run, ref, np.asarray(safe), h
+
+
+def test_block_sparse_m0_online_fallback_for_outlier_heads(monkeypatch):
+    pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    bs, run, ref, safe, h = _m0_outlier_case(jnp, interpret=True)
+
+    # The bound keeps the ordinary head on the fixed reference and moves the
+    # outlier head to online softmax.
+    assert safe.tolist() == [1, 0]
+    out = run()
+    np.testing.assert_allclose(out, ref, atol=1e-2, rtol=0)
+
+    # Must-fail control: forcing every head onto the fixed reference clamps the
+    # two outlier keys to equal weight and the row is visibly wrong.
+    monkeypatch.setattr(bs, "m0_safe_heads", lambda *a, **kw: jnp.ones((h,), jnp.int32))
+    forced = run()
+    assert float(np.abs(forced[1, 300] - ref[1, 300]).max()) > 0.5
+    np.testing.assert_allclose(forced[0], ref[0], atol=1e-2, rtol=0)
+
+
+def _m0_routed_reference(
+    bs, q, k, v, seg, *, scale, block, max_density, sink_stride, prefix_tokens=0
+):
+    """Exact float64 softmax restricted to the kernel's routed key blocks."""
+    import jax.numpy as jnp
+
+    h, s0, _ = q.shape
+    b = min(block, -(-s0 // 128) * 128)
+    s = -(-s0 // b) * b
+    seg_i32 = jnp.asarray(seg, jnp.int32)
+    qp, kp, vp = q, k, v
+    if s != s0:
+        pad = ((0, 0), (0, s - s0), (0, 0))
+        qp, kp, vp = jnp.pad(q, pad), jnp.pad(k, pad), jnp.pad(v, pad)
+        seg_i32 = jnp.concatenate(
+            [seg_i32, jnp.broadcast_to(seg_i32[-1] + 1, (s - s0,))]
+        )
+    r = bs._route_core(
+        qp,
+        kp,
+        seg_i32,
+        scale=scale,
+        block=b,
+        tau=1.0,
+        thresh_type="diag",
+        prefix_tokens=prefix_tokens,
+        max_density=max_density,
+        sink_stride=sink_stride,
+        seg_k=seg_i32,
+    )
+    idx = np.asarray(r["active_k_indices"])
+    cnt = np.asarray(r["active_k_count"])
+    n_q = s // b
+    blk_mask = np.zeros((h, n_q, n_q), bool)
+    for hh in range(h):
+        for qi in range(n_q):
+            blk_mask[hh, qi, idx[hh, qi, : cnt[hh, qi]]] = True
+    if prefix_tokens > 0 and not r["is_dense"]:
+        n_pre_q = min(n_q, (prefix_tokens + b - 1) // b)
+        valid_kb = np.asarray(seg_i32).reshape(n_q, b).min(axis=1) == 0
+        blk_mask[:, :n_pre_q, :] = valid_kb[None, None, :]
+    tok = np.repeat(np.repeat(blk_mask, b, axis=1), b, axis=2)
+    segn = np.asarray(seg_i32)
+    tok &= segn[None, :, None] == segn[None, None, :]
+    qf, kf, vf = (np.asarray(x, dtype=np.float64) for x in (qp, kp, vp))
+    sc = np.where(tok, np.einsum("hsd,htd->hst", qf, kf) * scale, -np.inf)
+    sc -= sc.max(-1, keepdims=True)
+    p = np.exp(sc)
+    out = np.einsum("hst,htd->hsd", p / p.sum(-1, keepdims=True), vf)
+    return out[:, :s0]
+
+
+def _m0_sparse_padded_case(prefix_tokens: int, interpret: bool):
+    """Sparse routing, padded tail and masked blocks with an outlier head.
+
+    Head 1 has query rows ~200 log2 units above their own block; huge padding
+    keys/rows on both heads must be ignored by the kernel and by the gate.
+    """
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.diffusion_attention import block_sparse as bs
+
+    rng = np.random.default_rng(11)
+    h, s0, d, blk = 2, 2000, 128, 128
+    scale = d**-0.5
+    q = rng.standard_normal((h, s0, d)).astype(np.float32) * 0.5
+    k = rng.standard_normal((h, s0, d)).astype(np.float32) * 0.5
+    v = rng.standard_normal((h, s0, d)).astype(np.float32)
+    seg = (np.arange(s0) >= 1950).astype(np.int32)
+    for row in (1900, 1940):
+        q[1, row] = 0.0
+        q[1, row, 0] = 40.0
+    k[1, 10] = 0.0
+    k[1, 10, 0] = 40.0
+    k[1, 20] = 0.0
+    k[1, 20, 0] = 39.6
+    k[1, 1990] = 0.0
+    k[1, 1990, 0] = 400.0
+    q[0, 1995] = 0.0
+    q[0, 1995, 0] = 400.0
+    k[0, 1996] = 0.0
+    k[0, 1996, 0] = 400.0
+    qj, kj, vj = (jnp.asarray(x, dtype=jnp.bfloat16) for x in (q, k, v))
+    segj = jnp.asarray(seg)
+    kw = dict(scale=scale, block=blk, max_density=0.25, sink_stride=4)
+    ref = _m0_routed_reference(bs, qj, kj, vj, segj, prefix_tokens=prefix_tokens, **kw)
+    out = np.asarray(
+        bs.sol_block_sparse_attention_hsd(
+            qj, kj, vj, segj, prefix_tokens=prefix_tokens, interpret=interpret, **kw
+        ),
+        dtype=np.float32,
+    )
+    pad_seg = np.concatenate([seg, np.ones(2048 - s0, np.int32)])
+    pad = ((0, 0), (0, 2048 - s0), (0, 0))
+    safe = np.asarray(
+        bs.m0_safe_heads(
+            jnp.pad(qj, pad),
+            jnp.pad(kj, pad),
+            jnp.asarray(pad_seg),
+            jnp.asarray(pad_seg),
+            score_scale=scale * bs.LOG2_E,
+            block=blk,
+        )
+    )
+    return out, ref, seg == 0, safe
+
+
+def _check_sparse_padded(out, ref, valid, safe):
+    # Padding outliers must not flip head 0; the real outlier flips head 1.
+    assert safe.tolist() == [1, 0]
+    diff = (out - ref)[:, valid]
+    assert np.isfinite(out[:, valid]).all()
+    rel = np.linalg.norm(diff, axis=-1) / np.maximum(
+        np.linalg.norm(ref[:, valid], axis=-1), 1e-6
+    )
+    assert float(np.abs(diff).max()) <= 1e-2
+    assert float(rel.max()) <= 2e-2
+
+
+@pytest.mark.parametrize("prefix_tokens", [0, 300])
+def test_block_sparse_m0_online_sparse_padded_tail(prefix_tokens):
+    pytest.importorskip("jax")
+    _check_sparse_padded(*_m0_sparse_padded_case(prefix_tokens, interpret=True))
+
+
+def _m0_anchor_case(interpret: bool):
+    """True excess ~200 while |q|*kc is only ~105: only the anchor term of the
+    gate bound flags this head."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.diffusion_attention import block_sparse as bs
+
+    rng = np.random.default_rng(4)
+    h, s, d, blk = 1, 512, 128, 128
+    scale = d**-0.5
+    u = scale * bs.LOG2_E
+    q = rng.standard_normal((h, s, d)).astype(np.float32) * 0.01
+    k = rng.standard_normal((h, s, d)).astype(np.float32) * 0.01
+    v = rng.standard_normal((h, s, d)).astype(np.float32)
+    c = 10.0
+    a = 100.0 / (c * u)
+    k[0, :, 0] = a
+    k[0, 256:512, 0] = -a
+    k[0, 1:256, 0] = 0.9 * a
+    q[0, 384:512, 0] = c
+    qj, kj, vj = (jnp.asarray(x, dtype=jnp.bfloat16) for x in (q, k, v))
+    seg = jnp.zeros((s,), jnp.int32)
+    qf, kf, vf = (np.asarray(x, dtype=np.float64) for x in (qj, kj, vj))
+    sc = np.einsum("hsd,htd->hst", qf, kf) * scale
+    sc -= sc.max(-1, keepdims=True)
+    p = np.exp(sc)
+    ref = np.einsum("hst,htd->hsd", p / p.sum(-1, keepdims=True), vf)
+    safe = np.asarray(bs.m0_safe_heads(qj, kj, seg, seg, score_scale=u, block=blk))
+    out = np.asarray(
+        bs.sol_block_sparse_attention_hsd(
+            qj,
+            kj,
+            vj,
+            seg,
+            scale=scale,
+            block=blk,
+            max_density=1.0,
+            sink_stride=4,
+            interpret=interpret,
+        ),
+        dtype=np.float32,
+    )
+    return out, ref, safe
+
+
+def test_block_sparse_m0_gate_anchor_term():
+    pytest.importorskip("jax")
+    out, ref, safe = _m0_anchor_case(interpret=True)
+    assert safe.tolist() == [0]
+    np.testing.assert_allclose(out, ref, atol=2e-2, rtol=0)
+
+
+def test_block_sparse_m0_gate_reuses_routing_block_means():
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.diffusion_attention import block_sparse as bs
+
+    rng = np.random.default_rng(5)
+    h, s, d, blk = 3, 1024, 128, 128
+    scale = d**-0.5
+    q = jnp.asarray(rng.standard_normal((h, s, d)) * 2.0, dtype=jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((h, s, d)) * 2.0, dtype=jnp.bfloat16)
+    seg = (jnp.arange(s) >= 1000).astype(jnp.int32)
+    r = bs._route_core(
+        q,
+        k,
+        seg,
+        scale=scale,
+        block=blk,
+        tau=1.0,
+        thresh_type="diag",
+        prefix_tokens=0,
+        max_density=0.25,
+        sink_stride=4,
+        seg_k=seg,
+    )
+    u = scale * bs.LOG2_E
+    own = bs.m0_safe_heads(q, k, seg, seg, score_scale=u, block=blk)
+    reused = bs.m0_safe_heads(
+        q, k, seg, seg, score_scale=u, block=blk, k_bar=r["k_bar"]
+    )
+    assert np.asarray(own).tolist() == np.asarray(reused).tolist()
+    # Ordinary heads (bound ~80 log2 units) must stay on the fixed path.
+    assert np.asarray(own).tolist() == [1, 1, 1]
+
+
+def test_block_sparse_m0_gate_w_err_weighted_kmean_and_empty_block():
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.diffusion_attention import block_sparse as bs
+
+    # 1. w_err term: kmean - k_bar_0 = -10084.83 rounds in bf16 to -10112 (-27.2).
+    # Without w_err, the bound drops to ~127 <= 140 while true excess is 148 > 144.
+    s3, d, blk = 384, 128, 128
+    k1 = np.zeros((1, s3, d), dtype=np.float32)
+    k1[0, 0:128, 0] = 10048.0
+    k1[0, 128, 0] = 10240.0
+    k1[0, 129:256, 0] = -192.0
+    k1[0, 256:384, 0] = -10048.0
+    q1 = np.zeros((1, s3, d), dtype=np.float32)
+    q1[0, 0, 0] = 1.0
+    seg3 = jnp.zeros(s3, dtype=jnp.int32)
+    u1 = 148.0 / (10240.0 - 10048.0)
+    safe1 = bs.m0_safe_heads(
+        jnp.asarray(q1, jnp.bfloat16),
+        jnp.asarray(k1, jnp.bfloat16),
+        seg3,
+        seg3,
+        score_scale=u1,
+        block=blk,
+    )
+    assert np.asarray(safe1).tolist() == [0]
+
+    # 2. counts-weighted kmean: block 0 has 128 keys at 0, block 1 has 1 valid key
+    # at +200 and 127 padded tokens. Weighted kmean is ~1.55 (bound ~148 > 140 for
+    # q=-0.75), whereas unweighted mean(k_bar)=100 collapses the bound to 0.
+    s2 = 256
+    k2 = np.zeros((1, s2, d), dtype=np.float32)
+    k2[0, 128, 0] = 200.0
+    q2 = np.zeros((1, s2, d), dtype=np.float32)
+    q2[0, 0, 0] = -0.75
+    seg2 = (jnp.arange(s2) >= 129).astype(jnp.int32)
+    safe2 = bs.m0_safe_heads(
+        jnp.asarray(q2, jnp.bfloat16),
+        jnp.asarray(k2, jnp.bfloat16),
+        seg2,
+        seg2,
+        score_scale=1.0,
+        block=blk,
+    )
+    assert np.asarray(safe2).tolist() == [0]
+
+    # 3. seg_q != seg_k with an empty key block: slot 0 drops M0_SHIFT, so the
+    # gate must mark that head unsafe rather than trusting the 140 threshold.
+    seg_q = jnp.zeros(s2, dtype=jnp.int32)
+    seg_k = jnp.concatenate(
+        [jnp.ones(blk, dtype=jnp.int32), jnp.zeros(blk, dtype=jnp.int32)]
+    )
+    q3 = jnp.zeros((1, s2, d), dtype=jnp.bfloat16).at[0, 0, 0].set(10.0)
+    k3 = jnp.zeros((1, s2, d), dtype=jnp.bfloat16).at[0, blk:, 0].set(10.0)
+    safe3 = bs.m0_safe_heads(q3, k3, seg_q, seg_k, score_scale=1.0, block=blk)
+    assert np.asarray(safe3).tolist() == [0]
+
+
+def test_tpu_omni_fp8_config_layer_policy():
+    from vllm.model_executor.layers.linear import LinearBase
+    from vllm_omni.quantization.factory import build_quant_config
+
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
+    )
+    from vllm_torchtpu.omni.quantization import (
+        TpuOmniFp8Config,
+        register_omni_tpu_quantization,
+    )
+
+    register_omni_tpu_quantization()
+    cfg = build_quant_config(
+        {
+            "method": "fp8",
+            "ignored_layers": ["blocks.0.*", "blocks.1.*", "blocks.49.*"],
+        }
+    )
+    assert isinstance(cfg, TpuOmniFp8Config)
+    assert not cfg.is_checkpoint_fp8_serialized
+    # FP8 Ulysses all-to-all changes numerics (unscaled e4m3 cast), so it is
+    # opt-in and stays off by default.
+    assert cfg.fp8_ulysses_a2a is False
+    assert cfg.fp8_ulysses_a2a_mode == "all"
+    assert TpuOmniFp8Config().fp8_ulysses_a2a is False
+
+    cfg_on = build_quant_config({"method": "fp8", "fp8_ulysses_a2a": True})
+    assert isinstance(cfg_on, TpuOmniFp8Config)
+    assert cfg_on.fp8_ulysses_a2a is True
+
+    cfg_out = build_quant_config(
+        {"method": "fp8", "fp8_ulysses_a2a": True, "fp8_ulysses_a2a_mode": "out"}
+    )
+    assert isinstance(cfg_out, TpuOmniFp8Config)
+    assert cfg_out.fp8_ulysses_a2a is True
+    assert cfg_out.fp8_ulysses_a2a_mode == "out"
+
+    cfg_off = build_quant_config(
+        {"method": "fp8", "fp8_ulysses_a2a": True, "fp8_ulysses_a2a_mode": "off"}
+    )
+    assert isinstance(cfg_off, TpuOmniFp8Config)
+    assert cfg_off.fp8_ulysses_a2a is False
+
+    with pytest.raises(ValueError, match="fp8_ulysses_a2a_mode"):
+        build_quant_config({"method": "fp8", "fp8_ulysses_a2a_mode": "invalid"})
+
+    dummy = LinearBase(128, 128, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1)
+    for skipped_prefix in (
+        "blocks.0.attn.qkv_proj",
+        "blocks.1.mlp.fc1",
+        "blocks.49.attn.out_proj",
+        "blocks.5.adaln_proj.linear",
+        "condition_proj",
+        "token_refiner.blocks.0.attn.qkv_proj",
+        "final_layer.adaln_proj.linear",
+        "text_encoder.model.layers.0.self_attn.qkv_proj",
+    ):
+        m = cfg.get_quant_method(dummy, skipped_prefix)
+        assert isinstance(m, VllmUnquantizedLinearMethod), skipped_prefix
+
+    for quant_prefix in (
+        "blocks.2.attn.qkv_proj",
+        "blocks.2.attn.out_proj",
+        "blocks.25.mlp.fc1",
+        "blocks.46.mlp.fc2",
+    ):
+        m = cfg.get_quant_method(dummy, quant_prefix)
+        assert isinstance(m, VllmFp8LinearMethodTPU), quant_prefix
+
+
+def test_tpu_block_sparse_step_gate_and_skip_layers(monkeypatch):
+    from vllm_omni.diffusion import forward_context as fc
+    from vllm_omni.diffusion.data import AttentionSpec
+    from vllm_omni.diffusion.forward_context import (
+        ForwardContext,
+        override_forward_context,
+    )
+
+    from vllm_torchtpu.omni import patches
+    from vllm_torchtpu.omni.attention import (
+        TpuBlockSparseAttentionBackend,
+        TpuBlockSparseAttentionImpl,
+    )
+    from vllm_torchtpu.omni.platform import OmniTpuPlatform
+
+    monkeypatch.setattr(patches, "apply_omni_model_specific_patches", lambda: None)
+    patches._patch_block_sparse_attention_registry()
+    for name in ("RAINFUSION_ATTN", "FASTVIDEO_VSA", "TPU_BLOCK_SPARSE"):
+        assert (
+            OmniTpuPlatform.get_diffusion_attn_backend_cls(name, 128)
+            == "vllm_torchtpu.omni.attention.TpuBlockSparseAttentionBackend"
+        )
+    assert TpuBlockSparseAttentionBackend.get_name() == "TPU_BLOCK_SPARSE"
+
+    spec = AttentionSpec(
+        backend="FASTVIDEO_VSA",
+        block_sparse={"sparsity": 0.75, "start_step": 10, "skip_layers": "0-1"},
+    )
+    bkw = spec.backend_kwargs()
+    assert bkw is not None
+    # block_size above 2048 cannot fit the kernel's score tiles in VMEM.
+    with pytest.raises(ValueError, match="<= 2048"):
+        TpuBlockSparseAttentionImpl(
+            7,
+            128,
+            128**-0.5,
+            prefix="blocks.2.attn",
+            backend_kwargs={**bkw, "block_size": 4096},
+            role="self",
+        )
+
+    imp_skip = TpuBlockSparseAttentionImpl(
+        7, 128, 128**-0.5, prefix="blocks.0.attn", backend_kwargs=bkw, role="self"
+    )
+    imp_refiner = TpuBlockSparseAttentionImpl(
+        7,
+        128,
+        128**-0.5,
+        prefix="token_refiner.blocks.0.attn",
+        backend_kwargs=bkw,
+        role="minimax_h3.token_refiner",
+    )
+    imp_active = TpuBlockSparseAttentionImpl(
+        7, 128, 128**-0.5, prefix="blocks.2.attn", backend_kwargs=bkw, role="self"
+    )
+    assert not imp_skip._sparse_step_active
+    assert not imp_refiner._sparse_step_active
+    assert not imp_active._sparse_step_active  # start_step=10 -> starts False
+
+    with override_forward_context(ForwardContext()):
+        fc.set_forward_context_denoise_total_steps(50)
+        fc.set_forward_context_denoise_step_idx(9)
+        assert not imp_active._sparse_step_active
+        fc.set_forward_context_denoise_step_idx(10)
+        assert imp_active._sparse_step_active
+        assert not imp_skip._sparse_step_active
+        assert not imp_refiner._sparse_step_active
+        fc.set_forward_context_denoise_step_idx(None)
+        assert not imp_active._sparse_step_active
+
+    # Also verify step-gate updates work when ForwardContext is NOT active
+    # (matching MiniMaxH3Pipeline's minimax_h3_publish_denoise_progress) AND
+    # that TorchDynamo guards on _sparse_step_active across dense->sparse transition.
+    fc.set_forward_context_denoise_total_steps(50)
+    fc.set_forward_context_denoise_step_idx(9)
+    assert not imp_active._sparse_step_active
+    fc.set_forward_context_denoise_step_idx(10)
+    assert imp_active._sparse_step_active
+
+    calls: list[str] = []
+    imp_dyn = TpuBlockSparseAttentionImpl(
+        2,
+        128,
+        128**-0.5,
+        prefix="blocks.5.attn",
+        backend_kwargs={**bkw, "block_size": 128},
+        role="self",
+    )
+    imp_dyn._op = lambda q, k, v, sc: (calls.append("dense"), q)[1]
+    imp_dyn._sparse_op = lambda q, k, v, *a: (calls.append("sparse"), q * 2)[1]
+
+    class Wrap(nn.Module):
+        def __init__(self, impl):
+            super().__init__()
+            self.impl = impl
+
+        def forward(self, q):
+            return self.impl.forward(q, q, q, None)
+
+    c_wrap = torch.compile(Wrap(imp_dyn), backend="eager", dynamic=False)
+    q_in = torch.ones(1, 512, 2, 128, dtype=torch.bfloat16)
+    fc.set_forward_context_denoise_step_idx(2)
+    out_d = c_wrap(q_in)
+    fc.set_forward_context_denoise_step_idx(12)
+    out_s = c_wrap(q_in)
+    fc.set_forward_context_denoise_step_idx(None)
+    assert calls == ["dense", "sparse"]
+    assert float(out_d[0, 0, 0, 0]) == 1.0
+    assert float(out_s[0, 0, 0, 0]) == 2.0
+
+
 def test_minimax_h3_tpu_helpers_and_lora_compile_ordering(monkeypatch):
     from vllm_omni.diffusion.worker import diffusion_model_runner as dmr
 
@@ -735,6 +1437,54 @@ def test_resolve_tpu_turbo_fusion_guards(monkeypatch, tmp_path):
     )
 
 
+def test_tpu_load_model_tags_fp8_ulysses_a2a_per_block(monkeypatch):
+    from vllm_omni.diffusion.worker import diffusion_model_runner as dmr
+
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+    from vllm_torchtpu.omni import patches
+    from vllm_torchtpu.omni.quantization import TpuOmniFp8Config
+
+    monkeypatch.setattr(
+        dmr.DiffusionModelRunner, "load_model", lambda self, *a, **kw: None
+    )
+    patches._patch_diffusion_tpu_compile()
+
+    cfg = TpuOmniFp8Config(fp8_ulysses_a2a=True, fp8_ulysses_a2a_mode="out")
+    fp8_method = object.__new__(VllmFp8LinearMethodTPU)
+    fp8_method.quant_config = cfg
+
+    class FakeLinear(nn.Module):
+        def __init__(self, qm=None):
+            super().__init__()
+            self.quant_method = qm
+
+    class FakeBlock(nn.Module):
+        def __init__(self, quantized: bool):
+            super().__init__()
+            self.attention = SimpleNamespace(parallel_strategy=SimpleNamespace())
+            self.proj = FakeLinear(fp8_method if quantized else None)
+
+    class FakeDiT(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.ModuleList(
+                [FakeBlock(False), FakeBlock(True), FakeBlock(False)]
+            )
+
+    dit = FakeDiT()
+    runner = SimpleNamespace(
+        device=SimpleNamespace(type="tpu"),
+        pipeline=SimpleNamespace(_dit_modules=("transformer",), transformer=dit),
+        od_config=SimpleNamespace(enforce_eager=True),
+    )
+    dmr.DiffusionModelRunner.load_model(runner)
+
+    assert dit.blocks[0].attention.parallel_strategy._tpu_fp8_a2a is False
+    assert dit.blocks[1].attention.parallel_strategy._tpu_fp8_a2a is True
+    assert dit.blocks[1].attention.parallel_strategy._tpu_fp8_a2a_mode == "out"
+    assert dit.blocks[2].attention.parallel_strategy._tpu_fp8_a2a is False
+
+
 @pytest.mark.tpu_test
 def test_diffusion_adaln_pallas_tpu_hardware_parity():
     from vllm_torchtpu.omni.adaln import (
@@ -861,3 +1611,101 @@ def test_minimax_qk_norm_rope_pallas_tpu_hardware_parity():
     assert_parity(
         got_k, want_k, name="tpu_qknorm_rope_k", max_rel_l2=5e-3, max_abs=6.5e-2
     )
+
+
+@pytest.mark.tpu_test
+def test_block_sparse_attention_pallas_tpu_hardware_parity():
+    from vllm_torchtpu.omni.attention import (
+        TpuBlockSparseAttentionImpl,
+        _block_sparse_attention_op,
+    )
+
+    dev = torch.device("tpu")
+    bsz, seq_len, heads, dim = 1, 512, 2, 128
+    valid_len = 480
+    prefix_tokens = 140
+    block = 128
+    scale = dim**-0.5
+
+    torch.manual_seed(7)
+    q_cpu = (torch.randn(bsz, seq_len, heads, dim) * 0.5).to(torch.bfloat16)
+    k_cpu = (torch.randn(bsz, seq_len, heads, dim) * 0.5).to(torch.bfloat16)
+    v_cpu = (torch.randn(bsz, seq_len, heads, dim) * 0.5).to(torch.bfloat16)
+
+    qf = q_cpu.float().permute(0, 2, 1, 3)
+    kf = k_cpu.float().permute(0, 2, 1, 3)
+    vf = v_cpu.float().permute(0, 2, 1, 3)
+    scores = torch.matmul(qf, kf.transpose(-2, -1)) * scale
+    valid_k = torch.arange(seq_len) < valid_len
+    scores = scores.masked_fill(~valid_k[None, None, None, :], -1e30)
+    ref_out = (
+        torch.matmul(torch.softmax(scores, dim=-1), vf)
+        .permute(0, 2, 1, 3)
+        .to(torch.bfloat16)
+    )
+
+    q_tpu, k_tpu, v_tpu = q_cpu.to(dev), k_cpu.to(dev), v_cpu.to(dev)
+    op = _block_sparse_attention_op()
+    got_dense = op(
+        q_tpu, k_tpu, v_tpu, scale, valid_len, prefix_tokens, block, 1.0, 1.0, 4
+    )
+
+    impl = TpuBlockSparseAttentionImpl(
+        num_heads=heads,
+        head_size=dim,
+        softmax_scale=scale,
+        prefix="blocks.2.attn",
+        backend_kwargs={
+            "sparsity": 0.5,
+            "start_step": 0,
+            "block_size": block,
+            "sink_stride": 4,
+        },
+        role="self",
+    )
+    meta = SimpleNamespace(
+        attn_mask=None,
+        extra={"valid_kv_length": valid_len, "prefix_tokens": prefix_tokens},
+    )
+    got_sparse = impl.forward(q_tpu, k_tpu, v_tpu, attn_metadata=meta)
+    torch.accelerator.synchronize()
+
+    assert_parity(
+        got_dense[:, :valid_len],
+        ref_out[:, :valid_len],
+        name="tpu_block_sparse_dense_parity",
+        max_rel_l2=1e-2,
+        max_abs=2e-2,
+    )
+    assert torch.isfinite(got_sparse.cpu().float()).all()
+    assert_parity(
+        got_sparse[:, :256],
+        ref_out[:, :256],
+        name="tpu_block_sparse_prefix_parity",
+        max_rel_l2=1e-2,
+        max_abs=2e-2,
+    )
+
+
+@pytest.mark.tpu_test
+def test_block_sparse_m0_online_fallback_tpu_hardware():
+    pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    _, run, ref, safe, _ = _m0_outlier_case(jnp, interpret=False)
+    assert safe.tolist() == [1, 0]
+    np.testing.assert_allclose(run(), ref, atol=1e-2, rtol=0)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("prefix_tokens", [0, 300])
+def test_block_sparse_m0_online_sparse_padded_tail_tpu_hardware(prefix_tokens):
+    pytest.importorskip("jax")
+    _check_sparse_padded(*_m0_sparse_padded_case(prefix_tokens, interpret=False))
+
+
+@pytest.mark.tpu_test
+def test_block_sparse_m0_gate_anchor_term_tpu_hardware():
+    pytest.importorskip("jax")
+    out, ref, safe = _m0_anchor_case(interpret=False)
+    assert safe.tolist() == [0]
+    np.testing.assert_allclose(out, ref, atol=2e-2, rtol=0)
