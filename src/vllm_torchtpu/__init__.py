@@ -2011,26 +2011,60 @@ def _patch_vllm_superseded_cow_sources_first() -> None:
     returned, move a still-free cached source to the front, keeping its hash
     until the block is reused. Moving it earlier lets a host load of a newly
     allocated block overwrite it before the copy reads it.
+
+    A KDA state source is stale only when the copying request caches a later
+    prompt tail. If that request's prompt checkpoint is not past the source's,
+    it caches no new KDA state there, so the source keeps the only one and
+    stays where it is.
     """
+    from functools import wraps
+
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
 
     if KVCacheManager.__dict__.get("_tpu_superseded_cow_patch", False):
         return
+    original_allocate = KVCacheManager.allocate_slots
     original_take = KVCacheManager.take_kv_cache_block_copies
     original_schedule = Scheduler.schedule
     original_update = Scheduler.update_from_output
 
+    @wraps(original_allocate)
+    def allocate_slots(self, request, *args, **kwargs):
+        managers = self.coordinator.single_type_managers
+        starts = [len(manager._pending_cow_copies) for manager in managers]
+        blocks = original_allocate(self, request, *args, **kwargs)
+        kept = self.__dict__.setdefault("_tpu_kept_copy_sources", set())
+        for manager, start in zip(managers, starts):
+            if not isinstance(manager, MambaManager):
+                continue
+            tail = get_mamba_prefill_checkpoint_position(
+                request.num_prompt_tokens,
+                self.block_pool.hash_block_size,
+                manager.drop_eagle_checkpoint_block,
+            )
+            kept.update(
+                id(source)
+                for source, _ in manager._pending_cow_copies[start:]
+                if (source.block_hash_num_tokens or 0) >= tail
+            )
+        return blocks
+
+    @wraps(original_take)
     def take_kv_cache_block_copies(self):
         copies, retained = original_take(self)
+        kept = self.__dict__.pop("_tpu_kept_copy_sources", ())
         sources = self.__dict__.setdefault("_tpu_copy_sources", [])
         sources.extend(
             (block, block.block_hash)
             for block in retained[0::2]
-            if block.block_hash is not None
+            if block.block_hash is not None and id(block) not in kept
         )
         return copies, retained
 
+    @wraps(original_schedule)
     def schedule(self, *args, **kwargs):
         output = original_schedule(self, *args, **kwargs)
         sources = self.kv_cache_manager.__dict__.pop("_tpu_copy_sources", None)
@@ -2040,6 +2074,7 @@ def _patch_vllm_superseded_cow_sources_first() -> None:
             )
         return output
 
+    @wraps(original_update)
     def update_from_output(self, scheduler_output, model_runner_output):
         result = original_update(self, scheduler_output, model_runner_output)
         by_step = self.__dict__.get("_tpu_copy_sources_by_step")
@@ -2056,6 +2091,7 @@ def _patch_vllm_superseded_cow_sources_first() -> None:
                     pool.free_block_queue.prepend_n([block])
         return result
 
+    KVCacheManager.allocate_slots = allocate_slots
     KVCacheManager.take_kv_cache_block_copies = take_kv_cache_block_copies
     KVCacheManager._tpu_superseded_cow_patch = True
     Scheduler.schedule = schedule
