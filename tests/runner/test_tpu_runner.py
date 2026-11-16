@@ -204,6 +204,57 @@ class _BlockTables(list):
         return self
 
 
+def test_spec_warmup_request_gives_groups_disjoint_blocks():
+    """In a unified pool a block id is one pool page for every kv-cache group;
+    the warmup request's groups (block sizes 1024, 512, 1024) must not share
+    pages, as serving's block pool never does."""
+    main = FullAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    other = FullAttentionSpec(
+        block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+    )
+    captured = []
+    runner = SimpleNamespace(
+        max_model_len=262144,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=122418,
+            kv_cache_groups=[
+                SimpleNamespace(kv_cache_spec=spec) for spec in (main, other, main)
+            ],
+        ),
+        vllm_config=config,
+        execute_model=lambda so: captured.append(so),
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+    )
+
+    assert TPUModelRunner._warmup_one_spec_request(runner, 4096, idx=0)
+
+    groups = captured[0].scheduled_new_reqs[0].block_ids
+    # 4096 + 5 verify steps of 4 tokens reach position 4120.
+    assert [len(ids) for ids in groups] == [5, 9, 5]
+    flat = [i for ids in groups for i in ids]
+    assert len(set(flat)) == len(flat) and min(flat) == 1
+    assert max(flat) < runner.kv_cache_config.num_blocks
+    # Later decode steps reuse the request's blocks; none adds new ones.
+    assert all(not s.scheduled_new_reqs for s in captured[1:])
+
+
+def test_spec_warmup_block_ids_lay_groups_back_to_back():
+    assert tpu_runner._spec_warmup_block_ids([2, 3, 1], 7) == (
+        [7, 8],
+        [9, 10, 11],
+        [12],
+    )
+
+
 def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
     spec = FullAttentionSpec(
         block_size=384, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
@@ -729,6 +780,54 @@ def test_spec_batch_warmup_holds_at_most_max_num_seqs_requests(R):
     assert max(sizes) == min(R + 2, 4)
 
 
+@pytest.mark.parametrize("R", [1, 2])
+def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
+    """With kv-cache groups of different block sizes, every synthetic request
+    of the batch warmup (decoders and the mixed prefill extras) takes its own
+    block ids for each group: no id repeats across groups or requests, and
+    every id is inside the pool."""
+    main = FullAttentionSpec(
+        block_size=32, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    other = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    new_reqs: list = []
+
+    def execute_model(so):
+        new_reqs.extend(so.scheduled_new_reqs)
+
+    runner = SimpleNamespace(
+        max_model_len=256,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=7),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096,
+            kv_cache_groups=[
+                SimpleNamespace(kv_cache_spec=spec) for spec in (main, other, main)
+            ],
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+    )
+
+    TPUModelRunner._warmup_spec_batch(runner, R, 16, short=True, mixed=True)
+
+    # R decoders plus the mixed extras (one, then two prefill requests).
+    assert len(new_reqs) == R + 3
+    flat = [i for r in new_reqs for ids in r.block_ids for i in ids]
+    assert len(set(flat)) == len(flat)
+    assert min(flat) >= 1 and max(flat) < runner.kv_cache_config.num_blocks
+
+
 def test_spec_warmup_keeps_optimistic_output_placeholders():
     captured = []
     requests = _warmup_requests()
@@ -875,7 +974,8 @@ def test_one_mtp_prefill_warmup_builds_prefill_without_decode():
     request = scheduler_output.scheduled_new_reqs[0]
     assert request.req_id == "__mtp_prefill_warmup__"
     assert len(request.prompt_token_ids) == 31
-    assert request.block_ids == ([98, 99], [96, 97, 98, 99])
+    # One unified pool page per id: the groups' ranges must not overlap.
+    assert request.block_ids == ([94, 95], [96, 97, 98, 99])
     assert scheduler_output.scheduled_cached_reqs.req_ids == []
     runner.sample_tokens.assert_called_once_with(None)
     runner.take_draft_token_ids.assert_called_once_with()
