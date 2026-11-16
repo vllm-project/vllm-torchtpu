@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -116,6 +117,17 @@ def _atomic_write_text(path: str, content: str) -> None:
             os.remove(tmp_path)
 
 
+def _resolve_default_dp_rank() -> int:
+    try:
+        from vllm.config.vllm import get_current_vllm_config
+
+        cfg = get_current_vllm_config()
+        pc = getattr(cfg, "parallel_config", None)
+        return max(0, int(getattr(pc, "data_parallel_rank", 0) or 0))
+    except Exception:
+        return 0
+
+
 def _proc_stat_fields(pid: int) -> tuple[str, str, int, int] | None:
     """Return `(comm, state, ppid, starttime_ticks)` from `/proc/<pid>/stat`."""
     try:
@@ -192,6 +204,11 @@ def _belongs_to_current_server(ancestors: Sequence[int]) -> bool:
 
 _IPC_UID_PREFIX = f"{_ipc_base_dir()}/.vllm_tpu_agentic_{os.getuid()}"
 _BLOCK_SIZE_SYNC_PATH = f"{_IPC_UID_PREFIX}_block_size"
+_EVICTION_SYNC_PATH = f"{_IPC_UID_PREFIX}_eviction_state"
+_MAX_EVICTION_SYNC_BYTES = 524_288
+_COMPACT_RECENT_SESSIONS = 1024
+_EVICTION_FLUSH_INTERVAL_S = 0.02
+_EVICTION_GLOB_INTERVAL_S = 2.0
 _INFLIGHT_REQUESTS_MAXSIZE = 16384
 _ASYNC_QUEUE_MAXSIZE = 512
 _ASYNC_MAX_QUEUED_TOKENS = 16_000_000
@@ -468,6 +485,7 @@ class AgenticTelemetryService:
         *,
         block_size: int | None = None,
         replica_id: str | None = None,
+        dp_rank: int | None = None,
         span_log_path: str | None = None,
         session_tracker: SessionTurnTracker | None = None,
         eviction_tracker: BlockEvictionTracker | None = None,
@@ -477,6 +495,7 @@ class AgenticTelemetryService:
         async_max_queued_tokens: int | None = None,
     ) -> None:
         self.replica_id = replica_id or envs.VLLM_TPU_REPLICA_ID or socket.gethostname()
+        self.dp_rank = dp_rank
         self.span_log_path = (
             span_log_path
             if span_log_path is not None
@@ -528,10 +547,20 @@ class AgenticTelemetryService:
         self._tokenizer_enqueued: bool = False
         self.dropped_async_events: int = 0
         self.deferred_async_events: int = 0
+        self._eviction_sync_dirty: bool = False
+        self._eviction_writer_initialized: bool = False
+        self._eviction_sync_cursors: dict[str, tuple[int, int]] = {}
+        self._eviction_sync_file_ok: dict[str, tuple[int, bool]] = {}
+        self._eviction_flush_interval_s: float = _EVICTION_FLUSH_INTERVAL_S
+        self._last_eviction_flush_ts: float = 0.0
+        self._eviction_glob_prefix: str = ""
+        self._eviction_sync_paths: list[str] = []
+        self._last_eviction_glob_ts: float = 0.0
+        self._created_eviction_sync_path: str | None = None
 
     @property
     def is_async(self) -> bool:
-        """Whether OutputProcessor hooks offload telemetry onto a background thread."""
+        """Whether hooks offload telemetry and IPC I/O onto a background thread."""
         return self._async_worker
 
     def _release_queued_tokens(self, token_cost: int, charge_key: str | None) -> None:
@@ -549,6 +578,20 @@ class AgenticTelemetryService:
                         self._queued_req_refs[charge_key] = (charged, refs - 1)
             elif token_cost > 0:
                 self._queued_tokens = max(0, self._queued_tokens - token_cost)
+
+    def _compute_worker_timeout(self) -> float | None:
+        if self._eviction_sync_dirty and self._eviction_flush_interval_s > 0.0:
+            elapsed = time.monotonic() - self._last_eviction_flush_ts
+            return max(0.005, self._eviction_flush_interval_s - elapsed)
+        return None
+
+    def _flush_due_syncs(self) -> None:
+        if self._eviction_sync_dirty and (
+            self._eviction_flush_interval_s <= 0.0
+            or (time.monotonic() - self._last_eviction_flush_ts)
+            >= self._eviction_flush_interval_s
+        ):
+            self.flush_eviction_sync()
 
     def _ensure_worker(
         self,
@@ -575,13 +618,29 @@ class AgenticTelemetryService:
                     ],
                 ) -> None:
                     while True:
-                        item = work_q.get()
+                        timeout = self._compute_worker_timeout()
+                        try:
+                            item = work_q.get(timeout=timeout)
+                        except queue.Empty:
+                            try:
+                                self._flush_due_syncs()
+                            except Exception as exc:
+                                logger.warning_once(
+                                    "Agentic telemetry eviction flush failed: %s",
+                                    exc,
+                                )
+                            continue
                         if item is None:
-                            work_q.task_done()
+                            try:
+                                if self._eviction_sync_dirty:
+                                    self.flush_eviction_sync()
+                            finally:
+                                work_q.task_done()
                             return
                         task, token_cost, charge_key = item
                         try:
                             task()
+                            self._flush_due_syncs()
                         except Exception as exc:
                             logger.warning_once(
                                 "Agentic telemetry async worker task failed: %s", exc
@@ -703,8 +762,14 @@ class AgenticTelemetryService:
         ):
             return True
         done = threading.Event()
+
+        def _flush_and_signal() -> None:
+            if self._eviction_sync_dirty:
+                self.flush_eviction_sync()
+            done.set()
+
         try:
-            q.put((done.set, 0, None), timeout=timeout)
+            q.put((_flush_and_signal, 0, None), timeout=timeout)
         except queue.Full:
             return False
         return done.wait(timeout=timeout)
@@ -720,6 +785,13 @@ class AgenticTelemetryService:
             with contextlib.suppress(queue.Full):
                 q.put(None, timeout=timeout)
             t.join(timeout=timeout)
+
+    def _cleanup_eviction_sync_file(self) -> None:
+        path = self._created_eviction_sync_path
+        if path:
+            self._created_eviction_sync_path = None
+            with contextlib.suppress(OSError):
+                os.remove(path)
 
     def _snapshot_prefill_inputs(
         self, req_state: Any, engine_core_output: Any
@@ -880,6 +952,267 @@ class AgenticTelemetryService:
             lambda: self.set_block_size(block_size, authoritative=authoritative)
         )
 
+    def _record_batch_eviction_and_maybe_flush(
+        self,
+        session_ids: tuple[str, ...],
+        now: float,
+        wall_time_ms: int,
+        block_hash: Any = None,
+    ) -> None:
+        if session_ids:
+            for sid in session_ids:
+                self.eviction_tracker.record_eviction(
+                    None, now=now, wall_time_ms=wall_time_ms, session_id=sid
+                )
+        elif block_hash is not None:
+            self.eviction_tracker.record_eviction(
+                block_hash, now=now, wall_time_ms=wall_time_ms
+            )
+        else:
+            self.eviction_tracker.merge_last_evicted(now, wall_time_ms)
+        self._eviction_sync_dirty = True
+        self._flush_due_syncs()
+
+    def enqueue_batch_eviction(
+        self,
+        session_ids: tuple[str, ...],
+        now: float,
+        wall_time_ms: int,
+        *,
+        block_hash: Any = None,
+    ) -> bool:
+        """Schedule batch eviction bookkeeping and rate-limited IPC sync off-thread."""
+        return self._enqueue_async(
+            lambda: self._record_batch_eviction_and_maybe_flush(
+                session_ids, now, wall_time_ms, block_hash
+            )
+        )
+
+    def _safe_replica_id(self) -> str:
+        return _sanitize_replica_id(self.replica_id)
+
+    def _resolved_dp_rank(self) -> int:
+        if self.dp_rank is None:
+            self.dp_rank = _resolve_default_dp_rank()
+        return self.dp_rank
+
+    def _eviction_sync_prefix(self) -> str:
+        return f"{_EVICTION_SYNC_PATH}_{self._safe_replica_id()}"
+
+    def _eviction_sync_path(self, dp_rank: int | None = None) -> str:
+        rank = self._resolved_dp_rank() if dp_rank is None else int(dp_rank)
+        return f"{self._eviction_sync_prefix()}_dp{rank}_{os.getpid()}"
+
+    def _prune_stale_eviction_files(self) -> None:
+        prefix = f"{self._eviction_sync_prefix()}_dp"
+        for sync_path in glob.glob(f"{prefix}*"):
+            if ".tmp." in sync_path:
+                continue
+            try:
+                with open(sync_path, encoding="utf-8") as f:
+                    first_line = f.readline().strip()
+                if not first_line or not first_line.startswith("{"):
+                    continue
+                data = json.loads(first_line)
+                if not isinstance(data, Mapping):
+                    continue
+                pid = data.get("pid")
+                proc_start = int(data.get("proc_start", 0) or 0)
+                if isinstance(pid, int) and not _is_writer_alive(pid, proc_start):
+                    with contextlib.suppress(OSError):
+                        os.unlink(sync_path)
+            except (OSError, ValueError, TypeError):
+                pass
+
+    def flush_eviction_sync(self) -> None:
+        """Flush changed per-session eviction deltas to the per-DP IPC file."""
+        if not self._eviction_sync_dirty or not envs.VLLM_TPU_AGENTIC_TELEMETRY:
+            return
+        self._eviction_sync_dirty = False
+        self._last_eviction_flush_ts = time.monotonic()
+        changed_sessions = self.eviction_tracker.pop_dirty_session_state()
+        last_pair = self.eviction_tracker.last_evicted_pair()
+        sync_path = self._eviction_sync_path()
+        try:
+            needs_replace = not self._eviction_writer_initialized
+            if needs_replace:
+                self._prune_stale_eviction_files()
+            elif os.path.exists(sync_path):
+                needs_replace = os.path.getsize(sync_path) >= _MAX_EVICTION_SYNC_BYTES
+            if needs_replace:
+                sessions_payload = (
+                    changed_sessions
+                    if not self._eviction_writer_initialized
+                    else self.eviction_tracker.export_recent_session_state(
+                        _COMPACT_RECENT_SESSIONS
+                    )
+                )
+                pid, proc_start, ancestors = _current_process_lineage()
+                payload: dict[str, Any] = {
+                    "sessions": sessions_payload,
+                    "last": last_pair,
+                    "pid": pid,
+                    "proc_start": proc_start,
+                    "ancestors": ancestors,
+                }
+                _atomic_write_text(
+                    sync_path,
+                    json.dumps(payload, separators=(",", ":")) + "\n",
+                )
+                self._eviction_writer_initialized = True
+                self._created_eviction_sync_path = sync_path
+            else:
+                payload = {
+                    "sessions": changed_sessions,
+                    "last": last_pair,
+                }
+                line = json.dumps(payload, separators=(",", ":")) + "\n"
+                with open(sync_path, "a", encoding="utf-8") as f:
+                    f.write(line)
+        except OSError:
+            pass
+
+    def _apply_eviction_sync_record(
+        self,
+        raw_line: str,
+        *,
+        check_lineage: bool = False,
+        sync_path: str | None = None,
+    ) -> tuple[bool, bool | None]:
+        """Parse and merge one eviction sync JSONL line.
+
+        Returns `(applied, lineage_ok)` where `lineage_ok` is `False` when the
+        file belongs to a dead or foreign server process and should be skipped.
+        """
+        if not raw_line or not raw_line.startswith("{"):
+            return False, None
+        try:
+            data = json.loads(raw_line)
+            if not isinstance(data, Mapping):
+                return False, None
+            if check_lineage:
+                pid = data.get("pid")
+                proc_start = int(data.get("proc_start", 0) or 0)
+                if isinstance(pid, int) and not _is_writer_alive(pid, proc_start):
+                    if sync_path:
+                        with contextlib.suppress(OSError):
+                            os.unlink(sync_path)
+                    return False, False
+                ancestors = data.get("ancestors")
+                if isinstance(ancestors, list) and not _belongs_to_current_server(
+                    ancestors
+                ):
+                    return False, False
+            sessions = data.get("sessions")
+            if isinstance(sessions, Mapping) and sessions:
+                self.eviction_tracker.import_session_state(sessions)
+            last = data.get("last")
+            if (
+                isinstance(last, list)
+                and len(last) >= 2
+                and last[0] is not None
+                and last[1] is not None
+            ):
+                self.eviction_tracker.merge_last_evicted(float(last[0]), int(last[1]))
+            return True, True
+        except (ValueError, TypeError):
+            return False, None
+
+    def _sync_single_eviction_file(self, sync_path: str) -> None:
+        try:
+            st = os.stat(sync_path)
+        except OSError:
+            self._eviction_sync_cursors.pop(sync_path, None)
+            self._eviction_sync_file_ok.pop(sync_path, None)
+            return
+        cached_meta = self._eviction_sync_file_ok.get(sync_path)
+        if (
+            cached_meta is not None
+            and cached_meta[0] == st.st_ino
+            and not cached_meta[1]
+        ):
+            return
+        prev_ino, offset = self._eviction_sync_cursors.get(sync_path, (-1, 0))
+        if prev_ino == st.st_ino and offset == st.st_size:
+            return
+        if prev_ino != st.st_ino or st.st_size < offset:
+            offset = 0
+        try:
+            with open(sync_path, "rb") as f:
+                f.seek(offset)
+                chunk = f.read()
+            if not chunk:
+                self._eviction_sync_cursors[sync_path] = (st.st_ino, offset)
+                return
+            check_first = offset == 0
+            last_nl = chunk.rfind(b"\n")
+            if last_nl == -1:
+                if offset == 0:
+                    raw_text = chunk.decode("utf-8", errors="replace").strip()
+                    applied, lineage_ok = self._apply_eviction_sync_record(
+                        raw_text, check_lineage=True, sync_path=sync_path
+                    )
+                    if lineage_ok is False:
+                        self._eviction_sync_file_ok[sync_path] = (st.st_ino, False)
+                        return
+                    if applied:
+                        self._eviction_sync_file_ok[sync_path] = (st.st_ino, True)
+                        offset = len(chunk)
+                self._eviction_sync_cursors[sync_path] = (st.st_ino, offset)
+                return
+            complete = chunk[: last_nl + 1]
+            new_offset = offset + len(complete)
+            first_seen = True
+            for raw_line in complete.decode("utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                _, lineage_ok = self._apply_eviction_sync_record(
+                    line,
+                    check_lineage=(check_first and first_seen),
+                    sync_path=sync_path,
+                )
+                if check_first and first_seen:
+                    first_seen = False
+                    if lineage_ok is False:
+                        self._eviction_sync_file_ok[sync_path] = (st.st_ino, False)
+                        return
+                    self._eviction_sync_file_ok[sync_path] = (st.st_ino, True)
+            self._eviction_sync_cursors[sync_path] = (st.st_ino, new_offset)
+        except OSError:
+            pass
+
+    def _maybe_sync_eviction_state(self, *, force_discover: bool = False) -> None:
+        """Incrementally merge session eviction deltas across all DP engines."""
+        if not envs.VLLM_TPU_AGENTIC_TELEMETRY:
+            return
+        prefix = f"{self._eviction_sync_prefix()}_dp"
+        if not self._async_worker or force_discover:
+            sync_paths = [
+                p for p in sorted(glob.glob(f"{prefix}*")) if ".tmp." not in p
+            ]
+            if self._async_worker:
+                self._eviction_sync_paths = sync_paths
+                self._eviction_glob_prefix = prefix
+                self._last_eviction_glob_ts = time.monotonic()
+        else:
+            now = time.monotonic()
+            refresh_interval = (
+                _EVICTION_GLOB_INTERVAL_S if self._eviction_sync_paths else 0.05
+            )
+            if (
+                self._eviction_glob_prefix != prefix
+                or (now - self._last_eviction_glob_ts) >= refresh_interval
+            ):
+                self._eviction_sync_paths = [
+                    p for p in sorted(glob.glob(f"{prefix}*")) if ".tmp." not in p
+                ]
+                self._eviction_glob_prefix = prefix
+                self._last_eviction_glob_ts = now
+            sync_paths = self._eviction_sync_paths
+        for sync_path in sync_paths:
+            self._sync_single_eviction_file(sync_path)
+
     def discard_request(self, request_id: str | None) -> None:
         """Drop in-flight bookkeeping for an aborted or rejected request."""
         if request_id:
@@ -915,11 +1248,15 @@ class AgenticTelemetryService:
         now: float | None = None,
         *,
         session_id: str | None = None,
+        defer_sync: bool = False,
     ) -> None:
-        """Record an HBM block eviction event."""
+        """Record an HBM block eviction event (with optional deferred IPC flush)."""
         self.eviction_tracker.record_eviction(
             block_hash, now=now, session_id=session_id
         )
+        self._eviction_sync_dirty = True
+        if not defer_sync:
+            self.flush_eviction_sync()
 
     def on_prefill_output(
         self,
@@ -945,6 +1282,7 @@ class AgenticTelemetryService:
 
         self._consume_dropped_sessions()
         self._maybe_sync_vllm_block_size()
+        self._maybe_sync_eviction_state()
         eval_prefill_now = time.monotonic() if prefill_now is None else prefill_now
 
         session_id, parent_session_id, turn_id = extract_agent_headers(
@@ -968,7 +1306,6 @@ class AgenticTelemetryService:
             inflight.session_id = session_id
             inflight.breakdown = breakdown
             inflight.prefill_ts = eval_prefill_now
-            inflight.eviction_ts = self.eviction_tracker.session_evicted_ts(session_id)
             inflight.eviction_metrics = self._compute_eviction_snapshot(
                 req_state,
                 breakdown,
@@ -976,6 +1313,7 @@ class AgenticTelemetryService:
                 eval_now=eval_prefill_now,
                 ext_cached=ext_cached,
             )
+            inflight.eviction_ts = self.eviction_tracker.session_evicted_ts(session_id)
             self._inflight.put(req_id, inflight)
         return breakdown
 
@@ -991,6 +1329,16 @@ class AgenticTelemetryService:
         eviction_age_ms: float | None = None
         session_evicted_wall: int | None = None
         if breakdown.affinity_honored_eviction > 0 or ext_cached > 0:
+            if (
+                session_id
+                and (
+                    breakdown.affinity_honored_eviction
+                    >= self.session_tracker.block_size
+                    or ext_cached > 0
+                )
+                and self.eviction_tracker.session_evicted_ts(session_id) is None
+            ):
+                self._maybe_sync_eviction_state(force_discover=True)
             missed_hashes: Sequence[int] = ()
             if len(self.eviction_tracker) > 0:
                 prompt_token_ids = _resolve_prompt_token_ids(req_state)
@@ -1100,6 +1448,7 @@ class AgenticTelemetryService:
         if snap_evict is not None and now is None:
             eviction_age_ms, session_evicted_wall = snap_evict
         else:
+            self._maybe_sync_eviction_state()
             if prefill_evict_ts is None:
                 prefill_evict_ts = self.eviction_tracker.session_evicted_ts(session_id)
             eviction_age_ms, session_evicted_wall = self._compute_eviction_snapshot(
@@ -1209,7 +1558,17 @@ def get_telemetry_service() -> AgenticTelemetryService:
     """Return the process-local `AgenticTelemetryService` singleton."""
     global _SERVICE
     if _SERVICE is None:
-        _SERVICE = AgenticTelemetryService(async_worker=True)
+        svc = AgenticTelemetryService(async_worker=True)
+        svc_ref = weakref.ref(svc)
+
+        def _cleanup_on_exit() -> None:
+            inst = svc_ref()
+            if inst is not None:
+                inst.shutdown_async(timeout=0.5)
+                inst._cleanup_eviction_sync_file()
+
+        atexit.register(_cleanup_on_exit)
+        _SERVICE = svc
     return _SERVICE
 
 
@@ -1301,6 +1660,284 @@ def patch_trace_headers(
                 mod.contains_trace_headers = contains_fn
             if extract_fn is not None and hasattr(mod, "extract_trace_headers"):
                 mod.extract_trace_headers = extract_fn
+
+
+def _tag_computed_blocks_for_session(
+    block_pool: Any, new_computed_blocks: Any, session_id: str | None
+) -> None:
+    """Tag matched prefix-hit blocks at `allocate_slots` using a side dict."""
+    if block_pool is None or new_computed_blocks is None or not session_id:
+        return
+    groups = getattr(new_computed_blocks, "blocks", None)
+    if not groups:
+        return
+    blk_sessions = getattr(block_pool, "_agentic_block_session", None)
+    if blk_sessions is None:
+        blk_sessions = {}
+        block_pool._agentic_block_session = blk_sessions
+    for group_blocks in groups:
+        if not group_blocks:
+            continue
+        # Fast-path for returning multi-turn sessions on long prefix hits:
+        # if the deepest non-null block already belongs to `session_id`, only
+        # a shared leading prefix could have been re-tagged by another session.
+        if len(group_blocks) > 32:
+            last_id = None
+            for idx in range(len(group_blocks) - 1, -1, -1):
+                tail_blk = group_blocks[idx]
+                if not getattr(tail_blk, "is_null", False):
+                    last_id = getattr(tail_blk, "block_id", None)
+                    break
+            if last_id is not None and blk_sessions.get(last_id) == session_id:
+                for blk in group_blocks:
+                    if getattr(blk, "is_null", False):
+                        continue
+                    blk_id = getattr(blk, "block_id", None)
+                    if blk_id is None:
+                        break
+                    if blk_sessions.get(blk_id) == session_id:
+                        break
+                    blk_sessions[blk_id] = session_id
+                continue
+        for blk in group_blocks:
+            if getattr(blk, "is_null", False):
+                continue
+            blk_id = getattr(blk, "block_id", None)
+            if blk_id is not None:
+                blk_sessions[blk_id] = session_id
+            else:
+                with contextlib.suppress(AttributeError):
+                    blk._agentic_session_id = session_id
+
+
+def patch_block_pool(
+    block_pool_cls: Any = None,
+    service: AgenticTelemetryService | None = None,
+    *,
+    kv_cache_manager_cls: Any = None,
+) -> None:
+    """Wrap `BlockPool` to track session block ownership and batch eviction sync."""
+    is_default_cls = block_pool_cls is None
+    if block_pool_cls is None:
+        from vllm.v1.core.block_pool import BlockPool as block_pool_cls
+
+    if not block_pool_cls.__dict__.get("_tpu_agentic_eviction_patch", False):
+        orig_evict = block_pool_cls._maybe_evict_cached_block
+        orig_cache_full = getattr(block_pool_cls, "cache_full_blocks", None)
+        orig_get_new_blocks = getattr(block_pool_cls, "get_new_blocks", None)
+        orig_evict_blocks = getattr(block_pool_cls, "evict_blocks", None)
+
+        if orig_cache_full is not None:
+
+            @functools.wraps(orig_cache_full)
+            def _wrapped_cache_full_blocks(
+                self: Any,
+                request: Any,
+                blocks: list[Any],
+                num_cached_blocks: int,
+                num_full_blocks: int,
+                block_size: int,
+                *args: Any,
+                **kwargs: Any,
+            ) -> Any:
+                res = orig_cache_full(
+                    self,
+                    request,
+                    blocks,
+                    num_cached_blocks,
+                    num_full_blocks,
+                    block_size,
+                    *args,
+                    **kwargs,
+                )
+                try:
+                    if num_cached_blocks >= num_full_blocks:
+                        return res
+                    sid = _extract_request_session_id(request)
+                    if not sid:
+                        return res
+                    block_mask = kwargs.get("block_mask")
+                    if block_mask is None and len(args) > 1:
+                        block_mask = args[1]
+                    blk_sessions = getattr(self, "_agentic_block_session", None)
+                    if blk_sessions is None:
+                        blk_sessions = {}
+                        self._agentic_block_session = blk_sessions
+                    end_idx = min(num_full_blocks, len(blocks))
+                    for i in range(num_cached_blocks, end_idx):
+                        blk = blocks[i]
+                        if getattr(blk, "is_null", False):
+                            continue
+                        if block_mask is not None:
+                            rel_idx = i - num_cached_blocks
+                            if rel_idx < len(block_mask) and not block_mask[rel_idx]:
+                                continue
+                        blk_id = getattr(blk, "block_id", None)
+                        if blk_id is not None:
+                            blk_sessions[blk_id] = sid
+                        else:
+                            with contextlib.suppress(AttributeError):
+                                blk._agentic_session_id = sid
+                except Exception as exc:
+                    logger.warning_once(
+                        "Agentic telemetry cache_full_blocks hook failed: %s", exc
+                    )
+                return res
+
+            block_pool_cls.cache_full_blocks = _wrapped_cache_full_blocks
+
+        @functools.wraps(orig_evict)
+        def _wrapped_maybe_evict_cached_block(self: Any, block: Any) -> bool:
+            raw_hash = getattr(block, "block_hash", None)
+            if raw_hash is None:
+                return orig_evict(self, block)
+            evicted = orig_evict(self, block)
+            if evicted:
+                try:
+                    blk_id = getattr(block, "block_id", None)
+                    blk_sessions = getattr(self, "_agentic_block_session", None)
+                    if blk_id is not None:
+                        evicted_sid = (
+                            blk_sessions.pop(blk_id, None)
+                            if blk_sessions is not None
+                            else None
+                        )
+                    else:
+                        evicted_sid = getattr(block, "_agentic_session_id", None)
+                        if evicted_sid is not None:
+                            with contextlib.suppress(AttributeError):
+                                block._agentic_session_id = None
+                    alloc_sid = getattr(self, "_agentic_allocating_session_id", None)
+                    record_sid = (
+                        None
+                        if (evicted_sid is not None and evicted_sid == alloc_sid)
+                        else evicted_sid
+                    )
+                    batch_sids = getattr(self, "_agentic_batch_sids", None)
+                    if batch_sids is not None:
+                        self._agentic_batch_evicted_any = True
+                        if record_sid is not None:
+                            batch_sids.add(record_sid)
+                    else:
+                        in_batch = bool(getattr(self, "_agentic_in_batch_evict", False))
+                        svc = service or get_telemetry_service()
+                        if svc.is_async:
+                            svc.enqueue_batch_eviction(
+                                (record_sid,) if record_sid is not None else (),
+                                time.monotonic(),
+                                int(time.time() * 1000),
+                                block_hash=raw_hash,
+                            )
+                        else:
+                            svc.on_block_evicted(
+                                raw_hash,
+                                session_id=record_sid,
+                                defer_sync=in_batch,
+                            )
+                except Exception as exc:
+                    logger.warning_once(
+                        "Agentic telemetry block eviction hook failed: %s", exc
+                    )
+            return evicted
+
+        block_pool_cls._maybe_evict_cached_block = _wrapped_maybe_evict_cached_block
+
+        def _wrap_batch_evict_fn(orig_fn: Any) -> Any:
+            @functools.wraps(orig_fn)
+            def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+                if getattr(self, "_agentic_in_batch_evict", False):
+                    return orig_fn(self, *args, **kwargs)
+                svc = service or get_telemetry_service()
+                use_async = svc.is_async
+                batch_sids: set[str] | None = None
+                if use_async:
+                    batch_sids = set()
+                    self._agentic_batch_sids = batch_sids
+                    self._agentic_batch_evicted_any = False
+                self._agentic_in_batch_evict = True
+                try:
+                    return orig_fn(self, *args, **kwargs)
+                finally:
+                    self._agentic_in_batch_evict = False
+                    if use_async:
+                        evicted_any = bool(
+                            getattr(self, "_agentic_batch_evicted_any", False)
+                        )
+                        self._agentic_batch_sids = None
+                        self._agentic_batch_evicted_any = False
+                        if evicted_any and batch_sids is not None:
+                            try:
+                                svc.enqueue_batch_eviction(
+                                    tuple(batch_sids),
+                                    time.monotonic(),
+                                    int(time.time() * 1000),
+                                )
+                            except Exception as exc:
+                                logger.warning_once(
+                                    "Agentic telemetry async eviction enqueue "
+                                    "failed: %s",
+                                    exc,
+                                )
+                    else:
+                        try:
+                            svc.flush_eviction_sync()
+                        except Exception as exc:
+                            logger.warning_once(
+                                "Agentic telemetry batch eviction flush failed: %s", exc
+                            )
+
+            return _wrapped
+
+        if orig_get_new_blocks is not None:
+            block_pool_cls.get_new_blocks = _wrap_batch_evict_fn(orig_get_new_blocks)
+
+        if orig_evict_blocks is not None:
+            block_pool_cls.evict_blocks = _wrap_batch_evict_fn(orig_evict_blocks)
+
+        block_pool_cls._tpu_agentic_eviction_patch = True
+
+    if kv_cache_manager_cls is None and is_default_cls:
+        try:
+            from vllm.v1.core.kv_cache_manager import (
+                KVCacheManager as kv_cache_manager_cls,
+            )
+        except ImportError as exc:
+            logger.warning_once(
+                "Skipping KVCacheManager allocate_slots telemetry patch: %s", exc
+            )
+
+    if kv_cache_manager_cls is not None and not kv_cache_manager_cls.__dict__.get(
+        "_tpu_agentic_alloc_patch", False
+    ):
+        orig_allocate_slots = kv_cache_manager_cls.allocate_slots
+
+        @functools.wraps(orig_allocate_slots)
+        def _wrapped_allocate_slots(
+            self: Any, request: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            bp = getattr(self, "block_pool", None)
+            sid = _extract_request_session_id(request)
+            if bp is not None:
+                bp._agentic_allocating_session_id = sid
+            try:
+                res = orig_allocate_slots(self, request, *args, **kwargs)
+            finally:
+                if bp is not None:
+                    bp._agentic_allocating_session_id = None
+            if res is not None:
+                try:
+                    computed = (
+                        args[2] if len(args) > 2 else kwargs.get("new_computed_blocks")
+                    )
+                    _tag_computed_blocks_for_session(bp, computed, sid)
+                except Exception as exc:
+                    logger.warning_once(
+                        "Agentic telemetry allocate_slots tag failed: %s", exc
+                    )
+            return res
+
+        kv_cache_manager_cls.allocate_slots = _wrapped_allocate_slots
+        kv_cache_manager_cls._tpu_agentic_alloc_patch = True
 
 
 def patch_output_processor(
@@ -1716,6 +2353,12 @@ def install_agentic_telemetry_patches() -> None:
         return
 
     patch_trace_headers()
+    try:
+        patch_block_pool()
+    except ImportError as exc:
+        logger.warning_once(
+            "Skipping BlockPool telemetry patch; BlockPool unavailable: %s", exc
+        )
     try:
         patch_output_processor()
     except ImportError as exc:
