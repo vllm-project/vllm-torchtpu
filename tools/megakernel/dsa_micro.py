@@ -5589,7 +5589,9 @@ def _decode_score_body(plan: ScorePlan, tag: str, rank: int):
                 scratch_shapes=(
                     pltpu.VMEM(*shapes["scores"]),
                     pltpu.VMEM(*shapes["ring"]),
-                    *dsa_decode.scoped_scratch(rows, False, ring_count),
+                    *dsa_decode.scoped_scratch(
+                        rows, False, ring_count, plan.sequence_rows
+                    ),
                 ),
             ),
             input_output_aliases={len(inputs): 0},

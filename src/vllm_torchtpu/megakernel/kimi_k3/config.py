@@ -264,6 +264,20 @@ class KernelConfig:
     # sizes (attention DP2 B2x4, two parts a row): block-major cached pages and one MXU
     # dot for the four new keys, as dsa_score_block_major at eight rows. The same bits.
     dsa_score_four_rows_batches: tuple[int, ...] = (2,)
+    # At these attention DP2 shapes (requests, rows per sequence), the block-major
+    # scorer's page fetches keep the fetch cursor in loop carries: a fetch reads one
+    # packed next-row word instead of the SMEM cursor and row tables, takes its ring
+    # slot by increment and records its page's row and page, which the scoring step
+    # reads instead of walking the rows again. The same DMAs in the same order and
+    # the same pages scored: the same bits.
+    dsa_fetch_carry_shapes: tuple[tuple[int, int], ...] = (
+        (24, 4),
+        (32, 1),
+        (32, 4),
+        (48, 1),
+        (64, 1),
+        (96, 1),
+    )
     # Kimi-K3.1's prefill attention: "off" expands the arena per head and
     # masks the flash kernel by the selection; "rows" attends a rank's own rows
     # at all 96 heads over their selected tokens (stages and the TP32 slice,

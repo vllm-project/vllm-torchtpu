@@ -7515,7 +7515,8 @@ def _mla_scoped_scratch(
                                                                            index_gather)),
                                 **mla_dcp.target_page_plan(batch_size, dcp_heads, sequence_rows, dcp_dtype,
                                                            index_keys=index_scores, gathered=index_gather)),
-        *(dsa_decode.scoped_scratch(batch_size, index_debug, dsa_decode.semaphore_ring(batch_size, sequence_rows))
+        *(dsa_decode.scoped_scratch(batch_size, index_debug, dsa_decode.semaphore_ring(batch_size, sequence_rows),
+                                    sequence_rows)
           if index_scores else ()),
         *(dsa_select.scoped_scratch() if index_scores else ()),
         *(dsa_gather.scoped_scratch(batch_size, sequence_rows) if index_gather else ()),

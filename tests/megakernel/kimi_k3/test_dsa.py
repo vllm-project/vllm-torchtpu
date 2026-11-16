@@ -3658,6 +3658,83 @@ def test_grouped_new_tokens_are_the_per_row_scores(rows, width, passes, sort):
             np.testing.assert_array_equal(b.view(np.uint32), a.view(np.uint32))
 
 
+@pytest.mark.parametrize("rows, chunk, pages", [(16, 16, 5), (32, 16, 6), (48, 24, 2)])
+def test_carried_fetch_stores_the_walked_fetchs_scores(monkeypatch, rows, chunk, pages):
+    """The block-major scorer at a shape of KernelConfig.dsa_fetch_carry_shapes
+    (attention DP2: the fetch cursor in loop carries, each page's row and page
+    recorded by its fetch) stores the cursor walk's scores bit for bit, over rows
+    with no local page, one and several, in one call or a rolled loop of calls."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    page_tokens, group, owner, layer = 512, 16, 3, 1
+    rng = np.random.default_rng(rows + pages)
+    span = pages * group * page_tokens
+    positions = rng.integers(0, span, rows).astype(np.int32)
+    positions[:3] = [5, group * page_tokens - 1, span - 1]
+    table = (1 + rng.permutation(rows * pages)).astype(np.int32).reshape(rows, pages)
+    blocks = 1 + rows * pages
+    cache = rng.integers(0, 256, (blocks, 2, page_tokens + 32, 128), dtype=np.uint8)
+    key_bytes, exponent = (
+        np.asarray(a)
+        for a in dsa_cache.quantize_index_keys(
+            jnp.asarray(rng.standard_normal((blocks, page_tokens, 128)), jnp.bfloat16)
+        )
+    )
+    cache[:, layer, :page_tokens] = key_bytes
+    cache[:, layer, page_tokens : page_tokens + page_tokens // 128] = exponent.reshape(
+        blocks, page_tokens // 128, 128
+    )
+    raw = jnp.asarray(rng.standard_normal((rows, 32, 128)), jnp.float32)
+    queries = jnp.asarray(dsa_cache.quantize_index_queries(raw)[0], jnp.bfloat16)
+    weights = jnp.asarray(
+        np.broadcast_to(rng.standard_normal((rows, 32, 1)), (rows, 32, 128)),
+        jnp.float32,
+    )
+    codes, exponents = dsa_cache.index_key_rows(
+        jnp.asarray(rng.standard_normal((rows, 128)), jnp.bfloat16)
+    )
+    new_values = (
+        jnp.zeros((rows, 3, 128), jnp.bfloat16)
+        .at[:, 0]
+        .set(codes)
+        .at[:, 1]
+        .set(exponents)
+    )
+    dp2 = dsa_decode._config().replace(
+        attention_dp=2, dcp_group=16, dsa_score_block_major=True
+    )
+    scores = []
+    for shapes in ((), ((2 * rows, 1),)):
+        config = dp2.replace(dsa_fetch_carry_shapes=shapes)
+        monkeypatch.setattr(dsa_decode, "_config", lambda config=config: config)
+        assert dsa_decode.fetch_carry(rows) == bool(shapes)
+        scores.append(
+            np.asarray(
+                dsa_decode.score_rows(
+                    jnp.asarray(cache),
+                    jnp.asarray(table),
+                    jnp.asarray(positions),
+                    queries,
+                    weights,
+                    new_values,
+                    layer=layer,
+                    page_tokens=page_tokens,
+                    group=group,
+                    owner=owner,
+                    chunk=chunk,
+                    interpret=pltpu.InterpretParams(
+                        dma_execution_mode="on_wait", uninitialized_memory="nan"
+                    ),
+                )
+            )
+        )
+    walked, carried = scores
+    assert np.isfinite(walked).any()
+    np.testing.assert_array_equal(carried.view(np.uint32), walked.view(np.uint32))
+
+
 def test_score_rows_refuses_calls_that_do_not_cover_every_row():
     """Calls of ``chunk`` rows that leave rows unscored are refused."""
     from jax.experimental.pallas import tpu as pltpu
