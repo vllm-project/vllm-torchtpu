@@ -8979,12 +8979,23 @@ def stack(
                 if gather_owned_rows and attention_dp_ownership:
                     # DP ranks hold only their own prefix rows.
                     source = normalized_vmem
-                for aux_slot, aux_layer in enumerate(aux_hidden_layers):
-                    # Layer id L names the residual stream entering layer L,
-                    # which is the prefix after layer L - 1 completes (or, with
-                    # aux_capture="attention", after its attention).
+                # Layer id L names the residual stream entering layer L,
+                # which is the prefix after layer L - 1 completes (or, with
+                # aux_capture="attention", after its attention).
+                captures = [(slot, aux_layer - 1) for slot, aux_layer in enumerate(aux_hidden_layers)]
+                one_body = (index_keys and attention_dp == 2
+                            and (compile_size, sequence_rows) in _config().aux_capture_one_body_shapes)
+                if one_body and attention_kind is not None:
+                    # A layer copy of one attention kind captures only after layers of that kind.
+                    captures = [(slot, index) for slot, index in captures
+                                if (index % 4 == 3 or index == 92) == (attention_kind == "mla")]
+                if one_body and len(captures) > 1:
+                    hits = [(slot, layer_index == index) for slot, index in captures]
+                    slot = functools.reduce(lambda value, hit: jnp.where(hit[1], hit[0], value), hits, jnp.int32(0))
+                    captures = [(slot, functools.reduce(jnp.logical_or, [hit for _, hit in hits]))]
+                for aux_slot, index in captures:
                     # The rows go to HBM so the capture costs no VMEM.
-                    @pl.when(layer_index == aux_layer - 1)
+                    @pl.when(layer_index == index if isinstance(index, int) else index)
                     def capture(aux_slot=aux_slot):
                         if gather_owned_rows:
                             # Sequence-parallel layers keep only this pair's

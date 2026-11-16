@@ -75,11 +75,11 @@ class KernelConfig:
     # sequence) in two loops, the KDA layers of each group nested before its MLA layer,
     # each kind with its own copy of the layer code: a KDA layer's code runs without
     # jumping over the MLA attention. The same values. 0: none.
-    layer_kind_loops_batches: tuple[int, ...] = (2, 8, 16, 24, 64, 96, 128)
+    layer_kind_loops_batches: tuple[int, ...] = (2, 8, 16, 24, 32, 64, 96, 128)
     # With layer_kind_loops_batches, at these compile sizes each of a group's three KDA
     # layers has its own copy of the code (no nested loop), so every overlay in a group
     # follows the one before it. The same values; more code. 0: none.
-    layer_kda_copies_batches: tuple[int, ...] = (2, 8, 16, 24, 64, 96, 128)
+    layer_kda_copies_batches: tuple[int, ...] = (2, 8, 16, 24, 32, 64, 96, 128)
     # At DCP32, at these compile sizes: layer_kind_loops_batches and
     # layer_kda_copies_batches together. The same values; more code.
     layer_copies_dcp32_batches: tuple[int, ...] = (1, 2, 4, 8)
@@ -117,6 +117,12 @@ class KernelConfig:
         (64, 1),
         (96, 1),
     )
+    # Kimi-K3.1 attention DP2 verifies at these shapes (requests, rows per sequence):
+    # the DSpark aux hidden capture after a layer is one body for every aux layer (its
+    # slot from the layer index), and the layer copies of one attention kind
+    # (layer_kind_loops_batches) capture only after layers of that kind. The same
+    # values.
+    aux_capture_one_body_shapes: tuple[tuple[int, int], ...] = ((24, 4), (32, 4))
     # Routed experts (MXFP4, the pre-shard format).
     mxfp4_block: int = 2048
     mxfp4_pair_tile: int = 512
