@@ -253,8 +253,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 completed_jobs[jid] = num_workers
         for finished_job in finished_jobs:
             if finished_job.failed_device_block_ids:
-                if not hasattr(self, "_pending_failed_jobs"):
-                    self._pending_failed_jobs = []
                 self._pending_failed_jobs.append(finished_job)
                 continue
             if finished_job.job_id in self._jobs:
@@ -410,7 +408,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
         polled = manager.poll_finished_jobs()
 
-        sched_ref = getattr(self, "_scheduler", None)
+        sched_ref = self._scheduler
         if sched_ref is not None:
             self._complete_jobs_directly(
                 sched_ref,
@@ -418,7 +416,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 extra_store_job_ids=finished_store_ids,
             )
             finished_store_ids = []
-            pending_failed = getattr(self, "_pending_failed_jobs", None)
+            pending_failed = self._pending_failed_jobs
             if pending_failed:
                 for failed_job in pending_failed:
                     if failed_job.op == AdmissionOp.STORE:
