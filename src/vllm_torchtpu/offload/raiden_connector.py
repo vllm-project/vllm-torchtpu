@@ -803,7 +803,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> int | None:
         """Return the block-aligned local FullAttention prefix length to retain
         in HBM when HBM has a divergent hybrid hit (FullAttention > Mamba), or
-        None if Raiden CPU cannot advance past ``num_reconciled``."""
+        None if Raiden CPU cannot advance past ``num_reconciled``.
+
+        The prefix-aware schedulers' local-hit lookup asks this when the
+        connector reports divergent local hybrid hits (#3080, #3090)."""
         if getattr(request, "skip_reading_prefix_cache", False):
             return None
         req_status = self._req_status.get(request.request_id)

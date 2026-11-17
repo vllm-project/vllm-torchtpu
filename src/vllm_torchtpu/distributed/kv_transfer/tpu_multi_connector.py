@@ -176,7 +176,9 @@ class TPUMultiConnector(MultiConnector):
         num_reconciled: int,
         block_size: int,
     ) -> int | None:
-        """Returns the first child's answer; None when no child can serve it."""
+        """Returns the first child's answer; None when no child can serve it
+        (asked by the prefix-aware schedulers' local-hit lookup, #3080 and
+        #3090)."""
         for c in self._connectors:
             fn = getattr(c, "resolve_divergent_local_hit_tokens", None)
             if fn is not None:
