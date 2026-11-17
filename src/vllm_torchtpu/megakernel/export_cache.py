@@ -218,7 +218,7 @@ def _host_group() -> Any:
     return _HOST_GROUP
 
 
-def prepare_distributed(calls: Sequence[Any]) -> None:
+def prepare_distributed(calls: Sequence[Any], group: Any = None) -> None:
     """Export rank-invariant programs on different workers.
 
     Every worker passes the same ordered programs, whose bodies and export keys
@@ -226,14 +226,17 @@ def prepare_distributed(calls: Sequence[Any]) -> None:
     placeholders without compiling or executing it; the others later load its
     entry from the export cache. Without the cache, fall back to per-worker
     export. All workers see export errors before any proceeds to compilation.
+    ``group``: a host-side process group of the workers whose mesh the
+    programs run on (default: every worker).
     """
     if not calls or not torch.distributed.is_initialized():
         return
     from torch_tpu._internal import execution_mode
     from torch_tpu._internal.compile import tpu_torch_compile
 
-    world = torch.distributed.get_world_size()
-    rank = torch.distributed.get_rank()
+    world = torch.distributed.get_world_size(group)
+    rank = torch.distributed.get_rank(group)
+    gather_group = _host_group() if group is None else group
     # CustomOpDef keeps the registered JaxCallable as its initial function;
     # ops without the export cache fall back to per-worker export.
     ops: list[Any] = [getattr(call.op, "_init_fn", None) for call in calls]
@@ -255,7 +258,7 @@ def prepare_distributed(calls: Sequence[Any]) -> None:
         else None
     )
     gathered: list[Any] = [None] * world
-    torch.distributed.all_gather_object(gathered, signatures, group=_host_group())
+    torch.distributed.all_gather_object(gathered, signatures, group=gather_group)
     if any(signature is None for signature in gathered):
         return
     if any(signature != signatures for signature in gathered):
@@ -278,7 +281,7 @@ def prepare_distributed(calls: Sequence[Any]) -> None:
     torch.distributed.all_gather_object(
         gathered,
         None if failure is None else f"rank {rank}: {failure!r}",
-        group=_host_group(),
+        group=gather_group,
     )
     if any(error is not None for error in gathered):
         raise RuntimeError(f"distributed export failed: {gathered}") from failure

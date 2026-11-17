@@ -33,12 +33,22 @@ class CompileCall:
 _HOST_GROUP: tuple[int, int] | None = None
 
 
-def _host_group() -> tuple[int, int] | None:
-    """``(index, count)`` of this worker among the workers on its host (all
-    ranks of the default process group take part), or None without one."""
+def _host_group(group: Any = None) -> tuple[int, int] | None:
+    """``(index, count)`` of this worker among the workers of ``group`` on
+    its host (default: all ranks of the default process group take part), or
+    None without one."""
     import torch
 
     global _HOST_GROUP
+    if group is not None:
+        size = torch.distributed.get_world_size(group)
+        if size <= 1:
+            return None
+        hosts: list[Any] = [None] * size
+        torch.distributed.all_gather_object(hosts, socket.gethostname(), group=group)
+        me = torch.distributed.get_rank(group)
+        local = [r for r, host in enumerate(hosts) if host == hosts[me]]
+        return local.index(me), len(local)
     if _HOST_GROUP is None:
         if not (
             torch.distributed.is_initialized()
@@ -53,7 +63,7 @@ def _host_group() -> tuple[int, int] | None:
     return _HOST_GROUP
 
 
-def compile_ops(calls: Iterable[CompileCall]) -> None:
+def compile_ops(calls: Iterable[CompileCall], group: Any = None) -> None:
     """Compile ``calls`` once per host, then populate every worker's eager
     executable cache from the host's.
 
@@ -61,23 +71,23 @@ def compile_ops(calls: Iterable[CompileCall]) -> None:
     of its mesh). The workers of a host first compile disjoint round-robin
     shares of them, which fill the host's compile cache, and after a barrier
     each compiles the full list, which then loads from that cache instead of
-    eight workers compiling every program. Every rank of the default process
-    group must call this.
+    eight workers compiling every program. Every rank of ``group`` (default:
+    the default process group) must call this.
     """
     import torch
 
     calls = list(calls)
-    group = _host_group()
-    if group is not None:
-        index, count = group
+    share = _host_group(group)
+    if share is not None:
+        index, count = share
         failure: BaseException | None = None
         try:
             _compile(calls[index::count])
         except BaseException as exc:
             failure = exc
-        errors: list[Any] = [None] * torch.distributed.get_world_size()
+        errors: list[Any] = [None] * torch.distributed.get_world_size(group)
         torch.distributed.all_gather_object(
-            errors, None if failure is None else repr(failure)
+            errors, None if failure is None else repr(failure), group=group
         )
         if any(error is not None for error in errors):
             raise RuntimeError(f"host-shared compile failed: {errors}") from failure

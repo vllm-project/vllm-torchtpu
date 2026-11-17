@@ -29,6 +29,7 @@ the next stage's hand-off out.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import itertools
 import time
 from collections.abc import Mapping, Sequence
@@ -115,6 +116,31 @@ def handoff_rows(x: torch.Tensor, start: int, rows: int) -> torch.Tensor:
     window = x[start : start + rows]
     # A view's slice compiles into its reader, a program warm-up never builds.
     return window if rows == x.shape[0] else window.clone()
+
+
+_STAGE_GROUP: Any = None
+
+
+def _stage_group() -> Any:
+    """A gloo group over this stage's workers (vLLM's prefill context
+    parallel ranks) with a one-hour timeout, or None outside vLLM. Only the
+    stage's ranks create it, so they must belong to equally many groups."""
+    global _STAGE_GROUP
+    if _STAGE_GROUP is None:
+        try:
+            from vllm.distributed import parallel_state
+        except ImportError:
+            return None
+        pcp = getattr(parallel_state, "_PCP", None)
+        if pcp is None:
+            return None
+        _STAGE_GROUP = torch.distributed.new_group(
+            list(pcp.ranks),
+            backend="gloo",
+            timeout=datetime.timedelta(hours=1),
+            use_local_synchronization=True,
+        )
+    return _STAGE_GROUP
 
 
 def draft_taps(aux_layers: Sequence[int]) -> tuple[int, ...]:
@@ -264,6 +290,24 @@ class StagePrefillProgram:
     def window_slots(self, window: int) -> int:
         return max(1, min(self.slots, window // 256))
 
+    def export_key(self, op: str, window: int) -> str:
+        """The static configuration a window op's trace bakes in (export cache)."""
+        return repr(
+            (
+                "prefill_stage",
+                self.stage,
+                op,
+                window,
+                self.window_slots(window),
+                self.capacity,
+                self.moe_path,
+                self.taps,
+                repr(self.dsa),
+                self.rope_probe,
+                sorted((g, tuple(n)) for g, n in self.names.items()),
+            )
+        )
+
     def build(self, window: int, page_tokens: int) -> dict[str, Any]:
         if window in self._ops:
             return self._ops[window]
@@ -356,6 +400,7 @@ class StagePrefillProgram:
                 group_in,
                 state_specs + (sharded,) * (2 if tapped else 1),
                 donate_argnums=tuple(range(6 + mla_states)),
+                export_key=self.export_key(op_key, window),
             )
         if self.stage == 0:
             embedding = kernels.make_embedding_sp(mesh, seq_len=window)
@@ -371,6 +416,7 @@ class StagePrefillProgram:
                 run_embed,
                 (sharded, replicated, sharded),
                 (sharded, sharded),
+                export_key=self.export_key("embed", window),
             )
         if plan["final"]:
             final = stage_kernels.make_stage_final(
@@ -418,6 +464,7 @@ class StagePrefillProgram:
                 + (sharded,) * self._count(*self.final_weights),
                 (replicated,) + (sharded,) * (mla_states + 1),
                 donate_argnums=tuple(range(2, 2 + mla_states)),
+                export_key=self.export_key("final", window),
             )
         self._ops[window] = ops
         return ops
@@ -457,28 +504,35 @@ class StagePrefillProgram:
             )
         return offsets.pop() if offsets else None
 
+    def state_shapes(self, window: int) -> list[tuple[tuple[int, ...], torch.dtype]]:
+        """The shapes and dtypes of :meth:`zero_states`."""
+        count = self.window_slots(window)
+        kda, mla = self.plan["kda_layers"], self.plan["mla_layers"]
+        groups = self._rank_loader.STAGE_HEAD_GROUPS
+        rec = ((1, kda, count, groups, 3, 128, 128), torch.float32)
+        hist = ((1, kda, count, groups, 3, 3, 3, 128), torch.bfloat16)
+        shapes: list[tuple[tuple[int, ...], torch.dtype]] = [
+            rec,
+            hist,
+            rec,
+            hist,
+            ((1, mla, window, 576), torch.bfloat16),
+        ]
+        if self.dsa is not None:
+            shapes += [
+                ((1, mla, window, 128), torch.uint8),
+                ((1, mla, window), torch.uint8),
+            ]
+        return shapes
+
     def zero_states(self, window: int) -> list[torch.Tensor]:
         """The stage's KDA states (rec, hist, rec_at, hist_at) and MLA
         latents for a window (with ``dsa``, then the window's index key bytes
         and exponents), rank-leading as the ops take them."""
-        count = self.window_slots(window)
-        kda, mla = self.plan["kda_layers"], self.plan["mla_layers"]
-        groups = self._rank_loader.STAGE_HEAD_GROUPS
-        rec = (1, kda, count, groups, 3, 128, 128)
-        hist = (1, kda, count, groups, 3, 3, 3, 128)
-        states = [
-            torch.zeros(rec, dtype=torch.float32, device="tpu"),
-            torch.zeros(hist, dtype=torch.bfloat16, device="tpu"),
-            torch.zeros(rec, dtype=torch.float32, device="tpu"),
-            torch.zeros(hist, dtype=torch.bfloat16, device="tpu"),
-            torch.zeros((1, mla, window, 576), dtype=torch.bfloat16, device="tpu"),
+        return [
+            torch.zeros(shape, dtype=dtype, device="tpu")
+            for shape, dtype in self.state_shapes(window)
         ]
-        if self.dsa is not None:
-            states += [
-                torch.zeros((1, mla, window, 128), dtype=torch.uint8, device="tpu"),
-                torch.zeros((1, mla, window), dtype=torch.uint8, device="tpu"),
-            ]
-        return states
 
     def run(
         self,
@@ -532,6 +586,12 @@ class StagePrefillProgram:
             prefix, blocks = ops["embed"](
                 tokens, length, self.weights["io"]["embedding"]
             )
+        from torch_tpu._internal.sync import synchronize
+
+        # Keeps the zero states and arena operands out of the group op's graph.
+        synchronize(
+            [prefix, blocks, *states, ids, local, arena_desc, arena_count], wait=False
+        )
         kda_state, mla_state = list(states[:4]), list(states[4:])
         indexed = [[index, self._slot(slot)] for slot in index_slots or ()]
         routes, taps = [], {}
@@ -886,7 +946,8 @@ class KimiPrefillStage:
         self._table_widths = tuple(int(group.table_width) for group in groups)
 
     def warmup(self) -> None:
-        """Compile every window's ops: a step filling each."""
+        """Precompile every window's ops, then run a step filling each."""
+        self._precompile()
         for window in self.windows:
             started = time.perf_counter()
             self._run_to_end(self._null_step(window, 0))
@@ -897,6 +958,143 @@ class KimiPrefillStage:
                     window,
                     time.perf_counter() - started,
                 )
+
+    def compilation_calls(self) -> list:
+        """Each window's programs on shape-only operands: the embedding or
+        landing, group ops, final op and pool write."""
+        from vllm_torchtpu.megakernel.compilation import CompileCall
+
+        program, plan = self.program, self.program.plan
+        mla_raw = [self._raw[index] for index in self._mla_raw]
+        indexed = self._index is not None
+        calls = []
+
+        def i32(*shape):
+            return torch.empty(shape, dtype=torch.int32)
+
+        for window in self.windows:
+            count, rows = program.window_slots(window), window // CORES
+            ops = program.build(window, self.decode_page)
+            prefix = torch.empty((1, rows, HIDDEN), dtype=torch.bfloat16)
+            blocks = torch.empty((1, 8, rows, HIDDEN), dtype=torch.bfloat16)
+            states = [
+                torch.empty(shape, dtype=dtype)
+                for shape, dtype in program.state_shapes(window)
+            ]
+            mla_state = states[4:]
+            control = (i32(1), i32(5 * count))
+            arena = (
+                i32(1, count, 1 + self.cp_pages),
+                i32(1, count, 2 * count),
+                i32(count, 5 * count),
+                i32(1),
+            )
+            index = (self._index, i32(1)) if indexed else ()
+            if self.stage == 0:
+                calls.append(
+                    CompileCall(
+                        ops["embed"],
+                        (i32(1, rows), i32(1), program.weights["io"]["embedding"]),
+                        {},
+                        priority=count,
+                    )
+                )
+            if self.stage > 0:
+                handoff = torch.empty((rows, HIDDEN), dtype=torch.bfloat16)
+                calls.append(
+                    CompileCall(
+                        self._land_op(window, rows),
+                        (i32(1), *(handoff,) * (1 + HANDOFF_SNAPSHOTS)),
+                        {},
+                        priority=count,
+                    )
+                )
+            group_weights = program._flat(*program.group_weights)
+            for key in ("group_first", "group"):
+                if key not in ops:
+                    continue
+                calls.append(
+                    CompileCall(
+                        ops[key],
+                        (
+                            prefix,
+                            blocks,
+                            *states,
+                            control[0],
+                            i32(1),
+                            control[1],
+                            mla_raw[0],
+                            *arena,
+                            *index,
+                            *group_weights,
+                        ),
+                        {},
+                        priority=8 * count + 2,
+                    )
+                )
+            if plan["final"]:
+                calls.append(
+                    CompileCall(
+                        ops["final"],
+                        (
+                            prefix,
+                            blocks,
+                            *mla_state,
+                            *control,
+                            mla_raw[-1],
+                            *arena,
+                            *index,
+                            *program._flat(*program.final_weights),
+                        ),
+                        {},
+                        priority=8 * count + 1,
+                    )
+                )
+            drafts = ()
+            if self.draft is not None:
+                layers = self.draft.config.layers
+                drafts = (torch.empty((1, layers, window, 576), dtype=torch.bfloat16),)
+            calls.append(
+                CompileCall(
+                    self._write_op(window, count, bool(drafts)),
+                    (
+                        mla_state[0],
+                        states[0],
+                        states[1],
+                        *mla_state[1:],
+                        *drafts,
+                        *self._pools(),
+                        i32(1, window // self.decode_page),
+                        i32(count * plan["kda_layers"]),
+                    ),
+                    {},
+                    priority=count,
+                )
+            )
+        return calls
+
+    def _precompile(self) -> None:
+        """Export :meth:`compilation_calls` spread over the stage's workers,
+        then compile them spread over each host's workers."""
+        from vllm_torchtpu.megakernel.compilation import compile_ops
+        from vllm_torchtpu.megakernel.export_cache import prepare_distributed
+
+        started = time.perf_counter()
+        calls = self.compilation_calls()
+        calls.sort(key=lambda call: call.priority, reverse=True)
+        group = _stage_group()
+        prepare_distributed(calls, group)
+        exported = time.perf_counter()
+        compile_ops(calls, group)
+        if self.core == 0:
+            logger.info(
+                "K3 prefill stage %d: %d programs exported in %.1f s, compiled in "
+                "%.1f s",
+                self.stage,
+                len(calls),
+                exported - started,
+                time.perf_counter() - exported,
+            )
 
     # ------------------------------------------------------------ steps
     def _plan(self, rows: Sequence[RequestInput]):
@@ -1199,17 +1397,46 @@ class KimiPrefillStage:
 
     def _land(self, hidden: Mapping[str, torch.Tensor], window: int, start: int = 0):
         """The previous stage's hand-off rows ``start`` on as a window's
-        ``prefix`` and ``blocks``."""
+        ``prefix`` and ``blocks``: outputs of :meth:`_land_op` in the shapes
+        the precompiled group op takes (a view would reach it as a
+        reshape)."""
+        from torch_tpu._internal.sync import synchronize
+
+        stream = hidden[HIDDEN_STATES]
+        snapshots = [hidden[SNAPSHOT.format(i)] for i in range(HANDOFF_SNAPSHOTS)]
+        synchronize([stream, *snapshots], wait=False)
+        prefix, blocks = self._land_op(window, int(stream.shape[0]))(
+            _device_i32([start]), stream, *snapshots
+        )
+        return prefix, blocks
+
+    def _land_op(self, window: int, total: int) -> Any:
+        """``(start [1], stream, *snapshots) -> (prefix, blocks)``: rows
+        ``start`` to ``start + W / 8`` of the ``total``-row hand-off as
+        ``[1, W / 8, hidden]`` and the snapshots, zero-padded to eight, as
+        ``[1, 8, W / 8, hidden]``."""
+        key = ("land", window, total)
+        if key in self._ops:
+            return self._ops[key]
         rows = window // CORES
-        prefix = handoff_rows(hidden[HIDDEN_STATES], start, rows).unsqueeze(0)
-        snapshots = [
-            hidden[SNAPSHOT.format(i)][start : start + rows]
-            for i in range(HANDOFF_SNAPSHOTS)
-        ]
-        rest = torch.zeros(
-            (8 - HANDOFF_SNAPSHOTS, rows, HIDDEN), dtype=torch.bfloat16
-        ).to("tpu")
-        return prefix, torch.cat((torch.stack(snapshots), rest)).unsqueeze(0)
+
+        def body(start, stream, *snapshots):
+            def take(x):
+                return jax.lax.dynamic_slice_in_dim(x, start[0], rows, axis=0)
+
+            rest = jnp.zeros((8 - len(snapshots), rows, HIDDEN), stream.dtype)
+            blocks = jnp.concatenate([jnp.stack([take(x) for x in snapshots]), rest])
+            return take(stream)[None], blocks[None]
+
+        self._ops[key] = register_op(
+            f"pallas::k3_prefill_stage{self.stage}_land_w{window}_r{total}",
+            self.mesh,
+            body,
+            (P(),) + (P(AXIS),) * (1 + HANDOFF_SNAPSHOTS),
+            (P(AXIS), P(AXIS)),
+            export_key=repr(("prefill_stage_land", window, total, HANDOFF_SNAPSHOTS)),
+        )
+        return self._ops[key]
 
     def _cp_operands(self, rows, window: int, members, count: int):
         """This core's context-parallel operands, in decode pages: its own
@@ -1420,6 +1647,19 @@ class KimiPrefillStage:
             (P(AXIS),) * (lead + num_pools) + (P(AXIS), P()),
             (P(AXIS),) * num_pools,
             donate_argnums=tuple(range(lead, lead + num_pools)),
+            export_key=repr(
+                (
+                    "prefill_stage_write",
+                    self.stage,
+                    window,
+                    count,
+                    mla_raw,
+                    kda_raw,
+                    draft_raw,
+                    indexed,
+                    self.decode_page,
+                )
+            ),
         )
         return self._ops[key]
 

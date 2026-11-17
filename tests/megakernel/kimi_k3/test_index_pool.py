@@ -207,7 +207,9 @@ def test_stage_writes_window_keys_into_the_index_pages_beside_the_latents(
             return torch.from_numpy(a.view(np.int16)).view(torch.bfloat16)
         return torch.from_numpy(a)
 
-    def register_op(name, mesh, body, in_specs, out_specs, donate_argnums=()):
+    def register_op(
+        name, mesh, body, in_specs, out_specs, donate_argnums=(), export_key=None
+    ):
         return lambda *args: tuple(map(as_torch, body(*map(as_jax, args))))
 
     caches = _stage_caches(index=True)
@@ -257,17 +259,31 @@ def test_stage_writes_window_keys_into_the_index_pages_beside_the_latents(
 
 
 def test_each_window_of_a_step_lands_in_a_buffer_of_its_own(monkeypatch):
+    import jax.numpy as jnp
+    import numpy as np
+
     from vllm_torchtpu.distributed.pp_wave import HIDDEN_STATES
     from vllm_torchtpu.megakernel.kimi_k3 import stage as stage_module
 
-    monkeypatch.setattr(torch.Tensor, "to", lambda self, *args, **kwargs: self)
+    def register_op(name, mesh, body, in_specs, out_specs, export_key=None):
+        def run(start, *rows):
+            outs = body(jnp.asarray(start.numpy()), *(r.float().numpy() for r in rows))
+            return tuple(torch.from_numpy(np.asarray(o)).bfloat16() for o in outs)
+
+        return run
+
+    monkeypatch.setattr(stage_module, "register_op", register_op)
+    monkeypatch.setattr(
+        stage_module, "_device_i32", lambda v: torch.tensor(v, dtype=torch.int32)
+    )
+    monkeypatch.setattr("torch_tpu._internal.sync.synchronize", lambda *a, **k: None)
     names = [HIDDEN_STATES] + [stage_module.SNAPSHOT.format(i) for i in range(6)]
     hidden = {name: torch.randn(704, 7168, dtype=torch.bfloat16) for name in names}
     handed, start = hidden[HIDDEN_STATES], 0
+    stage = object.__new__(stage_module.KimiPrefillStage)
+    stage.stage, stage.mesh, stage._ops = 1, None, {}
     for rows in (64, 512, 128):
-        prefix, _ = object.__new__(stage_module.KimiPrefillStage)._land(
-            hidden, rows * 8, start
-        )
+        prefix, _ = stage._land(hidden, rows * 8, start)
         assert torch.equal(prefix[0], handed[start : start + rows])
         assert prefix.data_ptr() != handed[start].data_ptr()
         start += rows
