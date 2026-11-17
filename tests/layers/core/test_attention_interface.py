@@ -678,3 +678,19 @@ def test_sparsecore_gather_ring_plumbing(entry_point: str, ring: bool):
     expected = sparse_mla_kernel.DEFAULT_SPARSECORE_GATHER_RING_SLOTS if ring else 0
     assert ring_slots
     assert set(ring_slots) == {expected}
+
+
+@pytest.mark.parametrize(
+    "dtype, expected",
+    [
+        (jnp.float8_e4m3fn, "float8_e4m3fn"),
+        (jnp.float8_e5m2, "float8_e4m3fn"),
+        (jnp.bfloat16, "bfloat16"),
+    ],
+)
+def test_dense_mla_tuning_keys_every_fp8_cache_as_fp8(dtype, expected):
+    """An explicit --kv-cache-dtype fp8_e5m2 cache gets the fp8 tuned tiles,
+    not the bfloat16 ones."""
+    from vllm_torchtpu.layers.core import attention_interface
+
+    assert attention_interface._mla_tuning_kv_dtype(jnp.dtype(dtype)) == expected
