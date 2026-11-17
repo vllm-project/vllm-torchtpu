@@ -199,7 +199,7 @@ class KernelConfig:
     # the index ring, so its width is set per row count here, not by
     # dsa_select_row_tokens. Empty: halves only.
     dsa_select_capped_tokens: tuple[tuple[int, ...], ...] = (
-        (48, 43520),
+        (48, 45568),
         (64, 22528),
         (48, 43520, 4),
     )
@@ -236,6 +236,14 @@ class KernelConfig:
     # counts every plane): two passes' select state over half of the index
     # weights holds 8 at B96 and B128 with 1M-token tables.
     dsa_select_window_slots: int = 8
+    # That form at this many rows and more (0: none) counts 6-bit digits over
+    # the candidates instead of 4-bit: the window round's 64 counts a row, so
+    # the same packets, and fewer rounds.
+    dsa_select_window_wide_rows: int = 16
+    # Kimi-K3.1's select marking bit words (attention DP's two passes): key
+    # planes and word tiles a loop trip (1: rolled), so the tiles' summaries
+    # overlap.
+    dsa_select_words_unroll: int = 4
     # Kimi-K3.1's gathered sparse fold (kernels/dsa_gather.py): a sparse row of at
     # least dsa_gather_min_pages local pages whose selection lists at most
     # dsa_gather_capacity sublane rows folds only those rows; other rows fold
@@ -405,6 +413,8 @@ class KernelConfig:
             raise ValueError("dsa_select_count_unroll is 1, 2 or 4")
         if self.dsa_select_packed_unroll not in (0, 2, 4):
             raise ValueError("dsa_select_packed_unroll is 0, 2 or 4")
+        if self.dsa_select_words_unroll not in (1, 2, 4):
+            raise ValueError("dsa_select_words_unroll is 1, 2 or 4")
         if self.prefill_expert_parallel not in (8, 16):
             raise ValueError("prefill_expert_parallel is 8 or 16")
         if self.routed_expert_slots not in (3, 4):

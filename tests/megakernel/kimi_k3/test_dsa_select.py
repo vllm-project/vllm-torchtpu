@@ -232,8 +232,8 @@ def test_dcp16_groups_take_their_forms(monkeypatch):
 
 def test_dcp16_verifies_take_the_window_form(monkeypatch):
     """Attention DP2's 4- and 8-row verifies of 16 group rows and more take the
-    window form, as plain decode does: one pass, or halves stopping after an even
-    number of rounds."""
+    window form with 6-bit digits after it, as plain decode does: one pass, or
+    halves stopping after an even number of rounds."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select, mla_dcp
 
     monkeypatch.setattr(mla_dcp, "GROUP", 16)
@@ -241,7 +241,7 @@ def test_dcp16_verifies_take_the_window_form(monkeypatch):
     monkeypatch.setattr(dsa_select, "PACKED_UNROLL", 4)
     for rows, passes, stop in ((16, 1, "any"), (32, 1, "any"), (32, 2, "even")):
         form = dsa_select.select_form(rows, 2**16, passes, 4)
-        assert (form.window, form.bits, form.stop) == (True, 4, stop)
+        assert (form.window, form.bits, form.stop) == (True, 6, stop)
         assert form == dsa_select.select_form(rows, 2**16, passes, 1)
         assert form == dsa_select.select_form(rows, 2**16, passes, 8)
 
@@ -492,6 +492,19 @@ def test_forms_and_rounds():
 
     for bits, rounds, first in ((4, 8, 4), (8, 4, 2)):
         form = dsa_select.SelectForm(bits, "flat", "packed", "after", stop="any")
+        assert (form.rounds, form.first_stop) == (rounds, first)
+    # After the window: a row that starts over takes ceil(32 / 6) rounds.
+    for bits, rounds, first in ((4, 9, 3), (6, 7, 2)):
+        form = dsa_select.SelectForm(
+            bits,
+            "flat",
+            "packed",
+            "after",
+            stop="any",
+            unroll=4,
+            window=True,
+            compact=8,
+        )
         assert (form.rounds, form.first_stop) == (rounds, first)
     assert (
         dsa_select.SelectForm(4, "flat", "cumulative", "after", stop="even").first_stop
@@ -777,16 +790,26 @@ WINDOW_POINTS = [
 ]
 
 
-@pytest.mark.parametrize("stop,slots", [("any", 8), ("even", 8), ("any", 2)])
-def test_window_select_at_16_and_32_rows_is_the_reference(stop, slots):
-    """4-bit digits after a first round over the window, the candidates compacted
-    in every 8-row block, one pass (stop after any round) or halves (after an
-    even number), and two slots (most lanes over them: every plane counted):
-    exact, ties included."""
+@pytest.mark.parametrize(
+    "stop,slots,bits",
+    [
+        ("any", 8, 4),
+        ("even", 8, 4),
+        ("any", 2, 4),
+        ("any", 8, 6),
+        ("even", 8, 6),
+        ("any", 2, 6),
+    ],
+)
+def test_window_select_at_16_and_32_rows_is_the_reference(stop, slots, bits):
+    """4- or 6-bit digits after a first round over the window, the candidates
+    compacted in every 8-row block, one pass (stop after any round) or halves
+    (after an even number), and two slots (most lanes over them: every plane
+    counted): exact, ties included."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
 
     form = dsa_select.SelectForm(
-        4, "flat", "packed", "after", "int32", stop, 4, window=True, compact=slots
+        bits, "flat", "packed", "after", "int32", stop, 4, window=True, compact=slots
     )
     for point in WINDOW_POINTS:
         _select_on_ranks(8, [point], form=form)

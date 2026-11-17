@@ -50,7 +50,8 @@ lowest bin, the bin around zero or the highest bin (which also takes every highe
 score) starts over with a full radix, so the selection is the same. A row with
 every bit resolved keeps its threshold while such a row runs its later rounds.
 Plain decode in 16-rank DCP groups counts the 64-bin window with 4-bit digits
-after it, over each row's candidates.
+after it, over each row's candidates, or with 6-bit digits (the window's 64
+counts a row: the same packets), so widths 6, 6, 6, 4.
 
 Candidates (``SelectForm.compact``). After the first round over the window, the keys
 in each row's bin move to ``compact`` planes, per lane, and the later rounds count
@@ -102,6 +103,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 from typing import Any
 
 import jax
@@ -119,6 +121,7 @@ PACK16 = _config().dsa_select_pack16
 STOP = _config().dsa_select_stop
 COUNT_UNROLL = _config().dsa_select_count_unroll
 PACKED_UNROLL = _config().dsa_select_packed_unroll
+WORDS_UNROLL = _config().dsa_select_words_unroll
 
 
 def sorted_rows(batch: int) -> bool:
@@ -155,8 +158,8 @@ CANDIDATE_PLANES_SLOT = 12  # the select scalars' entry of the largest candidate
 
 @dataclasses.dataclass(frozen=True)
 class SelectForm:
-    """A select's trace-time form: ``bits`` the digit width, 4 or 8 (``32 /
-    bits`` rounds), ``exchange`` the histogram rounds' exchange (``flat`` or
+    """A select's trace-time form: ``bits`` the digit width, 4 or 8, or 6 after
+    the window over candidates (``ceil(32 / bits)`` rounds), ``exchange`` the histogram rounds' exchange (``flat`` or
     ``host``), ``histogram`` the count pass (``cumulative`` or ``packed``),
     ``row_sum`` whether below eight rows a row's virtual rows are summed
     ``before`` the exchange or ``after``, ``wire`` the counts' exchange words
@@ -179,7 +182,7 @@ class SelectForm:
     compact: int = 0
 
     def __post_init__(self):
-        if self.bits not in (4, 8) or self.exchange not in ("flat", "host", "chip") or (
+        if self.bits not in ((4, 6, 8) if self.compact else (4, 8)) or self.exchange not in ("flat", "host", "chip") or (
                 self.histogram not in ("cumulative", "packed")) or self.row_sum not in ("after", "before") or (
                 self.wire not in ("int32", "pack16")) or self.stop not in ("off", "any", "even") or (
                 self.unroll not in (1, 2, 4)) or (self.unroll > 1 and self.histogram != "packed"):
@@ -200,7 +203,8 @@ class SelectForm:
 
     @property
     def rounds(self) -> int:
-        return 32 // self.bits + (1 if self.window else 0)
+        """With the window, a row that starts over takes a full radix after it."""
+        return -(-32 // self.bits) + (1 if self.window else 0)
 
     @property
     def first_stop(self) -> int:
@@ -249,16 +253,18 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     row, so an 8-row block may hold two sequences); at Kimi-K3.1's other DCP32 verify shapes
     (:func:`mla_dcp.verify_shape`) and at plain B32 with no attention DP the first round's window; calls
     of ``KernelConfig.dsa_select_window_rows`` rows and more in 16-rank DCP groups (plain decode and
-    verifies) the first round's window, then 4-bit digits over the candidates."""
+    verifies) the first round's window, then 4-bit digits over the candidates (6-bit from
+    ``KernelConfig.dsa_select_window_wide_rows`` rows)."""
     stop = "off" if not STOP else "any" if passes == 1 else "even"
     two_eights = (mla_dcp.two_sequences_of_eight(rows, sequence_rows)
                   or mla_dcp.verify_shape(rows, sequence_rows) == (4, 4))
     window = stop == "any" and (mla_dcp.one_sequence_of_eight(rows, sequence_rows) or two_eights
                                 or mla_dcp.verify_shape(rows, sequence_rows) in mla_dcp.VERIFY_SHAPES
                                 or (rows, sequence_rows) == (32, 1) and _config().attention_dp == 1)
-    window_rows = _config().dsa_select_window_rows
+    window_rows, wide_rows = _config().dsa_select_window_rows, _config().dsa_select_window_wide_rows
     if window_rows and mla_dcp.GROUP == 16 and rows >= window_rows and stop != "off":
-        return SelectForm(4, "flat", "packed", "after", "int32", stop, PACKED_UNROLL or 4, window=True,
+        bits = 6 if wide_rows and rows >= wide_rows else 4
+        return SelectForm(bits, "flat", "packed", "after", "int32", stop, PACKED_UNROLL or 4, window=True,
                           compact=_config().dsa_select_window_slots)
     if mla_dcp.GROUP == 16 and rows in DCP16_FORMS:
         return dataclasses.replace(DCP16_FORMS[rows], stop=stop, unroll=COUNT_UNROLL)
@@ -795,10 +801,10 @@ class TopkSelect:
         """8-row block ``b``'s largest plane bound (traced ``b``)."""
         return self.s.smem[BLOCK_PLANES + b]
 
-    def _plane_loop(self, lo, hi, step, carry):
+    def _plane_loop(self, lo, hi, step, carry, unroll=None):
         """``step`` over key planes ``lo .. hi`` (traced): ``form.unroll``
-        planes a trip, then a tail of the remaining ones a trip."""
-        unroll = self.form.unroll
+        (or ``unroll``) planes a trip, then a tail of the remaining ones a trip."""
+        unroll = unroll or self.form.unroll
         trips = jnp.maximum(hi - lo, 0) // unroll  # a short block's later span has lo > hi: no planes
 
         def trip(i, carry):
@@ -1168,12 +1174,14 @@ class TopkSelect:
         ``words``) below each 8-row block's largest bound, 32 planes a words
         tile (plane ``s``'s chosen lanes on bit ``s % 32``: lane-wise shifts
         and ors, no cross-lane work), then each row's ``summary`` bits of its
-        nonzero words and its ``count``. Words past a row's bound are not
-        written in a step."""
+        nonzero words and its ``count``; both loops ``KernelConfig.dsa_select_words_unroll``
+        planes or tiles a trip. Words past a row's bound are not written in a step."""
         shape = (SUBLANES, LANES)
         lane = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
         in_word = lane % 32
         strict = _strict_lanes()
+        unroll = WORDS_UNROLL
+        loop = jax.lax.fori_loop if unroll == 1 else functools.partial(self._plane_loop, unroll=unroll)
 
         def pack(bits):
             for step in (1, 2, 4, 8, 16):  # lane 32 k + 31: the or of lanes 32 k ..
@@ -1204,7 +1212,7 @@ class TopkSelect:
                     chosen = chosen.astype(jnp.int32)
                     return acc | jnp.left_shift(chosen, i), before, total + chosen
 
-                acc, before, total = jax.lax.fori_loop(0, jnp.minimum(32, planes - 32 * g), plane, (zero, before, total))
+                acc, before, total = loop(0, jnp.minimum(32, planes - 32 * g), plane, (zero, before, total))
                 self.s.words[g, block, :] = acc
                 return before, total
 
@@ -1216,7 +1224,7 @@ class TopkSelect:
                 nonzero = jnp.left_shift((self.s.words[g, block, :] != 0).astype(jnp.int32), in_word)
                 return place(pack(nonzero), g, summary)
 
-            self.s.summary[0, block, :] = jax.lax.fori_loop(0, tiles, summarize, zero)
+            self.s.summary[0, block, :] = loop(0, tiles, summarize, zero)
 
         jax.lax.fori_loop(0, self.blocks, per_block, None)
 
