@@ -3423,6 +3423,8 @@ def kda_prefill_tiled_body(
     projection,
     poll=None,
     on_tile=None,
+    rates=None,
+    next_group=None,
 ):
     """Run one KDA layer over a packed window, reading and writing tiled
     activations in HBM.
@@ -3440,7 +3442,9 @@ def kda_prefill_tiled_body(
     if given; with ``landed``, only starting the copies then and waiting for
     them when ``landed``) and finishing when ``last``.
     ``block_tiles``: hidden rows arrive in blocks of this many tiles; no load
-    crosses a block and a block's stores complete at its last tile.
+    crosses a block and a block's stores complete at its last tile. A pair
+    ``(first, tiles)`` (traced): the tiles run are of one block of ``tiles``
+    (at least 2) from tile ``first``.
     ``projection``: ``(weight_ref, weight_vmem, partial_ref, partial_bufs,
     partial_sems)``; also write each tile's BF16 output projection to
     ``partial_ref`` ``[T, hidden]``, the reduce-scatter's partial sums
@@ -3453,15 +3457,43 @@ def kda_prefill_tiled_body(
     attended rows are in ``out_bufs[buf]`` (and their store started),
     ``released(t, buf)`` before that buffer is next written or the block's
     stores are drained, so ``sent`` may read the buffer until then.
+    ``rates``: ``(weight_vmem, rates_vmem, first, group, groups)``: the
+    update rates come from one ``[tile, 128]`` product of the tile's rows
+    with ``weight_vmem`` (``[hidden, 128]``, head group ``j``'s three
+    update-rate columns at lanes ``3 j``), which the ``first`` group of a
+    block runs into the tile's rows of ``rates_vmem`` (``[block tiles *
+    tile, 128]``), and every group reads its own at lanes ``3 group``; the
+    input projection takes ``proj_w_ref``'s first ``4 * 384`` columns, which
+    ``proj_w_vmem`` holds. A 128-column product sums each
+    rate as the 1664-column one sums its last 128 columns (the same FP32
+    partials in the same order): the same values.
+    ``next_group``: ``(refs, passing, passed)`` (with ``tiles`` of six
+    entries and ``projection``): at the block's last tile, when
+    ``passing``, the copies of the next head group's weights ``refs`` (the
+    order of the weight refs above, then its output projection) start into
+    this group's buffers, the small ones and the input projection after the
+    short convolution (every read of them is before), the output projection
+    after this tile's, and the rows of the block's first tile with the
+    small ones. ``passed``: this call's first tile is its block's first and
+    its rows were started by the previous group. With ``next_group`` the
+    weights wait at ``tiles``' ``landed``, the output projection after the
+    short convolution of that call's first tile.
     """
+    if next_group is not None and (len(tiles) != 6 or projection is None or on_tile is not None):
+        raise ValueError("next_group needs six tiles entries and projection, and no on_tile")
     head_count, channels = _HEADS, _CHANNELS
     width = head_count * channels  # 384
     segment_ref, count = segments
+    block_first = None
+    if isinstance(block_tiles, tuple):
+        block_first, block_tiles = block_tiles
 
     def field(index, s):  # descriptor field ``index`` of sequence ``s``
         return segment_ref[index * count + s]
 
     # ---- load the layer weights into VMEM once ----
+    if proj_w_vmem.shape != proj_w_ref.shape:  # ``rates``: the projection's first columns
+        proj_w_ref = proj_w_ref.at[:, pl.ds(0, proj_w_vmem.shape[1])]
     weight_copies = (
         pltpu.make_async_copy(fb_w_ref, fb_w_vmem, weight_sems.at[1]),
         pltpu.make_async_copy(proj_w_ref, proj_w_vmem, weight_sems.at[2]),
@@ -3489,8 +3521,17 @@ def kda_prefill_tiled_body(
     if len(tiles) > 5:
         @pl.when(tiles[5])
         def weights_landed():
-            for c in weight_copies:
+            for c in weight_copies[:6] if next_group is not None else weight_copies:
                 c.wait()
+
+    if next_group is not None:
+        next_refs, passing, passed = next_group
+        if proj_w_vmem.shape != next_refs[1].shape:  # ``rates``
+            next_refs = (next_refs[0], next_refs[1].at[:, pl.ds(0, proj_w_vmem.shape[1])], *next_refs[2:])
+        buffers = (fb_w_vmem, proj_w_vmem, conv_w_vmem, alog_vmem, dt_vmem, norm_vmem)
+        next_inputs = [pltpu.make_async_copy(source, buffer, weight_sems.at[1 + i])
+                       for i, (source, buffer) in enumerate(zip(next_refs[:6], buffers, strict=True))]
+        next_output = pltpu.make_async_copy(next_refs[6], projection[1], weight_sems.at[13])
 
     def copy_now(pairs, first_semaphore):
         copies = [pltpu.make_async_copy(source, destination, weight_sems.at[first_semaphore + i])
@@ -3545,9 +3586,13 @@ def kda_prefill_tiled_body(
 
     def tile_body(t):
         buf = t % 2
-        in_block = t % block_tiles
+        in_block = t % block_tiles if block_first is None else t - block_first
 
-        @pl.when(in_block == 0)
+        first_load = in_block == 0
+        if next_group is not None:
+            first_load &= jnp.logical_not(passed)
+
+        @pl.when(first_load)
         def load_first_tile():  # the block's later tiles are prefetched
             load_tile(t, buf).start()
 
@@ -3584,6 +3629,15 @@ def kda_prefill_tiled_body(
         def prefetch_next_tile():
             load_tile(t + 1, 1 - buf).start()
 
+        if rates is not None:  # the block's first group: every group's update rates of the tile
+            rate_w_vmem, rates_vmem, rates_first, group, groups = rates
+            rate_rows = pl.ds(pl.multiple_of(in_block * tile, tile), tile)
+
+            @pl.when(rates_first)
+            def every_groups_rates():
+                rows = hidden_bufs.at[buf][..., : hidden_bufs.shape[-1] - 128]
+                rates_vmem[rate_rows, :] = _dot(rows, rate_w_vmem[...]).astype(jnp.bfloat16)
+
         # The weights are read here: a value live across the loop would be a
         # VMEM copy (22.75 MiB for the projection).
         conv_filter = conv_w_vmem[...].astype(jnp.float32)
@@ -3598,12 +3652,19 @@ def kda_prefill_tiled_body(
         raw_gate = _dot(gate_features, fb_w_vmem[...]).astype(jnp.bfloat16).reshape(
             tile, head_count, channels
         )  # [tile, 3, 128]
-        projected = _dot(hidden_tile, proj_w_vmem[...]).astype(jnp.bfloat16)  # [tile, 1664]
+        projected = _dot(hidden_tile, proj_w_vmem[...]).astype(jnp.bfloat16)  # [tile, 1536]
         qkv = projected[:, : 3 * width].reshape(tile, 3, head_count, channels)
         output_gate = projected[:, 3 * width : 4 * width].reshape(
             tile, head_count, channels
         )
-        update_rate = projected[:, 4 * width : 4 * width + head_count]  # [tile, 3]
+        if rates is None:
+            update_rate = projected[:, 4 * width : 4 * width + head_count]  # [tile, 3]
+        else:
+            tile_rates = rates_vmem[rate_rows, :].astype(jnp.float32)
+            update_rate = tile_rates[:, :head_count]
+            for j in range(1, groups):
+                update_rate = jnp.where(group == j, tile_rates[:, head_count * j:head_count * (j + 1)], update_rate)
+            update_rate = update_rate.astype(jnp.bfloat16)
         real_rows = jnp.arange(tile, dtype=jnp.int32) + t * tile < row_end
         raw_gate = _row_where(real_rows, raw_gate, -1e30)
         update_rate = _row_where(real_rows, update_rate, -1e30)
@@ -3636,6 +3697,15 @@ def kda_prefill_tiled_body(
                     jnp.sum(_row_where(rows == real_count + i, window), axis=0)
                 )
             conv_hist_vmem[...] = jnp.stack(picked)
+
+        if next_group is not None:
+            pl.when(tiles[5] & (t == first_tile))(next_output.wait)
+
+            @pl.when(passing & (in_block == block_tiles - 1))
+            def pass_inputs():
+                for copy in next_inputs:
+                    copy.start()
+                load_tile(t - in_block, (t - in_block) % 2).start()
 
         if poll is not None and poll[0] >= 1:
             poll[1]()
@@ -3682,6 +3752,8 @@ def kda_prefill_tiled_body(
                 partial_bufs.at[buf, :, pl.ds(c * columns, columns)][...] = _dot(
                     attended, weight_vmem[:, pl.ds(c * columns, columns)]
                 ).astype(jnp.bfloat16)
+        if next_group is not None:
+            pl.when(passing & (in_block == block_tiles - 1))(next_output.start)
 
         pl.when((segment >= 0) & (position > 0)
                 & ((t + 1) * tile == offset + position))(
@@ -3700,11 +3772,11 @@ def kda_prefill_tiled_body(
         @pl.when(in_block == block_tiles - 1)
         def drain():  # the block's last two stores
             store_tile(t, buf).wait()
-            if block_tiles > 1:
+            if block_first is not None or block_tiles > 1:
                 store_tile(t - 1, 1 - buf).wait()
             if on_tile is not None:
                 on_tile[1](t, buf)
-                if block_tiles > 1:
+                if block_first is not None or block_tiles > 1:
                     on_tile[1](t - 1, 1 - buf)
 
     pl.loop(first_tile, end_tile)(tile_body)
@@ -4670,10 +4742,29 @@ def _half_gather_step(tables_ref, local_ref, window_ref, send_sems, recv_sems, o
             ).wait()
 
 
+def _half_reduce_prefetch(tables_ref, partial_ref, read_sems, local_bufs, *, block):
+    """Start ``_half_reduce_step``'s first local reads of SP block
+    ``block`` (its step 0's) a grid step early, into the free slot 0."""
+    n = tables_ref.shape[-1]
+    rank = jax.lax.axis_index("k3_sp")
+    stripe = local_bufs.shape[-2]
+    for stream, (family, direction, col, width) in enumerate(_half_ring_streams(partial_ref.shape[-1])):
+        cols, side = pl.ds(col, width), 0 if direction == 1 else 1
+        peer = tables_ref[family, 1, (tables_ref[family, 0, rank] + direction * half_hops(n)[direction]) % n]
+        rows = pl.ds(block * n * stripe + tables_ref[family, 2, peer] * stripe, stripe)
+        if partial_ref.ndim == 3:
+            for g in range(partial_ref.shape[0]):
+                pltpu.make_async_copy(partial_ref.at[g, rows, cols], local_bufs.at[0, side, g, :, cols],
+                                      read_sems.at[0, stream]).start()
+        else:
+            pltpu.make_async_copy(partial_ref.at[rows, cols], local_bufs.at[0, side, :, cols],
+                                  read_sems.at[0, stream]).start()
+
+
 def _half_reduce_step(
     tables_ref, length_ref, partial_ref, prefix_ref, output_ref,
     read_sems, send_sems, recv_sems, credits, store_sem,
-    local_bufs, payload, received, *, step, block, replace,
+    local_bufs, payload, received, *, step, block, replace, deferred=None,
 ):
     """Step ``step`` (0..16) of SP block ``block``'s reduce-scatter of the
     rank's output-projection partials (``partial_ref`` ``[T, hidden]``) on
@@ -4684,7 +4775,17 @@ def _half_reduce_step(
     hidden]`` (slot, direction) and ``payload`` ``[2, stripe, hidden]``.
 
     ``partial_ref`` ``[G, T, hidden]``: the partials of G head groups, read
-    into ``local_bufs`` ``[2, 2, G, stripe, hidden]`` and summed in FP32."""
+    into ``local_bufs`` ``[2, 2, G, stripe, hidden]`` and summed in FP32.
+
+    ``deferred``: ``(first, last)``, whether ``block`` is the layer's first
+    and last reduced block. Step 0's reads were started a grid step early
+    (``_half_reduce_prefetch``); the block's output write is awaited at the
+    next block's step 0 (before its reads reach the staging buffer), the
+    last block's at once; a block's two-credit drain moves to the next
+    block's first send on each stream (the backward ring's three sends a
+    block put that send in the slot of the previous block's last one, so
+    every credit of the previous block is needed there), the last block's
+    stays."""
     planes = partial_ref.ndim == 3
 
     def own(slot, side, cols):  # this rank's partial: BF16, or the planes' FP32 sum
@@ -4705,6 +4806,13 @@ def _half_reduce_step(
     stripe = payload.shape[1]
     local_first, window_first = block * stripe, block * n * stripe
     streams = _half_ring_streams(partial_ref.shape[-1])
+    first_block = None if deferred is None else deferred[0]
+
+    def output_copy():
+        return pltpu.make_async_copy(stage(1, 1), output_ref.at[pl.ds(local_first, stripe)], store_sem)
+
+    if deferred is not None:
+        pl.when((step == 0) & jnp.logical_not(first_block))(lambda: output_copy().wait())
 
     for stream, (family, direction, col, width) in enumerate(streams):
         cols, hops, position = pl.ds(col, width), half_hops(n)[direction], positions[family]
@@ -4732,7 +4840,8 @@ def _half_reduce_step(
                 device_id=target, device_id_type=pl.DeviceIdType.MESH,
             )
 
-        pl.when(step == 0)(lambda read=read: read(0).start())
+        if deferred is None:
+            pl.when(step == 0)(lambda read=read: read(0).start())
 
         @pl.when(step <= hops)
         def accumulate(read=read, remote=remote, cols=cols, side=side, hops=hops,
@@ -4758,6 +4867,9 @@ def _half_reduce_step(
             @pl.when(step < hops)
             def forward():
                 pl.when(step >= 2)(lambda: pl.semaphore_wait(credits.at[stream], 1))
+                if deferred is not None:  # the previous block's drain
+                    pl.when((step == 0) & jnp.logical_not(first_block))(
+                        lambda: pl.semaphore_wait(credits.at[stream], 2))
                 remote(step).start()
 
             @pl.when(step == hops)
@@ -4799,17 +4911,27 @@ def _half_reduce_step(
             residual = jnp.where(replace, jnp.zeros_like(residual), residual)
             staging[...] = (residual + jnp.where(valid, projection, 0)).astype(jnp.bfloat16)
         # Unchanged per-column arithmetic; one write of the whole stripe.
-        output = pltpu.make_async_copy(stage(1, 1), output_ref.at[pl.ds(local_first, stripe)], store_sem)
+        output = output_copy()
         output.start()
-        output.wait()
+        if deferred is None:
+            output.wait()
+        else:
+            pl.when(deferred[1])(output.wait)
         for stream in range(len(streams)):  # the senders' last buffer is free
             pl.semaphore_signal(
                 credits.at[stream], 1,
                 device_id=(tables_ref[streams[stream][0], 1,
                                       (positions[streams[stream][0]] - streams[stream][1]) % n],),
                 device_id_type=pl.DeviceIdType.MESH)
-        for stream in range(len(streams)):
-            pl.semaphore_wait(credits.at[stream], 2)
+
+        def drain():
+            for stream in range(len(streams)):
+                pl.semaphore_wait(credits.at[stream], 2)
+
+        if deferred is None:
+            drain()
+        else:
+            pl.when(deferred[1])(drain)
 
 
 def _kda_output_step(

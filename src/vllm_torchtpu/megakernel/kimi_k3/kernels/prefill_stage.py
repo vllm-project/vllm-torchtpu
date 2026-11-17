@@ -91,6 +91,78 @@ def _kda_unit(blocks):
     return max(u for u in range(1, 5) if blocks % u == 0 and (blocks // u >= 2 or u == 1))
 
 
+def _kda_edge_units(blocks, ring):
+    """SP blocks of each pipelined KDA unit: one block first and last (the
+    all-gather's fill and the reduce-scatter's drain take one block's ring
+    steps), the blocks between in units of up to ``_kda_unit(blocks)``
+    blocks, the larger ones in the middle, or first where the reduce-scatter
+    would otherwise start less than two grid steps after the last stripe's
+    normalization (both use the pool, and a peer's first send of a block
+    waits for no credit). ``None`` below three blocks or where neither order
+    allows that."""
+    if blocks < 3:
+        return None
+    middle = blocks - 2
+    count = -(-middle // _kda_unit(blocks))
+    extra = middle % count
+    for left in ((count - extra) // 2, 0):
+        sizes = (1, *(middle // count + (left <= i < left + extra) for i in range(count)), 1)
+        if (sizes[0] + sizes[1]) * ring >= blocks + 2:
+            return sizes
+    return None
+
+
+def _kda_phase_lengths(sizes):
+    """Block steps of each phase of a KDA layer over units of ``sizes`` blocks:
+    phase ``p`` gathers unit ``p``, attends unit ``p - 1`` and reduces unit
+    ``p - 2``, a block a block step for the ring steps."""
+    count = len(sizes)
+    return tuple(max(sizes[p] if p < count else 0, sizes[p - 2] if p >= 2 else 0)
+                 for p in range(count + 2))
+
+
+def _kda_edge_schedule(step, sizes, *, ring, block_tiles, groups):
+    """Grid step ``step``'s work in a KDA layer over units of ``sizes`` blocks
+    (``_kda_edge_units``) in the phases of ``_kda_phase_lengths``: ``(unit,
+    attending, unit_tiles, unit_base, lo, hi, gathering, gather_block,
+    reducing, reduce_block)``: the unit attended (its tiles and first tile,
+    a head group's), the share ``[lo, hi)`` of its ``groups * unit_tiles``
+    tiles, and whether and which block's ring step ``step % ring`` the
+    all-gather and the reduce-scatter run."""
+    units, lengths = len(sizes), _kda_phase_lengths(sizes)
+    firsts = [sum(sizes[:u]) for u in range(units)]
+    phase_firsts = [sum(lengths[:p]) for p in range(units + 2)]
+    block_step = step // ring
+    phase = sum((block_step >= first).astype(jnp.int32) for first in phase_firsts[1:])
+
+    def by_phase(value):  # value(p) at the step's phase
+        result = value(0)
+        for p in range(1, units + 2):
+            result = jnp.where(phase == p, value(p), result)
+        return result
+
+    def unit_value(table, u):  # the static table's entry of unit u (0 past the units)
+        return table[u] if 0 <= u < units else 0
+
+    def bound(p, extra):  # the end of the phase's KDA share at its step + extra
+        tiles, steps = groups * unit_value(sizes, p - 1) * block_tiles, lengths[p] * ring
+        return (step - phase_firsts[p] * ring + extra) * tiles // steps
+
+    current = jnp.maximum(phase - 1, 0)
+    attending = (phase >= 1) & (phase <= units)
+    unit_tiles = by_phase(lambda p: jnp.int32(unit_value(sizes, p - 1) * block_tiles))
+    unit_base = by_phase(lambda p: jnp.int32(unit_value(firsts, p - 1) * block_tiles))
+    lo = jnp.where(attending, by_phase(lambda p: bound(p, 0)), 0)
+    hi = jnp.where(attending, by_phase(lambda p: bound(p, 1)), 0)
+    offset = block_step - by_phase(lambda p: jnp.int32(phase_firsts[p]))
+    gathering = offset < by_phase(lambda p: jnp.int32(unit_value(sizes, p)))
+    gather_block = by_phase(lambda p: jnp.int32(unit_value(firsts, p))) + offset
+    reducing = offset < by_phase(lambda p: jnp.int32(unit_value(sizes, p - 2)))
+    reduce_block = by_phase(lambda p: jnp.int32(unit_value(firsts, p - 2))) + offset
+    return (current, attending, unit_tiles, unit_base, lo, hi, gathering, gather_block, reducing,
+            reduce_block)
+
+
 def _kda_mix_shapes(stripe):
     """The pool views of ``mixture_norm_resident_body`` over one stripe: its
     prefix slots, every active block's rows, its output slots, the FP32 sum."""
@@ -110,22 +182,33 @@ def _kda_layer_kernel(
     rec_in_ref, hist_in_ref, output_family_ref,
     normalized_ref, gathered_ref, attended_ref, rec_out_ref, hist_out_ref,
     final_ref, rec_at_ref, hist_at_ref, partial_ref,
-    pool, *scratch, eps, count, blocks, unit,
+    pool, *scratch, eps, count, blocks, unit, unit_sizes=None,
 ):
     """One KDA layer of a stage rank's four head groups, pipelined like the
     slice layer (``k._kda_layer_body``) over units of ``unit`` SP blocks:
     grid step ``s`` runs ring step ``s % ring`` of block ``s // ring``'s
     window all-gather, a share of unit ``s // (ring * unit) - 1``'s KDA
-    tiles and the reduce-scatter of block ``s // ring - 2 * unit``. A unit
-    runs one head group after another (the order reversed every other unit,
-    so a group's weights stay loaded across the boundary), each group
-    writing its own output-projection partials (``partial_ref`` ``[4, T,
-    hidden]``), which the reduce-scatter sums."""
+    tiles and the reduce-scatter of block ``s // ring - 2 * unit`` (whose
+    first partial reads start a grid step early: ``k._half_reduce_step``'s
+    ``deferred``). A unit runs one head group after another (the order
+    reversed every other unit, so a group's weights stay loaded across the
+    boundary), each group writing its own output-projection partials
+    (``partial_ref`` ``[4, T, hidden]``), which the reduce-scatter sums.
+    ``unit_sizes`` (``_kda_edge_units``): units of these many blocks
+    instead, in the phases of ``_kda_phase_lengths``; each head group runs
+    the same tiles in the same order. The four groups' update-rate columns
+    sit at lanes ``3 g`` of one ``[hidden, 128]`` weight (built at step 0),
+    and the unit's first group computes every group's update rates of a tile
+    in one product (``kda_prefill_tiled_body``'s ``rates``). The next
+    group's weights load under each group's last tile of a unit and the
+    first group's from step 0 (``kda_prefill_tiled_body``'s
+    ``next_group``)."""
     slot = slot_ref[0]
     n = tables_ref.shape[-1]
     ring = k.half_steps(n)
     step = pl.program_id(1)
     stripe = k.window_stripe(prefix_ref.shape[0])
+    (rate_w_vmem, rates_vmem), scratch = scratch[-2:], scratch[:-2]
     mix_small, gather_sems = scratch[:6], scratch[6:9]
     reduce_sems, projection_scratch = scratch[9:14], scratch[14:17]
     gate_w_vmem, rec_vmem, hist_vmem, kda_scratch = scratch[17], scratch[18], scratch[19], scratch[20:]
@@ -140,6 +223,33 @@ def _kda_layer_kernel(
                 pool.at[pl.ds(offset // 128, size // 128), :], shape, dtype))
             offset += size
         return result
+
+    def build_rate_weight():
+        """Head group g's update-rate columns (its projection's columns
+        ``4 * 384 ..``) at lanes ``3 g`` of ``rate_w_vmem``, the rest zero:
+        each group's 128 columns land in one copy in a column window of the
+        input projection's buffer (free before the first tile), then one
+        pass merges them."""
+        rows = 128
+        lane = jax.lax.broadcasted_iota(jnp.int32, (rows, 128), 1)
+        windows = [kda_scratch[3].at[:, pl.ds(128 * g, 128)] for g in range(groups)]
+        copies = [pltpu.make_async_copy(proj_family_ref.at[slot, g, :, pl.ds(4 * width, 128)], windows[g],
+                                        kda_scratch[-1].at[g]) for g in range(groups)]
+        for copy in copies:
+            copy.start()
+        for copy in copies:
+            copy.wait()
+
+        @pl.loop(0, rate_w_vmem.shape[0] // rows)
+        def chunk(c):
+            at = pl.ds(pl.multiple_of(c * rows, rows), rows)
+            merged = jnp.zeros((rows, 128), jnp.float32)
+            for g in range(groups):
+                columns = windows[g][at, :].astype(jnp.float32)
+                columns = pltpu.roll(columns, GROUP_HEADS * g, 1) if g else columns
+                own = (lane >= GROUP_HEADS * g) & (lane < GROUP_HEADS * (g + 1))
+                merged = jnp.where(own, columns, merged)
+            rate_w_vmem[at, :] = merged.astype(jnp.bfloat16)
 
     pl.when(step == 0)(lambda: k._ring_enter(tables_ref, jax.lax.axis_index("k3_sp")))
 
@@ -158,6 +268,7 @@ def _kda_layer_kernel(
             copy = pltpu.make_async_copy(gate_family_ref.at[slot], gate_w_vmem, kda_scratch[-1].at[0])
             copy.start()
             copy.wait()
+            build_rate_weight()
 
         # The gate compression of the rank's rows travels with them.
         @functools.partial(pl.run_scoped, features=pltpu.VMEM((stripe, 128), jnp.bfloat16))
@@ -167,15 +278,21 @@ def _kda_layer_kernel(
             copy.start()
             copy.wait()
 
-    units = blocks // unit
-    unit_steps = ring * unit
-    unit_tiles = n * stripe * unit // 128  # one head group's tiles in a unit
-    phase = step // unit_steps
-    current = jnp.maximum(phase - 1, 0)
-    attending = (phase >= 1) & (phase <= units)
-    share = step % unit_steps
-    lo = jnp.where(attending, share * groups * unit_tiles // unit_steps, 0)
-    hi = jnp.where(attending, (share + 1) * groups * unit_tiles // unit_steps, 0)
+    if unit_sizes is None:
+        units = blocks // unit
+        unit_steps = ring * unit
+        unit_tiles = n * stripe * unit // 128  # one head group's tiles in a unit
+        phase = step // unit_steps
+        current = jnp.maximum(phase - 1, 0)
+        attending = (phase >= 1) & (phase <= units)
+        share = step % unit_steps
+        lo = jnp.where(attending, share * groups * unit_tiles // unit_steps, 0)
+        hi = jnp.where(attending, (share + 1) * groups * unit_tiles // unit_steps, 0)
+    else:
+        units = len(unit_sizes)
+        (current, _, unit_tiles, unit_base, lo, hi, gathering, gather_block, reducing,
+         reduce_block) = _kda_edge_schedule(step, unit_sizes, ring=ring, block_tiles=n * stripe // 128,
+                                            groups=groups)
 
     # One call site for the KDA tile (instruction memory).
     @pl.loop(0, groups)
@@ -185,9 +302,19 @@ def _kda_layer_kernel(
         begin = jnp.clip(lo - order * unit_tiles, 0, unit_tiles)
         end = jnp.clip(hi - order * unit_tiles, 0, unit_tiles)
         starts = (begin == 0) & (end > 0)
-        base = current * unit_tiles
+        base = current * unit_tiles if unit_sizes is None else unit_base
         heads = pl.ds(g * width, width)
         tile_scratch = (*kda_scratch[:8], rec_vmem.at[g], hist_vmem.at[g], *kda_scratch[8:])
+        tiles = (base + begin, base + end, starts & (current == 0),
+                 (end == unit_tiles) & (begin < end) & (current == units - 1))
+        landed = starts & ((current == 0) | (order > 0))
+        following = jnp.minimum(order + 1, groups - 1)
+        g_next = jnp.where(current % 2 == 0, following, groups - 1 - following)
+        next_refs = tuple(family.at[slot, g_next] for family in (
+            fb_family_ref, proj_family_ref, conv_family_ref, alog_family_ref, dt_family_ref,
+            kda_norm_family_ref)) + (output_family_ref.at[slot, pl.ds(g_next * width, width)],)
+        tiles += ((step == 0) & (order == 0), landed)
+        next_group = (next_refs, order < groups - 1, starts & (order > 0))
         k.kda_prefill_tiled_body(
             gathered_ref, fb_family_ref.at[slot, g], proj_family_ref.at[slot, g],
             conv_family_ref.at[slot, g], alog_family_ref.at[slot, g], dt_family_ref.at[slot, g],
@@ -197,13 +324,41 @@ def _kda_layer_kernel(
             tile=128, decay_lower_bound=-5.0, epsilon=eps,
             checkpoint=(rec_at_ref.at[:, g], hist_at_ref.at[:, g]),
             segments=(segment_ref, count),
-            tiles=(base + begin, base + end, starts & (current == 0),
-                   (end == unit_tiles) & (begin < end) & (current == units - 1),
-                   starts & ((current == 0) | (order > 0))),
-            block_tiles=unit_tiles,
+            tiles=tiles,
+            block_tiles=unit_tiles if unit_sizes is None else (base, unit_tiles),
             projection=(output_family_ref.at[slot, heads], projection_scratch[0],
                         partial_ref.at[g], *projection_scratch[1:]),
+            rates=(rate_w_vmem, rates_vmem, order == 0, g, groups),
+            next_group=next_group,
         )
+
+    def prefetch(starts, reduced):  # the next grid step starts reducing block ``reduced``
+        @pl.when(starts)
+        def first_reads():
+            local_bufs = views(k._kda_reduce_shapes(stripe, (groups,)))[0]
+            k._half_reduce_prefetch(tables_ref, partial_ref, reduce_sems[0], local_bufs, block=reduced)
+
+    if unit_sizes is not None:
+        @pl.when(gathering)
+        @_phase("kda_gather")
+        def gather_unit():
+            k._half_gather_step(tables_ref, normalized_ref, gathered_ref, *gather_sems,
+                                step=step % ring, block=gather_block)
+
+        @pl.when(reducing)
+        @_phase("kda_reduce")
+        def reduce_unit():
+            k._half_reduce_step(
+                tables_ref, length_ref, partial_ref, prefix_ref, final_ref,
+                *reduce_sems, *views(k._kda_reduce_shapes(stripe, (groups,))),
+                step=step % ring, block=reduce_block, replace=replace_ref[0] > 0,
+                deferred=(reduce_block == 0, reduce_block == blocks - 1),
+            )
+
+        *_, next_reducing, next_block = _kda_edge_schedule(
+            step + 1, unit_sizes, ring=ring, block_tiles=n * stripe // 128, groups=groups)
+        prefetch(((step + 1) % ring == 0) & next_reducing, next_block)
+        return
 
     block = step // ring
 
@@ -220,7 +375,12 @@ def _kda_layer_kernel(
             tables_ref, length_ref, partial_ref, prefix_ref, final_ref,
             *reduce_sems, *views(k._kda_reduce_shapes(stripe, (groups,))),
             step=step % ring, block=block - 2 * unit, replace=replace_ref[0] > 0,
+            deferred=(block - 2 * unit == 0, block - 2 * unit == blocks - 1),
         )
+
+    next_block = (step + 1) // ring
+    prefetch(((step + 1) % ring == 0) & (next_block >= 2 * unit) & (next_block < blocks + 2 * unit),
+             next_block - 2 * unit)
 
 
 def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5):
@@ -241,6 +401,12 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5)
     stripe = k.window_stripe(rows)
     blocks = rows // stripe
     unit = _kda_unit(blocks)
+    unit_sizes = _kda_edge_units(blocks, k.half_steps(n))
+    if unit_sizes is None and 2 * unit * k.half_steps(n) < blocks + 2:
+        raise ValueError(f"the stage KDA layer can't pipeline {blocks} SP blocks: its reduce-scatter would "
+                         "start less than two grid steps after the window's normalization")
+    block_steps = blocks + 2 * unit if unit_sizes is None else sum(_kda_phase_lengths(unit_sizes))
+    unit_rows = (unit if unit_sizes is None else max(unit_sizes)) * n * stripe  # a unit's window rows
     tables = jnp.asarray(k.mesh_ring_tables(mesh), jnp.int32)
     streams = len(k._half_ring_streams(width))
     pool_bytes = max(
@@ -250,7 +416,7 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5)
     )
     shapes = (
         jax.ShapeDtypeStruct((128, 384), jnp.bfloat16),
-        jax.ShapeDtypeStruct((width, 1664), jnp.bfloat16),
+        jax.ShapeDtypeStruct((width, 1536), jnp.bfloat16),
         jax.ShapeDtypeStruct((4, 3, 3, 128), jnp.float32),
         jax.ShapeDtypeStruct((3, 1), jnp.float32),
         jax.ShapeDtypeStruct((3, 128), jnp.float32),
@@ -275,6 +441,8 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5)
         pltpu.VMEM((groups, 3, 128, 128), jnp.float32),  # each group's recurrent state
         pltpu.VMEM((groups, 3, 3, 3, 128), jnp.bfloat16),  # and convolution history
         *kda_scratch[:8], *kda_scratch[10:],
+        pltpu.VMEM((width, 128), jnp.bfloat16),  # the groups' update-rate weight
+        pltpu.VMEM((unit_rows, 128), jnp.bfloat16),  # a unit's update rates
     )
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     state = (segments, groups)
@@ -290,11 +458,12 @@ def make_kda_layer_stage(mesh, *, seq_len, segments, collective_id=38, eps=1e-5)
         jax.ShapeDtypeStruct((groups, seq_len, width), jnp.bfloat16),  # projection partials
     )
     call = pl.pallas_call(
-        functools.partial(_kda_layer_kernel, count=segments, eps=eps, blocks=blocks, unit=unit),
+        functools.partial(_kda_layer_kernel, count=segments, eps=eps, blocks=blocks, unit=unit,
+                          unit_sizes=unit_sizes),
         out_shape=output_shapes,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
-            grid=(1, k.half_steps(n) * (blocks + 2 * unit)),
+            grid=(1, k.half_steps(n) * block_steps),
             in_specs=(hbm,) * 14,
             out_specs=(hbm,) * len(output_shapes),
             scratch_shapes=scratch,
