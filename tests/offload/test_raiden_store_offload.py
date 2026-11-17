@@ -1923,6 +1923,8 @@ class TestWorkerSideConnector(unittest.TestCase):
         conn._completed_jobs = {}
         conn._pool_sync_tensors = []
         conn._pending_fences = []
+        conn._fence_after_draft = False
+        conn._deferred_fence_ids = set()
         return conn
 
     def _meta(self, **kwargs):
