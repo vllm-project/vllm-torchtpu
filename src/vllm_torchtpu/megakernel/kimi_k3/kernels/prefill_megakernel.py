@@ -4398,8 +4398,9 @@ def prefix_page_order(every, *, count, page_tokens, slots, capacity):
         raise ValueError(f"the prefix capacity must be whole {page_tokens}-token pages")
     arena = jnp.arange(capacity // page_tokens, dtype=jnp.int32)
     run = jnp.minimum(jnp.sum(arena[:, None] >= ends[None, :], axis=1), sizes.shape[0] - 1)
-    within = arena - (ends[run] - sizes[run])
-    source = run_rank[run] * slots + 1 + starts[run] + within
+    first = run_rank * slots + 1 + starts - (ends - sizes)
+    hit = run[:, None] == jnp.arange(sizes.shape[0], dtype=run.dtype)[None, :]
+    source = jnp.sum(jnp.where(hit, first[None, :], 0), axis=1) + arena
     total = ends[-1]
     order = jnp.where(arena < total, source, 0).astype(jnp.int32)
     return jnp.concatenate((total[None].astype(jnp.int32), order))
@@ -5583,7 +5584,7 @@ def make_mla_attention_layer_sp_ring(mesh, *, seq_len, segments, prefix_capacity
                 gather=lambda table, index, end: _ragged_gather_v2(
                     table, index, jnp.int32(0), end, SPARSE_GATHER_SUBCHUNKS),
                 runs=segments * n, compact=compact, words_as_written=True, spread_empty=True, compact_cost=True,
-                spans=spans, prefix=prefix)
+                spans=spans, prefix=prefix, scan=True)
             if group:  # the rows stay; the gate comes to them
                 return (mine.reshape(local_tokens, -1) * heads_to_rows(gate, n, layout)).astype(jnp.bfloat16)
             # Back to this rank's heads at every window row (the reduce-scatter's layout).

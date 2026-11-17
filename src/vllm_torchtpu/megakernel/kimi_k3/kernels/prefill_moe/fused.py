@@ -1081,6 +1081,7 @@ def _routed_experts(
         capacity = 0 if tokens < 8192 else 32768
     metadata_row_capacity = capacity
     ring_dtype = jnp.float32
+    group_size = 8
     ranks = tables.shape[-1]
     stride = 2 + ranks
     assert tokens % ranks == 0 and tokens <= 16384
@@ -1212,49 +1213,72 @@ def _routed_experts(
                 cast[...] = values.astype(jnp.bfloat16)
                 subtotal_vmem.at[pl.ds(b * store_tile, store_tile)][...] = cast[...]
 
-        def route(i):
-            return (destinations[i], probabilities[i])
+        def update_group(source, indices, rows, valid=None):
+            """Routes ``indices`` (``source`` rows ``rows``) of one expert tile:
+            an expert holds a token at most once, so every sum loads before the
+            first store. Invalid routes add to the spare row ``tokens``."""
+            dests = [destinations[i] for i in indices]
+            weights = [probabilities[i] for i in indices]
+            if valid is not None:
+                dests = [jnp.where(v, d, tokens) for v, d in zip(valid, dests, strict=True)]
+            values = [source.at[pl.ds(row, 1)][...].astype(jnp.float32) for row in rows]
+            targets = [sums.at[pl.ds(d, 1)] for d in dests]
+            olds = [target[...] for target in targets]
+            for target, old, value, weight in zip(targets, olds, values, weights, strict=True):
+                target[...] = old + value * weight
+
+        def inline_updates(g, source, offsets):
+            previous_g = jnp.maximum(g - 1, 0)
+            start = metadata.gm_id_to_m_offset[previous_g]
+            end = metadata.gm_id_to_m_offset[previous_g + 1]
+            row0 = _mod_pow2(start, sub)
+            for first in range(0, len(offsets), group_size):
+                part = offsets[first:first + group_size]
+                update_group(
+                    source,
+                    [jnp.minimum(start + offset, end - 1) for offset in part],
+                    [row0 + offset for offset in part],
+                    [(g > 0) & (start + offset < end) for offset in part],
+                )
 
         def consume(tile_g, source, first=0, *, loop_unroll=unroll):
             start = metadata.gm_id_to_m_offset[tile_g]
             end = metadata.gm_id_to_m_offset[tile_g + 1]
             begin = _floordiv_pow2(start, sub) * sub
             start = jnp.minimum(start + first, end)
+            count = end - start
+            groups = _floordiv_pow2(count, group_size)
+            per_chunk = max(loop_unroll // group_size, 1)
+            full = _floordiv_pow2(groups, per_chunk)
 
-            def update(i):
-                dest, weight = route(i)
-                value = source.at[pl.ds(i - begin, 1)][...].astype(jnp.float32)
-                target = sums.at[pl.ds(dest, 1)]
-                target[...] = target[...] + value * weight
-
-            full = (end - start) // loop_unroll
+            def group(first_index):
+                row0 = first_index - begin
+                update_group(source, [first_index + u for u in range(group_size)],
+                             [row0 + u for u in range(group_size)])
 
             @pl.loop(0, full)
             def chunk(b):
-                for u in range(loop_unroll):
-                    update(start + b * loop_unroll + u)
+                for q in range(per_chunk):
+                    group(start + (b * per_chunk + q) * group_size)
 
-            @pl.loop(start + full * loop_unroll, end)
-            def tail(i):
-                update(i)
+            @pl.loop(full * per_chunk, groups)
+            def rest(j):
+                group(start + j * group_size)
+
+            @pl.when(_mod_pow2(count, group_size) > 0)
+            def partial():
+                first_index = start + groups * group_size
+                indices = [first_index + u for u in range(group_size)]
+                clamped = [jnp.minimum(i, end - 1) for i in indices]
+                update_group(source, clamped, [i - begin for i in clamped], [i < end for i in indices])
 
         gu_panels = pl.cdiv(2 * mid, pltpu.get_tpu_info().mxu_column_size)
         moved_rows = gu_panels * gu_unroll
 
         def gu_work(g, panel):
-            previous_g = jnp.maximum(g - 1, 0)
-            start = metadata.gm_id_to_m_offset[previous_g]
-            end = metadata.gm_id_to_m_offset[previous_g + 1]
-            begin = _floordiv_pow2(start, sub) * sub
-            for row in range(gu_unroll):
-                offset = panel * gu_unroll + row
-                i = jnp.minimum(start + offset, end - 1)
-                dest, prob = route(i)
-                weight = jnp.where((g > 0) & (start + offset < end), prob, 0)
-                previous = packed.at[_mod_pow2(g + 1, 2)]
-                value = previous.at[pl.ds(i - begin, 1)][...].astype(jnp.float32)
-                target = sums.at[pl.ds(dest, 1)]
-                target[...] = target[...] + value * weight
+            inline_updates(
+                g, packed.at[_mod_pow2(g + 1, 2)],
+                [panel * gu_unroll + row for row in range(gu_unroll)])
 
         def inner(x, w, metadata, *, first=False, subtotal_vmem=None):
             g, n = (pl.program_id(1), 0 if first else pl.program_id(0) + 1)
@@ -1273,25 +1297,10 @@ def _routed_experts(
             down_unroll = first_down_unroll if first else unroll
 
             def overlap_work(panel):
-                start = metadata.gm_id_to_m_offset[previous_g]
-                end = metadata.gm_id_to_m_offset[previous_g + 1]
-                begin = _floordiv_pow2(start, sub) * sub
-
-                def work():
-                    for row in range(down_unroll):
-                        offset = (
-                            (moved_rows if first else 0) + panel * down_unroll + row
-                        )
-                        i = jnp.minimum(start + offset, end - 1)
-                        dest, prob = route(i)
-                        weight = jnp.where((g > 0) & (start + offset < end), prob, 0)
-                        value = previous.at[pl.ds(i - begin, 1)][...].astype(
-                            jnp.float32
-                        )
-                        target = sums.at[pl.ds(dest, 1)]
-                        target[...] = target[...] + value * weight
-
-                work()
+                inline_updates(g, previous, [
+                    (moved_rows if first else 0) + panel * down_unroll + row
+                    for row in range(down_unroll)
+                ])
 
             if not first:
 
@@ -1520,7 +1529,7 @@ def _routed_experts(
         # Products and subtotals as 128-lane panels ([7, 128] at tn=896): no
         # padding and no masked stores (see _down_inner).
         packed=pltpu.VMEM((2, tm, _floordiv_pow2(tn, 128), 128), x.dtype),
-        sums=pltpu.VMEM((tokens, _floordiv_pow2(tn, 128), 128), jnp.float32),
+        sums=pltpu.VMEM((tokens + 1, _floordiv_pow2(tn, 128), 128), jnp.float32),
         cast=pltpu.VMEM((store_tile, tn), x.dtype),
         sends=pltpu.SemaphoreType.DMA((streams,)),
         receives=pltpu.SemaphoreType.DMA((2, streams)),

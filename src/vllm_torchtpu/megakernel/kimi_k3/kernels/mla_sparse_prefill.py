@@ -112,6 +112,24 @@ def absorb_parts(query, key_value_up):
     return nope, jnp.concatenate((query[:, :, 128:192], jnp.zeros((rows, heads, LANES - USED), jnp.bfloat16)), axis=2)
 
 
+TILE_ROWS = 8  # query rows per tile of the query projection's output
+
+
+def absorb_parts_tiles(query, key_value_up):
+    """:func:`absorb_parts` in the layouts their producers write, for
+    :func:`mla_sparse_rows`' ``tiles``: ``q_nope W_UK^T`` head-major FP32 ``[H,
+    R, 512]`` (the product's batch-major output) and ``[q_rope | 0]`` FP32 ``[R
+    / 8, H, 8, 128]`` (the query projection's ``[R, H * 256]`` 8-row tiles in
+    their order). The same values."""
+    rows, heads, _ = query.shape
+    w_uk = key_value_up.reshape(LATENT, heads, 256)[:, :, :128]
+    tiles = query.reshape(rows // TILE_ROWS, TILE_ROWS, heads, 256)
+    nope = jnp.einsum("abhd,khd->habk", tiles[..., :128], w_uk, preferred_element_type=jnp.float32)
+    rope = jnp.concatenate(
+        (tiles[..., 128:192], jnp.zeros((rows // TILE_ROWS, TILE_ROWS, heads, LANES - USED), jnp.bfloat16)), axis=3)
+    return nope.reshape(heads, rows, LATENT), rope.astype(jnp.float32).transpose(0, 2, 1, 3)
+
+
 def selected_columns(select, *, topk: int = 2048, transposed: bool = False, capacity: int = 0, cached=None):
     """``(columns, counts)``: each row's selected columns in ascending order,
     int32 ``[R, topk]`` (zero past its count), and its count ``[R]``, from its
@@ -251,8 +269,40 @@ def _row_kernel(count_ref, *refs):
             _attend_row(refs, r, count, topk)
 
 
-def _attend_row(refs, r, count, topk):
-    """:func:`_row_kernel`'s row ``r`` of its step: its first ``count`` keys."""
+def _row_tiles_kernel(count_ref, nope_ref, rope_ref, keys_ref, out_ref, nope_rows, rope_rows):
+    """:func:`_row_kernel` over :func:`absorb_parts_tiles`' queries of the
+    step's 8-row tile (``8 / rows`` steps a tile): the head-major ``q_nope
+    W_UK^T`` ``[H, 8, 512]`` and ``[q_rope | 0]`` ``[1, H, 8, 128]`` (FP32),
+    which the tile's first step lays out by row into ``nope_rows`` and
+    ``rope_rows`` ``[8, H, *]`` (the values of :func:`absorb_parts`)."""
+    tile, part = pl.program_id(0), pl.program_id(1)
+    rows = out_ref.shape[0]
+
+    @pl.when(part == 0)
+    def _():
+        for b in range(TILE_ROWS):
+            nope_rows[b] = nope_ref[:, b, :]
+            rope_rows[b] = rope_ref[0, :, b, :]
+
+    topk = keys_ref.shape[0] // rows if len(keys_ref.shape) == 2 else keys_ref.shape[2] * 4
+    refs = (nope_rows, rope_rows, keys_ref, out_ref)
+    for r in range(rows):
+        row = part * rows + r
+        count = count_ref[tile * TILE_ROWS + row]
+
+        @pl.when(count == 0)
+        def _(r=r):
+            out_ref[r] = jnp.zeros(out_ref.shape[1:], out_ref.dtype)
+
+        @pl.when(count > 0)
+        def _(r=r, count=count, row=row):
+            _attend_row(refs, r, count, topk,
+                        query=lambda: (nope_rows[row], rope_rows[row].astype(jnp.bfloat16)))
+
+
+def _attend_row(refs, r, count, topk, query=None):
+    """:func:`_row_kernel`'s row ``r`` of its step: its first ``count`` keys.
+    ``query``: the row's two query parts, else ``refs``' first two at ``r``."""
     keys_ref, out_ref = refs[-2:]
     contract = (((1,), (1,)), ((), ()))
     if len(keys_ref.shape) == 2:
@@ -262,13 +312,13 @@ def _attend_row(refs, r, count, topk):
                                 for p in range(PLANES)], axis=1)
     lane = jax.lax.broadcasted_iota(jnp.int32, keys.shape, 1)
     keys = jnp.where(lane < USED, keys, jnp.ones((), keys.dtype))
-    nope = refs[0][r]
+    nope, rope = (refs[0][r], None) if query is None else query()
     high = nope.astype(jnp.bfloat16)
     low = (nope - high.astype(jnp.float32)).astype(jnp.bfloat16)
     latent = keys[:, :LATENT]
     scores = (jax.lax.dot_general(high, latent, contract, preferred_element_type=jnp.float32)
               + jax.lax.dot_general(low, latent, contract, preferred_element_type=jnp.float32)
-              + jax.lax.dot_general(refs[1][r], keys[:, LATENT:], contract,
+              + jax.lax.dot_general(refs[1][r] if rope is None else rope, keys[:, LATENT:], contract,
                                     preferred_element_type=jnp.float32))
     valid = jax.lax.broadcasted_iota(jnp.int32, scores.shape, 1) < count
     scores = jnp.where(valid, scores, -jnp.inf)
@@ -281,13 +331,15 @@ def _attend_row(refs, r, count, topk):
     out_ref[r] = weighted[:, :LATENT] / jnp.where(denominator > 0, denominator, 1.0)
 
 
-def mla_sparse_rows(query, keys, counts, *, rows: int = 2):
+def mla_sparse_rows(query, keys, counts, *, rows: int = 2, tiles: bool = False):
     """``[R, H, 512]`` FP32: each row's queries over its gathered keys (``[R
     topk, 640]`` FP8, the gather's rows as they come: row ``r``'s from ``r
     topk``, its first ``counts[r]`` valid; or int32 ``[R, 5, topk / 4, 128]``,
     :func:`token_keys`' planes, each a free bitcast of the FP8 keys' 128 lanes).
     ``query``: the pair of :func:`absorb_parts`, absorbed and scaled (scored in
-    two BF16 parts)."""
+    two BF16 parts); with ``tiles``, of :func:`absorb_parts_tiles`."""
+    if tiles:
+        return _mla_sparse_rows_tiles(query, keys, counts, rows=rows)
     total, heads, _ = query[0].shape
     if total % rows:
         raise ValueError("rows must divide the query rows")
@@ -306,6 +358,36 @@ def mla_sparse_rows(query, keys, counts, *, rows: int = 2):
             out_specs=pl.BlockSpec((rows, heads, LATENT), lambda i, *_: (i, 0, 0)),
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
+                                             vmem_limit_bytes=64 * 1024**2),
+        name="kimi_mla_sparse_rows",
+    )(counts.astype(jnp.int32), *query, keys)
+
+
+def _mla_sparse_rows_tiles(query, keys, counts, *, rows: int):
+    """:func:`mla_sparse_rows` over :func:`absorb_parts_tiles`' queries: a grid
+    of 8-row tiles by their ``8 / rows`` steps; a tile's queries load once."""
+    heads, total, _ = query[0].shape
+    if TILE_ROWS % rows or total % TILE_ROWS:
+        raise ValueError("rows must divide the query tiles")
+    parts = TILE_ROWS // rows
+    specs = [pl.BlockSpec((heads, TILE_ROWS, LATENT), lambda i, j, *_: (0, i, 0)),
+             pl.BlockSpec((1, heads, TILE_ROWS, query[1].shape[-1]), lambda i, j, *_: (i, 0, 0, 0))]
+    if keys.ndim == 2:
+        keys_spec = pl.BlockSpec((rows * (keys.shape[0] // total), LANES), lambda i, j, *_: (i * parts + j, 0))
+    else:
+        keys_spec = pl.BlockSpec((rows, *keys.shape[1:]), lambda i, j, *_: (i * parts + j, 0, 0, 0))
+    return pl.pallas_call(
+        _row_tiles_kernel,
+        out_shape=jax.ShapeDtypeStruct((total, heads, LATENT), jnp.float32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(total // TILE_ROWS, parts),
+            in_specs=[*specs, keys_spec],
+            out_specs=pl.BlockSpec((rows, heads, LATENT), lambda i, j, *_: (i * parts + j, 0, 0)),
+            scratch_shapes=[pltpu.VMEM((TILE_ROWS, heads, LATENT), jnp.float32),
+                            pltpu.VMEM((TILE_ROWS, heads, query[1].shape[-1]), jnp.float32)],
+        ),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary", "arbitrary"),
                                              vmem_limit_bytes=64 * 1024**2),
         name="kimi_mla_sparse_rows",
     )(counts.astype(jnp.int32), *query, keys)
@@ -533,7 +615,7 @@ def token_keys(tables, index, end, *, topk: int = 2048):
 def attend_rows(query, window_latent, key_value_up, pages, order, select, *, capacity: int, gather,
                 runs: int = 64, transposed: bool = False, topk: int = 2048, rows: int = 2, compact: str = "xla",
                 words_as_written: bool = False, spread_empty: bool = False, spans=None, compact_cost: bool = False,
-                prefix=None, used_rows=None):
+                prefix=None, used_rows=None, query_tiles: bool = False, scan: bool = False):
     """Each row's attention over its selected tokens by per-row token gathers:
     ``[R, H, 128]`` BF16. ``gather(table, indices, end)`` gathers the FP8 table
     rows of ``indices[:end]`` (the SparseCore's ``ragged_gather_v2``; the rows
@@ -553,11 +635,13 @@ def attend_rows(query, window_latent, key_value_up, pages, order, select, *, cap
     ``table_extra`` rows after them) and ``prefix`` its ``(need, rows)``.
     ``used_rows`` (with ``prefix``): the exchanged table's rows in use; the
     keys then come from its token table (:func:`token_rows_table`,
-    :func:`token_keys`) in place of ``gather``: the same bytes."""
+    :func:`token_keys`) in place of ``gather``: the same bytes.
+    ``query_tiles``: the queries absorbed in their producers' layouts
+    (:func:`absorb_parts_tiles`). ``scan``: :func:`sparse_core_table_rows`'."""
     count, heads, _ = query.shape
     if count % rows:
         raise ValueError("whole kernel steps must divide the rows")
-    q = absorb_parts(query, key_value_up)
+    q = (absorb_parts_tiles if query_tiles else absorb_parts)(query, key_value_up)
     cached = order[0] * PAGE_CHUNKS * CHUNK
     if used_rows is None:
         table, base = gather_table(pages, window_latent)
@@ -580,7 +664,7 @@ def attend_rows(query, window_latent, key_value_up, pages, order, select, *, cap
         counts = jnp.minimum(jnp.sum(jax.lax.population_count(words), axis=1).astype(jnp.int32), topk)
         index = sparse_core_table_rows(words, order, capacity=capacity, base=base, zero=zero, tile=topk,
                                        spread_empty=spread_empty, spans=spans,
-                                       cost=compact_cost, prefix=prefix)[0].reshape(count, topk)
+                                       cost=compact_cost, prefix=prefix, scan=scan)[0].reshape(count, topk)
     else:
         columns, counts = selected_columns(select, topk=topk, transposed=transposed, capacity=capacity,
                                            cached=cached)
@@ -593,7 +677,7 @@ def attend_rows(query, window_latent, key_value_up, pages, order, select, *, cap
         index = jnp.where(slot < counts[:, None], index, zero + slot % ZERO_ROWS)
     live = jnp.max(jnp.where(counts > 0, jnp.arange(1, count + 1, dtype=jnp.int32), 0))
     keys = gather(table, index.reshape(-1), live * topk)
-    out = mla_sparse_rows(q, keys, counts, rows=rows)
+    out = mla_sparse_rows(q, keys, counts, rows=rows, tiles=query_tiles)
     w_uv = key_value_up.reshape(LATENT, heads, 256)[:, :, 128:].astype(jnp.float32)
     attended = jnp.einsum("rhd,dhv->rhv", out, w_uv, precision=jax.lax.Precision.HIGHEST,
                           preferred_element_type=jnp.float32)
@@ -701,6 +785,202 @@ def _table_rows_kernel(*refs, blocks: int, width: int, tile: int, capacity: int,
                 pltpu.sync_copy(out_vmem.at[pl.ds(t * tile, tile)], out_hbm.at[pl.ds(offset + t * tile, tile)])
 
 
+SCAN_TRIPS = 2  # trips of every wave in :func:`_table_rows_scan_kernel`'s main pass
+
+
+def _scan_trips(w, run, row_of, out_vmem, origin, trips):
+    """``trips`` trips of a wave of 16 words ``w``, :func:`_table_rows_kernel`'s
+    order: each live lane's lowest set bit ``low``, its row (``row_of(2 low -
+    1)``) written at ``origin + run`` plus its rank among the live lanes
+    (``run``: a vector of one value). Returns the words without those bits and
+    the new ``run``."""
+    for _ in range(trips):
+        live = w != 0
+        less = w - 1
+        rank = jnp.cumsum(live.astype(jnp.int32))
+        plsc.store_scatter(out_vmem, [origin + run + rank - 1], row_of(w ^ less), mask=live)
+        run = run + plsc.all_reduce_population_count(live)
+        w = w & less
+    return w, run
+
+
+def _table_rows_scan_kernel(*refs, blocks: int, width: int, tile: int, capacity: int, base: int, zero: int,
+                            workers: int, subcores: int, spread_empty: bool, span_block: int = 0,
+                            prefix: bool = False):
+    """:func:`_table_rows_kernel`'s rows (the same values in the same places)
+    without a scalar on the bit loop: positions are vectors and rows go out
+    by indexed stores. Each wave's first :data:`SCAN_TRIPS` trips run in a
+    loop over the row's waves whose only carried values are the row's count
+    and the overflow list (a wave's bit total, from a lane prefix sum, moves
+    the count past every row of the wave); a wave with bits left after them
+    keeps its remaining words and its next position in the list, and rounds
+    of two more trips over the list (the waves with bits left listed again)
+    finish them. A wave's need words and row prefixes (``prefix``), page
+    slot, or window rows are loaded once, not gathered per trip. A row's
+    offset is ``b * tile``; its spans come from one copy per subcore; its word
+    copies run together; its tile goes out while the next row runs."""
+    if span_block:
+        (words_hbm, spans_hbm, slots_hbm, out_hbm, words_vmem, slots_vmem, out_vmem, spans_vmem, stage_vmem,
+         over_vmem, sems) = refs
+    else:
+        words_hbm, slots_hbm, out_hbm, words_vmem, slots_vmem, out_vmem, stage_vmem, over_vmem, sems = refs
+    arena_words = capacity // CHUNK
+    arena_waves = arena_words // SC_LANES
+    waves = width // SC_LANES
+    rounds = (blocks + workers - 1) // workers
+    worker = jax.lax.axis_index("core") * subcores + jax.lax.axis_index("subcore")
+    lane = jax.lax.iota(jnp.int32, SC_LANES)
+    page = PAGE_CHUNKS * CHUNK
+    half = slots_vmem.shape[0] // 2
+    pltpu.sync_copy(slots_hbm, slots_vmem)
+    if span_block:
+        pltpu.sync_copy(spans_hbm.at[pl.ds(worker * rounds * SC_LANES, rounds * SC_LANES)], spans_vmem)
+
+    def flush(slot, offset):
+        return pltpu.make_async_copy(out_vmem.at[pl.ds(slot * tile, tile)], out_hbm.at[pl.ds(offset, tile)],
+                                     sems.at[2 + slot])
+
+    def every(i):
+        return jnp.full((SC_LANES,), i, jnp.int32)
+
+    def window_row(word):  # base + column - capacity, the bit's index popcount(2 low - 1) - 1
+        first = base - capacity - 1 + word * CHUNK
+        return lambda through: first + dsa_prefix_exchange.popcount(through)
+
+    def arena_row(need, start, slot):
+        if prefix:
+            return lambda through: start + dsa_prefix_exchange.popcount(
+                need & jax.lax.shift_right_logical(through, 1))
+        first = slot * page - 1 + lane * CHUNK
+        return lambda through: first + dsa_prefix_exchange.popcount(through)
+
+    def main(arena, origin):
+        def wave(i, carry):
+            count, listed = carry
+            at = pl.multiple_of(i * SC_LANES, SC_LANES)
+            w = words_vmem[pl.ds(at, SC_LANES)]
+            if not arena:
+                row_of = window_row(at + lane)
+            elif prefix:
+                row_of = arena_row(slots_vmem[pl.ds(at, SC_LANES)], slots_vmem[pl.ds(at + half, SC_LANES)], None)
+            else:
+                row_of = arena_row(None, None, plsc.load_gather(slots_vmem, [every(i)]))
+            plsc.store_scatter(stage_vmem, [every(i)], jnp.cumsum(dsa_prefix_exchange.popcount(w)),
+                               mask=lane == SC_LANES - 1)
+            total = plsc.load_gather(stage_vmem, [every(i)])
+            w, run = _scan_trips(w, count, row_of, out_vmem, origin, SCAN_TRIPS)
+            left = plsc.all_reduce_population_count(w != 0) > 0
+            words_vmem[pl.ds(at, SC_LANES)] = w
+            plsc.store_scatter(over_vmem, [2 * listed + lane], jnp.where(lane == 0, i, run),
+                               mask=left & (lane < 2))
+            return count + total, listed + left.astype(jnp.int32)
+
+        return wave
+
+    def finish(origin, listed):
+        """Rounds over the overflow list (two lists in turn): two more trips of each listed wave, the waves
+        with bits left listed again, until none is."""
+        lists = over_vmem.shape[0] // 2
+
+        def turn(state):
+            parity, listed = state
+            source, target = parity * lists, (1 - parity) * lists
+
+            def entry(k, kept):
+                i = plsc.load_gather(over_vmem, [every(source + 2 * k)])
+                run = plsc.load_gather(over_vmem, [every(source + 2 * k + 1)])
+                word = i * SC_LANES + lane
+                w = plsc.load_gather(words_vmem, [word])
+                arena = i < arena_waves
+                if prefix:
+                    at = jnp.minimum(word, half - 1)
+                    inside = arena_row(plsc.load_gather(slots_vmem, [at]),
+                                       plsc.load_gather(slots_vmem, [at + half]), None)
+                else:
+                    inside = arena_row(None, None,
+                                       plsc.load_gather(slots_vmem, [jnp.minimum(i, slots_vmem.shape[0] - 1)]))
+                outside = window_row(word)
+
+                def row_of(through):
+                    return jnp.where(arena, inside(through), outside(through))
+
+                w, run = _scan_trips(w, run, row_of, out_vmem, origin, 2)
+                left = plsc.all_reduce_population_count(w != 0) > 0
+                plsc.store_scatter(words_vmem, [word], w)
+                plsc.store_scatter(over_vmem, [target + 2 * kept + lane], jnp.where(lane == 0, i, run),
+                                   mask=left & (lane < 2))
+                return kept + left.astype(jnp.int32)
+
+            return 1 - parity, plsc.parallel_loop(0, listed[0], carry=jnp.zeros((SC_LANES,), jnp.int32))(entry)
+
+        jax.lax.while_loop(lambda state: state[1][0] > 0, turn, (jnp.int32(0), listed))
+
+    @pl.loop(0, rounds)
+    def row(w):
+        b = w * workers + worker
+        slot = w % 2
+
+        @pl.when(b < blocks)
+        def one():
+            offset = b * tile
+            if span_block:
+                span = spans_vmem[pl.ds(pl.multiple_of(w * SC_LANES, SC_LANES), SC_LANES)]
+                lo, hi = span[0], span[1]
+                copies = ((hi - lo) * SC_LANES + span_block - 1) // span_block
+
+                def load(k):  # whole copies, the last one moved back to end within the row
+                    start = pl.multiple_of(jnp.minimum(lo * SC_LANES + k * span_block, width - span_block), SC_LANES)
+                    return pltpu.make_async_copy(words_hbm.at[pl.ds(b * width + start, span_block)],
+                                                 words_vmem.at[pl.ds(start, span_block)], sems.at[0])
+
+                tail = pltpu.make_async_copy(words_hbm.at[pl.ds(b * width + arena_words, width - arena_words)],
+                                             words_vmem.at[pl.ds(arena_words, width - arena_words)], sems.at[1])
+                tail.start()
+
+                @pl.loop(0, copies)
+                def _(k):
+                    load(k).start()
+
+                @pl.loop(0, copies)
+                def _(k):
+                    load(k).wait()
+
+                tail.wait()
+            else:
+                pltpu.sync_copy(words_hbm.at[pl.ds(b * width, width)], words_vmem)
+                lo, hi = 0, arena_waves
+
+            @pl.when(w >= 2)
+            def _():
+                flush(slot, offset - 2 * workers * tile).wait()
+
+            origin = slot * tile
+            carry = (jnp.zeros((SC_LANES,), jnp.int32), jnp.zeros((SC_LANES,), jnp.int32))
+            carry = plsc.parallel_loop(lo, hi, unroll=2, carry=carry)(main(True, origin))
+            count, listed = plsc.parallel_loop(arena_waves, waves, unroll=2, carry=carry)(main(False, origin))
+            finish(origin, listed)
+            count = count[0]
+            out = out_vmem.at[pl.ds(origin, tile)]
+
+            @pl.loop(count // SC_LANES, tile // SC_LANES)
+            def fill(k):
+                at = pl.ds(k * SC_LANES, SC_LANES)
+                position = k * SC_LANES + lane
+                filler = zero + position % ZERO_ROWS
+                if spread_empty:
+                    filler = jnp.where(count > 0, filler, position)
+                out[at] = jnp.where(position >= count, filler, out[at])
+
+            flush(slot, offset).start()
+
+    done = (blocks - worker + workers - 1) // workers
+    for back in (2, 1):
+        @pl.when(done >= back)
+        def _(back=back):
+            last = done - back
+            flush(last % 2, (last * workers + worker) * tile).wait()
+
+
 def row_spans(segments, length, rows, *, count: int):
     """``[R, 2]`` int32: the arena waves (16 words) of each window row's
     sequence's cached tokens (``valid_words``' rule: no other arena word of the
@@ -723,7 +1003,8 @@ COMPACT_COST_SCALE = 64
 
 
 def sparse_core_table_rows(words, order, *, capacity: int, base: int, zero: int, tile: int,
-                           spread_empty: bool = False, spans=None, cost: bool = False, prefix=None):
+                           spread_empty: bool = False, spans=None, cost: bool = False, prefix=None,
+                           scan: bool = False):
     """Gather-table rows (:func:`gather_table`) of each row's selected columns
     (``words`` ``[B, W]``, ``W`` a multiple of 16, at most ``tile`` bits per
     row) on the SparseCores, without XLA gathers: ``(rows [B * tile], offsets
@@ -735,7 +1016,8 @@ def sparse_core_table_rows(words, order, *, capacity: int, base: int, zero: int,
     waves read per row, outside of which its arena words must be zero (default:
     all). ``cost``: the call states a cost estimate. ``prefix``: ``(need,
     rows)`` of an exchanged table (``dsa_prefix_exchange.plan``) in place of
-    ``order``'s pages."""
+    ``order``'s pages. ``scan``: the same rows by
+    :func:`_table_rows_scan_kernel`."""
     words = jnp.pad(words, ((0, 0), (0, -words.shape[1] % SC_LANES)))
     blocks, width = words.shape
     span_block = 0
@@ -754,6 +1036,32 @@ def sparse_core_table_rows(words, order, *, capacity: int, base: int, zero: int,
     info = pltpu.get_tpu_info().sparse_core
     mesh = plsc.VectorSubcoreMesh(num_cores=info.num_cores, num_subcores=info.num_subcores,
                                   core_axis_name="core", subcore_axis_name="subcore")
+    estimate = (pl.CostEstimate(flops=0, transcendentals=0, bytes_accessed=COMPACT_COST_SCALE * blocks * width * 4)
+                if cost else None)
+    if scan:
+        workers = info.num_cores * info.num_subcores
+        rounds = -(-blocks // workers)
+        operands = [jax.lax.bitcast_convert_type(words, jnp.int32).reshape(-1)]
+        scratch = [pltpu.VMEM((width,), jnp.int32), pltpu.VMEM((slots.shape[0],), jnp.int32),
+                   pltpu.VMEM((2 * tile,), jnp.int32)]
+        if spans is not None:
+            by_worker = jnp.pad(spans.astype(jnp.int32), ((0, rounds * workers - blocks), (0, SC_LANES - 2)))
+            operands.append(by_worker.reshape(rounds, workers, SC_LANES).transpose(1, 0, 2).reshape(-1))
+            scratch.append(pltpu.VMEM((rounds * SC_LANES,), jnp.int32))
+        scratch += [pltpu.VMEM((width // SC_LANES + SC_LANES,), jnp.int32),
+                    pltpu.VMEM((2 * (2 * (width // SC_LANES) + SC_LANES),), jnp.int32), pltpu.SemaphoreType.DMA((4,))]
+        rows = pl.kernel(
+            functools.partial(_table_rows_scan_kernel, blocks=blocks, width=width, tile=tile, capacity=capacity,
+                              base=base, zero=zero, workers=workers, subcores=info.num_subcores,
+                              spread_empty=spread_empty, span_block=span_block, prefix=prefix is not None),
+            out_type=jax.ShapeDtypeStruct((blocks * tile,), jnp.int32),
+            compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, needs_layout_passes=False),
+            scratch_types=tuple(scratch),
+            mesh=mesh,
+            cost_estimate=estimate,
+            name="kimi_sparse_table_rows",
+        )(*operands, slots)
+        return rows, offsets, tiles, ends[-1]
     rows = pl.kernel(
         functools.partial(_table_rows_kernel, blocks=blocks, width=width, tile=tile, capacity=capacity,
                           base=base, zero=zero, workers=info.num_cores * info.num_subcores,
@@ -764,8 +1072,7 @@ def sparse_core_table_rows(words, order, *, capacity: int, base: int, zero: int,
         scratch_types=(pltpu.VMEM((width,), jnp.int32), pltpu.VMEM((slots.shape[0],), jnp.int32),
                        pltpu.VMEM((tile + SC_LANES,), jnp.int32), pltpu.VMEM((SC_LANES,), jnp.int32)),
         mesh=mesh,
-        cost_estimate=(pl.CostEstimate(flops=0, transcendentals=0,
-                                       bytes_accessed=COMPACT_COST_SCALE * blocks * width * 4) if cost else None),
+        cost_estimate=estimate,
         name="kimi_sparse_table_rows",
     )(jax.lax.bitcast_convert_type(words, jnp.int32).reshape(-1), jnp.repeat(offsets, SC_LANES),
       *(() if spans is None else (jnp.pad(spans, ((0, 0), (0, SC_LANES - 2))).reshape(-1),)), slots)

@@ -510,7 +510,9 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
     (``dsa_prefill_select.select_words``, bounded by each sequence's real
     context) and the packed words are exchanged. Windows whose rows all hold
     at most ``index_topk`` candidates run dense (nothing scored). With
-    ``own_rows`` the words stay this rank's rows' (``[R, W]``, no exchange).
+    ``own_rows`` the words stay this rank's rows' (``[R, W]``, no exchange)
+    and a dense window writes every candidate's
+    (``mla_sparse_prefill.valid_words``), the words the attention reads.
     ``debug``
     also returns the rows' ``q`` and ``w``, every candidate key (``keys``,
     ``[C + T, 128]``) and their ``scores`` (``[R, C + T]``,
@@ -541,7 +543,11 @@ def _dsa_selection(dsa, w, x, query_latent, window_keys, index_pages, order, seg
 
     def skipped(_):
         shape = (dsa_prefill_select.word_columns(capacity, seq_len), query_rows)
-        return jnp.zeros(shape[::-1] if own_rows else shape, jnp.int32 if own_rows else jnp.uint32)
+        if own_rows:
+            valid = mla_sparse_prefill.valid_words(desc, length, count=segments, capacity=capacity, tokens=seq_len,
+                                                   rows=positions)
+            return jnp.pad(valid, ((0, 0), (0, shape[0] - valid.shape[1])))
+        return jnp.zeros(shape, jnp.uint32)
 
     words = jax.lax.cond(dense, skipped, selected, None)
     selection = dict(select=words, dense=dense.astype(jnp.int32).reshape(1), select_transposed=not own_rows)
@@ -557,9 +563,12 @@ def _sparse_gather_to(table, index, end):
 
 
 def _sparse_words(select, desc, length, *, segments, seq_len, capacity, positions=None):
-    """``mla_sparse_prefill.selection_words`` of ``_dsa_selection``'s
-    ``select`` and whether they are transposed."""
+    """The words the sparse attention reads from ``_dsa_selection``'s
+    ``select`` and whether they are transposed: this rank's rows' as written,
+    exchanged words through ``mla_sparse_prefill.selection_words``."""
     transposed = select["select_transposed"]
+    if not transposed:
+        return select["select"], transposed
     return mla_sparse_prefill.selection_words(select["select"], select["dense"], desc, length, count=segments,
                                               capacity=capacity, tokens=seq_len, transposed=transposed,
                                               rows=positions), transposed
@@ -699,7 +708,7 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
                                                     capacity=prefix_capacity, flat_extra=flat, every=every)[0]
                 return token(own.reshape(rows, -1, 256), pages=table, select=words, transposed=transposed,
                              words_as_written=True, spread_empty=True, compact_cost=True, spans=spans,
-                             prefix=prefix, used_rows=used).reshape(rows, -1)
+                             prefix=prefix, used_rows=used, query_tiles=True, scan=True).reshape(rows, -1)
 
             def sparse_any(_):
                 """Exchanges the selected latents unless dsa_prefill_exchange is "off": an SP8 rank's rows
@@ -942,13 +951,13 @@ def _expert_metadata(ids, probs, first_expert, local_experts, capacity):
     valid = (local >= 0) & (local < local_experts) & (probs != 0)
     keys = jnp.where(valid, local, local_experts).reshape(-1)
     position = jnp.arange(tokens * top, dtype=jnp.int32)
-    order = jnp.argsort(keys * (tokens * top) + position)[:capacity]
-    sorted_keys = keys[order]
+    packed = jax.lax.sort(keys * (tokens * top) + position, is_stable=False)[:capacity]
+    order, sorted_keys = packed % (tokens * top), packed // (tokens * top)
     # One compare-and-sum pass (XLA's searchsorted is a serial scan).
     counts = jnp.sum(
         keys.reshape(tokens, top)[:, :, None] == jnp.arange(local_experts, dtype=jnp.int32),
         axis=(0, 1), dtype=jnp.int32)
-    rows = jnp.where(sorted_keys < local_experts, position[order] // top, 0)
+    rows = jnp.where(sorted_keys < local_experts, order // top, 0)
     weights = jnp.where(sorted_keys < local_experts, probs.reshape(-1)[order], 0)
     shape = (capacity // 128, 128)
     return (rows.astype(jnp.int32).reshape(shape), weights.astype(jnp.float32).reshape(shape),

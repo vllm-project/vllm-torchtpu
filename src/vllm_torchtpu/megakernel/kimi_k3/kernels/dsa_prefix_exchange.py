@@ -120,7 +120,9 @@ def plan(words, every, spans, *, count: int, capacity: int, page_tokens: int, ax
     excl = jnp.cumsum(own) - own
     page = jnp.arange(pages, dtype=jnp.int32)
     run_of = jnp.minimum(jnp.sum(page[:, None] >= ends[None, :], axis=1), sizes.shape[0] - 1)
-    adjust = jnp.take(dest[rank], run_of) - jnp.take(cum[rank], jnp.take(lo, run_of))
+    first = dest[rank] - jnp.take(cum[rank], lo)
+    hit = run_of[:, None] == jnp.arange(sizes.shape[0], dtype=run_of.dtype)[None, :]
+    adjust = jnp.sum(jnp.where(hit, first[None, :], 0), axis=1)
     prefix = excl + jnp.repeat(adjust, page_words)
     # What this rank sends: run (j, rank) to every receiver.
     mine = jnp.arange(count) * ranks + rank  # [count] runs
@@ -142,21 +144,45 @@ def plan(words, every, spans, *, count: int, capacity: int, page_tokens: int, ax
                 recv_plan=recv_plan, send_total=jnp.sum(sent).astype(jnp.int32))
 
 
-def _local_rows_kernel(ids_ref, pool_hbm, out_hbm, sem, *, flat):
+def _local_rows_kernel(ids_ref, pool_hbm, out_hbm, buf, sems, *, flat):
     """This rank's ``ids[0]`` prefix pages as token rows, page ``q`` from row
-    ``q * flat`` (each page retiled by its copy)."""
+    ``q * flat``: each page retiled by its read into VMEM slot ``q % 2``, then
+    written from there while the next page's read runs."""
+    count = ids_ref[0]
 
-    def copy(q):
+    def read(q, slot):
         page = pool_hbm.at[ids_ref[1 + q]].reshape(flat, out_hbm.shape[-1])
-        return pltpu.make_async_copy(page, out_hbm.at[pl.ds(q * flat, flat)], sem)
+        return pltpu.make_async_copy(page, buf.at[slot], sems.at[0, slot])
 
-    @pl.loop(0, ids_ref[0])
-    def _(q):
-        copy(q).start()
+    def write(q, slot):
+        return pltpu.make_async_copy(buf.at[slot], out_hbm.at[pl.ds(q * flat, flat)], sems.at[1, slot])
 
-    @pl.loop(0, ids_ref[0])
+    @pl.when(count > 0)
+    def _():
+        read(0, 0).start()
+
+    @pl.loop(0, count)
     def _(q):
-        copy(q).wait()
+        slot = q % 2
+        read(q, slot).wait()
+
+        @pl.when(q + 1 < count)
+        def _():
+            @pl.when(q >= 1)
+            def _():
+                write(q - 1, 1 - slot).wait()
+
+            read(q + 1, 1 - slot).start()
+
+        write(q, slot).start()
+
+    @pl.when(count >= 2)
+    def _():
+        write(count - 2, (count - 2) % 2).wait()
+
+    @pl.when(count >= 1)
+    def _():
+        write(count - 1, (count - 1) % 2).wait()
 
 
 def local_rows(pool, ids):
@@ -171,7 +197,7 @@ def local_rows(pool, ids):
             num_scalar_prefetch=1,
             in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-            scratch_shapes=(pltpu.SemaphoreType.DMA,),
+            scratch_shapes=(pltpu.VMEM((2, flat, pool.shape[-1]), pool.dtype), pltpu.SemaphoreType.DMA((2, 2))),
         ),
         name="kimi_prefill_prefix_local_rows",
     )(ids.astype(jnp.int32), pool)
