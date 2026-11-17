@@ -2706,6 +2706,7 @@ class TPURaidenConnectorWorker:
         options = read_options(RaidenTransferOptions, _get_extra_config(vllm_config))
         self._async_complete = options.async_complete
         self._async_register = options.async_register
+        # Public: TPUWorker reads it to find the connectors it late-polls.
         self.late_poll_enabled = _connector_option(vllm_config, "late_poll")
         for name, on in (
             ("async_complete", self._async_complete),
@@ -2717,6 +2718,15 @@ class TPURaidenConnectorWorker:
                     f"kv_connector_extra_config[{name!r}] applies to a KV "
                     f"producer, not to kv_role {self.config.kv_role!r}"
                 )
+        if self.late_poll_enabled and dist_utils.get_raiden_inline_load():
+            # The inline-load wait polls for its own loads before the first
+            # forward; a late poll on the async output thread could take
+            # their native done records and leave the wait spinning until
+            # the pull timeout.
+            raise ValueError(
+                "kv_connector_extra_config['late_poll'] cannot be combined "
+                "with TPU_RAIDEN_INLINE_LOAD"
+            )
         # async_complete: complete_request_blocks RPCs in flight on a
         # background thread, keyed by req_id -> (future, uuid).
         self._stage3_complete_futures: dict[str, tuple[Any, int]] = {}
@@ -6884,6 +6894,8 @@ class TPURaidenConnectorWorker:
         if self.is_producer and self._raiden_stage3_enabled():
             self._poll_stage3_producer(engine)
             return
+        # get_finished already holds the lock (reentrant); the inline-load
+        # wait (_wait_for_recving) polls without it.
         with self._stage3_poll_lock:
             self._poll_finished_locked(engine)
 
