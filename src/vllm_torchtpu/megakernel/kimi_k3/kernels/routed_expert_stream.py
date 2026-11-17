@@ -276,7 +276,11 @@ def _visit_list(tokens_smem, table_smem, token_count):
         table_smem[3, visit] = e
         return visit + (count > 0).astype(I32)
 
-    table_smem[5, 0] = lax.fori_loop(0, EXPERTS, per_expert, jnp.int32(0), unroll=8)
+    visits = lax.fori_loop(0, EXPERTS, per_expert, jnp.int32(0), unroll=8)
+    table_smem[5, 0] = visits
+    # The entry after the last visit, which the last visit stages as the next one's (unused) rows: when the last expert has
+    # tokens the scan leaves it unwritten, and an id out of range would read past the token table.
+    table_smem[3, visits] = jnp.int32(0)
 
 
 def _check_shapes(m, gate_up_ring, down_ring, expert_input_size, expert_width, expert_output_size):

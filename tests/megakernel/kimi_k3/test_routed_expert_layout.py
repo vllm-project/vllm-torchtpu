@@ -261,3 +261,43 @@ def test_repack_jobs_reject_other_expert_shapes(monkeypatch):
     rank_dir = _FakeRankDir(tuple(arrays))
     with pytest.raises(ValueError, match="new routed expert stream supports"):
         list(layout.repack_jobs(rank_dir, *_fake_readers(rank_dir), np.dtype))
+
+
+@pytest.mark.parametrize("last_has_tokens", [False, True])
+def test_visit_list_leaves_a_valid_expert_after_its_last_visit(last_has_tokens):
+    """The direct-token visit list's entry after its last visit, from which the
+    last visit stages the next visit's rows, is a local expert id whatever the
+    scoped SMEM held before (Pallas interpret mode)."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
+
+    m, width = 96, 96 * 8 + 128
+    experts = [3, 50] + ([layout.EXPERTS - 1] if last_has_tokens else [])
+    tokens = np.zeros((stream._token_rows(m), 128), np.int32)
+    tokens[m, experts] = 1
+
+    def kernel(tokens_ref, out_ref, table_smem):
+        @pl.loop(0, layout.EXPERTS + 1)
+        def stale(c):  # what an earlier scope left in the SMEM
+            table_smem[3, c] = jnp.int32(5 << 16)
+
+        stream._visit_list(tokens_ref, table_smem, m)
+        visits = table_smem[5, 0]
+        out_ref[0] = visits
+        out_ref[1] = table_smem[3, visits]
+
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    visits, after = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((2,), jnp.int32),
+        in_specs=[smem],
+        out_specs=smem,
+        scratch_shapes=[pltpu.SMEM((8, width), jnp.int32)],
+        interpret=pltpu.InterpretParams(),
+    )(jnp.asarray(tokens))
+    assert int(visits) == len(experts)
+    assert 0 <= int(after) < layout.EXPERTS
