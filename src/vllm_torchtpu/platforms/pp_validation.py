@@ -20,13 +20,38 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
     kv_connector_names,
 )
+from vllm_torchtpu.distributed.pipeline_stage import stage_size
 
 
-def _serves_stages_of_several_devices() -> bool:
-    """Whether pipeline stages of several devices are served. torch_tpu builds
-    a Pallas mesh over a stage's process group, but no TPU test serves such a
-    stage yet."""
+def _serves_context_and_expert_parallel_stages() -> bool:
+    """Whether pipeline stages that prefill context parallelism, or expert
+    parallelism across data-parallel ranks, spreads over several devices are
+    served. Their meshes cover the stage as a tensor-parallel stage's do, and
+    the PP x TP leg of scripts/vllm/integration/run_qwen35_pp_disagg_offload.sh
+    serves tensor-parallel stages, but no TPU test serves these yet."""
     return False
+
+
+def _stage_devices(parallel_config: Any) -> int:
+    """The devices of one pipeline stage: its workers in one engine, and in
+    every data-parallel engine when expert parallelism joins the engines."""
+    engines = (
+        parallel_config.data_parallel_size
+        if parallel_config.enable_expert_parallel
+        else 1
+    )
+    return stage_size(parallel_config) * engines
+
+
+def _stage_mixes_groups(parallel_config: Any) -> bool:
+    """Whether an axis inside a stage forms process groups smaller than the
+    stage, so that a stage's program combines groups of different devices."""
+    sizes = (
+        parallel_config.tensor_parallel_size,
+        parallel_config.prefill_context_parallel_size,
+        parallel_config.decode_context_parallel_size or 1,
+    )
+    return any(1 < size < _stage_devices(parallel_config) for size in sizes)
 
 
 # The `layer_types` spellings vLLM counts as full-attention layers
@@ -167,21 +192,13 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
 
     unsupported = None
     remedy = ""
-    if parallel_config.tensor_parallel_size > 1:
-        # On torch_tpu (dev20260813) a stage's TP collectives stall on the
-        # first serving step, when the other stages are not launching the
-        # same collectives; warmup, where every stage runs them, passes.
-        unsupported = "tensor parallelism inside a stage"
-        remedy = " Use --tensor-parallel-size 1."
-    elif (
+    if (
         parallel_config.prefill_context_parallel_size > 1
         or (
             parallel_config.data_parallel_size > 1
             and parallel_config.enable_expert_parallel
         )
-    ) and not _serves_stages_of_several_devices():
-        # A stage of several devices builds its meshes, and the hand-off its
-        # per-column mesh, over a group smaller than the world.
+    ) and not _serves_context_and_expert_parallel_stages():
         # TODO: Admit these stages once a TPU integration test serves
         # PP x PCP prefill (and PP x DP-EP for the expert-parallel case).
         unsupported = (
@@ -192,16 +209,20 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
             " Use --prefill-context-parallel-size 1, and expert parallelism"
             " only with --data-parallel-size 1."
         )
-    elif (
-        parallel_config.prefill_context_parallel_size > 1
-        and vllm_config.kv_transfer_config is not None
-        and _non_raiden_connectors(vllm_config.kv_transfer_config)
-    ):
-        # These connectors pair a stage with its peer through one pool per
-        # device; a context-parallel stage spreads a request over several.
-        # The raiden connectors lower each PCP worker's chunks of the
-        # stage's layers.
-        unsupported = "KV transfer connectors with context-parallel stages"
+    elif _stage_mixes_groups(parallel_config):
+        # torch_tpu compiles a program that combines groups of different
+        # devices over the world, so a stage could launch it only together
+        # with every other stage.
+        # TODO: drop this guard with the torch_tpu pin that compiles such a
+        # program for the stage alone.
+        unsupported = (
+            "pipeline stages that combine parallel groups of different sizes "
+            "with this torch_tpu"
+        )
+        remedy = (
+            " Inside a stage, use one of tensor, prefill context and decode"
+            " context parallelism, or give them the same size."
+        )
     elif vllm_config.scheduler_config.async_scheduling:
         # Stages before the last never see the sampled tokens the async
         # placeholder substitution reads from the device.

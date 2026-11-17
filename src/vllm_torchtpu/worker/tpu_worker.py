@@ -58,6 +58,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm_torchtpu import additional_config_flags, envs, profiler_trace, utils
 from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
+from vllm_torchtpu.distributed.pipeline_stage import init_pipeline_stage
 from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
 from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
 from vllm_torchtpu.layers.adapter import moe_routing_counts
@@ -710,6 +711,7 @@ class TPUWorker(WorkerBase):
                 init_distributed_environment=init_distributed_environment,
                 init_model_parallel=init_model_parallel,
             )
+        init_pipeline_stage()
 
         pp_group = get_pp_group()
         is_first_rank = pp_group.is_first_rank

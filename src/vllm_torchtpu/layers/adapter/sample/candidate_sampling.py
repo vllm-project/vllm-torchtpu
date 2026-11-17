@@ -60,11 +60,11 @@ def get_tp_mesh():
     """A one-axis mesh over this engine's TP group, partition = TP rank."""
     from vllm.distributed.parallel_state import get_tp_group
 
-    from vllm_torchtpu.distributed.mesh_utils import get_cp_group_layout, get_stage_mesh
+    from vllm_torchtpu.distributed.mesh_utils import get_cp_group_layout, get_group_mesh
 
     group = get_tp_group()
     layout = get_cp_group_layout(group)
-    mesh = get_stage_mesh((TP_AXIS,), (layout.world_size,), group, layout.device_ids)
+    mesh = get_group_mesh((TP_AXIS,), (layout.world_size,), group, layout.device_ids)
     logger.info(
         "Candidate sampling mesh | tp=%d ranks=%s devices=%s",
         group.world_size,

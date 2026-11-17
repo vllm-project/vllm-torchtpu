@@ -206,7 +206,7 @@ def _build(
     a ``device`` the runtime's own flush and fences run."""
     from vllm.distributed import parallel_state
 
-    from vllm_torchtpu.distributed import pcp
+    from vllm_torchtpu.distributed import pipeline_stage
 
     transport = transport or _Transport(stride=columns)
     group = group or _unsliced_group(stages, columns)
@@ -231,9 +231,17 @@ def _build(
         lambda: group(current["stage"], current["column"]),
     )
     monkeypatch.setattr(
-        pcp,
-        "get_pcp_group",
-        lambda: SimpleNamespace(rank_in_group=current["column"], world_size=columns),
+        pipeline_stage,
+        "get_pipeline_stage",
+        lambda: pipeline_stage.PipelineStage(
+            index=current["stage"],
+            count=stages,
+            ranks=tuple(
+                range(current["stage"] * columns, (current["stage"] + 1) * columns)
+            ),
+            position=current["column"],
+            group=None,
+        ),
     )
     handoffs = {}
     for stage in range(stages):

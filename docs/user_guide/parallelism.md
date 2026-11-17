@@ -103,7 +103,7 @@ For the Qwen3-VL dense text backbone (Qwen3-VL and Cosmos3), pass `--additional-
 
 ## 4. Pipeline Parallelism (`--pipeline-parallel-size`)
 
-Pipeline Parallelism partitions model layers across `PP` stages and is composable with `TP`:
+Pipeline Parallelism partitions model layers across `PP` stages; the other axes run inside each stage, over the stage's devices. For example, with tensor-parallel stages:
 
 ```bash
 vllm serve meta-llama/Llama-3.1-70B-Instruct \
@@ -118,7 +118,7 @@ The stages hand activations on point to point: each forward's output goes to the
 
 A pipeline may also span several TPU slices, which share no ICI. `--additional-config '{"pp_slices": ...}'` splits its stages into runs of consecutive stages, one per slice: a number of equal slices, or the stages of each slice in pipeline order, such as `[4, 2]`. The hand-off from the last stage of one slice to the first of the next goes over TCP; it needs the same libtpu and torch_tpu as the hand-off inside a slice, and stages of several devices need what they need on one slice. Each slice starts as a deployment of its own hosts; see [Multi-Host Serving](multihost.md#pipeline-over-several-slices).
 
-A pipeline stage may also span a prefill context-parallel group (`--prefill-context-parallel-size`), splitting each chunk's attention across the stage's cores (MoE models then require `--enable-expert-parallel`; startup validation currently rejects `PP > 1` with `PCP > 1` until a TPU integration test covers multi-device stages). On dual-core TPU v7x hosts, a two-core stage must not bind the two cores of a single physical chip: set `VLLM_TPU_DEVICE_ORDER` to the device each local rank binds (for example, `0,2,1,3,4,6,5,7` for four two-core stages on one host).
+A stage of several devices runs tensor, prefill context or expert parallelism as an engine without a pipeline does. Startup validation admits tensor-parallel stages, and currently rejects context-parallel stages (`PCP > 1`) and stages that expert parallelism joins across data-parallel ranks until a TPU integration test covers them (MoE models with context-parallel stages require `--enable-expert-parallel`). Axes that form groups of different sizes inside one stage, such as `TP` next to `PCP`, are refused until torch_tpu compiles their programs for the stage alone. On dual-core TPU v7x hosts, a two-core context-parallel stage must not bind the two cores of a single physical chip: set `VLLM_TPU_DEVICE_ORDER` to the device each local rank binds (for example, `0,2,1,3,4,6,5,7` for four two-core stages on one host).
 
 ---
 

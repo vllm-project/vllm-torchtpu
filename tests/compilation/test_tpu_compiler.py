@@ -637,6 +637,20 @@ class TestTpuCompilerCache:
             "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
         } <= hashed
 
+    def test_runtime_hash_covers_the_mesh_builders(self) -> None:
+        """Hash the modules that decide a Pallas mesh's shape and device
+        order, which the custom-op executables compile in: each axis's
+        builder, the stage mesh they take, and the stage's ranks."""
+        _, hashed = _runtime_hashed_files()
+        assert {
+            "vllm_torchtpu/distributed/dcp.py",
+            "vllm_torchtpu/distributed/ep_mesh.py",
+            "vllm_torchtpu/distributed/mesh_utils.py",
+            "vllm_torchtpu/distributed/pcp.py",
+            "vllm_torchtpu/distributed/pipeline_stage.py",
+            "vllm_torchtpu/distributed/tp_mesh.py",
+        } <= hashed
+
     def test_serving_only_kv_knobs_stay_out_of_the_compile_cache_key(self):
         """Serving-time knobs must stay out of the compile-cache key.
 
