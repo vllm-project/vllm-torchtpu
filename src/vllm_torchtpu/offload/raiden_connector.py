@@ -293,7 +293,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def poll_and_complete_transfers(self, scheduler: Any) -> tuple[int, int, int, bool]:
         """Poll Raiden C++ transfer completions at the start of ``schedule()``
         so completed H2D loads promote ``WAITING_FOR_REMOTE_KVS`` requests in
-        the very next step instead of waiting 2 steps for the worker echo."""
+        the very next step instead of waiting 2 steps for the worker echo.
+
+        The prefix-aware schedulers call it at the start of each step
+        (PrefixAwareScheduler, #3080; the pipeline chunk scheduler's
+        prefix-aware admission, #3090); a scheduler that does not keeps the
+        worker echo."""
         self._scheduler = scheduler
         t0_ns = time.perf_counter_ns()
         manager = self._raiden_manager
