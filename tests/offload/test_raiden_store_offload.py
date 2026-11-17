@@ -4817,5 +4817,99 @@ class TestDenseDpIndex(unittest.TestCase):
         self.assertEqual(job_name, "vllm-offload-engine-dp2")
 
 
+class TestPartialTailLookupWithRecency(unittest.TestCase):
+    """_lookup under host_tier_recency: partial-tail boundaries are probed from
+    the top down, only above the local HBM hit, and a pending boundary makes a
+    lookup with no complete hit wait."""
+
+    def _sched(self, results, complete_hit=0, local_hit=0):
+        """``results`` maps a boundary to the store's answer per group."""
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched._host_tier_recency = True
+        sched.config = SimpleNamespace(
+            supports_partial_tail=True,
+            tokens_per_hash=2,
+            kv_group_configs=(
+                SimpleNamespace(group_idx=0),
+                SimpleNamespace(group_idx=1),
+            ),
+        )
+        sched._partial_tail_block_size = 8
+        sched._events_tracker = MagicMock()
+        sched._lookup_complete_chunks = MagicMock(return_value=complete_hit)
+        sched._make_boundary_key = lambda req, group_idx, boundary, ctx: (
+            group_idx,
+            boundary,
+        )
+        probed: list[tuple[int, int]] = []
+
+        def lookup(key, ctx):
+            probed.append(key)
+            group_idx, boundary = key
+            return results.get(boundary, (LookupResult.MISS,) * 2)[group_idx]
+
+        sched.manager = SimpleNamespace(lookup=lookup)
+        req_status = SimpleNamespace(
+            num_locally_computed_tokens=0,
+            partial_tail_boundary=123,
+            max_load_tokens=None,
+            req=SimpleNamespace(num_prompt_tokens=20, _tpu_local_hit_tokens=local_hit),
+            req_context=None,
+        )
+        return sched, req_status, probed
+
+    def test_the_highest_hit_boundary_is_taken(self):
+        hit = (LookupResult.HIT, LookupResult.HIT)
+        sched, status, probed = self._sched({4: hit, 2: hit})
+        self.assertEqual(sched._lookup(status), 4)
+        self.assertEqual(status.partial_tail_boundary, 4)
+        # Boundaries 6 (both groups probed, group 0 missed) then 4.
+        self.assertEqual(probed, [(0, 6), (0, 4), (1, 4)])
+        self.assertEqual(sched._events_tracker.record_partial_lookup.call_count, 2)
+
+    def test_a_group_that_misses_skips_the_boundary(self):
+        sched, status, probed = self._sched(
+            {6: (LookupResult.HIT, LookupResult.MISS), 4: (LookupResult.HIT,) * 2}
+        )
+        self.assertEqual(sched._lookup(status), 4)
+        self.assertEqual(probed, [(0, 6), (1, 6), (0, 4), (1, 4)])
+
+    def test_a_pending_boundary_without_a_complete_hit_waits(self):
+        for pending in (LookupResult.HIT_PENDING, LookupResult.RETRY):
+            with self.subTest(pending.name):
+                sched, status, probed = self._sched({6: (LookupResult.HIT, pending)})
+                self.assertIsNone(sched._lookup(status))
+                self.assertIsNone(status.partial_tail_boundary)
+                self.assertEqual([b for _, b in probed], [6, 6, 4, 2])
+
+    def test_a_pending_boundary_above_a_complete_hit_keeps_the_complete_hit(self):
+        sched, status, probed = self._sched(
+            {14: (LookupResult.RETRY, LookupResult.HIT)}, complete_hit=8
+        )
+        self.assertEqual(sched._lookup(status), 8)
+        self.assertEqual(sorted({b for _, b in probed}), [10, 12, 14])
+
+    def test_a_mid_chunk_local_hit_touches_and_loads_nothing(self):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched._host_tier_recency = True
+        sched.config = SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(tokens_per_chunk=4),)
+        )
+        req_status = MagicMock(transfer_jobs=set())
+        sched._req_status = {"r1": req_status}
+        sched._touch = MagicMock()
+        req = SimpleNamespace(request_id="r1")
+        # A local hit of 6 ends inside the second 4-token chunk.
+        self.assertEqual(sched.get_num_new_matched_tokens(req, 6), (0, False))
+        self.assertEqual(req_status.num_locally_computed_tokens, 6)
+        req_status.update_offload_keys.assert_called_once_with()
+        req_status.update_num_hit_chunks.assert_called_once_with(6)
+        sched._touch.assert_called_once_with(req_status)
+
+
 if __name__ == "__main__":
     unittest.main()
