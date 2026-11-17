@@ -25,11 +25,12 @@ as order-preserving int32 keys
 sequence's cached range (``GROUP``-aligned), then every window column. A
 score is ``2^(e - 127) * sum_h w_h ReLU(q_h . k)`` with the key's FP8 codes
 straight from its gathered index page (the power-of-two scale commutes with
-every rounding), from head-major logits with the heads summed in a pairwise
-tree (:func:`_reduce_heads`). The threshold is the bisection of
-``dsa_prefill.topk_threshold`` over each lane's 32 largest keys per row, or
-over the compact columns when a lane may have dropped a key at or above it;
-ties at it go to the
+every rounding), each product's logits reduced as the MXU returns them with
+the heads summed in a pairwise tree (:func:`_reduce_group`). The threshold
+is the bisection of ``dsa_prefill.topk_threshold`` over each lane's 32
+largest keys per row (merged while the next pages score), or over the
+compact columns for each 8-row group holding a row where a lane may have
+dropped a key at or above it; ties at it go to the
 lower column (a lane prefix sum per group); each ``GROUP`` columns' bits pack
 into 128 words by one MXU product with a power-of-two matrix (16 bits per
 product column, exact in FP32). The step writes its rows' words for every
@@ -58,6 +59,7 @@ ROWS = 8  # the fewest window rows a grid step selects for: one sublane tile
 MOST_ROWS = 32  # the most window rows a grid step selects for (:func:`row_steps`)
 LANES = 128
 GROUP = 4096  # columns one packing product covers: 128 words
+KEPT = GROUP // LANES  # the largest keys a row keeps per lane
 TILE = 512  # columns a bisection loop step reads
 RING = 32  # index pages in flight
 ZERO_WORDS = 2048  # a zero tile's words: the copies that write the arena words a step's stage leaves out
@@ -93,14 +95,36 @@ def _logits(queries, keys, skip=()):
     return jax.lax.dot_general(queries, keys, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
 
 
-def _reduce_heads(logits, weights, block=ROWS, skip=()):
-    """``[block, LANES]`` FP32: row sums of ``w_h ReLU(logit_h)`` from head-major
-    logits (:func:`_logits`, head ``h``'s ``[block, LANES]`` at rows ``h * block
+def _reduce_group(logits, weights, group, skip=()):
+    """``[ROWS, LANES]`` FP32: row sums of ``w_h ReLU(logit_h)`` for the 8-row
+    group ``group`` of logits (:func:`_logits`) whose query rows are ordered by
+    8-row group, then head (head ``h`` of group ``g`` at rows ``(32 g + h) * 8
     ..``; ``weights`` the same layout), the heads summed in a pairwise tree."""
+    at = group * INDEX_HEADS * ROWS
     if "heads" in skip:
-        return logits[:block]
-    return _tree([jnp.maximum(logits[h * block:(h + 1) * block], 0.0) * weights[h * block:(h + 1) * block]
-                  for h in range(INDEX_HEADS)])
+        return logits[at:at + ROWS]
+    return _tree([jnp.maximum(logits[at + h * ROWS:at + (h + 1) * ROWS], 0.0)
+                  * weights[at + h * ROWS:at + (h + 1) * ROWS] for h in range(INDEX_HEADS)])
+
+
+PIPELINE_POPS = 4096  # MXU result pops a pipelined score loop step takes, at least
+
+
+def pipeline_pages(block: int, page_tokens: int) -> int:
+    """Index pages a pipelined score loop step takes at ``block`` rows a
+    step (a power of two): about :data:`PIPELINE_POPS` MXU result pops, so
+    the MXU latency at each step's start is a small part of the step."""
+    pops = block * INDEX_HEADS * page_tokens // 1024
+    return 1 << max(0, (PIPELINE_POPS // pops).bit_length() - 1)
+
+
+def pipeline_ring(block: int, page_tokens: int) -> int:
+    """Index pages in flight in the pipelined score loop: two steps' pages,
+    at least ``RING``."""
+    return max(RING, 2 * pipeline_pages(block, page_tokens))
+
+
+WINDOW_CHUNKS = 4  # window 128-column products a pipelined window loop step takes
 
 
 def _compare_exchange(values, high, low):
@@ -109,22 +133,35 @@ def _compare_exchange(values, high, low):
     values[high], values[low] = jnp.maximum(a, b), jnp.minimum(a, b)
 
 
-def _bitonic_sort(values):
+def odd_even_network(n: int) -> list[tuple[int, int]]:
+    """Batcher's odd-even merge sort of ``n`` (a power of two) values as
+    comparators ``(i, j)``, ``i < j``: 191 for 32 values (a bitonic sort takes
+    240)."""
+    def merge(lo, size, stride):
+        step = stride * 2
+        if step < size:
+            yield from merge(lo, size, step)
+            yield from merge(lo + stride, size, step)
+            yield from ((i, i + stride) for i in range(lo + stride, lo + size - stride, step))
+        else:
+            yield lo, lo + stride
+
+    def sort(lo, hi):
+        if hi > lo:
+            mid = lo + (hi - lo) // 2
+            yield from sort(lo, mid)
+            yield from sort(mid + 1, hi)
+            yield from merge(lo, hi - lo + 1, 1)
+
+    return list(sort(0, n - 1))
+
+
+def _odd_even_sort(values):
     """``values`` (a power-of-two list of equal-shape arrays) sorted
-    elementwise in descending order: a bitonic sorting network."""
-    values, n, size = list(values), len(values), 2
-    while size <= n:
-        span = size // 2
-        while span:
-            for i in range(n):
-                partner = i ^ span
-                if partner > i:
-                    if i & size:
-                        _compare_exchange(values, partner, i)
-                    else:
-                        _compare_exchange(values, i, partner)
-            span //= 2
-        size *= 2
+    elementwise in descending order: :func:`odd_even_network`."""
+    values = list(values)
+    for i, j in odd_even_network(len(values)):
+        _compare_exchange(values, i, j)
     return values
 
 
@@ -166,6 +203,15 @@ def _order_keys(scores):
     return jnp.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
 
 
+def _order_keys_and_values(scores):
+    """``(keys, values)``: :func:`_order_keys` of FP32 ``scores`` and the
+    scores with -0 as +0, which are :func:`_key_floats` of the keys for every
+    score that is not NaN."""
+    bits = pltpu.bitcast(scores, jnp.int32)
+    bits = jnp.where(bits == INT32_MIN, 0, bits)
+    return jnp.where(bits < 0, bits ^ 0x7FFFFFFF, bits), pltpu.bitcast(bits, jnp.float32)
+
+
 def _phase(name, on):
     """Open an XProf scope named ``name`` over the kernel code that follows
     (``KernelConfig.phase_scopes``); close it with ``__exit__``."""
@@ -176,8 +222,9 @@ def _phase(name, on):
 
 def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_ref, window_ref, window_scale_ref,
             pack_ref, pages_hbm, out_hbm, scores, maxima, pages, page_sems, stage, out_sems, flag_vmem, flag_smem,
-            flag_sem, staged_even, staged_odd, scales_even, scales_odd, thresholds, zeros, *, count, tokens, capacity,
-            page_tokens, topk, block=ROWS, skip=(), scopes=False, score_capacity=None):
+            flag_sem, staged_even, staged_odd, scales_even, scales_odd, thresholds, zeros, recent_a, recent_b,
+            kept_ref, *, count, tokens, capacity, page_tokens, topk, block=ROWS, skip=(), scopes=False,
+            score_capacity=None):
     score_capacity = capacity if score_capacity is None else score_capacity
     b = pl.program_id(0)
     first = position_ref[b * block]
@@ -208,9 +255,6 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
     weights = w_ref[...]
     invalid = jnp.full((block, LANES), INT32_MIN, jnp.int32)
 
-    def head_sums(keys):
-        return _reduce_heads(_logits(queries, keys, skip), weights, block, skip)
-
     # The arena edges around the cached range, and every window column, start invalid.
     @pl.loop(0, (base - a0) // LANES)
     def _(c):
@@ -235,96 +279,140 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
 
     dma = "dma" not in skip
 
-    @pl.loop(0, jnp.minimum(count_pages, RING) if dma else 0)
+    ring = pages.shape[0]
+
+    @pl.loop(0, jnp.minimum(count_pages, ring) if dma else 0)
     def _(j):
         copy(j, j).start()
 
     chunks_per_page = page_tokens // LANES
-    staged, staged_scales = (staged_even, staged_odd), (scales_even, scales_odd)
+    groups_per_block = block // ROWS
 
-    def product(p, buf, c):
-        """Stage chunks ``c, c + 1`` of page ``p`` (one product): their
-        logits and key scales in buffer ``buf``."""
-        slot = p % RING
-        keys = pltpu.bitcast(pages[slot, pl.ds(LANES * c, 2 * LANES), :], jnp.float8_e4m3fn)
-        logits = _logits(queries, keys, skip)
-        for d in range(2):
-            exponents = pages[slot, pl.ds(page_tokens + c + d, 1), :].astype(jnp.int32)
-            staged[buf][c + d] = logits[:, d * LANES:(d + 1) * LANES]
-            staged_scales[buf][c + d] = pltpu.bitcast(exponents << 23, jnp.float32)
+    def group_rows(g):
+        return pl.ds(g * ROWS, ROWS)
 
-    def reduce(p, buf, c):
-        """Chunk ``c`` of page ``p``'s scores from buffer ``buf``."""
-        sums = _reduce_heads(staged[buf][c], weights, block, skip)
-        value = _order_keys(sums * staged_scales[buf][c])
-        column = base - a0 + p * page_tokens + LANES * c
-        scores[:, pl.ds(pl.multiple_of(column, LANES), LANES)] = jnp.where(live, value, INT32_MIN)
+    last = jnp.minimum(first + block, stop) - 1
+    window_end = jnp.where(block_live & ("score" not in skip), last // LANES + 1, offset // LANES)
 
-    def products(p, buf):
-        for c in range(0, chunks_per_page, 2):
-            product(p, buf, c)
+    def ring_slot(p):
+        return p & (ring - 1)
 
-    def overlapped(p, buf, q, next_buf):
-        """Page ``p``'s scores and page ``q``'s logits, chunk pair by pair."""
-        for c in range(0, chunks_per_page, 2):
-            reduce(p, buf, c)
-            reduce(p, buf, c + 1)
-            product(q, next_buf, c)
-
-    def fetch(p):
-        @pl.when(dma & (p + RING < count_pages))
-        def _():
-            copy(p + RING, p % RING).start()
-
-    def wait(p):
-        if dma:  # a wait needs only the slot's semaphore and the page's size
-            slot = p % RING
+    def ring_wait(slot):
+        if dma:
             pltpu.make_async_copy(pages_hbm.at[0], pages.at[slot], page_sems.at[slot]).wait()
 
-    # Software-pipelined by hand: each step reduces a page on the VPU while
-    # the MXU produces the next one's logits (two staging buffers).
-    @pl.when(count_pages > 0)
-    def _():
-        wait(0)
-        products(0, 0)
-        fetch(0)
+    def ring_fetch(p, slot):
+        @pl.when(dma & (p + ring < count_pages))
+        def _():
+            copy(p + ring, slot).start()
 
-    pairs = jnp.maximum(count_pages - 1, 0) // 2
+    def score_page(p, slot, recent=None, at=0):
+        """Page ``p``'s scores (in ring slot ``slot``), each product's
+        logits reduced as the MXU returns them; with ``recent``, also
+        their FP32 order values (-0 as +0, -inf invalid) at its column
+        ``at`` on."""
+        for c in range(0, chunks_per_page, 2):
+            keys = pltpu.bitcast(pages[slot, pl.ds(LANES * c, 2 * LANES), :], jnp.float8_e4m3fn)
+            logits = _logits(queries, keys, skip)
+            for d in range(2):
+                exponents = pages[slot, pl.ds(page_tokens + c + d, 1), :].astype(jnp.int32)
+                scale = pltpu.bitcast(exponents << 23, jnp.float32)
+                column = pl.multiple_of(base - a0 + p * page_tokens + LANES * (c + d), LANES)
+                part = logits[:, d * LANES:(d + 1) * LANES]
+                for g in range(groups_per_block):
+                    value, ordered = _order_keys_and_values(_reduce_group(part, weights, g, skip) * scale)
+                    valid = live[g * ROWS:(g + 1) * ROWS]
+                    scores[group_rows(g), pl.ds(column, LANES)] = jnp.where(valid, value, INT32_MIN)
+                    if recent is not None:
+                        recent[group_rows(g), pl.ds(at + LANES * (c + d), LANES)] = jnp.where(
+                            valid, ordered, -jnp.inf)
+
+    unroll = pipeline_pages(block, page_tokens)
+    step_chunks = unroll * chunks_per_page
+    units = step_chunks // KEPT  # 4096-column units a step leaves per 8-row group
+    if not units or step_chunks % KEPT:
+        raise ValueError(f"a step of {step_chunks} chunks is not whole {KEPT}-chunk units")
+    merges = "bisect" not in skip
+
+    def merge_unit(source, g, chunk):
+        """Merge chunks ``chunk ..`` (32) of rows ``g``'s FP32 order
+        values ``source`` into their kept values."""
+        incoming = [source(g, chunk + t) for t in range(KEPT)]
+        kept = [kept_ref[group_rows(g), pl.ds(t * LANES, LANES)] for t in range(KEPT)]
+        for t, value in enumerate(_merge_top(kept, _odd_even_sort(incoming))):
+            kept_ref[group_rows(g), pl.ds(t * LANES, LANES)] = value
+
+    def recent_chunks(recent):
+        return lambda g, t: recent[group_rows(g), pl.ds(t * LANES, LANES)]
+
+    def merge_recent(recent):
+        if merges:
+            for u in range(units):
+                for g in range(groups_per_block):
+                    merge_unit(recent_chunks(recent), g, u * KEPT)
+
+    def score_step(i, recent=None):
+        first_page, first_slot = i * unroll, ring_slot(i * unroll)  # unroll divides the ring: no wrap inside a step
+        for j in range(unroll):
+            ring_wait(first_slot + j)
+        for j in range(unroll):
+            score_page(first_page + j, first_slot + j, recent, j * page_tokens)
+            ring_fetch(first_page + j, first_slot + j)
+
+    # Step pairs: a step scores into one recent buffer and merges the
+    # other's values (the step before it), so the merge's vector work
+    # overlaps this step's products; the first step merges -inf.
+    empty = jnp.full((ROWS, LANES), -jnp.inf, jnp.float32)
+    for g in range(groups_per_block):
+        for t in range(KEPT):
+            kept_ref[group_rows(g), pl.ds(t * LANES, LANES)] = empty
+        for t in range(step_chunks):
+            recent_b[group_rows(g), pl.ds(t * LANES, LANES)] = empty
+    pairs = count_pages // (2 * unroll)
 
     @pl.loop(0, pairs)
+    def _(k):
+        score_step(2 * k, recent_a)
+        merge_recent(recent_b)
+        score_step(2 * k + 1, recent_b)
+        merge_recent(recent_a)
+
+    @pl.when(pairs > 0)
+    def _():
+        merge_recent(recent_b)
+
+    @pl.loop(2 * pairs, count_pages // unroll)
     def _(i):
-        p = 2 * i
-        wait(p + 1)
-        wait(p + 2)
-        overlapped(p, 0, p + 1, 1)
-        overlapped(p + 1, 1, p + 2, 0)
-        fetch(p + 1)
-        fetch(p + 2)
+        score_step(i)
 
-    tail = 2 * pairs
+    @pl.loop(count_pages // unroll * unroll, count_pages)
+    def _(p):
+        ring_wait(ring_slot(p))
+        score_page(p, ring_slot(p))
+        ring_fetch(p, ring_slot(p))
 
-    @pl.when(count_pages - tail == 2)
-    def _():
-        wait(tail + 1)
-        overlapped(tail, 0, tail + 1, 1)
-        for c in range(chunks_per_page):
-            reduce(tail + 1, 1, c)
-
-    @pl.when(count_pages - tail == 1)
-    def _():
-        for c in range(chunks_per_page):
-            reduce(tail, 0, c)
-
-    # The window tokens of the sequence up to the block's last row.
-    last = jnp.minimum(first + block, stop) - 1
-
-    @pl.loop(offset // LANES, jnp.where(block_live & ("score" not in skip), last // LANES + 1, offset // LANES))
-    def _(c):
+    def score_window(c):
+        """Window chunk ``c``'s scores (causal: columns up to each row)."""
         keys = window_ref[pl.ds(pl.multiple_of(c * LANES, LANES), LANES), :]
-        value = _order_keys(head_sums(keys))
-        column = c * LANES + lane
-        ok = live & (column >= offset) & (column <= rows)
-        scores[:, pl.ds(pl.multiple_of(arena + c * LANES, LANES), LANES)] = jnp.where(ok, value, INT32_MIN)
+        logits = _logits(queries, keys, skip)
+        column = c * LANES + lane[:ROWS]
+        for g in range(groups_per_block):
+            value = _order_keys(_reduce_group(logits, weights, g, skip))
+            ok = live[g * ROWS:(g + 1) * ROWS] & (column >= offset) & (column <= rows[g * ROWS:(g + 1) * ROWS])
+            scores[group_rows(g), pl.ds(pl.multiple_of(arena + c * LANES, LANES), LANES)] = jnp.where(
+                ok, value, INT32_MIN)
+
+    window_start = offset // LANES
+    window_steps = jnp.maximum(window_end - window_start, 0) // WINDOW_CHUNKS
+
+    @pl.loop(0, window_steps)
+    def _(i):
+        for j in range(WINDOW_CHUNKS):
+            score_window(window_start + i * WINDOW_CHUNKS + j)
+
+    @pl.loop(window_start + window_steps * WINDOW_CHUNKS, window_end)
+    def _(c):
+        score_window(c)
 
     phase.__exit__(None, None, None)
     phase = _phase("select_threshold", scopes)
@@ -367,24 +455,80 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
         ties = count_where(lambda tile: (tile == tau) & (tile > INT32_MIN))
         return tau, quota, ties
 
-    # Each lane's 32 largest keys per row (every group's 32 columns of the
-    # lane sorted, then merged in). Their k-th largest is the threshold
-    # unless some lane dropped a valid key at or above it (its 32nd kept
-    # key valid and not below it); then the block bisects every column.
-    def merge_rows(lo):
-        """Rows ``lo .. lo + 8``' kept keys (8 rows a pass: 32 kept vregs)."""
-        def merge_group(g, kept):
-            incoming = [_key_floats(scores[pl.ds(lo, ROWS), pl.ds(pl.multiple_of(g * GROUP + t * LANES, LANES),
-                                                                   LANES)])
-                        for t in range(GROUP // LANES)]
-            return tuple(_merge_top(list(kept), _bitonic_sort(incoming)))
+    def row_groups_fall_back(dropped, values, top):
+        """The thresholds from the kept keys, then exact ones (a bisection
+        of every column) for each 8-row group holding a row that may have
+        dropped a key; the other rows' kept thresholds are already exact (no
+        key at or above them was dropped). The bisection starts at the high
+        bits every row of the group shares between its kept threshold and
+        ``max(top, kept threshold)`` (``top``: each row's largest 32nd kept
+        key): its exact threshold lies between the two (above ``top`` every
+        key is kept)."""
+        for i, value in enumerate(values):
+            thresholds[i] = jnp.broadcast_to(value, (block, LANES))
+        unknown = values[0] ^ jnp.maximum(top, values[0])
+        flag_vmem[...] = jnp.where(lane == 0, dropped, unknown)
+        flag_copy = pltpu.make_async_copy(flag_vmem, flag_smem, flag_sem.at[0])
+        flag_copy.start()
+        flag_copy.wait()
 
-        empty = jnp.full((ROWS, LANES), -jnp.inf, jnp.float32)
-        return [_float_keys(x) for x in jax.lax.fori_loop(0, groups, merge_group, (empty,) * (GROUP // LANES))]
+        @pl.loop(0, block // ROWS)
+        def _(j):
+            lo = pl.multiple_of(j * ROWS, ROWS)
+            rows = pl.ds(lo, ROWS)
 
-    halves = [merge_rows(lo) for lo in range(0, block, ROWS)]
-    kept = [jnp.concatenate([half[i] for half in halves]) if len(halves) > 1 else halves[0][i]
-            for i in range(GROUP // LANES)]
+            def count_rows(test):
+                def step(g, acc):
+                    for t in range(GROUP // TILE):
+                        tile = scores[rows, pl.ds(pl.multiple_of(g * GROUP + t * TILE, TILE), TILE)]
+                        acc = acc + test(tile).astype(jnp.int32)
+                    return acc
+
+                acc = jax.lax.fori_loop(0, groups, step, jnp.zeros((ROWS, TILE), jnp.int32))
+                return jnp.sum(acc, axis=1, keepdims=True)
+
+            def bisect_rows(i, tau):
+                candidate = tau | (jnp.int32(1) << (31 - i))
+                threshold = candidate ^ INT32_MIN
+                return jnp.where(count_rows(lambda tile: tile >= threshold) >= topk, candidate, tau)
+
+            group_dropped = sum(flag_smem[lo + r, 0] for r in range(ROWS))
+
+            @pl.when((group_dropped > 0) & ("fallback" not in skip))
+            def _():
+                # The group's highest bit unknown to some row (unsigned), and the bits above it every row knows.
+                widest = functools.reduce(jnp.maximum, [flag_smem[lo + r, 1] ^ INT32_MIN for r in range(ROWS)])
+                widest = widest ^ INT32_MIN
+                known = sum((jax.lax.shift_right_logical(widest, jnp.int32(31 - i)) == 0).astype(jnp.int32)
+                            for i in range(32))
+                high = jnp.where(known >= 32, -1, ~jax.lax.shift_right_logical(jnp.int32(-1), jnp.minimum(known, 31)))
+                start = (thresholds[0, rows, :][:, :1] ^ INT32_MIN) & high
+                tau = jax.lax.fori_loop(known, 32, bisect_rows, start) ^ INT32_MIN
+                quota = topk - count_rows(lambda tile: tile > tau)
+                ties = count_rows(lambda tile: (tile == tau) & (tile > INT32_MIN))
+                for i, value in enumerate((tau, quota, ties)):
+                    thresholds[i, rows, :] = jnp.broadcast_to(value, (ROWS, LANES))
+
+    # Each lane's 32 largest keys per row (the score loop merges each step's
+    # columns; the columns after the step pairs' are merged here, 32 chunks a
+    # merge, the chunks at or past the last column -inf). Their k-th largest
+    # is the threshold unless some lane dropped a valid key at or above it
+    # (its 32nd kept key valid and not below it); then the row's 8-row group
+    # bisects every column.
+    tail = (base - a0) // LANES + 2 * pairs * step_chunks
+    end, held = columns // LANES, scores.shape[1] // LANES
+
+    def score_chunk(g, c):
+        key = scores[group_rows(g), pl.ds(pl.multiple_of(jnp.minimum(c, held - 1) * LANES, LANES), LANES)]
+        return _key_floats(jnp.where(c < end, key, INT32_MIN))
+
+    @pl.loop(0, jnp.where(merges, (jnp.maximum(end - tail, 0) + KEPT - 1) // KEPT, 0))
+    def _(u):
+        for g in range(groups_per_block):
+            merge_unit(score_chunk, g, tail + u * KEPT)
+
+    kept = [jnp.concatenate([_float_keys(kept_ref[group_rows(g), pl.ds(i * LANES, LANES)])
+                             for g in range(groups_per_block)]) for i in range(KEPT)]
 
     def count_kept(test):
         acc = sum(test(value).astype(jnp.int32) for value in kept)
@@ -399,19 +543,22 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
     quota = topk - count_kept(lambda value: value > tau)
     ties = count_kept(lambda value: (value == tau) & (value > INT32_MIN))
     dropped = jnp.max(((kept[-1] >= tau) & (kept[-1] > INT32_MIN)).astype(jnp.int32), axis=1, keepdims=True)
-    overflow = (to_scalar(-dropped) < 0) & ("fallback" not in skip)
+    if block > ROWS:
+        row_groups_fall_back(dropped, (tau, quota, ties), jnp.max(kept[-1], axis=1, keepdims=True))
+    else:
+        overflow = (to_scalar(-dropped) < 0) & ("fallback" not in skip)
 
-    # Through VMEM, so the fallback stays a branch (a cond over vectors
-    # whose branches fold becomes a select Mosaic cannot lower).
-    def keep(values):
-        for i, value in enumerate(values):
-            thresholds[i] = jnp.broadcast_to(value, (block, LANES))
+        # Through VMEM, so the fallback stays a branch (a cond over vectors
+        # whose branches fold becomes a select Mosaic cannot lower).
+        def keep(values):
+            for i, value in enumerate(values):
+                thresholds[i] = jnp.broadcast_to(value, (block, LANES))
 
-    keep((tau, quota, ties))
+        keep((tau, quota, ties))
 
-    @pl.when(overflow)
-    def _():
-        keep(exact_threshold())
+        @pl.when(overflow)
+        def _():
+            keep(exact_threshold())
 
     tau, quota, ties = (thresholds[i][:, :1] for i in range(3))
     # Whether some row's ties overflow its quota (then ties are ranked by
@@ -690,7 +837,8 @@ def _select_call(queries, weights, window_keys, index_pages, order, segments, le
     rows, heads, dim = queries.shape
     tokens = window_keys.shape[0]
     page_tokens = index_pages.shape[1] - dsa_cache.SCALE_ROWS
-    # Read by nothing, as head_matrix, window_scale and the kernel's maxima scratch: the program as it is.
+    # Read by nothing, as head_matrix, window_scale and the kernel's maxima, staged and scales scratch: the program
+    # as it is.
     jnp.broadcast_to(weights.astype(jnp.float32).reshape(rows * heads, 1), (rows * heads, LANES))
     columns = score_capacity + 2 * GROUP + -(-tokens // GROUP) * GROUP
     stage_words = word_columns(score_capacity, tokens)
@@ -699,11 +847,14 @@ def _select_call(queries, weights, window_keys, index_pages, order, segments, le
                    * weights.astype(jnp.float32).reshape(rows // block, block, 1, heads)).reshape(rows, block * heads)
     window_operand = window_keys.astype(jnp.bfloat16)
     window_scale = jnp.zeros((tokens // LANES, LANES), jnp.int32)
-    # Head-major within each step's rows: head h's rows at h * block .., the weights alike.
+    # By 8-row group, then head, within each step's rows: head h of group g at rows (32 g + h) * 8 .., the
+    # weights alike.
     query_operand = queries.astype(jnp.bfloat16)
-    query_operand = query_operand.reshape(rows // block, block, heads, dim).swapaxes(1, 2).reshape(rows, heads, dim)
-    w = weights.astype(jnp.float32).reshape(rows // block, block, heads).swapaxes(1, 2)
+    query_operand = query_operand.reshape(rows // ROWS, ROWS, heads, dim).swapaxes(1, 2).reshape(rows, heads, dim)
+    w = weights.astype(jnp.float32).reshape(rows // ROWS, ROWS, heads).swapaxes(1, 2)
     lanes = jnp.broadcast_to(w.reshape(rows * heads, 1), (rows * heads, LANES))
+    ring = pipeline_ring(block, page_tokens)
+    recent_shape = (block, pipeline_pages(block, page_tokens) * page_tokens)
     kernel = functools.partial(_kernel, count=count, tokens=tokens, capacity=capacity, page_tokens=page_tokens,
                                topk=topk, block=block, skip=tuple(skip), scopes=_config().phase_scopes,
                                score_capacity=score_capacity)
@@ -727,19 +878,22 @@ def _select_call(queries, weights, window_keys, index_pages, order, segments, le
             scratch_shapes=(
                 pltpu.VMEM((block, columns), jnp.int32),
                 pltpu.VMEM((block, columns // GROUP * LANES), jnp.int32),
-                pltpu.VMEM((RING, page_tokens + dsa_cache.SCALE_ROWS, dim), jnp.uint8),
-                pltpu.SemaphoreType.DMA((RING,)),
+                pltpu.VMEM((ring, page_tokens + dsa_cache.SCALE_ROWS, dim), jnp.uint8),
+                pltpu.SemaphoreType.DMA((ring,)),
                 pltpu.VMEM((block, stage_words), jnp.int32),
                 pltpu.SemaphoreType.DMA((1,)),
                 pltpu.VMEM((block, LANES), jnp.int32),
                 pltpu.SMEM((block, LANES), jnp.int32),
                 pltpu.SemaphoreType.DMA((1,)),
-                pltpu.VMEM((page_tokens // LANES, block * heads, LANES), jnp.float32),
-                pltpu.VMEM((page_tokens // LANES, block * heads, LANES), jnp.float32),
-                pltpu.VMEM((page_tokens // LANES, 1, LANES), jnp.float32),
-                pltpu.VMEM((page_tokens // LANES, 1, LANES), jnp.float32),
+                pltpu.VMEM((1, block * heads, LANES), jnp.float32),
+                pltpu.VMEM((1, block * heads, LANES), jnp.float32),
+                pltpu.VMEM((1, 1, LANES), jnp.float32),
+                pltpu.VMEM((1, 1, LANES), jnp.float32),
                 pltpu.VMEM((3, block, LANES), jnp.int32),
                 pltpu.VMEM((block, zero_words), jnp.int32),
+                pltpu.VMEM(recent_shape, jnp.float32),
+                pltpu.VMEM(recent_shape, jnp.float32),
+                pltpu.VMEM((block, KEPT * LANES), jnp.float32),
             ),
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",), vmem_limit_bytes=64 * 1024**2),
