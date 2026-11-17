@@ -5949,6 +5949,7 @@ def mla_dcp_shards(
 # persistent storage so adjacent phases cannot overwrite unread packets.
 B4_ATTENTION_GATHER = _config().b4_attention_gather
 ATTENTION_OUTPUT_ONE_HOP_ROWS = _config().attention_output_one_hop_rows
+ATTENTION_OUTPUT_BF16_HOST_ROWS = _config().attention_output_bf16_host_rows
 KDA_ROLLED_SHARD_ROWS = _config().kda_rolled_shard_rows
 KDA_ROLLED_CHUNK_ROWS = _config().kda_rolled_chunk_rows
 
@@ -6195,6 +6196,7 @@ def _project_attention_2d(
 def _project_attention_dp(
     attended, weight, out, comm, local, host_reduction, feature_backing,
     sends, recvs, phase, dot, *, weight_stream=None, staging=None, owners=4, one_hop_rows=(),
+    bf16_host_rows=(),
 ):
     """Project DP2/TP16 or DP4/TP8 attention back to DP row ownership.
 
@@ -6350,8 +6352,13 @@ def _project_attention_dp(
             pass
         elif shards == 2:
             # TP16 spans two hosts; TP8 finishes its reduction on one host.
-            host_receive = host_reduction.at[:2, pl.ds(0, payload_rows), :]
-            host_receive[host % 2] = local_sum
+            # At bf16_host_rows each host's sum crosses in BF16 (both hosts add
+            # the same two rounded sums).
+            bf16_host = rows in bf16_host_rows
+            host_receive = (host_reduction.bitcast(jnp.bfloat16) if bf16_host else host_reduction).at[
+                :2, pl.ds(0, payload_rows), :
+            ]
+            host_receive[host % 2] = local_sum.astype(host_receive.dtype)
             host_view = host_receive.at[host % 2]
             copy = tpu.make_async_remote_copy(
                 host_view, host_view, sends.at[3], recvs.at[3],
@@ -6359,7 +6366,8 @@ def _project_attention_dp(
             )
             copy.start()
             copy.wait()
-            reduced_half = jnp.sum(host_receive[...], axis=0).astype(jnp.bfloat16)
+            host_sums = host_receive[...]
+            reduced_half = jnp.sum(host_sums.astype(jnp.float32) if bf16_host else host_sums, axis=0).astype(jnp.bfloat16)
         else:
             reduced_half = local_sum.astype(jnp.bfloat16)
 
@@ -8893,6 +8901,7 @@ def stack(
                     staging=communication_workspace.projection_staging_vmem,
                     owners=sp_owners,
                     one_hop_rows=ATTENTION_OUTPUT_ONE_HOP_ROWS if index_keys else (),
+                    bf16_host_rows=ATTENTION_OUTPUT_BF16_HOST_ROWS if index_keys else (),
                 ),
                 tpu.VMEM((group_rows, 8192), jnp.float32),
             )

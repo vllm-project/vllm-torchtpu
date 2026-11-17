@@ -64,6 +64,11 @@ class KernelConfig:
     # rank pair's BF16 partial of a row goes straight to the row's owners, which sum
     # host by host as the two hops do. The same values; only BF16 partials on the wire.
     attention_output_one_hop_rows: tuple[int, ...] = (16, 32)
+    # The two-hop form's host all-reduce at these rows of a DP group (0: none): each
+    # host's FP32 partial sum crosses to the group's other host in BF16, and both
+    # hosts add the two rounded sums in FP32. One more BF16 rounding a host; the
+    # wire at BF16, as the one-hop partials.
+    attention_output_bf16_host_rows: tuple[int, ...] = (8, 24, 48, 64)
     # Attention DP2's verify at these rows of a DP group runs its KDA as one body for
     # both held shards (traced index), not two unrolled ones: half the KDA code in the
     # layer loop. The same values. 0: none.
