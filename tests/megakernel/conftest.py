@@ -70,13 +70,27 @@ def _with_mk_xla_flags(raw_flags: str) -> str:
 
 
 def _mk_roots() -> tuple[Path, ...]:
-    # This directory: both subtrees, `core/` and `adapter/`.
-    return (Path(__file__).resolve().parent,)
+    tests_dir = Path(__file__).resolve().parent.parent
+    return (
+        # This directory: both subtrees, `core/` and `adapter/`.
+        Path(__file__).resolve().parent,
+        # Model folders' megakernel tests (`tests/models/<model>/megakernel`).
+        *(p.resolve() for p in sorted((tests_dir / "models").glob("*/megakernel"))),
+    )
 
 
 def _is_mk_path(path: Path) -> bool:
     resolved = path.resolve()
-    return any(resolved == root or root in resolved.parents for root in _mk_roots())
+    roots = _mk_roots()
+    if any(resolved == root or root in resolved.parents for root in roots):
+        return True
+    # A directory holding only megakernel tests (`tests/models/<model>`).
+    if resolved.is_dir() and any(resolved in root.parents for root in roots):
+        return all(
+            any(root in t.parents for root in roots)
+            for t in resolved.rglob("test_*.py")
+        )
+    return False
 
 
 def _xla_cpu_initialized() -> bool:
@@ -247,10 +261,7 @@ class _ParentIsolationPlugin:
         if self._has_8_cpu is None:
             import jax
 
-            try:
-                self._has_8_cpu = len(jax.devices("cpu")) >= 8
-            except RuntimeError:
-                self._has_8_cpu = False
+            self._has_8_cpu = len(jax.devices("cpu")) >= 8
         return self._has_8_cpu
 
     def _get_or_start_runner(self, item: pytest.Item, mod_path: Path) -> _ModuleRunner:
@@ -266,7 +277,6 @@ class _ParentIsolationPlugin:
             it.nodeid
             for it in session_items[start:]
             if Path(it.path).resolve() == mod_path
-            and it.get_closest_marker("tpu_test") is None
         ]
         fd_tmp, nodeids_str = tempfile.mkstemp(prefix="mk_nodeids_", suffix=".json")
         with os.fdopen(fd_tmp, "w", encoding="utf-8") as f:
@@ -316,8 +326,6 @@ class _ParentIsolationPlugin:
     def pytest_runtest_protocol(
         self, item: pytest.Item, nextitem: pytest.Item | None
     ) -> bool | None:
-        if item.get_closest_marker("tpu_test") is not None:
-            return None
         mod_path = Path(item.path).resolve()
         if not _is_mk_path(mod_path):
             return None
@@ -391,86 +399,29 @@ def register_megakernel_cpu_plugin(config: pytest.Config) -> None:
     config.pluginmanager.register(_ParentIsolationPlugin(), _PLUGIN_NAME)
 
 
-_BUSY_TPU_SUBSTRINGS = (
-    "device or resource busy",
-    "resource busy",
-    "ebusy",
-    "libtpu_lockfile",
-    "already in use",
-    "chips in use",
-)
-_ABSENT_TPU_SUBSTRINGS = (
-    "unknown backend",
-    "no platforms that are instances of tpu",
-    "could not find any tpu",
-    "no tpu devices",
-    "failed to open libtpu",
-    "not_found: tpu initialization failed",
-)
-
-
-def _is_busy_tpu_error(exc: BaseException) -> bool:
-    msg = str(exc).lower()
-    return any(tok in msg for tok in _BUSY_TPU_SUBSTRINGS)
-
-
-def _is_absent_tpu_error(exc: BaseException) -> bool:
-    msg = str(exc).lower()
-    return any(tok in msg for tok in _ABSENT_TPU_SUBSTRINGS)
-
-
-def _probe_tpu_devices() -> list[Any]:
-    """Probe the TPU backend and device 0; skip when absent or busy."""
-    import jax
-    import jax.numpy as jnp
-
-    try:
-        devs = list(jax.devices("tpu"))
-    except RuntimeError as exc:
-        if _is_absent_tpu_error(exc) or _is_busy_tpu_error(exc):
-            pytest.skip(f"TPU backend absent or busy: {exc}")
-        raise
-    if not devs:
-        pytest.skip("No TPU devices available")
-    try:
-        jax.device_put(jnp.zeros((1,), dtype=jnp.int32), devs[0]).block_until_ready()
-    except RuntimeError as exc:
-        if _is_busy_tpu_error(exc):
-            pytest.skip(f"TPU device busy: {exc}")
-        raise
-    return devs
-
-
-_tpu_probed: bool = False
-_tpu_skip_reason: str | None = None
-_tpu_probe_error: Exception | None = None
-
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_runtest_call(item: pytest.Item) -> None:
-    """Probe the TPU once per process on `tpu_test` items; skip if absent/busy."""
-    global _tpu_probed, _tpu_skip_reason, _tpu_probe_error
-    if (
-        item.get_closest_marker("tpu_test") is None
-        or item.get_closest_marker("spawns_tpu_workers") is not None
-    ):
-        return
-    if not _tpu_probed:
-        _tpu_probed = True
-        try:
-            _probe_tpu_devices()
-        except pytest.skip.Exception as exc:
-            _tpu_skip_reason = str(exc) or "TPU unavailable or busy"
-        except Exception as exc:
-            _tpu_probe_error = exc
-    if _tpu_skip_reason is not None:
-        pytest.skip(_tpu_skip_reason)
-    if _tpu_probe_error is not None:
-        raise _tpu_probe_error
-
-
 def pytest_configure(config: pytest.Config) -> None:
     register_megakernel_cpu_plugin(config)
+
+
+def route_lazy_loggers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route the lazy vLLM loggers of the megakernel runtime and of any loaded
+    model folder (`vllm_torchtpu.models.*`) to `logging` when vLLM is absent
+    (CPU)."""
+    import importlib
+    import logging
+
+    importlib.import_module("vllm_torchtpu.megakernel.adapter.driver")
+    prefixes = ("vllm_torchtpu.megakernel.adapter.", "vllm_torchtpu.models.")
+    for name in sorted(sys.modules):
+        if not name.startswith(prefixes):
+            continue
+        lazy = getattr(sys.modules[name], "logger", None)
+        if not callable(getattr(lazy, "_resolve", None)):
+            continue
+        try:
+            lazy._resolve()
+        except ModuleNotFoundError:
+            monkeypatch.setattr(lazy, "_logger", logging.getLogger(lazy._name))
 
 
 @pytest.fixture
