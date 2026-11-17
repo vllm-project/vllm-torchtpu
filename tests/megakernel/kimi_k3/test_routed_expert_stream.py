@@ -1,0 +1,146 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The routed expert stream's row paths agree bit for bit (Pallas interpret mode)."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.cpu_test
+
+SELECTIONS = 16
+
+
+def _inputs(m, experts, seed):
+    """Routes of ``m`` tokens over ``experts`` local experts (an expert takes up to
+    every token) and random repacked weights with E8M0 scales near 1."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout as layout
+
+    rng = np.random.default_rng(seed)
+    pool = rng.choice(layout.EXPERTS, experts, replace=False)
+    counts = rng.integers(0, min(experts, 4) + 1, (m, 1)).astype(np.int32)
+    selections = rng.choice(layout.EXPERTS, (m, SELECTIONS)).astype(np.int32)
+    for t in range(m):
+        selections[t, : min(experts, 4)] = rng.choice(
+            pool, min(experts, 4), replace=False
+        )
+    probabilities = rng.random((m, SELECTIONS)).astype(np.float32)
+    totals = np.maximum(probabilities[:, :4].sum(1, keepdims=True), 1e-3).astype(
+        np.float32
+    )
+    latent = (rng.standard_normal((m, 4096)) * 3).astype(np.float32)
+    gate_up = rng.integers(
+        0, 2**32, (layout.EXPERTS, layout.NSL, layout.GU_ROWS, 2 * layout.WS), np.uint64
+    )
+    down = rng.integers(
+        0, 2**32, (layout.EXPERTS, layout.NSL, layout.DN_ROWS, layout.K), np.uint64
+    )
+    gate_up, down = gate_up.astype(np.uint32), down.astype(np.uint32)
+    for array, start in ((gate_up, layout.K // 8), (down, layout.WS // 8)):
+        byte = rng.integers(
+            120, 134, array[..., start:, :].shape + (4,), np.uint64
+        ).astype(np.uint32)
+        array[..., start:, :] = (
+            byte[..., 0] | byte[..., 1] << 8 | byte[..., 2] << 16 | byte[..., 3] << 24
+        )
+    return latent, selections, probabilities, counts, totals, gate_up, down
+
+
+def _run(monkeypatch, inputs, **constants):
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout as layout
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
+
+    for name, value in constants.items():
+        monkeypatch.setattr(stream, name, value)
+
+    # The interpreter has no stride-0 loads: load the one row, the multiply broadcasts.
+    class StrideZeroAsOneRow:
+        def __getattr__(self, name):
+            return getattr(pl, name)
+
+        def ds(self, start, size=None, stride=None):
+            if stride == 0:
+                return pl.ds(start, 1)
+            return pl.ds(start, size) if stride is None else pl.ds(start, size, stride)
+
+    monkeypatch.setattr(stream, "pl", StrideZeroAsOneRow())
+    m, slots = inputs[0].shape[0], stream.SLOTS
+
+    def kernel(
+        latent,
+        selections,
+        probabilities,
+        counts,
+        totals,
+        gate_up_hbm,
+        down_hbm,
+        out,
+        gate_up,
+        down,
+        semaphores,
+    ):
+        def copy_expert(expert, slot):
+            return SimpleNamespace(
+                gate_up=pltpu.make_async_copy(
+                    gate_up_hbm.at[expert], gate_up.at[slot], semaphores.at[0, slot]
+                ),
+                down=pltpu.make_async_copy(
+                    down_hbm.at[expert], down.at[slot], semaphores.at[1, slot]
+                ),
+            )
+
+        unused = (None,) * 5  # Kimi's loop's accumulators and compact sources
+        stream.run_routed_expert_stream(
+            latent, selections[...], probabilities[...], counts[...][:, 0],
+            totals[...][:, 0], gate_up, None, down, None, out, *unused, copy_expert,
+            expert_input_size=layout.K, expert_width=layout.NSL * layout.WS,
+            expert_output_size=layout.K,
+        )  # fmt: skip
+
+    vmem, hbm = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)
+    call = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((m, 4096), jnp.float32),
+        in_specs=[vmem] * 5 + [hbm] * 2,
+        out_specs=vmem,
+        scratch_shapes=[
+            pltpu.VMEM((slots, layout.NSL, layout.GU_ROWS, 2 * layout.WS), jnp.uint32),
+            pltpu.VMEM((slots, layout.NSL, layout.DN_ROWS, layout.K), jnp.uint32),
+            pltpu.SemaphoreType.DMA((2, slots)),
+        ],
+        interpret=pltpu.InterpretParams(),
+    )
+    latent, *rest = inputs
+    return np.asarray(call(jnp.asarray(latent, jnp.bfloat16), *rest)).view(np.uint32)
+
+
+@pytest.mark.parametrize("m,experts", [(24, 3), (40, 30)])
+def test_gathered_rows_match_the_compact_rows(monkeypatch, m, experts):
+    """The gathered path (rows read from the per-token buffer, staged first passes,
+    one-row-ahead accumulate) and the compact path (precopied rows) give the same
+    bits, with experts of none to ``m`` rows (several 8- and 16-row passes)."""
+    inputs = _inputs(m, experts, seed=m)
+    compact = _run(monkeypatch, inputs, PRECOPY_MAX=128)
+    gathered = _run(monkeypatch, inputs, PRECOPY_MAX=8)
+    assert (
+        np.isfinite(compact.view(np.float32)).all()
+        and np.abs(compact.view(np.float32)).sum() > 0
+    )
+    np.testing.assert_array_equal(gathered, compact)

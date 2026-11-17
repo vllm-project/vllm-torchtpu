@@ -2638,7 +2638,7 @@ def moe(
     after_experts=None,
     after_routing_scores=None,
     overlap_router_latent: bool = False,
-    latent_input_started=None,
+    prepare_started=None,
     overlap_shared_reduction: bool = False,
     prepare_weights_vmem=None,
     shared_gate_up_stream=None,
@@ -2659,7 +2659,9 @@ def moe(
 
     ``prepare_weights_vmem`` optionally supplies caller-owned VMEM for the
     latent-down, shared gate/up and shared down projections instead of a
-    scoped allocation.
+    scoped allocation. ``prepare_started`` (latent-down semaphore, shared
+    gate/up and down semaphores) says the caller has already started those
+    copies into it, and the shared gate/up stream if there is one.
     """
     batch_size, hidden_size = hidden_ref.shape
     expert_count = weights.routing_projection.shape[1]
@@ -2957,14 +2959,13 @@ def moe(
         shared_gate_up_projection_vmem,
         shared_down_projection_vmem,
         dense_copy_semaphores,
+        started=False,
     ):
         latent_input_copy = tpu.make_async_copy(
             weights.latent_input_projection,
             latent_input_projection_vmem,
-            latent_input_copy_semaphore if latent_input_started is None else latent_input_started,
+            latent_input_copy_semaphore,
         )
-        if latent_input_started is None:
-            latent_input_copy.start()
         dense_copies = SimpleNamespace(
             gate_up=None
             if shared_gate_up_stream is not None
@@ -2979,9 +2980,11 @@ def moe(
                 dense_copy_semaphores.at[1],
             ),
         )
-        _start_async_copies(dense_copies)
-        if shared_gate_up_stream is not None:
-            shared_gate_up_stream.start()
+        if not started:
+            latent_input_copy.start()
+            _start_async_copies(dense_copies)
+            if shared_gate_up_stream is not None:
+                shared_gate_up_stream.start()
 
         weights.wait_for_routing_projection_copy()
         shared_route_prefix = jnp.int32(1)
@@ -3158,19 +3161,29 @@ def moe(
         else:
             prepare_shared_compute()
 
+    assert prepare_started is None or prepare_weights_vmem is not None, "started copies need pooled weights"
     if prepare_weights_vmem is not None:
         latent_down_vmem, shared_gate_up_vmem, shared_down_vmem = prepare_weights_vmem
-        pl.run_scoped(
-            lambda latent_semaphore, dense_semaphores: prepare_batch(
+
+        def prepare_pooled(latent_semaphore, dense_semaphores, started=False):
+            prepare_batch(
                 latent_down_vmem,
                 latent_semaphore,
                 shared_gate_up_vmem,
                 shared_down_vmem,
                 dense_semaphores,
-            ),
-            tpu.SemaphoreType.DMA,
-            tpu.SemaphoreType.DMA((2,)),
-        )
+                started=started,
+            )
+
+        if prepare_started is not None:
+            # Still a scoped region: its temporaries' VMEM is freed at its end.
+            pl.run_scoped(lambda: prepare_pooled(*prepare_started, started=True))
+        else:
+            pl.run_scoped(
+                prepare_pooled,
+                tpu.SemaphoreType.DMA,
+                tpu.SemaphoreType.DMA((2,)),
+            )
     else:
         pl.run_scoped(
             prepare_batch,
@@ -3798,6 +3811,7 @@ def moe(
             "before_latent": wait_for_latent_gather_staged if staged_gather else wait_for_latent_gather if overlap_latent_gather else None,
             "advance_latent": latent_gather_stage_three if staged_gather else None,
             "after_latent": start_shared_reduction if staged_gather else None,
+            "router_scores": workspace.routing_scores_vmem,  # free once the routes are selected
         }
         if ROUTED_EXPERT_STREAM
         else {}
@@ -9160,6 +9174,24 @@ def stack(
         if pool is not None and not include_layer_zero:
             request_router(jnp.int32(1))
 
+        def start_moe_prepare_weights(layer_index):
+            """Start layer ``layer_index``'s MoE prepare weights (latent-down, unless one sequence started it with
+            the layer, and the shared expert's) once its attention is done and region B is free: moe() waits for
+            the latent-down a few bundles into the layer's MoE, so its copy would otherwise be exposed. Returns
+            the shared gate/up stream (None: a whole copy) and moe()'s ``prepare_started``."""
+            shared_gate_up_stream = weight_stream(
+                "shared_gu", layer_weights["shared_gu"].at[layer_index - 1], pool_view("shared_gu"),
+                offset=pool_layout["shared_gu"],
+            )
+            for slot, name in enumerate(MOE_PREPARE_WEIGHTS):
+                if name == "latent_down" and one_sequence or name == "shared_gu" and shared_gate_up_stream is not None:
+                    continue
+                tpu.make_async_copy(layer_weights[name].at[layer_index - 1], pool_view(name),
+                                    norm_semaphores.at[4 + slot]).start()
+            if shared_gate_up_stream is not None:
+                shared_gate_up_stream.start()
+            return shared_gate_up_stream, (norm_semaphores.at[4], norm_semaphores.at[pl.ds(5, 2)])
+
         # Layer 0 (dense MLP) is peeled out of the loop as straight-line code
         # so the loop body stays the routed-expert body without a conditional
         # around the mixture (a control-flow region there costs the scheduler
@@ -10149,6 +10181,9 @@ def stack(
                     jax.lax.cond((layer_index % 4 == 3) | (layer_index == 92), run_latent_attention, run_delta_attention)
             if pool is not None and not attention_released:
                 pool.release("attention")
+            shared_gate_up_stream = prepare_started = None
+            if POOLED_WEIGHTS and not dense_layer and "moe" not in DEBUG_SKIP:
+                shared_gate_up_stream, prepare_started = start_moe_prepare_weights(layer_index)
             post_scope = _phase_start("q9_post_mix")
             with _phase("q9a_post_norm_wait"):
                 norm_copies[1].wait()
@@ -10444,7 +10479,7 @@ def stack(
                     and (compile_size, sequence_rows) in _config().expert_sixteen_row_pass_shapes,
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
-                    latent_input_started=norm_semaphores.at[4] if one_sequence else None,
+                    prepare_started=prepare_started,
                     overlap_router_latent=((attention_dp == 2 and batch_size == 128 and sequence_rows == 1)
                                            or verify_shape in ((1, 8), (2, 4), (8, 4)) or plain32
                                            or plain_dp2 and batch_size == 32
@@ -10459,16 +10494,7 @@ def stack(
                         if POOLED_WEIGHTS
                         else None
                     ),
-                    shared_gate_up_stream=(
-                        weight_stream(
-                            "shared_gu",
-                            layer_weights["shared_gu"].at[layer_index - 1],
-                            pool_view("shared_gu"),
-                            offset=pool_layout["shared_gu"],
-                        )
-                        if POOLED_WEIGHTS
-                        else None
-                    ),
+                    shared_gate_up_stream=shared_gate_up_stream,
                     token_scatter_owners=sp_owners,
                     owned_hidden_ref=owned_rows_vmem if shard_routing else None,
                     live_rows=active_rows,
@@ -10995,7 +11021,8 @@ def stack(
         tpu.SemaphoreType.DMA((2,)),
         tpu.VMEM((pool_bytes // 128, 128), jnp.uint8),
         tpu.SemaphoreType.DMA((6,)),
-        tpu.SemaphoreType.DMA((5,) if one_sequence else (4,)),
+        # The norms, then the MoE prepare weights (start_moe_prepare_weights).
+        tpu.SemaphoreType.DMA((4 + len(MOE_PREPARE_WEIGHTS),) if POOLED_WEIGHTS else (4,)),
         *(tpu.VMEM(local_weights[name].shape, local_weights[name].dtype) for name in KDA[4:]),
         *(
             (
