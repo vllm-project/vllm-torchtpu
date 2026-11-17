@@ -239,8 +239,9 @@ class KernelConfig:
     dsa_gather: bool = True
     dsa_gather_min_pages: int = 8
     dsa_gather_capacity: int = 256
-    # Also verify sequences (four rows, cached FP8 verify): one list a sequence,
-    # the union of its rows' selections, of at most dsa_gather_verify_capacity rows.
+    # Also verify sequences (four rows, cached FP8 verify), under attention DP and
+    # at DCP32's B4x4-B16x4 verifies: one list a sequence, the union of its rows'
+    # selections, of at most dsa_gather_verify_capacity rows.
     dsa_gather_verify: bool = True
     dsa_gather_verify_capacity: int = 512
     # Kimi-K3.1's indexer at calls of eight rows, at these compile sizes (requests:

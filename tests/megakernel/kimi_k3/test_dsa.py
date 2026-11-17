@@ -2214,6 +2214,27 @@ def test_capped_pass_takes_its_width_where_attention_dp_splits(monkeypatch):
         ) == fits
 
 
+@pytest.mark.parametrize("batch", [16, 32, 64])
+def test_k31_dcp32_verify_folds_gathered_lists_at_b4x4_to_b16x4(monkeypatch, batch):
+    """DCP32's B4x4-B16x4 verifies fold gathered lists, never in the pairs loop."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import mla_dcp
+
+    gathered = []
+
+    class Recording(mla_dcp.DcpAttention):
+        def __init__(self, *args, **kwargs):
+            gathered.append(kwargs.get("gather", False))
+            super().__init__(*args, **kwargs)
+
+        def _attend_step_pairs_of_four(self, *args):
+            raise AssertionError("the pairs-of-four loop folds pages, not lists")
+
+    monkeypatch.setattr(mla_dcp, "DcpAttention", Recording)
+    step, operands = decode_step(batch, "fp8", True, options={"sequence_rows": 4})
+    jax.eval_shape(step, *operands)
+    assert set(gathered) == {True}, gathered
+
+
 MOE_FORMS = (
     "expert_order_once",
     "expert_order_scalar",
