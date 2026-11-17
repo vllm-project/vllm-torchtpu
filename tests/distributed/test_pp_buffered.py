@@ -759,14 +759,15 @@ def test_the_first_and_last_stage_post_and_send_only_what_they_must(monkeypatch)
 
 
 def test_tags_differ_per_transfer_and_tensor():
-    handoff = SimpleNamespace(carried=("hidden_states", SIDE))
+    template = _template(side=True)
+    link = pp_buffered.IciLink(
+        1, (template["hidden_states"], template[SIDE]), torch.device("cpu")
+    )
     tags = {
-        pp_buffered.PPBuffered._tag(handoff, transfer, index)
-        for transfer in range(1, 100)
-        for index in range(2)
+        link._tag(transfer, index) for transfer in range(1, 100) for index in range(2)
     }
     assert len(tags) == 198
-    assert pp_buffered.PPBuffered._tag(handoff, pp_buffered._TAG_SPAN, 0) == 0
+    assert link._tag(pp_buffered._TAG_SPAN, 0) == 0
 
 
 def test_the_hand_off_always_carries_hidden_states_and_residual(monkeypatch):
@@ -782,3 +783,69 @@ def test_the_hand_off_always_carries_hidden_states_and_residual(monkeypatch):
         )
     with pytest.raises(ValueError, match="depth of at least 1"):
         pp_buffered.PPBuffered(torch.device("cpu"), MAX_ROWS, _template(False), depth=0)
+
+
+class _CopyingLink(pp_buffered.IciLink):
+    """An ICI link whose ``stage`` returns new tensors, as a link that copies
+    a forward's outputs does. Records each call with the thread that made it
+    and the ids of the tensors involved."""
+
+    def __init__(self, link, events):
+        super().__init__(link.peer, link.specs, link.device)
+        self.events = events
+
+    def stage(self, tensors):
+        staged = tuple(x.clone() for x in tensors)
+        self.events.append(("stage", threading.current_thread(), staged))
+        return staged
+
+    def send(self, transfer, tensors):
+        self.events.append(("send", threading.current_thread(), tensors))
+        super().send(transfer, tensors)
+
+
+def test_send_hands_on_what_stage_returned_after_the_fence(monkeypatch):
+    transport, handoffs = _build(monkeypatch, stages=2)
+    events = []
+    first = handoffs[0, 0]
+    first._outbound = _CopyingLink(first._outbound, events)
+
+    def record_fence():
+        events.append(("fence", threading.current_thread(), ()))
+        return _Fence()
+
+    monkeypatch.setattr(pp_buffered, "_fence", record_fence)
+    steps = [([8], True), ([16], False)]
+    results = _run(handoffs, transport, steps)
+    _check(results, steps, last=1)
+    staged = [event for event in events if event[0] == "stage"]
+    sent = [event for event in events if event[0] == "send"]
+    # The warmup and two forwards, each sending exactly what it staged.
+    assert len(staged) == len(sent) == 3
+    for (_, _, staged_tensors), (_, _, sent_tensors) in zip(staged, sent):
+        assert len(sent_tensors) == len(staged_tensors)
+        assert all(a is b for a, b in zip(sent_tensors, staged_tensors))
+    # On the thread that runs the forwards, each forward stages its outputs
+    # before it records its fence.
+    worker = staged[0][1]
+    order = [kind for kind, thread, _ in events if thread is worker]
+    assert order == ["stage", "send", "stage", "fence", "stage", "fence"]
+
+
+class _ClosedLink(pp_buffered.IciLink):
+    def __init__(self, link, closed):
+        super().__init__(link.peer, link.specs, link.device)
+        self.closed = closed
+
+    def close(self):
+        self.closed.append(self)
+
+
+def test_closing_the_hand_off_closes_both_links(monkeypatch):
+    _, handoffs = _build(monkeypatch, stages=3)
+    middle = handoffs[1, 0]
+    closed = []
+    middle._inbound = inbound = _ClosedLink(middle._inbound, closed)
+    middle._outbound = outbound = _ClosedLink(middle._outbound, closed)
+    middle.close()
+    assert closed == [inbound, outbound]
