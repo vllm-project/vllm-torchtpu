@@ -1507,6 +1507,7 @@ def select_with_glm52_prefill_window[T](
         "dcp_axis_name",
         "stream_long_glm_prefill",
         "glm_dcp_block_selector",
+        "scheduling_group_slot",
     ),
 )
 def streamindex_topk(
@@ -1545,6 +1546,7 @@ def streamindex_topk(
     shared_meta: bool = False,
     stream_long_glm_prefill: bool = False,
     glm_dcp_block_selector: bool = False,
+    scheduling_group_slot: int | None = None,
     dcp_axis_name: str | None = None,
 ) -> jax.Array | tuple[Any, ...]:  # (out, [scores,] [tied])
     """StreamIndex Top-K retrieval.
@@ -1661,6 +1663,16 @@ def streamindex_topk(
         ranks), and the result is this rank's share of it, as rank-local
         positions packed into a prefix and `-1` padded. No merge is needed
         afterwards. Needs `return_scores=False`.
+      scheduling_group_slot: names this call site (e.g. the layer index) for
+        the chunked pipeline's XLA scheduling group ids: slot `s` owns its own
+        fixed block (`config.slot_scheduling_group_ids`), so calls with
+        different slots never share a group even when the second call reuses
+        the first one's trace from `jax.jit`'s cache. Every call that may land
+        in the same compiled program must pass a distinct slot. None draws the
+        ids from the per-program counter, which is only safe when each call
+        traces anew. Only a pipelined call reads it; callers should pass
+        `config.chunked_scheduling_group_slot(...)`, which is None for an
+        unpipelined call, so that call sites keep sharing those traces.
 
     Returns:
       Top-K indices (rank-local when `cp_size > 1`, global compressed positions
@@ -2104,15 +2116,17 @@ def streamindex_topk(
             interleave_c=interleave_c,
         )
 
-        if chunk_tokens is None or max_num_tokens % chunk_tokens:
-            num_chunks, chunk_len = 1, max_num_tokens
-        else:
-            num_chunks, chunk_len = max_num_tokens // chunk_tokens, chunk_tokens
+        num_chunks = config.num_chunks(max_num_tokens, chunk_tokens)
+        chunk_len = max_num_tokens // num_chunks
 
         # Ids count from 1, so the 0 is never a real group: a single chunk has no
         # pair to annotate and takes the `None` branch below both times.
         group_base = 0
-        if num_chunks > 1:
+        if num_chunks > 1 and scheduling_group_slot is not None:
+            group_base = config.slot_scheduling_group_ids(
+                scheduling_group_slot, num_chunks - 1
+            )
+        elif num_chunks > 1:
             group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
         chunk_starts = (
@@ -2361,6 +2375,7 @@ SMALL_AG_MAX_TOKENS = 8
         "decode_pack",
         "decode_ring",
         "shared_meta",
+        "scheduling_group_slot",
     ),
 )
 def streamindex_topk_dcp(
@@ -2406,6 +2421,7 @@ def streamindex_topk_dcp(
     lane_split: bool = False,
     lane_local: bool = False,
     chunk_gather: bool = False,
+    scheduling_group_slot: int | None = None,
 ) -> jax.Array | tuple[jax.Array, Any]:
     """Exact global top-k over a DCP-sharded KV cache, delivered rank-local.
 
@@ -2548,6 +2564,7 @@ def streamindex_topk_dcp(
         each shard holding its index on the mesh's other (lane) axis
         (`dcp_lane_operand`): the small all-gather's peer addresses under the
         torch bridge, where `lax.axis_index` is refused. Read only by it.
+      scheduling_group_slot: forwarded to `streamindex_topk`; see there.
 
     Returns:
       With `overlap_fn`, a pair `(local_topk, overlap_out)`. Otherwise:
@@ -2720,6 +2737,7 @@ def streamindex_topk_dcp(
                 dcp_axis_name=dcp_axis_name if hist_merge else None,
                 lane_gather_axis=lane_axis if chunk_gather else None,
                 glm_dcp_block_selector=use_blocks,
+                scheduling_group_slot=scheduling_group_slot,
             )
 
         # TPU_DCP_INDEXER_LOCAL_WINDOW (develop/glm52-serving 77dd0ee12c):

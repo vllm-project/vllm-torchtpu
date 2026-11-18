@@ -69,6 +69,9 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     streamindex_topk,
     streamindex_topk_dcp,
 )
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+    config as streamidx_config,
+)
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
     register_indexer_layer,
 )
@@ -746,6 +749,15 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
+        # Each layer calls the same jitted kernel with the same shapes, so
+        # without its own slot every layer after the first would reuse the
+        # first one's cached trace -- and its chunked-pipeline scheduling group
+        # ids, which libtpu >= 0.0.50 rejects ("annotation groups with gaps").
+        # The DCP twin of a layer shares its slot: only one of the two runs in
+        # a forward (main #2059).
+        scheduling_group_slot = streamidx_config.layer_scheduling_group_slot(
+            self.k_cache.prefix
+        )
 
         def _streamidx_topk_jax(
             q_bytes: jax.Array,  # uint8 view of fp8 q [num_tokens, H, D]
@@ -823,6 +835,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                scheduling_group_slot=streamidx_config.chunked_scheduling_group_slot(
+                    scheduling_group_slot, q.shape[0], chunk_tokens
+                ),
             )
             if (
                 glm52_prefill
@@ -869,6 +884,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 shared_meta,
                 kv_cache_mode,
                 glm52_prefill,
+                # Per-layer scheduling group ids live in the closure, so layers
+                # must not share one op (main #2059).
+                scheduling_group_slot,
             ),
             build_op,
         )
@@ -976,6 +994,15 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             layer_prefix = self.k_cache.prefix.split(".self_attn")[0]
             if fp8_skinny_hbm_pin_selected(f"{layer_prefix}.self_attn.q_b_proj"):
                 qb_overlap_fn = _fp8_linear_pallas_hbm_pinned_jax
+        # Each layer calls the same jitted kernel with the same shapes, so
+        # without its own slot every layer after the first would reuse the
+        # first one's cached trace -- and its chunked-pipeline scheduling group
+        # ids, which libtpu >= 0.0.50 rejects ("annotation groups with gaps").
+        # The DCP twin of a layer shares its slot: only one of the two runs in
+        # a forward (main #2059).
+        scheduling_group_slot = streamidx_config.layer_scheduling_group_slot(
+            self.k_cache.prefix
+        )
 
         def _streamidx_topk_dcp_impl(
             q_bytes: jax.Array,  # replicated, uint8 view of fp8 q
@@ -1081,6 +1108,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 lane_local=lane_local,
                 chunk_gather=chunk_gather,
                 **overlap,
+                scheduling_group_slot=streamidx_config.chunked_scheduling_group_slot(
+                    scheduling_group_slot, q.shape[0], chunk_tokens
+                ),
             )
             if qb_overlap:
                 local_topk, q_out = out
