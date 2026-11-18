@@ -20,6 +20,7 @@ import bisect
 import contextlib
 import copy
 import dataclasses
+import functools
 import math
 import os
 import time
@@ -27,7 +28,7 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 # TODO: Remove this after jax dependency is removed
 import jax
@@ -251,6 +252,26 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
+@runtime_checkable
+class SpecStateCommitLayer(Protocol):
+    """A recurrent-state layer whose verify forward has no side effects."""
+
+    prefix: str
+    num_spec_tokens: int
+    defers_spec_state_commit: bool
+
+    def commit_spec(
+        self,
+        query_start_loc: torch.Tensor,
+        state_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        window_distribution: torch.Tensor,
+        accepted_lens: torch.Tensor,
+    ) -> None:
+        """Commit the first `accepted_lens[r]` window tokens of batch row `r`."""
+        ...
+
+
 @dataclass
 class ExecuteModelState:
     scheduler_output: "SchedulerOutput"
@@ -287,6 +308,7 @@ class ExecuteModelState:
     prompt_logprobs_chunks: list[prompt_logprobs.PromptLogprobsChunk] = field(
         default_factory=list
     )
+    spec_commit_metadata_list: list[dict[str, Any] | None] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -334,6 +356,51 @@ def _rollback_offsets_migrate_impl(
     read_offsets: torch.Tensor, src_t: torch.Tensor, dst_t: torch.Tensor
 ) -> None:
     read_offsets.index_put_((dst_t,), read_offsets[src_t])
+
+
+def _spec_state_commit_impl(
+    layers: tuple[SpecStateCommitLayer, ...],
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    window_distribution: torch.Tensor,
+    state_indices: list[torch.Tensor],
+    accepted_lens: torch.Tensor,
+) -> None:
+    """Masked commit of every deferred-commit layer in one program."""
+    for layer, layer_state_indices in zip(layers, state_indices):
+        layer.commit_spec(
+            query_start_loc,
+            layer_state_indices,
+            seq_lens,
+            window_distribution,
+            accepted_lens,
+        )
+
+
+def _check_single_chunk_spec_commit(
+    layers: tuple[SpecStateCommitLayer, ...], num_chunks: int
+) -> None:
+    """Fail closed on multi-chunk steps when a layer defers its commit."""
+    if layers and num_chunks > 1:
+        raise NotImplementedError(
+            "Speculative verify with deferred state commit supports "
+            f"single-chunk steps only (got {num_chunks} forward chunks); "
+            "lower max_num_batched_tokens or disable chunking."
+        )
+
+
+def _commit_spec_state_and_offsets(
+    runner: "TPUModelRunner",
+    spec_commit_metadata: dict[str, Any] | None,
+    mamba_indices: list[torch.Tensor] | None,
+    next_tokens: torch.Tensor | None,
+    num_reqs: int,
+) -> torch.Tensor | None:
+    """Commit deferred spec state (if any), then update the read offsets."""
+    if spec_commit_metadata is not None:
+        runner._commit_spec_state(spec_commit_metadata, next_tokens, num_reqs)
+        next_tokens = None
+    return runner._update_mamba_slot_read_offsets(mamba_indices, next_tokens, num_reqs)
 
 
 _tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -1242,6 +1309,8 @@ class TPUModelRunner(GPUModelRunner):
         self._greedy_head_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
+        self._spec_commit_layers_cache: tuple[SpecStateCommitLayer, ...] | None = None
+        self._spec_commit_fn: Callable[..., None] | None = None
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
@@ -4643,6 +4712,7 @@ class TPUModelRunner(GPUModelRunner):
         spec_decode_metadata_list = []
         mamba_state_indices_list: list[list[torch.Tensor] | None] = []
         mamba_boundary_plans: list[spec_boundary_state.SpecBoundaryPlan | None] = []
+        spec_commit_metadata_list: list[dict[str, Any] | None] = []
         draft_chunks: list[DraftChunkInputs] = []
         prompt_logprobs_chunks: list[
             tuple[prompt_logprobs.PromptLogprobsChunk, torch.Tensor]
@@ -4655,6 +4725,8 @@ class TPUModelRunner(GPUModelRunner):
         distributed_sampling_modes: list[
             distributed_sampling_ops.DistributedSamplingMode | None
         ] = []
+        spec_commit_layers = self._spec_commit_layers()
+        _check_single_chunk_spec_commit(spec_commit_layers, target_num_chunks)
 
         # NOTE: setup current batch's metadata for kv connector.
         # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
@@ -4947,6 +5019,9 @@ class TPUModelRunner(GPUModelRunner):
             distributed_sampling_modes.append(chunk_dist_mode)
             num_reqs_list.append(num_reqs)
             spec_decode_metadata_list.append(spec_decode_metadata)
+            spec_commit_metadata_list.append(
+                attn_metadata if spec_commit_layers else None
+            )
             ctx = self._attn_metadata_builder_ctx
             if self.mamba_slot_read_offsets is None:
                 # No mamba layers, or no spec decoding: nothing to roll back.
@@ -5016,6 +5091,7 @@ class TPUModelRunner(GPUModelRunner):
             distributed_sampling_modes=distributed_sampling_modes,
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
+            spec_commit_metadata_list=spec_commit_metadata_list,
         )
 
         if self.is_pooling_model:
@@ -5340,6 +5416,68 @@ class TPUModelRunner(GPUModelRunner):
             all_offsets = offsets.repeat(len(indices_per_group))
             self.mamba_slot_read_offsets.index_put_((all_indices,), all_offsets)
         return offsets
+
+    def _spec_commit_layers(self) -> tuple[SpecStateCommitLayer, ...]:
+        """Layers that defer their speculative state commit (cached)."""
+        layers = self._spec_commit_layers_cache
+        if layers is None:
+            context = self.vllm_config.compilation_config.static_forward_context
+            layers = tuple(
+                module
+                for _, module in sorted(context.items())
+                if isinstance(module, SpecStateCommitLayer)
+                and module.defers_spec_state_commit
+            )
+            self._spec_commit_layers_cache = layers
+            if layers:
+                self._spec_commit_fn = _tpu_compile(
+                    functools.partial(_spec_state_commit_impl, layers)
+                )
+        return layers
+
+    @torch.no_grad()
+    def _commit_spec_state(
+        self,
+        attn_metadata: dict[str, Any],
+        next_tokens: torch.Tensor | None,
+        num_reqs: int,
+    ) -> None:
+        """Commit this chunk's accepted prefixes of the deferred-commit layers."""
+        layers = self._spec_commit_layers()
+        if not layers:
+            return
+        first = attn_metadata[layers[0].prefix]
+        width = int(first.mamba_state_indices.shape[0])
+        window = layers[0].num_spec_tokens + 1
+        if next_tokens is None:
+            accepted = torch.full(
+                (width,), window, dtype=torch.int32, device=self.device
+            )
+        else:
+            rows = min(width, int(next_tokens.shape[0]))
+            accepted = (next_tokens[:rows] != INVALID_TOKEN_ID).sum(
+                dim=1, dtype=torch.int32
+            )
+            if rows < width:
+                accepted = torch.nn.functional.pad(accepted, (0, width - rows))
+        row_idx = torch.arange(width, dtype=torch.int32, device=self.device)
+        num_reqs_t = torch.tensor(num_reqs, dtype=torch.int32, device=self.device)
+        accepted = torch.where(row_idx < num_reqs_t, accepted, 0)
+        window_distribution = first.mamba_request_distribution
+        if window_distribution is None:
+            window_distribution = first.request_distribution
+        state_indices = [
+            attn_metadata[layer.prefix].mamba_state_indices for layer in layers
+        ]
+        assert self._spec_commit_fn is not None
+        with self._stage_timing.stage("spec_state_commit"):
+            self._spec_commit_fn(
+                first.query_start_loc,
+                first.seq_lens,
+                window_distribution,
+                state_indices,
+                accepted,
+            )
 
     def _mamba_state_index_groups(self) -> list[torch.Tensor] | None:
         """This chunk's mamba state slot/block ids, one tensor per group.
@@ -5914,6 +6052,9 @@ class TPUModelRunner(GPUModelRunner):
             state.logits_list
         )
         boundary_plans = state.mamba_boundary_plans or [None] * len(state.logits_list)
+        spec_commit_md_list = state.spec_commit_metadata_list or [None] * len(
+            state.logits_list
+        )
         # Per-chunk device rejection outputs, kept for the async-spec
         # producer below.
         next_tokens_per_chunk: list[torch.Tensor] = []
@@ -5959,12 +6100,20 @@ class TPUModelRunner(GPUModelRunner):
             )
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
-            for logits, num_reqs, md, mamba_indices, boundary_plan in zip(
+            for (
+                logits,
+                num_reqs,
+                md,
+                mamba_indices,
+                boundary_plan,
+                spec_commit_md,
+            ) in zip(
                 state.logits_list,
                 state.num_reqs_list,
                 state.spec_decode_metadata_list,
                 mamba_idx_list,
                 boundary_plans,
+                spec_commit_md_list,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
@@ -5992,8 +6141,8 @@ class TPUModelRunner(GPUModelRunner):
                     combined_selected_tokens.append(next_tokens)
                     combined_selected_tokens_real_lens.append(num_reqs)
                     next_tokens_per_chunk.append(next_tokens)
-                    read_offsets = self._update_mamba_slot_read_offsets(
-                        mamba_indices, next_tokens, num_reqs
+                    read_offsets = _commit_spec_state_and_offsets(
+                        self, spec_commit_md, mamba_indices, next_tokens, num_reqs
                     )
                     spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
                     if needs_logprobs:
@@ -6056,21 +6205,29 @@ class TPUModelRunner(GPUModelRunner):
                                 row_starts=np.arange(num_reqs),
                             )
                         )
-                    # Non-verify chunk in a spec step: reset the read offsets
-                    # (the latest state checkpoint is at the group base).
-                    self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
+                    # Non-verify chunk in a spec step: commit deferred state
+                    # in full and reset the read offsets.
+                    _commit_spec_state_and_offsets(
+                        self, spec_commit_md, mamba_indices, None, num_reqs
+                    )
                 self._update_num_xla_graphs("spec_step")
                 cur_start_idx = cur_end_idx
         else:
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
-            for logits, num_reqs, mamba_indices, dist_mode in zip(
-                state.logits_list, state.num_reqs_list, mamba_idx_list, dist_modes
+            for logits, num_reqs, mamba_indices, dist_mode, spec_commit_md in zip(
+                state.logits_list,
+                state.num_reqs_list,
+                mamba_idx_list,
+                dist_modes,
+                spec_commit_md_list,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
-                # Non-spec step (prefill / plain decode): reset the mamba
-                # read offsets so the next step resumes from the group base.
-                self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
+                # Non-spec step (prefill / plain decode): commit deferred state
+                # in full and reset the mamba read offsets.
+                _commit_spec_state_and_offsets(
+                    self, spec_commit_md, mamba_indices, None, num_reqs
+                )
                 tb_chunk = (
                     None
                     if tb_step is None

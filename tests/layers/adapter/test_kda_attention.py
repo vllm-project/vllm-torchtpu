@@ -427,3 +427,15 @@ def test_forward_returns_value_wide_zeros_without_state() -> None:
         torch.ones(2, HEADS * HEAD_V),
     )
     torch.testing.assert_close(output, torch.zeros(2, HEADS * HEAD_V))
+
+
+def test_kda_layer_conforms_to_the_spec_state_commit_protocol() -> None:
+    from vllm_torchtpu.runner.tpu_runner import SpecStateCommitLayer
+
+    layer = KdaAttention.__new__(KdaAttention)
+    nn.Module.__init__(layer)
+    layer.prefix = "model.layers.0.self_attn"
+    layer.num_spec_tokens = 7
+    layer.defers_spec_state_commit = True
+
+    assert isinstance(layer, SpecStateCommitLayer)

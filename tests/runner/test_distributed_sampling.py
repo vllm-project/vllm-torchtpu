@@ -993,13 +993,17 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _is_async_drafter=False,
         _greedy_head_owner=None,
         _distributed_sampling_owner=owner,
+        _spec_commit_layers_cache=None,
+        _spec_commit_fn=None,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(
             active=lambda _ib: False, begin_step=lambda _ib: False
         ),
-        vllm_config=SimpleNamespace(),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={})
+        ),
         maybe_setup_kv_connector=lambda *_a, **_kw: None,
         input_batch=ib,
         requests=reqs,
@@ -1076,6 +1080,8 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "get_finished_kv_transfers",
         "_build_kv_connector_output",
         "_sample_tokens_pp_intermediate_stage",
+        "_spec_commit_layers",
+        "_commit_spec_state",
         "sample_tokens",
         "execute_model",
     ):
