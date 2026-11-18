@@ -4644,6 +4644,40 @@ class KimiDeltaAttentionWeights:
         )
 
 
+def _sublane_broadcasts(vectors):
+    """``vector[:, None]`` broadcast to [n, n] for each finite FP32 [n] vector, on the MXU.
+
+    The XLU's lane broadcasts (one per output vreg) otherwise bound the KDA verify recurrence.
+    Each vector splits by truncation into three BF16 parts (8 + 8 + 8 significand bits) of one
+    sign and disjoint bits, so every partial sum is exact in any accumulation order. The parts
+    are transposed n // 3 vectors at a time, and a BF16 matmul with FP32 accumulation selects
+    and sums one vector's parts into every lane of its output rows. Bit for bit except that a
+    negative zero comes back positive and an element below about 2**-103 in magnitude loses
+    the bits of its subnormal parts; an Inf or NaN reaches every broadcast of its group.
+    """
+    def truncated(x):  # x's top eight significand bits, exact in BF16
+        bits = jax.lax.bitcast_convert_type(x, jnp.int32) & jnp.int32(-65536)
+        return jax.lax.bitcast_convert_type(bits, jnp.float32)
+
+    width = vectors[0].shape[-1]
+    rows = jax.lax.broadcasted_iota(jnp.int32, (width, width), 0)
+    broadcasts = []
+    for first in range(0, len(vectors), width // 3):
+        group = vectors[first : first + width // 3]
+        parts = []
+        for vector in group:
+            high = truncated(vector)
+            middle = truncated(vector - high)
+            parts += [high, middle, vector - high - middle]
+        parts += [jnp.zeros_like(parts[0])] * (width - len(parts))
+        transposed = jnp.stack(parts).T.astype(jnp.bfloat16)
+        for index in range(len(group)):
+            selector = ((rows >= 3 * index) & (rows < 3 * index + 3)).astype(jnp.bfloat16)
+            broadcasts.append(jax.lax.dot_general(
+                transposed, selector, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))
+    return broadcasts
+
+
 def _kda_row_chunk(batch_size: int, attention_dp: int = 1) -> int:
     """Rows per KDA recurrence chunk above B8 (smaller batches run whole).
     TP32 B128 and above use four: eight-row chunks exceed the compiler's VMEM
@@ -5056,6 +5090,7 @@ def kda(
                 )
                 state = state.astype(jnp.float32)
                 rows = []
+                prepared = []
                 for offset in range(sequence_rows):
                     row = first + offset
                     filtered = jax.nn.silu(
@@ -5077,13 +5112,26 @@ def kda(
                     key *= jax.lax.rsqrt(
                         jnp.sum(key * key, axis=-1, keepdims=True) + 1e-6
                     )
-                    state = state * jnp.exp(row_decays[row])[..., None]
-                    predicted_value = jnp.sum(key[..., None] * state, axis=1)
+                    prepared.append((key, query, value))
+                # Each row's key and query down the state's key axis, from the MXU. The decay
+                # stays a lane broadcast: CPU interpret then still matches the plain recurrence.
+                broadcasts = _sublane_broadcasts([
+                    vector[head] for row_vectors in prepared for vector in row_vectors[:2] for head in range(head_count)
+                ])
+                for offset, (*_, value) in enumerate(prepared):
+                    row = first + offset
+                    key_columns, query_columns = (
+                        jnp.stack(broadcasts[(2 * offset + kind) * head_count : (2 * offset + kind + 1) * head_count])
+                        for kind in range(2)
+                    )
+                    decay_columns = jnp.exp(row_decays[row])[..., None]
+                    state = state * decay_columns
+                    predicted_value = jnp.sum(key_columns * state, axis=1)
                     state_update = jax.nn.sigmoid(row_rates[row]) * (
                         value - predicted_value
                     )
-                    state = state + key[..., None] * state_update[:, None, :]
-                    rows.append(jnp.sum(query[..., None] * state, axis=1)[None])
+                    state = state + key_columns * state_update[:, None, :]
+                    rows.append(jnp.sum(query_columns * state, axis=1)[None])
                     # Match separate decode steps: the current output uses
                     # FP32 updated state, but the next token sees stored state.
                     saved_state = state.astype(recurrent_state_ref.dtype)
@@ -7263,6 +7311,57 @@ def _residual_mixture_row(
     return mixed.astype(jnp.bfloat16)
 
 
+# Rows of one pass of _relaxed_residual_mixture_rows (one FP32 tile).
+RESIDUAL_MIXTURE_ROWS = 8
+
+
+def _relaxed_residual_mixture_rows(
+    block_rows,
+    prefix_rows,
+    folded,
+    active_block_count,
+    sums,
+    *,
+    epsilon,
+):
+    """The relaxed-order mixture of up to RESIDUAL_MIXTURE_ROWS rows, each row
+    computed with the FP32 operations of ``_residual_mixture_row``.
+
+    Per row only the [8, hidden] block terms run (their weighted sum lands in
+    ``sums``); the prefix rows' score and weighted add run once over all rows'
+    tiles rather than per row on one sublane of each vreg. ``block_rows(i)``
+    is row i's snapshots, ``prefix_rows`` a [rows, hidden] ref.
+    """
+    def normalized_scores(values):
+        scores = jnp.sum(values * folded[...], axis=1, keepdims=True)
+        return scores * jax.lax.rsqrt(
+            jnp.mean(values * values, axis=1, keepdims=True) + epsilon
+        )
+
+    rows = prefix_rows.shape[0]
+    prefix_scores = normalized_scores(prefix_rows[...].astype(jnp.float32))
+    residual_indices = jax.lax.broadcasted_iota(jnp.int32, (9, 1), 0)
+    active = (residual_indices < active_block_count) | (residual_indices == 8)
+    prefix_weights = []
+    for row in range(rows):
+        block_values = block_rows(row).astype(jnp.float32)
+        scores = jnp.concatenate(
+            (normalized_scores(block_values), prefix_scores[row : row + 1]),
+            axis=0,
+        )
+        probabilities = jax.nn.softmax(
+            jnp.where(active, scores, -jnp.inf), axis=0
+        )
+        sums[pl.ds(row, 1)] = jnp.sum(
+            block_values * probabilities[:8], axis=0, keepdims=True
+        )
+        prefix_weights.append(probabilities[8:9])
+    mixed = sums[:rows] + prefix_rows[...].astype(jnp.float32) * jnp.concatenate(
+        prefix_weights, axis=0
+    )
+    return mixed.astype(jnp.bfloat16)
+
+
 def _residual_mixture_by_row(
     blocks,
     prefix,
@@ -8756,6 +8855,23 @@ def stack(
             return jnp.where(jax.lax.axis_index("tp") % 2 == 0,
                              value[:8], value[8:16])
 
+        def store_relaxed_mixed_rows(folded, active_blocks, destination, first, count):
+            """Rows first..first + count of the relaxed mixture into the same
+            rows of ``destination`` (``_relaxed_residual_mixture_rows``)."""
+            def run(sums):
+                for start in range(first, first + count, RESIDUAL_MIXTURE_ROWS):
+                    size = min(RESIDUAL_MIXTURE_ROWS, first + count - start)
+                    destination[pl.ds(start, size)] = _relaxed_residual_mixture_rows(
+                        lambda row, start=start: block_rows(start + row),
+                        prefix_vmem.at[pl.ds(start, size)],
+                        folded,
+                        active_blocks,
+                        sums,
+                        epsilon=eps,
+                    )
+
+            pl.run_scoped(run, tpu.VMEM((RESIDUAL_MIXTURE_ROWS, hidden_size), jnp.float32))
+
         def mix_dp_rows(folded, active_blocks, *, layer_index,
                         attention_output=False, start_block=False, after_row=None):
             rows = slice(0, dp_held_rows)
@@ -8776,6 +8892,7 @@ def stack(
                     relaxed_reduction_order=residual_reduction_order == "relaxed",
                 )
 
+            mix_relaxed_rows = residual_reduction_order == "relaxed"
             if sp8_residual:
                 # RMS keeps a native 16-row geometry; initialize unused rows
                 # rather than reading undefined scratch on the first layer.
@@ -8783,6 +8900,9 @@ def stack(
                 for lane in range(2):
                     @pl.when(jax.lax.axis_index("tp") % 2 == lane)
                     def mix_half(lane=lane):
+                        if mix_relaxed_rows:
+                            store_relaxed_mixed_rows(folded, active_blocks, sp8_rows_vmem, lane * 8, 8)
+                            return
                         for local_row in range(8):
                             @pl.when(communication_workspace.reduction_phase[0] >= 0)
                             def store_row(local_row=local_row):
@@ -8791,8 +8911,13 @@ def stack(
                                 # avoiding an unsupported nested half-row view.
                                 sp8_rows_vmem[pl.ds(row, 1)] = mix_row(row)
             else:
-                store_mixed_rows(mix_row, normalized_vmem if start_block and kda_shard_swap else dp_owned_vmem,
-                                 after_row=after_row)
+                destination = normalized_vmem if start_block and kda_shard_swap else dp_owned_vmem
+                # Rows sent as they are ready (B32x4) keep one region per row,
+                # which measured faster there than two-row passes.
+                if mix_relaxed_rows and after_row is None:
+                    store_relaxed_mixed_rows(folded, active_blocks, destination, 0, dp_held_rows)
+                else:
+                    store_mixed_rows(mix_row, destination, after_row=after_row)
             if start_block:
                 @pl.when(layer_index % 12 == 0)
                 def snapshot():

@@ -164,6 +164,34 @@ def test_verifier_state_matches_sequential_decode(dtype, width):
         np.testing.assert_array_equal(batched[2][offset::width], attended)
 
 
+def test_sublane_broadcasts_are_bit_exact():
+    """The verify recurrence's MXU broadcasts equal ``vector[:, None]`` bit for bit,
+    over a wide exponent range and more vectors than one transpose carries."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as kernel
+
+    count = 50
+    rng = np.random.default_rng(29)
+    vectors = rng.normal(size=(count, 128)) * np.exp(rng.normal(size=(count, 1)) * 8)
+    vectors = vectors.astype(np.float32)
+    vectors[0, :4] = [1.0, -1.0, 3.0e38, 1.0e-30]
+
+    def body(vectors_ref, output_ref):
+        for index, broadcast in enumerate(
+            kernel._sublane_broadcasts([vectors_ref[i] for i in range(count)])
+        ):
+            output_ref[index] = broadcast
+
+    broadcasts = pl.pallas_call(
+        body,
+        out_shape=jax.ShapeDtypeStruct((count, 128, 128), jnp.float32),
+        interpret=True,
+    )(jnp.asarray(vectors))
+    expected = np.broadcast_to(vectors[:, :, None], (count, 128, 128))
+    np.testing.assert_array_equal(
+        np.asarray(broadcasts).view(np.int32), expected.view(np.int32)
+    )
+
+
 def test_prefill_rejects_bf16_instead_of_ignoring_the_flag():
     config = MegakernelEngineConfig(
         role="prefill",
