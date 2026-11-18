@@ -42,6 +42,8 @@ MAX_STEP_TOKENS = 8192  # the prefill's largest window
 # The prefill as pipeline stages: one host's 8 cores per stage (kimi_k3.stage).
 STAGES = 4
 STAGE_CORES = 8
+# Sequences a stage window packs, at most: the requests one step holds.
+STAGE_SLOTS = 8
 # Sampling parameters the ops implement (beyond greedy): temperature, top-p,
 # top-k and a per-request seed, on both roles.
 SAMPLING = frozenset({"temperature", "top_p", "top_k", "seed"})
@@ -344,7 +346,15 @@ def capabilities(config: MegakernelEngineConfig) -> Capabilities:
         prefill_chunk_alignment=cache_layout(config.kv_cache_dtype).tokens_per_block
         if config.pipeline_parallel_size > 1
         else None,
+        max_step_seqs=stage_slots(config)
+        if config.pipeline_parallel_size > 1
+        else None,
     )
+
+
+def stage_slots(config: MegakernelEngineConfig) -> int:
+    """The sequences a prefill stage's windows pack."""
+    return min(config.max_num_seqs, STAGE_SLOTS)
 
 
 def build(

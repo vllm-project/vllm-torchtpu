@@ -29,6 +29,10 @@ attention kernel can schedule, which bounds a chunk deep in a very long
 prompt so the kernel never overruns its SMEM. The cost model
 arrives after the engine core has built its executor and scheduler; until
 then chunks are cut by token count alone.
+
+A step holds at most ``Capabilities.max_step_seqs`` requests when that is
+below ``--max-num-seqs``, so the requests running beyond it fill steps while
+earlier last chunks cross the stages.
 """
 
 import dataclasses
@@ -60,7 +64,20 @@ def _prefill_end(request: Any) -> int:
     return max(request.num_prompt_tokens, request.num_tokens - 1)
 
 
+def step_member_cap(vllm_config: Any) -> int | None:
+    """``Capabilities.max_step_seqs`` when below ``--max-num-seqs``, else None."""
+    from vllm_torchtpu.megakernel import backend
+
+    capabilities = backend.capabilities(vllm_config)
+    cap = None if capabilities is None else capabilities.max_step_seqs
+    if cap is None or cap >= vllm_config.scheduler_config.max_num_seqs:
+        return None
+    return cap
+
+
 class TpuPipelineChunkScheduler(Scheduler):
+    _member_cap: int | None = None
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._cost: StepCostModel | None = None
@@ -77,7 +94,32 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._seeded: set[str] = set()
         self._clips = 0
         self._waits = 0
+        self._member_cap = step_member_cap(self.vllm_config)
+        self._step_members: set[str] = set()
         logger.info("Pipeline chunk scheduler: waiting for the step cost model")
+
+    @property
+    def max_num_active_reqs(self) -> int:
+        """vLLM's admission bound: 0 once the step holds its cap."""
+        if self._member_cap is not None and len(self._step_members) >= self._member_cap:
+            return 0
+        return self._max_num_active_reqs
+
+    @max_num_active_reqs.setter
+    def max_num_active_reqs(self, value: int) -> None:
+        self._max_num_active_reqs = value
+
+    def _step_full(self, request: Any) -> bool:
+        return (
+            self._member_cap is not None
+            and request.request_id not in self._step_members
+            and len(self._step_members) >= self._member_cap
+        )
+
+    def _join(self, request: Any, tokens: int) -> int:
+        if tokens > 0 and self._member_cap is not None:
+            self._step_members.add(request.request_id)
+        return tokens
 
     def install_cost_model(self, model: StepCostModel) -> None:
         self._cost = model
@@ -109,6 +151,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._step_schedule = 0
         self._step_rows = 0
         self._seeded = set()
+        self._step_members = set()
         self._step_limit = self._pending_step_limit()
         # Every running request past its prefill with a token left to
         # compute takes it this step; count them before the loop sizes any
@@ -184,6 +227,8 @@ class TpuPipelineChunkScheduler(Scheduler):
         num_new_local_computed_tokens: int = 0,
         num_external_computed_tokens: int = 0,
     ) -> int:
+        if num_new_tokens > 0 and self._step_full(request):
+            return 0
         start = (
             request.num_computed_tokens
             + num_new_local_computed_tokens
@@ -198,7 +243,7 @@ class TpuPipelineChunkScheduler(Scheduler):
                     num_new_tokens = room
                 self._account(num_new_tokens, start)
                 self._add_rows(num_new_tokens)
-            return num_new_tokens
+            return self._join(request, num_new_tokens)
         if self._cost is not None and num_new_tokens > 0:
             cap = self._cost.chunk(
                 start,
@@ -245,7 +290,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._step_prefill_tokens += num_new_tokens
         if self._cost is not None:
             self._step_schedule += self._cost.pairs(num_new_tokens, start)
-        return num_new_tokens
+        return self._join(request, num_new_tokens)
 
 
 def profile_and_install_cost_model(scheduler: Any, executor: Any) -> None:

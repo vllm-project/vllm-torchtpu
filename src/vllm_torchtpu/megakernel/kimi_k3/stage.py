@@ -77,7 +77,6 @@ from vllm_torchtpu.megakernel.kimi_k3.pools import (
 )
 from vllm_torchtpu.megakernel.kimi_k3.prefill import (
     COPY_PAIRS,
-    SLOTS,
     Piece,
     _copy_order,
     _device_i32,
@@ -85,7 +84,7 @@ from vllm_torchtpu.megakernel.kimi_k3.prefill import (
     group_descriptor,
     pack_windows,
 )
-from vllm_torchtpu.megakernel.kimi_k3.program import VOCAB, kernel_modules
+from vllm_torchtpu.megakernel.kimi_k3.program import VOCAB, kernel_modules, stage_slots
 from vllm_torchtpu.megakernel.program import (
     KVGroup,
     RequestInput,
@@ -704,7 +703,12 @@ class KimiPrefillStage:
         self.stage, self.mesh, self.core = stage, mesh, core
         self.page_tokens = config.block_size  # one core's chunk
         self.decode_page = self.page_tokens // STAGE_SPLIT
-        self.slots = min(config.max_num_seqs, SLOTS)
+        self.slots = stage_slots(config)
+        if config.max_num_seqs > self.slots and not config.step_rows_bounded:
+            raise NotImplementedError(
+                f"K3 prefill stage: --max-num-seqs above {self.slots} needs the "
+                "pipeline chunk scheduler"
+            )
         needed = config.max_num_batched_tokens
         if not config.step_rows_bounded:
             needed += self.slots * (self.decode_page - 1)
@@ -1133,10 +1137,9 @@ class KimiPrefillStage:
         for req in step_input.finished:
             self._requests.pop(req, None)
         rows = step_input.requests
-        if len(rows) > self.config.max_num_seqs:
+        if len(rows) > self.slots:
             raise RuntimeError(
-                f"K3 prefill stage: {len(rows)} rows exceed max_num_seqs "
-                f"{self.config.max_num_seqs}"
+                f"K3 prefill stage: {len(rows)} rows exceed {self.slots} slots"
             )
         plan = self._plan(rows)
         assert plan, "a step without tokens"
@@ -1718,8 +1721,8 @@ class KimiPrefillStage:
         """The first token of each row that finished its prompt (``[rows,
         1]``, -1 elsewhere), chosen from the window's logits on the stage's
         cores with the decoder's in-op sampling (one compiled op over
-        ``max_num_seqs`` rows)."""
-        count = self.config.max_num_seqs
+        ``slots`` rows)."""
+        count = self.slots
         zero = torch.zeros((1, VOCAB), dtype=torch.float32).to("tpu")
         slot = {piece.row: s for s, (piece, _) in enumerate(members)}
         done = {

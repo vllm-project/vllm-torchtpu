@@ -489,3 +489,17 @@ def test_the_step_estimate_prices_the_step_the_cost_model_sees():
     step.total_num_scheduled_tokens = 20000
     assert scheduler.step_estimate_ms(step) == cost.step_ms(16384, pairs, squares)
     assert _scheduler().step_estimate_ms(step) is None
+
+
+def test_a_step_holds_at_most_its_cap_while_more_requests_run():
+    scheduler = _scheduler()
+    scheduler._member_cap = 8
+    scheduler._step_members = set()
+    scheduler.max_num_active_reqs = 16
+    requests = [_request(0, 4096, f"r{i}") for i in range(9)]
+    for request in requests[:8]:
+        assert scheduler.max_num_active_reqs == 16
+        assert scheduler._mamba_block_aligned_split(request, 256) == 256
+    assert scheduler.max_num_active_reqs == 0
+    assert scheduler._mamba_block_aligned_split(requests[8], 256) == 0
+    assert scheduler._mamba_block_aligned_split(requests[0], 256) == 256
