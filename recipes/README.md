@@ -7,7 +7,7 @@ These recipes serve Kimi-K3.1-Pro on TPU7x 2x2x4 slices (4 hosts, 16 chips, 32 d
 | [Aggregate](kimi_k31_pro_tpu7x_agg.md) | One slice; one engine runs the prefill and the decode | c1, c4, c8 |
 | [DCP32 prefill, DCP32 decode](kimi_k31_pro_tpu7x_1p1d_dcp32_prefill_dcp32_decode.md) | 1P1D: one slice per role | c1, c8, c16, c32 |
 | [DCP32 prefill, attention DP2 decode](kimi_k31_pro_tpu7x_1p1d_dcp32_prefill_dp2_decode.md) | 1P1D | c48 |
-| [PP4 × PCP8 prefill, attention DP2 decode](kimi_k31_pro_tpu7x_1p1d_pp4_prefill_dp2_decode.md) | 1P1D | c48, c72 |
+| [PP4 × PCP8 prefill, attention DP2 decode](kimi_k31_pro_tpu7x_1p1d_pp4_prefill_dp2_decode.md) | 1P1D | c48, c72, c150, c200 |
 
 DSpark here uses synthetic acceptance (`rejection_sample_method: synthetic`): the decoder accepts drafts at a fixed mean length per draft width (3.69 with 7 drafts, 2.88 with 3 drafts) instead of verifying them against the target, so throughput does not depend on the prompts. Remove those fields to verify drafts for real.
 
