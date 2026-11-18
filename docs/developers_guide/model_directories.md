@@ -173,6 +173,19 @@ on until a directory in `MODEL_DIRECTORIES` asks for it. The pull request that
 adds that directory's `shared_features` also runs the directory's TPU tests
 with its fields on.
 
+To turn on a shared `--additional-config` setting by default for the model,
+use `setdefault` in the hook, so an explicit user value still wins. For
+example, worker CPU pinning (`vllm_torchtpu/worker/cpu_pinning.py`):
+
+```python
+class _MyModelConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config) -> None:
+        from vllm_torchtpu.worker import cpu_pinning
+
+        vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
+```
+
 ## Order and overrides
 
 Model directories run after `register_models()`, in `MODEL_DIRECTORIES` order. A
