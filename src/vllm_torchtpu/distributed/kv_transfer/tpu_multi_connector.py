@@ -97,7 +97,7 @@ class TPUMultiConnector(MultiConnector):
 
     def poll_and_complete_transfers(self, scheduler) -> tuple[int, int, int, bool]:
         """Sums every child's schedule-start completion poll (called by the
-        prefix-aware schedulers, #3080 and #3090)."""
+        pipeline chunk scheduler's prefix-aware admission, #3090)."""
         total_ns = 0
         total_early = 0
         total_waited = 0
