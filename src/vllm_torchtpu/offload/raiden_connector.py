@@ -810,12 +810,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> int:
         """Host-tier tokens past ``num_local_tokens`` that a lookup would load.
 
-        ``PrefixAwareScheduler._external_warmth`` asks this for the waiting
-        sort, the warmest-first promotion and the pipeline scheduler's
-        pending-work estimate (#3080, #3090). Without an answer, a request
-        whose prefix is in the host tier but no longer in HBM is ranked as a
-        cold prompt and waits behind cheaper work while its host-tier entries
-        age towards eviction.
+        ``PrefixAwareScheduler._external_warmth`` (#3082) asks this; the
+        pipeline chunk scheduler (#3090) calls that for its waiting sort, its
+        warmest-first promotion and its pending-work estimate. Without an
+        answer, a request whose prefix is in the host tier but no longer in HBM
+        is ranked as a cold prompt and waits behind cheaper work while its
+        host-tier entries age towards eviction.
 
         The probe changes nothing: lookups take no pin and refresh no recency,
         no lookup event is emitted, and the lookup state the probe moves is
