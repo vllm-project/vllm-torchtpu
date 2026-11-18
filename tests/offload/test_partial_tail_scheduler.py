@@ -45,7 +45,9 @@ from vllm_torchtpu.offload.raiden_store import (
 )
 
 
-def make_scheduler(dcp=4, recurrent_block_size=4, eagle=False, prompt_tokens=30):
+def make_scheduler(
+    dcp=4, recurrent_block_size=4, eagle=False, prompt_tokens=30, attention_groups=1
+):
     groups = [
         KVCacheGroupSpec(
             ["attention"],
@@ -67,6 +69,7 @@ def make_scheduler(dcp=4, recurrent_block_size=4, eagle=False, prompt_tokens=30)
             for i in range(2)
         ),
     ]
+    groups += groups[:1] * (attention_groups - 1)
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             world_size=dcp, decode_context_parallel_size=dcp
@@ -84,6 +87,7 @@ def make_scheduler(dcp=4, recurrent_block_size=4, eagle=False, prompt_tokens=30)
         keys_to_store=list(keys), store_spec=RaidenLoadStoreSpec(keys), evicted_keys=[]
     )
     tokens_per_block = (4 * dcp, recurrent_block_size, recurrent_block_size)
+    tokens_per_block += (4 * dcp,) * (attention_groups - 1)
     spec = SimpleNamespace(
         config=SimpleNamespace(
             groups=[
@@ -350,3 +354,22 @@ def test_tail_does_not_wait_for_an_earlier_recurrent_state_it_will_not_load():
     )
     scheduler._chunks_being_loaded.add(keys(scheduler, request, 16)[1])
     assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
+
+
+@pytest.mark.parametrize("local_tokens", [0, 16, 32])
+def test_a_device_hit_refreshes_its_host_attention_chunks_head_last(local_tokens):
+    scheduler, request = make_scheduler(prompt_tokens=40, attention_groups=2)
+    state = scheduler._req_status[request.request_id]
+    state.num_locally_computed_tokens = local_tokens
+    scheduler.update_state_after_alloc(request, KVCacheBlocks(blocks=([],) * 4), 0)
+    if not local_tokens:
+        scheduler.manager.touch.assert_not_called()
+        return
+    scheduler.manager.touch.assert_called_once()
+    (keys, context), _ = scheduler.manager.touch.call_args
+    attention = (state.group_states[0], state.group_states[3])
+    n = local_tokens // 16
+    hit = [key for group in attention for key in group.offload_keys[:n]]
+    ends = [context.get_offload_key_position(key) for key in keys]
+    assert sorted(keys) == sorted(hit)
+    assert ends == [end for end in range(local_tokens, 0, -16) for _ in attention]

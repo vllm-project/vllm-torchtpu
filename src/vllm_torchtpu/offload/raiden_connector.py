@@ -353,6 +353,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         return None if pending and not complete_hit else complete_hit
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        self._touch_device_hit(request)
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         if not self._walk_partial_tails or not num_external_tokens:
             return
@@ -373,6 +374,24 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 group_state.next_stored_chunk_idx = (
                     cached_tokens // group.tokens_per_chunk
                 )
+
+    def _touch_device_hit(self, request) -> None:
+        """Refresh the host entries of the attention chunks a request hit on device.
+
+        A device hit never reads the store, so it never refreshes those entries: under
+        the store's LRU a live chain's head ages out first and strands every later
+        chunk, as a host hit needs a contiguous prefix. Touching them by descending
+        token position across groups makes the store age them out tail first.
+        """
+        state = self._req_status[request.request_id]
+        keys = []
+        for group, group_state in zip(self.config.kv_group_configs, state.group_states):
+            if not group.requires_cow_source:
+                hit_chunks = state.num_locally_computed_tokens // group.tokens_per_chunk
+                keys.extend(group_state.offload_keys[:hit_chunks])
+        if keys:
+            keys.sort(key=state.req_context.get_offload_key_position, reverse=True)
+            self.manager.touch(keys, state.req_context)
 
     def _build_partial_tail_store_jobs(self, scheduler_output):
         if not self._mixed_partial_tail:
