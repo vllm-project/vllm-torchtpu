@@ -2253,19 +2253,21 @@ MOE_FORMS = (
 ORDERED = ("expert_order_once", "expert_order_scalar", "expert_pieces")
 
 
-def _dp2_plain_forms(batches, sequence_rows=1):
+def _dp2_plain_forms(batches, sequence_rows=1, moe_forms=MOE_FORMS, **config):
     """The forms K3.1's decode stack takes at attention DP2 x DCP16 for each
     batch (rows; with ``sequence_rows`` > 1 a verify of that many rows a
     sequence), from a trace: the ``decode_megakernel.moe`` keywords of
-    ``MOE_FORMS`` that are set, then ``early_fields`` and ``live_rows`` where
+    ``moe_forms`` that are set, then ``early_fields`` and ``live_rows`` where
     ``mla_dcp_shards`` takes them and ``gather_relay`` where the pre-attention
     row gather relays (run in a fresh process: kernel modules read the kernel
-    config at import)."""
+    config at import; ``config``: more KernelConfig fields)."""
     import warnings
 
     from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 
-    kernel_config.install(kernel_config.KernelConfig(attention_dp=2, dcp_group=16))
+    kernel_config.install(
+        kernel_config.KernelConfig(attention_dp=2, dcp_group=16, **config)
+    )
     from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as stack
 
     warnings.filterwarnings("ignore", "The decoder's VMEM plan leaves less")
@@ -2282,7 +2284,7 @@ def _dp2_plain_forms(batches, sequence_rows=1):
         def record(*args, **kwargs):
             taken = forms.setdefault(batch, set())
             if name == "moe":
-                taken.update(form for form in MOE_FORMS if kwargs.get(form))
+                taken.update(form for form in moe_forms if kwargs.get(form))
             elif name == "mla_dcp_shards":
                 if kwargs.get("early_fields"):
                     taken.add("early_fields")
@@ -2452,6 +2454,56 @@ def test_k31_dp2_small_shapes_take_their_forms_by_batch(sequence_rows, forms):
     assert ast.literal_eval(done.stdout.strip().splitlines()[-1]) == {
         rows: tuple(sorted(names)) for rows, names in forms.items()
     }
+
+
+GROUP_FORMS = ("group_routed_output", "group_transport")
+
+
+@pytest.mark.parametrize(
+    "sequence_rows, forms",
+    [
+        (
+            1,
+            {
+                32: GROUP_FORMS,
+                48: ("group_transport",),
+                64: ("group_transport",),
+                96: ("group_transport",),
+                128: (),
+            },
+        ),
+        (4, {64: (), 96: GROUP_FORMS, 128: GROUP_FORMS}),
+    ],
+)
+def test_k31_dp2_moe_output_goes_to_the_dp_group_by_shape(sequence_rows, forms):
+    """Attention DP2's MoE output exchanges by DP group, keyed by shape: the routed
+    output and the output transport at plain B32, B24x4 and B32x4, the transport
+    alone at plain B48 (B64's forms), B64 and B96, neither at plain B128 or B16x4.
+    Traced over Kimi's expert loop (the routed expert stream reads the repacked
+    expert layout, which ``decode_step`` does not build), in a subprocess (the
+    kernel config is process-wide)."""
+    import ast
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[3]
+    path = [str(root / "src"), str(root), os.environ.get("PYTHONPATH", "")]
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join(path)}
+    code = (
+        "from tests.megakernel.kimi_k3.test_dsa import GROUP_FORMS, _dp2_plain_forms; "
+        f"print(repr(_dp2_plain_forms({tuple(forms)!r}, {sequence_rows}, GROUP_FORMS, "
+        "routed_expert_fp8_activations=False)))"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-3000:]
+    taken = ast.literal_eval(done.stdout.strip().splitlines()[-1])
+    assert {
+        rows: tuple(form for form in names if form in GROUP_FORMS)
+        for rows, names in taken.items()
+    } == forms
 
 
 def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):

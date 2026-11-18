@@ -395,6 +395,21 @@ class KernelConfig:
     # The pairs are summed and rounded to BF16 an extra time (the flat path rounds each core's whole partial once). Needs the new
     # routed expert stream, overlapped shared reduction and a batch above 32 that fills all eight lanes (B128: 16 tokens a lane).
     routed_tail_forward: bool = True
+    # Attention DP2 at these shapes (requests, rows per sequence; plain B48 counts
+    # as 64 requests), where routed_tail_forward does not apply: the routed
+    # output's reduction sends each lane's host sum only to the hosts of the DP
+    # group whose rows it holds, and its host all-gather sends only the host's own
+    # group's rows. The same values.
+    moe_group_output_shapes: tuple[tuple[int, int], ...] = ((32, 1), (24, 4), (32, 4))
+    # Attention DP2 at these shapes: the MoE output transport sends each row owner
+    # only its DP group's rows. The same values.
+    moe_group_transport_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1),
+        (64, 1),
+        (96, 1),
+        (24, 4),
+        (32, 4),
+    )
     # Weight loading.
     read_streams: int = 4
     load_inflight_gb: float = 16.0
