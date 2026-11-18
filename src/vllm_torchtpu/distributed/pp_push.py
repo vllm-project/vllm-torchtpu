@@ -348,9 +348,11 @@ def _raise_steps_in_flight(extra: int) -> None:
 
     The engine core reads the property when it is built, so this runs from
     the same places as the executor patch, before it. Pipelines of one
-    stage, and engines with async scheduling, which size the queue for
-    their own overlap, keep vLLM's count. Installed once per process: the
-    first call's ``extra`` stands for every engine the process builds.
+    stage keep vLLM's count. Async scheduling counts the extra steps too:
+    vLLM keeps only ``stages`` steps in flight for a pipeline on the V1
+    model runner, which leaves stage 0 idle while the engine prepares its
+    next step. Installed once per process: the first call's ``extra``
+    stands for every engine the process builds.
     """
     from vllm.config import VllmConfig
 
@@ -361,10 +363,7 @@ def _raise_steps_in_flight(extra: int) -> None:
 
     def max_concurrent_batches(self: Any) -> int:
         steps = original_fget(self)
-        if (
-            self.parallel_config.pipeline_parallel_size > 1
-            and not self.scheduler_config.async_scheduling
-        ):
+        if self.parallel_config.pipeline_parallel_size > 1:
             return steps + extra
         return steps
 
