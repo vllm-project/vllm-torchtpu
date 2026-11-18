@@ -4,7 +4,7 @@ This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instan
 
 | Server | AgentX concurrency | Decode | Failed host-store load | Decode-host store nodes |
 |---|---|---|---|---|
-| c48 | 48 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32, none above 32 | fails the request (default) | 448 GiB per host |
+| c48 | 48 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32, none above 32 | computed again on the prefill | 448 GiB per host |
 | c72 | 72 | no drafts | computed again on the prefill | 512 GiB per host |
 | c150 | 150 | no drafts | computed again on the prefill | 512 GiB per host |
 | c200 | 200 | no drafts | computed again on the prefill | 512 GiB per host |
@@ -41,7 +41,7 @@ export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --tpu_hbm
 
 ## Prefill
 
-With the [global registry](README.md#1p1d-global-registry) up, on each prefill host, with the shared and prefill environments. The prefill's host KV store uses 2 TiB over the 32 ranks (64 GiB per rank, 512 GiB per host) and joins the pool group of the decode-host store nodes. A host-store load that fails is computed again on the prefill (`kv_load_failure_policy: recompute`) instead of failing the request. The prefill keeps 30 GiB of KV cache per rank in HBM, and sends its KV to a decode with DCP16 per attention DP group. `--long-prefill-token-threshold 4096` schedules at most 4096 new tokens of a long prompt per step, `--prefix-match-unit 512` matches cached prefixes in 512-token pages, and `--numa-bind --numa-bind-nodes 0 0 0 0 1 1 1 1` binds the 8 ranks of each prefill host to NUMA nodes 0 and 1, four ranks each:
+With the [global registry](README.md#1p1d-global-registry) up, on each prefill host, with the shared and prefill environments. The prefill's host KV store uses 2 TiB over the 32 ranks (64 GiB per rank, 512 GiB per host) and joins the pool group of the decode-host store nodes. A host-store load that fails is computed again on the prefill (`kv_load_failure_policy: recompute`) instead of failing the request: with vLLM's default (`fail`) the decode still receives the request, without its KV, and computes the whole prompt itself one token a step while every other request waits. The prefill keeps 30 GiB of KV cache per rank in HBM, and sends its KV to a decode with DCP16 per attention DP group. `--long-prefill-token-threshold 4096` schedules at most 4096 new tokens of a long prompt per step, `--prefix-match-unit 512` matches cached prefixes in 512-token pages, and `--numa-bind --numa-bind-nodes 0 0 0 0 1 1 1 1` binds the 8 ranks of each prefill host to NUMA nodes 0 and 1, four ranks each:
 
 ```bash
 LOADER_CFG=$(printf '{"presharded":"%s"}' "$PRESHARDED_DIR")
@@ -77,7 +77,7 @@ KV_TRANSFER_CFG='{"kv_connector":"TPURaidenConnector","kv_connector_module_path"
 
 The c48 server changes the c72 server's commands as follows:
 
-- The prefill loads the draft, so its last stage writes the draft's context latents: `LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s"}' "$PRESHARDED_DIR" "$DSPARK_DIR")`. Its KV transfer configuration has no `kv_load_failure_policy`.
+- The prefill loads the draft, so its last stage writes the draft's context latents: `LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s"}' "$PRESHARDED_DIR" "$DSPARK_DIR")`. Under the stages' default point-to-point hand-off its host-store loads can fail at a burst of long prompts; it keeps the c72 prefill's `kv_load_failure_policy: recompute`, which computes them again.
 - Each store node runs with `--dram_budget_bytes=481036337152` (448 GiB).
 - The decode runs DSpark with this loader and speculative configuration and adds `--speculative-config "$SPEC_CFG"` to its command:
 
