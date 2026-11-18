@@ -374,6 +374,29 @@ def test_import_free_check_fails_when_shared_features_is_not_callable(
     assert "shared_features is not callable" in res.stderr, res.stderr[-3000:]
 
 
+def test_import_free_check_passes_when_register_adds_a_model_adapter(
+    tmp_path,
+) -> None:
+    # The registration call that docs/developers_guide/model_adapters.md asks
+    # a model directory to make; the factory imports the adapter lazily.
+    (tmp_path / "_test_adapter").mkdir()
+    (tmp_path / "_test_adapter" / "__init__.py").write_text(
+        "def _adapter(runner):\n"
+        "    from ._test_adapter_impl import Adapter\n"
+        "    return Adapter(runner)\n"
+        "def register():\n"
+        "    from vllm_torchtpu.runner.model_adapters import (\n"
+        "        _FACTORIES,\n"
+        "        register_model_adapter,\n"
+        "    )\n"
+        "    register_model_adapter(['XForCausalLM'], _adapter)\n"
+        "    assert _FACTORIES['XForCausalLM'] is _adapter\n"
+    )
+
+    res = _check_import_free("_test_adapter", str(tmp_path))
+    assert res.returncode == 0, res.stderr[-3000:]
+
+
 def test_import_free_check_fails_without_register(tmp_path) -> None:
     (tmp_path / "_test_bare").mkdir()
     (tmp_path / "_test_bare" / "__init__.py").write_text("X = 1\n")
