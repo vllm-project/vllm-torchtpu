@@ -13,23 +13,27 @@
 # limitations under the License.
 """Torch custom-op bridge for Kimi KDA on the fused conv1d + GDN v3 kernel."""
 
+import dataclasses
 import math
 from collections.abc import Callable
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import jax
 import jax.numpy as jnp
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from torch_tpu._internal import pallas
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
     DEFAULT_POOLED_GDN_CONV_STATE_DTYPE,
+    PooledGDNStateLayout,
     derive_pooled_gdn_state_layout,
     pooled_gdn_conv_state_bytes,
     pooled_gdn_ssm_state_bytes,
     pooled_gdn_state_itemsize,
+    unified_kv_layout_enabled_for_architecture,
 )
 from vllm_torchtpu.kernels import pool_adapters
 from vllm_torchtpu.kernels.gdn.v3 import config as gdn_config
@@ -150,6 +154,13 @@ def _check_kda_abi(
     return num_tokens, num_sequences, num_heads, head_dim, head_v_dim
 
 
+def _kernel_conv_weight(conv_weight: jax.Array) -> jax.Array:
+    """[kernel_size, ...] conv weight -> the kernel's [dim, 1, kernel_size]."""
+    kernel_size = conv_weight.shape[0]
+    conv_weight_flat = conv_weight.reshape(kernel_size, -1)
+    return jnp.transpose(conv_weight_flat, (1, 0))[:, None]
+
+
 def _build_fused_core(
     lower_bound: float | None,
     eps: float,
@@ -210,8 +221,7 @@ def _build_fused_core(
         # (K - 1, 1, dim) slot layout so it is read in place; the pooled path
         # hands in its gathered slots flat.
         # The kernel wants the weight transposed to [dim, 1, kernel_size].
-        conv_weight_flat = conv_weight.reshape(kernel_size, -1)
-        conv_weight_flat = jnp.transpose(conv_weight_flat, (1, 0))[:, None]
+        conv_weight_flat = _kernel_conv_weight(conv_weight)
         read_offsets = None
         if num_spec_tokens > 0:
             if slot_read_offsets is None:
@@ -582,6 +592,22 @@ def _pooled_kda_core(
     return output, pool
 
 
+def _pooled_conv_shard_heads(vllm_config: VllmConfig) -> int | None:
+    """Heads per stored conv-state shard, or None for an unsharded conv state."""
+    if not (
+        tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
+        and tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION
+    ):
+        return None
+    total_heads = int(
+        vllm_config.model_config.hf_text_config.linear_attn_config["num_heads"]
+    )
+    source_tp = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+    if source_tp <= 0 or total_heads % source_tp:
+        raise ValueError("KDA conv source TP must divide num_heads")
+    return total_heads // source_tp
+
+
 def build_kimi_pooled_kda_op(
     prefix: str,
     *,
@@ -617,18 +643,7 @@ def build_kimi_pooled_kda_op(
             "dispatched op (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0)."
         )
 
-    conv_shard_heads = None
-    if (
-        tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
-        and tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION
-    ):
-        total_heads = int(
-            vllm_config.model_config.hf_text_config.linear_attn_config["num_heads"]
-        )
-        source_tp = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
-        if source_tp <= 0 or total_heads % source_tp:
-            raise ValueError("KDA conv source TP must divide num_heads")
-        conv_shard_heads = total_heads // source_tp
+    conv_shard_heads = _pooled_conv_shard_heads(vllm_config)
 
     def pooled_core(
         mixed_qkv: jax.Array,
@@ -750,3 +765,553 @@ def build_kimi_pooled_kda_op(
         return output
 
     return pooled_impl
+
+
+@dataclasses.dataclass(frozen=True)
+class _KdaPoolGeometry:
+    """Static byte geometry of the unsharded KDA state regions in a pool block.
+
+    Read by the speculative verify and commit ops, which stream the state
+    straight from the unified pool (`supports_deferred_spec_commit`).
+    `_pooled_kda_core` derives the same geometry inline, with conv shards.
+    """
+
+    layout: PooledGDNStateLayout
+    tok_bytes: int
+    split: int
+    conv_dtype: jnp.dtype
+
+
+def _kda_pool_geometry(
+    pool: jax.Array,
+    *,
+    num_heads: int,
+    head_dim: int,
+    kernel_size: int,
+    pool_block_tokens: int,
+) -> _KdaPoolGeometry:
+    """Derive (statically, from shapes only) where a request's KDA conv and
+    recurrent states live inside its manager block of the unified pool."""
+    # The pool dtype is the attention KV dtype. The state regions keep the
+    # dtypes gdn_pool_layout fixes for every reader of pool bytes (block
+    # sizing, the Raiden manifest), so an fp8 pool still holds fp32 conv rows,
+    # the only conv dtype the fused kernel accepts.
+    conv_dtype = jnp.dtype(DEFAULT_POOLED_GDN_CONV_STATE_DTYPE.removeprefix("torch."))
+    tok_bytes = math.prod(pool.shape[2:]) * jnp.dtype(pool.dtype).itemsize
+    layout = derive_pooled_gdn_state_layout(
+        ssm_bytes=pooled_gdn_ssm_state_bytes(
+            num_v_heads=num_heads, head_k_dim=head_dim, head_v_dim=head_dim
+        ),
+        conv_bytes=pooled_gdn_conv_state_bytes(
+            kernel_size=kernel_size, conv_dim=3 * num_heads * head_dim
+        ),
+        token_bytes=tok_bytes,
+    )
+    tokens_per_row = pool.shape[2] if pool.ndim > 3 else 1
+    if pool_block_tokens % tokens_per_row != 0:
+        raise ValueError(
+            "Manager block size is not a whole number of pool "
+            f"rows: {pool_block_tokens} tokens at "
+            f"{tokens_per_row} tokens/row"
+        )
+    manager_rows = pool_block_tokens // tokens_per_row
+    if manager_rows % pool.shape[1] != 0:
+        raise ValueError(
+            "Manager block does not split into whole pool "
+            f"blocks: {manager_rows} rows vs pool block of "
+            f"{pool.shape[1]}"
+        )
+    split = manager_rows // pool.shape[1]
+    if layout.required_tokens > manager_rows:
+        raise ValueError(
+            "KDA state regions exceed the pool block: "
+            f"{layout.required_tokens} > {manager_rows}"
+        )
+    return _KdaPoolGeometry(
+        layout=layout, tok_bytes=tok_bytes, split=split, conv_dtype=conv_dtype
+    )
+
+
+def _shared_conv_granule_offset(geom: _KdaPoolGeometry) -> int:
+    """512B-granule offset of the conv state inside one logical pool block."""
+    lane_bytes = pltpu.get_tpu_info().num_lanes * 4
+    if geom.tok_bytes % lane_bytes != 0:
+        raise ValueError(
+            f"Packed pool row ({geom.tok_bytes} B) is not a whole number of "
+            f"{lane_bytes}-byte granules"
+        )
+    return geom.layout.ssm_tokens * (geom.tok_bytes // lane_bytes)
+
+
+def _run_kda_window_kernel(
+    mixed_qkv: jax.Array,
+    raw_gate: jax.Array,
+    beta: jax.Array,
+    pool: jax.Array,
+    conv_weight: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    query_start_loc: jax.Array,
+    state_indices: jax.Array,
+    seq_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    geom: _KdaPoolGeometry,
+    lower_bound: float | None,
+    num_spec_tokens: int,
+    batched_state_write: gdn_config.StateWrite = gdn_config.StateWrite.ALL,
+    window_lens: jax.Array | None = None,
+    batched_only: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """One fused conv1d + KDA pass streaming state directly from/to `pool`."""
+    num_heads = a_log.shape[0]
+    head_dim = dt_bias.shape[0] // num_heads
+    kernel_size = conv_weight.shape[0]
+    logical_pool = (
+        pool.reshape(
+            pool.shape[0] // geom.split,
+            pool.shape[1] * geom.split,
+            *pool.shape[2:],
+        )
+        if geom.split > 1
+        else pool
+    )
+    new_logical_pool, out = gdn_wrapper.fused_conv1d_gdn(
+        qkv=mixed_qkv,
+        b=beta,
+        a=raw_gate,
+        states=logical_pool,
+        conv_weight=_kernel_conv_weight(conv_weight),
+        conv_bias=None,
+        a_log=a_log,
+        dt_bias=dt_bias.reshape(num_heads, head_dim),
+        query_start_loc=query_start_loc,
+        state_indices=state_indices,
+        distribution=distribution,
+        seq_lens=seq_lens,
+        read_offsets=jnp.zeros_like(state_indices) if num_spec_tokens else None,
+        ckpt_indices=None,
+        n_kq=num_heads,
+        n_v=num_heads,
+        d_k=head_dim,
+        d_v=head_dim,
+        kernel_size=kernel_size,
+        attention_mode=gdn_config.AttentionMode.KDA,
+        gate_lower_bound=lower_bound,
+        recurrent_dtype=jnp.dtype(jnp.float32),
+        conv_dtype=geom.conv_dtype,
+        num_spec_tokens=num_spec_tokens,
+        batched_only=batched_only,
+        batched_state_write=batched_state_write,
+        window_lens=window_lens,
+        shared_conv_granule_offset=_shared_conv_granule_offset(geom),
+    )
+    new_pool = (
+        new_logical_pool.reshape(pool.shape) if geom.split > 1 else new_logical_pool
+    )
+    return new_pool, out
+
+
+def supports_deferred_spec_commit(vllm_config: VllmConfig) -> bool:
+    """Whether pooled KDA can verify without state writes and commit afterwards."""
+    if not (
+        unified_kv_layout_enabled_for_architecture(
+            vllm_config.model_config.architecture
+        )
+        and _pooled_conv_shard_heads(vllm_config) is None
+    ):
+        return False
+    cache_config = vllm_config.cache_config
+    kv_transfer_config = vllm_config.kv_transfer_config
+    return (
+        not cache_config.enable_prefix_caching
+        and cache_config.mamba_cache_mode == "none"
+        and (
+            kv_transfer_config is None
+            or kv_transfer_config.kv_connector == "DecodeBenchConnector"
+        )
+    )
+
+
+def pooled_kda_verify(
+    mixed_qkv: jax.Array,
+    raw_gate: jax.Array,
+    beta: jax.Array,
+    output_gate: jax.Array,
+    pool: jax.Array,
+    conv_weight: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    norm_weight: jax.Array,
+    query_start_loc: jax.Array,
+    state_indices: jax.Array,
+    seq_lens: jax.Array,
+    window_distribution: jax.Array,
+    cache_qkv: jax.Array,
+    cache_gate: jax.Array,
+    cache_beta: jax.Array,
+    *,
+    lower_bound: float | None,
+    eps: float,
+    pool_block_tokens: int,
+    num_spec_tokens: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Side-effect-free speculative KDA verify over uniform `W = 1 + K` windows."""
+    if not num_spec_tokens:
+        raise ValueError("Pooled KDA speculative verify requires num_spec_tokens > 0")
+    num_tokens = mixed_qkv.shape[0]
+    num_heads = a_log.shape[0]
+    head_dim = norm_weight.shape[0]
+    if dt_bias.shape[0] != num_heads * head_dim:
+        raise NotImplementedError(
+            "Pooled KDA requires equal key and value head widths; got key width "
+            f"{dt_bias.shape[0] // num_heads} and value width {head_dim}."
+        )
+    kernel_size = conv_weight.shape[0]
+    geom = _kda_pool_geometry(
+        pool,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        kernel_size=kernel_size,
+        pool_block_tokens=pool_block_tokens,
+    )
+    new_pool, out = _run_kda_window_kernel(
+        mixed_qkv,
+        raw_gate,
+        beta,
+        pool,
+        conv_weight,
+        a_log,
+        dt_bias,
+        query_start_loc,
+        state_indices,
+        seq_lens,
+        window_distribution,
+        geom=geom,
+        lower_bound=lower_bound,
+        num_spec_tokens=num_spec_tokens,
+        batched_state_write=gdn_config.StateWrite.NONE,
+    )
+    output = out.reshape(num_tokens, num_heads, head_dim)
+    output = _gated_output_norm(output, output_gate, norm_weight, eps, mixed_qkv.dtype)
+
+    rows = min(num_tokens, cache_qkv.shape[0])
+
+    def _cache(cache: jax.Array, value: jax.Array) -> jax.Array:
+        return jax.lax.dynamic_update_slice(
+            cache, value[:rows].astype(cache.dtype), (0, 0)
+        )
+
+    return (
+        output,
+        new_pool,
+        _cache(cache_qkv, mixed_qkv),
+        _cache(cache_gate, raw_gate),
+        _cache(cache_beta, beta),
+    )
+
+
+def pooled_kda_commit(
+    pool: jax.Array,
+    cache_qkv: jax.Array,
+    cache_gate: jax.Array,
+    cache_beta: jax.Array,
+    conv_weight: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    query_start_loc: jax.Array,
+    state_indices: jax.Array,
+    seq_lens: jax.Array,
+    window_distribution: jax.Array,
+    accepted_lens: jax.Array,
+    *,
+    lower_bound: float | None,
+    pool_block_tokens: int,
+    num_spec_tokens: int,
+) -> jax.Array:
+    """Masked commit of the accepted prefix of each verify window."""
+    num_heads = a_log.shape[0]
+    head_dim = dt_bias.shape[0] // num_heads
+    if cache_qkv.shape[1] != 3 * dt_bias.shape[0]:
+        raise NotImplementedError(
+            "Pooled KDA requires equal key and value head widths; got key width "
+            f"{head_dim} and value width "
+            f"{(cache_qkv.shape[1] - 2 * dt_bias.shape[0]) // num_heads}."
+        )
+    kernel_size = conv_weight.shape[0]
+    geom = _kda_pool_geometry(
+        pool,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        kernel_size=kernel_size,
+        pool_block_tokens=pool_block_tokens,
+    )
+    # The runner pads the request metadata to `MIN_NUM_SEQS` rows, which can
+    # exceed the `max_num_seqs` windows the verify caches hold: bound the
+    # requests to the cached windows so the kernel never reads past them.
+    num_reqs = state_indices.shape[0]
+    window = num_spec_tokens + 1
+    active_reqs = max(1, min(num_reqs, cache_qkv.shape[0] // window))
+    if active_reqs < num_reqs:
+        state_indices = state_indices[:active_reqs]
+        seq_lens = seq_lens[:active_reqs]
+        query_start_loc = query_start_loc[: active_reqs + 1]
+        accepted_lens = accepted_lens[:active_reqs]
+        window_distribution = jnp.minimum(window_distribution, active_reqs)
+    new_pool, _ = _run_kda_window_kernel(
+        cache_qkv,
+        cache_gate,
+        cache_beta,
+        pool,
+        conv_weight,
+        a_log,
+        dt_bias,
+        query_start_loc,
+        state_indices,
+        seq_lens,
+        window_distribution,
+        geom=geom,
+        lower_bound=lower_bound,
+        num_spec_tokens=num_spec_tokens,
+        batched_state_write=gdn_config.StateWrite.LAST,
+        window_lens=accepted_lens.astype(jnp.int32),
+        batched_only=True,
+    )
+    return new_pool
+
+
+_POOLED_KDA_VERIFY_COMMIT_OPS: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+
+
+def build_pooled_kda_verify_commit_ops(
+    prefix: str,
+    *,
+    lower_bound: float | None,
+    eps: float,
+    vllm_config: VllmConfig,
+    num_spec_tokens: int,
+    beta_scale: float = 1.0,
+):
+    """Build the speculative verify and masked-commit pooled KDA ops."""
+    del prefix
+    if num_spec_tokens <= 0:
+        raise ValueError("Pooled KDA verify/commit ops require num_spec_tokens > 0")
+    if beta_scale != 1.0:
+        raise NotImplementedError(
+            f"Pooled KDA does not support beta_scale (got {beta_scale}); use the "
+            "dispatched op (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0)."
+        )
+    if not supports_deferred_spec_commit(vllm_config):
+        raise NotImplementedError(
+            "Pooled KDA verify/commit ops stream state straight from the unified "
+            "KV pool and need an unsharded conv state; use the checkpoint-window "
+            "pooled op for this deployment."
+        )
+    window = num_spec_tokens + 1
+    conv_tag = DEFAULT_POOLED_GDN_CONV_STATE_DTYPE.removeprefix("torch.")
+    cache_config = vllm_config.cache_config
+    cache_key = (
+        id(cache_config),
+        lower_bound,
+        eps,
+        num_spec_tokens,
+        beta_scale,
+        conv_tag,
+        pallas.jax_op,
+    )
+    cached_ops = _POOLED_KDA_VERIFY_COMMIT_OPS.get(cache_key)
+    if cached_ops is None:
+
+        def verify_core(
+            mixed_qkv: jax.Array,
+            raw_gate: jax.Array,
+            beta: jax.Array,
+            output_gate: jax.Array,
+            pool: jax.Array,
+            conv_weight: jax.Array,
+            a_log: jax.Array,
+            dt_bias: jax.Array,
+            norm_weight: jax.Array,
+            query_start_loc: jax.Array,
+            state_indices: jax.Array,
+            seq_lens: jax.Array,
+            window_distribution: jax.Array,
+            cache_qkv: jax.Array,
+            cache_gate: jax.Array,
+            cache_beta: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+            return pooled_kda_verify(
+                mixed_qkv,
+                raw_gate,
+                beta,
+                output_gate,
+                pool,
+                conv_weight,
+                a_log,
+                dt_bias,
+                norm_weight,
+                query_start_loc,
+                state_indices,
+                seq_lens,
+                window_distribution,
+                cache_qkv,
+                cache_gate,
+                cache_beta,
+                lower_bound=lower_bound,
+                eps=eps,
+                pool_block_tokens=cache_config.block_size,
+                num_spec_tokens=num_spec_tokens,
+            )
+
+        def commit_core(
+            pool: jax.Array,
+            cache_qkv: jax.Array,
+            cache_gate: jax.Array,
+            cache_beta: jax.Array,
+            conv_weight: jax.Array,
+            a_log: jax.Array,
+            dt_bias: jax.Array,
+            query_start_loc: jax.Array,
+            state_indices: jax.Array,
+            seq_lens: jax.Array,
+            window_distribution: jax.Array,
+            accepted_lens: jax.Array,
+        ) -> jax.Array:
+            return pooled_kda_commit(
+                pool,
+                cache_qkv,
+                cache_gate,
+                cache_beta,
+                conv_weight,
+                a_log,
+                dt_bias,
+                query_start_loc,
+                state_indices,
+                seq_lens,
+                window_distribution,
+                accepted_lens,
+                lower_bound=lower_bound,
+                pool_block_tokens=cache_config.block_size,
+                num_spec_tokens=num_spec_tokens,
+            )
+
+        verify_name = f"pallas::kda_pooled_verify_w{window}_conv_{conv_tag}_direct_pool"
+        commit_name = f"pallas::kda_pooled_commit_w{window}_conv_{conv_tag}_direct_pool"
+        verify_op = pallas.jax_op(
+            verify_name, verify_core, donate_argnums=(4, 13, 14, 15)
+        )
+        commit_op = pallas.jax_op(commit_name, commit_core, donate_argnums=(0,))
+
+        def _fake_verify(
+            mixed_qkv,
+            _raw_gate,
+            _beta,
+            _output_gate,
+            pool,
+            _conv_weight,
+            a_log,
+            _dt_bias,
+            norm_weight,
+            _query_start_loc,
+            _state_indices,
+            _seq_lens,
+            _window_distribution,
+            cache_qkv,
+            cache_gate,
+            cache_beta,
+        ):
+            output = torch.empty(
+                (mixed_qkv.size(0), a_log.shape[0], norm_weight.shape[0]),
+                dtype=mixed_qkv.dtype,
+                device=mixed_qkv.device,
+            )
+            return (
+                output,
+                torch.empty_like(pool),
+                torch.empty_like(cache_qkv),
+                torch.empty_like(cache_gate),
+                torch.empty_like(cache_beta),
+            )
+
+        def _fake_commit(pool, *args, **kwargs):
+            return torch.empty_like(pool)
+
+        verify_op.register_fake(_fake_verify)
+        commit_op.register_fake(_fake_commit)
+        cached_ops = (verify_op, commit_op)
+        _POOLED_KDA_VERIFY_COMMIT_OPS[cache_key] = cached_ops
+    verify_op, commit_op = cached_ops
+
+    def verify_impl(
+        mixed_qkv: torch.Tensor,
+        raw_gate: torch.Tensor,
+        beta: torch.Tensor,
+        output_gate: torch.Tensor,
+        pool: torch.Tensor,
+        conv_weight: torch.Tensor,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        norm_weight: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        state_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        window_distribution: torch.Tensor,
+        cache_qkv: torch.Tensor,
+        cache_gate: torch.Tensor,
+        cache_beta: torch.Tensor,
+    ) -> torch.Tensor:
+        output, new_pool, new_qkv, new_gate, new_beta = verify_op(
+            mixed_qkv,
+            raw_gate,
+            beta,
+            output_gate,
+            pool,
+            conv_weight,
+            a_log,
+            dt_bias,
+            norm_weight,
+            query_start_loc,
+            state_indices,
+            seq_lens,
+            window_distribution,
+            cache_qkv,
+            cache_gate,
+            cache_beta,
+        )
+        pool.copy_(new_pool)
+        cache_qkv.copy_(new_qkv)
+        cache_gate.copy_(new_gate)
+        cache_beta.copy_(new_beta)
+        return output
+
+    def commit_impl(
+        pool: torch.Tensor,
+        cache_qkv: torch.Tensor,
+        cache_gate: torch.Tensor,
+        cache_beta: torch.Tensor,
+        conv_weight: torch.Tensor,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        state_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        window_distribution: torch.Tensor,
+        accepted_lens: torch.Tensor,
+    ) -> None:
+        new_pool = commit_op(
+            pool,
+            cache_qkv,
+            cache_gate,
+            cache_beta,
+            conv_weight,
+            a_log,
+            dt_bias,
+            query_start_loc,
+            state_indices,
+            seq_lens,
+            window_distribution,
+            accepted_lens,
+        )
+        pool.copy_(new_pool)
+
+    return verify_impl, commit_impl

@@ -201,6 +201,7 @@ def _set_exec_state(
         spec_decode_metadata_list=md_list or [None] * len(logits_list),
         mamba_state_indices_list=None,
         mamba_boundary_plans=None,
+        spec_commit_metadata_list=None,
         pooler_output_list=[],
         top_tokens=top_tokens,
         kv_save_nan_check=None,

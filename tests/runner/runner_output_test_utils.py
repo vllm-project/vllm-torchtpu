@@ -58,6 +58,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
             spec_decode_metadata_list=[None] * len(logits_list),
             mamba_state_indices_list=None,
             mamba_boundary_plans=None,
+            spec_commit_metadata_list=None,
             pooler_output_list=[],
             top_tokens=False,
             kv_save_nan_check=None,
@@ -274,7 +275,11 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _greedy_top_tokens_this_step=lambda: False,
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),
-        vllm_config=SimpleNamespace(),
+        _spec_commit_layers_cache=None,
+        _spec_commit_fn=None,
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={})
+        ),
         maybe_setup_kv_connector=lambda *_args, **_kwargs: None,
         input_batch=SimpleNamespace(
             num_reqs=num_reqs,
@@ -335,6 +340,8 @@ def step_runner(chunks, bucket, forward_model, **overrides):
     for name in (
         "_any_decode",
         "_readmit_trimmed_drafts",
+        "_spec_commit_layers",
+        "_commit_spec_state",
         "_sample_chunk_logits",
         "_sample_plain_chunk",
         "maybe_wait_for_kv_save",
