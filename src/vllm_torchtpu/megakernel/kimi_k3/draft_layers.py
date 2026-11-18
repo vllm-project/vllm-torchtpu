@@ -33,6 +33,13 @@ import torch
 from vllm_torchtpu.megakernel.kimi_k3.pools import DRAFT_LAYER0
 
 
+def num_draft_layers(checkpoint: Path) -> int:
+    """The draft's latent layers, as register_draft_layers builds them."""
+    from vllm.transformers_utils.configs.k3_dspark import K3DSparkConfig
+
+    return int(K3DSparkConfig.from_pretrained(str(checkpoint)).num_hidden_layers)
+
+
 def register_draft_layers(vllm_config: Any, checkpoint: Path) -> list[torch.nn.Module]:
     """Build (and register) the draft's MLA layers; keep the returned modules
     alive for the runner's lifetime."""
@@ -49,7 +56,7 @@ def register_draft_layers(vllm_config: Any, checkpoint: Path) -> list[torch.nn.M
     vllm_config.quant_config = None
     try:
         with set_current_vllm_config(vllm_config), torch.device("meta"):
-            for index in range(int(config.num_hidden_layers)):
+            for index in range(num_draft_layers(checkpoint)):
                 layers.append(
                     MultiHeadLatentAttention(
                         config,

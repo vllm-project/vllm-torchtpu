@@ -257,7 +257,42 @@ def _unpack_handoff(
     return out
 
 
+def _model_kv_cache_specs(
+    specs: dict[str, KVCacheSpec], pipeline_stages: int, draft_layers: int
+) -> dict[str, KVCacheSpec]:
+    """The whole model's KV specs, in layer order, as vLLM merges every
+    stage's before it groups the layers (``get_kv_cache_configs``): a stage's
+    own ``specs``, and its MLA and KDA specs standing in for the other stages'
+    layers. Off a pipeline, ``specs`` themselves."""
+    mla = next((s for s in specs.values() if isinstance(s, MLAAttentionSpec)), None)
+    kda = next((s for s in specs.values() if isinstance(s, MambaSpec)), None)
+    if pipeline_stages == 1 or mla is None or kda is None:
+        return dict(specs)
+    local = {pools.layer_index(name): (name, spec) for name, spec in specs.items()}
+    if len(local) != len(specs):
+        raise RuntimeError("two KV cache layers of this stage share a layer index")
+    local_draft = sum(layer >= NUM_LAYERS for layer in local)
+    if local_draft not in (0, draft_layers):
+        raise RuntimeError(
+            f"this stage holds {local_draft} draft KV layers, the draft has "
+            f"{draft_layers}"
+        )
+    model: dict[str, KVCacheSpec] = {}
+    for layer in range(NUM_LAYERS + draft_layers):
+        if layer in local:
+            name, spec = local[layer]
+        else:
+            is_mla = layer >= NUM_LAYERS or pools.is_mla_layer(layer)
+            # vLLM groups by spec and order; a name only has to be unique.
+            name, spec = f"stand_in.layers.{layer}", mla if is_mla else kda
+        model[name] = spec
+    return model
+
+
 class MegakernelModelRunner(TPUModelRunner):
+    # The MLA DSpark draft's layers in the whole model (load_model).
+    _model_draft_layers = 0
+
     """See the module docstring."""
 
     # With the ring hand-off: each stage hand-off tensor's key and width in
@@ -307,6 +342,12 @@ class MegakernelModelRunner(TPUModelRunner):
         # The MLA DSpark draft's latent layers: KV cache layers of both roles
         # (of a pipeline's last stage, which writes them).
         draft = backend.mla_draft(self.vllm_config)
+        # A pipeline stage sizes its KV blocks by the whole model's layers,
+        # the draft's included (_reserve_index_cache).
+        if draft is not None and self.parallel_config.pipeline_parallel_size > 1:
+            from vllm_torchtpu.megakernel.kimi_k3.draft_layers import num_draft_layers
+
+            self._model_draft_layers = num_draft_layers(draft)
         if draft is not None and get_pp_group().is_last_rank:
             from vllm_torchtpu.megakernel.kimi_k3.draft_layers import (
                 register_draft_layers,
@@ -355,7 +396,13 @@ class MegakernelModelRunner(TPUModelRunner):
         )
         if spec is None:
             raise RuntimeError("Kimi-K3.1's index-key cache needs MLA layers")
-        groups = get_kv_cache_groups(self.vllm_config, dict(specs))
+        model_specs = _model_kv_cache_specs(
+            specs,
+            self.parallel_config.pipeline_parallel_size,
+            self._model_draft_layers,
+        )
+        groups = get_kv_cache_groups(self.vllm_config, model_specs)
+        # This stage's layers in vLLM's widest group.
         block_bytes = max(
             sum(
                 (
@@ -364,6 +411,7 @@ class MegakernelModelRunner(TPUModelRunner):
                     else group.kv_cache_spec
                 ).page_size_bytes
                 for name in group.layer_names
+                if name in specs
             )
             for group in groups
         )

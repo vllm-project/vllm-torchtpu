@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm_torchtpu.megakernel.kimi_k3 import pools
 from vllm_torchtpu.megakernel.runner import MegakernelModelRunner
 
 
@@ -314,6 +315,8 @@ def _kimi_k31_runner(budget: int, draft_layers: int = 0):
         get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
     )
     fake = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        _model_draft_layers=draft_layers,
         vllm_config=SimpleNamespace(
             compilation_config=SimpleNamespace(static_forward_context=context),
             scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
@@ -393,6 +396,52 @@ def test_index_cache_budget_counts_the_draft_layers():
     kv_config = SimpleNamespace(num_blocks=blocks, kv_cache_groups=[group])
     caches = MegakernelModelRunner.extra_kv_cache_tensors(fake, kv_config)
     assert next(iter(caches.values())).shape == (blocks, 24, 544, 128)
+
+
+def _pp_stage(budget: int, stage: int, draft_layers: int = 0):
+    """A runner stub for Kimi-K3.1's pipeline stage ``stage`` of four, the last
+    holding the draft's layers, with the whole model's specs."""
+    fake, model_specs, _ = _kimi_k31_runner(budget, draft_layers)
+    fake.parallel_config.pipeline_parallel_size = 4
+    first, last = ((0, 24), (24, 48), (48, 72), (72, 93 + draft_layers))[stage]
+    stage_specs = {
+        n: s for n, s in model_specs.items() if first <= pools.layer_index(n) < last
+    }
+    context = fake.vllm_config.compilation_config.static_forward_context
+    for name in list(context):
+        if not first <= pools.layer_index(name) < last:
+            del context[name]
+    return fake, model_specs, stage_specs
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("stage", "draft_layers", "pages"),
+    [(0, 5, 6), (1, 5, 6), (2, 5, 6), (3, 5, 11), (3, 0, 6)],
+)
+def test_a_pipeline_stage_sizes_its_blocks_by_the_whole_model_groups(
+    stage, draft_layers, pages
+):
+    """vLLM groups the whole model's layers (69 KDA, 24 + 5 draft MLA: groups
+    of 29, KDA spread over three) and gives each stage its layers' share; a
+    stage's own 15 KDA and 11 MLA layers alone would group by 15. The last
+    stage, which holds the draft's five layers, takes 11 pages a block."""
+    from vllm.v1.core.kv_cache_utils import (
+        _project_kv_cache_groups_to_worker,
+        get_kv_cache_groups,
+    )
+
+    budget = 30 * 2**30
+    fake, model_specs, stage_specs = _pp_stage(budget, stage, draft_layers)
+    MegakernelModelRunner._reserve_index_cache(fake, stage_specs)
+    index_layers = len(fake.vllm_config.compilation_config.static_forward_context)
+    per_block = pages * 327680 + index_layers * 544 * 128
+    assert fake.cache_config.num_gpu_blocks_override == budget // per_block
+    # The same pages vLLM gives this stage from the whole model's groups.
+    groups = _project_kv_cache_groups_to_worker(
+        get_kv_cache_groups(fake.vllm_config, dict(model_specs)), stage_specs
+    )
+    assert max(len(group.layer_names) for group in groups) == pages
 
 
 @pytest.mark.cpu_test
