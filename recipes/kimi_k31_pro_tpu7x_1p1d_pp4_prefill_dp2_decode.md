@@ -1,4 +1,4 @@
-# Kimi-K3.1-Pro on TPU7x: 1P1D, PP4 × PCP8 prefill and attention DP2 decode, AgentX at concurrency 48 and 72
+# Kimi-K3.1-Pro on TPU7x: 1P1D, PP4 × PCP8 prefill and attention DP2 decode, AgentX at concurrency 48 to 200
 
 This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instance (1P1D), each on its own TPU7x 2x2x4 slice: 4 hosts, 16 chips, 32 devices per role. Both roles use the Kimi-K3 megakernel backend of the vllm-torchtpu plugin with presharded weights, an FP8 KV cache and the Raiden prefill-to-decode KV transfer. The prefill is pipeline parallel: PP4 × PCP8 × TP1, one stage of 24, 24, 24 and 21 layers per host, the 8 devices of a host context parallel, 2048-token rank blocks, async scheduling and 512-token prefix matching. The prefill keeps a host-memory KV store that registers with a global registry on the prefill head, and a store node on each decode host lends host memory to that store as a second tier. The decode runs TP32 with attention DP2 × DCP16 in 512-token blocks, up to 128 requests at a time (up to 64 per attention group). The c72 server decodes without speculative decoding; the c48 server runs DSpark on a per-batch-size draft schedule, 7 drafts per step at 1 or 2 requests, 3 drafts at 3 to 32 and none above 32. The draft count follows the engine's whole batch, so both attention groups verify the same width; at startup the engine checks that each range's widest batch fits one group's verify rows (128 rows with up to 3 drafts, 64 with more). Each run ends with a one-hour AgentX benchmark through the router.
 
@@ -6,8 +6,10 @@ This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instan
 |---|---|---|---|---|
 | c48 | 48 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32, none above 32 | fails the request (default) | 448 GiB per host |
 | c72 | 72 | no drafts | computed again on the prefill | 512 GiB per host |
+| c150 | 150 | no drafts | computed again on the prefill | 512 GiB per host |
+| c200 | 200 | no drafts | computed again on the prefill | 512 GiB per host |
 
-Both keep 30 GiB of KV cache per rank on the prefill and 34 GiB on the decode, the most that runs. The commands below are the c72 server; [Other servers](#other-servers) lists what the c48 server changes.
+All keep 34 GiB of KV cache per rank on the decode and 30 GiB on the prefill, the most that runs, except the c200 server's prefill, which keeps 28 GiB so it can admit 16 requests. The commands below are the c72 server; [Other servers](#other-servers) lists what the others change.
 
 **Hardware:** each instance needs its own TPU7x 2x2x4 slice (4 hosts with 4 chips each), so one 1P1D replica needs two slices. The hosts of a slice must reach each other over the data network, and the prefill and decode slices must reach each other for the KV transfer and the host KV store. In addition to what the servers use, each prefill host needs 512 GiB of host memory for the prefill's KV store and each decode host needs 512 GiB for its store node. `$PRESHARDED_DIR`, `$MODEL_DIR`, `$DSPARK_DIR` (c48) and the caches must be visible on every host (shared storage, or a copy on each host).
 
@@ -84,6 +86,8 @@ LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"synthetic_acceptance_l
 SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3],[33,128,0]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.69}' "$DSPARK_DIR")
 ```
 
+The c150 server changes the c72 server's prefill command to `--max-num-seqs 8`, and the c200 server to `--max-num-seqs 16` and `--kv-cache-memory-bytes 30064771072` (28 GiB). A request holds its prefill slot for its chunks plus the three stage steps its last chunk takes to leave the pipeline, so with 4 slots the prefill admits 1.5 to 2.1 requests a second, and from 150 sessions on requests queue in front of it. On #54, at 30 GiB a stage could not load its window program for 16 requests.
+
 ## Reference numbers
 
 Measured results of the one-hour AgentX benchmark with each server (columns defined in the [README](README.md)).
@@ -92,5 +96,9 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 |---|---|---|---|---|---|---|---|
 | c48 | current | 5,087 | 10.40 | 52.9 | 39.69 | 204,595 | 6,393.6 |
 | c72 | current | 6,655 | 10.31 | 27.0 | 68.08 | 215,507 | 6,734.6 |
+| c150 | current | 8,889 | 53.66 | 19.9 | 130.35 | 256,761 | 8,023.8 |
+| c200 | current | 7,471 | 159.19 | 19.6 | 214.34 | 233,613 | 7,300.4 |
 
-Both runs served main at 8e660e96d with this change; #46 has since changed the prefill's elementwise precision on every prefill path. Neither had failed requests or failed host-store loads. P50 TTFT was 2.32 s (c48) and 2.76 s (c72), and P50 and P90 TPOT were 14.09 and 18.91 ms (c48) and 28.53 and 37.09 ms (c72). Of all prompt tokens the prefill queried, 92.0% (c48) and 93.5% (c72) were served from the HBM prefix cache, 3.7% and 2.1% were loaded from the host KV store, and 4.3% in both were computed again.
+The c48 and c72 runs served main at 8e660e96d, before the host-store refresh; #46 has since changed the prefill's elementwise precision on every prefill path. Neither had failed requests or failed host-store loads. P50 TTFT was 2.32 s (c48) and 2.76 s (c72), and P50 and P90 TPOT were 14.09 and 18.91 ms (c48) and 28.53 and 37.09 ms (c72). Of all prompt tokens the prefill queried, 92.0% (c48) and 93.5% (c72) were served from the HBM prefix cache, 3.7% and 2.1% were loaded from the host KV store, and 4.3% in both were computed again.
+
+The c150 and c200 runs served #54 (2f75a918) with these servers and the host-store refresh of device-hit chunks; #49, #55 to #57, #59 to #62 and #64 to #69 have since changed the prefill and the decode. Neither had failed requests in the measured hour. P50 TTFT was 23.26 s (c150) and 73.29 s (c200), and P50 and P90 TPOT were 48.97 and 50.38 ms (c150) and 42.03 and 50.92 ms (c200); at c150 requests also wait for a decode slot (the decode ran 124 requests at the median).
