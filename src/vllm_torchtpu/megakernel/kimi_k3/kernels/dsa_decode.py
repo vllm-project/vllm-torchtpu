@@ -715,6 +715,7 @@ class IndexScorer:
             raise ValueError(f"the field inbox {scratch.field_inbox.shape[:2]} is not {group} members' "
                              f"{batch * heads} rows")
         self.selection: Any = None  # one TopkSelect per pass of select_rows rows (a list when there are two)
+        self.after_select: Any = None  # runs once the last pass's select is done, whether or not the step scores
         # The scores view holds one pass's rows (select_rows): all of them, or a half.
         self.select_rows = batch if scratch.scores is None else min(batch, scratch.scores.shape[1])
         self.parts = virtual_rows(batch)[1]
@@ -1147,6 +1148,8 @@ class IndexScorer:
                 with self.scope("index_gather_lists"):
                     pl.when(self.runs)(lambda selection=selection, g=g: dsa_gather.compact(
                         selection, self.s.gather, g * self.select_rows, self.sequence_rows))
+        if self.after_select is not None:
+            self.after_select()
 
     def _by_pass(self, row, pick):
         """``pick(selection, pass row)`` for ``row`` (traced): of its pass's
@@ -1323,7 +1326,7 @@ class IndexScorer:
                 row = jnp.minimum(row, self.batch - W)  # a sequence's first row (clamped past the last item)
                 held = s.ring.at[slot]
                 exponents = held[pl.ds(tokens, dsa_cache.SCALE_ROWS), :].astype(jnp.int32) if dots else None
-                keys = [pltpu.bitcast(held[pl.ds(128 * c, 128), :], jnp.float8_e4m3fn) for c in range(chunks)] if dots else []
+                keys = pltpu.bitcast(held[pl.ds(0, tokens), :], jnp.float8_e4m3fn) if dots else None
                 stacked = s.queries[pl.ds(row, W)].reshape(INDEX_HEADS * W, INDEX_DIM) if dots else None
                 weights = s.weights[pl.ds(row, W)] if dots else None
                 lengths = [s.cursor[4 + row + j] for j in range(W)]
@@ -1345,12 +1348,14 @@ class IndexScorer:
                     limits = functools.reduce(lambda out, j: jnp.where(sublane // parts == j, lengths[j], out),
                                               range(W - 1), jnp.broadcast_to(lengths[-1], (8, 128)))
                     planes = s.scores.at[pl.ds((page - part * part_pages) * chunks, chunks), pl.ds(0, 8), :]
+                # The page's chunks in one dot: each 128-key column block is that chunk's own dot.
+                page_logits = jax.lax.dot_general(stacked, keys, (((1,), (1,)), ((), ())),
+                                                  preferred_element_type=jnp.float32) if dots else None
                 for c in range(chunks):
                     token = page * tokens + 128 * c
                     if dots:
-                        assert stacked is not None and weights is not None and exponents is not None
-                        logits = jax.lax.dot_general(stacked, keys[c], (((1,), (1,)), ((), ())),
-                                                     preferred_element_type=jnp.float32)
+                        assert page_logits is not None and weights is not None and exponents is not None
+                        logits = page_logits[:, 128 * c:128 * (c + 1)]
                         partials = _head_partials(logits, [weights[j] for j in range(W)])
                         sums = _butterfly([partials[r] for r in sublane_rows])
                         value = jnp.where(token + lane < limits, sums * _scale(exponents[c:c + 1]), -jnp.inf)

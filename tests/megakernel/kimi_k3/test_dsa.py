@@ -2036,7 +2036,11 @@ def _dp2_stack_traces(
 
         def recording(*args, batch=batch, **kwargs):
             passes.setdefault(batch, {})[kwargs["local_tokens"]] = (
-                dsa_decode.select_rows(kwargs["batch_size"], kwargs["local_tokens"])
+                dsa_decode.select_rows(
+                    kwargs["batch_size"],
+                    kwargs["local_tokens"],
+                    kwargs.get("sequence_rows", 1),
+                )
             )
             return layout(*args, **kwargs)
 
@@ -2136,14 +2140,15 @@ def test_a_decoder_attention_refuses_host_combine_buffers_it_was_not_handed(
         bind(attention, ("recv", "send", "sems"), 32, jnp.float8_e4m3fn, 4, True)
 
 
-@pytest.mark.parametrize("pages", [88, 128])
-def test_k31_decode_stack_body_traces_two_pass_verify_at_attention_dp2(pages):
+@pytest.mark.parametrize("pages, passes", [(88, (64,)), (128, (32, 64))])
+def test_k31_decode_stack_body_traces_two_pass_verify_at_attention_dp2(pages, passes):
     """B32 with 3 drafts at attention DP2 (64 group rows) over 88 or 128 pages
     a row (45056 or 65536 local tokens a DCP16 member): its rows exceed the
-    row-token budget, so the indexer scores and selects them in two passes of
-    32, each marking bit words over its rows' half of the head weights, and the
-    views fit the attention allocation; in a subprocess (the kernel config is
-    process-wide)."""
+    row-token budget, so over 128 pages the indexer scores and selects them in
+    two passes of 32, each marking bit words over its rows' half of the head
+    weights, beside the capped one-pass stack (64 rows over 45056 tokens),
+    which is the only stack over 88 pages; the views fit the attention
+    allocation; in a subprocess (the kernel config is process-wide)."""
     import os
     import subprocess
     import sys
@@ -2154,7 +2159,7 @@ def test_k31_decode_stack_body_traces_two_pass_verify_at_attention_dp2(pages):
     code = (
         "from tests.megakernel.kimi_k3.test_dsa import _dp2_stack_traces; "
         f"passes = _dp2_stack_traces((128,), 'fp8', False, 4, pages={pages}); "
-        "assert passes == {128: (32,)}, passes"
+        f"assert passes == {{128: {passes!r}}}, passes"
     )
     done = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True
@@ -2233,6 +2238,151 @@ def test_k31_dcp32_verify_folds_gathered_lists_at_b4x4_to_b16x4(monkeypatch, bat
     step, operands = decode_step(batch, "fp8", True, options={"sequence_rows": 4})
     jax.eval_shape(step, *operands)
     assert set(gathered) == {True}, gathered
+
+
+@pytest.mark.parametrize(
+    "first,end", [(0, 0), (6, 2), (3, 4), (2, 10), (5, 14), (1, 7), (4, 15)]
+)
+def test_gathered_step_issues_each_listed_row_once_in_order(first, end):
+    """``mla_dcp.issue_in_trips`` (a gathered step's DMA issue loop): every entry of
+    ``[first, end)`` once and in order, through the four-a-trip loop and a
+    remainder of 0 to 3; nothing for an empty range (Pallas interpret mode)."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import mla_dcp
+
+    def kernel(bounds, out):
+        out[0] = 0
+        for i in range(1, 32):
+            out[i] = -1
+
+        def one(entry):
+            issued = out[0]
+            out[1 + issued] = entry
+            out[0] = issued + 1
+
+        mla_dcp.issue_in_trips(bounds[0], bounds[1], one)
+
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    got = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((32,), jnp.int32),
+        in_specs=[smem],
+        out_specs=smem,
+        interpret=pltpu.InterpretParams(),
+    )(jnp.asarray([first, end], jnp.int32))
+    entries = list(range(first, max(first, end)))
+    assert int(got[0]) == len(entries)
+    assert np.asarray(got[1 : 1 + len(entries)]).tolist() == entries
+
+
+@pytest.mark.parametrize("listed", [1, 128, 512, 700])
+def test_short_gathered_step_sums_its_softmax_at_the_steps_width(listed):
+    """``DcpAttention._group_fold`` with ``width``: a gathered step that folds only
+    its first ``listed`` tokens (the rest unlisted, probability 0) leaves the
+    running maximum and denominator bit-identical to the whole step's fold with
+    the unlisted tokens at -inf, and the same accumulator."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import mla_dcp
+
+    tile, count, width = 8, 2, 1024
+    rng = np.random.default_rng(listed)
+    score = jnp.asarray(rng.standard_normal((count * tile, width)), jnp.float32) * 4
+    score = jnp.where(rng.random((count * tile, width)) < 0.3, -jnp.inf, score)
+    score = score.at[:, listed:].set(-jnp.inf)
+    values = jnp.asarray(rng.standard_normal((width, mla_dcp.LATENT)), jnp.float32)
+
+    def fold(score, tokens, step_width):
+        ws = SimpleNamespace(
+            maximum=[jnp.full((tile, 1), m, jnp.float32) for m in (-jnp.inf, 1.5)],
+            denominator=[jnp.full((tile, 1), d, jnp.float32) for d in (0.0, 2.0)],
+            accumulator=[
+                jnp.full((tile, mla_dcp.LATENT), a, jnp.float32) for a in (0.0, 0.25)
+            ],
+        )
+        attention = SimpleNamespace(
+            ws=ws, tile=tile, _fp8_operands=False, _operand=lambda x: x
+        )
+        mla_dcp.DcpAttention._group_fold(
+            attention,
+            score[:, :tokens],
+            lambda lanes: values[:tokens, lanes],
+            0,
+            count,
+            step_width,
+        )
+        return ws
+
+    whole, short = fold(score, width, None), fold(score, listed, width)
+    for i in range(count):
+        np.testing.assert_array_equal(
+            np.asarray(short.maximum[i]), np.asarray(whole.maximum[i])
+        )
+        np.testing.assert_array_equal(
+            np.asarray(short.denominator[i]), np.asarray(whole.denominator[i])
+        )
+        np.testing.assert_allclose(
+            np.asarray(short.accumulator[i]),
+            np.asarray(whole.accumulator[i]),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+
+def test_scores_over_output_keep_clear_of_live_projections(monkeypatch):
+    """decode_megakernel._dsa_layout's ``scores_over_output`` (B32 x 4's one-pass
+    form): the scorer's inputs go over the output projection only, the scores
+    after them (over the index-key projection too), every other view past both
+    projections and the scores, and no two views overlap but the ring and the
+    select's (dsa_decode.ring_in_attention)."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as kernel
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    dp2 = dsa_decode._config().replace(
+        attention_dp=2, dcp_group=16, dsa_select_capped_tokens=((64, 45056, 4),)
+    )
+    monkeypatch.setattr(dsa_decode, "_config", lambda: dp2)
+    mib = 2**20
+    gate = jax.ShapeDtypeStruct((7168, 384), jnp.bfloat16)
+    key_at, key_bytes = 21 * mib // 4, 7 * mib // 4
+    pool_layout = {
+        "m_o": 0,
+        "index_key": key_at,
+        "attention_bytes": 63 * mib // 4,
+        "m_gate": 17 * mib,
+        "pool_bytes": 32 * mib,
+    }
+    layout = kernel._dsa_layout(
+        pool_layout,
+        {"m_gate": gate},
+        batch_size=64,
+        local_tokens=45056,
+        page_tokens=512,
+        index_debug=False,
+        index_key_weight_bytes=key_bytes,
+        sequence_rows=4,
+        attention_dp=2,
+        allow_overflow=True,
+        scores_over_output=True,
+    )
+    spans = {}
+    for name, (shape, dtype) in kernel._dsa_view_shapes(
+        64, 45056, 512, False, 4, 2
+    ).items():
+        if name in layout:
+            size = kernel.pool_alias.storage_size(shape, jnp.dtype(dtype))
+            spans[name] = (layout[name], layout[name] + size)
+    inputs = kernel.SCORER_INPUT_VIEWS
+    assert max(spans[name][1] for name in inputs) <= layout["scores"] <= key_at
+    clear = max(spans["scores"][1], key_at + key_bytes)
+    later = [name for name in spans if name not in (*inputs, "scores")]
+    assert later and all(spans[name][0] >= clear for name in later)
+    select = {*kernel.SELECTION_VIEWS, "bounds", "state", "histogram"}
+    for first, (start, end) in spans.items():
+        for second, (other_start, other_end) in spans.items():
+            pair = {first, second}
+            if first < second and not ("ring" in pair and pair - {"ring"} <= select):
+                assert end <= other_start or other_end <= start, (first, second)
 
 
 MOE_FORMS = (
@@ -2535,7 +2685,7 @@ def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     "sequence_rows, passes",
     [
         (1, {64: (32,), 96: (24, 48), 128: (32, 64)}),
-        (4, {64: (32,), 96: (24, 48), 128: (32,)}),
+        (4, {64: (32,), 96: (24, 48), 128: (32, 64)}),
     ],
 )
 def test_k31_decode_stack_traces_a_capped_one_pass_beside_the_halves_at_dp2(
@@ -2545,7 +2695,7 @@ def test_k31_decode_stack_traces_a_capped_one_pass_beside_the_halves_at_dp2(
     halves of 24 and 32 rows) also trace the capped one-pass stack (48 and 64
     rows), whose views fit the attention allocation; the op chooses between the
     two on the device. B64 keeps its one stack. Of the verifies, B24 x 4 (96
-    rows) traces both and B32 x 4 its halves only. In a subprocess (the kernel
+    rows) and B32 x 4 (128 rows) trace both. In a subprocess (the kernel
     config is process-wide)."""
     import os
     import subprocess

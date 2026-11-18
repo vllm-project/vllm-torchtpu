@@ -113,6 +113,20 @@ GLOBAL_PAGES = _config().dcp_tables == "global"
 SPAN = 4  # pages per step
 SELECT_CALL_TOKENS = 1024  # dsa_select.TopkSelect.lanes' tokens a call (through IndexScorer.lanes)
 BUFFERS = 4  # steps in flight
+GATHER_ISSUE_UNROLL = 4  # listed sublane rows a trip of a gathered step's DMA issue loop
+
+
+def issue_in_trips(first, end, one, unroll: int = GATHER_ISSUE_UNROLL) -> None:
+    """``one(entry)`` for every ``entry`` in ``[first, end)`` (traced), in order: ``unroll`` independent entries a trip, so
+    their SMEM reads and address arithmetic overlap, then the remainder one a trip."""
+    trips = jnp.maximum(end - first, 0) // unroll
+
+    @pl.loop(0, trips)
+    def unrolled(t):
+        for k in range(unroll):
+            one(first + t * unroll + k)
+
+    pl.loop(first + trips * unroll, end)(one)
 
 
 def page_plan(batch: int, heads: int = HEADS_PER_RANK, sequence_rows: int = 1,
@@ -845,21 +859,41 @@ class DcpAttention:
             group_rows = 4
             if scores_first and self.sequence_rows == 4:
                 group_rows = 2
-            for first in range(0, self.sequence_rows, group_rows):
-                if self.index is None:
-                    query = jax.lax.broadcasted_iota(jnp.int32, (4 * self.tile, 1), 0) // self.tile
-                    visible = token < self.position_ref[row] + first + query
-                else:  # Kimi-K3.1: each verify row its own selection
-                    visible = jnp.concatenate([jnp.broadcast_to(chosen(first + q), (self.tile, token.shape[1]))
-                                               for q in range(group_rows)], axis=0)
-                score = self._group_scores(load, visible, row - base + first, group_rows)
-                if scores_first:
-                    scores[first] = score
-                else:
-                    self._group_fold(score, load, row - base + first, group_rows)
-            # Every group's QK before any fold, so the later QK's matrix work overlaps the earlier group's softmax and PV.
-            for first, score in scores.items():
-                self._group_fold(score, load, row - base + first, group_rows)
+            def grouped(pages):
+                """The groups' QK and fold over the step's first ``pages`` pages (fewer than ``span``: a gathered
+                step's listed ones, every later token unlisted and so of probability 0)."""
+                width = self.span * self.page_tokens
+                part = load if pages == self.span else (
+                    lambda lanes: load(lanes, pl.ds(0, pages * self.page_tokens)))
+                for first in range(0, self.sequence_rows, group_rows):
+                    if self.index is None:
+                        query = jax.lax.broadcasted_iota(jnp.int32, (4 * self.tile, 1), 0) // self.tile
+                        visible = token < self.position_ref[row] + first + query
+                    elif pages < self.span:
+                        visible = jnp.concatenate([jnp.broadcast_to(
+                            self._gather_visible(row + first + q, local_step, 0, pages, count) != 0,
+                            (self.tile, pages * self.page_tokens)) for q in range(group_rows)], axis=0)
+                    else:  # Kimi-K3.1: each verify row its own selection
+                        visible = jnp.concatenate([jnp.broadcast_to(chosen(first + q), (self.tile, token.shape[1]))
+                                                   for q in range(group_rows)], axis=0)
+                    score = self._group_scores(part, visible, row - base + first, group_rows)
+                    if scores_first:
+                        scores[first] = score
+                    else:
+                        self._group_fold(score, part, row - base + first, group_rows, width)
+                # Every group's QK before any fold, so the later QK's matrix work overlaps the earlier group's softmax and PV.
+                for first, score in scores.items():
+                    self._group_fold(score, part, row - base + first, group_rows, width)
+
+            if self.gather and not scores_first:
+                # A gathered step of fewer listed pages than the span folds only those (_group_fold keeps the
+                # whole step's softmax sum).
+                pages = count - local_step * self.span
+                pl.when(jnp.logical_not(listed) | (pages >= self.span))(lambda: grouped(self.span))
+                for tail_pages in range(1, self.span):
+                    pl.when(listed & (pages == tail_pages))(lambda tail_pages=tail_pages: grouped(tail_pages))
+            else:
+                grouped(self.span)
         else:
             @pl.loop(0, self.sequence_rows)
             def query(r):
@@ -1015,14 +1049,11 @@ class DcpAttention:
             first = local_step * self.span * page_rows
             end = jnp.minimum(rows, first + self.span * page_rows)
 
-            def one(entry, last):
+            def one(entry):
                 code = lists.smem_codes[list_slot, entry] & ((1 << dsa_gather.CODE_BITS) - 1)
-                local = code >> 7
-                block = jnp.where(local == last[0], last[1], block_of(local))
-                copy(pool, block, code & (page_rows - 1), 1, entry - first)
-                return local, block
+                copy(pool, block_of(code >> 7), code & (page_rows - 1), 1, entry - first)
 
-            jax.lax.fori_loop(first, end, one, (jnp.int32(-1), jnp.int32(0)))
+            issue_in_trips(first, end, one)
 
         pools = self.cache.pool_ref
 
@@ -1117,7 +1148,7 @@ class DcpAttention:
 
     def _pages(self, slot):
         """``load(lanes, tokens=None)``: buffer ``slot``'s pages in the cache
-        dtype (``tokens``, a range of them: native buffers only)."""
+        dtype (``tokens``, a range of them: whole sublane rows of packed buffers)."""
         if self.native:
             def native(lanes, tokens=None):
                 return self.ws.pages[slot, slice(None) if tokens is None else tokens, lanes]
@@ -1125,8 +1156,10 @@ class DcpAttention:
         words = self.ws.pages.bitcast(jnp.uint32).at[slot].reshape(self.span * self.page_rows, LANES)
 
         def packed(lanes, tokens=None):
-            assert tokens is None, "token ranges need native pages"
-            return pltpu.bitcast(words[:, lanes], self.cache.dtype)
+            if tokens is None:
+                return pltpu.bitcast(words[:, lanes], self.cache.dtype)
+            rows = pl.ds(tokens.start // self.packing, tokens.size // self.packing)
+            return pltpu.bitcast(words[rows, lanes], self.cache.dtype)
         return packed
 
     def _attend_range(self, first, end, base):
@@ -1457,14 +1490,17 @@ class DcpAttention:
             score = score * jnp.concatenate([self.ws.query_scale[held + i] for i in range(count)], axis=0)
         return jnp.where(visible, score, -jnp.inf)
 
-    def _group_fold(self, score, load, held, count):
-        """Fold grouped PV back into each query's own online state."""
+    def _group_fold(self, score, load, held, count, width=None):
+        """Fold grouped PV back into each query's own online state. ``width``: the step's tokens, of which
+        ``score`` holds the first (the rest of probability 0), summed at that width (the same bits)."""
         ws = self.ws
         previous = jnp.concatenate([ws.maximum[held + i] for i in range(count)], axis=0)
         new_maximum = jnp.maximum(previous, jnp.max(score, axis=1, keepdims=True))
         scale = jnp.exp(previous - new_maximum)
         probabilities = jnp.exp(score - new_maximum)
-        totals = jnp.sum(probabilities, axis=1, keepdims=True)
+        padding = (width or score.shape[1]) - score.shape[1]
+        totals = jnp.sum(jnp.pad(probabilities, ((0, 0), (0, padding))) if padding else probabilities,
+                         axis=1, keepdims=True)
         values = self._operand(load(pl.ds(0, LATENT)))
         if self._fp8_operands:
             weighted = jax.lax.dot_general((probabilities * 256).astype(jnp.float8_e4m3fn), values,

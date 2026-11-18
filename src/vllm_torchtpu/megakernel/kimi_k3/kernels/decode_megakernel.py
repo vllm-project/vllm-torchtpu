@@ -5852,6 +5852,7 @@ def mla_dcp_shards(
     index: dsa_decode.IndexScratch | None = None,
     early_fields: bool = False,
     live_ref: TensorLike | None = None,
+    output_after_select: bool = False,
 ) -> None:
     """One MLA layer of attention DP under DCP: the rank's held TP32 shards
     (3 heads each) attend in one ``mla_dcp.DcpAttention`` call over the DP
@@ -5877,10 +5878,14 @@ def mla_dcp_shards(
     the shards' query-up dots run before the kv-down dot and the fields leave
     after them. ``live_ref`` (the batch's serving slots, nonzero for a request):
     the group's padding rows read no pages and chunks after its last live row are
-    skipped (``mla_dcp.DcpAttention.live_ref``)."""
+    skipped (``mla_dcp.DcpAttention.live_ref``). ``output_after_select``: the
+    output projection's copy starts after the select, whose scores overlay it
+    (``_dsa_layout``'s ``scores_over_output``)."""
     index_keys = weights.index_key_projection is not None
     if index_keys != (index is not None):
         raise ValueError("K3.1's DP layer takes its index scratch")
+    if output_after_select and not index_keys:
+        raise ValueError("output_after_select defers the output projection's copy past K3.1's select")
     rows = hidden_ref.shape[0]
     shards = attended_out.shape[0]
     up_stream = streams["key_value_up"]
@@ -5933,6 +5938,8 @@ def mla_dcp_shards(
             for g, scratch in enumerate(passes)]
         scorer.selection = selections[0] if len(selections) == 1 else selections
         dcp_attention.index = scorer
+        if output_after_select:
+            scorer.after_select = lambda: pl.when(guard)(lambda: start_copy("output"))
         ring_in_attention = dsa_decode.ring_in_attention(rows, local_tokens, sequence_rows)
         if not ring_in_attention:
             scorer.prime()
@@ -5959,7 +5966,8 @@ def mla_dcp_shards(
     def start_output_projection_copy():
         if index_keys:
             weight_copies.index_key.start()
-        start_copy("output")
+        if not output_after_select:
+            start_copy("output")
 
     query_latent = (
         query_latent
@@ -7476,6 +7484,7 @@ def _dsa_view_shapes(batch_size, local_tokens, page_tokens, index_debug, sequenc
 
 
 SELECTION_VIEWS = ("mask", "words", "summary", "count")  # the select's marked selection (dsa_select.scratch_shapes)
+SCORER_INPUT_VIEWS = ("queries", "weights", "fields")  # the indexer views only the scorer reads (dsa_decode.scratch_shapes)
 
 
 def _dsa_region_b_names(attention_dp: int) -> tuple[str, ...]:
@@ -7495,7 +7504,8 @@ def _dsa_region_b_bytes(group_rows: int, local_tokens: int, page_tokens: int, se
 
 
 def _dsa_layout(pool_layout, pool_weights, *, batch_size, local_tokens, page_tokens, index_debug,
-                index_key_weight_bytes, sequence_rows=1, attention_dp=1, allow_overflow=False):
+                index_key_weight_bytes, sequence_rows=1, attention_dp=1, allow_overflow=False,
+                scores_over_output=False):
     """Byte offsets of Kimi-K3.1's indexer views (``dsa_decode.scratch_shapes``) in the projection/expert pool,
     and the two ranges they stay in (``region_b``, ``region_a``) with where each ends (``region_*_end``):
 
@@ -7508,14 +7518,26 @@ def _dsa_layout(pool_layout, pool_weights, *, batch_size, local_tokens, page_tok
       block-major in one pass (``dsa_decode.ring_in_attention``) also ``ring``, over the select's views, which the
       select first writes after the scorer's last read of the ring;
     - bit words in two passes (``_dsa_view_shapes``): each pass's selection and ``state`` over its rows' half of
-      ``weights``, which the pass's select first writes after the pass's scorer's last read of those rows."""
+      ``weights``, which the pass's select first writes after the pass's scorer's last read of those rows;
+    - with ``scores_over_output`` ``SCORER_INPUT_VIEWS`` over the output projection, whose copy then starts after
+      the select, and ``scores`` after them, also over the index-key projection, which is projected before the
+      scorer stores; the other allocation views after both projections and ``scores``."""
     shapes = _dsa_view_shapes(batch_size, local_tokens, page_tokens, index_debug, sequence_rows, attention_dp)
     size = {name: pool_alias.storage_size(shape, jnp.dtype(dtype)) for name, (shape, dtype) in shapes.items()}
     gate = pool_weights["m_gate"]
-    layout = {
+    region_a = pool_layout["index_key"] + index_key_weight_bytes
+    layout = {}
+    if scores_over_output:
+        offset = pool_layout["m_o"]
+        for name in (*SCORER_INPUT_VIEWS, "scores"):
+            layout[name], offset = offset, offset + size[name]
+        if layout["scores"] > pool_layout["index_key"]:
+            raise ValueError("K3.1's scorer inputs must fit over the output projection")
+        region_a = max(region_a, offset)
+    layout.update({
         "region_b": (pool_layout["m_gate"] + pool_alias.storage_size(gate.shape, gate.dtype), pool_layout["pool_bytes"]),
-        "region_a": (pool_layout["index_key"] + index_key_weight_bytes, pool_layout["attention_bytes"]),
-    }
+        "region_a": (region_a, pool_layout["attention_bytes"]),
+    })
     over_weights = ()
     if "words_b" in shapes:
         over_weights = tuple(name + suffix for suffix in ("", "_b") for name in (*SELECTION_VIEWS, "state")
@@ -7524,7 +7546,7 @@ def _dsa_layout(pool_layout, pool_weights, *, batch_size, local_tokens, page_tok
         "queries", "weights", "fields", "scores", "new_scores",
         *(name for name in SELECTION_VIEWS if name in shapes), "bounds", "state", "histogram",
         *(f"{name}_b" for name in (*SELECTION_VIEWS, "state") if f"{name}_b" in shapes),
-        *(dsa_decode.DEBUG_VIEWS if index_debug else ())) if name not in over_weights)
+        *(dsa_decode.DEBUG_VIEWS if index_debug else ())) if name not in over_weights and name not in layout)
     in_attention, ring_end = dsa_decode.ring_in_attention(batch_size, local_tokens, sequence_rows), 0
     b_names = tuple(name for name in _dsa_region_b_names(attention_dp) if not (in_attention and name == "ring"))
     for region, names in (("region_b", b_names), ("region_a", a_names)):
@@ -10223,6 +10245,7 @@ def stack(
                                           or verify4_dp2 and batch_size in (16, 32)
                                           or verify8_dp2 and batch_size == 16),
                             live_ref=live_ref if plain_dp2 and batch_size > 32 or verify4_dp2 and batch_size >= 64 else None,
+                            output_after_select=scores_over_output,
                         )
                     def hand_out_copies(semaphores):
                         return (
@@ -11092,13 +11115,22 @@ def stack(
         managed=pool_managed, dense_bytes=dense_slabs * dense_slab_bytes,
         index_key_weight_bytes=index_key_weight_bytes, index_region_b_bytes=index_region_b_bytes,
     )
-    attention_extra = 0
+    attention_extra, scores_over_output = 0, False
     if index_keys and POOLED_WEIGHTS:
         # An attention allocation at least as long as the indexer views past the MLA output weights.
-        views = _dsa_layout(pool_layout, pool_weights, batch_size=group_rows, local_tokens=index_tokens,
-                            page_tokens=page_tokens, index_debug=index_debug,
-                            index_key_weight_bytes=index_key_weight_bytes, sequence_rows=sequence_rows,
-                            attention_dp=attention_dp, allow_overflow=True)
+        def place_views(**options):
+            return _dsa_layout(pool_layout, pool_weights, batch_size=group_rows, local_tokens=index_tokens,
+                               page_tokens=page_tokens, index_debug=index_debug,
+                               index_key_weight_bytes=index_key_weight_bytes, sequence_rows=sequence_rows,
+                               attention_dp=attention_dp, allow_overflow=True, **options)
+
+        views = place_views()
+        # Attention DP's one-pass views that overflow it put the scorer's over the output projection, whose copy
+        # mla_dcp_shards then starts after the select; not with index_debug, whose copy-out reads them after it.
+        scores_over_output = (attention_dp > 1 and select_rows == group_rows and not index_debug
+                              and views["region_a_end"] > pool_layout["attention_bytes"])
+        if scores_over_output:
+            views = place_views(scores_over_output=True)
         attention_extra = max(0, -(-(views["region_a_end"] - pool_layout["attention_bytes"]) // 4096) * 4096)
     if attention_extra:
         pool_layout = _pool_layout(
@@ -11391,7 +11423,7 @@ def stack(
         dsa_layout = _dsa_layout(pool_layout, pool_weights, batch_size=group_rows, local_tokens=index_tokens,
                                  page_tokens=page_tokens, index_debug=index_debug,
                                  index_key_weight_bytes=index_key_weight_bytes, sequence_rows=sequence_rows,
-                                 attention_dp=attention_dp)
+                                 attention_dp=attention_dp, scores_over_output=scores_over_output)
     if _config().vmem_report:
         print(f"VMEM plan, batch {batch_size}:\n{vmem_report}", flush=True)
     if vmem_peak > VMEM_LIMIT_BYTES:

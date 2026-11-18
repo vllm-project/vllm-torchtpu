@@ -202,6 +202,7 @@ class KernelConfig:
         (48, 45568),
         (64, 22528),
         (48, 43520, 4),
+        (64, 45056, 4),
     )
     # Kimi-K3.1's select at 16 rows and more: virtual rows in descending
     # order of their sequences' positions (one permutation a step), so each
@@ -211,7 +212,8 @@ class KernelConfig:
     # 16-bit halves of int32 lanes (half the bytes) in a flat exchange, the
     # receiver unpacking every member's packet before the sum; while a row's
     # local tokens (and so every count) stay below 2^16, else int32 counts in
-    # the host exchange.
+    # the host exchange. Also the 16-rank window form's counts (dsa_select_window_rows):
+    # the window round's bins two to a lane, under the same bound.
     dsa_select_pack16: bool = True
     # Kimi-K3.1's select: stop the rounds once every row is decided (the count
     # at or above the lower edge of its current bin is exactly k, so every key
@@ -244,6 +246,11 @@ class KernelConfig:
     # planes and word tiles a loop trip (1: rolled), so the tiles' summaries
     # overlap.
     dsa_select_words_unroll: int = 4
+    # That form's in-bin keys a member sends a row (0: off), with the counts of the
+    # first round whose bin has at most 16 bits unresolved: when no member holds
+    # more in a row's bin, every member finds the row's threshold from them and
+    # the later digit rounds have nothing left to resolve. The same selection.
+    dsa_select_window_gather: int = 30
     # Kimi-K3.1's gathered sparse fold (kernels/dsa_gather.py): a sparse row of at
     # least dsa_gather_min_pages local pages whose selection lists at most
     # dsa_gather_capacity sublane rows folds only those rows; other rows fold
@@ -430,6 +437,11 @@ class KernelConfig:
             raise ValueError("dsa_select_packed_unroll is 0, 2 or 4")
         if self.dsa_select_words_unroll not in (1, 2, 4):
             raise ValueError("dsa_select_words_unroll is 1, 2 or 4")
+        gather = self.dsa_select_window_gather
+        if gather and not (self.dsa_select_window_slots and gather % 2 == 0
+                           and gather <= 254):
+            raise ValueError("dsa_select_window_gather is an even count of at most "
+                             "254 keys, with dsa_select_window_slots")
         if self.prefill_expert_parallel not in (8, 16):
             raise ValueError("prefill_expert_parallel is 8 or 16")
         if self.routed_expert_slots not in (3, 4):

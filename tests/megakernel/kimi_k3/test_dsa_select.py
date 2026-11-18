@@ -244,6 +244,10 @@ def test_dcp16_verifies_take_the_window_form(monkeypatch):
         assert (form.window, form.bits, form.stop) == (True, 6, stop)
         assert form == dsa_select.select_form(rows, 2**16, passes, 1)
         assert form == dsa_select.select_form(rows, 2**16, passes, 8)
+    # 16-bit counts while every member's count stays below 2^16.
+    monkeypatch.setattr(dsa_select, "PACK16", True)
+    assert dsa_select.select_form(32, 2**16 - 512, 1, 4).wire == "pack16"
+    assert dsa_select.select_form(32, 2**16, 1, 4).wire == "int32"
 
 
 WORD_POINTS = [
@@ -522,6 +526,23 @@ def test_forms_and_rounds():
         dsa_select.SelectForm(4, "flat", "cumulative", "after", unroll=2)
     with pytest.raises(ValueError, match="unknown select form"):
         dsa_select.SelectForm(6, "flat", "packed", "after")
+    # 6-bit digits after the candidates' window: 6, 6, 6, 4 (6 x 5 and 2 starting over).
+    window6 = dsa_select.SelectForm(
+        6, "flat", "packed", "after", "int32", "any", 4, window=True, compact=8
+    )
+    assert (window6.rounds, window6.first_stop) == (7, 2)
+    assert dsa_select._histogram_packet(32, 1, window6) == (16, 128)
+    # Gathered keys with the round over a 16-bit bin: 15 offset pairs and a count.
+    gathered = _gathered_form()
+    assert (gathered.gather_round, gathered.gather_width) == (2, 16)
+    entries = dsa_select.persistent_scratch(32, 64 * 512, 512, 16, gathered)
+    assert len(entries) == len(dsa_select.persistent_names(gathered, 16)) == 6
+    with pytest.raises(ValueError, match="gathered keys"):
+        _gathered_form(gather=31)
+    with pytest.raises(ValueError, match="gathered keys"):  # no candidates
+        dsa_select.SelectForm(
+            8, "flat", "packed", "after", "int32", "any", 4, True, 0, 30
+        )
     assert dsa_select._histogram_packet(8, 1, _forms("off")[1]) == (8, 128)
     for form in _forms("any"):
         for group in (8, 32):
@@ -810,6 +831,49 @@ def test_window_select_at_16_and_32_rows_is_the_reference(stop, slots, bits):
 
     form = dsa_select.SelectForm(
         bits, "flat", "packed", "after", "int32", stop, 4, window=True, compact=slots
+    )
+    for point in WINDOW_POINTS:
+        _select_on_ranks(8, [point], form=form)
+
+
+def _gathered_form(stop="any", slots=8, gather=30, wire="int32"):
+    """6-bit digits after the window, with gathered keys."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
+
+    return dsa_select.SelectForm(
+        6, "flat", "packed", "after", wire, stop, 4, True, slots, gather
+    )
+
+
+@pytest.mark.parametrize("stop,slots", [("any", 8), ("even", 8), ("any", 2)])
+def test_window_select_with_gathered_keys_is_the_reference(stop, slots):
+    """6-bit digits after the window with each member's in-bin candidates gathered:
+    rows resolved from them (normal scores), rows past the gather (rounded scores,
+    threshold ties, rows that start over) and members counting every plane (two
+    slots) finish their digit rounds: exact, ties included."""
+    for point in WINDOW_POINTS:
+        _select_on_ranks(8, [point], form=_gathered_form(stop, slots))
+
+
+def test_window_select_with_gathered_keys_has_no_races():
+    _select_on_ranks(8, [WINDOW_POINTS[3]], races=True, form=_gathered_form())
+
+
+@pytest.mark.parametrize("stop,slots", [("any", 8), ("even", 8), ("any", 2)])
+def test_window_select_with_16_bit_counts_is_the_reference(stop, slots):
+    """The gathered window form with its counts as 16-bit halves (32 lanes a row),
+    and at 48 rows (12-row packets): exact, ties included."""
+    for point in WINDOW_POINTS + [(48, 512, [9000, 3000, 30000, 2100], "normal")]:
+        _select_on_ranks(8, [point], form=_gathered_form(stop, slots, wire="pack16"))
+
+
+def test_window_select_with_16_bit_counts_and_4_bit_digits_is_the_reference():
+    """The 4-bit window form without candidates (16 bins, 8 lanes a row) with
+    16-bit counts: exact, ties included."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
+
+    form = dsa_select.SelectForm(
+        4, "flat", "packed", "after", "pack16", "any", 4, window=True
     )
     for point in WINDOW_POINTS:
         _select_on_ranks(8, [point], form=form)

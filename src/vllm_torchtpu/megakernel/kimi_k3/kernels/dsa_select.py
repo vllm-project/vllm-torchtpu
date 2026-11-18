@@ -59,6 +59,13 @@ those planes: every later round's prefix lies in the bin, so its counts are the 
 A member with more than ``compact`` such keys in one lane of one row, or with a row
 that starts over, counts every plane as before.
 
+Gather (``SelectForm.gather``). With the counts of the first round whose bin leaves at
+most ``GATHER_BITS`` bits unresolved, each member sends every row's candidates in its
+bin (their offsets in the bin, as many as ``gather``; past that, or counting every
+plane, an overflow mark). A row that no member marked takes from the gathered offsets
+the threshold its last digit round would leave (the ``k - upper``-th highest, the
+counts above and at it) and is resolved: the later rounds have nothing left to count.
+
 Stop. A row is decided once the count at or above the lower edge of its
 current bin is exactly ``INDEX_TOPK``: every key in the bin is selected, so
 the edge serves as ``tau`` with every tie taken, and no later round changes
@@ -137,6 +144,7 @@ INT32_MIN = -(2**31)
 INT32_MAX = 2**31 - 1
 BIN_CHUNK = 16  # digit values counted per pass over the keys
 FIELD_PLANES = 255  # planes an 8-bit packed counter may count before widening
+NIBBLE_PLANES = 12  # planes a 4-bit packed counter counts before it is added to the 8-bit ones (at most 15)
 STATE_PLANES = 5  # early, base (tau ^ INT32_MIN), upper (count > tau), offset (tie ranks), at (count >= tau)
 EARLY, BASE, UPPER, OFFSET, AT = range(STATE_PLANES)
 MAX_PAGES = 128  # a tie packet's lanes: tables over this many local pages are refused
@@ -154,6 +162,7 @@ WINDOW_SHIFT = {8: 22, 4: 24}
 WINDOW_LOW = 120 << 23
 COMPACT_SLOTS = 16  # the planes of SelectForm.compact in the forms select_form gives
 CANDIDATE_PLANES_SLOT = 12  # the select scalars' entry of the largest candidate count a lane (SelectForm.compact)
+GATHER_BITS = 16  # SelectForm.gather: the unresolved bits of a gathered bin (a key's offset in it, half a lane)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -169,7 +178,8 @@ class SelectForm:
     ``even`` number of rounds; the module docstring) and ``unroll`` the packed
     count pass's key planes a loop trip (2 or 4:
     ``TopkSelect._packed_pass_unrolled``) and ``window`` whether the first round
-    is over the window (the module docstring)."""
+    is over the window (the module docstring), ``compact`` its candidate planes and
+    ``gather`` the in-bin candidates a member sends a row (the module docstring)."""
 
     bits: int
     exchange: str
@@ -180,6 +190,7 @@ class SelectForm:
     unroll: int = 1
     window: bool = False
     compact: int = 0
+    gather: int = 0
 
     def __post_init__(self):
         if self.bits not in ((4, 6, 8) if self.compact else (4, 8)) or self.exchange not in ("flat", "host", "chip") or (
@@ -188,12 +199,17 @@ class SelectForm:
                 self.unroll not in (1, 2, 4)) or (self.unroll > 1 and self.histogram != "packed"):
             raise ValueError(f"unknown select form {self}")
         if self.wire == "pack16" and (self.exchange in ("flat", "chip"), self.histogram, self.row_sum) != (True, "packed", "after") or (
-                self.wire == "pack16" and self.bits != 8):
-            raise ValueError(f"16-bit counts need a flat exchange of 8-bit packed counts per virtual row, not {self}")
+                self.wire == "pack16" and self.bits != 8 and not self.window):
+            raise ValueError(f"16-bit counts need a flat exchange of 8-bit (or window) packed counts per virtual row, "
+                             f"not {self}")
         if self.compact and not self.window:
             raise ValueError(f"candidates need the first round's window, not {self}")
         if self.window and (self.histogram != "packed" or self.unroll == 1 or self.stop == "off"):
             raise ValueError(f"the first round's window needs an unrolled packed pass and the stop, not {self}")
+        if self.gather and not (self.compact and self.gather % 2 == 0 and self.gather_width <= LANES
+                                and self.gather_round <= self.first_stop < self.rounds - 1):
+            raise ValueError(f"gathered keys need the candidates, an even count of them and a round that "
+                             f"always runs, not {self}")
 
     @property
     def window_bits(self) -> int:
@@ -216,6 +232,17 @@ class SelectForm:
             return first + (first % 2 == 0) if self.stop == "even" else first
         first = -(-STOP_BITS // self.bits) - 1
         return first + (first % 2 == 0) if self.stop == "even" else first
+
+    @property
+    def gather_round(self) -> int:
+        """The round that sends the gathered keys: the first whose bin, in a row that
+        does not start over, leaves at most ``GATHER_BITS`` bits unresolved."""
+        return 1 + max(0, -(-(WINDOW_SHIFT[self.window_bits] - GATHER_BITS) // self.bits))
+
+    @property
+    def gather_width(self) -> int:
+        """A row's lanes in the gather packet: its keys' offsets two a lane, then their count."""
+        return 1 << (self.gather // 2).bit_length()
 
 
 SELECT_FORMS: dict[int, SelectForm] = {
@@ -254,7 +281,8 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     (:func:`mla_dcp.verify_shape`) and at plain B32 with no attention DP the first round's window; calls
     of ``KernelConfig.dsa_select_window_rows`` rows and more in 16-rank DCP groups (plain decode and
     verifies) the first round's window, then 4-bit digits over the candidates (6-bit from
-    ``KernelConfig.dsa_select_window_wide_rows`` rows)."""
+    ``KernelConfig.dsa_select_window_wide_rows`` rows), and ``KernelConfig.dsa_select_window_gather``
+    gathered keys, their counts 16-bit with ``KernelConfig.dsa_select_pack16`` below 2^16 local tokens."""
     stop = "off" if not STOP else "any" if passes == 1 else "even"
     two_eights = (mla_dcp.two_sequences_of_eight(rows, sequence_rows)
                   or mla_dcp.verify_shape(rows, sequence_rows) == (4, 4))
@@ -264,8 +292,9 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     window_rows, wide_rows = _config().dsa_select_window_rows, _config().dsa_select_window_wide_rows
     if window_rows and mla_dcp.GROUP == 16 and rows >= window_rows and stop != "off":
         bits = 6 if wide_rows and rows >= wide_rows else 4
-        return SelectForm(bits, "flat", "packed", "after", "int32", stop, PACKED_UNROLL or 4, window=True,
-                          compact=_config().dsa_select_window_slots)
+        wire = "pack16" if PACK16 and local_tokens < 2**16 else "int32"
+        return SelectForm(bits, "flat", "packed", "after", wire, stop, PACKED_UNROLL or 4, window=True,
+                          compact=_config().dsa_select_window_slots, gather=_config().dsa_select_window_gather)
     if mla_dcp.GROUP == 16 and rows in DCP16_FORMS:
         return dataclasses.replace(DCP16_FORMS[rows], stop=stop, unroll=COUNT_UNROLL)
     if PACK16 and (rows == 8 or two_eights and window) and local_tokens < 2**16:
@@ -298,8 +327,8 @@ def scratch_shapes(batch: int, local_tokens: int, form: SelectForm,
     token ``128 s + l``), ``summary`` (bit ``w % 32`` of lane ``w // 32``
     whether word ``w`` = ``[w // 128, v, w % 128]`` is nonzero) and ``count``
     (the row's selected local tokens, lane-broadcast); then ``bounds`` (each
-    virtual row's local tokens), ``state`` (``STATE_PLANES``) and
-    ``histogram`` (the rounds' digit counts)."""
+    virtual row's local tokens), ``state`` (``STATE_PLANES``, the candidates and
+    with ``gather`` the packet's rows) and ``histogram`` (the rounds' digit counts)."""
     planes, vrows, _ = dsa_decode.score_shape(local_tokens, batch)
     shapes: dict[str, tuple[tuple[int, ...], Any]] = {}
     if words:
@@ -310,7 +339,8 @@ def scratch_shapes(batch: int, local_tokens: int, form: SelectForm,
                       count=((vrows, LANES), jnp.int32))
     else:
         shapes["mask"] = ((-(-planes // 4), vrows, LANES), jnp.int32)
-    shapes.update(bounds=((vrows, LANES), jnp.int32), state=((STATE_PLANES + form.compact, vrows, LANES), jnp.int32),
+    state = STATE_PLANES + form.compact + (1 if form.gather else 0)
+    shapes.update(bounds=((vrows, LANES), jnp.int32), state=((state, vrows, LANES), jnp.int32),
                   histogram=((vrows, max(2**form.bits, LANES)), jnp.int32))
     return shapes
 
@@ -338,6 +368,16 @@ def _group_sum(x, groups: int):
     step = 1
     while step < groups:
         mate = jnp.where((sub & step) != 0, pltpu.roll(x, step, 0), pltpu.roll(x, 8 - step, 0))
+        x, step = x + mate, 2 * step
+    return x
+
+
+def _lane_group_sum(x, width: int):
+    """Sum over each aligned run of ``width`` lanes, on each of them."""
+    lane = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    step = 1
+    while step < width:
+        mate = jnp.where((lane & step) != 0, pltpu.roll(x, step, 1), pltpu.roll(x, LANES - step, 1))
         x, step = x + mate, 2 * step
     return x
 
@@ -474,7 +514,7 @@ def _histogram_width(form: SelectForm) -> int:
 
 def _histogram_packet(vrows: int, parts: int, form: SelectForm) -> tuple[int, int]:
     if form.wire == "pack16":
-        return vrows, 2**form.bits // 2
+        return _packet_shape(vrows, _histogram_width(form) // 2)
     if form.row_sum == "before" and parts > 1:
         return SUBLANES, LANES
     return _packet_shape(vrows, _histogram_width(form))
@@ -484,8 +524,9 @@ def persistent_scratch(batch: int, local_tokens: int, page_tokens: int, group: i
                        order_rows: int = 0) -> tuple:
     """The select's persistent VMEM, which peers write (:func:`persistent_names`):
     per histogram exchange stage an inbox ``[parity, slots, packet]`` and its
-    received / sent DMA semaphores, then the tie inbox ``[1, group, packet]``
-    and its semaphores."""
+    received / sent DMA semaphores, with ``gather`` the gather inbox ``[1, group,
+    packet]`` and its semaphores, then the tie inbox ``[1, group, packet]`` and
+    its semaphores."""
     vrows, parts = dsa_decode.virtual_rows(batch)
     packet = _histogram_packet(vrows, parts, form)
     wires = []
@@ -493,6 +534,9 @@ def persistent_scratch(batch: int, local_tokens: int, page_tokens: int, group: i
         wires += [pltpu.VMEM((2, slots, *packet), jnp.int32), pltpu.SemaphoreType.DMA((2, 2))]
     if order_rows and sorted_rows(order_rows):
         wires += [pltpu.SMEM((3, order_rows), jnp.int32)]  # sort_rows's order
+    if form.gather:
+        wires += [pltpu.VMEM((1, group, *_packet_shape(vrows, form.gather_width)), jnp.int32),
+                  pltpu.SemaphoreType.DMA((2, 1))]
     tie_packet = _packet_shape(vrows, tie_pages(local_tokens, page_tokens))
     return (*wires, pltpu.VMEM((1, group, *tie_packet), jnp.int32), pltpu.SemaphoreType.DMA((2, 1)))
 
@@ -506,6 +550,8 @@ def persistent_names(form: SelectForm, group: int = mla_dcp.GROUP, order_rows: i
         names += [f"dsa select {stage} inbox", f"dsa select {stage} semaphores"]
     if order_rows and sorted_rows(order_rows):
         names += ["dsa select order"]
+    if form.gather:
+        names += ["dsa select gather inbox", "dsa select gather semaphores"]
     return (*names, "dsa select tie inbox", "dsa select tie semaphores")
 
 
@@ -547,9 +593,9 @@ def _window_bin(key, bits):
     """``key``'s bin in the first round over the window of ``bits``-bit digits (the
     module docstring): monotonic in the key."""
     bins, negative, shift = WINDOW_BINS[bits], WINDOW_NEGATIVE[bits], WINDOW_SHIFT[bits]
-    below = jnp.clip(jax.lax.shift_right_arithmetic(key + WINDOW_LOW + (negative << shift), shift) + 1, 0, negative + 1)
-    above = jnp.clip(jax.lax.shift_right_arithmetic(key - WINDOW_LOW, shift), 0, bins - negative - 3)
-    return jnp.where(key >= WINDOW_LOW, above + negative + 2, below)
+    # Every bin edge is a multiple of 2^shift: the bins below the window's positive part, plus those in it.
+    unit, low = jax.lax.shift_right_arithmetic(key, shift), WINDOW_LOW >> shift
+    return jnp.clip(unit + low + negative + 1, 0, negative + 1) + jnp.clip(unit - low + 1, 0, bins - negative - 2)
 
 
 def _new_chosen(score, base, early, at):
@@ -678,12 +724,17 @@ class TopkSelect:
         self.tie_width = tie_pages(local_tokens, page_tokens)
         self.stages = _select_stages(form.exchange, group)
         if scratch.wires:
-            # Each stage's inbox, then the tie inbox, each followed by its semaphores; a sorted call's order is no inbox.
+            # Each stage's inbox, the gather inbox, then the tie inbox, each followed by its semaphores; a sorted
+            # call's order is no inbox.
             wires = [wire for wire in scratch.wires if wire is not scratch.order]
             held = [inbox.shape[1] for inbox in wires[::2]]
-            wanted = [slots for slots, _ in self.stages] + [group]
+            wanted = [slots for slots, _ in self.stages] + ([group] if form.gather else []) + [group]
             if len(wires) != 2 * len(wanted) or held != wanted:
                 raise ValueError(f"select: inboxes of {held} members' slots, not {wanted} for a group of {group}")
+            self.gather_wires = tuple(wires[-4:-2]) if form.gather else ()
+        self.gather_packet = _packet_shape(self.vrows, form.gather_width) if form.gather else None
+        if form.gather and self.parts > 1:
+            raise ValueError(f"select: gathered keys resolve whole rows, not {self.parts} virtual rows a row")
         # At eight rows and more a row is one virtual row: there is nothing to sum.
         self.sum_first = form.row_sum == "before" and self.parts > 1
         self.pieces = _row_pieces(self.vrows // self.parts, self.bins) if self.sum_first else []
@@ -718,31 +769,28 @@ class TopkSelect:
         return self.s.state.at[plane]
 
     def _bounds(self):
-        """Each virtual row's bound and early flag (a rolled loop over rows,
-        one aligned tile store each) and the call's largest plane bound."""
+        """Each virtual row's bound and early flag (a rolled loop over 8-row
+        blocks, each block's from its rows' positions as one tile) and the
+        call's and each block's largest plane bound."""
         s, g, part = self.s, self.parts, self.part_tokens
-        s.bounds[...] = jnp.zeros(s.bounds.shape, jnp.int32)
-        self._state(EARLY)[...] = jnp.ones(s.bounds.shape, jnp.int32)  # padding rows never need ties
         s.smem[0] = 0
-        for b in range(self.blocks):
-            s.smem[BLOCK_PLANES + b] = 0
         sub = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, LANES), 0)
 
-        @pl.loop(0, self.batch)
-        def row(r):
-            position = self.position_ref[r]
-            sparse = position + 1 > INDEX_TOPK
+        @pl.loop(0, self.blocks)
+        def block(b):
+            row = b * (SUBLANES // g) + sub // g
+            position = jnp.zeros((SUBLANES, LANES), jnp.int32)
+            for first in range(0, SUBLANES, g):  # a row's virtual rows first .. first + g
+                held = self.position_ref[jnp.minimum(b * (SUBLANES // g) + first // g, self.batch - 1)]
+                position = jnp.where(sub // g == first // g, held, position)
+            sparse = (row < self.batch) & (position + 1 > INDEX_TOPK)  # padding rows never need ties
             length = jnp.where(sparse, dsa_decode.local_length(position, self.owner, self.page_tokens, self.group), 0)
-            first = r * g
-            tile = pl.ds(pl.multiple_of(first // SUBLANES * SUBLANES, SUBLANES), SUBLANES)
-            p = sub - first % SUBLANES
-            mine = (p >= 0) & (p < g)
-            s.bounds[tile, :] = jnp.where(mine, jnp.clip(length - p * part, 0, part), s.bounds[tile, :])
-            early = self._state(EARLY)
-            early[tile, :] = jnp.where(mine, jnp.logical_not(sparse).astype(jnp.int32), early[tile, :])
-            planes = (jnp.minimum(length, part) + LANES - 1) // LANES
+            tile = pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES)
+            s.bounds[tile, :] = jnp.clip(length - sub % g * part, 0, part)
+            self._state(EARLY)[tile, :] = jnp.logical_not(sparse).astype(jnp.int32)
+            planes = jnp.max((jnp.minimum(length, part) + LANES - 1) // LANES)
+            s.smem[BLOCK_PLANES + b] = planes
             s.smem[0] = jnp.maximum(s.smem[0], planes)
-            s.smem[BLOCK_PLANES + first // SUBLANES] = jnp.maximum(s.smem[BLOCK_PLANES + first // SUBLANES], planes)
 
     def _pack(self, x, width, shape):
         if width >= LANES:
@@ -888,11 +936,16 @@ class TopkSelect:
         jax.lax.fori_loop(0, self.bins // chunk, per_chunk, None)
 
     def _packed_pass_unrolled(self, keys, shift, window=False, slots=0):
-        """:meth:`_packed_pass` with ``form.unroll`` planes a trip, its targets
-        and shift as vectors made once a block (no scalar broadcast a plane),
-        and each counter word's four 8-bit fields folded into two 16-bit lane
-        pairs before the row sums (a span's field is at most 255 a lane, so a
-        pair's 128-lane sum is at most 32640 in each half: exact)."""
+        """:meth:`_packed_pass` with its targets and shift as vectors made once a
+        block (no scalar broadcast a plane), the planes counted in eight 4-bit
+        counters a word (half the words, so half the compare-and-adds a plane),
+        ``NIBBLE_PLANES`` planes a trip (the rest ``form.unroll`` a trip), whose
+        even and odd fields are then added to the 8-bit counters, and each 8-bit
+        counter word's four fields folded into two 16-bit lane pairs before the
+        row sums (a span's field is at most 255 a lane, so a pair's 128-lane sum
+        is at most 32640 in each half: exact). The first round
+        over the window is the first pass over the scores: it also turns them into
+        keys in place (:meth:`_run`)."""
         hist, base_ref = self.s.histogram, self._state(BASE)
         chunk = WINDOW_BINS[self.form.window_bits] if window else self.chunk
         bin_lane = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, self.bin_lanes), 1)
@@ -905,39 +958,59 @@ class TopkSelect:
                 block = pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES)
                 base = base_ref[block, :] ^ INT32_MIN
                 planes = self.s.smem[CANDIDATE_PLANES_SLOT] if slots else self._block_planes(b)
-                first = c * chunk // 4
+                first = c * chunk // 8
                 if self.form.window and not window:
                     left = self._state(OFFSET)[block, :]
                     shifts = jnp.maximum(left - self.form.bits, 0)
                     limit = jnp.left_shift(1, left - shifts)
                 elif not window:
                     shifts = jnp.full(tile, shift, jnp.int32)
-                targets = [jnp.full(tile, first + g, jnp.int32) for g in range(chunk // 4)]
+                else:
+                    bound = self.s.bounds[block, :]
+                    lane = jax.lax.broadcasted_iota(jnp.int32, tile, 1)
+                targets = [jnp.full(tile, first + g, jnp.int32) for g in range(chunk // 8)]
                 mine = (bin_lane >= c * chunk) & (bin_lane < (c + 1) * chunk)
 
                 def per_span(p, h):
                     def step(s, acc):
                         # Keys outside the prefix give digits >= 2^b (or < 0).
                         if window:
-                            digit = _window_bin(keys[s, block, :], self.form.window_bits)
+                            key = jnp.where(s * LANES + lane < bound, _score_key(keys.ref[s, block, :]), INT32_MIN)
+                            keys[s, block, :] = key
+                            digit = _window_bin(key, self.form.window_bits)
                         else:
                             digit = jax.lax.shift_right_logical(keys[s, block, :] - base, shifts)
                             if self.form.window and WINDOW_SHIFT[self.form.window_bits] % self.form.bits:
                                 digit = jnp.where(digit < limit, digit, self.bins)
-                        group = jax.lax.shift_right_logical(digit, 2)
-                        one = jnp.left_shift(1, (digit & 3) << 3)
+                        group = jax.lax.shift_right_logical(digit, 3)
+                        one = jnp.left_shift(1, (digit & 7) << 2)
                         return tuple(a + jnp.where(group == t, one, 0) for a, t in zip(acc, targets))
 
                     zero = jnp.zeros(tile, jnp.int32)
-                    acc = self._plane_loop(p * span, jnp.minimum((p + 1) * span, planes), step,
-                                           (zero,) * (chunk // 4))
+                    lo, hi = p * span, jnp.minimum((p + 1) * span, planes)
+
+                    def widen(acc, nibbles):
+                        # Word 2 g's field f counts value 8 g + 2 f of the chunk, word 2 g + 1's 8 g + 2 f + 1.
+                        fields = [(word, jax.lax.shift_right_logical(word, 4)) for word in nibbles]
+                        return tuple(a + (n & 0x0F0F0F0F) for a, n in zip(acc, sum(fields, ())))
+
+                    def run(q, acc):
+                        nibbles = (zero,) * (chunk // 8)
+                        for u in range(NIBBLE_PLANES):
+                            nibbles = step(lo + q * NIBBLE_PLANES + u, nibbles)
+                        return widen(acc, nibbles)
+
+                    runs = jnp.maximum(hi - lo, 0) // NIBBLE_PLANES
+                    acc = jax.lax.fori_loop(0, runs, run, (zero,) * (chunk // 4))
+                    acc = widen(acc, self._plane_loop(lo + runs * NIBBLE_PLANES, hi, step, (zero,) * (chunk // 8)))
                     for g in range(chunk // 4):
                         even = _row_sum(acc[g] & 0x00FF00FF)
                         odd = _row_sum(jax.lax.shift_right_logical(acc[g], 8) & 0x00FF00FF)
                         fields = (even & 0xFFFF, odd & 0xFFFF, jax.lax.shift_right_logical(even, 16),
                                   jax.lax.shift_right_logical(odd, 16))
                         for f in range(4):
-                            h = jnp.where(bin_lane == c * chunk + 4 * g + f, h + fields[f], h)
+                            value = c * chunk + 8 * (g // 2) + 2 * f + g % 2
+                            h = jnp.where(bin_lane == value, h + fields[f], h)
                     return h
 
                 h = jnp.where(mine, 0, hist[block, :])
@@ -974,7 +1047,17 @@ class TopkSelect:
             lane = jax.lax.broadcasted_iota(jnp.int32, hist.shape, 1)
             hist = jnp.where((lane < self.bins) | (j == 0), hist, 0)
         unpack = None
-        if self.pack16:
+        half = self.width // 2
+        if self.pack16 and self.width < LANES:
+            # Every member's count is below 2^16: bins d and d + half share lane d, the words packed as the
+            # int32 counts are. The receiver sums the halves apart (a sum over members may pass 2^16).
+            lane = jax.lax.broadcasted_iota(jnp.int32, hist.shape, 1)
+            words = jnp.where(lane < half, hist | jnp.left_shift(pltpu.roll(hist, LANES - half, 1), 16), 0)
+            packet = self._pack(words, half, self.hist_packet)
+
+            def unpack(words):
+                return jnp.concatenate([words & 0xFFFF, jax.lax.shift_right_logical(words, 16)], axis=0)
+        elif self.pack16:
             # Every member's count is below 2^16: digit values d and d + 128 share lane d.
             half = self.bins // 2
             if self.form.exchange == "chip" and self.part_tokens >= 2**15:
@@ -993,13 +1076,26 @@ class TopkSelect:
         member = self.member
         # This parity's slot was last sent from two rounds ago: those sends must be done before it is rewritten.
         pl.when(j >= 2)(lambda: _wait_sent(self.stages, wires, j % 2))
-        hook = self.round_hook
+        hook, gather = self.round_hook, self.form.gather_round if self.form.gather else None
+
+        def during():
+            if hook is not None:
+                pl.when(j == 0)(hook)
+            if gather is not None:
+                pl.when(j == gather)(self._send_gather)
+
         total, _ = _exchange_sum(member, self.stages, wires, packet, j % 2, False,
                                  lambda slots, stride: (member // stride) % slots, self.base, wait_sent=False,
-                                 unpack=unpack, during=None if hook is None else lambda: pl.when(j == 0)(hook),
+                                 unpack=unpack, during=None if hook is None and gather is None else during,
                                  far_first=self.form.window)
+        if gather is not None:
+            # The rows it resolves keep their state through this round's digit decision.
+            pl.when(j == gather)(self._take_gather)
         if self.sum_first:
             counts = self._from_row_packet(total)
+        elif self.pack16 and self.width < LANES:
+            low, high = (self._unpack(x, half, self.hist_packet) for x in jnp.split(total, 2, axis=0))
+            counts = low + pltpu.roll(high, half, 1)
         elif self.pack16:
             counts = total
         else:
@@ -1057,6 +1153,97 @@ class TopkSelect:
         full, most = jax.lax.fori_loop(0, self.blocks, per_block, (zero, zero))
         self.s.smem[COMPACT_SLOT] = jnp.max(full)
         self.s.smem[CANDIDATE_PLANES_SLOT] = jnp.max(most)
+
+    def _gather_open(self, left, early):
+        """The rows the gather resolves: not early, with 1 to ``GATHER_BITS`` bits unresolved."""
+        return (early == 0) & (left > 0) & (left <= GATHER_BITS)
+
+    def _send_gather(self):
+        """Send every row's candidates in its bin (``SelectForm.gather``; the same as the digit count
+        counts) to every member: in a row's ``gather_width`` lanes of the packet, the ``i``-th in plane
+        and lane order its offset in the bin in lane ``i`` (the low half) or ``i - gather / 2`` (the high
+        half), then their count, or ``gather + 1`` when more, or when this member counts every plane."""
+        keys, half, tile = _Candidates(self.s.state), self.form.gather // 2, (SUBLANES, LANES)
+        lane = jax.lax.broadcasted_iota(jnp.int32, tile, 1)
+        strict = _strict_lanes()
+        full = self.s.smem[COMPACT_SLOT] != 0
+        rows = self._state(STATE_PLANES + self.form.compact)
+
+        def per_block(b, _):
+            block = pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES)
+            base = self._state(BASE)[block, :] ^ INT32_MIN
+            left = self._state(OFFSET)[block, :]
+            open_rows = self._gather_open(left, self._state(EARLY)[block, :])
+            count = jnp.zeros(tile, jnp.int32)
+            words = [jnp.zeros(tile, jnp.int32)] * half
+            for p in range(self.form.compact):
+                offset = keys[p, block, :] - base
+                inside = open_rows & (jax.lax.shift_right_logical(offset, jnp.minimum(left, 31)) == 0)
+                ones = inside.astype(jnp.int32)
+                at = count + jnp.dot(ones.astype(jnp.bfloat16), strict,
+                                     preferred_element_type=jnp.float32).astype(jnp.int32)
+                count = count + _row_sum(ones)
+                high = at >= half
+                value = jnp.where(high, jnp.left_shift(offset, 16), offset)
+                slot = jnp.where(inside & (at < 2 * half), jnp.where(high, at - half, at), -1)
+                words = [word + jnp.where(slot == i, value, 0) for i, word in enumerate(words)]
+            out = jnp.where(full | (count > 2 * half), 2 * half + 1, count)
+            out = jnp.where(lane == half, out, 0)
+            for i, word in enumerate(words):
+                out = jnp.where(lane == i, _row_sum(word), out)
+            rows[block, :] = out
+
+        jax.lax.fori_loop(0, self.blocks, per_block, None)
+        inbox, sems = self.gather_wires
+        inbox[0, self.member] = self._pack(rows[...], self.form.gather_width, self.gather_packet)
+        for offset in range(1, self.group):
+            peer = self.member ^ offset
+            pltpu.make_async_remote_copy(
+                inbox.at[0, self.member], inbox.at[0, self.member], sems.at[0, 0], sems.at[1, 0],
+                device_id=(peer if self.base is None else self.base + peer,), device_id_type=pl.DeviceIdType.MESH,
+            ).start()
+
+    def _take_gather(self):
+        """Resolve each row that no member overflowed from the gathered offsets: the highest offset
+        with at least ``k - upper`` gathered at or above it (bit by bit, from the top), the count
+        above the bin plus those above it (``UPPER``) and at or above it (``AT``), every bit resolved."""
+        inbox, sems = self.gather_wires
+        peers = inbox.at[0, pl.ds(0, self.group - 1)]
+        pltpu.make_async_copy(peers, peers, sems.at[1, 0]).wait()
+        half, width, shape = self.form.gather // 2, self.form.gather_width, self.gather_packet
+        at = jax.lax.broadcasted_iota(jnp.int32, shape, 1) % width
+        offsets, overflow = [], jnp.zeros(shape, jnp.int32)
+        for m in range(self.group):
+            words = inbox[0, m]
+            count = _lane_group_sum(jnp.where(at == half, words, 0), width)
+            offsets.append(jnp.where((at < half) & (at < count), words & 0xFFFF, -1))
+            offsets.append(jnp.where((at < half) & (at + half < count), jax.lax.shift_right_logical(words, 16), -1))
+            overflow = overflow | (count > 2 * half).astype(jnp.int32)
+
+        def at_or_above(value):
+            return _lane_group_sum(sum((o >= value).astype(jnp.int32) for o in offsets), width)
+
+        rows = (self.vrows, LANES)
+        upper = self._state(UPPER)[...]
+        lanes = jax.lax.broadcasted_iota(jnp.int32, rows, 1)
+        need = self._pack(jnp.where(lanes < width, INDEX_TOPK - upper, 0), width, shape)
+
+        def bit(i, tau):
+            higher = tau | jnp.left_shift(1, GATHER_BITS - 1 - i)
+            return jnp.where(at_or_above(higher) >= need, higher, tau)
+
+        tau = jax.lax.fori_loop(0, GATHER_BITS, bit, jnp.zeros(shape, jnp.int32))
+
+        def by_row(x):
+            return jnp.broadcast_to(self._unpack(x, width, shape)[:, :1], rows)
+
+        tau, above, at_tau, overflow = (by_row(x) for x in (tau, at_or_above(tau + 1), at_or_above(tau), overflow))
+        left = self._state(OFFSET)[...]
+        done = self._gather_open(left, self._state(EARLY)[...]) & (overflow == 0)
+        self._state(BASE)[...] = jnp.where(done, self._state(BASE)[...] | tau, self._state(BASE)[...])
+        self._state(UPPER)[...] = jnp.where(done, upper + above, upper)
+        self._state(AT)[...] = jnp.where(done, upper + at_tau, self._state(AT)[...])
+        self._state(OFFSET)[...] = jnp.where(done, 0, left)
 
     def _decide_window(self, j, chosen, below, at):
         """Each row's digit ``chosen`` with the first round over the window: from
@@ -1281,8 +1468,9 @@ class TopkSelect:
             def to_keys(s):
                 keys[s, block, :] = jnp.where(s * LANES + lane < bound, _score_key(keys.ref[s, block, :]), INT32_MIN)
 
-        jax.lax.fori_loop(0, self.blocks, convert, None)
         form = self.form
+        if not form.window:  # else the window round converts
+            jax.lax.fori_loop(0, self.blocks, convert, None)
         if form.stop == "off":
             jax.lax.fori_loop(0, form.rounds, lambda j, _: self._round(j, keys), None)
         else:
@@ -1320,6 +1508,8 @@ class TopkSelect:
         # The last two rounds' sends (one of each parity; the first stop check follows the third round).
         for parity in (0, 1):
             _wait_sent(self.stages, self._round_wires(), parity)
+        if form.gather:  # sent in a round before the first stop check, so in every call
+            _wait_sent([(self.group, 1)], [self.gather_wires], 0)
         if self.rounds_cap:
             # Timing only: a capped stop goes on as a real one does (every row decided, no tie round).
             self._state(AT)[...] = jnp.full((self.vrows, LANES), INDEX_TOPK, jnp.int32)
