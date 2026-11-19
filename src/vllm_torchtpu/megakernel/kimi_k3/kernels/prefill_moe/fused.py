@@ -41,6 +41,7 @@ from jax.sharding import PartitionSpec as P
 from .. import precision
 from .. import prefill_megakernel as k
 from .indexed_ragged_gmm import _PackedRows
+from .routing_topk_kernel import SELECT_CHUNK, renormalize_top16, top16_sweep
 
 
 @dataclasses.dataclass(frozen=True)
@@ -64,8 +65,10 @@ EP16 = _Experts(local=56, middle=1536)
 EP8 = _Experts(local=112, middle=768)
 
 # Previous-tile rows each MXU panel of an 8K remaining-column down tile folds
-# in; rows past panel_count * this go to the unmasked tail loop.
-DOWN_PANEL_ROWS_8K = 16
+# in, per down bucket body (64, 128, 192, 256 rows); rows past them go to the
+# unmasked tail loop. The 192/256-row bodies leave VALU slots idle under their
+# dequantization, so their folds cost little; the smaller bodies do not.
+DOWN_PANEL_ROWS_8K = (4, 8, 16, 32)
 
 # Routed rows per chunk of the 8K combine loop; rows past whole chunks go to
 # its one-row tail loop.
@@ -73,6 +76,15 @@ COMBINE_ROWS_8K = 8
 
 # Row step of the 8K GU/SiTU buckets above 128 rows.
 GU_BUCKET_STEP_8K = 32
+
+# Row tile of the 8K remaining down columns, where an expert's 256-row piece
+# and the tile after it run as one pipeline step (_join_tiles).
+REMAINING_TILE_M_8K = 512
+
+# Grid steps of an 8K remaining down column per poll of the previous
+# column's reduce-scatter ring. A ring hop spans several steps, so polling
+# every step mostly finds nothing ready.
+RING_POLL_STRIDE_8K = 2
 
 # Concurrent remote copies carrying the shared expert's partner rows across the
 # chip pair in routed_experts_ring.
@@ -210,8 +222,8 @@ def _sort_route_steps(keys, probabilities, *, size):
             yield
 
 
-# Compiled bundles per loop iteration of _sort_route_loops' tasks, which
-# _spread balances: one in-window pass of a window, one cross-window pair
+# Compiled bundles per loop iteration of _sort_route_loops' tasks: one
+# in-window pass of a window, one cross-window pair
 # (deviceless, jax 0.11.2 / libtpu 0.0.50).
 _WINDOW_PASS_COST = 24
 _CROSS_PAIR_COST = 22
@@ -259,6 +271,49 @@ def _sort_route_loops(keys, probabilities, *, size, first_stage=1):
 
     return [window_task(*spec) if kind == "window" else cross_task(*spec)
             for kind, *spec in _bitonic_schedule(size, first_stage)]
+
+
+def _merge_passes(group):
+    """The in-window passes of the network stage merging into runs of
+    ``group``, a window or more (a runtime value)."""
+    return tuple((1 << shift, group) for shift in reversed(range(_SORT_WINDOW.bit_length() - 1)))
+
+
+def _sort_window(keys, probabilities, ordinal, passes):
+    """``_bitonic_window``'s ``passes`` on window ``ordinal`` (a runtime value)
+    of the sort buffers: a ``_sort_route_loops`` window task's body.
+    Straight-line, so it can share a basic block with MXU work."""
+    rows, shape = _SORT_ROWS, (_SORT_ROWS, 128)
+    lane = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+    positions = jax.lax.broadcasted_iota(jnp.int32, shape, 0) * 128 + lane
+    window = pl.ds(pl.multiple_of(ordinal * rows, rows), rows)
+    kr, pr = keys.at[window, :], probabilities.at[window, :]
+    kr[...], pr[...] = _bitonic_window(kr[...], pr[...], positions + ordinal * _SORT_WINDOW, passes, lane)
+
+
+# The most window merges one gate/up unit of latent_all_gather_shared takes.
+MERGE_SLOTS = 4
+
+
+def _stage_units(stage, per, units, steps):
+    """The ``[first, end)`` of ``units`` gate/up units, spread evenly over ring
+    ``steps``, that run in network ``stage``'s ``per`` steps from step 1."""
+    return [(1 + (stage + i) * per) * units // steps for i in (0, 1)]
+
+
+def _merge_plan(stages, steps, units, windows):
+    """Where latent_all_gather_shared merges each of the ``stages`` network
+    stages' ``windows`` windows: stage s in the units of ``per`` ring steps
+    from step 1 + s ``per``, up to ``slots`` windows a unit, or, when those
+    units are too few for MERGE_SLOTS a unit, in a loop before them. Returns
+    ``(per, slots, in_units)``, ``in_units`` per stage."""
+    per = (steps - 1) // stages
+    if per < 1:
+        raise ValueError("each window merge stage needs a ring step")
+    counts = [end - first for first, end in (_stage_units(s, per, units, steps) for s in range(stages))]
+    in_units = [count * MERGE_SLOTS >= windows for count in counts]
+    slots = max((pl.cdiv(windows, count) for count, fits in zip(counts, in_units) if fits), default=0)
+    return per, slots, in_units
 
 
 def _spread(tasks, parts):
@@ -317,7 +372,7 @@ def _stage_route_keys(keys, probabilities, *, routes, base, bits, experts):
 def _stage_route_tasks(keys, probabilities, counts, busiest, *, bits, first, local, experts, run, capacity):
     """The window's routes (``keys``/``probabilities``: every rank's
     ``_stage_route_keys`` output, each run of ``run`` sorted) to this rank's
-    expert-major, token-major routes, as ``_spread`` loop tasks: the first
+    expert-major, token-major routes, as loop tasks: the first
     ``capacity / 128`` rows become each route's token and weight (zero past
     the last), ``counts`` the routes of each of the ``local`` experts from
     ``first``, ``busiest`` the most routes any rank's experts take.
@@ -325,7 +380,12 @@ def _stage_route_tasks(keys, probabilities, counts, busiest, *, bits, first, loc
     Every live key is unique, so the bitonic network leaves exactly argsort's
     order. Rekeyed to this rank's experts, a sorted run reads dead, then live
     ascending, then dead: a rotation of an ascending run, so bitonic, and the
-    network goes on from the stage merging runs of ``run``."""
+    network goes on from the stage merging runs of ``run``.
+
+    Returns ``(rekey, counts, stages, extract)``, run in this order but for
+    ``counts``, which only need ``rekey``: per network stage, its
+    cross-window tasks and the ``group`` of its window merges, which take
+    ``_sort_window`` on every window with ``_merge_passes(group)``."""
     size = keys.shape[0] * 128
     shape = (8, 128)
     blocks = _floordiv_pow2(size, 1024)
@@ -378,12 +438,25 @@ def _stage_route_tasks(keys, probabilities, counts, busiest, *, bits, first, loc
             keys[block(i), :] = jnp.where(live, _floordiv_pow2(key & ((1 << bits) - 1), 16), 0)
             probabilities[block(i), :] = jnp.where(live, probabilities[block(i), :], 0.0)
 
-    return [
+    first_stage = run.bit_length() - 1
+    stages, crosses = [], []
+    for (kind, *spec), task in zip(_bitonic_schedule(size, first_stage),
+                                   _sort_route_loops(keys, probabilities, size=size, first_stage=first_stage)):
+        if kind == "cross":
+            crosses.append(task)
+            continue
+        (passes,) = spec
+        groups = {group for _, group in passes}
+        assert len(groups) == 1 and passes == _merge_passes(*groups), passes
+        stages.append((crosses, groups.pop()))
+        crosses = []
+    assert not crosses
+    return (
         (1, blocks * 12, rekey),
-        *(count(chunk) for chunk in range(pl.cdiv(local, 4 * _COUNT_QUADS))),
-        *_sort_route_loops(keys, probabilities, size=size, first_stage=run.bit_length() - 1),
+        [count(chunk) for chunk in range(pl.cdiv(local, 4 * _COUNT_QUADS))],
+        stages,
         (_floordiv_pow2(capacity, 1024), 9, extract),
-    ]
+    )
 
 
 class _Top16:
@@ -1261,6 +1334,36 @@ def _prologue(
     pl.run_scoped(body, scratch)
 
 
+def _join_tiles(tiles, joined, count):
+    """Copies ``count`` fill_metadata ``tiles`` to ``joined``, joining each
+    tile to the next when that is a tile of the same expert, and returns the
+    joined count. A tile followed by one of its expert's tiles spans a whole
+    row tile from its aligned start, so a joined tile's second piece starts one
+    row tile into it (_tile_pieces)."""
+    joined.gm_id_to_group_id[0] = 0
+    joined.gm_id_to_m_offset[0] = 0
+    joined.gm_id_to_m_offset[1] = 0
+
+    def tile(g, carry):
+        out, skip = carry
+        group = tiles.gm_id_to_group_id[g]
+        following = jnp.minimum(g + 1, count - 1)
+        join = (
+            (skip == 0)
+            & (g + 1 < count)
+            & (tiles.gm_id_to_group_id[following] == group)
+        )
+
+        @pl.when(skip == 0)
+        def emit():
+            joined.gm_id_to_group_id[out] = group
+            joined.gm_id_to_m_offset[out + 1] = tiles.gm_id_to_m_offset[jnp.where(join, g + 2, g + 1)]
+
+        return out + 1 - skip, join.astype(jnp.int32)
+
+    return lax.fori_loop(0, count, tile, (jnp.int32(0), jnp.int32(0)))[0]
+
+
 def _routed_experts(
     latent,
     gu_weights,
@@ -1295,7 +1398,8 @@ def _routed_experts(
     unroll = 8 if tokens < 8192 else COMBINE_ROWS_8K
     gu_unroll = 4 if tokens < 8192 else 8
     first_down_unroll = 2 if tokens < 8192 else 8
-    remaining_down_unroll = 8 if tokens < 8192 else DOWN_PANEL_ROWS_8K
+    remaining_down_unroll = (8,) if tokens < 8192 else DOWN_PANEL_ROWS_8K
+    poll_stride = 1 if tokens < 8192 else RING_POLL_STRIDE_8K
     if capacity is None:
         capacity = 0 if tokens < 8192 else 32768
     metadata_row_capacity = capacity
@@ -1309,6 +1413,9 @@ def _routed_experts(
     rows, width = (metadata_row_capacity or x.shape[0], rhs.shape[-1])
     assert rows <= x.shape[0]
     tm, tn, localrows = (tile, columns, tokens // ranks)
+    remaining_tm = tm if tokens < 8192 else REMAINING_TILE_M_8K
+    # _join_tiles joins at most two row tiles.
+    assert remaining_tm in (tm, 2 * tm)
     assert width % tn == 0
     limit = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.98)
     cfg = k.make_gmm_configs(
@@ -1327,8 +1434,17 @@ def _routed_experts(
     cfg = dataclasses.replace(
         cfg, tiles=dataclasses.replace(cfg.tiles, tile_m=tm, tile_n=tn)
     )
+    remaining_cfg = dataclasses.replace(
+        cfg, tiles=dataclasses.replace(cfg.tiles, tile_m=remaining_tm)
+    )
     sub = cfg.dims.size_lhs_sublane
     max_gm = cfg.dims.size_group + pl.cdiv(rows, tm) - 1
+
+    def metadata_scratch():
+        return k.MetadataRef(
+            gm_id_to_group_id=pltpu.SMEM((max_gm,), jnp.int32),
+            gm_id_to_m_offset=pltpu.SMEM((max_gm + 1,), jnp.int32),
+        )
     regions = k._regions(localrows, tn)
     streams = len(regions)
     store_tile = 128
@@ -1418,7 +1534,7 @@ def _routed_experts(
 
         # Real-prompt tuning: short expert loops need all twelve streams per
         # poll; longer loops alternate six-stream groups to bound polling cost.
-        def advance(stop, block, subtotal_vmem, *, drain=False, poll_round=0):
+        def advance(stop, block, subtotal_vmem, ng, *, drain=False, poll_round=0):
             _ready_reduce(
                 tables, subtotal_vmem, out.at[:, pl.ds(block * tn, tn)],
                 sends, receives, credits, stores, payload, rx,
@@ -1446,7 +1562,7 @@ def _routed_experts(
             for target, old, value, weight in zip(targets, olds, values, weights, strict=True):
                 target[...] = old + value * weight
 
-        def inline_updates(g, source, offsets):
+        def inline_updates(metadata, g, source, offsets):
             previous_g = jnp.maximum(g - 1, 0)
             start = metadata.gm_id_to_m_offset[previous_g]
             end = metadata.gm_id_to_m_offset[previous_g + 1]
@@ -1460,7 +1576,7 @@ def _routed_experts(
                     [(g > 0) & (start + offset < end) for offset in part],
                 )
 
-        def consume(tile_g, source, first=0, *, loop_unroll=unroll):
+        def consume(metadata, tile_g, source, first=0, *, loop_unroll=unroll):
             start = metadata.gm_id_to_m_offset[tile_g]
             end = metadata.gm_id_to_m_offset[tile_g + 1]
             begin = _floordiv_pow2(start, sub) * sub
@@ -1496,10 +1612,10 @@ def _routed_experts(
 
         def gu_work(g, panel):
             inline_updates(
-                g, packed.at[_mod_pow2(g + 1, 2)],
+                metadata, g, packed.at[_mod_pow2(g + 1, 2)],
                 [panel * gu_unroll + row for row in range(gu_unroll)])
 
-        def inner(x, w, metadata, *, first=False, subtotal_vmem=None):
+        def inner(x, w, metadata, *, active_ng, ng, joined=False, first=False, subtotal_vmem=None):
             g, n = (pl.program_id(1), 0 if first else pl.program_id(0) + 1)
             if not first:
 
@@ -1508,17 +1624,30 @@ def _routed_experts(
                     sums[...] = jnp.zeros(sums.shape, jnp.float32)
 
             if not first:
-                advance(jnp.minimum(ranks, (g + 1) * ranks // ng), n - 1, subtotal_vmem, poll_round=g)
+
+                def poll(poll_round):
+                    advance(jnp.minimum(ranks, (g + 1) * ranks // ng), n - 1, subtotal_vmem, ng, poll_round=poll_round)
+
+                if poll_stride == 1:
+                    poll(g)
+                else:
+                    # Step 0 polls too: it starts the ring (_ready_reduce's initialize).
+                    pl.when(_mod_pow2(g, poll_stride) == 0)(lambda: poll(_floordiv_pow2(g, poll_stride)))
             current = packed.at[_mod_pow2(g, 2)]
             previous = packed.at[_mod_pow2(g + 1, 2)]
             previous_g = jnp.maximum(g - 1, 0)
             panel_count = pl.cdiv(tn, pltpu.get_tpu_info().mxu_column_size)
-            down_unroll = first_down_unroll if first else remaining_down_unroll
+            # Rows per panel, per down bucket (the last one serves the rest).
+            down_unroll = (first_down_unroll,) if first else remaining_down_unroll
 
-            def overlap_work(panel):
-                inline_updates(g, previous, [
-                    (moved_rows if first else 0) + panel * down_unroll + row
-                    for row in range(down_unroll)
+            def panel_rows(bucket):
+                return down_unroll[min(bucket, len(down_unroll) - 1)]
+
+            def overlap_work(panel, bucket, piece=0):
+                # A joined tile's first piece runs the largest bucket.
+                base = (moved_rows if first else 0) + piece * panel_count * down_unroll[-1]
+                inline_updates(metadata, g, previous, [
+                    base + panel * panel_rows(bucket) + row for row in range(panel_rows(bucket))
                 ])
 
             if not first:
@@ -1536,22 +1665,44 @@ def _routed_experts(
                     metadata,
                     cfgs=cfg,
                     overlap_work=overlap_work,
+                    joined=joined,
                 )
+
+            def folded():
+                """Previous-tile rows the current tile's down pieces folded."""
+                if len(down_unroll) == 1:
+                    pieces = _tile_pieces(metadata, g, tm, sub) if joined else 1
+                    return pieces * panel_count * down_unroll[0]
+                start = metadata.gm_id_to_m_offset[g]
+                last = metadata.gm_id_to_m_offset[g + 1] - (start - _mod_pow2(start, sub))
+
+                def rows(piece_last):
+                    bucket = _down_bucket(piece_last, cfg)
+                    value = down_unroll[-1]
+                    for index in reversed(range(len(down_unroll) - 1)):
+                        value = jnp.where(bucket == index, down_unroll[index], value)
+                    return value
+
+                total = rows(jnp.minimum(last, tm))
+                if joined:
+                    total = total + jnp.where(last > tm, rows(last - tm), 0)
+                return panel_count * total
 
             @pl.when(g > 0)
             def previous_tail():
                 consume(
+                    metadata,
                     previous_g,
                     previous,
-                    (moved_rows if first else 0) + panel_count * down_unroll,
+                    (moved_rows if first else 0) + folded(),
                     loop_unroll=8 if first else unroll,
                 )
 
             @pl.when(g == ng - 1)
             def finish():
-                consume(g, current, loop_unroll=8 if first else unroll)
+                consume(metadata, g, current, loop_unroll=8 if first else unroll)
                 if not first:
-                    advance(jnp.int32(ranks), n - 1, subtotal_vmem, drain=True)
+                    advance(jnp.int32(ranks), n - 1, subtotal_vmem, ng, drain=True)
                     # The last column reduces from sums after this pipeline.
                     pl.when(n < width // tn - 1)(lambda: emit_subtotals(subtotal_vmem))
                     state[0] = 0
@@ -1608,7 +1759,7 @@ def _routed_experts(
                     # drain once here before any expert reads its probability.
                     probabilities_ready()
                     sums[...] = jnp.zeros(sums.shape, jnp.float32)
-                    packed.at[1][...] = jnp.zeros(packed.at[1].shape, packed.dtype)
+                    packed.at[1, pl.ds(0, tm)][...] = jnp.zeros((tm, *packed.shape[2:]), packed.dtype)
 
                 @pl.when(active_ng > 0)
                 def gate_up():
@@ -1634,7 +1785,7 @@ def _routed_experts(
                         overlap_work=lambda panel: gu_work(g, panel),
                     )
 
-                inner(gy, dw, metadata, first=True)
+                inner(gy, dw, metadata, active_ng=active_ng, ng=ng, first=True)
 
             specs = dict(
                 grid=(1, ng, 1),
@@ -1693,10 +1844,19 @@ def _routed_experts(
 
             pl.run_scoped(run_pipeline, (padded_gu, *allocations[1:]))
 
-        @functools.partial(
-            pl.run_scoped, subtotal_vmem=pltpu.VMEM((tokens, tn), x.dtype)
-        )
-        def remaining_columns(subtotal_vmem):
+        remaining_scratch = dict(subtotal_vmem=pltpu.VMEM((tokens, tn), x.dtype))
+        if remaining_tm != tm:
+            remaining_scratch["joined"] = metadata_scratch()
+
+        @functools.partial(pl.run_scoped, **remaining_scratch)
+        def remaining_columns(subtotal_vmem, joined=None):
+            remaining_metadata, remaining_active, remaining_ng, remaining_xs, remaining_ws = (
+                metadata, active_ng, ng, xs, ws)
+            if joined is not None:
+                remaining_metadata = joined
+                remaining_active = _join_tiles(metadata, joined, active_ng)
+                remaining_ng = jnp.maximum(remaining_active, 1)
+                (remaining_xs, remaining_ws), _ = k.generate_block_specs(joined, remaining_cfg)
             emit_subtotals(subtotal_vmem)
             state[0] = 0
 
@@ -1707,18 +1867,19 @@ def _routed_experts(
                 )
 
             shifted_ws = jax.tree.map(
-                shifted, ws, is_leaf=lambda v: isinstance(v, pl.BlockSpec)
+                shifted, remaining_ws, is_leaf=lambda v: isinstance(v, pl.BlockSpec)
             )
 
             def remaining(x, w, metadata):
-                inner(x, w, metadata, subtotal_vmem=subtotal_vmem)
+                inner(x, w, metadata, active_ng=remaining_active, ng=remaining_ng,
+                      joined=joined is not None, subtotal_vmem=subtotal_vmem)
 
             pltpu.emit_pipeline(
                 remaining,
-                grid=(width // tn - 1, ng, 1),
-                in_specs=(xs, shifted_ws),
+                grid=(width // tn - 1, remaining_ng, 1),
+                in_specs=(remaining_xs, shifted_ws),
                 out_specs=(),
-            )(middle.reshape(-1, sub, mid), w, scratches=(metadata,))
+            )(middle.reshape(-1, sub, mid), w, scratches=(remaining_metadata,))
 
         def last_subtotal(rows, cols):
             """emit_subtotals' BF16 value of the last column, read from sums."""
@@ -1753,13 +1914,10 @@ def _routed_experts(
 
     pl.run_scoped(
         run,
-        metadata=k.MetadataRef(
-            gm_id_to_group_id=pltpu.SMEM((max_gm,), jnp.int32),
-            gm_id_to_m_offset=pltpu.SMEM((max_gm + 1,), jnp.int32),
-        ),
+        metadata=metadata_scratch(),
         # Products and subtotals as 128-lane panels ([7, 128] at tn=896): no
         # padding and no masked stores (see _down_inner).
-        packed=pltpu.VMEM((2, tm, _floordiv_pow2(tn, 128), 128), x.dtype),
+        packed=pltpu.VMEM((2, remaining_tm, _floordiv_pow2(tn, 128), 128), x.dtype),
         sums=pltpu.VMEM((tokens + 1, _floordiv_pow2(tn, 128), 128), jnp.float32),
         cast=pltpu.VMEM((store_tile, tn), x.dtype),
         sends=pltpu.SemaphoreType.DMA((streams,)),
@@ -1920,7 +2078,7 @@ def _sparse_combine(c3, metadata, cfg, middle, w, destinations, out, *, active_n
 
             @pl.when(active_ng > 0)
             def product():
-                _down_inner(x, w, packed.at[bank], metadata, cfgs=cfg, overlap_work=lambda panel: None)
+                _down_inner(x, w, packed.at[bank], metadata, cfgs=cfg, overlap_work=lambda panel, bucket: None)
                 start = metadata.gm_id_to_m_offset[g]
                 end = metadata.gm_id_to_m_offset[g + 1]
                 begin = _floordiv_pow2(start, sub) * sub
@@ -2317,7 +2475,7 @@ def _column_experts(
                 previous_g = jnp.maximum(g - 1, 0)
                 panel_count = pl.cdiv(width, pltpu.get_tpu_info().mxu_column_size)
 
-                def overlap_work(panel):
+                def overlap_work(panel, bucket):
                     start = metadata.gm_id_to_m_offset[previous_g]
                     end = metadata.gm_id_to_m_offset[previous_g + 1]
                     begin = _floordiv_pow2(start, sub) * sub
@@ -2565,37 +2723,78 @@ def _gu_inner(lhs, rhs, output, partial, metadata, *, cfgs, overlap_work):
     lax.switch(index, [functools.partial(product, rows) for rows in sizes])
 
 
-def _down_inner(lhs, rhs, output, metadata, *, cfgs, overlap_work):
+def _tile_pieces(metadata, tile_g, tile_m, sublane):
+    """Row tiles in a tile that _join_tiles may have joined: 1 or 2."""
+    start = metadata.gm_id_to_m_offset[tile_g]
+    end = metadata.gm_id_to_m_offset[tile_g + 1]
+    aligned = start - _mod_pow2(start, sublane)
+    return 1 + (end - aligned > tile_m).astype(jnp.int32)
+
+
+def _down_bucket(last, cfgs):
+    """The bucket body _down_inner runs a piece ending ``last`` rows past
+    its aligned start with."""
+    buckets = _floordiv_pow2(cfgs.tiles.tile_m, cfgs.tiles.bucket_base)
+    return jnp.minimum(_floordiv_pow2(last, cfgs.tiles.bucket_base), buckets - 1)
+
+
+def _down_inner(lhs, rhs, output, metadata, *, cfgs, overlap_work, joined=False):
     """Down projection stored as packed rows for token-wise VALU combine.
 
     Each valid expert row is consumed individually, so this output needs no
     adjacent-expert carry. BF16 rounding precedes FP32 routing weighting.
+    ``overlap_work(panel, bucket)`` runs after each panel's dot in the body of
+    bucket index ``bucket`` (_down_bucket).
+    A ``joined`` tile (_join_tiles) runs each of its row-tile pieces through
+    the bucket body that piece would take as its own tile; the second piece's
+    ``overlap_work`` folds the next previous-tile rows (``piece=1``).
     """
     assert cfgs.fuse_act is None
     group = pl.program_id(1)
     start = metadata.gm_id_to_m_offset[group]
     end = metadata.gm_id_to_m_offset[group + 1]
-    aligned = start - _mod_pow2(start, cfgs.dims.size_lhs_sublane)
-    last = end - aligned
+    tm, sub = cfgs.tiles.tile_m, cfgs.dims.size_lhs_sublane
+    aligned = start - _mod_pow2(start, sub)
 
-    # GU already masks inactive rows; consume() visits only live routes.
-    def product(bucket_index):
-        rows = cfgs.tiles.bucket_base * (bucket_index + 1)
-        with jax.named_scope(f"bm{rows}_fragment"):
-            value = _expert_product(
-                lhs, rhs, cfgs=cfgs, bucket_rows=rows, overlap_work=overlap_work
-            )
-            # One 128-lane panel per row block: every store is a whole vector
-            # row, without the padding a two-half layout needs at tn=896.
-            output[:rows] = value.astype(output.dtype).reshape(
-                rows, _floordiv_pow2(cfgs.tiles.tile_n, 128), 128
-            )
+    def run(lhs, output, last, overlap_work):
+        # GU already masks inactive rows; consume() visits only live routes.
+        def product(bucket_index):
+            rows = cfgs.tiles.bucket_base * (bucket_index + 1)
+            with jax.named_scope(f"bm{rows}_fragment"):
+                value = _expert_product(
+                    lhs,
+                    rhs,
+                    cfgs=cfgs,
+                    bucket_rows=rows,
+                    overlap_work=lambda panel: overlap_work(panel, bucket_index),
+                )
+                # One 128-lane panel per row block: every store is a whole vector
+                # row, without the padding a two-half layout needs at tn=896.
+                output[:rows] = value.astype(output.dtype).reshape(
+                    rows, _floordiv_pow2(cfgs.tiles.tile_n, 128), 128
+                )
 
-    branches = [
-        functools.partial(product, bucket_index=i)
-        for i in range(_floordiv_pow2(cfgs.tiles.tile_m, cfgs.tiles.bucket_base))
-    ]
-    lax.switch(_floordiv_pow2(last, cfgs.tiles.bucket_base), branches)
+        branches = [
+            functools.partial(product, bucket_index=i)
+            for i in range(_floordiv_pow2(tm, cfgs.tiles.bucket_base))
+        ]
+        lax.switch(_floordiv_pow2(last, cfgs.tiles.bucket_base), branches)
+
+    if not joined:
+        run(lhs, output, end - aligned, overlap_work)
+        return
+
+    def piece(p, carry):
+        offset = p * tm
+        run(
+            lhs.at[pl.ds(p * (tm // sub), tm // sub)],
+            output.at[pl.ds(offset, tm)],
+            jnp.minimum(end - aligned - offset, tm),
+            lambda panel, bucket: overlap_work(panel, bucket, piece=p),
+        )
+        return carry
+
+    lax.fori_loop(0, _tile_pieces(metadata, group, tm, sub), piece, 0)
 
 
 def _ready_reduce(
@@ -3440,18 +3639,297 @@ def _shared_tiles(lhs, weights, fuse_act=None):
     return cfgs.tiles
 
 
-def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_ids, route_probs, *,
+def _bucket_rows(valid, tiles):
+    """The rows of the body gmm_v2 runs for a tile of ``valid`` rows: its
+    switch over ``tile_m / bucket_base`` buckets takes ``valid // bucket_base``,
+    clamped."""
+    buckets = tiles.tile_m // tiles.bucket_base
+    return tiles.bucket_base * (min(valid // tiles.bucket_base, buckets - 1) + 1)
+
+
+_TOP16_SWEEPS = 17  # select_top16's sweeps per 128-row tile: one per pick and a first
+
+
+def latent_down_packed(hidden_local, latent_down, layer, raw, bias, rank, length, *, ranks, width=3584):
+    """``k.gmm_v2(hidden_local, latent_down[:, None], [rows],
+    rhs_layer=layer)[:, :width]`` in latent_all_gather_shared's packed
+    ``[rows, 2, width / 2]`` layout, so the latent needs no slice or relayout
+    in XLA, and ``select_top16(raw, bias)`` (``raw``: the router's sigmoid
+    ``[rows, 896]``): returns the latent and the top-16 IDs and weights in
+    latent_all_gather_shared's ``[rows 16 / 128, 128]`` route layout, the
+    weights zero on rows whose window token (``k.sp_token_index`` on rank
+    ``rank`` of ``ranks``, ``[1]``) is at or past ``length`` (``[1]``).
+    ``latent_down``: the resident ``[L, 7168, N]`` family.
+
+    Each (column tile, row tile) unit repeats gmm_v2's tile dots exactly
+    (see _shared_tiles) and writes its 256-column products into their half;
+    the columns from ``width`` on, which the slice dropped, are not computed.
+    The selection's sweeps (select_top16's, 128 rows at a time) run between
+    a unit's dots, in their basic block, so their vector work shares the
+    MXU-bound body."""
+    rows, hidden = hidden_local.shape
+    half_width = width // 2
+    tiles = _shared_tiles(hidden_local, latent_down)
+    tm, tn = tiles.tile_m, tiles.tile_n
+    chunk = pltpu.get_tpu_info().mxu_column_size
+    columns, row_tiles = pl.cdiv(latent_down.shape[-1], tn), pl.cdiv(rows, tm)
+    # A second-half column's tile comes after its first-half partner's.
+    if (tiles.tile_k != hidden or latent_down.shape[-1] % tn or tn % chunk or half_width % chunk
+            or tn > half_width or width > latent_down.shape[-1]):
+        raise ValueError("the packed latent takes full-K gmm_v2 tiles of whole MXU chunks")
+    valid = [min(tm, rows - t * tm) for t in range(row_tiles)]
+    buckets = [_bucket_rows(v, tiles) for v in valid]
+    kept = [len(range(c * tn, min((c + 1) * tn, width), chunk)) for c in range(columns)]  # 256-column dots
+    sublane = k._get_lhs_sublane_size(hidden_local.dtype, rows)
+    units = columns * row_tiles
+    experts = raw.shape[1]
+    route_tiles = pl.cdiv(rows, 128)
+    route_valid = [min(128, rows - p * 128) for p in range(route_tiles)]
+    # Column tile c's units run sweeps[c] sweeps each, in proportion to the
+    # 256-column dots they keep; ``begins[c]``: the first unit's first sweep.
+    sweeps = [pl.cdiv(route_tiles * _TOP16_SWEEPS * n, row_tiles * sum(kept)) for n in kept]
+    begins = [row_tiles * sum(sweeps[:c]) for c in range(columns)]
+    if max(sweeps) > _TOP16_SWEEPS:
+        raise ValueError("a unit's sweeps must touch at most two 128-row tiles")
+    if experts % SELECT_CHUNK or bias.shape != (1, experts):
+        raise ValueError("the top-16 select takes whole SELECT_CHUNK expert rows and a [1, experts] bias")
+    tokens_per_row = 128 // 16  # tokens per row of the route layout
+    if rows % tokens_per_row:
+        raise ValueError("the route layout takes whole rows of tokens")
+    stripe = k.window_stripe(rows)
+    vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+
+    def kernel(layer_ref, rank_ref, length_ref, x, weights_hbm, raw_hbm, bias_ref, out, ids_out, probs_out, lhs, weights,
+               lower, packed, lhs_sems, weight_sems, out_sems, raw_v, values_t, remaining_t, winners, picks,
+               picked, renormed, route_ids, raw_sems, experts_t):
+        weights_hbm = weights_hbm.at[layer_ref[0]]
+        slots = lax.broadcasted_iota(jnp.int32, (16, 128), 0)
+        # Loaded, not recomputed: a sweep's ID compares then cost no vector adds.
+        experts_t[...] = lax.broadcasted_iota(jnp.int32, experts_t.shape, 0)
+
+        def by_route_tile(p, use):
+            """``use(rows)`` for 128-row tile ``p`` of ``rows`` valid rows."""
+            if route_valid[-1] == 128:
+                use(128)
+            else:
+                pl.when(p < route_tiles - 1)(lambda: use(128))
+                pl.when(p == route_tiles - 1)(lambda: use(route_valid[-1]))
+
+        def raw_copy(p, size):
+            tile = pl.ds(p * 128, size)
+            return pltpu.make_async_copy(raw_hbm.at[tile], raw_v.at[tile], raw_sems.at[p])
+
+        def start_route_tile(p):
+            """select_top16's set-up of tile ``p`` into ring slot ``p % 2``
+            (rows past the last are unset and dropped at the end)."""
+            by_route_tile(p, lambda size: raw_copy(p, size).wait())
+            q = p % 2
+            values = raw_v[pl.ds(pl.multiple_of(p * 128, 128), 128), :]
+            values_t[q] = values.T
+            remaining_t[q] = (values + bias_ref[...]).T
+            winners[q] = jnp.full((8, 128), -1, jnp.int32)  # no expert: the first sweep drops none
+            picks[q] = jnp.zeros((16, 128), jnp.int32)
+            picked[q] = jnp.zeros((16, 128), jnp.float32)
+
+        def sweep(s):
+            """Sweep ``s % 17`` of tile ``s // 17``: record the previous
+            winner and its weight, find the next. Sweeps past the last tile
+            run on the spare slot 2, whose stale contents nothing reads."""
+            p, step = s // _TOP16_SWEEPS, s % _TOP16_SWEEPS
+            q = jnp.where(p < route_tiles, p % 2, 2)
+            winner = winners[q, pl.ds(0, 1), :]
+            following, weight = top16_sweep(values_t.at[q], remaining_t.at[q],
+                                            lambda c: experts_t[pl.ds(c * SELECT_CHUNK, SELECT_CHUNK), :], winner)
+            hit = slots == step - 1
+            picks[q] = jnp.where(hit, winner, picks[q])
+            picked[q] = jnp.where(hit, weight, picked[q])
+            winners[q] = jnp.broadcast_to(following, (8, 128))
+
+        def finish_route_tile(p):
+            q = p % 2
+            renormed[...] = picked[q].T
+            renormalize_top16(renormed)
+            local = p * 128 + lax.broadcasted_iota(jnp.int32, renormed.shape, 0)
+            token = k.sp_token_index(rank_ref[0], local, stripe, ranks)
+            renormed[...] = jnp.where(token < length_ref[0], renormed[...], 0)
+            route_ids[...] = picks[q].T
+
+            def store(size):
+                # Route-layout row r holds tokens 8r..8r+7, token 8r+j in lanes 16j..16j+15.
+                out_rows = pl.ds(pl.multiple_of(p * 16, 16), size // tokens_per_row)
+                for j in range(tokens_per_row):
+                    tokens, lanes = pl.ds(j, size // tokens_per_row, stride=tokens_per_row), pl.ds(16 * j, 16)
+                    ids_out[out_rows, lanes] = route_ids[tokens, :]
+                    probs_out[out_rows, lanes] = renormed[tokens, :]
+            by_route_tile(p, store)
+
+        def route_tiles_in(first, end):
+            """``((starts, p), (ends, p'))``: whether the first sweep of 128-row
+            tile ``p`` and the last of ``p'`` fall in sweeps ``[first, end)``."""
+            started, finished = pl.cdiv(first, _TOP16_SWEEPS), first // _TOP16_SWEEPS
+            starts = jnp.logical_and(started * _TOP16_SWEEPS < end, started < route_tiles)
+            ends = jnp.logical_and((finished + 1) * _TOP16_SWEEPS <= end, finished < route_tiles)
+            return (starts, started), (ends, finished)
+
+        def by_tile(t, use, values=valid):
+            """``use(values[t])`` for row tile ``t``, one case per run of equal values."""
+            for begin in range(row_tiles):
+                if begin == 0 or values[begin] != values[begin - 1]:
+                    stop = begin + 1
+                    while stop < row_tiles and values[stop] == values[begin]:
+                        stop += 1
+                    pl.when(jnp.logical_and(t >= begin, t < stop))(functools.partial(use, values[begin]))
+
+        def lhs_copy(u, size):
+            t = u % row_tiles
+            return pltpu.make_async_copy(x.at[pl.ds(t * tm, size)], lhs.at[u % 2, pl.ds(0, size)],
+                                         lhs_sems.at[u % 2])
+
+        def weight_copy(c):
+            size = kept[c] * chunk
+            return pltpu.make_async_copy(weights_hbm.at[:, pl.ds(c * tn, size)], weights.at[c % 2, :, pl.ds(0, size)],
+                                         weight_sems.at[c % 2])
+
+        def out_copy(t, size):
+            return pltpu.make_async_copy(packed.at[pl.ds(t * tm, size)], out.at[pl.ds(t * tm, size)],
+                                         out_sems.at[0])
+
+        def products(u, c, bucket, between):
+            """gmm_v2 ``inner_kernel``'s one-K-step tile: its dots in its order,
+            rounded, its zero partial added to the first sublane block;
+            ``between(j)`` after the j-th dot."""
+            x_tile = lhs[u % 2, pl.ds(0, bucket)]
+            rhs = weights[c % 2]
+            out = []
+            for j, start in enumerate(range(0, kept[c] * chunk, chunk)):
+                acc = jnp.zeros((bucket, chunk), jnp.float32)
+                acc += jnp.matmul(x_tile, rhs[:, start:start + chunk], preferred_element_type=jnp.float32)
+                between(j)
+                product = acc.astype(packed.dtype)
+                out.append(jnp.concatenate(
+                    (product[:sublane] + jnp.zeros((sublane, chunk), packed.dtype), product[sublane:])))
+            return out
+
+        def store(t, c, bucket, fragments):
+            """First-half fragments wait in ``lower``; a second-half fragment
+            joins its partner as whole packed words (half 0 in the low bits)."""
+            rows_t = pl.ds(t * tm, bucket)
+            for j, fragment in enumerate(fragments):
+                column = c * tn + j * chunk
+                if column < half_width:
+                    lower[rows_t, pl.ds(column, chunk)] = fragment
+                else:
+                    offset = pl.ds(column - half_width, chunk)
+                    low, high = (lax.bitcast_convert_type(half, jnp.uint16).astype(jnp.uint32)
+                                 for half in (lower[rows_t, offset], fragment))
+                    words = packed.at[rows_t, :, offset].bitcast(jnp.uint32)
+                    words[:, 0, :] = low | (high << 16)
+
+        by_tile(0, lambda size: lhs_copy(0, size).start())
+        weight_copy(0).start()
+        # Every route tile's scores load now, so no tile's set-up waits on a
+        # copy queued behind the weight and row-tile copies of later units.
+        for p in range(route_tiles):
+            raw_copy(p, route_valid[p]).start()
+        # Column tiles unrolled: each body's stores have static destinations,
+        # so they share its basic block with the dots.
+        for c in range(columns):
+            weight_copy(c).wait()
+            if c + 1 < columns:
+                weight_copy(c + 1).start()
+
+            @pl.loop(0, row_tiles)
+            def unit(t, c=c):
+                u = c * row_tiles + t
+                first = begins[c] + t * sweeps[c]
+                (starts, started), (ends, finished) = route_tiles_in(first, first + sweeps[c])
+                pl.when(starts)(lambda: start_route_tile(started))
+                by_tile(t, lambda size: lhs_copy(u, size).wait())
+
+                @pl.when(u + 1 < units)
+                def prefetch():
+                    by_tile((t + 1) % row_tiles, lambda size: lhs_copy(u + 1, size).start())
+
+                def between(j):
+                    for i in range(sweeps[c] * j // kept[c], sweeps[c] * (j + 1) // kept[c]):
+                        sweep(first + i)
+
+                by_tile(t, lambda bucket: store(t, c, bucket, products(u, c, bucket, between)), buckets)
+                pl.when(ends)(lambda: finish_route_tile(finished))
+                if c == columns - 1:
+                    by_tile(t, lambda size: out_copy(t, size).start())
+
+        for t in range(row_tiles):
+            out_copy(t, valid[t]).wait()
+
+    itemsize = hidden_local.dtype.itemsize
+    scratch_bytes = ((2 * tm * hidden + 2 * hidden * tn + row_tiles * tm * (width + half_width)) * itemsize
+                     + ((7 + route_tiles) * 128 * experts + 2 * rows * 16) * 4)
+    hbm, vmem_spec = pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        kernel,
+        out_shape=(jax.ShapeDtypeStruct((rows, 2, half_width), hidden_local.dtype),
+                   jax.ShapeDtypeStruct((rows * 16 // 128, 128), jnp.int32),
+                   jax.ShapeDtypeStruct((rows * 16 // 128, 128), jnp.float32)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=3,
+            in_specs=(hbm, hbm, hbm, vmem_spec),
+            out_specs=(hbm, vmem_spec, vmem_spec),
+            scratch_shapes=(
+                vmem((2, tm, hidden), hidden_local.dtype),
+                vmem((2, hidden, tn), latent_down.dtype),
+                vmem((row_tiles * tm, half_width), hidden_local.dtype),
+                vmem((row_tiles * tm, 2, half_width), hidden_local.dtype),
+                dma((2,)),
+                dma((2,)),
+                dma((1,)),
+                vmem((route_tiles * 128, experts), jnp.float32),
+                vmem((3, experts, 128), jnp.float32),
+                vmem((3, experts, 128), jnp.float32),
+                vmem((3, 8, 128), jnp.int32),
+                vmem((3, 16, 128), jnp.int32),
+                vmem((3, 16, 128), jnp.float32),
+                vmem((128, 16), jnp.float32),
+                vmem((128, 16), jnp.int32),
+                dma((route_tiles,)),
+                vmem((experts, 128), jnp.int32),
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=min(scratch_bytes + 8 * 1024**2, pltpu.get_tpu_info().vmem_capacity_bytes)),
+        name="kimi_prefill_moe_latent_down_packed",
+    )(layer, rank, length, hidden_local, latent_down, raw, bias)
+
+
+def _pair_tile_pieces(rows, tm):
+    """The chip pair's ``tm``-row tiles over core 0's then core 1's ``rows``
+    rows, as static cases ``(first tile, end tile, pieces)``: each piece
+    ``(half, offset, size)`` is ``size`` rows of core ``half``'s rows at
+    ``offset`` in the tile."""
+    straddle, part = divmod(rows, tm)
+    cases = [(0, straddle, ((0, 0, tm),))]
+    if part:
+        cases.append((straddle, straddle + 1, ((0, 0, part), (1, part, tm - part))))
+    cases.append((pl.cdiv(rows, tm), 2 * rows // tm, ((1, 0, tm),)))
+    return [case for case in cases if case[0] < case[1]]
+
+
+def latent_all_gather_shared(latent, hidden_local, layer, shared_gu, tables, route_ids, route_probs, *,
                              experts, local_experts, capacity):
-    """``k._moe_latent_all_gather(latent, tables, packed=True)`` with the gate/up
+    """``k._moe_latent_all_gather(latent, tables, packed=True)`` of the packed
+    ``latent`` (``[rows, 2, width / 2]``, latent_down_packed's) with the gate/up
     projection of this core's half of the TP2 shared expert
     (``k._moe_sp_shared_gate_up``) and the window's route exchange and expert
     metadata computed between its ring steps, whose transfers leave the
     MXU idle.
 
-    ``chip_rows``: both cores' rows ``[2 rows, 7168]`` (``k._moe_sp_pair_rows``);
+    ``hidden_local``: this core's rows ``[rows, 7168]``; the gate/up runs over
+    both cores' rows (``k._moe_sp_pair_rows``), whose chip partner's half
+    crosses into this kernel at step 0;
     ``shared_gu``: the resident ``[L, 7168, 2 inner]`` family, at ``layer``
     (``[1]``). The gmm_v2 (column tile, row tile) units are spread evenly over
-    the ring steps, each the gmm_v2 inner kernel's dots, SiTU and BF16 rounding.
+    the ring steps that start a transfer, each the gmm_v2 inner kernel's dots,
+    SiTU and BF16 rounding.
     ``route_ids``/``route_probs``: this rank's top-16 expert IDs and weights
     (zero: no route), ``[rows 16 / 128, 128]`` in (token, slot) order. Step 0
     sorts them and sends them to every rank, the later steps sort the window's
@@ -3462,7 +3940,8 @@ def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_
     expert-major, token-major routes: each route's token and weight
     (``[capacity / 128, 128]``, zero past the last), the routes per local
     expert, and ``[1]`` the most routes any rank's experts take."""
-    rows, width = latent.shape
+    shape = latent.shape
+    rows, width = shape[0], 2 * shape[-1]
     n = tables.shape[-1]
     routes = route_ids.size
     run = max(_SORT_WINDOW, 1 << (routes - 1).bit_length())  # a rank's sorted routes, padded
@@ -3471,20 +3950,30 @@ def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_
     expert_ranks = n * local_experts // experts
     if route_ids.shape != (routes // 128, 128) or route_probs.shape != route_ids.shape or routes % 1024:
         raise ValueError("the route exchange takes whole [8, 128] blocks of top-16 routes")
-    shape = (rows, 2, width // 2)
     regions = k._regions(rows, shape[-1])
     streams, buffers = len(regions), 2
-    pair, hidden = chip_rows.shape
+    if hidden_local.shape[0] != rows:
+        raise ValueError("the shared gate/up takes this core's latent rows")
+    hidden = hidden_local.shape[1]
+    pair = 2 * rows
+    chip_rows = jax.ShapeDtypeStruct((pair, hidden), hidden_local.dtype)
     inner = shared_gu.shape[-1] // 2
     tiles = _shared_tiles(chip_rows, shared_gu, k.SHARED_EXPERT_ACT)
     tm, tn = tiles.tile_m, tiles.tile_n
     columns = pl.cdiv(inner, tn)
     last = inner - (columns - 1) * tn
-    if tiles.tile_k != hidden or tiles.bucket_base != tm or pair % tm or pair != 2 * rows:
+    if tiles.tile_k != hidden or tiles.bucket_base != tm or pair % tm:
         raise ValueError("the shared gate/up must run as one-bucket, full-K gmm_v2 tiles")
     row_tiles = pair // tm
     units = columns * row_tiles
+    tile_pieces = _pair_tile_pieces(rows, tm)
     vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+    hops = n - 1
+    # Each network stage of _stage_route_tasks merges every window (_merge_plan);
+    # window merge_windows, past the routes, takes a unit's idle slots.
+    merge_windows = n * run // _SORT_WINDOW
+    merge_stages = (n * run).bit_length() - run.bit_length() + 1
+    merge_steps, merge_slots, merge_in_units = _merge_plan(merge_stages, hops, units, merge_windows)
 
     sublane = k._get_lhs_sublane_size(chip_rows.dtype, pair)
 
@@ -3504,11 +3993,12 @@ def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_
         mid[pl.ds(0, sublane)] += jnp.zeros((sublane, tn), mid.dtype)
 
     def kernel(tables_ref, layer_ref, x, rows_ref, gu, ids_ref, probs_ref, out, middle, tokens_out, weights_out,
-               counts_out, busiest_out, load_sems, send_sems, recv_sems, credits, store_sems, payload, received,
-               weights, weight_sems, keys, probabilities, counts, busiest, route_sems):
+               counts_out, busiest_out, theirs, load_sems, send_sems, recv_sems, credits, store_sems, payload,
+               received, weights, weight_sems, keys, probabilities, counts, busiest, route_sems, pair_sems):
         step = pl.program_id(1)
         gu = gu.at[layer_ref[0]]
         rank = lax.axis_index("k3_sp")
+        half = _mod_pow2(rank, 2)
         own = pl.ds(pl.multiple_of(rank * run_rows, run_rows), run_rows)
         loaded = pl.ds(0, routes // 128)
         route_loads = [pltpu.make_async_copy(source, dest.at[own].at[loaded], route_sems.at[i])
@@ -3523,10 +4013,67 @@ def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_
             """Our sorted routes to the same rows of ``peer``'s ``ref``."""
             return pltpu.make_async_remote_copy(ref.at[own], ref.at[own], route_sems.at[2], route_sems.at[3 + i],
                                                 device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
-        # Step s runs units [s U / n, (s + 1) U / n) of the U = columns x row
-        # tiles, column-tile major; column tile c's weights load into slot
-        # c % 2 while tile c - 1 runs.
-        first, end = step * units // n, (step + 1) * units // n
+        # Step s < n - 1 runs units [s U / (n - 1), (s + 1) U / (n - 1)) of
+        # the U = columns x row tiles, column-tile major and this core's rows
+        # first; the last step only receives, so no transfer would hide its
+        # units. Column tile c's weights load into slot c % 2 while tile
+        # c - 1 runs.
+        first = jnp.minimum(step, hops) * units // hops
+        end = jnp.minimum(step + 1, hops) * units // hops
+
+        sort = keys.at[:n * run_rows], probabilities.at[:n * run_rows]
+        rekey, count_tasks, stages, extract = _stage_route_tasks(
+            *sort, counts, busiest, bits=bits, first=rank // expert_ranks * local_experts, local=local_experts,
+            experts=experts, run=run, capacity=capacity)
+        assert len(stages) == merge_stages
+        stage = jnp.minimum(jnp.maximum(step - 1, 0) // merge_steps, merge_stages - 1)
+        group, in_units = (functools.reduce(lambda value, s: jnp.where(stage == s, of(s), value),
+                                            range(merge_stages), of(0))
+                           for of in (lambda s: stages[s][1], lambda s: merge_in_units[s]))
+        merging = (step >= 1) & (step < 1 + merge_stages * merge_steps) & in_units
+        merge_first, merge_end = _stage_units(stage, merge_steps, units, hops)
+
+        def run_task(task):
+            iterations, _, emit = task
+            emit(0, iterations)
+
+        def merges(u):
+            """Unit u's window merges: windows u - merge_first + slot x the
+            stage's units, of each slot."""
+            for slot in range(merge_slots):
+                ordinal = u - merge_first + slot * (merge_end - merge_first)
+                live = merging & (ordinal < merge_windows)
+                _sort_window(keys, probabilities, jnp.where(live, ordinal, merge_windows), _merge_passes(group))
+
+        def row_tile(u):
+            t = u % row_tiles + half * pl.cdiv(rows, tm)
+            return jnp.where(t >= row_tiles, t - row_tiles, t)
+
+        def by_tile(t, use):
+            """``use(pieces)`` for row tile ``t`` (see _pair_tile_pieces)."""
+            for begin, stop, parts in tile_pieces:
+                pl.when(jnp.logical_and(t >= begin, t < stop))(functools.partial(use, parts))
+
+        def exchange(t, part):
+            """Core ``part``'s rows of row tile ``t`` to the same rows of
+            the chip partner's ``theirs``."""
+            j, offset, size = part
+            local = pl.ds(t * tm + offset - j * rows, size)
+            return pltpu.make_async_remote_copy(rows_ref.at[local], theirs.at[local], pair_sems.at[0],
+                                                pair_sems.at[1 + t], device_id=(rank ^ 1,),
+                                                device_id_type=pl.DeviceIdType.MESH)
+
+        def received_rows(t):
+            def wait(parts):
+                for part in parts:
+                    pl.when(half != part[0])(lambda part=part: exchange(t, part).wait_recv())
+            by_tile(t, wait)
+
+        def static_pieces():
+            for begin, stop, parts in tile_pieces:
+                for t in range(begin, stop):
+                    for part in parts:
+                        yield t, part
 
         def all_gather():
             k._all_gather_kernel(tables_ref, x, out, load_sems, send_sems, recv_sems, credits,
@@ -3563,31 +4110,63 @@ def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_
                 start_weights(c)
 
         def gate_up(lhs, mid, lhs_sems, mid_sems):
-            def lhs_copy(u):
-                slot = _mod_pow2(u - first, 2)
-                return pltpu.make_async_copy(rows_ref.at[pl.ds(u % row_tiles * tm, tm)], lhs.at[slot],
-                                             lhs_sems.at[slot])
+            def lhs_copies(u, act):
+                """``act`` on each copy of unit u's row tile: this core's
+                rows from ``rows_ref``, the chip partner's from ``theirs``."""
+                slot, t = _mod_pow2(u - first, 2), row_tile(u)
+
+                def use(parts):
+                    for j, offset, size in parts:
+                        local = pl.ds(t * tm + offset - j * rows, size)
+                        for mine, source in ((half == j, rows_ref), (half != j, theirs)):
+                            pl.when(mine)(lambda source=source, local=local, offset=offset, size=size: act(
+                                pltpu.make_async_copy(source.at[local], lhs.at[slot, pl.ds(offset, size)],
+                                                      lhs_sems.at[slot])))
+                by_tile(t, use)
+
+            def start_lhs(u):
+                # Column tile 0 reads each partner row first: wait for it.
+                pl.when(u < row_tiles)(lambda: received_rows(row_tile(u)))
+                lhs_copies(u, lambda copy: copy.start())
 
             def mid_copy(u, valid):
                 slot, c = _mod_pow2(u - first, 2), u // row_tiles
                 return pltpu.make_async_copy(mid.at[slot, :, pl.ds(0, valid)],
-                                             middle.at[pl.ds(u % row_tiles * tm, tm), pl.ds(c * tn, valid)],
+                                             middle.at[pl.ds(row_tile(u) * tm, tm), pl.ds(c * tn, valid)],
                                              mid_sems.at[slot])
 
             def mid_wait(u):
                 by_width(u // row_tiles, lambda valid: mid_copy(u, valid).wait())
 
-            pl.when(first < end)(lambda: lhs_copy(first).start())
+            pl.when(first < end)(lambda: start_lhs(first))
             all_gather()
+            for s, (crosses, _) in enumerate(stages):
+
+                @pl.when(step == 1 + s * merge_steps)
+                def prepare_merges(s=s, crosses=crosses):
+                    if s == 0:
+                        for _ in range(1, n):
+                            for j, ref in enumerate((keys, probabilities)):
+                                copy = route_copy(j, ref, rank)
+                                copy.wait_send()
+                                copy.wait_recv()
+                        run_task(rekey)
+                    for task in crosses:
+                        run_task(task)
+                    if not merge_in_units[s]:
+
+                        @pl.loop(0, merge_windows)
+                        def merge(ordinal):
+                            _sort_window(keys, probabilities, ordinal, _merge_passes(stages[s][1]))
 
             @pl.loop(first, end)
             def unit(u):
                 slot, c = _mod_pow2(u - first, 2), u // row_tiles
-                lhs_copy(u).wait()
+                lhs_copies(u, lambda copy: copy.wait())
 
                 @pl.when(u + 1 < end)
                 def prefetch():
-                    lhs_copy(u + 1).start()
+                    start_lhs(u + 1)
 
                 @pl.when(u % row_tiles == 0)
                 def column_tile():
@@ -3598,6 +4177,7 @@ def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_
                 def reuse():
                     mid_wait(u - 2)
 
+                merges(u)
                 tile_product(lhs.at[slot], weights.at[_mod_pow2(c, 2)], mid.at[slot])
                 by_width(c, lambda valid: mid_copy(u, valid).start())
 
@@ -3615,6 +4195,17 @@ def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_
                 pl.semaphore_signal(barrier, 1, device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
             pl.semaphore_wait(barrier, n)
 
+        @pl.when(step == 0)
+        def cross_pair():
+            # Every rank has entered, so the partner's ``theirs`` is live.
+            for t, part in static_pieces():
+                pl.when(half == part[0])(lambda t=t, part=part: exchange(t, part).start())
+
+        @pl.when(step == n - 1)
+        def pair_sent():
+            for t, part in static_pieces():
+                pl.when(half == part[0])(lambda t=t, part=part: exchange(t, part).wait_send())
+
         pl.run_scoped(gate_up, vmem((2, tm, hidden), chip_rows.dtype), vmem((2, tm, tn), chip_rows.dtype),
                       dma((2,)), dma((2,)))
 
@@ -3630,49 +4221,44 @@ def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_
                 for j, ref in enumerate((keys, probabilities)):
                     route_copy(j, ref, lax.rem(rank + i, n)).start()
 
-        tasks = _stage_route_tasks(keys, probabilities, counts, busiest, bits=bits,
-                                   first=rank // expert_ranks * local_experts, local=local_experts,
-                                   experts=experts, run=run, capacity=capacity)
-        for part, pieces in enumerate(_spread(tasks, n - 1), 1):
+        for part, pieces in enumerate(_spread(count_tasks, hops - 1), 1):
 
             @pl.when(step == part)
-            def metadata(part=part, pieces=pieces):
-                if part == 1:
-                    for _ in range(1, n):
-                        for j, ref in enumerate((keys, probabilities)):
-                            copy = route_copy(j, ref, rank)
-                            copy.wait_send()
-                            copy.wait_recv()
+            def count(pieces=pieces):
                 for emit, begin, end in pieces:
                     emit(begin, end)
-                if part == n - 1:
-                    exports = [pltpu.make_async_copy(source, dest, route_sems.at[5])
-                               for source, dest in ((keys.at[:capacity // 128], tokens_out),
-                                                    (probabilities.at[:capacity // 128], weights_out),
-                                                    (counts, counts_out), (busiest, busiest_out))]
-                    for copy in exports:
-                        copy.start()
-                    for copy in exports:
-                        copy.wait()
+
+        @pl.when(step == hops)
+        def export():
+            run_task(extract)
+            exports = [pltpu.make_async_copy(source, dest, route_sems.at[5])
+                       for source, dest in ((keys.at[:capacity // 128], tokens_out),
+                                            (probabilities.at[:capacity // 128], weights_out),
+                                            (counts, counts_out), (busiest, busiest_out))]
+            for copy in exports:
+                copy.start()
+            for copy in exports:
+                copy.wait()
 
     itemsize = chip_rows.dtype.itemsize
     weight_bytes = 2 * 2 * hidden * tn * itemsize
     tile_bytes = (2 * tm * hidden + 2 * tm * tn) * itemsize
-    route_bytes = 2 * n * run * 4
+    route_bytes = 2 * (n * run + _SORT_WINDOW) * 4
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    return pl.pallas_call(
+    *outputs, _ = pl.pallas_call(
         kernel,
         out_shape=(jax.ShapeDtypeStruct((n * rows, *shape[1:]), latent.dtype),
                    jax.ShapeDtypeStruct((pair, inner), chip_rows.dtype),
                    jax.ShapeDtypeStruct((capacity // 128, 128), jnp.int32),
                    jax.ShapeDtypeStruct((capacity // 128, 128), jnp.float32),
                    jax.ShapeDtypeStruct((local_experts,), jnp.int32),
-                   jax.ShapeDtypeStruct((1,), jnp.int32)),
+                   jax.ShapeDtypeStruct((1,), jnp.int32),
+                   jax.ShapeDtypeStruct((rows, hidden), hidden_local.dtype)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             grid=(1, n),
             in_specs=(hbm,) * 5,
-            out_specs=(hbm,) * 6,
+            out_specs=(hbm,) * 7,
             scratch_shapes=(
                 dma((streams,)),
                 dma((streams,)),
@@ -3683,11 +4269,12 @@ def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_
                 vmem((buffers, *shape), latent.dtype),
                 vmem((2, 2, hidden, tn), chip_rows.dtype),
                 dma((2, 2)),
-                vmem((n * run_rows, 128), jnp.int32),
-                vmem((n * run_rows, 128), jnp.float32),
+                vmem((n * run_rows + _SORT_ROWS, 128), jnp.int32),
+                vmem((n * run_rows + _SORT_ROWS, 128), jnp.float32),
                 vmem((local_experts,), jnp.int32),
                 vmem((1,), jnp.int32),
                 dma((6,)),
+                dma((1 + row_tiles,)),
             ),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -3696,7 +4283,9 @@ def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_
                                  pltpu.get_tpu_info().vmem_capacity_bytes),
         ),
         name="kimi_prefill_moe_latent_ag_shared",
-    )(jnp.asarray(tables, jnp.int32), layer, latent.reshape(shape), chip_rows, shared_gu, route_ids, route_probs)
+    )(jnp.asarray(tables, jnp.int32), layer, latent, hidden_local, shared_gu, route_ids,
+      route_probs)
+    return tuple(outputs)
 
 
 def _enter_pair_exchange(ranks):

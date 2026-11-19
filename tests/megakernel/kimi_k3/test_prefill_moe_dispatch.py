@@ -183,7 +183,8 @@ def test_metadata_matches_reference_at_ep16_and_ep8(ep, rank):
 @pytest.mark.parametrize("tokens, skew", [(512, False), (1536, False), (2048, True)])
 def test_stage_route_metadata_matches_argsort(tokens, skew):
     """The stage MoE's in-ring route sort (each rank's _stage_route_keys and
-    sorted run, then every run through _stage_route_tasks in _spread's order)
+    sorted run, then every run through _stage_route_tasks: the rekey, each
+    stage's crosses and window merges, the counts and the extract)
     against the XLA argsort it replaces: identical tokens, weights, counts
     and busiest count, padded runs (1536) and an overfull rank pair included."""
     import jax
@@ -235,7 +236,7 @@ def test_stage_route_metadata_matches_argsort(tokens, skew):
         def receiver(
             keys, probabilities, tokens_out, weights_out, counts, most, first=first
         ):
-            tasks = fused._stage_route_tasks(
+            rekey, count_tasks, stages, extract = fused._stage_route_tasks(
                 keys,
                 probabilities,
                 counts,
@@ -247,9 +248,24 @@ def test_stage_route_metadata_matches_argsort(tokens, skew):
                 run=run,
                 capacity=capacity,
             )
-            for pieces in fused._spread(tasks, n - 1):
-                for emit, begin, end in pieces:
-                    emit(begin, end)
+
+            def run_task(task):
+                iterations, _, emit = task
+                emit(0, iterations)
+
+            run_task(rekey)
+            for crosses, group in stages:
+                for task in crosses:
+                    run_task(task)
+
+                @pl.loop(0, n * run // 4096)
+                def _(ordinal, group=group):
+                    passes = fused._merge_passes(jnp.int32(group))
+                    fused._sort_window(keys, probabilities, ordinal, passes)
+
+            for task in count_tasks:
+                run_task(task)
+            run_task(extract)
             tokens_out[...] = keys[: capacity // 128]
             weights_out[...] = probabilities[: capacity // 128]
 
@@ -284,3 +300,91 @@ def test_stage_route_metadata_matches_argsort(tokens, skew):
             counts, np.bincount(mine[mine < local], minlength=local)
         )
         assert most[0] == busiest
+
+
+@pytest.mark.parametrize("tokens", [512, 1024, 2048, 4096, 8192])
+def test_stage_route_merge_plan_covers_every_window(tokens):
+    """latent_all_gather_shared's window merges at each stage window: every
+    stage's windows fit its units' slots, or the stage merges in a loop."""
+    n, gate_up_columns, tile_rows = 8, 5, 128
+    run = max(4096, tokens // n * 16)
+    stages = (n * run).bit_length() - run.bit_length() + 1
+    units = gate_up_columns * (2 * tokens // n // tile_rows)
+    windows = n * run // 4096
+    per, slots, in_units = fused._merge_plan(stages, n - 1, units, windows)
+    assert 1 + stages * per <= n - 1 and slots <= fused.MERGE_SLOTS
+    for stage, fits in enumerate(in_units):
+        first, end = fused._stage_units(stage, per, units, n - 1)
+        assert not fits or (end - first) * slots >= windows
+    assert all(in_units) == (tokens >= 2048)
+
+
+@pytest.mark.parametrize(
+    "sizes", [[340, 260, 700, 0, 5, 256, 513, 40, 241, 331], [0] * 10]
+)
+def test_join_tiles_joins_a_piece_and_its_next_tile(sizes):
+    """_join_tiles over fill_metadata's 256-row tiles: a tile joins its
+    expert's next tile, and a joined tile's second piece starts 256 rows past
+    its aligned start (_tile_pieces)."""
+    import types
+
+    import jax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    tile, sub = 256, 16
+    cfgs = types.SimpleNamespace(
+        dims=types.SimpleNamespace(size_group=len(sizes), size_lhs_sublane=sub),
+        tiles=types.SimpleNamespace(tile_m=tile),
+    )
+    capacity = len(sizes) + sum(sizes) // tile
+
+    def kernel(counts, offset, groups, offsets, joined, tile_groups, tile_offsets):
+        tiles = kernels.MetadataRef(tile_groups, tile_offsets)
+        count = kernels.fill_metadata(counts, offset, tiles, cfgs=cfgs)
+        joined[0] = fused._join_tiles(
+            tiles, kernels.MetadataRef(groups, offsets), count
+        )
+
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    groups, offsets, joined = (
+        np.asarray(o)
+        for o in pl.pallas_call(
+            kernel,
+            out_shape=(
+                jax.ShapeDtypeStruct((capacity,), jnp.int32),
+                jax.ShapeDtypeStruct((capacity + 1,), jnp.int32),
+                jax.ShapeDtypeStruct((1,), jnp.int32),
+            ),
+            in_specs=[smem, smem],
+            out_specs=(smem, smem, smem),
+            scratch_shapes=(
+                pltpu.SMEM((capacity,), jnp.int32),
+                pltpu.SMEM((capacity + 1,), jnp.int32),
+            ),
+            interpret=True,
+        )(jnp.asarray(sizes, jnp.int32), jnp.zeros((1,), jnp.int32))
+    )
+    expected, start = [], 0
+    for group, size in enumerate(sizes):
+        pieces, row = [], start
+        while row < start + size:
+            pieces.append((row, min(row - row % sub + tile, start + size)))
+            row = pieces[-1][1]
+        while pieces:
+            if len(pieces) > 1:
+                expected.append((group, pieces[0][0], pieces[1][1]))
+                pieces = pieces[2:]
+            else:
+                expected.append((group, *pieces.pop(0)))
+        start += size
+    count = len(expected)
+    assert joined[0] == count
+    if not count:
+        np.testing.assert_array_equal(offsets[:2], 0)
+        return
+    assert count < sum(-(-size // tile) for size in sizes)  # some tile joined
+    np.testing.assert_array_equal(groups[:count], [g for g, _, _ in expected])
+    ends = [end for _, _, end in expected]
+    np.testing.assert_array_equal(offsets[: count + 1], [0, *ends])
+    assert all(e - (s - s % sub) <= 2 * tile for _, s, e in expected)

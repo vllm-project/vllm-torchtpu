@@ -955,15 +955,11 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     busiest chip has more than ``capacity`` routes (skewed routing) takes
     the SparseCore path instead, which keeps every route."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe import fused
-    from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe.routing_topk_kernel import (
-        select_top16,
-    )
 
     n = k.check_mesh(mesh, "stage MoE")
     k.check_window(seq_len, "stage MoE", n)
     capacity = min(capacity, seq_len * 16)  # no more routes than the window has
     tables = k.mesh_ring_tables(mesh)
-    local_tokens = seq_len // n
     selected_names = ("router", "router_bias", "latent_up", "latent_norm")
 
     def route(hidden, families, length, slot):
@@ -975,19 +971,12 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
         logits = jax.lax.dot_general(
             x, w["router"], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
         raw = jax.nn.sigmoid(logits)
-        pad = -local_tokens % 128  # the top-16 kernel takes whole 128-row tiles
-        local_ids, local_probs = select_top16(jnp.pad(raw, ((0, pad), (0, 0))), w["router_bias"])
-        local_ids, local_probs = local_ids[:local_tokens], local_probs[:local_tokens]
-        valid_rows = k.sp_token_index(
-            rank, jnp.arange(local_tokens), k.window_stripe(local_tokens), n) < length.reshape(())
-        local_probs = jnp.where(valid_rows[:, None], local_probs, 0)
-        latent_local = k.gmm_v2(
-            x, w["latent_down"][:, None], jnp.full((1,), local_tokens, jnp.int32),
-            rhs_layer=slot)
+        latent_local, local_ids, local_probs = fused.latent_down_packed(
+            x, w["latent_down"], slot, raw, w["router_bias"], rank.reshape(1), length, ranks=n)
         # Also computed (and dropped) when the window takes the SparseCore path.
         latent_all, shared_mid, ids, weights, counts, busiest = fused.latent_all_gather_shared(
-            latent_local[:, :3584], k._moe_sp_pair_rows(x), slot, w["shared_gu"], tables,
-            local_ids.astype(jnp.int32).reshape(-1, 128), local_probs.reshape(-1, 128),
+            latent_local, x, slot, w["shared_gu"], tables,
+            local_ids, local_probs,
             experts=896, local_experts=w["expert_gu"].shape[-3], capacity=capacity)
         return latent_all[None], ids[None], weights[None], counts[None], shared_mid[None], busiest[0]
 

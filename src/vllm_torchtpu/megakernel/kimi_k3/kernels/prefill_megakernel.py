@@ -1856,12 +1856,23 @@ class IndexMaps:
         self.metadata_ref = metadata_ref
         self.cfgs = cfgs
 
+    def _rows_floor(self, row: jax.Array) -> jax.Array:
+        """``row // size_lhs_sublane`` as one arithmetic shift.
+
+        The pipeline evaluates these maps every grid step; a signed ``//``
+        lowers to a sign test, absolute value and fix-up sequence, while the
+        shift rounds toward -inf like ``//`` for every int32.
+        """
+        sublane = self.cfgs.dims.size_lhs_sublane
+        assert sublane > 0 and sublane & (sublane - 1) == 0
+        return row >> (sublane.bit_length() - 1)
+
     def lhs_index_map(self, _: jax.Array, gm_id: jax.Array, k_id: jax.Array):
         m_start = self.metadata_ref.gm_id_to_m_offset[gm_id]
         m_end = self.metadata_ref.gm_id_to_m_offset[gm_id + 1]
 
-        row_start = m_start // self.cfgs.dims.size_lhs_sublane
-        row_end = pl.cdiv(m_end, self.cfgs.dims.size_lhs_sublane)
+        row_start = self._rows_floor(m_start)
+        row_end = self._rows_floor(m_end + self.cfgs.dims.size_lhs_sublane - 1)
         row_size = row_end - row_start
 
         return (pl.ds(row_start, row_size), 0, k_id)
@@ -1886,9 +1897,9 @@ class IndexMaps:
         m_start = self.metadata_ref.gm_id_to_m_offset[gm_id]
         m_end = self.metadata_ref.gm_id_to_m_offset[gm_id + 1]
 
-        row_start = m_start // self.cfgs.dims.size_lhs_sublane
-        capped_row_end = m_end // self.cfgs.dims.size_lhs_sublane
-        last_row_end = pl.cdiv(m_end, self.cfgs.dims.size_lhs_sublane)
+        row_start = self._rows_floor(m_start)
+        capped_row_end = self._rows_floor(m_end)
+        last_row_end = self._rows_floor(m_end + self.cfgs.dims.size_lhs_sublane - 1)
         row_end = jnp.where(is_last_gm, last_row_end, capped_row_end)
         row_size = row_end - row_start
 
