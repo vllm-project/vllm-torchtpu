@@ -1126,7 +1126,6 @@ class TPUModelRunner(GPUModelRunner):
         self._repetition_penalty = repetition_penalty_tracker.RepetitionPenaltyTracker(
             self.vocab_size,
             self.max_num_reqs,
-            async_scheduling=bool(self.scheduler_config.async_scheduling),
             speculative_decoding=self.speculative_config is not None,
         )
         # 1 on TP rank 0, else 0; built lazily on first use by
@@ -5939,6 +5938,12 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 request_seq_lens.append((i, req_state, seq_len, req_id))
 
+        if rep_pen and self._pre_async_results is not None:
+            # Async scheduling: the last output id of a request the previous
+            # step sampled is still a placeholder. Put that step's tokens in
+            # before the seen-token bitmasks read the outputs.
+            self._modify_prev_results()
+            self._pre_async_results = None
         tb_step = None
         if not self.is_pooling_model and state.logits_list and self._thinking_budget:
             if self._pre_async_results is not None:
