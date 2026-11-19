@@ -6382,7 +6382,20 @@ class TPUModelRunner(GPUModelRunner):
                 self.input_batch.num_computed_tokens_cpu[: len(req_ids)],
             )
 
-        if self.scheduler_config.async_scheduling:
+        # The previous step's sampled-token copy is enqueued by the previous
+        # `sample_tokens` (`AsyncTPUCopyState.from_device_chunks`), behind the
+        # previous forward, so waiting on it here holds the draft's host-side
+        # preparation and launch until that copy lands. With
+        # SharedFeatures.draft_before_prev_copy_wait (for models whose draft
+        # reads nothing the rollback feeds: it seeds on device, and host
+        # tokens are read for partial prefills only, i.e. from the prompt)
+        # wait after the launch instead. Either way the wait runs before the
+        # KV connector's save below.
+        defer_prev_wait = (
+            model_features.current().draft_before_prev_copy_wait
+            and self.scheduler_config.async_scheduling
+        )
+        if self.scheduler_config.async_scheduling and not defer_prev_wait:
             self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
@@ -6452,6 +6465,9 @@ class TPUModelRunner(GPUModelRunner):
                     )
         if self._adaptive_verification is not None:
             self._record_draft_confidences()
+
+        if defer_prev_wait:
+            self._modify_prev_results()
 
         if self._is_dspark_pd_producer:
             assert isinstance(self.drafter, DFlashProposer)
