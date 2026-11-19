@@ -755,6 +755,7 @@ def _patch_multiproc_worker_global_rank_env() -> None:
     from vllm.utils.system_utils import set_env_var
     from vllm.v1.executor.multiproc_executor import WorkerProc
 
+    from vllm_torchtpu.distributed.pp_slices import pipeline_slices
     from vllm_torchtpu.executors.worker_spawn import exclusive_spawn
     from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -769,7 +770,13 @@ def _patch_multiproc_worker_global_rank_env() -> None:
         # thread MultiprocExecutor starts it from. Large pipes let the start
         # return before the child has imported.
         with exclusive_spawn(pc.local_world_size):
-            binding = get_tpu_worker_binding(pc, rank, local_rank, env=_os.environ)
+            binding = get_tpu_worker_binding(
+                pc,
+                rank,
+                local_rank,
+                env=_os.environ,
+                layout=pipeline_slices(vllm_config),
+            )
             env = binding.as_env()
             # VLLM_TPU_DEVICE_ORDER lists a physical device per local rank,
             # so consecutive ranks (a two-device pipeline stage) can sit on

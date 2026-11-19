@@ -23,6 +23,12 @@ keep their stage-major order, so a slice holds a run of consecutive engine
 ranks: the P_s stages they make and the H_s hosts they cover, which come
 after those of the slices before it.
 
+``--additional-config '{"pp_slices": ...}'`` sets the cut, the same on every
+host: a number of equal slices, or the stages of each slice in pipeline
+order. It is checked once at start-up and written back as the stages of each
+slice, so equal forms reach the workers and the compile cache key alike, and
+the hosts compare theirs at the start-up rendezvous.
+
 Each slice is a torch.distributed world of its own, brought up as a
 stand-alone deployment of that slice would be: ranks from 0, the slice's
 workers alone, a pipeline group of its P_s stages. torch_tpu never sees a
@@ -51,6 +57,7 @@ another engine sharing the store would set apart.
 import bisect
 import copy
 import itertools
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -63,6 +70,9 @@ if TYPE_CHECKING:
 
 # The namespace of an engine's keys in the rendezvous store.
 NAMESPACE = "tpu_pp_slices"
+
+# The additional_config key that cuts a pipeline into slices.
+SLICES_KEY = "pp_slices"
 
 # The chunk size and chunk count of a worker's reply queue, as vLLM's
 # GroupCoordinator.create_single_reader_mq_broadcasters sizes them.
@@ -157,6 +167,124 @@ class PipelineSlices:
     def slice_start(self, rank: int) -> int:
         """The first engine rank of ``rank``'s slice."""
         return self.first_rank_of(self.slice_of_rank(rank))
+
+
+def pipeline_slices(vllm_config: Any) -> PipelineSlices | None:
+    """How ``additional_config["pp_slices"]`` cuts this engine's pipeline, or
+    None for a pipeline on one slice. The value is a number of equal slices,
+    or a list with the stages of each slice in pipeline order, such as
+    ``[4, 2]``.
+
+    Raises:
+      ValueError: the value is neither form, a number below 1, or a list of
+        one slice, of a slice without stages, or of stages that do not add
+        up to the pipeline's; equal slices would not each hold the same
+        number of stages and hosts, as the one stage of an engine without a
+        pipeline cannot; the hosts do not each run the same number of
+        workers; or a slice does not cover whole hosts.
+    """
+    value = _requested(vllm_config)
+    parallel_config = vllm_config.parallel_config
+    stages = parallel_config.pipeline_parallel_size
+    nnodes = parallel_config.nnodes
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value < 1:
+            raise ValueError(f"{SLICES_KEY} must be at least 1, got {value}.")
+        if value == 1:
+            return None
+        if stages % value:
+            raise ValueError(
+                f"{SLICES_KEY}={value} must divide --pipeline-parallel-size "
+                f"({stages}): every slice holds the same number of stages."
+            )
+        if nnodes % value:
+            raise ValueError(
+                f"{SLICES_KEY}={value} must divide --nnodes ({nnodes}): every "
+                "slice spans the same number of hosts, and every host runs "
+                "vllm serve with its --node-rank."
+            )
+        counts = (stages // value,) * value
+    elif isinstance(value, list) and all(
+        isinstance(count, int) and not isinstance(count, bool) for count in value
+    ):
+        counts = _listed_stages(value, stages)
+    else:
+        raise ValueError(
+            f"{SLICES_KEY}={value!r} is neither a number of equal slices, such "
+            "as 2, nor a list with the stages of each slice in pipeline order, "
+            "such as [4, 2]."
+        )
+    world_size = parallel_config.world_size
+    if world_size % nnodes:
+        raise ValueError(
+            f"{SLICES_KEY}={value}: the {world_size} workers do not split evenly "
+            f"over --nnodes {nnodes}; every host runs the same number of workers."
+        )
+    per_host = world_size // nnodes
+    ranks = tuple(count * (world_size // stages) for count in counts)
+    for slice_, count in enumerate(ranks):
+        if count % per_host:
+            raise ValueError(
+                f"{SLICES_KEY}={value}: slice {slice_} holds {count} engine "
+                f"ranks, which do not cover whole hosts; every host runs "
+                f"{per_host} workers (the world size over --nnodes {nnodes}), so "
+                "every slice must cover whole hosts."
+            )
+    return PipelineSlices(ranks=ranks, stages=stages, nnodes=nnodes)
+
+
+def _listed_stages(counts: list[int], stages: int) -> tuple[int, ...]:
+    """The stages of each slice of a ``pp_slices`` list."""
+    if len(counts) == 1:
+        raise ValueError(
+            f"{SLICES_KEY}={counts} lists one slice, which is a pipeline on one "
+            f"slice: drop {SLICES_KEY}."
+        )
+    if not counts or min(counts) < 1:
+        raise ValueError(
+            f"{SLICES_KEY}={counts}: every slice holds at least 1 stage, as in [4, 2]."
+        )
+    if sum(counts) != stages:
+        raise ValueError(
+            f"{SLICES_KEY}={counts} lists {sum(counts)} stages; the stages of "
+            f"the slices must add up to --pipeline-parallel-size ({stages})."
+        )
+    return tuple(counts)
+
+
+def _requested(vllm_config: Any) -> Any:
+    """The ``pp_slices`` value of ``additional_config``, 1 when unset; a
+    config without ``additional_config``, as some callers build, asks for
+    none."""
+    additional = getattr(vllm_config, "additional_config", None)
+    return additional.get(SLICES_KEY, 1) if isinstance(additional, dict) else 1
+
+
+def slices_requested(vllm_config: Any) -> bool:
+    """Whether ``additional_config`` asks for a pipeline over more than one
+    slice, well formed or not."""
+    return _requested(vllm_config) != 1
+
+
+def resolve_pipeline_slices(vllm_config: Any) -> PipelineSlices | None:
+    """Checks ``additional_config["pp_slices"]`` once, at start-up, and writes
+    it back as the stages of each slice, or drops it for a pipeline on one
+    slice; returns the cut, as ``pipeline_slices`` then does everywhere."""
+    layout = pipeline_slices(vllm_config)
+    additional = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional, dict):
+        if layout is None:
+            additional.pop(SLICES_KEY, None)
+        else:
+            additional[SLICES_KEY] = describe(layout)
+    return layout
+
+
+def describe(layout: PipelineSlices | None) -> list[int]:
+    """The stages of each slice of ``layout``; empty for none."""
+    if layout is None:
+        return []
+    return [layout.stages_of(slice_) for slice_ in range(layout.slices)]
 
 
 class SlicedPipelineGroup:
@@ -267,7 +395,9 @@ def in_slice_pipeline_group() -> Any:
     return group
 
 
-def slice_view(vllm_config: Any, layout: PipelineSlices, slice_master_addr: str) -> Any:
+def slice_view(
+    vllm_config: Any, layout: PipelineSlices, slice_master_addr: str | None
+) -> Any:
     """A shallow copy of ``vllm_config`` that describes this worker's slice
     as a deployment of its own: the slice's stages, workers and hosts, with
     the first host of the slice as the master of a slice of several hosts.
@@ -305,10 +435,61 @@ def slice_view(vllm_config: Any, layout: PipelineSlices, slice_master_addr: str)
     parallel_config.nnodes = layout.hosts_of(slice_)
     parallel_config.node_rank -= layout.first_node_of(slice_)
     if layout.hosts_of(slice_) > 1:
+        if not slice_master_addr:
+            raise ValueError(f"slice {slice_} of {layout} needs its first host")
         parallel_config.master_addr = slice_master_addr
     view = copy.copy(vllm_config)
     view.parallel_config = parallel_config
     return view
+
+
+def init_slice(
+    vllm_config: Any,
+    layout: PipelineSlices,
+    engine_rank: int,
+    store: Store,
+    *,
+    local_rank: int,
+    distributed_init_method: str,
+    backend: str,
+    init_distributed_environment: Callable[..., None],
+    init_model_parallel: Callable[[int], None],
+) -> None:
+    """Brings up a worker of a sliced pipeline: the torch.distributed world of
+    its slice, ``init_distributed_environment`` under the slice view of the
+    config, where a slice of several hosts meets at its first host, read from
+    the rendezvous ``store``; vLLM's groups over the slice's stages,
+    ``init_model_parallel(stages)``; and the two stand-ins, whose waits end
+    after the engine's CPU collective timeout (30 minutes when unset)."""
+    from vllm.config import set_current_vllm_config
+
+    from vllm_torchtpu.distributed.tpu_mp_multihost import node_ip
+
+    parallel_config = vllm_config.parallel_config
+    slice_ = layout.slice_of_rank(engine_rank)
+    first_host = (
+        node_ip(store, layout.first_node_of(slice_))
+        if layout.hosts_of(slice_) > 1
+        else None
+    )
+    with set_current_vllm_config(slice_view(vllm_config, layout, first_host)):
+        init_distributed_environment(
+            world_size=layout.world_size_of(slice_),
+            rank=engine_rank - layout.first_rank_of(slice_),
+            local_rank=local_rank,
+            distributed_init_method=distributed_init_method,
+            backend=backend,
+        )
+    init_model_parallel(layout.stages_of(slice_))
+    timeout = parallel_config.cpu_distributed_timeout or default_pg_timeout
+    install_sliced_pipeline_group(layout, engine_rank, store, timeout=timeout)
+    install_engine_queues(
+        store,
+        engine_rank,
+        parallel_config.world_size,
+        parallel_config.local_world_size,
+        timeout=timeout,
+    )
 
 
 class EngineQueues:

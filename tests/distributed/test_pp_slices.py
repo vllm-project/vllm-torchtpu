@@ -27,7 +27,7 @@ from vllm.distributed import parallel_state
 from vllm.distributed.device_communicators import shm_broadcast
 from vllm.distributed.parallel_state import GroupCoordinator
 
-from vllm_torchtpu.distributed import pp_slices
+from vllm_torchtpu.distributed import mesh_utils, pp_slices
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 
 TIMEOUT = 20
@@ -38,6 +38,79 @@ def _store():
     store = HashStore()
     store.set_timeout(timedelta(seconds=TIMEOUT))
     return store
+
+
+def _config(slices, pp, nnodes, world_size):
+    """A config that asks for ``slices``, or for none when it is ``None``."""
+    return SimpleNamespace(
+        additional_config={} if slices is None else {"pp_slices": slices},
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=pp, nnodes=nnodes, world_size=world_size
+        ),
+    )
+
+
+@pytest.mark.parametrize("slices", [None, 1])
+def test_one_slice_has_no_layout(slices):
+    assert pp_slices.pipeline_slices(_config(slices, 4, 2, 4)) is None
+    assert pp_slices.pipeline_slices(_config(slices, 1, 2, 16)) is None
+    assert not pp_slices.slices_requested(_config(slices, 4, 2, 4))
+
+
+def test_the_layout_cuts_stages_hosts_and_ranks_slice_major():
+    # Four stages of eight workers on four hosts of eight: two hosts and two
+    # stages a slice.
+    layout = pp_slices.pipeline_slices(_config(2, 4, 4, 32))
+    assert layout == PipelineSlices(ranks=(16, 16), stages=4, nnodes=4)
+    assert (
+        layout.stages_of(1),
+        layout.world_size_of(1),
+        layout.hosts_of(1),
+        layout.stage_width,
+    ) == (2, 16, 2, 8)
+    assert [layout.slice_of_rank(r) for r in (0, 15, 16, 31)] == [0, 0, 1, 1]
+    assert [layout.slice_of_node(n) for n in range(4)] == [0, 0, 1, 1]
+    assert [layout.slice_start(r) for r in (0, 15, 16, 31)] == [0, 0, 16, 16]
+
+
+@pytest.mark.parametrize(
+    ("slices", "pp", "nnodes", "message"),
+    [
+        (3, 4, 3, r"pp_slices=3 must divide --pipeline-parallel-size \(4\)"),
+        (2, 4, 3, r"pp_slices=2 must divide --nnodes \(3\)"),
+        (2, 4, 1, r"pp_slices=2 must divide --nnodes \(1\)"),
+        # an engine without a pipeline
+        (2, 1, 2, r"pp_slices=2 must divide --pipeline-parallel-size \(1\)"),
+        (0, 4, 2, r"pp_slices must be at least 1, got 0\."),
+        (-1, 4, 2, r"pp_slices must be at least 1, got -1\."),
+    ],
+)
+def test_slices_of_unequal_stages_or_hosts_are_refused(slices, pp, nnodes, message):
+    with pytest.raises(ValueError, match=message):
+        pp_slices.pipeline_slices(_config(slices, pp, nnodes, pp))
+
+
+def test_more_hosts_than_workers_is_refused_not_divided_by_zero():
+    with pytest.raises(ValueError, match="6 workers do not split evenly"):
+        pp_slices.pipeline_slices(_config([4, 2], 6, 8, 6))
+
+
+def test_the_cut_is_resolved_once_into_the_stages_of_each_slice():
+    equal = _config(2, 8, 2, 8)
+    listed = _config([4, 4], 8, 2, 8)
+    assert pp_slices.resolve_pipeline_slices(
+        equal
+    ) == pp_slices.resolve_pipeline_slices(listed)
+    # Both now read the same, so they key the compile cache alike.
+    assert equal.additional_config == listed.additional_config == {"pp_slices": [4, 4]}
+    one = _config(1, 8, 2, 8)
+    assert pp_slices.resolve_pipeline_slices(one) is None
+    assert one.additional_config == {}
+    # The slices move a stage's devices within its torch world, and with them
+    # the device assignment of its meshes, so they stay in the key.
+    from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+
+    assert pp_slices.SLICES_KEY not in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
 
 @pytest.mark.parametrize(
@@ -77,6 +150,55 @@ def test_slices_of_different_sizes_follow_from_their_ranks(
         assert layout.slice_start(rank) == layout.first_rank_of(
             layout.slice_of_rank(rank)
         )
+
+
+@pytest.mark.parametrize(
+    ("listed", "pp", "nnodes", "world_size", "ranks"),
+    [
+        ([4, 2], 6, 6, 6, (4, 2)),
+        ([4, 2], 6, 3, 6, (4, 2)),
+        ([2, 1], 3, 3, 12, (8, 4)),
+        ([1, 2, 1], 4, 4, 8, (2, 4, 2)),
+    ],
+)
+def test_a_list_gives_the_stages_of_each_slice(listed, pp, nnodes, world_size, ranks):
+    layout = pp_slices.pipeline_slices(_config(listed, pp, nnodes, world_size))
+    assert layout == PipelineSlices(ranks=ranks, stages=pp, nnodes=nnodes)
+
+
+@pytest.mark.parametrize(
+    ("number", "listed", "pp", "nnodes", "world_size"),
+    [(2, [2, 2], 4, 4, 32), (3, [2, 2, 2], 6, 3, 6), (2, [8, 8], 16, 2, 16)],
+)
+def test_a_number_and_a_list_of_equal_slices_agree(
+    number, listed, pp, nnodes, world_size
+):
+    assert pp_slices.pipeline_slices(
+        _config(number, pp, nnodes, world_size)
+    ) == pp_slices.pipeline_slices(_config(listed, pp, nnodes, world_size))
+
+
+@pytest.mark.parametrize(
+    ("slices", "pp", "nnodes", "message"),
+    [
+        ([4], 6, 6, r"pp_slices=\[4\] lists one slice.*drop pp_slices"),
+        ([4, 0], 4, 4, r"pp_slices=\[4, 0\]: every slice holds at least 1 stage"),
+        ([4, -1], 3, 3, r"every slice holds at least 1 stage"),
+        ([], 6, 6, r"every slice holds at least 1 stage"),
+        ([3, 2], 6, 6, r"lists 5 stages.*--pipeline-parallel-size \(6\)"),
+        # an engine without a pipeline
+        ([1, 1], 1, 2, r"lists 2 stages.*--pipeline-parallel-size \(1\)"),
+        # stages of one rank on two hosts of three
+        ([4, 2], 6, 2, r"slice 0 holds 4 engine ranks.*every host runs 3 workers"),
+        ("4,2", 6, 6, r"pp_slices='4,2' is neither a number"),
+        ([4.0, 2], 6, 6, r"is neither a number"),
+        (True, 6, 6, r"is neither a number"),
+        ({"slices": 2}, 6, 6, r"is neither a number"),
+    ],
+)
+def test_a_cut_that_does_not_fit_the_pipeline_is_refused(slices, pp, nnodes, message):
+    with pytest.raises(ValueError, match=message):
+        pp_slices.pipeline_slices(_config(slices, pp, nnodes, pp))
 
 
 class _InSlice(SimpleNamespace):
@@ -253,6 +375,8 @@ def test_code_inside_the_torch_world_keeps_the_slice_pipeline(monkeypatch):
     # A second install would wrap the stand-in itself.
     with pytest.raises(RuntimeError, match="already has a sliced pipeline group"):
         pp_slices.install_sliced_pipeline_group(layout, 7, store)
+    # the meshes of PCP and EP are built inside the slice's torch world
+    assert mesh_utils.get_pipeline_stage() == (1, 2)
 
 
 @pytest.mark.parametrize(
@@ -601,3 +725,72 @@ def test_vllms_worker_joins_its_queues_through_the_stand_in(monkeypatch, small_q
         assert worker.peer_response_handles == [
             worker.worker_response_mq.export_handle()
         ]
+
+
+def test_a_worker_brings_up_its_slices_world_and_the_stand_ins(monkeypatch):
+    """PP6 of one device a stage on three hosts of two, as stages [4, 2]:
+    engine rank 3 is on host 1, rank 3 of slice 0, which hosts 0 and 1 make
+    and whose first host published 10.0.0.1 at the rendezvous."""
+    from vllm.config import get_current_vllm_config
+
+    store = _store()
+    store.set("tpu_mp_nnodes_ip_0", "10.0.0.1")
+    parallel_config = ParallelConfig(
+        pipeline_parallel_size=6,
+        nnodes=3,
+        node_rank=1,
+        master_addr="10.0.0.9",
+        distributed_executor_backend="mp",
+        cpu_distributed_timeout_seconds=600,
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=parallel_config, additional_config={"pp_slices": [4, 2]}
+    )
+    layout = pp_slices.pipeline_slices(vllm_config)
+    seen = {}
+
+    def init_distributed_environment(**kwargs):
+        view = get_current_vllm_config().parallel_config
+        seen["init"] = kwargs
+        seen["view"] = (
+            view.pipeline_parallel_size,
+            view.world_size,
+            view.nnodes,
+            view.node_rank,
+            view.master_addr,
+        )
+
+    def init_model_parallel(stages):
+        seen["stages"] = stages
+        # vLLM's pipeline group over the slice's stages.
+        monkeypatch.setattr(parallel_state, "_PP", _in_slice(layout, 3))
+
+    monkeypatch.setattr(parallel_state, "_INNER_DP_WORLD", None)
+    pp_slices.init_slice(
+        vllm_config,
+        layout,
+        3,
+        store,
+        local_rank=1,
+        distributed_init_method="env://",
+        backend="gloo",
+        init_distributed_environment=init_distributed_environment,
+        init_model_parallel=init_model_parallel,
+    )
+    assert seen["init"] == {
+        "world_size": 4,
+        "rank": 3,
+        "local_rank": 1,
+        "distributed_init_method": "env://",
+        "backend": "gloo",
+    }
+    assert seen["view"] == (4, 4, 2, 1, "10.0.0.1")
+    assert seen["stages"] == 4
+    timeout = timedelta(seconds=600)
+    group = parallel_state.get_pp_group()
+    assert isinstance(group, pp_slices.SlicedPipelineGroup)
+    assert (group.rank_in_group, group.world_size, group.timeout) == (3, 6, timeout)
+    queues = parallel_state._INNER_DP_WORLD
+    assert isinstance(queues, pp_slices.EngineQueues)
+    assert (queues.rank, queues.world_size, queues.local_world_size) == (3, 6, 2)
+    assert store.timeout == timeout

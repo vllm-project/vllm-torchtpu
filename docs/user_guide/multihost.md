@@ -43,6 +43,46 @@ When TP, PP, or PCP spans multiple hosts (`--nnodes N`), launch `vllm serve` on 
       --headless
     ```
 
+#### Pipeline over several slices
+
+With `--additional-config '{"pp_slices": D}'`, a pipeline spans `D` TPU slices, which share no ICI, of `--nnodes` / `D` consecutive hosts each; a list such as `[4, 2]` gives the stages of each slice in pipeline order instead, adding up to `--pipeline-parallel-size`, as long as every slice covers whole hosts. Node ranks run slice by slice, and each slice starts as a deployment of its own hosts. The hand-off from the last stage of one slice to the first stage of the next goes over TCP. Data parallelism, the Ray backend and KV transfer connectors are not supported.
+
+Before launching:
+
+- Pass the same `pp_slices` on every host; the hosts compare it at start-up and stop on a mismatch.
+- Every worker keeps a client to the start-up rendezvous store on host 0, at `--master-port` + 1, and the first host of each slice of several hosts listens on `--master-port`.
+- The hand-off connects to a port the receiving host picks, over plain TCP without authentication, and the rendezvous store holds pickled values that its clients load: run the slices on a trusted network.
+
+Two slices of one host each:
+
+=== "Host 0 (Leader)"
+
+    ```bash
+    vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
+      --pipeline-parallel-size 8 \
+      --no-async-scheduling \
+      --additional-config '{"pp_slices": 2}' \
+      --nnodes 2 \
+      --node-rank 0 \
+      --master-addr <HOST_0_INTERNAL_IP> \
+      --master-port 29500 \
+      --port 8000
+    ```
+
+=== "Host 1 (Headless Worker)"
+
+    ```bash
+    vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
+      --pipeline-parallel-size 8 \
+      --no-async-scheduling \
+      --additional-config '{"pp_slices": 2}' \
+      --nnodes 2 \
+      --node-rank 1 \
+      --master-addr <HOST_0_INTERNAL_IP> \
+      --master-port 29500 \
+      --headless
+    ```
+
 ### Mode B: Multi-Host Data Parallelism (`--data-parallel-size`)
 
 When `data_parallel_size` is wider than `data_parallel_size_local` (for example, `DP=16` across two 8-device TPU v7x hosts with `DP_LOCAL=8`), each host runs `vllm serve` for its local slice of DP ranks:
@@ -75,7 +115,7 @@ When `data_parallel_size` is wider than `data_parallel_size_local` (for example,
       --headless
     ```
 
-During `VllmConfig` initialization, `vllm-torchtpu` automatically runs a `TCPStore` rendezvous across all hosts to populate `TORCH_TPU_SLICEBUILDER_ADDRESSES` and `TORCH_TPU_TOPOLOGY` for the full multi-host ICI mesh.
+During `VllmConfig` initialization, `vllm-torchtpu` automatically runs a `TCPStore` rendezvous across all hosts to populate `TORCH_TPU_SLICEBUILDER_ADDRESSES` and `TORCH_TPU_TOPOLOGY` for the full multi-host ICI mesh, or for each host's own slice of a pipeline over several slices.
 
 ---
 

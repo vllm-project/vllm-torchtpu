@@ -38,6 +38,12 @@ multi-host ICI mesh before local workers are forked:
   * TORCH_TPU_TOPOLOGY - ICI mesh shape for the full chip count, looked up
     the same way the Ray backend does (get_tpu_multihost_topology).
 
+A pipeline over several slices (`additional_config["pp_slices"]`, see
+pp_slices.py) is the exception: there is no ICI mesh across its hosts, so
+each host's env describes its own slice alone, and every slice starts as a
+deployment of its own hosts would. The hosts compare their slices at the
+rendezvous, and workers read the first host of their slice from it later.
+
 There is no Ray actor system here to query other hosts' IPs, so a
 short-lived TCPStore rendezvous (host 0 is the store master) exchanges each
 host's IP address. TORCH_TPU_XPROF_SESSION_ID must also match across hosts
@@ -69,6 +75,7 @@ import torch.distributed as dist
 from vllm.utils.network_utils import get_ip
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.pp_slices import PipelineSlices, describe
 from vllm_torchtpu.distributed.slicebuilder_hosts import (
     resolve_local_slicebuilder_host,
     validate_slicebuilder_hosts,
@@ -88,6 +95,9 @@ _RENDEZVOUS_TIMEOUT_S = 300
 # of letting it go out of scope.
 _keepalive_stores: list = []
 
+# The keys of the --nnodes rendezvous.
+_NNODES_KEY_PREFIX = "tpu_mp_nnodes"
+
 
 def _rendezvous_port(base_port: int) -> int:
     # A dedicated port next to the caller's own coordination port so this
@@ -99,9 +109,19 @@ def _rendezvous_port(base_port: int) -> int:
 
 
 def _rendezvous_hosts(
-    *, num_peers: int, peer_index: int, master_addr: str, port: int, key_prefix: str
+    *,
+    num_peers: int,
+    peer_index: int,
+    master_addr: str,
+    port: int,
+    key_prefix: str,
+    slices: list[int] | None = None,
 ) -> tuple[list[str], list[str], str]:
     """Exchange each peer's IP, slicebuilder host, and xprof session id via TCPStore.
+
+    With ``slices``, each peer also publishes the stages of each slice of its
+    pipeline, empty for a pipeline on one slice, and every peer refuses to go
+    on unless all agree.
 
     Returns (host_ips, sb_hosts, xprof_session_id) ordered by peer_index.
     """
@@ -121,13 +141,23 @@ def _rendezvous_hosts(
     local_sb_host = resolve_local_slicebuilder_host(local_ip)
     store.set(f"{key_prefix}_ip_{peer_index}", local_ip)
     store.set(f"{key_prefix}_sb_host_{peer_index}", local_sb_host)
+    if slices is not None:
+        store.set(f"{key_prefix}_slices_{peer_index}", ",".join(map(str, slices)))
     if is_master:
         store.set(f"{key_prefix}_xprof_session_id", str(time.time_ns()))
 
     ip_keys = [f"{key_prefix}_ip_{i}" for i in range(num_peers)]
     sb_host_keys = [f"{key_prefix}_sb_host_{i}" for i in range(num_peers)]
-    wait_keys = ip_keys + sb_host_keys + [f"{key_prefix}_xprof_session_id"]
+    slice_keys = (
+        [f"{key_prefix}_slices_{i}" for i in range(num_peers)]
+        if slices is not None
+        else []
+    )
+    wait_keys = ip_keys + sb_host_keys + slice_keys
+    wait_keys.append(f"{key_prefix}_xprof_session_id")
     store.wait(wait_keys, timedelta(seconds=_RENDEZVOUS_TIMEOUT_S))
+    if slices is not None:
+        _check_slices(peer_index, [store.get(key).decode() for key in slice_keys])
     host_ips = [store.get(key).decode() for key in ip_keys]
     sb_hosts = validate_slicebuilder_hosts(
         host_ips, [store.get(key).decode() for key in sb_host_keys]
@@ -136,8 +166,128 @@ def _rendezvous_hosts(
     return host_ips, sb_hosts, xprof_session_id
 
 
-def prepare_mp_multihost_env(parallel_config) -> None:
-    """Set TORCH_TPU_* env vars for a genuine multi-host `mp` backend run.
+def _check_slices(peer_index: int, published: list[str]) -> None:
+    """Raises unless every host cuts the pipeline into the same slices."""
+    if len(set(published)) == 1:
+        return
+
+    def shown(text: str) -> str:
+        return f"[{text}]" if text else "one slice"
+
+    hosts = ", ".join(
+        f"node {node}: {shown(text)}" for node, text in enumerate(published)
+    )
+    raise ValueError(
+        f"node {peer_index}: the hosts of this engine cut the pipeline into "
+        f"different slices ({hosts}); every host needs the same "
+        "additional_config pp_slices."
+    )
+
+
+def rendezvous_store(parallel_config) -> dist.TCPStore:
+    """A client of the `--nnodes` rendezvous store, whose master node 0's
+    `vllm serve` process keeps alive (`_keepalive_stores`): a store every
+    host of the engine reaches after start-up too. vLLM's cached client,
+    one per process."""
+    from vllm.distributed.utils import get_cached_tcp_store_client
+
+    return get_cached_tcp_store_client(
+        parallel_config.master_addr, _rendezvous_port(parallel_config.master_port)
+    )
+
+
+def node_ip(store: dist.Store, node_rank: int) -> str:
+    """The IP address host ``node_rank`` published at the `--nnodes`
+    rendezvous."""
+    return store.get(f"{_NNODES_KEY_PREFIX}_ip_{node_rank}").decode()
+
+
+def _slicebuilder_addresses(sb_hosts: list[str], per_host: int) -> str:
+    """One address per chip, ordered by (host, local slot), as
+    ray_distributed_executor_v2.py builds them."""
+    base_port = envs.TORCH_TPU_BASE_PORT
+    return ",".join(
+        f"{sb_host}:{base_port + local_slot}"
+        for sb_host in sb_hosts
+        for local_slot in range(per_host)
+    )
+
+
+def _set_ici_env(sb_hosts: list[str], node_rank: int, local_world_size: int) -> None:
+    """Describes to TorchTPU one ICI mesh over the hosts of ``sb_hosts``,
+    ``local_world_size`` chips each, this host being ``node_rank`` of them."""
+    # Lazy import: tpu_platform.py imports this module from inside
+    # check_and_update_config to avoid a top-level circular import. Mirrors
+    # the lookup ray_distributed_executor_v2.py uses for the Ray backend.
+    from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
+
+    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = _slicebuilder_addresses(
+        sb_hosts, local_world_size
+    )
+    os.environ["TORCH_TPU_TOPOLOGY"] = get_tpu_multihost_topology(
+        local_world_size * len(sb_hosts)
+    )
+    os.environ["TPU_NUM_HOSTS"] = str(len(sb_hosts))
+    os.environ["NODE_RANK"] = str(node_rank)
+
+
+# What describes an ICI mesh of several hosts to TorchTPU and its native
+# endpoint; a slice of one host starts from none of them.
+_SLICE_ENV = (
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    "TORCH_TPU_TOPOLOGY",
+    "TPU_NUM_HOSTS",
+    "NODE_RANK",
+)
+
+
+def _prepare_slice_env(
+    layout: PipelineSlices,
+    parallel_config,
+    host_ips: list[str],
+    sb_hosts: list[str],
+) -> None:
+    """Describe only this host's slice of a pipeline over several slices to
+    TorchTPU: each slice starts as a deployment of its own hosts would, a
+    slice of one host like a one-host deployment, whatever the launcher
+    exported; a slice of several hosts meets at its first host."""
+    node_rank = parallel_config.node_rank
+    local_world_size = parallel_config.local_world_size
+    slice_ = layout.slice_of_node(node_rank)
+    hosts = layout.hosts_of(slice_)
+    first = layout.first_node_of(slice_)
+    if hosts == 1:
+        from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+        for name in _SLICE_ENV:
+            os.environ.pop(name, None)
+        TpuPlatform._prepare_singlehost_tpu_env(local_world_size)
+    else:
+        os.environ["MASTER_ADDR"] = host_ips[first]
+        os.environ["MASTER_PORT"] = str(parallel_config.master_port)
+        _set_ici_env(
+            sb_hosts[first : first + hosts], node_rank - first, local_world_size
+        )
+    logger.info(
+        "TPU mp multihost: node_rank=%d is pipeline slice %d of %d, hosts %s "
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES=%s TORCH_TPU_TOPOLOGY=%s",
+        node_rank,
+        slice_,
+        layout.slices,
+        host_ips[first : first + hosts],
+        os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES"),
+        os.environ.get("TORCH_TPU_TOPOLOGY"),
+    )
+
+
+def prepare_mp_multihost_env(
+    parallel_config, layout: PipelineSlices | None = None
+) -> None:
+    """Set TORCH_TPU_* env vars for a genuine multi-host `mp` backend run;
+    for this host's slice alone when ``layout`` cuts the pipeline into
+    slices.
 
     No-op unless `--nnodes` > 1. Idempotent per-process so it is safe to call
     more than once (e.g. if check_and_update_config runs again for a
@@ -153,12 +303,13 @@ def prepare_mp_multihost_env(parallel_config) -> None:
 
     node_rank = parallel_config.node_rank
     local_world_size = parallel_config.local_world_size
-    total_chips = local_world_size * nnodes
     master_addr = parallel_config.master_addr
     # Native PjRt validates this endpoint independently of vLLM's c10d
-    # FileStore. Every host already agrees on the configured master pair.
-    os.environ.setdefault("MASTER_ADDR", master_addr)
-    os.environ.setdefault("MASTER_PORT", str(parallel_config.master_port))
+    # FileStore. Every host already agrees on the configured master pair;
+    # each slice of a sliced pipeline has a master of its own.
+    if layout is None:
+        os.environ.setdefault("MASTER_ADDR", master_addr)
+        os.environ.setdefault("MASTER_PORT", str(parallel_config.master_port))
     rendezvous_port = _rendezvous_port(parallel_config.master_port)
 
     logger.info(
@@ -176,28 +327,18 @@ def prepare_mp_multihost_env(parallel_config) -> None:
         peer_index=node_rank,
         master_addr=master_addr,
         port=rendezvous_port,
-        key_prefix="tpu_mp_nnodes",
+        key_prefix=_NNODES_KEY_PREFIX,
+        slices=describe(layout),
     )
+    if layout is not None:
+        _prepare_slice_env(layout, parallel_config, host_ips, sb_hosts)
+        os.environ["TORCH_TPU_XPROF_SESSION_ID"] = xprof_session_id
+        os.environ[_DONE_SENTINEL] = str(nnodes)
+        return
 
-    # Same construction as ray_distributed_executor_v2.py: one address per chip,
-    # ordered by (host, local_rank), spanning every host in the slice.
-    base_port = envs.TORCH_TPU_BASE_PORT
-    sb_addresses = [
-        f"{sb_host}:{base_port + local_rank}"
-        for sb_host in sb_hosts
-        for local_rank in range(local_world_size)
-    ]
-    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(sb_addresses)
-
-    # Lazy import: tpu_platform.py imports this module from inside
-    # check_and_update_config to avoid a top-level circular import. Mirrors
-    # the lookup ray_distributed_executor_v2.py uses for the Ray backend.
-    from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
-
-    topology = get_tpu_multihost_topology(total_chips)
-    os.environ["TORCH_TPU_TOPOLOGY"] = topology
-    os.environ["TPU_NUM_HOSTS"] = str(nnodes)
-    os.environ["NODE_RANK"] = str(node_rank)
+    # One ICI mesh over every host.
+    _set_ici_env(sb_hosts, node_rank, local_world_size)
+    topology = os.environ["TORCH_TPU_TOPOLOGY"]
     os.environ["TORCH_TPU_XPROF_SESSION_ID"] = xprof_session_id
     os.environ[_DONE_SENTINEL] = str(nnodes)
 
@@ -291,13 +432,9 @@ def prepare_mp_multihost_dp_env(parallel_config, total_chips: int) -> bool:
     # for DP workers (dp_rank * world_size + rank), since data_parallel_rank
     # increases in host-major order under --data-parallel-start-rank.
     local_chip_count = local_tpu_worker_count(parallel_config)
-    base_port = envs.TORCH_TPU_BASE_PORT
-    sb_addresses = [
-        f"{sb_host}:{base_port + local_slot}"
-        for sb_host in sb_hosts
-        for local_slot in range(local_chip_count)
-    ]
-    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(sb_addresses)
+    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = _slicebuilder_addresses(
+        sb_hosts, local_chip_count
+    )
 
     from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
 
