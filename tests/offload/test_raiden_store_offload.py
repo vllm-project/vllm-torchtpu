@@ -56,6 +56,7 @@ physical TPU hardware or native C++ wheels:
      ends where it holds the recurrent state, and is 0 without it.
 """
 
+import contextlib
 import enum
 import os
 import sys
