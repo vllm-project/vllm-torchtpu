@@ -104,12 +104,8 @@ def _register_project_uv_op(out_name: str, scaled: bool) -> None:
 
     if scaled:
 
-        def fn(
-            partial: jax.Array, w_uv: jax.Array, w_uv_scale: jax.Array
-        ) -> jax.Array:
-            return fused_project_uv(
-                partial, w_uv, w_uv_scale, out_dtype=j_dtype
-            )
+        def fn(partial: jax.Array, w_uv: jax.Array, w_uv_scale: jax.Array) -> jax.Array:
+            return fused_project_uv(partial, w_uv, w_uv_scale, out_dtype=j_dtype)
 
         def fake(
             partial: torch.Tensor, w_uv: torch.Tensor, w_uv_scale: torch.Tensor
@@ -131,9 +127,7 @@ def _register_project_uv_op(out_name: str, scaled: bool) -> None:
                 (t, h, w_uv.shape[2]), dtype=t_dtype, device=partial.device
             )
 
-    op_name = f"pallas::mla_project_uv_{out_name}" + (
-        "_scaled" if scaled else ""
-    )
+    op_name = f"pallas::mla_project_uv_{out_name}" + ("_scaled" if scaled else "")
     op = pallas.jax_op(op_name, fn)
     op.register_fake(fake)
     _PROJECT_UV_OPS[(t_dtype, scaled)] = op
@@ -176,11 +170,7 @@ def project_uv_heads(
         w_c = w_uv if w_uv.is_contiguous() else w_uv.contiguous()
         if w_uv_scale is None:
             return op(p_c, w_c)
-        s_c = (
-            w_uv_scale
-            if w_uv_scale.is_contiguous()
-            else w_uv_scale.contiguous()
-        )
+        s_c = w_uv_scale if w_uv_scale.is_contiguous() else w_uv_scale.contiguous()
         return op(p_c, w_c, s_c)
 
     if out_dtype != torch.float32 and w_uv_scale is None:
@@ -696,9 +686,7 @@ def _merge_chunked(
             group_step = chunks_per_group * step
             for g in range(groups):
                 g_start = g * group_step
-                lses_group = gather_lse(
-                    lse_f32[g_start : g_start + group_step], group
-                )
+                lses_group = gather_lse(lse_f32[g_start : g_start + group_step], group)
                 for j in range(chunks_per_group):
                     c = g * chunks_per_group + j
                     pieces.append(
@@ -1009,7 +997,9 @@ def _all_to_all(x: torch.Tensor, group: Any) -> torch.Tensor:
     from torch.distributed import _functional_collectives as funcol
 
     out = funcol.all_to_all_single(x.contiguous(), None, None, group.device_group)
-    return funcol.wait_tensor(out)
+    if isinstance(out, funcol.AsyncCollectiveTensor):
+        return funcol.wait_tensor(out)
+    return out
 
 
 def merge_lse_partials_all_to_all(
@@ -2071,7 +2061,7 @@ def sized_merge_local(
         and tokens % 16 == 0
         and tokens <= online_max_single_pass_tokens
     ):
-        from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+        from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (  # noqa: E501
             dcp_online_lse_combine,
             online_lse_combine_supported,
         )
@@ -2339,7 +2329,7 @@ def online_lse_combine_applies(
     if (
         envs.TPU_MLA_FUSED_SMALL_A2A
         and envs.TPU_MLA_FUSED_SMALL_A2A_MERGE
-        and envs.TPU_MLA_FUSED_XCHG_MAX_TOKENS > min_online_edge
+        and min_online_edge < envs.TPU_MLA_FUSED_XCHG_MAX_TOKENS
     ):
         from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel
 
@@ -2464,8 +2454,7 @@ def _ensure_online_lse_combine_op(
     assert mesh.shape[DCP_AXIS_NAME] == world, (mesh.shape, world)
     mode = _resolve_online_combine_mode(mesh, group)
     max_single_pass_tokens = (
-        envs.TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS
-        or MAX_SINGLE_PASS_TOKENS
+        envs.TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS or MAX_SINGLE_PASS_TOKENS
     )
     # The int8 inter-chip wire and fast_pairs schedule exist only in pairs mode.
     wire = (envs.TPU_DCP_ONLINE_LSE_COMBINE_WIRE or "bf16").strip().lower()
