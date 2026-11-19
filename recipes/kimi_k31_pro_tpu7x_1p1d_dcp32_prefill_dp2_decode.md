@@ -29,11 +29,11 @@ export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --tpu_hbm
 
 ## Prefill
 
-With the [global registry](README.md#1p1d-global-registry) up, on each prefill host, with the shared and prefill environments. The prefill's host KV store uses 2 TiB over the 32 ranks (64 GiB per rank, 512 GiB per host) and joins the pool group of the decode-host store nodes. The prefill keeps 18 GiB of KV cache per rank in HBM, the most that fits next to its weights. `--long-prefill-token-threshold 4096` schedules at most 4096 new tokens of a long prompt per step, and `--numa-bind --numa-bind-nodes 0 0 0 0 1 1 1 1` binds the 8 ranks of each prefill host to NUMA nodes 0 and 1, four ranks each:
+With the [global registry](README.md#1p1d-global-registry) up, on each prefill host, with the shared and prefill environments. The prefill's host KV store uses 2 TiB over the 32 ranks (64 GiB per rank, 512 GiB per host) and joins the pool group of the decode-host store nodes. The prefill keeps 18 GiB of KV cache per rank in HBM, the most that fits next to its weights. Its transfer connector names the decode's DCP size (`destination_decode_context_parallel_size` 16), so that each attention group of the decode receives every page. `--long-prefill-token-threshold 4096` schedules at most 4096 new tokens of a long prompt per step, and `--numa-bind --numa-bind-nodes 0 0 0 0 1 1 1 1` binds the 8 ranks of each prefill host to NUMA nodes 0 and 1, four ranks each:
 
 ```bash
 LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s"}' "$PRESHARDED_DIR" "$DSPARK_DIR")
-KV_TRANSFER_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer"},{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":2199023255552,"raiden_controller_port":27800,"raiden_job_name":"k31-mk-offload-0","store_server_ip":"%s","global_registry_address":"%s:27900","kv_pool_group":"k31-mk-1p1d-host-store"}}]}}' "$HEAD_IP" "$HEAD_IP")
+KV_TRANSFER_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_connector_extra_config":{"destination_decode_context_parallel_size":16}},{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":2199023255552,"raiden_controller_port":27800,"raiden_job_name":"k31-mk-offload-0","store_server_ip":"%s","global_registry_address":"%s:27900","kv_pool_group":"k31-mk-1p1d-host-store"}}]}}' "$HEAD_IP" "$HEAD_IP")
 "$VENV/bin/vllm" serve "$MODEL_DIR" --port 18540 "${COMMON_ARGS[@]}" \
   --tensor-parallel-size 32 --block-size 512 --cp-kv-cache-interleave-size 512 \
   --decode-context-parallel-size 32 \
@@ -49,8 +49,8 @@ KV_TRANSFER_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_modu
 On each decode host, with the shared and decode environments. The decode has only the Raiden transfer connector and keeps 34 GiB of KV cache per rank in HBM, the most that runs:
 
 ```bash
-LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"synthetic_acceptance_lengths":{"3":2.88,"7":3.69}}' "$PRESHARDED_DIR")
-SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3],[33,128,0]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.69}' "$DSPARK_DIR")
+LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"synthetic_acceptance_lengths":{"3":3.08,"7":4.16}}' "$PRESHARDED_DIR")
+SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3],[33,128,0]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
 KV_TRANSFER_CFG='{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_consumer"}'
 "$VENV/bin/vllm" serve "$MODEL_DIR" --port 19540 "${COMMON_ARGS[@]}" \
   --tensor-parallel-size 32 --block-size 512 --cp-kv-cache-interleave-size 512 \
@@ -68,6 +68,6 @@ Measured results of the one-hour AgentX benchmark with this recipe (columns defi
 
 | AgentX concurrency | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
-| 48 | current | 5,176 | 5.70 | 47.4 | 39.66 | 208,996 | 6,531.1 |
+| 48 | to refresh | 5,176 | 5.70 | 47.4 | 39.66 | 208,996 | 6,531.1 |
 
 The run served main at 298f05ddf with this change. It had no failed requests and no failed host-store loads. Its P50 TTFT was 1.01 s and its P50 and P90 TPOT were 14.55 ms and 21.10 ms. Of all prompt tokens the prefill queried, 90.1% were served from the HBM prefix cache, 5.2% were loaded from the host KV store and 4.7% were computed again.

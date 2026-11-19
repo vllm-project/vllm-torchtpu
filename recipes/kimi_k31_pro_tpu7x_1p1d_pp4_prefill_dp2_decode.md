@@ -77,13 +77,13 @@ KV_TRANSFER_CFG='{"kv_connector":"TPURaidenConnector","kv_connector_module_path"
 
 The c48 server changes the c72 server's commands as follows:
 
-- The prefill loads the draft, so its last stage writes the draft's context latents: `LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s"}' "$PRESHARDED_DIR" "$DSPARK_DIR")`. Under the stages' default point-to-point hand-off its host-store loads can fail at a burst of long prompts; it keeps the c72 prefill's `kv_load_failure_policy: recompute`, which computes them again.
+- The prefill loads the draft, so its last stage computes the draft's context (the last 2,048 positions' keys and values of its sliding-window layers) and writes it with each request's KDA states: `LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s"}' "$PRESHARDED_DIR" "$DSPARK_DIR")`. Under the stages' default point-to-point hand-off its host-store loads can fail at a burst of long prompts; it keeps the c72 prefill's `kv_load_failure_policy: recompute`, which computes them again.
 - Each store node runs with `--dram_budget_bytes=481036337152` (448 GiB).
 - The decode runs DSpark with this loader and speculative configuration and adds `--speculative-config "$SPEC_CFG"` to its command:
 
 ```bash
-LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"synthetic_acceptance_lengths":{"3":2.88,"7":3.69}}' "$PRESHARDED_DIR")
-SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3],[33,128,0]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.69}' "$DSPARK_DIR")
+LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"synthetic_acceptance_lengths":{"3":3.08,"7":4.16}}' "$PRESHARDED_DIR")
+SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3],[33,128,0]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
 ```
 
 The c150 server changes the c72 server's prefill command to `--max-num-seqs 8`, and the c200 server to `--max-num-seqs 16` and `--kv-cache-memory-bytes 30064771072` (28 GiB). A request holds its prefill slot for its chunks plus the three stage steps its last chunk takes to leave the pipeline, so with 4 slots the prefill admits 1.5 to 2.1 requests a second, and from 150 sessions on requests queue in front of it. On #54, at 30 GiB a stage could not load its window program for 16 requests.
@@ -94,11 +94,13 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
-| c48 | current | 5,087 | 10.40 | 52.9 | 39.69 | 204,595 | 6,393.6 |
+| c48 | current | 6,096 | 2.95 | 81.6 | 24.97 | 260,448 | 8,139.0 |
 | c72 | current | 6,655 | 10.31 | 27.0 | 68.08 | 215,507 | 6,734.6 |
 | c150 | current | 8,889 | 53.66 | 19.9 | 130.35 | 256,761 | 8,023.8 |
 | c200 | current | 7,471 | 159.19 | 19.6 | 214.34 | 233,613 | 7,300.4 |
 
-The c48 and c72 runs served main at 8e660e96d, before the host-store refresh; #46 has since changed the prefill's elementwise precision on every prefill path. Neither had failed requests or failed host-store loads. P50 TTFT was 2.32 s (c48) and 2.76 s (c72), and P50 and P90 TPOT were 14.09 and 18.91 ms (c48) and 28.53 and 37.09 ms (c72). Of all prompt tokens the prefill queried, 92.0% (c48) and 93.5% (c72) were served from the HBM prefix cache, 3.7% and 2.1% were loaded from the host KV store, and 4.3% in both were computed again.
+The c48 run served main at 327204a3 with this change. It had no failed requests, failed host-store loads or degenerate completions. Its P50 TTFT was 1.10 s and its P50 and P90 TPOT were 9.42 and 12.26 ms.
+
+The c72 run served main at 8e660e96d, before the host-store refresh; #46 has since changed the prefill's elementwise precision on every prefill path. It had no failed requests or failed host-store loads. Its P50 TTFT was 2.76 s and its P50 and P90 TPOT were 28.53 and 37.09 ms. Of all prompt tokens the prefill queried, 93.5% were served from the HBM prefix cache, 2.1% were loaded from the host KV store and 4.3% were computed again.
 
 The c150 and c200 runs served #54 (2f75a918) with these servers and the host-store refresh of device-hit chunks; #49, #55 to #57, #59 to #62 and #64 to #69 have since changed the prefill and the decode. Neither had failed requests in the measured hour. P50 TTFT was 23.26 s (c150) and 73.29 s (c200), and P50 and P90 TPOT were 48.97 and 50.38 ms (c150) and 42.03 and 50.92 ms (c200); at c150 requests also wait for a decode slot (the decode ran 124 requests at the median).

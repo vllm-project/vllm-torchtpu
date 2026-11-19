@@ -864,7 +864,8 @@ class PrefillProgram:
                 if source == (kind, pair):
                     streams[layer] = stream
 
-        *state, tap3 = _stack_call(ops["first"], 
+        *state, tap3 = _stack_call(
+            ops["first"],
             shard,
             extent,
             segments,
@@ -879,7 +880,8 @@ class PrefillProgram:
         for p, pair in enumerate(self._pairs):
             if ("input", p) in wanted.values():
                 keep("input", p, self._stream_copy_op(window)(state[0])[0])
-            *state, middle, tap = _stack_call(ops["group"], 
+            *state, middle, tap = _stack_call(
+                ops["group"],
                 *state,
                 extent,
                 pair,
@@ -894,9 +896,9 @@ class PrefillProgram:
         prefix, blocks, rec, hist, rec_at, hist_at, *mla_state = state
         keep("final", 0, prefix)
         if ring is not None:
-            # The last pair's middle: the stream entering layer 88.
             ring(blocks, prefix, middle, streams)
-        logits, latents, *keys = _stack_call(ops["final"], 
+        logits, latents, *keys = _stack_call(
+            ops["final"],
             prefix,
             blocks,
             *mla_state,
@@ -1335,9 +1337,10 @@ class PoolWriter:
                 caches = args[num_raw + 1 : num_raw + 1 + count]
                 metas = args[num_raw + 1 + count :]
                 caches = jnp.stack([cache[0] for cache in caches])
+                parity = jax.lax.axis_index(AXIS) % 2  # kernel rank order
+                packed = dspark.pack_ring(caches, jnp.stack(metas), parity)
                 if perm is not None:
-                    caches = jax.lax.ppermute(caches, AXIS, perm)
-                packed = dspark.pack_ring(caches, jnp.stack(metas), KDA_LAYERS)
+                    packed = jax.lax.ppermute(packed, AXIS, perm)
                 return tuple(
                     write_draft_rings(
                         raws, self._kda_raw, packed, blocks.reshape(count, KDA_LAYERS)
@@ -1345,7 +1348,7 @@ class PoolWriter:
                 )
 
             self._ops[key] = register_op(
-                f"pallas::k3_prefill_write_rings{count}_r{num_raw}_ranked",
+                f"pallas::k3_prefill_write_rings{count}_r{num_raw}_halves",
                 self.mesh,
                 body,
                 (P(AXIS),) * num_raw + (P(),) + (P(AXIS),) * count + (P(),) * count,
@@ -1390,14 +1393,17 @@ class PoolWriter:
                     kda_raw,
                     blocks.reshape(sequences, KDA_LAYERS),
                     dspark.RING_ROW_LANES,
+                    dspark.RING_STATE_LAYERS,
                 )
+                if perm is not None:
+                    packed = jax.lax.ppermute(packed, AXIS, perm)
+                partner = dspark.ring_partner(packed, AXIS)
+                parity = jax.lax.axis_index(AXIS) % 2
                 out = [
-                    dspark.unpack_ring(c, packed[s], lengths[s])
+                    dspark.unpack_ring(c, packed[s], partner[s], parity, lengths[s])
                     for s in range(sequences)
                 ]
                 caches = jnp.stack([cache for cache, _ in out])
-                if perm is not None:
-                    caches = jax.lax.ppermute(caches, AXIS, perm)
                 return (
                     *(caches[s][None] for s in range(sequences)),
                     *(meta for _, meta in out),
@@ -1579,8 +1585,10 @@ class KimiPrefiller:
                 )
 
     def _taps(self) -> tuple[int, ...]:
-        """The layers whose entering streams the MLA draft's latents read."""
-        return () if self.draft_latents is None else self.draft_latents.tapped
+        """The layers whose entering streams the draft's latents or ring read."""
+        if self.draft_latents is not None:
+            return self.draft_latents.tapped
+        return () if self.ring is None else self.ring.tapped
 
     def load_weights(self, shared: Mapping[str, torch.Tensor] | None = None) -> None:
         """Load once; ``shared``: device tensors to use instead of reading
@@ -1950,7 +1958,7 @@ class KimiPrefiller:
 
             def ring_hook(blocks, prefix, middle, streams):
                 ring_out["after"], ring_out["at"] = self.ring.update(
-                    blocks, prefix, middle, positions, sequences, ends, stops, rings
+                    blocks, streams, positions, sequences, ends, stops, rings
                 )
 
         recurrent, conv = self.program.stack_states(states)
@@ -2164,8 +2172,7 @@ class KimiPrefiller:
                     ring._update_op(window, count),
                     (
                         blocks,
-                        stream,
-                        stream,
+                        *(stream,) * len(ring.tapped),
                         i32(window),
                         i32(window),
                         i32(count),
@@ -2267,8 +2274,7 @@ class KimiPrefiller:
                 ):
                     ring_out["after"], ring_out["at"] = self.ring.update(
                         blocks,
-                        prefix,
-                        middle,
+                        streams,
                         none,
                         none,
                         [-1] * count,

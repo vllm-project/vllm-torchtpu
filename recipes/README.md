@@ -9,9 +9,9 @@ These recipes serve Kimi-K3.1-Pro on TPU7x 2x2x4 slices (4 hosts, 16 chips, 32 d
 | [DCP32 prefill, attention DP2 decode](kimi_k31_pro_tpu7x_1p1d_dcp32_prefill_dp2_decode.md) | 1P1D | c48 |
 | [PP4 × PCP8 prefill, attention DP2 decode](kimi_k31_pro_tpu7x_1p1d_pp4_prefill_dp2_decode.md) | 1P1D | c48, c72, c150, c200 |
 
-DSpark here uses synthetic acceptance (`rejection_sample_method: synthetic`): the decoder accepts drafts at a fixed mean length per draft width (3.69 with 7 drafts, 2.88 with 3 drafts) instead of verifying them against the target, so throughput does not depend on the prompts. Remove those fields to verify drafts for real.
+DSpark here uses synthetic acceptance (`rejection_sample_method: synthetic`): the decoder accepts drafts at a fixed mean length per draft width (4.16 with 7 drafts, 3.08 with 3 drafts: the [golden acceptance length distribution of `Inferact/Kimi-K3.1-Pro-DSpark`](https://github.com/SemiAnalysisAI/InferenceX/blob/main/inferencex-e2e/infx/golden_al_distribution/kimi-k3.1-pro__dspark__kimi-k3.1-pro-dspark__probabilistic-block.yaml)) instead of verifying them against the target, so throughput does not depend on the prompts. Remove those fields to verify drafts for real.
 
-In the reference numbers, P90 interactivity is 1000 / P90 TPOT in ms (aiperf `inter_token_latency`), P90 E2E latency is aiperf's P90 `request_latency`, from request sent to last token, and total tok/s is input plus output tokens per second; per chip divides it by the chips of the slices the recipe uses (16 for the aggregate, 32 for 1P1D). A row whose status is "to refresh" was measured at earlier synthetic acceptance lengths or with earlier code.
+In the reference numbers, P90 interactivity is 1000 / P90 TPOT in ms (aiperf `inter_token_latency`), P90 E2E latency is aiperf's P90 `request_latency`, from request sent to last token, and total tok/s is input plus output tokens per second; per chip divides it by the chips of the slices the recipe uses (16 for the aggregate, 32 for 1P1D). A row whose status is "to refresh" was measured with the preview DSpark head, at earlier synthetic acceptance lengths or with earlier code.
 
 ## Placeholders
 
@@ -22,7 +22,7 @@ In the reference numbers, P90 interactivity is 1000 / P90 TPOT in ms (aiperf `in
 | `$VLLM_RS_BIN` | vLLM's Rust frontend binary `vllm-rs`, built from the `rust/` directory of vLLM v0.32.0 |
 | `$ROUTER_BIN` | 1P1D: `vllm-router` from vllm-project/router |
 | `$MODEL_DIR` | Hugging Face snapshot of [`moonshotai/Kimi-K3.1-Pro`](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) |
-| `$DSPARK_DIR` | Hugging Face snapshot of the DSpark head [`Inferact/Kimi-K3.1-Pro-DSpark-preview`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) |
+| `$DSPARK_DIR` | Hugging Face snapshot of the DSpark head [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) |
 | `$PRESHARDED_DIR` | Kimi-K3.1-Pro weights presharded for TP32 (below) |
 | `$HF_HUB_CACHE_DIR` | Hugging Face hub cache that holds the model, tokenizer and AgentX dataset |
 | `$HF_HOME_DIR` | `HF_HOME` for the servers (module caches) |

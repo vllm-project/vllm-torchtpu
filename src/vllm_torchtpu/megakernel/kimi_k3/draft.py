@@ -50,13 +50,17 @@ from vllm_torchtpu.megakernel.bridge import (
     kernel_mesh,
     materialize,
     register_global_op,
+    register_op,
     upload,
 )
+from vllm_torchtpu.megakernel.kimi_k3.draft_mla import _bank_scores, _draft_noise
 from vllm_torchtpu.megakernel.kimi_k3.program import TP_SIZE, kernel_modules
 
 logger = init_logger(__name__)
 
 AXIS = "tp"
+# The kernel weights a shared-head draft takes from the target (attach_target).
+SHARED_HEAD_NAMES = ("lm_head", "embed", "mask_embed")
 
 
 @dataclasses.dataclass
@@ -87,6 +91,7 @@ def _batched_fn(
     rows_per: int,
     first: int = 0,
     verified: int | None = None,
+    sampled: bool = False,
 ) -> Any:
     """The batched draft op's global-view function: one ``fused`` call over
     the request dimension (the draft weights stream once for all requests),
@@ -99,7 +104,8 @@ def _batched_fn(
     The states arrive stacked on a request axis (``caches`` ``[1, R, layers,
     window, 128]`` per rank, ``cache_positions`` ``[1, R, window]``,
     ``vectors`` ``[1, R, 128]``) and leave the same way. Module-level so tests
-    can drive it with a stub ``fused``."""
+    can drive it with a stub ``fused``. ``sampled``: Gumbel-max drafts, and a
+    trailing bank operand (``DsparkDraft.draft_bank``) gets their scores."""
     width, R, k = dspark.ROWS, requests, rows_per
     total = (requests if verified is None else verified) * k
     rows = slice(first * k, (first + R) * k)
@@ -110,7 +116,7 @@ def _batched_fn(
 
         weights = {name: args[i] for i, name in enumerate(names)}
         caches, cache_positions, vectors = args[count], args[count + 1], args[count + 2]
-        aux, logits, ids, state, decisions = args[count + 3 :]
+        aux, logits, ids, state, decisions = args[count + 3 : count + 8]
         tokens, positions = ids[:total][rows], ids[total : 2 * total][rows]
         indices = ids[3 * total : 4 * total][rows]
         aux, logits = aux[:, rows], logits[:, rows]
@@ -133,7 +139,7 @@ def _batched_fn(
             cache_positions = cache_positions[:, 0]
             vectors = vectors[:, 0]
             logits_padded = logits_padded[:, 0]
-        vectors_out, caches_out, positions_out = fused(
+        vectors_out, caches_out, positions_out, *scores = fused(
             weights,
             caches,
             cache_positions,
@@ -143,6 +149,7 @@ def _batched_fn(
             bases,
             forced_count,
             forced_anchor,
+            **({"noise": _draft_noise(control, plan)} if sampled else {}),
         )
         if R == 1:
             caches_out = caches_out[:, None]
@@ -158,6 +165,7 @@ def _batched_fn(
             jnp.where(row == accepted_all[:, None], bonus_all[:, None], -1),
         ).astype(jnp.int32)
         slots = plan[:, control.SLOT]
+        bank = (_global_bank(args[-1], scores[0], slots, R, k),) if sampled else ()
         # Padding requests share slot zero. Match the sequential updates'
         # last-writer semantics explicitly; a scatter with duplicate indices
         # would not guarantee which request wins.
@@ -195,9 +203,21 @@ def _batched_fn(
                 state[control.plan_start + (first + R) * control.FIELDS :],
             )
         )
-        return vectors_out[None], caches_out, positions_out, emitted, state
+        return (vectors_out[None], caches_out, positions_out, emitted, state, *bank)
 
     return fn
+
+
+def _global_bank(bank: Any, scores: Any, slots: Any, requests: int, rows: int) -> Any:
+    """``bank`` (global view, ``[32, slots, drafts, vocab / 32]``) with each
+    request's draft scores (the fused draft's ``[32 R, fused rows, vocab /
+    32]``) at its control slot."""
+    import jax
+
+    ranks = bank.shape[0]
+    scores = scores.reshape(ranks, requests, -1, scores.shape[-1])[:, :, :rows]
+    scores = scores.reshape(ranks, requests * rows, scores.shape[-1])
+    return jax.vmap(lambda b, s: _bank_scores(b[None], s, slots, rows)[0])(bank, scores)
 
 
 def draft_class(checkpoint) -> type:
@@ -222,8 +242,11 @@ class DsparkDraft:
         presharded: Path,
         synthetic_rates: tuple[float, ...] | None = None,
         synthetic_rates_by_width: dict[int, tuple[float, ...]] | None = None,
+        block_verification: bool = False,
     ):
         (self.dspark,) = kernel_modules("dspark")
+        self.block_verification = block_verification
+        self.bank: torch.Tensor | None = None
         # vLLM's synthetic_acceptance_rates: the op then accepts a drawn number
         # of drafts instead of the leading drafts that match the target.
         # synthetic_rates_by_width gives each draft width its own rates.
@@ -261,8 +284,8 @@ class DsparkDraft:
 
     def load_weights(self) -> float:
         """This rank's kernel-layout shard (``kernels.dspark.save_kernel_shards``)
-        with RoPE tables regenerated for ``max_position`` (the stored ones
-        cover 16k positions)."""
+        with the RoPE table regenerated for ``max_position`` (the stored one
+        covers 16k positions)."""
         import time
 
         started = time.perf_counter()
@@ -274,12 +297,11 @@ class DsparkDraft:
         ):
             raise ValueError(f"{directory}: not a 32-rank DSpark kernel shard set")
         raw = np.fromfile(directory / f"rank{self.rank:02d}.bin", dtype=np.uint8)
-        rope_q, rope_kv = self.dspark.rope_tables(self.config, self.max_position + 96)
         for name in self.names:
-            if name == "rope_q":
-                value = rope_q
-            elif name == "rope_kv":
-                value = rope_kv
+            if self.config.shared_head and name in SHARED_HEAD_NAMES:
+                continue  # the target's (attach_target)
+            if name == "rope":
+                value = self.dspark.rope_table(self.config, self.max_position + 96)
             else:
                 spec = index["arrays"][name]
                 dtype = (
@@ -294,7 +316,7 @@ class DsparkDraft:
                     .reshape(spec["shape"])
                 )
             self.weights[name] = upload(value)
-        materialize(self.weights[self.names[-1]])
+        materialize(self.weights["rope"])
         wall = time.perf_counter() - started
         if self.rank == 0:
             gib = (
@@ -309,6 +331,46 @@ class DsparkDraft:
                 hbm(self.rank),
             )
         return wall
+
+    def draft_bank(self, control: Any) -> torch.Tensor:
+        """The sampled drafts' scores per control slot, for block verification."""
+        shape = (1, control.slots, self.dspark.ROWS - 1, self.config.vocab // TP_SIZE)
+        if self.bank is None or tuple(self.bank.shape) != shape:
+            self.bank = torch.zeros(shape, dtype=torch.float32).to("tpu")
+        return self.bank
+
+    def _keep_bank(self, bank: torch.Tensor) -> None:
+        if bank is not self.bank:
+            assert self.bank is not None
+            self.bank.set_(bank)
+
+    def attach_target(self, target_weights: dict[str, torch.Tensor]) -> None:
+        """A shared-head draft's LM head and embedding (the decoder's, in the
+        kernel's layout already) and the mask token's embedding row from it."""
+        if not self.config.shared_head:
+            return
+        self.weights["lm_head"] = target_weights["lm_head"]
+        self.weights["embed"] = target_weights["embedding"]
+        mask, vocab = self.config.mask_token, self.config.vocab // TP_SIZE
+
+        def body(embedding):
+            import jax.numpy as jnp
+
+            rank = jax.lax.axis_index(AXIS)
+            local = mask - rank * vocab
+            row = embedding[0][jnp.clip(local, 0, vocab - 1)].astype(jnp.float32)
+            row = jnp.where((local >= 0) & (local < vocab), row, 0.0)
+            return (jax.lax.psum(row, AXIS).astype(jnp.bfloat16)[None, None],)
+
+        op = register_op(
+            "pallas::k3_dspark_mask_embed",
+            self.mesh,
+            body,
+            (P(AXIS),),
+            (P(AXIS),),
+            export_key=repr(("dspark_mask_embed", mask, vocab)),
+        )
+        (self.weights["mask_embed"],) = op(self.weights["embed"])
 
     def new_state(self, anchor: int | torch.Tensor) -> DraftState:
         """A cold draft state whose next verify is ``anchor`` followed by
@@ -349,13 +411,15 @@ class DsparkDraft:
             return self.synthetic_rates_by_width[drafts]
         return self.synthetic_rates
 
-    def _build_single(self, control: Any) -> Any:
-        key = ("owned", control.key())
+    def _build_single(self, control: Any, sampled: bool = False) -> Any:
+        key = ("owned", control.key()) + (("sampled",) if sampled else ())
         if key in self._ops:
             return self._ops[key]
 
         dspark, rows = self.dspark, self.dspark.ROWS
-        fused = dspark.make_fused_draft(self.config, self.mesh, rows, requests=1)
+        fused = dspark.make_fused_draft(
+            self.config, self.mesh, rows, requests=1, sampled=sampled
+        )
         names = self.names
         count = len(names)
 
@@ -364,11 +428,12 @@ class DsparkDraft:
 
             weights = {name: args[i] for i, name in enumerate(names)}
             cache, positions, aux, logits, previous, ids, state, decisions = args[
-                count:
+                count : count + 8
             ]
             tokens, base, slot = ids[:rows], ids[rows], ids[2 * rows]
             forced_count, forced_anchor = decisions[0, 0], decisions[0, 1]
-            vector, cache, positions = fused(
+            plan = control.fields(state, 1)[0]
+            vector, cache, positions, *scores = fused(
                 weights,
                 cache,
                 positions,
@@ -378,6 +443,12 @@ class DsparkDraft:
                 base[None],
                 forced_count[None],
                 forced_anchor[None],
+                **({"noise": _draft_noise(control, plan)} if sampled else {}),
+            )
+            bank = (
+                (_global_bank(args[-1], scores[0], plan[:, control.SLOT], 1, rows),)
+                if sampled
+                else ()
             )
             accepted, bonus = vector[0, dspark.OUT_COUNT], vector[0, dspark.OUT_BONUS]
             row = jnp.arange(rows, dtype=jnp.int32)
@@ -406,17 +477,29 @@ class DsparkDraft:
             state = state.at[2 * control.slots + slot].set(accepted)
             reset = control.plan_start + control.RESET
             state = state.at[reset].set(jnp.where(slot != 0, 0, state[reset]))
-            return vector, cache, positions, emitted[None], following_ids, state
+            return (
+                vector,
+                cache,
+                positions,
+                emitted[None],
+                following_ids,
+                state,
+                *bank,
+            )
 
-        in_specs = (P(AXIS),) * count + (P(AXIS), P(), P(), P(AXIS), P(), P(), P(), P())
-        out_specs = (P(), P(AXIS), P(), P(), P(), P())
+        in_specs = (
+            (P(AXIS),) * count
+            + (P(AXIS), P(), P(), P(AXIS), P(), P(), P(), P())
+            + (P(AXIS),) * sampled
+        )
+        out_specs = (P(), P(AXIS), P(), P(), P(), P()) + (P(AXIS),) * sampled
         self._ops[key] = register_global_op(
-            "pallas::k3_dspark_draft_owned",
+            f"pallas::k3_dspark_draft_owned{'_sampled' if sampled else ''}",
             self.mesh,
             fn,
             in_specs,
             out_specs,
-            donate_argnums=(count,),
+            donate_argnums=(count,) + (count + 8,) * sampled,
             export_key=repr(
                 (
                     "dspark_draft_owned_rq",
@@ -425,6 +508,7 @@ class DsparkDraft:
                     self.max_position,
                     dataclasses.astuple(self.config),
                 )
+                + (("sampled",) if sampled else ())
             ),
         )
         return self._ops[key]
@@ -474,6 +558,7 @@ class DsparkDraft:
         rows_per: int,
         first: int = 0,
         verified: int | None = None,
+        sampled: bool = False,
     ) -> Any:
         """The draft step after a batched verify (``DecodeOps.
         verify_batched``): one fused kernel call over the request dimension
@@ -482,10 +567,11 @@ class DsparkDraft:
         call's part of a wider verify (``parts``)."""
         verified = requests if verified is None else verified
         key = ("batched", control.key(), requests, rows_per, first, verified)
+        key += ("sampled",) if sampled else ()
         if key in self._ops:
             return self._ops[key]
         fused = self.dspark.make_fused_draft(
-            self.config, self.mesh, rows_per, requests=requests
+            self.config, self.mesh, rows_per, requests=requests, sampled=sampled
         )
         batched_fn = _batched_fn(
             self.dspark,
@@ -496,6 +582,7 @@ class DsparkDraft:
             rows_per,
             first,
             verified,
+            sampled,
         )
         count = len(self.names)
 
@@ -510,7 +597,7 @@ class DsparkDraft:
                 positions = jnp.stack(args[count + R : count + 2 * R], axis=1)
                 previous = jnp.stack(args[count + 2 * R : count + 3 * R], axis=1)
                 tail = args[count + 3 * R :]
-            vectors, caches, positions, emitted, state = batched_fn(
+            vectors, caches, positions, emitted, state, *bank = batched_fn(
                 *args[:count],
                 jnp.stack(args[count : count + R], axis=1),
                 positions,
@@ -523,19 +610,28 @@ class DsparkDraft:
                 *(positions[:, j] for j in range(R)),
                 emitted,
                 state,
+                *bank,
             )
 
         part = "" if verified == requests else f"_part{first}of{verified}"
+        metadata = 2 if requests > 8 else 2 * requests
         self._ops[key] = register_global_op(
-            f"pallas::k3_dspark_draft_rbatch{requests}x{rows_per}{part}",
+            f"pallas::k3_dspark_draft_rbatch{requests}x{rows_per}{part}"
+            + ("_sampled" if sampled else ""),
             self.mesh,
             fn,
             (P(AXIS),) * count
             + (P(AXIS),) * requests
-            + (P(),) * (2 if requests > 8 else 2 * requests)
-            + (P(), P(AXIS), P(), P(), P()),
-            (P(),) * requests + (P(AXIS),) * requests + (P(),) * requests + (P(), P()),
-            donate_argnums=tuple(range(count, count + requests)),
+            + (P(),) * metadata
+            + (P(), P(AXIS), P(), P(), P())
+            + (P(AXIS),) * sampled,
+            (P(),) * requests
+            + (P(AXIS),) * requests
+            + (P(),) * requests
+            + (P(), P())
+            + (P(AXIS),) * sampled,
+            donate_argnums=tuple(range(count, count + requests))
+            + (count + requests + metadata + 5,) * sampled,
             export_key=repr(
                 (
                     "dspark_draft_rbatched",
@@ -548,6 +644,7 @@ class DsparkDraft:
                     self.max_position,
                     dataclasses.astuple(self.config),
                 )
+                + (("sampled",) if sampled else ())
             ),
         )
         return self._ops[key]
@@ -599,56 +696,62 @@ class DsparkDraft:
                 torch.empty((requests, 2), dtype=torch.int32),
             )
 
-        if spec_alone:
-            rows = self.dspark.ROWS
-            aux, logits, ids, state, decisions = tail(
-                rows, 3 * rows + 1 + rows * control.pages, 1
-            )
-            calls.append(
-                CompileCall(
-                    self._build_single(control),
-                    (
-                        *weights,
-                        cache,
-                        positions,
-                        aux,
-                        logits,
-                        vector,
-                        ids,
-                        state,
-                        decisions,
-                    ),
-                    {},
-                    priority=2 * rows,
+        bank = (1, control.slots, self.dspark.ROWS - 1, c.vocab // TP_SIZE)
+        for sampled in (False, True)[: 1 + self.block_verification]:
+            scores = (torch.empty(bank, dtype=torch.float32),) if sampled else ()
+            if spec_alone:
+                rows = self.dspark.ROWS
+                aux, logits, ids, state_, decisions = tail(
+                    rows, 3 * rows + 1 + rows * control.pages, 1
                 )
-            )
-        for verified, spec_rows in spec_shapes:
-            rows = verified * spec_rows
-            for first, requests in self.parts(verified, spec_rows):
                 calls.append(
                     CompileCall(
-                        self._build_batched(
-                            control, requests, spec_rows, first, verified
-                        ),
+                        self._build_single(control, sampled),
                         (
                             *weights,
-                            *((cache,) * requests),
-                            *(
-                                (
-                                    torch.empty(
-                                        (1, requests, c.window), dtype=torch.int32
-                                    ),
-                                    torch.empty((1, requests, 128), dtype=torch.int32),
-                                )
-                                if requests > 8
-                                else (positions,) * requests + (vector,) * requests
-                            ),
-                            *tail(rows, 4 * rows + verified * control.pages, verified),
+                            cache,
+                            positions,
+                            aux,
+                            logits,
+                            vector,
+                            ids,
+                            state_,
+                            decisions,
+                            *scores,
                         ),
                         {},
                         priority=2 * rows,
                     )
                 )
+            for verified, spec_rows in spec_shapes:
+                rows = verified * spec_rows
+                for first, requests in self.parts(verified, spec_rows):
+                    metadata = (
+                        (
+                            torch.empty((1, requests, c.window), dtype=torch.int32),
+                            torch.empty((1, requests, 128), dtype=torch.int32),
+                        )
+                        if requests > 8
+                        else (positions,) * requests + (vector,) * requests
+                    )
+                    calls.append(
+                        CompileCall(
+                            self._build_batched(
+                                control, requests, spec_rows, first, verified, sampled
+                            ),
+                            (
+                                *weights,
+                                *((cache,) * requests),
+                                *metadata,
+                                *tail(
+                                    rows, 4 * rows + verified * control.pages, verified
+                                ),
+                                *scores,
+                            ),
+                            {},
+                            priority=2 * rows,
+                        )
+                    )
         return calls
 
     def step_batched(
@@ -661,6 +764,7 @@ class DsparkDraft:
         decisions: torch.Tensor,
         control: Any,
         rows_per: int,
+        sampled: bool = False,
     ) -> tuple[list[DraftState], torch.Tensor, torch.Tensor]:
         """Draft after a batched verify whose packed operand was ``ids``.
         ``decisions`` [R, 2] contains its accepted counts and bonus tokens.
@@ -668,12 +772,13 @@ class DsparkDraft:
         Torch state owns a canonical per-request buffer, including after
         requests join or leave. Returns ``(states, tokens
         [R, 8] -- each request's accepted drafts then its bonus, -1 padded --
-        the control state)``."""
+        the control state)``. ``sampled``: Gumbel-max drafts, their scores
+        kept in the bank (``draft_bank``) for block verification."""
         verified = len(states)
         new, emitted = [], []
         for first, R in self.parts(verified, rows_per):
             part = states[first : first + R]
-            op = self._build_batched(control, R, rows_per, first, verified)
+            op = self._build_batched(control, R, rows_per, first, verified, sampled)
             metadata = tuple(s.positions for s in part) + tuple(s.vector for s in part)
             if R > 8:
                 metadata = self._build_metadata(R)(*metadata)
@@ -686,7 +791,11 @@ class DsparkDraft:
                 ids,
                 control_state,
                 decisions,
+                *((self.draft_bank(control),) if sampled else ()),
             )
+            if sampled:
+                *out, bank = out
+                self._keep_bank(bank)
             new += [
                 _settled(DraftState(out[R + j], out[2 * R + j], out[j]))
                 for j in range(R)
@@ -705,6 +814,7 @@ class DsparkDraft:
         control_state: torch.Tensor,
         decisions: torch.Tensor,
         control: Any,
+        sampled: bool = False,
     ):
         """Draft after the verify whose packed operand was ``ids``.
         ``decisions`` [1, 2] contains its accepted count and bonus token.
@@ -712,8 +822,8 @@ class DsparkDraft:
         drafts then the bonus, -1 padded -- the next verify's packed operand,
         the control state)``, the control recording the slot's next token,
         position and state row (the accepted count)."""
-        op = self._build_single(control)
-        vector, cache, positions, emitted, following, control_state = op(
+        op = self._build_single(control, sampled)
+        vector, cache, positions, emitted, following, control_state, *bank = op(
             *(self.weights[n] for n in self.names),
             state.cache,
             state.positions,
@@ -723,6 +833,9 @@ class DsparkDraft:
             ids,
             control_state,
             decisions,
+            *((self.draft_bank(control),) if sampled else ()),
         )
+        if sampled:
+            self._keep_bank(bank[0])
         state = _settled(DraftState(cache, positions, vector))
         return state, emitted, following, control_state

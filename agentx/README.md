@@ -105,7 +105,7 @@ JOB=<job id>
 VENV=$PWD/.venv
 SNAPSHOT=<Kimi-K3.1-Pro snapshot>
 PRESHARD=<K3.1 pre-shard directory, see tools/megakernel/preshard.py>
-DRAFT=<Kimi-K3.1-DSpark snapshot>
+DRAFT=<Kimi-K3.1-Pro-DSpark snapshot>
 ```
 
 - Build `--mix` values with this helper. It turns a list in K into `CxN` form:
@@ -127,7 +127,7 @@ B128="2 3 3 3 3 3 3 4 4 4 4 4 5 5 6 8 9 10 11 13 15 16 18 19 20 21 22 23 24 26 2
 mix() { local out=() b c; for b in "$@"; do local row=""; for c in ${=${(P)b}}; do row+="$((c*1024))x1,"; done; out+=("${row%,}"); done; echo "${(j:/:)out}"; }
 ```
 
-Set `LAYOUT`, `BATCHES`, `CONTEXTS`, `COMPILED`, `EXTRA` and `DRAFTS` from the tables below for each row group. For example, for B16x4 and B8x4: `LAYOUT="--set attention_dp=2 --set dcp_group=16" BATCHES="B16 B8" CONTEXTS=1152 COMPILED=8,16 EXTRA="--table-pages 128" DRAFTS="--dspark $DRAFT --spec-drafts 3 --acceptance 1,0.87,0,0,0,0,0"`.
+Set `LAYOUT`, `BATCHES`, `CONTEXTS`, `COMPILED`, `EXTRA` and `DRAFTS` from the tables below for each row group. For example, for B16x4 and B8x4: `LAYOUT="--set attention_dp=2 --set dcp_group=16" BATCHES="B16 B8" CONTEXTS=1152 COMPILED=8,16 EXTRA="--table-pages 128" DRAFTS="--dspark $DRAFT --spec-drafts 3 --acceptance 1,1,0.08,0,0,0,0"`.
 
 `--mix` takes one list per batch, separated by `/`. All batches in one `--mix` run in one process against one pool.
 
@@ -144,11 +144,13 @@ Decode adds one flag, as the decode role serves: `export LIBTPU_INIT_ARGS="$LIBT
 
 | Setting | Value |
 |---|---|
-| `$DRAFTS`, 3 drafts | `--dspark $DRAFT --spec-drafts 3 --acceptance 1,0.87,0,0,0,0,0` |
-| `$DRAFTS`, 7 drafts | `--dspark $DRAFT --spec-drafts 7 --acceptance 1,1,0.78,0,0,0,0` |
+| `$DRAFTS`, 3 drafts | `--dspark $DRAFT --spec-drafts 3 --acceptance 1,1,0.08,0,0,0,0` |
+| `$DRAFTS`, 7 drafts | `--dspark $DRAFT --spec-drafts 7 --acceptance 1,1,1,0.16,0,0,0` |
 | `$DRAFTS`, plain | empty |
 | `$LAYOUT`, DP2 x DCP16 | `--set attention_dp=2 --set dcp_group=16` |
 | `$LAYOUT`, DCP32 | empty |
+
+The `--acceptance` rates are the recipes' synthetic acceptance lengths (3.08 with 3 drafts, 4.16 with 7), spread over the drafts as serving spreads them: whole drafts accepted first, then the fraction.
 
 | Rows | Layout | Drafts | `$BATCHES` | `$COMPILED` | `$CONTEXTS` | `$EXTRA` | Pool blocks |
 |---|---|---|---|---|---|---|---|

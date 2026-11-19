@@ -68,6 +68,8 @@ from vllm_torchtpu.megakernel.kimi_k3.layout import (
 from vllm_torchtpu.megakernel.kimi_k3.pools import (
     CONV_ROWS,
     DRAFT_LAYER0,
+    DRAFT_ROW0,
+    DRAFT_ROWS,
     INDEX_CACHE,
     SSM_ROWS,
     is_mla_layer,
@@ -667,6 +669,8 @@ class _StageRequest:
     req_id: str
     start: int
     state: tuple[torch.Tensor, torch.Tensor] | None = None
+    # The DSpark ring draft's ring (cache, meta) after ``start`` tokens.
+    ring: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 class KimiPrefillStage:
@@ -695,9 +699,11 @@ class KimiPrefillStage:
         core: int,
         draft: Path | None = None,
     ) -> None:
-        """``draft``: the MLA DSpark draft (``Inferact/Kimi-K3-DSpark``)
-        whose context latents the last stage computes and writes into the
-        draft's KV cache layers, for the decoder to draft with."""
+        """``draft``: the DSpark draft. The last stage computes the MLA
+        draft's (``Inferact/Kimi-K3-DSpark``) context latents into the
+        draft's KV cache layers, or a ring draft's (``draft_ring``) ring into
+        the draft rows of its KDA state blocks, for the decoder to draft
+        with."""
         self.config = config
         self.presharded = Path(presharded)
         self.stage, self.mesh, self.core = stage, mesh, core
@@ -729,16 +735,12 @@ class KimiPrefillStage:
             // self.decode_page
         )
         aux_layers: tuple[int, ...] = ()
+        ring_draft = False
         if draft is not None:
-            (mla,) = kernel_modules("dspark_mla")
-            if not mla.is_mla_draft(Path(draft)):
-                raise NotImplementedError(
-                    "the K3 prefill stages compute the MLA DSpark draft's context "
-                    f"latents only, not {draft}'s ring"
-                )
-            aux_layers = tuple(
-                mla.MlaDraftConfig.from_checkpoint(Path(draft)).aux_layers
-            )
+            mla, dspark = kernel_modules("dspark_mla", "dspark")
+            ring_draft = not mla.is_mla_draft(Path(draft))
+            config_class = dspark.DraftConfig if ring_draft else mla.MlaDraftConfig
+            aux_layers = tuple(config_class.from_checkpoint(Path(draft)).aux_layers)
         taps = draft_taps(aux_layers)
         self.program = StagePrefillProgram(
             stage,
@@ -775,7 +777,12 @@ class KimiPrefillStage:
             if layer // 4 in first_groups
         }
         self.draft = None
-        if draft is not None and self.last:
+        self.ring = None
+        if draft is not None and self.last and ring_draft:
+            from vllm_torchtpu.megakernel.kimi_k3.draft_ring import StageRing
+
+            self.ring = StageRing(mesh, core, CORES, AXIS, Path(draft), self.presharded)
+        elif draft is not None and self.last:
             from vllm_torchtpu.megakernel.kimi_k3.draft_mla_prefill import (
                 PrefillDraftLatents,
             )
@@ -846,6 +853,8 @@ class KimiPrefillStage:
             self.program.load_weights(self.presharded)
             if self.draft is not None:
                 self.draft.load_weights()
+            if self.ring is not None:
+                self.ring.load_weights()
             self._loaded = True
 
     def bind_kv_caches(
@@ -1075,6 +1084,30 @@ class KimiPrefillStage:
                     priority=count,
                 )
             )
+            if self.ring is not None:
+                c, ring = self.ring.config, self.ring
+                cache = torch.empty(
+                    (1, ring.heads, c.layers, c.window, 2 * c.head_dim),
+                    dtype=torch.bfloat16,
+                )
+                calls.append(
+                    CompileCall(
+                        ring._update_op(window, count),
+                        (
+                            blocks,
+                            *(prefix,) * len(ring.tapped),
+                            i32(window),
+                            i32(window),
+                            i32(count),
+                            i32(count),
+                            *ring.weights,
+                            *(cache,) * count,
+                            *(i32(2),) * count,
+                        ),
+                        {},
+                        priority=count,
+                    )
+                )
         return calls
 
     def _precompile(self) -> None:
@@ -1277,6 +1310,11 @@ class KimiPrefillStage:
                 positions,
                 self._kernels.sp_order(window, CORES),
             )
+        rings = None
+        if self.ring is not None:
+            rings = self._update_rings(
+                window, count, members, states, blocks, taps, prefix
+            )
         self._write(
             window,
             count,
@@ -1288,9 +1326,14 @@ class KimiPrefillStage:
             draft,
             keys,
         )
+        if rings is not None:
+            # Unused slots write an empty ring into the null block, as the states.
+            self._write_rings(rings, np.concatenate(finals))
         for s, ((piece, _), state) in enumerate(zip(members, states, strict=True)):
             state.start = piece.end
             state.state = (recurrent[:, :, s : s + 1], conv[:, :, s : s + 1])
+            if rings is not None:
+                state.ring = rings[s]
             if piece.end >= rows[piece.row].num_prompt_tokens:
                 self._requests.pop(state.req_id, None)
         if self.core == 0 and self.stage == 0:
@@ -1326,13 +1369,172 @@ class KimiPrefillStage:
                 )
             state = _StageRequest(row.req_id, piece.start)
             if piece.start and row.req_id not in self._null:
-                state.state = self._read_states(
-                    kda_blocks_at_length(
-                        row.block_tables, self._kda_groups, piece.start
-                    )
+                blocks = kda_blocks_at_length(
+                    row.block_tables, self._kda_groups, piece.start
                 )
+                state.state = self._read_states(blocks)
+                if self.ring is not None:
+                    state.ring = self._read_ring(blocks, piece.start)
             self._requests[row.req_id] = state
         return state
+
+    def _update_rings(self, window, count, members, states, blocks, taps, prefix):
+        """The window's rows into its sequences' DSpark rings (``StageRing``):
+        each slot's ring after the window (unused slots: empty rings)."""
+        assert self.ring is not None
+        positions = np.full(window, -1, np.int32)
+        sequences = np.full(window, -1, np.int32)
+        ends, rings = [], []
+        for s, ((piece, offset), state) in enumerate(zip(members, states, strict=True)):
+            positions[offset : offset + piece.length] = np.arange(
+                piece.start, piece.end
+            )
+            sequences[offset : offset + piece.length] = s
+            ends.append(piece.end)
+            if state.ring is None:
+                state.ring = self.ring.empty(piece.start)
+            rings.append(state.ring)
+        unused = count - len(members)
+        ends += [-1] * unused
+        rings += [self.ring.zero()] * unused
+        # The ring update takes rows in ownership order.
+        order = self._kernels.sp_order(window, CORES)
+        streams = {
+            layer: prefix if layer == FINAL_LAYER else taps[layer]
+            for layer in self.ring.tapped
+        }
+        after, _ = self.ring.update(
+            blocks,
+            streams,
+            positions[order],
+            sequences[order],
+            ends,
+            [-1] * count,
+            rings,
+        )
+        return after
+
+    def _write_rings(self, rings, kda_blocks: np.ndarray) -> None:
+        """Each sequence's ring, as its held TP32 ranks' halves, into the draft
+        rows of its last-stage KDA state blocks (``kda_blocks`` ``[n * kda]``,
+        as the final states)."""
+        assert self.ring is not None
+        count = len(rings)
+        key = ("write_rings", count)
+        if key not in self._ops:
+            from vllm_torchtpu.kernels import pool_adapters
+
+            ring, dspark = self.ring, self.ring.dspark
+            num_raw, kda_raw, split = len(self._raw), self._kda_raw, STAGE_SPLIT
+            if len(kda_raw) != dspark.RING_STATE_LAYERS or split != ring.held:
+                raise NotImplementedError(
+                    f"the last stage's {len(kda_raw)} KDA layers x {split} shards do "
+                    f"not hold the ring's {dspark.RING_STATE_LAYERS} x {ring.held}"
+                )
+
+            def body(*args):
+                pools = args[:num_raw]
+                blocks = args[num_raw]
+                caches = args[num_raw + 1 : num_raw + 1 + count]
+                metas = args[num_raw + 1 + count :]
+                raws = [p.reshape(-1, DECODE_PAGE_ROWS, *p.shape[2:]) for p in pools]
+                packed = ring.pack(
+                    jnp.stack([cache[0] for cache in caches]), jnp.stack(metas)
+                )  # [n, held, layers, rows, lanes]
+                shards = split * blocks.reshape(count, -1)[:, :, None] + jnp.arange(
+                    split
+                )
+                for k, index in enumerate(kda_raw):
+                    ids = shards[:, k].reshape(-1)
+                    shape = jax.eval_shape(
+                        lambda raw=raws[index], ids=ids: pool_adapters.gather_region(
+                            raw,
+                            ids,
+                            tok0=DRAFT_ROW0,
+                            ntok=DRAFT_ROWS,
+                            out_dtype=jnp.bfloat16,
+                        )
+                    ).shape
+                    raws[index] = pool_adapters.scatter_region(
+                        raws[index],
+                        packed[:, :, k].reshape(shape),
+                        ids,
+                        tok0=DRAFT_ROW0,
+                        ntok=DRAFT_ROWS,
+                    )
+                return tuple(
+                    raw.reshape(p.shape) for raw, p in zip(raws, pools, strict=True)
+                )
+
+            self._ops[key] = register_op(
+                f"pallas::k3_prefill_stage{self.stage}_write_rings{count}_r{num_raw}",
+                self.mesh,
+                body,
+                (P(AXIS),) * num_raw + (P(),) + (P(AXIS),) * count + (P(),) * count,
+                (P(AXIS),) * num_raw,
+                donate_argnums=tuple(range(num_raw)),
+                export_key=repr(
+                    ("stage_write_rings", self.stage, count, kda_raw, num_raw)
+                ),
+            )
+        new = self._ops[key](
+            *self._raw,
+            _device_i32(kda_blocks),
+            *(cache for cache, _ in rings),
+            *(meta for _, meta in rings),
+        )
+        self._adopt(new)
+
+    def _read_ring(self, blocks: np.ndarray, length: int):
+        """A resumed request's ring from the draft rows of its last-stage KDA
+        state blocks (``[kda]``) for ``length`` tokens: ``(cache, meta)``, an
+        empty ring covering ``length`` where they hold none for it."""
+        assert self.ring is not None
+        key = "read_ring"
+        if key not in self._ops:
+            from vllm_torchtpu.kernels import pool_adapters
+
+            ring, dspark, c = self.ring, self.ring.dspark, self.ring.config
+            num_raw, kda_raw, split = len(self._raw), self._kda_raw, STAGE_SPLIT
+            lanes = dspark.RING_ROW_LANES
+
+            def body(*args):
+                pools, ids, length = args[:num_raw], args[num_raw], args[num_raw + 1]
+                raws = [p.reshape(-1, DECODE_PAGE_ROWS, *p.shape[2:]) for p in pools]
+                packed = jnp.stack(
+                    [
+                        pool_adapters.gather_region(
+                            raws[index],
+                            split * ids[k] + jnp.arange(split, dtype=jnp.int32),
+                            tok0=DRAFT_ROW0,
+                            ntok=DRAFT_ROWS,
+                            out_dtype=jnp.bfloat16,
+                        ).reshape(split, DRAFT_ROWS, lanes)
+                        for k, index in enumerate(kda_raw)
+                    ],
+                    axis=1,
+                )  # [held, layers, rows, lanes]
+                share = dspark.RANKS // c.kv_heads
+                out = [
+                    dspark.unpack_ring(
+                        c, packed[share * h], packed[share * h + 1], 0, length[0]
+                    )
+                    for h in range(ring.heads)
+                ]
+                cache = jnp.stack([r for r, _ in out])[None]
+                return cache, out[0][1]
+
+            self._ops[key] = register_op(
+                f"pallas::k3_prefill_stage{self.stage}_read_ring_r{num_raw}",
+                self.mesh,
+                body,
+                (P(AXIS),) * num_raw + (P(), P()),
+                (P(AXIS), P()),
+                export_key=repr(
+                    ("stage_read_ring", self.stage, kda_raw, dataclasses.astuple(c))
+                ),
+            )
+        return self._ops[key](*self._raw, _device_i32(blocks), _device_i32([length]))
 
     def _read_states(self, blocks: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
         """The KDA states in state blocks ``blocks`` (``[kda]``, one per layer),

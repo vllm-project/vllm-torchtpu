@@ -2617,6 +2617,12 @@ def run_pool_reference(args, records: harness.Records) -> None:
             for k in range(69):
                 saved[f"{row.req_id}/kda{k}/recurrent"] = recurrent[0, k, 0]
                 saved[f"{row.req_id}/kda{k}/conv"] = conv[0, k, 0]
+            if prefiller.ring is not None:
+                ((cache, meta),) = writer.read_rings(
+                    prefiller.ring.config, torch.from_numpy(finals).to("tpu"), [length]
+                )
+                saved[f"{row.req_id}/ring"] = cache[0].float().cpu().numpy()
+                saved[f"{row.req_id}/ring_meta"] = meta.cpu().numpy()
         harness.log(
             f"pool reference {_tag(length, count, 0)}: first tokens "
             f"{first.cpu().numpy().reshape(-1)[:count].tolist()} (text "
@@ -2855,6 +2861,19 @@ def run_serve_check(args, records: harness.Records) -> None:
                         expected = reference[f"{req_id}/kda{index}/{name}"]
                         worst.append(
                             (_rel(got, expected), f"kda {layer} shard {g} {name}")
+                        )
+            if serving.ring is not None:
+                cache, meta = serving._read_ring(finals, length)
+                cache, meta = cache[0].float().cpu().numpy(), meta.cpu().numpy()
+                share = split // serving.ring.heads
+                for h in range(serving.ring.heads):
+                    reference = references[("kernel", split * core + share * h)]
+                    expected = reference[f"{req_id}/ring"]
+                    worst.append((_rel(cache[h], expected), f"ring head {h}"))
+                    if not np.array_equal(meta, reference[f"{req_id}/ring_meta"]):
+                        harness.fail(
+                            f"{req_id}: stage ring meta {meta.tolist()}, reference "
+                            f"{reference[f'{req_id}/ring_meta'].tolist()}"
                         )
         worst.sort(reverse=True)
         harness.log_host(

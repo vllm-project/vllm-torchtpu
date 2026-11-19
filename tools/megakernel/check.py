@@ -2808,10 +2808,7 @@ def run_block(args, records: harness.Records) -> None:
         decode_batch_sizes,
     )
     from vllm_torchtpu.megakernel.kimi_k3.draft import draft_class
-    from vllm_torchtpu.megakernel.kimi_k3.draft_mla import MlaDsparkDraft
 
-    if draft_class(args.dspark) is not MlaDsparkDraft:
-        harness.fail("block verification needs the MLA DSpark draft")
     dp = config.active().attention_dp
     most = 32 if dp > 1 else 16
     count, steps = args.prompt_tokens, args.steps
@@ -2825,7 +2822,7 @@ def run_block(args, records: harness.Records) -> None:
         **k3.decode_ops_options(),
     )
     pools = k3.Pools(most * pages + 1, pages, 1)
-    draft = MlaDsparkDraft(
+    draft = draft_class(args.dspark)(
         max_position=pages * k3.logical() + 16,
         checkpoint=args.dspark,
         presharded=args.presharded,

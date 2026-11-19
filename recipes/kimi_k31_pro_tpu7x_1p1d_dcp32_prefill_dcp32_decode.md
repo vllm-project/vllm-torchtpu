@@ -7,7 +7,7 @@ This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instan
 | c1 | 1 | 1 | 7 | 18 GiB | 18 GiB | 1.5 TiB (48 GiB per rank), and 1.5 TiB on the decode | none |
 | c8 | 8 | 8 | 7 at batch 1, 3 at batches 2-8 | 18 GiB | 18 GiB | 1.5 TiB (48 GiB per rank) | 512 GiB per host |
 | c16 | 16 | 8 | 7 at batch 1, 3 at batches 2-8 | 18 GiB | 18 GiB | 1.5 TiB (48 GiB per rank) | 512 GiB per host |
-| c32 | 32 | 16 | 7 at batch 1, 3 at batches 2-16 | 20 GiB | 38 GiB | 2 TiB (64 GiB per rank) | 512 GiB per host |
+| c32 | 32 | 16 | 7 at batch 1, 3 at batches 2-16 | 18 GiB | 38 GiB | 2 TiB (64 GiB per rank) | 512 GiB per host |
 
 The commands below are the c32 server; [Other servers](#other-servers) lists what the c1, c8 and c16 servers change.
 
@@ -38,7 +38,7 @@ export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --tpu_hbm
 
 ## Prefill
 
-With the [global registry](README.md#1p1d-global-registry) up, on each prefill host, with the shared and prefill environments. The prefill's host KV store uses 2 TiB over the 32 ranks (64 GiB per rank, 512 GiB per host) and joins the pool group of the decode-host store nodes. The prefill keeps 20 GiB of KV cache per rank in HBM. `--long-prefill-token-threshold 4096` schedules at most 4096 new tokens of a long prompt per step, and `--numa-bind --numa-bind-nodes 0 0 0 0 1 1 1 1` binds the 8 ranks of each prefill host to NUMA nodes 0 and 1, four ranks each:
+With the [global registry](README.md#1p1d-global-registry) up, on each prefill host, with the shared and prefill environments. The prefill's host KV store uses 2 TiB over the 32 ranks (64 GiB per rank, 512 GiB per host) and joins the pool group of the decode-host store nodes. The prefill keeps 18 GiB of KV cache per rank in HBM; at 20 GiB its warmup runs out of HBM. `--long-prefill-token-threshold 4096` schedules at most 4096 new tokens of a long prompt per step, and `--numa-bind --numa-bind-nodes 0 0 0 0 1 1 1 1` binds the 8 ranks of each prefill host to NUMA nodes 0 and 1, four ranks each:
 
 ```bash
 LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s"}' "$PRESHARDED_DIR" "$DSPARK_DIR")
@@ -49,7 +49,7 @@ KV_TRANSFER_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_modu
   --load-format megakernel --model-loader-extra-config "$LOADER_CFG" \
   --max-num-seqs 4 --max-num-batched-tokens 8192 --long-prefill-token-threshold 4096 \
   --numa-bind --numa-bind-nodes 0 0 0 0 1 1 1 1 \
-  --kv-cache-memory-bytes 21474836480 \
+  --kv-cache-memory-bytes 19327352832 \
   --kv-transfer-config "$KV_TRANSFER_CFG"
 ```
 
@@ -58,8 +58,8 @@ KV_TRANSFER_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_modu
 On each decode host, with the shared and decode environments. The decode has only the Raiden transfer connector and keeps 38 GiB of KV cache per rank in HBM, the most that runs:
 
 ```bash
-LOADER_CFG=$(printf '{"presharded":"%s","synthetic_acceptance_lengths":{"3":2.88,"7":3.69}}' "$PRESHARDED_DIR")
-SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,1,7],[2,16,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.69}' "$DSPARK_DIR")
+LOADER_CFG=$(printf '{"presharded":"%s","synthetic_acceptance_lengths":{"3":3.08,"7":4.16}}' "$PRESHARDED_DIR")
+SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,1,7],[2,16,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
 KV_TRANSFER_CFG='{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_consumer"}'
 "$VENV/bin/vllm" serve "$MODEL_DIR" --port 19540 "${COMMON_ARGS[@]}" \
   --tensor-parallel-size 32 --block-size 512 --cp-kv-cache-interleave-size 512 \
@@ -104,10 +104,10 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
 | c1 | to refresh | 290 | 1.34 | 412.0 | 13.95 | 23,496 | 734.2 |
-| c8 | to refresh | 1,351 | 0.99 | 197.5 | 10.56 | 58,746 | 1,835.8 |
-| c16 | to refresh | 2,513 | 1.70 | 152.2 | 13.02 | 106,477 | 3,327.4 |
-| c32 | current | 4,011 | 4.95 | 90.6 | 25.68 | 181,062 | 5,658.2 |
+| c8 | current | 1,385 | 0.90 | 253.1 | 9.21 | 60,336 | 1,885.5 |
+| c16 | current | 2,572 | 1.47 | 178.7 | 10.09 | 110,346 | 3,448.3 |
+| c32 | to refresh | 4,011 | 4.95 | 90.6 | 25.68 | 181,062 | 5,658.2 |
 
-The c32 run served main at 8e660e96d with this change; #46 has since sped up the DCP32 prefill. It had no failed requests. Its P50 TTFT was 0.73 s and its P50 and P90 TPOT were 9.53 ms and 11.04 ms. Of all prompt tokens the prefill queried, 94.5% were served from the HBM prefix cache, 2.5% were loaded from the host KV store and 3.0% were computed again.
+The c8 and c16 runs served main at 327204a3 with this change. Neither had failed requests, failed host-store loads or degenerate completions. P50 TTFT was 0.45 s (c8) and 0.46 s (c16), and P50 and P90 TPOT were 2.89 and 3.95 ms (c8) and 3.89 and 5.60 ms (c16). Of all prompt tokens the prefill queried during the benchmark, 96.0% (c8) and 94.7% (c16) were served from the HBM prefix cache, 0.3% and 0.9% were loaded from the host KV store, and 3.7% and 4.4% were computed again.
 
-The c1, c8 and c16 rows are from earlier runs of these servers at the earlier synthetic acceptance lengths (3.78 with 7 drafts, 2.87 with 3 drafts) and earlier decode kernels.
+The c32 row is from a run of main at 8e660e96d with the preview DSpark head and 20 GiB of prefill KV cache; #46 has since sped up the DCP32 prefill. The c1 row is from an earlier run at the earlier synthetic acceptance lengths (3.78 with 7 drafts, 2.87 with 3 drafts) and earlier decode kernels.

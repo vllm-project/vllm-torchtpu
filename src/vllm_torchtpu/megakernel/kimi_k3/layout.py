@@ -56,7 +56,7 @@ LAYOUT = KVLayout(
     state_regions=(
         StateRegion("recurrent", 0, 77, "float32"),
         StateRegion("conv", 77, 4, "bfloat16"),
-        StateRegion("draft", 81, 15, "bfloat16"),
+        StateRegion("draft", 81, 35, "bfloat16"),
     ),
 )
 

@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DSpark draft model for Kimi K3 (``RedHatAI/Kimi-K3-speculator.dspark``).
+"""DSpark draft model for Kimi K3 (``RedHatAI/Kimi-K3-speculator.dspark``) and
+Kimi-K3.1 (``Inferact/Kimi-K3.1-Pro-DSpark``).
 
 The draft is a DFlash backbone: a small Qwen3-style transformer whose keys
 and values come from two sources, projected target hidden states (the
@@ -19,7 +20,9 @@ context, one row per token already run through the target) and the query
 block itself (an anchor token followed by mask tokens). Every block slot
 predicts the token one position after itself. DSpark adds a low-rank Markov
 bias, ``markov_w2 @ markov_w1[previous token]``, applied while sampling the
-block left to right.
+block left to right. A checkpoint without ``embed_tokens`` and ``lm_head``
+shares the target's (``DraftConfig.shared_head``): the decoder hands its own
+in (``DsparkDraft.attach_target``).
 
 This module holds:
 
@@ -75,6 +78,8 @@ class DraftConfig:
     rope_theta: float = 10000.0
     eps: float = 1e-5
     markov_rank: int = 256
+    # The checkpoint has no embedding or LM head: the target's serve.
+    shared_head: bool = False
 
     @property
     def q_width(self) -> int:
@@ -106,20 +111,33 @@ class DraftConfig:
             rope_theta=float(layer["rope_parameters"]["rope_theta"]),
             eps=layer["rms_norm_eps"],
             markov_rank=raw["markov_rank"],
+            shared_head="lm_head.weight" not in checkpoint_tensor_names(directory),
         )
+
+
+def checkpoint_tensor_names(directory: Path) -> set[str]:
+    """The tensor names in the checkpoint's ``model.safetensors`` header."""
+    import struct
+
+    with open(Path(directory) / "model.safetensors", "rb") as handle:
+        (size,) = struct.unpack("<Q", handle.read(8))
+        header = json.loads(handle.read(size))
+    header.pop("__metadata__", None)
+    return set(header)
 
 
 # Checkpoint tensor names (PyTorch ``[out, in]`` layouts) and their shapes.
 def weight_shapes(c: DraftConfig) -> dict[str, tuple[int, ...]]:
     shapes = {
-        "embed_tokens.weight": (c.vocab, c.hidden),
-        "lm_head.weight": (c.vocab, c.hidden),
         "fc.weight": (c.hidden, c.context_width),
         "hidden_norm.weight": (c.hidden,),
         "norm.weight": (c.hidden,),
         "markov_head.markov_w1.weight": (c.vocab, c.markov_rank),
         "markov_head.markov_w2.weight": (c.vocab, c.markov_rank),
     }
+    if not c.shared_head:
+        shapes["embed_tokens.weight"] = (c.vocab, c.hidden)
+        shapes["lm_head.weight"] = (c.vocab, c.hidden)
     for layer in range(c.layers):
         prefix = f"layers.{layer}."
         shapes.update(
@@ -277,6 +295,7 @@ FC_IN = 35840 // 4  # aux features contracted per host (8960)
 CHUNK = 7168 // 8  # 896-column chunk of the hidden vector per host lane
 ROW_PACKED = 7168 // 256  # 28 FP32 rows hold one BF16 [1, 7168] row
 NEG = -3.0e38
+NOISE_LANES = 1024  # vocabulary lanes per Gumbel-max chunk (sampled drafts)
 
 # Output vector layout (int32 [1, 128]): drafts, this step's verify targets,
 # accepted count, bonus token (the next anchor), top-2 margins as FP32 bits.
@@ -290,7 +309,7 @@ VMEM_NAMES = (
     "ln1", "ln2", "qnorm", "kvnorm", "hidden_norm", "final_norm", "mask_embed",
     "rot_q", "rot_kv", "head_ones", "kv_ones", "head_select", "head_place",
 )
-HBM_NAMES = ("q", "kv", "o", "gate", "up", "down", "fc", "lm_head", "w2t", "w1", "embed", "rope_q", "rope_kv")
+HBM_NAMES = ("q", "kv", "o", "gate", "up", "down", "fc", "lm_head", "w2t", "w1", "embed", "rope")
 WEIGHT_NAMES = VMEM_NAMES + HBM_NAMES
 
 
@@ -308,19 +327,37 @@ def _rotation(head_dim: int) -> np.ndarray:
     return rotation
 
 
-def rope_tables(c: DraftConfig, max_position: int):
-    """``[P, 384]`` (cos x3 | sin x3) for the 3 local q heads and ``[P, 256]``
-    (cos | ones | sin | zeros) for the packed K/V row, FP32."""
+def rope_table(c: DraftConfig, max_position: int):
+    """``[P, 2 head_dim]`` FP32: each position's cos | sin over the head
+    dimension (rotate-half layout). The kernel spreads a row over the 3 local
+    q heads and the packed K | V row (:func:`_rope_rows`)."""
     positions = np.arange(max_position, dtype=np.float32)
     inv_freq = 1.0 / c.rope_theta ** (np.arange(0, c.head_dim, 2, dtype=np.float32) / c.head_dim)
     freqs = positions[:, None] * inv_freq[None, :]
     emb = np.concatenate((freqs, freqs), axis=-1)
-    cos, sin = np.cos(emb), np.sin(emb)
-    heads = 3
-    rope_q = np.concatenate([cos] * heads + [sin] * heads, axis=1).astype(np.float32)
-    ones, zeros = np.ones_like(cos), np.zeros_like(sin)
-    rope_kv = np.concatenate((cos, ones, sin, zeros), axis=1).astype(np.float32)
-    return rope_q, rope_kv
+    return np.concatenate((np.cos(emb), np.sin(emb)), axis=1).astype(np.float32)
+
+
+def _rope_rows(table_rows, head_dim: int, heads: int):
+    """(in-kernel) BF16 ``[T, 2 head_dim]`` cos | sin rows -> FP32 ``(cos_q,
+    sin_q)`` ``[T, heads head_dim]`` (each head's) and ``(cos_kv, sin_kv)``
+    ``[T, 2 head_dim]`` (cos | ones and sin | zeros: no rotation on the V
+    lanes), by 0/1 selector products (one nonzero term each: exact)."""
+    width = 2 * head_dim
+
+    def selector(columns, source):
+        rows = jax.lax.broadcasted_iota(jnp.int32, (width, columns), 0)
+        cols = jax.lax.broadcasted_iota(jnp.int32, (width, columns), 1)
+        return jnp.where(source(rows, cols), 1.0, 0.0).astype(jnp.bfloat16)
+
+    cos_q = _dot(table_rows, selector(heads * head_dim, lambda r, k: r == k % head_dim))
+    sin_q = _dot(table_rows, selector(heads * head_dim, lambda r, k: r == head_dim + k % head_dim))
+    k_lane = lambda r, k: k < head_dim  # noqa: E731
+    cos_kv = _dot(table_rows, selector(width, lambda r, k: k_lane(r, k) & (r == k)))
+    sin_kv = _dot(table_rows, selector(width, lambda r, k: k_lane(r, k) & (r == head_dim + k)))
+    lane = jax.lax.broadcasted_iota(jnp.int32, cos_kv.shape, 1)
+    cos_kv = jnp.where(lane < head_dim, cos_kv, 1.0)
+    return cos_q, sin_q, cos_kv, sin_kv
 
 
 def kernel_weight_shards(c: DraftConfig, weights: dict[str, Any], *, max_position: int = 8192,
@@ -390,7 +427,8 @@ def kernel_weight_shards(c: DraftConfig, weights: dict[str, Any], *, max_positio
     ])).astype(bf16)
     shards["hidden_norm"] = replicated(w["hidden_norm.weight"][None]).astype(bf16)
     shards["final_norm"] = replicated(w["norm.weight"][None]).astype(bf16)
-    shards["mask_embed"] = replicated(w["embed_tokens.weight"][c.mask_token][None]).astype(bf16)
+    if not c.shared_head:
+        shards["mask_embed"] = replicated(w["embed_tokens.weight"][c.mask_token][None]).astype(bf16)
 
     # fc: rank (host h, lane j) contracts host h's quarter of the concatenated
     # aux features for output columns [896 j, 896 (j + 1)).
@@ -400,12 +438,15 @@ def kernel_weight_shards(c: DraftConfig, weights: dict[str, Any], *, max_positio
     ]).astype(bf16)
 
     assert vocab == LM_CHUNKS * LM_CHUNK
-    lm = w["lm_head.weight"].reshape(ranks, LM_CHUNKS, LM_CHUNK, c.hidden)  # [ranks, 10, 512, 7168]
-    shards["lm_head"] = np.ascontiguousarray(np.transpose(lm, (0, 1, 3, 2))).astype(bf16)  # [ranks, 10, 7168, 512]
+    # The LM head and embedding in the decoder's layout (rank r holds vocabulary
+    # rows [5120 r, 5120 (r + 1))), so a shared-head draft reads the target's.
+    if not c.shared_head:
+        lm = w["lm_head.weight"].reshape(ranks, vocab, c.hidden)
+        shards["lm_head"] = np.ascontiguousarray(np.transpose(lm, (0, 2, 1))).astype(bf16)  # [ranks, 7168, 5120]
+        shards["embed"] = w["embed_tokens.weight"].reshape(ranks, vocab, c.hidden).astype(bf16)
     w2 = w["markov_head.markov_w2.weight"].reshape(ranks, vocab, c.markov_rank)
-    shards["w2t"] = np.ascontiguousarray(np.transpose(w2, (0, 2, 1))).astype(bf16)  # [ranks, 256, 5120]
+    shards["w2t"] = np.ascontiguousarray(np.transpose(w2, (0, 2, 1))).astype(bf16)  # [ranks, rank, 5120]
     shards["w1"] = replicated(w["markov_head.markov_w1.weight"]).astype(bf16)
-    shards["embed"] = w["embed_tokens.weight"].reshape(ranks, vocab, c.hidden).astype(bf16)
 
     rotation = _rotation(c.head_dim)
     shards["rot_q"] = replicated(np.kron(np.eye(3, dtype=np.float32), rotation)).astype(bf16)
@@ -424,13 +465,11 @@ def kernel_weight_shards(c: DraftConfig, weights: dict[str, Any], *, max_positio
             place[head, c.head_dim + i, head * c.head_dim + i] = 1.0
     shards["head_select"] = replicated(select).astype(bf16)
     shards["head_place"] = replicated(place).astype(bf16)
-    rope_q, rope_kv = rope_tables(c, max_position + 32)
-    shards["rope_q"] = replicated(rope_q)
-    shards["rope_kv"] = replicated(rope_kv)
+    shards["rope"] = replicated(rope_table(c, max_position + 32))
     return shards
 
 
-KERNEL_SHARD_FORMAT = 1
+KERNEL_SHARD_FORMAT = 2
 
 
 def save_kernel_shards(shards: dict[str, np.ndarray], directory, *, ranks: int = RANKS) -> None:
@@ -520,24 +559,27 @@ SMALL_NAMES = ("aux", "positions", "previous") + VMEM_NAMES  # HBM operands copi
 def _fused_rows(requests: int, block: int) -> int:
     """Physical rows per request, bounded to 64 rows per fused draft.
 
-    Eight rows per request up to 8 requests; four above (block <= 4), so the
-    unused padded ABI rows do not consume projection and collective scratch.
+    Four rows for a block of at most four (one request alone keeps the
+    single-request ABI's eight), else eight, so a short block's padded ABI
+    rows do not cost projection, attention and collective work.
     """
     if not 2 <= block <= ROWS:
         raise ValueError("block must be between 2 and 8")
     if not 1 <= requests <= 16 or (requests > 8 and block > 4):
         raise ValueError("fused draft supports up to 8 requests at block 8, or 16 at block 4")
-    return ROWS if requests <= 8 else 4
+    return 4 if block <= 4 and requests > 1 else ROWS
 
 
-def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1):
+def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sampled: bool = False):
     """One call covers ``requests`` sequences: their block rows fold into the row
     axis of every projection, so the weights cross HBM to VMEM once per call,
     while each request keeps its own ring, positions, anchor and sampling chain.
     The rings stay in HBM (the per-request rings do not fit in VMEM): (layer,
     request) slices stream through two buffers, each updated, attended and
     written back. From eight requests the FC stages one request's aux features.
-    The cross-host partial sums travel as BF16 pairs."""
+    The cross-host partial sums travel as BF16 pairs. ``sampled``: Gumbel-max
+    drafts from a second scalar operand (temperature bits, then seeds), and the
+    drafts' scores as a fourth output."""
     layers = c.layers
     window = c.window
     R = requests
@@ -551,21 +593,28 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1):
     scale = c.head_dim ** -0.5
 
     # DMA semaphore indices (the array has 10 + 6 * R + 4 entries).
-    # 10 + j: embed blocks; 10 + R + j: rope_q; 10 + 2R/3R + j: rope_kv slots;
+    # 10 + j: embed blocks; 10 + R + j / 10 + 2R + j: RoPE rows at the anchor / new rows;
     # 10 + 4R/5R + j: w1 blocks; 10 + 6R .. +3: the ring slice stream (in/out
     # per buffer parity).
     SEM_FC, SEM_W2T, SEM_OWN = 1, 8, 9
     SEM_RING = 10 + 6 * R
 
-    def body(scalars, aux_hbm, positions_hbm, logits_hbm, previous_hbm, *refs):
+    def body(scalars, *refs):
+        noise = None
+        if sampled:
+            noise, refs = refs[0], refs[1:]
+        aux_hbm, positions_hbm, logits_hbm, previous_hbm = refs[:4]
+        refs = refs[4:]
         weights = dict(zip(WEIGHT_NAMES, refs[: len(WEIGHT_NAMES)], strict=True))
         cache_in = refs[len(WEIGHT_NAMES)]
+        outputs = 4 if sampled else 3
         tokens_out, positions_out, cache_out = refs[len(WEIGHT_NAMES) + 1: len(WEIGHT_NAMES) + 4]
-        scratch = refs[len(WEIGHT_NAMES) + 4:]
+        scores_out = refs[len(WEIGHT_NAMES) + 4] if sampled else None
+        scratch = refs[len(WEIGHT_NAMES) + 1 + outputs:]
         small = dict(zip(SMALL_NAMES, scratch[: len(SMALL_NAMES)], strict=True))
         (
             a_buf, q_buf, kv_buf, o_buf, gate_buf, up_buf, down_buf, w2t_buf, w1_blk, embed_blk, bcast_buf,
-            rope_q_blk, rope_kv_blk, ring_vmem, logits_vmem, fc_part, tokens_v, stage, local_recv,
+            rope_blk, ring_vmem, logits_vmem, fc_part, tokens_v, stage, local_recv,
             host_packed, gather_recv, tiny_recv, argmax_recv, newkv_buf, dma_sems, small_sems, sends, recvs,
         ) = scratch[len(SMALL_NAMES):]
 
@@ -716,7 +765,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1):
         # The verify logits land in the LM head's logits buffer (dead by then).
         logits_copy = copy(logits_hbm, logits_vmem, 0)
         logits_copy.start()
-        # This rank's [FC_IN, 896] fc columns, into 896 of a_buf's 1024 lanes.
+        # This rank's [FC_IN, 896] fc columns.
         fc_copy = copy(weights["fc"], a_buf.at[:, pl.ds(0, CHUNK)], SEM_FC)
         fc_copy.start()
         ring_start_in(0)
@@ -798,12 +847,11 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1):
         start_w1(anchor_token, 0)
         rope_copies = []
         for j in range(R):
-            rope_q_start = pl.multiple_of((anchor_position[j] // 8) * 8, 8)
-            rope_kv_start = pl.multiple_of((new_position[j] // 8) * 8, 8)
+            anchor_start = pl.multiple_of((anchor_position[j] // 8) * 8, 8)
+            new_start = pl.multiple_of((new_position[j] // 8) * 8, 8)
             rope_copies += (
-                copy(weights["rope_q"].at[pl.ds(rope_q_start, 16)], rope_q_blk.at[j], 10 + R + j),
-                copy(weights["rope_kv"].at[pl.ds(rope_q_start, 16)], rope_kv_blk.at[0, j], 10 + 2 * R + j),
-                copy(weights["rope_kv"].at[pl.ds(rope_kv_start, 16)], rope_kv_blk.at[1, j], 10 + 3 * R + j),
+                copy(weights["rope"].at[pl.ds(anchor_start, 16)], rope_blk.at[0, j], 10 + R + j),
+                copy(weights["rope"].at[pl.ds(new_start, 16)], rope_blk.at[1, j], 10 + 2 * R + j),
             )
         for item in rope_copies:
             item.start()
@@ -919,15 +967,10 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1):
 
         for item in rope_copies:
             item.wait()
-        rope_q_rows = jnp.stack([_select_rows(rope_q_blk[j], anchor_position[j] % 8, rows) for j in range(R)])  # [R, 8, 384]
-        cos_q = _f32(_bf16(rope_q_rows[:, :, :q_width])).reshape(T, q_width)
-        sin_q = _f32(_bf16(rope_q_rows[:, :, q_width:])).reshape(T, q_width)
-        rope_kv_rows = jnp.stack([_select_rows(rope_kv_blk[0, j], anchor_position[j] % 8, rows) for j in range(R)])  # [R, 8, 256]
-        cos_kv = _f32(_bf16(rope_kv_rows[:, :, :kv_width])).reshape(T, kv_width)
-        sin_kv = _f32(_bf16(rope_kv_rows[:, :, kv_width:])).reshape(T, kv_width)
-        rope_new_rows = jnp.stack([_select_rows(rope_kv_blk[1, j], new_position[j] % 8, rows) for j in range(R)])
-        cos_new = _f32(_bf16(rope_new_rows[:, :, :kv_width])).reshape(T, kv_width)
-        sin_new = _f32(_bf16(rope_new_rows[:, :, kv_width:])).reshape(T, kv_width)
+        anchor_rope = jnp.stack([_select_rows(rope_blk[0, j], anchor_position[j] % 8, rows) for j in range(R)])
+        cos_q, sin_q, cos_kv, sin_kv = _rope_rows(_bf16(anchor_rope.reshape(T, 2 * c.head_dim)), c.head_dim, 3)
+        new_rope = jnp.stack([_select_rows(rope_blk[1, j], new_position[j] % 8, rows) for j in range(R)])
+        _, _, cos_new, sin_new = _rope_rows(_bf16(new_rope.reshape(T, 2 * c.head_dim)), c.head_dim, 3)
 
         # ---------------- block input rows ----------------
         receive_anchor_rows()
@@ -1078,7 +1121,9 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1):
         chunk_sems = (0, 5, 6)
 
         def chunk_copy(chunk):
-            return copy(weights["lm_head"].at[chunk], chunk_buffers[chunk % 3], chunk_sems[chunk % 3])
+            return copy(
+                weights["lm_head"].at[:, pl.ds(chunk * LM_CHUNK, LM_CHUNK)], chunk_buffers[chunk % 3], chunk_sems[chunk % 3]
+            )
 
         chunk_copies = [chunk_copy(chunk) for chunk in range(3)]
         for item in chunk_copies:
@@ -1107,8 +1152,32 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1):
             scores = jnp.concatenate(
                 [logits_vmem[j, slot: slot + 1, :] for j in range(R)], axis=0
             ) + bias  # [R, 5120]
-            best_value = jnp.max(scores, axis=1, keepdims=True)  # [R, 1]
-            best_id = jnp.min(jnp.where(scores == best_value, vocab_lane, vocab), axis=1, keepdims=True)
+            if sampled:
+                assert noise is not None
+                temperature = jax.lax.bitcast_convert_type(jnp.stack([noise[j] for j in range(R)]), jnp.float32)[:, None]
+                seeds = jnp.stack([noise[R + j] for j in range(R)])  # [R]
+                for j in range(R):
+                    logits_vmem[j, slot: slot + 1, :] = scores[j:j + 1]
+                key = noise_key(seeds, anchor_position + slot + DRAFT_NOISE_OFFSET)[:, None]
+                divisor = jnp.where(temperature > 0, temperature, 1.0)
+
+                # A rolled loop: unrolled, the lane hashes stay live across slots and spill.
+                def noised_max(chunk, best, *, slot=slot, key=key, divisor=divisor, temperature=temperature):
+                    lo = pl.multiple_of(chunk * NOISE_LANES, NOISE_LANES)
+                    lanes = jax.lax.broadcasted_iota(jnp.int32, (1, NOISE_LANES), 1) + lo
+                    part = jnp.concatenate(
+                        [logits_vmem[j, pl.ds(slot, 1), pl.ds(lo, NOISE_LANES)] for j in range(R)], axis=0)
+                    part = jnp.where(temperature > 0, part / divisor + gumbel(key, lanes + rank * vocab), part)
+                    value = jnp.max(part, axis=1, keepdims=True)
+                    index = jnp.min(jnp.where(part == value, lanes, vocab), axis=1, keepdims=True)
+                    return jnp.maximum(value, best[0]), jnp.where(value > best[0], index, best[1])
+
+                best_value, best_id = jax.lax.fori_loop(
+                    0, vocab // NOISE_LANES, noised_max,
+                    (jnp.full((R, 1), -jnp.inf, jnp.float32), jnp.zeros((R, 1), jnp.int32)))
+            else:
+                best_value = jnp.max(scores, axis=1, keepdims=True)  # [R, 1]
+                best_id = jnp.min(jnp.where(scores == best_value, vocab_lane, vocab), axis=1, keepdims=True)
             local_max_bits = jax.lax.bitcast_convert_type(best_value, jnp.int32)  # [R, 1]
             global_id = best_id + rank * vocab
             row = jnp.where(token_lane == 0, local_max_bits, jnp.where(token_lane == 1, global_id, 0))  # [R, 128]
@@ -1130,11 +1199,16 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1):
         ring_drain()
         tokens_copy.wait()
         positions_copy.wait()
+        if sampled:
+            scores_copy = tpu.make_async_copy(logits_vmem, scores_out, small_sems.at[0])
+            scores_copy.start()
+            scores_copy.wait()
 
     return body
 
 
-def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = None, requests: int = 1):
+def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = None, requests: int = 1,
+                     sampled: bool = False):
     """``(weights, cache, positions, aux, logits, previous, positions0, forced_counts[, forced_anchors])`` ->
     ``(vectors [R, 128] int32, cache, positions)``.
 
@@ -1151,6 +1225,11 @@ def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = No
     unless ``forced_counts >= 0`` (prefill, or sampling outside the kernel); the
     bonus token (the next anchor) is the target at ``count`` unless
     ``forced_anchors >= 0`` (sampled outside the kernel). Output lanes: ``OUT_*``.
+
+    ``sampled``: a trailing ``noise`` ``[2R]`` operand (FP32 temperature bits,
+    then seeds) gives Gumbel-max drafts, and the call also returns their scores
+    ``[R, rows, vocab / 32]`` (draft logits plus the Markov bias; rows past the
+    block hold the verify's logits).
     """
     from jax.sharding import PartitionSpec as P
 
@@ -1161,9 +1240,9 @@ def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = No
     window, hidden = c.window, c.hidden
     R, T = requests, requests * rows
     packed = T * CHUNK // 256  # FP32 rows holding one BF16 [T, 896] chunk
-    body = _make_body(c, block, eps, requests)
+    body = _make_body(c, block, eps, requests, sampled)
 
-    def local(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor):
+    def local(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor, noise=None):
         weights = {name: weights[name][0] for name in WEIGHT_NAMES}
         if R == 1:
             # The single-request operands carry no request axis.
@@ -1186,22 +1265,25 @@ def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = No
                 (aux.shape[0], rows, aux.shape[-1]), aux.dtype
             )
         in_specs = [pl.BlockSpec(memory_space=tpu.HBM) for _ in range(4 + len(WEIGHT_NAMES) + 1)]
-        out_specs = [pl.BlockSpec(memory_space=tpu.HBM) for _ in range(3)]
+        out_specs = [pl.BlockSpec(memory_space=tpu.HBM) for _ in range(4 if sampled else 3)]
+        scalar_operands = (scalars,)
+        if sampled:
+            assert noise is not None
+            scalar_operands += (noise.astype(jnp.int32),)
         scratch = (
             *(tpu.VMEM(small_shapes[name].shape, small_shapes[name].dtype) for name in SMALL_NAMES),
-            tpu.VMEM((FC_IN, 1024), jnp.bfloat16),  # a_buf: fc columns in 896 of 1024 lanes, then projection/LM scratch
+            tpu.VMEM((FC_IN, CHUNK), jnp.bfloat16),  # a_buf: fc columns, then projection/LM scratch
             tpu.VMEM((hidden, 3 * c.head_dim), jnp.bfloat16),  # q_buf
             tpu.VMEM((hidden, 2 * c.head_dim), jnp.bfloat16),  # kv_buf
             tpu.VMEM((3 * c.head_dim, CHUNK if R > 4 else hidden), jnp.bfloat16),  # o_buf
             tpu.VMEM((hidden, LM_CHUNK), jnp.bfloat16),  # gate_buf: MLP lanes 0..447, or an LM chunk
             tpu.VMEM((hidden, LM_CHUNK), jnp.bfloat16),  # up_buf
             tpu.VMEM((MLP_PADDED, CHUNK if R > 4 else hidden), jnp.bfloat16),  # down_buf
-            tpu.VMEM((c.markov_rank, c.vocab // RANKS), jnp.bfloat16),  # w2t_buf [256, 5120]
+            tpu.VMEM((c.markov_rank, c.vocab // RANKS), jnp.bfloat16),  # w2t_buf [markov rank, 5120]
             tpu.VMEM((2, R, 16, c.markov_rank), jnp.bfloat16),  # w1_blk
             tpu.VMEM((16, hidden), jnp.bfloat16),  # embed_blk
             tpu.VMEM((R, ROW_PACKED, 128), jnp.float32),  # bcast_buf
-            tpu.VMEM((R, 16, 6 * c.head_dim), jnp.float32),  # rope_q_blk
-            tpu.VMEM((2, R, 16, 4 * c.head_dim), jnp.float32),  # rope_kv_blk
+            tpu.VMEM((2, R, 16, 2 * c.head_dim), jnp.float32),  # rope_blk: rows at the anchor / new rows
             tpu.VMEM((2, window, 2 * c.head_dim), jnp.bfloat16),  # ring_vmem: the ring slice stream, double-buffered
             tpu.VMEM((R, rows, c.vocab // RANKS), jnp.float32),  # logits_vmem: the verify logits, then the draft's
             tpu.VMEM((T, CHUNK), jnp.float32),  # fc_part
@@ -1218,40 +1300,47 @@ def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = No
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
         )
-        cache_index = 1 + 4 + len(WEIGHT_NAMES)  # scalars, aux, positions, logits, previous, weights
-        tokens, positions_out, cache_out = pl.pallas_call(
+        # scalar operands, aux, positions, logits, previous, weights
+        cache_index = len(scalar_operands) + 4 + len(WEIGHT_NAMES)
+        tokens, positions_out, cache_out, *scores = pl.pallas_call(
             body,
             name="dspark_fused_draft",
             out_shape=(
                 jax.ShapeDtypeStruct((R, 128), jnp.int32),
                 jax.ShapeDtypeStruct((R, window), jnp.int32),
                 jax.ShapeDtypeStruct(cache.shape, cache.dtype),
+                *((jax.ShapeDtypeStruct((R, rows, c.vocab // RANKS), jnp.float32),) if sampled else ()),
             ),
             grid_spec=tpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=1, in_specs=in_specs, out_specs=out_specs, scratch_shapes=scratch,
+                num_scalar_prefetch=len(scalar_operands), in_specs=in_specs, out_specs=out_specs,
+                scratch_shapes=scratch,
             ),
             input_output_aliases={cache_index: 2},
             compiler_params=tpu.CompilerParams(collective_id=25, vmem_limit_bytes=64 * 1024**2),
-        )(scalars, aux, positions, logits, previous, *[weights[name] for name in WEIGHT_NAMES], cache)
+        )(*scalar_operands, aux, positions, logits, previous, *[weights[name] for name in WEIGHT_NAMES], cache)
         if R == 1:
-            return tokens, cache_out[0][None], positions_out
-        return tokens, cache_out[None], positions_out[None]
+            return (tokens, cache_out[0][None], positions_out, *scores)
+        return (tokens, cache_out[None], positions_out[None], *scores)
 
     program = jax.jit(
         jax.shard_map(
             local,
             mesh=mesh,
-            in_specs=(P("tp"), P("tp"), P(), P(), P("tp"), P(), P(), P(), P()),
-            out_specs=(P(), P("tp"), P()),
+            in_specs=(P("tp"), P("tp"), P(), P(), P("tp"), P(), P(), P(), P()) + ((P(),) if sampled else ()),
+            out_specs=(P(), P("tp"), P()) + ((P("tp"),) if sampled else ()),
             check_vma=False,
         ),
         donate_argnums=(1,),
     )
 
-    def fused_draft(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor=None):
+    def fused_draft(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor=None,
+                    noise=None):
         if forced_anchor is None:
             forced_anchor = jnp.full_like(position, -1)
-        return program(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor)
+        if sampled != (noise is not None):
+            raise ValueError("a sampled fused draft takes noise, a greedy one none")
+        extra = (noise,) if sampled else ()
+        return program(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor, *extra)
 
     return fused_draft
 
@@ -1263,12 +1352,16 @@ def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = No
 # head (replicated weights, :func:`ring_weights_from_shards`); one all-to-all
 # hands rank r the rows of KV head ``r // (32 / kv_heads)``, stored at ring slot
 # ``position % window`` in the fused kernel's packed K | V layout. A ring travels
-# with the KDA state in ``RING_BLOCK_ROWS`` spare rows of each of a request's 69
-# state blocks, behind a header (``RING_MAGIC``, length L, first position F); it
-# holds position p at slot p % window for max(L - window, F) <= p < L.
+# with the KDA state in ``RING_BLOCK_ROWS`` spare rows of the state blocks of a
+# request's last ``RING_STATE_LAYERS`` KDA layers (the ones the last pipeline
+# stage of a prefill holds). The two ranks of a KV head hold the same ring, so
+# each stores one half of its rows (rank parity), then a header (``RING_MAGIC``,
+# length L, first position F); a reader joins its half with its partner's. The
+# ring holds position p at slot p % window for max(L - window, F) <= p < L.
 
-RING_MAGIC = 0x44535231  # "DSR1"
-RING_BLOCK_ROWS = 15  # spare state-block rows per block: 69 * 15 rows hold a ring and its header
+RING_MAGIC = 0x44535232  # "DSR2"
+RING_STATE_LAYERS = 15  # the last 15 KDA layers (target layers 72 .. 90)
+RING_BLOCK_ROWS = 35  # spare state-block rows per block: 15 * 35 rows hold half a ring and its header
 RING_ROW_LANES = 1280  # bf16 per 2560-byte pool row
 
 
@@ -1288,47 +1381,73 @@ def _header_ints(parts):
 
 
 def ring_rows(c: DraftConfig) -> int:
-    """Pool rows a ring's K | V values take (``[layers, window, 2 head_dim]`` bf16)."""
-    return -(-c.layers * c.window * 2 * c.head_dim // RING_ROW_LANES)
+    """Pool rows a ring's K | V values take (``[layers, window, 2 head_dim]``
+    bf16), rounded up to an even count (two halves)."""
+    rows = -(-c.layers * c.window * 2 * c.head_dim // RING_ROW_LANES)
+    return rows + rows % 2
 
 
-def pack_ring(ring, meta, blocks: int):
+def pack_ring(ring, meta, parity):
     """``ring`` ``[n, layers, window, 2 head_dim]`` bf16 and ``meta`` ``[n, 2]``
-    int32 (length, first position) -> ``[n, blocks, RING_BLOCK_ROWS,
-    RING_ROW_LANES]`` bf16: the ring's rows, then a header row, zero padded."""
+    int32 (length, first position) -> ``[n, RING_STATE_LAYERS,
+    RING_BLOCK_ROWS, RING_ROW_LANES]`` bf16: half ``parity`` (0 or 1, may be
+    traced: the rank's parity) of the ring's rows, then a header row, zero
+    padded."""
     n, size = ring.shape[0], int(np.prod(ring.shape[1:]))
-    flat = jnp.pad(ring.reshape(n, size), ((0, 0), (0, -size % RING_ROW_LANES)))
-    rows = flat.reshape(n, -1, RING_ROW_LANES)
+    count = -(-size // RING_ROW_LANES)
+    half = (count + count % 2) // 2  # ring_rows(c) // 2
+    flat = jnp.pad(ring.reshape(n, size), ((0, 0), (0, 2 * half * RING_ROW_LANES - size)))
+    rows = flat.reshape(n, 2, half, RING_ROW_LANES)
+    rows = jnp.where(jnp.asarray(parity) == 0, rows[:, 0], rows[:, 1])
     header = jnp.concatenate((jnp.full((n, 1), RING_MAGIC, jnp.int32), meta.astype(jnp.int32)), axis=1)
     header = _header_bytes(header).reshape(n, 1, -1)
     header = jnp.pad(header, ((0, 0), (0, 0), (0, RING_ROW_LANES - header.shape[-1])))
-    total = blocks * RING_BLOCK_ROWS
-    if rows.shape[1] + 1 > total:
-        raise ValueError(f"a ring needs {rows.shape[1] + 1} rows, {blocks} blocks hold {total}")
+    total = RING_STATE_LAYERS * RING_BLOCK_ROWS
+    if half + 1 > total:
+        raise ValueError(f"half a ring needs {half + 1} rows, {RING_STATE_LAYERS} blocks hold {total}")
     packed = jnp.concatenate((rows, header), axis=1)
     packed = jnp.pad(packed, ((0, 0), (0, total - packed.shape[1]), (0, 0)))
     # The TPU compiler cannot fuse these pads with a reshape that splits the
     # padded dimensions (as the pool writes do): keep them apart.
     packed = jax.lax.optimization_barrier(packed)
-    return packed.reshape(n, blocks, RING_BLOCK_ROWS, RING_ROW_LANES)
+    return packed.reshape(n, RING_STATE_LAYERS, RING_BLOCK_ROWS, RING_ROW_LANES)
 
 
-def unpack_ring(c: DraftConfig, packed, length, cap=None):
+def _ring_header(c: DraftConfig, packed, length):
+    rows = packed.reshape(-1, RING_ROW_LANES)
+    header = _header_ints(rows[ring_rows(c) // 2, : 4 * 3].reshape(3, 4))
+    return (header[0] == RING_MAGIC) & (header[1] == length), header[2]
+
+
+def unpack_ring(c: DraftConfig, own, partner, parity, length, cap=None):
     """Inverse of :func:`pack_ring` for one ring read back from the pool:
-    ``packed`` ``[blocks, RING_BLOCK_ROWS, RING_ROW_LANES]`` bf16 -> ``(ring
-    [layers, window, 2 head_dim], meta [2])``. A ring whose header is not
-    ``RING_MAGIC`` at ``length`` is empty: meta ``(length, length)``.
+    ``own`` and ``partner`` ``[RING_STATE_LAYERS, RING_BLOCK_ROWS,
+    RING_ROW_LANES]`` bf16, this rank's half (``parity``) and its partner's ->
+    ``(ring [layers, window, 2 head_dim], meta [2])``. A ring whose headers
+    are not ``RING_MAGIC`` at ``length`` is empty: meta ``(length, length)``.
     ``cap``: raise the ring's first position to at least this (a prefix hit
     keeps what the ring held before it)."""
-    rows = packed.reshape(-1, RING_ROW_LANES)
-    count, shape = ring_rows(c), (c.layers, c.window, 2 * c.head_dim)
-    ring = rows[:count].reshape(-1)[: int(np.prod(shape))].reshape(shape)
-    header = _header_ints(rows[count, : 4 * 3].reshape(3, 4))
-    valid = (header[0] == RING_MAGIC) & (header[1] == length)
-    first = jnp.where(valid, header[2], length)
+    half = ring_rows(c) // 2
+    shape = (c.layers, c.window, 2 * c.head_dim)
+    mine = own.reshape(-1, RING_ROW_LANES)[:half]
+    other = partner.reshape(-1, RING_ROW_LANES)[:half]
+    odd = jnp.asarray(parity) == 1
+    rows = jnp.concatenate((jnp.where(odd, other, mine), jnp.where(odd, mine, other)), axis=0)
+    ring = rows.reshape(-1)[: int(np.prod(shape))].reshape(shape)
+    own_valid, first = _ring_header(c, own, length)
+    partner_valid, partner_first = _ring_header(c, partner, length)
+    valid = own_valid & partner_valid & (first == partner_first)
+    first = jnp.where(valid, first, length)
     if cap is not None:
         first = jnp.maximum(first, cap)
     return ring, jnp.stack((jnp.asarray(length, jnp.int32), first.astype(jnp.int32)))
+
+
+def ring_partner(ring_halves, axis: str):
+    """(inside a 32-rank ``shard_map`` over ``axis``, kernel rank order) each
+    rank's partner's packed ring halves: the other rank of its KV head."""
+    pairs = [(rank, rank ^ 1) for rank in range(RANKS)]
+    return jax.lax.ppermute(ring_halves, axis, pairs)
 
 
 def ring_positions(c: DraftConfig, meta):
@@ -1360,27 +1479,20 @@ def ring_weights_from_shards(c: DraftConfig, fc, kv, kvnorm, hidden_norm, axis: 
     }
 
 
-def prefill_ring_update(c: DraftConfig, weights, aux, positions, sequences, rings, ends, stops, axis: str):
-    """(inside a TP32 ``shard_map`` over ``axis``) one packed window's rows into
-    its sequences' rings.
-
-    ``aux`` ``[len(aux_layers), rows, hidden]`` bf16 is this rank's window rows
-    of the residual streams entering the aux layers; ``positions`` /
-    ``sequences`` ``[32 * rows]`` int32 give every window row's position and
-    sequence (``-1``: padding), the ranks' rows in rank-major order; ``rings`` ``[slots, layers, window, 2
-    head_dim]`` this rank's head of each sequence's ring; ``ends`` / ``stops``
-    ``[slots]`` each sequence's end in the window and its checkpoint (``-1``:
-    none). Returns ``(rings after the window, rings at the checkpoints)``."""
+def _ring_kv(c: DraftConfig, weights, aux, local):
+    """``aux`` ``[len(aux_layers), rows, hidden]`` bf16 window rows at
+    positions ``local`` ``[rows]`` -> their packed K | V rows for every KV
+    head ``[layers, rows, kv_heads, 2 head_dim]`` bf16 (fc, hidden norm, kv
+    projection, K norm, RoPE on the K lanes)."""
     rows, hd = aux.shape[1], c.head_dim
-    rank = jax.lax.axis_index(axis)
     features = aux.transpose(1, 0, 2).reshape(rows, c.context_width)
     context = jnp.einsum("ri,io->ro", features, weights["fc"], preferred_element_type=jnp.float32)
     context = rms_norm(context.astype(jnp.bfloat16), weights["hidden_norm"], c.eps)
     # RoPE on the K lanes of each packed K | V row: cos | 1 and sin | 0 over
     # the 2 head_dim lanes, rotate-half as a +-1 matrix (exact), as the fused
-    # kernel's ``rope_kv`` tables and ``rot_kv`` do -- no lane concatenations
+    # kernel's RoPE rows (``_rope_rows``) and ``rot_kv`` do -- no lane concatenations
     # (the TPU compiler cannot split padded dims they leave behind).
-    local = jnp.maximum(jax.lax.dynamic_slice_in_dim(positions, rank * rows, rows), 0)
+    local = jnp.maximum(local, 0)
     inv_freq = 1.0 / c.rope_theta ** (np.arange(0, hd, 2, dtype=np.float32) / hd)
     lane_freq = np.concatenate((inv_freq, inv_freq, np.zeros(hd, np.float32)))
     k_lane = np.arange(2 * hd) < hd
@@ -1402,14 +1514,13 @@ def prefill_ring_update(c: DraftConfig, weights, aux, positions, sequences, ring
         kv = jnp.where(k_lanes, k_scaled, kv)
         rotated = jnp.einsum("rkd,de->rke", kv, rotation, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
         packed.append(kv * cos + rotated * sin)
-    packed = jnp.stack(packed)  # [layers, rows, kv_heads, 2 head_dim]
-    share = RANKS // c.kv_heads
-    # Destination rank d gets KV head d // share: repeat each head, then
-    # destinations lead for the all-to-all.
-    send = jnp.broadcast_to(packed[:, :, :, None], (*packed.shape[:3], share, 2 * hd))
-    send = send.reshape(c.layers, rows, RANKS, 2 * hd).transpose(2, 0, 1, 3)
-    mine = jax.lax.all_to_all(send, axis, 0, 0)  # [32 sources, layers, rows, 2hd]
-    mine = mine.transpose(1, 0, 2, 3).reshape(c.layers, RANKS * rows, 2 * hd)
+    return jnp.stack(packed)
+
+
+def _ring_scatter(c: DraftConfig, mine, positions, sequences, rings, ends, stops):
+    """``mine`` ``[layers, rows, 2 head_dim]`` (one head, every window row at
+    ``positions`` of ``sequences``) into each sequence's ring ``[slots, layers,
+    window, 2 head_dim]``: ``(after the window, at the checkpoints)``."""
     slot = jnp.mod(positions, c.window)
 
     def scatter(ring, keep):
@@ -1422,3 +1533,48 @@ def prefill_ring_update(c: DraftConfig, weights, aux, positions, sequences, ring
         after.append(scatter(rings[s], member & (positions >= ends[s] - c.window)))
         at.append(scatter(rings[s], member & (positions < stops[s]) & (positions >= stops[s] - c.window)))
     return jnp.stack(after), jnp.stack(at)
+
+
+def prefill_ring_update(c: DraftConfig, weights, aux, positions, sequences, rings, ends, stops, axis: str):
+    """(inside a TP32 ``shard_map`` over ``axis``) one packed window's rows into
+    its sequences' rings.
+
+    ``aux`` ``[len(aux_layers), rows, hidden]`` bf16 is this rank's window rows
+    of the residual streams entering the aux layers; ``positions`` /
+    ``sequences`` ``[32 * rows]`` int32 give every window row's position and
+    sequence (``-1``: padding), the ranks' rows in rank-major order; ``rings`` ``[slots, layers, window, 2
+    head_dim]`` this rank's head of each sequence's ring; ``ends`` / ``stops``
+    ``[slots]`` each sequence's end in the window and its checkpoint (``-1``:
+    none). Returns ``(rings after the window, rings at the checkpoints)``."""
+    rows, hd = aux.shape[1], c.head_dim
+    rank = jax.lax.axis_index(axis)
+    local = jax.lax.dynamic_slice_in_dim(positions, rank * rows, rows)
+    packed = _ring_kv(c, weights, aux, local)  # [layers, rows, kv_heads, 2 head_dim]
+    share = RANKS // c.kv_heads
+    # Destination rank d gets KV head d // share: repeat each head, then
+    # destinations lead for the all-to-all.
+    send = jnp.broadcast_to(packed[:, :, :, None], (*packed.shape[:3], share, 2 * hd))
+    send = send.reshape(c.layers, rows, RANKS, 2 * hd).transpose(2, 0, 1, 3)
+    mine = jax.lax.all_to_all(send, axis, 0, 0)  # [32 sources, layers, rows, 2hd]
+    mine = mine.transpose(1, 0, 2, 3).reshape(c.layers, RANKS * rows, 2 * hd)
+    return _ring_scatter(c, mine, positions, sequences, rings, ends, stops)
+
+
+def stage_ring_update(c: DraftConfig, weights, aux, positions, sequences, rings, ends, stops, axis: str, cores: int):
+    """:func:`prefill_ring_update` on a pipeline stage's ``cores`` (inside a
+    ``shard_map`` over ``axis``): core ``k`` holds the heads ``k h .. k h + h
+    - 1`` (``h = kv_heads / cores``) and ``rings`` ``[slots, h, layers,
+    window, 2 head_dim]``."""
+    rows, hd = aux.shape[1], c.head_dim
+    heads = c.kv_heads // cores
+    core = jax.lax.axis_index(axis)
+    local = jax.lax.dynamic_slice_in_dim(positions, core * rows, rows)
+    packed = _ring_kv(c, weights, aux, local)  # [layers, rows, kv_heads, 2 head_dim]
+    send = packed.reshape(c.layers, rows, cores, heads, 2 * hd).transpose(2, 3, 0, 1, 4)
+    mine = jax.lax.all_to_all(send, axis, 0, 0)  # [cores sources, heads, layers, rows, 2hd]
+    mine = mine.transpose(1, 2, 0, 3, 4).reshape(heads, c.layers, cores * rows, 2 * hd)
+    out = [
+        _ring_scatter(c, mine[h], positions, sequences, rings[:, h], ends, stops)
+        for h in range(heads)
+    ]
+    return jnp.stack([after for after, _ in out], axis=1), jnp.stack([at for _, at in out], axis=1)

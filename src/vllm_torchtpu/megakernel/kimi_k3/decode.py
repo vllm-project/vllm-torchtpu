@@ -257,11 +257,13 @@ class KimiDecoder:
         index = index_raw_cache(caches)
         if index is not None or self.ops.dsa is not None:
             self.ops.use_index_cache(index)
+        if self.draft is not None:
+            # The target's LM head and embedding (a draft that shares them).
+            self.draft.attach_target(self.ops.weights)
         if self.draft is not None and hasattr(self.draft, "bind_pools"):
             assert self.ops.pool_map is not None
-            # The MLA draft: the target's LM head and embedding, and pools
-            # shaped like the target's MLA pools (same tables and owners).
-            self.draft.attach_target(self.ops.weights)
+            # The MLA draft: pools shaped like the target's MLA pools (same
+            # tables and owners).
             self.draft.bind_pools(
                 self.ops.unified_pools[self.ops.pool_map[0]],
                 self.ops.owner_table,

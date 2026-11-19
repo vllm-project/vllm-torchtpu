@@ -76,8 +76,8 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="$CACHE_ROOT/aggregate/torch_tpu_t
 The server runs without a reasoning parser or a tool-call parser: AgentX replays fixed trajectories and does not use parsed reasoning or tool calls. Host 0 serves the API; hosts 1 to 3 run headless. The KV cache takes 14 GiB per rank in HBM, the most that runs under load at these batch sizes.
 
 ```bash
-LOADER_CFG=$(printf '{"presharded":"%s","synthetic_acceptance_lengths":{"3":2.88,"7":3.69}}' "$PRESHARDED_DIR")
-SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,%s"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.69}' "$DSPARK_DIR" "$SPEC_SCHEDULE")
+LOADER_CFG=$(printf '{"presharded":"%s","synthetic_acceptance_lengths":{"3":3.08,"7":4.16}}' "$PRESHARDED_DIR")
+SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,%s"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR" "$SPEC_SCHEDULE")
 if [ "$NODE_RANK" = 0 ]; then HOST_ARGS=(--host 0.0.0.0 --port 8000); else HOST_ARGS=(--headless); fi
 "$VENV/bin/vllm" serve "$MODEL_DIR" \
   --served-model-name moonshotai/Kimi-K3.1-Pro \
@@ -140,11 +140,11 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
-| c1 | current | 294 | 1.38 | 411.5 | 13.76 | 24,154 | 1,509.6 |
-| c4 | current | 653 | 1.58 | 259.7 | 12.80 | 34,187 | 2,136.7 |
-| c4, schedule | current | 658 | 1.21 | 230.9 | 11.27 | 34,391 | 2,149.5 |
-| c8 | current | 1,334 | 1.02 | 134.6 | 12.78 | 57,249 | 3,578.0 |
+| c1 | current | 306 | 1.11 | 489.9 | 11.49 | 26,415 | 1,651.0 |
+| c4 | current | 681 | 1.51 | 311.5 | 10.31 | 36,147 | 2,259.2 |
+| c4, schedule | current | 692 | 1.08 | 261.8 | 9.69 | 36,472 | 2,279.5 |
+| c8 | current | 1,374 | 0.91 | 155.7 | 11.13 | 59,303 | 3,706.5 |
 
-The runs served main at 8e660e96d with this change; #46 has since changed the prefill's elementwise precision on every prefill path. None had failed requests. P50 TTFT was 0.49, 0.38, 0.35 and 0.36 s, and P50 and P90 TPOT were 2.27 and 2.43 ms (c1), 2.64 and 3.85 ms (c4), 2.48 and 4.33 ms (c4, schedule) and 4.29 and 7.43 ms (c8).
+The runs served main at 327204a3 with this change. None had failed requests or degenerate completions. P50 TTFT was 0.46, 0.36, 0.35 and 0.35 s, and P50 and P90 TPOT were 1.95 and 2.04 ms (c1), 2.05 and 3.21 ms (c4), 2.06 and 3.82 ms (c4, schedule) and 3.49 and 6.42 ms (c8).
 
 Accuracy, from an eval-only run of commit 8340c338 with `moonshotai/Kimi-K3.1-Pro` at revision `d9e99b0792a5e93b78ea9bea62a68167e36ddd9e`, the DSpark head at revision `6a2ef20a05efe88aabbf9ecaa12d020c3b0edf94` and the c4 server, drafts verified against the target (no synthetic acceptance fields) and `--enable-auto-tool-choice --tool-call-parser kimi_k3 --reasoning-parser kimi_k3` added: GSM8K exact match 0.9803 (strict) and 0.9795 (flexible extract) over 1,319 questions, and `kimi_tool_call_schema_full` 0.9926 over 408 samples.

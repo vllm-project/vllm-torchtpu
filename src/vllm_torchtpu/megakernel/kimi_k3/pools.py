@@ -375,14 +375,19 @@ def kda_blocks_at_column(
     return np.array([block_tables[g][column] for g, _ in kda_groups], np.int32)
 
 
+def ring_layers(count: int) -> range:
+    """The KDA layers whose state blocks carry a draft ring: the last ``count``."""
+    return range(KDA_LAYERS - count, KDA_LAYERS)
+
+
 def write_draft_rings(raws: list, kda_raw: Sequence[int], packed, blocks) -> list:
-    """(inside an op) packed draft rings ``[n, 69, DRAFT_ROWS, lanes]``
-    (``kernels.dspark.pack_ring``) into the draft rows of each sequence's 69
-    KDA state blocks ``[n, 69]``."""
+    """(inside an op) packed draft rings ``[n, k, DRAFT_ROWS, lanes]``
+    (``kernels.dspark.pack_ring``) into the draft rows of each sequence's
+    last ``k`` KDA state blocks (``blocks`` ``[n, 69]``)."""
     from vllm_torchtpu.kernels import pool_adapters
 
     n = packed.shape[0]
-    for k in range(KDA_LAYERS):
+    for j, k in enumerate(ring_layers(packed.shape[1])):
         index = kda_raw[k]
         shape = jax.eval_shape(
             lambda raw=raws[index], ids=blocks[:, k]: pool_adapters.gather_region(
@@ -395,7 +400,7 @@ def write_draft_rings(raws: list, kda_raw: Sequence[int], packed, blocks) -> lis
         ).shape
         raws[index] = pool_adapters.scatter_region(
             raws[index],
-            packed[:, k].reshape(n, *shape[1:]),
+            packed[:, j].reshape(n, *shape[1:]),
             blocks[:, k],
             tok0=DRAFT_ROW0,
             ntok=DRAFT_ROWS,
@@ -403,9 +408,10 @@ def write_draft_rings(raws: list, kda_raw: Sequence[int], packed, blocks) -> lis
     return raws
 
 
-def read_draft_rings(raws, kda_raw: Sequence[int], blocks, lanes: int):
-    """(inside an op) the draft rows of each sequence's 69 KDA state blocks
-    ``[n, 69]`` -> ``[n, 69, DRAFT_ROWS, lanes]`` bf16."""
+def read_draft_rings(raws, kda_raw: Sequence[int], blocks, lanes: int, count: int):
+    """(inside an op) the draft rows of each sequence's last ``count`` KDA
+    state blocks (``blocks`` ``[n, 69]``) -> ``[n, count, DRAFT_ROWS, lanes]``
+    bf16."""
     from vllm_torchtpu.kernels import pool_adapters
 
     n = blocks.shape[0]
@@ -418,7 +424,7 @@ def read_draft_rings(raws, kda_raw: Sequence[int], blocks, lanes: int):
                 ntok=DRAFT_ROWS,
                 out_dtype=jnp.bfloat16,
             ).reshape(n, DRAFT_ROWS, lanes)
-            for k in range(KDA_LAYERS)
+            for k in ring_layers(count)
         ],
         axis=1,
     )
@@ -717,11 +723,18 @@ class KdaImporter:
             def body(*args):
                 raws, (kda_blocks, length) = args[:num_raw], args[num_raw:]
                 packed = read_draft_rings(
-                    raws, kda_raw, kda_blocks[None], dspark.RING_ROW_LANES
-                )
-                ring, meta = dspark.unpack_ring(c, packed[0], length[0])
+                    raws,
+                    kda_raw,
+                    kda_blocks[None],
+                    dspark.RING_ROW_LANES,
+                    dspark.RING_STATE_LAYERS,
+                )[0]
                 if perm is not None:  # pools hold TP-rank order (see the KDA import)
-                    ring = jax.lax.ppermute(ring, MESH_AXIS, perm)
+                    packed = jax.lax.ppermute(packed, MESH_AXIS, perm)
+                parity = jax.lax.axis_index(MESH_AXIS) % 2
+                ring, meta = dspark.unpack_ring(
+                    c, packed, dspark.ring_partner(packed, MESH_AXIS), parity, length[0]
+                )
                 return ring[None], dspark.ring_positions(c, meta)[None]
 
             self._ring_op = register_op(

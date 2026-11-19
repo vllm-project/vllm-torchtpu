@@ -401,11 +401,8 @@ def build_decoder(
     draft = None
     if draft_checkpoint is not None and dense is not None and any(dense):
         from vllm_torchtpu.megakernel.kimi_k3.draft import draft_class
-        from vllm_torchtpu.megakernel.kimi_k3.draft_mla import MlaDsparkDraft
 
         kind = draft_class(draft_checkpoint)
-        if config.block_verification and kind is not MlaDsparkDraft:
-            raise NotImplementedError("block verification needs the MLA DSpark draft")
         draft = kind(
             max_position=config.max_model_len + 16,
             checkpoint=str(draft_checkpoint),
