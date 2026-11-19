@@ -50,6 +50,7 @@ def warmup_greedy_verify_from_argmax(
     group_indices: torch.Tensor,
     max_draft_tokens: int,
     warm_accept_u: torch.Tensor,
+    warm_draft_flags: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Warm up ``_greedy_rejection_sample_from_argmax`` from precomputed
     ``bonus_token_ids`` and ``target_argmax``."""
@@ -65,6 +66,7 @@ def warmup_greedy_verify_from_argmax(
         max_draft_tokens=max_draft_tokens,
         accept_u=(warm_accept_u if sampler.synthetic_mode else None),
         target_argmax=target_argmax,
+        draft_flags=warm_draft_flags,
     )
 
 
@@ -79,6 +81,7 @@ def warmup_greedy_verify_argmax(
     group_indices: torch.Tensor,
     max_draft_tokens: int,
     warm_accept_u: torch.Tensor,
+    warm_draft_flags: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Warm up ``spec_bonus_and_target_argmax`` and, when no greedy head owner
     is active, ``_greedy_rejection_sample_from_argmax``.
@@ -105,6 +108,7 @@ def warmup_greedy_verify_argmax(
         group_indices=group_indices,
         max_draft_tokens=max_draft_tokens,
         warm_accept_u=warm_accept_u,
+        warm_draft_flags=warm_draft_flags,
     )
     return bonus_token_ids, out
 
@@ -119,6 +123,7 @@ def warmup_greedy_verify_dense_fallback(
     group_indices: torch.Tensor,
     max_draft_tokens: int,
     warm_accept_u: torch.Tensor,
+    warm_draft_flags: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Warm up ``_greedy_rejection_sample_with_segment`` using gathered
     ``target_logits`` (used when grammar or chunk processors require dense logits)."""
@@ -133,4 +138,5 @@ def warmup_greedy_verify_dense_fallback(
         group_indices=group_indices,
         max_draft_tokens=max_draft_tokens,
         accept_u=(warm_accept_u if sampler.synthetic_mode else None),
+        draft_flags=warm_draft_flags,
     )
