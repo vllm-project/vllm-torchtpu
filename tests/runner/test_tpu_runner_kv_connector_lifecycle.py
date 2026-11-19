@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
@@ -160,9 +161,15 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
     ],
 )
 @pytest.mark.parametrize("with_connector", [False, True])
+@pytest.mark.parametrize("draft_first", [False, True])
 def test_device_drafter_runs_before_kv_connector_save(
-    method, is_async, verify, with_connector
+    monkeypatch, method, is_async, verify, with_connector, draft_first
 ):
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(draft_before_prev_copy_wait=draft_first),
+    )
     events: list[str] = []
 
     def propose(**kwargs):
@@ -172,6 +179,8 @@ def test_device_drafter_runs_before_kv_connector_save(
         return torch.tensor([[8]]) if is_async else None
 
     runner = _fake_runner(method, is_async, verify, propose)
+    # Record when the wait on the previous step's sampled-token copy runs.
+    runner._modify_prev_results = lambda: events.append("wait")
     connector = _recording_connector(events)
 
     with (
@@ -194,21 +203,27 @@ def test_device_drafter_runs_before_kv_connector_save(
         output = output.get_output()
     assert output.sampled_token_ids == [[7]]
 
+    # Async scheduling waits on the previous step's copy, before the draft
+    # by default. With SharedFeatures.draft_before_prev_copy_wait and no KV
+    # connector the wait runs after the draft launch so the draft overlaps
+    # the previous forward; with a connector it always runs first, because
+    # the save relies on the previous forward having finished.
     if not with_connector:
-        assert events == ([] if method is None else ["draft"])
+        expected = [] if method is None else ["draft"]
+        if is_async:
+            expected = expected + ["wait"] if draft_first else ["wait"] + expected
+        assert events == expected
         assert output.kv_connector_output is None
         return
     # The device drafter writes the draft layers' KV into the blocks the
     # target just filled, so the connector may save them only afterwards.
     # ngram drafts on the host and writes no KV.
-    assert (
-        events
-        == {
-            None: ["save", "poll", "clear"],
-            "mtp": ["draft", "save", "poll", "clear"],
-            "ngram": ["save", "poll", "clear", "draft"],
-        }[method]
-    )
+    expected = {
+        None: ["save", "poll", "clear"],
+        "mtp": ["draft", "save", "poll", "clear"],
+        "ngram": ["save", "poll", "clear", "draft"],
+    }[method]
+    assert events == (["wait"] + expected if is_async else expected)
     assert output.kv_connector_output.finished_sending == {"sent"}
     assert output.kv_connector_output.finished_recving == {"loaded"}
 
