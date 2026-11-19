@@ -5415,19 +5415,28 @@ def _is_one_sequence(index_keys, rows, sequence_rows) -> bool:
     return bool(index_keys and mla_dcp.one_sequence_of_eight(rows, sequence_rows))
 
 
+def _dp2_chunked_shape(rows, sequence_rows):
+    """Attention DP2: a chunked call's (requests, rows per sequence) for ``rows`` group rows (else None)."""
+    if _config().attention_dp != 2 or not mla_dcp.chunked(rows):
+        return None
+    return (rows * 2 // sequence_rows, sequence_rows)
+
+
 def _query_relay(index_keys, rows, sequence_rows) -> bool:
     """Kimi-K3.1 at DCP32: whether a verify, or plain B32, relays its query all-gather
-    (``DcpAttention.query_relay``)."""
+    (``DcpAttention.query_relay``); attention DP2 at ``KernelConfig.dcp_query_relay_shapes``."""
     return bool(index_keys) and (mla_dcp.verify_shape(rows, sequence_rows) in mla_dcp.VERIFY_SHAPES
-                                 or (rows, sequence_rows) == (32, 1) and _config().attention_dp == 1)
+                                 or (rows, sequence_rows) == (32, 1) and _config().attention_dp == 1
+                                 or _dp2_chunked_shape(rows, sequence_rows) in _config().dcp_query_relay_shapes)
 
 
 def _combine_columns(index_keys, rows, sequence_rows, cache_dtype) -> bool:
     """Kimi-K3.1 at DCP32: the combine's packet by columns (``DcpAttention.combine_columns``). Plain B16's
-    one-stage merge reads columns for its plain rows."""
+    one-stage merge reads columns for its plain rows. Attention DP2 at ``KernelConfig.dcp_combine_columns_shapes``."""
     shape = mla_dcp.verify_shape(rows, sequence_rows)
     return bool(index_keys) and (shape in ((1, 8), (2, 4))
-                                 or (rows, sequence_rows) == (16, 1) and _config().attention_dp == 1)
+                                 or (rows, sequence_rows) == (16, 1) and _config().attention_dp == 1
+                                 or _dp2_chunked_shape(rows, sequence_rows) in _config().dcp_combine_columns_shapes)
 
 
 def _early_fields(group, rows, sequence_rows) -> bool:
@@ -5960,6 +5969,8 @@ def mla_dcp_shards(
                                          cache_verify_rows=index is not None and sequence_rows > 1,
                                          live_ref=None if live_ref is None else
                                          [live_ref[dcp[0].table_row(row)] for row in range(rows)])
+    dcp_attention.query_relay = _query_relay(index is not None, rows, sequence_rows)
+    dcp_attention.combine_columns = _combine_columns(index is not None, rows, sequence_rows, dcp[0].dtype)
     dcp_attention.prime()
     scorer, ring_in_attention = None, False
     if index is not None:

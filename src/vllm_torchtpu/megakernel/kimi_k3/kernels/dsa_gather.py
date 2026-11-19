@@ -53,6 +53,16 @@ CAPACITY = _config().dsa_gather_capacity
 SCOPED_NAMES = ("dsa gather codes", "dsa gather counts", "dsa gather smem codes", "dsa gather smem counts",
                 "dsa gather semaphores")
 CODE_BITS = 16  # a list word's code field; its token bits above
+# Resolved lists (:func:`resolved`): a word's pool row, ``block << 7 | sublane row`` (blocks below 2**17), then
+# the token bits.
+ROW_BITS = 24
+
+
+def resolved(batch: int, sequence_rows: int) -> bool:
+    """Whether a call of ``batch`` (group) rows lists pool rows instead of local pages
+    (``KernelConfig.dsa_gather_resolved_shapes``, attention DP2)."""
+    dp = _config().attention_dp
+    return dp == 2 and (batch * dp // sequence_rows, sequence_rows) in _config().dsa_gather_resolved_shapes
 
 
 def capacity(sequence_rows: int = 1) -> int:
@@ -128,14 +138,18 @@ def _halves(y, lane):
     return y[:, lane:lane + 1] | jnp.left_shift(y[:, lane + 1:lane + 2], 16)
 
 
-def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int = 1) -> None:
+def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int = 1, block_of=None) -> None:
     """``selection``'s lists into virtual rows ``offset ..`` of ``scratch``
     (``offset`` a multiple of 8; one part a row, or two in one 8-row block:
     row ``r``'s list on slot ``r``, its first half then its second). With ``sequence_rows`` 4
     (a verify sequence's rows on 4 aligned slots) every row of a sequence
-    lists the union of their selections, with its own token masks."""
+    lists the union of their selections, with its own token masks. ``block_of(row, page)``
+    (a traced scalar): resolved lists, each word naming the pool row ``block_of(row, local page) << 7 |
+    sublane row`` below its token bits at ``ROW_BITS`` (one part a row)."""
     if selection.parts not in (1, 2) or (selection.parts == 2 and (sequence_rows != 1 or selection.blocks != 1)):
         raise ValueError("gather lists take one part a row, or two in one 8-row block of single rows")
+    if block_of is not None and selection.parts != 1:
+        raise ValueError("resolved gather lists take one part a row")
     if sequence_rows not in (1, 4):
         raise ValueError("gather lists take single rows or four-row verify sequences")
     units, flag_bits = _selectors()
@@ -157,6 +171,14 @@ def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int =
         out = pl.ds(pl.multiple_of(offset + SUBLANES * b, SUBLANES), SUBLANES)
         zero = jnp.zeros((SUBLANES, LANES), jnp.int32)
         position = [t * LANES + jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, LANES), 1) for t in range(tiles)]
+
+        def page_blocks(page):  # [8, 1]: the block's rows' pool blocks of local page ``page``
+            assert block_of is not None
+            row_of = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, 1), 0)
+            column = jnp.zeros((SUBLANES, 1), jnp.int32)
+            for k in range(SUBLANES):
+                column = jnp.where(row_of == k, block_of(offset + SUBLANES * b + k, page), column)
+            return column
 
         def plane_mask(s):
             if parts == 1:
@@ -188,10 +210,14 @@ def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int =
             packed = jax.lax.dot(flags.astype(jnp.bfloat16), flag_bits,
                                  preferred_element_type=jnp.float32).astype(jnp.int32)
             words = [_halves(packed, 0)] + [_halves(y, PLANE_ROWS + 2 * j) for j in range(4)]
+            # A trip's planes cover two local pages (four planes a page).
+            blocks = [] if block_of is None else [page_blocks(TRIP * i // 4 + k) for k in range(TRIP // 4)]
             for u, s in enumerate(planes):
                 rows = slice(SUBLANES * u, SUBLANES * (u + 1))
                 count = counts[rows]
                 values = [jnp.broadcast_to(s, (SUBLANES, 1)), run] + [w[rows] for w in words]
+                if block_of is not None:
+                    values.append(blocks[u // 4])
                 new = []
                 for t in range(tiles):
                     inside = (run <= position[t]) & (position[t] < run + count)
@@ -202,19 +228,20 @@ def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int =
         bound = selection._block_planes(b)
         # Two parts: a row has second-half planes only when its first half is full.
         span = bound if parts == 1 else jnp.where(bound >= selection.planes, selection.planes + bound, bound)
-        fields = [[zero] * 7 for _ in range(tiles)]
+        fields = [[zero] * (7 if block_of is None else 8) for _ in range(tiles)]
         run, fields = jax.lax.fori_loop(0, (span + TRIP - 1) // TRIP, trip,
                                         (jnp.zeros((SUBLANES, 1), jnp.int32), fields))
         for t in range(tiles):
-            plane_index, base, flag_word, *token_words = fields[t]
+            plane_index, base, flag_word, *token_words = fields[t][:7]
             unit = _rank_select(flag_word, position[t] - base)
-            code = jnp.left_shift(srl(plane_index, 2), 7) | ((plane_index & 3) * PLANE_ROWS + unit)
+            page, field_bits = (srl(plane_index, 2), CODE_BITS) if block_of is None else (fields[t][7], ROW_BITS)
+            code = jnp.left_shift(page, 7) | ((plane_index & 3) * PLANE_ROWS + unit)
             word = token_words[0]
             for j in range(1, 4):
                 word = jnp.where(srl(unit, 3) == j, token_words[j], word)
             bits = srl(word, 4 * (unit & 7)) & 15
             valid = position[t] < run
-            scratch.codes[out, pl.ds(t * LANES, LANES)] = jnp.where(valid, code | jnp.left_shift(bits, CODE_BITS), 0)
+            scratch.codes[out, pl.ds(t * LANES, LANES)] = jnp.where(valid, code | jnp.left_shift(bits, field_bits), 0)
         scratch.counts[out, :] = jnp.broadcast_to(run, (SUBLANES, LANES))
 
     jax.lax.fori_loop(0, selection.blocks, per_block, None)

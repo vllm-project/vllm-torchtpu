@@ -859,6 +859,17 @@ def test_window_select_with_gathered_keys_has_no_races():
     _select_on_ranks(8, [WINDOW_POINTS[3]], races=True, form=_gathered_form())
 
 
+@pytest.mark.parametrize("words", [False, True])
+def test_window_select_with_a_mark_bound_is_the_reference(words):
+    """The gathered window form with 16-bit counts and the new token left out of
+    the marking (byte masks or bit words): exact, ties included."""
+    import dataclasses
+
+    form = dataclasses.replace(_gathered_form(wire="pack16"), mark_bound=True)
+    for point in WINDOW_POINTS:
+        _select_on_ranks(8, [point], form=form, words=words)
+
+
 @pytest.mark.parametrize("stop,slots", [("any", 8), ("even", 8), ("any", 2)])
 def test_window_select_with_16_bit_counts_is_the_reference(stop, slots):
     """The gathered window form with its counts as 16-bit halves (32 lanes a row),

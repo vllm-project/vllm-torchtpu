@@ -191,6 +191,7 @@ class SelectForm:
     window: bool = False
     compact: int = 0
     gather: int = 0
+    mark_bound: bool = False
 
     def __post_init__(self):
         if self.bits not in ((4, 6, 8) if self.compact else (4, 8)) or self.exchange not in ("flat", "host", "chip") or (
@@ -210,6 +211,8 @@ class SelectForm:
                                 and self.gather_round <= self.first_stop < self.rounds - 1):
             raise ValueError(f"gathered keys need the candidates, an even count of them and a round that "
                              f"always runs, not {self}")
+        if self.mark_bound and not (self.window and self.exchange == "flat"):
+            raise ValueError(f"a mark bound needs the window's flat exchange, not {self}")
 
     @property
     def window_bits(self) -> int:
@@ -293,8 +296,10 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     if window_rows and mla_dcp.GROUP == 16 and rows >= window_rows and stop != "off":
         bits = 6 if wide_rows and rows >= wide_rows else 4
         wire = "pack16" if PACK16 and local_tokens < 2**16 else "int32"
+        shape = (rows * passes * _config().attention_dp // sequence_rows, sequence_rows)
         return SelectForm(bits, "flat", "packed", "after", wire, stop, PACKED_UNROLL or 4, window=True,
-                          compact=_config().dsa_select_window_slots, gather=_config().dsa_select_window_gather)
+                          compact=_config().dsa_select_window_slots, gather=_config().dsa_select_window_gather,
+                          mark_bound=_config().attention_dp == 2 and shape in _config().dsa_select_mark_bound_shapes)
     if mla_dcp.GROUP == 16 and rows in DCP16_FORMS:
         return dataclasses.replace(DCP16_FORMS[rows], stop=stop, unroll=COUNT_UNROLL)
     if PACK16 and (rows == 8 or two_eights and window) and local_tokens < 2**16:
@@ -753,6 +758,8 @@ class TopkSelect:
         self.word_mode = scratch.words is not None
         if self.word_mode and self.parts != 1:
             raise ValueError("select: bit words need one virtual row a row")
+        if form.mark_bound and self.parts != 1:
+            raise ValueError("select: a mark bound needs one virtual row a row")
 
     def run(self, scores) -> None:
         """Select every row from ``scores`` (the scorer's FP32 ``[planes, V,
@@ -787,7 +794,12 @@ class TopkSelect:
             length = jnp.where(sparse, dsa_decode.local_length(position, self.owner, self.page_tokens, self.group), 0)
             tile = pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES)
             s.bounds[tile, :] = jnp.clip(length - sub % g * part, 0, part)
-            self._state(EARLY)[tile, :] = jnp.logical_not(sparse).astype(jnp.int32)
+            flags = jnp.logical_not(sparse).astype(jnp.int32)
+            if self.form.mark_bound:
+                # Bit 1: this member holds the sparse row's new token (local token L - 1), which its marking leaves out.
+                holds = sparse & (position // self.page_tokens % self.group == self.owner)
+                flags = flags | (holds.astype(jnp.int32) << 1)
+            self._state(EARLY)[tile, :] = flags
             planes = jnp.max((jnp.minimum(length, part) + LANES - 1) // LANES)
             s.smem[BLOCK_PLANES + b] = planes
             s.smem[0] = jnp.maximum(s.smem[0], planes)
@@ -1173,7 +1185,7 @@ class TopkSelect:
             block = pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES)
             base = self._state(BASE)[block, :] ^ INT32_MIN
             left = self._state(OFFSET)[block, :]
-            open_rows = self._gather_open(left, self._state(EARLY)[block, :])
+            open_rows = self._gather_open(left, self._early(self._state(EARLY)[block, :]))
             count = jnp.zeros(tile, jnp.int32)
             words = [jnp.zeros(tile, jnp.int32)] * half
             for p in range(self.form.compact):
@@ -1239,7 +1251,7 @@ class TopkSelect:
 
         tau, above, at_tau, overflow = (by_row(x) for x in (tau, at_or_above(tau + 1), at_or_above(tau), overflow))
         left = self._state(OFFSET)[...]
-        done = self._gather_open(left, self._state(EARLY)[...]) & (overflow == 0)
+        done = self._gather_open(left, self._early(self._state(EARLY)[...])) & (overflow == 0)
         self._state(BASE)[...] = jnp.where(done, self._state(BASE)[...] | tau, self._state(BASE)[...])
         self._state(UPPER)[...] = jnp.where(done, upper + above, upper)
         self._state(AT)[...] = jnp.where(done, upper + at_tau, self._state(AT)[...])
@@ -1308,7 +1320,7 @@ class TopkSelect:
             planes = self._block_planes(b)
             tau = self._state(BASE)[block, :] ^ INT32_MIN
             quota = INDEX_TOPK - self._state(UPPER)[block, :]
-            bound = self.s.bounds[block, :]
+            bound = self._mark_bound(block)
             before = jnp.zeros(shape, jnp.int32)
             if with_ties and self.parts > 1:
                 row_ties = jax.lax.fori_loop(
@@ -1386,7 +1398,7 @@ class TopkSelect:
             planes = self._block_planes(b)
             tau = self._state(BASE)[block, :] ^ INT32_MIN
             quota = INDEX_TOPK - self._state(UPPER)[block, :]
-            bound = self.s.bounds[block, :]
+            bound = self._mark_bound(block)
             zero = jnp.zeros(shape, jnp.int32)
 
             def tile(g, carry):
@@ -1414,6 +1426,18 @@ class TopkSelect:
             self.s.summary[0, block, :] = loop(0, tiles, summarize, zero)
 
         jax.lax.fori_loop(0, self.blocks, per_block, None)
+
+    def _early(self, plane):
+        """The early flags of ``EARLY`` plane values (with ``SelectForm.mark_bound`` bit 0; bit 1 the new token's)."""
+        return plane & 1 if self.form.mark_bound else plane
+
+    def _mark_bound(self, block):
+        """The marking's bound of the virtual rows ``block``: the local tokens, but with ``SelectForm.mark_bound``
+        those before the new token's on its owner (it is never marked; the last local token of its row)."""
+        bound = self.s.bounds[block, :]
+        if not self.form.mark_bound:
+            return bound
+        return bound - jax.lax.shift_right_logical(self._state(EARLY)[block, :], 1)
 
     def _clear_new_tokens(self):
         """On the owner of each sparse row's new token, its bit (local token
@@ -1488,7 +1512,7 @@ class TopkSelect:
                     def _():
                         # Decided: count(>= the current bin's edge) is exactly k, so the edge is tau and every
                         # tie is taken (padding and early rows never need more).
-                        open_rows = (self._state(AT)[...] != INDEX_TOPK) & (self._state(EARLY)[...] == 0)
+                        open_rows = (self._state(AT)[...] != INDEX_TOPK) & (self._early(self._state(EARLY)[...]) == 0)
                         if form.window:  # a row with every bit resolved has its tau: its ties are the tie round's
                             open_rows = open_rows & (self._state(OFFSET)[...] > 0)
                         decided = 1 - jnp.max(open_rows.astype(jnp.int32))
@@ -1514,14 +1538,15 @@ class TopkSelect:
             # Timing only: a capped stop goes on as a real one does (every row decided, no tie round).
             self._state(AT)[...] = jnp.full((self.vrows, LANES), INDEX_TOPK, jnp.int32)
         # Rows whose threshold ties overflow the quota: the same on every member (summed counts).
-        need = (self._state(AT)[...] != INDEX_TOPK) & (self._state(EARLY)[...] == 0)
+        need = (self._state(AT)[...] != INDEX_TOPK) & (self._early(self._state(EARLY)[...]) == 0)
         self.s.smem[1] = jnp.max(need.astype(jnp.int32))
         ties = self.s.smem[1] != 0
         pl.when(ties)(lambda: self._tie_round(keys, planes))
         # Without the round every tie is taken: exactly the quota.
         pl.when(ties)(lambda: self._mark(keys, True))
         pl.when(jnp.logical_not(ties))(lambda: self._mark(keys, False))
-        self._clear_new_tokens()
+        if not form.mark_bound:
+            self._clear_new_tokens()
 
     def _pick(self, plane, vrow):
         """``[1, 128]``: state plane ``plane`` of virtual row ``vrow`` (traced)."""
@@ -1538,14 +1563,15 @@ class TopkSelect:
     def new_selected_lanes(self, row, score):
         """:meth:`new_selected` as int32 ``[1, 1]`` 0/1, with no scalar."""
         vrow = row * self.parts
-        return _new_chosen(score, self._pick(BASE, vrow), self._pick(EARLY, vrow), self._pick(AT, vrow))
+        return _new_chosen(score, self._pick(BASE, vrow), self._early(self._pick(EARLY, vrow)), self._pick(AT, vrow))
 
     def new_selected_tile(self, first, score):
         """:meth:`new_selected` of rows ``first .. first + 8`` (one part a row;
         ``first`` a multiple of 8, may be traced) from their scores ``score``
         ``[8, 128]``: int32 ``[8, 1]`` 0/1."""
         tile = pl.ds(first if isinstance(first, int) else pl.multiple_of(first, SUBLANES), SUBLANES)
-        return _new_chosen(score, self._state(BASE)[tile, :], self._state(EARLY)[tile, :], self._state(AT)[tile, :])
+        return _new_chosen(score, self._state(BASE)[tile, :], self._early(self._state(EARLY)[tile, :]),
+                           self._state(AT)[tile, :])
 
     def lanes(self, row, first, tokens: int, *, whole_tiles: bool = False):
         """Int32 ``[1, tokens]`` 0/1: row ``row``'s selection of local tokens

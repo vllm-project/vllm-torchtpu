@@ -4090,6 +4090,7 @@ def test_rows_selected_new_is_row_selected_new_of_each_row(rows, chunk, passes, 
         for g in range(passes):
             selection = object.__new__(dsa_select.TopkSelect)
             selection.s, selection.parts = SimpleNamespace(state=state_ref.at[g]), parts
+            selection.form = dsa_select.SELECT_FORMS[1]
             selections.append(selection)
         scorer = object.__new__(dsa_decode.IndexScorer)
         scorer.s, scorer.position_ref, scorer.batch = (

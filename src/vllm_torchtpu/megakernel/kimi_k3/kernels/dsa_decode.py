@@ -1147,9 +1147,18 @@ class IndexScorer:
 
                 with self.scope("index_gather_lists"):
                     pl.when(self.runs)(lambda selection=selection, g=g: dsa_gather.compact(
-                        selection, self.s.gather, g * self.select_rows, self.sequence_rows))
+                        selection, self.s.gather, g * self.select_rows, self.sequence_rows,
+                        self._list_block if dsa_gather.resolved(self.batch, self.sequence_rows) else None))
         if self.after_select is not None:
             self.after_select()
+
+    def _list_block(self, row, page):
+        """Row ``row``'s pool block of its local page ``page`` (resolved gather lists: rows by slot)."""
+        if self.order is not None:
+            raise ValueError("resolved gather lists take rows in order")
+        entry = page * self.group + self.owner if self.global_pages else page
+        table_row = row if self.table_row is None else self.table_row(row)
+        return self.table_ref[table_row * self.pages + jnp.minimum(entry, self.pages - 1)]
 
     def _by_pass(self, row, pick):
         """``pick(selection, pass row)`` for ``row`` (traced): of its pass's

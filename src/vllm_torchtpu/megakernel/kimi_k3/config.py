@@ -251,6 +251,11 @@ class KernelConfig:
     # more in a row's bin, every member finds the row's threshold from them and
     # the later digit rounds have nothing left to resolve. The same selection.
     dsa_select_window_gather: int = 30
+    # Kimi-K3.1's window-form select at these attention DP2 shapes (requests, rows
+    # per sequence): the marking bounds each row by its local tokens before the new
+    # token's (its owner marks one token fewer) instead of clearing the new token's
+    # bit after (bit words; byte masks clear theirs as cheaply). The same selection.
+    dsa_select_mark_bound_shapes: tuple[tuple[int, int], ...] = ((32, 4),)
     # Kimi-K3.1's gathered sparse fold (kernels/dsa_gather.py): a sparse row of at
     # least dsa_gather_min_pages local pages whose selection lists at most
     # dsa_gather_capacity sublane rows folds only those rows; other rows fold
@@ -264,6 +269,80 @@ class KernelConfig:
     # selections, of at most dsa_gather_verify_capacity rows.
     dsa_gather_verify: bool = True
     dsa_gather_verify_capacity: int = 512
+    # The gathered fold under attention DP2 at these shapes (requests, rows per
+    # sequence, unroll): a step's listed-row DMAs issued `unroll` a loop
+    # iteration, each row looking its page up afresh. The same DMAs.
+    dsa_gather_issue_unroll_shapes: tuple[tuple[int, int, int], ...] = (
+        (32, 1, 8),
+        (48, 1, 8),
+        (64, 1, 8),
+        (96, 1, 4),
+        (24, 4, 4),
+    )
+    # At these shapes (requests, rows per sequence), native page buffers' gathered
+    # steps wait once per set bit of their row count, on untiled pool slices of
+    # those rows' bytes, not once a row. The same waits.
+    dsa_gather_wait_bytes_shapes: tuple[tuple[int, int], ...] = (
+        (48, 1),
+        (64, 1),
+        (96, 1),
+    )
+    # At these shapes, gather list words name pool rows (block << 7 | sublane row),
+    # resolved from the block table when the lists are compacted, so a listed
+    # row's DMA needs no table read (an unrolled group reads its words and slot
+    # rows at static offsets). The same DMAs.
+    dsa_gather_resolved_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1),
+        (48, 1),
+        (64, 1),
+        (96, 1),
+        (24, 4),
+    )
+    # At these shapes, a staged row's partial last step takes one of two branches by
+    # whether the row folds its list: a listed row's tail computes its list's token
+    # mask beside its QK and no page mask. The same values.
+    dsa_gather_listed_tail_shapes: tuple[tuple[int, int], ...] = (
+        (48, 1),
+        (64, 1),
+        (96, 1),
+    )
+    # At these shapes, a staged row's partial last gathered step zeroes its unlisted
+    # rows only in the virtual pages it folds. The same values.
+    dsa_gather_folded_clean_shapes: tuple[tuple[int, int], ...] = (
+        (48, 1),
+        (64, 1),
+        (96, 1),
+    )
+    # Attention DP2 at these shapes (requests, rows per sequence): the chunked query
+    # all-gather crosses to each other chip once and the chip's other rank forwards it
+    # (DcpAttention.query_relay). The same values.
+    dcp_query_relay_shapes: tuple[tuple[int, int], ...] = (
+        (24, 4),
+        (32, 4),
+        (48, 1),
+        (64, 1),
+        (96, 1),
+    )
+    # Attention DP2 at these shapes (requests, rows per sequence): the combine's packet
+    # by columns (DcpAttention.combine_columns), the 512 latent lanes and one row of
+    # log-sum-exps instead of 640 lanes a row. The same values.
+    dcp_combine_columns_shapes: tuple[tuple[int, int], ...] = (
+        (24, 4),
+        (32, 4),
+        (48, 1),
+        (64, 1),
+        (128, 1),
+    )
+    # Attention DP2 at these shapes (requests, rows per sequence, unroll): the merge of
+    # a chunk's peer partials folds `unroll` peers a loop trip, in the same order.
+    dcp_merge_unroll_shapes: tuple[tuple[int, int, int], ...] = (
+        (32, 1, 2),
+        (64, 1, 2),
+    )
+    # Attention DP2 verifies at these shapes (requests, rows per sequence): a sequence's
+    # rows share one QK and one PV dot a page step, each row keeping its own softmax and
+    # FP8 conversion (mla_dcp._grouped_spec). The same values.
+    dcp_grouped_verify_shapes: tuple[tuple[int, int], ...] = ((24, 4),)
     # Kimi-K3.1's indexer at calls of eight rows, at these compile sizes (requests:
     # rows / rows per sequence; B1x8, B2x4 at DCP32, B4x4 at attention DP2): the index fields on
     # their own all-gather (as chunked calls), not on the query packets, so the score
@@ -555,9 +634,9 @@ def _coerce(config: KernelConfig, name: str, value: Any) -> Any:
     if name == "weight_streams":
         return tuple(sorted((k, tuple(v)) for k, v in json.loads(value).items()))
     if str(KernelConfig.__dataclass_fields__[name].type).startswith(
-        "tuple[tuple[int, int]"
+        "tuple[tuple[int, int"
     ):
-        # Shapes as "requests x rows,...", e.g. "32x4,64x1".
+        # Shapes as "requests x rows,...", e.g. "32x4,64x1" (or "64x1x8" triples).
         return tuple(
             tuple(int(n) for n in item.split("x"))
             for item in filter(None, value.split(","))

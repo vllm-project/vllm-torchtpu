@@ -46,9 +46,10 @@ class _Selection:
         return self.bounds_ref[b]
 
 
-def _reference(mask, bounds, capacity, sequence_rows=1):
+def _reference(mask, bounds, capacity, sequence_rows=1, table=None):
     """Per virtual row: (codes, bits, count) of the distinct sublane rows its
-    sequence (``sequence_rows`` aligned rows) selects, with its own tokens."""
+    sequence (``sequence_rows`` aligned rows) selects, with its own tokens; with
+    ``table`` ([rows, pages] pool blocks) the codes name pool rows."""
     vrows = mask.shape[0]
     codes = np.zeros((vrows, capacity), np.int64)
     bits = np.zeros((vrows, capacity), np.int64)
@@ -62,13 +63,23 @@ def _reference(mask, bounds, capacity, sequence_rows=1):
         np.bitwise_or.at(word, np.searchsorted(rows, tokens // 4), 1 << (tokens % 4))
         counts[v] = len(rows)
         n = min(len(rows), capacity)
-        codes[v, :n] = ((rows[:n] // 128) << 7) | (rows[:n] % 128)
+        pages = rows[:n] // 128 if table is None else table[v, rows[:n] // 128]
+        codes[v, :n] = (pages << 7) | (rows[:n] % 128)
         bits[v, :n] = word[:n]
     return codes, bits, counts
 
 
-@pytest.mark.parametrize("words,sequence_rows", [(False, 1), (True, 1), (False, 4)])
-def test_compact_lists_each_rows_selected_sublane_rows(words, sequence_rows):
+@pytest.mark.parametrize(
+    "words,sequence_rows,resolved",
+    [
+        (False, 1, False),
+        (True, 1, False),
+        (False, 4, False),
+        (False, 1, True),
+        (False, 4, True),
+    ],
+)
+def test_compact_lists_each_rows_selected_sublane_rows(words, sequence_rows, resolved):
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -106,10 +117,23 @@ def test_compact_lists_each_rows_selected_sublane_rows(words, sequence_rows):
         ).sum(axis=2, dtype=np.uint32)
         packed = packed.transpose(1, 0, 2).view(np.int32)
 
-    def kernel(bounds_ref, mask_ref, words_out, counts_out, smem_out, *scratch):
+    # Resolved lists: each row's local pages on distinct pool blocks.
+    pages = planes // 4
+    table = rng.permutation(1 << 17)[: vrows * pages].reshape(vrows, pages)
+    field = dsa_gather.ROW_BITS if resolved else dsa_gather.CODE_BITS
+
+    def kernel(
+        bounds_ref, table_ref, mask_ref, words_out, counts_out, smem_out, *scratch
+    ):
         lists = dsa_gather.GatherScratch.of(scratch)
         dsa_gather.compact(
-            _Selection(mask_ref, bounds_ref, vrows, words), lists, 0, sequence_rows
+            _Selection(mask_ref, bounds_ref, vrows, words),
+            lists,
+            0,
+            sequence_rows,
+            (lambda row, page: table_ref[row * pages + jnp.minimum(page, pages - 1)])
+            if resolved
+            else None,
         )
         words_out[...] = lists.codes[...]
         counts_out[...] = lists.counts[...]
@@ -129,16 +153,20 @@ def test_compact_lists_each_rows_selected_sublane_rows(words, sequence_rows):
             jax.ShapeDtypeStruct((vrows, 128), jnp.int32),
             jax.ShapeDtypeStruct((vrows,), jnp.int32),
         ),
-        in_specs=[smem, vmem],
+        in_specs=[smem, smem, vmem],
         out_specs=(vmem, vmem, smem),
         scratch_shapes=dsa_gather.scoped_scratch(vrows, sequence_rows),
         interpret=pltpu.InterpretParams(),
-    )(jnp.asarray(bounds), jnp.asarray(packed))
+    )(
+        jnp.asarray(bounds),
+        jnp.asarray(table.reshape(-1), jnp.int32),
+        jnp.asarray(packed),
+    )
     want_codes, want_bits, want_counts = _reference(
-        mask, bounds, capacity, sequence_rows
+        mask, bounds, capacity, sequence_rows, table if resolved else None
     )
     words = np.asarray(words)
-    codes, bits = words & (2**dsa_gather.CODE_BITS - 1), words >> dsa_gather.CODE_BITS
+    codes, bits = words & (2**field - 1), words >> field
     np.testing.assert_array_equal(np.asarray(counts)[:, 0], want_counts)
     held = np.minimum(want_counts, capacity)
     for v in range(vrows):
@@ -150,7 +178,7 @@ def test_compact_lists_each_rows_selected_sublane_rows(words, sequence_rows):
         )
         assert not np.asarray(bits)[v, held[v] :].any()
     np.testing.assert_array_equal(
-        np.asarray(check), want_counts * 65536 + want_codes[:, 1]
+        np.asarray(check), want_counts * 65536 + (want_codes[:, 1] & 0xFFFF)
     )
 
 
