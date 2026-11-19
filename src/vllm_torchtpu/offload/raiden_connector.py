@@ -295,9 +295,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         so completed H2D loads promote ``WAITING_FOR_REMOTE_KVS`` requests in
         the very next step instead of waiting 2 steps for the worker echo.
 
-        The pipeline chunk scheduler's prefix-aware admission (#3090) calls it
-        at the start of each step; a scheduler that does not keeps the worker
-        echo."""
+        The pipeline chunk scheduler's prefix-aware admission calls it at the
+        start of each step; a scheduler that does not keeps the worker echo."""
         self._scheduler = scheduler
         t0_ns = time.perf_counter_ns()
         manager = self._raiden_manager
