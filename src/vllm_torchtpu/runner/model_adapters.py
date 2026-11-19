@@ -20,8 +20,9 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 An adapter subclasses `ModelAdapter`. It owns the input snapshot of each step,
 the dummy/profile forward and its KV cache lifecycle; the model forward then
 receives explicit kwargs rather than consulting runner state. The optional
-hooks (`bind_draft`, `precompile_fused_inputs`, `kv_cache_memory_budget`) are
-declared here with no-op defaults, so the runner calls them directly.
+hooks (`bind_draft`, `precompile_fused_inputs`, `kv_cache_memory_budget`,
+`build_attention_metadata`) are declared here with no-op defaults, so the
+runner calls them directly.
 
 The module imports no framework at load time (torch and vLLM only for type
 checking), so a model directory's import-free `register()` can call
@@ -108,6 +109,28 @@ class ModelAdapter(abc.ABC):
         rows_options: Sequence[int | None],
     ) -> None:
         """Precompile the adapter's input programs (a row option may be None)."""
+
+    def build_attention_metadata(
+        self, ctx: Any, num_reqs_padded: int
+    ) -> dict[str, Any] | None:
+        """Per-layer attention metadata for the runner's current walk, if owned.
+
+        Called at the start of `TPUModelRunner._build_attention_metadata`, with
+        the walk's `AttentionMetadataBuilderContext` and padded request count,
+        from `_prepare_inputs` (each step chunk) and from the EAGLE drafter's
+        `_build_draft_attn_metadata` (draft walks). Not called from dummy runs
+        (`_dummy_run` hands them to `dummy_run` first) nor from DFlash, which
+        uses `build_attention_metadata_for_layers`. Returning None (the
+        default) keeps the runner's own group walk.
+
+        Owned metadata skips the walk's `stage_block_table_uploads` and every
+        `AttentionMetadataBuilder.build`. So when
+        `ctx.unified_mamba_state_indices` is a list (unified pool with spec
+        decode), the adapter appends each mamba group's per-request state
+        block ids to it, as the builders do: the runner reads the list after
+        the forward for the read-offset update.
+        """
+        return None
 
     def kv_cache_memory_budget(self) -> int | None:
         """HBM bytes the KV cache takes, if the adapter sizes it itself.
