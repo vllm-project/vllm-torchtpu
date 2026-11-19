@@ -134,7 +134,7 @@ class TPUMultiConnector(MultiConnector):
         producer_divergent_hits; otherwise upstream's every-child rule holds,
         which on a producer is False because the transfer child never loads.
         """
-        if getattr(self, "_producer_divergent_hits", False):
+        if self._producer_divergent_hits:
             return any(c.supports_divergent_local_hybrid_hits for c in self._connectors)
         return super().supports_divergent_local_hybrid_hits
 
@@ -177,7 +177,7 @@ class TPUMultiConnector(MultiConnector):
         block_size: int,
     ) -> int | None:
         """Returns the first child's answer; None when no child can serve it
-        (asked by the pipeline chunk scheduler's local-hit lookup, #3090)."""
+        (asked by the pipeline chunk scheduler's local-hit lookup)."""
         for c in self._connectors:
             fn = getattr(c, "resolve_divergent_local_hit_tokens", None)
             if fn is not None:
