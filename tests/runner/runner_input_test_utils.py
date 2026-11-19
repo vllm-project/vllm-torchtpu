@@ -504,6 +504,8 @@ def attention_layer_mock(backend=PallasAttentionBackend, **attrs):
     """
     layer = MagicMock(spec=Attention)
     layer.get_attn_backend.return_value = backend
+    # A real layer always has an impl; a plain one keeps its KV DCP-sharded.
+    layer.impl = None
     if attrs:
         defaults = {
             "attn_type": AttentionType.DECODER,
