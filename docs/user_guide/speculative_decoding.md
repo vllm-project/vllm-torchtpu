@@ -53,6 +53,8 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
 
 DFlash and DSpark propose multi-token blocks in a single non-causal draft forward pass conditioned on target auxiliary hidden states (DSpark adds a lightweight sequential Markov head over the block logits) and verify them in a single target pass.
 
+With `--attention-backend CUSTOM` and a draft sharded over the target's tensor-parallel group (`draft_tensor_parallel_size` equal to `--tensor-parallel-size`, above 1), the server rejects a non-causal draft layer whose head size is not 64 at load: that backend's batched kernel supports causal attention only. A `draft_tensor_parallel_size` 1 draft runs a per-rank kernel that supports non-causal attention, so it is not rejected.
+
 ### DFlash
 
 ```bash
@@ -104,6 +106,13 @@ The startup profile times decode-shaped verify steps at several request counts, 
 - The startup profile runs one context length, `VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN` (default 8192, capped by `--max-model-len`). Without tensor parallelism, the server corrects the profile online by timing back-to-back decode steps; with it, the profile stands as measured.
 - Not supported with LoRA, pipeline parallelism, prefill context parallelism, or `--enforce-eager`.
 - vLLM's acceptance-rate metric counts unverified drafts as rejected; the mean acceptance length stays comparable.
+
+### DFlash and DSpark with decode context parallelism
+
+With `--decode-context-parallel-size` (DCP) above 1, each draft attention layer keeps its KV whole on every rank: the draft attends over the full context with its own (non-causal) mask, as without DCP, and reads its KV through the target's block table.
+
+- Requires `--disable-hybrid-kv-cache-manager`. The draft layer must share the target's single KV cache group, so the server rejects at startup: the hybrid KV cache manager (on by default), models with Mamba or linear-attention layers (for example GDN hybrids such as `Qwen3.5`, which cannot turn the hybrid manager off), and the unified KV block pool.
+- The draft KV takes more HBM: a draft page holds a whole DCP block (`--block-size` × DCP tokens) on every rank, so the draft KV bytes per rank grow by the DCP factor, and fewer KV blocks fit in the same memory.
 
 ---
 
