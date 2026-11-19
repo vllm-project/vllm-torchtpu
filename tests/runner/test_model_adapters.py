@@ -19,7 +19,13 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_torchtpu.layers.core.attention_metadata import (
+    AttentionMetadataBuilder,
+    AttentionMetadataBuilderContext,
+    stage_block_table_uploads,
+)
 from vllm_torchtpu.runner import kv_cache_manager, model_adapters, tpu_runner
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.model_adapters import (
@@ -100,6 +106,104 @@ def test_optional_hooks_default_to_no_ops():
     assert adapter.bind_draft(object()) is None
     assert adapter.precompile_fused_inputs([16], [4, None]) is None
     assert adapter.kv_cache_memory_budget() is None
+    assert adapter.build_attention_metadata(object(), 8) is None
+
+
+class _MetadataAdapter(_Adapter):
+    def __init__(self, runner, owned):
+        super().__init__(runner)
+        self.owned = owned
+
+    def build_attention_metadata(self, ctx, num_reqs_padded):
+        self.calls.append(("metadata", ctx, num_reqs_padded))
+        return self.owned
+
+
+def _metadata_runner(adapter):
+    """A runner with one real full-attention group (`attn.0`) and a fresh
+    walk context, so `_build_attention_metadata` stages and builds for real."""
+    runner = NS(
+        model_adapter=adapter,
+        device=torch.device("cpu"),
+        block_size=16,
+        max_num_reqs=4,
+        most_model_len=None,
+        position_ids=torch.zeros(8, dtype=torch.int32),
+        _unfenced_h2d_sources=[],
+        _free_h2d_sources={},
+        _registered_h2d_sources=set(),
+        _unified_kv_layout=False,
+        pcp_manager=None,
+    )
+    bt = MagicMock()
+    bt.max_num_blocks_per_req = 4
+    bt.get_cpu_tensor.return_value = torch.arange(16, dtype=torch.int32).view(4, 4)
+    runner.input_batch = NS(block_table=[bt])
+    builder = AttentionMetadataBuilder(
+        kv_cache_spec=FullAttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            page_size_padded=16384,
+        ),
+        layer_names=["attn.0"],
+        vllm_config=MagicMock(),
+        device=runner.device,
+        runner=runner,
+        kv_cache_group_id=0,
+    )
+    runner.attn_groups = [[NS(metadata_builders=[builder], layer_names=["attn.0"])]]
+    runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
+        num_reqs=4,
+        start_index=0,
+        use_max_model_len=True,
+        seq_lens=torch.ones(4, dtype=torch.int32),
+        query_start_loc=torch.arange(5, dtype=torch.int32),
+        request_distribution=torch.tensor([4, 4, 4], dtype=torch.int32),
+    )
+    return runner
+
+
+@pytest.fixture
+def staged(monkeypatch):
+    """The walks `stage_block_table_uploads` stages, by padded request count."""
+    calls = []
+
+    def spy(runner, ctx, num_reqs_padded, *args, **kwargs):
+        calls.append(num_reqs_padded)
+        return stage_block_table_uploads(runner, ctx, num_reqs_padded, *args, **kwargs)
+
+    monkeypatch.setattr(tpu_runner, "stage_block_table_uploads", spy)
+    return calls
+
+
+@pytest.mark.parametrize("num_reqs_padded", [None, 8])
+def test_build_attention_metadata_takes_the_adapter_metadata(staged, num_reqs_padded):
+    owned = {"attn.0": object()}
+    adapter = _MetadataAdapter(None, owned)
+    runner = _metadata_runner(adapter)
+    ctx = runner._attn_metadata_builder_ctx
+    built, spec = TPUModelRunner._build_attention_metadata(
+        runner, num_reqs=4, num_reqs_padded=num_reqs_padded
+    )
+    assert built is owned and spec is None
+    assert adapter.calls == [("metadata", ctx, num_reqs_padded or 4)]
+    # The hook runs before the walk: no block-table upload is staged.
+    assert staged == [] and ctx.staged_block_tables is None
+
+
+def test_build_attention_metadata_without_owned_metadata_runs_the_group_walk(
+    staged,
+):
+    adapter = _MetadataAdapter(None, None)
+    runner = _metadata_runner(adapter)
+    ctx = runner._attn_metadata_builder_ctx
+    built, spec = TPUModelRunner._build_attention_metadata(runner, num_reqs=4)
+    assert adapter.calls == [("metadata", ctx, 4)]
+    assert staged == [4] and set(ctx.staged_block_tables) == {0}
+    assert set(built) == {"attn.0"} and spec is None
+    assert built["attn.0"].block_tables.numel() == 16
 
 
 @pytest.mark.parametrize("model_kwargs", [None, {"extra": 7}])
