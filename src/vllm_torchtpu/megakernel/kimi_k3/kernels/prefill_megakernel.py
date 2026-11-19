@@ -2597,6 +2597,11 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     return ret
 
 
+def gmm_v2_default_vmem_limit() -> int:
+    """gmm_v2's VMEM budget when the caller gives none (its tiles follow it)."""
+    return int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+
+
 @jax.jit(
     static_argnames=[
         "tile_info",
@@ -2672,7 +2677,7 @@ def gmm_v2(
             group_offset = group_offset[None]
 
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+        vmem_limit_bytes = gmm_v2_default_vmem_limit()
 
     family = rhs.ndim == 4
     if family != (rhs_layer is not None):
@@ -6037,28 +6042,45 @@ def _moe_sp_shared_partial(chip_rows, weights):
     """This core's half of the shared expert over the chip's rows: FP32
     partials for _moe_sp_shared_reduce. Pure matmuls (no collectives), so
     it can overlap SparseCore work."""
-    # One-group GMMs: the shared expert's M (the chip's rows) is small, and
-    # the GMM keeps each weight tile on the MXU for all of it, with the
-    # activation fused on the FP32 accumulator.
-    rows = jnp.full((1,), chip_rows.shape[0], jnp.int32)
-    # Resident layer families ([L, ...]): the kernel selects the layer (a
-    # sliced operand would be copied).
-    family = weights["shared_gu"].ndim == 3
+    return _moe_sp_shared_down(_moe_sp_shared_gate_up(chip_rows, weights), weights)
+
+
+SHARED_EXPERT_ACT = "situ:4:25"  # the shared expert's gate/up activation
+
+
+def _shared_gmm(lhs, weights, name, **kwargs):
+    """One-group GMM over the chip's rows (small M: each weight tile stays on the
+    MXU for all of them); a resident ``[L, ...]`` family is selected in-kernel,
+    since a sliced operand would be copied."""
+    family = weights[name].ndim == 3
     layer = dict(rhs_layer=weights["expert_layer"]) if family else {}
+    rhs = weights[name][:, None] if family else weights[name][None]
+    return gmm_v2(lhs, rhs, jnp.full((1,), lhs.shape[0], jnp.int32), **layer, **kwargs)
 
-    def one_group(w):
-        return w[:, None] if family else w[None]
 
-    shared_mid = gmm_v2(chip_rows, one_group(weights["shared_gu"]), rows,
-                        fuse_act="situ:4:25", **layer)
-    return gmm_v2(shared_mid, one_group(weights["shared_down"]), rows,
-                  preferred_element_type=jnp.float32, **layer)
+def _moe_sp_shared_gate_up(chip_rows, weights):
+    """The shared expert's BF16 middle rows (gate/up and SiTU)."""
+    return _shared_gmm(chip_rows, weights, "shared_gu", fuse_act=SHARED_EXPERT_ACT)
+
+
+def _moe_sp_shared_down(shared_mid, weights):
+    """The shared expert's FP32 down-projection partials."""
+    return _shared_gmm(shared_mid, weights, "shared_down", preferred_element_type=jnp.float32)
 
 
 def _moe_sp_shared_reduce(partial, axis_name, n=32):
     return jax.lax.psum_scatter(
         partial, axis_name, scatter_dimension=0, tiled=True, axis_index_groups=shared_pairs(n),
     ).astype(jnp.bfloat16)
+
+
+def _moe_sp_shared_pair_sum(partial, partner, axis_name):
+    """``_moe_sp_shared_reduce`` from this core's partial ``[2 rows, width]`` and
+    the chip partner's partial of this core's rows ``[rows, width]``: the same
+    single FP32 add of the pair's two operands, then BF16."""
+    rows = partner.shape[0]
+    mine = jax.lax.dynamic_slice_in_dim(partial, jax.lax.axis_index(axis_name) % 2 * rows, rows)
+    return (mine + partner).astype(jnp.bfloat16)
 
 
 def _moe_sp_tail(routed, shared, prefix_local, length, weights, *,

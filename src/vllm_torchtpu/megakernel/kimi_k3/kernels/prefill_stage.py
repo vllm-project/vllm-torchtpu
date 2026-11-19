@@ -941,34 +941,15 @@ def make_mla_layer_stage(mesh, *, seq_len, segments, prefix_capacity, flash_tile
 MOE_CAPACITY = 65536  # routes per chip's experts per window: twice the 8K mean
 
 
-def _expert_metadata(ids, probs, first_expert, local_experts, capacity):
-    """This chip's routes in expert-major, token-major order (as the fused
-    slice MoE sorts them): each route's token row and weight
-    (``[capacity / 128, 128]`` each, zero past the last route), the routes
-    per local expert and their total (more than ``capacity``: dropped)."""
-    tokens, top = ids.shape
-    local = ids.astype(jnp.int32) - first_expert
-    valid = (local >= 0) & (local < local_experts) & (probs != 0)
-    keys = jnp.where(valid, local, local_experts).reshape(-1)
-    position = jnp.arange(tokens * top, dtype=jnp.int32)
-    packed = jax.lax.sort(keys * (tokens * top) + position, is_stable=False)[:capacity]
-    order, sorted_keys = packed % (tokens * top), packed // (tokens * top)
-    # One compare-and-sum pass (XLA's searchsorted is a serial scan).
-    counts = jnp.sum(
-        keys.reshape(tokens, top)[:, :, None] == jnp.arange(local_experts, dtype=jnp.int32),
-        axis=(0, 1), dtype=jnp.int32)
-    rows = jnp.where(sorted_keys < local_experts, order // top, 0)
-    weights = jnp.where(sorted_keys < local_experts, probs.reshape(-1)[order], 0)
-    shape = (capacity // 128, 128)
-    return (rows.astype(jnp.int32).reshape(shape), weights.astype(jnp.float32).reshape(shape),
-            counts, jnp.sum(counts))
-
-
 def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, collective_id=45):
-    """One MoE layer of a stage: sequence-parallel routing, the latent and
-    route all-gathers, then this chip's experts (EP4 x TP2) over every
-    token through the fused expert pipeline and its reduce-scatter ring,
-    and the latent-up / shared-expert tail. ``run(hidden, prefix,
+    """One MoE layer of a stage: sequence-parallel routing, the latent
+    all-gather (the shared expert's gate/up, the route exchange and the
+    expert-major route sort run between its ring steps), then this chip's
+    experts (EP4 x TP2) over every
+    token through the fused expert pipeline and its reduce-scatter ring
+    (the shared expert's down projection runs in its last drain, where its
+    chip-pair partials cross), and the
+    latent-up / shared-expert tail. ``run(hidden, prefix,
     families, length, slot)`` returns ``(output, routes)``: the new
     residual rows and the busiest chip's route count. A window whose
     busiest chip has more than ``capacity`` routes (skewed routing) takes
@@ -1003,33 +984,26 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
         latent_local = k.gmm_v2(
             x, w["latent_down"][:, None], jnp.full((1,), local_tokens, jnp.int32),
             rhs_layer=slot)
-        latent_all = k._moe_latent_all_gather(latent_local[:, :3584], tables, packed=True)
-        routes = jnp.concatenate(
-            (local_ids.astype(jnp.int32), jax.lax.bitcast_convert_type(local_probs, jnp.int32)),
-            axis=1)
-        routes = jax.lax.all_gather(routes, "k3_sp").reshape(seq_len, 32)
-        ids_all = routes[:, :16]
-        probs_all = jax.lax.bitcast_convert_type(routes[:, 16:], jnp.float32)
-        local_experts = w["expert_gu"].shape[-3]
-        expert_tp = n * local_experts // 896
-        ids, weights, counts, total = _expert_metadata(
-            ids_all, probs_all, (rank // expert_tp) * local_experts, local_experts, capacity)
-        busiest = jax.lax.pmax(total, "k3_sp")
-        return latent_all[None], ids[None], weights[None], counts[None], busiest
+        # Also computed (and dropped) when the window takes the SparseCore path.
+        latent_all, shared_mid, ids, weights, counts, busiest = fused.latent_all_gather_shared(
+            latent_local[:, :3584], k._moe_sp_pair_rows(x), slot, w["shared_gu"], tables,
+            local_ids.astype(jnp.int32).reshape(-1, 128), local_probs.reshape(-1, 128),
+            experts=896, local_experts=w["expert_gu"].shape[-3], capacity=capacity)
+        return latent_all[None], ids[None], weights[None], counts[None], shared_mid[None], busiest[0]
 
-    def experts(hidden, prefix, families, length, slot, latent_all, ids, weights, counts):
+    def experts(prefix, families, length, slot, latent_all, ids, weights, counts, shared_mid):
         w = {name: value[0] for name, value in families.items()}
         for name in selected_names:
             w[name] = w[name][slot[0]]
         w["expert_layer"] = slot
-        reduced = fused.routed_experts_ring(
+        reduced, shared, partner = fused.routed_experts_ring(
             latent_all[0], ids[0], weights[0], counts[0], slot, w["expert_gu"],
-            w["expert_gus"], w["expert_down"], w["expert_ds"], tables, tokens=seq_len,
-            capacity=capacity, collective_id=collective_id,
+            w["expert_gus"], w["expert_down"], w["expert_ds"], shared_mid[0], w["shared_down"],
+            tables, tokens=seq_len, capacity=capacity, collective_id=collective_id,
         )
-        shared = k._moe_sp_shared_partial(k._moe_sp_pair_rows(hidden[0]), w)
+        shared = k._moe_sp_shared_pair_sum(shared, partner, "k3_sp")
         output = k._moe_sp_tail(reduced, shared, prefix[0], length, w, axis_name="k3_sp",
-                                eps=eps, n=n)
+                                eps=eps, shared_reduced=True, n=n)
         return output[None]
 
     sharded, replicated = P("k3_sp"), P()
@@ -1037,21 +1011,21 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     # predicate needs no partition id.
     routed = jax.shard_map(
         route, mesh=mesh, in_specs=(sharded, sharded, replicated, replicated),
-        out_specs=(sharded,) * 4 + (replicated,), check_vma=False,
+        out_specs=(sharded,) * 5 + (replicated,), check_vma=False,
     )
     fused_experts = jax.shard_map(
-        experts, mesh=mesh, in_specs=(sharded,) * 3 + (replicated,) * 2 + (sharded,) * 4,
+        experts, mesh=mesh, in_specs=(sharded,) * 2 + (replicated,) * 2 + (sharded,) * 5,
         out_specs=sharded, check_vma=False,
     )
     reference = k._make_indexed_moe_sp_ring_reference(mesh, seq_len=seq_len)
 
     def run(hidden, prefix, families, length, slot):
         families = {name: families[name] for name in k.MOE_FAMILIES}
-        latent_all, ids, weights, counts, busiest = routed(hidden, families, length, slot)
+        latent_all, ids, weights, counts, shared_mid, busiest = routed(hidden, families, length, slot)
         output = jax.lax.cond(
             busiest <= capacity,
-            lambda: fused_experts(hidden, prefix, families, length, slot, latent_all, ids,
-                                  weights, counts),
+            lambda: fused_experts(prefix, families, length, slot, latent_all, ids, weights,
+                                  counts, shared_mid),
             lambda: reference(hidden, prefix, families, length, slot),
         )
         return output, jnp.broadcast_to(busiest, (n,))

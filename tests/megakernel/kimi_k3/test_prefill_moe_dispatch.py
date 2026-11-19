@@ -178,3 +178,109 @@ def test_metadata_matches_reference_at_ep16_and_ep8(ep, rank):
         probabilities.reshape(-1)[:live],
         [probs.reshape(-1)[position] for _, position in order],
     )
+
+
+@pytest.mark.parametrize("tokens, skew", [(512, False), (1536, False), (2048, True)])
+def test_stage_route_metadata_matches_argsort(tokens, skew):
+    """The stage MoE's in-ring route sort (each rank's _stage_route_keys and
+    sorted run, then every run through _stage_route_tasks in _spread's order)
+    against the XLA argsort it replaces: identical tokens, weights, counts
+    and busiest count, padded runs (1536) and an overfull rank pair included."""
+    import jax
+    from jax.experimental import pallas as pl
+
+    n, local, experts = 8, 224, 896
+    routes = tokens // n * 16
+    run = max(4096, 1 << (routes - 1).bit_length())
+    bits = (tokens * 16 - 1).bit_length()
+    capacity = min(65536, tokens * 16)
+    rng = np.random.default_rng(tokens)
+    pool = np.arange(local, 2 * local) if skew else np.arange(experts)
+    ids = np.stack([rng.choice(pool, 16, replace=False) for _ in range(tokens)]).astype(
+        np.int32
+    )
+    probs = rng.random((tokens, 16)).astype(np.float32) + 0.01
+    probs[rng.random((tokens, 16)) < 0.05] = 0.0
+    probs[-37:] = 0.0  # padding rows
+
+    def sources(ids_ref, probs_ref, keys, probabilities):
+        @pl.loop(0, n)
+        def _(rank):
+            mine = (
+                keys.at[pl.ds(rank * (run // 128), run // 128)],
+                probabilities.at[pl.ds(rank * (run // 128), run // 128)],
+            )
+            given = pl.ds(rank * (routes // 128), routes // 128)
+            mine[0][: routes // 128] = ids_ref[given]
+            mine[1][: routes // 128] = probs_ref[given]
+            fused._stage_route_keys(
+                *mine, routes=routes, base=rank * routes, bits=bits, experts=experts
+            )
+            for iterations, _, emit in fused._sort_route_loops(*mine, size=run):
+                emit(0, iterations)
+
+    window = jax.ShapeDtypeStruct((n * run // 128, 128), jnp.int32)
+    keys, probabilities = pl.pallas_call(
+        sources,
+        out_shape=(window, window.update(dtype=jnp.float32)),
+        interpret=True,
+    )(jnp.asarray(ids.reshape(-1, 128)), jnp.asarray(probs.reshape(-1, 128)))
+
+    local_ids = ids[:, :, None] - np.arange(0, experts, local)[None, None, :]
+    live = (probs != 0)[:, :, None] & (local_ids >= 0) & (local_ids < local)
+    busiest = live.sum(axis=(0, 1)).max()
+    for rank in (0, 3):
+        first = rank // 2 * local
+
+        def receiver(
+            keys, probabilities, tokens_out, weights_out, counts, most, first=first
+        ):
+            tasks = fused._stage_route_tasks(
+                keys,
+                probabilities,
+                counts,
+                most,
+                bits=bits,
+                first=first,
+                local=local,
+                experts=experts,
+                run=run,
+                capacity=capacity,
+            )
+            for pieces in fused._spread(tasks, n - 1):
+                for emit, begin, end in pieces:
+                    emit(begin, end)
+            tokens_out[...] = keys[: capacity // 128]
+            weights_out[...] = probabilities[: capacity // 128]
+
+        shape = (capacity // 128, 128)
+        out = pl.pallas_call(
+            receiver,
+            out_shape=(
+                jax.ShapeDtypeStruct(shape, jnp.int32),
+                jax.ShapeDtypeStruct(shape, jnp.float32),
+                jax.ShapeDtypeStruct((local,), jnp.int32),
+                jax.ShapeDtypeStruct((1,), jnp.int32),
+            ),
+            interpret=True,
+        )(keys, probabilities)
+        token_ids, weights, counts, most = (np.asarray(o) for o in out)
+        # prefill_stage's former XLA metadata: argsort of (expert, route position).
+        mine = np.where(
+            live[:, :, rank // 2], local_ids[:, :, rank // 2], local
+        ).reshape(-1)
+        order = np.argsort(
+            mine * (tokens * 16) + np.arange(tokens * 16), kind="stable"
+        )[:capacity]
+        kept = mine[order] < local
+        np.testing.assert_array_equal(
+            token_ids.reshape(-1), np.where(kept, order // 16, 0)
+        )
+        np.testing.assert_array_equal(
+            weights.reshape(-1).view(np.int32),
+            np.where(kept, probs.reshape(-1)[order], np.float32(0)).view(np.int32),
+        )
+        np.testing.assert_array_equal(
+            counts, np.bincount(mine[mine < local], minlength=local)
+        )
+        assert most[0] == busiest

@@ -63,6 +63,21 @@ class _Experts:
 EP16 = _Experts(local=56, middle=1536)
 EP8 = _Experts(local=112, middle=768)
 
+# Previous-tile rows each MXU panel of an 8K remaining-column down tile folds
+# in; rows past panel_count * this go to the unmasked tail loop.
+DOWN_PANEL_ROWS_8K = 16
+
+# Routed rows per chunk of the 8K combine loop; rows past whole chunks go to
+# its one-row tail loop.
+COMBINE_ROWS_8K = 8
+
+# Row step of the 8K GU/SiTU buckets above 128 rows.
+GU_BUCKET_STEP_8K = 32
+
+# Concurrent remote copies carrying the shared expert's partner rows across the
+# chip pair in routed_experts_ring.
+PAIR_EXCHANGE_COPIES = 4
+
 
 def experts_for(expert_parallel: int) -> _Experts:
     """The layout of ``prefill_expert_parallel`` 16 or 8."""
@@ -89,6 +104,72 @@ def _mod_pow2(value, divisor):
     return value & (divisor - 1)
 
 
+# The bitonic route sort's register window: 4096 routes, 32 rows of 128.
+_SORT_WINDOW, _SORT_ROWS = 4096, 32
+
+
+def _bitonic_partner(value, distance, lane):
+    """Each element's partner at ``distance`` (under the window) in a
+    ``[_SORT_ROWS, 128]`` window; ``lane``: the window's lane iota."""
+    rows = _SORT_ROWS
+    if distance >= 1024:
+        # Reorder register-sized chunks without a gather-index constant.
+        return jnp.concatenate(
+            [
+                value[
+                    8 * (i ^ _floordiv_pow2(distance, 1024)) : 8 * (i ^ _floordiv_pow2(distance, 1024)) + 8
+                ]
+                for i in range(_floordiv_pow2(rows, 8))
+            ],
+            axis=0,
+        )
+    if distance >= 128:
+        shape3 = (_floordiv_pow2(rows, 8), 8, 128)
+        index = jax.lax.broadcasted_iota(jnp.int32, shape3, 1)
+        return jnp.take_along_axis(
+            value.reshape(shape3),
+            index ^ _floordiv_pow2(distance, 128),
+            axis=1,
+            mode="promise_in_bounds",
+        ).reshape(value.shape)
+    return jnp.take_along_axis(
+        value, lane ^ distance, axis=1, mode="promise_in_bounds"
+    )
+
+
+def _bitonic_window(x, p, global_position, passes, lane):
+    """The in-window ``(distance, group)`` passes on one window's keys ``x``
+    and probabilities ``p``, at network positions ``global_position``."""
+    for distance, group in passes:
+        y, q = _bitonic_partner(x, distance, lane), _bitonic_partner(p, distance, lane)
+        descending = (global_position & group) != 0
+        upper = (global_position & distance) != 0
+        take_min = ~(descending ^ upper)
+        keep = ~((x < y) ^ take_min)
+        x, p = jnp.where(keep, x, y), jnp.where(keep, p, q)
+    return x, p
+
+
+def _bitonic_schedule(size, first_stage=1):
+    """The network's passes from ``first_stage`` (the stage merging bitonic
+    runs of ``2**first_stage``) in order: ``("window", passes)`` for a run of
+    in-window passes, ``("cross", distance, group)`` for a cross-window one."""
+    assert size >= _SORT_WINDOW and size & (size - 1) == 0
+    pending = []
+    for stage in range(first_stage, size.bit_length()):
+        for shift in reversed(range(stage)):
+            distance, group = 1 << shift, 1 << stage
+            if distance < _SORT_WINDOW:
+                pending.append((distance, group))
+                continue
+            if pending:
+                yield "window", tuple(pending)
+                pending = []
+            yield "cross", distance, group
+    if pending:
+        yield "window", tuple(pending)
+
+
 def _sort_route_steps(keys, probabilities, *, size):
     """Yield after each 4096-route window of the in-place bitonic network.
 
@@ -96,8 +177,7 @@ def _sort_route_steps(keys, probabilities, *, size):
     unique and the result has deterministic expert-major/token-major order.
     Probability values follow exactly the same swaps as their keys.
     """
-    window, rows = 4096, 32
-    assert size >= window and size & (size - 1) == 0
+    window, rows = _SORT_WINDOW, _SORT_ROWS
     shape = (rows, 128)
     row = jax.lax.broadcasted_iota(jnp.int32, shape, 0)
     lane = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
@@ -106,71 +186,204 @@ def _sort_route_steps(keys, probabilities, *, size):
     def view(ref, ordinal):
         return ref.at[pl.ds(ordinal * rows, rows), :]
 
-    def partner(value, distance):
-        if distance >= 1024:
-            # Reorder register-sized chunks without a gather-index constant.
-            return jnp.concatenate(
-                [
-                    value[
-                        8 * (i ^ _floordiv_pow2(distance, 1024)) : 8 * (i ^ _floordiv_pow2(distance, 1024)) + 8
-                    ]
-                    for i in range(_floordiv_pow2(rows, 8))
-                ],
-                axis=0,
-            )
-        if distance >= 128:
-            shape3 = (_floordiv_pow2(rows, 8), 8, 128)
-            index = jax.lax.broadcasted_iota(jnp.int32, shape3, 1)
-            return jnp.take_along_axis(
-                value.reshape(shape3),
-                index ^ _floordiv_pow2(distance, 128),
-                axis=1,
-                mode="promise_in_bounds",
-            ).reshape(shape)
-        return jnp.take_along_axis(
-            value, lane ^ distance, axis=1, mode="promise_in_bounds"
-        )
-
-    pending = []
-
-    def flush():
-        if not pending:
-            return
-        for ordinal in range(size // window):
-            kr, pr = view(keys, ordinal), view(probabilities, ordinal)
-            x, p = kr[...], pr[...]
-            global_position = positions + ordinal * window
-            for distance, group in pending:
-                y, q = partner(x, distance), partner(p, distance)
-                descending = (global_position & group) != 0
-                upper = (global_position & distance) != 0
-                take_min = ~(descending ^ upper)
-                keep = ~((x < y) ^ take_min)
-                x, p = jnp.where(keep, x, y), jnp.where(keep, p, q)
-            kr[...], pr[...] = x, p
+    for kind, *spec in _bitonic_schedule(size):
+        if kind == "window":
+            (passes,) = spec
+            for ordinal in range(size // window):
+                kr, pr = view(keys, ordinal), view(probabilities, ordinal)
+                global_position = positions + ordinal * window
+                kr[...], pr[...] = _bitonic_window(kr[...], pr[...], global_position, passes, lane)
+                yield
+            continue
+        distance, group = spec
+        stride = distance // window
+        for ordinal in range(size // (2 * window)):
+            low = ordinal // stride * (2 * stride) + ordinal % stride
+            high = low + stride
+            kl, kh = view(keys, low), view(keys, high)
+            plow, phigh = view(probabilities, low), view(probabilities, high)
+            x, y, p, q = kl[...], kh[...], plow[...], phigh[...]
+            ascending = (low * window & group) == 0
+            keep = ~((x < y) ^ ascending)
+            kl[...], kh[...] = jnp.where(keep, x, y), jnp.where(keep, y, x)
+            plow[...], phigh[...] = jnp.where(keep, p, q), jnp.where(keep, q, p)
             yield
-        pending.clear()
 
-    for stage in range(1, size.bit_length()):
-        for shift in reversed(range(stage)):
-            distance, group = 1 << shift, 1 << stage
-            if distance < window:
-                pending.append((distance, group))
-                continue
-            yield from flush()
-            stride = distance // window
-            for ordinal in range(size // (2 * window)):
-                low = ordinal // stride * (2 * stride) + ordinal % stride
-                high = low + stride
-                kl, kh = view(keys, low), view(keys, high)
-                plow, phigh = view(probabilities, low), view(probabilities, high)
+
+# Compiled bundles per loop iteration of _sort_route_loops' tasks, which
+# _spread balances: one in-window pass of a window, one cross-window pair
+# (deviceless, jax 0.11.2 / libtpu 0.0.50).
+_WINDOW_PASS_COST = 24
+_CROSS_PAIR_COST = 22
+
+
+def _sort_route_loops(keys, probabilities, *, size, first_stage=1):
+    """``_sort_route_steps``' network from ``first_stage`` as loop tasks
+    ``(iterations, cost, emit(begin, end))``, in order: each task one
+    ``pl.loop`` body however many windows it covers, for a kernel that runs
+    the sort between other work without unrolling it."""
+    window, rows = _SORT_WINDOW, _SORT_ROWS
+    shape = (rows, 128)
+
+    def view(ref, ordinal):
+        return ref.at[pl.ds(pl.multiple_of(ordinal * rows, rows), rows), :]
+
+    def window_task(passes):
+        def emit(begin, end):
+            @pl.loop(begin, end)
+            def _(ordinal):
+                lane = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+                positions = jax.lax.broadcasted_iota(jnp.int32, shape, 0) * 128 + lane
+                kr, pr = view(keys, ordinal), view(probabilities, ordinal)
+                kr[...], pr[...] = _bitonic_window(
+                    kr[...], pr[...], positions + ordinal * window, passes, lane)
+
+        return size // window, len(passes) * _WINDOW_PASS_COST, emit
+
+    def cross_task(distance, group):
+        stride = distance // window
+
+        def emit(begin, end):
+            @pl.loop(begin, end)
+            def _(ordinal):
+                low = _floordiv_pow2(ordinal, stride) * (2 * stride) + _mod_pow2(ordinal, stride)
+                kl, kh = view(keys, low), view(keys, low + stride)
+                plow, phigh = view(probabilities, low), view(probabilities, low + stride)
                 x, y, p, q = kl[...], kh[...], plow[...], phigh[...]
-                ascending = (low * window & group) == 0
+                ascending = (jnp.full(shape, low * window) & group) == 0
                 keep = ~((x < y) ^ ascending)
                 kl[...], kh[...] = jnp.where(keep, x, y), jnp.where(keep, y, x)
                 plow[...], phigh[...] = jnp.where(keep, p, q), jnp.where(keep, q, p)
-                yield
-    yield from flush()
+
+        return size // (2 * window), _CROSS_PAIR_COST, emit
+
+    return [window_task(*spec) if kind == "window" else cross_task(*spec)
+            for kind, *spec in _bitonic_schedule(size, first_stage)]
+
+
+def _spread(tasks, parts):
+    """Cut loop ``tasks`` (``_sort_route_loops``' form), in order, into
+    ``parts`` consecutive pieces of about equal cost: per part, its
+    ``(emit, begin, end)`` loop ranges."""
+    total = sum(iterations * cost for iterations, cost, _ in tasks)
+    plan = [[] for _ in range(parts)]
+    done = 0
+    for iterations, cost, emit in tasks:
+        begin = 0
+        while begin < iterations:
+            part = min(parts - 1, done * parts // total)
+            room = (part + 1) * total - done * parts  # in units of cost / parts
+            take = iterations - begin
+            if part < parts - 1:
+                take = max(1, min(take, -(-room // (cost * parts))))
+            plan[part].append((emit, begin, begin + take))
+            begin += take
+            done += take * cost
+    return plan
+
+
+# The sort key of a route no local expert takes, and of padding: above every
+# live key.
+_DEAD_KEY = 2**31 - 1
+
+# Words of four 8-bit expert tallies each counting loop of _stage_route_tasks
+# carries.
+_COUNT_QUADS = 16
+
+
+def _stage_route_keys(keys, probabilities, *, routes, base, bits, experts):
+    """Turn this rank's ``routes`` expert IDs (``keys[:routes / 128]``) and
+    probabilities (``probabilities[:routes / 128]``), in (token, slot) order,
+    into window sort keys in place: the global expert (``experts`` for a dead
+    route) over the window route position ``base`` + index. The rest of
+    ``keys`` is padding."""
+    shape = (8, 128)
+
+    @pl.loop(0, _floordiv_pow2(routes, 1024))
+    def _(block):
+        index = pl.ds(pl.multiple_of(block * 8, 8), 8)
+        ids, probs = keys[index, :], probabilities[index, :]
+        live = (probs != 0) & (ids >= 0) & (ids < experts)
+        position = (base + block * 1024 + jax.lax.broadcasted_iota(jnp.int32, shape, 0) * 128
+                    + jax.lax.broadcasted_iota(jnp.int32, shape, 1))
+        keys[index, :] = (jnp.where(live, ids, experts) << bits) | position
+
+    rows = _floordiv_pow2(routes, 128)
+    if rows < keys.shape[0]:
+        keys[rows:, :] = jnp.full((keys.shape[0] - rows, 128), _DEAD_KEY, jnp.int32)
+        probabilities[rows:, :] = jnp.zeros((keys.shape[0] - rows, 128), jnp.float32)
+
+
+def _stage_route_tasks(keys, probabilities, counts, busiest, *, bits, first, local, experts, run, capacity):
+    """The window's routes (``keys``/``probabilities``: every rank's
+    ``_stage_route_keys`` output, each run of ``run`` sorted) to this rank's
+    expert-major, token-major routes, as ``_spread`` loop tasks: the first
+    ``capacity / 128`` rows become each route's token and weight (zero past
+    the last), ``counts`` the routes of each of the ``local`` experts from
+    ``first``, ``busiest`` the most routes any rank's experts take.
+
+    Every live key is unique, so the bitonic network leaves exactly argsort's
+    order. Rekeyed to this rank's experts, a sorted run reads dead, then live
+    ascending, then dead: a rotation of an ascending run, so bitonic, and the
+    network goes on from the stage merging runs of ``run``."""
+    size = keys.shape[0] * 128
+    shape = (8, 128)
+    blocks = _floordiv_pow2(size, 1024)
+
+    def block(i):
+        return pl.ds(pl.multiple_of(i * 8, 8), 8)
+
+    def rekey(begin, end):
+        def body(i, below):
+            key = keys[block(i), :]
+            expert = key >> bits
+            below = tuple(c + jnp.where(expert < g * local, 1, 0) for g, c in enumerate(below, 1))
+            mine = expert - first
+            live = (mine >= 0) & (mine < local)
+            keys[block(i), :] = jnp.where(live, (mine << bits) | (key & ((1 << bits) - 1)), _DEAD_KEY)
+            return below
+
+        groups = experts // local
+        below = jax.lax.fori_loop(0, blocks, body, (jnp.zeros(shape, jnp.int32),) * groups)
+        totals = [jnp.sum(below[0])] + [jnp.sum(b) - jnp.sum(a) for a, b in zip(below, below[1:])]
+        busiest[...] = functools.reduce(jnp.maximum, totals)[None]
+
+    # A lane meets one route a block: its 8-bit tallies, four experts a word, can't overflow.
+    assert blocks < 256
+
+    def count(chunk):
+        quads = range(chunk * _COUNT_QUADS, min(pl.cdiv(local, 4), (chunk + 1) * _COUNT_QUADS))
+
+        def emit(begin, end):
+            def body(i, tallies):
+                expert = keys[block(i), :] >> bits
+                one, quad = 1 << ((expert & 3) << 3), expert >> 2
+                return tuple(t + jnp.where(quad == q, one, 0) for q, t in zip(quads, tallies))
+
+            tallies = jax.lax.fori_loop(0, blocks, body, (jnp.zeros(shape, jnp.int32),) * len(quads))
+            index = jnp.arange(local, dtype=jnp.int32)
+            total = jnp.zeros((local,), jnp.int32) if chunk == 0 else counts[...]
+            for q, t in zip(quads, tallies):
+                for e in range(4 * q, min(local, 4 * q + 4)):
+                    total = jnp.where(index == e, jnp.sum((t >> ((e & 3) << 3)) & 255), total)
+            counts[...] = total
+
+        return 1, blocks * (3 * len(quads) + 6) // 2, emit
+
+    def extract(begin, end):
+        @pl.loop(begin, end)
+        def _(i):
+            key = keys[block(i), :]
+            live = key < (local << bits)
+            keys[block(i), :] = jnp.where(live, _floordiv_pow2(key & ((1 << bits) - 1), 16), 0)
+            probabilities[block(i), :] = jnp.where(live, probabilities[block(i), :], 0.0)
+
+    return [
+        (1, blocks * 12, rekey),
+        *(count(chunk) for chunk in range(pl.cdiv(local, 4 * _COUNT_QUADS))),
+        *_sort_route_loops(keys, probabilities, size=size, first_stage=run.bit_length() - 1),
+        (_floordiv_pow2(capacity, 1024), 9, extract),
+    ]
 
 
 class _Top16:
@@ -1065,18 +1278,24 @@ def _routed_experts(
     *,
     tokens,
     probabilities_ready,
+    overlap_last_reduce=None,
     capacity=None,
     experts=EP16,
 ):
     """Joint GU/SiTU/first-down pipeline followed by remaining columns.
 
     ``capacity``: the most routes the metadata holds (default: every route
-    below 8K tokens, 32768 at 8K); the ring's length is the tables'."""
+    below 8K tokens, 32768 at 8K); the ring's length is the tables'.
+    ``overlap_last_reduce(reduce)`` runs the last column's reduce-scatter,
+    once the columns' VMEM is released: ``reduce(idle, polls)`` drains it,
+    calling ``idle(poll)`` after each of at least ``polls`` polls. Without it
+    the reduce-scatter drains with nothing overlapped."""
     columns = 1792 if tokens < 8192 else 896
     tile = 128 if tokens < 8192 else 256
-    unroll = 8 if tokens < 8192 else 32
+    unroll = 8 if tokens < 8192 else COMBINE_ROWS_8K
     gu_unroll = 4 if tokens < 8192 else 8
     first_down_unroll = 2 if tokens < 8192 else 8
+    remaining_down_unroll = 8 if tokens < 8192 else DOWN_PANEL_ROWS_8K
     if capacity is None:
         capacity = 0 if tokens < 8192 else 32768
     metadata_row_capacity = capacity
@@ -1294,7 +1513,7 @@ def _routed_experts(
             previous = packed.at[_mod_pow2(g + 1, 2)]
             previous_g = jnp.maximum(g - 1, 0)
             panel_count = pl.cdiv(tn, pltpu.get_tpu_info().mxu_column_size)
-            down_unroll = first_down_unroll if first else unroll
+            down_unroll = first_down_unroll if first else remaining_down_unroll
 
             def overlap_work(panel):
                 inline_updates(g, previous, [
@@ -1333,12 +1552,9 @@ def _routed_experts(
                 consume(g, current, loop_unroll=8 if first else unroll)
                 if not first:
                     advance(jnp.int32(ranks), n - 1, subtotal_vmem, drain=True)
-                    emit_subtotals(subtotal_vmem)
+                    # The last column reduces from sums after this pipeline.
+                    pl.when(n < width // tn - 1)(lambda: emit_subtotals(subtotal_vmem))
                     state[0] = 0
-
-                    @pl.when(n == width // tn - 1)
-                    def last():
-                        advance(jnp.int32(ranks), n, subtotal_vmem, drain=True)
 
         (_, gu_ws), gu_ys = k.generate_block_specs(metadata, gu_cfg)
         gu_ws = k.FusedWeightsRef(gate=gu_ws, up=gu_ws)
@@ -1503,6 +1719,21 @@ def _routed_experts(
                 in_specs=(xs, shifted_ws),
                 out_specs=(),
             )(middle.reshape(-1, sub, mid), w, scratches=(metadata,))
+
+        def last_subtotal(rows, cols):
+            """emit_subtotals' BF16 value of the last column, read from sums."""
+            blocks = pl.ds(cols.start // 128, cols.size // 128)
+            values = sums.at[rows, blocks][...].reshape(rows.size, cols.size)
+            return values.astype(jnp.bfloat16).astype(ring_dtype)
+
+        # With subtotal_vmem released, the last column's reduce-scatter reads
+        # sums directly.
+        run_last_reduce = overlap_last_reduce or (lambda reduce: reduce(None, 0))
+        run_last_reduce(lambda idle, polls: _ready_reduce(
+            tables, None, out.at[:, pl.ds(width - tn, tn)], sends, receives, credits, stores, payload, rx,
+            streams=regions, buffers=2, state=state, ring_meta=ring_meta, drain=True, load=last_subtotal,
+            idle=idle, polls=polls,
+        ))
 
     def run(**scratch):
         kernel(
@@ -2302,8 +2533,7 @@ def _gu_inner(lhs, rhs, output, partial, metadata, *, cfgs, overlap_work):
     aligned = start - _mod_pow2(start, cfgs.dims.size_lhs_sublane)
     first, last = start - aligned, end - aligned
 
-    def product(bucket_index):
-        rows = cfgs.tiles.bucket_base * (bucket_index + 1)
+    def product(rows):
         value = _expert_product(
             lhs, rhs, cfgs=cfgs, bucket_rows=rows, overlap_work=overlap_work
         )
@@ -2318,14 +2548,21 @@ def _gu_inner(lhs, rhs, output, partial, metadata, *, cfgs, overlap_work):
             _mod_pow2(last, cfgs.dims.size_lhs_sublane) == 0, zeros, output[last_row]
         )
 
-    # At 8K, share the 128-row product for both small buckets.
-    # Keep route order, trading padded work for fewer instruction overlays.
-    first_bucket = 1 if cfgs.tiles.tile_m == 256 else 0
-    branches = [
-        functools.partial(product, bucket_index=i)
-        for i in range(first_bucket, _floordiv_pow2(cfgs.tiles.tile_m, cfgs.tiles.bucket_base))
-    ]
-    lax.switch(jnp.maximum(_floordiv_pow2(last, cfgs.tiles.bucket_base) - first_bucket, 0), branches)
+    if cfgs.tiles.tile_m == 256:
+        # At 8K, share the 128-row product for all small tiles. Keep route
+        # order, trading padded work for fewer instruction overlays. Larger
+        # tiles take the smallest bucket that holds them; every bucket body
+        # accumulates each output's full K in one MXU result buffer, so a
+        # row's value does not depend on the bucket. Rows past the bucket keep
+        # stale values; the down column reads them but consumes live rows only.
+        step = GU_BUCKET_STEP_8K
+        assert (cfgs.tiles.tile_m - 128) % step == 0 and step % cfgs.dims.size_lhs_sublane == 0
+        sizes = range(128, cfgs.tiles.tile_m + 1, step)
+        index = sum((last > rows).astype(jnp.int32) for rows in sizes[:-1])
+    else:
+        sizes = range(cfgs.tiles.bucket_base, cfgs.tiles.tile_m + 1, cfgs.tiles.bucket_base)
+        index = _floordiv_pow2(last, cfgs.tiles.bucket_base)
+    lax.switch(index, [functools.partial(product, rows) for rows in sizes])
 
 
 def _down_inner(lhs, rhs, output, metadata, *, cfgs, overlap_work):
@@ -2381,6 +2618,9 @@ def _ready_reduce(
     sparse_poll=True,
     members=None,
     store=None,
+    load=None,
+    idle=None,
+    polls=0,
 ):
     """Same 12-stream protocol with cached descriptors and cheap failed polls.
 
@@ -2389,13 +2629,18 @@ def _ready_reduce(
     are cached. Neither a failed receive nor a failed credit poll needs a
     payload address. ``members``: the ring's length (default: every rank of
     the tables). ``store``: writes the reduced payload out after the drain
-    (default: one copy to ``o_ref``).
+    (default: one copy to ``o_ref``). ``load(rows, cols)``: a contribution
+    in the payload's dtype (default: ``x_ref``'s, converted). ``idle(poll)``
+    runs after each poll of a drain, which polls at least ``polls`` times.
     """
     assert buffers == 2
     count = len(streams)
     n = tables_ref.shape[-1]
     stride = 2 + n
     members = n if members is None else members
+    if load is None:
+        def load(rows, cols):
+            return x_ref.at[rows, cols][...].astype(payload.dtype)
 
     def remote(stream, rows, cols, target, bank):
         return pltpu.make_async_remote_copy(
@@ -2427,7 +2672,7 @@ def _ready_reduce(
             rows, cols = pl.ds(begin, size), pl.ds(col_begin, width)
             source_rows = pl.ds(pl.multiple_of(ring_meta[base + 2], o_ref.shape[0]) + begin, size)
             target = (ring_meta[base],)
-            payload.at[rows, cols][...] = x_ref.at[source_rows, cols][...].astype(payload.dtype)
+            payload.at[rows, cols][...] = load(source_rows, cols)
             remote(stream, rows, cols, target, jnp.int32(0)).start()
             state[1 + stream] = 1
             state[1 + count + stream] = 0
@@ -2457,9 +2702,7 @@ def _ready_reduce(
                     target = (ring_meta[base],)
                     remote(stream, rows, cols, target, bank).wait()
                     source_rows = pl.ds(pl.multiple_of(ring_meta[base + 2 + step], o_ref.shape[0]) + begin, size)
-                    payload.at[rows, cols][...] = (
-                        x_ref.at[source_rows, cols][...].astype(payload.dtype) + received.at[bank, rows, cols][...]
-                    )
+                    payload.at[rows, cols][...] = load(source_rows, cols) + received.at[bank, rows, cols][...]
                     pl.semaphore_signal(
                         credits.at[stream], 1, device_id=(ring_meta[base + 1],), device_id_type=pl.DeviceIdType.MESH
                     )
@@ -2490,10 +2733,12 @@ def _ready_reduce(
     if drain:
 
         def pending(i):
-            return state[0] != 1
+            return (state[0] != 1) | (i < polls)
 
         def iterate(i):
             sweep()
+            if idle is not None:
+                idle(i)
             return i + 1
 
         jax.lax.while_loop(pending, iterate, jnp.int32(0))
@@ -3182,22 +3427,448 @@ def _column_overflow(latent, ids, probs, counts, slot, w, tables, *, tokens, cap
     return jax.lax.fori_loop(0, passes, one, jnp.zeros((tokens // 32, 3584), jnp.float32))
 
 
+def _shared_tiles(lhs, weights, fuse_act=None):
+    """The tiles the one-group ``k.gmm_v2`` call of ``k._shared_gmm`` picks for
+    these operands: the kernels below repeat its MXU dots exactly, since the
+    compiler's split of a dot's K passes over the two MXUs (and so the
+    rounding) follows the dot's shape."""
+    rhs = jax.ShapeDtypeStruct((1, *weights.shape[-2:]), weights.dtype)
+    cfgs = k.make_gmm_configs(
+        lhs, rhs, None, jax.ShapeDtypeStruct((1,), jnp.int32), jax.ShapeDtypeStruct((1,), jnp.int32),
+        tile_info=k.calculate_tiling, vmem_limit_bytes=k.gmm_v2_default_vmem_limit(),
+        out_dtype=None, acc_dtype=None, fuse_act=fuse_act)
+    return cfgs.tiles
+
+
+def latent_all_gather_shared(latent, chip_rows, layer, shared_gu, tables, route_ids, route_probs, *,
+                             experts, local_experts, capacity):
+    """``k._moe_latent_all_gather(latent, tables, packed=True)`` with the gate/up
+    projection of this core's half of the TP2 shared expert
+    (``k._moe_sp_shared_gate_up``) and the window's route exchange and expert
+    metadata computed between its ring steps, whose transfers leave the
+    MXU idle.
+
+    ``chip_rows``: both cores' rows ``[2 rows, 7168]`` (``k._moe_sp_pair_rows``);
+    ``shared_gu``: the resident ``[L, 7168, 2 inner]`` family, at ``layer``
+    (``[1]``). The gmm_v2 (column tile, row tile) units are spread evenly over
+    the ring steps, each the gmm_v2 inner kernel's dots, SiTU and BF16 rounding.
+    ``route_ids``/``route_probs``: this rank's top-16 expert IDs and weights
+    (zero: no route), ``[rows 16 / 128, 128]`` in (token, slot) order. Step 0
+    sorts them and sends them to every rank, the later steps sort the window's
+    routes for this rank's ``local_experts`` of the model's ``experts``
+    (``_stage_route_tasks``). Returns
+    the gathered latent ``[n rows, 2, 1792]``, the shared middle
+    ``[2 rows, inner]`` (``k._moe_sp_shared_down``'s input), and this rank's
+    expert-major, token-major routes: each route's token and weight
+    (``[capacity / 128, 128]``, zero past the last), the routes per local
+    expert, and ``[1]`` the most routes any rank's experts take."""
+    rows, width = latent.shape
+    n = tables.shape[-1]
+    routes = route_ids.size
+    run = max(_SORT_WINDOW, 1 << (routes - 1).bit_length())  # a rank's sorted routes, padded
+    run_rows = run // 128
+    bits = (n * routes - 1).bit_length()
+    expert_ranks = n * local_experts // experts
+    if route_ids.shape != (routes // 128, 128) or route_probs.shape != route_ids.shape or routes % 1024:
+        raise ValueError("the route exchange takes whole [8, 128] blocks of top-16 routes")
+    shape = (rows, 2, width // 2)
+    regions = k._regions(rows, shape[-1])
+    streams, buffers = len(regions), 2
+    pair, hidden = chip_rows.shape
+    inner = shared_gu.shape[-1] // 2
+    tiles = _shared_tiles(chip_rows, shared_gu, k.SHARED_EXPERT_ACT)
+    tm, tn = tiles.tile_m, tiles.tile_n
+    columns = pl.cdiv(inner, tn)
+    last = inner - (columns - 1) * tn
+    if tiles.tile_k != hidden or tiles.bucket_base != tm or pair % tm or pair != 2 * rows:
+        raise ValueError("the shared gate/up must run as one-bucket, full-K gmm_v2 tiles")
+    row_tiles = pair // tm
+    units = columns * row_tiles
+    vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+
+    sublane = k._get_lhs_sublane_size(chip_rows.dtype, pair)
+
+    def tile_product(lhs, weights, mid):
+        """gmm_v2 ``inner_kernel``'s one-K-step tile (no masked rows) into
+        ``mid``: its dots, activation and rounding, in its order, and its zero
+        partial added to the first sublane block (-0.0 there becomes +0.0)."""
+        x = lhs[...]
+        rhs = k.interleave_lane(weights[0], weights[1])
+        chunk = pltpu.get_tpu_info().mxu_column_size
+        products = []
+        for start in range(0, rhs.shape[1], chunk):
+            acc = jnp.zeros((tm, min(chunk, rhs.shape[1] - start)), jnp.float32)
+            acc += jnp.matmul(x, rhs[:, start:start + chunk], preferred_element_type=jnp.float32)
+            products.append(acc)
+        mid[...] = k.apply_act_fn(jnp.concatenate(products, axis=1), k.SHARED_EXPERT_ACT).astype(mid.dtype)
+        mid[pl.ds(0, sublane)] += jnp.zeros((sublane, tn), mid.dtype)
+
+    def kernel(tables_ref, layer_ref, x, rows_ref, gu, ids_ref, probs_ref, out, middle, tokens_out, weights_out,
+               counts_out, busiest_out, load_sems, send_sems, recv_sems, credits, store_sems, payload, received,
+               weights, weight_sems, keys, probabilities, counts, busiest, route_sems):
+        step = pl.program_id(1)
+        gu = gu.at[layer_ref[0]]
+        rank = lax.axis_index("k3_sp")
+        own = pl.ds(pl.multiple_of(rank * run_rows, run_rows), run_rows)
+        loaded = pl.ds(0, routes // 128)
+        route_loads = [pltpu.make_async_copy(source, dest.at[own].at[loaded], route_sems.at[i])
+                       for i, (source, dest) in enumerate(((ids_ref, keys), (probs_ref, probabilities)))]
+
+        @pl.when(step == 0)
+        def load_routes():
+            for load in route_loads:
+                load.start()
+
+        def route_copy(i, ref, peer):
+            """Our sorted routes to the same rows of ``peer``'s ``ref``."""
+            return pltpu.make_async_remote_copy(ref.at[own], ref.at[own], route_sems.at[2], route_sems.at[3 + i],
+                                                device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
+        # Step s runs units [s U / n, (s + 1) U / n) of the U = columns x row
+        # tiles, column-tile major; column tile c's weights load into slot
+        # c % 2 while tile c - 1 runs.
+        first, end = step * units // n, (step + 1) * units // n
+
+        def all_gather():
+            k._all_gather_kernel(tables_ref, x, out, load_sems, send_sems, recv_sems, credits,
+                                 store_sems, payload, received, regions=regions, buffers=buffers)
+
+        def by_width(c, use):
+            """``use(valid)`` for column tile c, of which the first ``valid``
+            columns exist (gmm_v2's last tile reads past them and drops their
+            products)."""
+            pl.when(c < columns - 1)(lambda: use(tn))
+            pl.when(c == columns - 1)(lambda: use(last))
+
+        def weight_loads(c, valid):
+            slot = _mod_pow2(c, 2)
+            return [pltpu.make_async_copy(gu.at[:, pl.ds(half * inner + c * tn, valid)],
+                                          weights.at[slot, half, :, pl.ds(0, valid)], weight_sems.at[slot, half])
+                    for half in (0, 1)]
+
+        def start_weights(c):
+            def start(valid):
+                for load in weight_loads(c, valid):
+                    load.start()
+            by_width(c, start)
+
+        def wait_weights(c):
+            def wait(valid):
+                for load in weight_loads(c, valid):
+                    load.wait()
+            by_width(c, wait)
+
+        @pl.when(step == 0)
+        def prologue():
+            for c in range(min(columns, 2)):
+                start_weights(c)
+
+        def gate_up(lhs, mid, lhs_sems, mid_sems):
+            def lhs_copy(u):
+                slot = _mod_pow2(u - first, 2)
+                return pltpu.make_async_copy(rows_ref.at[pl.ds(u % row_tiles * tm, tm)], lhs.at[slot],
+                                             lhs_sems.at[slot])
+
+            def mid_copy(u, valid):
+                slot, c = _mod_pow2(u - first, 2), u // row_tiles
+                return pltpu.make_async_copy(mid.at[slot, :, pl.ds(0, valid)],
+                                             middle.at[pl.ds(u % row_tiles * tm, tm), pl.ds(c * tn, valid)],
+                                             mid_sems.at[slot])
+
+            def mid_wait(u):
+                by_width(u // row_tiles, lambda valid: mid_copy(u, valid).wait())
+
+            pl.when(first < end)(lambda: lhs_copy(first).start())
+            all_gather()
+
+            @pl.loop(first, end)
+            def unit(u):
+                slot, c = _mod_pow2(u - first, 2), u // row_tiles
+                lhs_copy(u).wait()
+
+                @pl.when(u + 1 < end)
+                def prefetch():
+                    lhs_copy(u + 1).start()
+
+                @pl.when(u % row_tiles == 0)
+                def column_tile():
+                    wait_weights(c)
+                    pl.when(jnp.logical_and(c >= 1, c + 1 < columns))(lambda: start_weights(c + 1))
+
+                @pl.when(u - first >= 2)
+                def reuse():
+                    mid_wait(u - 2)
+
+                tile_product(lhs.at[slot], weights.at[_mod_pow2(c, 2)], mid.at[slot])
+                by_width(c, lambda valid: mid_copy(u, valid).start())
+
+            for back in (2, 1):
+                pl.when(end - back >= first)(lambda back=back: mid_wait(end - back))
+
+        @pl.when(step == 0)
+        def enter_mesh():
+            # Step 0 writes every rank's keys, not only the ring neighbours'
+            # that the ring's entry barrier meets. It shares the barrier
+            # semaphore and runs first, so a ring signal counted here comes
+            # from a rank this barrier has released: every rank has entered.
+            barrier = pltpu.get_barrier_semaphore()
+            for peer in range(n):
+                pl.semaphore_signal(barrier, 1, device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
+            pl.semaphore_wait(barrier, n)
+
+        pl.run_scoped(gate_up, vmem((2, tm, hidden), chip_rows.dtype), vmem((2, tm, tn), chip_rows.dtype),
+                      dma((2,)), dma((2,)))
+
+        @pl.when(step == 0)
+        def send_routes():
+            for load in route_loads:
+                load.wait()
+            mine = keys.at[own], probabilities.at[own]
+            _stage_route_keys(*mine, routes=routes, base=rank * routes, bits=bits, experts=experts)
+            for iterations, _, emit in _sort_route_loops(*mine, size=run):
+                emit(0, iterations)
+            for i in range(1, n):
+                for j, ref in enumerate((keys, probabilities)):
+                    route_copy(j, ref, lax.rem(rank + i, n)).start()
+
+        tasks = _stage_route_tasks(keys, probabilities, counts, busiest, bits=bits,
+                                   first=rank // expert_ranks * local_experts, local=local_experts,
+                                   experts=experts, run=run, capacity=capacity)
+        for part, pieces in enumerate(_spread(tasks, n - 1), 1):
+
+            @pl.when(step == part)
+            def metadata(part=part, pieces=pieces):
+                if part == 1:
+                    for _ in range(1, n):
+                        for j, ref in enumerate((keys, probabilities)):
+                            copy = route_copy(j, ref, rank)
+                            copy.wait_send()
+                            copy.wait_recv()
+                for emit, begin, end in pieces:
+                    emit(begin, end)
+                if part == n - 1:
+                    exports = [pltpu.make_async_copy(source, dest, route_sems.at[5])
+                               for source, dest in ((keys.at[:capacity // 128], tokens_out),
+                                                    (probabilities.at[:capacity // 128], weights_out),
+                                                    (counts, counts_out), (busiest, busiest_out))]
+                    for copy in exports:
+                        copy.start()
+                    for copy in exports:
+                        copy.wait()
+
+    itemsize = chip_rows.dtype.itemsize
+    weight_bytes = 2 * 2 * hidden * tn * itemsize
+    tile_bytes = (2 * tm * hidden + 2 * tm * tn) * itemsize
+    route_bytes = 2 * n * run * 4
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    return pl.pallas_call(
+        kernel,
+        out_shape=(jax.ShapeDtypeStruct((n * rows, *shape[1:]), latent.dtype),
+                   jax.ShapeDtypeStruct((pair, inner), chip_rows.dtype),
+                   jax.ShapeDtypeStruct((capacity // 128, 128), jnp.int32),
+                   jax.ShapeDtypeStruct((capacity // 128, 128), jnp.float32),
+                   jax.ShapeDtypeStruct((local_experts,), jnp.int32),
+                   jax.ShapeDtypeStruct((1,), jnp.int32)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(1, n),
+            in_specs=(hbm,) * 5,
+            out_specs=(hbm,) * 6,
+            scratch_shapes=(
+                dma((streams,)),
+                dma((streams,)),
+                dma((buffers, streams)),
+                pltpu.SemaphoreType.REGULAR((streams,)),
+                dma((streams,)),
+                vmem(shape, latent.dtype),
+                vmem((buffers, *shape), latent.dtype),
+                vmem((2, 2, hidden, tn), chip_rows.dtype),
+                dma((2, 2)),
+                vmem((n * run_rows, 128), jnp.int32),
+                vmem((n * run_rows, 128), jnp.float32),
+                vmem((local_experts,), jnp.int32),
+                vmem((1,), jnp.int32),
+                dma((6,)),
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=41,
+            vmem_limit_bytes=min(3 * rows * width * 2 + weight_bytes + tile_bytes + route_bytes + 8 * 1024**2,
+                                 pltpu.get_tpu_info().vmem_capacity_bytes),
+        ),
+        name="kimi_prefill_moe_latent_ag_shared",
+    )(jnp.asarray(tables, jnp.int32), layer, latent.reshape(shape), chip_rows, shared_gu, route_ids, route_probs)
+
+
+def _enter_pair_exchange(ranks):
+    """Wait until every rank has entered, so the chip partner's ``partner``
+    output is live for _shared_down_overlapped's copies."""
+    # The ring's later entry barriers (_ready_reduce) share this semaphore: a
+    # ring signal counted here comes from a rank past this full barrier, so
+    # every rank has still entered.
+    barrier = pltpu.get_barrier_semaphore()
+    for peer in range(ranks):
+        pl.semaphore_signal(barrier, 1, device_id=(peer,), device_id_type=pl.DeviceIdType.MESH)
+    pl.semaphore_wait(barrier, ranks)
+
+
+def _shared_down_overlapped(reduce, mid, down, partial, partner, sems, *, tiles):
+    """``k._moe_sp_shared_down`` as its one-group gmm_v2's (column tile, row
+    tile) units, each that kernel's dots, row mask and FP32 store, one after
+    each poll of ``reduce(idle, polls)`` (a ring drain that calls
+    ``idle(poll)`` after each of at least ``polls`` polls).
+
+    ``mid``: the chip pair's shared middle rows ``[2 rows, inner]``; ``down``:
+    this layer's ``[inner, hidden]``. Writes ``partial`` in whole tiles
+    (``[row tiles x tm, column tiles x tn]``). A column tile's units take the
+    chip partner's row tiles first; once they are stored, this core's rows of
+    the partner's half cross to its ``partner`` ``[rows, column tiles x tn]``
+    (the chip-pair psum_scatter's transfer), overlapping the rest. Waits for
+    both directions."""
+    pair, inner = mid.shape
+    hidden = down.shape[-1]
+    tm, tn, base = tiles.tile_m, tiles.tile_n, tiles.bucket_base
+    rows = partner.shape[0]
+    if tiles.tile_k != inner or pair % base or tm % base or pair != 2 * rows:
+        raise ValueError("the shared down must run as full-K gmm_v2 tiles of whole buckets")
+    if rows % (8 * PAIR_EXCHANGE_COPIES):
+        raise ValueError("each pair exchange copy needs whole FP32 row tiles")
+    row_tiles, columns = pl.cdiv(pair, tm), pl.cdiv(hidden, tn)
+    last_rows, last_cols = pair - (row_tiles - 1) * tm, hidden - (columns - 1) * tn
+    units, size = columns * row_tiles, rows // PAIR_EXCHANGE_COPIES
+    rank = lax.axis_index("k3_sp")
+    theirs = 1 - _mod_pow2(rank, 2)
+    # The partner's row tiles are [first, first + count), taken mod row_tiles.
+    first = theirs * (rows // tm)
+    count = jnp.where(theirs == 1, row_tiles - rows // tm, pl.cdiv(rows, tm))
+
+    def bucket(valid):
+        """gmm_v2's body rows for a tile of ``valid`` rows: ``m_end_local //
+        bucket_base``, clamped, picks the bucket."""
+        return base * (min(valid // base, tm // base - 1) + 1)
+
+    def by_size(index, tiles_, last, full, use):
+        """``use(valid)`` for tile ``index`` of ``tiles_``, of which the first
+        ``valid`` rows or columns exist (``last`` in the last tile)."""
+        if last == full:
+            use(full)
+            return
+        pl.when(index < tiles_ - 1)(lambda: use(full))
+        pl.when(index == tiles_ - 1)(lambda: use(last))
+
+    def scoped(lhs, weights, out, lhs_sems, weight_sem, out_sem):
+        def place(u):
+            column, i = u // row_tiles, u % row_tiles
+            tile = first + i
+            return column, i, jnp.where(tile >= row_tiles, tile - row_tiles, tile)
+
+        def lhs_copies(u, use):
+            tile, slot = place(u)[2], _mod_pow2(u, 2)
+            by_size(tile, row_tiles, last_rows, tm, lambda valid: use(pltpu.make_async_copy(
+                mid.at[pl.ds(tile * tm, valid)], lhs.at[slot, pl.ds(0, valid)], lhs_sems.at[slot])))
+
+        def weight_copies(column, use):
+            by_size(column, columns, last_cols, tn, lambda valid: use(pltpu.make_async_copy(
+                down.at[:, pl.ds(column * tn, valid)], weights.at[:, pl.ds(0, valid)], weight_sem)))
+
+        def store(u):
+            column, _, tile = place(u)
+            return pltpu.make_async_copy(out, partial.at[pl.ds(tile * tm, tm), pl.ds(column * tn, tn)], out_sem)
+
+        def exchange(column, part):
+            return pltpu.make_async_remote_copy(
+                partial.at[pl.ds(theirs * rows + part * size, size), pl.ds(column * tn, tn)],
+                partner.at[pl.ds(part * size, size), pl.ds(column * tn, tn)], sems.at[0], sems.at[1],
+                device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH)
+
+        def stored(u):
+            store(u).wait()
+            column, i, _ = place(u)
+
+            @pl.when(i == count - 1)
+            def cross():
+                for part in range(PAIR_EXCHANGE_COPIES):
+                    exchange(column, part).start()
+
+        def product(slot, end, bucket):
+            """gmm_v2 inner_kernel's only K step for a tile in a ``bucket``-row
+            body, masking rows from ``end`` (a runtime value, as gmm_v2's)."""
+            x = lhs.at[slot][pl.ds(0, bucket)]
+            rhs = weights[...]
+            chunk = pltpu.get_tpu_info().mxu_column_size
+            products = []
+            for start in range(0, tn, chunk):
+                acc = jnp.zeros((bucket, min(chunk, tn - start)), jnp.float32)
+                acc += jnp.matmul(x, rhs[:, start:start + chunk], preferred_element_type=jnp.float32)
+                products.append(acc)
+            acc = jnp.concatenate(products, axis=1)
+            row = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
+            # gmm_v2 then adds its zero partial row block: x + 0 is x here,
+            # as 0 + dot is never -0.0.
+            out[pl.ds(0, bucket)] = jnp.where(row < end, acc, 0)
+
+        def unit(u):
+            column, i, tile = place(u)
+            lhs_copies(u, lambda copy: copy.wait())
+            pl.when(u + 1 < units)(lambda: lhs_copies(u + 1, lambda copy: copy.start()))
+            pl.when(i == 0)(lambda: weight_copies(column, lambda copy: copy.wait()))
+            pl.when(u > 0)(lambda: stored(u - 1))
+            body = functools.partial(product, _mod_pow2(u, 2), jnp.minimum(pair - tile * tm, tm))
+            if bucket(last_rows) == bucket(tm):
+                body(bucket(tm))
+            else:
+                by_size(tile, row_tiles, last_rows, tm, lambda valid: body(bucket(valid)))
+            store(u).start()
+
+            @pl.when(jnp.logical_and(i == row_tiles - 1, column + 1 < columns))
+            def next_weights():
+                weight_copies(column + 1, lambda copy: copy.start())
+
+        weight_copies(0, lambda copy: copy.start())
+        lhs_copies(0, lambda copy: copy.start())
+        reduce(lambda poll: pl.when(poll < units)(lambda: unit(poll)), units)
+        stored(units - 1)
+        for column in range(columns):
+            for part in range(PAIR_EXCHANGE_COPIES):
+                exchange(column, part).wait_send()
+                exchange(column, part).wait_recv()
+
+    pl.run_scoped(scoped, pltpu.VMEM((2, tm, inner), mid.dtype), pltpu.VMEM((inner, tn), down.dtype),
+                  pltpu.VMEM((tm, tn), jnp.float32), pltpu.SemaphoreType.DMA((2,)), pltpu.SemaphoreType.DMA,
+                  pltpu.SemaphoreType.DMA)
+
+
 def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus, expert_down,
-                        expert_ds, tables, *, tokens, capacity, collective_id=45):
+                        expert_ds, shared_mid, shared_down, tables, *, tokens, capacity, collective_id=45):
     """The fused expert pipeline as its own call, inside a ``shard_map``:
     this core's experts over the window's latent rows ``[tokens, 3584]``
     (rank-major, as gathered) for its routes, expert-major (``ids``/``probs``
     ``[capacity / 128, 128]``: each route's token row and weight;
     ``counts`` per local expert), the weighted sums reduce-scattered over the
-    ring (``tables``). Returns this core's rows' FP32 sums ``[tokens / n,
-    3584]``. ``layer``: ``[1]``, the expert families' layer slot."""
+    ring (``tables``). ``layer``: ``[1]``, the expert families' layer slot.
+
+    ``shared_mid``: this core's half of the shared expert's middle rows over
+    the chip pair's rows ``[2 tokens / n, inner]``; ``shared_down``: the
+    resident ``[L, inner, hidden]`` family. Its down projection
+    (``k._moe_sp_shared_down``) runs in the last column's reduce-scatter,
+    whose transfers leave the MXU idle (_shared_down_overlapped), and its rows
+    of the chip partner's half cross to the partner there, instead of in the
+    tail's chip-pair psum_scatter. Returns this core's rows' FP32 sums
+    ``[tokens / n, 3584]``, its FP32 shared partial ``[2 tokens / n, hidden]``
+    and the partner's partial of this core's rows ``[tokens / n, hidden]``."""
     ranks = tables.shape[-1]
     local_rows = tokens // ranks
     shape = (capacity // 128, 128)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    if shared_mid.shape[0] != 2 * local_rows:
+        raise ValueError("the shared middle rows must be the chip pair's rows")
+    hidden = shared_down.shape[-1]
+    tiles = _shared_tiles(shared_mid, shared_down)
+    whole = (pl.cdiv(2 * local_rows, tiles.tile_m) * tiles.tile_m, pl.cdiv(hidden, tiles.tile_n) * tiles.tile_n)
 
     def kernel(tables_ref, counts_ref, layer_ref, latent_ref, ids_ref, probs_ref, gu, gus, down,
-               ds, out_ref, middle_ref, ids_smem, probs_smem, offset, sems):
+               ds, mid_ref, shared_down_ref, out_ref, middle_ref, partial_ref, partner_ref, ids_smem,
+               probs_smem, offset, sems, pair_sems):
+        _enter_pair_exchange(ranks)
         copies = (pltpu.make_async_copy(ids_ref, ids_smem, sems.at[0]),
                   pltpu.make_async_copy(probs_ref, probs_smem, sems.at[1]))
         for copy in copies:
@@ -3209,18 +3880,24 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
             latent_ref, gu, gus, down, ds, counts_ref, _FlatMetadata(ids_smem),
             _FlatMetadata(probs_smem), tables_ref, layer_ref, offset, middle_ref, out_ref,
             tokens=tokens, probabilities_ready=lambda: None, capacity=capacity,
+            overlap_last_reduce=functools.partial(
+                _shared_down_overlapped, mid=mid_ref, down=shared_down_ref.at[layer_ref[0]],
+                partial=partial_ref, partner=partner_ref, sems=pair_sems, tiles=tiles),
         )
 
-    reduced, _ = pl.pallas_call(
+    reduced, _, partial, partner = pl.pallas_call(
         kernel,
         out_shape=(jax.ShapeDtypeStruct((local_rows, 3584), jnp.float32),
-                   jax.ShapeDtypeStruct((capacity, 1536), jnp.bfloat16)),
+                   jax.ShapeDtypeStruct((capacity, 1536), jnp.bfloat16),
+                   jax.ShapeDtypeStruct(whole, jnp.float32),
+                   jax.ShapeDtypeStruct((local_rows, whole[1]), jnp.float32)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
-            in_specs=(hbm,) * 7,
-            out_specs=(hbm, hbm),
+            in_specs=(hbm,) * 9,
+            out_specs=(hbm,) * 4,
             scratch_shapes=(pltpu.SMEM(shape, jnp.int32), pltpu.SMEM(shape, jnp.float32),
-                            pltpu.SMEM((1,), jnp.int32), pltpu.SemaphoreType.DMA((2,))),
+                            pltpu.SMEM((1,), jnp.int32), pltpu.SemaphoreType.DMA((2,)),
+                            pltpu.SemaphoreType.DMA((2,))),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=collective_id,
@@ -3230,5 +3907,5 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
         ),
         name=f"fused_moe_experts_{tokens}",
     )(jnp.asarray(tables, jnp.int32), counts, layer, latent.reshape(tokens, 2, 1792), ids, probs,
-      expert_gu, expert_gus, expert_down, expert_ds)
-    return reduced
+      expert_gu, expert_gus, expert_down, expert_ds, shared_mid, shared_down)
+    return reduced, partial[:2 * local_rows, :hidden], partner[:, :hidden]
