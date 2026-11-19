@@ -17,7 +17,7 @@ import gc
 import multiprocessing
 import os
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -34,6 +34,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
+from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -135,6 +136,41 @@ def test_reconcile_tpu_visible_device_paths_clears_when_override_set(
     assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
 
 
+@contextmanager
+def _init_device_patches():
+    """Lets TPUWorker.init_device run on the CPU; yields the mocked
+    init_distributed_environment."""
+    with (
+        patch(
+            "vllm.platforms.current_platform",
+            MagicMock(get_worker_distributed_backend=MagicMock(return_value="gloo")),
+        ),
+        patch(
+            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._get_tpu_topology",
+            return_value="1,1,1",
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.set_current_vllm_config",
+            side_effect=lambda _: nullcontext(),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.init_distributed_environment"
+        ) as init_distributed_environment,
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.pcp_topology_order",
+            side_effect=lambda *_, **__: nullcontext(),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.ensure_model_parallel_initialized"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.get_pp_group",
+            return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.TPUModelRunner"),
+        patch("vllm_torchtpu.worker.tpu_worker.vllm_utils.report_usage_stats"),
+    ):
+        yield init_distributed_environment
+
+
 @pytest.mark.parametrize(
     "case,device_paths,expect_cleared",
     [
@@ -219,38 +255,74 @@ def test_init_device_reconciles_tpu_visible_device_paths_per_branch(
     # Newer vLLM-TorchTPU builds the runner via `model_runner_cls`; stub both.
     worker.model_runner_cls = MagicMock()
 
-    with (
-        patch(
-            "vllm.platforms.current_platform",
-            MagicMock(get_worker_distributed_backend=MagicMock(return_value="gloo")),
-        ),
-        patch(
-            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._get_tpu_topology",
-            return_value="1,1,1",
-        ),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.set_current_vllm_config",
-            side_effect=lambda _: nullcontext(),
-        ),
-        patch("vllm_torchtpu.worker.tpu_worker.init_distributed_environment"),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.pcp_topology_order",
-            side_effect=lambda *_, **__: nullcontext(),
-        ),
-        patch("vllm_torchtpu.worker.tpu_worker.ensure_model_parallel_initialized"),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.get_pp_group",
-            return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
-        ),
-        patch("vllm_torchtpu.worker.tpu_worker.TPUModelRunner"),
-        patch("vllm_torchtpu.worker.tpu_worker.vllm_utils.report_usage_stats"),
-    ):
+    with _init_device_patches():
         worker.init_device()
 
     if expect_cleared:
         assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
     else:
         assert os.environ["TPU_VISIBLE_DEVICE_PATHS"] == device_paths
+
+
+def test_init_device_brings_a_worker_of_a_later_slice_up_in_its_slices_world(
+    monkeypatch,
+):
+    """PP4 x TP2 over two slices of one host each, stages [2, 2]: engine
+    rank 6, local rank 2 of host 1, binds as rank 2 of slice 1's world of
+    four, joins it through init_slice, and keeps its engine rank for traces."""
+    for key in _INIT_DEVICE_ENV_KEYS + ("VLLM_TPU_DEVICE_ORDER",):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+        monkeypatch.delenv(key)
+    # As the worker spawn sets it for a host of four workers.
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    pc = ParallelConfig(
+        pipeline_parallel_size=4,
+        tensor_parallel_size=2,
+        nnodes=2,
+        node_rank=1,
+        master_addr="10.0.0.1",
+        distributed_executor_backend="mp",
+        numa_bind=False,
+    )
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = MagicMock(
+        parallel_config=pc, additional_config={"pp_slices": [2, 2]}
+    )
+    worker.parallel_config = pc
+    worker.rank = 6
+    worker.local_rank = 2
+    worker.distributed_init_method = "tcp://10.0.0.1:29500"
+    worker.devices = [torch.device("cpu")]
+    worker.is_driver_worker = False
+    worker.model_runner_cls = MagicMock()
+
+    with (
+        _init_device_patches() as init_distributed_environment,
+        # Shadows the helper's patch so the test can read the call.
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.ensure_model_parallel_initialized"
+        ) as ensure_initialized,
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.init_slice",
+            # As init_slice does: slice 1 of stages [2, 2] holds two stages.
+            side_effect=lambda *_, init_model_parallel, **__: init_model_parallel(2),
+        ) as init_slice,
+        patch("vllm_torchtpu.worker.tpu_worker.rendezvous_store", return_value="store"),
+    ):
+        worker.init_device()
+
+    assert (os.environ["RANK"], os.environ["WORLD_SIZE"]) == ("2", "4")
+    assert (worker.profile_rank, worker.profile_world_size) == (6, 8)
+    layout = PipelineSlices(ranks=(4, 4), stages=4, nnodes=2)
+    assert init_slice.call_args.args[1:] == (layout, 6, "store")
+    assert init_slice.call_args.kwargs["local_rank"] == 2
+    assert (
+        init_slice.call_args.kwargs["init_distributed_environment"]
+        is init_distributed_environment
+    )
+    init_distributed_environment.assert_not_called()
+    # vLLM's groups span the slice's stages, not the whole pipeline's.
+    assert ensure_initialized.call_args.kwargs["pipeline_model_parallel_size"] == 2
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):

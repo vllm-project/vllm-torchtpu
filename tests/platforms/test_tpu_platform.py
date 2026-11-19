@@ -42,6 +42,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.platforms.tpu_platform import (
     TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP,
@@ -335,6 +336,39 @@ class TestTpuPlatform:
         vllm_config.kv_transfer_config = None
         vllm_config.additional_config = {}
         return vllm_config
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    # The engine patches a pipeline installs for the whole process.
+    @patch("vllm_torchtpu.core.pp_chunk_scheduler.patch_engine_core_for_pp_chunks")
+    @patch("vllm_torchtpu.distributed.pp_engine.patch_executor_for_pp_buffered")
+    @patch("vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_env")
+    def test_check_and_update_config_prepares_each_host_for_its_slice(
+        self,
+        mock_prepare_mp_env,
+        mock_patch_executor,
+        mock_patch_engine_core,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+    ):
+        # PP4 over two hosts as two slices of one host each.
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        parallel_config = vllm_config.parallel_config
+        parallel_config.pipeline_parallel_size = 4
+        parallel_config.nnodes = 2
+        parallel_config.world_size = 4
+        parallel_config.world_size_across_dp = 4
+        vllm_config.additional_config = {"pp_slices": 2}
+        # What the pipeline checks read; set in ModelConfig.__post_init__.
+        vllm_config.model_config.hf_text_config = SimpleNamespace(
+            layer_types=None, index_topk=None
+        )
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        mock_prepare_mp_env.assert_called_once_with(
+            parallel_config, PipelineSlices(ranks=(2, 2), stages=4, nnodes=2)
+        )
 
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(

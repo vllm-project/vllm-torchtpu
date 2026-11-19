@@ -1534,17 +1534,20 @@ class TpuPlatform(Platform):
             # `vllm serve --nnodes N --node-rank R [--headless]` process and
             # spawns its local TP-slice workers via TpuMultiprocExecutor.
             # Unlike the Ray path there's no actor system to discover peer
-            # hosts, so a short TCPStore rendezvous fills in the TORCH_TPU_*
-            # env vars (slicebuilder addresses spanning every host, full
-            # ICI topology, TPU_NUM_HOSTS/NODE_RANK) before workers are
-            # forked. This must be checked before the "not multihost_backend"
-            # single-host branch below: an unset TPU_MULTIHOST_BACKEND still
-            # means "mp" whenever --nnodes > 1 was actually passed.
+            # hosts, so a TCPStore rendezvous fills in the TORCH_TPU_* env
+            # vars (slicebuilder addresses, ICI topology, TPU_NUM_HOSTS/
+            # NODE_RANK of every host, or of the host's own slice when the
+            # pipeline spans slices) before workers are forked. This must be
+            # checked before the "not multihost_backend" single-host branch
+            # below: an unset TPU_MULTIHOST_BACKEND still means "mp" whenever
+            # --nnodes > 1 was actually passed.
+            from vllm_torchtpu.distributed.pp_slices import pipeline_slices
             from vllm_torchtpu.distributed.tpu_mp_multihost import (
                 prepare_mp_multihost_env,
             )
 
-            prepare_mp_multihost_env(parallel_config)
+            # validate_pipeline_parallel_config resolved the slices above.
+            prepare_mp_multihost_env(parallel_config, pipeline_slices(vllm_config))
             logger.info(
                 "Force using TpuMultiprocExecutor for TPU multi-host "
                 "(nnodes=%d, node_rank=%d).",
