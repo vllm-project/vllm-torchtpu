@@ -230,6 +230,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE: int = 65536
     VLLM_TPU_PREFIX_KEEP_SWA_TAIL: bool = False
     VLLM_TPU_ENGRAM_GATHER_THREADS: int = 2
+    VLLM_TPU_PACKED_PROMPT_IDS: bool = False
 
 
 def env_with_choices(
@@ -1501,6 +1502,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PREFIX_KEEP_SWA_TAIL": env_bool("VLLM_TPU_PREFIX_KEEP_SWA_TAIL"),
     # Copy threads per host Engram row gather, the caller included.
     "VLLM_TPU_ENGRAM_GATHER_THREADS": env_int("VLLM_TPU_ENGRAM_GATHER_THREADS", 2),
+    # API server -> engine core: send prompt ids as 1 packed 32-bit array instead
+    # of a msgpack list of ints (core/packed_prompt_ids.py). Same ids. A rollout
+    # switch: remove it and keep the packed path once serving runs confirm it.
+    "VLLM_TPU_PACKED_PROMPT_IDS": env_bool("VLLM_TPU_PACKED_PROMPT_IDS"),
 }
 
 
