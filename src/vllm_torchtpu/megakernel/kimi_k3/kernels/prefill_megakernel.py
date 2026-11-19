@@ -4263,8 +4263,8 @@ def _prefix_page_gather_kernel(tables, counts_ref, ids_ref, pool_hbm, out_hbm, l
     receive semaphore. Entry barrier: the neighbours' ``out`` exists; exit
     handshake: no neighbour signals the next call's barrier early. ``flat``
     (a page's tokens): ``out`` is token rows ``[slots * flat + extra,
-    lanes]``, slot ``s`` at rows ``s * flat ..``, each page retiled by its
-    local copy."""
+    lanes]``, slot ``s`` at rows ``s * flat ..``, each page retiled as it
+    leaves the pool."""
     ranks = tables.shape[-1]
     rows = out_hbm.shape[1] // GATHER_PARTS
 
@@ -4288,18 +4288,27 @@ def _prefix_page_gather_kernel(tables, counts_ref, ids_ref, pool_hbm, out_hbm, l
         c = stream + GATHER_STREAMS * i
         return target(owner * slots + 1 + c // GATHER_PARTS, c % GATHER_PARTS)
 
-    def remote(src, stream, step, peer):
-        return pltpu.make_async_remote_copy(src, src, send_sems.at[stream], recv_sems.at[stream, step],
-                                            device_id=(peer, ), device_id_type=pl.DeviceIdType.MESH)
+    def remote(src, stream, step, peer, dst=None):
+        return pltpu.make_async_remote_copy(src, src if dst is None else dst, send_sems.at[stream],
+                                            recv_sems.at[stream, step], device_id=(peer, ),
+                                            device_id_type=pl.DeviceIdType.MESH)
+
+    def own(q, part=None):  # this rank's page q (or its chunk) in the pool, shaped as its out rows
+        page = pool_hbm.at[ids_ref[1 + q]]
+        if part is not None:
+            size = pool_hbm.shape[1] // GATHER_PARTS
+            page = page.at[pl.ds(part * size, size)]
+        if flat:
+            page = page.reshape(flat if part is None else flat // GATHER_PARTS, out_hbm.shape[-1])
+        return page
 
     def local(q):
-        page = pool_hbm.at[ids_ref[1 + q]]
-        if flat:
-            page = page.reshape(flat, out_hbm.shape[-1])
-        return pltpu.make_async_copy(page, target(rank * slots + 1 + q), local_sem)
+        return pltpu.make_async_copy(own(q), target(rank * slots + 1 + q), local_sem)
 
     count = counts_ref[rank]
 
+    # A same-memory copy takes the chiplet's slow local copy path: the rings send this rank's chunks from the
+    # pool, so the copy runs under them and is waited for at the end.
     @pl.loop(0, count)
     def start_local(q):
         local(q).start()
@@ -4309,10 +4318,6 @@ def _prefix_page_gather_kernel(tables, counts_ref, ids_ref, pool_hbm, out_hbm, l
         pl.semaphore_signal(barrier, 1, device_id=(peer, ), device_id_type=pl.DeviceIdType.MESH)
     pl.semaphore_wait(barrier, len(neighbours))
 
-    @pl.loop(0, count)
-    def finish_local(q):
-        local(q).wait()
-
     streams = []
     for stream in range(GATHER_STREAMS):
         family, direction = stream // 2 % 3, (-1 if stream % 2 == 0 else 1)
@@ -4321,7 +4326,8 @@ def _prefix_page_gather_kernel(tables, counts_ref, ids_ref, pool_hbm, out_hbm, l
     for stream, _, _, downstream in streams:
         @pl.loop(0, chunks(rank, stream))
         def seed(i, stream=stream, downstream=downstream):
-            remote(chunk(rank, stream, i), stream, 1, downstream).start()
+            c = stream + GATHER_STREAMS * i
+            remote(own(c // GATHER_PARTS, c % GATHER_PARTS), stream, 1, downstream, chunk(rank, stream, i)).start()
 
     @pl.loop(1, ranks)
     def step(k):
@@ -4348,6 +4354,10 @@ def _prefix_page_gather_kernel(tables, counts_ref, ids_ref, pool_hbm, out_hbm, l
             @pl.loop(0, chunks(owner, stream))
             def sent(i, stream=stream, owner=owner, downstream=downstream):
                 remote(chunk(owner, stream, i), stream, k + 1, downstream).wait_send()
+
+    @pl.loop(0, count)
+    def finish_local(q):
+        local(q).wait()
 
     for peer in neighbours:
         pl.semaphore_signal(done, 1, device_id=(peer, ), device_id_type=pl.DeviceIdType.MESH)
