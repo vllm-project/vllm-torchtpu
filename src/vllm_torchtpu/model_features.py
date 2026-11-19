@@ -53,6 +53,17 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Runner (async scheduling, spec decode): launch the step's draft before
+    # waiting on the previous step's sampled-token copy, for models whose
+    # draft reads nothing that wait feeds (device-seeded drafts). The wait
+    # still runs before a KV connector's save.
+    # Off by default: the new order is timed only on Qwen4Exp's MTP draft.
+    # Every async drafter in the tree (`Eagle3Proposer`, `DFlashProposer`)
+    # seeds on device, so none needs the old order. TODO(DRZDONG): make it the
+    # default and delete this field once a same-rig TPU run of an EAGLE3 and a
+    # DFlash model shows a decode step time with it on no higher than off.
+    draft_before_prev_copy_wait: bool = False
+
     # Runner (spec decode, hybrid models with a checkpoint window): select
     # every group's speculative seed-copy sources and fan them out over the
     # pool split in one compiled program per buffer set (one upload) instead
