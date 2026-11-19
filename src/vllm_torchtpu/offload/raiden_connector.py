@@ -241,9 +241,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     # Option host_tier_recency (RaidenOffloadingOptions); off unless configured.
     _host_tier_recency: bool = False
-    # request id -> (number of block hashes, chunk-aligned local hit, time,
-    # host-tier tokens) of the last estimate_external_hit_tokens answer.
-    _external_hit_estimates: dict[str, tuple[int, int, float, int]] | None = None
 
     def __init__(
         self,
@@ -275,6 +272,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # build_connector_meta: vLLM takes load failures only from a step's
         # output (failed_recving).
         self._pending_failed_jobs: list[Any] = []
+        # request id -> (number of block hashes, chunk-aligned local hit, time,
+        # host-tier tokens) of the last estimate_external_hit_tokens answer.
+        self._external_hit_estimates: dict[str, tuple[int, int, float, int]] = {}
         options = read_options(RaidenOffloadingOptions, spec.extra_config)
         self._max_async_loads = options.max_async_loads
         self._host_tier_recency = options.host_tier_recency
@@ -810,20 +810,21 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> int:
         """Host-tier tokens past ``num_local_tokens`` that a lookup would load.
 
-        ``PrefixAwareScheduler._external_warmth`` (#3082) asks this; the
-        pipeline chunk scheduler (#3090) calls that for its waiting sort, its
-        warmest-first promotion and its pending-work estimate. Without an
+        ``PrefixAwareScheduler._external_warmth`` asks this; the pipeline
+        chunk scheduler calls that for its waiting sort, its warmest-first
+        promotion and its pending-work estimate. Without an
         answer, a request whose prefix is in the host tier but no longer in HBM
         is ranked as a cold prompt and waits behind cheaper work while its
         host-tier entries age towards eviction.
 
         The probe changes nothing: lookups take no pin and refresh no recency,
         no lookup event is emitted, and the lookup state the probe moves is
-        restored. It answers 0 for a request the connector does not track, one
-        with a transfer in flight, one that skips the prefix cache, or one with
+        restored. It answers 0 for a request that skips the prefix cache or has
         less than a hash block past its local hit. An answer is reused for
         ``_EXTERNAL_HIT_ESTIMATE_TTL_S`` while the request's block hashes and
-        chunk-aligned local hit are unchanged.
+        chunk-aligned local hit are unchanged, so a request whose load started
+        within that time keeps its last answer. Otherwise a request the
+        connector does not track, or one with a transfer in flight, answers 0.
         """
         if getattr(request, "skip_reading_prefix_cache", False):
             return 0
@@ -836,8 +837,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if request.num_tokens - aligned_local < self.config.tokens_per_hash:
             return 0
         estimates = self._external_hit_estimates
-        if estimates is None:
-            estimates = self._external_hit_estimates = {}
         req_id = request.request_id
         num_hashes = len(request.block_hashes)
         now = time.monotonic()
