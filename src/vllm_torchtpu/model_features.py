@@ -42,6 +42,12 @@ class SharedFeatures:
     ``bool``).
     """
 
+    # Runner (async scheduling, spec decode, no KV connector): launch the
+    # step's draft before waiting on the previous step's sampled-token copy,
+    # for models whose draft reads nothing that wait feeds (device-seeded
+    # drafts).
+    draft_before_prev_copy_wait: bool = False
+
     # Runner (spec decode, hybrid models with a checkpoint window): select
     # every group's speculative seed-copy sources and fan them out over the
     # pool split in one compiled program per buffer set (one upload) instead
