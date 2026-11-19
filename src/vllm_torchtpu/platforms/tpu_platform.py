@@ -1429,6 +1429,11 @@ class TpuPlatform(Platform):
         is_attention_free = (
             model_config.is_attention_free if model_config is not None else False
         )
+        # Imported here: the structured_decoding package imports vllm.config,
+        # which needs the platform this module defines.
+        from vllm_torchtpu.structured_decoding import gaad
+
+        gaad.check_config(vllm_config)
         if (
             scheduler_config.async_scheduling
             and (incompat := _tpu_async_scheduling_incompatibility(vllm_config))
