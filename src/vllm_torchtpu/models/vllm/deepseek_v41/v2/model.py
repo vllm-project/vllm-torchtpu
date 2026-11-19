@@ -30,6 +30,7 @@ from vllm_torchtpu.platforms.tpu_platform import uniform_num_tokens_across_dp
 from vllm_torchtpu.utils import synchronize_tensors
 
 from ..common import vocab_parallel_head
+from ..common.engram import initialize_engram_gate
 from ..common.mhc import (
     collapse,
     flat_collapse,
@@ -1667,6 +1668,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         initialize_cache_ops()
         initialize_delayed_mhc()
         initialize_shifted_mhc()
+        initialize_engram_gate()
         initialize_mhc_post()
         initialize_flat_collapse()
         initialize_paged_attention()
