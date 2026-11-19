@@ -4224,6 +4224,13 @@ class TPUModelRunner(GPUModelRunner):
                             scheduler_output, "scheduled_spec_decode_flags", None
                         ),
                         start_index=start_index,
+                        # Logprobs and min_tokens read every verify row by
+                        # position, so only skip GRAMMAR rows without them.
+                        skip_grammar_rows=(
+                            gaad.is_enabled(self.vllm_config)
+                            and self.input_batch.max_num_logprobs is None
+                            and not self._min_tokens
+                        ),
                     )
                 )
 
@@ -9183,6 +9190,25 @@ class TPUModelRunner(GPUModelRunner):
                         warm_draft_flags=warm_draft_flags,
                     )
                 )
+                if gaad.is_enabled(self.vllm_config):
+                    # GaaD computes logits only for MODEL and bonus rows, so the
+                    # gather also reads from fewer rows: every smaller bucket that
+                    # still holds one row per request.
+                    for num_rows in self.num_tokens_paddings:
+                        if num_rows >= num_tokens:
+                            break
+                        if num_rows < num_reqs:
+                            continue
+                        synchronize_tensors(
+                            self.spec_gather_bonus_and_target_logits(
+                                torch.zeros(
+                                    (num_rows, self.vocab_size),
+                                    dtype=self._hidden_states_dtype,
+                                ).to(self.device),
+                                bonus_logits_indices,
+                                target_logits_indices,
+                            )
+                        )
                 warm_temps = torch.zeros(
                     (num_tokens, 1),
                     dtype=self._hidden_states_dtype,
