@@ -27,7 +27,7 @@ from typing import Any
 from vllm_torchtpu.megakernel.config import set_active_kernel_config
 
 LOAD_FIELDS = ("read_streams", "load_inflight_gb")
-ROUTED_EXPERT_FIELDS = ("routed_expert_slots", "routed_expert_fp8_activations", "latent_gather_staged", "routed_tail_forward")
+ROUTED_EXPERT_FIELDS = ("routed_expert_slots", "routed_expert_fp8_activations", "latent_gather_staged", "routed_tail_forward", "routed_tail_chunks", "routed_tail_async", "latent_stage_two_selection", "shared_reduction_chunks", "shared_reduction_poll", "vmem_profile")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -72,11 +72,11 @@ class KernelConfig:
     # Attention DP2's verify at these rows of a DP group runs its KDA as one body for
     # both held shards (traced index), not two unrolled ones: half the KDA code in the
     # layer loop. The same values. 0: none.
-    kda_rolled_shard_rows: tuple[int, ...] = (16, 32, 48, 64)
+    kda_rolled_shard_rows: tuple[int, ...] = (16, 32, 48, 64, 128)
     # Attention DP2's verify at these rows of a DP group runs one KDA body for the
     # state stream's row chunks (traced chunk index, projections staged by chunk).
     # The same values. 0: none.
-    kda_rolled_chunk_rows: tuple[int, ...] = (16, 32, 48, 64)
+    kda_rolled_chunk_rows: tuple[int, ...] = (16, 32, 48, 64, 128)
     # The decoder's rolled layers at these compile sizes (requests: rows / rows per
     # sequence) in two loops, the KDA layers of each group nested before its MLA layer,
     # each kind with its own copy of the layer code: a KDA layer's code runs without
@@ -496,6 +496,37 @@ class KernelConfig:
         (24, 4),
         (32, 4),
     )
+    # routed_tail_chunks: the forwarding tail's five exchanges run as a software pipeline over this many row chunks of every shard (chunk k
+    # takes stage s at step k + s; each step starts its stages' copies, waits for all of them, then does the sums), so the stages of
+    # different chunks overlap on their different links. The sums are elementwise, so the result is bit-identical for any count. 1: the
+    # unchunked exchange. 0: by payload: 4 chunks from 448 rows of 128 lanes a shard (B256), else 1 (a count that does not give whole
+    # 8-row tiles falls back to 1). Whole MoE layer, 32 cores, the decoder's flags: B256 (224 KiB shards) 257.2 / 249.7 / 241.8 us for
+    # 1 / 2 / 4 chunks; B128 (112 KiB) 181.6 / 186.2 / 189.9 us, so B128 stays unchunked. In the one-kernel tail benchmark each chunk
+    # beyond the best count costs about 3 us (one wait for all copies per step).
+    routed_tail_chunks: int = 0
+    # routed_tail_async: with chunks > 1, schedule the chunks per chunk instead of in lockstep: every (stage, chunk) has its own receive
+    # semaphore, a chunk waits only for its own stage's receives before summing and starting its next stage, and all sends are waited at the
+    # end. Same arithmetic, so the result is bit-identical. Standalone tail benchmark (32 cores, B128 shards): 24.2 us with 2 chunks against
+    # 27.7 us unchunked.
+    routed_tail_async: bool = False
+    # latent_stage_two_selection: the staged latent gather's second stage (forwarding my z column to the host's other chips) starts after
+    # the router's top-k iteration of this index (0..15) instead of when the router has returned (-1). Stage one's data must have landed
+    # by then or the router waits for it (the wait is the same as before, only earlier).
+    latent_stage_two_selection: int = -1
+    # shared_reduction_chunks: the shared-expert reduce-scatter (reduce_scatter_shared_output, B above 32, with the staged gather, the polled
+    # overlap and the forwarding tail) runs as this many row chunks, one after the other, instead of one transfer of all rows. Every chunk
+    # runs its in-host exchange, its host sum, its cross-host exchange and its final sum; the send slots (the host buffer of the routed tail
+    # shares them), the host sums and the receive lanes then hold one chunk. The chunks advance from the expert stream's progress hook
+    # (an event every shared_reduction_poll visits) and the rest drains after the stream. 0 or 1: one transfer.
+    shared_reduction_chunks: int = 0
+    shared_reduction_poll: int = 2
+    # vmem_profile: the B256 VMEM profile of the decoder (decode_megakernel._vmem_profile): the residual snapshots kept in HBM, both row gathers landing in
+    # HBM wires, the shared-local buffer split in two, aliases of buffers whose lifetimes do not overlap (the group input over the MoE input, the routed
+    # tail's receive slots over the latent gather, the shared outputs inside the output transport, the routed send over the projection staging), scoped
+    # attention buffers, and loops and ref loads that keep the register allocator's spill area small. -1: on at batch 256 with attention DP2, off elsewhere.
+    vmem_profile: int = -1
+    # B256 VMEM profile: the residual snapshots' HBM load streams by row pair (overlapping the mix) instead of one blocking copy.
+    blocks_stream: bool = True
     # Weight loading.
     read_streams: int = 4
     load_inflight_gb: float = 16.0

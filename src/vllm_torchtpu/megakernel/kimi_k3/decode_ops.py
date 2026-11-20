@@ -71,9 +71,9 @@ def decode_batch_sizes(max_num_seqs: int) -> tuple[int, ...]:
 
 
 # Attention DP's compiled plain-decode batches (DP row ownership).
-DP_BATCH_SIZES = (2, 4, 8, 16, 32, 64, 96, 128)
+DP_BATCH_SIZES = (2, 4, 8, 16, 32, 64, 96, 128, 256)
 # Kimi-K3.1's (DSA) at attention DP2: also 48 (24 rows a group).
-DSA_DP2_BATCH_SIZES = (2, 4, 8, 16, 32, 48, 64, 96, 128)
+DSA_DP2_BATCH_SIZES = (2, 4, 8, 16, 32, 48, 64, 96, 128, 256)
 
 
 def dp_batch_sizes(
@@ -144,7 +144,7 @@ def decode_options(batch_size: int) -> dict:
     routed reduce-scatter); the MLA cache tile is the whole batch up to B8, 4
     below B32, 2 from B32."""
     dp = kernel_config.active().attention_dp
-    scatter = dp > 1 or batch_size in (8, 12, 16, 20, 24, 28, 32, 64, 96, 128)
+    scatter = dp > 1 or batch_size in (8, 12, 16, 20, 24, 28, 32, 64, 96, 128, 256)
     tile = (
         batch_size
         if batch_size <= 8
@@ -170,7 +170,7 @@ def decode_options(batch_size: int) -> dict:
         "attention_token_scatter": scatter,
         "moe_token_scatter_output": scatter,
         "moe_routed_reduce_scatter": batch_size
-        in (6, 8, 12, 16, 20, 24, 28, 32, 64, 96, 128)
+        in (6, 8, 12, 16, 20, 24, 28, 32, 64, 96, 128, 256)
         or dp > 1
         and batch_size == 48,
         "sequence_parallel_pre_attention": scatter,

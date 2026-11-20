@@ -414,7 +414,8 @@ def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=
     # One fused commit for all MLA layers; the generic scatter below handles
     # other layouts and repeated pool maps (ordered by layer, not token).
     if (_config().fused_cache_commit
-            and rows.shape[0] in (1, 2, 4, 8, 16, 24, 32, 48, 64)
+            and (rows.shape[0] in (1, 2, 4, 8, 16, 24, 32, 48, 64)
+                 or rows.shape[0] == 128 and _config().attention_dp == 2)  # DP2 B256's group rows
             and rows.shape[1:] == (len(pool_map), 640)
             and 0 < len(pool_map) <= MLA_LAYERS and len(set(pool_map)) == len(pool_map)
             and all(0 <= index < len(pools) for index in pool_map)
@@ -606,7 +607,7 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     # DP4 at B32..B128). DP indices already include each held head shard's
     # bank offset.
     in_place = ((state_row is not None or batch_size > 4) and dp == 1
-                or dp == 2 and batch_size in (2, 4, 8, 16, 32, 48, 64, 96, 128)
+                or dp == 2 and batch_size in (2, 4, 8, 16, 32, 48, 64, 96, 128, 256)
                 or dp == 4 and batch_size in (32, 64, 96, 128))
     if in_place:
         conv, recurrent = conv_slots, recurrent_slots

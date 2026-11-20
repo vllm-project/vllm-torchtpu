@@ -36,8 +36,8 @@ DRAFT_TOKENS = 7  # DSpark: the verify is the anchor and 7 drafts
 SPEC_BATCHES = (1, 2, 4, 8, 16)  # the batched speculation's compiled request counts
 # Attention DP2's compiled request counts: half of each are one group's.
 DP_SPEC_BATCHES = (2, 4, 8, 16, 32)
-# Kimi-K3.1's (DSA): also 24 requests, 48 verify rows a group.
-DSA_DP_SPEC_BATCHES = (2, 4, 8, 16, 24, 32)
+# Kimi-K3.1's (DSA): also 24 requests, 48 verify rows a group, and 64 (256 verify rows at three drafts: B64x4).
+DSA_DP_SPEC_BATCHES = (2, 4, 8, 16, 24, 32, 64)
 MAX_STEP_TOKENS = 8192  # the prefill's largest window
 # The prefill as pipeline stages: one host's 8 cores per stage (kimi_k3.stage).
 STAGES = 4
@@ -70,11 +70,11 @@ def kernel_modules(*names: str) -> list[Any]:
     ]
 
 
-def supports_spec_tokens(batch: int, drafts: int, attention_dp: int = 1) -> bool:
+def supports_spec_tokens(batch: int, drafts: int, attention_dp: int = 1, dsa: bool = False) -> bool:
     """Widths supported by the single and batched verifier/drafter (under
     attention DP2 three drafts up to 32 requests: a 128-row verify, drafted
-    in parts)."""
-    largest = max(DP_SPEC_BATCHES if attention_dp > 1 else SPEC_BATCHES)
+    in parts; Kimi-K3.1 (``dsa``) up to 64: 256 rows)."""
+    largest = max((DSA_DP_SPEC_BATCHES if dsa else DP_SPEC_BATCHES) if attention_dp > 1 else SPEC_BATCHES)
     return drafts == 0 or (
         1 <= batch <= largest
         and (drafts == 3 or (batch <= 8 and drafts == DRAFT_TOKENS))
@@ -136,7 +136,7 @@ def spec_tokens_per_batch(config: MegakernelEngineConfig) -> tuple[int, ...] | N
         k = dense[b]
         if k == 0:
             continue
-        supported = supports_spec_tokens(b, k, config.attention_dp)
+        supported = supports_spec_tokens(b, k, config.attention_dp, config.dsa is not None)
         if b > 1 and supported and config.attention_dp == 1:
             # A batched verify holds b requests only through a compiled
             # speculation batch, itself no wider than --max-num-seqs. (Attention
@@ -196,16 +196,16 @@ def check(config: MegakernelEngineConfig) -> None:
                 widest = {drafts: config.max_num_seqs} if drafts else {}
             for k, b in widest.items():
                 rows = b * (1 + k)
-                if rows > (128 if k <= 3 else 64):
+                if rows > (256 if k <= 3 else 64):
                     # Verify rows count as rows: a DP group's 64 verify rows of
                     # up to 4 a sequence select in two passes.
                     raise NotImplementedError(
                         "Kimi-K3.1 (DSA) decodes at most 64 rows at attention DP2 "
-                        "(128 with 1-3 drafts)"
+                        "(256 with 3 drafts)"
                     )
-            if config.max_num_seqs > 128:
+            if config.max_num_seqs > 256:
                 raise NotImplementedError(
-                    "Kimi-K3.1 (DSA) decodes at most 128 plain rows at attention DP2"
+                    "Kimi-K3.1 (DSA) decodes at most 256 plain rows at attention DP2"
                 )
     if (
         config.role in ("prefill", "aggregate")

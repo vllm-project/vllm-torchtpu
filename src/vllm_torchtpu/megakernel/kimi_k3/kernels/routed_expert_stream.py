@@ -45,7 +45,7 @@ The batch size picks one of four variants at trace time (the structure above is 
   accumulates in an f32 buffer that is written to ``expert_output`` at the end; about 2 MB more VMEM, faster. Both row paths
   look up a pass's row scales in one lane-major row (lane t: token t).
 * larger ``M`` (:func:`_stream`, gathered): reads the rows straight from the per-token buffer inside every pass and accumulates in place into
-  ``expert_output``; from ``SEQUENTIAL_MIN`` = 129 it also runs the two entries one after the other to halve the live values.
+  ``expert_output``; from ``SEQUENTIAL_MIN`` = 257 (above MAX_ROWS: off) it also runs the two entries one after the other to halve the live values.
 
 Not used from Kimi's loop: its accumulators, compact sources and processed-route buffers (their shapes shrink to a stub while this stream is
 on, see ``decode_megakernel._loop_shape``), and ``copy_expert``'s scale copies (the scales ride in the weight DMAs).
@@ -87,8 +87,10 @@ PRECOPY_MAX = 64  # largest M of the precopy variant (above: gather, which fits 
 DOT_BLOCK = 2048  # contraction chunk of one dot sequence
 GATE_UP_DOT_TILE = 128  # contraction width of one masked gate/up dot (see :func:`_block_dot`)
 DIRECT_TOKENS = True  # the gathered path reads a row's token from the per-expert token table itself (no expert-major row table, see ``_visit_list``)
-SEQUENTIAL_MIN = 129  # from this M the two entries of an expert run one after the other (not at M <= 128: that chain exposes the MXU pop latency)
+SEQUENTIAL_MIN = 257  # the two entries of an expert run one after the other from this M (measured slower at M=256: +0.4 us/visit; off up to MAX_ROWS)
 DENSE_MAX = TILE  # largest M of the dense feed (one pass covers every row)
+TOKEN_LANES = 128  # the token axis of the expert tables is one 128-lane tile; above it the tables are built in halves of this many tokens
+MAX_ROWS = 2 * TOKEN_LANES  # largest M of the gathered path
 STAGE_NEXT_ROWS = True  # gathered path: the next visit's first pass operands are staged while this visit's last results drain (see ``_stream``)
 EARLY_START_ROWS = 1  # the M whose first expert loads the caller starts early (see :func:`_stream_single`)
 
@@ -101,6 +103,7 @@ def _phase(name):
 def _np_pad(m: int) -> int:
     """Rows of the compact buffers: all routed rows of one batch (2 m on average) plus 8 standard deviations of the tail."""
     return int(math.ceil((2 * m + 8 * math.sqrt(2 * m)) / 128) * 128)
+
 
 
 def _quantize(x):
@@ -213,7 +216,7 @@ def _down(act, down_ring, down_scales, slot, entry):
 
 
 def _lane_major(x, m, fill=0):
-    """[m, c] -> [128 rows, 128 token lanes]: row s is column s of every token."""
+    """[m, c] (m <= 128 tokens) -> [128 rows, 128 token lanes]: row s is column s of every token."""
     return jnp.pad(x, ((0, 128 - m), (0, 128 - x.shape[1])), constant_values=fill).T
 
 
@@ -227,35 +230,44 @@ def _expert_tables(m, selections, probabilities, counts, totals, weights_ref, to
     """Expert-major tables from Kimi's per-token selections.
 
     ``selections`` ``[m, SEL]`` int32: local expert ids, the first ``counts[t]`` slots of token ``t`` valid. Writes
-    ``weights_ref [NLP, 128]`` (weight of token ``t`` in expert ``e``: summed probability over its slots / ``totals[t]``) and
+    ``weights_ref [NLP, 128 * halves]`` (weight of token ``t`` in expert ``e``: summed probability over its slots / ``totals[t]``) and
     ``tokens_ref [_token_rows(m), 128]`` (row ``k`` lane ``e``: the ``k``-th smallest token of expert ``e``; row ``m``: their count). Rows past the
-    hottest expert's count are not written (nothing reads them).
+    hottest expert's count are not written (nothing reads them). The token axis is one 128-lane tile, so above 128 tokens the per-token tables are
+    built per half of the batch (``halves`` = ceil(m / 128)); the experts' token lists and counts span both.
     """
     slots = selections.shape[1]
-    selection_t = _lane_major(selections, m)
-    probability_t = _lane_major(probabilities, m)
-    count_row = _lane_major(jnp.broadcast_to(counts[:, None], (m, 128)), m)[0:1, :]
-    total_row = _lane_major(jnp.broadcast_to(totals[:, None], (m, 128)), m, 1.0)[0:1, :]
+    halves = -(-m // TOKEN_LANES)
     expert = lax.broadcasted_iota(I32, (EXPERTS, 128), 0)
     lane = lax.broadcasted_iota(I32, (EXPERTS, 128), 1)
-    hit = jnp.zeros((EXPERTS, 128), jnp.bool_)
-    weight = jnp.zeros((EXPERTS, 128), F32)
-    for s in range(slots):
-        match = (selection_t[s : s + 1, :] == expert) & (s < count_row)
-        hit = hit | match
-        weight = weight + jnp.where(match, probability_t[s : s + 1, :], 0.0)
-    picked = hit & (lane < m)
-    weights_ref[...] = jnp.where(picked, weight * (1.0 / total_row), 0.0)
-    picked_t = jnp.concatenate([picked.astype(I32), jnp.zeros((128 - EXPERTS, 128), I32)], axis=0).T
     token = lax.broadcasted_iota(I32, (128, 128), 0)
-    counts_row = jnp.sum(picked_t, axis=0, keepdims=True)
+    remaining = []
+    for h in range(halves):
+        lo, n = h * TOKEN_LANES, min(TOKEN_LANES, m - h * TOKEN_LANES)
+        rows = slice(lo, lo + n)
+        selection_t = _lane_major(selections[rows], n)
+        probability_t = _lane_major(probabilities[rows], n)
+        count_row = _lane_major(jnp.broadcast_to(counts[rows][:, None], (n, 128)), n)[0:1, :]
+        total_row = _lane_major(jnp.broadcast_to(totals[rows][:, None], (n, 128)), n, 1.0)[0:1, :]
+        hit = jnp.zeros((EXPERTS, 128), jnp.bool_)
+        weight = jnp.zeros((EXPERTS, 128), F32)
+        for s in range(slots):
+            match = (selection_t[s : s + 1, :] == expert) & (s < count_row)
+            hit = hit | match
+            weight = weight + jnp.where(match, probability_t[s : s + 1, :], 0.0)
+        picked = hit & (lane < n)
+        weights_ref[:, h * TOKEN_LANES : (h + 1) * TOKEN_LANES] = jnp.where(picked, weight * (1.0 / total_row), 0.0)
+        remaining.append(jnp.concatenate([picked.astype(I32), jnp.zeros((128 - EXPERTS, 128), I32)], axis=0).T)
+    counts_row = sum(jnp.sum(r, axis=0, keepdims=True) for r in remaining)
 
     def extract(k, remaining):  # one round per token of the hottest expert: each expert's k-th smallest token
-        first = jnp.min(jnp.where(remaining > 0, token, 1 << 20), axis=0, keepdims=True)
+        firsts = [jnp.min(jnp.where(r > 0, token + h * TOKEN_LANES, 1 << 20), axis=0, keepdims=True) for h, r in enumerate(remaining)]
+        first = firsts[0]
+        for f in firsts[1:]:
+            first = jnp.minimum(first, f)
         tokens_ref[pl.ds(k, 1), :] = first
-        return jnp.where(token == first, 0, remaining)
+        return tuple(jnp.where(token + h * TOKEN_LANES == first, 0, r) for h, r in enumerate(remaining))
 
-    lax.fori_loop(0, jnp.max(counts_row), extract, picked_t)
+    lax.fori_loop(0, jnp.max(counts_row), extract, tuple(remaining))
     tokens_ref[m : m + 1, :] = counts_row
 
 
@@ -301,7 +313,7 @@ def _check_shapes(m, gate_up_ring, down_ring, expert_input_size, expert_width, e
     )
     assert gate_up_ring.shape == (SLOTS, NSL, GU_ROWS, 2 * WS), gate_up_ring.shape
     assert down_ring.shape == (SLOTS, NSL, DN_ROWS, K), down_ring.shape
-    assert 1 <= m <= 128, m
+    assert 1 <= m <= MAX_ROWS, m
 
 
 def _stream(
@@ -328,19 +340,20 @@ def _stream(
     pad = _np_pad(m)
     # the table of routed rows covers every row a batch can route (``m`` tokens x all slots); the compact path's row buffer holds only the
     # first ``pad`` of them (the typical batch, see ``_np_pad``), and a pass that reaches past it reads its rows from the per-token buffer
-    table_width = m * selected_experts.shape[1] + 128
     chunk = 16 if m >= 16 else m
     sequential = m >= SEQUENTIAL_MIN  # one entry at a time: half the live values, fewer spill slots
     staged = (not compact) and STAGE_NEXT_ROWS
     borrow = router_scores is not None and router_scores.shape[0] >= 128 and router_scores.shape[1] >= 2 * WS
     direct = (not compact) and DIRECT_TOKENS  # rows are read as ``tokens_smem[k, expert]``: ``k`` counts from the expert's first row
+    table_width = EXPERTS + 8 * SLOTS if direct else m * selected_experts.shape[1] + 128
 
     # scoped scratch in allocation order: name -> spec
     specs = {
         "gate_up_scales": pltpu.VMEM((NSL - borrow, 128, 2 * WS), F32),  # expanded scales of the visit being computed
         "down_scales": pltpu.VMEM((NSL, 32, K), F32),
         "latent_q": pltpu.VMEM((m, KS, 128), FP8),  # the per-token quantized rows
-        "scale_lanes": pltpu.VMEM((1, 128), F32),  # lane t: the quantization scale of token t
+        "scale_lanes": pltpu.VMEM((1, TOKEN_LANES * -(-m // TOKEN_LANES)), F32),  # lane t: the quantization scale of token t
+        "scale_cols": pltpu.VMEM((m if m >= 2 * TOKEN_LANES else 8, 128), F32),  # the looped quantization's per-token scales
     }
     if compact:
         specs |= {
@@ -358,7 +371,7 @@ def _stream(
                 "lhs_ref": pltpu.VMEM((TILE, K), _ADT),  # the next visit's first pass: its rows (FP8, the layout the dots take)
             }
     specs |= {
-        "weights_ref": pltpu.VMEM((EXPERTS, 128), F32),
+        "weights_ref": pltpu.VMEM((EXPERTS, TOKEN_LANES * -(-m // TOKEN_LANES)), F32),
         "tokens_vmem": pltpu.VMEM((_token_rows(m), 128), I32),
         "table_smem": pltpu.SMEM((8, table_width), I32),
         "tokens_smem": pltpu.SMEM((_token_rows(m), 128), I32),
@@ -418,16 +431,43 @@ def _stream(
             after_latent()
         if not compact:  # accumulated in place into expert_output (zero in the padding columns too)
             expert_output[...] = jnp.zeros(expert_output.shape, F32)
+        looped = m >= 2 * TOKEN_LANES and chunk % 8 == 0 and _config().attention_dp == 2
         with _phase("expert_stream_quantize"):
-            scales = []
-            for lo in range(0, m, chunk):  # any m: chunks, the last one shorter
-                n = min(chunk, m - lo)
-                rows = slice(lo, lo + n)
-                x = latent_vmem[rows, 0:K].astype(F32)
-                q, s = _quantize(x)
-                b.latent_q[rows] = q.reshape(n, KS, 128)
-                scales.append(s)
-            b.scale_lanes[...] = _lane_major(jnp.broadcast_to(jnp.concatenate(scales, axis=0), (m, 128)), m, 1.0)[0:1, :]
+            if looped:
+                # The B256 VMEM profile: the chunks as a real loop (unrolled, the scheduler overlaps them and holds every row's f32 latent at
+                # once); the scales go to a per-token column buffer, turned lane-major below.
+                def quantize_loop(index, carry):
+                    lo = pl.multiple_of(index * chunk, chunk)
+                    q, s = _quantize(latent_vmem[pl.ds(lo, chunk), 0:K].astype(F32))
+                    b.latent_q[pl.ds(lo, chunk)] = q.reshape(chunk, KS, 128)
+                    b.scale_cols[pl.ds(lo, chunk), :] = jnp.broadcast_to(s, (chunk, 128))
+                    return carry
+
+                lax.fori_loop(0, m // chunk, quantize_loop, 0)
+                tail = m % chunk
+                if tail:
+                    lo = m - tail
+                    q, s = _quantize(latent_vmem[lo:m, 0:K].astype(F32))
+                    b.latent_q[lo:m] = q.reshape(tail, KS, 128)
+                    b.scale_cols[lo:m, :] = jnp.broadcast_to(s, (tail, 128))
+                for h in range(-(-m // TOKEN_LANES)):
+                    n = min(TOKEN_LANES, m - h * TOKEN_LANES)
+                    half = b.scale_cols[h * TOKEN_LANES : h * TOKEN_LANES + n, :]
+                    b.scale_lanes[:, h * TOKEN_LANES : (h + 1) * TOKEN_LANES] = _lane_major(half, n, 1.0)[0:1, :]
+            else:
+                scales = []
+                for lo in range(0, m, chunk):  # any m: chunks, the last one shorter
+                    n = min(chunk, m - lo)
+                    rows = slice(lo, lo + n)
+                    x = latent_vmem[rows, 0:K].astype(F32)
+                    q, s = _quantize(x)
+                    b.latent_q[rows] = q.reshape(n, KS, 128)
+                    scales.append(s)
+                every = jnp.concatenate(scales, axis=0)
+                for h in range(-(-m // TOKEN_LANES)):  # one 128-lane tile per half of the batch (lane t: token h * 128 + t)
+                    n = min(TOKEN_LANES, m - h * TOKEN_LANES)
+                    half = every[h * TOKEN_LANES : h * TOKEN_LANES + n]
+                    b.scale_lanes[:, h * TOKEN_LANES : (h + 1) * TOKEN_LANES] = _lane_major(jnp.broadcast_to(half, (n, 128)), n, 1.0)[0:1, :]
         if compact:  # each routed row is copied once into its expert's compact run, up to the buffer's end
 
             def copy_row(r, c):
@@ -470,8 +510,8 @@ def _stream(
             b.lhs_ref[...] = pass_rows(row0, expert)
 
         def lane_lookup(row, token_of_row):
-            """``[TILE, 1]``: lane ``token_of_row[r]`` of the ``[1, 128]`` row (a sum of one lane and zeros, so exact)."""
-            return jnp.sum(jnp.where(lax.broadcasted_iota(I32, (TILE, 128), 1) == token_of_row, row, 0.0), axis=1, keepdims=True)
+            """``[TILE, 1]``: lane ``token_of_row[r]`` of the ``[1, lanes]`` row (a sum of one lane and zeros, so exact)."""
+            return jnp.sum(jnp.where(lax.broadcasted_iota(I32, (TILE, row.shape[1]), 1) == token_of_row, row, 0.0), axis=1, keepdims=True)
 
         def expand_slot(s_):
             for u in range(NSL):

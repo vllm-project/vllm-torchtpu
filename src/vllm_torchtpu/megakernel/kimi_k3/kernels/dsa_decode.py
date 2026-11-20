@@ -110,7 +110,7 @@ DEBUG_VIEWS = ("query_latent", "absorbed", "merged")  # the check outputs staged
 SCOPED_NAMES = ("dsa row pages", "dsa row starts", "dsa next rows", "dsa fetch cursor", "dsa semaphores")
 FIELD_NAMES = ("dsa field inbox", "dsa field semaphores")  # field_persistent_scratch's entries
 BATCH_CLASSES = (1, 2, 4, 8, 16, 32, 64)  # TP32 decode batches the scorer is built and checked for
-ATTENTION_DP2_ROWS = (24, 48)  # also DP groups' rows at attention DP2 (plain B48 and B96)
+ATTENTION_DP2_ROWS = (24, 48, 128)  # also DP groups' rows at attention DP2 (plain B48, B96 and B256)
 # Diagnostic ablations of the scorer (KernelConfig.dcp_skip; results invalid, timing only): never run; no page DMAs
 # (each fetch's table read and slot are kept, sunk into SMEM); no cursor walk or table reads; no dots (a constant
 # store: every load that feeds them, keys, exponents, queries and weights, goes too); no store; the select
@@ -300,10 +300,25 @@ def query_fields(q_projection, v_projection):
     return values, v.astype(jnp.float32), exponent
 
 
-def row_dot(x, row):
+def row_dot(x, row, *, loop=False):
     """FP32 ``x [B, H] . row [1, H]`` per row: exact products of 128-lane
     tiles accumulated in order, then one lane sum (no ``[B, H]`` FP32
     temporary, no one-column MXU dot)."""
+    tiles = x.shape[1] // 128
+    if loop and tiles > 1 and (tiles - 1) % 5 == 0:
+        # ``loop`` (x and row are refs; the B256 VMEM profile) a real loop (five tiles an iteration, the same addition order). Unrolled over every tile the
+        # scheduler hoists all the products ahead of the serial sum and holds them: [B, 128] FP32 per tile, all of them live.
+        def tile(start):
+            return x[:, pl.ds(start, 128)].astype(jnp.float32) * row[:, pl.ds(start, 128)].astype(jnp.float32)
+
+        def body(group, total):
+            base = pl.multiple_of(128 + group * 640, 128)
+            for k in range(5):
+                total = total + tile(base + k * 128)
+            return total
+
+        total = jax.lax.fori_loop(0, (tiles - 1) // 5, body, tile(0))
+        return jnp.sum(total, axis=1, keepdims=True)
     total = None
     for start in range(0, x.shape[1], 128):
         term = x[:, start:start + 128].astype(jnp.float32) * row[:, start:start + 128].astype(jnp.float32)

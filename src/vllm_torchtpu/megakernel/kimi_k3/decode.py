@@ -96,6 +96,8 @@ def page_owners(perm: list[tuple[int, int]] | None) -> tuple[int, ...] | None:
     return tuple(owners)
 
 
+ENTER_PACK = 32  # requests whose draft vectors _enter_batched takes as separate operands, and the size of each packed chunk above
+
 class KimiDecoder:
     """The decode role's :class:`MegakernelProgram` over ``ops`` and, when
     ``config`` speculates, the DSpark ``draft`` (None: plain steps only). Slot 0
@@ -160,7 +162,7 @@ class KimiDecoder:
                         2 * fuller[0] <= compiled
                         and below // 2 < fuller[1]
                         and compiled <= max(ops.batch_sizes)
-                        and supports_spec_tokens(compiled, k, self.groups)
+                        and supports_spec_tokens(compiled, k, self.groups, ops.dsa is not None)
                     ):
                         shapes.add((compiled, k + 1))
             elif k and (b >= 2 or k == 3):
@@ -514,8 +516,16 @@ class KimiDecoder:
             (dspark,) = kernel_modules("dspark")
             R = requests
 
+            # Torch's custom-op schema holds 64 arguments: from ``ENTER_PACK`` + 1 requests the vectors arrive packed, ``ENTER_PACK`` to a
+            # tensor ([ENTER_PACK, 1, 128], see ``_pack_vectors``), and ``vectors[j]`` is the same [1, 128] vector either way.
+            packs = -(-R // ENTER_PACK) if R > ENTER_PACK else 0
+
             def fn(control, *rest):
-                vectors, modes = rest[:R], rest[R]
+                if packs:
+                    vectors = [rest[j // ENTER_PACK][j % ENTER_PACK] for j in range(R)]
+                    modes = rest[packs]
+                else:
+                    vectors, modes = rest[:R], rest[R]
                 slot, token, position, row, _, tables = layout.inputs(control, R)
                 others = jnp.arange(1, layout.BANK + 1, dtype=jnp.int32)
                 tokens, positions, slots, indices = [], [], [], []
@@ -544,7 +554,43 @@ class KimiDecoder:
                 f"pallas::k3_decode_dspark_enter{requests}x{k}",
                 self.ops.mesh,
                 fn,
-                (P(),) * (R + 2),
+                (P(),) * ((packs if packs else R) + 2),
+                (P(),),
+                export_key=repr(key),
+            )
+
+        enter = self.ops.cached_op(key, build)
+        if requests <= ENTER_PACK:
+            return enter
+
+        def packed(control, *rest):
+            vectors, modes = rest[:requests], rest[requests]
+            return enter(
+                control,
+                *(
+                    self._pack_vectors(len(vectors[first : first + ENTER_PACK]))(
+                        *vectors[first : first + ENTER_PACK]
+                    )[0]
+                    for first in range(0, requests, ENTER_PACK)
+                ),
+                modes,
+            )
+
+        return packed
+
+    def _pack_vectors(self, count: int) -> Any:
+        """``count`` draft vectors ([1, 128] each) -> one [count, 1, 128] tensor (as a 1-tuple): keeps ``_enter_batched``'s operand count
+        under Torch's 64-argument limit above ``ENTER_PACK`` requests."""
+        key = ("pack_vectors", count)
+
+        def build():
+            import jax.numpy as jnp
+
+            return register_global_op(
+                f"pallas::k3_decode_dspark_pack{count}",
+                self.ops.mesh,
+                lambda *vectors: (jnp.stack(vectors, axis=0),),
+                (P(),) * count,
                 (P(),),
                 export_key=repr(key),
             )

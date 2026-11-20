@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import threading
 import dataclasses
 import functools
 import math
@@ -109,12 +110,12 @@ def _scoped(name):
 
 
 # Largest supported decode batch; SCATTER_BATCHES lists the token-scatter batches.
-MAX_BATCH = 128
+MAX_BATCH = 256
 # Kimi-K3.1's attention DP2 plain decode also compiles B48
 # (decode_ops.DSA_DP2_BATCH_SIZES), with the forms of B64 where its rows
 # allow them.
-DP2_PLAIN_BATCHES = (48,) if _config().attention_dp == 2 else ()
-SCATTER_BATCHES = tuple(sorted({8, 12, 16, 20, 24, 28, 32, 64, 96, 128, *DP2_PLAIN_BATCHES}))
+DP2_PLAIN_BATCHES = (48, 256) if _config().attention_dp == 2 else ()
+SCATTER_BATCHES = tuple(sorted({8, 12, 16, 20, 24, 28, 32, 64, 96, 128, 256, *DP2_PLAIN_BATCHES}))
 
 
 def _bf16_rows_view(ref, rows, width):
@@ -232,6 +233,16 @@ def _route_hidden_states(
         after_score_send()
     copy.wait()
 
+    if _vmem_profile():
+        # compile-only spill experiment: no top-k loop; the hooks (shared dot at selection 7) still run
+        for selection in range(selected_expert_count):
+            after_selection(selection)
+        return (
+            jnp.zeros((batch_size, selected_expert_count), jnp.int32),
+            jnp.zeros((batch_size, selected_expert_count), jnp.float32),
+            jnp.zeros((batch_size,), jnp.int32),
+            jnp.ones((batch_size,), jnp.float32),
+        )
     raw_scores = routing_scores_vmem[:, :expert_count]
     uncorrected_probabilities = jax.nn.sigmoid(raw_scores)
     routing_scores_vmem[:, :expert_count] = (
@@ -2306,6 +2317,33 @@ def routed_send_scratch(batch_size: int) -> tuple[Any, ...]:
     return (tpu.VMEM((8 * 14 * -(-batch_size // 8), 128), jnp.float32),)
 
 
+
+# The B256 VMEM profile (config.vmem_profile): a set of layout choices that fit the batch-256 decoder in VMEM. ``stack`` sets it for the batch it
+# compiles; the helpers below read it while tracing. Off at every batch the decoder compiled before B256.
+_VMEM_PROFILE = threading.local()  # per thread: the decoder's batch sizes compile in worker threads
+
+
+def _vmem_profile() -> bool:
+    return getattr(_VMEM_PROFILE, "on", False)
+
+
+def _set_vmem_profile(batch_size: int) -> None:
+    profile = _config().vmem_profile
+    _VMEM_PROFILE.on = profile > 0 or (profile < 0 and batch_size >= 256 and _config().attention_dp == 2)
+
+def _shared_reduction_chunks(batch_size: int) -> int:
+    """``config.shared_reduction_chunks`` (four with the B256 VMEM profile) where it applies (a batch above 32 whose chunks are whole 8-row tiles), else 1."""
+    count = _config().shared_reduction_chunks or (4 if _vmem_profile() else 0)
+    if count > 1 and batch_size > 32 and batch_size % (8 * count) == 0:
+        return count
+    return 1
+
+
+def _pair_lane_rows(batch_size: int) -> int:
+    """FP32 rows of one pair-assembly lane: (batch / 4) * 3584 / 128 BF16 rows, two to a word."""
+    return -(-(7 * batch_size // 2) // 8) * 8
+
+
 def communication_scratch(batch_size: int = 1, attention_dp: int = 1) -> tuple[Any, ...]:
     """Shared for the entire fused stack, including the reduction sequence."""
     # FP32 transport rows per token: 28 for shared outputs and attention
@@ -2320,18 +2358,28 @@ def communication_scratch(batch_size: int = 1, attention_dp: int = 1) -> tuple[A
     )
     # The shared-expert reduce-scatter receives 4 rows per token in each lane
     # and host stage.
-    wide_reduction_rows = max(wide_reduction_rows, 4 * batch_size)
-    host_reduction_rows = max(host_reduction_rows, 4 * batch_size)
+    wide_reduction_rows = max(wide_reduction_rows, 4 * batch_size // _shared_reduction_chunks(batch_size))
+    host_reduction_rows = max(host_reduction_rows, 4 * batch_size // _shared_reduction_chunks(batch_size))
     if attention_dp > 1:
         # The DP MoE-input gather's 4 * DP row wires use lanes 4..7, each lane
         # whole wire slots of a rank's rows (_gather_dp_moe_rows; none at DP2's
         # B2 and B4, whose one row owner holds every row).
-        wide_reduction_rows = max(wide_reduction_rows, 7 * batch_size)
-        stride = -(-(batch_size // (4 * attention_dp) * 7168 // 128) // 16) * 16
-        if stride:
-            unit = math.lcm(8, stride // math.gcd(stride, 16))
-            wide_reduction_rows = -(-wide_reduction_rows // unit) * unit
+        if _vmem_profile():
+            # The gathers' wires are in HBM: lanes 2 and 3 only carry the attention projection's pair payload, (B / 4) * 3584 / 128 BF16 rows
+            # (3.5 B FP32 rows), and the shared reduction's receive rows are 4 B / chunks (above).
+            wide_reduction_rows = max(wide_reduction_rows, -(-7 * batch_size // 2))
+        elif (not _vmem_profile()):  # experiment: what needs the 7 rows a token?
+            wide_reduction_rows = max(wide_reduction_rows, 7 * batch_size)
+            stride = -(-(batch_size // (4 * attention_dp) * 7168 // 128) // 16) * 16
+            if stride:
+                unit = math.lcm(8, stride // math.gcd(stride, 16))
+                wide_reduction_rows = -(-wide_reduction_rows // unit) * unit
     # The eight-lane routed reduce-scatter pads the batch to whole tokens per lane.
+    if _vmem_profile():
+        # Scratch-tree experiment: the pair lanes move to their own buffer (pair_lanes), so these eight lanes only carry the shared
+        # reduction's receive rows (4 B / chunks) and layer 0's dense scatter (8 rows x 7168 / 128 / 2 = 224 packed rows).
+        assert _vmem_profile()
+        wide_reduction_rows = max(64, 4 * batch_size // _shared_reduction_chunks(batch_size), 224)
     padded_tokens = 8 * -(-batch_size // 8) if batch_size in (6, *SCATTER_BATCHES) else batch_size
     expert_reduction_rows = max(32, 14 * padded_tokens)
     expert_host_rows = expert_reduction_rows
@@ -2339,7 +2387,7 @@ def communication_scratch(batch_size: int = 1, attention_dp: int = 1) -> tuple[A
         # One lane's tokens per source lane (send side: routed_send_scratch);
         # the host buffer also carries the shared-expert shard sends.
         expert_reduction_rows = 14 * -(-batch_size // 8)
-        expert_host_rows = max(expert_reduction_rows, 8 * batch_size)
+        expert_host_rows = max(expert_reduction_rows, 8 * batch_size // _shared_reduction_chunks(batch_size))
     # Whole 8-row FP32 tiles: padded strides make the reductions' ref reshapes
     # fail to compile ("reshape on a non-contiguous memref").
     wide_reduction_rows, expert_reduction_rows, host_reduction_rows, expert_host_rows = (
@@ -2347,7 +2395,8 @@ def communication_scratch(batch_size: int = 1, attention_dp: int = 1) -> tuple[A
         for rows in (wide_reduction_rows, expert_reduction_rows, host_reduction_rows, expert_host_rows))
     return (
         tpu.VMEM((8, wide_reduction_rows, 128), jnp.float32),
-        tpu.VMEM((8, expert_reduction_rows, 128), jnp.float32),
+        # scratch-tree experiment (VAR_EXPERT_LOCAL_ALIAS): the routed tail's in-host receive slots are a view of latent_gather
+        tpu.VMEM((8, 8, 128) if _vmem_profile() else (8, expert_reduction_rows, 128), jnp.float32),
         tpu.VMEM((4, host_reduction_rows, 128), jnp.float32),
         tpu.VMEM((4, expert_host_rows, 128), jnp.float32),
         # Attention's group-gather features of every held shard, in native
@@ -2389,6 +2438,9 @@ class AttentionCommunicationWorkspace:
     attention_gather_vmem: Any = None  # B4: private final-gather packets
     routed_consumed: Any = None  # routed reduce-scatter: host-mates done reading their slots
     pair_semaphores: Any = None  # DP MoE-input gather: the rank pair's half-wire swap
+    moe_gather_hbm: Any = None  # scratch-tree experiment (VAR_GATHER_HBM): the MoE-input gather's wires in HBM
+    attn_gather_hbm: Any = None  # ... and the pre-attention gather's
+    pair_lanes_vmem: Any = None  # scratch-tree experiment (VAR_SPLIT_LOCAL): the attention projection's pair send / receive, [2, rows, 128] FP32
 
 
 class _ScopedWait:
@@ -2753,10 +2805,10 @@ def moe(
         (workspace.local_route_counts_vmem.shape, (batch_size, 128)),
         (workspace.probability_totals_vmem.shape, (batch_size, 128)),
         (workspace.routing_scores_vmem.shape, (batch_size, 1024)),
-        (
+        *(() if _vmem_profile() else ((
             workspace.shared_outputs_vmem.shape,
             (batch_size, 1024 if _shared_shards(batch_size) else hidden_size),
-        ),
+        ),)),
         (workspace.routed_outputs_vmem.shape, (batch_size, latent_size)),
         (
             workspace.gate_up_accumulator_vmem.shape,
@@ -2781,7 +2833,7 @@ def moe(
 
     expected_output_vmem_shape = (
         (
-            token_scatter_owners + 8,
+            token_scatter_owners + 8 + (4 if _vmem_profile() else 0),
             batch_size // token_scatter_owners * 1024 // 128,
             128,
         )
@@ -2824,8 +2876,18 @@ def moe(
     local_route_counts_vmem = workspace.local_route_counts_vmem
     probability_totals_vmem = workspace.probability_totals_vmem
     shared_outputs_vmem = workspace.shared_outputs_vmem
+    if _vmem_profile():
+        # The shared outputs (read at t7) live in the first eight slots of the output transport: four extra slots and the four send slots.
+        # Only slots 8.. are the landing slots of peers' t8 sends, so no peer writes these bytes; the send slots are first written at t8,
+        # after t7 has read the shared outputs.
+        _shared_cols = 1024 if _shared_shards(batch_size) else hidden_size
+        shared_outputs_vmem = pool_alias.view(
+            workspace.output_vmem.at[pl.ds(0, batch_size * _shared_cols * 4 // (workspace.output_vmem.shape[1] * 128 * 2))],
+            (batch_size, _shared_cols), jnp.float32,
+        )
     routed_outputs_vmem = workspace.routed_outputs_vmem
     shared_sharded = shared_outputs_vmem.shape[1] < hidden_size
+    shared_chunks = _shared_reduction_chunks(batch_size)  # config.shared_reduction_chunks
     # The pooled shared-down weight stays resident in region B until the
     # MoE tail, so the shards are projected when the reduce-scatter starts.
     shared_down_weights = prepare_weights_vmem[2] if prepare_weights_vmem is not None else None
@@ -2838,6 +2900,8 @@ def moe(
     shared_send_semaphores = workspace.shared_send_semaphores
     shared_receive_semaphores = workspace.shared_receive_semaphores
     output_vmem = workspace.output_vmem
+    if _vmem_profile():
+        output_vmem = output_vmem.at[pl.ds(4, token_scatter_owners + 8)]  # send slots, then the eight landing slots, as before
     output_send_semaphores = workspace.output_send_semaphores
     output_receive_semaphores = workspace.output_receive_semaphores
     latent_send_semaphores = workspace.latent_send_semaphores
@@ -2864,7 +2928,13 @@ def moe(
     if synchronize_devices:
         collectives32.barrier()
         reduction_phase[0] = 0
-    hidden = hidden_ref[...]
+    lazy_hidden = _vmem_profile()
+    # Loaded once and used by three dots far apart, the whole [batch, hidden] value is held (and spilled) across the router's top-k loop: a
+    # second copy of the input in the spill area. With VAR_LAZY_HIDDEN each dot loads its operand from the ref where it uses it.
+    hidden = None if lazy_hidden else hidden_ref[...]
+
+    def hidden_value():
+        return hidden_ref[...] if lazy_hidden else hidden
 
     def copy_expert(expert, slot, *, gate_up=True, down=True):
         return weights.make_expert_copies(
@@ -2948,7 +3018,7 @@ def moe(
     def start_latent_gather(latent_input_projection_vmem, latent_input_copy):
         latent_input_copy.wait()
         latent_vmem[:, pl.ds(rank * 128, 128)] = _dot(
-            hidden, latent_input_projection_vmem[...]
+            hidden_value(), latent_input_projection_vmem[...]
         ).astype(jnp.bfloat16)
         if staged_gather:
             for offset in (8, 16, 24):
@@ -3048,12 +3118,12 @@ def moe(
         def prepare_shared_compute():
             if shared_gate_up_stream is not None:
                 shared_gate_up = shared_gate_up_stream.dot(
-                    hidden, communication_workspace.reduction_phase[0] >= 0
+                    hidden_value(), communication_workspace.reduction_phase[0] >= 0
                 ).astype(jnp.bfloat16).astype(jnp.float32)
             else:
                 dense_copies.gate_up.wait()
                 shared_gate_up = _dot(
-                    hidden, shared_gate_up_projection_vmem[...]
+                    hidden_value(), shared_gate_up_projection_vmem[...]
                 ).astype(jnp.bfloat16).astype(jnp.float32)
             middle = _gated_activation(
                 shared_gate_up[:, :shared_width],
@@ -3064,15 +3134,24 @@ def moe(
             if shared_sharded:
                 # The routed outputs are zeroed by the expert stream; until then
                 # they hold the BF16 activation (exact in FP32).
-                routed_outputs_vmem[:, :shared_width] = middle.astype(jnp.float32)
+                if shared_chunks > 1:
+                    shared_outputs_vmem[:, :shared_width] = middle.astype(jnp.float32)
+                else:
+                    routed_outputs_vmem[:, :shared_width] = middle.astype(jnp.float32)
             else:
                 shared_outputs_vmem[...] = _dot(
                     middle, shared_down_projection_vmem[...]
                 )
 
+        stage_two_issued = [False]
+
         def overlap_routing_with_latent_gather(selection):
             if overlap_shared_routing and selection == 7:
                 prepare_shared_compute()
+            if staged_gather and selection == _config().latent_stage_two_selection:
+                with _phase("f4_latent_stage_two_early"):
+                    latent_gather_stage_two()
+                stage_two_issued[0] = True
             if (selection == latent_gather_selection
                     and overlap_latent_gather and not overlap_router_latent):
                 start_latent_gather(
@@ -3110,7 +3189,7 @@ def moe(
             )
             if owned_hidden_ref is not None
             else _route_hidden_states(
-                hidden,
+                hidden_value(),
                 weights.routing_projection_vmem,
                 weights.routing_bias,
                 workspace.routing_scores_vmem,
@@ -3144,7 +3223,7 @@ def moe(
             selected_probability_totals[:, None],
             probability_totals_vmem.shape,
         )
-        if staged_gather:
+        if staged_gather and not stage_two_issued[0]:
             with _phase("f4_latent_stage_two"):
                 latent_gather_stage_two()
         if not ROUTED_EXPERT_STREAM:  # the new routed expert stream issues its own first copies
@@ -3236,6 +3315,9 @@ def moe(
     shared_shard_width = 1024
     shared_shard_rows = shared_shard_width // 128
     shared_shard_payload = shared_shard_rows // 2
+    # config.shared_reduction_chunks: the reduce-scattered shared output moves as row chunks (see the field); one chunk's rows per transfer.
+    shared_chunk_tokens = batch_size // shared_chunks
+    shared_chunk_payload = shared_chunk_tokens * shared_shard_payload
 
     def encode_shared(value, destination):
         transport_batch_size = value.shape[0]
@@ -3336,11 +3418,11 @@ def moe(
             expert_host_reduction_vmem,
             (8, send_rows, 128),
             jnp.float32,
-        ).at[target_lane, : batch_size * shared_shard_payload, :]
+        ).at[target_lane, :shared_chunk_payload, :]
 
     def shared_shard_receive_view(source_lane):
         return shared_local_reduction_vmem.at[
-            source_lane, : batch_size * shared_shard_payload, :
+            source_lane, :shared_chunk_payload, :
         ]
 
     def shared_shard_copy(offset):
@@ -3412,7 +3494,7 @@ def moe(
                     shared_shard_send_view(target_lane),
                 )
             shared_shard_send_view(7)[...] = jnp.zeros(
-                (batch_size * shared_shard_payload, 128),
+                (shared_chunk_payload, 128),
                 jnp.float32,
             )
             shared_shard_receive_view(lane)[...] = (
@@ -3475,6 +3557,12 @@ def moe(
                 shared_host_reduction_vmem[:, :payload, :]
             )
 
+    finish_shared_host_chunk = finish_shared_host_reduction
+    if shared_chunks > 1:
+        def finish_shared_host_reduction(payload, reduced_shared_outputs):
+            # Every chunk has summed its host payloads into the shared outputs inside the stream (the rest drains after it).
+            return
+
     def finish_reductions(
         local_expert_outputs,
         reduced_expert_outputs,
@@ -3485,7 +3573,7 @@ def moe(
             shared_shard_payload if reduce_scatter_shared_output else shared_payload
         )
         expert_transport_payload = transport_batch_size * expert_payload
-        assert shared_transport_payload <= shared_local_reduction_vmem.shape[1]
+        assert (shared_chunk_payload if shared_chunks > 1 else shared_transport_payload) <= shared_local_reduction_vmem.shape[1]
         assert reduce_scatter_routed_output or expert_transport_payload <= expert_local_reduction_vmem.shape[1]
         assert routed_send_vmem is None or reduce_scatter_routed_output
         assert routed_consumed is not None or not reduce_scatter_routed_output
@@ -3642,9 +3730,10 @@ def moe(
             def decode_shard(value):
                 return tpu.bitcast(jax.lax.bitcast_convert_type(value, jnp.uint32), jnp.bfloat16).astype(jnp.float32)
 
-            def tail_copy(source, target, peer, semaphore):
+            def tail_copy(source, target, peer, semaphore, receive_slot=None):
                 return tpu.make_async_remote_copy(
-                    source, target, send_semaphores.at[semaphore], receive_semaphores.at[semaphore],
+                    source, target, send_semaphores.at[semaphore],
+                    receive_semaphores.at[semaphore if receive_slot is None else receive_slot],
                     device_id=(peer,), device_id_type=pl.DeviceIdType.MESH,
                 )
 
@@ -3655,6 +3744,133 @@ def moe(
                     copy.wait_recv()
                 for copy in copies:
                     copy.wait_send()
+
+            def tail_chunk_count():
+                count = _config().routed_tail_chunks
+                if count == 0:
+                    count = 4 if lane_payload >= 448 else 1
+                    if lane_payload % count or (lane_payload // count) % 8:
+                        count = 1
+                if lane_payload % count or (lane_payload // count) % 8:
+                    count = 1  # other batch sizes (warmup shapes) whose shards do not split into whole 8-row tiles stay unchunked
+                return count
+
+            chunks = tail_chunk_count()
+            if chunks > 1:
+                # The five exchanges as a pipeline over row chunks of every shard (config.routed_tail_chunks): chunk k takes stage s at
+                # step k + s. Stage 0: die-to-die (sem 10); 1: chip to chip (11); 2: cross-host (7, 8, 9); 3: all-gather to the other
+                # chips (12); 4: all-gather to the sibling (13). Each step starts its stages' copies, waits for all of them, then sums the
+                # chunks that finished a reduction stage; a chunk's rows are written only by its own stages, so the steps do not collide.
+                rows_per_chunk = lane_payload // chunks
+                own_slot = block + chip
+
+                def chunk_rows(ch):
+                    return pl.ds(ch * rows_per_chunk, rows_per_chunk)
+
+                def host_rows(ch):
+                    return expert_host_reduction_vmem.at[rank // 8, chunk_rows(ch), :]
+
+                def stage_copies(stage, ch, asynchronous=False):
+                    r = chunk_rows(ch)
+                    rv = (lambda: 16 + 4 * stage + ch) if asynchronous else (lambda: None)
+                    if stage == 0:
+                        return [tail_copy(
+                            send_slots.at[pl.ds(other, 4), r, :], receive_slots.at[pl.ds(other, 4), r, :], rank ^ 1, 10, rv(),
+                        )]
+                    if stage == 1:
+                        return [
+                            tail_copy(
+                                send_slots.at[block + (chip ^ (offset // 2)), r, :], receive_slots.at[other + chip, r, :],
+                                rank ^ offset, 11, rv(),
+                            )
+                            for offset in (2, 4, 6)
+                        ]
+                    if stage == 2:
+                        return [tail_copy(host_rows(ch), host_rows(ch), rank ^ (8 * offset), 6 + offset, rv()) for offset in (1, 2, 3)]
+                    if stage == 3:
+                        return [
+                            tail_copy(send_slots.at[own_slot, r, :], send_slots.at[own_slot, r, :], rank ^ offset, 12, rv())
+                            for offset in (2, 4, 6)
+                        ]
+                    return [tail_copy(
+                        send_slots.at[pl.ds(block, 4), r, :], send_slots.at[pl.ds(block, 4), r, :], rank ^ 1, 13, rv(),
+                    )]
+
+                def sum_stage(stage, ch):
+                    r = chunk_rows(ch)
+                    if stage == 0:  # my four pairs
+                        for q in range(4):
+                            send_slots.at[block + q, r, :][...] = encode_shard_value(
+                                decode_shard(send_slots[block + q, r, :]) + decode_shard(receive_slots[block + q, r, :])
+                            )
+                    elif stage == 1:  # my host's sum of this lane parity's shard
+                        host_sum = decode_shard(send_slots[block + chip, r, :])
+                        for offset in (2, 4, 6):
+                            host_sum = host_sum + decode_shard(receive_slots[other + (chip ^ (offset // 2)), r, :])
+                        host_rows(ch)[...] = encode_shard_value(host_sum)
+                    else:  # the four hosts' sums
+                        send_slots.at[own_slot, r, :][...] = encode_shard_value(
+                            jnp.sum(decode_shard(expert_host_reduction_vmem[:, r, :]), axis=0)
+                        )
+
+                tp = _phase_start("t3_routed_pipeline")
+                if _config().routed_tail_async:
+                    # Per-chunk schedule (config.routed_tail_async): each (stage, chunk) has its own receive semaphore; a chunk waits only for
+                    # its own stage's receives, sums, then starts its next stage; the sends are all waited at the end.
+                    sent = []
+                    stage_copy_lists = {}
+                    for step in range(chunks + 5):
+                        for ch in range(chunks):
+                            stage = step - ch
+                            if stage < 0 or stage > 5:
+                                continue
+                            if stage > 0:
+                                for copy in stage_copy_lists[(stage - 1, ch)]:
+                                    copy.wait_recv()
+                                if stage - 1 < 3:
+                                    sum_stage(stage - 1, ch)
+                            if stage < 5:
+                                copies = stage_copies(stage, ch, True)
+                                stage_copy_lists[(stage, ch)] = copies
+                                for copy in copies:
+                                    copy.start()
+                                sent += copies
+                        if step == 3:  # the first all-gather copies are in flight
+                            with _phase("t6_shared_during_routed_gather"):
+                                finish_shared_host_reduction(shared_transport_payload, reduced_shared_outputs)
+                    for copy in sent:
+                        copy.wait_send()
+                    chunk_steps = 0
+                else:
+                    chunk_steps = chunks + 4
+                for step in range(chunk_steps):
+                    copies = []
+                    for stage in range(5):
+                        if 0 <= step - stage < chunks:
+                            copies += stage_copies(stage, step - stage)
+                    for copy in copies:
+                        copy.start()
+                    if step == 3:  # the first all-gather copies are in flight
+                        with _phase("t6_shared_during_routed_gather"):
+                            finish_shared_host_reduction(shared_transport_payload, reduced_shared_outputs)
+                    for copy in copies:
+                        copy.wait_recv()
+                    for copy in copies:
+                        copy.wait_send()
+                    for stage in range(3):
+                        if 0 <= step - stage < chunks:
+                            sum_stage(stage, step - stage)
+                _phase_end(tp)
+                t5 = _phase_start("t5_routed_gather")
+                for lane_index in range(8):
+                    reduced_expert_outputs[
+                        lane_index * tokens_per_lane : (lane_index + 1) * tokens_per_lane, :expert_output_size
+                    ] = decode_shard(send_slots[(lane_index & 1) * 4 + lane_index // 2]).reshape(
+                        tokens_per_lane, expert_output_size
+                    )
+                _phase_end(t5)
+                reduction_phase[0] += 2
+                return
 
             t3 = _phase_start("t3_routed_local")
             # Die-to-die: the four shards that belong to the sibling's lanes.
@@ -3863,8 +4079,63 @@ def moe(
         reduction_phase[0] += 2
 
 
+    shared_event = []  # chunk mode: the SMEM event counter, bound where the stream runs
+    shared_events = 3 * shared_chunks  # per chunk: issue the in-host exchange, sum it and start the host exchange, sum the host payloads
+
+    def shared_chunk_rows(chunk):
+        return shared_outputs_vmem.at[
+            pl.ds(pl.multiple_of(chunk * shared_chunk_tokens, shared_chunk_tokens), shared_chunk_tokens)
+        ]
+
+    def shared_event_step(state, check_ready):
+        """Advance the chunked shared reduction by one event, if its transfers have completed (``check_ready``) or after waiting for them."""
+        event = state[0]
+        chunk = event // 3
+        kind = event - 3 * chunk
+        expected = shared_chunk_payload * 128 * 4 // 32  # DMA counters count 32-byte units
+
+        def when_ready(ready, body):
+            if check_ready:
+                pl.when(ready)(body)
+            else:
+                body()
+
+        @pl.when(kind == 0)
+        def issue_chunk():
+            begin_shared_reduction(shared_chunk_rows(chunk)[:, :shared_width].astype(jnp.bfloat16))
+            state[0] = event + 1
+
+        @pl.when(kind == 1)
+        def sum_in_host():
+            ready = jnp.bool_(True)
+            for peer in range(7):
+                ready = ready & (pl.semaphore_read(shared_send_semaphores.at[peer]) >= expected)
+                ready = ready & (pl.semaphore_read(shared_receive_semaphores.at[peer]) >= expected)
+
+            def body():
+                finish_shared_reduction(shared_chunk_payload)
+                state[0] = event + 1
+
+            when_ready(ready, body)
+
+        @pl.when(kind == 2)
+        def sum_hosts():
+            ready = jnp.bool_(True)
+            for offset in (1, 2, 3):
+                ready = ready & (pl.semaphore_read(shared_send_semaphores.at[6 + offset]) >= expected)
+                ready = ready & (pl.semaphore_read(shared_receive_semaphores.at[6 + offset]) >= expected)
+
+            def body():
+                finish_shared_host_chunk(shared_chunk_payload, shared_chunk_rows(chunk))
+                state[0] = event + 1
+
+            when_ready(ready, body)
+
     def start_shared_reduction():
-        if shared_sharded:
+        if shared_chunks > 1:
+            begin_shared_reduction(shared_outputs_vmem[pl.ds(0, shared_chunk_tokens), :shared_width].astype(jnp.bfloat16))
+            shared_event[0][0] = 1
+        elif shared_sharded:
             assert reduce_scatter_shared_output
             begin_shared_reduction(
                 routed_outputs_vmem[:, :shared_width].astype(jnp.bfloat16)
@@ -3874,6 +4145,11 @@ def moe(
 
     # With the staged latent gather the shared reduction starts after the gather: its sends (about 1.8 MB a core to the host's other cores)
     # would otherwise share the host's links with the gather's host stage and slow it by 3-4x; the reduction has the whole expert loop.
+    if shared_chunks > 1:
+        assert (
+            reduce_scatter_shared_output and shared_sharded and overlap_shared_reduction and staged_gather and forward_tail
+            and ROUTED_EXPERT_STREAM
+        ), "shared_reduction_chunks needs the sharded shared reduction, the polled overlap, the staged gather and the forwarding tail"
     if not staged_gather:
         start_shared_reduction()
     if overlap_latent_gather and not ROUTED_EXPERT_STREAM:  # Kimi's loop reads the latent from its first step
@@ -3926,11 +4202,18 @@ def moe(
         )
 
     def run_with_shared_progress(progress_state):
-        progress_state[0] = 0
+        progress_state[0] = shared_events if shared_chunks > 1 else 0  # chunked: idle until the first chunk is issued
+        shared_event.append(progress_state)
         payload = batch_size * (shared_shard_payload if reduce_scatter_shared_output else shared_payload)
         # Seven copies, each with its own send/receive semaphore. DMA counters
         # count 32-byte units; both ends must be complete before reusing sources.
         expected = payload * 128 * 4 // 32
+
+        def poll_chunks(iteration):
+            @pl.when((progress_state[0] < shared_events) & (iteration % _config().shared_reduction_poll == 0))
+            def advance_chunks():
+                with _phase("t2_shared_local_polled"):
+                    shared_event_step(progress_state, True)
 
         def poll_shared(iteration):
             @pl.when((progress_state[0] == 0) & (iteration % 4 == 0))
@@ -3946,7 +4229,20 @@ def moe(
                     progress_state[0] = 1
 
         with _phase("p4_experts"):
-            run_expert_stream(poll_shared)
+            run_expert_stream(poll_chunks if shared_chunks > 1 else poll_shared)
+        if shared_chunks > 1:
+            @pl.when(progress_state[0] < shared_events)
+            def drain_chunks():
+                def one(_, carry):
+                    @pl.when(progress_state[0] < shared_events)
+                    def next_event():
+                        with _phase("t2_shared_local_drain"):
+                            shared_event_step(progress_state, False)
+                    return carry
+
+                jax.lax.fori_loop(0, shared_events, one, 0)
+            return
+
         @pl.when(progress_state[0] == 0)
         def drain_shared():
             with _phase("t2_shared_local_drain"):
@@ -4681,9 +4977,10 @@ def _sublane_broadcasts(vectors):
 def _kda_row_chunk(batch_size: int, attention_dp: int = 1) -> int:
     """Rows per KDA recurrence chunk above B8 (smaller batches run whole).
     TP32 B128 and above use four: eight-row chunks exceed the compiler's VMEM
-    although _vmem_budget accepts them. Attention DP's B128 peaks outside KDA
-    and fits eight."""
-    return 8 if batch_size < 128 or attention_dp > 1 and batch_size == 128 else 4
+    although _vmem_budget accepts them. Attention DP's B128 and B256 peak outside KDA
+    (the state chunks are scoped, below the attention region) and fit eight: at B256 four-row
+    chunks quadruple the chunk count and cost 36% more per row."""
+    return 8 if batch_size < 128 or attention_dp > 1 and batch_size in (128, 256) else 4
 
 
 def kda(
@@ -5693,7 +5990,11 @@ def mla(
     def fields():
         query_head_copy.wait()
         q_projection = _dot(query_latent, scorer.s.query_head[...]).astype(jnp.bfloat16)
-        v_projection = dsa_decode.row_dot(hidden_ref[...], weights.key_value_normalization[:, 768:])
+        _loop = _vmem_profile()
+        v_projection = dsa_decode.row_dot(
+            hidden_ref if _loop else hidden_ref[...],
+            weights.key_value_normalization.at[:, pl.ds(768, hidden_ref.shape[1])] if _loop else weights.key_value_normalization[:, 768:],
+            loop=_loop)
         scorer.set_fields(*dsa_decode.query_fields(q_projection, v_projection))
         if not scorer.packet_fields:
             scorer.send_fields()
@@ -6006,8 +6307,12 @@ def mla_dcp_shards(
     def set_fields(scorer, index_queries):
         hidden = hidden_ref.shape[1]
         v_projections = [
-            dsa_decode.row_dot(hidden_ref[...], weights.key_value_normalization[
-                :, dsa.INDEX_ROW_LANE + k * hidden:dsa.INDEX_ROW_LANE + (k + 1) * hidden])
+            dsa_decode.row_dot(
+                hidden_ref if _vmem_profile() else hidden_ref[...],
+                weights.key_value_normalization.at[:, pl.ds(dsa.INDEX_ROW_LANE + k * hidden, hidden)]
+                if _vmem_profile() else weights.key_value_normalization[
+                    :, dsa.INDEX_ROW_LANE + k * hidden:dsa.INDEX_ROW_LANE + (k + 1) * hidden],
+                loop=_vmem_profile())
             for k in range(shards)]
         fields = [dsa_decode.query_fields(q, v) for q, v in zip(index_queries, v_projections, strict=True)]
         scorer.set_fields(*(list(part) for part in zip(*fields, strict=True)))
@@ -6303,10 +6608,10 @@ def _project_attention_2d(
                 reduced_half = jnp.sum(host_receive[...], axis=0).astype(
                     jnp.bfloat16
                 )
-            pair_send = local.at[2].bitcast(jnp.bfloat16).at[
+            pair_send = (local.at[2] if pair_lanes is None else pair_lanes.at[0]).bitcast(jnp.bfloat16).at[
                 pl.ds(0, payload_rows), :
             ]
-            pair_receive = local.at[3].bitcast(jnp.bfloat16).at[
+            pair_receive = (local.at[3] if pair_lanes is None else pair_lanes.at[1]).bitcast(jnp.bfloat16).at[
                 pl.ds(0, payload_rows), :
             ]
             if host_scatter:
@@ -6400,7 +6705,7 @@ def _project_attention_2d(
 def _project_attention_dp(
     attended, weight, out, comm, local, host_reduction, feature_backing,
     sends, recvs, phase, dot, *, weight_stream=None, staging=None, owners=4, one_hop_rows=(),
-    bf16_host_rows=(),
+    bf16_host_rows=(), pair_lanes=None,
 ):
     """Project DP2/TP16 or DP4/TP8 attention back to DP row ownership.
 
@@ -6576,8 +6881,8 @@ def _project_attention_dp(
             reduced_half = local_sum.astype(jnp.bfloat16)
 
     # Assemble the full row across the rank pair.
-    pair_send = local.at[2].bitcast(jnp.bfloat16).at[pl.ds(0, payload_rows), :]
-    pair_receive = local.at[3].bitcast(jnp.bfloat16).at[pl.ds(0, payload_rows), :]
+    pair_send = (local.at[2] if pair_lanes is None else pair_lanes.at[0]).bitcast(jnp.bfloat16).at[pl.ds(0, payload_rows), :]
+    pair_receive = (local.at[3] if pair_lanes is None else pair_lanes.at[1]).bitcast(jnp.bfloat16).at[pl.ds(0, payload_rows), :]
     pair_send[...] = reduced_half
     copy = tpu.make_async_remote_copy(
         pair_send, pair_receive, sends.at[6], recvs.at[6],
@@ -6597,7 +6902,7 @@ def _project_attention_dp(
     phase[0] += 1
 
 
-def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_semaphores=None):
+def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_semaphores=None, hbm_wires=None):
     """Gather the DP groups' rows and the local pairs' rows, overlapped.
 
     Each rank holds [batch / (4 * DP), hidden] for its (DP group, local pair)
@@ -6614,6 +6919,89 @@ def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_s
     group, pair = rank // group_size, (rank % 8) // 2
     rows, hidden = row.shape
     payload = rows * hidden // 128
+    if hbm_wires is not None:
+        # Scratch-tree experiment: the wires live in an HBM operand (slot 4 o + k); the sends and forwards land there, the pair swap and the
+        # reassembly read them back through a double-buffered VMEM stage.
+        assert pair_semaphores is not None and shards == 2 and rows > 2
+        half = -(-payload // 32) * 16
+
+        def run_hbm(mine, stage, semaphores):
+            start = pl.multiple_of((rank % 2) * (payload - half), 16)
+
+            def wire(o, k, *, whole=False):
+                slot = hbm_wires.at[4 * o + k]
+                return slot.at[pl.ds(0, payload)] if whole else slot.at[pl.ds(start, half)]
+
+            mine[...] = row.reshape(payload, 128)
+            own = tpu.make_async_copy(mine, wire(0, 0, whole=True), semaphores.at[2])
+            own.start()
+            source = mine.at[pl.ds(start, half)]
+
+            def send(o, k, semaphore):
+                copy = tpu.make_async_remote_copy(
+                    source, wire(o, k), sends.at[semaphore], recvs.at[semaphore],
+                    device_id=(rank ^ (group_size * o) ^ (2 * k),), device_id_type=pl.DeviceIdType.MESH,
+                )
+                copy.start()
+                return copy
+
+            local_copies = [send(0, k, 7) for k in range(1, 4)]
+            group_copies = [send(o, 0, (8, 10, 11)[o - 1]) for o in range(1, shards)]
+            forwarded = []
+            for o, copy in enumerate(group_copies, 1):
+                copy.wait_recv()
+                for k in range(1, 4):
+                    forwarded.append(tpu.make_async_remote_copy(
+                        wire(o, 0), wire(o, k), sends.at[9], recvs.at[9],
+                        device_id=(rank ^ (2 * k),), device_id_type=pl.DeviceIdType.MESH,
+                    ))
+                    forwarded[-1].start()
+            for copy in group_copies:
+                copy.wait_send()
+            for copy in (*local_copies, *forwarded):
+                copy.wait()
+            own.wait()
+            swaps = []
+            for slot in range(1, 4 * shards):
+                o, k = divmod(slot, 4)
+                swaps.append(tpu.make_async_remote_copy(
+                    wire(o, k), wire(o, k), *pair_semaphores,
+                    device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+                ))
+                swaps[-1].start()
+            for copy in swaps:
+                copy.wait()
+            blocks = [(d, p) for d in range(shards) for p in range(4)]
+
+            def fetch(n):
+                d, p = blocks[n]
+                copy = tpu.make_async_copy(
+                    hbm_wires.at[4 * (group ^ d) + (pair ^ p), pl.ds(0, payload)], stage.at[n % 2], semaphores.at[n % 2],
+                )
+                copy.start()
+                return copy
+
+            pending = fetch(0)
+            for n, (d, p) in enumerate(blocks):
+                following = fetch(n + 1) if n + 1 < len(blocks) else None
+                pending.wait()
+                value = stage[n % 2].reshape(rows, hidden)
+                first = (p * shards + d) * rows
+                out[first : first + rows, :] = value
+
+                @pl.when(pair == p)
+                def owned(d=d, value=value):
+                    owned_out[d * rows : (d + 1) * rows, :] = value
+
+                pending = following
+
+        pl.run_scoped(
+            run_hbm,
+            tpu.VMEM((payload, 128), jnp.bfloat16),
+            tpu.VMEM((2, payload, 128), jnp.bfloat16),
+            tpu.SemaphoreType.DMA((3,)),
+        )
+        return
     # A one-row wire (B8 DP2: 56 BF16 rows) starts its slot on a whole tile.
     stride = -(-payload // 16) * 16
     slot_count = 2 * local.shape[0] * local.shape[1] // stride
@@ -7039,7 +7427,7 @@ def _gather_sp8_dp_moe_rows(row, owned_out, out, local, sends, recvs):
 
 
 def _gather_local_pair_rows(source, destination, sends, recvs, scratch=None, owners=4,
-                            *, packed=False, pair_relay=False, packed_relay=False):
+                            *, packed=False, pair_relay=False, packed_relay=False, hbm_wires=None):
     """All-gather the token shards of the ``owners`` local row owners.
 
     Owner o (4: the local rank pairs; 8: the local ranks) holds rows
@@ -7095,6 +7483,47 @@ def _gather_local_pair_rows(source, destination, sends, recvs, scratch=None, own
                         copy.wait_send()
                     for forward in forwards:
                         forward.wait()
+        return
+    if hbm_wires is not None:
+        # Scratch-tree experiment: the wires (one slot per row owner) live in an HBM operand; the destination is assembled from them
+        # through a double-buffered VMEM stage.
+        assert packed and not packed_relay and rows_per_owner > 1
+        payload_rows = rows_per_owner * source.shape[1] // 128
+
+        def run_hbm(mine, stage, semaphores):
+            mine[...] = source[...].reshape(payload_rows, 128)
+            own = tpu.make_async_copy(mine, hbm_wires.at[owner], semaphores.at[2])
+            own.start()
+            copies = []
+            for offset in range(owners - 1, 0, -1):
+                copy = tpu.make_async_remote_copy(
+                    mine, hbm_wires.at[owner], sends.at[offset - 1], recvs.at[offset - 1],
+                    device_id=(rank ^ (stride * offset),), device_id_type=pl.DeviceIdType.MESH,
+                )
+                copy.start()
+                copies.append(copy)
+            for copy in copies:
+                copy.wait()
+            own.wait()
+
+            def fetch(o):
+                copy = tpu.make_async_copy(hbm_wires.at[o, pl.ds(0, payload_rows)], stage.at[o % 2], semaphores.at[o % 2])
+                copy.start()
+                return copy
+
+            pending = fetch(0)
+            for o in range(owners):
+                following = fetch(o + 1) if o + 1 < owners else None
+                pending.wait()
+                destination[o * rows_per_owner : (o + 1) * rows_per_owner] = stage[o % 2].reshape(rows_per_owner, source.shape[1])
+                pending = following
+
+        pl.run_scoped(
+            run_hbm,
+            tpu.VMEM((payload_rows, 128), jnp.bfloat16),
+            tpu.VMEM((2, payload_rows, 128), jnp.bfloat16),
+            tpu.SemaphoreType.DMA((3,)),
+        )
         return
     # One row, or a row count whose slice is not tile-aligned for a DMA
     # (3, 5, 6, 7 rows at B12..B28): send a flattened wire through the
@@ -7465,7 +7894,7 @@ class _RowFunction:
 def _shared_shards(batch_size):
     # B128 keeps only each lane's shared-expert output shard (VMEM).
     if SHARED_SHARDS is None:
-        return batch_size == 128
+        return batch_size in (128, 256)
     return SHARED_SHARDS and batch_size > 32
 
 
@@ -7829,7 +8258,8 @@ def _moe_scoped_scratch(
     )
     owners = token_scatter_owners
     output_shape = (
-        (owners + 8, batch_size // owners * 1024 // 128, 128)
+        # scratch-tree experiment (VAR_SHARED_OUT_ALIAS): four extra slots in front hold, with the four send slots, the shared outputs
+        (owners + 8 + (4 if _vmem_profile() else 0), batch_size // owners * 1024 // 128, 128)
         if token_scatter_output
         else (batch_size, 8192)
     )
@@ -7847,7 +8277,8 @@ def _moe_scoped_scratch(
         tpu.VMEM((batch_size, 128), jnp.int32),
         tpu.VMEM((batch_size, 128), jnp.float32),
         tpu.VMEM((batch_size, 1024), jnp.float32),
-        tpu.VMEM((batch_size, 1024 if _shared_shards(batch_size) else 7168), jnp.float32),
+        (tpu.VMEM((8, 128), jnp.float32) if _vmem_profile()  # scratch-tree experiment: a view of output transport
+         else tpu.VMEM((batch_size, 1024 if _shared_shards(batch_size) else 7168), jnp.float32)),
         tpu.VMEM((batch_size, latent_size), jnp.float32),
         tpu.VMEM(_loop_shape(accumulator_rows[0], 4 * expert_width), jnp.float32),
         tpu.VMEM(_loop_shape(accumulator_rows[1], expert_output_size), jnp.float32),
@@ -7975,6 +8406,7 @@ def stack(
     valid only for steps whose rows all fit them (``dsa_decode.fits_capped``;
     :func:`decode_local` chooses); default the table's.
     """
+    _set_vmem_profile(batch_size)
     if not 1 <= batch_size <= MAX_BATCH:
         raise ValueError(f"The fused decoder stack supports batch sizes from 1 to {MAX_BATCH}")
     if include_layer_zero and any(name not in weights for name in DENSE):
@@ -8116,7 +8548,7 @@ def stack(
     # Plain decode above two rows per rank pair: its two ranks split the
     # MoE-input gather (DP2 B128's eight residual owners gather their own).
     pair_split_gather = (attention_dp_ownership and not sp8_residual
-                         and sp_owners != 1 and dp_held_rows > 2 and sequence_rows == 1)
+                         and sp_owners != 1 and dp_held_rows > 2 and (sequence_rows == 1 or batch_size >= 256))  # (B256 verifies: the VMEM profile's HBM wires)
     default_streams = (
         {**DCP_B32_WEIGHT_STREAMS, **(DCP_B32_DECODE_RINGS if sequence_rows == 1 else {})}
         if (batch_size in (32, 64) and attention_dp == 1
@@ -8215,7 +8647,8 @@ def stack(
     # The routed send side shares the attention projection's staging: every peer's staging
     # writes of a layer land before this rank's routed send starts, and a peer's next ones
     # need this rank's routed all-gather, after that send is done.
-    routed_send_on_staging = index_keys and attention_dp == 2 and batch_size == 128 and sequence_rows > 1
+    routed_send_on_staging = index_keys and attention_dp == 2 and (
+        (batch_size == 128 and sequence_rows > 1) or (batch_size == 256 and _vmem_profile()))
     index_key_weight_bytes = (
         pool_alias.storage_size((hidden_size, 128), jnp.dtype(jnp.bfloat16)) if index_keys else 0
     )
@@ -8332,6 +8765,7 @@ def stack(
     # Kimi-K3.1's DSpark verifies under attention DP2: 3 drafts (2 to 32 requests), 7 drafts (2 to 8).
     verify4_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows == 4
     verify8_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows == 8
+    verify256_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows in (2, 4) and batch_size == 256  # B128x2, B64x4
     # Kimi-K3.1's plain decode under attention DP2 below 32 rows.
     small_plain_dp2 = bool(index_keys) and attention_dp == 2 and sequence_rows == 1 and batch_size in (2, 4, 8, 16)
     # Kimi-K3.1's DCP32 B4x4 verify: one copy of the owner pair's mixture rows (snapshot rows at a traced
@@ -8424,7 +8858,13 @@ def stack(
             dense_semaphores,
             stream_semaphores,
             *common,
-        ) = refs[output_start + 7 + debug_count :]
+        ) = refs[output_start + 7 + debug_count + (2 if _vmem_profile() else 0) :]
+        gather_hbm_refs = (
+            refs[output_start + 7 + debug_count : output_start + 9 + debug_count]
+            if _vmem_profile() else (None, None)
+        )
+        # Scratch-tree experiment: the blocks' HBM home is the (otherwise unused) second output.
+        blocks_hbm = blocks_output_ref if _vmem_profile() else None
         if attention_dp > 1:
             (
                 group_input_vmem,
@@ -8434,6 +8874,10 @@ def stack(
                 dp_compressed_vmem,
             ) = common[:5]
             common = common[5:]
+            if _vmem_profile():
+                # Attention reads the group rows only until its dots finish; the MoE input gather writes `normalized` after attention
+                # and the next layer's pre-attention gather rewrites these rows after the MoE has read it.
+                group_input_vmem = normalized_vmem.at[pl.ds(0, group_rows)]
         dcp_persistent = common[: len(mla_dcp.PERSISTENT_NAMES)]
         common = common[len(mla_dcp.PERSISTENT_NAMES) :]
         select_wires, field_wires = common[:len(select_names)], common[len(select_names):len(dsa_names)]
@@ -8444,6 +8888,9 @@ def stack(
             common = common[:-1]
         else:
             headroom_pad = None
+        pair_lanes = None
+        if (_vmem_profile() and (not _vmem_profile())):
+            *common, pair_lanes = common
         gather_wire = None
         if b4_attention_gather:
             *common, gather_wire = common
@@ -8457,6 +8904,7 @@ def stack(
         communication_workspace = AttentionCommunicationWorkspace(
             *common, attention_gather_vmem=gather_wire, routed_consumed=routed_consumed,
             pair_semaphores=pair_semaphores,
+            moe_gather_hbm=gather_hbm_refs[0], attn_gather_hbm=gather_hbm_refs[1], pair_lanes_vmem=pair_lanes,
         )
         if routed_send_on_staging:
             communication_workspace = dataclasses.replace(
@@ -8464,6 +8912,20 @@ def stack(
                 routed_send_vmem=pool_alias.view(
                     communication_workspace.projection_staging_vmem,
                     routed_send_scratch(batch_size)[0].shape, jnp.float32,
+                ),
+            )
+        if _vmem_profile():
+            # latent_gather is dead once the stream has quantized it and is rewritten by peers only after they have finished the layer's
+            # tail (which needs this core's tail sends); a peer's first tail write comes after its stream drained the shared reduction,
+            # whose chunks this core issues from the visit loop, after the quantize.
+            assert _shared_reduction_chunks(batch_size) > 1, "the expert_local alias relies on the chunked shared reduction's ordering"
+            communication_workspace = dataclasses.replace(
+                communication_workspace,
+                expert_local_reduction_vmem=pool_alias.view(
+                    communication_workspace.latent_gather_vmem.at[
+                        pl.ds(0, 8 * 14 * -(-batch_size // 8) * 128 * 4 // (communication_workspace.latent_gather_vmem.shape[1] * 2))
+                    ],
+                    (8, 14 * -(-batch_size // 8), 128), jnp.float32,
                 ),
             )
         if compact_outputs:
@@ -8735,8 +9197,81 @@ def stack(
                           tpu.SemaphoreType.DMA)
         elif not embedding_send:
             pl.run_scoped(functools.partial(load_prefix, prefix_vmem), tpu.SemaphoreType.DMA)
-        blocks_vmem[...] = jnp.zeros(blocks_vmem.shape, blocks_vmem.dtype)
+        if blocks_hbm is not None:
+            blocks_shape = blocks_hbm.shape
+
+            class _BlocksProxy:
+                ref = None
+                shape = blocks_shape
+                dtype = jnp.bfloat16
+                streaming = None  # (HBM ref, semaphores, waited units) while a streamed load is in flight
+
+                def wait_unit(self, unit):
+                    """Wait for row pair ``unit``'s streamed load (trace-time once; the callers' rows always run)."""
+                    if self.streaming is None or unit in self.streaming[2]:
+                        return
+                    self.streaming[2].add(unit)
+                    tpu.make_async_copy(blocks_hbm.at[unit], self.ref.at[unit], self.streaming[1].at[unit]).wait()
+
+                def wait_remaining(self):
+                    if self.streaming is not None:
+                        for unit in range(blocks_shape[0]):
+                            self.wait_unit(unit)
+
+                def __getitem__(self, index):
+                    return self.ref[index]
+
+                def __setitem__(self, index, value):
+                    self.ref[index] = value
+
+                @property
+                def at(self):
+                    return self.ref.at
+
+            blocks_vmem = _BlocksProxy()
+
+            def with_blocks(fn, *, load=True, store=None, stream=False):
+                """Run ``fn`` with the residual snapshots in a scoped VMEM buffer loaded from (and optionally stored
+                to) their HBM home. ``store``: None, True, or a traced condition."""
+                def run(buf, semaphore, unit_semaphores):
+                    blocks_vmem.ref = buf
+                    if load and stream:
+                        # Every row pair's load starts now; each row waits for its own pair (``block_rows``), so the HBM
+                        # read overlaps the mixing of the earlier rows.
+                        for unit in range(blocks_shape[0]):
+                            tpu.make_async_copy(blocks_hbm.at[unit], buf.at[unit], unit_semaphores.at[unit]).start()
+                        blocks_vmem.streaming = (blocks_hbm, unit_semaphores, set())
+                    elif load:
+                        copy = tpu.make_async_copy(blocks_hbm, buf, semaphore)
+                        copy.start()
+                        copy.wait()
+                    fn()
+                    blocks_vmem.wait_remaining()
+                    blocks_vmem.streaming = None
+                    if store is not None:
+                        def write_back():
+                            copy = tpu.make_async_copy(buf, blocks_hbm, semaphore)
+                            copy.start()
+                            copy.wait()
+                        if store is True:
+                            write_back()
+                        else:
+                            pl.when(store)(write_back)
+                    blocks_vmem.ref = None
+                pl.run_scoped(run, tpu.VMEM(blocks_shape, jnp.bfloat16), tpu.SemaphoreType.DMA,
+                              tpu.SemaphoreType.DMA((blocks_shape[0],)))
+
+            with_blocks(lambda: blocks_vmem.__setitem__(Ellipsis, jnp.zeros(blocks_shape, jnp.bfloat16)),
+                        load=False, store=True)
+        else:
+            blocks_vmem[...] = jnp.zeros(blocks_vmem.shape, blocks_vmem.dtype)
         def initialize_blocks(embedding_ref):
+            if blocks_hbm is not None:  # the B256 VMEM profile: the snapshots are in HBM, so bring them in for the row inserts
+                with_blocks(lambda: insert_embedding_rows(embedding_ref), store=True)
+            else:
+                insert_embedding_rows(embedding_ref)
+
+        def insert_embedding_rows(embedding_ref):
             if attention_dp_ownership:
                 def initialize_owned_blocks(first):
                     for local in range(dp_held_rows):
@@ -8773,7 +9308,7 @@ def stack(
         # Keep all snapshot slots zero-initialized so masked arithmetic stays
         # finite; only omit the redundant embedding DMA and row insertion.
         if not embedding_send and not (include_layer_zero and attention_dp == 2
-                                       and batch_size in (64, 128) and sequence_rows == 1):
+                                       and batch_size in (64, 128, 256) and sequence_rows == 1):
             pl.run_scoped(
                 staged_blocks,
                 tpu.VMEM(embedding_ref.shape, embedding_ref.dtype),
@@ -8804,6 +9339,8 @@ def stack(
             """The residual snapshots of one batch row, ``[count, hidden]``."""
             if blocks_block_major:
                 row = row % block_rows_held  # owned rows are held locally
+                if blocks_hbm is not None:
+                    blocks_vmem.wait_unit(row // 2)
                 return blocks_vmem[row // 2, pl.ds((row % 2) * 8, count)]
             return blocks_vmem[row] if count == 8 else blocks_vmem[row, :count]
 
@@ -8842,6 +9379,20 @@ def stack(
                         after_row(local_row)
 
         def normalize(destination, scale):
+            group = (16 if _vmem_profile() else 0)
+            held = destination.shape[0]
+            if group and held > group and held % group == 0:
+                # experiment: row groups in a real loop bound the live FP32 rows (the whole block is held x hidden FP32)
+                def normalize_group(index, carry):
+                    rows = pl.ds(pl.multiple_of(index * group, group), group)
+                    value = destination[rows].astype(jnp.float32)
+                    destination[rows] = (
+                        value * jax.lax.rsqrt(jnp.mean(value * value, axis=1, keepdims=True) + eps) * scale[...]
+                    ).astype(jnp.bfloat16)
+                    return carry
+
+                jax.lax.fori_loop(0, held // group, normalize_group, 0)
+                return
             value = destination[...].astype(jnp.float32)
             destination[...] = (
                 value
@@ -8893,51 +9444,60 @@ def stack(
                     prefix_vmem[rows] + dp_owned_vmem[...],
                 ).astype(jnp.bfloat16)
 
-            def mix_row(row):
-                return _residual_mixture_row(
-                    block_rows(row),
-                    prefix_vmem[row : row + 1],
-                    folded,
-                    active_blocks,
-                    epsilon=eps,
-                    relaxed_reduction_order=residual_reduction_order == "relaxed",
-                )
+            def _mix_and_snapshot():
+                def mix_row(row):
+                    return _residual_mixture_row(
+                        block_rows(row),
+                        prefix_vmem[row : row + 1],
+                        folded,
+                        active_blocks,
+                        epsilon=eps,
+                        relaxed_reduction_order=residual_reduction_order == "relaxed",
+                    )
 
-            mix_relaxed_rows = residual_reduction_order == "relaxed"
-            if sp8_residual:
-                # RMS keeps a native 16-row geometry; initialize unused rows
-                # rather than reading undefined scratch on the first layer.
-                sp8_rows_vmem[...] = jnp.zeros((16, hidden_size), jnp.bfloat16)
-                for lane in range(2):
-                    @pl.when(jax.lax.axis_index("tp") % 2 == lane)
-                    def mix_half(lane=lane):
-                        if mix_relaxed_rows:
-                            store_relaxed_mixed_rows(folded, active_blocks, sp8_rows_vmem, lane * 8, 8)
-                            return
-                        for local_row in range(8):
-                            @pl.when(communication_workspace.reduction_phase[0] >= 0)
-                            def store_row(local_row=local_row):
-                                row = lane * 8 + local_row
-                                # Index the full transformed view directly,
-                                # avoiding an unsupported nested half-row view.
-                                sp8_rows_vmem[pl.ds(row, 1)] = mix_row(row)
-            else:
-                destination = normalized_vmem if start_block and kda_shard_swap else dp_owned_vmem
-                # Rows sent as they are ready (B32x4) keep one region per row,
-                # which measured faster there than two-row passes.
-                if mix_relaxed_rows and after_row is None:
-                    store_relaxed_mixed_rows(folded, active_blocks, destination, 0, dp_held_rows)
+                mix_relaxed_rows = residual_reduction_order == "relaxed"
+                if sp8_residual:
+                    # RMS keeps a native 16-row geometry; initialize unused rows
+                    # rather than reading undefined scratch on the first layer.
+                    sp8_rows_vmem[...] = jnp.zeros((16, hidden_size), jnp.bfloat16)
+                    for lane in range(2):
+                        @pl.when(jax.lax.axis_index("tp") % 2 == lane)
+                        def mix_half(lane=lane):
+                            if mix_relaxed_rows:
+                                store_relaxed_mixed_rows(folded, active_blocks, sp8_rows_vmem, lane * 8, 8)
+                                return
+                            for local_row in range(8):
+                                @pl.when(communication_workspace.reduction_phase[0] >= 0)
+                                def store_row(local_row=local_row):
+                                    row = lane * 8 + local_row
+                                    # Index the full transformed view directly,
+                                    # avoiding an unsupported nested half-row view.
+                                    sp8_rows_vmem[pl.ds(row, 1)] = mix_row(row)
                 else:
-                    store_mixed_rows(mix_row, destination, after_row=after_row)
-            if start_block:
-                @pl.when(layer_index % 12 == 0)
-                def snapshot():
-                    for row in range(dp_held_rows):
-                        half = blocks_vmem.at[row // 2, pl.ds((row % 2) * 8, 8)]
-                        mask = jax.lax.broadcasted_iota(jnp.int32, half.shape, 0)
-                        half[...] = jnp.where(
-                            mask == layer_index // 12, prefix_vmem[row : row + 1], half[...],
-                        )
+                    destination = normalized_vmem if start_block and kda_shard_swap else dp_owned_vmem
+                    # Rows sent as they are ready (B32x4) keep one region per row,
+                    # which measured faster there than two-row passes.
+                    if mix_relaxed_rows and after_row is None:
+                        store_relaxed_mixed_rows(folded, active_blocks, destination, 0, dp_held_rows)
+                    else:
+                        store_mixed_rows(mix_row, destination, after_row=after_row)
+                if blocks_hbm is not None:
+                    blocks_vmem.wait_remaining()  # the snapshot below reads every pair (and runs under a condition)
+                if start_block:
+                    @pl.when(layer_index % 12 == 0)
+                    def snapshot():
+                        for row in range(dp_held_rows):
+                            half = blocks_vmem.at[row // 2, pl.ds((row % 2) * 8, 8)]
+                            mask = jax.lax.broadcasted_iota(jnp.int32, half.shape, 0)
+                            half[...] = jnp.where(
+                                mask == layer_index // 12, prefix_vmem[row : row + 1], half[...],
+                            )
+
+            if blocks_hbm is not None:
+                with_blocks(_mix_and_snapshot, store=(layer_index % 12 == 0) if start_block else None,
+                            stream=_config().blocks_stream)
+            else:
+                _mix_and_snapshot()
 
         def normalize_dp_rows(scale, *, split=False):
             if split:
@@ -9114,6 +9674,7 @@ def stack(
                 communication_workspace.receive_semaphores,
                 attention_dp,
                 pair_semaphores=communication_workspace.pair_semaphores,
+                hbm_wires=communication_workspace.moe_gather_hbm,
             )
 
         def mla_norm_row(name, index):
@@ -9188,8 +9749,9 @@ def stack(
                 dp_held_rows,
                 hidden_size,
             )
+            pair_scoped = _vmem_profile()  # scratch-tree experiment: the pair lanes live in this scope only
             pl.run_scoped(
-                lambda comm: _project_attention_dp(
+                lambda comm, pair=None: _project_attention_dp(
                     dp_attended_vmem,
                     weight_view,
                     owned,
@@ -9206,8 +9768,10 @@ def stack(
                     owners=sp_owners,
                     one_hop_rows=ATTENTION_OUTPUT_ONE_HOP_ROWS if index_keys else (),
                     bf16_host_rows=ATTENTION_OUTPUT_BF16_HOST_ROWS if index_keys else (),
+                    pair_lanes=pair if pair_scoped else communication_workspace.pair_lanes_vmem,
                 ),
                 tpu.VMEM((group_rows, 8192), jnp.float32),
+                *((tpu.VMEM((2, _pair_lane_rows(batch_size), 128), jnp.float32),) if pair_scoped else ()),
             )
 
         def query_down_weight_stream(state_index, base=0):
@@ -9719,7 +10283,8 @@ def stack(
                             communication_workspace.send_semaphores,
                             communication_workspace.receive_semaphores,
                             communication_workspace.shared_local_reduction_vmem,
-                            packed=True, packed_relay=plain_dp2 and batch_size in (64, 96))
+                            packed=True, packed_relay=plain_dp2 and batch_size in (64, 96),
+                            hbm_wires=communication_workspace.attn_gather_hbm)
             elif rows_as_ready_dcp32:
                 finish_q2_owned(normalized_vmem, "q2_gather_wait")
             elif sequence_parallel_pre_attention:
@@ -10458,7 +11023,7 @@ def stack(
 
             if pool is not None:
                 pool.acquire("attention")  # the attention code waits for its copies
-            with _phase("p1_attention"):
+            def run_attention_phase():
                 if attention_kind == "kda":
                     run_delta_attention()
                 elif attention_kind == "mla":
@@ -10470,6 +11035,25 @@ def stack(
                     jax.lax.cond((layer_index % 4 != 3) & (layer_index != 92), run_delta_attention, run_latent_attention)
                 else:
                     jax.lax.cond((layer_index % 4 == 3) | (layer_index == 92), run_latent_attention, run_delta_attention)
+
+            def run_attention_scoped(attended_scoped, compressed_scoped):
+                nonlocal dp_attended_vmem, dp_compressed_vmem
+                saved = dp_attended_vmem, dp_compressed_vmem
+                dp_attended_vmem, dp_compressed_vmem = attended_scoped, compressed_scoped
+                run_attention_phase()
+                dp_attended_vmem, dp_compressed_vmem = saved
+
+            with _phase("p1_attention"):
+                if _vmem_profile():
+                    # The attention's shard outputs and gate features are read only inside the attention phase (the projection that
+                    # consumes them runs at its end).
+                    pl.run_scoped(
+                        run_attention_scoped,
+                        tpu.VMEM((attention_dp, group_rows, 384), jnp.bfloat16),
+                        tpu.VMEM((group_rows, 640), jnp.bfloat16),
+                    )
+                else:
+                    run_attention_phase()
             if pool is not None and not attention_released:
                 pool.release("attention")
             shared_gate_up_stream = prepare_started = None
@@ -10773,12 +11357,14 @@ def stack(
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
                     prepare_started=prepare_started,
-                    overlap_router_latent=((attention_dp == 2 and batch_size == 128 and sequence_rows == 1)
+                    overlap_router_latent=((attention_dp == 2 and batch_size in (128, 256) and sequence_rows == 1)
+                                           or verify256_dp2
                                            or verify_shape in ((1, 8), (2, 4), (8, 4)) or plain32
                                            or plain_dp2 and batch_size == 32
                                            or verify4_dp2 and batch_size <= 32 or verify8_dp2 and batch_size <= 32
                                            or small_plain_dp2),
-                    overlap_shared_reduction=((attention_dp == 2 and batch_size in (48, 64, 128) and sequence_rows == 1)
+                    overlap_shared_reduction=((attention_dp == 2 and batch_size in (48, 64, 128, 256) and sequence_rows == 1)
+                                              or verify256_dp2
                                               or verify_shape == (16, 4) or plain_dp2 and batch_size == 96),
                     token_scatter_output=moe_token_scatter_output,
                     routed_reduce_scatter=moe_routed_reduce_scatter,
@@ -10860,72 +11446,77 @@ def stack(
                             block_copy(k + slabs).start()
                     return accumulator
 
+                def finish(accumulator):
+                    # The pool is free again: stage layer 1 while the sum travels.
+                    if pool is not None:
+                        pool.release("dense")
+                    after_experts()
+                    def reduce_half(first):
+                        if first:
+                            # Both halves reuse the transport buffers; a peer may
+                            # still be decoding the first half.
+                            collectives32.barrier()
+                        return _all_reduce_rows(
+                            accumulator[first : first + 8],
+                            communication_workspace.shared_local_reduction_vmem,
+                            communication_workspace.shared_host_reduction_vmem,
+                            communication_workspace.send_semaphores,
+                            communication_workspace.receive_semaphores,
+                        )
+
+                    if (moe_token_scatter_output and attention_dp == 2
+                            and sp_owners == 4 and batch_size in (64, 128, 256) and sequence_rows == 1):
+                        _dense_scatter_rows(accumulator,owned_rows_vmem,
+                            communication_workspace.shared_local_reduction_vmem,
+                            communication_workspace.shared_host_reduction_vmem,
+                            communication_workspace.send_semaphores,
+                            communication_workspace.receive_semaphores,sp_owners)
+                    elif one_sequence:
+                        assert moe_token_scatter_output and sp_owners == 4 and owned_rows == 2
+                        owned_rows_vmem[...] = _reduce_owned_rows(
+                            accumulator,
+                            communication_workspace.shared_local_reduction_vmem,
+                            communication_workspace.shared_host_reduction_vmem,
+                            communication_workspace.send_semaphores,
+                            communication_workspace.receive_semaphores,
+                        ).astype(jnp.bfloat16)
+                    else:
+                        reduced = jnp.concatenate(
+                            [reduce_half(first) for first in range(0, batch_size, 8)],
+                            axis=0,
+                        ) if batch_size > 8 else _all_reduce_rows(
+                            accumulator,
+                            communication_workspace.shared_local_reduction_vmem,
+                            communication_workspace.shared_host_reduction_vmem,
+                            communication_workspace.send_semaphores,
+                            communication_workspace.receive_semaphores,
+                        )
+                        if moe_token_scatter_output:
+                            rank = jax.lax.axis_index("tp")
+                            pair = (rank % 8) // (8 // sp_owners)
+                            for owner_pair in range(sp_owners):
+                                @pl.when(pair == owner_pair)
+                                def store_owned_dense_rows():
+                                    owned_rows_vmem[...] = reduced[
+                                        owner_pair * owned_rows : (owner_pair + 1) * owned_rows
+                                    ].astype(jnp.bfloat16)
+                        else:
+                            mixture_vmem[...] = reduced.astype(jnp.bfloat16)
+
                 if batch_size <= 8:
-                    accumulator = stream_blocks()
+                    finish(stream_blocks())
                 else:
-                    accumulator = pl.run_scoped(
+                    # The sum stays in its scoped VMEM buffer while the reduction reads its rows: returned as a value, the
+                    # whole [batch, hidden] FP32 array (7 MiB at B256, 3.5 at B128) passes through registers, and its spill
+                    # slots set the kernel's spill area (8.79 -> 6.32 MiB at B128, 16.7 -> 11.4 at B256).
+                    pl.run_scoped(
                         lambda projection_vmem, accumulator_vmem: (
                             stream_blocks(projection_vmem, accumulator_vmem),
-                            accumulator_vmem[...],
-                        )[1],
+                            finish(accumulator_vmem),
+                        ),
                         tpu.VMEM((batch_size, gu_width), jnp.float32),
                         tpu.VMEM((batch_size, hidden_size), jnp.float32),
                     )
-                # The pool is free again: stage layer 1 while the sum travels.
-                if pool is not None:
-                    pool.release("dense")
-                after_experts()
-                def reduce_half(first):
-                    if first:
-                        # Both halves reuse the transport buffers; a peer may
-                        # still be decoding the first half.
-                        collectives32.barrier()
-                    return _all_reduce_rows(
-                        accumulator[first : first + 8],
-                        communication_workspace.shared_local_reduction_vmem,
-                        communication_workspace.shared_host_reduction_vmem,
-                        communication_workspace.send_semaphores,
-                        communication_workspace.receive_semaphores,
-                    )
-
-                if (moe_token_scatter_output and attention_dp == 2
-                        and sp_owners == 4 and batch_size in (64, 128) and sequence_rows == 1):
-                    _dense_scatter_rows(accumulator,owned_rows_vmem,
-                        communication_workspace.shared_local_reduction_vmem,
-                        communication_workspace.shared_host_reduction_vmem,
-                        communication_workspace.send_semaphores,
-                        communication_workspace.receive_semaphores,sp_owners)
-                elif one_sequence:
-                    assert moe_token_scatter_output and sp_owners == 4 and owned_rows == 2
-                    owned_rows_vmem[...] = _reduce_owned_rows(
-                        accumulator,
-                        communication_workspace.shared_local_reduction_vmem,
-                        communication_workspace.shared_host_reduction_vmem,
-                        communication_workspace.send_semaphores,
-                        communication_workspace.receive_semaphores,
-                    ).astype(jnp.bfloat16)
-                else:
-                    reduced = jnp.concatenate(
-                        [reduce_half(first) for first in range(0, batch_size, 8)],
-                        axis=0,
-                    ) if batch_size > 8 else _all_reduce_rows(
-                        accumulator,
-                        communication_workspace.shared_local_reduction_vmem,
-                        communication_workspace.shared_host_reduction_vmem,
-                        communication_workspace.send_semaphores,
-                        communication_workspace.receive_semaphores,
-                    )
-                    if moe_token_scatter_output:
-                        rank = jax.lax.axis_index("tp")
-                        pair = (rank % 8) // (8 // sp_owners)
-                        for owner_pair in range(sp_owners):
-                            @pl.when(pair == owner_pair)
-                            def store_owned_dense_rows():
-                                owned_rows_vmem[...] = reduced[
-                                    owner_pair * owned_rows : (owner_pair + 1) * owned_rows
-                                ].astype(jnp.bfloat16)
-                    else:
-                        mixture_vmem[...] = reduced.astype(jnp.bfloat16)
 
             if aux_capture == "mixture_input":
                 capture_aux_hidden(normalized_vmem)
@@ -11124,7 +11715,10 @@ def stack(
                         jax.nn.softmax(scores)[:, None] * values,
                         axis=0, keepdims=True,
                     ).astype(jnp.bfloat16)
-                store_mixed_rows(mix_row, dp_owned_vmem)
+                if blocks_hbm is not None:
+                    with_blocks(lambda: store_mixed_rows(mix_row, dp_owned_vmem), stream=_config().blocks_stream)
+                else:
+                    store_mixed_rows(mix_row, dp_owned_vmem)
                 normalize_dp_rows(attention_norm_vmem)
                 gather_dp_rows(normalized_vmem)
             else:
@@ -11174,9 +11768,10 @@ def stack(
                 copy.wait()
 
             pl.run_scoped(store_output, tpu.SemaphoreType.DMA)
-            blocks_output_ref[...] = jnp.zeros(
-                blocks_output_ref.shape, jnp.uint8
-            )
+            if (not _vmem_profile()):
+                blocks_output_ref[...] = jnp.zeros(
+                    blocks_output_ref.shape, jnp.uint8
+                )
         else:
             def store_output(semaphore):
                 copy = tpu.make_async_copy(prefix_vmem, output_ref, semaphore)
@@ -11212,7 +11807,9 @@ def stack(
     output_shapes = (
         shape(prefix),
         (
-            jax.ShapeDtypeStruct((8, 128), jnp.uint8)
+            jax.ShapeDtypeStruct((-(-block_rows_held // 2), 16, hidden_size), jnp.bfloat16)
+            if _vmem_profile()
+            else jax.ShapeDtypeStruct((8, 128), jnp.uint8)
             if sequence_parallel_pre_attention
             else jax.ShapeDtypeStruct(
                 (batch_size, 8, hidden_size), jnp.bfloat16
@@ -11225,6 +11822,14 @@ def stack(
         *(dsa_decode.debug_shapes(group_rows, hidden_size, index_tokens, MLA_LAYERS,
                                   cache_handoff_head_count, 3 * attention_dp) if index_debug else ()),
     )
+    if _vmem_profile():
+        # scratch-tree experiment: HBM wires of the MoE-input and pre-attention gathers (slot payload = a row owner's rows)
+        _wire_rows = group_rows_per_pair * hidden_size // 128
+        output_shapes = (
+            *output_shapes,
+            jax.ShapeDtypeStruct((4 * attention_dp, _wire_rows, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((sp_owners, _wire_rows, 128), jnp.bfloat16),
+        )
     pooled_expert_names = (
         ("expert_gu", "expert_gus", "expert_down", "expert_ds")
         if alias_expert_scales
@@ -11307,10 +11912,10 @@ def stack(
         # [batch, 8, hidden], no unpack per mix (a two-row allocation for the
         # owned rows miscompiles across loop iterations). Above B8 or with DP
         # row ownership: BF16, two rows per native (16, 128) tile.
-        tpu.VMEM(
+        (tpu.VMEM((16, 128), jnp.bfloat16) if _vmem_profile() else tpu.VMEM(
             (-(-block_rows_held // 2), 16, hidden_size) if blocks_block_major else (batch_size, 8, hidden_size),
             jnp.bfloat16 if blocks_block_major else jnp.float32,
-        ),
+        )),
         tpu.VMEM(prefix.shape, jnp.bfloat16),
         *(
             (tpu.VMEM((16, 128), jnp.bfloat16), tpu.VMEM((16, 128), jnp.bfloat16))
@@ -11357,11 +11962,14 @@ def stack(
                 # Attention DP: the group's attention input rows, each shard's
                 # gated attention output, the group rows' positions, and the
                 # MLA latents shared by the shards.
-                tpu.VMEM((group_rows, hidden_size), jnp.bfloat16),
-                tpu.VMEM((attention_dp, group_rows, 384), jnp.bfloat16),
+                # scratch-tree experiment (VAR_GROUP_ALIAS): the group's attention input lives in the first rows of `normalized`
+                tpu.VMEM((8, 128), jnp.bfloat16) if _vmem_profile()
+                else tpu.VMEM((group_rows, hidden_size), jnp.bfloat16),
+                # scratch-tree experiment (VAR_ATTN_SCOPED): dp_attended and dp_compressed live in a scope around the attention phase
+                (tpu.VMEM((8, 128), jnp.bfloat16) if _vmem_profile() else tpu.VMEM((attention_dp, group_rows, 384), jnp.bfloat16)),
                 tpu.SMEM((group_rows,), jnp.int32),
                 tpu.VMEM((group_rows, 1536), jnp.bfloat16),
-                tpu.VMEM((group_rows, 640), jnp.bfloat16),
+                (tpu.VMEM((8, 128), jnp.bfloat16) if _vmem_profile() else tpu.VMEM((group_rows, 640), jnp.bfloat16)),
             )
             if attention_dp > 1
             else ()
@@ -11388,6 +11996,7 @@ def stack(
         # Private storage (see B4_ATTENTION_GATHER).
         *((tpu.VMEM((4, 32, 128), jnp.float32),)
           if b4_attention_gather else ()),
+        *((tpu.VMEM((2, _pair_lane_rows(batch_size), 128), jnp.float32),) if (_vmem_profile() and (not _vmem_profile())) else ()),
         # Diagnostic: vmem_pad_kb reserves unused VMEM to probe headroom.
         *(
             (tpu.VMEM((_config().vmem_pad_kb * 2, 128), jnp.float32),)
@@ -11416,10 +12025,11 @@ def stack(
         *(("routed_consumed",) if moe_routed_reduce_scatter else ()),
         *(("pair_send_semaphore", "pair_receive_semaphore") if pair_split_gather else ()),
         *(("attention_gather",) if b4_attention_gather else ()),
+        *(("pair_lanes",) if (_vmem_profile() and (not _vmem_profile())) else ()),
         "headroom_pad",
     )
     persistent = [
-        ("output window 1", tpu.VMEM(output_shapes[1].shape, output_shapes[1].dtype)),
+        *(() if _vmem_profile() else (("output window 1", tpu.VMEM(output_shapes[1].shape, output_shapes[1].dtype)),)),  # an HBM output with the profile
         *zip(scratch_names, scratch),
     ]
     # Attention DP projects the group's rows (after the MLA workspace).
@@ -11571,7 +12181,7 @@ def stack(
             f"The decoder's VMEM plan leaves less than the spill reserve:\n{vmem_report}",
             stacklevel=2,
         )
-    return pl.pallas_call(
+    _outputs = pl.pallas_call(
         body,
         name="kimi_decoder_stack",
         out_shape=output_shapes,
@@ -11583,8 +12193,9 @@ def stack(
             ],
             out_specs=[
                 pl.BlockSpec(memory_space=tpu.HBM),
-                pl.BlockSpec(memory_space=tpu.VMEM),
+                pl.BlockSpec(memory_space=tpu.HBM if _vmem_profile() else tpu.VMEM),
                 *(pl.BlockSpec(memory_space=tpu.HBM) for _ in range(5 + debug_count)),
+                *((pl.BlockSpec(memory_space=tpu.HBM),) * 2 if _vmem_profile() else ()),
             ],
             scratch_shapes=scratch,
         ),
@@ -11603,6 +12214,7 @@ def stack(
         *((jnp.asarray(live_rows, jnp.int32).reshape(batch_size),) if live_rows is not None else ()),
         *args,
     )
+    return _outputs[:-2] if _vmem_profile() else _outputs
 
 
 

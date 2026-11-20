@@ -55,6 +55,7 @@ the first page DMAs early, ``attend`` later).
 
 from __future__ import annotations
 
+
 import dataclasses
 from collections.abc import Callable
 from typing import Any
@@ -84,7 +85,8 @@ def _lookup_rows(batch, heads=HEADS_PER_RANK):
     24 group rows; attention DP4's 16, 24 and 32 group rows."""
     if heads == DP4_HEADS:
         return batch in (16, 24, 32)
-    return batch in (32, 48, 64) or batch == 24 and heads == 6
+    return (batch in (32, 48, 64) or batch == 24 and heads == 6
+            or batch == 128 and heads == 6)
 
 
 def chunk_layout(batch: int, heads: int = HEADS_PER_RANK, *, chunk_rows: int | None = None) -> tuple[int, int]:
@@ -379,24 +381,27 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
     # retains full-precision owner queries for its causal new-token fold.
     plain = sequence_rows == 1 and (
         (batch in (32, 64) and heads == HEADS_PER_RANK)
-        or (group == 16 and batch in (16, 32, 48, 64) and heads == 6)
+        or (group == 16 and batch in (16, 32, 48, 64, 128) and heads == 6)
         or (group == 8 and batch in (16, 24, 32) and heads == DP4_HEADS))
     # ``bf16_operands`` (DcpAttention.bf16_operands): BF16 query packets.
-    query_dtype = (jnp.uint8 if _config().dcp_query_wire == "fp8" and cache_dtype == jnp.float8_e4m3fn
-                   and not bf16_operands and (plain or fp8_wire or _grouped_spec(batch, group, heads, sequence_rows))
+    # Attention DP2's 128 group rows (B256) always send FP8: with it the 4-slot ring hides the combine's wait (measured: the
+    # B256 MLA attend 520 -> 282 us).
+    fp8_default = group == 16 and heads == 6 and batch == 128 and sequence_rows in (1, 2, 4)  # (B256's plain decode, B128x2 and B64x4 verifies)
+    query_dtype = (jnp.uint8 if (_config().dcp_query_wire == "fp8" or fp8_default) and cache_dtype == jnp.float8_e4m3fn
+                   and not bf16_operands and (plain or fp8_wire or fp8_default or _grouped_spec(batch, group, heads, sequence_rows))
                    else jnp.bfloat16)
     if chunked(batch, force_chunks):
         chunk, ring = chunk_layout(batch, heads, chunk_rows=chunk_rows)
         rows = packet_layout(batch, heads)[0] * chunk
-        if query_dtype == jnp.uint8 and not (group == 16 and sequence_rows > 1):
+        if query_dtype == jnp.uint8 and not (group == 16 and sequence_rows > 1 and batch != 128):
             # The smaller query buffers make two-chunk lookahead fit at B64.
             # Attention DP's verifies keep one chunk: two change their outputs
             # at 128 rows.
             ring = 4
         elif gathered_ring(batch, heads, sequence_rows, gathered) and chunk_rows is None:
             ring = 3
-        if four_slots:
-            ring = 4
+        if four_slots or (group == 16 and heads == 6 and batch == 128 and sequence_rows in (2, 4) and query_dtype == jnp.bfloat16):
+            ring = 4  # (B256's verifies: the plain B256's depth, with the BF16 wire)
         return (
             (tpu.VMEM((ring, group, query_wire_rows(heads, chunk), 128), jnp.bfloat16)
              if query_wire_tiles and query_dtype == jnp.bfloat16
@@ -1871,7 +1876,7 @@ class DcpAttention:
     # so the query sends carry lanes 0:512 and rows 0:16's lanes 512:640.
     rope_rows: bool = False
     # Profiling: named scopes inside attend (``trace`` their prefix; None: none).
-    trace: str | None = None
+    trace: str | None = "dcp_" if _config().phase_scopes else None
     # The query all-gather crosses to each other chip once; the chip's other rank forwards it
     # (chunked calls' scratch: query_relay).
     query_relay: bool = False
@@ -2554,6 +2559,8 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     steps = [(self.counts[b] + self.span - 1) // self.span for b in range(batch)]
 
     def first_step(first):
+        if _lookup_rows(batch, self.heads):  # the page steps before row ``first``, from the SMEM bounds
+            return jnp.where(first >= batch, self.total, ws.lookup_bounds[jnp.minimum(first, batch - 1)])
         total = jnp.int32(0)
         for b in range(batch):
             total = total + jnp.where(b < first, steps[b], 0)
