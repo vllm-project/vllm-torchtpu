@@ -58,7 +58,7 @@ def _inputs(m, experts, seed):
     return latent, selections, probabilities, counts, totals, gate_up, down
 
 
-def _run(monkeypatch, inputs, **constants):
+def _run(monkeypatch, inputs, sixteen_row_passes=False, early_setup=False, **constants):
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -111,7 +111,8 @@ def _run(monkeypatch, inputs, **constants):
             latent, selections[...], probabilities[...], counts[...][:, 0],
             totals[...][:, 0], gate_up, None, down, None, out, *unused, copy_expert,
             expert_input_size=layout.K, expert_width=layout.NSL * layout.WS,
-            expert_output_size=layout.K,
+            expert_output_size=layout.K, sixteen_row_passes=sixteen_row_passes,
+            early_setup=early_setup,
         )  # fmt: skip
 
     vmem, hbm = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)
@@ -144,3 +145,36 @@ def test_gathered_rows_match_the_compact_rows(monkeypatch, m, experts):
         and np.abs(compact.view(np.float32)).sum() > 0
     )
     np.testing.assert_array_equal(gathered, compact)
+
+
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_sixteen_row_passes_match_eight_row_passes(monkeypatch, precopy_max):
+    """Paired passes (two 8-row halves under one dot per weight tile, an odd last
+    pass alone) give the 8-row passes' bits on both row paths, with experts of 8,
+    9 to 16, 17 to 24 and 26 rows."""
+    inputs = _inputs(64, 8, seed=20)
+    eight = _run(monkeypatch, inputs, PRECOPY_MAX=precopy_max)
+    sixteen = _run(
+        monkeypatch, inputs, sixteen_row_passes=True, PRECOPY_MAX=precopy_max
+    )
+    np.testing.assert_array_equal(sixteen, eight)
+
+
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_early_setup_keeps_the_bits(monkeypatch, precopy_max):
+    """The shortened setup (first loads at the token table, used token rows only,
+    split visit order, unrolled row copy) gives the same bits on both row paths,
+    with and without paired passes."""
+    inputs = _inputs(40, 30, seed=7)
+    for sixteen in (False, True):
+        base = _run(
+            monkeypatch, inputs, sixteen_row_passes=sixteen, PRECOPY_MAX=precopy_max
+        )
+        early = _run(
+            monkeypatch,
+            inputs,
+            sixteen_row_passes=sixteen,
+            early_setup=True,
+            PRECOPY_MAX=precopy_max,
+        )
+        np.testing.assert_array_equal(early, base)

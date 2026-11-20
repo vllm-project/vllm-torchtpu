@@ -62,6 +62,11 @@ class _PaddedBf16Rows(pool_alias.Reinterpret):
 # Named phase scopes for XProf custom-call tracing (KernelConfig.phase_scopes=True).
 PHASE_SCOPES = _config().phase_scopes
 LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beats the direct one (14.2 -> 9.7 us at 64, 25.0 -> 14.4 at 128)
+# Attention DP2 shapes (requests, rows per sequence; plain B48 takes B64's) of the routed expert stream's paired passes and early setup,
+# and those whose latent gather is staged without the router's overlap, by the route selection after which its host stage runs.
+STREAM_SIXTEEN_ROW_SHAPES = ((32, 1), (64, 1), (96, 1), (24, 4), (32, 4))
+STREAM_EARLY_SETUP_SHAPES = ((32, 1), (64, 1), (96, 1))
+LATENT_STAGED_SELECTIONS = {(96, 1): 6}
 
 
 # Routed experts over the repacked weight layout (KernelConfig.routed_expert_stream; off for the aggregate engine): expert_gu (E, 2, 480, 768) and expert_down (E, 2, 56, 3584)
@@ -2690,6 +2695,8 @@ def moe(
     latent_gather_selection: int = 3,
     group_routed_output: bool = False,
     group_transport: bool = False,
+    staged_latent_selection: int | None = None,
+    expert_early_setup: bool = False,
 ) -> None:
     """Execute one mixture-of-experts layer inside a Pallas program.
 
@@ -2712,6 +2719,11 @@ def moe(
     uses only its own group's rows; the flat routed reduction delivers each block
     only to its group's two hosts. ``group_transport``: the output transport
     sends each owner only its group's rows.
+
+    ``staged_latent_selection`` (not None): the staged latent gather
+    (config.latent_gather_staged) also when the router does not overlap the
+    gather, its host stage after this route selection (-1: after the routing).
+    ``expert_early_setup``: the routed expert stream's ``early_setup``.
     """
     batch_size, hidden_size = hidden_ref.shape
     expert_count = weights.routing_projection.shape[1]
@@ -2970,8 +2982,12 @@ def moe(
     # three chips of my host (same core), stage 3 sends the 16 shards of my core class to the sibling core. Stage 2 runs at the end of
     # the routing and stage 3 inside the expert stream (routed_expert_stream's ``advance_latent``), both after the receives they forward.
     staged_gather = (
-        ROUTED_EXPERT_STREAM and _config().latent_gather_staged and overlap_router_latent and overlap_latent_gather
+        ROUTED_EXPERT_STREAM and _config().latent_gather_staged
+        and (overlap_router_latent or staged_latent_selection is not None) and overlap_latent_gather
         and batch_size >= LATENT_STAGED_MIN_ROWS
+    )
+    stage_two_selection = (
+        _config().latent_stage_two_selection if staged_latent_selection is None else staged_latent_selection
     )
 
     def latent_shard_copy(shard, peer, stage):
@@ -3138,7 +3154,7 @@ def moe(
         def overlap_routing_with_latent_gather(selection):
             if overlap_shared_routing and selection == 7:
                 prepare_shared_compute()
-            if staged_gather and selection == _config().latent_stage_two_selection:
+            if staged_gather and selection == stage_two_selection:
                 with _phase("f4_latent_stage_two_early"):
                     latent_gather_stage_two()
                 stage_two_issued[0] = True
@@ -4151,6 +4167,7 @@ def moe(
             "advance_latent": latent_gather_stage_three if staged_gather else None,
             "after_latent": start_shared_reduction if staged_gather else None,
             "router_scores": workspace.routing_scores_vmem,  # free once the routes are selected
+            "early_setup": expert_early_setup,
         }
         if ROUTED_EXPERT_STREAM
         else {}
@@ -11308,6 +11325,8 @@ def stack(
                     ),
                     group_routed_output=group_routed_output,
                     group_transport=group_transport,
+                    staged_latent_selection=None if dp2_shape is None else LATENT_STAGED_SELECTIONS.get(dp2_shape),
+                    expert_early_setup=dp2_shape in STREAM_EARLY_SETUP_SHAPES,
                     weights=MixtureOfExpertsWeights(
                         layer_weights["router"].at[layer_index - 1],
                         layer_router_vmem,
@@ -11358,8 +11377,8 @@ def stack(
                     or plain_dp2 and batch_size in (32, 48, 64)
                     or verify4_dp2 and batch_size >= 16 or verify8_dp2 or small_plain_dp2 and batch_size == 16,
                     paired_staging=plain_dp2,
-                    sixteen_row_passes=attention_dp == 2
-                    and (compile_size, sequence_rows) in _config().expert_sixteen_row_pass_shapes,
+                    sixteen_row_passes=attention_dp == 2 and (compile_size, sequence_rows) in (
+                        STREAM_SIXTEEN_ROW_SHAPES if ROUTED_EXPERT_STREAM else _config().expert_sixteen_row_pass_shapes),
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
                     prepare_started=prepare_started,
