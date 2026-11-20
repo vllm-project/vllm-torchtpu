@@ -28,6 +28,7 @@ class _Selection:
             words,
         )
         self.parts, self.blocks = 1, vrows // 8
+        self.word_mode = words
 
     def plane_bits(self, s, block):
         import jax
@@ -41,6 +42,9 @@ class _Selection:
             jax.lax.shift_right_logical(self.mask_ref[s // 4, block, :], 8 * (s % 4))
             & 255
         )
+
+    def plane_tile(self, t, block):
+        return self.mask_ref[t, block, :]
 
     def _block_planes(self, b):
         return self.bounds_ref[b]
@@ -70,16 +74,23 @@ def _reference(mask, bounds, capacity, sequence_rows=1, table=None):
 
 
 @pytest.mark.parametrize(
-    "words,sequence_rows,resolved",
+    "words,sequence_rows,resolved,trip_pages",
     [
-        (False, 1, False),
-        (True, 1, False),
-        (False, 4, False),
-        (False, 1, True),
-        (False, 4, True),
+        (False, 1, False, 0),
+        (True, 1, False, 0),
+        (False, 4, False, 0),
+        (False, 1, True, 0),
+        (False, 4, True, 0),
+        (True, 1, True, 32),  # by pages, bit words, resolved
+        (False, 1, True, 2),
+        (False, 1, False, 1),
+        (False, 4, True, 16),  # by pages, a verify sequence's union
+        (True, 4, False, 32),
     ],
 )
-def test_compact_lists_each_rows_selected_sublane_rows(words, sequence_rows, resolved):
+def test_compact_lists_each_rows_selected_sublane_rows(
+    words, sequence_rows, resolved, trip_pages
+):
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -126,14 +137,25 @@ def test_compact_lists_each_rows_selected_sublane_rows(words, sequence_rows, res
         bounds_ref, table_ref, mask_ref, words_out, counts_out, smem_out, *scratch
     ):
         lists = dsa_gather.GatherScratch.of(scratch)
+        if not resolved:
+            blocks = None
+        elif trip_pages:
+            blocks = dsa_gather.PoolBlocks(
+                table_ref,
+                lambda row: row * pages,
+                lambda page: jnp.minimum(page, pages - 1),
+            )
+        else:
+            blocks = lambda row, page: table_ref[  # noqa: E731
+                row * pages + jnp.minimum(page, pages - 1)
+            ]
         dsa_gather.compact(
             _Selection(mask_ref, bounds_ref, vrows, words),
             lists,
             0,
             sequence_rows,
-            (lambda row, page: table_ref[row * pages + jnp.minimum(page, pages - 1)])
-            if resolved
-            else None,
+            blocks,
+            pages=trip_pages,
         )
         words_out[...] = lists.codes[...]
         counts_out[...] = lists.counts[...]

@@ -29,7 +29,9 @@ One pass over a block's planes (128 local tokens of 8 virtual rows): one MXU
 dot of the plane's 0/1 mask counts each sublane row's tokens and packs the
 plane's token bits, a second packs its sublane-row flags; each list position
 takes the fields of the plane whose running count range holds it, and a
-rank-select over the plane's 32 flags gives its sublane row.
+rank-select over the plane's 32 flags gives its sublane row. At
+``PAGE_LISTS``' shapes the same lists are built a local page at a time instead
+(:func:`_compact_by_pages`), whose loop trips hold independent pages.
 """
 
 from __future__ import annotations
@@ -65,6 +67,17 @@ def resolved(batch: int, sequence_rows: int) -> bool:
     return dp == 2 and (batch * dp // sequence_rows, sequence_rows) in _config().dsa_gather_resolved_shapes
 
 
+# Attention DP2's shapes (requests, rows per sequence) whose lists are compacted by pages: pages a loop trip.
+PAGE_LISTS = {(32, 1): 16, (48, 1): 16, (64, 1): 16, (96, 1): 32, (128, 1): 16, (24, 4): 16, (32, 4): 16}
+
+
+def page_lists(batch: int, sequence_rows: int) -> int:
+    """The pages a loop trip of :func:`compact` by pages for a call of ``batch`` (group) rows (``PAGE_LISTS``);
+    0: not by pages."""
+    dp = _config().attention_dp
+    return PAGE_LISTS.get((batch * dp // sequence_rows, sequence_rows), 0) if dp == 2 else 0
+
+
 def capacity(sequence_rows: int = 1) -> int:
     """A list's most sublane rows: a row's, or a verify sequence's union."""
     return _config().dsa_gather_verify_capacity if sequence_rows > 1 else CAPACITY
@@ -92,6 +105,15 @@ class GatherScratch:
     @classmethod
     def of(cls, refs):
         return cls(*refs)
+
+
+@dataclasses.dataclass(frozen=True)
+class PoolBlocks:
+    """Resolved lists' pool blocks for :func:`compact` by pages: row ``row``'s local page ``page`` is pool block
+    ``table[row_base(row) + entry(page)]``; a block's eight row bases are read once."""
+    table: Any
+    row_base: Any
+    entry: Any
 
 
 def _selectors():
@@ -138,14 +160,148 @@ def _halves(y, lane):
     return y[:, lane:lane + 1] | jnp.left_shift(y[:, lane + 1:lane + 2], 16)
 
 
-def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int = 1, block_of=None) -> None:
+def _page_selectors():
+    """``tokens`` [512, 128]: a page's four planes' 0/1 masks side by side times
+    it give each of the page's 128 sublane rows its 4-bit token mask in its lane
+    (plane ``u``'s sublane row ``j`` in lane ``32 u + j``); ``held`` [128, 256]:
+    0/1 flags times it count the flags at or below each lane, then all of them
+    in every lane. Exact in BF16 operands and an FP32 accumulator."""
+    row = jax.lax.broadcasted_iota(jnp.int32, (4 * LANES, LANES), 0)
+    col = jax.lax.broadcasted_iota(jnp.int32, (4 * LANES, LANES), 1)
+    tokens = jnp.where(col == row // LANES * PLANE_ROWS + row % LANES // 4,
+                       jnp.left_shift(1, row & 3).astype(jnp.float32), 0.0)
+    row = jax.lax.broadcasted_iota(jnp.int32, (LANES, 2 * LANES), 0)
+    col = jax.lax.broadcasted_iota(jnp.int32, (LANES, 2 * LANES), 1)
+    held = jnp.where((row <= col) | (col >= LANES), 1.0, 0.0)
+    return tokens.astype(jnp.bfloat16), held.astype(jnp.bfloat16)
+
+
+def _lanes_at(x, index):
+    """``x[r, index[r, l]]`` per lane (``index`` in ``0 .. 127``)."""
+    return jnp.take_along_axis(x, index, axis=1, mode="promise_in_bounds", wrap_negative_indices=False)
+
+
+def _trip_planes(selection, first, count: int, bound, block):
+    """Int32 ``[8, 128]`` 0/1 masks of the ``count`` planes ``first ..`` (traced ``first``, a multiple of ``count``;
+    ``count`` a multiple of 4 dividing 32, or of 32) of the virtual rows ``block``, zero from plane ``bound`` on: one
+    tile read a word or a page, the planes at or past the bound cleared in it."""
+    srl = jax.lax.shift_right_logical
+    last = bound - 1
+    masks = []
+    if selection.word_mode:
+        for w in range(max(1, count // 32)):
+            at = first + 32 * w
+            left = bound - at
+            keep = jnp.where(left >= 32, -1, jnp.left_shift(1, jnp.clip(left, 0, 31)) - 1)
+            word = srl(selection.plane_tile(srl(jnp.minimum(at, last), 5), block), at & 31) & keep
+            masks += [srl(word, u) & 1 for u in range(min(count, 32))]
+        return masks
+    for k in range(count // 4):
+        at = first + 4 * k
+        left = bound - at
+        keep = jnp.where(left >= 4, -1, jnp.left_shift(1, 8 * jnp.clip(left, 0, 3)) - 1)
+        tile = selection.plane_tile(srl(jnp.minimum(at, last), 2), block) & keep
+        masks += [srl(tile, 8 * v) & 255 for v in range(4)]
+    return masks
+
+
+def _compact_by_pages(selection, scratch: GatherScratch, offset: int, blocks: PoolBlocks | None, pages: int,
+                      sequence_rows: int) -> None:
+    """:func:`compact` of one part a row, a local page at a time, ``pages`` pages
+    a loop trip: a page's sublane rows' token masks (one MXU dot of its four
+    planes) and their running flag counts (a second; with ``sequence_rows`` 4,
+    of the flags' union over the sequence's rows, summed on the MXU between);
+    each list place's sublane row by a radix-4 search over the counts (lane
+    gathers), then the page's words gathered into the row's list from its
+    running count on."""
+    tiles = scratch.codes.shape[1] // LANES
+    tokens_of, held_of = _page_selectors()
+    chunk = min(pages, 8) * SUBLANES  # the page tiles one union dot sums over
+    if sequence_rows > 1:  # a sequence's rows: 4 aligned sublanes of a page's tile
+        row = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 0)
+        col = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 1)
+        sequences = jnp.where(row // sequence_rows == col // sequence_rows, 1.0, 0.0).astype(jnp.bfloat16)
+    field_bits = CODE_BITS if blocks is None else ROW_BITS
+    lane = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, LANES), 1)
+    sub = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, LANES), 0)
+    position = [t * LANES + lane for t in range(tiles)]
+    planes = 4 * pages
+    srl = jax.lax.shift_right_logical
+
+    def per_block(b, _):
+        block = pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES)
+        out = pl.ds(pl.multiple_of(offset + SUBLANES * b, SUBLANES), SUBLANES)
+        bound = selection._block_planes(b)
+        bases = None if blocks is None else [blocks.row_base(offset + SUBLANES * b + r) for r in range(SUBLANES)]
+
+        def trip(i, carry):
+            run, lists = carry
+            first = planes * i
+            masks = _trip_planes(selection, first, planes, bound, block)
+            stacked = jnp.concatenate([jnp.concatenate(masks[4 * k:4 * k + 4], axis=1) for k in range(pages)], axis=0)
+            tokens = jax.lax.dot(stacked.astype(jnp.bfloat16), tokens_of,
+                                 preferred_element_type=jnp.float32).astype(jnp.int32)
+            flags = jnp.where(tokens > 0, 1.0, 0.0).astype(jnp.bfloat16)
+            if sequence_rows > 1:
+                flags = jnp.concatenate([jax.lax.dot(sequences, flags[c:c + chunk], preferred_element_type=jnp.float32)
+                                         for c in range(0, SUBLANES * pages, chunk)], axis=0)
+                flags = jnp.where(flags > 0, 1.0, 0.0).astype(jnp.bfloat16)
+            held = jax.lax.dot(flags, held_of, preferred_element_type=jnp.float32).astype(jnp.int32)
+            for k in range(pages):
+                rows = slice(SUBLANES * k, SUBLANES * (k + 1))
+                page_held, count = held[rows, :LANES], held[rows, LANES:]
+                # Place l's sublane row: the lanes whose running count is at most l (a prefix: the counts rise).
+                source = jnp.zeros((SUBLANES, LANES), jnp.int32)
+                for unit in (32, 8, 2):
+                    step = jnp.zeros((SUBLANES, LANES), jnp.int32)
+                    for m in (1, 2, 3):
+                        step = jnp.where(_lanes_at(page_held, source + (m * unit - 1)) <= lane, m * unit, step)
+                    source = source + step
+                source = jnp.where(_lanes_at(page_held, source) <= lane, source + 1, source)
+                page = srl(first, 2) + k
+                if blocks is None:
+                    high = page
+                else:
+                    entry = blocks.entry(page)
+                    high = jnp.zeros((SUBLANES, LANES), jnp.int32)
+                    for r in range(SUBLANES):
+                        high = jnp.where(sub == r, blocks.table[bases[r] + entry], high)
+                word = (jnp.left_shift(high, 7) | source
+                        | jnp.left_shift(_lanes_at(tokens[rows], source), field_bits))
+                new = []
+                for t in range(tiles):
+                    at = position[t] - run
+                    inside = at.astype(jnp.uint32) < count.astype(jnp.uint32)
+                    new.append(jnp.where(inside, _lanes_at(word, at & (LANES - 1)), lists[t]))
+                run, lists = run + count, new
+            return run, lists
+
+        zero = jnp.zeros((SUBLANES, LANES), jnp.int32)
+        run, lists = jax.lax.fori_loop(0, (bound + planes - 1) // planes, trip, (zero, [zero] * tiles))
+        for t in range(tiles):
+            scratch.codes[out, pl.ds(t * LANES, LANES)] = lists[t]
+        scratch.counts[out, :] = run
+
+    jax.lax.fori_loop(0, selection.blocks, per_block, None)
+
+
+def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int = 1, block_of=None,
+            pages: int = 0) -> None:
     """``selection``'s lists into virtual rows ``offset ..`` of ``scratch``
     (``offset`` a multiple of 8; one part a row, or two in one 8-row block:
     row ``r``'s list on slot ``r``, its first half then its second). With ``sequence_rows`` 4
     (a verify sequence's rows on 4 aligned slots) every row of a sequence
     lists the union of their selections, with its own token masks. ``block_of(row, page)``
     (a traced scalar): resolved lists, each word naming the pool row ``block_of(row, local page) << 7 |
-    sublane row`` below its token bits at ``ROW_BITS`` (one part a row)."""
+    sublane row`` below its token bits at ``ROW_BITS`` (one part a row). ``pages`` (one part a row):
+    the same lists a page at a time, ``pages`` pages a loop trip (:func:`_compact_by_pages`),
+    resolved through ``block_of`` a :class:`PoolBlocks`."""
+    if pages:
+        if selection.parts != 1 or sequence_rows not in (1, 4):
+            raise ValueError("lists by pages take one part a row, single rows or four-row verify sequences")
+        _compact_by_pages(selection, scratch, offset, block_of, pages, sequence_rows)
+        _copy_to_smem(selection, scratch, offset)
+        return
     if selection.parts not in (1, 2) or (selection.parts == 2 and (sequence_rows != 1 or selection.blocks != 1)):
         raise ValueError("gather lists take one part a row, or two in one 8-row block of single rows")
     if block_of is not None and selection.parts != 1:
@@ -245,6 +401,10 @@ def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int =
         scratch.counts[out, :] = jnp.broadcast_to(run, (SUBLANES, LANES))
 
     jax.lax.fori_loop(0, selection.blocks, per_block, None)
+    _copy_to_smem(selection, scratch, offset)
+
+
+def _copy_to_smem(selection, scratch: GatherScratch, offset: int) -> None:
     rows = pl.ds(offset, selection.vrows)
     copies = [pltpu.make_async_copy(scratch.codes.at[rows], scratch.smem_codes.at[rows], scratch.semaphores.at[0]),
               pltpu.make_async_copy(scratch.counts.at[rows], scratch.smem_counts.at[rows], scratch.semaphores.at[0])]

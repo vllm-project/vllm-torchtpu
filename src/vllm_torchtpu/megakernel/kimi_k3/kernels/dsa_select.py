@@ -859,6 +859,11 @@ class TopkSelect:
             return jax.lax.shift_right_logical(self.s.words[s // 32, block, :], s % 32) & 1
         return jax.lax.shift_right_logical(self.s.mask[s // 4, block, :], 8 * (s % 4)) & 255
 
+    def plane_tile(self, t, block):
+        """The selection tile ``t`` of the virtual rows ``block`` (traced ``t``): planes ``32 t ..`` as bits (bit
+        words), else planes ``4 t ..`` as bytes."""
+        return (self.s.words if self.word_mode else self.s.mask)[t, block, :]
+
     def _block_planes(self, b):
         """8-row block ``b``'s largest plane bound (traced ``b``)."""
         return self.s.smem[BLOCK_PLANES + b]

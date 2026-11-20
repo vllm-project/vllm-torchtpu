@@ -1171,8 +1171,7 @@ class IndexScorer:
 
                 with self.scope("index_gather_lists"):
                     pl.when(self.runs)(lambda selection=selection, g=g: dsa_gather.compact(
-                        selection, self.s.gather, g * self.select_rows, self.sequence_rows,
-                        self._list_block if dsa_gather.resolved(self.batch, self.sequence_rows) else None))
+                        selection, self.s.gather, g * self.select_rows, self.sequence_rows, *self._list_form()))
         if self.after_select is not None:
             self.after_select()
 
@@ -1183,6 +1182,29 @@ class IndexScorer:
         entry = page * self.group + self.owner if self.global_pages else page
         table_row = row if self.table_row is None else self.table_row(row)
         return self.table_ref[table_row * self.pages + jnp.minimum(entry, self.pages - 1)]
+
+    def _list_form(self):
+        """``dsa_gather.compact``'s ``block_of`` and ``pages`` for this call."""
+        from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+        pages = dsa_gather.page_lists(self.batch, self.sequence_rows)
+        if not dsa_gather.resolved(self.batch, self.sequence_rows):
+            return None, pages
+        return (self._list_blocks() if pages else self._list_block), pages
+
+    def _list_blocks(self):
+        """:meth:`_list_block` as ``dsa_gather.PoolBlocks``: a row's table offset, then its page's entry."""
+        if self.order is not None:
+            raise ValueError("resolved gather lists take rows in order")
+        from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+        def row_base(row):
+            return (row if self.table_row is None else self.table_row(row)) * self.pages
+
+        def entry(page):
+            return jnp.minimum(page * self.group + self.owner if self.global_pages else page, self.pages - 1)
+
+        return dsa_gather.PoolBlocks(self.table_ref, row_base, entry)
 
     def _by_pass(self, row, pick):
         """``pick(selection, pass row)`` for ``row`` (traced): of its pass's
