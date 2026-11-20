@@ -85,7 +85,9 @@ call of an even number of rounds by the same argument, after an odd number
 member finished this one (the decode megakernel's DCP combine between MLA
 layers needs every member's partials, sent after its select; a caller with
 no such exchange between two calls uses ``stop="even"``, which stops only
-after an even number of rounds). The tie inbox is written only after every
+after an even number of rounds; a call that runs every one of an odd number
+of rounds, as the window's 4-bit form can, then sends its parity-1 slot
+once more and waits for its peers'). The tie inbox is written only after every
 member finished the previous call.
 
 Ties. The last round leaves the threshold key ``tau``, the count above it
@@ -1529,6 +1531,16 @@ class TopkSelect:
                         self._compact(keys)
 
             jax.lax.fori_loop(0, form.rounds, stopping_round, None)
+            if form.stop == "even" and form.rounds % 2:
+                # Every round run (an odd number) ends on parity 0, the next call's first: one more exchange on
+                # parity 1, whose slots no one reads, ends the call after an even number (the module docstring).
+                @pl.when(self.s.smem[STOP_SLOT] == 0)
+                def _():
+                    wires = self._round_wires()
+                    _wait_sent(self.stages, wires, 1)
+                    for (slots, stride), (inbox, sems) in zip(self.stages, wires):
+                        _inbox_exchange(self.member, inbox, sems, None, 1, slots, stride,
+                                        (self.member // stride) % slots, self.base, wait_sent=False)
         # The last two rounds' sends (one of each parity; the first stop check follows the third round).
         for parity in (0, 1):
             _wait_sent(self.stages, self._round_wires(), parity)
