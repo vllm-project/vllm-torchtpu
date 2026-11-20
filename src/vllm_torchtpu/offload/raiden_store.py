@@ -206,6 +206,20 @@ def all_ranks_kv_bytes_per_block() -> int | None:
     return _all_ranks_kv_bytes_per_block
 
 
+def _raiden_supports_per_worker_geometry() -> bool:
+    """Whether the installed tpu_sync's KV cache store composes a per-worker
+    KVTransferSpec, so pipeline stages may register different block arrays.
+    Older extensions reject them, so the smaller stages pad to the widest
+    stage's arrays."""
+    from tpu_sync.api.torch.kv_cache_manager import _torch_impl
+
+    return bool(
+        getattr(
+            _torch_impl(), "kv_cache_store_supports_per_worker_kv_transfer_spec", False
+        )
+    )
+
+
 def iter_leaf_kv_cache_specs(kv_cache_spec):
     """Yield the per-layer specs behind a KV cache group spec."""
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
@@ -1830,7 +1844,8 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         # with one, every save needs every worker to write its shard.
         backend_configs: Sequence[object] = (),
         # Pool bytes per block this rank holds less than the largest stage;
-        # None off pipeline parallelism.
+        # None off pipeline parallelism or when tpu_sync accepts per-worker
+        # block arrays.
         pipeline_pad_bytes_per_block: int | None = None,
     ):
         import numpy as np
@@ -2866,7 +2881,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     self.storage_config.root_dir,
                 )
             pipeline_pad_bytes_per_block = None
-            if self.pp_size > 1:
+            if self.pp_size > 1 and not _raiden_supports_per_worker_geometry():
                 largest = all_ranks_kv_bytes_per_block() // self.world_size
                 pipeline_pad_bytes_per_block = largest - _worker_kv_bytes_per_block(
                     self.kv_cache_config
