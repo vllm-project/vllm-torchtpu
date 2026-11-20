@@ -7999,20 +7999,22 @@ def _table_tokens(block_tables, pool) -> tuple[int, int]:
 def _dsa_view_shapes(batch_size, local_tokens, page_tokens, index_debug, sequence_rows=1, attention_dp=1):
     """Kimi-K3.1's indexer and select views by name (``dsa_decode.scratch_shapes``, ``dsa_select.scratch_shapes``
     for one pass of ``dsa_decode.select_rows`` rows of a DP group's ``batch_size``); with two passes (DP1 at 1M,
-    DP2's 64 group rows at DCP16's local tokens) the second's selection and ``state`` with suffix ``_b``. DP2's
-    two passes mark their selections as bit words: two byte masks do not fit its attention allocation."""
+    DP2's 64 group rows at DCP16's local tokens) the second's selection and ``state`` with suffix ``_b``, with four
+    (DP2's 128 group rows at wide tables) the later passes' with ``PASS_SUFFIXES``. DP2's passes mark their
+    selections as bit words: two byte masks do not fit its attention allocation."""
     rows = dsa_decode.select_rows(batch_size, local_tokens, sequence_rows)
     words = attention_dp > 1 and rows < batch_size
     form = dsa_select.select_form(rows, local_tokens, batch_size // rows, sequence_rows)
     select = dsa_select.scratch_shapes(rows, local_tokens, form, words=words)
     shapes = {**dsa_decode.scratch_shapes(batch_size, local_tokens, page_tokens, index_debug, sequence_rows,
                                           query_head=attention_dp == 1, attention_heads=3 * attention_dp), **select}
-    if rows < batch_size:
-        shapes.update({f"{name}_b": select[name] for name in (*SELECTION_VIEWS, "state") if name in select})
+    for suffix in PASS_SUFFIXES[1:batch_size // rows]:
+        shapes.update({f"{name}{suffix}": select[name] for name in (*SELECTION_VIEWS, "state") if name in select})
     return shapes
 
 
 SELECTION_VIEWS = ("mask", "words", "summary", "count")  # the select's marked selection (dsa_select.scratch_shapes)
+PASS_SUFFIXES = ("", "_b", "_c", "_d")  # each score-and-select pass's selection and state views, by pass
 SCORER_INPUT_VIEWS = ("queries", "weights", "fields")  # the indexer views only the scorer reads (dsa_decode.scratch_shapes)
 
 
@@ -8046,11 +8048,13 @@ def _dsa_layout(pool_layout, pool_weights, *, batch_size, local_tokens, page_tok
       ``dsa_decode.DEBUG_VIEWS``, offsets from the allocation, written only once the q- and kv-down dots are done;
       block-major in one pass (``dsa_decode.ring_in_attention``) also ``ring``, over the select's views, which the
       select first writes after the scorer's last read of the ring;
-    - bit words in two passes (``_dsa_view_shapes``): each pass's selection and ``state`` over its rows' half of
-      ``weights``, which the pass's select first writes after the pass's scorer's last read of those rows;
+    - bit words in two or four passes (``_dsa_view_shapes``): each pass's selection and ``state`` over its rows'
+      half (quarter) of ``weights``, which the pass's select first writes after the pass's scorer's last read of
+      those rows;
     - with ``scores_over_output`` ``SCORER_INPUT_VIEWS`` over the output projection, whose copy then starts after
       the select, and ``scores`` after them, also over the index-key projection, which is projected before the
-      scorer stores; the other allocation views after both projections and ``scores``."""
+      scorer stores; the other allocation views after both projections and ``scores``. In passes only ``scores``
+      (dead after the last pass's select) goes there: each pass's selection stays over its rows of ``weights``."""
     shapes = _dsa_view_shapes(batch_size, local_tokens, page_tokens, index_debug, sequence_rows, attention_dp)
     size = {name: pool_alias.storage_size(shape, jnp.dtype(dtype)) for name, (shape, dtype) in shapes.items()}
     gate = pool_weights["m_gate"]
@@ -8058,7 +8062,7 @@ def _dsa_layout(pool_layout, pool_weights, *, batch_size, local_tokens, page_tok
     layout = {}
     if scores_over_output:
         offset = pool_layout["m_o"]
-        for name in (*SCORER_INPUT_VIEWS, "scores"):
+        for name in (*SCORER_INPUT_VIEWS, "scores") if "state_b" not in shapes else ("scores",):
             layout[name], offset = offset, offset + size[name]
         if layout["scores"] > pool_layout["index_key"]:
             raise ValueError("K3.1's scorer inputs must fit over the output projection")
@@ -8067,14 +8071,16 @@ def _dsa_layout(pool_layout, pool_weights, *, batch_size, local_tokens, page_tok
         "region_b": (pool_layout["m_gate"] + pool_alias.storage_size(gate.shape, gate.dtype), pool_layout["pool_bytes"]),
         "region_a": (region_a, pool_layout["attention_bytes"]),
     })
+    suffixes = tuple(suffix for suffix in PASS_SUFFIXES if "state" + suffix in shapes)
     over_weights = ()
     if "words_b" in shapes:
-        over_weights = tuple(name + suffix for suffix in ("", "_b") for name in (*SELECTION_VIEWS, "state")
+        over_weights = tuple(name + suffix for suffix in suffixes for name in (*SELECTION_VIEWS, "state")
                              if name + suffix in shapes)
     a_names = tuple(name for name in (
         "queries", "weights", "fields", "scores", "new_scores",
         *(name for name in SELECTION_VIEWS if name in shapes), "bounds", "state", "histogram",
-        *(f"{name}_b" for name in (*SELECTION_VIEWS, "state") if f"{name}_b" in shapes),
+        *(f"{name}{suffix}" for suffix in suffixes[1:] for name in (*SELECTION_VIEWS, "state")
+          if f"{name}{suffix}" in shapes),
         *(dsa_decode.DEBUG_VIEWS if index_debug else ())) if name not in over_weights and name not in layout)
     in_attention, ring_end = dsa_decode.ring_in_attention(batch_size, local_tokens, sequence_rows), 0
     b_names = tuple(name for name in _dsa_region_b_names(attention_dp) if not (in_attention and name == "ring"))
@@ -8090,6 +8096,16 @@ def _dsa_layout(pool_layout, pool_weights, *, batch_size, local_tokens, page_tok
         if offset > end and not (allow_overflow and region == "region_a"):
             raise ValueError(f"K3.1's indexer views need {offset - start} bytes in {region}, {end - start} are free")
         layout[f"{region}_end"] = offset
+    if len(suffixes) > 2:  # quarters: pass g's views over its rows' quarter of weights
+        part = size["weights"] // len(suffixes)
+        for g, suffix in enumerate(suffixes):
+            start = offset = layout["weights"] + g * part
+            for name in (*SELECTION_VIEWS, "state"):
+                if name + suffix in over_weights:
+                    layout[name + suffix], offset = offset, offset + size[name + suffix]
+            if offset > start + part:
+                raise ValueError(f"K3.1's select views need {offset - start} bytes over {part} of weights")
+        return layout
     half = size["weights"] // 2
     for start, suffix in ((layout["weights"], ""), (layout["weights"] + half, "_b")):
         offset = start
@@ -8662,7 +8678,7 @@ def stack(
     debug_count = len(dsa_decode.DEBUG_OUTPUTS) if index_debug else 0
     if index_keys and local_tokens // page_tokens > dsa_select.MAX_PAGES:
         raise ValueError(f"K3.1 decode supports tables of at most {dsa_select.MAX_PAGES} local pages a row")
-    # The indexer scores and selects a DP group's rows over its DCP group, in one pass or two (dsa_decode.select_rows).
+    # The indexer scores and selects a DP group's rows over its DCP group, in passes (dsa_decode.select_rows).
     select_rows = dsa_decode.select_rows(group_rows, index_tokens, sequence_rows)  # one score-and-select pass's rows
     # The select's row order (dsa_select.sort_rows), off with the check outputs (they keep row order) and under DP.
     order_rows = batch_size if index_keys and not index_debug and attention_dp == 1 else 0
@@ -9044,7 +9060,7 @@ def stack(
                                                 order=order, words=views.get("words"), summary=views.get("summary"),
                                                 count=views.get("count"))
 
-            select = [selection(suffix) for suffix in ("", "_b") if "state" + suffix in shapes]
+            select = [selection(suffix) for suffix in PASS_SUFFIXES if "state" + suffix in shapes]
             select = select[0] if len(select) == 1 else tuple(select)
             return dsa_decode.IndexScratch(
                 index_ref, view("query_head", 0) if attention_dp == 1 else None,
@@ -11858,7 +11874,8 @@ def stack(
         views = place_views()
         # Attention DP's one-pass views that overflow it put the scorer's over the output projection, whose copy
         # mla_dcp_shards then starts after the select; not with index_debug, whose copy-out reads them after it.
-        scores_over_output = (attention_dp > 1 and select_rows == group_rows and not index_debug
+        # Its 128 group rows in passes put their scores there (each pass's selection stays over the weights).
+        scores_over_output = (attention_dp > 1 and (select_rows == group_rows or group_rows > 64) and not index_debug
                               and views["region_a_end"] > pool_layout["attention_bytes"])
         if scores_over_output:
             views = place_views(scores_over_output=True)

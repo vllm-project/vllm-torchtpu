@@ -111,6 +111,8 @@ SCOPED_NAMES = ("dsa row pages", "dsa row starts", "dsa next rows", "dsa fetch c
 FIELD_NAMES = ("dsa field inbox", "dsa field semaphores")  # field_persistent_scratch's entries
 BATCH_CLASSES = (1, 2, 4, 8, 16, 32, 64)  # TP32 decode batches the scorer is built and checked for
 ATTENTION_DP2_ROWS = (24, 48, 128)  # also DP groups' rows at attention DP2 (plain B48, B96 and B256)
+# The most rows one select call takes: its scalars hold twelve 8-row blocks' bounds (dsa_select.TopkSelect).
+SELECT_MAX_ROWS = 96
 # Diagnostic ablations of the scorer (KernelConfig.dcp_skip; results invalid, timing only): never run; no page DMAs
 # (each fetch's table read and slot are kept, sunk into SMEM); no cursor walk or table reads; no dots (a constant
 # store: every load that feeds them, keys, exponents, queries and weights, goes too); no store; the select
@@ -165,16 +167,23 @@ def select_rows(batch: int, local_tokens: int, sequence_rows: int = 1) -> int:
     """The rows one score-and-select pass holds: ``batch``, or half of it when
     ``batch`` rows of ``local_tokens`` scores exceed
     ``KernelConfig.dsa_select_row_tokens`` (the halves are whole 8-row tiles
-    and whole verify sequences; decode_megakernel._dsa_layout), but one pass at
-    DCP32's B16x4 verify at any table width and within the width of the
-    one-pass form (:func:`capped_tokens`)."""
+    and whole verify sequences; decode_megakernel._dsa_layout), a quarter when
+    the halves are themselves of ``dsa_select_split_rows`` rows or more and
+    exceed it (attention DP2's 128 group rows at wide tables: 32-row passes),
+    and at least halves above ``SELECT_MAX_ROWS``, but one pass at DCP32's
+    B16x4 verify at any table width and within the width of the one-pass form
+    (:func:`capped_tokens`)."""
     config = _config()
     if mla_dcp.verify_shape(batch, sequence_rows) == (16, 4):
         return batch
     if local_tokens <= _capped_width(batch, sequence_rows):
         return batch
-    if batch >= config.dsa_select_split_rows and batch * local_tokens > config.dsa_select_row_tokens:
-        return batch // 2
+    if batch >= config.dsa_select_split_rows and (batch * local_tokens > config.dsa_select_row_tokens
+                                                  or batch > SELECT_MAX_ROWS):
+        half = batch // 2
+        if half >= config.dsa_select_split_rows and half * local_tokens > config.dsa_select_row_tokens:
+            return half // 2
+        return half
     return batch
 
 
@@ -729,9 +738,9 @@ class IndexScorer:
                 and scratch.field_inbox.shape[:2] != (group, batch * heads)):
             raise ValueError(f"the field inbox {scratch.field_inbox.shape[:2]} is not {group} members' "
                              f"{batch * heads} rows")
-        self.selection: Any = None  # one TopkSelect per pass of select_rows rows (a list when there are two)
+        self.selection: Any = None  # one TopkSelect per pass of select_rows rows (a list when there are several)
         self.after_select: Any = None  # runs once the last pass's select is done, whether or not the step scores
-        # The scores view holds one pass's rows (select_rows): all of them, or a half.
+        # The scores view holds one pass's rows (select_rows): all of them, a half or a quarter.
         self.select_rows = batch if scratch.scores is None else min(batch, scratch.scores.shape[1])
         self.parts = virtual_rows(batch)[1]
         self.part_tokens = None if scratch.scores is None else scratch.scores.shape[0] * 128
@@ -1177,12 +1186,19 @@ class IndexScorer:
 
     def _by_pass(self, row, pick):
         """``pick(selection, pass row)`` for ``row`` (traced): of its pass's
-        select, computed for both passes and chosen when there are two."""
+        select, computed for every pass and chosen when there are several."""
         selections = self._selections()
         slot = self._slot(row)
         if len(selections) == 1:
             return pick(selections[0], slot)
         rows = self.select_rows
+        if len(selections) > 2:  # quarters: pass g holds slots g rows ..
+            last = len(selections) - 1
+            chosen = pick(selections[last], jnp.maximum(slot - last * rows, 0))
+            for g in range(last - 1, -1, -1):
+                chosen = jnp.where(slot < (g + 1) * rows,
+                                   pick(selections[g], jnp.clip(slot - g * rows, 0, rows - 1)), chosen)
+            return chosen
         first = pick(selections[0], jnp.minimum(slot, rows - 1))
         second = pick(selections[1], jnp.maximum(slot - rows, 0))
         return jnp.where(slot < rows, first, second)
@@ -1238,6 +1254,14 @@ class IndexScorer:
                 score = self.s.new_scores[tile, :]
                 if len(selections) == 1:
                     tiles.append(selections[0].new_selected_tile(base, score))
+                    continue
+                if len(selections) > 2:  # quarters: the tile's pass is base // select_rows
+                    part, last = self.select_rows, len(selections) - 1
+                    tile_chosen = selections[last].new_selected_tile(jnp.maximum(base - last * part, 0), score)
+                    for g in range(last - 1, -1, -1):
+                        tile_chosen = jnp.where(base < (g + 1) * part, selections[g].new_selected_tile(
+                            jnp.clip(base - g * part, 0, part - 8), score), tile_chosen)
+                    tiles.append(tile_chosen)
                     continue
                 half = self.select_rows
                 tiles.append(jnp.where(
