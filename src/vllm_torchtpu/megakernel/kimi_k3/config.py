@@ -255,7 +255,7 @@ class KernelConfig:
     # per sequence): the marking bounds each row by its local tokens before the new
     # token's (its owner marks one token fewer) instead of clearing the new token's
     # bit after (bit words; byte masks clear theirs as cheaply). The same selection.
-    dsa_select_mark_bound_shapes: tuple[tuple[int, int], ...] = ((32, 4),)
+    dsa_select_mark_bound_shapes: tuple[tuple[int, int], ...] = ((32, 4), (64, 4))
     # Kimi-K3.1's gathered sparse fold (kernels/dsa_gather.py): a sparse row of at
     # least dsa_gather_min_pages local pages whose selection lists at most
     # dsa_gather_capacity sublane rows folds only those rows; other rows fold
@@ -278,6 +278,7 @@ class KernelConfig:
         (64, 1, 8),
         (96, 1, 4),
         (24, 4, 4),
+        (64, 4, 4),
     )
     # At these shapes (requests, rows per sequence), native page buffers' gathered
     # steps wait once per set bit of their row count, on untiled pool slices of
@@ -297,6 +298,7 @@ class KernelConfig:
         (64, 1),
         (96, 1),
         (24, 4),
+        (64, 4),
     )
     # At these shapes, a staged row's partial last step takes one of two branches by
     # whether the row folds its list: a listed row's tail computes its list's token
@@ -319,6 +321,7 @@ class KernelConfig:
     dcp_query_relay_shapes: tuple[tuple[int, int], ...] = (
         (24, 4),
         (32, 4),
+        (64, 4),
         (48, 1),
         (64, 1),
         (96, 1),
@@ -329,6 +332,7 @@ class KernelConfig:
     dcp_combine_columns_shapes: tuple[tuple[int, int], ...] = (
         (24, 4),
         (32, 4),
+        (64, 4),
         (48, 1),
         (64, 1),
         (128, 1),
@@ -338,6 +342,7 @@ class KernelConfig:
     dcp_merge_unroll_shapes: tuple[tuple[int, int, int], ...] = (
         (32, 1, 2),
         (64, 1, 2),
+        (64, 4, 2),
     )
     # Attention DP2 verifies at these shapes (requests, rows per sequence): a sequence's
     # rows share one QK and one PV dot a page step, each row keeping its own softmax and
