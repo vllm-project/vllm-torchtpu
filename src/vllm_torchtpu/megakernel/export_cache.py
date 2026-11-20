@@ -81,6 +81,11 @@ class _ExportCache:
         self.shared_rank: int | None = None
 
     def _path(self, op, args, kwargs, *, rank: int | None = None) -> pathlib.Path:
+        """The entry of ``op`` on ``args``. The mesh enters as its shape, axis
+        names and device ids relative to its smallest: a trace sees its devices
+        by mesh position and relative placement (the ring tables), and the
+        device assignment is bound at call time, so a mesh of the same pattern
+        on other devices shares the entry."""
         if rank is None:
             rank = self.shared_rank
         if rank is None:
@@ -96,11 +101,14 @@ class _ExportCache:
         env = sorted(
             (k, v) for k, v in os.environ.items() if k.startswith(_EXPORT_ENV_PREFIXES)
         )
-        mesh = (
-            (tuple(int(d.id) for d in op.mesh.devices.flat), tuple(op.mesh.axis_names))
-            if op.mesh
-            else None
-        )
+        mesh = None
+        if op.mesh:
+            ids = [int(d.id) for d in op.mesh.devices.flat]
+            mesh = (
+                tuple(op.mesh.devices.shape),
+                tuple(op.mesh.axis_names),
+                tuple(i - min(ids) for i in ids),
+            )
         key = repr(
             (
                 op.name,
