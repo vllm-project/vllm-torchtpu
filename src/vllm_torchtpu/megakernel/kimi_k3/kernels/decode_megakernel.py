@@ -6598,10 +6598,10 @@ def _project_attention_2d(
                 reduced_half = jnp.sum(host_receive[...], axis=0).astype(
                     jnp.bfloat16
                 )
-            pair_send = (local.at[2] if pair_lanes is None else pair_lanes.at[0]).bitcast(jnp.bfloat16).at[
+            pair_send = local.at[2].bitcast(jnp.bfloat16).at[
                 pl.ds(0, payload_rows), :
             ]
-            pair_receive = (local.at[3] if pair_lanes is None else pair_lanes.at[1]).bitcast(jnp.bfloat16).at[
+            pair_receive = local.at[3].bitcast(jnp.bfloat16).at[
                 pl.ds(0, payload_rows), :
             ]
             if host_scatter:
