@@ -127,7 +127,8 @@ class TPUMultiConnector(MultiConnector):
         Upstream's MultiConnector requires every child. The offloading child
         restores the lagging recurrent state from the host tier by itself, so
         a disagg producer next to it (which never loads) must not veto the
-        capability. TpuPipelineChunkScheduler then asks that child, through
+        capability. The pipeline chunk scheduler's local-hit lookup, which a
+        follow-up change adds, then asks that child, through
         ``resolve_divergent_local_hit_tokens``, how much of the hit to keep.
 
         This applies only on a producer whose kv_connector_extra_config sets
@@ -177,7 +178,8 @@ class TPUMultiConnector(MultiConnector):
         block_size: int,
     ) -> int | None:
         """Returns the first child's answer; None when no child can serve it
-        (asked by the pipeline chunk scheduler's local-hit lookup)."""
+        (asked by the pipeline chunk scheduler's local-hit lookup, which a
+        follow-up change adds)."""
         for c in self._connectors:
             fn = getattr(c, "resolve_divergent_local_hit_tokens", None)
             if fn is not None:
