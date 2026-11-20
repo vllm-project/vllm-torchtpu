@@ -347,7 +347,7 @@ class KernelConfig:
     # Attention DP2 verifies at these shapes (requests, rows per sequence): a sequence's
     # rows share one QK and one PV dot a page step, each row keeping its own softmax and
     # FP8 conversion (mla_dcp._grouped_spec). The same values.
-    dcp_grouped_verify_shapes: tuple[tuple[int, int], ...] = ((24, 4),)
+    dcp_grouped_verify_shapes: tuple[tuple[int, int], ...] = ((24, 4), (64, 4))
     # Kimi-K3.1's indexer at calls of eight rows, at these compile sizes (requests:
     # rows / rows per sequence; B1x8, B2x4 at DCP32, B4x4 at attention DP2): the index fields on
     # their own all-gather (as chunked calls), not on the query packets, so the score
