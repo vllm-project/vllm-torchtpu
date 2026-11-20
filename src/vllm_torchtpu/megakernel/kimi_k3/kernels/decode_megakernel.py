@@ -233,16 +233,6 @@ def _route_hidden_states(
         after_score_send()
     copy.wait()
 
-    if _vmem_profile():
-        # compile-only spill experiment: no top-k loop; the hooks (shared dot at selection 7) still run
-        for selection in range(selected_expert_count):
-            after_selection(selection)
-        return (
-            jnp.zeros((batch_size, selected_expert_count), jnp.int32),
-            jnp.zeros((batch_size, selected_expert_count), jnp.float32),
-            jnp.zeros((batch_size,), jnp.int32),
-            jnp.ones((batch_size,), jnp.float32),
-        )
     raw_scores = routing_scores_vmem[:, :expert_count]
     uncorrected_probabilities = jax.nn.sigmoid(raw_scores)
     routing_scores_vmem[:, :expert_count] = (
