@@ -330,11 +330,14 @@ class KernelConfig:
     # by columns (DcpAttention.combine_columns), the 512 latent lanes and one row of
     # log-sum-exps instead of 640 lanes a row. The same values.
     dcp_combine_columns_shapes: tuple[tuple[int, int], ...] = (
+        (8, 4),
+        (16, 4),
         (24, 4),
         (32, 4),
         (64, 4),
         (48, 1),
         (64, 1),
+        (96, 1),
         (128, 1),
     )
     # Attention DP2 at these shapes (requests, rows per sequence, unroll): the merge of
