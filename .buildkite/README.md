@@ -191,7 +191,7 @@ has how to cut a release. Its nightly step runs
 `scripts/publish_nightly_images.sh` on `main`, pushing the `ci`, `dev` and
 `prod` images to GAR as `nightly-YYYYMMDD` and `latest`, and the `dev` image to
 Docker Hub ([`vllm/vllm-torchtpu`](https://hub.docker.com/r/vllm/vllm-torchtpu/tags))
-as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. Each of these images
+as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. Each nightly image
 carries the commit it was built from in the `org.opencontainers.image.revision`
 label, which maps a GAR `nightly-YYYYMMDD` tag to a commit. A `soft_fail`
 follow-up step (`scripts/publish_nightly_experimental_gar.sh`) layers the
