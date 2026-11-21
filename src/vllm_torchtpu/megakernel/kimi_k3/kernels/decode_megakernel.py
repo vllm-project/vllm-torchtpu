@@ -69,6 +69,8 @@ LATENT_STAGED_SELECTIONS = {(96, 1): 6}
 # Attention DP2 plain batches whose residual rows have one owner a rank (half its pair's rows) instead of both ranks of a pair:
 # the output projection reduce-scatters to the owning rank, and each rank mixes, adds and holds only its own rows.
 SINGLE_OWNER_RESIDUAL_BATCHES = (32, 48, 64, 96)
+# Attention DP2 shapes whose KDA chunks run by row and head (kda's chunk_by_head).
+KDA_HEAD_RECURRENCE_SHAPES = ((32, 1), (64, 1), (96, 1))
 
 
 # Routed experts over the repacked weight layout (KernelConfig.routed_expert_stream; off for the aggregate engine): expert_gu (E, 2, 480, 768) and expert_down (E, 2, 56, 3584)
@@ -5043,6 +5045,7 @@ def kda(
     projected_rows=None,
     first_call: bool | None = None,
     after_output_weights=None,
+    chunk_by_head: bool = False,
 ) -> None:
     """Execute one Kimi Delta Attention layer inside a Pallas program.
 
@@ -5059,7 +5062,8 @@ def kda(
     ``stage_projections`` stages a DP shard's projections above eight rows
     (rolled over a state stream's tiles). ``projected_rows`` ([batch, 1664]
     BF16) is the caller's input projection for the DP2 B2/B4 shard swap, which
-    passes a traced ``shard_index`` and ``first_call``.
+    passes a traced ``shard_index`` and ``first_call``. ``chunk_by_head``: a rolled
+    single-row chunk's recurrence by row and head (``recurrence_by_row_head``).
     """
     streams = streams or {}
     first_shard = shard_index in (None, 0) if first_call is None else first_call
@@ -5273,17 +5277,8 @@ def kda(
                 * (raw_recurrent_gate + weights.time_step_bias[...][None])
             )
         if sequence_rows == 1:
-            def recurrence(rows, history_ref=None, state_ref=None):
-                # ``history_ref``/``state_ref``: a streamed chunk's buffers
-                # (updated in place), else the whole-batch state refs.
-                convolution_history = (
-                    convolution_history_ref[rows, :, :, :head_count]
-                    if history_ref is None
-                    else history_ref[:, :, :, :head_count]
-                )
-                recurrent_state = (
-                    recurrent_state_ref[rows] if state_ref is None else state_ref[...]
-                ).astype(jnp.float32)
+            def filtered_rows(rows, convolution_history):
+                """The rows' conv window and normalized FP32 queries, keys and values."""
                 convolution_window = jnp.concatenate(
                     (convolution_history, queries_keys_values[rows][:, None]), axis=1
                 )
@@ -5304,6 +5299,20 @@ def kda(
                     * channels_per_head**-0.5
                 )
                 key *= jax.lax.rsqrt(jnp.sum(key * key, axis=-1, keepdims=True) + 1e-6)
+                return convolution_window, query, key, value
+
+            def recurrence(rows, history_ref=None, state_ref=None):
+                # ``history_ref``/``state_ref``: a streamed chunk's buffers
+                # (updated in place), else the whole-batch state refs.
+                convolution_history = (
+                    convolution_history_ref[rows, :, :, :head_count]
+                    if history_ref is None
+                    else history_ref[:, :, :, :head_count]
+                )
+                recurrent_state = (
+                    recurrent_state_ref[rows] if state_ref is None else state_ref[...]
+                ).astype(jnp.float32)
+                convolution_window, query, key, value = filtered_rows(rows, convolution_history)
                 next_recurrent_state = recurrent_state * jnp.exp(decay[rows])[..., None]
                 predicted_value = jnp.sum(key[..., None] * next_recurrent_state, axis=2)
                 state_update = jax.nn.sigmoid(update_rate[rows]) * (value - predicted_value)
@@ -5316,6 +5325,26 @@ def kda(
                     history_ref[:, :, :, :head_count] = convolution_window[:, 1:]
                     state_ref[...] = next_recurrent_state.astype(state_ref.dtype)
                 return attended_rows
+
+            def recurrence_by_row_head(rows, history_ref, state_ref, attended_ref):
+                """``recurrence`` of a streamed chunk one row and head at a time, with each row's keys and
+                queries broadcast down the state's key axis on the MXU (``_sublane_broadcasts``) instead of by
+                XLU lane broadcasts, which bound the whole-chunk form. The same operations in the same order
+                on every element; the attended rows go to ``attended_ref``."""
+                convolution_window, query, key, value = filtered_rows(rows, history_ref[:, :, :, :head_count])
+                decays, rates = jnp.exp(decay[rows]), jax.nn.sigmoid(update_rate[rows])
+                for row in range(row_chunk):
+                    columns = _sublane_broadcasts(
+                        [vector[row, head] for vector in (key, query) for head in range(head_count)])
+                    for head in range(head_count):
+                        key_columns, query_columns = columns[head], columns[head_count + head]
+                        state = state_ref[row, head].astype(jnp.float32) * decays[row, head][:, None]
+                        predicted_value = jnp.sum(key_columns * state, axis=0)
+                        state_update = rates[row, head] * (value[row, head] - predicted_value)
+                        state += key_columns * state_update[None, :]
+                        attended_ref[row, head] = jnp.sum(query_columns * state, axis=0)
+                        state_ref[row, head] = state.astype(state_ref.dtype)
+                history_ref[:, :, :, :head_count] = convolution_window[:, 1:]
 
             _phase_end(kda_scope.pop())
             kda_scope.append(_phase_start("q4_kda_recurrence"))
@@ -5340,9 +5369,14 @@ def kda(
                     @pl.loop(0, chunk_count)
                     def run_rolled_chunk(index):
                         history_chunk, state_chunk = state_stream.acquire_rolled(index)
-                        attended_vmem[pl.ds(pl.multiple_of(index * chunk, chunk), chunk)] = (
-                            recurrence(index, history_chunk, state_chunk)
-                        )
+                        if chunk_by_head:
+                            assert attended_vmem is not None
+                            recurrence_by_row_head(index, history_chunk, state_chunk, attended_vmem.at[
+                                pl.ds(pl.multiple_of(index * chunk, chunk), chunk)])
+                        else:
+                            attended_vmem[pl.ds(pl.multiple_of(index * chunk, chunk), chunk)] = (
+                                recurrence(index, history_chunk, state_chunk)
+                            )
                         state_stream.release_rolled(index)
 
                     state_stream.finish_rolled()
@@ -11027,6 +11061,7 @@ def stack(
                                 stage_projections=True,
                                 rolled_chunk_rows=KDA_ROLLED_CHUNK_ROWS if index_keys else (),
                                 state_stream=state_stream,
+                                chunk_by_head=dp2_shape in KDA_HEAD_RECURRENCE_SHAPES,
                             )
                         # All KDA consumers have finished. The final three
                         # writes are the only outstanding DMAs: every read
