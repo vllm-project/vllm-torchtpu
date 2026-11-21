@@ -68,7 +68,8 @@ def resolved(batch: int, sequence_rows: int) -> bool:
 
 
 # Attention DP2's shapes (requests, rows per sequence) whose lists are compacted by pages: pages a loop trip.
-PAGE_LISTS = {(32, 1): 16, (48, 1): 16, (64, 1): 16, (96, 1): 32, (128, 1): 16, (24, 4): 16, (32, 4): 16}
+PAGE_LISTS = {(16, 1): 16, (32, 1): 16, (48, 1): 16, (64, 1): 16, (96, 1): 32, (128, 1): 16, (8, 4): 32, (16, 4): 16, (24, 4): 16,
+              (32, 4): 16}
 
 
 def page_lists(batch: int, sequence_rows: int) -> int:

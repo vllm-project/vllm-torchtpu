@@ -62,15 +62,17 @@ class _PaddedBf16Rows(pool_alias.Reinterpret):
 # Named phase scopes for XProf custom-call tracing (KernelConfig.phase_scopes=True).
 PHASE_SCOPES = _config().phase_scopes
 LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beats the direct one (14.2 -> 9.7 us at 64, 25.0 -> 14.4 at 128)
-# Attention DP2 shapes (requests, rows per sequence; plain B48 takes B64's) of the routed expert stream's paired passes and early setup,
-# and those whose latent gather is staged without the router's overlap, by the route selection after which its host stage runs.
+# Attention DP2 shapes (requests, rows per sequence; plain B48 takes B64's) of the routed expert stream's paired passes and early setup
+# (the B8x4 verify: early setup only, its paired passes are slower), and those whose latent gather is staged without the router's
+# overlap, by the route selection after which its host stage runs.
 STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4))
-LATENT_STAGED_SELECTIONS = {(96, 1): 6}
+STREAM_EARLY_SETUP_SHAPES = (*STREAM_EXPERT_LOOP_SHAPES, (8, 4))
+LATENT_STAGED_SELECTIONS = {(96, 1): 6, (32, 4): 4}
 # Attention DP2 plain batches whose residual rows have one owner a rank (half its pair's rows) instead of both ranks of a pair:
 # the output projection reduce-scatters to the owning rank, and each rank mixes, adds and holds only its own rows.
 SINGLE_OWNER_RESIDUAL_BATCHES = (32, 48, 64, 96)
 # Attention DP2 shapes whose KDA chunks run by row and head (kda's chunk_by_head).
-KDA_HEAD_RECURRENCE_SHAPES = ((32, 1), (64, 1), (96, 1))
+KDA_HEAD_RECURRENCE_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1))
 
 
 # Routed experts over the repacked weight layout (KernelConfig.routed_expert_stream; off for the aggregate engine): expert_gu (E, 2, 480, 768) and expert_down (E, 2, 56, 3584)
@@ -11656,7 +11658,7 @@ def stack(
                     group_transport=group_transport,
                     single_owner_transport=single_owner,
                     staged_latent_selection=None if dp2_shape is None else LATENT_STAGED_SELECTIONS.get(dp2_shape),
-                    expert_early_setup=dp2_shape in STREAM_EXPERT_LOOP_SHAPES,
+                    expert_early_setup=dp2_shape in STREAM_EARLY_SETUP_SHAPES,
                     weights=MixtureOfExpertsWeights(
                         layer_weights["router"].at[layer_index - 1],
                         layer_router_vmem,
