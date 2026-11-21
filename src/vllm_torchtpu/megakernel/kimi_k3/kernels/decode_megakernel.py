@@ -66,6 +66,9 @@ LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beat
 # and those whose latent gather is staged without the router's overlap, by the route selection after which its host stage runs.
 STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4))
 LATENT_STAGED_SELECTIONS = {(96, 1): 6}
+# Attention DP2 plain batches whose residual rows have one owner a rank (half its pair's rows) instead of both ranks of a pair:
+# the output projection reduce-scatters to the owning rank, and each rank mixes, adds and holds only its own rows.
+SINGLE_OWNER_RESIDUAL_BATCHES = (32, 48, 64, 96)
 
 
 # Routed experts over the repacked weight layout (KernelConfig.routed_expert_stream; off for the aggregate engine): expert_gu (E, 2, 480, 768) and expert_down (E, 2, 56, 3584)
@@ -2295,12 +2298,15 @@ def _staging_slot_rows(payload_rows: int) -> int:
     return -(-payload_rows // 16) * 16
 
 
-def projection_staging_scratch(batch_size: int, attention_dp: int = 1) -> tuple[Any, ...]:
+def projection_staging_scratch(batch_size: int, attention_dp: int = 1, single_owner: bool = False) -> tuple[Any, ...]:
     """Above B32: send/receive staging of the attention projection's four
-    per-pair payloads ([2, 4 * slot, 128] BF16)."""
+    per-pair payloads ([2, 4 * slot, 128] BF16), or with single row owners its
+    eight per-rank payloads."""
     if batch_size <= 32:
         return ()
     payload_rows = (batch_size // attention_dp // 4) * 3584 // 128
+    if single_owner:
+        return (tpu.VMEM((2, 8 * _staging_slot_rows(payload_rows // 2), 128), jnp.bfloat16),)
     return (tpu.VMEM((2, 4 * _staging_slot_rows(payload_rows), 128), jnp.bfloat16),)
 
 
@@ -2696,6 +2702,7 @@ def moe(
     group_transport: bool = False,
     staged_latent_selection: int | None = None,
     expert_early_setup: bool = False,
+    single_owner_transport: bool = False,
 ) -> None:
     """Execute one mixture-of-experts layer inside a Pallas program.
 
@@ -2717,7 +2724,9 @@ def moe(
     tokens are row block l, rank pair l // 2's rows of DP group l % 2, and a host
     uses only its own group's rows; the flat routed reduction delivers each block
     only to its group's two hosts. ``group_transport``: the output transport
-    sends each owner only its group's rows.
+    sends each owner only its group's rows; with ``single_owner_transport``
+    each rank only its own half of its pair's rows (repeated over the output's
+    row halves, so a rank's rows sit at their pair positions).
 
     ``staged_latent_selection`` (not None): the staged latent gather
     (config.latent_gather_staged) also when the router does not overlap the
@@ -4304,36 +4313,46 @@ def moe(
         lane = rank % 8
         pair = lane // (8 // owners)
         if group_transport:
-            # This host's group's rows: the first half of each slot.
+            # This host's group's rows: the first half of each slot (single owners: send slot 2 q + t, target lane
+            # 2 q + t's rows, in quarter t of slot q).
+            split = 2 if single_owner_transport else 1
+            assert split == 1 or owners == 4
+            owner_tokens = tokens_per_pair // split
+            owner_payload = owner_tokens * 1024 // 128
+            owner_stride = _staging_slot_rows(owner_payload)
+
             def send_slot(index):
-                return output_vmem.at[index, pl.ds(0, payload_rows)]
+                if split == 1:
+                    return output_vmem.at[index, pl.ds(0, payload_rows)]
+                return output_vmem.at[index // 2, pl.ds((index % 2) * owner_stride, owner_payload)]
 
             def receive_slot(index):
-                return output_vmem.at[owners + index, pl.ds(0, payload_rows)]
+                return output_vmem.at[owners + index, pl.ds(0, owner_payload)]
 
             group = rank // 16
-            for target_pair in range(owners):
+            for target in range(owners * split):
+                target_pair, target_half = divmod(target, split)
                 # The target pair's rows of this host's group: block 2 * pair + group.
                 # Sliced from the FP32 sum, then rounded: a BF16 slice starting
                 # half-way into a packed row tile gave wrong rows.
-                row_start = 2 * target_pair * tokens_per_pair
-                send_slot(target_pair)[...] = jnp.where(
+                row_start = 2 * target_pair * tokens_per_pair + target_half * owner_tokens
+                send_slot(target)[...] = jnp.where(
                     group == 0,
-                    local_sum[row_start : row_start + tokens_per_pair],
-                    local_sum[row_start + tokens_per_pair : row_start + 2 * tokens_per_pair],
-                ).astype(jnp.bfloat16).reshape(payload_rows, 128)
+                    local_sum[row_start : row_start + owner_tokens],
+                    local_sum[row_start + tokens_per_pair : row_start + tokens_per_pair + owner_tokens],
+                ).astype(jnp.bfloat16).reshape(owner_payload, 128)
             for own_pair in range(owners):
                 @pl.when(pair == own_pair)
                 def keep_own_rows(own_pair=own_pair):
                     for own_lane in (2 * own_pair, 2 * own_pair + 1):
                         @pl.when(lane == own_lane)
                         def store(own_lane=own_lane):
-                            receive_slot(own_lane)[...] = send_slot(own_pair)[...]
+                            receive_slot(own_lane)[...] = send_slot(own_lane if split == 2 else own_pair)[...]
             copies = []
             for offset in range(7, 0, -1):
                 target_lane = lane ^ offset
                 copy = tpu.make_async_remote_copy(
-                    send_slot(target_lane // (8 // owners)),
+                    send_slot(target_lane if split == 2 else target_lane // (8 // owners)),
                     receive_slot(lane),
                     output_send_semaphores.at[offset - 1],
                     output_receive_semaphores.at[offset - 1],
@@ -4350,10 +4369,15 @@ def moe(
                     output_receive_semaphores.at[offset - 1],
                 ).wait()
             for source_lane in range(7):
-                block = receive_slot(source_lane)[...].reshape(tokens_per_pair, 1024)
+                block = receive_slot(source_lane)[...].reshape(owner_tokens, 1024)
                 # The group's rows in both halves (whole tiles) for the caller's
                 # group pick: reading the first half directly gave group 1 wrong rows.
-                output_ref[:, pl.ds(source_lane * 1024, 1024)] = jnp.concatenate((block, block), axis=0)
+                if owner_tokens % 2:
+                    # Odd row blocks join in FP32.
+                    rows = jnp.concatenate((block.astype(jnp.float32),) * (2 * split), axis=0).astype(jnp.bfloat16)
+                else:
+                    rows = jnp.concatenate((block,) * (2 * split), axis=0)
+                output_ref[:, pl.ds(source_lane * 1024, 1024)] = rows
         else:
             send = output_vmem.at[pl.ds(0, owners)]
             receive = output_vmem.at[pl.ds(owners, 8)]
@@ -6711,7 +6735,7 @@ def _project_attention_2d(
 def _project_attention_dp(
     attended, weight, out, comm, local, host_reduction, feature_backing,
     sends, recvs, phase, dot, *, weight_stream=None, staging=None, owners=4, one_hop_rows=(),
-    bf16_host_rows=(), pair_lanes=None,
+    bf16_host_rows=(), pair_lanes=None, single_owner=False,
 ):
     """Project DP2/TP16 or DP4/TP8 attention back to DP row ownership.
 
@@ -6724,6 +6748,10 @@ def _project_attention_dp(
     partial of its group's r rows goes to the 15 same-lane ranks of both
     groups in one hop, so ``out`` [2r, 7168] is the whole batch on every rank.
     Output weight chunks are all own-lane shard halves, then peer halves.
+    ``single_owner`` (DP2, staged): each rank owns half of its pair's r rows,
+    lane l rows l * r / 2 .. (l + 1) * r / 2 - 1, and gets them whole: the
+    local reduce-scatter sends every rank its rows of this rank's column half,
+    so no pair exchange follows. Only ``out``'s own rows are written.
     """
     rank = jax.lax.axis_index("tp")
     slot = phase[0] % 2
@@ -6769,6 +6797,122 @@ def _project_attention_dp(
             weight_stream.release(shards + shard, guard)
 
     payload_rows = rows_per_pair * half // 128
+
+    def store_own_rows(reduced, own, own_payload):
+        # ``reduced``: the two column halves of the own rows, each on whole FP32 tiles.
+        half_stride = reduced.shape[0] // 2
+        row = jnp.concatenate(
+            (reduced[:own_payload].astype(jnp.bfloat16).reshape(own, half),
+             reduced[half_stride : half_stride + own_payload].astype(jnp.bfloat16).reshape(own, half)), axis=1,
+        )
+        assert out.shape == (rows_per_pair, hidden)
+        for own_lane in range(2):
+            @pl.when(lane == own_lane)
+            def store_own(own_lane=own_lane):
+                out[pl.ds(own_lane * own, own)] = row
+        phase[0] += 1
+
+    if single_owner and rows in one_hop_rows:
+        # One hop: every rank of the group gets its rows of each rank's column half; slot (source host in the group,
+        # source lane = column half, source pair) on every owner, summed in the two-hop form's order.
+        assert owners == 4 and shards == 2
+        own = rows_per_pair // 2
+        own_payload = own * half // 128
+        slot_rows = _staging_slot_rows(own_payload)
+        local_send = (local.at[0].bitcast(jnp.bfloat16) if staging is None else staging.at[0]).at[
+            pl.ds(0, 8 * slot_rows), :
+        ].reshape(8, slot_rows, 128)
+        for target in range(8):
+            target_pair, target_lane = divmod(target, 2)
+            wire = comm[
+                pl.ds(target_pair * rows_per_pair + target_lane * own, own), :half
+            ].astype(jnp.bfloat16).reshape(own_payload, 128)
+            if slot_rows != own_payload:
+                wire = jnp.concatenate([wire, jnp.zeros((slot_rows - own_payload, 128), jnp.bfloat16)])
+            local_send[target] = wire
+        assert 8 * slot_rows <= 2 * host_reduction.shape[1]
+        host_slots = host_reduction.bitcast(jnp.bfloat16)
+
+        def partials(source_host, column_half):
+            return host_slots.at[source_host].at[pl.ds(4 * column_half * slot_rows, 4 * slot_rows), :].reshape(
+                4, slot_rows, 128)
+
+        partials(host % 2, lane).at[pair][...] = local_send[2 * pair + lane]
+        copies = []
+        for offset in range(15, 0, -1):
+            across, pair_offset, lane_offset = offset >> 3, (offset >> 1) & 3, offset & 1
+            copy = tpu.make_async_remote_copy(
+                local_send.at[2 * (pair ^ pair_offset) + (lane ^ lane_offset)], partials(host % 2, lane).at[pair],
+                sends.at[0], recvs.at[0],
+                device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH,
+            )
+            copy.start()
+            copies.append(copy)
+        for copy in copies:
+            copy.wait()
+        reduced = jnp.concatenate([
+            (jnp.sum(partials(0, column_half)[...].astype(jnp.float32), axis=0)
+             + jnp.sum(partials(1, column_half)[...].astype(jnp.float32), axis=0))[:own_payload]
+            for column_half in range(2)
+        ], axis=0)
+        store_own_rows(reduced, own, own_payload)
+        return
+    if single_owner:
+        assert owners == 4 and shards == 2 and staging is not None
+        own = rows_per_pair // 2
+        own_payload = own * half // 128
+        slot_rows = _staging_slot_rows(own_payload)
+        # Send slot 2 q + t: target rank (pair q, lane t)'s rows of this rank's column half. Receive slot 4 l + p:
+        # source (pair p, lane l), i.e. column half l from pair p.
+        send = staging.at[0].at[pl.ds(0, 8 * slot_rows), :].reshape(8, slot_rows, 128)
+        receive = staging.at[1].at[pl.ds(0, 8 * slot_rows), :].reshape(8, slot_rows, 128)
+        for target in range(8):
+            target_pair, target_lane = divmod(target, 2)
+            wire = comm[
+                pl.ds(target_pair * rows_per_pair + target_lane * own, own), :half
+            ].astype(jnp.bfloat16).reshape(own_payload, 128)
+            if slot_rows != own_payload:
+                wire = jnp.concatenate([wire, jnp.zeros((slot_rows - own_payload, 128), jnp.bfloat16)])
+            send[target] = wire
+        receive[4 * lane + pair] = send[2 * pair + lane]
+        copies = []
+        for offset in range(7, 0, -1):
+            pair_offset, lane_offset = offset >> 1, offset & 1
+            # Both ranks of another chip share that chip's local reduce-scatter semaphore; the chip's other rank
+            # takes the pair exchange's.
+            semaphore = pair_offset - 1 if pair_offset else 6
+            copy = tpu.make_async_remote_copy(
+                send.at[2 * (pair ^ pair_offset) + (lane ^ lane_offset)], receive.at[4 * lane + pair],
+                sends.at[semaphore], recvs.at[semaphore],
+                device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH,
+            )
+            copy.start()
+            copies.append(copy)
+        for copy in copies:
+            copy.wait()
+        # Column halves on whole FP32 tiles of the host message.
+        half_stride = -(-own_payload // 8) * 8
+        local_sum = jnp.concatenate(
+            [jnp.sum(receive[4 * column_half : 4 * column_half + 4].astype(jnp.float32), axis=0)[:half_stride]
+             for column_half in range(2)],
+            axis=0,
+        )
+        bf16_host = rows in bf16_host_rows
+        host_receive = (host_reduction.bitcast(jnp.bfloat16) if bf16_host else host_reduction).at[
+            :2, pl.ds(0, 2 * half_stride), :
+        ]
+        host_receive[host % 2] = local_sum.astype(host_receive.dtype)
+        host_view = host_receive.at[host % 2]
+        copy = tpu.make_async_remote_copy(
+            host_view, host_view, sends.at[3], recvs.at[3],
+            device_id=(rank ^ 8,), device_id_type=pl.DeviceIdType.MESH,
+        )
+        copy.start()
+        copy.wait()
+        host_sums = host_receive[...]
+        reduced = jnp.sum(host_sums.astype(jnp.float32) if bf16_host else host_sums, axis=0)
+        store_own_rows(reduced, own, own_payload)
+        return
     if owners == 1:
         # Every rank needs both groups' sums: this pair's partial goes to the
         # 15 same-lane ranks in one hop; each rank adds the pairs host by
@@ -6908,7 +7052,8 @@ def _project_attention_dp(
     phase[0] += 1
 
 
-def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_semaphores=None, hbm_wires=None):
+def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_semaphores=None, hbm_wires=None,
+                        single_owner=False):
     """Gather the DP groups' rows and the local pairs' rows, overlapped.
 
     Each rank holds [batch / (4 * DP), hidden] for its (DP group, local pair)
@@ -6919,6 +7064,8 @@ def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_s
     of ``local``: the wire from relative position (group ^ o, pair ^ k) lands
     in slot (o, k) on every rank. With ``pair_semaphores`` the pair's two
     ranks (one chip) each carry half of every wire and then swap halves.
+    ``single_owner`` (with ``pair_semaphores``): each rank's ``row`` holds only
+    its own half of the pair's rows, so the own wire's halves are swapped too.
     """
     rank = jax.lax.axis_index("tp")
     group_size = 32 // shards
@@ -7010,17 +7157,32 @@ def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_s
         return
     # A one-row wire (B8 DP2: 56 BF16 rows) starts its slot on a whole tile.
     stride = -(-payload // 16) * 16
-    slot_count = 2 * local.shape[0] * local.shape[1] // stride
-    base = slot_count // 2
-    assert base >= 4 * shards
-    wires = pool_alias.view(local, (slot_count, stride, 128), jnp.bfloat16)
+    # Single owners of a payload that is an odd number of tiles: each lane's half on whole tiles of its own.
+    padded = single_owner and payload % 32 != 0
+    if padded:
+        # Slots from the start of lanes 4..7 (BF16 rows of the flat view).
+        stride = 2 * _staging_slot_rows(payload // 2)
+        flat_wires = pool_alias.view(local, (2 * local.shape[0] * local.shape[1], 128), jnp.bfloat16)
+        upper = local.shape[0] * local.shape[1]
+        assert upper % 16 == 0 and upper + 4 * shards * stride <= 2 * upper
+        base = 0
+
+        def padded_slot(index):
+            return flat_wires.at[pl.ds(upper + index * stride, stride)]
+    else:
+        slot_count = 2 * local.shape[0] * local.shape[1] // stride
+        base = slot_count // 2
+        assert base >= 4 * shards
+        wires = pool_alias.view(local, (slot_count, stride, 128), jnp.bfloat16)
+    # Halves are whole 16-row tiles; for a payload that is an odd number
+    # of tiles, they share one.
+    half = stride // 2 if padded else -(-payload // 32) * 16
     if pair_semaphores is not None:
-        # Halves are whole 16-row tiles; for a payload that is an odd number
-        # of tiles, they share one.
-        half = -(-payload // 32) * 16
-        start = pl.multiple_of((rank % 2) * (payload - half), 16)
+        start = pl.multiple_of((rank % 2) * (half if padded else payload - half), 16)
 
     def wire(o, k, *, whole=False):
+        if padded:
+            return padded_slot(4 * o + k).at[pl.ds(start, half)]
         if pair_semaphores is None or whole:
             return wires.at[base + 4 * o + k, pl.ds(0, payload)]
         return wires.at[base + 4 * o + k, pl.ds(start, half)]
@@ -7035,7 +7197,21 @@ def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_s
         copy.start()
         return copy
 
-    wire(0, 0, whole=True)[...] = row.reshape(payload, 128)
+    own_swap = None
+    if single_owner:
+        assert pair_semaphores is not None and hbm_wires is None and (padded or 2 * half == payload)
+        if padded:
+            wire(0, 0).at[pl.ds(0, payload // 2)][...] = _own_half_wire(row, rank % 2)
+        else:
+            flat = row.reshape(payload, 128)
+            wire(0, 0)[...] = jnp.where(rank % 2 == 0, flat[:half], flat[half:])
+        own_swap = tpu.make_async_remote_copy(
+            wire(0, 0), wire(0, 0), *pair_semaphores,
+            device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+        )
+        own_swap.start()
+    else:
+        wire(0, 0, whole=True)[...] = row.reshape(payload, 128)
     if rows <= 2 and shards == 2:
         # Short wires (DP2 B8/B16) go to every peer directly: one hop.
         direct = [send(wire(0, 0), o, k, 7 if o == 0 else 8)
@@ -7067,16 +7243,21 @@ def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_s
                 device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
             ))
             swaps[-1].start()
+        if own_swap is not None:
+            swaps.append(own_swap)
         for copy in swaps:
             copy.wait()
+    def slot_rows(slot):
+        if padded:
+            return _padded_halves(padded_slot(slot), payload // 2, half, rows, hidden)
+        return wires[slot, pl.ds(0, payload)].reshape(rows, hidden)
+
     for d in range(shards):
         for p in range(4):
             slot = base + 4 * (group ^ d) + (pair ^ p)
             first = (p * shards + d) * rows
-            out[first : first + rows, :] = wires[slot, pl.ds(0, payload)].reshape(rows, hidden)
-        owned_out[d * rows : (d + 1) * rows, :] = (
-            wires[base + 4 * (group ^ d), pl.ds(0, payload)].reshape(rows, hidden)
-        )
+            out[first : first + rows, :] = slot_rows(slot)
+        owned_out[d * rows : (d + 1) * rows, :] = slot_rows(base + 4 * (group ^ d))
 
 
 def _dp_moe_row_pieces(rows, hidden, local, sends, recvs, pieces):
@@ -7432,8 +7613,27 @@ def _gather_sp8_dp_moe_rows(row, owned_out, out, local, sends, recvs):
             jnp.concatenate((peer, own), axis=0))
 
 
+def _own_half_wire(rows, lane):
+    """Lane ``lane``'s half of a pair's [r, hidden] BF16 rows as a flat [r * hidden / 256, 128] wire, split in FP32 (an odd
+    half is not a whole BF16 row pair)."""
+    count = rows.shape[0] // 2
+    value = rows.astype(jnp.float32)
+    half = jnp.where(lane == 0, value[:count], value[count:]).astype(jnp.bfloat16)
+    return half.reshape(count * rows.shape[1] // 128, 128)
+
+
+def _padded_halves(slot, half_rows, stride, rows, hidden):
+    """A pair wire held as two lane halves of ``half_rows`` flat rows at ``stride`` apart in ``slot``: the [rows, hidden]
+    BF16 rows (joined in FP32)."""
+    return jnp.concatenate(
+        [slot[pl.ds(lane * stride, half_rows), :].reshape(rows // 2, hidden).astype(jnp.float32) for lane in range(2)],
+        axis=0,
+    ).astype(jnp.bfloat16)
+
+
 def _gather_local_pair_rows(source, destination, sends, recvs, scratch=None, owners=4,
-                            *, packed=False, pair_relay=False, packed_relay=False, hbm_wires=None):
+                            *, packed=False, pair_relay=False, packed_relay=False, hbm_wires=None,
+                            single_owner=False):
     """All-gather the token shards of the ``owners`` local row owners.
 
     Owner o (4: the local rank pairs; 8: the local ranks) holds rows
@@ -7444,7 +7644,10 @@ def _gather_local_pair_rows(source, destination, sends, recvs, scratch=None, own
     ``pair_relay`` (owners 4): each rank of a chip receives one column half of every
     other owner's rows and passes it to the chip's other rank, so each chip
     receives every row once. ``packed_relay`` (``packed``, owners 4) does the same
-    with halves of the flat wire.
+    with halves of the flat wire. ``single_owner`` (``packed``, owners 4): each
+    rank's ``source`` holds only its own half of the pair's rows; with
+    ``packed_relay`` it also sends it to the chip's other rank, else to all
+    seven other local ranks.
     """
     rank = jax.lax.axis_index("tp")
     stride = 8 // owners
@@ -7540,8 +7743,35 @@ def _gather_local_pair_rows(source, destination, sends, recvs, scratch=None, own
         source_wire = scratch.at[owner].bitcast(jnp.bfloat16).at[
             pl.ds(0, payload_rows), :
         ]
-        source_wire[...] = source[...].reshape(payload_rows, 128)
-        if packed_relay:
+        if not single_owner:
+            source_wire[...] = source[...].reshape(payload_rows, 128)
+        padded_stride = None
+        if single_owner and not packed_relay:
+            # The own half to every other local rank, in place in the owner's wire (halves on whole 16-row tiles).
+            assert owners == 4 and payload_rows % 2 == 0
+            half_rows = payload_rows // 2
+            stride_rows = _staging_slot_rows(half_rows)
+            own_half = scratch.at[owner].bitcast(jnp.bfloat16).at[
+                pl.ds(pl.multiple_of((rank % 2) * stride_rows, 16), half_rows), :]
+            if stride_rows == half_rows:
+                flat = source[...].reshape(payload_rows, 128)
+                own_half[...] = jnp.where(rank % 2 == 0, flat[:half_rows], flat[half_rows:])
+            else:
+                padded_stride = stride_rows
+                own_half[...] = _own_half_wire(source[...], rank % 2)
+            copies = []
+            for offset in range(7, 0, -1):
+                # Both ranks of another chip share its pair's semaphore.
+                semaphore = (offset >> 1) - 1 if offset >> 1 else 13
+                copy = tpu.make_async_remote_copy(
+                    own_half, own_half, sends.at[semaphore], recvs.at[semaphore],
+                    device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH,
+                )
+                copy.start()
+                copies.append(copy)
+            for copy in copies:
+                copy.wait()
+        elif packed_relay:
             assert owners == 4 and payload_rows % 32 == 0
             half_rows = payload_rows // 2
             first = pl.multiple_of((rank % 2) * half_rows, 16)
@@ -7549,6 +7779,15 @@ def _gather_local_pair_rows(source, destination, sends, recvs, scratch=None, own
             def half_wire(source_owner):
                 return scratch.at[source_owner].bitcast(jnp.bfloat16).at[pl.ds(first, half_rows), :]
 
+            own_forward = None
+            if single_owner:
+                flat = source[...].reshape(payload_rows, 128)
+                half_wire(owner)[...] = jnp.where(rank % 2 == 0, flat[:half_rows], flat[half_rows:])
+                own_forward = tpu.make_async_remote_copy(
+                    half_wire(owner), half_wire(owner), sends.at[13], recvs.at[13],
+                    device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+                )
+                own_forward.start()
             relayed = []
             for offset in range(owners - 1, 0, -1):
                 copy = tpu.make_async_remote_copy(
@@ -7568,6 +7807,8 @@ def _gather_local_pair_rows(source, destination, sends, recvs, scratch=None, own
                 forwards.append(forward)
             for copy, _ in relayed:
                 copy.wait_send()
+            if own_forward is not None:
+                forwards.append(own_forward)
             for forward in forwards:
                 forward.wait()
         else:
@@ -7585,6 +7826,12 @@ def _gather_local_pair_rows(source, destination, sends, recvs, scratch=None, own
                 copies.append(copy)
             for copy in copies:
                 copy.wait()
+        if padded_stride is not None:
+            destination[...] = jnp.concatenate(tuple(
+                _padded_halves(scratch.at[source_owner].bitcast(jnp.bfloat16), payload_rows // 2, padded_stride,
+                               rows_per_owner, source.shape[1]).astype(jnp.float32)
+                for source_owner in range(owners)), axis=0).astype(jnp.bfloat16)
+            return
         wires = tuple(
             scratch.at[source_owner].bitcast(jnp.bfloat16)[:payload_rows]
             for source_owner in range(owners)
@@ -8655,6 +8902,14 @@ def stack(
     # projection (see mla). m_qb's index-query head (columns 768:896) stays out
     # of the pool too, and m_knorm widens by the key LayerNorm and weights_proj row.
     index_keys = local_weights["m_ka"].shape[-1] == 640 + 128
+    # Plain DP2 rows owned by one rank of the pair (SINGLE_OWNER_RESIDUAL_BATCHES): rank lane l of a pair owns the pair's
+    # rows l * own_rows .. l * own_rows + own_rows - 1, at their pair positions in the pair-row buffers.
+    single_owner = (attention_dp_ownership and attention_dp == 2 and sequence_rows == 1 and bool(index_keys)
+                    and batch_size in SINGLE_OWNER_RESIDUAL_BATCHES and not embedding_send and aux_capture == "layer")
+    own_rows = dp_held_rows // 2 if single_owner else dp_held_rows
+    if single_owner:
+        # Only the own rows' snapshots are held (``block_rows`` takes a pair row modulo the held rows).
+        block_rows_held = own_rows
     # Kimi-K3.1's gathered fold (KernelConfig.dsa_gather): FP8 attention DP of 8 group rows and up, plain
     # or (dsa_gather_verify) four-row verify sequences, and plain calls of four group rows; DCP32's B4x4-B16x4 verifies.
     dcp32_gather = mla_dcp.verify_shape(batch_size, sequence_rows) in ((4, 4), (8, 4), (16, 4))
@@ -9201,6 +9456,15 @@ def stack(
                     def owned_region(owner=owner, data_group=data_group):
                         run(owner * tokens_per_pair + data_group * group_rows_per_pair)
 
+        def for_own_rows(run):
+            """``run(first)`` with the first of this rank's own rows among its pair's held rows (static per lane)."""
+            if not single_owner:
+                run(0)
+                return
+            lane = jax.lax.axis_index("tp") % 2
+            for own_lane in range(2):
+                pl.when(lane == own_lane)(functools.partial(run, own_lane * own_rows))
+
         # The prefix and embedding inputs and the hidden output stay in HBM:
         # one DMA each at entry/exit instead of whole-batch VMEM windows live
         # for the entire kernel.
@@ -9296,10 +9560,13 @@ def stack(
         def insert_embedding_rows(embedding_ref):
             if attention_dp_ownership:
                 def initialize_owned_blocks(first):
-                    for local in range(dp_held_rows):
-                        blocks_vmem[local // 2, pl.ds((local % 2) * 8, 1)] = embedding_ref[
-                            pl.ds(first + local, 1)
-                        ].astype(jnp.bfloat16)
+                    def initialize_own(own_first):
+                        for local in range(own_rows):
+                            blocks_vmem[local // 2, pl.ds((local % 2) * 8, 1)] = embedding_ref[
+                                pl.ds(first + own_first + local, 1)
+                            ].astype(jnp.bfloat16)
+
+                    for_own_rows(initialize_own)
 
                 for_dp_owned_rows(initialize_owned_blocks)
             elif blocks_owned:
@@ -9459,7 +9726,18 @@ def stack(
         def mix_dp_rows(folded, active_blocks, *, layer_index,
                         attention_output=False, start_block=False, after_row=None):
             rows = slice(0, dp_held_rows)
-            if attention_output:
+            if attention_output and single_owner:
+                def add_own_output(first):
+                    assert dp_owned_vmem is not None
+                    own = pl.ds(first, own_rows)
+                    prefix_vmem[own] = jnp.where(
+                        layer_index % 12 == 0,
+                        dp_owned_vmem[own],
+                        prefix_vmem[own] + dp_owned_vmem[own],
+                    ).astype(jnp.bfloat16)
+
+                for_own_rows(add_own_output)
+            elif attention_output:
                 prefix_vmem[rows] = jnp.where(
                     layer_index % 12 == 0,
                     dp_owned_vmem[...],
@@ -9495,6 +9773,18 @@ def stack(
                                     # Index the full transformed view directly,
                                     # avoiding an unsupported nested half-row view.
                                     sp8_rows_vmem[pl.ds(row, 1)] = mix_row(row)
+                elif single_owner:
+                    def mix_own(first):
+                        assert dp_owned_vmem is not None
+                        if mix_relaxed_rows:
+                            store_relaxed_mixed_rows(folded, active_blocks, dp_owned_vmem, first, own_rows)
+                            return
+                        for local_row in range(own_rows):
+                            @pl.when(communication_workspace.reduction_phase[0] >= 0)
+                            def store_row(local_row=local_row):
+                                dp_owned_vmem[pl.ds(first + local_row, 1)] = mix_row(first + local_row)
+
+                    for_own_rows(mix_own)
                 else:
                     destination = normalized_vmem if start_block and kda_shard_swap else dp_owned_vmem
                     # Rows sent as they are ready (B32x4) keep one region per row,
@@ -9508,12 +9798,15 @@ def stack(
                 if start_block:
                     @pl.when(layer_index % 12 == 0)
                     def snapshot():
-                        for row in range(dp_held_rows):
-                            half = blocks_vmem.at[row // 2, pl.ds((row % 2) * 8, 8)]
-                            mask = jax.lax.broadcasted_iota(jnp.int32, half.shape, 0)
-                            half[...] = jnp.where(
-                                mask == layer_index // 12, prefix_vmem[row : row + 1], half[...],
-                            )
+                        def snapshot_own(first):
+                            for row in range(own_rows):
+                                half = blocks_vmem.at[row // 2, pl.ds((row % 2) * 8, 8)]
+                                mask = jax.lax.broadcasted_iota(jnp.int32, half.shape, 0)
+                                half[...] = jnp.where(
+                                    mask == layer_index // 12, prefix_vmem[first + row : first + row + 1], half[...],
+                                )
+
+                        for_own_rows(snapshot_own)
 
             if blocks_hbm is not None:
                 with_blocks(_mix_and_snapshot, store=(layer_index % 12 == 0) if start_block else None,
@@ -9697,6 +9990,7 @@ def stack(
                 attention_dp,
                 pair_semaphores=communication_workspace.pair_semaphores,
                 hbm_wires=communication_workspace.moe_gather_hbm,
+                single_owner=single_owner,
             )
 
         def mla_norm_row(name, index):
@@ -9791,6 +10085,7 @@ def stack(
                     one_hop_rows=ATTENTION_OUTPUT_ONE_HOP_ROWS if index_keys else (),
                     bf16_host_rows=ATTENTION_OUTPUT_BF16_HOST_ROWS if index_keys else (),
                     pair_lanes=pair if pair_scoped else communication_workspace.pair_lanes_vmem,
+                    single_owner=single_owner,
                 ),
                 tpu.VMEM((group_rows, 8192), jnp.float32),
                 *((tpu.VMEM((2, _pair_lane_rows(batch_size), 128), jnp.float32),) if pair_scoped else ()),
@@ -10306,7 +10601,7 @@ def stack(
                             communication_workspace.receive_semaphores,
                             communication_workspace.shared_local_reduction_vmem,
                             packed=True, packed_relay=plain_dp2 and batch_size in (64, 96),
-                            hbm_wires=communication_workspace.attn_gather_hbm)
+                            hbm_wires=communication_workspace.attn_gather_hbm, single_owner=single_owner)
             elif rows_as_ready_dcp32:
                 finish_q2_owned(normalized_vmem, "q2_gather_wait")
             elif sequence_parallel_pre_attention:
@@ -11324,6 +11619,7 @@ def stack(
                     ),
                     group_routed_output=group_routed_output,
                     group_transport=group_transport,
+                    single_owner_transport=single_owner,
                     staged_latent_selection=None if dp2_shape is None else LATENT_STAGED_SELECTIONS.get(dp2_shape),
                     expert_early_setup=dp2_shape in STREAM_EXPERT_LOOP_SHAPES,
                     weights=MixtureOfExpertsWeights(
@@ -11556,15 +11852,29 @@ def stack(
                 # The MoE delivered the pair's rows of every DP group (with
                 # one owner, every row).
                 group = jax.lax.axis_index("tp") // (32 // attention_dp)
-                mixture = owned_rows_vmem[:dp_held_rows]
-                for data_group in range(1, attention_dp if sp_owners > 1 else 1):
-                    first = data_group * group_rows_per_pair
-                    mixture = jnp.where(
-                        group == data_group, owned_rows_vmem[first : first + group_rows_per_pair], mixture
-                    )
-                finished = (prefix_vmem[:dp_held_rows] + mixture).astype(jnp.bfloat16)
-                prefix_vmem[:dp_held_rows] = finished
-                dp_owned_vmem[...] = finished
+                if single_owner:
+                    def finish_own(first):
+                        assert dp_owned_vmem is not None
+                        own = pl.ds(first, own_rows)
+                        mixture = jnp.where(
+                            group == 1, owned_rows_vmem[pl.ds(group_rows_per_pair + first, own_rows)],
+                            owned_rows_vmem[own],
+                        )
+                        finished = (prefix_vmem[own] + mixture).astype(jnp.bfloat16)
+                        prefix_vmem[own] = finished
+                        dp_owned_vmem[own] = finished
+
+                    for_own_rows(finish_own)
+                else:
+                    mixture = owned_rows_vmem[:dp_held_rows]
+                    for data_group in range(1, attention_dp if sp_owners > 1 else 1):
+                        first = data_group * group_rows_per_pair
+                        mixture = jnp.where(
+                            group == data_group, owned_rows_vmem[first : first + group_rows_per_pair], mixture
+                        )
+                    finished = (prefix_vmem[:dp_held_rows] + mixture).astype(jnp.bfloat16)
+                    prefix_vmem[:dp_held_rows] = finished
+                    dp_owned_vmem[...] = finished
             elif attention_token_scatter:
                 rank = jax.lax.axis_index("tp")
                 pair = (rank % 8) // (8 // sp_owners)
@@ -11739,7 +12049,16 @@ def stack(
                         jax.nn.softmax(scores)[:, None] * values,
                         axis=0, keepdims=True,
                     ).astype(jnp.bfloat16)
-                if blocks_hbm is not None:
+                if single_owner:
+                    def finish_own_rows(first):
+                        assert dp_owned_vmem is not None
+                        for local_row in range(own_rows):
+                            @pl.when(communication_workspace.reduction_phase[0] >= 0)
+                            def store_row(local_row=local_row):
+                                dp_owned_vmem[pl.ds(first + local_row, 1)] = mix_row(first + local_row)
+
+                    for_own_rows(finish_own_rows)
+                elif blocks_hbm is not None:
                     with_blocks(lambda: store_mixed_rows(mix_row, dp_owned_vmem), stream=_config().blocks_stream)
                 else:
                     store_mixed_rows(mix_row, dp_owned_vmem)
@@ -12013,7 +12332,7 @@ def stack(
         *dsa_persistent,
         *communication_scratch(batch_size, attention_dp)[:-1],
         tpu.VMEM((batch_size, 4096), jnp.bfloat16),
-        *projection_staging_scratch(batch_size, attention_dp),
+        *projection_staging_scratch(batch_size, attention_dp, single_owner),
         *(() if routed_send_on_staging else routed_send_scratch(batch_size)),
         *((tpu.SemaphoreType.REGULAR,) if moe_routed_reduce_scatter else ()),
         *((tpu.SemaphoreType.DMA((1,)), tpu.SemaphoreType.DMA((1,))) if pair_split_gather else ()),
