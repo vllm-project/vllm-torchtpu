@@ -64,8 +64,7 @@ PHASE_SCOPES = _config().phase_scopes
 LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beats the direct one (14.2 -> 9.7 us at 64, 25.0 -> 14.4 at 128)
 # Attention DP2 shapes (requests, rows per sequence; plain B48 takes B64's) of the routed expert stream's paired passes and early setup,
 # and those whose latent gather is staged without the router's overlap, by the route selection after which its host stage runs.
-STREAM_SIXTEEN_ROW_SHAPES = ((32, 1), (64, 1), (96, 1), (24, 4), (32, 4))
-STREAM_EARLY_SETUP_SHAPES = ((32, 1), (64, 1), (96, 1))
+STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4))
 LATENT_STAGED_SELECTIONS = {(96, 1): 6}
 
 
@@ -11326,7 +11325,7 @@ def stack(
                     group_routed_output=group_routed_output,
                     group_transport=group_transport,
                     staged_latent_selection=None if dp2_shape is None else LATENT_STAGED_SELECTIONS.get(dp2_shape),
-                    expert_early_setup=dp2_shape in STREAM_EARLY_SETUP_SHAPES,
+                    expert_early_setup=dp2_shape in STREAM_EXPERT_LOOP_SHAPES,
                     weights=MixtureOfExpertsWeights(
                         layer_weights["router"].at[layer_index - 1],
                         layer_router_vmem,
@@ -11378,7 +11377,7 @@ def stack(
                     or verify4_dp2 and batch_size >= 16 or verify8_dp2 or small_plain_dp2 and batch_size == 16,
                     paired_staging=plain_dp2,
                     sixteen_row_passes=attention_dp == 2 and (compile_size, sequence_rows) in (
-                        STREAM_SIXTEEN_ROW_SHAPES if ROUTED_EXPERT_STREAM else _config().expert_sixteen_row_pass_shapes),
+                        STREAM_EXPERT_LOOP_SHAPES if ROUTED_EXPERT_STREAM else _config().expert_sixteen_row_pass_shapes),
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
                     prepare_started=prepare_started,
