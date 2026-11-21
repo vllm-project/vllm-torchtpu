@@ -349,6 +349,7 @@ def capabilities(config: MegakernelEngineConfig) -> Capabilities:
         max_step_seqs=stage_slots(config)
         if config.pipeline_parallel_size > 1
         else None,
+        attention_topk=None if config.dsa is None else config.dsa.index_topk,
     )
 
 

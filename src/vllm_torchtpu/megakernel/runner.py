@@ -571,6 +571,7 @@ class MegakernelModelRunner(TPUModelRunner):
             ],
             "schedule": None,
             "rows": self._stage().row_layout(),
+            "topk": capabilities.attention_topk,
         }
 
     def _dummy_run(self, *args: Any, **kwargs: Any) -> Any:

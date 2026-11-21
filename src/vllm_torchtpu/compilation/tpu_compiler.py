@@ -233,6 +233,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # the compiled forwards, which take the same inputs either way.
     "TPU_PP_HANDOFF",
     "TPU_PP_RING_DEPTH",
+    # A host-side log of the pipeline chunk scheduler's steps.
+    "TPU_PP_STEP_LOG",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup
     # checks, the raiden offload storage tier, offload retry and drain
     # limits, a weight-load sync cadence, a debug log switch, and the

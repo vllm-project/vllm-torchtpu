@@ -50,7 +50,7 @@ KV_TRANSFER_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_modu
   --pipeline-parallel-size 4 --prefill-context-parallel-size 8 --tensor-parallel-size 1 \
   --block-size 2048 --cp-kv-cache-interleave-size 2048 \
   --load-format megakernel --model-loader-extra-config "$LOADER_CFG" \
-  --max-num-seqs 4 --max-num-batched-tokens 8192 --long-prefill-token-threshold 4096 \
+  --max-num-seqs 16 --max-num-batched-tokens 8192 --long-prefill-token-threshold 4096 \
   --async-scheduling --prefix-match-unit 512 \
   --numa-bind --numa-bind-nodes 0 0 0 0 1 1 1 1 \
   --kv-cache-memory-bytes 32212254720 \
@@ -86,7 +86,9 @@ LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"synthetic_acceptance_l
 SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3],[33,128,0]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
 ```
 
-The c150 server changes the c72 server's prefill command to `--max-num-seqs 8`, and the c200 server to `--max-num-seqs 16` and `--kv-cache-memory-bytes 30064771072` (28 GiB). A request holds its prefill slot for its chunks plus the three stage steps its last chunk takes to leave the pipeline, so with 4 slots the prefill admits 1.5 to 2.1 requests a second, and from 150 sessions on requests queue in front of it. On #54, at 30 GiB a stage could not load its window program for 16 requests.
+The c150 server runs the c72 server's commands. The c200 server changes the prefill to `--kv-cache-memory-bytes 30064771072` (28 GiB): on #54, at 30 GiB a stage could not load its window program for 16 requests. The c72 and c150 runs below booted at 30 GiB.
+
+With `--max-num-seqs 16` the prefill fills each pipeline window with up to 8 requests (#73). The chunk scheduler sizes chunks with a per-step cost model; it prices each query's attention at min(context, 2048), the DSA top-k, so chunks behind a long cached prefix are not clipped. A request holds its prefill slot for its chunks plus the three stage steps its last chunk takes to leave the pipeline; with 4 slots the prefill admitted 1.5 to 2.1 requests a second, and from 150 sessions on requests queued in front of it.
 
 ## Reference numbers
 
@@ -95,12 +97,12 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
 | c48 | current | 6,096 | 2.95 | 81.6 | 24.97 | 260,448 | 8,139.0 |
-| c72 | current | 6,655 | 10.31 | 27.0 | 68.08 | 215,507 | 6,734.6 |
-| c150 | current | 8,889 | 53.66 | 19.9 | 130.35 | 256,761 | 8,023.8 |
+| c72 | current | 8,080 | 2.87 | 34.9 | 52.13 | 266,793 | 8,337.3 |
+| c150 | current | 10,877 | 29.90 | 24.3 | 95.66 | 329,142 | 10,285.7 |
 | c200 | current | 7,471 | 159.19 | 19.6 | 214.34 | 233,613 | 7,300.4 |
 
 The c48 run served main at 327204a3 with this change. It had no failed requests, failed host-store loads or degenerate completions. Its P50 TTFT was 1.10 s and its P50 and P90 TPOT were 9.42 and 12.26 ms.
 
-The c72 run served main at 8e660e96d, before the host-store refresh; #46 has since changed the prefill's elementwise precision on every prefill path. It had no failed requests or failed host-store loads. Its P50 TTFT was 2.76 s and its P50 and P90 TPOT were 28.53 and 37.09 ms. Of all prompt tokens the prefill queried, 93.5% were served from the HBM prefix cache, 2.1% were loaded from the host KV store and 4.3% were computed again.
+The c72 and c150 runs served 1072c089 (#103) with this change. Neither had failed requests. P50 TTFT was 1.46 s (c72) and 11.05 s (c150), and P50 and P90 TPOT were 23.66 and 28.62 ms (c72) and 38.85 and 41.23 ms (c150). In the same window, the c72 server with the old `--max-num-seqs 4` and cost model served 7,928 requests at 8,152.9 tok/s per chip, P90 TTFT 5.24 s.
 
-The c150 and c200 runs served #54 (2f75a918) with these servers and the host-store refresh of device-hit chunks; #49, #55 to #57, #59 to #62 and #64 to #69 have since changed the prefill and the decode. Neither had failed requests in the measured hour. P50 TTFT was 23.26 s (c150) and 73.29 s (c200), and P50 and P90 TPOT were 48.97 and 50.38 ms (c150) and 42.03 and 50.92 ms (c200); at c150 requests also wait for a decode slot (the decode ran 124 requests at the median).
+The c200 run served #54 (2f75a918) with `--max-num-seqs 16` and the old cost model; #49, #55 to #57, #59 to #62 and #64 to #69 have since changed the prefill and the decode. It had no failed requests in the measured hour. P50 TTFT was 73.29 s, and P50 and P90 TPOT were 42.03 and 50.92 ms.

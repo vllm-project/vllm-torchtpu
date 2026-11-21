@@ -134,6 +134,8 @@ class Capabilities:
     prefill_chunk_alignment: int | None = None
     # Requests one step may hold, at most (pipeline chunk scheduler); None: no cap.
     max_step_seqs: int | None = None
+    # Context tokens a query attends at most (sparse attention); None: all.
+    attention_topk: int | None = None
 
 
 @dataclasses.dataclass

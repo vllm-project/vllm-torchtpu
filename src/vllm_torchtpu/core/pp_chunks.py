@@ -33,6 +33,10 @@ the slowest stage's ladder and slope form the model. The target is the time
 of a full prefix-free step plus a slack, so a step that fills the bucket with
 first chunks is never shortened.
 
+Under sparse attention (Kimi-K3.1's DSA) a query attends at most ``topk``
+context tokens, so the attention term counts ``min(context, topk)`` tokens
+per query instead of the whole context (`attended`).
+
 Chunks are cut in granules: an eighth of a step, rounded up to whole KV
 blocks when a mamba state cache needs block-aligned chunk ends. Buckets at
 every granule multiple are compiled so a shortened step pads to its own size.
@@ -107,6 +111,17 @@ def schedule_pairs(q_lens, kv_lens, bq: int, bkv: int) -> int:
     return int(np.where(i[None, :] < blocks[:, None], k_end, 0).sum())
 
 
+def attended(chunk: int, prefix: int, topk: int | None = None) -> tuple[float, float]:
+    """``(pairs, squares)`` with ``pairs + squares / 2`` the context tokens
+    a chunk behind a prefix attends to: ``(chunk * prefix, chunk^2)``, or
+    with ``topk`` at most ``topk`` per query (the queries before the cap
+    keep the dense form)."""
+    if topk is None:
+        return float(chunk) * prefix, float(chunk) * chunk
+    dense = min(max(topk - prefix, 0), chunk)
+    return float(dense) * prefix + float(chunk - dense) * topk, float(dense) * dense
+
+
 def profile_points(
     buckets: list[int],
     max_tokens: int,
@@ -150,6 +165,8 @@ class StepCostModel:
     # (page, limit) of the stage windows: each sequence takes whole pages of
     # rows and a step stays within ``limit`` rows, or None.
     rows: tuple[int, int] | None = None
+    # Context tokens a query attends at most (sparse attention), or None.
+    topk: int | None = None
 
     @classmethod
     def fit(
@@ -158,10 +175,12 @@ class StepCostModel:
         slack: float,
         granularity: int,
         schedule: tuple[int, int, int] | None = None,
+        topk: int | None = None,
     ) -> "StepCostModel":
         """``stage_samples`` holds one list of (tokens, prefix, ms) per
         stage. Every stage yields a ladder and a slope; the model keeps the
-        slowest ladder entry per bucket and the largest slope."""
+        slowest ladder entry per bucket and the largest slope. With
+        ``topk`` the causal term is capped like any other context."""
         if slack < 0:
             raise ValueError(f"the chunk slack must not be negative: {slack}")
         if not stage_samples:
@@ -189,7 +208,10 @@ class StepCostModel:
                     stage_slopes.append(max((ms1 - base[t]) / (t * p1), 0.0))
             attn = median(stage_slopes) if stage_slopes else 0.0
             ladders.append(
-                {t: max(ms - attn * t * t / 2, 0.0) for t, ms in base.items()}
+                {
+                    t: max(ms - attn * _context(t, 0, topk), 0.0)
+                    for t, ms in base.items()
+                }
             )
             slopes.append(attn)
         buckets = sorted(ladders[0])
@@ -201,10 +223,20 @@ class StepCostModel:
         linear = {b: max(ladder[b] for ladder in ladders) for b in buckets}
         attn = max(slopes)
         top = buckets[-1]
-        full_step = linear[top] + attn * top * top / 2
+        full_step = linear[top] + attn * _context(top, 0, topk)
         return cls(
-            buckets, linear, attn, full_step * (1.0 + slack), int(granularity), schedule
+            buckets,
+            linear,
+            attn,
+            full_step * (1.0 + slack),
+            int(granularity),
+            schedule,
+            topk=topk,
         )
+
+    def attended(self, chunk: int, prefix: int) -> tuple[float, float]:
+        """`attended` under this model's top-k."""
+        return attended(chunk, prefix, self.topk)
 
     def pairs(self, chunk: int, prefix: int) -> int:
         """(query block, KV block) pairs the attention kernel schedules for
@@ -254,10 +286,7 @@ class StepCostModel:
                 continue
             fit = min(remaining, room)
             if attn > 0:
-                # attn * (x * prefix + x^2 / 2) <= spare
-                fit = min(
-                    fit, int(-prefix + math.sqrt(prefix * prefix + 2 * spare / attn))
-                )
+                fit = min(fit, self._fit(prefix, spare / attn))
             if fit < remaining:
                 fit = min(max(fit, floor), room)
             if fit < remaining:
@@ -271,6 +300,18 @@ class StepCostModel:
                     fit = total - total % self.granularity - step_tokens
             best = max(best, fit)
         return best
+
+    def _fit(self, prefix: int, budget: float) -> int:
+        """Most tokens behind ``prefix`` whose attended context stays within
+        ``budget`` tokens."""
+        # x * prefix + x^2 / 2 <= budget while every query is under the cap.
+        dense = int(-prefix + math.sqrt(prefix * prefix + 2 * budget))
+        if self.topk is None or prefix + dense <= self.topk:
+            return dense
+        # Past the cap each further query attends topk tokens.
+        under = max(self.topk - prefix, 0)
+        pairs, squares = attended(under, prefix)
+        return under + int((budget - pairs - squares / 2) / self.topk)
 
     def describe(self) -> str:
         ladder = ", ".join(f"{b}: {self.linear_ms[b]:.1f}" for b in self.buckets)
@@ -286,4 +327,11 @@ class StepCostModel:
         if self.rows is not None:
             page, limit = self.rows
             text += f", at most {limit} window rows per step in {page}-token pages"
+        if self.topk is not None:
+            text += f", at most {self.topk} context tokens attended per query"
         return text
+
+
+def _context(chunk: int, prefix: int, topk: int | None) -> float:
+    pairs, squares = attended(chunk, prefix, topk)
+    return pairs + squares / 2

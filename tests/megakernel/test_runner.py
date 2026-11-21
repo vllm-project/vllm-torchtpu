@@ -222,7 +222,7 @@ def test_the_chunk_profile_times_the_program(monkeypatch):
     monkeypatch.setattr(
         backend,
         "capabilities",
-        lambda config: SimpleNamespace(page_aligned_chunks=True),
+        lambda config: SimpleNamespace(page_aligned_chunks=True, attention_topk=2048),
     )
     timed = []
 
@@ -247,6 +247,7 @@ def test_the_chunk_profile_times_the_program(monkeypatch):
     assert (8192, 0) in timed
     assert all(ms == (t + p) / 1000 for t, p, ms in report["samples"])
     assert report["rows"] == (512, 8192)
+    assert report["topk"] == 2048
 
 
 def test_the_ring_carries_a_stage_hand_off_packed_into_one_tensor():

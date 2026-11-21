@@ -15,6 +15,7 @@ import pytest
 
 from vllm_torchtpu.core.pp_chunks import (
     StepCostModel,
+    attended,
     chunk_buckets,
     chunk_granularity,
     chunk_pairs,
@@ -258,3 +259,48 @@ def test_fit_keeps_the_schedule_capacity():
 def test_describe_names_target_buckets_and_granularity():
     text = _model().describe()
     assert "16384:" in text and "target" in text and "granularity 4096" in text
+
+
+def test_attended_caps_each_query_at_the_top_k():
+    assert attended(4096, 16384) == (4096 * 16384, 4096**2)
+    # Behind a prefix past the top-k every query attends top-k tokens.
+    assert attended(4096, 16384, 2048) == (4096 * 2048, 0)
+    # A first chunk is dense up to the top-k, then capped.
+    pairs, squares = attended(8192, 0, 2048)
+    assert pairs + squares / 2 == 2048**2 / 2 + 6144 * 2048
+    # Under the top-k the dense form is kept.
+    assert attended(1024, 512, 2048) == (1024 * 512, 1024**2)
+
+
+def test_fit_with_top_k_takes_out_the_capped_causal_term():
+    model = StepCostModel.fit([_stage()], 0.1, 4096, topk=2048)
+    assert model.topk == 2048
+    capped = 2048**2 / 2 + (16384 - 2048) * 2048
+    assert model.linear_ms[16384] == pytest.approx(
+        _measured(16384, 0) - ATTN * capped, rel=1e-6
+    )
+    # The target is still the measured prefix-free full step.
+    assert model.target_ms == pytest.approx(1.1 * _measured(16384, 0))
+    assert "at most 2048 context tokens attended per query" in model.describe()
+    assert "context tokens" not in _model().describe()
+
+
+def test_top_k_keeps_a_full_chunk_deep_in_a_prompt():
+    dense = _model()
+    sparse = StepCostModel.fit([_stage(1.0), _stage(0.9)], 0.1, 4096, topk=2048)
+    # The dense model clips 16K behind 16K; under top-k it costs what a
+    # prefix-free full step costs.
+    assert dense.chunk(16384, 16384, 0, 0.0, 0.0) == 12288
+    assert sparse.chunk(16384, 16384, 0, 0.0, 0.0) == 16384
+    assert sparse.chunk(400 * 1024, 16384, 0, 0.0, 0.0) == 16384
+
+
+def test_top_k_fit_counts_capped_queries_at_top_k_each():
+    model = StepCostModel([16384], {16384: 10.0}, 1e-6, 20.0, 1, topk=2048)
+    # 10 ms of attention holds 1e7 attended tokens: behind a long prefix
+    # that is 1e7 / 2048 queries.
+    assert model.chunk(1 << 20, 16384, 0, 0.0, 0.0) == int(1e7 / 2048)
+    # From a short prefix the dense part comes first.
+    under, prefix = 2048 - 1000, 1000
+    dense = under * prefix + under**2 / 2
+    assert model.chunk(prefix, 16384, 0, 0.0, 0.0) == under + int((1e7 - dense) / 2048)

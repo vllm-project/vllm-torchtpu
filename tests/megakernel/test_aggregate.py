@@ -142,6 +142,14 @@ def test_aggregate_capabilities_and_role_configs():
         k3.check(_engine_config(async_scheduling=False))
 
 
+def test_capabilities_name_the_dsa_top_k():
+    from vllm_torchtpu.megakernel.kimi_k3.dsa import DsaConfig
+
+    assert k3.capabilities(_engine_config()).attention_topk is None
+    config = _engine_config(dsa=DsaConfig(), presharded_indexer=True)
+    assert k3.capabilities(config).attention_topk == 2048
+
+
 def _row(req_id, computed, scheduled, num_tokens, prompt):
     return RequestInput(
         req_id=req_id,

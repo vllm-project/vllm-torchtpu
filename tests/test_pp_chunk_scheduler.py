@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import dataclasses
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -427,6 +428,17 @@ def test_profile_and_install_merges_every_stage(monkeypatch):
     assert scheduler._cost.schedule == (13980, 256, 256)
 
 
+def test_profile_and_install_passes_the_reported_top_k(monkeypatch):
+    monkeypatch.setattr(pp_chunk_scheduler.envs, "TPU_PP_CHUNK_SLACK", 0.1)
+    reports = [dict(_report(10.0), topk=2048), dict(_report(20.0), topk=None)]
+    scheduler = _scheduler()
+    profile_and_install_cost_model(scheduler, _Executor(reports))
+    assert scheduler._cost.topk == 2048
+    scheduler = _scheduler()
+    profile_and_install_cost_model(scheduler, _Executor([_report(10.0)]))
+    assert scheduler._cost.topk is None
+
+
 def test_profile_and_install_skips_other_schedulers(monkeypatch):
     executor = _Executor([])
     profile_and_install_cost_model(object(), executor)
@@ -491,6 +503,20 @@ def test_the_step_estimate_prices_the_step_the_cost_model_sees():
     assert _scheduler().step_estimate_ms(step) is None
 
 
+def test_the_step_estimate_and_accounting_cap_context_at_the_top_k():
+    cost = dataclasses.replace(_model(), topk=2048)
+    scheduler = _scheduler(cost=cost)
+    scheduler.requests = {"a": _request(12288, 32768, "a")}
+    step = SimpleNamespace(
+        num_scheduled_tokens={"a": 4096}, total_num_scheduled_tokens=4096
+    )
+    assert scheduler.step_estimate_ms(step) == cost.step_ms(4096, 4096 * 2048, 0)
+    scheduler._step_tokens = 0
+    scheduler._step_pairs = scheduler._step_squares = 0.0
+    scheduler._account(4096, 100000)
+    assert (scheduler._step_pairs, scheduler._step_squares) == (4096 * 2048, 0.0)
+
+
 def test_a_step_holds_at_most_its_cap_while_more_requests_run():
     scheduler = _scheduler()
     scheduler._member_cap = 8
@@ -503,3 +529,28 @@ def test_a_step_holds_at_most_its_cap_while_more_requests_run():
     assert scheduler.max_num_active_reqs == 0
     assert scheduler._mamba_block_aligned_split(requests[8], 256) == 0
     assert scheduler._mamba_block_aligned_split(requests[0], 256) == 256
+
+
+def test_the_step_log_names_each_member_and_the_step_returning(monkeypatch):
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    scheduler = _scheduler()
+    scheduler._step_log = True
+    scheduler._log_ids = {}
+    scheduler.requests = {"req-000a": _request(4096, 12288, "req-000a")}
+    step = SimpleNamespace(
+        num_scheduled_tokens={"req-000a": 4096}, total_num_scheduled_tokens=4096
+    )
+    monkeypatch.setattr(Scheduler, "schedule", lambda self, throttle=False: step)
+    monkeypatch.setattr(Scheduler, "update_from_output", lambda self, so, mo: "out")
+    lines = []
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.pp_chunk_scheduler.logger.info",
+        lambda fmt, *args: lines.append(fmt % args),
+    )
+    assert scheduler.schedule() is step
+    assert scheduler.update_from_output(step, None) == "out"
+    assert lines[0].startswith("PP step 1 ")
+    assert " n=4096 est=- run=0 wait=0 kvw=0 " in lines[0]
+    assert lines[0].endswith("m=4096@0/12288:req-000a")
+    assert lines[1].startswith("PP done 1 ")

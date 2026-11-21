@@ -33,16 +33,20 @@ then chunks are cut by token count alone.
 A step holds at most ``Capabilities.max_step_seqs`` requests when that is
 below ``--max-num-seqs``, so the requests running beyond it fill steps while
 earlier last chunks cross the stages.
+
+``TPU_PP_STEP_LOG=1`` logs every step: its requests' chunks, the running and
+waiting queues, and when its output returns.
 """
 
 import dataclasses
 import math
+import time
 from typing import Any, cast
 
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.core.pp_chunks import StepCostModel
+from vllm_torchtpu.core.pp_chunks import StepCostModel, attended
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -77,6 +81,8 @@ def step_member_cap(vllm_config: Any) -> int | None:
 
 class TpuPipelineChunkScheduler(Scheduler):
     _member_cap: int | None = None
+    _step_log = False
+    _log_id = 0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -96,6 +102,14 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._waits = 0
         self._member_cap = step_member_cap(self.vllm_config)
         self._step_members: set[str] = set()
+        self._step_log = envs.TPU_PP_STEP_LOG
+        self._log_ids: dict[int, int] = {}
+        if self._member_cap is not None:
+            logger.info(
+                "Pipeline chunk scheduler: %d requests a step, %d running",
+                self._member_cap,
+                self.max_num_running_reqs,
+            )
         logger.info("Pipeline chunk scheduler: waiting for the step cost model")
 
     @property
@@ -138,10 +152,16 @@ class TpuPipelineChunkScheduler(Scheduler):
             return None
         return max(self._cost.rows[1] - self._step_rows, 0)
 
+    def _attended(self, tokens: int, prefix: int) -> tuple[float, float]:
+        if self._cost is None:
+            return attended(tokens, prefix)
+        return self._cost.attended(tokens, prefix)
+
     def _account(self, tokens: int, prefix: int) -> None:
+        pairs, squares = self._attended(tokens, prefix)
         self._step_tokens += tokens
-        self._step_pairs += float(tokens) * prefix
-        self._step_squares += float(tokens) * tokens
+        self._step_pairs += pairs
+        self._step_squares += squares
 
     def schedule(self, throttle_prefills: bool = False):
         self._step_tokens = 0
@@ -163,7 +183,47 @@ class TpuPipelineChunkScheduler(Scheduler):
                 self._account(1, computed)
                 self._add_rows(1)
                 self._seeded.add(request.request_id)
-        return super().schedule(throttle_prefills)
+        output = super().schedule(throttle_prefills)
+        if self._step_log:
+            self._log_step(output)
+        return output
+
+    def _log_step(self, output: Any) -> None:
+        """One line per step: tokens, modelled ms, queues and each member as
+        ``chunk@prefix/prompt:id``."""
+        self._log_id += 1
+        self._log_ids[id(output)] = self._log_id
+        members = []
+        for req_id, tokens in output.num_scheduled_tokens.items():
+            request = self.requests.get(req_id)
+            if request is None:
+                continue
+            prefix = request.num_computed_tokens - tokens
+            members.append(
+                f"{tokens}@{prefix}/{request.num_prompt_tokens}:{req_id[-8:]}"
+            )
+        estimate = self.step_estimate_ms(output)
+        logger.info(
+            "PP step %d t=%.3f n=%d est=%s run=%d wait=%d kvw=%d lim=%s "
+            "clips=%d waits=%d m=%s",
+            self._log_id,
+            time.monotonic(),
+            output.total_num_scheduled_tokens,
+            "-" if estimate is None else f"{estimate:.1f}",
+            len(self.running),
+            len(self.waiting),
+            len(self.kv_holding_waiting),
+            self._step_limit,
+            self._clips,
+            self._waits,
+            ",".join(members),
+        )
+
+    def update_from_output(self, scheduler_output, model_runner_output):
+        if self._step_log:
+            step = self._log_ids.pop(id(scheduler_output), -1)
+            logger.info("PP done %d t=%.3f", step, time.monotonic())
+        return super().update_from_output(scheduler_output, model_runner_output)
 
     def step_estimate_ms(self, scheduler_output: Any) -> float | None:
         """Modelled time on one stage of the step the last ``schedule``
@@ -175,8 +235,9 @@ class TpuPipelineChunkScheduler(Scheduler):
             request = self.requests.get(req_id)
             # schedule() already counted the step's tokens as computed.
             prefix = request.num_computed_tokens - tokens if request is not None else 0
-            pairs += float(tokens) * prefix
-            squares += float(tokens) * tokens
+            step_pairs, step_squares = self._cost.attended(tokens, prefix)
+            pairs += step_pairs
+            squares += step_squares
         buckets = self._cost.buckets
         total = scheduler_output.total_num_scheduled_tokens
         bucket = next((b for b in buckets if b >= total), buckets[-1])
@@ -215,7 +276,7 @@ class TpuPipelineChunkScheduler(Scheduler):
             # The last of the work leaves the pipeline a stage count minus
             # one steps after its step enters.
             steps = -(-pending // share) + self._pp_size - 1
-            done_ms = steps * self._cost.step_ms(bucket, 0.0, float(share) * share)
+            done_ms = steps * self._cost.step_ms(bucket, *self._cost.attended(share, 0))
             if done_ms < soonest:
                 limit, soonest = share, done_ms
         return limit
@@ -304,12 +365,15 @@ def profile_and_install_cost_model(scheduler: Any, executor: Any) -> None:
         for report in reports
         if report.get("schedule") is not None
     ]
+    topks = [int(report["topk"]) for report in reports if report.get("topk")]
     model = StepCostModel.fit(
         [[tuple(s) for s in report["samples"]] for report in reports],
         envs.TPU_PP_CHUNK_SLACK,
         granularity,
         # Each worker reports its kernel schedule as (pairs, bq, bkv).
         cast(tuple[int, int, int], min(schedules)) if schedules else None,
+        # Sparse attention: the context tokens a query attends at most.
+        max(topks) if topks else None,
     )
     layouts = [tuple(report["rows"]) for report in reports if report.get("rows")]
     if layouts:
