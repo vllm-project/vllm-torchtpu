@@ -1952,6 +1952,27 @@ class PallasMLAttentionBackend(AttentionBackend):
         )
 
     @staticmethod
+    def get_sparse_nope_kv_cache_spec(
+        num_blocks: int,
+        block_size: int,
+        kv_lora_rank: int,
+        cache_dtype_str: str | torch.dtype = "auto",
+    ) -> SparseMLAKVCacheSpec:
+        """The single NoPE spec of a sparse-MLA layer without RoPE.
+
+        Models with `qk_rope_head_dim=0` cache only the latent: no RoPE cache.
+        """
+        kv_packing = get_dtype_packing(_resolve_kv_cache_dtype(cache_dtype_str))
+        return SparseMLAKVCacheSpec.create(
+            KVCacheType.NOPE,
+            KVCacheLayout(envs.TPU_SPARSE_MLA_NOPE_LAYOUT),
+            num_blocks,
+            block_size,
+            kv_lora_rank,
+            kv_packing,
+        )
+
+    @staticmethod
     def get_sparse_kv_cache_page_size_bytes(
         block_size: int,
         head_size: int,
@@ -2301,7 +2322,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         return mla_impl
 
-    def _build_sparse_mla_op(self, layer: Any):
+    def _build_sparse_mla_op(self, layer: Any) -> Callable[..., torch.Tensor]:
+        # `process_weights_after_loading` builds `sparse_mla_op` before the KV
+        # cache is bound (`mla_kv_spec` is populated later), so key on
+        # `qk_rope_head_dim == 0` as well as a bound single-spec tuple.
+        if (
+            getattr(layer, "qk_rope_head_dim", None) == 0
+            or len(getattr(layer, "mla_kv_spec", ())) == 1
+        ):
+            return self._build_sparse_mla_nope_op(layer)
         from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
 
         vllm_context = get_vllm_model_wrapper_context()
@@ -2409,6 +2438,94 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             return outputs
 
         return sparse_mla_impl
+
+    def _build_sparse_mla_nope_op(self, layer: Any) -> Callable[..., torch.Tensor]:
+        """`_build_sparse_mla_op` for NoPE-only layers (`qk_rope_head_dim=0`).
+
+        One cache (the latent), donated and updated in place; no RoPE query,
+        key or cache.
+        """
+        from vllm_torchtpu.layers.core.attention_interface import (
+            sparse_mla_nope_attention,
+        )
+
+        vllm_context = get_vllm_model_wrapper_context()
+        k_scale = None
+        if layer.kv_cache_quantized_dtype is not None:
+            _, k_scale, _ = self._get_kv_scales(layer)
+
+        def sparse_mla_nope_attention_core_tpu(
+            kv_cache_nope: jax.Array,
+            ql_nope: jax.Array,
+            kv_c_normed: jax.Array,
+            topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            (nope_spec,) = layer.mla_kv_spec
+            return sparse_mla_nope_attention(
+                ql_nope,
+                kv_c_normed,
+                kv_cache_nope,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                vllm_context.mesh,
+                nope_spec,
+                sm_scale=layer.scale,
+                k_scale=k_scale,
+            )
+
+        op_name = (
+            f"pallas::sparse_mla_nope_attention_{layer.layer_name.replace('.', '_')}"
+        )
+        jax_op = pallas.jax_op(
+            op_name, sparse_mla_nope_attention_core_tpu, donate_argnums=(0,)
+        )
+
+        def _fake(kv_cache_nope, ql_nope, *args, **kwargs):
+            out_shape = (ql_nope.size(0), layer.num_heads, layer.kv_lora_rank)
+            return (
+                torch.empty_like(kv_cache_nope),
+                torch.empty(out_shape, dtype=ql_nope.dtype, device=ql_nope.device),
+            )
+
+        jax_op.register_fake(_fake)
+
+        def sparse_mla_nope_impl(
+            kv_cache: tuple[torch.Tensor] | list[torch.Tensor],
+            ql_nope: torch.Tensor,
+            q_pe: None,
+            kv_c_normed: torch.Tensor,
+            k_pe: None,
+            topk_indices: torch.Tensor,
+            seq_lens: torch.Tensor,
+            block_tables: torch.Tensor,
+            query_start_loc: torch.Tensor,
+            request_distribution: torch.Tensor,
+        ) -> torch.Tensor:
+            assert q_pe is None and k_pe is None
+            (nope_cache,) = kv_cache
+            new_nope, outputs = jax_op(
+                nope_cache,
+                ql_nope,
+                kv_c_normed,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+            )
+            nope_cache.copy_(new_nope)
+            return outputs
+
+        sparse_mla_nope_impl.op_name = op_name  # type: ignore[attr-defined]
+        sparse_mla_nope_impl.donate_argnums = (0,)  # type: ignore[attr-defined]
+        return sparse_mla_nope_impl
 
     def _build_sparse_mla_dcp_op(self, layer: Any, dcp_size: int, interleave_size: int):
         """DCP variant of `_build_sparse_mla_op`: shard the KV cache only.
@@ -2820,6 +2937,12 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         )
         q_nope, q_pe = q
         input_dtype = q_nope.dtype
+        # NoPE-only MLA (`qk_rope_head_dim=0`): no RoPE query, key or cache.
+        nope_only = layer.qk_rope_head_dim == 0
+        if nope_only:
+            assert q_pe is None and k_pe is None, (
+                "a qk_rope_head_dim=0 MLA layer takes q_pe=None and k_pe=None"
+            )
 
         # For determine_available_memory when cache memory buffer is empty right during
         # probe (before binding, `layer.kv_cache` is the layer's default empty tensor;
@@ -2872,16 +2995,58 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         ql_nope = ql_nope.transpose(0, 1).to(input_dtype)
 
         ql_nope_flat = ql_nope.view(-1, attn_heads, layer.kv_lora_rank)
-        q_pe_flat = q_pe.view(-1, attn_heads, layer.qk_rope_head_dim)
-        kv_c_normed_flat, k_pe_flat = self._quantized_kv_latents(
-            layer, kv_c_normed, k_pe
-        )
+        if nope_only:
+            if layer.kv_cache_quantized_dtype is not None:
+                _, k_scale, _ = self._get_kv_scales(layer)
+                assert k_scale is not None
+                kv_c_normed, _ = quantize_kv(
+                    layer.kv_cache_quantized_dtype,
+                    kv_c_normed,
+                    value=None,
+                    k_scale=k_scale,
+                )
+            kv_c_normed_flat = kv_c_normed.view(-1, layer.kv_lora_rank)
+            q_pe_flat = k_pe_flat = None
+        else:
+            q_pe_flat = q_pe.view(-1, attn_heads, layer.qk_rope_head_dim)
+            kv_c_normed_flat, k_pe_flat = self._quantized_kv_latents(
+                layer, kv_c_normed, k_pe
+            )
 
-        if topk_indices is not None:
+        if nope_only:
+            # Sparse, single device only: the NoPE-only cache is the latent
+            # alone, bound as a one-tensor tuple.
+            assert topk_indices is not None, (
+                "qk_rope_head_dim=0 MLA is supported on the sparse path only"
+            )
+            assert isinstance(kv_cache, (tuple, list)) and len(kv_cache) == 1, (
+                "NoPE-only sparse MLA layers bind a (nope,) cache; got "
+                f"{type(kv_cache)}"
+            )
+            if self.dcp_size > 1 or self.pcp_kv_gather:
+                raise NotImplementedError(
+                    "NoPE-only sparse MLA does not support DCP or PCP"
+                )
+            if getattr(layer, "sparse_mla_op", None) is None:
+                layer.sparse_mla_op = self._build_sparse_mla_op(layer)
+            outputs = layer.sparse_mla_op(
+                kv_cache,
+                ql_nope_flat,
+                None,
+                kv_c_normed_flat,
+                None,
+                topk_indices,
+                attn_metadata.seq_lens,
+                attn_metadata.block_tables,
+                attn_metadata.query_start_loc,
+                attn_metadata.request_distribution,
+            )
+        elif topk_indices is not None:
             assert isinstance(kv_cache, (tuple, list)) and len(kv_cache) == 2, (
                 "sparse MLA layers use a native (nope, rope) split "
                 f"cache; got {type(kv_cache)}"
             )
+            assert q_pe_flat is not None and k_pe_flat is not None
             if self.pcp_kv_gather and is_pcp_kv_gather_metadata(attn_metadata):
                 local_topk_indices = topk_indices[: ql_nope_flat.shape[0]]
                 outputs = self._forward_pcp_kv_gather(
@@ -2980,6 +3145,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
             # Only the sparse path receives a tuple of caches.
             assert isinstance(kv_cache, torch.Tensor)
+            assert q_pe_flat is not None and k_pe_flat is not None
             outputs = layer.mla_op(
                 kv_cache,
                 ql_nope_flat,

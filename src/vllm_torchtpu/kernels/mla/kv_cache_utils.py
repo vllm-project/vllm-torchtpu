@@ -460,6 +460,73 @@ def _scatter_caches(
     return kv_cache_nope, kv_cache_rope
 
 
+def update_sparse_mla_nope_cache(
+    kv_cache_nope: jax.Array,
+    kv_c_normed: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    *,
+    nope_spec: SparseMLAKVCacheSpec,
+) -> jax.Array:
+    """`update_sparse_mla_kv_cache` for a NoPE-only cache (no RoPE cache).
+
+    Writes this step's latents through the SparseCore Pallas writer; models
+    with `qk_rope_head_dim=0` keep no RoPE cache at all.
+    """
+    # Imported here, not at module scope: `scatter` imports this module back.
+    from vllm_torchtpu.kernels.mla import scatter
+
+    _check_nope_inputs(kv_cache_nope, kv_c_normed, nope_spec)
+    page, slot = get_page_and_slot(
+        kv_c_normed.shape[0],
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        nope_spec.page_size,
+    )
+    dst_rows = _dst_rows(page, slot, nope_spec.page_size)
+    return scatter.scatter(kv_cache_nope, kv_c_normed, nope_spec, dst_rows=dst_rows)
+
+
+def update_sparse_mla_nope_cache_jax(
+    kv_cache_nope: jax.Array,
+    kv_c_normed: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    *,
+    nope_spec: SparseMLAKVCacheSpec,
+) -> jax.Array:
+    """Pure-XLA `update_sparse_mla_nope_cache` (CPU golden)."""
+    _check_nope_inputs(kv_cache_nope, kv_c_normed, nope_spec)
+    page, slot = get_page_and_slot(
+        kv_c_normed.shape[0],
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        nope_spec.page_size,
+    )
+    return _scatter_rows(kv_cache_nope, nope_spec, kv_c_normed, page, slot)
+
+
+def _check_nope_inputs(
+    kv_cache_nope: jax.Array,
+    kv_c_normed: jax.Array,
+    nope_spec: SparseMLAKVCacheSpec,
+) -> None:
+    assert kv_c_normed.dtype == jnp.float8_e4m3fn, (
+        f"sparse MLA kernel requires --kv-cache-dtype fp8 (got {kv_c_normed.dtype})"
+    )
+    assert kv_cache_nope.dtype == nope_spec.jax_dtype, (
+        f"nope cache {kv_cache_nope.dtype} does not match its spec "
+        f"{nope_spec.jax_dtype}"
+    )
+    assert kv_cache_nope.shape == nope_spec.shape, (
+        f"nope cache {kv_cache_nope.shape} does not match its spec {nope_spec.shape}"
+    )
+
+
 def update_sparse_mla_kv_cache_jax(
     kv_cache_nope: jax.Array,
     kv_cache_rope: jax.Array,

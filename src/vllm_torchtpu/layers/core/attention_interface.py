@@ -43,9 +43,11 @@ from vllm_torchtpu.kernels.flash_attention.kernel import flash_attention
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
+    KVCacheLayout,
     SparseMLAKVCacheSpec,
     update_sparse_mla_kv_cache,
     update_sparse_mla_kv_cache_dcp,
+    update_sparse_mla_nope_cache,
 )
 from vllm_torchtpu.kernels.mla.v2.tuned_params import TuningKey, get_tuned_params
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
@@ -511,7 +513,7 @@ def sharded_ragged_paged_attention(
                 case=case,
             )
             bkv = min(bs["bkv_sz"], cap_tokens)
-            bkv_csz = min(bs["bkv_csz"], bkv)
+            bkv_csz = math.gcd(bkv, bs["bkv_csz"])
             return (bs["bq_sz"], bkv, bs["bq_csz"], bkv_csz)
 
         block_kwargs["d_block_sizes"] = _capped(rpa_default.RpaCase.DECODE)
@@ -1211,6 +1213,108 @@ def sparse_mla_attention(
         request_distribution,
     )
     return new_kv_cache_nope, new_kv_cache_rope, output
+
+
+def sparse_mla_nope_attention(
+    ql_nope: jax.Array,
+    kv_c_normed: jax.Array,
+    kv_cache_nope: jax.Array,
+    topk_indices: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    mesh: Mesh,
+    nope_spec: SparseMLAKVCacheSpec,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """`sparse_mla_attention` for NoPE-only MLA (`qk_rope_head_dim=0`).
+
+    No RoPE query, key or cache: the scores are `ql_nope . latent` over the
+    512-wide fp8 latent alone, on the SparseCore cache layout. Masked-dense
+    routing does not apply.
+
+    Returns:
+      The updated `kv_cache_nope` and the attention output
+      (`[num_tokens, num_heads, lkv_dim]`).
+    """
+    lkv_dim = kv_c_normed.shape[-1]
+    word_bytes = kv_cache_utils.WORD_BYTES
+    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
+    assert lkv_dim == word_bytes * lane_bytes, (
+        f"NoPE-only sparse MLA needs a {word_bytes * lane_bytes}-wide fp8 "
+        f"latent, got {lkv_dim}"
+    )
+    if nope_spec.layout is not KVCacheLayout.SPARSECORE:
+        raise NotImplementedError(
+            "NoPE-only sparse MLA needs the sparsecore NoPE cache layout, got "
+            f"{nope_spec.layout.value}"
+        )
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    chunk_kwargs = sparse_mla_chunk_kwargs()
+
+    def _attend(
+        ql_nope,
+        kv_c_normed,
+        kv_cache_nope,
+        topk_idx,
+        seq_lens_,
+        block_tables_,
+        query_start_loc_,
+        request_distribution_,
+    ):
+        kv_cache_nope = update_sparse_mla_nope_cache(
+            kv_cache_nope,
+            kv_c_normed,
+            seq_lens_,
+            block_tables_,
+            query_start_loc_,
+            nope_spec=nope_spec,
+        )
+        output = sparse_mla_ragged_paged_attention(
+            ql_nope,
+            kv_cache_nope,
+            None,
+            topk_idx,
+            block_tables_,
+            query_start_loc_,
+            request_distribution_,
+            sm_scale=sm_scale or 1.0,
+            k_scale=dequant_scale,
+            cache_layout=nope_spec.layout.value,
+            **chunk_kwargs,
+        )
+        return output[..., :lkv_dim], kv_cache_nope
+
+    output, new_kv_cache_nope = jax.jit(
+        shard_map.shard_map(
+            _attend,
+            mesh=mesh,
+            in_specs=(
+                P(None, None, None),  # ql_nope
+                P(None, None),  # kv_c_normed
+                P(None),  # kv_cache_nope
+                P(None),  # topk_indices
+                P(None),  # seq_lens
+                P(None),  # block_tables
+                P(None),  # query_start_loc
+                P(None),  # request_distribution
+            ),
+            out_specs=(P(None, None, None), P(None)),
+            check_rep=False,
+        )
+    )(
+        ql_nope,
+        kv_c_normed,
+        kv_cache_nope,
+        topk_indices,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+    )
+    return new_kv_cache_nope, output
 
 
 def sparse_mla_attention_dcp(
