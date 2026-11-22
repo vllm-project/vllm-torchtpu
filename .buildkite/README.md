@@ -191,9 +191,7 @@ has how to cut a release. Its nightly step runs
 `scripts/publish_nightly_images.sh` on `main`, pushing the `ci`, `dev` and
 `prod` images to GAR as `nightly-YYYYMMDD` and `latest`, and the `dev` image to
 Docker Hub ([`vllm/vllm-torchtpu`](https://hub.docker.com/r/vllm/vllm-torchtpu/tags))
-as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. Each nightly image
-carries the commit it was built from in the `org.opencontainers.image.revision`
-label, which maps a GAR `nightly-YYYYMMDD` tag to a commit. A `soft_fail`
+as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. A `soft_fail`
 follow-up step (`scripts/publish_nightly_experimental_gar.sh`) layers the
 experimental `rvllm` binary onto the nightly `dev` image and pushes
 `vllm-torchtpu-dev-experimental` to GAR only (`nightly-YYYYMMDD` and `latest`).
@@ -202,6 +200,16 @@ A release publishes the
 `docs/getting_started/docker.md`). `pipeline_nightly_image.yml` is the same
 nightly step for the `vllm-torchtpu-nightly-image` pipeline, which runs until
 the new pipeline's schedule takes over.
+
+Each nightly and release image carries the commit it was built from in the
+`org.opencontainers.image.revision` label, which maps a tag that names no
+commit, such as a GAR `nightly-YYYYMMDD`, to one. Read it without pulling the
+image:
+
+```bash
+docker buildx imagetools inspect <image>:<tag> \
+  --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}'
+```
 
 Unit tests run on CPU by default. For a test file that requires a single-host
 TPU, add `pytestmark = pytest.mark.tpu_test` after its imports (or
