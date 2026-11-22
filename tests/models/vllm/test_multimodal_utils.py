@@ -15,8 +15,8 @@
 
 import pytest
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
 
+from tests.dispatch_test_utils import RecordOps
 from vllm_torchtpu.models.vllm.multimodal_utils import merge_multimodal_embeddings
 
 
@@ -35,18 +35,6 @@ def _reference(text, media, mask):
     expected = text.clone()
     expected[mask] = torch.cat(media).to(text.dtype)
     return expected
-
-
-class _RecordOps(TorchDispatchMode):
-    """Records the name of every aten op dispatched while active."""
-
-    def __init__(self):
-        super().__init__()
-        self.ops = []
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        self.ops.append(str(func.overloadpacket))
-        return func(*args, **(kwargs or {}))
 
 
 def test_merge_places_embeddings_at_placeholders_in_order():
@@ -80,19 +68,26 @@ def test_merge_rejects_unflattened_embeddings_and_mask_length_mismatch():
 
 
 @pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("tpu", marks=pytest.mark.tpu_test)]
+    ("device", "mask_device"),
+    [
+        pytest.param("cpu", "cpu", id="cpu"),
+        pytest.param("tpu", "cpu", marks=pytest.mark.tpu_test, id="tpu-host-mask"),
+        pytest.param("tpu", "tpu", marks=pytest.mark.tpu_test, id="tpu-device-mask"),
+    ],
 )
 @torch.inference_mode()
-def test_merge_casts_to_bfloat16_without_data_dependent_ops(device):
-    """Serving dtypes (bfloat16 text, float32 media) and a host mask. Boolean
-    indexing or `masked_scatter` would also match the values but recompiles on
-    TPU for each placeholder count, so the dispatched ops are checked too."""
+def test_merge_casts_to_bfloat16_without_data_dependent_ops(device, mask_device):
+    """Serving dtypes (bfloat16 text, float32 media), with the mask on the host
+    as the runner passes it or on the device as some vLLM models pass it.
+    Boolean indexing or `masked_scatter` would also match the values but
+    recompiles on TPU for each placeholder count, so the dispatched ops are
+    checked too."""
     text, media, mask = _inputs()
     text = text.to(torch.bfloat16)
     expected = _reference(text, media, mask)
-    with _RecordOps() as rec:
+    with RecordOps() as rec:
         merged = merge_multimodal_embeddings(
-            text.to(device), [m.to(device) for m in media], mask
+            text.to(device), [m.to(device) for m in media], mask.to(mask_device)
         )
     data_dependent = {
         "aten.index_put",
