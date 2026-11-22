@@ -175,6 +175,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_MOE_EPLB_WINDOW_STEPS",
     "TPU_MOE_EPLB_MIN_GAIN",
     "TPU_MOE_EPLB_MOVER_STEP_BUDGET_MB",
+    # Engine-core prefix caching only: an adopted tail changes which tokens a
+    # step computes, not the compiled programs.
+    "VLLM_TPU_PREFIX_KEEP_SWA_TAIL",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

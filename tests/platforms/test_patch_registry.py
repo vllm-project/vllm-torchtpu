@@ -219,12 +219,16 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_dsv41_page_order",
         "_patch_vllm_merge_multimodal_embeddings",
         "install_engine_core",
+        "install",  # prefix_swa_tail
         "install_if_enabled",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
     )
     assert stages["model_load"] == ["maybe_patch_qwen3_vl"]
+    # An in-process engine core gets only platform activation.
+    swa_tail = "vllm_torchtpu.core.prefix_swa_tail:install"
+    assert next(p for p in reg.PATCHES if p.target == swa_tail).stages == reg._ENGINE
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     backlog = "vllm_torchtpu.core.dp_prompt_backlog:install_if_enabled"
     assert {"platform_activation", "engine_core"} <= set(
