@@ -67,7 +67,7 @@ LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beat
 # overlap, by the route selection after which its host stage runs.
 STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4))
 STREAM_EARLY_SETUP_SHAPES = (*STREAM_EXPERT_LOOP_SHAPES, (8, 4))
-LATENT_STAGED_SELECTIONS = {(96, 1): 6, (32, 4): 4}
+LATENT_STAGED_SELECTIONS = {(96, 1): 6, (32, 4): 4, (64, 1): 10}
 # Attention DP2 plain batches whose residual rows have one owner a rank (half its pair's rows) instead of both ranks of a pair:
 # the output projection reduce-scatters to the owning rank, and each rank mixes, adds and holds only its own rows.
 SINGLE_OWNER_RESIDUAL_BATCHES = (32, 48, 64, 96)
