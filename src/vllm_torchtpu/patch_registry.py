@@ -137,6 +137,9 @@ PATCHES = (
     # EP-DP lockstep agrees each step two steps ahead, so the scheduler
     # announces new work two schedules before it runs (distributed/dp_step.py).
     Patch("vllm_torchtpu.distributed.dp_step:install_admission_gate", ("engine_core",)),
+    # Engine-core prefix hits adopt the kept sliding-window pages instead of
+    # replaying them (VLLM_TPU_PREFIX_KEEP_SWA_TAIL).
+    Patch("vllm_torchtpu.core.prefix_swa_tail:install", ("engine_core",)),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE

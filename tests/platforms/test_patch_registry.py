@@ -223,6 +223,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "install_prompt_prepack",
         "install_admission_gate",
         "install_if_enabled",
+        "install",  # prefix_swa_tail
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

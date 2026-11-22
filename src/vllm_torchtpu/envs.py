@@ -228,6 +228,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS: int = 4096
     VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN: int = 8
     VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE: int = 65536
+    VLLM_TPU_PREFIX_KEEP_SWA_TAIL: bool = False
 
 
 def env_with_choices(
@@ -1493,6 +1494,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE": env_positive_int(
         "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE", 65536
     ),
+    # Engine core, SWA bounded replay: keep the sliding-window pages before each
+    # prompt's last block boundary, so the next turn's prefix hit there adopts
+    # them and skips the replay (core/prefix_swa_tail.py).
+    "VLLM_TPU_PREFIX_KEEP_SWA_TAIL": env_bool("VLLM_TPU_PREFIX_KEEP_SWA_TAIL"),
 }
 
 
