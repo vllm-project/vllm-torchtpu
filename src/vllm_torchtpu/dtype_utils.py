@@ -30,6 +30,8 @@ TPU_STR_DTYPE_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
     "fp8_ds_mla": torch.uint8,
     "int8": torch.int8,
     "uint8": torch.uint8,
+    # Per-token FP4 KV cache, packed two e2m1 values per uint8.
+    "nvfp4": torch.uint8,
 }
 
 
