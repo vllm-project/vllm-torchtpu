@@ -3026,15 +3026,18 @@ class TPUModelRunner(GPUModelRunner):
         # A resumed request was reported in preempted_req_ids in an earlier
         # step (vLLM schedules no waiting request in a step that preempts), so
         # it is already dropped.
-        invalidated_req_ids = scheduler_output.finished_req_ids | (
+        invalidated_req_id_set = scheduler_output.finished_req_ids | (
             scheduler_output.preempted_req_ids or set()
         )
+        # Iterate in deterministic sorted order so free-slot stacks stay
+        # identical across spawned TP worker processes with random PYTHONHASHSEED.
+        invalidated_req_ids = sorted(invalidated_req_id_set)
         for req_id in invalidated_req_ids:
             self._mamba_state_pos.pop(req_id, None)
             slot = self._mamba_slot_by_req_id.pop(req_id, None)
             if slot is not None:
                 self._free_mamba_slots.append(slot)
-        self._mamba_offset_seeded.difference_update(invalidated_req_ids)
+        self._mamba_offset_seeded.difference_update(invalidated_req_id_set)
         if self._pre_async_results is not None and invalidated_req_ids:
             # These results belong to freed KV state, including a finished ID
             # resubmitted in this step. Other requests retain their source rows.
@@ -3043,7 +3046,7 @@ class TPUModelRunner(GPUModelRunner):
             self._pre_async_results.request_seq_lens = [
                 record
                 for record in self._pre_async_results.request_seq_lens
-                if record[3] not in invalidated_req_ids
+                if record[3] not in invalidated_req_id_set
             ]
         # Disable vLLM's native GPU async spec-decode num_computed_tokens
         # correction. The TPU runner does its own async rejection correction,
