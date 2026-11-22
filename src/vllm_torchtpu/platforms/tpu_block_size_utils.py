@@ -26,6 +26,10 @@ from vllm_torchtpu.gdn_pool_layout import (
     pooled_gdn_state_itemsize,
     unified_kv_layout_enabled_for_architecture,
 )
+from vllm_torchtpu.glm53_dsa_pool_layout import (
+    glm53_dsa_enabled,
+    glm53_dsa_layout_for_config,
+)
 from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
 from vllm_torchtpu.logger import init_logger
 
@@ -525,10 +529,41 @@ def _log_tpu_block_size_derivation(derivation: _TpuBlockSlotDerivation) -> None:
     )
 
 
+def _update_glm53_dsa_block_size_and_slot_config(vllm_config: VllmConfig) -> None:
+    """GLM-5.3 ``dsa``: the block and page come from the dsa pool layout."""
+    cache_config = vllm_config.cache_config
+    layout = glm53_dsa_layout_for_config(vllm_config)
+    if (
+        cache_config.user_specified_block_size
+        and cache_config.block_size != layout.block_size
+    ):
+        logger.warning(
+            "GLM-5.3 dsa pool needs block_size=%d; ignoring --block-size %d.",
+            layout.block_size,
+            cache_config.block_size,
+        )
+    logger.info(
+        "GLM-5.3 dsa unified pool: block_size %s -> %d, page %d bytes "
+        "(main %d + aux %d rows of 512 B).",
+        cache_config.block_size,
+        layout.block_size,
+        layout.page_bytes,
+        layout.main_rows,
+        layout.aux_rows,
+    )
+    cache_config.block_size = layout.block_size
+    if cache_config.mamba_cache_mode == "align":
+        cache_config.mamba_block_size = layout.block_size
+    cache_config.mamba_page_size_padded = layout.page_bytes
+
+
 def update_tpu_block_size_and_slot_config(vllm_config: VllmConfig, backend_cls) -> None:
     cache_config = vllm_config.cache_config
     input_block_size = cache_config.block_size
     if not input_block_size:
+        return
+    if glm53_dsa_enabled(vllm_config):
+        _update_glm53_dsa_block_size_and_slot_config(vllm_config)
         return
 
     derivation = _derive_tpu_block_slot_config(

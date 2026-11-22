@@ -323,6 +323,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # with a `subpage_split`, which scales its block tables. The packed and
     # padded layouts can share pool and block-table shapes.
     "vllm_torchtpu/kv_cache_spec_normalizer.py",
+    # GLM-5.3 dsa page geometry: owner shapes, Index-K and tail-ring rows.
+    "vllm_torchtpu/glm53_dsa_pool_layout.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
     "vllm_torchtpu/layers/adapter/quantization",

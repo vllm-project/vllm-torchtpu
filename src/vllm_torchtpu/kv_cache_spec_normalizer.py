@@ -57,6 +57,7 @@ def normalize_kv_cache_specs_for_tpu(
     *,
     enable_unified_kv_layout: bool = False,
     exempt_layers: set[str] | None = None,
+    fixed_page_layers: set[str] | None = None,
     attention_backend: type[PallasAttentionBackend] | None,
     pin_page_size: bool = True,
 ) -> dict[str, KVCacheSpec]:
@@ -73,6 +74,11 @@ def normalize_kv_cache_specs_for_tpu(
 
     `exempt_layers` pass through untouched: their packed, compressed layout is
     not modelled by the page-size formulas here (`is_cache_for_ds_v4`).
+
+    `fixed_page_layers` keep the page they publish (the GLM-5.3 ``dsa`` sparse
+    MLA layers, whose page is the whole ``glm53_dsa_pool_layout`` page) but,
+    unlike exempt layers, still count as the attention side of the unified
+    pool, so the mamba layers are padded to that page.
     """
     exempt = exempt_layers or set()
     row_compressing = sorted(
@@ -94,9 +100,10 @@ def normalize_kv_cache_specs_for_tpu(
             "rows are supported only in the unified attention+mamba KV pool: "
             f"{row_compressing}"
         )
+    fixed = fixed_page_layers or set()
     normalized: dict[str, KVCacheSpec] = {}
     for layer_name, spec in kv_cache_specs.items():
-        if layer_name in exempt:
+        if layer_name in exempt or layer_name in fixed:
             normalized[layer_name] = spec
             continue
         normalized[layer_name] = _normalize_one_spec(
@@ -124,6 +131,13 @@ def normalize_kv_cache_specs_for_tpu(
             page_size = max(
                 _required_page_size_bytes(spec) for spec in non_exempt_specs.values()
             )
+            fixed_pages = {normalized[name].page_size_bytes for name in fixed}
+            if fixed_pages and fixed_pages != {page_size}:
+                raise ValueError(
+                    "Fixed-page attention layers must define the unified pool "
+                    f"page: fixed pages {sorted(fixed_pages)}, required "
+                    f"page {page_size}"
+                )
             normalized = {
                 layer_name: (
                     spec if layer_name in exempt else _pad_page_size(spec, page_size)

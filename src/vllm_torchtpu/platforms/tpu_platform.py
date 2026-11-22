@@ -46,6 +46,7 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
+from vllm_torchtpu.glm53_dsa_pool_layout import glm53_dsa_enabled
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import (
     apply_default_runai_streamer_memory_limit,
@@ -1329,6 +1330,8 @@ class TpuPlatform(Platform):
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
         _validate_dense_sequence_parallel(vllm_config)
+        if glm53_dsa_enabled(vllm_config):
+            _configure_glm53_dsa_buckets(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
         _validate_token_budget_fits_compile_sizes(vllm_config)
 
@@ -1911,6 +1914,30 @@ def _get_token_paddings(
         )
     logger.info("Using token paddings: %s", paddings)
     return paddings
+
+
+# Sparse MLA runs its attention grid in steps of the largest divisor of the
+# chunk up to 16 tokens; buckets that are multiples of 16 keep full steps.
+GLM53_DSA_BUCKET_MULTIPLE = 16
+
+
+def _configure_glm53_dsa_buckets(vllm_config: VllmConfig) -> None:
+    """GLM-5.3 dsa: keep only compile buckets that are multiples of 16."""
+    compilation_config = vllm_config.compilation_config
+    sizes = [int(s) for s in compilation_config.compile_sizes or []]
+    kept = sorted({s for s in sizes if s % GLM53_DSA_BUCKET_MULTIPLE == 0})
+    budget = vllm_config.scheduler_config.max_num_batched_tokens
+    if not kept or kept[-1] < budget:
+        kept.append(-(-budget // GLM53_DSA_BUCKET_MULTIPLE) * GLM53_DSA_BUCKET_MULTIPLE)
+    dropped = sorted(set(sizes) - set(kept))
+    if dropped:
+        logger.info(
+            "GLM-5.3 dsa: dropping compile buckets %s that are not multiples "
+            "of %d (sparse MLA kernel batch).",
+            dropped,
+            GLM53_DSA_BUCKET_MULTIPLE,
+        )
+    compilation_config.compile_sizes = cast(list[int | str], kept)
 
 
 def _is_sequence_parallel_bucket(size: int, tp: int) -> bool:
