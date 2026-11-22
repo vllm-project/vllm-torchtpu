@@ -340,6 +340,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # The megakernel's torch bridge registers its step with torch_tpu's `jax_op`.
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
+    # GLM-5.3-Flash custom-op registration and dsa indexer op construction.
+    "vllm_torchtpu/models/vllm/glm5_next/model.py",
+    "vllm_torchtpu/models/vllm/glm5_next/dsa_indexer.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
