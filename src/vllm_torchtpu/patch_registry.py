@@ -134,6 +134,9 @@ PATCHES = (
         "vllm_torchtpu.executors.tpu_multiproc_executor:install_prompt_prepack",
         ("engine_core",),
     ),
+    # Engine-core prefix hits adopt the kept sliding-window pages instead of
+    # replaying them (VLLM_TPU_PREFIX_KEEP_SWA_TAIL).
+    Patch("vllm_torchtpu.core.prefix_swa_tail:install", _ENGINE),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE
