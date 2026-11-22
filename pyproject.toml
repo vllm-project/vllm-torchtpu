@@ -65,14 +65,14 @@ dependencies = [
     "numba==0.65.0",
     # sentencepiece 0.2.2 wheel is not available in the transient torch-tpu registry
     "sentencepiece<0.2.2",
-    "jax==0.12.0",
-    "jaxlib==0.12.0",
+    "jax==0.12.1",
+    "jaxlib==0.12.1",
     # tpu-sync-torch requires libtpu>=0.0.47. The workarounds in
     # src/vllm_torchtpu/env_override.py (SC-offload threshold gate) and the
     # per-config LIBTPU_INIT_ARGS additions under
     # scripts/vllm/benchmarking/configs/ were tuned against an earlier libtpu;
     # re-verify those runs when bumping.
-    "libtpu==0.0.50",
+    "libtpu==0.0.53",
     "ray[default]",
     "ray[data]",
 ]
