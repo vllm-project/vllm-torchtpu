@@ -62,8 +62,10 @@ class KernelConfig:
     # The attention output's reduce-scatter and host all-reduce in one hop at
     # attention DP2 with four row owners, at these rows of a DP group (0: none): each
     # rank pair's BF16 partial of a row goes straight to the row's owners, which sum
-    # host by host as the two hops do. The same values; only BF16 partials on the wire.
-    attention_output_one_hop_rows: tuple[int, ...] = (16, 32)
+    # host by host as the two hops do (at attention_output_bf16_host_rows each host sum
+    # rounded to BF16 as the two-hop wire rounds it). The same values; only BF16
+    # partials on the wire.
+    attention_output_one_hop_rows: tuple[int, ...] = (16, 24, 32)
     # The two-hop form's host all-reduce at these rows of a DP group (0: none): each
     # host's FP32 partial sum crosses to the group's other host in BF16, and both
     # hosts add the two rounded sums in FP32. One more BF16 rounding a host; the
@@ -77,6 +79,21 @@ class KernelConfig:
     # state stream's row chunks (traced chunk index, projections staged by chunk).
     # The same values. 0: none.
     kda_rolled_chunk_rows: tuple[int, ...] = (16, 32, 48, 64, 128)
+    # Attention DP2 at these shapes (requests, rows per sequence; plain B48 counts as
+    # 64 requests): the second held shard's KDA input projection runs inside the first
+    # shard's recurrence chunks, so its weight stream overlaps that recurrence instead
+    # of following it (verifies: in the rolled shard body, kda_rolled_shard_rows). The
+    # same values.
+    kda_projection_ahead_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1), (64, 1), (96, 1), (32, 4))
+    # Attention DP2 at these shapes (as kda_projection_ahead_shapes): the KDA output
+    # projection's ring slots lie over the input projection ring's last slots and load
+    # once the input's last chunk is consumed, so the input ring is deeper by their
+    # slot count at the same VMEM and more of it loads during the previous layer's MoE
+    # tail. The same values. Not the B32x4 verify: its rolled shard body reads the
+    # output projection soon after the input's last chunk, and waits on the late load.
+    kda_output_over_input_ring_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1), (64, 1), (96, 1))
     # The decoder's rolled layers at these compile sizes (requests: rows / rows per
     # sequence) in two loops, the KDA layers of each group nested before its MLA layer,
     # each kind with its own copy of the layer code: a KDA layer's code runs without
@@ -86,11 +103,19 @@ class KernelConfig:
     # layers has its own copy of the code (no nested loop), so every overlay in a group
     # follows the one before it. The same values; more code. 0: none.
     layer_kda_copies_batches: tuple[int, ...] = (2, 8, 16, 24, 32, 64, 96, 128)
+    # Attention DP2 with layer_kda_copies_batches, at these shapes (requests, rows per
+    # sequence; plain B48 counts as 64 requests): layers 1, 2 and M 3 run before the
+    # group loop and M 92 after it (as Kimi-K3.1's B1x8 does), so no iteration skips a
+    # KDA copy and the code that runs next is the overlay that loads next. The same
+    # values; more code.
+    layer_peeled_groups_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1), (64, 1), (96, 1), (32, 4))
     # At DCP32, at these compile sizes: layer_kind_loops_batches and
     # layer_kda_copies_batches together. The same values; more code.
     layer_copies_dcp32_batches: tuple[int, ...] = (1, 2, 4, 8)
-    # Plain attention DP2 at B96 with the BF16 query wire: the query and partial-output
-    # ring slots (2, 3 or 4; 4 sends a chunk's queries ahead). The same values.
+    # Plain attention DP2 at B96 with the BF16 query wire (only with (96, 1) out of
+    # dcp_fp8_query_shapes): the query and partial-output ring slots (2, 3 or 4; 4 sends
+    # a chunk's queries ahead). The same values.
     dcp_ring_slots_b96: int = 3
     # At DCP32, in verifies at these compile sizes: the latent all-gather starts before
     # the route's scores. Kimi-K3.1's B8x4 verify, whose router overlaps the latent
@@ -108,6 +133,17 @@ class KernelConfig:
     # exact in BF16) and each receiver quantizes the queries to FP8 exactly as
     # the sender would; "fp8" sends FP8 query/scale packets and FP8 field codes.
     dcp_query_wire: str = "bf16"
+    # Attention DP2 at these shapes (requests, rows per sequence): FP8 query packets
+    # whatever dcp_query_wire says, half the BF16 packet's bytes on the chunked query
+    # all-gather, and with them four ring slots (queries two chunks ahead). The same
+    # values.
+    dcp_fp8_query_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1),
+        (48, 1),
+        (64, 1),
+        (96, 1),
+        (32, 4),
+    )
     # Kimi-K3.1 attention DP2 in DSpark verifies, at these compile sizes: the expert
     # order comes once per layer from the used experts and each pair computes only its
     # own masks, not the next experts over every pending route. The same values.
@@ -491,11 +527,18 @@ class KernelConfig:
     # routed expert stream, overlapped shared reduction and a batch above 32 that fills all eight lanes (B128: 16 tokens a lane).
     routed_tail_forward: bool = True
     # Attention DP2 at these shapes (requests, rows per sequence; plain B48 counts
-    # as 64 requests), where routed_tail_forward does not apply: the routed
-    # output's reduction sends each lane's host sum only to the hosts of the DP
-    # group whose rows it holds, and its host all-gather sends only the host's own
-    # group's rows. The same values.
-    moe_group_output_shapes: tuple[tuple[int, int], ...] = ((32, 1), (24, 4), (32, 4))
+    # as 64 requests): the routed output's reduction sends each lane's host sum
+    # only to the hosts of the DP group whose rows it holds, and its host
+    # all-gather sends only the host's own group's rows (with routed_tail_forward,
+    # straight from the four cores that hold them: one exchange, not two; its
+    # chunked pipeline still gathers every row). The same values.
+    moe_group_output_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1),
+        (64, 1),
+        (96, 1),
+        (24, 4),
+        (32, 4),
+    )
     # Attention DP2 at these shapes: the MoE output transport sends each row owner
     # only its DP group's rows. The same values.
     moe_group_transport_shapes: tuple[tuple[int, int], ...] = (

@@ -25,7 +25,8 @@ SELECTIONS = 16
 
 def _inputs(m, experts, seed):
     """Routes of ``m`` tokens over ``experts`` local experts (an expert takes up to
-    every token) and random repacked weights with E8M0 scales near 1."""
+    every token) and random repacked weights with E8M0 scales near 1, encoded as
+    the layout encodes them."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout as layout
 
     rng = np.random.default_rng(seed)
@@ -44,17 +45,20 @@ def _inputs(m, experts, seed):
     gate_up = rng.integers(
         0, 2**32, (layout.EXPERTS, layout.NSL, layout.GU_ROWS, 2 * layout.WS), np.uint64
     )
-    down = rng.integers(
-        0, 2**32, (layout.EXPERTS, layout.NSL, layout.DN_ROWS, layout.K), np.uint64
-    )
+    down = rng.integers(0, 2**32, (layout.EXPERTS, layout.DN_ROWS, layout.K), np.uint64)
     gate_up, down = gate_up.astype(np.uint32), down.astype(np.uint32)
-    for array, start in ((gate_up, layout.K // 8), (down, layout.WS // 8)):
-        byte = rng.integers(
-            120, 134, array[..., start:, :].shape + (4,), np.uint64
-        ).astype(np.uint32)
-        array[..., start:, :] = (
-            byte[..., 0] | byte[..., 1] << 8 | byte[..., 2] << 16 | byte[..., 3] << 24
-        )
+    gate_up_scales = rng.integers(
+        120, 134, (layout.EXPERTS, layout.NSL, layout.GU_BLOCKS, 2 * layout.WS)
+    ).astype(np.uint8)
+    down_scales = rng.integers(
+        120, 134, (layout.EXPERTS, layout.NSL * layout.DN_BLOCKS, layout.K)
+    ).astype(np.uint8)
+    gate_up[..., layout.K // 8 :, :] = layout._pack_bytes(
+        gate_up_scales, layout.GU_SCALE_ROWS
+    )
+    down[..., layout.NSL * layout.WS // 8 :, :] = layout._pack_exponents(
+        down_scales, layout.DN_SCALE_ROWS
+    )
     return latent, selections, probabilities, counts, totals, gate_up, down
 
 
@@ -123,7 +127,7 @@ def _run(monkeypatch, inputs, sixteen_row_passes=False, early_setup=False, **con
         out_specs=vmem,
         scratch_shapes=[
             pltpu.VMEM((slots, layout.NSL, layout.GU_ROWS, 2 * layout.WS), jnp.uint32),
-            pltpu.VMEM((slots, layout.NSL, layout.DN_ROWS, layout.K), jnp.uint32),
+            pltpu.VMEM((slots, layout.DN_ROWS, layout.K), jnp.uint32),
             pltpu.SemaphoreType.DMA((2, slots)),
         ],
         interpret=pltpu.InterpretParams(),

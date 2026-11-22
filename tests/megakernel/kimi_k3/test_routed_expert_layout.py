@@ -43,11 +43,18 @@ def _native(rng, layers=LAYERS, experts=EXPERTS_UNDER_TEST):
     return gate_up, gate_up_scales, down, down_scales
 
 
-def _unpack_scales(rows, used):
+def _unpack_bytes(rows, blocks):
     """Inverse of the byte-major packing: u32 rows -> u8 rows, natural order."""
     return np.concatenate(
         [((rows >> (8 * j)) & 0xFF).astype(np.uint8) for j in range(4)], axis=-2
-    )
+    )[..., :blocks, :]
+
+
+def _unpack_exponents(rows):
+    """Inverse of the exponent packing: u32 rows -> u8 rows, natural order."""
+    return np.concatenate(
+        [(rows >> 23) & 0xFF, rows & 0xFF, (rows >> 9) & 0xFF], axis=-2
+    ).astype(np.uint8)
 
 
 def test_repack_gate_up_round_trips():
@@ -70,13 +77,12 @@ def test_repack_gate_up_round_trips():
         np.testing.assert_array_equal(entry[:, :, : k // 8, :ws], gate_up[..., gate])
         np.testing.assert_array_equal(entry[:, :, : k // 8, ws:], gate_up[..., up])
         for half, cols in ((slice(0, ws), gate), (slice(ws, 2 * ws), up)):
-            rows = entry[:, :, k // 8 : k // 8 + layout.NB128_GU, half]
+            rows = entry[:, :, k // 8 :, half]
             np.testing.assert_array_equal(
-                _unpack_scales(rows, layout.NB128_GU), scales[..., cols]
+                _unpack_bytes(rows, layout.GU_BLOCKS), scales[..., cols]
             )
-        assert not entry[
-            :, :, k // 8 + layout.NB128_GU :, :
-        ].any()  # reserved scale rows stay zero
+            unused = rows[:, :, layout.GU_BLOCKS - 3 * layout.GU_SCALE_ROWS :] >> 24
+            assert not unused.any()  # the last byte past the last block stays zero
 
 
 def test_repack_down_round_trips():
@@ -84,31 +90,39 @@ def test_repack_down_round_trips():
     _, _, down, scales = _native(rng)
     out = layout.repack_down(down, scales)
     assert out.shape == (LAYERS, EXPERTS_UNDER_TEST, *layout.repacked_down_shape(1)[1:])
-    packed_rows, blocks = layout.WS // 8, layout.WS // 32
-    for h in range(layout.NSL):
-        entry = out[:, :, h]
-        np.testing.assert_array_equal(
-            entry[:, :, :packed_rows],
-            down[:, :, h * packed_rows : (h + 1) * packed_rows],
-        )
-        rows = entry[:, :, packed_rows : packed_rows + layout.NB128_DN]
-        np.testing.assert_array_equal(
-            _unpack_scales(rows, layout.NB128_DN),
-            scales[:, :, h * blocks : (h + 1) * blocks],
-        )
-        assert not entry[:, :, packed_rows + layout.NB128_DN :].any()
+    packed_rows = layout.NSL * layout.WS // 8
+    np.testing.assert_array_equal(out[:, :, :packed_rows], down)
+    rows = out[:, :, packed_rows:]
+    np.testing.assert_array_equal(_unpack_exponents(rows), scales)
+    assert not (rows & ~np.uint32(0x7F81FEFF)).any()  # other bits stay zero
 
 
-def test_scale_byte_order_is_byte_major():
-    """Byte j of scale row r is natural block rows * j + r (the kernel's contract)."""
-    scales = np.zeros((1, 1, 4 * layout.NB128_DN, 1), np.uint8)
-    scales[0, 0, :, 0] = np.arange(4 * layout.NB128_DN)
-    packed = layout._pack_bytes(scales, layout.NB128_DN)
-    for r in range(layout.NB128_DN):
-        for j in range(4):
-            assert (
-                int(packed[0, 0, r, 0]) >> (8 * j)
-            ) & 0xFF == layout.NB128_DN * j + r
+def test_scale_rows_expand_to_the_f32_multipliers():
+    """The kernel's contract (routed_expert_stream._expand_scales): a mask and a
+    shift turn the scale rows into the f32 whose exponent field is the E8M0 byte,
+    row b for natural block b."""
+    e = np.arange(256, dtype=np.uint8)
+    multiplier = (e.astype(np.uint32) << 23).view(np.float32)
+    gate_up = np.resize(e, (1, layout.GU_BLOCKS, 1))
+    rows = layout._pack_bytes(gate_up, layout.GU_SCALE_ROWS)[0]
+    expanded = [
+        ((rows & np.uint32(0xFF << (8 * j))) << (23 - 8 * j))
+        if j < 3
+        else ((rows & np.uint32(0xFF << 24)) >> 1)
+        for j in range(4)
+    ]
+    expanded = np.concatenate(expanded)[: layout.GU_BLOCKS].view(np.float32)
+    np.testing.assert_array_equal(expanded, multiplier[gate_up[0]])
+    down = np.resize(e[::-1], (1, layout.NSL * layout.DN_BLOCKS, 1))
+    rows = layout._pack_exponents(down, layout.DN_SCALE_ROWS)[0]
+    expanded = np.concatenate(
+        [
+            rows & np.uint32(0xFF << 23),
+            rows << np.uint32(23),
+            (rows >> 9) << np.uint32(23),
+        ]
+    )
+    np.testing.assert_array_equal(expanded.view(np.float32), multiplier[down[0]])
 
 
 class _FakeRankDir:
@@ -248,10 +262,10 @@ def test_config_override_parsing():
 
 def test_repacked_dimensions_match_the_stream_contract():
     assert layout.repacked_gate_up_shape() == (112, 2, 480, 768)
-    assert layout.repacked_down_shape() == (112, 2, 56, 3584)
-    assert (layout.NB128_GU, layout.NB128_DN) == (28, 3)
+    assert layout.repacked_down_shape() == (112, 104, 3584)
+    assert (layout.GU_BLOCKS, layout.DN_BLOCKS) == (112, 12)
     assert layout.GU_ROWS - layout.K // 8 == layout.GU_SCALE_ROWS
-    assert layout.DN_ROWS - layout.WS // 8 == layout.DN_SCALE_ROWS
+    assert layout.DN_ROWS - layout.NSL * layout.WS // 8 == layout.DN_SCALE_ROWS
 
 
 def test_repack_jobs_reject_other_expert_shapes(monkeypatch):

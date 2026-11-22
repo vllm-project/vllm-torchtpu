@@ -2616,9 +2616,9 @@ GROUP_FORMS = ("group_routed_output", "group_transport")
             1,
             {
                 32: GROUP_FORMS,
-                48: ("group_transport",),
-                64: ("group_transport",),
-                96: ("group_transport",),
+                48: GROUP_FORMS,
+                64: GROUP_FORMS,
+                96: GROUP_FORMS,
                 128: (),
             },
         ),
@@ -2627,8 +2627,8 @@ GROUP_FORMS = ("group_routed_output", "group_transport")
 )
 def test_k31_dp2_moe_output_goes_to_the_dp_group_by_shape(sequence_rows, forms):
     """Attention DP2's MoE output exchanges by DP group, keyed by shape: the routed
-    output and the output transport at plain B32, B24x4 and B32x4, the transport
-    alone at plain B48 (B64's forms), B64 and B96, neither at plain B128 or B16x4.
+    output and the output transport at plain B32, B48 (B64's forms), B64, B96, B24x4
+    and B32x4, neither at plain B128 or B16x4.
     Traced over Kimi's expert loop (the routed expert stream reads the repacked
     expert layout, which ``decode_step`` does not build), in a subprocess (the
     kernel config is process-wide)."""

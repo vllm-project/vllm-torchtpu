@@ -387,16 +387,20 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
     # Attention DP2's 128 group rows (B256) always send FP8: with it the 4-slot ring hides the combine's wait (measured: the
     # B256 MLA attend 520 -> 282 us).
     fp8_default = group == 16 and heads == 6 and batch == 128 and sequence_rows in (1, 2, 4)  # (B256's plain decode, B128x2 and B64x4 verifies)
+    # Attention DP2 at KernelConfig.dcp_fp8_query_shapes too, verifies included in the four-slot ring.
+    listed = (group == 16 and heads == 6 and _config().attention_dp == 2
+              and (batch * 2 // sequence_rows, sequence_rows) in _config().dcp_fp8_query_shapes)
+    fp8_default = fp8_default or listed
     query_dtype = (jnp.uint8 if (_config().dcp_query_wire == "fp8" or fp8_default) and cache_dtype == jnp.float8_e4m3fn
                    and not bf16_operands and (plain or fp8_wire or fp8_default or _grouped_spec(batch, group, heads, sequence_rows))
                    else jnp.bfloat16)
     if chunked(batch, force_chunks):
         chunk, ring = chunk_layout(batch, heads, chunk_rows=chunk_rows)
         rows = packet_layout(batch, heads)[0] * chunk
-        if query_dtype == jnp.uint8 and not (group == 16 and sequence_rows > 1 and batch != 128):
+        if query_dtype == jnp.uint8 and (listed or not (group == 16 and sequence_rows > 1 and batch != 128)):
             # The smaller query buffers make two-chunk lookahead fit at B64.
-            # Attention DP's verifies keep one chunk: two change their outputs
-            # at 128 rows.
+            # Attention DP's verifies keep one chunk ahead, except at 128 group rows
+            # and at dcp_fp8_query_shapes.
             ring = 4
         elif gathered_ring(batch, heads, sequence_rows, gathered) and chunk_rows is None:
             ring = 3
@@ -2620,6 +2624,9 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     # the forwards cross the chip.
     relay_ahead = (self.query_relay and "gather" not in self.skip
                    and self._dp2_shape() in _config().dcp_query_relay_shapes)
+    # With queries two chunks ahead, a chunk's direct packets are in a chunk early, so the relay forwards them then
+    # and their forwards cross the chip under the local attention.
+    forward_early = relay_ahead and lookahead >= 2
 
     def forward_queries(slot, second):
         # Every other chip's packets on this rank's side to the chip's other rank.
@@ -2814,6 +2821,10 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         between()
     if self.index is not None:  # Kimi-K3.1: every row scores, then one select over all rows
         self.index.receive_fields()
+    if forward_early:  # chunk 0's forwards cross under the score and select
+        with self._scope("gather_wait"):
+            forward_queries(ring(0), ring(0) + ring_slots)
+    if self.index is not None:
         self.index.score_and_select()
         self.plan_gather()
         steps = [(self.counts[b] + self.span - 1) // self.span for b in range(batch)]
@@ -2839,8 +2850,11 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
 
         if relay_ahead:
             with self._scope("gather_wait"):
-                slot = ring(c)
-                forward_queries(slot, slot + ring_slots)
+                if forward_early:
+                    pl.when(c + 1 < live)(lambda: forward_queries(ring(c + 1), ring(c + 1) + ring_slots))
+                else:
+                    slot = ring(c)
+                    forward_queries(slot, slot + ring_slots)
 
             @pl.when(done >= 0)
             def merge_ahead():
