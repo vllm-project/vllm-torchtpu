@@ -105,8 +105,13 @@ BLOCK_STEPS_AHEAD = 4  # block-major steps of page DMAs in flight beyond the one
 # Calls of this many rows or more (plain B256, the B64x4 verify): two steps; a deeper ring does not fit their VMEM.
 BLOCK_STEPS_AHEAD_ROWS = 128
 # Block-major items a step in one-pass calls at the carried fetch's shapes (block_units): a step's dots wait out the
-# MXU result latency once, so wider steps pay it over more items.
-WIDE_BLOCK_UNITS = 16
+# MXU result latency once, so wider steps pay it over more items. Verify calls (sequence_rows > 1) keep 16-item steps.
+WIDE_BLOCK_UNITS = 24
+VERIFY_WIDE_BLOCK_UNITS = 16
+# Rows with pages a carried block-major step's fetches find in closed form from the cursor's (IndexScorer._fetch_step);
+# the step's fetches past them take the walk's loop. Verify calls keep two, matching their 16-item steps.
+FETCH_ROWS = 3
+VERIFY_FETCH_ROWS = 2
 FIELD_SLOTS = 8  # the fields buffer's rows a batch row: one FP32 tile (packet head slots are at most 4)
 BF16_FIELD_LANE = 64  # of the packet's fifth lane tile: BF16 packet lanes 576:640
 FP8_FIELD_LANE = 72  # uint8 packet lanes 584:640; 576:584 keep the latent query's scale bytes
@@ -229,7 +234,8 @@ def block_units(rows: int, sequence_rows: int, one_pass: bool = False) -> int:
     block-major loop step scores in calls of ``rows`` rows (:func:`select_rows`),
     ``BLOCK_UNITS`` from 16 rows and half of it at 8 (also at one sequence of 4 at
     the compile sizes of ``KernelConfig.dsa_score_four_rows_batches``), ``WIDE_BLOCK_UNITS``
-    from 16 rows of a call of every row (``one_pass``) at :func:`fetch_carry`'s shapes; 0 (the
+    (``VERIFY_WIDE_BLOCK_UNITS`` at ``sequence_rows`` > 1) from 16 rows of a call of every row
+    (``one_pass``) at :func:`fetch_carry`'s shapes; 0 (the
     per-sequence page loop) when off, below 8 rows otherwise, for sequences that
     do not divide 8, or without grouped new tokens."""
     config = _config()
@@ -239,15 +245,15 @@ def block_units(rows: int, sequence_rows: int, one_pass: bool = False) -> int:
         four = rows == sequence_rows == 4 and compile_size(rows, sequence_rows) in config.dsa_score_four_rows_batches
         return BLOCK_UNITS // 2 if four else 0
     if rows >= 16 and one_pass and fetch_carry(rows, sequence_rows):
-        return WIDE_BLOCK_UNITS
+        return WIDE_BLOCK_UNITS if sequence_rows == 1 else VERIFY_WIDE_BLOCK_UNITS
     return BLOCK_UNITS if rows >= 16 else BLOCK_UNITS // 2
 
 
 def block_steps_ahead(units: int, batch: int) -> int:
     """Block-major steps whose pages are in flight while one is scored in calls of ``batch`` rows: wider steps
-    keep as many pages in flight as ``BLOCK_UNITS``-item ones; two from ``BLOCK_STEPS_AHEAD_ROWS`` rows."""
+    keep at least as many pages in flight as ``BLOCK_UNITS``-item ones; two from ``BLOCK_STEPS_AHEAD_ROWS`` rows."""
     ahead = BLOCK_STEPS_AHEAD if batch < BLOCK_STEPS_AHEAD_ROWS else 2
-    return ahead * BLOCK_UNITS // units if units > BLOCK_UNITS else ahead
+    return -(-ahead * BLOCK_UNITS // units) if units > BLOCK_UNITS else ahead
 
 
 def ring_slots(batch: int, local_tokens: int, sequence_rows: int = 1) -> int:
@@ -528,7 +534,8 @@ def carried_cursor(batch: int, ring: int, sequence_rows: int = 1) -> int:
     table entry (``IndexScorer._fetch_pages``)."""
     if not fetch_carry(batch, sequence_rows):
         return 0
-    ring = max(ring, *(units * (block_steps_ahead(units, batch) + 1) for units in (BLOCK_UNITS, WIDE_BLOCK_UNITS)))
+    wide = WIDE_BLOCK_UNITS if sequence_rows == 1 else VERIFY_WIDE_BLOCK_UNITS
+    ring = max(ring, *(units * (block_steps_ahead(units, batch) + 1) for units in (BLOCK_UNITS, wide)))
     return 1 + ring + 1 + batch + 1
 
 
@@ -1093,6 +1100,20 @@ class IndexScorer:
         and recorded only when it holds (the cursor advances regardless)."""
         s = self.s
         at, page, count, entry, slot, item = carry
+        self._fetch_at(at, page, entry, slot, live)
+        following = s.following[at & 0xFF]  # at <= batch: following[batch] is batch, no pages
+        wrap = page + 1 >= count
+        return (jnp.where(wrap, following & 0xFFFF, at), jnp.where(wrap, 0, page + 1),
+                jnp.where(wrap, jax.lax.shift_right_logical(following, 16), count),
+                jnp.where(wrap, s.cursor[self.entry_at + 1 + (at & 0xFF)],
+                          entry + (self.group if self.global_pages else 1)),
+                jnp.where(slot + 1 == self.ring_count, 0, slot + 1), item + 1)
+
+    def _fetch_at(self, at, page, entry, slot, live=None):
+        """The carried fetch of page ``page`` (flat table entry ``entry``) of the row of cursor word ``at`` into ring
+        slot ``slot``: its DMA starts and its row and page are recorded in the slot's cursor entry, only when ``live``
+        (traced) holds if given."""
+        s = self.s
         # A fetch past the last (not live) has at == batch, row 0 and entry 0: its table read stays in bounds.
         row = jax.lax.shift_right_logical(at, 8)
         block = self.table_ref[entry]
@@ -1108,13 +1129,6 @@ class IndexScorer:
             issue()
         else:
             pl.when(live)(issue)
-        following = s.following[at & 0xFF]  # at <= batch: following[batch] is batch, no pages
-        wrap = page + 1 >= count
-        return (jnp.where(wrap, following & 0xFFFF, at), jnp.where(wrap, 0, page + 1),
-                jnp.where(wrap, jax.lax.shift_right_logical(following, 16), count),
-                jnp.where(wrap, s.cursor[self.entry_at + 1 + (at & 0xFF)],
-                          entry + (self.group if self.global_pages else 1)),
-                jnp.where(slot + 1 == self.ring_count, 0, slot + 1), item + 1)
 
     def _first_entry(self, row):
         """The flat table entry of row ``row``'s first page on this rank."""
@@ -1126,26 +1140,50 @@ class IndexScorer:
         bit 8, so a fetch reads no order table."""
         return position | (self._row_at(position) << 8)
 
-    def _fetch_step(self, n, whole: bool):
-        """:meth:`_fetch_pages` for a block-major step: ``units`` fetches straight-line, each issued when it is among
-        the ``n`` (traced, at most ``2 units``), the cursor walked unconditionally and the one after ``min(n,
-        units)`` fetches kept (no select on the walk's chain), then the rest in :meth:`_fetch_pages`' loop.
-        ``whole``: a call of every row, whose fetches run to the last item: fewer than ``units`` of them reach the
-        walk's end, where it stays (``following[batch]``), so the cursor after ``units`` is the one kept."""
-        s = self.s
+    def _fetch_step(self, n, base):
+        """:meth:`_fetch_pages` for the block-major step of items ``base ..`` with ``n`` fetches (traced, at most ``2
+        units``): ``(fetch, rest)``. In the steady state, the cursor a ring beyond ``base``, fetch ``k`` takes item
+        ``k``'s slot, and the first ``units`` that stay within ``FETCH_ROWS`` rows with pages from the cursor's are
+        each found from the cursor in closed form (no chain through the walk): the step calls ``fetch(k)`` once item
+        ``k``'s slot is read and ``rest()`` once every read is done, which takes the others in :meth:`_fetch_pages`'
+        loop (every fetch out of the steady state). The same DMAs and records in the same order as the walk's."""
+        s, U, stride = self.s, self.units, self.group if self.global_pages else 1
+        at, page, count, entry = s.cursor[0], s.cursor[1], s.cursor[2], s.cursor[self.entry_at]
         slot, item = s.cursor[3], s.cursor[self.item_at]
-        cursors = [(s.cursor[0], s.cursor[1], s.cursor[2], s.cursor[self.entry_at], slot, item)]
-        for k in range(self.units):
-            cursors.append(self._fetch_one(cursors[-1], k < n))
-        kept = cursors[-1][:4] if whole else cursors[0][:4]
-        for k in range(1, 1 if whole else self.units + 1):
-            kept = tuple(jnp.where(n >= k, new, old) for new, old in zip(cursors[k][:4], kept, strict=True))
-        done = jnp.minimum(n, self.units)
-        slot = slot + done
-        s.cursor[0], s.cursor[1], s.cursor[2], s.cursor[self.entry_at] = kept
-        s.cursor[3] = jnp.where(slot >= self.ring_count, slot - self.ring_count, slot)
+        # The walk's rows from the cursor's: each one's cursor word, pages and the table entry of its page 0, and the
+        # fetch that takes its page 0 (fetch k is page k - firsts[j] of row j).
+        rows, firsts = [(at, count, entry - page * stride)], [-page]
+        fetch_rows = FETCH_ROWS if self.sequence_rows == 1 else VERIFY_FETCH_ROWS
+        for _ in range(fetch_rows):
+            word, pages, _ = rows[-1]
+            following = s.following[word & 0xFF]  # word <= batch: following[batch] is batch, no pages
+            firsts.append(firsts[-1] + pages)
+            rows.append((following & 0xFFFF, jax.lax.shift_right_logical(following, 16),
+                         s.cursor[self.entry_at + 1 + (word & 0xFF)]))
+        done = jnp.where(item == base + self.ring_count, jnp.minimum(jnp.minimum(n, U), firsts[fetch_rows]), 0)
+
+        def place(k, last: int):  # fetch k's row among rows ..last: its cursor word, the page, pages, page 0's entry
+            row, first = rows[0], firsts[0]
+            for j in range(1, last + 1):
+                later = k >= firsts[j]
+                row = tuple(jnp.where(later, new, old) for new, old in zip(rows[j], row, strict=True))
+                first = jnp.where(later, firsts[j], first)
+            return row[0], k - first, row[1], row[2]
+
+        def fetch(k: int):
+            word, row_page, _, start = place(k, fetch_rows - 1)
+            fetch_slot, live = slot + k, k < done
+            # A fetch that does not hold reads table entry 0: past the rows above, its entry may leave the table.
+            self._fetch_at(word, row_page, jnp.where(live, start + row_page * stride, 0),
+                           jnp.where(fetch_slot >= self.ring_count, fetch_slot - self.ring_count, fetch_slot), live)
+
+        word, row_page, pages, start = place(done, fetch_rows)
+        s.cursor[0], s.cursor[1], s.cursor[2] = word, row_page, pages
+        s.cursor[self.entry_at] = start + row_page * stride
+        after = slot + done
+        s.cursor[3] = jnp.where(after >= self.ring_count, after - self.ring_count, after)
         s.cursor[self.item_at] = item + done
-        pl.when(n > self.units)(lambda: self._fetch_pages(n - self.units))
+        return fetch, lambda: pl.when(n > done)(lambda: self._fetch_pages(n - done))
 
     def _step_slots(self, first, whole: bool):
         """The ring slots of a block-major step's items from slot ``first`` (increments). ``whole``: a call of every
@@ -1175,13 +1213,17 @@ class IndexScorer:
     def _selections(self):
         return self.selection if isinstance(self.selection, (list, tuple)) else [self.selection]
 
-    def set_round_hook(self, hook):
-        """``hook`` runs while the select's first exchange is in flight (once a step that selects)."""
-        for selection in self._selections():
-            selection.round_hook = hook
+    def set_round_hooks(self, *hooks):
+        """Hook ``k`` runs while the first pass's select's step ``k``'s first exchange is in flight (once a step that
+        selects; ``TopkSelect.round_hooks``)."""
+        selection = self._selections()[0]
+        if len(hooks) > selection.form.sure_rounds:
+            raise ValueError(f"select: {len(hooks)} round hooks, but every call runs {selection.form.sure_rounds} "
+                             f"rounds")
+        selection.round_hooks = hooks
 
     def round_hook_runs(self):
-        """Whether the select runs the round hook: it selects, through at least one exchange stage."""
+        """Whether the select runs the round hooks: it selects, through at least one exchange stage."""
         selection = self._selections()[0]
         if not selection.stages:
             return jnp.bool_(False)
@@ -1192,7 +1234,8 @@ class IndexScorer:
         copy: the select turns them into keys in place) select each row's
         top-k across the group (when the step scores). With two passes
         (:func:`select_rows`) each half of the rows is scored into the one
-        scores view and selected by its own ``TopkSelect`` before the next."""
+        scores view and selected by its own ``TopkSelect`` before the next.
+        ``after_score`` runs once, between the first pass's score and its select."""
         selections = self._selections()
         if len(selections) > 1 and self.s.debug is not None:
             raise ValueError("index_debug takes one select pass: no halves")
@@ -1206,7 +1249,7 @@ class IndexScorer:
                     copy = self._debug_copy(outputs, "scores", self.s.scores)
                     copy.start()
                     copy.wait()
-            if after_score is not None:
+            if after_score is not None and g == 0:
                 after_score()
             pl.when(self.runs)(lambda selection=selection: selection.run(self.s.scores))
             if self.s.gather is not None:
@@ -1417,11 +1460,9 @@ class IndexScorer:
         @functools.partial(jax.lax.fori_loop, 0, (item_hi - item_lo + U - 1) // U, init_val=slot0)
         def step(b, slot0):
             base = item_lo + U * b
-            if self.carry:  # the items' rows and pages as their fetches recorded them (the step fetches last)
-                items = []
-                for k, slot in enumerate(self._step_slots(slot0, rows == self.batch)):
-                    meta = s.cursor[self.meta_at + slot]
-                    items.append((base + k < item_hi, meta & 0xFFFF, jax.lax.shift_right_logical(meta, 16), slot))
+            if self.carry:  # rows and pages: read with each slot after the waits, not held across them in spills
+                items = [(base + k < item_hi, None, None, slot)
+                         for k, slot in enumerate(self._step_slots(slot0, rows == self.batch))]
             else:
                 if "index_fetch" not in self.skip:
                     limit = jnp.minimum(total, base + (self.ahead + 1) * U)
@@ -1438,11 +1479,17 @@ class IndexScorer:
                 for valid, _, _, slot in items:
                     copy = pltpu.make_async_copy(s.ring.at[slot], s.ring.at[slot], s.semaphores.at[slot])
                     pl.when(valid)(copy.wait)
+            if self.carry:  # into the slots of the items scored so far: up to a ring beyond them
+                limit = jnp.minimum(total, jnp.minimum(base + U, item_hi) + self.ring_count)
+                fetch, rest = self._fetch_step(jnp.clip(limit - s.cursor[self.item_at], 0, 2 * U), base)
             # The ring, queries, weights and scores may be views of one allocation (the decode stack's): every read
             # of the step goes before its stores, which would otherwise order the later reads behind them.
             reads = []
-            for valid, row, page, slot in items:
-                if not self.carry:  # a carried slot's meta is always a fetched (or prime's) sequence's first row
+            for k, (valid, row, page, slot) in enumerate(items):
+                if self.carry:  # as the item's fetch recorded them: always a fetched (or prime's) sequence's first row
+                    meta = s.cursor[self.meta_at + slot]
+                    row, page = meta & 0xFFFF, jax.lax.shift_right_logical(meta, 16)
+                else:
                     row = jnp.minimum(row, self.batch - W)  # a sequence's first row (clamped past the last item)
                 held = s.ring.at[slot]
                 exponents = held[pl.ds(tokens, dsa_cache.SCALE_ROWS), :].astype(jnp.int32) if dots else None
@@ -1450,9 +1497,13 @@ class IndexScorer:
                 stacked = s.queries[pl.ds(row, W)].reshape(INDEX_HEADS * W, INDEX_DIM) if dots else None
                 weights = s.weights[pl.ds(row, W)] if dots else None
                 lengths = [s.cursor[4 + row + j] for j in range(W)]
-                reads.append((row, exponents, keys, stacked, weights, lengths))
+                reads.append((row, page, exponents, keys, stacked, weights, lengths))
+                # Every k, in order: _fetch_step wrote the cursor as if each live one ran. A live fetch k has
+                # k < n <= min(base + units, item_hi) - base, so item k is in the call and waited on above.
+                if self.carry:  # the item's slot is read: the page it takes next may start
+                    fetch(k)
             out = []  # (target planes, chunk, value, store mask)
-            for (valid, _, page, _), (row, exponents, keys, stacked, weights, lengths) in zip(items, reads, strict=True):
+            for (valid, *_), (row, page, exponents, keys, stacked, weights, lengths) in zip(items, reads, strict=True):
                 if parts == 1:
                     vrow = self._score_vrow(row, 0)[1]
                     sub_first, tile_base = vrow & 7, pl.multiple_of(vrow - (vrow & 7), 8)
@@ -1486,9 +1537,8 @@ class IndexScorer:
             if store:
                 for planes, c, value, keep in out:
                     pltpu.store(planes.at[c], value, mask=keep)
-            if self.carry:  # into the slots of the items scored so far: up to a ring beyond them
-                limit = jnp.minimum(total, jnp.minimum(base + U, item_hi) + self.ring_count)
-                self._fetch_step(jnp.clip(limit - s.cursor[self.item_at], 0, 2 * U), rows == self.batch)
+            if self.carry:
+                rest()
                 return jnp.where(slot0 + U >= self.ring_count, slot0 + U - self.ring_count, slot0 + U)
             return slot0
 

@@ -63,8 +63,8 @@ class _PaddedBf16Rows(pool_alias.Reinterpret):
 PHASE_SCOPES = _config().phase_scopes
 LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beats the direct one (14.2 -> 9.7 us at 64, 25.0 -> 14.4 at 128)
 # Attention DP2 shapes (requests, rows per sequence; plain B48 takes B64's) of the routed expert stream's paired passes and early setup
-# (the B8x4 verify: early setup only, its paired passes are slower), and those whose latent gather is staged without the router's
-# overlap, by the route selection after which its host stage runs.
+# (the B8x4 verify: early setup only, its paired passes are slower), and by shape the route selection after which the staged latent
+# gather's host stage runs.
 STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4))
 STREAM_EARLY_SETUP_SHAPES = (*STREAM_EXPERT_LOOP_SHAPES, (8, 4))
 LATENT_STAGED_SELECTIONS = {(96, 1): 6, (32, 4): 4, (64, 1): 10}
@@ -73,6 +73,15 @@ LATENT_STAGED_SELECTIONS = {(96, 1): 6, (32, 4): 4, (64, 1): 10}
 SINGLE_OWNER_RESIDUAL_BATCHES = (32, 48, 64, 96)
 # Attention DP2 shapes whose KDA chunks run by row and head (kda's chunk_by_head).
 KDA_HEAD_RECURRENCE_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1))
+# The staged latent gather's host-mate stage sends to the other-parity core of each other chip (rank ^ 3, 5, 7, not rank ^ 2, 4, 6), and
+# the sibling stage then sends the four columns a core holds: every chip-to-chip hop of the stage joins two cores of different parity.
+LATENT_STAGE_TWO_CROSSED = True
+# Its z-line stage sends my shard to the other-parity core of my chip on each other host (rank ^ 8k ^ 1): a core's column then holds the
+# other parity's shards of the other hosts, and the next stages forward them unchanged.
+LATENT_STAGE_ONE_CROSSED = True
+# The unchunked forwarding routed tail's chip stage sends each pair sum to the other-parity core of the other chip (rank ^ 2k ^ 1): each
+# core sums its own lane and the other parity's lanes of the other chips, so the die-to-die stage before it sends the sibling's set.
+ROUTED_TAIL_CROSSED_CHIP_STAGE = True
 # Attention DP2 verifies (requests, rows per sequence) whose rows-as-ready gathers (pre-attention and MoE input) split their pieces over
 # each rank pair's two cores, which hold the same rows: each core sends half and the pair swaps halves, half the gathers' ICI bytes.
 DP_ROWS_PAIR_SPLIT_SHAPES = ((32, 4),)
@@ -87,7 +96,7 @@ SHARED_GROUP_HOST_SHAPES = (((32, 1), (64, 1), (96, 1)) if SHARED_GROUP_HOST_PLA
     ((32, 4),) if SHARED_GROUP_HOST_VERIFY else ())
 # Attention DP2 shapes (as above) without the overlapped shared reduction whose shared-expert reduce-scatter still finishes its in-host
 # sum and starts its cross-host exchange from the expert stream's polls, off the routed tail (moe's poll_shared_reduction).
-SHARED_POLLED_PLAIN = True  # plain B32
+SHARED_POLLED_PLAIN = False  # plain B32
 SHARED_POLLED_VERIFY = True  # the B32x4 verify
 SHARED_POLLED_SHAPES = (((32, 1),) if SHARED_POLLED_PLAIN else ()) + (((32, 4),) if SHARED_POLLED_VERIFY else ())
 # Attention DP2 shapes (as above) whose MoE runs the expert stream, the latent-up copy start and the routed reduction's first sends
@@ -96,6 +105,15 @@ ROUTED_SEND_IN_EXPERT_REGION = True
 ROUTED_SEND_REGION_SHAPES = ((32, 1), (64, 1), (96, 1), (32, 4)) if ROUTED_SEND_IN_EXPERT_REGION else ()
 # Plain DP2 B48 too (it forms by the B64 shape, stack's compile_size); off: the region made its step slower.
 ROUTED_SEND_REGION_PLAIN48 = False
+# Plain attention DP2 batch sizes whose MoE projects and starts the latent gather while the router's score halves cross the chip (moe's
+# overlap_router_latent), not before the router's dot: the latent dot fills the score exchange's wait.
+# Not B48: its direct (unstaged) latent gather then starts a router dot later and its wait surfaced (+72 us/step);
+# not B96: its staged gather's host stage runs after selection 6 and the overlap cost its step ~20-50 us.
+OVERLAP_ROUTER_LATENT_PLAIN_DP2 = (32, 64)
+# Plain attention DP2 batch sizes whose MoE runs the shared expert's projections inside the router's top-k loop (moe's
+# shared_during_routing): its MXU work fills the picks' vector-bound chain instead of running between the routing and the expert stream.
+# Not B64: there the router's latent overlap fills the same window, and the two together cost ~100 us/step against the overlap alone.
+SHARED_DURING_ROUTING_PLAIN_DP2 = (32, 48)
 
 
 # Routed experts over the repacked weight layout (KernelConfig.routed_expert_stream; off for the aggregate engine): expert_gu (E, 2, 480, 768) and expert_down (E, 104, 3584)
@@ -347,7 +365,6 @@ def _route_hidden_states(
     )
     local_route_counts = jnp.zeros((batch_size,), jnp.int32)
     probability_totals = jnp.zeros((batch_size,), jnp.float32)
-    expert_ids = jnp.arange(expert_count)[None, :]
     route_slots = jnp.arange(selected_expert_count)[None, :]
     lane_routes = (
         _pick_routes_by_lane(
@@ -356,29 +373,47 @@ def _route_hidden_states(
         if lane_picks
         else None
     )
+    # Winners are non-negative, so a range check and a subtraction give the
+    # same ownership and local id as // and %, without a vector division.
+    first_local_expert = rank // expert_tensor_parallel * local_expert_count
+    probability_parts = [uncorrected_probabilities[:, k * 128:(k + 1) * 128] for k in range(7)]
+    lane = jax.lax.broadcasted_iota(jnp.int32, (batch_size, 128), 1)
     # Only top-k rank is sequential. Every score reduction and ownership
     # operation carries the leading batch dimension with no per-row control.
     for selection in range(selected_expert_count):
         if lane_routes is not None:
             winners, probabilities = lane_routes[selection]
         else:
-            winners = jnp.argmax(
-                routing_scores_vmem[:, :expert_count], axis=1
-            ).astype(jnp.int32)
-            winner_mask = expert_ids == winners[:, None]
+            parts = [routing_scores_vmem[:, pl.ds(k * 128, 128)] for k in range(len(probability_parts))]
+
+            def pick(x, x_part, y, y_part):
+                take = x >= y
+                return jnp.where(take, x, y), jnp.where(take, x_part, y_part)
+
+            def part(k):
+                return jnp.full(lane.shape, k, jnp.int32)
+
+            first, first_part = pick(parts[0], part(0), parts[3], part(3))
+            second, second_part = pick(parts[1], part(1), parts[4], part(4))
+            third, third_part = pick(parts[2], part(2), parts[5], part(5))
+            first, first_part = pick(first, first_part, parts[6], part(6))
+            first, first_part = pick(first, first_part, second, second_part)
+            best, best_part = pick(first, first_part, third, third_part)
+            hit = lane == jnp.argmax(best, axis=1).astype(jnp.int32)[:, None]
+            masks = [hit & (best_part == k) for k in range(len(parts))]
+            parts = [jnp.where(mask, -jnp.inf, part) for mask, part in zip(masks, parts)]
+            for k, scores in enumerate(parts):
+                routing_scores_vmem[:, pl.ds(k * 128, 128)] = scores
+            winners = jnp.sum(jnp.where(hit, best_part * 128 + lane, 0), axis=1)
             probabilities = jnp.sum(
-                jnp.where(winner_mask, uncorrected_probabilities, 0), axis=1
-            )
-            routing_scores_vmem[:, :expert_count] = jnp.where(
-                winner_mask, -jnp.inf, routing_scores_vmem[:, :expert_count]
+                functools.reduce(jnp.add, [jnp.where(mask, part, 0.0) for mask, part in zip(masks, probability_parts)]),
+                axis=1,
             )
         probability_totals += probabilities
 
         counts_before_selection = local_route_counts
-        owned_locally = (
-            winners // local_expert_count
-            == rank // expert_tensor_parallel
-        )
+        local_winners = winners - first_local_expert
+        owned_locally = (local_winners >= 0) & (local_winners < local_expert_count)
         if live_rows is not None:
             owned_locally &= live_rows
         destination_mask = (
@@ -387,7 +422,7 @@ def _route_hidden_states(
         )
         selected_experts = jnp.where(
             destination_mask,
-            (winners % local_expert_count)[:, None],
+            local_winners[:, None],
             selected_experts,
         )
         selected_probabilities = jnp.where(
@@ -2783,6 +2818,7 @@ def moe(
     expert_early_setup: bool = False,
     single_owner_transport: bool = False,
     routed_send_in_expert_region: bool = False,
+    shared_during_routing: bool = False,
 ) -> None:
     """Execute one mixture-of-experts layer inside a Pallas program.
 
@@ -2825,6 +2861,9 @@ def moe(
     ``routed_send_in_expert_region``: the expert stream, the latent-up copy
     start and the routed reduction's first sends run in a loop of one trip,
     which the instruction overlays place as one region.
+    ``shared_during_routing``: the shared expert's projections run inside the
+    router's top-k loop, after selection 7, as with ``overlap_router_latent``
+    and sharded shared outputs, not after the routing.
     """
     batch_size, hidden_size = hidden_ref.shape
     expert_count = weights.routing_projection.shape[1]
@@ -3054,7 +3093,9 @@ def moe(
     overlap_router_latent = (
         overlap_router_latent and overlap_latent_gather and owned_hidden_ref is None
     )
-    overlap_shared_routing = overlap_router_latent and shared_sharded
+    if shared_during_routing and selected_expert_count <= 7:
+        raise ValueError("shared_during_routing runs the shared expert after route selection 7")
+    overlap_shared_routing = (overlap_router_latent and shared_sharded) or shared_during_routing
     latent_slot = reduction_phase[0] % 2
 
     def latent_copy(offset):
@@ -3079,8 +3120,9 @@ def moe(
 
     # The staged latent gather (config.latent_gather_staged; ranks are 8 * host + 2 * chip + core): the 31 shards reach every rank in three
     # forwarding stages, each one shard-wide DMA straight into its natural lane slot, with its own receive semaphore. Stage 1 sends my
-    # shard along the z line (the same chip and core on the other three hosts), stage 2 sends the four shards of my z column to the other
-    # three chips of my host (same core), stage 3 sends the 16 shards of my core class to the sibling core. Stage 2 runs at the end of
+    # shard along the z line (the same chip on the other three hosts, LATENT_STAGE_ONE_CROSSED picks the core), stage 2 sends the four
+    # shards of my z column to the other three chips of my host (LATENT_STAGE_TWO_CROSSED picks the core), stage 3 sends the 16 shards I
+    # then hold to the sibling core, which holds the other 16. Stage 2 runs at the end of
     # the routing and stage 3 inside the expert stream (routed_expert_stream's ``advance_latent``), both after the receives they forward.
     staged_gather = (
         ROUTED_EXPERT_STREAM and _config().latent_gather_staged
@@ -3106,17 +3148,23 @@ def moe(
         view = latent_vmem.at[:, : count * 128]
         tpu.make_async_copy(view, view, semaphore).wait()
 
+    # Stage 2's peers (LATENT_STAGE_TWO_CROSSED: the other parity's cores); stage 3 sends the columns of rank ^ m for m in (0,) + those.
+    stage_two_offsets = tuple(offset ^ int(LATENT_STAGE_TWO_CROSSED) for offset in (2, 4, 6))
+
+    def column_shard(j):  # my column's shard from host (rank // 8) ^ j: with LATENT_STAGE_ONE_CROSSED, my chip's other core's there
+        return rank ^ (8 * j) ^ int(LATENT_STAGE_ONE_CROSSED and j > 0)
+
     def latent_gather_stage_two():  # my z column's other three shards have landed: forward the column to my host-mates
         wait_latent_shards(3, latent_receive_semaphores.at[latent_slot])
-        for z in range(4):
-            for offset in (2, 4, 6):
-                latent_shard_copy(8 * z + jax.lax.rem(rank, 8), rank ^ offset, 1).start()
+        for j in range(4):
+            for offset in stage_two_offsets:
+                latent_shard_copy(column_shard(j), rank ^ offset, 1).start()
 
-    def latent_gather_stage_three():  # my host's columns have landed: send my core class to the sibling core
+    def latent_gather_stage_three():  # my host's columns have landed: send the four columns I hold to the sibling core
         wait_latent_shards(12, latent_receive_semaphores.at[2 + latent_slot])
-        for z in range(4):
-            for t in range(4):
-                latent_shard_copy(8 * z + 2 * t + jax.lax.rem(rank, 2), rank ^ 1, 2).start()
+        for j in range(4):
+            for m in (0,) + stage_two_offsets:
+                latent_shard_copy(column_shard(j) ^ m, rank ^ 1, 2).start()
 
     def wait_for_latent_gather_staged():
         wait_latent_shards(16, latent_receive_semaphores.at[4 + latent_slot])
@@ -3129,7 +3177,7 @@ def moe(
         ).astype(jnp.bfloat16)
         if staged_gather:
             for offset in (8, 16, 24):
-                latent_shard_copy(rank, rank ^ offset, 0).start()
+                latent_shard_copy(rank, rank ^ offset ^ int(LATENT_STAGE_ONE_CROSSED), 0).start()
             return
         for offset in (
             31, 30, 29, 27, 23, 15, 28, 26, 25, 22, 21, 19,
@@ -3238,7 +3286,7 @@ def moe(
                 shared_gate_up[:, :shared_width],
                 shared_gate_up[:, shared_width:],
             )
-            if not overlap_shared_routing:
+            if not (overlap_shared_routing and shared_sharded):  # sharded outputs project the down shards later
                 dense_copies.down.wait()
             if shared_sharded:
                 # The routed outputs are zeroed by the expert stream; until then
@@ -3353,10 +3401,10 @@ def moe(
             )
             wait_for_latent_gather()
 
-        if overlap_shared_routing:
-            dense_copies.down.wait()
-        else:
+        if not overlap_shared_routing:
             prepare_shared_compute()
+        elif shared_sharded:
+            dense_copies.down.wait()
 
     assert prepare_started is None or prepare_weights_vmem is not None, "started copies need pooled weights"
     if prepare_weights_vmem is not None:
@@ -3735,17 +3783,28 @@ def moe(
             count = 1  # other batch sizes (warmup shapes) whose shards do not split into whole 8-row tiles stay unchunked
         return count
 
-    def forward_sibling_copy():
-        """The unchunked forwarding tail's first exchange: the four shards of the sibling's lanes, die-to-die."""
-        other = (1 - rank % 2) * 4
-        return tpu.make_async_remote_copy(
-            routed_send_storage().reshape(8, lane_payload, 128).at[pl.ds(other, 4)],
-            expert_local_reduction_vmem.at[pl.ds(other, 4), :lane_payload, :],
-            send_semaphores.at[10],
-            receive_semaphores.at[10],
-            device_id=(rank ^ 1,),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
+    def forward_pair_slots(core_rank):
+        """The slots whose pair sums core_rank makes in the unchunked forwarding tail (slot (l & 1) * 4 + l // 2 holds lane l's shard)."""
+        chip, parity = core_rank % 8 // 2, core_rank % 2
+        if not ROUTED_TAIL_CROSSED_CHIP_STAGE:
+            return [parity * 4 + q for q in range(4)]
+        return [parity * 4 + chip] + [(1 - parity) * 4 + (chip ^ k) for k in (1, 2, 3)]
+
+    def forward_sibling_copies():
+        """The unchunked forwarding tail's first exchange: the four shards of the sibling's pair sums, die-to-die."""
+        # Uncrossed, the sibling's slots are its parity's block: one copy.
+        slots = forward_pair_slots(rank ^ 1) if ROUTED_TAIL_CROSSED_CHIP_STAGE else [pl.ds((1 - rank % 2) * 4, 4)]
+        return [
+            tpu.make_async_remote_copy(
+                routed_send_storage().reshape(8, lane_payload, 128).at[slot],
+                expert_local_reduction_vmem.at[slot, :lane_payload, :],
+                send_semaphores.at[10],
+                receive_semaphores.at[10],
+                device_id=(rank ^ 1,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            for slot in slots
+        ]
 
     def start_routed_reduction(local_expert_outputs):
         """The latent-up copy and the routed reduction's first sends (forwarding: the shards' encode and the die-to-die start)."""
@@ -3767,7 +3826,8 @@ def moe(
                     )
                 if routed_tail_chunk_count() == 1:
                     # Started before after_experts, whose next-layer requests then run while it is in flight.
-                    forward_sibling_copy().start()
+                    for copy in forward_sibling_copies():
+                        copy.start()
             else:
                 if batch_size < 8 * tokens_per_lane:
                     # Zero the padding tokens of the last lanes.
@@ -3907,8 +3967,8 @@ def moe(
             reduction_phase[0] += 2
             return
         if forward_tail:
-            # Slots are by lane parity: the shard of lane l is slot (l & 1) * 4 + l // 2. Receive slots: the sibling's four shards land in
-            # this core's parity block of expert_local_reduction_vmem, the chip stage's three in the other block (by sending chip).
+            # Slots are by lane parity: the shard of lane l is slot (l & 1) * 4 + l // 2. Receive slots of expert_local_reduction_vmem: the
+            # sibling's four shards land in the slots of forward_pair_slots(rank), the chip stage's three in the others (by sending chip).
             lane = rank % 8
             chip, parity = lane // 2, lane % 2
             block, other = parity * 4, (1 - parity) * 4
@@ -4063,23 +4123,29 @@ def moe(
                     copy.wait_recv()
                 return copies
 
-            # Die-to-die: the four shards that belong to the sibling's lanes, started with their encode (t1).
-            local_sends = [forward_sibling_copy()]
-            local_sends[0].wait_recv()
-            for q in range(4):
-                send_slots.at[block + q][...] = encode_shard_value(
-                    decode_shard(send_slots[block + q]) + decode_shard(receive_slots[block + q, :lane_payload, :])
+            # Die-to-die: the four shards whose pair sums the sibling makes, started with their encode (t1).
+            local_sends = forward_sibling_copies()
+            for copy in local_sends:
+                copy.wait_recv()
+            # Each pair sum adds the pair's two partials (on either core: a + b == b + a).
+            for slot in forward_pair_slots(rank):
+                send_slots.at[slot][...] = encode_shard_value(
+                    decode_shard(send_slots[slot]) + decode_shard(receive_slots[slot, :lane_payload, :])
                 )
-            # Chip to chip: the pair sum for each other chip's lane of this parity, into that chip's other-block slot (by my chip).
+            # Chip to chip: each pair sum I made for another chip's lane, to that lane's core (ROUTED_TAIL_CROSSED_CHIP_STAGE: the other
+            # parity), into the slot by my chip of my other parity block (crossed: the receiver's own block, which its sibling leaves free).
+            crossed = int(ROUTED_TAIL_CROSSED_CHIP_STAGE)
+            sent_block, received_block = (other, block) if crossed else (block, other)
             local_sends += start_and_receive([
                 tail_copy(
-                    send_slots.at[block + (chip ^ (offset // 2))], receive_slots.at[other + chip, :lane_payload, :], rank ^ offset, 11,
+                    send_slots.at[sent_block + (chip ^ (offset // 2))], receive_slots.at[other + chip, :lane_payload, :],
+                    rank ^ offset ^ crossed, 11,
                 )
                 for offset in (2, 4, 6)
             ])
             host_sum = decode_shard(send_slots[block + chip])
             for offset in (2, 4, 6):
-                host_sum = host_sum + decode_shard(receive_slots[other + (chip ^ (offset // 2)), :lane_payload, :])
+                host_sum = host_sum + decode_shard(receive_slots[received_block + (chip ^ (offset // 2)), :lane_payload, :])
             expert_host_reduction_vmem.at[rank // 8, :lane_payload, :][...] = encode_shard_value(host_sum)
             _phase_end(t3)
             t4 = _phase_start("t4_routed_host")
@@ -4717,6 +4783,9 @@ if set(WEIGHT_STREAMS) - set(STREAMED_WEIGHTS):
 # overlap in time.
 DEEP_STREAM_BASE = 24
 
+# KDA input-projection ring slots in pool region B (KernelConfig.kda_input_region_b_shapes).
+KDA_REGION_B_SLOTS = 5
+
 
 def _stream_base(name, depth):
     return STREAMED_WEIGHTS[name][1] if depth <= 4 else DEEP_STREAM_BASE
@@ -4792,7 +4861,14 @@ DP_WEIGHT_STREAMS = {
 }
 
 
-def _dp_dcp_weight_streams(dp: int, group_rows: int) -> dict[str, tuple[int, int]]:
+# Plain attention DP2 B96 (48 group rows): KDA input ring depth. With the output
+# ring's three slots over the input ring (kda_output_over_input_ring_shapes), 8
+# slots load 11 of a layer's first held shard's 13 chunks during the previous
+# layer's MoE tail. 9 exceeds VMEM by 0.4 MiB.
+KDA_RING_DEPTH_DP2_B96 = 8
+
+
+def _dp_dcp_weight_streams(dp: int, group_rows: int, sequence_rows: int) -> dict[str, tuple[int, int]]:
     """Attention DP under DCP: the KDA input projection (13 chunks per held
     shard) and MLA q-down (12) stream so the DCP pages and packets fit, while
     key-value-up stays resident. Ring depths shrink as the group rows grow;
@@ -4803,6 +4879,8 @@ def _dp_dcp_weight_streams(dp: int, group_rows: int) -> dict[str, tuple[int, int
         depths = (13, 12)
     else:
         depths = {16: (10, 9), 24: (7, 7), 32: (7, 7)}.get(group_rows, (4, 4))
+        if sequence_rows == 1 and group_rows == 48:
+            depths = (KDA_RING_DEPTH_DP2_B96, depths[1])
     streams = {"k_projection": (13 * dp, depths[0]), "m_qa": (12, depths[1]), "m_kb": (dp, dp)}
     if dp == 2 and group_rows == 1:
         streams.update(m_qb=(dp, dp), m_gate=(dp, dp))
@@ -4843,6 +4921,9 @@ class ChunkedWeightStream:
     With ``depth`` equal to the chunk count the slots are the chunks' own
     parts of ``full`` (the weight's whole VMEM view); a smaller depth reuses
     slots inside ``full``'s pool range (``pool`` from byte ``offset``).
+    ``overflow`` (byte offset, slot count) appends ring slots outside that
+    range, in pool memory another weight holds until a later phase: they
+    deepen the ring, and their first positions wait for ``start_overflow``.
 
     ``start`` issues the first ``depth`` positions. Consumers ``wait`` for a
     position, read ``view``, then ``release`` it, which issues the position
@@ -4854,15 +4935,19 @@ class ChunkedWeightStream:
     """
 
     def __init__(self, source, full, semaphores, *, axis, sizes, depth, base=0,
-                 pool=None, offset=None, order=None):
+                 pool=None, offset=None, order=None, overflow=None):
         if axis not in ("columns", "rows"):
             raise ValueError("Stream axis must be 'columns' or 'rows'")
-        self.axis, self.sizes, self.depth, self.chunks = axis, tuple(sizes), depth, len(sizes)
+        overflow_offset, self.overflow = overflow or (None, 0)
+        self.axis, self.sizes, self.chunks = axis, tuple(sizes), len(sizes)
+        self.depth = depth + self.overflow
         extent = source.shape[1 if axis == "columns" else 0]
         if sum(self.sizes) != extent:
             raise ValueError("Chunk sizes must cover the streamed axis")
-        if not 1 <= depth <= self.chunks or base + depth > semaphores.shape[0]:
+        if not 1 <= self.depth <= self.chunks or base + self.depth > semaphores.shape[0]:
             raise ValueError("Stream depth must fit the chunks and the semaphores")
+        if self.overflow and not depth < self.depth < self.chunks:
+            raise ValueError("Overflow slots must deepen a ring")
         if order is not None and len(set(self.sizes)) != 1:
             raise ValueError("A reordered stream needs equal chunk sizes")
         self.source, self.full, self.semaphores, self.base, self.order = (
@@ -4880,11 +4965,14 @@ class ChunkedWeightStream:
                 raise ValueError("Ring slots exceed the weight's pool range")
             self.slots = tuple(
                 pool_alias.view(
-                    pool.at[pl.ds((offset + slot * slot_bytes) // 128, slot_bytes // 128), :],
+                    pool.at[pl.ds(start // 128, slot_bytes // 128), :],
                     shape,
                     full.dtype,
                 )
-                for slot in range(depth)
+                for start in (
+                    *(offset + slot * slot_bytes for slot in range(depth)),
+                    *(overflow_offset + slot * slot_bytes for slot in range(self.overflow)),
+                )
             )
 
     def _chunk(self, position):
@@ -4917,7 +5005,11 @@ class ChunkedWeightStream:
         )
 
     def start(self):
-        for position in range(self.depth):
+        for position in range(self.depth - self.overflow):
+            self._copy(position).start()
+
+    def start_overflow(self):
+        for position in range(self.depth - self.overflow, self.depth):
             self._copy(position).start()
 
     def wait(self, position):
@@ -5051,8 +5143,11 @@ class KdaStateStream:
                                 self.write_semaphores.at[slot, 1]),
         )
 
-    def prime(self):
-        for index in range(min(2, self.chunks)):
+    def prime(self, count=2):
+        """Start the first ``count`` chunks' reads; releases refill from there."""
+        assert count <= self.buffer_count
+        self.primed = min(count, self.chunks)
+        for index in range(self.primed):
             for copy in self._reads(index):
                 copy.start()
 
@@ -5073,7 +5168,7 @@ class KdaStateStream:
         if self.four_buffers:
             return
         ahead = index + 2
-        if ahead < self.chunks:
+        if self.primed <= ahead < self.chunks:
             if ahead >= 3:
                 # Buffer ahead % 3 last held chunk ahead - 3.
                 for copy in self._writes(ahead - 3):
@@ -5101,8 +5196,12 @@ class KdaStateStream:
         for copy in self._writes(index):
             copy.start()
         ahead = index + 2
+        # ahead >= 2 always: a deeper prime alone needs the lower bound.
+        refill_condition = ahead < self.chunks
+        if self.primed > 2:
+            refill_condition &= ahead >= self.primed
 
-        @pl.when(ahead < self.chunks)
+        @pl.when(refill_condition)
         def refill():
             @pl.when(ahead >= 3)
             def drain():
@@ -6564,7 +6663,7 @@ def mla_dcp_shards(
     The q/kv latents are computed once; each shard's queries come from its
     chunk of the query-up stream and are absorbed with its W_UK columns (the
     key-value-up stream holds every shard); the output gates are projected
-    while the query gather is in flight. W_UV and the gate leave each shard's
+    in the attention's ``between`` (``mla_dcp.DcpAttention.attend``). W_UV and the gate leave each shard's
     gated attention in ``attended_out[shard]`` for the caller's output
     projection. The new latent row is handed out through ``new_key_ref``
     rows 0..2 as in :func:`mla`.
@@ -8439,6 +8538,11 @@ DENSE = ("dense_gu", "dense_down")  # layer 0's MLP, used when the stack include
 NAMES = MOE + KDA + MLA + NORMS
 
 
+def _reciprocal_rms(values, epsilon):
+    """``rsqrt(mean(values**2) + epsilon)`` of each row of an FP32 value, ``[rows, 1]``."""
+    return jax.lax.rsqrt(jnp.mean(values * values, axis=1, keepdims=True) + epsilon)
+
+
 def _residual_mixture_row(
     block_values,
     prefix_value,
@@ -8447,13 +8551,21 @@ def _residual_mixture_row(
     *,
     epsilon,
     relaxed_reduction_order=False,
+    block_rms=None,
 ):
-    """Compute one row of the learned residual mixture."""
-    def normalized_scores(values):
+    """Compute one row of the learned residual mixture.
+
+    ``block_rms`` (relaxed order only): the snapshots' ``_reciprocal_rms``,
+    ``[8, 1]``, cached since they last changed rather than reduced again.
+    """
+    if block_rms is not None and not relaxed_reduction_order:
+        raise ValueError("a cached block RMS needs the relaxed reduction order")
+
+    def normalized_scores(values, reciprocal_rms=None):
         scores = jnp.sum(values * folded[...], axis=1, keepdims=True)
-        return scores * jax.lax.rsqrt(
-            jnp.mean(values * values, axis=1, keepdims=True) + epsilon
-        )
+        if reciprocal_rms is None:
+            reciprocal_rms = _reciprocal_rms(values, epsilon)
+        return scores * reciprocal_rms
 
     if relaxed_reduction_order:
         block_values = block_values.astype(jnp.float32)
@@ -8464,7 +8576,7 @@ def _residual_mixture_row(
         # therefore intentionally restricted to the relaxed mode.
         scores = jnp.concatenate(
             (
-                normalized_scores(block_values),
+                normalized_scores(block_values, block_rms),
                 normalized_scores(prefix_value),
             ),
             axis=0,
@@ -8503,6 +8615,47 @@ def _residual_mixture_row(
 RESIDUAL_MIXTURE_ROWS = 8
 
 
+def _sublane_merge(low, high, distance):
+    """One butterfly level of two [8, 128] tiles: a sublane whose ``distance``
+    bit is clear sums ``low`` with the sublane ``distance`` above it, a sublane
+    whose bit is set sums ``high`` with the one ``distance`` below it."""
+    clear = (jax.lax.broadcasted_iota(jnp.int32, low.shape, 0) & distance) == 0
+    if distance == 4:
+        mate = tpu.roll(jnp.where(clear, high, low), 4, 0)
+    else:
+        mate = jnp.where(clear, tpu.roll(low, 8 - distance, 0), tpu.roll(high, distance, 0))
+    return jnp.where(clear, low, high) + mate
+
+
+def _block_sublane_sums(values):
+    """``jnp.sum(values, axis=0)`` of an [8, hidden] FP32 value, eight 128-lane
+    blocks a tile: tile g's sublane k is block 8g + k's sum.
+
+    Each sum adds the same pairs as the sublane reduction Mosaic lowers that
+    sum to (rows k and k + 4, then 2 apart, then 1 apart), so it is bitwise
+    the same, but each butterfly level runs on half as many tiles and the
+    sums come out packed for one strided store per eight blocks.
+    """
+    if values.shape[1] % 128:
+        raise ValueError(f"residual mixture: hidden {values.shape[1]} is not whole 128-lane blocks")
+    blocks = [values[:, lane : lane + 128] for lane in range(0, values.shape[1], 128)]
+    blocks += [jnp.zeros_like(blocks[0])] * (-len(blocks) % 8)
+    tiles = []
+    for g in range(0, len(blocks), 8):
+        v = blocks[g : g + 8]
+        even = _sublane_merge(_sublane_merge(v[0], v[4], 4), _sublane_merge(v[2], v[6], 4), 2)
+        odd = _sublane_merge(_sublane_merge(v[1], v[5], 4), _sublane_merge(v[3], v[7], 4), 2)
+        tiles.append(_sublane_merge(even, odd, 1))
+    return tiles
+
+
+def _residual_mixture_sums_shape(hidden, packed_sums):
+    """The FP32 ``sums`` scratch of ``_relaxed_residual_mixture_rows``."""
+    if packed_sums:
+        return (hidden // 128 * RESIDUAL_MIXTURE_ROWS, 128)
+    return (RESIDUAL_MIXTURE_ROWS, hidden)
+
+
 def _relaxed_residual_mixture_rows(
     block_rows,
     prefix_rows,
@@ -8511,6 +8664,8 @@ def _relaxed_residual_mixture_rows(
     sums,
     *,
     epsilon,
+    packed_sums=True,
+    block_rms=None,
 ):
     """The relaxed-order mixture of up to RESIDUAL_MIXTURE_ROWS rows, each row
     computed with the FP32 operations of ``_residual_mixture_row``.
@@ -8518,7 +8673,88 @@ def _relaxed_residual_mixture_rows(
     Per row only the [8, hidden] block terms run (their weighted sum lands in
     ``sums``); the prefix rows' score and weighted add run once over all rows'
     tiles rather than per row on one sublane of each vreg. ``block_rows(i)``
-    is row i's snapshots, ``prefix_rows`` a [rows, hidden] ref.
+    is row i's snapshots, ``prefix_rows`` a [rows, hidden] ref, ``sums`` a
+    ``_residual_mixture_sums_shape(hidden, packed_sums)`` FP32 ref: packed,
+    row i's block j at row RESIDUAL_MIXTURE_ROWS * j + i, else row i at row i.
+    ``block_rms(i)``, if given, is row i's cached ``block_rms`` of
+    ``_residual_mixture_row``.
+    """
+    def normalized_scores(values, reciprocal_rms=None):
+        scores = jnp.sum(values * folded[...], axis=1, keepdims=True)
+        if reciprocal_rms is None:
+            reciprocal_rms = _reciprocal_rms(values, epsilon)
+        return scores * reciprocal_rms
+
+    rows = prefix_rows.shape[0]
+    blocks = prefix_rows.shape[1] // 128
+    prefix_scores = normalized_scores(prefix_rows[...].astype(jnp.float32))
+    residual_indices = jax.lax.broadcasted_iota(jnp.int32, (9, 1), 0)
+    active = (residual_indices < active_block_count) | (residual_indices == 8)
+    prefix_weights = []
+    for row in range(rows):
+        block_values = block_rows(row).astype(jnp.float32)
+        reciprocal_rms = None if block_rms is None else block_rms(row)
+        scores = jnp.concatenate(
+            (normalized_scores(block_values, reciprocal_rms), prefix_scores[row : row + 1]),
+            axis=0,
+        )
+        probabilities = jax.nn.softmax(
+            jnp.where(active, scores, -jnp.inf), axis=0
+        )
+        weighted = block_values * probabilities[:8]
+        if packed_sums:
+            for g, tile in enumerate(_block_sublane_sums(weighted)):
+                count = min(8, blocks - 8 * g)
+                sums[pl.ds(RESIDUAL_MIXTURE_ROWS * 8 * g + row, count, stride=RESIDUAL_MIXTURE_ROWS)] = tile[:count]
+        else:
+            sums[pl.ds(row, 1)] = jnp.sum(weighted, axis=0, keepdims=True)
+        prefix_weights.append(probabilities[8:9])
+    if packed_sums:
+        block_sums = jnp.concatenate(
+            [sums[pl.ds(RESIDUAL_MIXTURE_ROWS * block, rows)] for block in range(blocks)], axis=1
+        )
+    else:
+        block_sums = sums[:rows]
+    mixed = block_sums + prefix_rows[...].astype(jnp.float32) * jnp.concatenate(
+        prefix_weights, axis=0
+    )
+    return mixed.astype(jnp.bfloat16)
+
+
+# DP held row counts whose snapshots are stored block by block, a block's rows
+# on sublanes (_relaxed_residual_mixture_tile); others keep two rows a tile.
+RESIDUAL_SNAPSHOT_TILE_ROWS = (16,)
+
+
+def _sublane_tree_sum(values):
+    """The sum of eight arrays associated as the reduction of one 8-sublane
+    vreg (rotate by 4, 2 and 1, each followed by an add)."""
+    return ((values[0] + values[4]) + (values[2] + values[6])) + (
+        (values[1] + values[5]) + (values[3] + values[7])
+    )
+
+
+def _relaxed_residual_mixture_tile(
+    block_tile,
+    prefix_rows,
+    folded,
+    active_block_count,
+    store,
+    never_false,
+    *,
+    epsilon,
+):
+    """``store`` ``_relaxed_residual_mixture_rows`` of up to eight rows whose
+    snapshots are stored block by block: ``block_tile(i)`` is block i of the
+    eight rows, ``[8, hidden]`` with a row on each sublane.
+
+    Every row keeps the FP32 operations and order of ``_residual_mixture_row``:
+    its block scores reduce one sublane of an ``[8, hidden]`` operand as
+    there, and the sums over the softmax entries and over the weighted blocks,
+    which reduce sublanes there, add whole arrays in that reduction's order
+    instead of rotating each row's vregs. The weighted sum reloads the blocks
+    in a region of its own (``never_false``), which spills less than keeping
+    them live across the softmax.
     """
     def normalized_scores(values):
         scores = jnp.sum(values * folded[...], axis=1, keepdims=True)
@@ -8527,27 +8763,28 @@ def _relaxed_residual_mixture_rows(
         )
 
     rows = prefix_rows.shape[0]
-    prefix_scores = normalized_scores(prefix_rows[...].astype(jnp.float32))
-    residual_indices = jax.lax.broadcasted_iota(jnp.int32, (9, 1), 0)
-    active = (residual_indices < active_block_count) | (residual_indices == 8)
-    prefix_weights = []
-    for row in range(rows):
-        block_values = block_rows(row).astype(jnp.float32)
-        scores = jnp.concatenate(
-            (normalized_scores(block_values), prefix_scores[row : row + 1]),
-            axis=0,
+    scores = [
+        jnp.where(
+            index < active_block_count,
+            normalized_scores(block_tile(index).astype(jnp.float32))[:rows],
+            -jnp.inf,
         )
-        probabilities = jax.nn.softmax(
-            jnp.where(active, scores, -jnp.inf), axis=0
-        )
-        sums[pl.ds(row, 1)] = jnp.sum(
-            block_values * probabilities[:8], axis=0, keepdims=True
-        )
-        prefix_weights.append(probabilities[8:9])
-    mixed = sums[:rows] + prefix_rows[...].astype(jnp.float32) * jnp.concatenate(
-        prefix_weights, axis=0
-    )
-    return mixed.astype(jnp.bfloat16)
+        for index in range(8)
+    ]
+    scores.append(normalized_scores(prefix_rows[...].astype(jnp.float32)))
+    maximum = functools.reduce(jnp.maximum, scores)
+    exponentials = [jnp.exp(score - maximum) for score in scores]
+    # The nine-entry softmax sum adds entry 8 (a second vreg) to sublane 0 first.
+    total = _sublane_tree_sum([exponentials[0] + exponentials[8], *exponentials[1:8]])
+    probabilities = [value / total for value in exponentials]
+
+    @pl.when(never_false)
+    def weighted_sum():
+        blocks = _sublane_tree_sum([
+            block_tile(index).astype(jnp.float32)[:rows] * probabilities[index]
+            for index in range(8)
+        ])
+        store((blocks + prefix_rows[...].astype(jnp.float32) * probabilities[8]).astype(jnp.bfloat16))
 
 
 def _residual_mixture_by_row(
@@ -8980,10 +9217,12 @@ def _mla_scoped_scratch(
         # reads the span and the buffers from the shape).
         *mla_dcp.scoped_scratch(batch_size, heads=dcp_heads,
                                 cache_dtype=dcp_dtype, page_tokens=dcp_page_tokens, sequence_rows=sequence_rows,
-                                native=(index_scores and dcp_heads == mla_dcp.HEADS_PER_RANK
-                                        and dcp_dtype == jnp.float8_e4m3fn
-                                        and mla_dcp.verify_shape(batch_size, sequence_rows)
-                                        in ((1, 8), (2, 4), (2, 8), (8, 4), (16, 4))),
+                                native=(index_scores and dcp_dtype == jnp.float8_e4m3fn
+                                        and (dcp_heads == mla_dcp.HEADS_PER_RANK
+                                             and mla_dcp.verify_shape(batch_size, sequence_rows)
+                                             in ((1, 8), (2, 4), (2, 8), (8, 4), (16, 4))
+                                             or index_gather and mla_dcp.native_dp2_verify(
+                                                 batch_size, dcp_heads, sequence_rows, dcp_dtype))),
                                 compact_new_rows=(_four_ring_slots(index_scores, batch_size, sequence_rows)
                                                   or mla_dcp.gathered_ring(batch_size, dcp_heads, sequence_rows,
                                                                            index_gather)),
@@ -9340,7 +9579,7 @@ def stack(
     kda_shard_swap = attention_dp_ownership and sp_owners == 1
     stream_config = {
         **DP_WEIGHT_STREAMS.get(attention_dp, {}),
-        **(_dp_dcp_weight_streams(attention_dp, group_rows) if attention_dp > 1 else {}),
+        **(_dp_dcp_weight_streams(attention_dp, group_rows, sequence_rows) if attention_dp > 1 else {}),
         **({"k_projection": (attention_dp, 1)} if kda_shard_swap else {}),
         **default_streams,
         **WEIGHT_STREAMS,
@@ -9363,11 +9602,25 @@ def stack(
         dp_held_rows if attention_dp_ownership
         else owned_rows if blocks_owned else batch_size
     )
+    # Rows of each snapshot block when the held rows' snapshots are stored
+    # block by block (_relaxed_residual_mixture_tile), else 0.
+    snapshot_tile_rows = (
+        -(-dp_held_rows // 8) * 8
+        if (attention_dp_ownership and residual_reduction_order == "relaxed" and not _vmem_profile()
+            and not sp8_residual and not kda_shard_swap and dp_held_rows in RESIDUAL_SNAPSHOT_TILE_ROWS)
+        else 0
+    )
     # One copy of each per-owner row region with a traced owner index (program
     # size O(1) in the owner count). BF16 row slices at a traced offset must be
     # provably 16-aligned, so owners need a multiple of 16 rows (B64 at sp=4,
     # B128 at sp=8); smaller owners use unrolled copies.
     owner_generic = blocks_owned and owned_rows % 16 == 0
+    # DP row ownership's relaxed mixtures read their snapshots' reciprocal RMS
+    # from a cache refreshed when the snapshots change (every 12 layers); not
+    # in the VMEM profile, whose snapshots live in HBM to free VMEM.
+    # Not with snapshot tiles (snapshot_tile_rows), whose mixture reads the tiles.
+    cached_block_rms = (attention_dp_ownership and residual_reduction_order == "relaxed"
+                        and not _vmem_profile() and not snapshot_tile_rows)
     # The trace-time arena manager (``VmemPool``) places the router, attention
     # input projections, routed-expert slots and layer 0's dense slabs; under
     # DP the router reuses the drained stream slots.
@@ -9535,7 +9788,10 @@ def stack(
     compile_size = 64 if plain_dp2 and batch_size == 48 else batch_size // sequence_rows
     # Attention DP2's MoE output exchanges by DP group (moe's group_routed_output and group_transport).
     dp2_shape = (compile_size, sequence_rows) if attention_dp == 2 and index_keys else None
+    # The same keyed by the real request count, for forms B48 does not take from B64.
+    dp2_request_shape = (batch_size // sequence_rows, sequence_rows) if dp2_shape else None
     group_routed_output = dp2_shape in _config().moe_group_output_shapes
+    packed_mixture_sums = dp2_request_shape not in _config().residual_mixture_row_sum_shapes
     group_transport = dp2_shape in _config().moe_group_transport_shapes
     pair_split_pieces = dp2_shape in DP_ROWS_PAIR_SPLIT_SHAPES
     pair_split_routed_gather = dp2_shape in ROUTED_GATHER_PAIR_SPLIT_SHAPES
@@ -9560,6 +9816,16 @@ def stack(
         stream_config["k_projection"] = (kda_input_ring[0], kda_input_ring[1] + output_slots)
         # The output ring lies over the input ring's last output_slots slots (attention_views).
         kda_output_offset = kda_input_ring[1] * input_slot_bytes
+    # KernelConfig.kda_input_region_b_shapes: the KDA input ring's overflow slots in pool region B.
+    kda_region_b_slots = 0
+    if dp2_request_shape in _config().kda_input_region_b_shapes and not kda_shard_swap and "kda" not in DEBUG_SKIP:
+        ring_chunks, ring_depth = stream_config.get("k_projection", (1, 1))
+        if one_sequence or ring_depth + KDA_REGION_B_SLOTS >= ring_chunks:
+            raise ValueError("kda_input_region_b_shapes: needs a free region B and a ring short of every chunk")
+        kda_region_b_slots = KDA_REGION_B_SLOTS
+        kda_overflow_ring = (ring_chunks, ring_depth + kda_region_b_slots)  # for the stream semaphores
+        kda_input_slot_bytes = pool_alias.storage_size(
+            pooled_shape("k_projection"), local_weights["k_projection"].dtype) // ring_depth
     pool_weights = {
         name: jax.ShapeDtypeStruct(pooled_shape(name), value.dtype)
         for name, value in local_weights.items()
@@ -9569,6 +9835,18 @@ def stack(
     kda_ahead_scratch = (
         (tpu.VMEM((kda_ahead_chunks, group_rows, 1664 // kda_ahead_chunks), jnp.bfloat16),)
         if dp2_shape in _config().kda_projection_ahead_shapes and stream_kda_state and sequence_rows == 1 else ()
+    )
+    # A streamed KDA state's row-chunk buffers and their read and write semaphores (KdaStateStream).
+    kda_state_buffer_count = 4 if batch_size == 32 and attention_dp == 1 and not KDA_STAGED else 3
+    kda_state_scratch = (
+        tpu.VMEM((kda_state_buffer_count, kda_row_chunk, *states[0].shape[2:]), states[0].dtype),
+        tpu.VMEM((kda_state_buffer_count, kda_row_chunk, *states[1].shape[2:]), states[1].dtype),
+        tpu.SemaphoreType.DMA((kda_state_buffer_count, 2)),
+        tpu.SemaphoreType.DMA((kda_state_buffer_count, 2)),
+    )
+    # KernelConfig.kda_state_early_prime_shapes (static-kind KDA layers only, below).
+    kda_state_early_prime = (
+        dp2_request_shape in _config().kda_state_early_prime_shapes and stream_kda_state and attention_dp > 1
     )
     if (group_routed_output or group_transport) and not (
         sp_owners == 4 and moe_token_scatter_output and moe_routed_reduce_scatter
@@ -9706,6 +9984,9 @@ def stack(
             common = common[:-1]
         else:
             headroom_pad = None
+        block_rms_vmem = None
+        if cached_block_rms:
+            *common, block_rms_vmem = common
         pair_lanes = None
         if (_vmem_profile() and (not _vmem_profile())):
             *common, pair_lanes = common
@@ -9774,6 +10055,27 @@ def stack(
 
         def kda_state_destination(vmem):
             return vmem.at[pl.ds(0, 1)] if select_state_row else vmem
+
+        def dp_kda_state_stream(state_index, history_buffers, state_buffers, read_semaphores, write_semaphores):
+            """Attention DP's state stream of one KDA layer, unprimed. State rows are
+            head-shard-major, then the group's sequences (shard k of group row p at
+            k * G + p). One flattened stream keeps its two-chunk lookahead across
+            those shards without allocating another state buffer."""
+            return KdaStateStream(
+                convolution_ref.at[:, state_index],
+                recurrent_ref.at[:, state_index],
+                convolution_output_ref.at[:, state_index],
+                recurrent_output_ref.at[:, state_index],
+                history_buffers,
+                state_buffers,
+                read_semaphores,
+                write_semaphores,
+                chunk=kda_row_chunk,
+                chunks=attention_dp * (group_rows // kda_row_chunk),
+                slots=slots_ref if slot_reads else None,
+                sequence_rows=sequence_rows,
+                inplace_period=kda_inplace_period,
+            )
 
         def pool_view(name, base=0):
             """The pooled view of one layer weight at its _pool_layout offset
@@ -10097,6 +10399,35 @@ def stack(
                         load=False, store=True)
         else:
             blocks_vmem[...] = jnp.zeros(blocks_vmem.shape, blocks_vmem.dtype)
+        def block_tile(index, start):
+            """Snapshot block ``index`` of held rows start..start + 8 (``snapshot_tile_rows``)."""
+            flat = index * snapshot_tile_rows + start
+            return blocks_vmem.at[flat // 16, pl.ds(flat % 16, 8)]
+
+        def block_rows(row, count=8):
+            """The residual snapshots of one batch row, ``[count, hidden]``."""
+            if snapshot_tile_rows:
+                return jnp.concatenate([
+                    blocks_vmem[(index * snapshot_tile_rows + row) // 16,
+                                pl.ds((index * snapshot_tile_rows + row) % 16, 1)].astype(jnp.float32)
+                    for index in range(count)
+                ])
+            if blocks_block_major:
+                row = row % block_rows_held  # owned rows are held locally
+                if blocks_hbm is not None:
+                    blocks_vmem.wait_unit(row // 2)
+                return blocks_vmem[row // 2, pl.ds((row % 2) * 8, count)]
+            return blocks_vmem[row] if count == 8 else blocks_vmem[row, :count]
+
+        def refresh_block_rms(row):
+            """Cache held row ``row``'s snapshots' reciprocal RMS after they change
+            (the same reduction the mixture would run on them)."""
+            block_rms_vmem[row] = jnp.broadcast_to(
+                _reciprocal_rms(block_rows(row).astype(jnp.float32), eps), block_rms_vmem.shape[1:])
+
+        def cached_rms(row):
+            return block_rms_vmem[row % block_rows_held][:, :1] if cached_block_rms else None
+
         def initialize_blocks(embedding_ref):
             if blocks_hbm is not None:  # the B256 VMEM profile: the snapshots are in HBM, so bring them in for the row inserts
                 with_blocks(lambda: insert_embedding_rows(embedding_ref), store=True)
@@ -10104,7 +10435,15 @@ def stack(
                 insert_embedding_rows(embedding_ref)
 
         def insert_embedding_rows(embedding_ref):
-            if attention_dp_ownership:
+            if snapshot_tile_rows:
+                def initialize_owned_blocks(first):
+                    # Block 0's held rows open the first tile.
+                    blocks_vmem[0, pl.ds(0, dp_held_rows)] = embedding_ref[
+                        pl.ds(first, dp_held_rows)
+                    ].astype(jnp.bfloat16)
+
+                for_dp_owned_rows(initialize_owned_blocks)
+            elif attention_dp_ownership:
                 def initialize_owned_blocks(first):
                     def initialize_own(own_first):
                         for local in range(own_rows):
@@ -10115,6 +10454,9 @@ def stack(
                     for_own_rows(initialize_own)
 
                 for_dp_owned_rows(initialize_owned_blocks)
+                if cached_block_rms:
+                    for local in range(block_rows_held):
+                        refresh_block_rms(local)
             elif blocks_owned:
                 owner_of_rank = (jax.lax.axis_index("tp") % 8) // (8 // sp_owners)
                 for owner_index in range(sp_owners):
@@ -10169,15 +10511,6 @@ def stack(
             if owner_generic:
                 return prefix_vmem[row_slice][local_row : local_row + 1]
             return prefix_vmem[pl.ds(global_row, 1)]
-
-        def block_rows(row, count=8):
-            """The residual snapshots of one batch row, ``[count, hidden]``."""
-            if blocks_block_major:
-                row = row % block_rows_held  # owned rows are held locally
-                if blocks_hbm is not None:
-                    blocks_vmem.wait_unit(row // 2)
-                return blocks_vmem[row // 2, pl.ds((row % 2) * 8, count)]
-            return blocks_vmem[row] if count == 8 else blocks_vmem[row, :count]
 
         def residual(destination, folded, active_block_count):
             _residual_mixture_by_row(
@@ -10265,9 +10598,34 @@ def stack(
                         active_blocks,
                         sums,
                         epsilon=eps,
+                        packed_sums=packed_mixture_sums,
+                        block_rms=lambda row, start=start: cached_rms(start + row),
                     )
 
-            pl.run_scoped(run, tpu.VMEM((RESIDUAL_MIXTURE_ROWS, hidden_size), jnp.float32))
+            pl.run_scoped(run, tpu.VMEM(_residual_mixture_sums_shape(hidden_size, packed_mixture_sums), jnp.float32))
+
+        def store_tile_mixed_rows(folded, active_blocks, destination, after_row=None):
+            """The held rows' relaxed mixture from block-by-block snapshots
+            (``_relaxed_residual_mixture_tile``), eight rows a region;
+            ``after_row`` as in :func:`store_mixed_rows`."""
+            never_false = communication_workspace.reduction_phase[0] >= 0
+            for start in range(0, dp_held_rows, 8):
+                size = min(8, dp_held_rows - start)
+
+                @pl.when(never_false)
+                def store_rows(start=start, size=size):
+                    _relaxed_residual_mixture_tile(
+                        lambda index: block_tile(index, start)[...],
+                        prefix_vmem.at[pl.ds(start, size)],
+                        folded,
+                        active_blocks,
+                        lambda value: destination.__setitem__(pl.ds(start, size), value),
+                        never_false,
+                        epsilon=eps,
+                    )
+                    if after_row is not None:
+                        for row in range(start, start + size):
+                            after_row(row)
 
         def mix_dp_rows(folded, active_blocks, *, layer_index,
                         attention_output=False, start_block=False, after_row=None):
@@ -10299,6 +10657,7 @@ def stack(
                         active_blocks,
                         epsilon=eps,
                         relaxed_reduction_order=residual_reduction_order == "relaxed",
+                        block_rms=cached_rms(row),
                     )
 
                 mix_relaxed_rows = residual_reduction_order == "relaxed"
@@ -10333,15 +10692,25 @@ def stack(
                     for_own_rows(mix_own)
                 else:
                     destination = normalized_vmem if start_block and kda_shard_swap else dp_owned_vmem
+                    if snapshot_tile_rows:
+                        store_tile_mixed_rows(folded, active_blocks, destination, after_row)
                     # Rows sent as they are ready (B32x4) keep one region per row,
                     # which measured faster there than two-row passes.
-                    if mix_relaxed_rows and after_row is None:
+                    elif mix_relaxed_rows and after_row is None:
                         store_relaxed_mixed_rows(folded, active_blocks, destination, 0, dp_held_rows)
                     else:
                         store_mixed_rows(mix_row, destination, after_row=after_row)
                 if blocks_hbm is not None:
                     blocks_vmem.wait_remaining()  # the snapshot below reads every pair (and runs under a condition)
-                if start_block:
+                if start_block and snapshot_tile_rows:
+                    @pl.when(layer_index % 12 == 0)
+                    def snapshot_tiles():
+                        for start in range(0, dp_held_rows, 8):
+                            rows = prefix_vmem[start : start + 8]
+                            for index in range(8):
+                                tile = block_tile(index, start)
+                                tile[...] = jnp.where(layer_index // 12 == index, rows, tile[...])
+                elif start_block:
                     @pl.when(layer_index % 12 == 0)
                     def snapshot():
                         def snapshot_own(first):
@@ -10351,6 +10720,8 @@ def stack(
                                 half[...] = jnp.where(
                                     mask == layer_index // 12, prefix_vmem[first + row : first + row + 1], half[...],
                                 )
+                                if cached_block_rms:
+                                    refresh_block_rms(row)
 
                         for_own_rows(snapshot_own)
 
@@ -10574,7 +10945,11 @@ def stack(
             chunks, depth = stream_config.get(name, (1, 1))
             if chunks == 1:
                 return None
-            base = _stream_base(name, depth)
+            overflow = None
+            if name == "k_projection" and kda_region_b_slots:
+                # From region B's start (_pool_layout): a KDA layer holds nothing there before its MoE prepare.
+                overflow = (pool_layout["latent_up"], kda_region_b_slots)
+            base = _stream_base(name, depth + (overflow[1] if overflow else 0))
             order = None
             if axis == "rows":
                 # Output projections stream in rank-pair feature-row halves,
@@ -10598,6 +10973,7 @@ def stack(
                 source, full, stream_semaphores, axis=axis, sizes=sizes,
                 depth=depth, base=base, order=order,
                 pool=None if offset is None else projection_expert_pool_vmem, offset=offset,
+                overflow=overflow,
             )
             stream.shards = attention_dp
             return stream
@@ -10672,6 +11048,13 @@ def stack(
                 assert input_stream is not None
                 input_stream.successor = streams["output"]
             return {key: stream for key, stream in streams.items() if stream is not None}
+
+        def start_kda_region_b(index, base):
+            """Issue KDA layer ``index``'s input-ring positions in pool region B (its other slots load with the
+            layer's attention prefetch)."""
+            if kda_region_b_slots:
+                guard = communication_workspace.reduction_phase[0] >= 0
+                pl.when(guard)(kda_streams(index - index // 4, base)["input"].start_overflow)
 
         def prefetch_attention(index, base=0):
             kda_projection_vmem, mla_projection_vmem = attention_views(base)
@@ -10932,6 +11315,8 @@ def stack(
             # when its copy was issued, else at the start of the pool.
             attention_base = pool.offset("attention") if pool is not None else 0
             kda_projection_vmem, mla_projection_vmem = attention_views(attention_base)
+            if attention_kind == "kda":
+                start_kda_region_b(layer_index, attention_base)
 
             def capture_aux_hidden(source=None, gather_owned_rows=False):
                 source = prefix_vmem if source is None else source
@@ -11124,54 +11509,57 @@ def stack(
                     )
 
             _phase_end(layer_scope.pop())
-            layer_scope.append(_phase_start("q2_pre_norm_gather"))
-            if kda_shard_swap:
-                # Every row is the swapped projection's input; attention reads
-                # the group's.
-                normalize(normalized_vmem, attention_norm_vmem)
-                data_group = jax.lax.axis_index("tp") // (32 // attention_dp)
-                rows = normalized_vmem[...]
-                group_input_vmem[...] = jnp.where(
-                    data_group == 0, rows[:group_rows], rows[group_rows:]
-                )
-            elif rows_as_ready:
-                with _phase("t0_dp_group_gather"):
-                    finish_q2_rows(group_input_vmem, "q2_gather_wait")
-            elif attention_dp_ownership:
-                normalize_dp_rows(attention_norm_vmem, split=sp8_residual)
-                with _phase("t0_dp_group_gather"):
-                    if sp8_residual:
-                        _gather_sp8_local_rows(
-                            sp8_owned_value(), group_input_vmem,
-                            communication_workspace.shared_local_reduction_vmem,
-                            communication_workspace.send_semaphores,
-                            communication_workspace.receive_semaphores,
-                            relay=plain_dp2)
-                    else:
-                        _gather_local_pair_rows(
-                            dp_owned_vmem, group_input_vmem,
-                            communication_workspace.send_semaphores,
-                            communication_workspace.receive_semaphores,
-                            communication_workspace.shared_local_reduction_vmem,
-                            packed=True, packed_relay=plain_dp2 and batch_size in (64, 96),
-                            hbm_wires=communication_workspace.attn_gather_hbm, single_owner=single_owner)
-            elif rows_as_ready_dcp32:
-                finish_q2_owned(normalized_vmem, "q2_gather_wait")
-            elif sequence_parallel_pre_attention:
-                normalize(owned_rows_vmem, attention_norm_vmem)
-                _gather_local_pair_rows(
-                    owned_rows_vmem,
-                    normalized_vmem,
-                    communication_workspace.send_semaphores,
-                    communication_workspace.receive_semaphores,
-                    communication_workspace.shared_local_reduction_vmem,
-                    owners=sp_owners,
-                    pair_relay=attention_token_scatter and (verify_shape in ((16, 4), (8, 4)) or plain32),
-                )
-            else:
-                normalize(normalized_vmem, attention_norm_vmem)
 
-            _phase_end(layer_scope.pop())
+            def gather_attention_input():
+                """The pre-attention norm and DP row gather (q2)."""
+                layer_scope.append(_phase_start("q2_pre_norm_gather"))
+                if kda_shard_swap:
+                    # Every row is the swapped projection's input; attention reads
+                    # the group's.
+                    normalize(normalized_vmem, attention_norm_vmem)
+                    data_group = jax.lax.axis_index("tp") // (32 // attention_dp)
+                    rows = normalized_vmem[...]
+                    group_input_vmem[...] = jnp.where(
+                        data_group == 0, rows[:group_rows], rows[group_rows:]
+                    )
+                elif rows_as_ready:
+                    with _phase("t0_dp_group_gather"):
+                        finish_q2_rows(group_input_vmem, "q2_gather_wait")
+                elif attention_dp_ownership:
+                    normalize_dp_rows(attention_norm_vmem, split=sp8_residual)
+                    with _phase("t0_dp_group_gather"):
+                        if sp8_residual:
+                            _gather_sp8_local_rows(
+                                sp8_owned_value(), group_input_vmem,
+                                communication_workspace.shared_local_reduction_vmem,
+                                communication_workspace.send_semaphores,
+                                communication_workspace.receive_semaphores,
+                                relay=plain_dp2)
+                        else:
+                            _gather_local_pair_rows(
+                                dp_owned_vmem, group_input_vmem,
+                                communication_workspace.send_semaphores,
+                                communication_workspace.receive_semaphores,
+                                communication_workspace.shared_local_reduction_vmem,
+                                packed=True, packed_relay=plain_dp2 and batch_size in (64, 96),
+                                hbm_wires=communication_workspace.attn_gather_hbm, single_owner=single_owner)
+                elif rows_as_ready_dcp32:
+                    finish_q2_owned(normalized_vmem, "q2_gather_wait")
+                elif sequence_parallel_pre_attention:
+                    normalize(owned_rows_vmem, attention_norm_vmem)
+                    _gather_local_pair_rows(
+                        owned_rows_vmem,
+                        normalized_vmem,
+                        communication_workspace.send_semaphores,
+                        communication_workspace.receive_semaphores,
+                        communication_workspace.shared_local_reduction_vmem,
+                        owners=sp_owners,
+                        pair_relay=attention_token_scatter and (verify_shape in ((16, 4), (8, 4)) or plain32),
+                    )
+                else:
+                    normalize(normalized_vmem, attention_norm_vmem)
+
+                _phase_end(layer_scope.pop())
 
             dense_plan = []
 
@@ -11232,6 +11620,8 @@ def stack(
                 return dense_plan[0]
 
             attention_released = []
+            # This layer's KDA state stream when gather_and_attend primed it (kda_state_early_prime).
+            primed_kda_state = []
 
             def release_attention_for_dense():
                 """One sequence of eight: the attention weights are consumed, so the dense slabs start loading."""
@@ -11245,6 +11635,8 @@ def stack(
             )
 
             def run_delta_attention():
+                if attention_kind != "kda":
+                    start_kda_region_b(layer_index, attention_base)
                 state_index = layer_index - layer_index // 4
                 auxiliary_sources = tuple(
                     kda_auxiliary_source(name, state_index) for name in KDA[4:]
@@ -11417,30 +11809,9 @@ def stack(
                         auxiliary_semaphores,
                     )
                 elif stream_kda_state:
-                    def execute_streamed_dp(history_buffers, state_buffers, read_semaphores, write_semaphores,
-                                            ahead_projection=None):
+                    def execute_streamed_dp(shared_state_stream, ahead_projection=None):
                         streams = kda_streams(state_index, attention_base)
                         chunks_per_shard = group_rows // kda_row_chunk
-                        # State rows are head-shard-major, then the group's
-                        # sequences (shard k of group row p at k * G + p). One
-                        # flattened stream keeps its two-chunk lookahead across
-                        # those shards without allocating another state buffer.
-                        shared_state_stream = KdaStateStream(
-                            convolution_ref.at[:, state_index],
-                            recurrent_ref.at[:, state_index],
-                            convolution_output_ref.at[:, state_index],
-                            recurrent_output_ref.at[:, state_index],
-                            history_buffers,
-                            state_buffers,
-                            read_semaphores,
-                            write_semaphores,
-                            chunk=kda_row_chunk,
-                            chunks=attention_dp * chunks_per_shard,
-                            slots=slots_ref if slot_reads else None,
-                            sequence_rows=sequence_rows,
-                            inplace_period=kda_inplace_period,
-                        )
-                        shared_state_stream.prime()
                         input_stream = streams.get("input")
                         # DP4 runs its 24- and 32-row groups through one traced-shard
                         # body: four unrolled copies stall on instruction overlays.
@@ -11619,15 +11990,14 @@ def stack(
                                 chunk_by_head=dp2_shape in KDA_HEAD_RECURRENCE_SHAPES,
                                 **ahead,
                             )
-                        # All KDA consumers have finished. The final three
-                        # writes are the only outstanding DMAs: every read
-                        # was acquired and earlier writes drained at reuse.
+                        if "project" not in DEBUG_SKIP:
+                            project_attention_dp(kda_projection_vmem[3], streams.get("output"))
+                        # The final three writes drained under the projection, which reads no state buffer; they
+                        # are the only outstanding DMAs: every read was acquired and earlier writes drained at reuse.
                         if group_rows > 8 and "kda" not in DEBUG_SKIP:
                             shared_state_stream.finish_rolled()
                         else:
                             shared_state_stream.finish()
-                        if "project" not in DEBUG_SKIP:
-                            project_attention_dp(kda_projection_vmem[3], streams.get("output"))
 
                     def execute_streamed(history_buffers, state_buffers, read_semaphores, write_semaphores):
                         state_stream = KdaStateStream(
@@ -11678,15 +12048,24 @@ def stack(
                             state_stream=state_stream,
                         )
 
-                    state_buffer_count = 4 if batch_size == 32 and attention_dp == 1 and not KDA_STAGED else 3
-                    pl.run_scoped(
-                        execute_streamed_dp if attention_dp > 1 else execute_streamed,
-                        tpu.VMEM((state_buffer_count, kda_row_chunk, *states[0].shape[2:]), states[0].dtype),
-                        tpu.VMEM((state_buffer_count, kda_row_chunk, *states[1].shape[2:]), states[1].dtype),
-                        tpu.SemaphoreType.DMA((state_buffer_count, 2)),
-                        tpu.SemaphoreType.DMA((state_buffer_count, 2)),
-                        *kda_ahead_scratch,
-                    )
+                    def stream_and_execute_dp(*scratch):
+                        state_stream = dp_kda_state_stream(state_index, *scratch[:4])
+                        state_stream.prime()
+                        execute_streamed_dp(state_stream, *scratch[4:])
+
+                    if primed_kda_state:
+                        # The stream was allocated and primed before the pre-attention gather.
+                        if kda_ahead_scratch:
+                            pl.run_scoped(functools.partial(execute_streamed_dp, primed_kda_state[0]),
+                                          *kda_ahead_scratch)
+                        else:
+                            execute_streamed_dp(primed_kda_state[0])
+                    else:
+                        pl.run_scoped(
+                            stream_and_execute_dp if attention_dp > 1 else execute_streamed,
+                            *kda_state_scratch,
+                            *kda_ahead_scratch,
+                        )
                 else:
                     def execute_scoped(history_vmem, state_vmem, state_semaphores):
                         state_copies = (
@@ -11940,8 +12319,6 @@ def stack(
                 if dp_output is not None:
                     project_attention_dp(*dp_output)
 
-            if pool is not None:
-                pool.acquire("attention")  # the attention code waits for its copies
             def run_attention_phase():
                 if attention_kind == "kda":
                     run_delta_attention()
@@ -11962,17 +12339,31 @@ def stack(
                 run_attention_phase()
                 dp_attended_vmem, dp_compressed_vmem = saved
 
-            with _phase("p1_attention"):
-                if _vmem_profile():
-                    # The attention's shard outputs and gate features are read only inside the attention phase (the projection that
-                    # consumes them runs at its end).
-                    pl.run_scoped(
-                        run_attention_scoped,
-                        tpu.VMEM((attention_dp, group_rows, 384), jnp.bfloat16),
-                        tpu.VMEM((group_rows, 640), jnp.bfloat16),
-                    )
-                else:
-                    run_attention_phase()
+            def gather_and_attend(*state_scratch):
+                if state_scratch:
+                    state_stream = dp_kda_state_stream(layer_index - layer_index // 4, *state_scratch)
+                    state_stream.prime(state_stream.buffer_count)
+                    primed_kda_state.append(state_stream)
+                gather_attention_input()
+                if pool is not None:
+                    pool.acquire("attention")  # the attention code waits for its copies
+                with _phase("p1_attention"):
+                    if _vmem_profile():
+                        # The attention's shard outputs and gate features are read only inside the attention phase (the projection that
+                        # consumes them runs at its end).
+                        pl.run_scoped(
+                            run_attention_scoped,
+                            tpu.VMEM((attention_dp, group_rows, 384), jnp.bfloat16),
+                            tpu.VMEM((group_rows, 640), jnp.bfloat16),
+                        )
+                    else:
+                        run_attention_phase()
+
+            if attention_kind == "kda" and kda_state_early_prime:
+                # The state reads land during the gather, which waits on the interconnect.
+                pl.run_scoped(gather_and_attend, *kda_state_scratch)
+            else:
+                gather_and_attend()
             if pool is not None and not attention_released:
                 pool.release("attention")
             shared_gate_up_stream = prepare_started = None
@@ -12290,13 +12681,14 @@ def stack(
                     overlap_router_latent=((attention_dp == 2 and batch_size in (128, 256) and sequence_rows == 1)
                                            or verify256_dp2
                                            or verify_shape in ((1, 8), (2, 4), (8, 4)) or plain32
-                                           or plain_dp2 and batch_size == 32
+                                           or plain_dp2 and batch_size in OVERLAP_ROUTER_LATENT_PLAIN_DP2
                                            or verify4_dp2 and batch_size <= 32 or verify8_dp2 and batch_size <= 32
                                            or small_plain_dp2),
                     overlap_shared_reduction=((attention_dp == 2 and batch_size in (48, 64, 128, 256) and sequence_rows == 1)
                                               or verify256_dp2
                                               or verify_shape == (16, 4) or plain_dp2 and batch_size == 96),
                     poll_shared_reduction=dp2_shape in SHARED_POLLED_SHAPES,
+                    shared_during_routing=plain_dp2 and batch_size in SHARED_DURING_ROUTING_PLAIN_DP2,
                     token_scatter_output=moe_token_scatter_output,
                     routed_reduce_scatter=moe_routed_reduce_scatter,
                     prepare_weights_vmem=(
@@ -12871,7 +13263,8 @@ def stack(
         # owned rows miscompiles across loop iterations). Above B8 or with DP
         # row ownership: BF16, two rows per native (16, 128) tile.
         (tpu.VMEM((16, 128), jnp.bfloat16) if _vmem_profile() else tpu.VMEM(
-            (-(-block_rows_held // 2), 16, hidden_size) if blocks_block_major else (batch_size, 8, hidden_size),
+            (snapshot_tile_rows // 2, 16, hidden_size) if snapshot_tile_rows
+            else (-(-block_rows_held // 2), 16, hidden_size) if blocks_block_major else (batch_size, 8, hidden_size),
             jnp.bfloat16 if blocks_block_major else jnp.float32,
         )),
         tpu.VMEM(prefix.shape, jnp.bfloat16),
@@ -12914,7 +13307,8 @@ def stack(
         ),
         tpu.SemaphoreType.DMA((1,)),
         tpu.SemaphoreType.DMA((dense_slabs,)),
-        tpu.SemaphoreType.DMA((_stream_semaphore_count(stream_config),)),
+        tpu.SemaphoreType.DMA((_stream_semaphore_count(
+            {**stream_config, "k_projection": kda_overflow_ring} if kda_region_b_slots else stream_config),)),
         *(
             (
                 # Attention DP: the group's attention input rows, each shard's
@@ -12955,6 +13349,8 @@ def stack(
         *((tpu.VMEM((4, 32, 128), jnp.float32),)
           if b4_attention_gather else ()),
         *((tpu.VMEM((2, _pair_lane_rows(batch_size), 128), jnp.float32),) if (_vmem_profile() and (not _vmem_profile())) else ()),
+        # Each held row's snapshots' reciprocal RMS, broadcast across lanes.
+        *((tpu.VMEM((block_rows_held, 8, 128), jnp.float32),) if cached_block_rms else ()),
         # Diagnostic: vmem_pad_kb reserves unused VMEM to probe headroom.
         *(
             (tpu.VMEM((_config().vmem_pad_kb * 2, 128), jnp.float32),)
@@ -12984,6 +13380,7 @@ def stack(
         *(("pair_send_semaphore", "pair_receive_semaphore") if pair_split_gather or pair_split_pieces else ()),
         *(("attention_gather",) if b4_attention_gather else ()),
         *(("pair_lanes",) if (_vmem_profile() and (not _vmem_profile())) else ()),
+        *(("block_rms",) if cached_block_rms else ()),
         "headroom_pad",
     )
     persistent = [
@@ -13126,6 +13523,9 @@ def stack(
             vmem_report, vmem_peak = _vmem_budget(persistent, regions)
         if _config().vmem_report:
             print(f"arena with spare VMEM: {pool_layout['arena_bytes'] / 2**20:.2f} MiB", flush=True)
+    if kda_region_b_slots and (
+            kda_region_b_slots * kda_input_slot_bytes > pool_layout["pool_bytes"] - pool_layout["latent_up"]):
+        raise ValueError(f"KDA_REGION_B_SLOTS: {kda_region_b_slots} input-projection slots exceed pool region B")
     dsa_layout = None
     if index_keys:  # after the arena's last growth: region B moves with it
         dsa_layout = _dsa_layout(pool_layout, pool_weights, batch_size=group_rows, local_tokens=index_tokens,

@@ -544,6 +544,8 @@ def test_select_packets_stay_dense_below_a_lane_row():
     # [f width, (f + 1) width).
     assert shape(64, 16) == (8, 128) and shape(64, 64) == (32, 128)
     assert shape(32, 4) == (8, 128) and shape(8, 16) == (8, 128)
+    # Blocks of whole 8-row tiles while two or more still share a lane row.
+    assert shape(48, 32) == (16, 128) and shape(24, 64) == (12, 128)
     for vrows in (8, 16, 32, 64):
         for width in (1, 4, 16, 64):
             rows, lanes = shape(vrows, width)

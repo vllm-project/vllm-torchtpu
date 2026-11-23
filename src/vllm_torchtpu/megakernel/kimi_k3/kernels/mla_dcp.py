@@ -116,7 +116,6 @@ SPAN = 4  # pages per step
 SELECT_CALL_TOKENS = 1024  # dsa_select.TopkSelect.lanes' tokens a call (through IndexScorer.lanes)
 BUFFERS = 4  # steps in flight
 GATHER_ISSUE_UNROLL = 4  # listed sublane rows a trip of a gathered step's DMA issue loop
-SPLIT_SEND_ROWS = 16  # packet rows a split last send moves a piece: whole BF16 (16, 128) tiles
 
 
 def issue_in_trips(first, end, one, unroll: int = GATHER_ISSUE_UNROLL) -> None:
@@ -305,7 +304,7 @@ class DcpWorkspace:
     # Scoped to one MLA invocation.
     queries: Any  # [B, head_rows, 640], cache dtype; head slots padded to 16
     pages: Any  # [buffers, span * page_rows, packing, 640], cache dtype
-    page_semaphores: Any  # DMA [buffers]
+    page_semaphores: Any  # DMA [buffers] (two per buffer at short_ring calls)
     maximum: Any  # [B, head_rows, 1] f32 (per head slot)
     denominator: Any  # [B, head_rows, 1] f32
     accumulator: Any  # [B, head_rows, 512] f32
@@ -445,6 +444,14 @@ def native_pages(batch, heads=HEADS_PER_RANK, sequence_rows=1, cache_dtype=jnp.b
         and _config().mla_decode_ktile == 1024)
 
 
+def native_dp2_verify(batch, heads, sequence_rows, cache_dtype) -> bool:
+    """Whether attention DP2's gathered FP8 verify of ``batch`` group rows stages pages as :func:`native_pages`
+    does (``KernelConfig.dcp_native_verify_shapes``)."""
+    dp = _config().attention_dp
+    return (dp == 2 and heads == 6 and sequence_rows > 1 and cache_dtype == jnp.float8_e4m3fn
+            and (batch * dp // sequence_rows, sequence_rows) in _config().dcp_native_verify_shapes)
+
+
 def staged_folds(batch, heads=HEADS_PER_RANK, sequence_rows=1, cache_dtype=jnp.bfloat16) -> int:
     """Softmax folds per page step. Attention DP2's FP8 B48, B64 and B96 (24,
     32 and 48 group rows) and DP4's B64 and B96 (16 and 24) stage two: one page wait, row
@@ -457,6 +464,15 @@ def staged_folds(batch, heads=HEADS_PER_RANK, sequence_rows=1, cache_dtype=jnp.b
                      and batch in (16, 24) and cache_dtype == jnp.float8_e4m3fn) else 1
     return 2 if (native_pages(batch, heads, sequence_rows, cache_dtype) and batch in (24, 32, 48)
                  and cache_dtype == jnp.float8_e4m3fn and _config().mla_decode_ktile == 1024) else 1
+
+
+def short_ring(batch, heads=HEADS_PER_RANK, sequence_rows=1, cache_dtype=jnp.bfloat16) -> bool:
+    """Whether a call's chunks of short rows keep two rows a page buffer (``KernelConfig.dcp_short_tail_ring_shapes``,
+    ``DcpAttention._attend_short_ring``): staged calls, whose short rows fill only a buffer's first part. Each part
+    then counts its DMAs on a semaphore of its own."""
+    dp = _config().attention_dp
+    return (dp == 2 and (batch * dp // sequence_rows, sequence_rows) in _config().dcp_short_tail_ring_shapes
+            and staged_folds(batch, heads, sequence_rows, cache_dtype) == 2)
 
 
 def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, group=GROUP,
@@ -486,7 +502,7 @@ def scoped_scratch(batch, span=SPAN, buffers=BUFFERS, heads=HEADS_PER_RANK, grou
     return (
         tpu.VMEM((held, tile, LANES), jnp.bfloat16 if bf16_operands else cache_dtype),
         tpu.VMEM(pages, cache_dtype),
-        tpu.SemaphoreType.DMA((buffers, )),
+        tpu.SemaphoreType.DMA((buffers * (2 if short_ring(batch, heads, sequence_rows, cache_dtype) else 1), )),
         tpu.VMEM((held, tile, 1), jnp.float32),
         tpu.VMEM((held, tile, 1), jnp.float32),
         tpu.VMEM((held, tile, LATENT), jnp.float32),
@@ -679,9 +695,10 @@ class DcpAttention:
         rows 4-7 attend the steps again; the page ring then numbers the second pass's steps from ``total``."""
         return self.combine_columns and one_sequence_of_eight(self.batch, self.sequence_rows)
 
-    def _start_step(self, step, located=None):
+    def _start_step(self, step, located=None, ring_part=None):
         """The step's ``span`` page DMAs; pages past the row's last re-read its
-        last page (masked by position). ``located``: the step's ``_locate``, computed earlier."""
+        last page (masked by position). ``located``: the step's ``_locate``, computed earlier. ``ring_part``: a
+        listed step's buffer part (:meth:`_attend_short_ring`)."""
         if located is not None:
             row, local_step, count = located
             slot = step % self.buffers
@@ -693,7 +710,7 @@ class DcpAttention:
             slot = step % self.buffers
         if self.gather:
             listed = self._listed(row)
-            pl.when(listed)(lambda: self._start_gather_step(row, local_step, count, slot))
+            pl.when(listed)(lambda: self._start_gather_step(row, local_step, count, slot, ring_part))
             pl.when(jnp.logical_not(listed))(lambda: self._start_page_step(row, local_step, count, slot))
             return
         self._start_page_step(row, local_step, count, slot)
@@ -714,10 +731,12 @@ class DcpAttention:
                 self.ws.pages.at[slot, pl.ds(index * self.page_rows, self.page_rows)],
                 self.ws.page_semaphores.at[slot])
 
-    def _wait_step(self, step, located=None):
-        """``located``: the step's row and its local step, when the caller knows them."""
+    def _wait_step(self, step, located=None, ring_part=None):
+        """``located``: the step's row and its local step, when the caller knows them. ``ring_part``: the buffer
+        part a short ring step was issued to (:meth:`_attend_short_ring`)."""
         slot = step % self.buffers
-        whole = tpu.make_async_copy(self.ws.pages.at[slot], self.ws.pages.at[slot], self.ws.page_semaphores.at[slot])
+        semaphore = self.ws.page_semaphores.at[slot if ring_part is None else slot + self.buffers * ring_part]
+        whole = tpu.make_async_copy(self.ws.pages.at[slot], self.ws.pages.at[slot], semaphore)
         if not self.gather:
             whole.wait()
             return
@@ -737,19 +756,19 @@ class DcpAttention:
                 while size:
                     part = (pool.at[0, pl.ds(0, size)] if size <= dsa_gather.PAGE_ROWS
                             else pool.at[pl.ds(0, size // dsa_gather.PAGE_ROWS)])
-                    pl.when((count & size) != 0)(tpu.make_async_copy(part, part, self.ws.page_semaphores.at[slot]).wait)
+                    pl.when((count & size) != 0)(tpu.make_async_copy(part, part, semaphore).wait)
                     size //= 2
                 return
             if self.native:  # one wait per row
                 one = self.ws.pages.at[slot, pl.ds(0, self.packing)]
-                copy = tpu.make_async_copy(one, one, self.ws.page_semaphores.at[slot])
+                copy = tpu.make_async_copy(one, one, semaphore)
                 pl.loop(0, count)(lambda _: copy.wait())
                 return
             size = self.span * dsa_gather.PAGE_ROWS
             while size:  # one wait per bit of their count
                 part = self.ws.pages.at[slot, pl.ds(0, size)]
                 pl.when((count & size) != 0)(
-                    tpu.make_async_copy(part, part, self.ws.page_semaphores.at[slot]).wait)
+                    tpu.make_async_copy(part, part, semaphore).wait)
                 size //= 2
 
     def _step_rows(self, row, local_step):
@@ -794,7 +813,8 @@ class DcpAttention:
         """One step of the local attention: wait for its pages, prefetch
         ahead, and fold the pages' scores into its row's running softmax
         (held at row - ``base``: the chunk's first row)."""
-        self._wait_step(step)
+        located = self._locate(step)  # once: the wait, the clean and the fold take it
+        self._wait_step(step, located[:2])
 
         @pl.when(step + self.buffers - 1 < self.total)
         def prefetch():
@@ -802,9 +822,9 @@ class DcpAttention:
 
         if "pagecompute" in self.skip:
             return
-        row, visible, load = self._step_pages(step)
+        row, visible, load = self._step_pages(step, located)
         if self.cache_verify_rows:
-            self._attend_cached_verify(step, row, load, base)
+            self._attend_cached_verify(step, row, load, base, located)
         elif self.shared and self.fp8 and self.group_fold and self.sequence_rows in (4, 8):
             active = self.sequence_rows - (1 if self.lse_in_padding else 0)
             first_rows = min(4, active)
@@ -885,9 +905,9 @@ class DcpAttention:
             def cache(r):
                 self._cache_verify_row(step % self.buffers, local_step, row + r)
 
-    def _attend_cached_verify(self, step, row, load, base):
+    def _attend_cached_verify(self, step, row, load, base, located):
         # Earlier verify tokens use the cache's FP8 QK/PV, like sequential decode.
-        _, local_step, count = self._locate(step)
+        _, local_step, count = located
         listed = self._listed(row) if self.gather else None
 
         def cache_dense():
@@ -902,18 +922,15 @@ class DcpAttention:
             self._cache_rows_it_holds(step, row, local_step)
         else:
             cache_dense()
+        if self._masked_operands():
+            load = self._masked_verify_pages(step % self.buffers, row, local_step, listed)
 
         offset = jax.lax.broadcasted_iota(jnp.int32, (1, self.span * self.page_tokens), 1)
         page = (local_step * self.span + offset // self.page_tokens) * self.group + self.owner
         token = page * self.page_tokens + offset % self.page_tokens
 
         def chosen(q):  # verify row q's visible tokens: its list's tokens on a gathered step
-            dense = lambda: ((token < self.position_ref[row + q]) & self._chosen(row + q, local_step)  # noqa: E731
-                             ).astype(jnp.int32)
-            if not self.gather:
-                return dense() != 0
-            return jax.lax.cond(listed, lambda: self._gather_visible(row + q, local_step, 0, self.span, count),
-                                dense) != 0
+            return self._verify_visible(row, local_step, count, [q])
 
         if _grouped_spec(self.batch, self.group, self.heads, self.sequence_rows) or (
                 self.index is not None and _grouped_indexed_verify(self.batch, self.group, self.heads, self.sequence_rows)):
@@ -933,11 +950,15 @@ class DcpAttention:
                         query = jax.lax.broadcasted_iota(jnp.int32, (4 * self.tile, 1), 0) // self.tile
                         visible = token < self.position_ref[row] + first + query
                     elif pages < self.span:
+                        tail = (self._sequence_list_lanes(row, local_step, count, pages)
+                                if self._lane_spread_lists() else None)
                         visible = jnp.concatenate([jnp.broadcast_to(
-                            self._gather_visible(row + first + q, local_step, 0, pages, count) != 0,
+                            (tail[first + q:first + q + 1] if tail is not None else
+                             self._gather_visible(row + first + q, local_step, 0, pages, count)) != 0,
                             (self.tile, pages * self.page_tokens)) for q in range(group_rows)], axis=0)
                     else:  # Kimi-K3.1: each verify row its own selection
-                        visible = jnp.concatenate([jnp.broadcast_to(chosen(first + q), (self.tile, token.shape[1]))
+                        rows_visible = self._verify_visible(row, local_step, count, range(first, first + group_rows))
+                        visible = jnp.concatenate([jnp.broadcast_to(rows_visible[q:q + 1], (self.tile, token.shape[1]))
                                                    for q in range(group_rows)], axis=0)
                     score = self._group_scores(part, visible, row - base + first, group_rows)
                     if scores_first:
@@ -963,6 +984,60 @@ class DcpAttention:
                 visible = chosen(r) if self.index is not None else token < self.position_ref[row + r]
                 self._fold_pages(load, visible, row - base + r)
 
+    def _verify_visible(self, row, local_step, count, rows):
+        """Kimi-K3.1: ``[len(rows), span tokens]`` bool, the visible tokens of local step ``local_step`` of verify
+        rows ``row + q``, ``q`` in ``rows``: a gathered (listed) sequence's list tokens, else each row's selection
+        below its position. One branch takes them all, so their list reads and token spreads overlap."""
+        offset = jax.lax.broadcasted_iota(jnp.int32, (1, self.span * self.page_tokens), 1)
+        page = (local_step * self.span + offset // self.page_tokens) * self.group + self.owner
+        token = page * self.page_tokens + offset % self.page_tokens
+
+        def stacked(visible):
+            return lambda: jnp.concatenate([visible(q) for q in rows], axis=0)
+
+        dense = stacked(lambda q: ((token < self.position_ref[row + q])
+                                   & self._chosen(row + q, local_step)).astype(jnp.int32))
+        if not self.gather:
+            return dense() != 0
+        if self._lane_spread_lists():
+            if tuple(rows) != tuple(range(self.sequence_rows)):
+                raise ValueError("a sequence's list lanes take all its rows")
+            gathered = lambda: self._sequence_list_lanes(row, local_step, count, self.span)  # noqa: E731
+        else:
+            gathered = stacked(lambda q: self._gather_visible(row + q, local_step, 0, self.span, count))
+        return jax.lax.cond(self._listed(row), gathered, dense) != 0
+
+    def _lane_spread_lists(self) -> bool:
+        """Whether a cached verify's gathered step takes its rows' listed tokens at once
+        (:meth:`_sequence_list_lanes`, ``KernelConfig.dsa_gather_verify_lane_spread_shapes``)."""
+        return (self.gather and self.cache_verify_rows
+                and self._dp2_shape() in _config().dsa_gather_verify_lane_spread_shapes)
+
+    def _sequence_list_lanes(self, row, local_step, count, pages):
+        """Int32 ``[sequence_rows, pages * page_tokens]`` 0/1: :meth:`_gather_visible` of each row of the verify
+        sequence whose first row is ``row``, over the step's first ``pages`` virtual pages: the rows' slots share
+        an 8-slot list tile, read once a page, and every row's and page's token bits spread to lanes in one
+        :func:`dsa_gather.token_lanes_rows`."""
+        from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+        rows, tile, words_a_page = self.sequence_rows, dsa_gather.SUBLANES, dsa_gather.PAGE_ROWS
+        if (rows * self.span != tile or self.index.order is not None or not self.resolved
+                or self.page_tokens != 4 * words_a_page):
+            raise ValueError("a sequence's list lanes take resolved lists of unsorted rows, a span of pages a "
+                             "sequence's rows filling a tile, and four tokens a list word")
+        slot = self.index._slot(row)  # a multiple of rows: its sequence's slots fill one half of their tile
+        slots = pl.ds(pl.multiple_of(slot // tile * tile, tile), tile)
+        sub = jax.lax.broadcasted_iota(jnp.int32, (tile, words_a_page), 0)
+        words = jnp.zeros((tile, words_a_page), jnp.int32)
+        for k in range(pages):  # page k's rows into sublanes k rows ..
+            page = local_step * self.span + k
+            held = self._lists().codes[slots, pl.ds(pl.multiple_of(jnp.minimum(page, count - 1) * words_a_page,
+                                                                   words_a_page), words_a_page)]
+            placed = jnp.where(slot % tile == k * rows, held, pltpu.roll(held, rows, 0))
+            words = jnp.where((sub // rows == k) & (page < count), placed, words)
+        lanes = dsa_gather.token_lanes_rows(jax.lax.shift_right_logical(words, dsa_gather.ROW_BITS))
+        return jnp.concatenate([lanes[k * rows:(k + 1) * rows] for k in range(pages)], axis=1)
+
     def _chosen(self, row, local_step):
         """Kimi-K3.1: ``[1, span tokens]`` bool, whether ``row`` (traced) folds
         each token of local step ``local_step``: its selection on a sparse row,
@@ -982,10 +1057,10 @@ class DcpAttention:
                 [self.index.lanes(row, start + first, call) for first in range(0, step_tokens, call)], axis=1)
         return (chosen != 0) | jnp.logical_not(self._sparse(row))
 
-    def _step_pages(self, step):
+    def _step_pages(self, step, located=None):
         """Step ``step``'s row, the mask of its visible tokens and a reader of
-        its pages (their stale bytes zeroed first)."""
-        row, local_step, count = self._locate(step)
+        its pages (their stale bytes zeroed first). ``located``: the step's ``_locate``, computed earlier."""
+        row, local_step, count = self._locate(step) if located is None else located
 
         def dense():
             offset = jax.lax.broadcasted_iota(jnp.int32, (1, self.span * self.page_tokens), 1)  # tokens on lanes
@@ -1095,17 +1170,21 @@ class DcpAttention:
                  for k in range(pages)]
         return lanes[0] if pages == 1 else jnp.concatenate(lanes, axis=1)
 
-    def _start_gather_step(self, row, local_step, count, slot):
+    def _start_gather_step(self, row, local_step, count, slot, ring_part=None):
         """The step's listed sublane rows, one DMA each into the step's slot in
         list order (_wait_step waits for each; _clean_gather_step zeroes the
-        slot's other rows)."""
+        slot's other rows). ``ring_part``: a short ring step's buffer part (:meth:`_attend_short_ring`)."""
         from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
 
         lists = self._lists()
         list_slot = self.index._slot(row)
         rows = lists.smem_counts[list_slot, 0]
         table_row = self.cache.table_row(row) if self.cache.table_row is not None else row
-        semaphore = self.ws.page_semaphores.at[slot]
+        semaphore = self.ws.page_semaphores.at[slot if ring_part is None else slot + self.buffers * ring_part]
+        part_rows = self.fold_tokens if self.native else self.fold_tokens // self.packing  # a part's buffer rows
+
+        def in_part(start):  # buffer row ``start`` of the step's part
+            return start if ring_part is None else start + pl.multiple_of(ring_part * part_rows, part_rows)
         page_rows = dsa_gather.PAGE_ROWS
 
         def block_of(local):
@@ -1118,11 +1197,11 @@ class DcpAttention:
             if self.native:
                 start = (pl.multiple_of(at * self.packing, size * self.packing) if aligned is None
                          else pl.multiple_of(at * self.packing, aligned * self.packing) + offset * self.packing)
-                destination = self.ws.pages.at[slot, pl.ds(start, size * self.packing)]
+                destination = self.ws.pages.at[slot, pl.ds(in_part(start), size * self.packing)]
                 source = pool.at[block, pl.ds(sublane, size)].reshape(size * self.packing, LANES)
             else:
                 start = at if aligned is None else pl.multiple_of(at, aligned) + offset
-                destination = self.ws.pages.at[slot, pl.ds(start, size)]
+                destination = self.ws.pages.at[slot, pl.ds(in_part(start), size)]
                 source = pool.at[block, pl.ds(sublane, size)]
             tpu.make_async_copy(source, destination, semaphore).start()
 
@@ -1131,11 +1210,11 @@ class DcpAttention:
             if self.native:
                 start = (pl.multiple_of(at * self.packing, self.packing) if aligned is None
                          else pl.multiple_of(at * self.packing, aligned * self.packing) + offset * self.packing)
-                destination = self.ws.pages.at[slot, pl.ds(start, self.packing)]
+                destination = self.ws.pages.at[slot, pl.ds(in_part(start), self.packing)]
                 source = pool_rows.at[pl.ds(pool_row, 1)].reshape(self.packing, LANES)
             else:
                 start = at if aligned is None else pl.multiple_of(at, aligned) + offset
-                destination = self.ws.pages.at[slot, pl.ds(start, 1)]
+                destination = self.ws.pages.at[slot, pl.ds(in_part(start), 1)]
                 source = pool_rows.at[pl.ds(pool_row, 1)]
             tpu.make_async_copy(source, destination, semaphore).start()
 
@@ -1163,7 +1242,7 @@ class DcpAttention:
                     # The group's words and slot rows as windows, one dynamic offset each: its rows sit at
                     # static offsets in them. ``live`` (traced): only its first ``live`` rows.
                     words, row_of = lists.row_words(list_slot, first + at, unroll)
-                    window = self.ws.pages.at[slot, pl.ds(pl.multiple_of(at * rows_per, unroll * rows_per),
+                    window = self.ws.pages.at[slot, pl.ds(pl.multiple_of(in_part(at * rows_per), unroll * rows_per),
                                                           unroll * rows_per)]
                     for k in range(unroll):
                         def start(k=k):
@@ -1257,9 +1336,31 @@ class DcpAttention:
         def unlisted(t):  # rows no DMA wrote this step: zero
             words[pl.ds(pl.multiple_of(t * 8, 8), 8), :] = jnp.zeros((8, LANES), jnp.uint32)
 
+        for stale, at, keep in self._stale_rows(row, local_step):
+            @pl.when(stale)
+            def fix(at=at, keep=keep):
+                tile = pl.ds(pl.multiple_of(at // 8 * 8, 8), 8)
+                block = words[tile, :]
+                sub = jax.lax.broadcasted_iota(jnp.int32, block.shape, 0)
+                words[tile, :] = jnp.where(sub == at % 8, block & keep(), block)
+
+    def _stale_rows(self, row, local_step, *, gathered=None, written=()):
+        """A gathered step's slot rows that may hold stale tokens (at or past the row's limit), each as (whether
+        it does, its slot row, ``keep()``: the uint32 mask of its word's bytes below the limit). ``gathered``
+        (traced): whether the row folds its list (none stale otherwise). ``written``: ``(held, pool row,
+        token)`` of tokens written into the slot after the clean (:meth:`_cache_gathered_rows`), whose bytes
+        ``keep()`` also takes on their rows."""
+        from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+        if written and not self.resolved:
+            raise ValueError("written tokens are matched by their resolved pool rows")
+        page_rows = dsa_gather.PAGE_ROWS
+        rows = self.span * page_rows
         lists = self._lists()
         slot = self.index._slot(row)
         last = lists.smem_counts[slot, 0] - 1
+        if gathered is not None:
+            last = jnp.where(gathered, last, -1)  # a row past its list's capacity reads no word
         limit = self._limit(row)
         first = local_step * rows
         ends, held = [], []
@@ -1268,6 +1369,7 @@ class DcpAttention:
             held = [self._pool_row(row, token) for token in ends]
         # Codes ascend: only the last two listed rows can hold tokens at or past the limit (a verify
         # sequence's earlier tokens span at most two sublane rows; _cache_gathered_rows writes them after).
+        found = []
         for back in (1, 0):
             entry = last - back
             if self.resolved:
@@ -1281,14 +1383,16 @@ class DcpAttention:
                          + (code & (page_rows - 1)) * self.packing)
             at = entry - first
 
-            @pl.when((entry >= 0) & (start + self.packing > limit) & (at >= 0) & (at < rows))
-            def stale(at=at, start=start):
-                tile = pl.ds(pl.multiple_of(at // 8 * 8, 8), 8)
-                block = words[tile, :]
-                sub = jax.lax.broadcasted_iota(jnp.int32, block.shape, 0)
-                keep = jax.lax.bitcast_convert_type(
+            def keep(start=start, code=code):
+                bytes_below = jax.lax.bitcast_convert_type(
                     jnp.left_shift(jnp.int32(1), 8 * jnp.maximum(limit - start, 0)) - 1, jnp.uint32)
-                words[tile, :] = jnp.where(sub == at % 8, block & keep, block)
+                for owned, pool_row, token in written:
+                    byte = jnp.left_shift(jnp.uint32(0xFF), (8 * (token % self.packing)).astype(jnp.uint32))
+                    bytes_below = bytes_below | jnp.where(owned & (code == pool_row), byte, jnp.uint32(0))
+                return bytes_below
+
+            found.append(((entry >= 0) & (start + self.packing > limit) & (at >= 0) & (at < rows), at, keep))
+        return found
 
     def _cache_gathered_rows(self, slot, local_step, row):
         """A gathered verify step: the latents of the sequence's earlier verify
@@ -1351,27 +1455,31 @@ class DcpAttention:
     def _row_tails(self):
         # FP8-operand plain decode at B32/B64 (and DP2's 16 and 32 local rows), and staged
         # steps: rows with a partial last step fold its 1 .. span - 1 pages with
-        # static tail shapes. DP2's 16 local rows only where the last chunk's send is not split.
+        # static tail shapes.
         tail_rows = (self.heads == HEADS_PER_RANK and self.batch in (32, 64)
-                     or self.group == 16 and self.heads == 6 and (
-                         self.batch == 32 or self.batch == 16
-                         and self._dp2_shape() not in _config().dcp_split_last_send_shapes))
+                     or self.group == 16 and self.heads == 6 and self.batch in (16, 32))
         return not (self.folds == 1 and (
             self.sequence_rows != 1 or not tail_rows or not self._fp8_operands
             or (self.span != 2 and not (_config().mla_decode_ktile == 2048 and self.span == 4))))
 
-    def _attend_range(self, first, end, base):
+    def _attend_range(self, first, end, base, rows=None):
+        """Steps ``first .. end - 1``: those of the chunk's rows ``base + lo .. base + hi`` (``rows`` = (lo, hi),
+        default the whole chunk), whose form is chosen over every row of the chunk."""
         if not self._row_tails() or "attend" in self.skip or "pagecompute" in self.skip:
             return self._attend_pipeline(first, end, base)
         chunk = chunk_layout(self.batch, self.heads, chunk_rows=self.chunk_rows)[0]
+        lo, hi = rows if rows is not None else (0, chunk)
 
         def split():
-            @pl.loop(0, chunk)
+            @pl.loop(lo, hi)
             def row_loop(j):
                 row = base + j
                 begin = self.ws.lookup_bounds[row]
                 count = self.ws.lookup_counts[row]
                 full_end = begin + count // self.span
+                if self._masked_operands() and self.folds == 1:
+                    masked_rows(row, begin, count, full_end)
+                    return
                 self._attend_pipeline(begin, full_end, base, peel=True)
                 if self.folds > 1:
                     pl.when(count % self.span != 0)(lambda: self._staged_tail(full_end, row, count, base))
@@ -1380,7 +1488,7 @@ class DcpAttention:
                 for tail_pages in range(1, self.span):
                     @pl.when(count % self.span == tail_pages)
                     def tail(tail_pages=tail_pages):
-                        self._wait_step(full_end)
+                        self._wait_step(full_end, (row, count // self.span))  # the row's last step: no row search
 
                         @pl.when(full_end + self.buffers - 1 < self.total)
                         def prefetch():
@@ -1390,16 +1498,44 @@ class DcpAttention:
                         score = self._scores(load, visible, row - base, tail_tokens=tail_pages * self.page_tokens)
                         self._fold_scores(score, load, row - base)
 
+        def masked_rows(row, begin, count, full_end):
+            # A listed row of one step (a partial or a whole one) folds it from operands masked as they load, in a
+            # block of its own; other rows and tails fold as above.
+            listed = self._listed(row)
+            one = listed & (count <= self.span)
+            self._attend_pipeline(begin, jnp.where(one, begin, full_end), base, peel=True)
+            last = jnp.where(one, begin, full_end)  # the step folded below
+
+            @pl.when(one | (count % self.span != 0))
+            def last_step():
+                self._wait_step(last, (row, jnp.where(one, 0, count // self.span)))  # no row search
+
+                @pl.when(last + self.buffers - 1 < self.total)
+                def prefetch():
+                    self._start_step(last + self.buffers - 1)
+
+                for pages in range(1, self.span + 1):
+                    pl.when(one & (count == pages))(
+                        lambda pages=pages: self._masked_tail(last, row, 0, count, pages, base))
+                for tail_pages in range(1, self.span):
+                    @pl.when(jnp.logical_not(one) & (count % self.span == tail_pages))
+                    def tail(tail_pages=tail_pages):
+                        _, visible, load = self._step_pages(full_end)
+                        score = self._scores(load, visible, row - base, tail_tokens=tail_pages * self.page_tokens)
+                        self._fold_scores(score, load, row - base)
+
         if self.folds > 1 or self.heads == 6 and self.batch == 16:
             # Staged chunks and DP2's 16 local rows (gathered lists of one or
-            # two pages) always run row by row (one inlined page loop): a
-            # chunk's rows rarely all end on a whole step.
+            # two pages) pipeline a chunk of short listed rows (_short_tails)
+            # and run others row by row (one inlined page loop): a chunk's rows
+            # rarely all end on a whole step.
             if self._short_tails():
                 short = jnp.bool_(True)
                 for j in range(chunk):
                     count = self.ws.lookup_counts[base + j]
                     short = short & self._listed(base + j) & (count >= 1) & (count <= self.span // self.folds)
-                pl.when(short)(lambda: self._attend_short_tails(first, end, base))
+                pl.when(short)(lambda: (self._attend_short_ring if self._short_ring() else self._attend_short_tails)(
+                    first, end, base, lo))
                 pl.when(jnp.logical_not(short))(split)
                 return
             split()
@@ -1416,32 +1552,114 @@ class DcpAttention:
         pl.when(remainder != 0)(split)
 
     def _short_tails(self) -> bool:
-        """Whether a staged chunk whose rows each fold a list of at most one part's virtual pages pipelines them
-        (``KernelConfig.dcp_short_tail_shapes``, :meth:`_attend_short_tails`): plain rows with gathered lists."""
-        return (self._dp2_shape() in _config().dcp_short_tail_shapes and self.gather and self.folds > 1
+        """Whether a chunk whose rows each fold a list of at most one part's virtual pages pipelines them
+        (``KernelConfig.dcp_short_tail_shapes``, :meth:`_attend_short_tails`): plain rows with gathered lists,
+        staged or (unstaged) from masked operands."""
+        return (self._dp2_shape() in _config().dcp_short_tail_shapes and self.gather
+                and (self.folds > 1 or self._masked_operands())
                 and self.sequence_rows == 1 and _lookup_rows(self.batch, self.heads))
 
-    def _attend_short_tails(self, first, end, base):
-        """A staged chunk's steps ``first .. end - 1``, one a row (rows ``base ..``), each a listed row's 1 ..
+    def _masked_operands(self) -> bool:
+        """Whether a listed row's gathered step skips :meth:`_clean_gather_step`
+        (``KernelConfig.dsa_gather_masked_operand_shapes``): its QK and P V operands take the slot's bytes masked
+        as they load (:meth:`_masked_latent`, :meth:`_masked_values`), vector work in the fold's straight-line
+        code instead of stores and branches before it. Cached verify rows: :meth:`_masked_verify_pages`."""
+        return (self.gather and (self.sequence_rows == 1 or self.cache_verify_rows)
+                and self._dp2_shape() in _config().dsa_gather_masked_operand_shapes)
+
+    def _slot_words(self, slot, rows, lanes, first=0):
+        ref = (self.ws.pages.bitcast(jnp.uint32).at[slot] if self.native else
+               self.ws.pages.bitcast(jnp.uint32).at[slot].reshape(self.span * self.page_rows, LANES))
+        return ref[pl.ds(first, rows), lanes]
+
+    def _masked_latent(self, slot, rows, first=0):
+        """``load(lanes)`` of a gathered step's first ``rows`` sublane rows as the QK operand: lanes 576:640 zeroed,
+        as :meth:`_clean_gather_step` zeroes them (vLLM's stale bytes there would reach every token's score). Its
+        unlisted and stale tokens' scores are masked by the list's token bits, as after the clean."""
+        def load(lanes):
+            if (lanes.start, lanes.size) != (0, LANES):
+                raise ValueError("the masked QK operand loads every lane")
+            pad = self._slot_words(slot, rows, pl.ds(LATENT, LANES - LATENT), first)
+            pad_lane = jax.lax.broadcasted_iota(jnp.int32, pad.shape, 1)
+            words = jnp.concatenate([self._slot_words(slot, rows, pl.ds(0, LATENT), first),
+                                     jnp.where(pad_lane < 64, pad, jnp.zeros((), jnp.uint32))], axis=1)
+            return pltpu.bitcast(words, self.cache.dtype)
+        return load
+
+    def _masked_values(self, slot, rows, row, local_step, *, gathered=None, written=(), first=0):
+        """``load()`` of a gathered step's first ``rows`` sublane rows as the P V operand, with the bytes
+        :meth:`_clean_gather_step` zeroes zeroed (rows past the listed ones, the stale tokens of the row holding
+        the limit): those tokens fold with probability 0, but their bytes need not be finite. ``gathered`` and
+        ``written``: as :meth:`_stale_rows` takes them (a step not gathered keeps every row)."""
+        listed = self._step_rows(row, local_step)
+        if gathered is not None:
+            listed = jnp.where(gathered, listed, rows)
+        stale_rows = self._stale_rows(row, local_step, gathered=gathered, written=written)
+
+        def load():
+            sub = jax.lax.broadcasted_iota(jnp.int32, (rows, 128), 0)
+            keep = jnp.where(sub < listed, jnp.uint32(0xFFFFFFFF), jnp.zeros((), jnp.uint32))
+            for stale, at, kept in stale_rows:
+                keep = jnp.where(stale & (sub == at), kept(), keep)
+            words = (self._slot_words(slot, rows, pl.ds(0, LATENT), first)
+                     & jnp.concatenate([keep] * (LATENT // 128), axis=1))
+            return pltpu.bitcast(words, self.cache.dtype)
+        return load
+
+    def _masked_verify_pages(self, slot, row, local_step, gathered):
+        """:meth:`_pages`' ``load(lanes)`` of a cached verify step, the QK and P V operands masked as they load
+        (:meth:`_masked_operands`): a listed row's step is not cleaned in place, so the latents of the sequence's
+        earlier rows that :meth:`_cache_gathered_rows` wrote into it are kept beside its listed bytes."""
+        positions = [self.position_ref[row + r] for r in range(self.sequence_rows - 1)]
+        written = [(*self._pool_row(row, position), position) for position in positions]
+
+        def load(lanes, tokens=None):
+            rows = self.span * self.page_rows if tokens is None else tokens.size // self.packing
+            if tokens is not None and tokens.start != 0 or lanes.start != 0 or lanes.size not in (LANES, LATENT):
+                raise ValueError("a masked verify step loads its first tokens' QK (all lanes) or P V (latent lanes)")
+            if lanes.size == LANES:
+                return self._masked_latent(slot, rows)(lanes)
+            return self._masked_values(slot, rows, row, local_step, gathered=gathered, written=written)()
+        return load
+
+    def _masked_tail(self, step, row, local_step, count, pages, base):
+        """A listed row's step ``step`` (its local step ``local_step``, waited for) folded over its first ``pages``
+        virtual pages as :meth:`_attend_range` folds a whole step or a row-by-row tail, from operands masked as they
+        load (:meth:`_masked_operands`)."""
+        slot, rows = step % self.buffers, pages * self.page_rows
+        visible = self._gather_visible(row, local_step, 0, pages, count) != 0
+        score = self._scores(self._masked_latent(slot, rows), visible, row - base)
+        self._fold_part(score, self._masked_values(slot, rows, row, local_step), row - base,
+                        self.span * self.page_tokens)
+
+    def _attend_short_tails(self, first, end, base, lo=0):
+        """A chunk's steps ``first .. end - 1``, one a row (rows ``base + lo ..``), each a listed row's 1 ..
         ``span // folds`` virtual pages: every row folds its first part as a whole one (a page past its list has
         probability 0, as :meth:`_staged_tail`'s one-page remainder sums it), and the next row's scores are issued
         before this row's fold, so its QK overlaps the softmax and P V, as :meth:`_attend_pipeline` does."""
         tokens = pl.ds(0, self.fold_tokens)
         folded = self.fold_tokens if self._dp2_shape() in _config().dsa_gather_folded_clean_shapes else None
+        masked = self._masked_operands()
+        rows = self.fold_tokens // self.packing  # the part's word rows
 
         def scores(step):
-            row, slot = base + step - first, step % self.buffers
+            row, slot = base + lo + step - first, step % self.buffers
             count = self.ws.lookup_counts[row]
-            words = (self.ws.pages.bitcast(jnp.uint32).at[slot] if self.native else
-                     self.ws.pages.bitcast(jnp.uint32).at[slot].reshape(self.span * self.page_rows, LANES))
-            self._clean_gather_step(words, row, 0, count, self.fold_tokens, folded)
+            if not masked:
+                words = (self.ws.pages.bitcast(jnp.uint32).at[slot] if self.native else
+                         self.ws.pages.bitcast(jnp.uint32).at[slot].reshape(self.span * self.page_rows, LANES))
+                self._clean_gather_step(words, row, 0, count, self.fold_tokens, folded)
             visible = self._gather_visible(row, 0, 0, self.fold_tokens // self.page_tokens, count) != 0
             load = self._pages(slot)
-            return self._scores(lambda lanes: load(lanes, tokens), visible, row - base)
+            latent = self._masked_latent(slot, rows) if masked else lambda lanes: load(lanes, tokens)
+            return self._scores(latent, visible, row - base)
 
         def fold(step, score):
-            load = self._pages(step % self.buffers)
-            self._fold_part(score, lambda: load(pl.ds(0, LATENT), tokens), step - first)
+            slot = step % self.buffers
+            load = self._pages(slot)
+            values = (self._masked_values(slot, rows, base + lo + step - first, 0) if masked
+                      else lambda: load(pl.ds(0, LATENT), tokens))
+            self._fold_part(score, values, lo + step - first)
 
         self._wait_step(first)
 
@@ -1450,7 +1668,7 @@ class DcpAttention:
             self._start_step(first + self.buffers - 1)
 
         def step_pair(step, score):
-            self._wait_step(step + 1, (base + step + 1 - first, 0))  # a step a row: no row lookup
+            self._wait_step(step + 1, (base + lo + step + 1 - first, 0))  # a step a row: no row lookup
             upcoming = scores(step + 1)
             # The prefetched step's row lookup (a chain of SMEM reads) before the fold, whose vector work hides it.
             ahead = step + self.buffers
@@ -1460,6 +1678,72 @@ class DcpAttention:
             @pl.when(ahead < self.total)
             def prefetch():
                 self._start_step(ahead, located)
+
+            return upcoming
+
+        fold(end - 1, jax.lax.fori_loop(first, end - 1, step_pair, scores(first)))
+
+    def _short_ring(self) -> bool:
+        """Whether a chunk of short rows pipelines them as :meth:`_attend_short_ring` does (:func:`short_ring`)."""
+        if not (self._short_tails() and self._masked_operands()
+                and short_ring(self.batch, self.heads, self.sequence_rows, self.cache.dtype)):
+            return False
+        if not self.native or self.ws.page_semaphores.shape[0] != 2 * self.buffers:
+            raise ValueError("a short ring takes native page buffers and a DMA semaphore for each buffer part")
+        return True
+
+    def _attend_short_ring(self, first, end, base, lo=0):
+        """:meth:`_attend_short_tails` with the chunk's steps from ``first + buffers`` on issued ``2 buffers`` steps
+        ahead, not ``buffers``: a short row fills only its buffer's first ``fold_tokens`` (``span // folds`` virtual
+        pages), so those steps alternate between the buffers' two parts, ``buffers`` steps a part, each part's DMAs
+        counted on its own semaphore. A step after the chunk's is issued as before (part 0, at the buffer's
+        start)."""
+        part_rows = self.fold_tokens // self.packing  # a part's word rows
+
+        def row_of(step):
+            return base + lo + step - first
+
+        def part(step):  # the chunk's first ``buffers`` steps were issued before it, to part 0
+            return jnp.where(step < end, (step - first) // self.buffers % 2, 0)
+
+        def first_row(step):
+            return pl.multiple_of(part(step) * part_rows, part_rows)
+
+        def scores(step):
+            row, slot = row_of(step), step % self.buffers
+            visible = self._gather_visible(row, 0, 0, self.fold_tokens // self.page_tokens,
+                                           self.ws.lookup_counts[row]) != 0
+            return self._scores(self._masked_latent(slot, part_rows, first_row(step)), visible, row - base)
+
+        def fold(step, score):
+            values = self._masked_values(step % self.buffers, part_rows, row_of(step), 0, first=first_row(step))
+            self._fold_part(score, values, lo + step - first)
+
+        self._wait_step(first)
+
+        # Rolled (one copy of the DMA code): the step ``buffers - 1`` on as before, then the chunk's next
+        # ``buffers`` steps into every buffer's part 1.
+        @pl.loop(first + self.buffers - 1,
+                 jnp.maximum(first + self.buffers, jnp.minimum(first + 2 * self.buffers, end)))
+        def prefetch_first(step):
+            @pl.when(step < self.total)
+            def start():
+                self._start_step(step, ring_part=part(step))
+
+        def step_pair(step, score):
+            self._wait_step(step + 1, (row_of(step + 1), 0), part(step + 1))  # a step a row: no row lookup
+            upcoming = scores(step + 1)
+            # The step whose DMAs start in the folded step's buffer part: the chunk's 2 buffers steps on, or a later
+            # chunk's buffers steps on (its buffer's other part was folded a buffer's steps earlier).
+            in_chunk = step + 2 * self.buffers < end
+            ahead = jnp.where(in_chunk, step + 2 * self.buffers, step + self.buffers)
+            # Its row lookup (a chain of SMEM reads) before the fold, whose vector work hides it.
+            located = self._locate(ahead)
+            fold(step, score)
+
+            @pl.when((in_chunk | (ahead >= end)) & (ahead < self.total))
+            def prefetch():
+                self._start_step(ahead, located, part(ahead))
 
             return upcoming
 
@@ -1850,7 +2134,8 @@ class DcpAttention:
             listed = self._listed(row)
             row_count = self._row_count(row) if count is None else count
             folded = end if self._dp2_shape() in _config().dsa_gather_folded_clean_shapes else None
-            pl.when(listed)(lambda: self._clean_gather_step(words, row, local_step, row_count, tokens, folded))
+            if not (self.cache_verify_rows and self._masked_operands()):  # else masked as they load
+                pl.when(listed)(lambda: self._clean_gather_step(words, row, local_step, row_count, tokens, folded))
             @pl.when(jnp.logical_not(listed))
             def _():
                 self._clean_page_step(words, row, local_step, tokens, end)
@@ -1904,13 +2189,45 @@ class DcpAttention:
         half, within = divmod(self.slots * held, half_rows)
         return half * (LATENT // 128) * half_rows + column * half_rows + within
 
-    def _pack_partials(self, first, end):
+    def _first_send_rows(self) -> int:
+        """Packet rows of a chunk's first send block, 0 for one send a chunk (``KernelConfig.dcp_split_last_send_shapes``:
+        plain rows of the one-stage combine): the whole BF16 tiles that leave some of the chunk's rows behind."""
+        split = (self._dp2_shape() in _config().dcp_split_last_send_shapes and chunked(self.batch, self.force_chunked)
+                 and self.sequence_rows == 1 and self.host_combine is None and not self.lse_in_padding
+                 and not self.lse_row)
+        if not split:
+            return 0
+        chunk = chunk_layout(self.batch, self.heads, chunk_rows=self.chunk_rows)[0]
+        first = (self.slots * chunk - 1) // 16 * 16
+        return first if -(-first // self.slots) < chunk else 0  # some rows left for the second block
+
+    def _column_pieces(self, column, held, packet_rows):
+        """``(packet row, first slot, end slot)``: where row ``held``'s head slots go in ``column``. A packet with a
+        first send block (``_first_send_rows``) holds the columns of that block's rows, then those of the rest."""
+        if self._rows_split():
+            return [(held // 4 * (LATENT // 128 * self.slots * 4) + column * self.slots * 4 + self.slots * (held % 4),
+                     0, self.slots)]
+        split = self._first_send_rows()
+        if not split:
+            return [(self._column_row(column, held, packet_rows), 0, self.slots)]
+        pieces = []
+        for block_first, block_end in ((0, split), (split, packet_rows)):
+            first, end = max(self.slots * held, block_first), min(self.slots * (held + 1), block_end)
+            if first < end:
+                at = LATENT // 128 * block_first + column * (block_end - block_first) + first - block_first
+                pieces.append((at, first - self.slots * held, end - self.slots * held))
+        return pieces
+
+    def _pack_partials(self, first, end, *, earlier=None, log_sum_exps=True):
         """Rows ``first..end``: normalized outputs and log-sum-exps into each
-        peer's send packet (BF16; the lse as a high and a low part)."""
+        peer's send packet (BF16; the lse as a high and a low part).
+        ``earlier``: rows ``earlier..first`` are packed, and the log-sum-exp row
+        takes theirs too; ``log_sum_exps`` False leaves that row to a later call."""
         ws, group = self.ws, self.group
         split = self._rows_split() or self._halves() > 1
         lses = {}
-        for held in range(0 if split and end == self.batch else first, end):
+        lse_first = earlier if earlier is not None else 0 if split and end == self.batch else first
+        for held in range(lse_first, end):
             if held < first:
                 total_weight = ws.denominator[held]
                 has = total_weight > 0
@@ -1933,10 +2250,9 @@ class DcpAttention:
                 if self.combine_columns:
                     packet_rows = (ws.send.shape[1] - 8) // (LATENT // 128)
                     for column in range(LATENT // 128):
-                        at = (held // 4 * (LATENT // 128 * self.slots * 4) + column * self.slots * 4
-                              + self.slots * (held % 4)) if self._rows_split() else self._column_row(column, held, packet_rows)
-                        ws.send[peer, pl.ds(at, self.slots), :] = (
-                            normalized[heads_of_peer][:, column * 128:(column + 1) * 128].astype(jnp.bfloat16))
+                        for at, slot_first, slot_end in self._column_pieces(column, held, packet_rows):
+                            ws.send[peer, pl.ds(at, slot_end - slot_first), :] = normalized[heads_of_peer][
+                                slot_first:slot_end, column * 128:(column + 1) * 128].astype(jnp.bfloat16)
                 elif self.lse_row:
                     ws.send[self._send_index(peer), target, pl.ds(0, LATENT)] = (
                         normalized[heads_of_peer].astype(jnp.bfloat16))
@@ -1945,8 +2261,8 @@ class DcpAttention:
                         (normalized[heads_of_peer], lse_lanes[heads_of_peer]), axis=1).astype(jnp.bfloat16)
         if self.lse_in_padding:
             self._pack_lse_rows(lses, first, end)
-        if (self.combine_columns or self.lse_row) and not (split and end != self.batch):
-            self._pack_lse_after(lses, 0 if split else first, end)
+        if (self.combine_columns or self.lse_row) and log_sum_exps and not (split and end != self.batch):
+            self._pack_lse_after(lses, lse_first, end)
 
     def _pack_lse_after(self, lses, first, end):
         """``combine_columns``: every row's log-sum-exps into one packet row after the columns, packet row ``r``
@@ -2092,7 +2408,9 @@ class DcpAttention:
                *, keys=None, key_valid=None):
         """``queries`` [B, heads, 640] FP32 absorbed (scale folded in),
         ``new_latents`` [B, 640] FP32, ``parity`` alternating per invocation
-        (MLA layer). ``between`` runs while the query gather is in flight.
+        (MLA layer). ``between`` (work independent of the attention) runs while
+        the query gather is in flight, or while the last chunk's partials cross
+        (``KernelConfig.dcp_between_under_last_combine_shapes``).
         Returns the merged latent-space output [B, heads, 512] FP32.
 
         ``keys`` / ``key_valid`` (``sequence_rows > 1`` only) replace the
@@ -2303,7 +2621,7 @@ class DcpAttention:
 
                 # One sequence of eight: the queries land and build during the select's first exchange.
                 round_hook = receive_and_build
-                self.index.set_round_hook(round_hook)
+                self.index.set_round_hooks(round_hook)
             self.index.score_and_select(relay_queries if relayed and not early else None)
             self.plan_gather()
             if round_hook is not None:
@@ -2431,14 +2749,15 @@ def _merge_partials(partials, lse, new_score, new_rows, new_selected=None):
 
 
 def _merge_received(received, own_rows, new_rows, group, *, unroll=1, new_selected=None, columns=False,
-                    lse_row=False):
+                    lse_row=False, first_rows=0):
     """Log-sum-exp merge of the ``group`` peers' partials in ``received``
     [G, rows, 640] (a ref: normalized outputs, lse hi/lo in lanes 512:514)
     with the new token (``own_rows`` the rows' queries, ``new_rows`` its
     latent per head slot): [rows, 512]. Online over the peers in a loop
     (``unroll`` peers a step), so few peers' [rows, 640] are live at a time
     (bounds register pressure). ``new_selected`` ([rows, 1] bool, Kimi-K3.1):
-    the new token only where set."""
+    the new token only where set. ``first_rows``: column packets hold the
+    columns of their first ``first_rows`` rows, then those of the rest."""
     top = jnp.sum(own_rows * new_rows, axis=1, keepdims=True)  # [rows, 1]: the new token's score
     accumulator = new_rows[:, :LATENT]
     denominator = jnp.ones_like(top)
@@ -2451,9 +2770,16 @@ def _merge_received(received, own_rows, new_rows, group, *, unroll=1, new_select
         top, accumulator, denominator = carry
         if columns:
             rows = top.shape[0]
+
+            def column_rows(column):
+                if not first_rows:
+                    return received[peer, pl.ds(column * rows, rows)]
+                return jnp.concatenate(
+                    [received[peer, pl.ds(LATENT // 128 * first + column * (end - first), end - first)]
+                     for first, end in ((0, first_rows), (first_rows, rows))], axis=0)
+
             partial = jnp.concatenate(
-                [received[peer, pl.ds(column * rows, rows)].astype(jnp.float32) for column in range(LATENT // 128)],
-                axis=1)  # [rows, 512]
+                [column_rows(column).astype(jnp.float32) for column in range(LATENT // 128)], axis=1)  # [rows, 512]
             vector = received[peer, pl.ds(LATENT // 128 * rows, 8)][:1].astype(jnp.float32)  # [1, 128]
             vector = vector + tpu.roll(vector, 64, 1)
             row = jax.lax.broadcasted_iota(jnp.int32, (rows, 128), 0)
@@ -2655,15 +2981,6 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     # the ones the loop's merges have not reached.
     tail_merges = not hier and self._dp2_shape() in _config().dcp_tail_merge_shapes
     deferred = ring_slots if tail_merges else ring_slots - lookahead
-    # The last chunk's partials leave in pieces of SPLIT_SEND_ROWS packet rows, each once its rows have attended,
-    # so the earlier pieces cross under the later rows' local attention.
-    split_last = not hier and self._dp2_shape() in _config().dcp_split_last_send_shapes
-    if split_last and (self._row_tails() or self.combine_columns or self.lse_row or self.lse_in_padding):
-        raise ValueError("split last sends: row packets of a pipelined step range")
-    # (rows of the chunk attended before the piece leaves, its packet rows)
-    pieces = [(min(chunk, -(-min(start + SPLIT_SEND_ROWS, slots * chunk) // slots)),
-               pl.ds(start, min(SPLIT_SEND_ROWS, slots * chunk - start)))
-              for start in range(0, slots * chunk, SPLIT_SEND_ROWS)]
     self._lane_major = hier
     if hier:
         keyed = keys is not None and self.lse_in_padding
@@ -2682,6 +2999,12 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     heads = group * slots
     # The column packet: the merge reads the columns and the first log-sum-exp row (sent with its BF16 pair).
     packet_rows = pl.ds(0, LATENT // 128 * rows + 2) if self.combine_columns else slice(None)
+    # The last chunk's partials leave in two blocks: the first send block's packet rows once its rows have attended.
+    first_rows, send_blocks = self._first_send_rows(), ()
+    if first_rows:
+        first_block = LATENT // 128 * first_rows if self.combine_columns else first_rows
+        sent = LATENT // 128 * rows + 2 if self.combine_columns else rows
+        send_blocks = (pl.ds(0, first_block), pl.ds(first_block, sent - first_block))
     layer = self.cache.layer if self.cache.layer is not None else 0
     ws.own_rows[...] = jnp.zeros(ws.own_rows.shape, jnp.float32)
     ws.new_rows[...] = jnp.zeros(ws.new_rows.shape, jnp.float32)
@@ -2795,7 +3118,7 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
             for others in query_parts(slot, pl.ds(0, group - 1)):
                 tpu.make_async_copy(others, others, ws.gather_semaphores.at[which, slot]).wait()
 
-    def send_partials(c, part=None):  # ``part``: rows of a row packet, else the whole packet
+    def send_partials(c, block=None):  # block 0 / 1: a split chunk's first send block / the rest (send_blocks)
         slot = ring(c)
         if hier:
             # Stage one: each host-mate gets the partials of its lane's owners.
@@ -2816,19 +3139,18 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
                     ).start()
             ws.receive[slot, pl.ds(lane * hosts, hosts)] = ws.send[pl.ds(lane * hosts, hosts)]
             return
+        sent_rows = packet_rows if block is None else send_blocks[block]
         for peer in range(0 if "combine" in self.skip else group):
             @pl.when(peer != member)
             def send(peer=peer):
                 tpu.make_async_remote_copy(
-                    ws.send.at[peer, packet_rows if part is None else part, self._combine_lanes()],
-                    ws.receive.at[slot, member, packet_rows if part is None else part, self._combine_lanes()],
+                    ws.send.at[peer, sent_rows, self._combine_lanes()],
+                    ws.receive.at[slot, member, sent_rows, self._combine_lanes()],
                     ws.combine_semaphores.at[0, slot], ws.combine_semaphores.at[1, slot],
                     device_id=(base + peer, ), device_id_type=pl.DeviceIdType.MESH,
                 ).start()
-        if part is None:
+        if block != 0:
             ws.receive[slot, member] = ws.send[member]
-        else:
-            ws.receive[slot, member, part] = ws.send[member, part]
 
     peers_bytes = (HOST_LANES - 1) * (group // HOST_LANES) if hier else group - 1
 
@@ -2925,7 +3247,7 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
             ws.merged[c, :rows, :] = _merge_received(
                 received, ws.own_rows[c, :rows, :], self._new_rows_of(c, chunk), sources, unroll=unroll,
                 new_selected=None if self.index is None else self._new_selected_rows(chunk * c, chunk),
-                columns=self.combine_columns, lse_row=self.lse_row)
+                columns=self.combine_columns, lse_row=self.lse_row, first_rows=first_rows)
             return
         if keys is not None:
             assert key_valid is not None
@@ -2956,56 +3278,26 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         @pl.when(initial < live)
         def send_initial(initial=initial):
             send_queries(initial)
-    if between is not None:
+    # The caller's independent work runs before the score, or (dcp_between_under_last_combine_shapes) while the last
+    # chunk's partials cross the group.
+    between_last = (between is not None and self.index is not None
+                    and self._dp2_shape() in _config().dcp_between_under_last_combine_shapes)
+    if between is not None and not between_last:
         between()
     if self.index is not None:  # Kimi-K3.1: every row scores, then one select over all rows
         self.index.receive_fields()
-    if forward_early:  # chunk 0's forwards cross under the score and select
+
+    def forward_first():
         with self._scope("gather_wait"):
             forward_queries(ring(0), ring(0) + ring_slots)
-    if self.index is not None:
-        self.index.score_and_select()
-        self.plan_gather()
-        steps = [(self.counts[b] + self.span - 1) // self.span for b in range(batch)]
 
-    @pl.loop(0, live)
-    def chunk_step(c):
-        done = c + lookahead - ring_slots  # merge before issuing the query that reuses this slot
-        # With tail_merges, exactly when send_next below reuses this slot (c + lookahead < live).
-        merge_now = (done >= 0) & (done < live - deferred) if tail_merges else done >= 0
+    # Chunk 0's forwards cross under the score and select, or (dcp_forward_after_score_shapes) under the select only.
+    forward_after_score = (forward_early and self.index is not None
+                           and self._dp2_shape() in _config().dcp_forward_after_score_shapes)
+    if forward_early and not forward_after_score:
+        forward_first()
 
-        @pl.when(merge_now)
-        def merge_done():
-            with self._scope("combine_wait"):
-                if hier:
-                    stage2_wait(done, 1)
-                else:
-                    wait_received(done)
-            if not relay_ahead:
-                with self._scope("merge"):
-                    merge(done)
-
-        @pl.when(c + lookahead < live)
-        def send_next():
-            send_queries(c + lookahead)
-
-        if relay_ahead:
-            with self._scope("gather_wait"):
-                if forward_early:
-                    pl.when(c + 1 < live)(lambda: forward_queries(ring(c + 1), ring(c + 1) + ring_slots))
-                else:
-                    slot = ring(c)
-                    forward_queries(slot, slot + ring_slots)
-
-            @pl.when(merge_now)
-            def merge_ahead():
-                with self._scope("merge"):
-                    merge(done)
-
-        with self._scope("gather_wait"):
-            wait_gather(c)
-        local_scope = self._scope("local")
-        local_scope.__enter__()
+    def build_queries(c):  # chunk c's queries from its gathered packets into ws.queries
         for j in range(0 if "build" in self.skip else chunk - 1 if wire_tiles else chunk):
             # [G, slots, 640] -> [slots G, 640] (slot `slots` d + h is member d's head h),
             # padded to the tile's rows.
@@ -3035,37 +3327,135 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
                 ws.query_scale[j] = jnp.pad(scale, padding, constant_values=1)
             else:
                 self._store_query(j, jnp.pad(self._clean(gathered.astype(jnp.float32)), padding))
+
+    def forward_next(c):
+        with self._scope("gather_wait"):
+            if forward_early:
+                pl.when(c + 1 < live)(lambda: forward_queries(ring(c + 1), ring(c + 1) + ring_slots))
+            else:
+                slot = ring(c)
+                forward_queries(slot, slot + ring_slots)
+
+    def receive_first():
+        # Chunk 0's steps before its attention read no selection, and the packets they wait for left before the
+        # score.
+        pl.when(lookahead < live)(lambda: send_queries(lookahead))
+        if relay_ahead:
+            forward_next(0)
+        with self._scope("gather_wait"):
+            wait_gather(0)
+        with self._scope("local"):
+            build_queries(0)
+
+    def send_second():  # chunk 1's send ahead: its slot's last chunk merged in the layer before
+        pl.when(lookahead + 1 < live)(lambda: send_queries(lookahead + 1))
+
+    # receive_first and send_second run under the select's first two exchanges (dcp_select_overlap_shapes),
+    # else before the loop.
+    select_overlap = self.index is not None and self._dp2_shape() in _config().dcp_select_overlap_shapes
+    if select_overlap and lookahead + 2 > ring_slots:
+        raise ValueError("the select's overlap sends chunk 1's query ahead, which needs no merge first")
+
+    def in_loop(c, early=1):
+        """Whether chunk ``c`` takes a step before its attention in the loop: from chunk ``early``, 1 (receive_first
+        takes chunk 0's steps) or 2 for the send ahead (send_second takes chunk 1's)."""
+        return c >= early if select_overlap else True
+
+    if select_overlap:
+        self.index.set_round_hooks(receive_first, send_second)
+    if self.index is not None:
+        self.index.score_and_select(after_score=forward_first if forward_after_score else None)
+        self.plan_gather()
+        steps = [(self.counts[b] + self.span - 1) // self.span for b in range(batch)]
+    if select_overlap:
+        @pl.when(jnp.logical_not(self.index.round_hook_runs()))
+        def unhooked():
+            receive_first()
+            send_second()
+
+    @pl.loop(0, live)
+    def chunk_step(c):
+        done = c + lookahead - ring_slots  # merge before issuing the query that reuses this slot
+        # With tail_merges, exactly when send_next below reuses this slot (c + lookahead < live).
+        merge_now = (done >= 0) & (done < live - deferred) if tail_merges else done >= 0
+
+        @pl.when(merge_now)
+        def merge_done():
+            with self._scope("combine_wait"):
+                if hier:
+                    stage2_wait(done, 1)
+                else:
+                    wait_received(done)
+            if not relay_ahead:
+                with self._scope("merge"):
+                    merge(done)
+
+        @pl.when((c + lookahead < live) & in_loop(c, 2))
+        def send_next():
+            send_queries(c + lookahead)
+
+        if relay_ahead:
+            pl.when(in_loop(c))(lambda: forward_next(c))
+
+            @pl.when(merge_now)
+            def merge_ahead():
+                with self._scope("merge"):
+                    merge(done)
+
+        @pl.when(in_loop(c))
+        def receive():
+            with self._scope("gather_wait"):
+                wait_gather(c)
+
+        local_scope = self._scope("local")
+        local_scope.__enter__()
+        pl.when(in_loop(c))(lambda: build_queries(c))
         ws.maximum[...] = jnp.full(ws.maximum.shape, self._initial_maximum(), jnp.float32)
         ws.denominator[...] = jnp.zeros(ws.denominator.shape, jnp.float32)
         ws.accumulator[...] = jnp.zeros(ws.accumulator.shape, jnp.float32)
         first = chunk * c
-        # split_last: the last chunk attends only the rows its first piece packs here (the others all their rows).
-        attended = first + (jnp.where(c == live - 1, pieces[0][0], chunk) if split_last else chunk)
 
-        self._attend_range(first_step(first),
-                           first_step(first) if "attend" in self.skip else first_step(attended), first)
+        def attend_rows(lo, hi):  # the chunk's rows lo .. hi
+            self._attend_range(first_step(first + lo),
+                               first_step(first + lo) if "attend" in self.skip else first_step(first + hi), first,
+                               rows=(lo, hi))
+
+        if not first_rows:
+            self._attend_range(first_step(first),
+                               first_step(first) if "attend" in self.skip else first_step(first + chunk), first)
 
         local_scope.__exit__(None, None, None)
 
-        @pl.when(c >= 1)
         def free_send_buffer():
             with self._scope("send_wait"):
                 wait_sent(c - 1)
 
-        if split_last:  # piece by piece, each once the rows it covers have attended
-            packed = 0
-            for index, (held_end, part) in enumerate(pieces):
-                if index:
-                    upto = first + jnp.where(c == live - 1, held_end, chunk)
-                    with self._scope("local"):
-                        self._attend_range(first_step(attended),
-                                           first_step(attended) if "attend" in self.skip else first_step(upto), first)
-                    attended = upto
-                with self._scope("pack_send"):
-                    self._pack_partials(packed, packed if "pack" in self.skip else held_end)
-                    send_partials(c, part)
-                packed = held_end
+        if first_rows:
+            # The last chunk attends the rows that fill the first send block, sends it, then attends the rest: two
+            # trips through one inlined attention (a second call site would inline its page pipeline twice).
+            early, last = -(-first_rows // slots), c == live - 1
+            pack = "pack" not in self.skip
+
+            @pl.loop(0, jnp.where(last, 2, 1))
+            def send_trip(t):
+                with self._scope("local"):
+                    attend_rows(jnp.where(t == 0, 0, early), jnp.where(last & (t == 0), early, chunk))
+
+                @pl.when(t == 0)
+                def first_block():
+                    pl.when(c >= 1)(free_send_buffer)
+                    with self._scope("pack_send"):
+                        if pack:
+                            self._pack_partials(0, early, log_sum_exps=False)
+                        pl.when(last)(lambda: send_partials(c, 0))
+
+            with self._scope("pack_send"):
+                if pack:
+                    self._pack_partials(early, chunk, earlier=0)
+                pl.when(last)(lambda: send_partials(c, 1))
+                pl.when(jnp.logical_not(last))(lambda: send_partials(c))
         else:
+            pl.when(c >= 1)(free_send_buffer)
             with self._scope("pack_send"):
                 self._pack_partials(0, 0 if "pack" in self.skip else chunk)  # the chunk's rows: state rows 0..chunk
                 send_partials(c)
@@ -3081,6 +3471,9 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
                         stage2_wait(c - 2, 0)
                 with self._scope("host_merge"):
                     host_merge(c - 1)
+
+    if between_last:
+        between()
 
     def last_merges(wait):
         if self.live_ref is None:

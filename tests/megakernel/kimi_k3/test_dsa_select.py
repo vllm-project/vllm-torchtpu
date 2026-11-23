@@ -943,7 +943,7 @@ def _seeded_form(wire="int32"):
 
 
 # Seeds by row from the threshold keys: the threshold's own (every row in a fine bin:
-# the gathered keys in round 1), one window block above (still a fine bin), five
+# the gathered keys alone after round 0), one window block above (still a fine bin), five
 # blocks above (a whole block: round 2) or zero (far below: the row starts over),
 # alternating by row in "mixed".
 SEED_MODES = {
@@ -968,6 +968,19 @@ def test_seeded_window_select_is_the_reference(mode, wire):
         _select_on_ranks(8, [point], form=_seeded_form(wire), seeds=SEED_MODES[mode])
 
 
+@pytest.mark.parametrize("mode", ["exact", "coarse"])
+def test_seeded_window_select_resends_overflowed_gathered_keys(mode):
+    """Four gathered keys a row: the gathered keys alone (after round 0 from fine bins,
+    before round 2 from whole blocks) overflow on most rows, so the counts that follow
+    and, from fine bins, round 2's resend from the narrower bin finish them: exact, ties
+    included."""
+    import dataclasses
+
+    form = dataclasses.replace(_seeded_form(), gather=4)
+    for point in WINDOW_POINTS:
+        _select_on_ranks(8, [point], form=form, seeds=SEED_MODES[mode])
+
+
 def test_seeded_window_select_has_no_races():
     _select_on_ranks(
         8,
@@ -976,6 +989,37 @@ def test_seeded_window_select_has_no_races():
         form=_seeded_form(),
         seeds=SEED_MODES["exact"],
     )
+
+
+@pytest.mark.parametrize("width", [16, 32, 128])
+def test_lane_group_sums_are_exact(width):
+    """Run sums of entries up to 256 (the gathered counts' bound) are the int32 sums."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
+
+    rng = np.random.default_rng(width)
+    parts = [rng.integers(0, 257, (12, 128)).astype(np.int32) for _ in range(3)]
+    parts[0][:, :width] = 256  # a run at its largest sum
+    got = dsa_select._lane_group_sums([jnp.asarray(p) for p in parts], width)
+    for part, sums in zip(parts, got):
+        want = np.repeat(part.reshape(12, -1, width).sum(axis=2), width, axis=1)
+        assert np.array_equal(np.asarray(sums), want)
+
+
+@pytest.mark.parametrize("width", [128, 256])
+def test_lane_suffix_counts_are_exact(width):
+    """Suffix sums of counts whose row total stays below 2^24 are the int32 ones."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
+
+    rng = np.random.default_rng(width)
+    counts = rng.integers(0, 2**24 // width, (16, width)).astype(np.int32)
+    counts[0] = 0
+    counts[0, -1] = 2**24 - 1  # one lane at the bound
+    got = np.asarray(dsa_select._lane_suffix_counts(jnp.asarray(counts)))
+    assert np.array_equal(got, np.cumsum(counts[:, ::-1], axis=1)[:, ::-1])
 
 
 def test_seeded_window_bins_are_monotonic_and_fill_the_window():

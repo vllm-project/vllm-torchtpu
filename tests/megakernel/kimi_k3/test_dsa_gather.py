@@ -229,6 +229,31 @@ def test_token_lanes_spread_each_rows_bits():
     np.testing.assert_array_equal(np.asarray(lanes)[0], want.reshape(-1))
 
 
+def test_token_lanes_rows_spread_like_token_lanes():
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+    bits = np.random.default_rng(2).integers(0, 256, (8, 128)).astype(np.int32)
+
+    def kernel(bits_ref, rows_out, each_out):
+        rows_out[...] = dsa_gather.token_lanes_rows(bits_ref[...])
+        for r in range(8):
+            each_out[pl.ds(r, 1), :] = dsa_gather.token_lanes(bits_ref[pl.ds(r, 1), :])
+
+    rows, each = pl.pallas_call(
+        kernel,
+        out_shape=(jax.ShapeDtypeStruct((8, 512), jnp.int32),) * 2,
+        interpret=pltpu.InterpretParams(),
+    )(jnp.asarray(bits))
+    want = (bits[:, :, None] >> np.arange(4)[None, None, :]) & 1
+    np.testing.assert_array_equal(np.asarray(rows), want.reshape(8, -1))
+    np.testing.assert_array_equal(np.asarray(rows), np.asarray(each))
+
+
 def test_gathered_64_row_calls_take_three_ring_slots():
     """Gathered plain B128 and B32x4 verifies (64 group rows, six heads) hold
     three query/partial ring slots and fewer page steps; the verifies keep

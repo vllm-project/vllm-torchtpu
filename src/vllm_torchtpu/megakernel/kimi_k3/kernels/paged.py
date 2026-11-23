@@ -577,7 +577,7 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     and it is returned after ``pool``
     (callers donate it). It is also the stack's read-only operand (the scorer
     reads the cached keys), and with ``index_debug=True`` the indexer's check
-    outputs follow it. Under attention DP the plain step's DSA select seeds
+    outputs follow it. Under attention DP the step's DSA select seeds
     (``KernelConfig.dsa_select_seeds``) are read from it and written back
     (``dsa_cache.select_seeds``).
     """
@@ -617,8 +617,7 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
         conv, recurrent = conv_slots[state_index], recurrent_slots[state_index]
     pools = tuple(pool)
     seeds = None
-    if index_cache is not None and dp == 2 and decode_options.get("sequence_rows", 1) == 1 and (
-            _config().dsa_select_seeds):
+    if index_cache is not None and dp == 2 and _config().dsa_select_seeds:
         seeds = dsa_cache.select_seeds(index_cache)
     result = decode_local(
         weights, (conv, recurrent, *pools), tokens, positions, batch_size=batch_size,

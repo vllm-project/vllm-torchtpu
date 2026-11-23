@@ -78,7 +78,7 @@ def flat_rows(batch: int, sequence_rows: int) -> bool:
 
 
 # Attention DP2's shapes (requests, rows per sequence) whose lists are compacted by pages: pages a loop trip.
-PAGE_LISTS = {(16, 1): 16, (32, 1): 16, (48, 1): 16, (64, 1): 16, (96, 1): 32, (128, 1): 16, (8, 4): 32, (16, 4): 16, (24, 4): 16,
+PAGE_LISTS = {(16, 1): 16, (32, 1): 16, (48, 1): 16, (64, 1): 16, (96, 1): 16, (128, 1): 16, (8, 4): 32, (16, 4): 16, (24, 4): 16,
               (32, 4): 16}
 # A block's pages past its last full trip, when they need at most TAIL_TRIPS trips of TAIL_PAGES pages, go in
 # those short trips instead of one more full trip (whose other pages hold nothing).
@@ -499,3 +499,13 @@ def token_lanes(bits):
     words = _lanes_at(jnp.broadcast_to(bits, (SUBLANES, LANES)), sub % 4 * (LANES // 4) + lane // 4)
     tiles = jax.lax.shift_right_logical(words, lane & 3) & 1
     return jnp.concatenate([tiles[u:u + 1] for u in range(4)], axis=1)
+
+
+def token_lanes_rows(bits):
+    """:func:`token_lanes` of each row of ``bits`` (``[rows, 128]``), ``[rows, 512]``: each 128-lane tile of
+    tokens a lane gather of the words holding them, every row at once (no MXU spread or roll)."""
+    if bits.shape[1] != LANES:
+        raise ValueError(f"token bits of {LANES} words a row, not {bits.shape[1]}")
+    lane = jax.lax.broadcasted_iota(jnp.int32, bits.shape, 1)
+    return jnp.concatenate([jax.lax.shift_right_logical(_lanes_at(bits, lane // 4 + LANES // 4 * j), lane % 4) & 1
+                            for j in range(4)], axis=1)
