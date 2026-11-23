@@ -332,3 +332,144 @@ def test_decode_dp_round_robin_when_asked(monkeypatch) -> None:
     )
     assert state.decode_router is None
     assert [rank for host, rank in seen if host == "decode0"] == ["0", "1", "0"]
+
+
+def test_rebind_transfers_cold_turn_chunk_and_session_owner() -> None:
+    router = _toy_proxy_server._PrefixAffinityRouter(
+        n=2, chunk=64, max_sessions=4, load_metric="running"
+    )
+    hs_t1 = router.hashes("C" * 256)
+    first_rank, first_sticky = router.route(hs_t1)
+    assert (first_rank, first_sticky) == (0, False)
+    # Cold Turn 1 rebounds from 0 to 1 after prefill -> chunks & session follow.
+    router.rebind(0, 1, hs=hs_t1)
+    router.start_running(1)
+    router.done(1, was_running=True)
+
+    hs_t2 = router.hashes("C" * 256 + "D" * 128)
+    second_rank, second_sticky = router.route(hs_t2)
+    assert (second_rank, second_sticky) == (1, True)
+
+
+def test_decode_rebind_sticky_zero_waits_for_owner_while_cold_rebinds(
+    monkeypatch,
+) -> None:
+    import asyncio
+    import functools
+    import types
+
+    import httpx
+
+    cold_b_in_prefill = asyncio.Event()
+    release_rank0 = asyncio.Event()
+    rank0_occupied = asyncio.Event()
+    seen_decode_ranks: list[tuple[str, str | None]] = []
+
+    async def backend(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = body.get("prompt", "")
+        if prompt.startswith("Z") and "hold" in prompt:
+            tag = "blocker"
+        elif prompt.startswith("A") and "next" in prompt:
+            tag = "convA"
+        elif prompt.startswith("B") and "turn2" in prompt:
+            tag = "warmB"
+        elif prompt.startswith("B"):
+            tag = "coldB"
+        else:
+            tag = "seed"
+
+        if request.url.host == "prefill0":
+            if tag == "coldB":
+                cold_b_in_prefill.set()
+                await rank0_occupied.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "kv_transfer_params": {"uuid": "u"},
+                    "usage": {"prompt_tokens": 8},
+                },
+            )
+        dp_rank = request.headers.get("X-data-parallel-rank")
+        seen_decode_ranks.append((tag, dp_rank))
+        if tag == "blocker":
+            rank0_occupied.set()
+            await release_rank0.wait()
+        return httpx.Response(200, content=b'data: {"choices": [{"text": "ok"}]}\n\n')
+
+    for name in [n for n in os.environ if n.startswith("PROXY_")]:
+        monkeypatch.delenv(name)
+    for k, v in {
+        "PROXY_DECODE_DP_SIZE": "2",
+        "PROXY_PREFIX_HASH_CHUNK": "64",
+        "PROXY_DECODE_MAX_INFLIGHT": "1",
+        "PROXY_DECODE_ADMIT_POINT": "after_prefill",
+        "PROXY_DECODE_REBIND_STICKY": "0",
+        "PROXY_DECODE_SATURATED_INFLIGHT": "1",
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        functools.partial(httpx.AsyncClient, transport=httpx.MockTransport(backend)),
+    )
+    monkeypatch.setattr(
+        _toy_proxy_server,
+        "global_args",
+        types.SimpleNamespace(
+            prefiller_instances=[("prefill0", 8400)],
+            decoder_instances=[("decode0", 9400)],
+        ),
+        raising=False,
+    )
+
+    async def send(app, prompt: str) -> None:
+        resp = await _toy_proxy_server._handle_completions(
+            "/v1/completions",
+            _FakeRequest(
+                app, {"model": "m", "prompt": prompt, "max_tokens": 4, "stream": True}
+            ),
+        )
+        async for _ in resp.body_iterator:
+            pass
+
+    async def run() -> None:
+        app = _toy_proxy_server.FastAPI()
+        async with _toy_proxy_server.lifespan(app):
+            assert app.state.decode_rebind_sticky is False
+            assert app.state.decode_router.saturated_inflight == 1
+            # Seed A and Z on rank 0, Y and W on rank 1 so placed=[2, 2] and next
+            # cold turn routes to rank 0 at arrival.
+            await send(app, "A" * 256)
+            await send(app, "Y" * 256)
+            await send(app, "Z" * 256)
+            await send(app, "W" * 256)
+            seen_decode_ranks.clear()
+
+            # Cold B routes to rank 0 before prefill, then rank 0 becomes occupied
+            # by sticky blocker Z while B is in prefill -> B rebinds 0 -> 1 after
+            # prefill and transfers its chunk/session ownership to rank 1.
+            cold_b_task = asyncio.create_task(send(app, "B" * 256))
+            await cold_b_in_prefill.wait()
+            blocker_task = asyncio.create_task(send(app, "Z" * 256 + " hold" * 20))
+            await rank0_occupied.wait()
+
+            await cold_b_task
+            assert seen_decode_ranks[-1] == ("coldB", "1")
+            assert app.state.decode_router.rebound == 1
+
+            # Turn 2 of B now routes sticky to rank 1 (its rebound owner).
+            await send(app, "B" * 256 + " turn2" * 20)
+            assert seen_decode_ranks[-1] == ("warmB", "1")
+
+            # Warm continuation of convA waits for rank 0 without rebinding.
+            warm_task = asyncio.create_task(send(app, "A" * 256 + " next" * 20))
+            await asyncio.sleep(0.02)
+            assert not warm_task.done()
+            release_rank0.set()
+            await asyncio.gather(blocker_task, warm_task)
+            assert seen_decode_ranks[-1] == ("convA", "0")
+            assert app.state.decode_router.rebound == 1
+
+    asyncio.run(run())

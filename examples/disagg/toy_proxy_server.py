@@ -216,10 +216,12 @@ class _PrefixAffinityRouter:
                 self.session_rank[old_sid] = None
                 self.evicted += 1
 
-    def rebind(self, old: int, new: int) -> None:
+    def rebind(self, old: int, new: int, hs: list[bytes] | None = None) -> None:
         """Moves a routed request that is not running yet from ``old`` to
         ``new`` (a decode admitted after its prefill, to whichever leg has
-        room). The conversation's chunks keep their owner."""
+        room). When ``hs`` is given (e.g. a cold first turn rebound to a
+        different decode replica), transfers those chunks and their session to
+        ``new`` so later turns stick to the replica that actually decoded it."""
         if old == new:
             return
         with self._lock:
@@ -227,6 +229,15 @@ class _PrefixAffinityRouter:
             self.inflight[new] += 1
             self.placed[new] += 1
             self.rebound += 1
+            if hs:
+                sid: int | None = None
+                for d in hs:
+                    if self.owners.get(d) == old:
+                        self.owners[d] = new
+                    if sid is None:
+                        sid = self.session_of.get(d)
+                if sid is not None and self.session_rank.get(sid) == old:
+                    self._touch_session(sid, new)
 
     def start_running(self, rank: int) -> None:
         """Counts a request routed to ``rank`` as running there."""
@@ -768,6 +779,8 @@ async def lifespan(app: FastAPI):
             chunk=_env_int("PROXY_PREFIX_HASH_CHUNK", 1024),
             min_frac=_env_float("PROXY_PREFIX_HASH_MIN_FRAC", 0.5),
             slack=_env_int("PROXY_DECODE_HASH_SLACK", decode_slack_default),
+            max_sessions=_env_int("PROXY_DECODE_MAX_SESSIONS", 0),
+            saturated_inflight=_env_int("PROXY_DECODE_SATURATED_INFLIGHT", 0),
             load_metric=decode_load_metric,
         )
     else:
@@ -797,6 +810,7 @@ async def lifespan(app: FastAPI):
             f"got {admit_point!r}"
         )
     app.state.decode_admit_point = admit_point
+    app.state.decode_rebind_sticky = bool(_env_int("PROXY_DECODE_REBIND_STICKY", 1))
     # One condition over every decode's budget: a request admitted after its
     # prefill waits for whichever decode has room first (_acquire_any_budget).
     decode_budget_cond = asyncio.Condition()
@@ -839,12 +853,14 @@ async def lifespan(app: FastAPI):
     decode_router = app.state.decode_router
     decode_route_desc = (
         f"prefix_hash load_metric={decode_router.load_metric} "
-        f"slack={decode_router.slack}"
+        f"slack={decode_router.slack} "
+        f"saturated_inflight={decode_router.saturated_inflight or 'off'}"
         if decode_router
         else "round_robin"
     )
     print(
         f"Decode routing={decode_route_desc} "
+        f"rebind_sticky={int(app.state.decode_rebind_sticky)} "
         f"max_inflight_per_decode={decode_cap or 'unlimited'} "
         f"max_inflight_tokens_per_decode={decode_cap_tokens or 'unlimited'} "
         f"admit_point={admit_point}",
@@ -1084,6 +1100,7 @@ async def _handle_completions(api: str, request: Request):
         prefill_idx: int | None = None
         prefill_sticky = False
         decode_idx: int | None = None
+        decode_sticky = False
         hs: list[bytes] = []
         if router is not None or decode_router is not None:
             hasher = router if router is not None else decode_router
@@ -1093,7 +1110,7 @@ async def _handle_completions(api: str, request: Request):
         # conversation keeps its decode leg, so a later turn hits that leg's
         # own prefix cache and pulls only the new tokens' KV from the prefill.
         if decode_router is not None:
-            decode_idx, _ = decode_router.route(hs)
+            decode_idx, decode_sticky = decode_router.route(hs)
         else:
             decode_idx = next(request.app.state.decode_iterator)
         decode_client_info = request.app.state.decode_clients[decode_idx]
@@ -1147,11 +1164,17 @@ async def _handle_completions(api: str, request: Request):
             nonlocal decode_held, decode_idx, decode_client_info, decode_budget
             if not decode_budget.enabled:
                 return
-            if point == "after_prefill" and len(state.decode_budgets) > 1:
-                # Admitted after its prefill, a request holds no decode yet:
-                # it takes whichever decode has room first instead of queueing
-                # behind the one routed at arrival. Decodes cache nothing
-                # (--no-enable-prefix-caching), so no affinity is lost.
+            can_rebind = not decode_sticky or getattr(
+                state, "decode_rebind_sticky", True
+            )
+            if (
+                point == "after_prefill"
+                and len(state.decode_budgets) > 1
+                and can_rebind
+            ):
+                # Cold turns (and legacy rebind_sticky=1) take whichever decode
+                # has room first; with PROXY_DECODE_REBIND_STICKY=0, warm turns
+                # queue for their owner decode so prefix-cached KV stays hot.
                 routed = decode_idx
                 decode_idx, wait_ms = await _acquire_any_budget(
                     state.decode_budgets, decode_idx, decode_tokens
@@ -1160,7 +1183,11 @@ async def _handle_completions(api: str, request: Request):
                 decode_client_info = request.app.state.decode_clients[decode_idx]
                 if decode_idx != routed:
                     if decode_router is not None:
-                        decode_router.rebind(routed, decode_idx)
+                        decode_router.rebind(
+                            routed,
+                            decode_idx,
+                            hs=hs if not decode_sticky else None,
+                        )
                     print(
                         f"PERF PROXY decode_rebind req_id={request_id} "
                         f"from={routed} to={decode_idx} ts={time.time():.6f}",
