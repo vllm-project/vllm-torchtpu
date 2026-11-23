@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 
@@ -161,3 +162,173 @@ def test_router_rebind_moves_inflight_to_the_admitted_decode() -> None:
     router.start_running(other)
     router.done(other, was_running=True)
     assert router.inflight == [0, 0] and router.running == [0, 0]
+
+
+def test_expand_decode_clients_keeps_one_client_per_server_without_dp() -> None:
+    made: list[str] = []
+
+    def make(url: str) -> str:
+        made.append(url)
+        return url
+
+    clients = _toy_proxy_server._expand_decode_clients(
+        [("d0", 9400), ("d1", 9401)], 1, make
+    )
+    assert made == ["http://d0:9400", "http://d1:9401"]
+    assert [(c["id"], c["leg"], c["client"]) for c in clients] == [
+        (0, 0, "http://d0:9400"),
+        (1, 1, "http://d1:9401"),
+    ]
+    assert all("dp_rank" not in c for c in clients)
+
+
+def test_expand_decode_clients_adds_one_client_per_dp_rank() -> None:
+    made: list[str] = []
+
+    def make(url: str) -> object:
+        made.append(url)
+        return object()
+
+    clients = _toy_proxy_server._expand_decode_clients(
+        [("d0", 9400), ("d1", 9401)], 2, make
+    )
+    # One HTTP client per server, shared by its DP ranks.
+    assert made == ["http://d0:9400", "http://d1:9401"]
+    assert [(c["id"], c["leg"], c["dp_rank"], c["port"]) for c in clients] == [
+        (0, 0, 0, 9400),
+        (1, 0, 1, 9400),
+        (2, 1, 0, 9401),
+        (3, 1, 1, 9401),
+    ]
+    assert clients[0]["client"] is clients[1]["client"]
+    assert clients[1]["client"] is not clients[2]["client"]
+
+
+def test_decode_hop_headers_pin_the_dp_rank_of_the_client() -> None:
+    hop = _toy_proxy_server._decode_hop_headers
+    assert hop({"a": "1"}, {"id": 0}) == {"a": "1"}
+    forwarded = {"X-data-parallel-rank": "1"}
+    assert hop(forwarded, {"dp_rank": 0}) == {"X-data-parallel-rank": "0"}
+    assert forwarded == {"X-data-parallel-rank": "1"}
+
+
+class _FakeRequest:
+    def __init__(self, app, body: dict, headers: dict | None = None) -> None:
+        self.app = app
+        self.headers = headers or {}
+        self._body = body
+
+    async def json(self) -> dict:
+        return dict(self._body)
+
+
+def _run_proxy(monkeypatch, env: dict, prompts: list[str], headers=None):
+    """Sends each prompt through the proxy's lifespan and request path to
+    mock backends (one prefill, one decode server). Returns the app state and,
+    per backend request, (host, X-data-parallel-rank or None)."""
+    import asyncio
+    import functools
+    import types
+
+    import httpx
+
+    seen: list[tuple[str, str | None]] = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, request.headers.get("X-data-parallel-rank")))
+        if request.url.host == "prefill0":
+            return httpx.Response(
+                200,
+                json={
+                    "kv_transfer_params": {"uuid": "u"},
+                    "usage": {"prompt_tokens": 8},
+                },
+            )
+        return httpx.Response(200, content=b'data: {"choices": [{"text": "ok"}]}\n\n')
+
+    for name in [name for name in os.environ if name.startswith("PROXY_")]:
+        monkeypatch.delenv(name)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        functools.partial(httpx.AsyncClient, transport=httpx.MockTransport(backend)),
+    )
+    monkeypatch.setattr(
+        _toy_proxy_server,
+        "global_args",
+        types.SimpleNamespace(
+            prefiller_instances=[("prefill0", 8400)],
+            decoder_instances=[("decode0", 9400)],
+        ),
+        raising=False,
+    )
+
+    async def run():
+        app = _toy_proxy_server.FastAPI()
+        async with _toy_proxy_server.lifespan(app):
+            for prompt in prompts:
+                body = {"model": "m", "prompt": prompt, "max_tokens": 4, "stream": True}
+                response = await _toy_proxy_server._handle_completions(
+                    "/v1/completions", _FakeRequest(app, body, headers)
+                )
+                async for _ in response.body_iterator:
+                    pass
+        return app.state
+
+    state = asyncio.run(run())
+    return state, seen
+
+
+def test_without_decode_dp_the_caller_dp_header_reaches_both_hops(monkeypatch) -> None:
+    state, seen = _run_proxy(
+        monkeypatch, {}, ["hello"], headers={"X-data-parallel-rank": "0"}
+    )
+    assert seen == [("prefill0", "0"), ("decode0", "0")]
+    assert state.decode_dp_size == 1 and len(state.decode_clients) == 1
+    assert state.decode_router is None
+
+
+def test_decode_dp_sends_the_dp_rank_on_the_decode_hop_only(monkeypatch) -> None:
+    state, seen = _run_proxy(
+        monkeypatch,
+        {"PROXY_DECODE_DP_SIZE": "2", "PROXY_DECODE_MAX_INFLIGHT": "3"},
+        ["first", "second"],
+        headers={"X-data-parallel-rank": "1"},
+    )
+    # The caller's rank never reaches the DP1 prefill; the decode hop carries
+    # the rank the proxy picked: cold requests go to the less-used rank.
+    assert seen == [
+        ("prefill0", None),
+        ("decode0", "0"),
+        ("prefill0", None),
+        ("decode0", "1"),
+    ]
+    assert [c.get("dp_rank") for c in state.decode_clients] == [0, 1]
+    assert state.decode_router is not None and state.decode_router.n == 2
+    assert [b.max_count for b in state.decode_budgets] == [3, 3]
+    # The two DP ranks share one HTTP client, closed once at shutdown.
+    assert state.decode_clients[0]["client"] is state.decode_clients[1]["client"]
+    assert state.decode_clients[0]["client"].is_closed
+
+
+def test_decode_dp_keeps_a_conversation_on_its_dp_rank(monkeypatch) -> None:
+    turn = "A" * 300
+    _, seen = _run_proxy(
+        monkeypatch,
+        {"PROXY_DECODE_DP_SIZE": "2", "PROXY_PREFIX_HASH_CHUNK": "64"},
+        [turn, "B" * 300, turn + " next turn" * 20],
+    )
+    decode_ranks = [rank for host, rank in seen if host == "decode0"]
+    assert decode_ranks == ["0", "1", "0"]
+
+
+def test_decode_dp_round_robin_when_asked(monkeypatch) -> None:
+    state, seen = _run_proxy(
+        monkeypatch,
+        {"PROXY_DECODE_DP_SIZE": "2", "PROXY_DECODE_ROUTING": "round_robin"},
+        ["a", "b", "c"],
+    )
+    assert state.decode_router is None
+    assert [rank for host, rank in seen if host == "decode0"] == ["0", "1", "0"]
