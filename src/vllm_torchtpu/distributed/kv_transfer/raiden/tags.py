@@ -25,6 +25,11 @@ TAG_GDN_SSM = "gdn.ssm"
 TAG_DSA_IDX = "dsa.idx"
 TAG_MLA_NOPE = "mla.nope"
 TAG_MLA_ROPE = "mla.rope"
+# Kimi-K3.1's DSpark ring slots outside the KDA blocks (a PP8 prefill's): rows
+# of the last MLA layer's pool at a KDA group's state block id. Each tag
+# carries a ``.g{ordinal}`` suffix naming that mamba group.
+TAG_KDA_RING_POOL = "kda.ring.pool"
+KDA_RING_TAGS = (TAG_KDA_RING_POOL,)
 
 # DeepSeek-V4. Its logical caches alias one array at the same byte offset and
 # are told apart only by block ID, so every tag carries a ``.g{index}`` suffix

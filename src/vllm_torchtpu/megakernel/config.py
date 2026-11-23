@@ -84,6 +84,9 @@ class MegakernelEngineConfig:
     presharded_indexer: bool = False
     # Probabilistic drafts with vLLM's block verification.
     block_verification: bool = False
+    # DSpark ring slots in the last MLA layer's pool (PP8 prefill and its
+    # decodes; ``backend.ring_pool_slots``).
+    ring_pool_slots: int = 0
 
     @classmethod
     def from_vllm_config(cls, vllm_config: Any) -> MegakernelEngineConfig:
@@ -136,6 +139,7 @@ class MegakernelEngineConfig:
             synthetic_indexer=backend.synthetic_indexer(vllm_config),
             presharded_indexer=_presharded_indexer(vllm_config),
             block_verification=_block_verification(spec),
+            ring_pool_slots=backend.ring_pool_slots(vllm_config),
         )
 
 

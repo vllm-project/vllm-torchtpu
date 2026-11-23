@@ -74,6 +74,7 @@ from .tags import (
     TAG_FA,
     TAG_GDN_CONV,
     TAG_GDN_SSM,
+    TAG_KDA_RING_POOL,
     TAG_MLA_NOPE,
     TAG_MLA_ROPE,
     class_tag,
@@ -691,18 +692,27 @@ def _pooled_kda_regions(
     if str(ssm_dtype) != "torch.float32" or row_bytes % 4:
         raise ManifestError("KDA transfer requires f32 SSM and word-aligned pool rows")
     conv_rows = layout.conv_tokens + extra_conv_rows
+    conv = _rank_rows_region(row_bytes, conv_rows, page_bytes, sub_blocks)
     if sub_blocks == 1:
         ssm = RegionSpec("gdn_ssm", 0, ssm_bytes, ssm_bytes, 1)
-        conv = RegionSpec("kda_conv_rank_blocks", 0, row_bytes, row_bytes, conv_rows)
     else:
         ssm = RegionSpec("gdn_ssm", 0, page_bytes, ssm_bytes, sub_blocks)
-        conv = RegionSpec(
-            "kda_conv_rank_blocks", 0, page_bytes, conv_rows * row_bytes, sub_blocks
-        )
     return {
         TAG_GDN_SSM: (0, (ssm,)),
         TAG_GDN_CONV: (layout.ssm_tokens * row_bytes, (conv,)),
     }
+
+
+def _rank_rows_region(
+    row_bytes: int, rows: int, page_bytes: int, sub_blocks: int
+) -> RegionSpec:
+    """The first ``rows`` pool rows of each of a page's ``sub_blocks``
+    stacked blocks (``page_bytes`` each), as KDA conv rows move."""
+    if sub_blocks == 1:
+        return RegionSpec("kda_conv_rank_blocks", 0, row_bytes, row_bytes, rows)
+    return RegionSpec(
+        "kda_conv_rank_blocks", 0, page_bytes, rows * row_bytes, sub_blocks
+    )
 
 
 def _block_major_fa_view(
@@ -1017,6 +1027,18 @@ KIMI_INDEX_ROW_BYTES = 128
 KIMI_INDEX_SCALE_ROWS = 32
 
 
+@dataclasses.dataclass(frozen=True)
+class KimiRingSites:
+    """Kimi-K3.1's DSpark ring slots outside the KDA blocks
+    (``megakernel.kimi_k3.pools.ring_pool_slots``): rows ``0 .. pool_rows -
+    1`` of each decode-sized block of MLA layer ``pool_layer``'s pool, in the
+    state blocks of KDA layers ``block_layers`` (one per mamba group)."""
+
+    pool_layer: int
+    pool_rows: int
+    block_layers: tuple[int, ...]
+
+
 def build_kimi_k3_pool_manifest(
     *,
     named_kv_caches: Mapping[str, Any],
@@ -1026,6 +1048,7 @@ def build_kimi_k3_pool_manifest(
     extra_state_rows: int = 0,
     per_layer_tags: bool = False,
     sub_blocks: int = 1,
+    ring: KimiRingSites | None = None,
 ) -> PoolManifest:
     """Describe K3's packed MLA/KDA rows using the shared hybrid pool tags.
 
@@ -1037,7 +1060,8 @@ def build_kimi_k3_pool_manifest(
     ``build_qwen35_pool_manifest``. ``sub_blocks``: every block stacks that
     many decode-sized blocks (see ``_pooled_kda_regions``). Kimi-K3.1's
     index-key cache adds one ``dsa.idx`` pool per MLA layer (see
-    ``_kimi_index_entries``).
+    ``_kimi_index_entries``). ``ring``: the DSpark ring's pools (see
+    ``_kimi_ring_entries``).
     """
     index_caches = {
         name: cache
@@ -1147,6 +1171,14 @@ def build_kimi_k3_pool_manifest(
             sub_blocks=sub_blocks,
             num_blocks=entries[0][1].num_blocks,
         )
+    if ring is not None:
+        entries += _kimi_ring_entries(
+            ring,
+            entries,
+            mamba_group_ordinal_by_layer,
+            per_layer_tags=per_layer_tags,
+            sub_blocks=sub_blocks,
+        )
     if per_layer_tags:
         tagged = []
         for tensor, entry in entries:
@@ -1222,6 +1254,61 @@ def _kimi_index_entries(
             ),
         )
         for slot, name in enumerate(names)
+    ]
+
+
+def _kimi_ring_entries(
+    ring: KimiRingSites,
+    entries: Sequence[tuple[Any, PoolEntry]],
+    group_ordinals: Mapping[str, int] | None,
+    *,
+    per_layer_tags: bool,
+    sub_blocks: int,
+) -> list[tuple[Any, PoolEntry]]:
+    """The DSpark ring's pools: per KDA layer of ``ring.block_layers``, one
+    ``kda.ring.pool.g{ordinal}`` pool (its mamba group's) over the ring rows
+    of MLA layer ``ring.pool_layer``'s pool, moving them as a KDA conv region;
+    none on a pipeline stage without that layer. They need per-layer tags.
+    ``entries``: the manifest's ``fa``, ``dsa.idx`` and state pools so far."""
+    fa = [
+        (tensor, entry)
+        for tensor, entry in entries
+        if entry.tag == TAG_FA
+        and layer_index_from_name(entry.layer_name) == ring.pool_layer
+    ]
+    if not fa:
+        return []  # a pipeline stage without the ring's pool
+    if not per_layer_tags or group_ordinals is None:
+        raise ManifestError(
+            "Kimi-K3.1's DSpark ring pools need per-layer pool tags "
+            "(TPU_RAIDEN_POOL_TAGS_PER_LAYER=1) and mamba group ordinals"
+        )
+    ordinal_of = {
+        layer_index_from_name(name): int(ordinal)
+        for name, ordinal in group_ordinals.items()
+    }
+    missing = [layer for layer in ring.block_layers if layer not in ordinal_of]
+    ordinals = [ordinal_of.get(layer) for layer in ring.block_layers]
+    if missing or len(set(ordinals)) != len(ordinals):
+        raise ManifestError(
+            f"Kimi-K3.1's DSpark ring needs KDA layers {list(ring.block_layers)} "
+            f"in distinct mamba groups, got ordinals {ordinals}"
+        )
+    ((tensor, entry),) = fa
+    (region,) = entry.regions
+    page = entry.block_stride_bytes // sub_blocks
+    rows = _rank_rows_region(region.unit_bytes, ring.pool_rows, page, sub_blocks)
+    return [
+        (
+            tensor,
+            dataclasses.replace(
+                entry,
+                tag=f"{TAG_KDA_RING_POOL}.g{ordinal}",
+                layer_name=f"{entry.layer_name}.kda_ring",
+                regions=(rows,),
+            ),
+        )
+        for ordinal in ordinals
     ]
 
 

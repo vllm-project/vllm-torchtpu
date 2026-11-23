@@ -21,6 +21,7 @@ controller.  The controller compares fingerprints before it emits a plan.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib.metadata
 import json
@@ -41,7 +42,7 @@ from .pool_manifest import (
     PoolManifest,
     gdn_state_unit_bytes,
 )
-from .tags import class_tag
+from .tags import KDA_RING_TAGS, class_tag
 
 
 def _row_major_minor_to_major(rank: int) -> tuple[int, ...]:
@@ -235,11 +236,14 @@ def measured_kimi_k3_layout_fingerprint(
     layout_getter: Callable[[Any], Any] | None = None,
     package_version: Callable[[str], str] | None = None,
     sub_blocks: int = 1,
+    ring: Any = None,
 ) -> tuple[str, dict[str, Any]]:
     """Normalize the existing packed-row fingerprint across Kimi TP sizes.
 
     ``sub_blocks``: decode pages per block of Kimi-K3.1's index-key cache
     (a pipeline stage's block holds those of several decode ranks).
+    ``ring``: where the DSpark ring slots outside the KDA blocks are
+    (``pool_manifest.KimiRingSites``), the same for every stage and peer.
     """
     if state_fragment_heads <= 0:
         raise ValueError("state_fragment_heads must be positive")
@@ -286,6 +290,8 @@ def measured_kimi_k3_layout_fingerprint(
     payload["gdn_state_layouts"] = state_layouts
     payload["gdn_conv_layout"] = "kda-rank-blocked-tap-qkv-head-dim-fp32-v1"
     payload["state_fragment_heads"] = int(state_fragment_heads)
+    if ring is not None:
+        payload["kda_ring"] = dataclasses.asdict(ring)
     return canonical_layout_fingerprint(payload), payload
 
 
@@ -386,6 +392,8 @@ def _measure_packed_row_layouts(
     shape_by_tag: dict[str, tuple[int, ...]] = {}
     for pool in manifest.pools:
         tag = class_tag(pool.tag)
+        if tag.startswith(KDA_RING_TAGS):
+            continue  # in pages the fa pools measure; not on every stage
         tensor = manifest.storages[pool.storage_index]
         shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
         word_rows = len(shape) == 3 and int(tensor.element_size()) == 4

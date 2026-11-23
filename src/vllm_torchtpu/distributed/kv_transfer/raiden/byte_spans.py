@@ -24,7 +24,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Sequence
 
-from .tags import TAG_GDN_CONV, TAG_GDN_SSM
+from .tags import KDA_RING_TAGS, TAG_GDN_CONV, TAG_GDN_SSM
 
 # Default physical granule of the admitted NHD raw TPU FP8 pool layout:
 # the HND state carrier can supply its measured word-row width instead.
@@ -354,6 +354,10 @@ def lower_gdn_state_shard_spans(
     )
 
 
+# KDA conv rows, and Kimi-K3.1's DSpark ring pools, which move as conv rows do.
+_KDA_ROWS_TAGS = (f"{TAG_GDN_CONV}.", *KDA_RING_TAGS)
+
+
 def lower_kda_state_shard_spans(
     *,
     tag: str,
@@ -390,7 +394,7 @@ def lower_kda_state_shard_spans(
             parallelism=fan_in,
             regions=regions,
         )
-    elif tag == TAG_GDN_CONV or tag.startswith(f"{TAG_GDN_CONV}."):
+    elif tag == TAG_GDN_CONV or tag.startswith(_KDA_ROWS_TAGS):
         if len(regions) != 1:
             raise ValueError("KDA conv requires one rank-blocked region")
         region = regions[0]
@@ -446,7 +450,7 @@ def lower_kda_state_fanout_spans(
         raise ValueError("fan_out must be positive")
     if tag == TAG_GDN_SSM or tag.startswith(f"{TAG_GDN_SSM}."):
         expected_name = "gdn_ssm"
-    elif tag == TAG_GDN_CONV or tag.startswith(f"{TAG_GDN_CONV}."):
+    elif tag == TAG_GDN_CONV or tag.startswith(_KDA_ROWS_TAGS):
         expected_name = "kda_conv_rank_blocks"
     else:
         raise ValueError(f"unsupported KDA state tag {tag!r}")

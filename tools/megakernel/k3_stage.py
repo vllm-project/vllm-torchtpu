@@ -144,6 +144,11 @@ def add_arguments(parser) -> None:
         action="store_true",
         help="hand out block ids in a fixed random order, not ascending",
     )
+    sub.add_parser(
+        "ring-pool-check",
+        help="the DSpark ring's pool placement (PP4 and PP8 last stage, decoder "
+        "import) through the real pool ops, against host references (no weights)",
+    )
     micro = sub.add_parser(
         "dsa-micro",
         help="Kimi-K3.1 prefill DSA scoring, selection and bitmask exchange per "
@@ -452,8 +457,340 @@ def run(args, records: harness.Records) -> None:
         run_dsa_check(args, records)
     elif args.stage_command == "prefix-check":
         run_prefix_check(args, records)
+    elif args.stage_command == "ring-pool-check":
+        run_ring_pool_check(args, records)
     else:
         run_bench(args, records)
+
+
+# The released DSpark ring draft's shape (five layers, 2048-position window).
+RING_CHECK_DRAFT = dict(
+    aux_layers=(76, 80, 84, 88, 92), mask_token=163839, markov_rank=512
+)
+
+
+def _ring_check_rings(seed: int, n: int, heads: int):
+    """``n`` sequences' rings of ``heads`` KV heads ``[n, heads, layers,
+    window, 128]`` bf16 and metas ``[n, 2]``, on the host."""
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark
+
+    c = dspark.DraftConfig(**RING_CHECK_DRAFT)
+    rng = np.random.default_rng(seed)
+    with jax.default_device(jax.devices("cpu")[0]):
+        rings = jnp.asarray(
+            rng.standard_normal(
+                (n, heads, c.layers, c.window, 2 * c.head_dim), np.float32
+            ),
+            jnp.bfloat16,
+        )
+        metas = jnp.asarray(
+            [[4096 + 512 * i, 2048 + 7 * i] for i in range(n)], jnp.int32
+        )
+    return c, rings, metas
+
+
+def _ring_check_packed(rings, metas, ranks):
+    """Packed halves ``[n, len(ranks), 15, 35, 2560]`` uint8 of TP32 ranks
+    ``ranks`` (rank r: head ``(r - ranks[0]) // 2`` of ``rings``, half r % 2)."""
+    import jax
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        halves = [
+            np.asarray(dspark.pack_ring(rings[:, (r - ranks[0]) // 2], metas, r % 2))
+            for r in ranks
+        ]
+    packed = np.stack(halves, axis=1)
+    return packed.view(np.uint8).reshape(*packed.shape[:-1], 2560)
+
+
+def _ring_check_sites(slots: int, kda: int):
+    """Per ring slot: ``(pool index, column, first row)`` in a last stage
+    whose pools are tensors ``[KDA pools..., layer 92's]``: draft rows of KDA
+    column ``j - slots`` (pool ``(j - slots) // 3``), or layer 92's pool at
+    column ``j % 3``."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark
+    from vllm_torchtpu.megakernel.kimi_k3.pools import DRAFT_ROW0, DRAFT_ROWS
+
+    sites = []
+    for j in range(dspark.RING_STATE_LAYERS):
+        if j < slots:
+            sites.append((-1, j % 3, DRAFT_ROWS * (j // 3)))
+        else:
+            k = j - slots
+            sites.append((k // 3, k, DRAFT_ROW0))
+    return sites
+
+
+def _ring_check_stage(stage_module, mesh, core, stages, dtype, seed):
+    """A last stage of a ``stages``-deep prefill holding only what the ring
+    ops use: its pools (random bytes, on the device) and a ring."""
+    import types
+
+    import torch
+
+    from vllm_torchtpu.megakernel.kimi_k3 import pools
+    from vllm_torchtpu.megakernel.kimi_k3.draft_ring import StageRing
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark
+    from vllm_torchtpu.megakernel.kimi_k3.layout import STAGE_SPLIT, cache_layout
+
+    kda = {4: 15, 8: 6}[stages]
+    tensors = kda // 3 + 1
+    layout = cache_layout(dtype)
+    rows, packing, lanes = layout.block_shape
+    item = 2 if dtype == "bfloat16" else 1
+    rng = np.random.default_rng(seed)
+    st = object.__new__(stage_module.KimiPrefillStage)
+    st.stage, st.stages, st.mesh, st.core = stages - 1, stages, mesh, core
+    st._ops, st._index = {}, None
+    host = [
+        rng.integers(0, 256, (16, STAGE_SPLIT * rows, packing, lanes * item), np.uint8)
+        for _ in range(tensors)
+    ]
+    st._raw = [torch.from_numpy(h).view(getattr(torch, dtype)).to("tpu") for h in host]
+    st._kda_raw = tuple(k // 3 for k in range(kda))
+    st._mla_raw = tuple(range(tensors))
+    st.ring_pool_slots = pools.ring_pool_slots(kda, dspark.RING_STATE_LAYERS)
+    c = dspark.DraftConfig(**RING_CHECK_DRAFT)
+    ring = types.SimpleNamespace(
+        dspark=dspark, config=c, held=STAGE_SPLIT, heads=STAGE_SPLIT // 2
+    )
+    ring.pack = lambda caches, metas: StageRing.pack(ring, caches, metas)
+    st.ring = ring
+    return st, host
+
+
+def _ring_check_layout(rows, dtype, order):
+    """Packed ring rows ``[..., 2560]`` uint8 (bf16 values, lane-major) as a
+    pool's row bytes. An FP8 pool ``[.., 4, 640]`` holds bf16 ``[.., 2, 640]``
+    through Mosaic's bitcast, which rescales the second-minor dim: value
+    ``(p, l)``'s byte k is at ``(2 p + k, l)`` (order 0) or ``(p + 2 k, l)``
+    (order 1)."""
+    if dtype == "bfloat16":
+        return rows
+    values = rows.view(np.uint16).reshape(*rows.shape[:-1], 2, 640)
+    out = np.zeros((*rows.shape[:-1], 4, 640), np.uint8)
+    for p in range(2):
+        for k in range(2):
+            out[..., 2 * p + k if order == 0 else p + 2 * k, :] = (
+                values[..., p, :] >> (8 * k)
+            ) & 0xFF
+    return out.reshape(*rows.shape[:-1], -1)
+
+
+def _ring_check_bytes(t):
+    import torch
+
+    return t.cpu().view(torch.uint8).numpy().reshape(t.shape[0], t.shape[1], -1)
+
+
+def run_ring_pool_check(args, records: harness.Records) -> None:
+    """The DSpark ring's pool placement on hardware (pools.ring_pool_slots):
+    every host's 8 cores write two sequences' rings as a PP4 and a PP8 last
+    stage (BF16 and FP8 pools), read them back as resumed requests and after
+    a block copy; then the 32 ranks import a ring from each placement as the
+    decoder does. Every result is compared with a host reference, bytes or
+    bits."""
+    import jax
+    import torch
+
+    from vllm_torchtpu.megakernel import bridge
+    from vllm_torchtpu.megakernel.kimi_k3 import pools
+    from vllm_torchtpu.megakernel.kimi_k3 import stage as stage_module
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark
+    from vllm_torchtpu.megakernel.kimi_k3.layout import STAGE_SPLIT, cache_layout
+    from vllm_torchtpu.megakernel.kimi_k3.pools import DRAFT_ROWS, KdaImporter
+
+    stage, core, mesh, _ = _stage_mesh()
+    failures: list[str] = []
+    # Every case registers its own ops: torch op names are process-global.
+    real_register, case_index = bridge.register_op, [0]
+
+    def register_op(name, *args, **kwargs):
+        return real_register(f"{name}_check{case_index[0]}", *args, **kwargs)
+
+    bridge.register_op = stage_module.register_op = register_op
+    held = range(STAGE_SPLIT * core, STAGE_SPLIT * (core + 1))
+    groups = np.array([[1, 2, 3], [5, 6, 7]], np.int32)  # sequence i's block of group g
+    byte_order = {"bfloat16": 0, "float8_e4m3fn": 0}  # the FP8 order the writes showed
+    for dtype in ("bfloat16", "float8_e4m3fn"):
+        for stages in (4, 8):
+            case = f"stage {stage} core {core} {dtype} PP{stages}"
+            case_index[0] += 1
+            started = time.perf_counter()
+            st, host = _ring_check_stage(
+                stage_module, mesh, core, stages, dtype, 1000 * stage + core
+            )
+            kda = len(st._kda_raw)
+            c, rings, metas = _ring_check_rings(77 + 31 * core, 2, STAGE_SPLIT // 2)
+            packed = _ring_check_packed(rings, metas, list(held))
+
+            def to_torch(a):
+                a = np.asarray(a)
+                if a.dtype.name == "bfloat16":
+                    return torch.from_numpy(a.view(np.int16)).view(torch.bfloat16)
+                return torch.from_numpy(a)
+
+            finals = np.array(
+                [[g[k % 3] for k in range(kda)] for g in groups], np.int32
+            )
+            st._write_rings(
+                [
+                    (to_torch(rings[i : i + 1]).to("tpu"), to_torch(metas[i]).to("tpu"))
+                    for i in range(2)
+                ],
+                finals.reshape(-1),
+            )
+            after = [_ring_check_bytes(t) for t in st._raw]
+            rows = cache_layout(dtype).block_shape[0]
+            matched = []
+            for order in (0, 1) if dtype != "bfloat16" else (0,):
+                expect = [h.reshape(h.shape[0], h.shape[1], -1).copy() for h in host]
+                laid = _ring_check_layout(packed, dtype, order)
+                for i in range(2):
+                    for g in range(STAGE_SPLIT):
+                        for j, (pool, column, row) in enumerate(
+                            _ring_check_sites(st.ring_pool_slots, kda)
+                        ):
+                            block = groups[i][column % 3]
+                            first = rows * g + row
+                            expect[pool][block, first : first + DRAFT_ROWS] = laid[
+                                i, g, j
+                            ]
+                bad = [
+                    (t, np.argwhere((got != want).any(axis=-1)))
+                    for t, (got, want) in enumerate(zip(after, expect, strict=True))
+                    if not np.array_equal(got, want)
+                ]
+                harness.log_host(
+                    f"ring-pool-check {case}: byte order {order}: "
+                    + ("match" if not bad else f"{len(bad)} pools differ")
+                )
+                if not bad:
+                    matched.append(order)
+                elif order == 0 and dtype == "bfloat16":
+                    for t, rows_bad in bad:
+                        failures.append(
+                            f"{case}: pool {t} write differs at {rows_bad[:4].tolist()}"
+                        )
+            if dtype != "bfloat16" and not matched:
+                failures.append(f"{case}: the write matches neither FP8 byte order")
+            byte_order[dtype] = matched[0] if matched else 0
+            for i in range(2):
+                cache, meta = st._read_ring(finals[i], int(metas[i, 0]))
+                want = rings[i]
+                if (
+                    not np.array_equal(
+                        cache.cpu()[0].view(torch.int16).numpy(),
+                        np.asarray(want).view(np.int16),
+                    )
+                    or meta.cpu().numpy().tolist() != np.asarray(metas[i]).tolist()
+                ):
+                    failures.append(f"{case}: resumed read of sequence {i} differs")
+            # Block copies: Kimi-K3's scatter (no index-key cache; a note only),
+            # then Kimi-K3.1's pair-by-pair copy with its index-key cache.
+            for indexed, targets in ((False, (9, 10, 11)), (True, (12, 13, 14))):
+                if indexed:
+                    st._index = torch.zeros((16, 3, 64, 128), dtype=torch.uint8).to(
+                        "tpu"
+                    )
+                    st._ops.pop("copy", None)
+                    case_index[0] += 1
+                st._copy_blocks([(int(a), int(b)) for a, b in zip(groups[1], targets)])
+                copied = [_ring_check_bytes(t) for t in st._raw]
+                path = "pairwise" if indexed else "scatter"
+                for t, raw in enumerate(copied):
+                    src, dst = raw[groups[1]], raw[list(targets)]
+                    differ = src != dst
+                    if differ.any():
+                        values = src[differ]
+                        line = (
+                            f"{case}: {path} block copy changed {int(differ.sum())} "
+                            f"bytes of pool {t} (e.g. {values[:4].tolist()} -> "
+                            f"{dst[differ][:4].tolist()})"
+                        )
+                        # Not bit-exact for every pattern (the TPU's copy flushes
+                        # bf16 subnormals and canonicalizes NaNs); the ring's
+                        # rows must survive, checked below.
+                        if t == 0:
+                            harness.log_host(f"NOTE {line}")
+                moved = np.array([targets[k % 3] for k in range(kda)], np.int32)
+                cache, meta = st._read_ring(moved, int(metas[1, 0]))
+                same = np.array_equal(
+                    cache.cpu()[0].view(torch.int16).numpy(),
+                    np.asarray(rings[1]).view(np.int16),
+                )
+                if not same and indexed:
+                    failures.append(f"{case}: read after a pairwise block copy differs")
+                elif not same:
+                    harness.log_host(f"NOTE {case}: read after a scatter copy differs")
+            st._index = None
+            harness.log_host(
+                f"ring-pool-check {case}: {time.perf_counter() - started:.1f} s"
+            )
+
+    # The decoder's import over all 32 ranks, from each placement.
+    dmesh, position = bridge.kernel_mesh(pools.MESH_AXIS, 32)
+    blocks = np.array([4, 9, 13], np.int32)
+    kda_blocks = np.array([blocks[k % 3] for k in range(pools.KDA_LAYERS)], np.int32)
+    for dtype in ("bfloat16", "float8_e4m3fn"):
+        layout = cache_layout(dtype)
+        rows, packing, lanes = layout.block_shape
+        item = 2 if dtype == "bfloat16" else 1
+        c, rings, metas = _ring_check_rings(4242, 1, 16)
+        pair = [position & ~1, position | 1]
+        mine = _ring_check_packed(
+            rings[:, position // 2 : position // 2 + 1], metas, pair
+        )
+        own = _ring_check_layout(mine[0, position % 2], dtype, byte_order[dtype])
+        for slots in (0, 9):
+            case = f"decode rank {position} {dtype} slots {slots}"
+            case_index[0] += 1
+            rng = np.random.default_rng(position + 100 * slots)
+            host = [
+                rng.integers(0, 256, (16, rows, packing, lanes * item), np.uint8)
+                for _ in range(24)
+            ]
+            for j in range(dspark.RING_STATE_LAYERS):
+                if j < slots:
+                    t, block, row = 23, blocks[j % 3], DRAFT_ROWS * (j // 3)
+                else:
+                    k = pools.KDA_LAYERS - dspark.RING_STATE_LAYERS + j
+                    t, block, row = k // 3, blocks[k % 3], pools.DRAFT_ROW0
+                flat = host[t].reshape(16, rows, -1)
+                flat[block, row : row + DRAFT_ROWS] = own[j]
+            importer = KdaImporter(dmesh, None, 1, 0)
+            importer.raw_pools = [
+                torch.from_numpy(h).view(getattr(torch, dtype)).to("tpu") for h in host
+            ]
+            importer.kda_raw = [k // 3 for k in range(pools.KDA_LAYERS)]
+            importer.mla_raw = list(range(24))
+            importer.ring_pool_slots = slots
+            cache, positions = importer.import_ring(
+                c, torch.from_numpy(kda_blocks).to("tpu"), int(metas[0, 0])
+            )
+            with jax.default_device(jax.devices("cpu")[0]):
+                want_positions = np.asarray(dspark.ring_positions(c, metas[0]))
+            if not np.array_equal(
+                cache.cpu()[0].view(torch.int16).numpy(),
+                np.asarray(rings[0, position // 2]).view(np.int16),
+            ):
+                failures.append(f"{case}: imported ring differs")
+            if not np.array_equal(positions.cpu().numpy()[0], want_positions):
+                failures.append(f"{case}: imported positions differ")
+    harness.sync()
+    records.add(case="ring-pool-check", rank=harness.rank(), failures=len(failures))
+    for line in failures[:20]:
+        harness.log_host(f"FAIL {line}")
+    if failures:
+        harness.fail(
+            f"ring-pool-check: {len(failures)} failures on rank {harness.rank()}"
+        )
+    harness.log("ring-pool-check: all placements match")
 
 
 def run_mla_probe(args, records: harness.Records) -> None:

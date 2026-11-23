@@ -26,7 +26,9 @@ also holds KDA layers ``3p .. 3p + 2`` (the last pool none). A block is
   (bf16, ``[3, 3, 3, 128]``), heads in TP-rank order; rows 81-95 carry a
   fifteenth of the request's DSpark draft ring (``kernels.dspark.pack_ring``:
   the 69 blocks hold this rank's KV head's ring and its header), written with
-  the state by a prefill that computes the ring.
+  the state by a prefill that computes the ring. A PP8 prefill's last stage
+  holds only 6 of those layers: the other 9 slots are in the last pool's pages
+  at the request's state blocks (``pools.ring_pool_slots``).
 """
 
 import dataclasses
@@ -107,3 +109,66 @@ def stage_cache_layout(
         attention_layers=tuple(attention_layers),
         state_layers=tuple(state_layers),
     )
+
+
+# The prefill's pipeline depths and their stages' layers (``[first, last)``):
+# whole 4-layer groups per stage, the last stage one group short for layer 92
+# and the logits.
+STAGE_LAYERS = ((0, 24), (24, 48), (48, 72), (72, 93))
+PIPELINE_STAGE_LAYERS = {
+    4: STAGE_LAYERS,
+    8: tuple((12 * s, 12 * s + 12) for s in range(7)) + ((84, 93),),
+}
+
+# The DSpark ring's slots: the draft rows of the last 15 KDA layers' state
+# blocks (``kernels.dspark.pack_ring``). A prefill whose last pipeline stage
+# holds only some of those layers (PP8: 84..90 of 72..90) keeps the other
+# slots in the pool of the last MLA layer (92), which holds no KDA layer: its
+# pages at a request's state block ids are free. Ring slot j < pool slots is
+# at rows DRAFT_ROWS * (j // 3) of that pool's page at the state block of the
+# j % 3-th held ring layer (the block of KDA group j % 3, as for slot j).
+RING_STATE_LAYERS = 15
+RING_POOL_LAYER = LAYOUT.attention_layers[-1]
+RING_POOL_PAGES = 3
+
+
+def ring_pool_rows(pool_slots: int) -> int:
+    """Rows of each pool page the ring's ``pool_slots`` slots take."""
+    return -(-int(pool_slots) // RING_POOL_PAGES) * LAYOUT.region("draft").rows
+
+
+def ring_pool_slots(
+    last_stage_kda_layers: int, ring_slots: int = RING_STATE_LAYERS
+) -> int:
+    """Ring slots in the last MLA layer's pool when a prefill's last stage
+    holds ``last_stage_kda_layers`` KDA layers: 0 when it holds all
+    ``ring_slots`` ring layers (PP4, no pipeline)."""
+    held = min(int(last_stage_kda_layers), int(ring_slots))
+    slots = int(ring_slots) - held
+    if slots and (
+        held < RING_POOL_PAGES or ring_pool_rows(slots) > LAYOUT.block_shape[0]
+    ):
+        raise NotImplementedError(
+            f"the DSpark ring's {slots} slots do not fit the last MLA layer's pool "
+            f"with {held} ring layers on the last stage"
+        )
+    return slots
+
+
+def stage_ring_pool_slots(stages: int) -> int:
+    """:func:`ring_pool_slots` of a ``stages``-deep prefill (0 without a
+    pipeline)."""
+    if stages <= 1 or stages not in PIPELINE_STAGE_LAYERS:
+        return 0
+    first, last = PIPELINE_STAGE_LAYERS[stages][-1]
+    kda = sum(1 for layer in LAYOUT.state_layers if first <= layer < last)
+    return ring_pool_slots(kda)
+
+
+def ring_pool_pages(pool_slots: int) -> list[list[int]]:
+    """Per pool page ``g`` (the block of held ring layer ``g``), the ring
+    slots it holds, in row order."""
+    return [
+        list(range(g, pool_slots, RING_POOL_PAGES))
+        for g in range(min(RING_POOL_PAGES, pool_slots))
+    ]

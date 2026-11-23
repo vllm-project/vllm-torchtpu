@@ -39,14 +39,19 @@ from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.kimi_k3.kernels.dsa_cache import index_block_shape
-from vllm_torchtpu.megakernel.kimi_k3.layout import (
+from vllm_torchtpu.megakernel.kimi_k3.layout import (  # noqa: F401
     CONV_HEAD_ROWS,
     CONV_TAPS,
     HEAD_DIM,
     KDA_HEADS,
     LAYOUT,
+    RING_POOL_LAYER,
+    RING_POOL_PAGES,
     STAGE_SPLIT,
     cache_layout,
+    ring_pool_pages,
+    ring_pool_rows,
+    ring_pool_slots,
 )
 from vllm_torchtpu.megakernel.kimi_k3.program import TP_SIZE
 
@@ -380,6 +385,17 @@ def ring_layers(count: int) -> range:
     return range(KDA_LAYERS - count, KDA_LAYERS)
 
 
+def ring_pool_raw(mla_raw: Sequence[int], kda_raw: Sequence[int]) -> int:
+    """The raw pool of the last MLA layer, which must hold no KDA layer."""
+    raw = mla_raw[-1]
+    if raw in kda_raw:
+        raise RuntimeError(
+            f"the pool of MLA layer {RING_POOL_LAYER} holds KDA layers; it cannot "
+            "carry the DSpark ring"
+        )
+    return raw
+
+
 def write_draft_rings(raws: list, kda_raw: Sequence[int], packed, blocks) -> list:
     """(inside an op) packed draft rings ``[n, k, DRAFT_ROWS, lanes]``
     (``kernels.dspark.pack_ring``) into the draft rows of each sequence's
@@ -408,26 +424,50 @@ def write_draft_rings(raws: list, kda_raw: Sequence[int], packed, blocks) -> lis
     return raws
 
 
-def read_draft_rings(raws, kda_raw: Sequence[int], blocks, lanes: int, count: int):
+def read_draft_rings(
+    raws,
+    kda_raw: Sequence[int],
+    blocks,
+    lanes: int,
+    count: int,
+    pool_raw: int | None = None,
+    pool_slots: int = 0,
+):
     """(inside an op) the draft rows of each sequence's last ``count`` KDA
     state blocks (``blocks`` ``[n, 69]``) -> ``[n, count, DRAFT_ROWS, lanes]``
-    bf16."""
+    bf16. With ``pool_slots``, the first that many slots come from raw pool
+    ``pool_raw`` (:func:`ring_pool_slots`), the rest from the draft rows of
+    the last ``count - pool_slots`` KDA layers."""
     from vllm_torchtpu.kernels import pool_adapters
 
     n = blocks.shape[0]
-    return jnp.stack(
-        [
-            pool_adapters.gather_region(
-                raws[kda_raw[k]],
-                blocks[:, k],
-                tok0=DRAFT_ROW0,
-                ntok=DRAFT_ROWS,
+    held = count - pool_slots
+    rows = [
+        pool_adapters.gather_region(
+            raws[kda_raw[k]],
+            blocks[:, k],
+            tok0=DRAFT_ROW0,
+            ntok=DRAFT_ROWS,
+            out_dtype=jnp.bfloat16,
+        ).reshape(n, DRAFT_ROWS, lanes)
+        for k in ring_layers(held)
+    ]
+    if pool_slots:
+        assert pool_raw is not None
+        first = KDA_LAYERS - held
+        pool: list[Any] = [None] * pool_slots
+        for g, slots in enumerate(ring_pool_pages(pool_slots)):
+            page = pool_adapters.gather_region(
+                raws[pool_raw],
+                blocks[:, first + g],
+                tok0=0,
+                ntok=len(slots) * DRAFT_ROWS,
                 out_dtype=jnp.bfloat16,
-            ).reshape(n, DRAFT_ROWS, lanes)
-            for k in ring_layers(count)
-        ],
-        axis=1,
-    )
+            ).reshape(n, len(slots), DRAFT_ROWS, lanes)
+            for i, j in enumerate(slots):
+                pool[j] = page[:, i]
+        rows = pool + rows
+    return jnp.stack(rows, axis=1)
 
 
 class KdaImporter:
@@ -465,6 +505,9 @@ class KdaImporter:
         self._op: Any = None
         self._export_op: Any = None
         self._ring_op: Any = None
+        # Ring slots the producer keeps in the last MLA layer's pool
+        # (ring_pool_slots; 0: all in the KDA blocks' draft rows).
+        self.ring_pool_slots = 0
 
     def bind(self, caches: Mapping[str, Any], kv_cache_dtype: str = "auto") -> int:
         """Collect the distinct raw pools and each layer's pool; returns num_blocks."""
@@ -719,6 +762,8 @@ class KdaImporter:
                 self._state_perm,
             )
             c = draft_config
+            pool_slots = self.ring_pool_slots
+            pool_raw = ring_pool_raw(self.mla_raw, kda_raw) if pool_slots else None
 
             def body(*args):
                 raws, (kda_blocks, length) = args[:num_raw], args[num_raw:]
@@ -728,6 +773,8 @@ class KdaImporter:
                     kda_blocks[None],
                     dspark.RING_ROW_LANES,
                     dspark.RING_STATE_LAYERS,
+                    pool_raw,
+                    pool_slots,
                 )[0]
                 if perm is not None:  # pools hold TP-rank order (see the KDA import)
                     packed = jax.lax.ppermute(packed, MESH_AXIS, perm)
@@ -743,7 +790,10 @@ class KdaImporter:
                 body,
                 (P(MESH_AXIS),) * num_raw + (P(), P()),
                 (P(MESH_AXIS), P()),
-                export_key=repr(("import_ring", kda_raw, perm, dataclasses.astuple(c))),
+                export_key=repr(
+                    ("import_ring", kda_raw, perm, dataclasses.astuple(c))
+                    + ((("pool", pool_slots, pool_raw),) if pool_slots else ())
+                ),
             )
         return self._ring_op(
             *self.raw_pools,

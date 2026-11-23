@@ -253,6 +253,46 @@ def draft_ring_rows(vllm_config: Any) -> int:
     return LAYOUT.region("draft").rows
 
 
+def ring_pool_slots(vllm_config: Any) -> int:
+    """DSpark ring slots the transfer carries in the pool of the last MLA
+    layer (``kimi_k3.layout.ring_pool_slots``): those of the ring layers before
+    the prefill's last pipeline stage (PP8: 9; 0 for PP4, a prefill without
+    a pipeline, or no ring). The decode takes the producer's stage count
+    from ``TPU_RAIDEN_TRANSFER_PARALLELISM`` (8 source units per stage).
+    Imports no kernel module (the kernel config is not installed yet)."""
+    if not draft_ring_rows(vllm_config):
+        return 0
+    stages = int(vllm_config.parallel_config.pipeline_parallel_size)
+    if role(vllm_config) == "decode":
+        from vllm_torchtpu import envs as tpu_envs
+
+        units = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+        stages = units // 8 if units % 8 == 0 else 1
+    from vllm_torchtpu.megakernel.kimi_k3 import layout
+
+    return layout.stage_ring_pool_slots(stages)
+
+
+def ring_sites(vllm_config: Any):
+    """Where the KV transfer finds the DSpark ring slots outside the KDA
+    blocks (``pool_manifest.KimiRingSites``), or None (no such slots)."""
+    slots = ring_pool_slots(vllm_config)
+    if not slots:
+        return None
+    from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+        KimiRingSites,
+    )
+    from vllm_torchtpu.megakernel.kimi_k3 import layout
+
+    kda = layout.LAYOUT.state_layers
+    held = kda[len(kda) - (layout.RING_STATE_LAYERS - slots) :]
+    return KimiRingSites(
+        pool_layer=layout.RING_POOL_LAYER,
+        pool_rows=layout.ring_pool_rows(slots),
+        block_layers=tuple(held[: len(layout.ring_pool_pages(slots))]),
+    )
+
+
 def capabilities(vllm_config: Any):
     """The selected program's :class:`Capabilities` (None: backend not
     selected). Raises on a pipeline the program cannot be a stage of."""

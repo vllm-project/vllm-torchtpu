@@ -249,6 +249,10 @@ class KimiDecoder:
             ),
         )
         num_blocks = self._importer.bind(caches, self.config.kv_cache_dtype)
+        # A PP8 prefill keeps some ring slots in the last MLA layer's pool.
+        self._importer.ring_pool_slots = (
+            self.config.ring_pool_slots if self._ring else 0
+        )
         self._num_blocks = num_blocks
         self.ops.use_unified_pools(
             self._importer.raw_pools,

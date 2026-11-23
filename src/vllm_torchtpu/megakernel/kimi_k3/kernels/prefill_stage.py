@@ -63,15 +63,12 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels.rank_loader import (
     STAGE_HEAD_GROUPS,
     stage_slots,
 )
-from vllm_torchtpu.megakernel.kimi_k3.layout import STAGE_SPLIT
+from vllm_torchtpu.megakernel.kimi_k3.layout import (  # noqa: F401
+    PIPELINE_STAGE_LAYERS,
+    STAGE_LAYERS,
+    STAGE_SPLIT,
+)
 
-STAGE_LAYERS = ((0, 24), (24, 48), (48, 72), (72, 93))
-# Each pipeline depth's stage layers: whole 4-layer groups per stage, the last
-# stage one group short for layer 92 and the logits.
-PIPELINE_STAGE_LAYERS = {
-    4: STAGE_LAYERS,
-    8: tuple((12 * s, 12 * s + 12) for s in range(7)) + ((84, 93),),
-}
 GROUP_HEADS = 3  # heads per head group: one TP32 rank's shard
 
 

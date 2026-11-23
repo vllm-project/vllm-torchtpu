@@ -71,10 +71,15 @@ from vllm_torchtpu.megakernel.kimi_k3.pools import (
     DRAFT_ROW0,
     DRAFT_ROWS,
     INDEX_CACHE,
+    RING_POOL_LAYER,
+    RING_POOL_PAGES,
     SSM_ROWS,
     is_mla_layer,
     kda_blocks_at_length,
     layer_index,
+    ring_pool_pages,
+    ring_pool_raw,
+    ring_pool_slots,
     stage_index_cache,
 )
 from vllm_torchtpu.megakernel.kimi_k3.prefill import (
@@ -798,14 +803,20 @@ class KimiPrefillStage:
         self.handoff_snapshots = handoff_snapshots(last_plan["first"])
         self.draft = None
         self.ring = None
+        # DSpark ring slots of ring layers before the last stage: in the last
+        # MLA layer's pool (pools.ring_pool_slots; PP8: 9, PP4: 0).
+        self.ring_pool_slots = 0
         if draft is not None and ring_draft:
             (dspark,) = kernel_modules("dspark")
-            if last_plan["kda_layers"] < dspark.RING_STATE_LAYERS:
-                raise NotImplementedError(
-                    f"K3 prefill: the DSpark ring lives in the last "
-                    f"{dspark.RING_STATE_LAYERS} KDA layers; the last of "
-                    f"{self.stages} stages holds {last_plan['kda_layers']} (use 4 "
-                    "stages, or no draft)"
+            self.ring_pool_slots = ring_pool_slots(
+                last_plan["kda_layers"], dspark.RING_STATE_LAYERS
+            )
+            if self.ring_pool_slots != config.ring_pool_slots:
+                raise RuntimeError(
+                    f"K3 prefill: the last of {self.stages} stages keeps "
+                    f"{self.ring_pool_slots} DSpark ring slots in the pool of layer "
+                    f"{RING_POOL_LAYER}; the engine config says "
+                    f"{config.ring_pool_slots}"
                 )
         if draft is not None and self.last and ring_draft:
             from vllm_torchtpu.megakernel.kimi_k3.draft_ring import StageRing
@@ -1328,12 +1339,7 @@ class KimiPrefillStage:
                 positions[offset : offset + piece.length] = np.arange(
                     piece.start, piece.end
                 )
-            handed = {
-                layer: handoff_rows(
-                    step_input.hidden[name], start, window // CORES
-                ).unsqueeze(0)
-                for name, layer in self.handoff_taps.items()
-            }
+            handed = self._handed_taps(step_input, start, window)
             streams = {
                 layer: prefix
                 if layer == FINAL_LAYER
@@ -1352,7 +1358,13 @@ class KimiPrefillStage:
         rings = None
         if self.ring is not None:
             rings = self._update_rings(
-                window, count, members, states, blocks, taps, prefix
+                window,
+                count,
+                members,
+                states,
+                blocks,
+                {**taps, **self._handed_taps(step_input, start, window)},
+                prefix,
             )
         self._write(
             window,
@@ -1421,9 +1433,24 @@ class KimiPrefillStage:
             self._requests[row.req_id] = state
         return state
 
+    def _handed_taps(self, step_input: StepInput, start: int, window: int):
+        """The aux streams earlier stages tapped (:attr:`handoff_taps`), this
+        window's rows of the hand-off, by layer."""
+        if not self.handoff_taps:
+            return {}
+        assert step_input.hidden is not None
+        return {
+            layer: handoff_rows(
+                step_input.hidden[name], start, window // CORES
+            ).unsqueeze(0)
+            for name, layer in self.handoff_taps.items()
+        }
+
     def _update_rings(self, window, count, members, states, blocks, taps, prefix):
         """The window's rows into its sequences' DSpark rings (``StageRing``):
-        each slot's ring after the window (unused slots: empty rings)."""
+        each slot's ring after the window (unused slots: empty rings).
+        ``taps``: the aux streams by layer, this stage's and those handed on
+        from earlier stages."""
         assert self.ring is not None
         positions = np.full(window, -1, np.int32)
         sequences = np.full(window, -1, np.int32)
@@ -1469,11 +1496,17 @@ class KimiPrefillStage:
 
             ring, dspark = self.ring, self.ring.dspark
             num_raw, kda_raw, split = len(self._raw), self._kda_raw, STAGE_SPLIT
-            if len(kda_raw) != dspark.RING_STATE_LAYERS or split != ring.held:
+            pool_slots = self.ring_pool_slots
+            if (
+                len(kda_raw) + pool_slots != dspark.RING_STATE_LAYERS
+                or split != ring.held
+            ):
                 raise NotImplementedError(
-                    f"the last stage's {len(kda_raw)} KDA layers x {split} shards do "
-                    f"not hold the ring's {dspark.RING_STATE_LAYERS} x {ring.held}"
+                    f"the last stage's {len(kda_raw)} KDA layers and {pool_slots} "
+                    f"pool slots x {split} shards do not hold the ring's "
+                    f"{dspark.RING_STATE_LAYERS} x {ring.held}"
                 )
+            pool_raw = ring_pool_raw(self._mla_raw, kda_raw) if pool_slots else None
 
             def body(*args):
                 pools = args[:num_raw]
@@ -1500,10 +1533,29 @@ class KimiPrefillStage:
                     ).shape
                     raws[index] = pool_adapters.scatter_region(
                         raws[index],
-                        packed[:, :, k].reshape(shape),
+                        packed[:, :, pool_slots + k].reshape(shape),
                         ids,
                         tok0=DRAFT_ROW0,
                         ntok=DRAFT_ROWS,
+                    )
+                # Slots before the last stage's ring layers: the last MLA
+                # layer's pool, at the blocks of its first ring layers.
+                for g, slots in enumerate(ring_pool_pages(pool_slots)):
+                    ids = shards[:, g].reshape(-1)
+                    rows = len(slots) * DRAFT_ROWS
+                    shape = jax.eval_shape(
+                        lambda raw=raws[pool_raw], ids=ids, rows=rows: (
+                            pool_adapters.gather_region(
+                                raw, ids, tok0=0, ntok=rows, out_dtype=jnp.bfloat16
+                            )
+                        )
+                    ).shape
+                    raws[pool_raw] = pool_adapters.scatter_region(
+                        raws[pool_raw],
+                        packed[:, :, g:pool_slots:RING_POOL_PAGES].reshape(shape),
+                        ids,
+                        tok0=0,
+                        ntok=rows,
                     )
                 return tuple(
                     raw.reshape(p.shape) for raw, p in zip(raws, pools, strict=True)
@@ -1518,6 +1570,7 @@ class KimiPrefillStage:
                 donate_argnums=tuple(range(num_raw)),
                 export_key=repr(
                     ("stage_write_rings", self.stage, count, kda_raw, num_raw)
+                    + ((("pool", pool_slots, pool_raw),) if pool_slots else ())
                 ),
             )
         new = self._ops[key](
@@ -1540,23 +1593,36 @@ class KimiPrefillStage:
             ring, dspark, c = self.ring, self.ring.dspark, self.ring.config
             num_raw, kda_raw, split = len(self._raw), self._kda_raw, STAGE_SPLIT
             lanes = dspark.RING_ROW_LANES
+            pool_slots = self.ring_pool_slots
+            pool_raw = ring_pool_raw(self._mla_raw, kda_raw) if pool_slots else None
 
             def body(*args):
                 pools, ids, length = args[:num_raw], args[num_raw], args[num_raw + 1]
                 raws = [p.reshape(-1, DECODE_PAGE_ROWS, *p.shape[2:]) for p in pools]
-                packed = jnp.stack(
-                    [
-                        pool_adapters.gather_region(
-                            raws[index],
-                            split * ids[k] + jnp.arange(split, dtype=jnp.int32),
-                            tok0=DRAFT_ROW0,
-                            ntok=DRAFT_ROWS,
+                layers = [
+                    pool_adapters.gather_region(
+                        raws[index],
+                        split * ids[k] + jnp.arange(split, dtype=jnp.int32),
+                        tok0=DRAFT_ROW0,
+                        ntok=DRAFT_ROWS,
+                        out_dtype=jnp.bfloat16,
+                    ).reshape(split, DRAFT_ROWS, lanes)
+                    for k, index in enumerate(kda_raw)
+                ]
+                if pool_slots:
+                    pool: list[Any] = [None] * pool_slots
+                    for g, slots in enumerate(ring_pool_pages(pool_slots)):
+                        page = pool_adapters.gather_region(
+                            raws[pool_raw],
+                            split * ids[g] + jnp.arange(split, dtype=jnp.int32),
+                            tok0=0,
+                            ntok=len(slots) * DRAFT_ROWS,
                             out_dtype=jnp.bfloat16,
-                        ).reshape(split, DRAFT_ROWS, lanes)
-                        for k, index in enumerate(kda_raw)
-                    ],
-                    axis=1,
-                )  # [held, layers, rows, lanes]
+                        ).reshape(split, len(slots), DRAFT_ROWS, lanes)
+                        for i, j in enumerate(slots):
+                            pool[j] = page[:, i]
+                    layers = pool + layers
+                packed = jnp.stack(layers, axis=1)  # [held, layers, rows, lanes]
                 share = dspark.RANKS // c.kv_heads
                 out = [
                     dspark.unpack_ring(
@@ -1575,6 +1641,7 @@ class KimiPrefillStage:
                 (P(AXIS), P()),
                 export_key=repr(
                     ("stage_read_ring", self.stage, kda_raw, dataclasses.astuple(c))
+                    + ((("pool", pool_slots, pool_raw),) if pool_slots else ())
                 ),
             )
         return self._ops[key](*self._raw, _device_i32(blocks), _device_i32([length]))

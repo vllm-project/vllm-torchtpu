@@ -59,6 +59,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu
 
 from vllm_torchtpu.megakernel.common import collectives32
+from vllm_torchtpu.megakernel.kimi_k3 import layout
 
 from .decode_megakernel import _attention_scores, _dot
 
@@ -1360,7 +1361,7 @@ def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = No
 # ring holds position p at slot p % window for max(L - window, F) <= p < L.
 
 RING_MAGIC = 0x44535232  # "DSR2"
-RING_STATE_LAYERS = 15  # the last 15 KDA layers (target layers 72 .. 90)
+RING_STATE_LAYERS = layout.RING_STATE_LAYERS  # the last 15 KDA layers (target layers 72 .. 90)
 RING_BLOCK_ROWS = 35  # spare state-block rows per block: 15 * 35 rows hold half a ring and its header
 RING_ROW_LANES = 1280  # bf16 per 2560-byte pool row
 

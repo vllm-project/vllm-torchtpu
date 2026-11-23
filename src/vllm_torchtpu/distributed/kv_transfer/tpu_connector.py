@@ -2981,6 +2981,7 @@ class TPURaidenConnectorWorker:
             manifest = rpm.build_kimi_k3_pool_manifest(
                 **manifest_args,
                 extra_state_rows=megakernel.draft_ring_rows(self.vllm_config),
+                ring=megakernel.ring_sites(self.vllm_config),
                 per_layer_tags=_use_per_layer_pool_tags(),
                 sub_blocks=_kimi_stage_fan_out(self.vllm_config),
             )
@@ -3536,6 +3537,7 @@ class TPURaidenConnectorWorker:
             from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (  # noqa: E501
                 measured_kimi_k3_layout_fingerprint,
             )
+            from vllm_torchtpu.megakernel import backend as megakernel
 
             page_tokens = int(self.vllm_config.cache_config.block_size)
             config = self.vllm_config.model_config.hf_text_config
@@ -3566,6 +3568,7 @@ class TPURaidenConnectorWorker:
                 state_fragment_heads=total_heads // source_tp,
                 state_fragments=source_tp // local_tp,
                 sub_blocks=_kimi_stage_fan_out(self.vllm_config),
+                ring=megakernel.ring_sites(self.vllm_config),
             )
             return fingerprint, payload, page_tokens
         if _use_raiden_glm_admission():
@@ -5273,7 +5276,10 @@ class TPURaidenConnectorWorker:
         """(exact state tag, mamba group ordinal) pairs this rank declares:
         one per state class and group, or one per state pool under
         per-layer tags. Class order first, then manifest order."""
-        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import split_layer_tag
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+            KDA_RING_TAGS,
+            split_layer_tag,
+        )
 
         if not _use_per_layer_pool_tags():
             return [
@@ -5287,7 +5293,9 @@ class TPURaidenConnectorWorker:
                 "Stage-3 registration requires the admitted pool manifest"
             )
         pairs = []
-        for tag in _STAGE3_STATE_CLASS_TAGS:
+        # Kimi-K3.1's DSpark ring pools move with the state blocks (per-layer
+        # tags only; none without ring pools).
+        for tag in _STAGE3_STATE_CLASS_TAGS + KDA_RING_TAGS:
             for pool in manifest.pools:
                 class_value, layer = split_layer_tag(pool.tag)
                 if layer is None or not class_value.startswith(f"{tag}.g"):
@@ -7321,6 +7329,10 @@ class TPURaidenConnectorWorker:
                 table = rpm.TAG_DSA_IDX
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
                 blocks = 1
+            elif tag.startswith(rpm.TAG_KDA_RING_POOL):
+                # The DSpark ring's pools sit under their KDA group's block id.
+                blocks = 1
+                table = rpm.class_tag(tag).rsplit(".", 1)[1]
             else:
                 full_mirror.add(storage)
                 continue
