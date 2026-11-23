@@ -1000,6 +1000,11 @@ class KimiPrefillStage:
                     window,
                     time.perf_counter() - started,
                 )
+        # The KDA state pick and stack, once per window slot count.
+        for window in {self.program.window_slots(w): w for w in self.windows}.values():
+            recurrent, conv = self.program.zero_states(window)[:2]
+            held = _StageRequest("", 0, self._slot_state(recurrent, conv, 0))
+            materialize(self._stack_states([held], recurrent, conv)[0])
 
     def compilation_calls(self) -> list:
         """Each window's programs on shape-only operands: the embedding or
@@ -1219,11 +1224,16 @@ class KimiPrefillStage:
                     for name in outputs[0]
                 },
             )
-        logits = torch.cat(
-            [
-                out[: len(members)]
-                for out, (_, members) in zip(outputs, plan, strict=True)
-            ]
+        # One window's logits as is: the first-token gather reads its slots.
+        logits = (
+            outputs[0]
+            if len(outputs) == 1
+            else torch.cat(
+                [
+                    out[: len(members)]
+                    for out, (_, members) in zip(outputs, plan, strict=True)
+                ]
+            )
         )
         members = [member for _, window_members in plan for member in window_members]
         return StepOutput(self._first_tokens(rows, logits, members))
@@ -1280,7 +1290,7 @@ class KimiPrefillStage:
             )
         initial = self.program.zero_states(window)
         if any(state.state is not None for state in states):
-            initial[0], initial[1] = self._stack_states(states, count)
+            initial[0], initial[1] = self._stack_states(states, *initial[:2])
         inputs: dict[str, Any] = {}
         if self.stage == 0:
             order = self._kernels.sp_order(window, CORES)
@@ -1360,11 +1370,12 @@ class KimiPrefillStage:
             self._write_rings(rings, np.concatenate(finals))
         for s, ((piece, _), state) in enumerate(zip(members, states, strict=True)):
             state.start = piece.end
-            state.state = (recurrent[:, :, s : s + 1], conv[:, :, s : s + 1])
             if rings is not None:
                 state.ring = rings[s]
             if piece.end >= rows[piece.row].num_prompt_tokens:
                 self._requests.pop(state.req_id, None)
+            else:
+                state.state = self._slot_state(recurrent, conv, s)
         if self.core == 0 and self.stage == 0:
             logger.debug(
                 "K3 prefill stage: %d-token window: %s",
@@ -1619,18 +1630,25 @@ class KimiPrefillStage:
         recurrent, conv = self._ops["read"](*self._raw, _device_i32(blocks))
         return recurrent, conv
 
-    def _stack_states(self, states: list[_StageRequest], count: int):
-        """The window slots' KDA states, ``[1, kda, count, ...]`` (zero for
-        new sequences and unused slots)."""
-        zero_rec, zero_conv = (
-            x[:, :, :1] for x in self.program.zero_states(STAGE_WINDOWS[0])[:2]
-        )
-        pairs = [state.state or (zero_rec, zero_conv) for state in states]
-        pairs += [(zero_rec, zero_conv)] * (count - len(states))
-        return (
-            torch.cat([rec for rec, _ in pairs], dim=2),
-            torch.cat([conv for _, conv in pairs], dim=2),
-        )
+    @staticmethod
+    def _slot_state(recurrent, conv, slot: int):
+        """Slot ``slot`` of a window's KDA states as whole ``[1, kda, 1,
+        ...]`` tensors, picked by a device index: a slot view would compile
+        into its reader once per slot."""
+        index = torch.tensor([slot]).to(recurrent.device)
+        return recurrent.index_select(2, index), conv.index_select(2, index)
+
+    @staticmethod
+    def _stack_states(states: list[_StageRequest], recurrent, conv):
+        """The window slots' KDA states: each held one copied into its slot
+        of the zero ``[1, kda, count, ...]`` ``recurrent`` and ``conv`` by a
+        device index, one program per slot count."""
+        for slot, state in enumerate(states):
+            if state.state is not None:
+                index = torch.tensor([slot]).to(recurrent.device)
+                recurrent.index_copy_(2, index, state.state[0])
+                conv.index_copy_(2, index, state.state[1])
+        return recurrent, conv
 
     def _land(self, hidden: Mapping[str, torch.Tensor], window: int, start: int = 0):
         """The previous stage's hand-off rows ``start`` on as a window's
@@ -1959,19 +1977,21 @@ class KimiPrefillStage:
         cores with the decoder's in-op sampling (one compiled op over
         ``slots`` rows)."""
         count = self.slots
-        zero = torch.zeros((1, VOCAB), dtype=torch.float32).to("tpu")
         slot = {piece.row: s for s, (piece, _) in enumerate(members)}
         done = {
             piece.row
             for piece, _ in members
             if piece.end >= rows[piece.row].num_prompt_tokens
         }
-        stacked = torch.cat(
-            [
-                logits[slot[i] : slot[i] + 1].float() if i in done else zero
-                for i in range(len(rows))
-            ]
-            + [zero] * (count - len(rows))
+        keep = torch.tensor([i in done for i in range(count)], dtype=torch.bool).to(
+            "tpu"
+        )
+        # One gather by a device index: row slices would compile per offset.
+        picked = [slot[i] if i in done else 0 for i in range(count)]
+        stacked = torch.where(
+            keep[:, None],
+            logits.index_select(0, torch.tensor(picked).to(logits.device)).float(),
+            0.0,
         )
         params = np.zeros((count, 5), np.int32)
         params[:, 1] = np.float32(1).view(np.int32)
@@ -1987,9 +2007,6 @@ class KimiPrefillStage:
         sampled = any(row.sampling.temperature > 0 for row in rows)
         (tokens,) = self._sampler_op(sampled)(
             stacked, torch.from_numpy(params).to("tpu")
-        )
-        keep = torch.tensor([i in done for i in range(count)], dtype=torch.bool).to(
-            "tpu"
         )
         return torch.where(keep, tokens, torch.full_like(tokens, -1))[
             : max(len(rows), 1), None

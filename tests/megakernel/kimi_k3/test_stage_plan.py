@@ -15,6 +15,7 @@
 per-stage mix, and the hand-offs each depth needs."""
 
 import pytest
+import torch
 
 from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark
 from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_stage import (
@@ -24,6 +25,8 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_stage import (
 from vllm_torchtpu.megakernel.kimi_k3.layout import KDA, MLA
 from vllm_torchtpu.megakernel.kimi_k3.stage import (
     HANDOFF_SNAPSHOTS,
+    KimiPrefillStage,
+    _StageRequest,
     handoff_snapshots,
     handoff_taps,
 )
@@ -129,3 +132,18 @@ def test_handoff_taps(stages, taps, handed):
     entries = handoff_taps(taps, stage_plan(stages - 1, stages))
     assert set(entries.values()) == handed
     assert all(name == f"draft_tap_{layer}" for name, layer in entries.items())
+
+
+def test_stacked_states_equal_the_cat_of_slot_views():
+    src = (torch.randn(1, 3, 8, 4, 2), torch.randn(1, 3, 8, 2).bfloat16())
+    picks = [5, None, 0]
+    pick = KimiPrefillStage._slot_state
+    states = [
+        _StageRequest("r", 0, None if s is None else pick(*src, s)) for s in picks
+    ]
+    zeros = (torch.zeros_like(x[:, :, :4]) for x in src)
+    got = KimiPrefillStage._stack_states(states, *zeros)
+    for g, x in zip(got, src, strict=True):
+        rows = [x[:, :, s : s + 1] if s is not None else 0 * x[:, :, :1] for s in picks]
+        want = torch.cat([*rows, 0 * x[:, :, :1]], dim=2)
+        assert g.dtype == want.dtype and torch.equal(g, want)
