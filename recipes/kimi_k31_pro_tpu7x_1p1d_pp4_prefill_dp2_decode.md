@@ -6,6 +6,7 @@ This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instan
 |---|---|---|---|---|
 | c48 | 48 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32, none above 32 | computed again on the prefill | 448 GiB per host |
 | c72 | 72 | no drafts | computed again on the prefill | 512 GiB per host |
+| c100 | 100 | DSpark, 7 drafts at 1-2 requests, 3 at 3-64, none above 64 | computed again on the prefill | 512 GiB per host |
 | c150 | 150 | no drafts | computed again on the prefill | 512 GiB per host |
 | c200 | 200 | no drafts | computed again on the prefill | 512 GiB per host |
 
@@ -86,6 +87,8 @@ LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"synthetic_acceptance_l
 SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3],[33,128,0]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
 ```
 
+The c100 server makes the c48 server's prefill and decode changes, with 3 drafts up to 64 requests (`[[1,2,7],[3,64,3],[65,128,0]]` in `SPEC_CFG`, the widest batch whose verify fits one attention group's 128 rows), and keeps the c72 server's 512 GiB store nodes.
+
 The c150 server runs the c72 server's commands. The c200 server changes the prefill to `--kv-cache-memory-bytes 30064771072` (28 GiB): on #54, at 30 GiB a stage could not load its window program for 16 requests. The c72 and c150 runs below booted at 30 GiB.
 
 With `--max-num-seqs 16` the prefill fills each pipeline window with up to 8 requests (#73). The chunk scheduler sizes chunks with a per-step cost model; it prices each query's attention at min(context, 2048), the DSA top-k, so chunks behind a long cached prefix are not clipped. A request holds its prefill slot for its chunks plus the three stage steps its last chunk takes to leave the pipeline; with 4 slots the prefill admitted 1.5 to 2.1 requests a second, and from 150 sessions on requests queued in front of it.
@@ -98,10 +101,13 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 |---|---|---|---|---|---|---|---|
 | c48 | current | 6,096 | 2.95 | 81.6 | 24.97 | 260,448 | 8,139.0 |
 | c72 | current | 8,080 | 2.87 | 34.9 | 52.13 | 266,793 | 8,337.3 |
+| c100 | current | 10,233 | 8.10 | 28.3 | 63.30 | 321,801 | 10,056.3 |
 | c150 | current | 10,877 | 29.90 | 24.3 | 95.66 | 329,142 | 10,285.7 |
 | c200 | current | 7,471 | 159.19 | 19.6 | 214.34 | 233,613 | 7,300.4 |
 
 The c48 run served main at 327204a3 with this change. It had no failed requests, failed host-store loads or degenerate completions. Its P50 TTFT was 1.10 s and its P50 and P90 TPOT were 9.42 and 12.26 ms.
+
+The c100 run served 32242943 (#113) with #108, #115 and #116. It had no failed requests. Its P50 TTFT was 2.12 s and its P50 TPOT 28.26 ms. Above c100 the prefill limits the server: on the same code, c128 served 10,130.3 and c150 10,186.5 tok/s per chip at P90 TTFT 23.7 and 44.6 s.
 
 The c72 and c150 runs served 1072c089 (#103) with this change. Neither had failed requests. P50 TTFT was 1.46 s (c72) and 11.05 s (c150), and P50 and P90 TPOT were 23.66 and 28.62 ms (c72) and 38.85 and 41.23 ms (c150). In the same window, the c72 server with the old `--max-num-seqs 4` and cost model served 7,928 requests at 8,152.9 tok/s per chip, P90 TTFT 5.24 s.
 
