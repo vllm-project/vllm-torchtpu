@@ -183,18 +183,19 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
         from vllm.distributed.utils import get_pp_indices
 
         from vllm_torchtpu.distributed.pcp import get_or_create_pcp_mesh
-        from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_stage import STAGE_LAYERS
+        from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_stage import stage_layers
         from vllm_torchtpu.megakernel.kimi_k3.stage import AXIS
 
+        layers = stage_layers(config.pipeline_parallel_size)
         stage = get_pp_group().rank_in_group
         if get_pp_indices(NUM_LAYERS, stage, config.pipeline_parallel_size) != tuple(
-            STAGE_LAYERS[stage]
+            layers[stage]
         ):
             raise NotImplementedError(
                 "the K3 prefill stages hold layers "
-                f"{', '.join(f'{a}-{b - 1}' for a, b in STAGE_LAYERS)}: set "
+                f"{', '.join(f'{a}-{b - 1}' for a, b in layers)}: set "
                 "VLLM_PP_LAYER_PARTITION="
-                + ",".join(str(b - a) for a, b in STAGE_LAYERS)
+                + ",".join(str(b - a) for a, b in layers)
             )
         return k3.build_stage(
             config,

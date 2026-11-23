@@ -38,7 +38,7 @@ Commands (Kimi-K3; see each module's docstring):
                                 reference (--dsa-config, --synthetic-indexer random)
     check arena-order           the prefill arena keeps each page's token order (the
                                 Kimi-K3.1 selection's contract; no weights)
-    stage bench|reference ...   the prefill as four pipeline stages (k3_stage)
+    stage bench|reference ...   the prefill as 4 or 8 pipeline stages (k3_stage)
     stage dsa-micro --prompts 8192x1 --rows 1024 --candidates 8192,147456
                                 Kimi-K3.1 prefill DSA scoring and selection per
                                 stage core (stage_dsa_micro; no weights)
@@ -150,7 +150,7 @@ def parser() -> argparse.ArgumentParser:
     )
     check.add_arguments(commands.add_parser("check", help="numerics checks"))
     k3_stage.add_arguments(
-        commands.add_parser("stage", help="the prefill as four pipeline stages")
+        commands.add_parser("stage", help="the prefill as 4 or 8 pipeline stages")
     )
     profile = commands.add_parser(
         "profile", help="a bench with an xprof trace and LLO dumps"

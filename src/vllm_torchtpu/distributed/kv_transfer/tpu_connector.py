@@ -3540,7 +3540,9 @@ class TPURaidenConnectorWorker:
             page_tokens = int(self.vllm_config.cache_config.block_size)
             config = self.vllm_config.model_config.hf_text_config
             total_heads = int(config.linear_attn_config.get("num_heads", 0))
-            source_tp = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+            # KDA state fragments follow the decoder head shards; a PP8
+            # producer's transfer parallelism (64 units) is not that count.
+            source_tp = int(tpu_envs.TPU_RAIDEN_DST_SHARDS or tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
             local_tp = self.tp_size
             if self.is_producer and _engine_is_pipeline(self.vllm_config):
                 # A PP x PCP rank's state blocks stack those of the decode
@@ -3960,20 +3962,21 @@ class TPURaidenConnectorWorker:
         pp_size = _pipeline_parallel_size(self.vllm_config)
         source_parallelism = self._raiden_transfer_parallelism()
         if self.is_producer and pp_size > 1:
-            # K3's four-stage prefill: every stage-local PCP rank is a source
-            # unit whose blocks stack the MLA pages and KDA state blocks of
-            # the decode TP x DCP ranks it feeds (_kimi_stage_fan_out).
+            # K3's four- or eight-stage prefill: every stage-local PCP rank is
+            # a source unit whose blocks stack the MLA pages and KDA state
+            # blocks of the decode TP x DCP ranks it feeds
+            # (_kimi_stage_fan_out): 4 TP32 ranks per stage rank.
             dcp_size = int(parallel_config.decode_context_parallel_size or 1)
             interleave_size = int(parallel_config.cp_kv_cache_interleave_size or 0)
             if (
-                pp_size == 4
+                pp_size in (4, 8)
                 and pcp_size == 8
                 and tp_size == 1
                 and dp_size == 1
                 and dcp_size == 1
                 and interleave_size == int(self.vllm_config.cache_config.block_size)
                 and source_parallelism == pp_size * pcp_size
-                and dst_shards == source_parallelism
+                and dst_shards == 4 * pcp_size
                 and _raiden_dst_dcp_size(self.vllm_config) * 2 >= dst_shards
             ):
                 return f"pp{pp_size}pcp{pcp_size}_prefill"
@@ -3981,12 +3984,14 @@ class TPURaidenConnectorWorker:
                 "destination_decode_context_parallel_size", 1
             )
             raise ValueError(
-                "Kimi Stage-3 admission topology pp4pcp8_prefill requires "
-                "kv_producer with pipeline_parallel_size=4, "
+                "Kimi Stage-3 admission topology pp4pcp8_prefill or pp8pcp8_prefill "
+                "requires "
+                "kv_producer with pipeline_parallel_size 4 or 8, "
                 "prefill_context_parallel_size=8, tensor_parallel_size=1, "
                 "data_parallel_size=1, decode_context_parallel_size=1, "
                 "cp_kv_cache_interleave_size equal to block_size, "
-                "TPU_RAIDEN_TRANSFER_PARALLELISM and TPU_RAIDEN_DST_SHARDS 32 "
+                "TPU_RAIDEN_TRANSFER_PARALLELISM 8 x the stage count, "
+                "TPU_RAIDEN_DST_SHARDS 32 "
                 "and destination_decode_context_parallel_size 32 (TP32) or 16 "
                 "(attention DP2): got "
                 f"pp={pp_size}, pcp={pcp_size}, tp={tp_size}, dp={dp_size}, "

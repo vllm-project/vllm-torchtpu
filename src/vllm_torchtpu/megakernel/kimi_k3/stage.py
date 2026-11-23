@@ -22,7 +22,7 @@ first-token logits. MLA prefixes are context parallel over the stage (each
 core attends its own pages, merged across the stage).
 
 :class:`KimiPrefillStage` serves it as a vLLM pipeline stage (the prefill
-role under PP4 x PCP8): vLLM's scheduler steps in, the stage's pools and
+role under PP4 or PP8 x PCP8): vLLM's scheduler steps in, the stage's pools and
 the next stage's hand-off out.
 """
 
@@ -112,6 +112,23 @@ DECODE_PAGE_ROWS = LAYOUT.block_shape[0]
 FINAL_LAYER = 92
 
 
+def handoff_snapshots(last_first: int) -> int:
+    """The block snapshots a stage hands on when the last stage starts at
+    layer ``last_first``: those taken before it (PP4: 6, PP8: 7)."""
+    return -(-last_first // SNAPSHOT_LAYERS)
+
+
+def handoff_taps(taps: Sequence[int], last_plan: Mapping[str, Any]) -> dict[str, int]:
+    """The hand-off entries of the tapped layers stages before the last
+    compute (``last_plan``: the last stage's ``stage_plan``), by name."""
+    last_groups = set(last_plan["groups"])
+    return {
+        DRAFT_TAP.format(layer): layer
+        for layer in taps
+        if layer // 4 not in last_groups
+    }
+
+
 def handoff_rows(x: torch.Tensor, start: int, rows: int) -> torch.Tensor:
     """Returns rows ``start`` to ``start + rows`` of inter-stage tensor ``x``."""
     window = x[start : start + rows]
@@ -167,8 +184,10 @@ class StagePrefillProgram:
         taps: Sequence[int] = (),
         dsa: Any = None,
         synthetic_indexer: tuple[str, int] | None = None,
+        stages: int = STAGES,
     ) -> None:
-        """``taps``: the DSpark aux layers group ops tap (:func:`draft_taps`);
+        """``stages``: the pipeline depth (4 or 8).
+        ``taps``: the DSpark aux layers group ops tap (:func:`draft_taps`);
         this stage's group ops also return the streams entering those in its
         groups. ``dsa``: Kimi-K3.1's
         ``DsaConfig``, the MLA layers also key the window's tokens with the
@@ -178,7 +197,8 @@ class StagePrefillProgram:
             "prefill_megakernel", "prefill_stage", "rank_loader"
         )
         self.stage, self.mesh, self.rank = stage, mesh, core
-        self.plan = self._stage_kernels.stage_plan(stage)
+        self.stages = int(stages)
+        self.plan = self._stage_kernels.stage_plan(stage, self.stages)
         self.capacity, self.slots = int(capacity), int(slots)
         self.moe_path = moe_path
         self.taps = tuple(int(layer) for layer in taps)
@@ -296,7 +316,8 @@ class StagePrefillProgram:
         return repr(
             (
                 "prefill_stage",
-                self.stage,
+                # PP4 keeps its keys; other depths add theirs.
+                self.stage if self.stages == STAGES else (self.stage, self.stages),
                 op,
                 window,
                 self.window_slots(window),
@@ -652,9 +673,10 @@ class StagePrefillProgram:
 # The windows a serving step runs in: a step's tokens plus up to a decode page
 # of padding per sequence.
 STAGE_WINDOWS = (512, 1024, 2048, 4096, 8192, 16384)
-# Residual snapshots a stage hands on: stage s adds snapshots 2s and 2s + 1,
-# and the last stage reads the first six.
+# Residual snapshots a PP4 stage hands on: stage s adds snapshots 2s and
+# 2s + 1, and the last stage reads the first six (handoff_snapshots).
 HANDOFF_SNAPSHOTS = 6
+SNAPSHOT_LAYERS = 12  # a block snapshot per 12 layers
 SNAPSHOT = "residual_snapshot_{}"
 # With the MLA DSpark draft: a tapped stream from the stage that taps it to the
 # last (which computes the draft's context latents), by layer (K3: layer 3).
@@ -689,6 +711,10 @@ class KimiPrefillStage:
     ``g`` in decode block ``g`` as TP32 rank ``4 core + g`` keeps it.
     """
 
+    # PP4's; __init__ sets the configured depth's.
+    stages = STAGES
+    handoff_snapshots = HANDOFF_SNAPSHOTS
+
     def __init__(
         self,
         config: MegakernelEngineConfig,
@@ -707,6 +733,7 @@ class KimiPrefillStage:
         self.config = config
         self.presharded = Path(presharded)
         self.stage, self.mesh, self.core = stage, mesh, core
+        self.stages = int(config.pipeline_parallel_size)
         self.page_tokens = config.block_size  # one core's chunk
         self.decode_page = self.page_tokens // STAGE_SPLIT
         self.slots = stage_slots(config)
@@ -751,6 +778,7 @@ class KimiPrefillStage:
             taps=taps,
             dsa=config.dsa,
             synthetic_indexer=config.synthetic_indexer,
+            stages=self.stages,
         )
         self.last = bool(self.program.plan["final"])
         from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
@@ -761,23 +789,24 @@ class KimiPrefillStage:
             config.dsa is not None
             and kernel_config.active().mla_sparse_prefill == "rows"
         )
-        # The first stage's taps ride the hand-offs to the last stage: each
+        # Taps of stages before the last ride the hand-offs to it: each
         # entry's layer.
-        stage_plan = self.program._stage_kernels.stage_plan
-        first_groups = set(stage_plan(0)["groups"])
-        last_groups = set(stage_plan(STAGES - 1)["groups"])
-        if any(layer // 4 not in first_groups | last_groups for layer in taps):
-            raise NotImplementedError(
-                f"K3 prefill stages tap DSpark aux layers {taps} in the first and "
-                "last stages only"
-            )
-        self.handoff_taps = {
-            DRAFT_TAP.format(layer): layer
-            for layer in taps
-            if layer // 4 in first_groups
-        }
+        last_plan = self.program._stage_kernels.stage_plan(
+            self.stages - 1, self.stages
+        )
+        self.handoff_taps = handoff_taps(taps, last_plan)
+        self.handoff_snapshots = handoff_snapshots(last_plan["first"])
         self.draft = None
         self.ring = None
+        if draft is not None and ring_draft:
+            (dspark,) = kernel_modules("dspark")
+            if last_plan["kda_layers"] < dspark.RING_STATE_LAYERS:
+                raise NotImplementedError(
+                    f"K3 prefill: the DSpark ring lives in the last "
+                    f"{dspark.RING_STATE_LAYERS} KDA layers; the last of "
+                    f"{self.stages} stages holds {last_plan['kda_layers']} (use 4 "
+                    "stages, or no draft)"
+                )
         if draft is not None and self.last and ring_draft:
             from vllm_torchtpu.megakernel.kimi_k3.draft_ring import StageRing
 
@@ -819,7 +848,7 @@ class KimiPrefillStage:
         row = ((HIDDEN,), torch.bfloat16)
         return {
             HIDDEN_STATES: row,
-            **{SNAPSHOT.format(i): row for i in range(HANDOFF_SNAPSHOTS)},
+            **{SNAPSHOT.format(i): row for i in range(self.handoff_snapshots)},
             **{name: row for name in self.handoff_taps},
         }
 
@@ -1017,7 +1046,7 @@ class KimiPrefillStage:
                 calls.append(
                     CompileCall(
                         self._land_op(window, rows),
-                        (i32(1), *(handoff,) * (1 + HANDOFF_SNAPSHOTS)),
+                        (i32(1), *(handoff,) * (1 + self.handoff_snapshots)),
                         {},
                         priority=count,
                     )
@@ -1349,11 +1378,14 @@ class KimiPrefillStage:
             return logits
         assert prefix is not None and blocks is not None
         hidden = {HIDDEN_STATES: prefix[0]}
-        for i in range(HANDOFF_SNAPSHOTS):
+        for i in range(self.handoff_snapshots):
             hidden[SNAPSHOT.format(i)] = blocks[0, i]
         for name, layer in self.handoff_taps.items():
             if layer in taps:
                 hidden[name] = taps[layer][0]
+            elif step_input.hidden is None:
+                # A tap of a later stage: any rows until it computes them.
+                hidden[name] = prefix[0]
             else:
                 assert step_input.hidden is not None
                 hidden[name] = step_input.hidden[name][start : start + window // CORES]
@@ -1608,7 +1640,7 @@ class KimiPrefillStage:
         from torch_tpu._internal.sync import synchronize
 
         stream = hidden[HIDDEN_STATES]
-        snapshots = [hidden[SNAPSHOT.format(i)] for i in range(HANDOFF_SNAPSHOTS)]
+        snapshots = [hidden[SNAPSHOT.format(i)] for i in range(self.handoff_snapshots)]
         synchronize([stream, *snapshots], wait=False)
         prefix, blocks = self._land_op(window, int(stream.shape[0]))(
             _device_i32([start]), stream, *snapshots
@@ -1637,9 +1669,11 @@ class KimiPrefillStage:
             f"pallas::k3_prefill_stage{self.stage}_land_w{window}_r{total}",
             self.mesh,
             body,
-            (P(),) + (P(AXIS),) * (1 + HANDOFF_SNAPSHOTS),
+            (P(),) + (P(AXIS),) * (1 + self.handoff_snapshots),
             (P(AXIS), P(AXIS)),
-            export_key=repr(("prefill_stage_land", window, total, HANDOFF_SNAPSHOTS)),
+            export_key=repr(
+                ("prefill_stage_land", window, total, self.handoff_snapshots)
+            ),
         )
         return self._ops[key]
 

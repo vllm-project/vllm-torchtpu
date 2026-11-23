@@ -77,7 +77,8 @@ def launch(
     per_host: int = LOCAL_WORLD,
     host_worlds: bool = False,
 ) -> int:
-    """Run ``python -m tools.megakernel argv`` on the four hosts of ``jobid``,
+    """Run ``python -m tools.megakernel argv`` on the four (host worlds: or
+    eight) hosts of ``jobid``,
     ``per_host`` processes each (default one per TPU device); with
     ``host_worlds``, every host as its own world of ``per_host`` processes
     (``host_world()`` its index), all at once."""
@@ -89,9 +90,12 @@ def launch(
     hosts = subprocess.run(
         ["scontrol", "show", "hostnames", nodelist], capture_output=True, text=True
     ).stdout.split()
-    if len(hosts) != 4:
+    # Eight hosts (a 2x4x4) only as host worlds: the PP8 stage bench.
+    if len(hosts) != 4 and not (host_worlds and len(hosts) == 8):
         raise SystemExit(
-            f"job {jobid} holds {len(hosts)} hosts; the K3 programs need 4 (32 devices)"
+            f"job {jobid} holds {len(hosts)} hosts; the K3 programs need 4 "
+            "(32 devices), "
+            "or 8 with --host-worlds"
         )
     ips = [
         subprocess.run(

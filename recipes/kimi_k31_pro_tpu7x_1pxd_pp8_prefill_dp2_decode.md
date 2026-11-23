@@ -1,0 +1,64 @@
+# Kimi-K3.1-Pro on TPU7x: 1P2D to 1P4D, PP8 × PCP8 prefill and attention DP2 decodes, AgentX at concurrency 200 to 300
+
+This recipe serves Kimi-K3.1-Pro with one prefill instance on a TPU7x 2x4x4 slice (8 hosts, 32 chips, 64 devices) and two to four decode instances, each on its own 2x2x4 slice. The prefill is PP8 × PCP8 × TP1: one stage per host, the 8 devices of a host context parallel. The stages hold 12, 12, 12, 12, 12, 12, 12 and 9 of the 93 layers. Its 64 ranks send KV to the decodes' 32 head shards. Each decode is the c72 decode of the [PP4 recipe](kimi_k31_pro_tpu7x_1p1d_pp4_prefill_dp2_decode.md): TP32, attention DP2 × DCP16, up to 128 requests, no drafts. The router spreads requests over the decodes.
+
+| Server | AgentX concurrency | Decodes | Chips |
+|---|---|---|---|
+| 2D c200 | 200 | 2 | 64 |
+| 3D c264 | 264 | 3 | 80 |
+| 3D c300 | 300 | 3 | 80 |
+| 4D c300 | 300 | 4 | 96 |
+
+All servers run the same commands; only the number of decodes and the benchmark concurrency differ.
+
+**Hardware:** one 2x4x4 slice for the prefill and one 2x2x4 slice per decode. Each prefill host needs 512 GiB of host memory for the prefill's KV store, and each decode host needs 384 GiB for its store node.
+
+The setup follows the [README](README.md) and the PP4 recipe. This page lists only what changes.
+
+**Not supported:** the prefill cannot load the DSpark draft. The last stage writes the draft ring into the blocks of the request's last 15 KDA layers (layers 72 to 90). PP8's last stage holds only 6 of them. The prefill refuses the draft at startup.
+
+## Prefill
+
+The PP4 recipe's prefill environment and command, with these changes:
+
+- 8 hosts, `NODE_RANK` 0 to 7: `--nnodes 8` in `COMMON_ARGS`.
+- `export TPU_HOST_BOUNDS="1,2,4"` (the 2x4x4 slice).
+- `export VLLM_PP_LAYER_PARTITION=12,12,12,12,12,12,12,9`.
+- `export TPU_RAIDEN_TRANSFER_PARALLELISM=64` (8 stages × PCP8 source units; `TPU_RAIDEN_DST_SHARDS` stays 32).
+- `--pipeline-parallel-size 8`, `--max-num-seqs 16`, `--kv-cache-memory-bytes 57982058496` (54 GiB).
+- Host KV store `cpu_bytes_to_use` 4398046511104 (4 TiB over the 64 ranks, 512 GiB per host).
+
+## Decodes
+
+Each decode runs the PP4 recipe's c72 decode command, with these changes:
+
+- `export TPU_RAIDEN_TRANSFER_PARALLELISM=64`. The decode checks the producer's source unit count.
+- Each decode registers under its own names: decode *i* sets `TPU_RAIDEN_JOB_NAME=k31-mk-decode-<i>`, `TPU_RAIDEN_ENGINE_ID=k31-mk-decode-<i>-engine` and `TPU_KV_TRANSFER_NAMESPACE=k31-mk-decode-<i>`.
+
+## Router and store nodes
+
+The router passes one `--decode "http://$DECODE_HEAD_IP_<i>:19540"` per decode. Everything else is the README's command, including `--policy consistent_hash`.
+
+A store node runs on every decode host (8 for 2D, 12 for 3D, 16 for 4D) with `--dram_budget_bytes=412316860416` (384 GiB). At 512 GiB, the decode hosts of a 1P3D run went over their host memory and were evicted.
+
+## Reference numbers
+
+Measured results of the one-hour AgentX benchmark with each server. Columns are defined in the [README](README.md); per chip divides by all chips of the prefill and decode slices.
+
+| Server | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
+|---|---|---|---|---|---|---|
+| 2D c200 | 17,405 | 3.43 | 30.5 | 65.87 | 622,009 | 9,719.0 |
+| 3D c264 | 24,084 | 7.88 | 34.4 | 59.42 | 890,572 | 11,132.1 |
+| 3D c300 | 25,613 | 13.48 | 32.1 | 64.73 | 910,110 | 11,376.4 |
+| 4D c300 | 27,436 | 15.43 | 41.6 | 55.00 | 985,539 | 10,266.0 |
+
+The runs served 4ede8ec1 (#107) with this change and #109, one run per server. None had failed requests.
+
+| Server | P50 TTFT (s) | P50 TPOT (ms) |
+|---|---|---|
+| 2D c200 | 1.99 | 29.1 |
+| 3D c264 | 2.44 | 24.2 |
+| 3D c300 | 3.77 | 27.6 |
+| 4D c300 | 7.00 | 20.9 |
+
+The prefill admits up to about 7.5 requests a second (4D c300: 7.56). Three decodes nearly match it (3D c300: 7.06), so 3D gives the most tokens per chip; a fourth decode lowers TPOT to 21 ms at 10% fewer tokens per chip. A 3D run at c340 served 7.42 requests a second, 11,446.3 tok/s per chip, with P90 TTFT 22.62 s: past the prefill's limit.

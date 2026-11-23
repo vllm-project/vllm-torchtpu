@@ -767,7 +767,9 @@ def build_kimi_pooled_kda_op(
         total_heads = int(
             vllm_config.model_config.hf_text_config.linear_attn_config["num_heads"]
         )
-        source_tp = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+        # The conv state is laid out per decoder head shard. That is the transfer
+        # parallelism on PP4 (32 = 32 shards) but not on PP8 (64 source units, 32 shards).
+        source_tp = int(tpu_envs.TPU_RAIDEN_DST_SHARDS or tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
         if source_tp <= 0 or total_heads % source_tp:
             raise ValueError("KDA conv source TP must divide num_heads")
         conv_shard_heads = total_heads // source_tp

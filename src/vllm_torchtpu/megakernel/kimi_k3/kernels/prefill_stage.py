@@ -66,6 +66,12 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels.rank_loader import (
 from vllm_torchtpu.megakernel.kimi_k3.layout import STAGE_SPLIT
 
 STAGE_LAYERS = ((0, 24), (24, 48), (48, 72), (72, 93))
+# Each pipeline depth's stage layers: whole 4-layer groups per stage, the last
+# stage one group short for layer 92 and the logits.
+PIPELINE_STAGE_LAYERS = {
+    4: STAGE_LAYERS,
+    8: tuple((12 * s, 12 * s + 12) for s in range(7)) + ((84, 93),),
+}
 GROUP_HEADS = 3  # heads per head group: one TP32 rank's shard
 
 
@@ -1182,11 +1188,20 @@ def make_stage_final(mesh, *, seq_len, segments, prefix_capacity, slots, mla_fla
     return jax.jit(run)
 
 
-def stage_plan(stage: int) -> dict:
+def stage_layers(stages: int = 4) -> tuple[tuple[int, int], ...]:
+    """The [first, last) layers of each of ``stages`` pipeline stages."""
+    if stages not in PIPELINE_STAGE_LAYERS:
+        raise NotImplementedError(
+            f"the K3 prefill runs as {' or '.join(map(str, PIPELINE_STAGE_LAYERS))} "
+            f"pipeline stages, not {stages}")
+    return PIPELINE_STAGE_LAYERS[stages]
+
+
+def stage_plan(stage: int, stages: int = 4) -> dict:
     """A stage's layers, family slots and op sequence: ``groups`` are the
     global 4-layer group indices its group ops run (group 0 with the
     embedding and the dense FFN), ``final`` whether it ends with layer 92."""
-    first, last = STAGE_LAYERS[stage]
+    first, last = stage_layers(stages)[stage]
     slots = stage_slots(first, last)
     groups = tuple(range(first // 4, min(last, 92) // 4))
     return dict(first=first, last=last, slots=slots, groups=groups, final=last == 93,

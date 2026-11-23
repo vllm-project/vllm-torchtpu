@@ -11,11 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The Kimi-K3 prefill as four pipeline stages, one per host
-(``kimi_k3/stage.py``), outside vLLM.
+"""The Kimi-K3 prefill as four (or, ``bench --stages 8``, eight) pipeline
+stages, one per host (``kimi_k3/stage.py``), outside vLLM.
 
     stage bench --prompts 8192x1,2048x4,8192x1@65536 [--repeats 3]
-        [--chain DIR] [--reference DIR] [--trace DIR] [--capacity N]
+        [--stages 4|8] [--chain DIR] [--reference DIR] [--trace DIR] [--capacity N]
     stage reference --prompts 8192x1,2048x4 --output DIR
     stage dsa-check --prompts 8192x1,2048x4,6144x1@8192 (Kimi-K3.1)
     stage prefix-check --prompts 41316x1@32768 --chain DIR (Kimi-K3.1)
@@ -178,6 +178,14 @@ def add_arguments(parser) -> None:
         )
         p.add_argument("--seed", type=int, default=0)
     bench.add_argument("--repeats", type=int, default=3)
+    bench.add_argument(
+        "--stages",
+        type=int,
+        choices=(4, 8),
+        default=4,
+        help="pipeline depth: 4 (a 2x2x4, 24/24/24/21 layers) or 8 (a 2x4x4, "
+        "12 x 7 and 9 layers); one host per stage",
+    )
     bench.add_argument(
         "--capacity",
         type=int,
@@ -418,7 +426,7 @@ def _stage_mesh():
         )
     groups = [
         torch.distributed.new_group(list(range(s * CORES, (s + 1) * CORES)))
-        for s in range(STAGES)
+        for s in range(torch.distributed.get_world_size() // CORES)
     ]
     stage, core = divmod(rank, CORES)
     return (
@@ -2118,8 +2126,17 @@ def run_bench(args, records: harness.Records) -> None:
         + [page * CORES]
     )
     capacity = -(-capacity // (page * CORES)) * page * CORES
+    if stage >= args.stages:
+        raise SystemExit(f"stage bench: stage {stage} beyond --stages {args.stages}")
     program = StagePrefillProgram(
-        stage, mesh, core, capacity, slots, args.moe_path, **_dsa_options()
+        stage,
+        mesh,
+        core,
+        capacity,
+        slots,
+        args.moe_path,
+        stages=args.stages,
+        **_dsa_options(),
     )
     program.load_weights(args.presharded)
     harness.log(
@@ -2197,7 +2214,9 @@ def run_bench(args, records: harness.Records) -> None:
                 tokens[order[core * local_rows : (core + 1) * local_rows]][None]
             ).to("tpu"),
         )
-        valid_blocks = 2 * stage
+        # The block snapshots taken before this stage, and before the next.
+        valid_blocks = -(-program.plan["first"] // 12)
+        next_blocks = -(-program.plan["last"] // 12)
         times = []
         for repeat in range(args.repeats + 1):
             inputs = {}
@@ -2248,12 +2267,12 @@ def run_bench(args, records: harness.Records) -> None:
                 elapsed = 1e3 * (time.perf_counter() - started)
             if repeat:
                 times.append(elapsed)
-            if chain is not None and stage < STAGES - 1:
+            if chain is not None and not program.plan["final"]:
                 base = chain / f"{tag}-{repeat}-stage{stage + 1}-core{core}"
                 _give(base.with_name(base.name + "-prefix.npy"), prefix_out)
                 _give(
                     base.with_name(base.name + "-blocks.npy"),
-                    blocks_out[:, : valid_blocks + 2],
+                    blocks_out[:, :next_blocks],
                 )
             if last and logits is not None and reference is not None and core == 0:
                 _compare(reference / f"{tag}.npy", logits, len(pieces), tag)

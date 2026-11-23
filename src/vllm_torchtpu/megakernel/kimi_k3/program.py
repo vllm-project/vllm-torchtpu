@@ -39,8 +39,9 @@ DP_SPEC_BATCHES = (2, 4, 8, 16, 32)
 # Kimi-K3.1's (DSA): also 24 requests, 48 verify rows a group, and 64 (256 verify rows at three drafts: B64x4).
 DSA_DP_SPEC_BATCHES = (2, 4, 8, 16, 24, 32, 64)
 MAX_STEP_TOKENS = 8192  # the prefill's largest window
-# The prefill as pipeline stages: one host's 8 cores per stage (kimi_k3.stage).
-STAGES = 4
+# The prefill as pipeline stages: one host's 8 cores per stage (kimi_k3.stage),
+# four (a 2x2x4) or eight (a 2x4x4).
+PIPELINE_STAGES = (4, 8)
 STAGE_CORES = 8
 # Sequences a stage window packs, at most: the requests one step holds.
 STAGE_SLOTS = 8
@@ -294,15 +295,20 @@ def _check_stage(config: MegakernelEngineConfig) -> None:
     """:func:`check` for the prefill's pipeline stages."""
     from vllm_torchtpu.megakernel.kimi_k3.layout import STAGE_SPLIT, cache_layout
 
-    if config.role != "prefill" or (
-        config.pipeline_parallel_size,
-        config.prefill_context_parallel_size,
-        config.tensor_parallel_size,
-        config.decode_context_parallel_size,
-    ) != (STAGES, STAGE_CORES, 1, 1):
+    if (
+        config.role != "prefill"
+        or config.pipeline_parallel_size not in PIPELINE_STAGES
+        or (
+            config.prefill_context_parallel_size,
+            config.tensor_parallel_size,
+            config.decode_context_parallel_size,
+        )
+        != (STAGE_CORES, 1, 1)
+    ):
         raise NotImplementedError(
-            f"the K3 prefill runs as {STAGES} pipeline stages: "
-            f"--pipeline-parallel-size {STAGES} --prefill-context-parallel-size "
+            f"the K3 prefill runs as {' or '.join(map(str, PIPELINE_STAGES))} "
+            "pipeline stages: --pipeline-parallel-size "
+            f"{'|'.join(map(str, PIPELINE_STAGES))} --prefill-context-parallel-size "
             f"{STAGE_CORES} --tensor-parallel-size 1 (a decoder runs one stage)"
         )
     # A stage core's block is the decoder's blocks of its four TP32 head shards.

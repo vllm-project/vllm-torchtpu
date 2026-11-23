@@ -3018,6 +3018,51 @@ class TestTPURaidenConnectorWorker:
             assert worker._local_raiden_transfer_rank() == 21
             worker._validate_stage3_transfer_parallelism(32)
 
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {},
+            {"parallelism": 32},
+            {"dst_shards": 64},
+            {"pp_size": 6, "parallelism": 48},
+        ],
+    )
+    def test_kimi_pp8_pcp8_prefill_admission(self, overrides):
+        settings = {"pp_size": 8, "parallelism": 64, "dst_shards": 32, **overrides}
+        worker = _make_raiden_worker(
+            tp_rank=0,
+            tp_size=1,
+            pcp_size=8,
+            pp_size=settings["pp_size"],
+            interleave_size=2048,
+            block_size=2048,
+            architecture="KimiK3ForConditionalGeneration",
+        )
+        worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+            "destination_decode_context_parallel_size": 16
+        }
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"),
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM",
+                settings["parallelism"],
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DST_SHARDS", settings["dst_shards"]),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True),
+            patch(
+                "vllm.distributed.parallel_state.get_pp_group",
+                return_value=SimpleNamespace(rank_in_group=6),
+            ),
+            patch("vllm_torchtpu.distributed.pcp.get_pcp_rank", return_value=5),
+        ):
+            if overrides:
+                with pytest.raises(ValueError, match="pp8pcp8_prefill"):
+                    worker._raiden_hybrid_admission_topology()
+                return
+            assert worker._raiden_hybrid_admission_topology() == "pp8pcp8_prefill"
+            assert worker._local_raiden_transfer_rank() == 53
+            worker._validate_stage3_transfer_parallelism(64)
+
     def test_kimi_pp4_pcp8_scheduler_waits_for_every_stage_rank(self):
         scheduler = _make_raiden_scheduler(
             is_producer=True, pcp_size=8, pp_size=4, block_size=2048
