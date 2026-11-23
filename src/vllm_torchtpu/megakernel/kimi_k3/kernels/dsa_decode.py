@@ -102,6 +102,8 @@ RING_DEPTH = 8  # index pages in flight while one is scored
 RING_SLOTS = RING_DEPTH + 1
 BLOCK_UNITS = 8  # block-major: the (sequence, page) items a loop step scores from 16 rows (half of it at 8)
 BLOCK_STEPS_AHEAD = 4  # block-major steps of page DMAs in flight beyond the one scored (block_steps_ahead)
+# Calls of this many rows or more (plain B256, the B64x4 verify): two steps; a deeper ring does not fit their VMEM.
+BLOCK_STEPS_AHEAD_ROWS = 128
 # Block-major items a step in one-pass calls at the carried fetch's shapes (block_units): a step's dots wait out the
 # MXU result latency once, so wider steps pay it over more items.
 WIDE_BLOCK_UNITS = 16
@@ -241,10 +243,11 @@ def block_units(rows: int, sequence_rows: int, one_pass: bool = False) -> int:
     return BLOCK_UNITS if rows >= 16 else BLOCK_UNITS // 2
 
 
-def block_steps_ahead(units: int) -> int:
-    """Block-major steps whose pages are in flight while one is scored: wider steps keep as many pages in flight
-    as ``BLOCK_UNITS``-item ones."""
-    return BLOCK_STEPS_AHEAD * BLOCK_UNITS // units if units > BLOCK_UNITS else BLOCK_STEPS_AHEAD
+def block_steps_ahead(units: int, batch: int) -> int:
+    """Block-major steps whose pages are in flight while one is scored in calls of ``batch`` rows: wider steps
+    keep as many pages in flight as ``BLOCK_UNITS``-item ones; two from ``BLOCK_STEPS_AHEAD_ROWS`` rows."""
+    ahead = BLOCK_STEPS_AHEAD if batch < BLOCK_STEPS_AHEAD_ROWS else 2
+    return ahead * BLOCK_UNITS // units if units > BLOCK_UNITS else ahead
 
 
 def ring_slots(batch: int, local_tokens: int, sequence_rows: int = 1) -> int:
@@ -253,7 +256,7 @@ def ring_slots(batch: int, local_tokens: int, sequence_rows: int = 1) -> int:
     scored."""
     rows = select_rows(batch, local_tokens, sequence_rows)
     units = block_units(rows, sequence_rows, one_pass=rows == batch)
-    return units * (block_steps_ahead(units) + 1) if units else RING_SLOTS
+    return units * (block_steps_ahead(units, batch) + 1) if units else RING_SLOTS
 
 
 def ring_in_attention(batch: int, local_tokens: int, sequence_rows: int = 1) -> bool:
@@ -273,7 +276,7 @@ def semaphore_ring(batch: int, sequence_rows: int = 1) -> int:
     for rows in {batch, batch // 2}:
         units = block_units(rows, sequence_rows, one_pass=rows == batch)
         if units:
-            best = max(best, units * (block_steps_ahead(units) + 1))
+            best = max(best, units * (block_steps_ahead(units, batch) + 1))
     return best
 
 
@@ -525,7 +528,7 @@ def carried_cursor(batch: int, ring: int, sequence_rows: int = 1) -> int:
     table entry (``IndexScorer._fetch_pages``)."""
     if not fetch_carry(batch, sequence_rows):
         return 0
-    ring = max(ring, *(units * (block_steps_ahead(units) + 1) for units in (BLOCK_UNITS, WIDE_BLOCK_UNITS)))
+    ring = max(ring, *(units * (block_steps_ahead(units, batch) + 1) for units in (BLOCK_UNITS, WIDE_BLOCK_UNITS)))
     return 1 + ring + 1 + batch + 1
 
 
@@ -777,7 +780,7 @@ class IndexScorer:
         self.new_group = 4 if self.units and self.parts == 2 else 8
         self.ring_count = RING_SLOTS if scratch.ring is None else scratch.ring.shape[0]
         if self.units:
-            self.ahead = block_steps_ahead(self.units)
+            self.ahead = block_steps_ahead(self.units, batch)
             if self.ring_count != self.units * (self.ahead + 1):
                 raise ValueError(f"block-major scoring needs a ring of {self.units * (self.ahead + 1)} slots, "
                                  f"not {self.ring_count} (scratch_shapes with sequence_rows={sequence_rows})")
