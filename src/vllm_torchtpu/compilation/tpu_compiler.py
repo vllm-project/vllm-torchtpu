@@ -175,6 +175,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_MOE_EPLB_WINDOW_STEPS",
     "TPU_MOE_EPLB_MIN_GAIN",
     "TPU_MOE_EPLB_MOVER_STEP_BUDGET_MB",
+    # Threads of a host-side row copy into the upload buffer; the bytes and the
+    # compiled programs are unchanged.
+    "VLLM_TPU_ENGRAM_GATHER_THREADS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
