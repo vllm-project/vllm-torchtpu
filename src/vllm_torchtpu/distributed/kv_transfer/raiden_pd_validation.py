@@ -181,15 +181,23 @@ def raiden_qwen35_admission_topology(
         )
     if tp_size == 1 and pcp_size == 1 and dp_size == 1 and pp_size in (2, 4, 8):
         return f"pp{pp_size}_decode"
-    if pcp_size != 1 or tp_size not in (1, 2, 4) or dp_size not in (2, 4, 8, 16):
+    if (
+        pp_size != 1
+        or pcp_size != 1
+        or tp_size not in (1, 2, 4)
+        or dp_size not in (2, 4, 8, 16)
+    ):
         raise ValueError(
-            "Raiden Qwen3.5 admission topology dp{N}_decode or "
-            "dp{N}tp{2,4}_decode requires kv_consumer with "
-            "prefill_context_parallel_size=1, tensor_parallel_size in "
-            "(1, 2, 4), data_parallel_size in (2, 4, 8, 16); got "
+            "Raiden Qwen3.5 admission topology pp{2,4,8}_decode, "
+            "dp{N}_decode, or dp{N}tp{2,4}_decode requires "
+            "kv_consumer with prefill_context_parallel_size=1 and either "
+            "pipeline_parallel_size=1, tensor_parallel_size in (1, 2, 4), "
+            "data_parallel_size in (2, 4, 8, 16); or "
+            "pipeline_parallel_size in (2, 4, 8) alone; got "
             f"prefill_context_parallel_size={pcp_size}, "
             f"tensor_parallel_size={tp_size}, "
-            f"data_parallel_size={dp_size}"
+            f"data_parallel_size={dp_size}, "
+            f"pipeline_parallel_size={pp_size}"
         )
     if tp_size > 1:
         # Head-sharded decode engine: every TP worker is its own

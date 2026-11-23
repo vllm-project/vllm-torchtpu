@@ -63,6 +63,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
 )
 
 from .raiden_test_utils import (
+    FakeTensor,
     dsv4_kv_cache_groups,
     dsv4_materialization,
     glm_named_kv_caches,
@@ -6299,18 +6300,24 @@ def test_glm_admission_topology_accepts_supported_shapes(
 
 
 @pytest.mark.parametrize(
-    ("is_producer", "tp_size", "dp_size", "pcp_size", "message"),
+    ("is_producer", "tp_size", "dp_size", "pcp_size", "pp_size", "dcp_size", "message"),
     [
         # A TP>1 decode engine would need one plan per destination worker
-        (False, 4, 2, 1, "consumer tensor_parallel_size=4"),
+        (False, 4, 2, 1, 1, 1, "consumer tensor_parallel_size=4"),
         # A DP>1 prefill engine has no single source unit set.
-        (True, 8, 2, 1, "producer tensor_parallel_size=8"),
+        (True, 8, 2, 1, 1, 1, "producer tensor_parallel_size=8"),
         # PCP is not supported on either role.
-        (False, 1, 8, 2, "prefill_context_parallel_size=2"),
+        (False, 1, 8, 2, 1, 1, "prefill_context_parallel_size=2"),
+        # GLM pipeline prefill supports TP=1 only.
+        (True, 2, 1, 1, 4, 1, "pipeline_parallel_size=4"),
+        # GLM pipeline decode with TP/DCP > 1 is not supported.
+        (False, 2, 1, 1, 4, 2, "pipeline_parallel_size=4"),
+        # Nor is a TP=1 pipeline decode engine, refused by its PP size alone.
+        (False, 1, 1, 1, 4, 1, "pipeline_parallel_size=4"),
     ],
 )
 def test_glm_admission_topology_rejects_unsupported_shapes(
-    is_producer, tp_size, dp_size, pcp_size, message
+    is_producer, tp_size, dp_size, pcp_size, pp_size, dcp_size, message
 ):
     worker = _make_raiden_worker(
         tp_rank=0,
@@ -6318,7 +6325,9 @@ def test_glm_admission_topology_rejects_unsupported_shapes(
         is_producer=is_producer,
         dp_size=dp_size,
         pcp_size=pcp_size,
+        pp_size=pp_size,
     )
+    worker.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
 
     with pytest.raises(ValueError, match=message):
         worker._raiden_glm_admission_topology()
@@ -7891,6 +7900,172 @@ class TestPipelineParallelRegisterAheadWorker:
         assert facade.cancel_request_blocks_calls == [{"req_id": "early", "uuid": 1234}]
         assert worker._stage3_registered_sends == {}
         assert "early" in worker._stage3_terminal_sends
+
+
+class TestPipelineTensorParallelRegisterAhead:
+    """A PP2 x TP2 producer on the HND layout: each TP worker of a stage is
+    its own transfer unit, PP x stage size of them. Both workers of stage 1
+    register the send published ahead of the finish, each reports the finish
+    of its own send, and an abort releases both registrations."""
+
+    # Two 128-token pages; the transfer excludes the last token.
+    PROMPT = 256
+
+    @staticmethod
+    def _producer():
+        return _make_raiden_scheduler(
+            is_producer=True, block_size=128, tp_size=2, pp_size=2
+        )
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _stage1_workers(*uuids: int):
+        """Yields the two TP workers of stage 1, each holding one of the two
+        KV heads in 128-token pages, with its own engine and facade. The
+        transfer parallelism is PP * TP = 4, and the scheduler mints `uuids`."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
+        from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+            PoolEntry,
+            PoolManifest,
+        )
+
+        # One KV head (its K and V rows) of head_dim 32 per 128-token page.
+        geometry = sol.SolFaGeometry(kv_rows=2, packed_rows=8, page_tokens=128)
+        with (
+            _stage3_producer_env(*uuids),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 4, create=True),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer", create=True),
+            patch(f"{_MOD}._raiden_seq_on_lane_layout", return_value=True),
+            patch(
+                "vllm.distributed.parallel_state.get_pp_group",
+                return_value=SimpleNamespace(rank_in_group=1),
+            ),
+            patch("vllm_torchtpu.distributed.pcp.get_pcp_rank", return_value=0),
+        ):
+            workers = []
+            for tp_rank in range(2):
+                worker = _make_raiden_worker(
+                    tp_rank=tp_rank, tp_size=2, pp_size=2, block_size=128
+                )
+                engine = _FakeRaidenEngine()
+                engine.poll_results = []
+                worker._raiden_transfer_engine = engine
+                worker._raiden_controller_facade = _FakeRaidenControllerFacade()
+                worker._raiden_controller_address = _STAGE3_CONTROLLER
+                # The work unit registered at start-up, named by transfer rank.
+                worker._raiden_work_unit = SimpleNamespace(
+                    **worker._raiden_work_unit_fields(
+                        worker._local_raiden_transfer_rank()
+                    )
+                )
+                worker._raiden_manifest = PoolManifest(
+                    binding="private_typed",
+                    storages=[FakeTensor((4, 2, 8, 4, 128), 1)],
+                    pools=[
+                        PoolEntry(
+                            tag="fa.l3",
+                            layer_name="model.layers.3.x",
+                            storage_index=0,
+                            base_offset_bytes=0,
+                            block_stride_bytes=geometry.kernel_page_bytes,
+                            num_blocks=4,
+                            regions=sol.sol_fa_regions(
+                                block_size_tokens=128, geometry=geometry
+                            ),
+                            dtype_tag="float8_e4m3fn",
+                        ),
+                    ],
+                )
+                worker._stage3_state_group_count = 0
+                workers.append(worker)
+            yield workers
+
+    def _register_ahead(self, producer, req, workers):
+        """Schedules the whole prompt in one step, has both workers process
+        that step's metadata, and returns it."""
+        producer.update_state_after_alloc(req, MagicMock(), 0)
+        meta = producer.build_connector_meta(
+            _scheduler_output(
+                new_reqs=[(req.request_id, ([100, 101],), 0)],
+                num_scheduled_tokens={req.request_id: self.PROMPT},
+            )
+        )
+        for worker in workers:
+            worker.process_send_load(meta)
+        return meta
+
+    def test_stage3_pp_tp_workers_register_ahead_as_separate_units(self):
+        producer = self._producer()
+        req = _stage3_request("early", self.PROMPT)
+        with self._stage1_workers(777) as workers:
+            meta = self._register_ahead(producer, req, workers)
+
+        assert meta.reqs_to_send["early"].registered_ahead is True
+        # Stage-major units: stage 1 of two-worker stages holds units 2 and 3.
+        dst_offsets = []
+        for worker, unit in zip(workers, ["producer-rank2", "producer-rank3"]):
+            (call,) = worker._raiden_controller_facade.register_request_blocks_calls
+            assert (call["req_id"], call["uuid"]) == ("early", 777)
+            assert call["unit"].job_replica_id == unit
+            (fa,) = call["pool_spans"]
+            dst_offsets.append([span.dst_offset_bytes for span in fa.spans])
+            assert worker._stage3_registered_sends["early"].finish_pending
+        # Each worker ships its own KV head: a destination page holds the two
+        # heads in order, 8 KiB of K and V each, so worker 0's bytes start each
+        # of the two 16 KiB pages and worker 1's start 8 KiB into them.
+        assert dst_offsets == [[0, 16384], [8192, 24576]]
+
+    def test_stage3_pp_tp_request_finishes_after_every_worker(self):
+        producer = self._producer()
+        req = _stage3_request("early", self.PROMPT)
+        with self._stage1_workers(777) as workers:
+            self._register_ahead(producer, req, workers)
+            delay, params = producer.request_finished(req, [100, 101])
+            # The finish arms both registrations (finish_pending clears and the
+            # TTL starts); neither send has landed.
+            for worker in workers:
+                assert worker.get_finished({"early"}) == (set(), set())
+                registration = worker._stage3_registered_sends["early"]
+                assert not registration.finish_pending
+                assert registration.expiration_time < float("inf")
+            first, second = workers
+            first._raiden_transfer_engine.poll_results = [(["early"], [], [])]
+            assert first.get_finished() == ({"early"}, set())
+            assert second.get_finished() == (set(), set())
+            second._raiden_transfer_engine.poll_results = [(["early"], [], [])]
+            assert second.get_finished() == ({"early"}, set())
+            # A repeat of the engine's report is polled and not reported again.
+            first._raiden_transfer_engine.poll_results = [(["early"], [], [])]
+            assert first.get_finished() == (set(), set())
+            assert first._raiden_transfer_engine.poll_results == []
+
+        # vLLM finishes the request after a report from each worker of every stage.
+        assert producer.get_finished_count() == 4
+        assert delay and params["src_parallelism"] == 4
+        for worker in workers:
+            assert worker._raiden_controller_facade.complete_request_blocks_calls == [
+                {"req_id": "early", "uuid": 777, "unit": worker._raiden_work_unit}
+            ]
+
+    def test_stage3_pp_tp_abort_releases_every_worker_registration(self):
+        producer = self._producer()
+        req = _stage3_request("aborted", self.PROMPT)
+        with self._stage1_workers(777) as workers:
+            self._register_ahead(producer, req, workers)
+            req.status = RequestStatus.FINISHED_ABORTED
+            assert producer.request_finished(req, [100, 101]) == (False, None)
+            release = producer.build_connector_meta(_scheduler_output())
+            for worker in workers:
+                worker.process_send_load(release)
+                assert worker.get_finished({"aborted"}) == (set(), set())
+
+        assert release.reqs_to_release == {"aborted": 777}
+        for worker in workers:
+            assert worker._raiden_controller_facade.release_request_blocks_calls == [
+                {"req_id": "aborted", "uuid": 777}
+            ]
+            assert worker._stage3_registered_sends == {}
 
 
 class TestContextParallelRegisterAhead:

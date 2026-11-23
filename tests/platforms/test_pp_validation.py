@@ -205,20 +205,30 @@ def test_linear_attention_stages_are_fine_without_kv_transfer():
     validate_pipeline_parallel_config(_config(pp=8, layer_types=HYBRID_24))
 
 
-@pytest.mark.parametrize("inner", [{"tp": 4}, {"tp": 4, "dcp": 4}])
-def test_accepts_tensor_parallel_stages(monkeypatch, inner):
+def test_accepts_tensor_parallel_stages(monkeypatch):
     def unexpected():
         raise AssertionError("checked a tensor-parallel stage")
 
     monkeypatch.setattr(
         pp_validation, "_serves_context_and_expert_parallel_stages", unexpected
     )
-    validate_pipeline_parallel_config(_config(pp=2, **inner))
+    validate_pipeline_parallel_config(_config(pp=2, tp=4))
+
+
+def test_rejects_decode_context_parallel_stages(stage_meshes):
+    with pytest.raises(NotImplementedError, match="decode context parallelism"):
+        validate_pipeline_parallel_config(_config(pp=2, tp=4, dcp=4))
 
 
 @pytest.mark.parametrize(
     "inner",
-    [{"tp": 2, "pcp": 4}, {"tp": 4, "dcp": 2}, {"tp": 2, "dp": 2, "ep": True}],
+    [
+        {"tp": 2, "pcp": 4},
+        {"tp": 2, "dp": 2, "ep": True},
+        # No tensor parallelism: the PCP groups alone are smaller than the
+        # stage that expert parallelism joins across two engines.
+        {"pcp": 2, "dp": 2, "ep": True},
+    ],
 )
 def test_rejects_stages_that_combine_groups_of_different_sizes(stage_meshes, inner):
     with pytest.raises(NotImplementedError, match="groups of different sizes"):

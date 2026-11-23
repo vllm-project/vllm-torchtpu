@@ -45,11 +45,14 @@ def _stage_devices(parallel_config: Any) -> int:
 
 def _stage_mixes_groups(parallel_config: Any) -> bool:
     """Whether an axis inside a stage forms process groups smaller than the
-    stage, so that a stage's program combines groups of different devices."""
+    stage, so that a stage's program combines groups of different devices.
+
+    Applies once `_serves_context_and_expert_parallel_stages()` admits
+    context-parallel or data-parallel expert-parallel stages; until then an
+    admitted stage's devices form one tensor-parallel group."""
     sizes = (
         parallel_config.tensor_parallel_size,
         parallel_config.prefill_context_parallel_size,
-        parallel_config.decode_context_parallel_size or 1,
     )
     return any(1 < size < _stage_devices(parallel_config) for size in sizes)
 
@@ -192,7 +195,17 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
 
     unsupported = None
     remedy = ""
-    if (
+    if (parallel_config.decode_context_parallel_size or 1) > 1:
+        # TODO: Admit DCP inside a stage once a TPU integration test serves it.
+        # Lift this refusal together with the GLM producer's pipeline refusals in
+        # TPURaidenConnectorWorker._raiden_glm_admission_topology and
+        # _glm_dcp_producer_topology, pass the worker's DCP rank as dcp_rank in
+        # _lower_stage3_row_spans (it passes the engine-wide transfer rank, refused
+        # past stage 0), and test get_or_create_dcp_mesh at a stage offset (only
+        # _validate_dcp_rank_alignment is tested there).
+        unsupported = "decode context parallelism"
+        remedy = " Pass --decode-context-parallel-size 1."
+    elif (
         parallel_config.prefill_context_parallel_size > 1
         or (
             parallel_config.data_parallel_size > 1
@@ -220,8 +233,8 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
             "with this torch_tpu"
         )
         remedy = (
-            " Inside a stage, use one of tensor, prefill context and decode"
-            " context parallelism, or give them the same size."
+            " Inside a stage, use only one of tensor, prefill context, or"
+            " data-parallel expert parallelism."
         )
     elif vllm_config.scheduler_config.async_scheduling:
         # Stages before the last never see the sampled tokens the async
