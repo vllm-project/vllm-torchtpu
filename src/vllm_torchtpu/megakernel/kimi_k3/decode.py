@@ -34,7 +34,7 @@ host's tokens lag (async scheduling). A step is one of:
 The verify ops decide acceptance and commit only the selected KDA post-state.
 Under attention DP a request's pages and KDA state live on the DP group its MLA
 block ids name (``megakernel.dp_blocks``), and it takes one of that group's
-batch rows (``_group_rows``); a speculating request takes one of its group's
+batch rows (``dp_group_rows``); a speculating request takes one of its group's
 half of the batched verify's requests (a single request too).
 """
 
@@ -55,7 +55,7 @@ from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
     GREEDY,
     Control,
     DecodeOps,
-    dp_row_owners,
+    dp_group_rows,
 )
 from vllm_torchtpu.megakernel.kimi_k3.pools import (
     KDA_LAYERS,
@@ -194,7 +194,7 @@ class KimiDecoder:
         self._modes: dict[int, torch.Tensor] = {}
         self._live_batches: set[int] = set()
         self.stats = {"plans": 0, "enters": 0, "chained": 0, "plain": 0, "batched": 0}
-        self._group: dict[str, tuple[int, int]] = {}  # request -> (DP group, context)
+        self._group: dict[str, int] = {}  # request -> DP group
         # Import each transferred request's DSpark ring: with a DSpark
         # speculative config the transfer carries one (backend.draft_ring_rows).
         # (The MLA draft keeps its context in its own pools: no ring.)
@@ -710,42 +710,29 @@ class KimiDecoder:
         (``megakernel.dp_blocks``); the request keeps that group."""
         table = request.block_tables[self._mla_group]
         if self.groups > 1:
-            group = int(table.max()) // self._num_blocks
-            self._group[request.req_id] = (group, request.end)
+            self._group[request.req_id] = int(table.max()) // self._num_blocks
             table = table % self._num_blocks
         return table
 
     def _group_of(self, request: RequestInput) -> int:
-        """``request``'s DP group: the scheduler's, else chosen on its
-        first step: the group with the fewest requests, then the least
-        context."""
-        if request.req_id not in self._group:
-            count = [0] * self.groups
-            context = [0] * self.groups
-            for group, length in self._group.values():
-                count[group] += 1
-                context[group] += length
-            group = min(range(self.groups), key=lambda g: (count[g], context[g]))
-            self._group[request.req_id] = (group, request.end)
-        return self._group[request.req_id][0]
+        """``request``'s DP group (the scheduler's, ``_mla_table``)."""
+        return self._group[request.req_id]
 
-    def _group_rows(self, batch: int, group: int) -> list[int]:
-        """The batch rows DP group ``group`` attends: ``p * B / O + group * r + j``
-        (``O`` local row owners, ``dp_row_owners``; ``r = B / (O dp)``)."""
-        owners = dp_row_owners(batch)
-        per = batch // self.groups // owners
-        return [
-            p * (batch // owners) + group * per + j
-            for p in range(owners)
-            for j in range(per)
-        ]
+    def _check_one_group(self, request: RequestInput) -> None:
+        """A request's MLA pages all lie in its DP group's region."""
+        ids = request.block_tables[self._mla_group]
+        groups = ids[ids > 0] // self._num_blocks
+        if (groups != self._group[request.req_id]).any():
+            raise RuntimeError(
+                f"K3 decode: request {request.req_id}'s MLA pages span DP groups"
+            )
 
     def _place(self, groups: list[int], entries, tables, pages: int):
         """Plan rows for requests of DP ``groups`` (in order): ``(batch,
         entries, tables, plan row of each request)``, the other rows null."""
         load = [groups.count(g) for g in range(self.groups)]
         batch = self.ops.batch_for(self.groups * max(load))
-        free = [self._group_rows(batch, g) for g in range(self.groups)]
+        free = dp_group_rows(batch, self.groups).reshape(self.groups, -1).tolist()
         null_entry, null_table = (0, True, 0, 0, GREEDY), np.zeros(pages, np.int32)
         placed_entries, placed_tables = [null_entry] * batch, [null_table] * batch
         rows = []
@@ -782,6 +769,8 @@ class KimiDecoder:
             fresh = request.req_id not in self.slot_map
             slot = self.slot_map.allocate(request.req_id, group)
             if fresh:
+                if self.groups > 1:
+                    self._check_one_group(request)
                 self.tracked.discard(request.req_id)
                 self._admit(request, slot)
             sampling = request.sampling.as_tuple()

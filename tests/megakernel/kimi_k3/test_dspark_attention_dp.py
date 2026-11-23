@@ -39,14 +39,6 @@ from vllm_torchtpu.megakernel.kimi_k3.program import spec_tokens_per_batch
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.mark.parametrize("batch", [8, 16, 32, 64, 96, 128])
-def test_verify_rows_are_the_rows_each_group_attends(batch):
-    rows = dp_group_rows(batch, 2)
-    decoder = types.SimpleNamespace(groups=2)
-    expected = [KimiDecoder._group_rows(decoder, batch, g) for g in range(2)]
-    assert rows.tolist() == expected[0] + expected[1]
-
-
 def _stub_fused(weights, caches, positions, aux, logits, vectors, bases, count, anchor):
     out = jnp.zeros((bases.shape[0], 128), jnp.int32)
     out = out.at[:, dspark.OUT_COUNT].set(count).at[:, dspark.OUT_BONUS].set(anchor)
@@ -332,9 +324,6 @@ def test_attention_dp2_plain_steps_pad_to_the_fuller_group(dsa, compiled, picks)
     ops = types.SimpleNamespace(batch_sizes=sizes)
     ops.batch_for = lambda rows: DecodeOps.batch_for(ops, rows)
     decoder = types.SimpleNamespace(groups=2, ops=ops)
-    decoder._group_rows = lambda batch, group: KimiDecoder._group_rows(
-        decoder, batch, group
-    )
     for (first, second), want in picks.items():
         groups = [0] * first + [1] * second
         entries = [(i + 1, True, 0, 0, None) for i in range(first + second)]

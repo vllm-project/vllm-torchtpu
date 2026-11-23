@@ -68,6 +68,7 @@ _K3_BACKEND_FILES = {
     "export_cache.py",
     "loader.py",
     "program.py",
+    "prompt_tokens.py",
     "runner.py",
 }
 _K3_BACKEND_DIRS = ("common/", "kimi_k3/")
