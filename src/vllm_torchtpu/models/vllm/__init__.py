@@ -82,7 +82,10 @@ def register_models() -> None:
         TPUQwen4ExpConfig,
         register_qwen4_moe_hf_config,
     )
-    from vllm_torchtpu.models.vllm.olmo35.config import register_olmo35_config
+    from vllm_torchtpu.models.vllm.olmo35.config import (
+        TPUOlmo35Config,
+        register_olmo35_config,
+    )
 
     ModelRegistry.register_model("KimiLinearForCausalLM", _KIMI_MODEL)
     ModelRegistry.register_model("KimiK3ForConditionalGeneration", _KIMI_K3_MODEL)
@@ -110,6 +113,7 @@ def register_models() -> None:
         MODELS_CONFIG_MAP[architecture] = TPUQwen4ExpConfig
     MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
     MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"] = _TPUGemma4Config
+    MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
 
     for architecture, module in (
         ("MuseSparkForCausalLM", "model"),
