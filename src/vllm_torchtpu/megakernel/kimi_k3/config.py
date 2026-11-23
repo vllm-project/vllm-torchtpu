@@ -243,7 +243,7 @@ class KernelConfig:
         (48, 45568),
         (64, 22528),
         (48, 43520, 4),
-        (64, 45056, 4),
+        (64, 57344, 4),
     )
     # Kimi-K3.1's select at 16 rows and more: virtual rows in descending
     # order of their sequences' positions (one permutation a step), so each
