@@ -28,6 +28,11 @@ from vllm_torchtpu.megakernel.config import set_active_kernel_config
 
 LOAD_FIELDS = ("read_streams", "load_inflight_gb")
 ROUTED_EXPERT_FIELDS = ("routed_expert_slots", "routed_expert_fp8_activations", "latent_gather_staged", "routed_tail_forward", "routed_tail_chunks", "routed_tail_async", "latent_stage_two_selection", "shared_reduction_chunks", "shared_reduction_poll", "vmem_profile")
+# Listed rows a trip of a gathered step's DMA issue at attention DP2's plain shapes
+# (dsa_gather_issue_unroll_shapes).
+PLAIN_GATHER_ISSUE_UNROLL = 16
+# The same at the B32 x 4 verify (requests, rows per sequence (32, 4)).
+VERIFY_GATHER_ISSUE_UNROLL = 16
 
 
 @dataclasses.dataclass(frozen=True)
@@ -287,6 +292,12 @@ class KernelConfig:
     # more in a row's bin, every member finds the row's threshold from them and
     # the later digit rounds have nothing left to resolve. The same selection.
     dsa_select_window_gather: int = 30
+    # Attention DP2's plain steps: that form's first round around each row's
+    # threshold key from the step before (dsa_select.SelectForm.seeded, kept in
+    # the index cache's null block, dsa_cache.select_seeds); when every row's
+    # threshold lands in a fine bin, the gathered keys go a round earlier. The
+    # same selection.
+    dsa_select_seeds: bool = True
     # Kimi-K3.1's window-form select at these attention DP2 shapes (requests, rows
     # per sequence): the marking bounds each row by its local tokens before the new
     # token's (its owner marks one token fewer) instead of clearing the new token's
@@ -309,17 +320,43 @@ class KernelConfig:
     # sequence, unroll): a step's listed-row DMAs issued `unroll` a loop
     # iteration, each row looking its page up afresh. The same DMAs.
     dsa_gather_issue_unroll_shapes: tuple[tuple[int, int, int], ...] = (
-        (32, 1, 8),
-        (48, 1, 8),
-        (64, 1, 8),
-        (96, 1, 4),
+        (32, 1, PLAIN_GATHER_ISSUE_UNROLL),
+        (48, 1, PLAIN_GATHER_ISSUE_UNROLL),
+        (64, 1, PLAIN_GATHER_ISSUE_UNROLL),
+        (96, 1, PLAIN_GATHER_ISSUE_UNROLL),
         (24, 4, 4),
+        (32, 4, VERIFY_GATHER_ISSUE_UNROLL),
         (64, 4, 4),
+    )
+    # At these shapes (requests, rows per sequence) of the above, a resolved step's rows
+    # past its last whole group of `unroll` issue as one more such group, each row under
+    # its own guard, rather than in a loop of one row a trip. The same DMAs.
+    dsa_gather_guarded_tail_shapes: tuple[tuple[int, int], ...] = ((64, 1),)
+    # Attention DP2 at these shapes (requests, rows per sequence), staged: a DCP chunk
+    # whose rows each fold a gathered list of one or two virtual pages folds each as one
+    # 1024-token part and issues the next row's QK before this row's softmax and P V,
+    # instead of a row-by-row tail of one or two pages. The same values.
+    dcp_short_tail_shapes: tuple[tuple[int, int], ...] = (
+        (48, 1),
+        (64, 1),
+        (96, 1),
+    )
+    # At these shapes (requests, rows per sequence; resolved lists built by pages, whose
+    # words past a list's end are zero), a gathered step's last DMA issue trip takes its
+    # whole unroll: the words past the list copy pool row 0 into slot rows the step
+    # waits for and zeroes, instead of a one-row-a-trip remainder loop. Not with the
+    # guarded tail above. The same values.
+    dsa_gather_padded_issue_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1),
+        (48, 1),
+        (96, 1),
+        (32, 4),
     )
     # At these shapes (requests, rows per sequence), native page buffers' gathered
     # steps wait once per set bit of their row count, on untiled pool slices of
     # those rows' bytes, not once a row. The same waits.
     dsa_gather_wait_bytes_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1),
         (48, 1),
         (64, 1),
         (96, 1),
@@ -334,7 +371,18 @@ class KernelConfig:
         (64, 1),
         (96, 1),
         (24, 4),
+        (32, 4),
         (64, 4),
+    )
+    # At these shapes (requests, rows per sequence; resolved lists), the SMEM copy of
+    # the lists that a gathered step's DMA issue reads holds each word's pool row alone
+    # (no token bits), slot after slot: a listed row's DMA masks nothing off its word,
+    # and a trip's words sit at one flat offset. The same DMAs.
+    dsa_gather_flat_rows_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1),
+        (48, 1),
+        (64, 1),
+        (96, 1),
     )
     # At these shapes, a staged row's partial last step takes one of two branches by
     # whether the row folds its list: a listed row's tail computes its list's token
@@ -384,6 +432,27 @@ class KernelConfig:
         (64, 1, 2),
         (64, 4, 2),
     )
+    # Attention DP2 at these shapes (requests, rows per sequence): a chunked call waits
+    # for its last chunk's partials to leave after its last merges, which then run while
+    # they cross. The same values.
+    dcp_send_wait_last_shapes: tuple[tuple[int, int], ...] = ((32, 1), (96, 1))
+    # Attention DP2 at these shapes (requests, rows per sequence): a chunked call merges
+    # in its chunk loop only the chunks whose ring slots a later query of the call
+    # reuses; the last ring-slots chunks merge after the loop, under the last chunk's
+    # partials' transport. The same values.
+    dcp_tail_merge_shapes: tuple[tuple[int, int], ...] = (
+        (48, 1),
+        (64, 1),
+        (96, 1),
+        (32, 4),
+    )
+    # Attention DP2 at these shapes (requests, rows per sequence): a chunked call's last
+    # chunk sends its partials in pieces (mla_dcp.SPLIT_SEND_ROWS packet rows), each
+    # once its rows have attended, so only the last piece crosses after the local
+    # attention. The same values.
+    # Off at plain B32 (32, 1): it needs the packet by rows, and
+    # dcp_combine_columns_shapes holds that shape.
+    dcp_split_last_send_shapes: tuple[tuple[int, int], ...] = ()
     # Attention DP2 verifies at these shapes (requests, rows per sequence): a sequence's
     # rows share one QK and one PV dot a page step, each row keeping its own softmax and
     # FP8 conversion (mla_dcp._grouped_spec). The same values.

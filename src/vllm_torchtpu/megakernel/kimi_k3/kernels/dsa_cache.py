@@ -25,9 +25,17 @@ are encoded as vLLM's DSA cache kernel writes them (scale
 
 The decode kernel encodes its keys itself (:func:`index_key_rows`), in exact
 power-of-two arithmetic equal to :func:`quantize_index_keys` for finite keys.
+
+The null block 0's last ``SEED_ROWS`` scale rows of each MLA layer, which no
+page's scales reach and no commit writes, hold the decode select's seeds
+(:func:`select_seeds`). Every rank of a DCP group must hold the same seeds
+there (``dsa_select``'s seeded window): only the decode step writes them, the
+same values on every member.
 """
 
 from __future__ import annotations
+
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -38,12 +46,35 @@ FP8_MAX = 448.0
 KEY_AMAX_FLOOR = 1e-4
 QUERY_AMAX_FLOOR = 1e-10
 SCALE_ROWS = 32  # a uint8 (32, 128) tile
+SEED_ROWS = 4  # an int32 seed's bytes, one a row
 
 
 def index_block_shape(tokens_per_block: int) -> tuple[int, int]:
     if tokens_per_block % 128 or tokens_per_block // 128 > SCALE_ROWS:
         raise ValueError(f"index blocks hold whole 128-token rows, not {tokens_per_block}")
     return (tokens_per_block + SCALE_ROWS, INDEX_DIM)
+
+
+def _seed_rows(index_cache):
+    rows = index_cache.shape[2]
+    if (rows - SCALE_ROWS) // 128 > SCALE_ROWS - SEED_ROWS:
+        raise ValueError(f"{rows - SCALE_ROWS}-token index blocks leave no scale rows for the select's seeds")
+    return slice(rows - SEED_ROWS, rows)
+
+
+def select_seeds(index_cache):
+    """Int32 ``[layers, 128]``: the decode select's seeds kept in the index cache (``[blocks,
+    layers, tokens + 32, 128]`` uint8), MLA layer ``m``'s lane ``r`` in the null block's last
+    ``SEED_ROWS`` scale rows of the layer, byte ``k`` in row ``k`` (``decode_megakernel.stack``'s
+    ``select_seeds``; zero until :func:`store_select_seeds` first writes them)."""
+    rows = index_cache[0, :, _seed_rows(index_cache), :].astype(jnp.int32)
+    return functools.reduce(jnp.bitwise_or, [rows[:, k] << (8 * k) for k in range(SEED_ROWS)])
+
+
+def store_select_seeds(index_cache, seeds):
+    """``index_cache`` with ``seeds`` (int32 ``[layers, 128]``) where :func:`select_seeds` reads them."""
+    rows = jnp.stack([(seeds >> (8 * k)) & 255 for k in range(SEED_ROWS)], axis=1).astype(jnp.uint8)
+    return index_cache.at[0, :, _seed_rows(index_cache), :].set(rows)
 
 
 def pow2_ceil_scale(amax):

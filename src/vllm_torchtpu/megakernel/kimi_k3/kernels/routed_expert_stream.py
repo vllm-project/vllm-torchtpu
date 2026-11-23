@@ -683,12 +683,16 @@ def _stream(
             c.gate_up.wait()
             c.down.wait()
 
+        # a branch ends the visit's top block before the first pass reads the scales: the count's, or the compact overflow's
+        expand_at_top = sixteen_rows or compact
+
         def visit_body(j, slot):
-            """One visit. ``slot`` (the ring slot of visit ``j``, carried in the loop instead of ``j % SLOTS``) already holds its weights,
-            and the expanded scales are those of this visit: the next visit's weights are waited for, and their scales expanded into the
-            same buffers, in this visit's tail. That puts the expansion's stores a loop back-edge ahead of the loads that read them (in the
+            """One visit. ``slot`` (the ring slot of visit ``j``, carried in the loop instead of ``j % SLOTS``) already holds its weights:
+            the next visit's weights are waited for in this visit's tail, which keeps the DMA lead at two visits (a wait at the top of the
+            visit for the next one would cut it to one). The expansion's stores must be a block ahead of the loads that read them (in the
             middle of a visit the packer places a load at its 7-bundle minimum after the store, and the hardware holds it for about 3 more
-            cycles) and keeps the DMA lead at two visits (a wait at the top of the visit for the next one would cut it to one)."""
+            cycles). With ``expand_at_top`` the visit expands its own scales at its top, in the block of the loop's scalar reads, whose
+            scalar work then runs under the expansion's stores; otherwise it expands the next visit's after that wait."""
             if progress is not None:  # Kimi's hook: advances the shared-expert reduction while the experts stream
                 progress(j)
             expert_id = b.table_smem[3, j]
@@ -698,6 +702,9 @@ def _stream(
                 first = b.table_smem[4, j]
                 count = b.table_smem[4, j + 1] - first
             next_expert = b.table_smem[3, j + SLOTS]  # read here, in the compute block: only the DMA starts are left for the tail
+            if expand_at_top:
+                with _phase("expert_stream_expand"):
+                    expand_slot(slot)
 
             def stage_following():
                 """Stage the next visit's first pass (clamped at the last visit)."""
@@ -709,12 +716,14 @@ def _stream(
 
             def compute_pass(p, staged_rows=False, rows=TILE):
                 row0 = first + p * rows
+                # the previous visit (or the prologue) staged the rows of a visit's first pass
+                lhs = b.lhs_ref[...] if staged_rows else pass_rows(row0, expert_id, rows)
+                # after the rows: the compact path's overflow branch in pass_rows ends a block, and the scalar token lookups
+                # overlap the dots only in the block that runs them
                 token_of_row = jnp.zeros((rows, 1), I32)
                 row_iota = lax.broadcasted_iota(I32, (rows, 1), 0)
                 for r in range(rows):
                     token_of_row = jnp.where(row_iota == r, jnp.clip(token_of(row0 + r, expert_id), 0, m - 1), token_of_row)
-                # the previous visit (or the prologue) staged the rows of a visit's first pass
-                lhs = b.lhs_ref[...] if staged_rows else pass_rows(row0, expert_id, rows)
                 sc = lane_lookup(b.scale_lanes[...], token_of_row)
                 if sequential:
                     parts = [
@@ -824,8 +833,9 @@ def _stream(
                 def _():
                     wait_visit(j + 1, next_slot)
 
-            with _phase("expert_stream_expand"):
-                expand_slot(next_slot)  # after the last pass: a hot expert's extra passes still read this visit's scales; the last visit expands junk
+            if not expand_at_top:
+                with _phase("expert_stream_expand"):
+                    expand_slot(next_slot)  # after the last pass: a hot expert's extra passes still read this visit's scales; the last visit expands junk
 
             return next_slot
 
@@ -837,9 +847,10 @@ def _stream(
                     stage_rows(b.table_smem[4, 0], 0)
 
             @pl.when(visits > 0)
-            def _():  # the first visit's weights and scales
+            def _():  # the first visit's weights (and scales)
                 wait_visit(0, 0)
-                expand_slot(0)
+                if not expand_at_top:
+                    expand_slot(0)
 
             lax.fori_loop(0, visits, visit_body, jnp.int32(0))
 

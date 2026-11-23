@@ -74,22 +74,24 @@ def _reference(mask, bounds, capacity, sequence_rows=1, table=None):
 
 
 @pytest.mark.parametrize(
-    "words,sequence_rows,resolved,trip_pages",
+    "words,sequence_rows,resolved,trip_pages,first_bound",
     [
-        (False, 1, False, 0),
-        (True, 1, False, 0),
-        (False, 4, False, 0),
-        (False, 1, True, 0),
-        (False, 4, True, 0),
-        (True, 1, True, 32),  # by pages, bit words, resolved
-        (False, 1, True, 2),
-        (False, 1, False, 1),
-        (False, 4, True, 16),  # by pages, a verify sequence's union
-        (True, 4, False, 32),
+        (False, 1, False, 0, None),
+        (True, 1, False, 0, None),
+        (False, 4, False, 0, None),
+        (False, 1, True, 0, None),
+        (False, 4, True, 0, None),
+        (True, 1, True, 32, None),  # by pages, bit words, resolved
+        (False, 1, True, 2, None),
+        (False, 1, False, 1, None),
+        (False, 4, True, 16, None),  # by pages, a verify sequence's union
+        (True, 4, False, 32, None),
+        (True, 1, True, 16, 68),  # by pages, one page past a full trip: a tail trip
+        (False, 4, True, 16, 68),
     ],
 )
 def test_compact_lists_each_rows_selected_sublane_rows(
-    words, sequence_rows, resolved, trip_pages
+    words, sequence_rows, resolved, trip_pages, first_bound
 ):
     import jax
     import jax.numpy as jnp
@@ -112,8 +114,9 @@ def test_compact_lists_each_rows_selected_sublane_rows(
             ),
         ] = 1
     bounds = np.array(
-        [planes, 45], np.int32
+        [first_bound or planes, 45], np.int32
     )  # block 1 marks only its first 45 planes (not whole trips)
+    mask[:8, 128 * bounds[0] :] = 0
     mask[8:, 128 * bounds[1] :] = 0
     if words:
         bits = mask.reshape(vrows, planes // 32, 32, 128).astype(np.uint32)

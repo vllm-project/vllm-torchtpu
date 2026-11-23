@@ -577,7 +577,9 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     and it is returned after ``pool``
     (callers donate it). It is also the stack's read-only operand (the scorer
     reads the cached keys), and with ``index_debug=True`` the indexer's check
-    outputs follow it.
+    outputs follow it. Under attention DP the plain step's DSA select seeds
+    (``KernelConfig.dsa_select_seeds``) are read from it and written back
+    (``dsa_cache.select_seeds``).
     """
     if tokens.shape != (batch_size,) or positions.shape != (batch_size,) or slots.shape != (batch_size,):
         raise ValueError("tokens, positions and slots must have one entry per row")
@@ -614,16 +616,20 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     else:
         conv, recurrent = conv_slots[state_index], recurrent_slots[state_index]
     pools = tuple(pool)
+    seeds = None
+    if index_cache is not None and dp == 2 and decode_options.get("sequence_rows", 1) == 1 and (
+            _config().dsa_select_seeds):
+        seeds = dsa_cache.select_seeds(index_cache)
     result = decode_local(
         weights, (conv, recurrent, *pools), tokens, positions, batch_size=batch_size,
         block_tables=block_tables, dcp_pool_map=dcp_pool_map, dcp_owner_table=dcp_owner_table,
         state_row=state_row, state_slots=state_index if in_place else None,
-        live_rows=slots != 0, index_cache=index_cache, **decode_options)
-    # (logits, [aux,] states): the states are the four, then the check outputs.
+        live_rows=slots != 0, index_cache=index_cache, select_seeds=seeds, **decode_options)
+    # (logits, [aux,] states): the states are the four, then the check outputs and the seeds.
     logits, states = result[0], result[-1]
     aux = result[1] if decode_options.get("aux_hidden_layers") else None
     conv, recurrent, new_keys, new_values = states[:4]
-    index_debug = states[4:]
+    index_debug = states[4:len(states) - (seeds is not None)]
     # Attention DP returns shard-major rows; commit each to its shard-bank
     # index, preserving untouched slots, unless the stack already wrote them.
     inplace = kda_inplace_writes(batch_size=batch_size, attention_dp=dp,
@@ -658,6 +664,8 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
                                                owner_table=dcp_owner_table,
                                                index_keys=(index_cache, key_bytes, exponents),
                                                tile_passes=mla_dcp.one_sequence_of_eight(batch_size, decode_options.get("sequence_rows", 1)))
+        if seeds is not None:
+            index_cache = dsa_cache.store_select_seeds(index_cache, states[-1])
         tail = (pool, index_cache, *index_debug)
     else:
         pool = commit_latent_rows(pools, latents, block_tables, positions,
@@ -668,9 +676,11 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
         key_bytes, exponents = dsa_cache.index_key_bytes(new_values[:, :, 0], new_values[:, :, 1])
         if group_rows is not None:  # the group's rows, as the latents above
             key_bytes, exponents = key_bytes[: group_rows.shape[0]], exponents[: group_rows.shape[0]]
-        tail += (commit_index_keys(index_cache, key_bytes, exponents, block_tables, positions,
-                                   owner_table=dcp_owner_table),)
-        tail += tuple(index_debug)
+        index_cache = commit_index_keys(index_cache, key_bytes, exponents, block_tables, positions,
+                                        owner_table=dcp_owner_table)
+        if seeds is not None:
+            index_cache = dsa_cache.store_select_seeds(index_cache, states[-1])
+        tail += (index_cache, *index_debug)
     if aux is not None:
         return logits[0], aux, conv_slots, recurrent_slots, *tail
     return logits[0], conv_slots, recurrent_slots, *tail

@@ -3384,6 +3384,94 @@ def test_index_fields_ride_the_query_packet(uint8_packets, rows, slots):
             assert not packet[3::4].any()
 
 
+@pytest.mark.parametrize("races", [False, True])
+@pytest.mark.parametrize("per_slot_receives", [False, True])
+@pytest.mark.parametrize("rows", [112, 168])
+def test_pair_split_group_gather_on_8_interpreted_ranks(rows, per_slot_receives, races):
+    """The grouped routed-output gather split over each receiving chip's pair
+    (Pallas interpret mode, one host of 8 ranks; 168 rows split 88 + 80): every
+    rank ends with each group lane's shard, unchanged, in that lane's slot."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel
+
+    def kernel(shard_ref, out_ref, slots, sends, recvs, pair_send, pair_receive, ready):
+        rank = jax.lax.axis_index("tp")
+        lane = rank % 8
+        own_tokens = lane % 2 == 0
+        slots[...] = jnp.zeros(slots.shape, jnp.float32)
+
+        @pl.when(own_tokens)
+        def store_shard():
+            slots.at[lane][...] = shard_ref[...]
+
+        # As the kernel's routed_consumed: peers write a slot only once it is set.
+        for offset in range(1, 8):
+            pl.semaphore_signal(
+                ready,
+                1,
+                device_id=(rank ^ offset,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        pl.semaphore_wait(ready, 7)
+
+        def semaphore(offset):
+            return offset - 1 if per_slot_receives else 0
+
+        def direct_copy(view, offset):
+            return pltpu.make_async_remote_copy(
+                view, view, sends.at[semaphore(offset)], recvs.at[semaphore(offset)],
+                device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH,
+            )  # fmt: skip
+
+        def direct_receive(view, offset):
+            return pltpu.make_async_copy(view, view, recvs.at[semaphore(offset)])
+
+        decode_megakernel._pair_split_group_gather(
+            own_tokens, lambda source_lane: slots.at[source_lane], direct_copy,
+            direct_receive, (pair_send.at[0], pair_receive.at[0]),
+            per_slot_receives=per_slot_receives,
+        )()  # fmt: skip
+        out_ref[...] = slots[...]
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    call = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8, rows, 128), jnp.float32),
+        in_specs=[vmem],
+        out_specs=vmem,
+        scratch_shapes=[
+            pltpu.VMEM((8, rows, 128), jnp.float32),
+            pltpu.SemaphoreType.DMA((7,)),
+            pltpu.SemaphoreType.DMA((7,)),
+            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.REGULAR,
+        ],
+        interpret=pltpu.InterpretParams(
+            dma_execution_mode="eager" if races else "on_wait", detect_races=races
+        ),
+    )
+    shards = jnp.asarray(
+        np.random.default_rng(rows).standard_normal((8 * rows, 128)), jnp.float32
+    )
+    mesh = Mesh(np.array(jax.devices("cpu")[:8]), ("tp",))
+    gathered = jax.shard_map(
+        call, mesh=mesh, in_specs=P("tp"), out_specs=P("tp"), check_vma=False
+    )(shards)
+    if races:
+        from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+
+        assert not interpret_pallas_call.races.races_found
+    gathered = np.asarray(gathered).reshape(8, 8, rows, 128)
+    want = np.asarray(shards).reshape(8, rows, 128)
+    for rank in range(8):
+        np.testing.assert_array_equal(gathered[rank, 0::2], want[0::2])
+
+
 @pytest.mark.parametrize("rows", [16, 32])
 def test_two_index_heads_a_rank_all_gather_on_8_interpreted_ranks(rows):
     """Attention DP2: each rank's two index heads go on the fields'

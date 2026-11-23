@@ -90,8 +90,27 @@ PACK16_POINTS = [
 ]
 
 
+def _threshold_keys(local, positions):
+    """Each row's threshold key: the select's int32 key of its INDEX_TOPK-th highest
+    score over every member's local scores (0 for a row of at most that many tokens)."""
+    keys = np.zeros(len(positions), np.int64)
+    for r, position in enumerate(positions):
+        values = np.concatenate([part[r][~np.isnan(part[r])] for part in local])
+        if position + 1 > 2048:
+            raw = values.astype(np.float32).view(np.int32)
+            keys[r] = int(np.sort(raw ^ ((raw >> 31) & 0x7FFFFFFF))[::-1][2047])
+    return keys
+
+
 def _select_on_ranks(
-    group, points, races=False, owners=None, form=None, stops=None, words=False
+    group,
+    points,
+    races=False,
+    owners=None,
+    form=None,
+    stops=None,
+    words=False,
+    seeds=None,
 ):
     """select_rows on ``group`` interpreted ranks (a shard_map over the host
     devices; rank ``d`` the page owner ``owners[d]``, default ``d``; ``form``
@@ -99,7 +118,10 @@ def _select_on_ranks(
     new-token flags against dsa_reference.decode_selection; a row of at most k
     tokens (its fold is dense) keeps an empty mask. ``stops`` (a list): each
     point's rank-0 stop flag is appended. With ``words`` (rows of one virtual
-    row) the select marks bit words, checked with their summary and counts."""
+    row) the select marks bit words, checked with their summary and counts.
+    ``seeds`` (a seeded form): the rows' seed keys from their threshold keys
+    (:func:`_threshold_keys`); a row then leaves a key at or at most a window
+    block below its threshold's, and a short row its seed."""
     import jax
     import jax.numpy as jnp
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call
@@ -129,13 +151,19 @@ def _select_on_ranks(
             length = int(np.sum(~np.isnan(local[owner][r])))
             new_scores[r] = local[owner][r, length - 1]
         scores = np.stack([_place(local[o], rows, tokens) for o in owners])
+        taus = _threshold_keys(local, positions)
+        row_seeds = None
+        if seeds is not None:
+            row_seeds = np.zeros(128, np.int64)
+            row_seeds[:rows] = seeds(taus)
+            row_seeds = (row_seeds + 2**31) % 2**32 - 2**31
         interpret = pltpu.InterpretParams(
             dma_execution_mode="eager" if races else "on_wait",
             detect_races=races,
             uninitialized_memory="nan",
         )
 
-        def body(s, p, n, rows=rows, page=page, interpret=interpret):
+        def body(s, p, n, seed, rows=rows, page=page, interpret=interpret):
             return dsa_select.select_rows(
                 s[0],
                 p[0],
@@ -147,20 +175,38 @@ def _select_on_ranks(
                 words=words,
                 interpret=interpret,
                 stats=True,
+                **({"seeds": seed[0]} if seed is not None else {}),
             )
 
-        call = jax.shard_map(
-            body,
-            mesh=mesh,
-            in_specs=(P("tp"), P("tp"), P("tp")),
-            out_specs=((P("tp"),) * 3 if words else P("tp"), P("tp"), P("tp")),
-            check_vma=False,
-        )
-        selection, flags, stopped = call(
+        operands = (
             jnp.asarray(scores),
             jnp.asarray(np.tile(np.asarray(positions, np.int32), (group, 1))),
             jnp.asarray(np.tile(new_scores, (group, 1))),
         )
+        seeded = row_seeds is not None
+        if seeded:
+            operands += (jnp.asarray(np.tile(row_seeds.astype(np.int32), (group, 1))),)
+        call = jax.shard_map(
+            (lambda s, p, n, seed: body(s, p, n, seed=seed))
+            if seeded
+            else (lambda s, p, n: body(s, p, n, seed=None)),
+            mesh=mesh,
+            in_specs=(P("tp"),) * len(operands),
+            out_specs=((P("tp"),) * 3 if words else P("tp"), P("tp"), P("tp"))
+            + ((P("tp"),) if seeded else ()),
+            check_vma=False,
+        )
+        selection, flags, stopped, *left = call(*operands)
+        if seeded:
+            left = np.asarray(left[0]).reshape(group, 128)[:, :rows].astype(np.int64)
+            late = ~(np.asarray(positions) + 1 <= 2048)
+            below = taus[None, :] - left
+            if not (
+                (left == left[0]).all()
+                and np.array_equal(left[0][~late], row_seeds[:rows][~late])
+                and ((below[:, late] >= 0) & (below[:, late] < 2**22)).all()
+            ):
+                failed.append((rows, page, data, "seeds", left[0], taus))
         if words:
             bits, summary, counts = (np.asarray(x) for x in selection)
             bits = bits.reshape(group, -1, *bits.shape[1:])
@@ -888,3 +934,85 @@ def test_window_select_with_16_bit_counts_and_4_bit_digits_is_the_reference():
     )
     for point in WINDOW_POINTS:
         _select_on_ranks(8, [point], form=form)
+
+
+def _seeded_form(wire="int32"):
+    import dataclasses
+
+    return dataclasses.replace(_gathered_form(wire=wire), seeded=True)
+
+
+# Seeds by row from the threshold keys: the threshold's own (every row in a fine bin:
+# the gathered keys in round 1), one window block above (still a fine bin), five
+# blocks above (a whole block: round 2) or zero (far below: the row starts over),
+# alternating by row in "mixed".
+SEED_MODES = {
+    "exact": lambda taus: taus,
+    "near": lambda taus: taus + 2**22,
+    "coarse": lambda taus: taus + 5 * 2**22,
+    "far": lambda taus: np.zeros_like(taus),
+    "mixed": lambda taus: np.where(
+        np.arange(taus.size) % 3 == 0,
+        taus,
+        np.where(np.arange(taus.size) % 3 == 1, taus - 5 * 2**22, 0),
+    ),
+}
+
+
+@pytest.mark.parametrize("mode", sorted(SEED_MODES))
+@pytest.mark.parametrize("wire", ["int32", "pack16"])
+def test_seeded_window_select_is_the_reference(mode, wire):
+    """The gathered window form around each row's seed, whatever the seeds: exact,
+    ties included, and each row leaves its threshold key (a short row its seed)."""
+    for point in WINDOW_POINTS:
+        _select_on_ranks(8, [point], form=_seeded_form(wire), seeds=SEED_MODES[mode])
+
+
+def test_seeded_window_select_has_no_races():
+    _select_on_ranks(
+        8,
+        [WINDOW_POINTS[3]],
+        races=True,
+        form=_seeded_form(),
+        seeds=SEED_MODES["exact"],
+    )
+
+
+def test_seeded_window_bins_are_monotonic_and_fill_the_window():
+    """The seeded first round's bins are in key order and within the window's 64."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
+
+    for seed in (0, 1 << 30, -(1 << 30), 2**31 - 1, -(2**31)):
+        keys = np.unique(
+            np.concatenate(
+                [
+                    np.arange(-(2**31), 2**31 - 1, 2**17, dtype=np.int64),
+                    seed + np.arange(-(2**26), 2**26, 2**16, dtype=np.int64),
+                ]
+            ).clip(-(2**31), 2**31 - 1)
+        ).astype(np.int32)
+        offsets = dsa_select._seed_offsets(jnp.full(keys.shape, seed, jnp.int32))
+        bins = np.asarray(dsa_select._seeded_window_bin(jnp.asarray(keys), *offsets))
+        assert (np.diff(bins) >= 0).all() and bins.min() >= 0 and bins.max() <= 63
+
+
+def test_select_seeds_round_trip_through_the_null_blocks_spare_scale_rows():
+    """The seeds go into block 0's last scale rows of each layer and come back; no
+    key or used scale row changes."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_cache
+
+    rng = np.random.default_rng(0)
+    shape = (3, 24, *dsa_cache.index_block_shape(512))
+    cache = jnp.asarray(rng.integers(0, 256, shape, dtype=np.uint8))
+    seeds = rng.integers(-(2**31), 2**31, (24, 128), dtype=np.int64).astype(np.int32)
+    stored = dsa_cache.store_select_seeds(cache, jnp.asarray(seeds))
+    assert np.array_equal(np.asarray(dsa_cache.select_seeds(stored)), seeds)
+    spare = shape[2] - dsa_cache.SEED_ROWS
+    assert np.array_equal(np.asarray(stored)[1:], np.asarray(cache)[1:])
+    assert np.array_equal(
+        np.asarray(stored)[0, :, :spare], np.asarray(cache)[0, :, :spare]
+    )
