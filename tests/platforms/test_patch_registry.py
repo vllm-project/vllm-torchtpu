@@ -288,6 +288,10 @@ def test_manifest_preserves_lifecycle_dependencies():
         if p.target.endswith(":maybe_patch_gemma4_dense_sequence_parallel")
     )
     assert gemma4_patch_entry.vllm_config is True
+    assert (
+        "vllm_torchtpu.compilation.while_loop.patch:install_while_loop_patch" in targets
+    )
+    assert "install_while_loop_patch" in stages["worker_init"]
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
 
