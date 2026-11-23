@@ -874,9 +874,20 @@ class KimiDecoder:
                 (max(len(requests), 1), self.WIDTH), -1, dtype=torch.int32
             ).to("tpu")
         blank = int(emitted.shape[0])
-        index = torch.tensor(
-            [position_of.get(r, blank) for r in range(len(requests))], dtype=torch.int64
+        return self._row_map(
+            emitted, [position_of.get(r, blank) for r in range(len(requests))]
         )
+
+    def _row_map(self, emitted: torch.Tensor, rows: Sequence[int]) -> torch.Tensor:
+        """``emitted``'s rows in the runner's order: row ``i`` is emitted row
+        ``rows[i]`` (``emitted.shape[0]``: a -1 row). The index is padded to
+        ``max_num_seqs`` rows (the step output may hold more rows than
+        requests), so the gather compiles once per emitted size, in warmup."""
+        assert len(rows) <= self.config.max_num_seqs
+        index = torch.full(
+            (self.config.max_num_seqs,), int(emitted.shape[0]), dtype=torch.int64
+        )
+        index[: len(rows)] = torch.tensor(rows, dtype=torch.int64)
         padded = torch.cat(
             (emitted, torch.full((1, self.WIDTH), -1, dtype=torch.int32).to("tpu"))
         )
@@ -1092,6 +1103,7 @@ class KimiDecoder:
             ]
             for emitted in outs:
                 materialize(emitted)
+                materialize(self._row_map(emitted, []))
 
         def speculate(sampled: bool, offered=None, state=None) -> None:
             params = (0.7, 0.9, 20, 1) if sampled else GREEDY
@@ -1140,6 +1152,7 @@ class KimiDecoder:
                     )
                 )
             materialize(emitted)
+            materialize(self._row_map(emitted, []))
 
         def speculate_batched(
             sampled: bool, requests: int, rows_per: int, offered=None, states=None
@@ -1184,6 +1197,7 @@ class KimiDecoder:
                     sampled=block,
                 )
             materialize(emitted)
+            materialize(self._row_map(emitted, []))
             return states
 
         def transitions(sampled: bool) -> None:
