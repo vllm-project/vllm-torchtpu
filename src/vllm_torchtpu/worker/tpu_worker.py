@@ -116,6 +116,88 @@ def _drop_traced_module_refs() -> None:
     logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
 
 
+def _hbm_stage_label(profile_rank: int | None) -> str:
+    """This worker's pipeline stage and slice-wide TPU rank for the HBM line.
+
+    The engine-local rank equals the stage only at TP = PCP = 1 and repeats
+    across DP replicas.
+    """
+    try:
+        pp = get_pp_group()
+        stage = f"pp={pp.rank_in_group}/{pp.world_size}"
+    except Exception:  # noqa: BLE001 - a log label must not stop startup
+        stage = "pp=?"
+    return f"{stage} | tpu_rank={profile_rank}"
+
+
+# Optional allocator figures for the HBM line, in log order: torch's names, each
+# logged only where the runtime reports it.
+_HBM_OPTIONAL_FIELDS = (
+    "memory_allocated",
+    "memory_reserved",
+    "max_memory_allocated",
+    "max_memory_reserved",
+)
+
+
+def _optional_memory_fields(device: torch.device) -> list[tuple[str, int]]:
+    """The allocator figures in `_HBM_OPTIONAL_FIELDS` the runtime reports."""
+    fields = []
+    for name in _HBM_OPTIONAL_FIELDS:
+        fn = getattr(torch.accelerator, name, None)
+        if fn is None:
+            continue
+        try:
+            fields.append((name, int(fn(device))))
+        except Exception:  # noqa: BLE001 - optional diagnostic
+            continue
+    return fields
+
+
+def _log_hbm_after_warm_up(devices: list[torch.device], rank: int, label: str) -> None:
+    """Log each device's HBM in use, free and limit once warm-up is done.
+
+    A stage's free HBM here is its margin for the serving run (weights, the KV
+    cache and every warm-up program are resident), readable even when no
+    program load retried; a retry prints the allocator's own summary. It is
+    total free bytes, not the largest free block, and not the peak: the
+    largest bucket's temporaries are already freed. The allocator's current
+    and peak allocated / reserved bytes follow where the runtime reports them.
+    Diagnostics only: a device whose memory info is unavailable gets a
+    warning, and the others are still logged.
+    """
+    for device in devices:
+        try:
+            free, limit = torch.accelerator.get_memory_info(device)
+            fmt = (
+                "HBM after warm-up | rank=%s | %s | device=%s | in_use=%.3f GiB | "
+                "free=%.3f GiB | limit=%.3f GiB"
+            )
+            args = [
+                rank,
+                label,
+                device,
+                (limit - free) / utils.GBYTES,
+                free / utils.GBYTES,
+                limit / utils.GBYTES,
+            ]
+            for name, value in _optional_memory_fields(device):
+                fmt += f" | {name}=%.3f GiB"
+                args.append(value / utils.GBYTES)
+            logger.info(fmt, *args)
+        except Exception as e:  # noqa: BLE001 - a log line must not stop startup
+            logger.warning(
+                (
+                    "HBM after warm-up | rank=%s | %s | device=%s | "
+                    "memory info unavailable: %s"
+                ),
+                rank,
+                label,
+                device,
+                e,
+            )
+
+
 class TPUWorker(WorkerBase):
     # Set in __init__ when TPU_AUTO_PROFILE_START_STEP is on; the class default
     # keeps execute_model working on workers built without __init__.
@@ -859,6 +941,11 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
+        _log_hbm_after_warm_up(
+            self.devices,
+            self.rank,
+            _hbm_stage_label(getattr(self, "profile_rank", None)),
+        )
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
