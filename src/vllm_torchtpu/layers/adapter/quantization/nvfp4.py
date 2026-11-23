@@ -78,6 +78,7 @@ from vllm_torchtpu.layers.adapter import (
     moe_redundant,
     moe_route_trace,
     moe_routing,
+    moe_tp_dense,
     token_padding,
 )
 from vllm_torchtpu.layers.adapter.fused_moe import (
@@ -386,6 +387,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 {"quant_method": FusedMoeWeightScaleSupported.TENSOR.value},
             )
         moe_redundant.wrap_weight_loaders(layer)
+        moe_tp_dense.prepare(layer, hidden_size, intermediate_size_per_partition)
+        moe_tp_dense.wrap_weight_loaders(layer)
 
     def _resolve_tpu_activation(self, layer) -> str:
         activation_str = super()._resolve_tpu_activation(layer)
@@ -506,6 +509,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         moe_redundant.install(layer)
+        moe_tp_dense.finalize(layer, w13_scale_4d)
         moe_route_trace.register(layer)
         if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
             _log_skip_padded_once()
@@ -575,7 +579,9 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 score_bias_operand(layer),
             )
 
-        topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
+        topk_weights, topk_ids, logical_ids = self._gmm_route_ids(
+            layer, x, router_logits
+        )
         kwargs = {
             "hidden_states": x,
             "w1": layer.w13_weight,
@@ -592,12 +598,22 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         }
         if enable_pipelined_collective_and_compute():
             return pipelined_fused_moe_gmm(**kwargs)
+        if moe_tp_dense.active(layer):
+            return moe_tp_dense.fused_moe(layer, kwargs, logical_ids)
 
         return fused_moe_gmm(**kwargs)
 
     def _gmm_route(
         self, layer: TpuRoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        topk_weights, topk_ids, _ = self._gmm_route_ids(layer, x, router_logits)
+        return topk_weights, topk_ids
+
+    def _gmm_route_ids(
+        self, layer: TpuRoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(weights, physical slot ids, logical expert ids); the logical ids
+        feed the TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS)."""
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
@@ -618,11 +634,12 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
                 topk_ids, topk_weights
             )
+        logical_ids = topk_ids
         if moe_redundant.ENABLED:
             # Logical -> physical slot ids (identity for layers without
             # replicas); experts_start below is then rank * slots.
             topk_ids = moe_redundant.to_physical(layer, topk_ids, topk_weights)
-        return topk_weights, topk_ids
+        return topk_weights, topk_ids, logical_ids
 
     def shared_in_combine_supported(self) -> bool:
         """Whether apply_monolithic takes the plain GMM path (the one
