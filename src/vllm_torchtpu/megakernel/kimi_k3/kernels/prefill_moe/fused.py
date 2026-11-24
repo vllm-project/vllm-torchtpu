@@ -76,9 +76,14 @@ DOWN_PANEL_ROWS_8K = (4, 8, 16, 32)
 # previous tile.
 VECTOR_DOWN_PANEL_ROWS_8K = (4, 8, 48, 64)
 
+# Previous-tile rows each MXU panel of an 8K first-column down tile folds in,
+# after the GU panels' folds. The down body has VALU and scalar slots to spare,
+# so folds there are cheaper than the one-row combine loop that takes the rest.
+FIRST_DOWN_PANEL_ROWS_8K = 16
+
 # Routed rows per chunk of the 8K combine loop; rows past whole chunks go to
 # its one-row tail loop.
-COMBINE_ROWS_8K = 8
+COMBINE_ROWS_8K = 16
 
 # Row step of the 8K GU/SiTU buckets above 128 rows.
 GU_BUCKET_STEP_8K = 32
@@ -1405,6 +1410,7 @@ def _routed_experts(
     capacity=None,
     experts=EP16,
     probability_rows=None,
+    route_slack=0,
 ):
     """Joint GU/SiTU/first-down pipeline followed by remaining columns.
 
@@ -1413,6 +1419,10 @@ def _routed_experts(
     ``probability_rows``: ``probabilities`` copied to VMEM ``[capacity / 128,
     128]``; given, the routes folded into the down panels read their weights
     from it (_lane_splat) instead of from SMEM.
+    ``route_slack``: entries readable past the last route in
+    ``destinations``, ``probabilities`` and ``probability_rows``. With at least
+    a remaining-column row tile of them, the routes folded into the products
+    are read unclamped, a few scalar ops fewer per fold.
     ``overlap_last_reduce(reduce)`` runs the last column's reduce-scatter,
     once the columns' VMEM is released: ``reduce(idle, polls)`` drains it,
     calling ``idle(poll)`` after each of at least ``polls`` polls. Without it
@@ -1421,7 +1431,7 @@ def _routed_experts(
     tile = 128 if tokens < 8192 else 256
     unroll = 8 if tokens < 8192 else COMBINE_ROWS_8K
     gu_unroll = 4 if tokens < 8192 else 8
-    first_down_unroll = 2 if tokens < 8192 else 8
+    first_down_unroll = 2 if tokens < 8192 else FIRST_DOWN_PANEL_ROWS_8K
     remaining_down_unroll = (8,) if tokens < 8192 else (
         DOWN_PANEL_ROWS_8K if probability_rows is None else VECTOR_DOWN_PANEL_ROWS_8K)
     poll_stride = 1 if tokens < 8192 else RING_POLL_STRIDE_8K
@@ -1439,6 +1449,8 @@ def _routed_experts(
     assert rows <= x.shape[0]
     tm, tn, localrows = (tile, columns, tokens // ranks)
     remaining_tm = tm if tokens < 8192 else REMAINING_TILE_M_8K
+    # A fold reads at most a (joined) row tile past its tile's first route.
+    unclamped_folds = route_slack >= remaining_tm
     # _join_tiles joins at most two row tiles.
     assert remaining_tm in (tm, 2 * tm)
     assert width % tn == 0
@@ -1593,18 +1605,26 @@ def _routed_experts(
             for target, old, value, weight in zip(targets, olds, values, weights, strict=True):
                 target[...] = old + value * weight
 
-        def inline_updates(metadata, g, source, offsets, *, vector_weights=False):
+        def inline_updates(metadata, g, source, offsets, base=0, *, vector_weights=False):
+            """Folds the previous tile's routes ``base + offsets`` (static
+            ``offsets``) past its first route."""
             previous_g = jnp.maximum(g - 1, 0)
             start = metadata.gm_id_to_m_offset[previous_g]
             end = metadata.gm_id_to_m_offset[previous_g + 1]
-            row0 = _mod_pow2(start, sub)
-            for first in range(0, len(offsets), group_size):
-                part = offsets[first:first + group_size]
+            row0 = _mod_pow2(start, sub) + base
+            first = start + base
+            # Unclamped, a route past the tile reads the next tile's entries or
+            # the uninitialized slack (any weight, Inf or NaN too); its update
+            # goes to the spare row, which must stay unread.
+            left = jnp.where(g > 0, end - first, 0)
+            for part_start in range(0, len(offsets), group_size):
+                part = offsets[part_start:part_start + group_size]
                 update_group(
                     source,
-                    [jnp.minimum(start + offset, end - 1) for offset in part],
+                    [first + offset if unclamped_folds else jnp.minimum(first + offset, end - 1)
+                     for offset in part],
                     [row0 + offset for offset in part],
-                    [(g > 0) & (start + offset < end) for offset in part],
+                    [left > offset for offset in part],
                     vector_weights=vector_weights,
                 )
 
@@ -1641,6 +1661,12 @@ def _routed_experts(
 
         gu_panels = pl.cdiv(2 * mid, pltpu.get_tpu_info().mxu_column_size)
         moved_rows = gu_panels * gu_unroll
+        down_panels = pl.cdiv(tn, pltpu.get_tpu_info().mxu_column_size)
+        # The farthest an unclamped fold reads past its tile's first route.
+        assert not unclamped_folds or max(
+            moved_rows + down_panels * first_down_unroll,
+            remaining_tm // tm * down_panels * remaining_down_unroll[-1],
+        ) <= route_slack
 
         def gu_work(g, panel):
             inline_updates(
@@ -1679,8 +1705,8 @@ def _routed_experts(
                 # A joined tile's first piece runs the largest bucket.
                 base = (moved_rows if first else 0) + piece * panel_count * down_unroll[-1]
                 inline_updates(metadata, g, previous, [
-                    base + panel * panel_rows(bucket) + row for row in range(panel_rows(bucket))
-                ], vector_weights=True)
+                    panel * panel_rows(bucket) + row for row in range(panel_rows(bucket))
+                ], base, vector_weights=True)
 
             if not first:
 
@@ -4483,6 +4509,9 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
     ranks = tables.shape[-1]
     local_rows = tokens // ranks
     shape = (capacity // 128, 128)
+    # Route-table rows past the routes, read by the unclamped folds.
+    slack = REMAINING_TILE_M_8K
+    padded = (shape[0] + pl.cdiv(slack, 128), 128)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     if shared_mid.shape[0] != 2 * local_rows:
         raise ValueError("the shared middle rows must be the chip pair's rows")
@@ -4494,9 +4523,10 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
                ds, mid_ref, shared_down_ref, out_ref, middle_ref, partial_ref, partner_ref, ids_smem,
                probs_smem, probs_vmem, offset, sems, pair_sems):
         _enter_pair_exchange(ranks)
-        copies = (pltpu.make_async_copy(ids_ref, ids_smem, sems.at[0]),
-                  pltpu.make_async_copy(probs_ref, probs_smem, sems.at[1]),
-                  pltpu.make_async_copy(probs_ref, probs_vmem, sems.at[2]))
+        routes = pl.ds(0, shape[0])
+        copies = (pltpu.make_async_copy(ids_ref, ids_smem.at[routes], sems.at[0]),
+                  pltpu.make_async_copy(probs_ref, probs_smem.at[routes], sems.at[1]),
+                  pltpu.make_async_copy(probs_ref, probs_vmem.at[routes], sems.at[2]))
         for copy in copies:
             copy.start()
         for copy in copies:
@@ -4506,7 +4536,7 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
             latent_ref, gu, gus, down, ds, counts_ref, _FlatMetadata(ids_smem),
             _FlatMetadata(probs_smem), tables_ref, layer_ref, offset, middle_ref, out_ref,
             tokens=tokens, probabilities_ready=lambda: None, capacity=capacity,
-            probability_rows=probs_vmem,
+            probability_rows=probs_vmem, route_slack=slack,
             overlap_last_reduce=functools.partial(
                 _shared_down_overlapped, mid=mid_ref, down=shared_down_ref.at[layer_ref[0]],
                 partial=partial_ref, partner=partner_ref, sems=pair_sems, tiles=tiles),
@@ -4522,8 +4552,8 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
             num_scalar_prefetch=3,
             in_specs=(hbm,) * 9,
             out_specs=(hbm,) * 4,
-            scratch_shapes=(pltpu.SMEM(shape, jnp.int32), pltpu.SMEM(shape, jnp.float32),
-                            pltpu.VMEM(shape, jnp.float32), pltpu.SMEM((1,), jnp.int32),
+            scratch_shapes=(pltpu.SMEM(padded, jnp.int32), pltpu.SMEM(padded, jnp.float32),
+                            pltpu.VMEM(padded, jnp.float32), pltpu.SMEM((1,), jnp.int32),
                             pltpu.SemaphoreType.DMA((3,)), pltpu.SemaphoreType.DMA((2,))),
         ),
         compiler_params=pltpu.CompilerParams(

@@ -48,6 +48,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
+from vllm_torchtpu.megakernel.kimi_k3.kernels import token_table
+
 ALIGN = 32  # rows a run's share is padded to: whole FP8 row tiles for the copies
 CHUNK = 32  # arena columns a need word covers
 SC_LANES = 16
@@ -453,10 +455,11 @@ def everything(capacity: int):
     return jnp.full((words,), -1, jnp.int32), jnp.arange(words, dtype=jnp.int32) * CHUNK
 
 
-def _push_kernel(pages_ref, ids_ref, dest_ref, pool_hbm, table_hbm, local_sem, send_sem, recv_sem, done, *, flat,
-                 ranks):
+def _push_kernel(pages_ref, ids_ref, dest_ref, pool_hbm, latent_hbm, rope_hbm, send_latent, send_rope, recv_latent,
+                 recv_rope, done, *scratch, flat, ranks):
     """:func:`start_push`: this rank's ``pages[rank]`` pool pages (``ids[1:]``)
-    to their arena rows (``dest``) in every rank's table, left in flight.
+    to their arena rows (``dest``) of its own token table, through VMEM (one
+    page a copy), and from there to every other rank's, left in flight.
     Entry barrier: every rank's table exists; exit handshake: no rank
     signals the next call's barrier early."""
     rank = jax.lax.axis_index("k3_sp")
@@ -464,97 +467,105 @@ def _push_kernel(pages_ref, ids_ref, dest_ref, pool_hbm, table_hbm, local_sem, s
     for d in range(1, ranks):
         pl.semaphore_signal(barrier, 1, device_id=((rank + d) % ranks,), device_id_type=pl.DeviceIdType.MESH)
     pl.semaphore_wait(barrier, ranks - 1)
-    count = pages_ref[rank]
 
     def page(q):
-        return pool_hbm.at[ids_ref[1 + q]].reshape(flat, table_hbm.shape[-1])
+        return pool_hbm.at[ids_ref[1 + q]].reshape(flat, pool_hbm.shape[-1])
 
-    def rows(q):
-        return table_hbm.at[pl.ds(dest_ref[q] * flat, flat)]
+    def row(q):
+        return pl.multiple_of(dest_ref[q] * flat, flat)
 
-    @pl.loop(0, count)
     def push(q):
+        latent = latent_hbm.at[pl.ds(row(q), flat)]
+        rope = rope_hbm.at[pl.ds(pl.multiple_of(row(q) // 4, 8), flat // 4)]
         for d in range(1, ranks):
-            pltpu.make_async_remote_copy(page(q), rows(q), send_sem, recv_sem, device_id=((rank + d) % ranks,),
+            device = ((rank + d) % ranks,)
+            pltpu.make_async_remote_copy(latent, latent, send_latent, recv_latent, device_id=device,
+                                         device_id_type=pl.DeviceIdType.MESH).start()
+            pltpu.make_async_remote_copy(rope, rope, send_rope, recv_rope, device_id=device,
                                          device_id_type=pl.DeviceIdType.MESH).start()
 
-    # After the pushes: same-memory copies take the chiplet's slow local copy path.
-    @pl.loop(0, count)
-    def local(q):
-        pltpu.make_async_copy(page(q), rows(q), local_sem).start()
+    token_table.copy_rows(page, pages_ref[rank], row, flat, latent_hbm, rope_hbm, scratch, landed=push)
 
     for d in range(1, ranks):
         pl.semaphore_signal(done, 1, device_id=((rank + d) % ranks,), device_id_type=pl.DeviceIdType.MESH)
     pl.semaphore_wait(done, ranks - 1)
 
 
-def _wait_kernel(pages_ref, pool_hbm, table_hbm, local_sem, send_sem, recv_sem, out_hbm, *, flat, ranks):
+def _wait_kernel(pages_ref, latent_in, rope_in, send_latent, send_rope, recv_latent, recv_rope, latent_hbm, rope_hbm,
+                 *, flat, ranks):
     """:func:`finish_push`: waits for :func:`_push_kernel`'s copies by their
-    sizes (a page each)."""
-    del pool_hbm, out_hbm  # operands only to keep the copies' source and destination alive until here
+    sizes (a page's latent rows and rope units each)."""
+    del latent_in, rope_in  # aliased to the outputs: the copies' source and destination stay alive until here
     rank = jax.lax.axis_index("k3_sp")
     count = pages_ref[rank]
-    page = table_hbm.at[pl.ds(0, flat)]
+    latent = latent_hbm.at[pl.ds(0, flat)]
+    rope = rope_hbm.at[pl.ds(0, flat // 4)]
 
     @pl.loop(0, count)
     def sent(_):
-        pltpu.make_async_copy(page, page, local_sem).wait()
         for _ in range(1, ranks):
-            pltpu.make_async_copy(page, page, send_sem).wait()
+            pltpu.make_async_copy(latent, latent, send_latent).wait()
+            pltpu.make_async_copy(rope, rope, send_rope).wait()
 
     @pl.loop(0, sum(pages_ref[r] for r in range(ranks)) - count)
     def received(_):
-        pltpu.make_async_copy(page, page, recv_sem).wait()
+        pltpu.make_async_copy(latent, latent, recv_latent).wait()
+        pltpu.make_async_copy(rope, rope, recv_rope).wait()
 
 
 def start_push(pool, ids, every, pages, *, count: int, capacity: int, extra: int):
-    """Starts copying every rank's prefix pages into every rank's table of
-    every arena row (``[capacity + extra, lanes]``, :func:`everything`; the
-    last ``extra`` rows and those past the arena's unwritten) and returns
-    before they land: the work up to :func:`finish_push` runs under them.
-    Inside ``shard_map`` over ``k3_sp``; ``pool``/``ids`` this rank's
-    prefix pages, ``every`` as in :func:`plan`, ``pages`` ``[ranks]`` the
-    pages each rank sends (the same on every rank). Returns the state
-    :func:`finish_push` takes."""
-    # The copies outlive this call: the table and semaphores must reach finish_push as its outputs, uncopied (the
-    # table aliased through it), and nothing between the two may read the table. Check the compiled HLO after an
+    """Starts copying every rank's prefix pages into every rank's token
+    table of every arena row (``mla_sparse_prefill.token_rows_table``'s
+    ``(latent, rope)`` of ``capacity + extra`` rows, :func:`everything`; the
+    last ``extra`` rows and those past the arena's unwritten): each rank
+    byte-transposes its own pages once, and its copies to the other ranks
+    carry the transposed bytes. Returns before they land: the work up to
+    :func:`finish_push` runs under them. Inside ``shard_map`` over
+    ``k3_sp``; ``pool``/``ids`` this rank's prefix pages, ``every`` as in
+    :func:`plan`, ``pages`` ``[ranks]`` the pages each rank sends (the same
+    on every rank). Returns the state :func:`finish_push` takes."""
+    # The copies outlive this call: the tables and semaphores must reach finish_push as its outputs, uncopied (the
+    # tables aliased through it), and nothing between the two may read the tables. Check the compiled HLO after an
     # XLA or layout change.
     page_tokens = pool.shape[-3] * pool.shape[-2]
     ranks = every.shape[0]
+    rows = capacity + extra
+    if pool.shape[-1] != token_table.LANES or page_tokens % 32 or rows % 32:
+        raise ValueError("the push copies whole FP8 row tiles of 640-lane token rows")
     dest = arena_pages(every, count=count, page_tokens=page_tokens, slots=ids.shape[0] - 1)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     semaphore = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
     pages = pages.astype(jnp.int32)
-    table, *sems = pl.pallas_call(
+    latent, rope, *sems = pl.pallas_call(
         functools.partial(_push_kernel, flat=page_tokens, ranks=ranks),
-        out_shape=(jax.ShapeDtypeStruct((capacity + extra, pool.shape[-1]), pool.dtype),
-                   *(pltpu.SemaphoreType.DMA(()),) * 3),
+        out_shape=(jax.ShapeDtypeStruct((rows, 128), jnp.int32), jax.ShapeDtypeStruct((rows // 4, 128), jnp.int32),
+                   *(pltpu.SemaphoreType.DMA(()),) * 4),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
             in_specs=[hbm],
-            out_specs=(hbm, semaphore, semaphore, semaphore),
-            scratch_shapes=(pltpu.SemaphoreType.REGULAR,),
+            out_specs=(hbm, hbm, *(semaphore,) * 4),
+            scratch_shapes=(pltpu.SemaphoreType.REGULAR, *token_table.scratch_shapes(page_tokens, pool.dtype)),
         ),
         compiler_params=pltpu.CompilerParams(collective_id=PUSH_COLLECTIVE),
         name="kimi_prefill_prefix_push",
     )(pages, ids.astype(jnp.int32), dest, pool)
-    return pages, table, tuple(sems)
+    return pages, (latent, rope), tuple(sems)
 
 
 def finish_push(pool, started):
-    """:func:`start_push`'s table (``started``, from the same ``pool``) once
-    its copies have landed."""
+    """:func:`start_push`'s token table (``started``, from the same
+    ``pool``) once its copies have landed."""
     pages, table, sems = started
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     semaphore = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
     return pl.pallas_call(
         functools.partial(_wait_kernel, flat=pool.shape[-3] * pool.shape[-2], ranks=pages.shape[0]),
-        out_shape=jax.ShapeDtypeStruct(table.shape, table.dtype),
+        out_shape=tuple(jax.ShapeDtypeStruct(t.shape, t.dtype) for t in table),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[hbm, hbm, semaphore, semaphore, semaphore],
-            out_specs=hbm,
+            in_specs=[hbm, hbm, *(semaphore,) * 4],
+            out_specs=(hbm, hbm),
         ),
-        input_output_aliases={2: 0},
+        input_output_aliases={1: 0, 2: 1},
         name="kimi_prefill_prefix_push_wait",
-    )(pages, pool, table, *sems)
+    )(pages, *table, *sems)

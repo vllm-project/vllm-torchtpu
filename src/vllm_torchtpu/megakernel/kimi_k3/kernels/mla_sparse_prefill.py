@@ -40,12 +40,12 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_prefix_exchange
+from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_prefix_exchange, token_table
 
 CHUNK = 32  # key columns per selection word
-LANES = 640  # latent 512 | rope 64 | zero 64
-LATENT = 512
-USED = 576
+LANES = token_table.LANES
+LATENT = token_table.LATENT
+USED = token_table.USED
 PAGE_CHUNKS = 16  # chunks per 512-token FP8 page
 
 
@@ -424,110 +424,42 @@ def _mla_sparse_rows_tiles(query, keys, counts, *, rows: int):
     )(counts.astype(jnp.int32), *query, keys)
 
 
-ROPE_PLANE = (USED - LATENT) // 4  # rope lanes per byte plane
+ROPE_PLANE = token_table.ROPE_PLANE
 TOKEN_BLOCK = 512  # table rows per copy of the token table's writer
 TOKEN_STREAMS = 4  # the token gather's index chunks of 16 in flight
 
 
-def _delta_swap(x, y, shift: int, mask: int):
-    t = (jax.lax.shift_right_logical(x, shift) ^ y) & mask
-    return x ^ (t << shift), y ^ t
-
-
-def _byte_planes(words):
-    """The 4 x 4 byte transpose of four int32 arrays: byte ``k`` of output
-    ``b`` is byte ``b`` of input ``k``."""
-    d0, d1, d2, d3 = words
-    d0, d2 = _delta_swap(d0, d2, 16, 0xFFFF)
-    d1, d3 = _delta_swap(d1, d3, 16, 0xFFFF)
-    d0, d1 = _delta_swap(d0, d1, 8, 0x00FF00FF)
-    d2, d3 = _delta_swap(d2, d3, 8, 0x00FF00FF)
-    return d0, d1, d2, d3
-
-
-def _token_rows_kernel(used_ref, table_hbm, window_hbm, latent_hbm, rope_hbm, inp, latent, rope, sems, *,
-                       block: int, base: int, window_block: int):
-    """:func:`token_rows_table`: copies of ``block`` FP8 rows into VMEM, each
-    word row's four tokens byte-transposed into their latent rows and rope
-    units, written back while the next copy is in flight; the table's rows
-    ``[0, used)``, then the window's (its last copy moved back to end at the
-    window's end)."""
-
-    def relayout(slot, rows):
-        quarter = rows // 4
-
-        def words(lane):
-            return pltpu.bitcast(inp[slot, pl.ds(0, rows), pl.ds(lane, 128)], jnp.int32)
-
-        planes = _byte_planes([words(128 * b) for b in range(4)])
-        for k in range(4):
-            latent[slot, pl.ds(k, quarter, stride=4), :] = planes[k]
-        tail = words(LATENT)
-        ropes = _byte_planes([tail if b == 0 else pltpu.roll(tail, 128 - ROPE_PLANE * b, 1) for b in range(4)])
-        lane = jax.lax.broadcasted_iota(jnp.int32, tail.shape, 1) // ROPE_PLANE
-        units = ropes[0]
-        for k in range(1, 4):
-            units = jnp.where(lane == k, pltpu.roll(ropes[k], ROPE_PLANE * k, 1), units)
-        rope[slot, pl.ds(0, quarter)] = units
-
-    def run(source, count, start, dest, rows):
-        quarter = rows // 4
-
-        def read(q, slot):
-            return pltpu.make_async_copy(source.at[pl.ds(start(q), rows)], inp.at[slot, pl.ds(0, rows)],
-                                         sems.at[0, slot])
-
-        def write(q, slot):
-            at = dest(q)
-            return (pltpu.make_async_copy(latent.at[slot, pl.ds(0, rows)], latent_hbm.at[pl.ds(at, rows)],
-                                          sems.at[1, slot]),
-                    pltpu.make_async_copy(rope.at[slot, pl.ds(0, quarter)],
-                                          rope_hbm.at[pl.ds(pl.multiple_of(at // 4, 8), quarter)],
-                                          sems.at[2, slot]))
-
-        @pl.when(count > 0)
-        def _():
-            read(0, 0).start()
-
-        @pl.loop(0, count)
-        def _(q):
-            slot = q % 2
-            read(q, slot).wait()
-
-            @pl.when(q + 1 < count)
-            def _():
-                read(q + 1, 1 - slot).start()
-
-            @pl.when(q >= 2)
-            def _():
-                for copy in write(q - 2, slot):
-                    copy.wait()
-
-            relayout(slot, rows)
-            for copy in write(q, slot):
-                copy.start()
-
-        @pl.when(count >= 2)
-        def _():
-            for copy in write(count - 2, count % 2):
-                copy.wait()
-
-        @pl.when(count >= 1)
-        def _():
-            for copy in write(count - 1, (count - 1) % 2):
-                copy.wait()
-
-    def table_row(q):
-        return pl.multiple_of(q * block, block)
-
-    run(table_hbm, (used_ref[0] + block - 1) // block, table_row, table_row, block)
+def _window_token_rows(window_hbm, latent_hbm, rope_hbm, scratch, *, base: int, window_block: int):
+    """The window's rows of :func:`token_rows_table` from row ``base``, its
+    last copy moved back to end at the window's end."""
     window = window_hbm.shape[0]
 
     def window_row(q):
         return pl.multiple_of(jnp.minimum(q * window_block, window - window_block), 32)
 
-    run(window_hbm, -(-window // window_block), window_row, lambda q: pl.multiple_of(base + window_row(q), 32),
-        window_block)
+    token_table.copy_rows(lambda q: window_hbm.at[pl.ds(window_row(q), window_block)], -(-window // window_block),
+                          lambda q: pl.multiple_of(base + window_row(q), 32), window_block, latent_hbm, rope_hbm,
+                          scratch)
+
+
+def _token_rows_kernel(used_ref, table_hbm, window_hbm, latent_hbm, rope_hbm, *scratch, block: int, base: int,
+                       window_block: int):
+    """:func:`token_rows_table` of an FP8 table: its rows ``[0, used)`` in
+    copies of ``block`` rows, then the window's."""
+
+    def table_row(q):
+        return pl.multiple_of(q * block, block)
+
+    token_table.copy_rows(lambda q: table_hbm.at[pl.ds(table_row(q), block)], (used_ref[0] + block - 1) // block,
+                          table_row, block, latent_hbm, rope_hbm, scratch)
+    _window_token_rows(window_hbm, latent_hbm, rope_hbm, scratch, base=base, window_block=window_block)
+
+
+def _window_rows_kernel(window_hbm, latent_in, rope_in, latent_hbm, rope_hbm, *scratch, base: int,
+                        window_block: int):
+    """:func:`token_rows_table` of a token table: the window's rows, in place."""
+    del latent_in, rope_in  # aliased to the outputs
+    _window_token_rows(window_hbm, latent_hbm, rope_hbm, scratch, base=base, window_block=window_block)
 
 
 def token_rows_table(table, window, used):
@@ -538,21 +470,38 @@ def token_rows_table(table, window, used):
     in byte planes (byte ``b`` of word ``j`` is lane ``128 b + j``), and int32
     ``[S / 4, 128]`` with lanes ``[16 k, 16 k + 16)`` of row ``u`` token ``4 u +
     k``'s rope in byte planes (byte ``b`` of word ``j`` is lane ``512 + 16 b +
-    j``). Every byte is copied as it is."""
+    j``). ``table`` may also be such a pair with its rows ``[0, used)``
+    written (``dsa_prefix_exchange.start_push``'s); then only the window's
+    rows are written, in place. Every byte is copied as it is."""
     block = TOKEN_BLOCK
-    rows = table.shape[0]
+    pushed = isinstance(table, tuple)
+    rows = table[0].shape[0] if pushed else table.shape[0]
     window_block = min(block, window.shape[0])
     if window.shape[0] % 32 or (rows - window.shape[0]) % 32 or rows < window.shape[0] + block:
         raise ValueError("the token table's copies are whole FP8 row tiles inside the table")
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    out_shape = (jax.ShapeDtypeStruct((rows, 128), jnp.int32), jax.ShapeDtypeStruct((rows // 4, 128), jnp.int32))
+    scratch = token_table.scratch_shapes(block, window.dtype)
+    if pushed:
+        if table[0].shape != out_shape[0].shape or table[1].shape != out_shape[1].shape:
+            raise ValueError("a pushed token table is int32 [S, 128] latent rows and [S / 4, 128] rope units")
+        return pl.pallas_call(
+            functools.partial(_window_rows_kernel, base=rows - window.shape[0], window_block=window_block),
+            out_shape=out_shape,
+            in_specs=[hbm] * 3,
+            out_specs=(hbm, hbm),
+            scratch_shapes=scratch,
+            input_output_aliases={1: 0, 2: 1},
+            name="kimi_prefill_window_token_rows",
+        )(window, *table)
     return pl.pallas_call(
         functools.partial(_token_rows_kernel, block=block, base=rows - window.shape[0], window_block=window_block),
-        out_shape=(jax.ShapeDtypeStruct((rows, 128), jnp.int32), jax.ShapeDtypeStruct((rows // 4, 128), jnp.int32)),
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.HBM)],
-            out_specs=(pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.HBM)),
-            scratch_shapes=(pltpu.VMEM((2, block, LANES), table.dtype), pltpu.VMEM((2, block, 128), jnp.int32),
-                            pltpu.VMEM((2, block // 4, 128), jnp.int32), pltpu.SemaphoreType.DMA((3, 2))),
+            in_specs=[hbm, hbm],
+            out_specs=(hbm, hbm),
+            scratch_shapes=scratch,
         ),
         name="kimi_prefill_token_rows",
     )(jnp.reshape(used, (1,)).astype(jnp.int32), table, window)
@@ -582,14 +531,14 @@ def _token_keys_kernel(latent_hbm, rope_hbm, index_hbm, valid_hbm, out_hbm, *, s
             def _(c):
                 for s in range(streams):
                     for g in range(4):
-                        planes = _byte_planes([latents[s][pl.ds(4 * g + k, 1), pl.ds(c, SC_LANES)]
-                                               for k in range(4)])
+                        planes = token_table.byte_planes([latents[s][pl.ds(4 * g + k, 1), pl.ds(c, SC_LANES)]
+                                                          for k in range(4)])
                         for b in range(4):
                             out_ref[0, b, pl.ds(4 * s + g, 1), pl.ds(c, SC_LANES)] = planes[b]
 
             for s in range(streams):
                 for g in range(4):
-                    planes = _byte_planes([ropes[s][pl.ds(4 * g + k, 1), :] for k in range(4)])
+                    planes = token_table.byte_planes([ropes[s][pl.ds(4 * g + k, 1), :] for k in range(4)])
                     for b in range(4):
                         out_ref[0, 4, pl.ds(4 * s + g, 1), pl.ds(ROPE_PLANE * b, ROPE_PLANE)] = planes[b]
             out_ref[0, 4, :, pl.ds(4 * ROPE_PLANE, 128 - 4 * ROPE_PLANE)] = jnp.zeros(
@@ -666,7 +615,9 @@ def attend_rows(query, window_latent, key_value_up, pages, order, select, *, cap
     ``table_extra`` rows after them) and ``prefix`` its ``(need, rows)``.
     ``used_rows`` (with ``prefix``): the exchanged table's rows in use; the
     keys then come from its token table (:func:`token_rows_table`,
-    :func:`token_keys`) in place of ``gather``: the same bytes.
+    :func:`token_keys`) in place of ``gather``: the same bytes. ``pages``
+    may then also be that token table with its used rows written
+    (``dsa_prefix_exchange.start_push``'s).
     ``query_tiles``: the queries absorbed in their producers' layouts
     (:func:`absorb_parts_tiles`). ``scan``: :func:`sparse_core_table_rows`'."""
     count, heads, _ = query.shape
@@ -677,10 +628,10 @@ def attend_rows(query, window_latent, key_value_up, pages, order, select, *, cap
     if used_rows is None:
         table, base = gather_table(pages, window_latent)
     else:
-        if prefix is None or pages.ndim != 2:
+        if prefix is None or (not isinstance(pages, tuple) and pages.ndim != 2):
             raise ValueError("used_rows needs prefix and a flat exchanged table")
         window = window_rows(window_latent)
-        base = pages.shape[0] - window.shape[0]
+        base = (pages[0] if isinstance(pages, tuple) else pages).shape[0] - window.shape[0]
         table, gather = token_rows_table(pages, window, used_rows), token_keys
     zero = base + window_latent.shape[0]
     if compact == "sparse_core":

@@ -276,3 +276,37 @@ def test_stage_steps_zero_their_keyless_rows():
         p = np.exp2(logits - logits.max(axis=1, keepdims=True))
         want = (p @ kr[:, :512]) / p.sum(axis=1, keepdims=True)
         np.testing.assert_allclose(out[r], want, atol=5e-3 * np.abs(want).max())
+
+
+def _token_table(rows):
+    """``token_rows_table``'s layout of FP8 rows ``[R, 640]`` (as uint8): latent
+    rows ``[R, 128]`` and rope units ``[R / 4, 64]`` as int32 byte planes."""
+    count = rows.shape[0]
+    latent = rows[:, :512].reshape(count, 4, 128).transpose(0, 2, 1)
+    rope = rows[:, 512:576].reshape(count // 4, 4, 4, 16).transpose(0, 1, 3, 2)
+    return (
+        np.ascontiguousarray(latent).view(np.int32).reshape(count, 128),
+        np.ascontiguousarray(rope).view(np.int32).reshape(count // 4, 64),
+    )
+
+
+def test_token_table_of_a_pushed_table_writes_only_its_window():
+    rows, window, used = 2048, 96, 700
+    rng = np.random.default_rng(0)
+    table = rng.integers(0, 120, (rows, 640), dtype=np.uint8)
+    fp8 = jax.lax.bitcast_convert_type(jnp.asarray(table), jnp.float8_e4m3fn)
+    with pltpu.force_tpu_interpret_mode():
+        latent, rope = sp.token_rows_table(fp8, fp8[rows - window :], used)
+        # A pushed table: its used rows written, the window's rows not yet.
+        pushed = (
+            latent.at[rows - window :].set(0),
+            rope.at[(rows - window) // 4 :].set(0),
+        )
+        again = sp.token_rows_table(pushed, fp8[rows - window :], used)
+    written = -(-used // 512) * 512
+    for part in (slice(0, written), slice(rows - window, rows)):
+        want_latent, want_rope = _token_table(table[part])
+        quarter = slice(part.start // 4, part.stop // 4)
+        for got_latent, got_rope in ((latent, rope), again):
+            np.testing.assert_array_equal(np.asarray(got_latent)[part], want_latent)
+            np.testing.assert_array_equal(np.asarray(got_rope)[quarter, :64], want_rope)
