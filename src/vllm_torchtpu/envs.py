@@ -204,6 +204,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_UNION_SPLIT: int = 0
     VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS: str = ""
     VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC: bool = False
+    VLLM_TPU_MK_GDN_STATE_PREFETCH: bool = False
     VLLM_TPU_MK_WHOLE_L47: bool = False
     VLLM_TPU_MK_WHOLE_L45: bool = False
     VLLM_TPU_MK_WHOLE_EXPORT_SELECTION: bool = False
@@ -1465,6 +1466,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scalar SMEM dedup loop (`MoETunables.dedup_vec`). Exact: same experts, same
     # first-appearance order.
     "VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC": env_bool("VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC"),
+    # Whole-step megakernel: each GDN layer's pool state copies start before its HC mix
+    # (`Qwen38PoolGDN.state_prefetch`, T10 port; default off). Exact: scheduling only.
+    "VLLM_TPU_MK_GDN_STATE_PREFETCH": env_bool("VLLM_TPU_MK_GDN_STATE_PREFETCH"),
     # Whole-step megakernel: also run the last QSA layer (model layer 47) in the whole-step
     # call, as a one-layer kernel after layers 3..46, its step tokens written with theirs;
     # the stock L47 attention core and last segment kernel are skipped.

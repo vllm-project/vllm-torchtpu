@@ -212,6 +212,11 @@ def _fmt(v: Any) -> str:
 def _find_qsa_block(spec: Any) -> Any:
     """The QSA indexed block of a whole-step spec: blocks sit inside sublayer wrappers
     (`.inner`) and switch slots (`.branches`)."""
+    return _find_block(spec, "key_slots")
+
+
+def _find_block(spec: Any, attr: str) -> Any:
+    """The first block of `spec` (through `.inner` / `.branches`) that has `attr`."""
     todo = list(spec.all_blocks()) + list(spec.layer_type.slots)
     seen: set[int] = set()
     while todo:
@@ -219,7 +224,7 @@ def _find_qsa_block(spec: Any) -> Any:
         if id(b) in seen:
             continue
         seen.add(id(b))
-        if hasattr(b, "key_slots"):
+        if hasattr(b, attr):
             return b
         inner = getattr(b, "inner", None)
         if inner is not None:
@@ -240,6 +245,9 @@ def mk_options_line(B: int, spec: Any, tiles: Any, label: str = "MK") -> str:
     if blk is not None:
         parts += [f"{k}={_fmt(getattr(blk, a))}" for k, a in _MK_BLOCK_FIELDS if hasattr(blk, a)]
     parts += [f"{k}={_fmt(getattr(tiles, k))}" for k in _MK_TILE_FIELDS if hasattr(tiles, k)]
+    gdn = _find_block(spec, "state_prefetch")
+    if gdn is not None and gdn.state_prefetch:
+        parts.append("gdn_state_prefetch=1")
     return f"qwen38 {label} options b{B}: " + " ".join(parts)
 
 
@@ -608,6 +616,7 @@ def build_wholestep_call(
                 **({"export_ids": True} if export_ids else {}),
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+            gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
         )
 
     export_main = export and not tail
