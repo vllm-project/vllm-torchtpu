@@ -49,12 +49,15 @@ def _tpu7x(monkeypatch):
 
 
 def _inputs(topk, t_local=256, hidden=256, lane_blocks=2, recv_rows=640):
+    """Build arguments and the combine's operands, (arrivals, pos, coef,
+    routes), with every third token unrouted."""
     rng = np.random.default_rng(topk)
     arrivals = jnp.asarray(
         rng.standard_normal((recv_rows, lane_blocks, 128)), dtype=jnp.float32
     )
     pos = jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), dtype=jnp.int32)
     coef = jnp.asarray(rng.standard_normal((t_local, topk)), dtype=jnp.float32)
+    routes = jnp.asarray(np.arange(t_local) % 3 != 2)
     args = dict(
         t_local=t_local,
         topk=topk,
@@ -63,7 +66,7 @@ def _inputs(topk, t_local=256, hidden=256, lane_blocks=2, recv_rows=640):
         wire_dtype=jnp.float32,
         out_dtype=jnp.bfloat16,
     )
-    return args, arrivals, coef, pos
+    return args, (arrivals, pos, coef, routes)
 
 
 def _landed(names):
@@ -74,22 +77,24 @@ def _windowed(names):
     return [n for n in names if n.startswith("moe_v2_combine_windowed_")]
 
 
-# 256 tokens is one pass of the step loop; 512 runs past COMBINE_PARITIES
-# steps, so the out-buffer wait and the reuse of an output parity run too.
-@pytest.mark.parametrize("t_local", [256, 512])
+# 200 tokens run the unrolled schedule with a short last step, 256 with four
+# full ones; 512 runs past COMBINE_PARITIES steps of the rotation, so the
+# out-buffer wait and the reuse of an output parity run too.
+@pytest.mark.parametrize("t_local", [200, 256, 512])
 @pytest.mark.parametrize("topk", [2, 4])
 def test_landed_matches_the_row_dma_path(monkeypatch, topk, t_local):
     _tpu7x(monkeypatch)
-    args, arrivals, coef, pos = _inputs(topk, t_local=t_local)
+    args, operands = _inputs(topk, t_local=t_local)
+    arrivals, pos, coef, routes = operands
     recv_rows, hidden = arrivals.shape[0], args["hidden"]
     names = record_pallas_names(monkeypatch)
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
-        default = kernel._build_combine_kernel(**args)(arrivals, coef, pos)
-        jax.block_until_ready(default)
+        default = kernel._build_combine_kernel(**args)
+        default = jax.block_until_ready(default(*operands))
         # The default build never builds or runs the landed kernel.
         assert not _landed(names)
-        landed = kernel._build_combine_kernel(**args, landed=True)(arrivals, coef, pos)
-        jax.block_until_ready(landed)
+        landed = kernel._build_combine_kernel(**args, landed=True)
+        landed = jax.block_until_ready(landed(*operands))
     # A missing or misplaced DMA wait shows up as a race in interpret mode.
     assert ipc.races is not None and not ipc.races.races_found
     # The landed build fits here, so it really ran its own kernel.
@@ -99,6 +104,7 @@ def test_landed_matches_the_row_dma_path(monkeypatch, topk, t_local):
     )
     rows = np.asarray(arrivals).reshape(recv_rows, hidden)[np.asarray(pos)]
     expected = (rows * np.asarray(coef)[..., None]).sum(axis=1)
+    expected = np.where(np.asarray(routes)[:, None], expected, 0.0)
     np.testing.assert_allclose(
         np.asarray(default, dtype=np.float32), expected, rtol=1e-2, atol=1e-2
     )
@@ -108,11 +114,11 @@ def test_landed_falls_back_to_the_row_dma_path_when_it_does_not_fit(monkeypatch)
     _tpu7x(monkeypatch)
     # Shrink the budget so the arrival buffer cannot land in VMEM.
     monkeypatch.setattr(kernel, "COMBINE_LAND_VMEM_FRACTION", 1e-6)
-    args, arrivals, coef, pos = _inputs(topk=2)
+    args, operands = _inputs(topk=2)
     names = record_pallas_names(monkeypatch)
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
-        landed = kernel._build_combine_kernel(**args, landed=True)(arrivals, coef, pos)
-        default = kernel._build_combine_kernel(**args)(arrivals, coef, pos)
+        landed = kernel._build_combine_kernel(**args, landed=True)(*operands)
+        default = kernel._build_combine_kernel(**args)(*operands)
         jax.block_until_ready((landed, default))
     assert not _landed(names)
     assert any(n.startswith("moe_v2_combine_t") for n in names)
@@ -127,14 +133,14 @@ def test_landed_falls_back_to_the_row_dma_path_when_it_does_not_fit(monkeypatch)
 def test_windowed_tables_match_the_prefetch_path(monkeypatch, landed):
     t_local, topk = 512, 2
     _tpu7x(monkeypatch)
-    args, arrivals, coef, pos = _inputs(topk, t_local=t_local)
+    args, operands = _inputs(topk, t_local=t_local)
     # Rows this short only stream with the cutoff lowered to them, which keeps
     # interpret mode fast; on chip the same check runs at 4 KiB rows.
     monkeypatch.setattr(kernel, "COMBINE_WINDOW_MIN_ROW_BYTES", args["hidden"] * 4)
     names = record_pallas_names(monkeypatch)
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
         prefetch = kernel._build_combine_kernel(**args, landed=landed)
-        prefetch = jax.block_until_ready(prefetch(arrivals, coef, pos))
+        prefetch = jax.block_until_ready(prefetch(*operands))
         assert not _windowed(names)
         landed_builds = len(_landed(names))
         assert bool(landed_builds) is landed
@@ -151,7 +157,7 @@ def test_windowed_tables_match_the_prefetch_path(monkeypatch, landed):
             kernel.logger, "info_once", lambda msg, *a: logged.append(msg % a)
         )
         windowed = kernel._build_combine_kernel(**args, landed=landed)
-        windowed = jax.block_until_ready(windowed(arrivals, coef, pos))
+        windowed = jax.block_until_ready(windowed(*operands))
     # A window read before its DMA wait shows up as a race in interpret mode.
     assert ipc.races is not None and not ipc.races.races_found
     assert _windowed(names)
@@ -174,7 +180,8 @@ def test_windowed_tables_match_the_prefetch_path(monkeypatch, landed):
         (16384, 2, 128),
         (16384, 9, 0),  # 576 is not a multiple of 128
         (16384, 1, 0),  # 64
-        (8, 10, 0),  # no combine step at all
+        (13, 10, 0),  # no combine step at all
+        (256, 10, 0),  # an unrolled schedule, which never streams
     ],
 )
 def test_combine_window_covers_one_step_in_whole_hbm_tiles(t_local, topk, entries):
@@ -182,9 +189,10 @@ def test_combine_window_covers_one_step_in_whole_hbm_tiles(t_local, topk, entrie
 
 
 def test_combine_windows_fit_counts_one_window_per_parity():
-    """16384 x 10 streams 4 parities of 640 int32 pos and 640 f32 coef."""
-    need = kernel.COMBINE_PARITIES * 640 * 8
-    assert need == 20480
+    """16384 x 10 streams 4 parities of 640 int32 pos and 640 f32 coef beside
+    its 16384 int32 route flags."""
+    need = kernel.COMBINE_PARITIES * 640 * 8 + 16384 * 4
+    assert need == 86016
     smem = host.SMEM_HEADROOM_BYTES + need
     fits = types.SimpleNamespace(smem_capacity_bytes=smem)
     short = types.SimpleNamespace(smem_capacity_bytes=smem - 1)
@@ -197,10 +205,10 @@ def test_combine_windows_fit_counts_one_window_per_parity():
 @pytest.mark.parametrize(
     "t_local,row_bytes,uses",
     [
-        # 640 KiB of tables fit SMEM: the prefetch kernel at any width.
+        # 672 KiB of tables fit SMEM: the prefetch kernel at any width.
         (8192, 2048, True),
         (8192, 4096, True),
-        # 1,280 KiB do not, but their windows do: streamed from 4 KiB rows
+        # 1,344 KiB do not, but their windows do: streamed from 4 KiB rows
         # (FP8 at hidden 4096, bf16 at 2048) only.
         (16384, 2048, False),
         (16384, 4095, False),
@@ -231,10 +239,11 @@ def test_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
     # the 2048 bytes hidden would give at the f32 item size of `coef` or of
     # the output.
     row_bytes = hidden * 2
-    # 40960 bytes of tables against a 20480-byte budget, which the four
-    # windows of a step's 640 entries just fit.
-    assert kernel.combine_prefetch_bytes(t_local, topk) == 40960
-    smem = types.SimpleNamespace(smem_capacity_bytes=host.SMEM_HEADROOM_BYTES + 20480)
+    # 43008 bytes of tables against a 22528-byte budget, which the four
+    # windows of a step's 640 entries (20480 bytes) and the 2048 bytes of
+    # route flags just fit.
+    assert kernel.combine_prefetch_bytes(t_local, topk) == 43008
+    smem = types.SimpleNamespace(smem_capacity_bytes=host.SMEM_HEADROOM_BYTES + 22528)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: smem)
     assert not kernel.combine_tables_fit(t_local, topk)
     assert kernel.combine_windows_fit(t_local, topk)
@@ -249,6 +258,7 @@ def test_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
         jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), jnp.int32),
         jnp.asarray(rng.integers(0, 2 * tile_m, (t_local, topk)), jnp.int32),
         jnp.asarray(rng.uniform(0.05, 0.25, (t_local, topk)), jnp.float32),
+        jnp.ones((t_local, 1), jnp.bool_),
         jnp.float32,
     )
     logged = []
@@ -260,7 +270,7 @@ def test_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
 
     def _fake_builder(**kwargs):
         built.append(kwargs["hidden"])
-        return lambda arrivals, coef, rows: sentinel
+        return lambda arrivals, rows, coef, routes: sentinel
 
     monkeypatch.setattr(layer, "build_combine_kernel", _fake_builder)
     assert layer._combine_arrivals(*args).shape == (t_local, hidden)
@@ -285,32 +295,38 @@ def test_builder_streams_tables_only_where_the_gate_does(monkeypatch):
     combine_uses_kernel applies (combine_streams_tables), so a caller that
     skips the gate gets a ValueError naming the failing check where the layer
     would keep XLA."""
-    # 512 x 10 tables are 40960 bytes against a 20480-byte budget, which the
-    # four windows of a step's 640 entries just fit.
+    # 512 x 10 tables are 43008 bytes against a 22528-byte budget, which the
+    # four windows of a step's 640 entries and the route flags just fit.
     t_local, topk = 512, 10
     info = dataclasses.replace(
         pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
-        smem_capacity_bytes=host.SMEM_HEADROOM_BYTES + 20480,
+        smem_capacity_bytes=host.SMEM_HEADROOM_BYTES + 22528,
     )
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
     assert not kernel.combine_tables_fit(t_local, topk)
     assert kernel.combine_windows_fit(t_local, topk)
     # Rows of hidden 1024 are 2048 bytes in bf16 and 4096 in f32.
-    args, arrivals, coef, pos = _inputs(topk, t_local, hidden=1024, lane_blocks=8)
+    args, operands = _inputs(topk, t_local, hidden=1024, lane_blocks=8)
     with pytest.raises(ValueError, match=r"from 4096-byte rows, got 2048-byte rows"):
         kernel._build_combine_kernel(**dict(args, wire_dtype=jnp.bfloat16))
     assert not kernel.combine_uses_kernel(t_local, topk, 2048)
     names = record_pallas_names(monkeypatch)
     combine = kernel._build_combine_kernel(**args)
-    jax.eval_shape(combine, arrivals, coef, pos)
+    jax.eval_shape(combine, *operands)
     assert _windowed(names), names
     assert kernel.combine_uses_kernel(t_local, topk, 4096)
-    # Windows that do not fit either: 256 x 10 tables are 20480 bytes, and so
-    # are the four windows of a step's 640 entries, against 16384 bytes.
+    # Windows that do not fit either: the four windows of a step's 640
+    # entries and the route flags are 22528 bytes, against 16384 bytes.
     short = dataclasses.replace(info, smem_capacity_bytes=48 * 1024)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: short)
     with pytest.raises(
         ValueError,
-        match=r"20480 bytes.*16384-byte SMEM budget.*640 entries need 20480",
+        match=r"43008 bytes.*16384-byte SMEM budget.*640 entries and the route "
+        r"flags need 22528",
+    ):
+        kernel._build_combine_kernel(**args)
+    # Nor does an unrolled schedule stream: 256 x 10 tables are 21504 bytes.
+    with pytest.raises(
+        ValueError, match=r"21504 bytes.*an unrolled schedule does not stream"
     ):
         kernel._build_combine_kernel(**dict(args, t_local=256))

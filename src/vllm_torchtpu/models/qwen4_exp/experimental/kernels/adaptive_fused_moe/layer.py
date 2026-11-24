@@ -134,7 +134,9 @@ def _combine_arrivals(
             out_dtype=out_dtype,
             landed=_OPTIONS["MOE_ADAPTIVE_COMBINE_LANDED"],
         )
-        return combine(arrivals, coef, rows)
+        # Every route flag is set: the caller masks unrouted rows itself
+        # (MOE_ADAPTIVE_SKIP_UNROUTED).
+        return combine(arrivals, rows, coef, jnp.ones((t_local, 1), jnp.bool_))
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []

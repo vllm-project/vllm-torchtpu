@@ -672,13 +672,86 @@ def test_slab_run_copy_fits_its_vmem_budget(t_local, vmem, fits):
     assert host.slab_run_copy_fits(t_local, topk, ep, stride, info) is fits
 
 
+@pytest.mark.parametrize(
+    ("t_local", "tb"),
+    [(320, 16), (384, 32), (512, 64), (2048, 64), (264, 0), (288, 0)],
+)
+def test_combine_rotated_schedule_past_one_rotation(t_local, tb):
+    """Past one unrolled rotation a t_local needs whole rotations of equal
+    steps; without them the layer takes the XLA epilogue."""
+    assert kernel.combine_step_tokens(t_local) == tb
+
+
+def test_combine_unrolls_every_aligned_token_count_up_to_one_rotation():
+    """Up to one rotation every t_local that is a multiple of the row
+    alignment has a schedule of at most one step per buffer; any other takes
+    the XLA epilogue, since its short step's copies would not compile."""
+    for t_local in range(1, kernel.COMBINE_UNROLLED_TOKENS + 1):
+        tb = kernel.combine_step_tokens(t_local)
+        if t_local % kernel.COMBINE_ROW_ALIGN:
+            assert tb == 0, t_local
+            continue
+        assert tb and not tb % kernel.COMBINE_GROUP, t_local
+        assert -(-t_local // tb) <= kernel.COMBINE_PARITIES, t_local
+
+
+def test_combine_rotated_schedules_run_whole_rotations():
+    """Past one rotation every schedule is whole rotations of equal steps,
+    each a whole number of groups and more steps than the row lead."""
+    for t_local in range(kernel.COMBINE_UNROLLED_TOKENS + 1, 4097):
+        tb = kernel.combine_step_tokens(t_local)
+        if not tb:
+            continue
+        steps, rem = divmod(t_local, tb)
+        assert not rem and not tb % kernel.COMBINE_GROUP, t_local
+        assert not steps % kernel.COMBINE_PARITIES, t_local
+        assert steps > kernel.COMBINE_LEAD, t_local
+
+
+def test_combine_kernel_rejects_mismatched_operands(monkeypatch):
+    """The combine refuses a t_local with no schedule and operands that do
+    not match its build, before anything reaches the TPU."""
+    monkeypatch.setattr(host, "vmem_limit", lambda info=None: 64 << 20)
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    shape = dict(
+        t_local=64,
+        topk=4,
+        hidden=256,
+        lane_blocks=2,
+        wire_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+    )
+    for t_local in (1, 264):
+        with pytest.raises(ValueError, match=f"no schedule for {t_local} tokens"):
+            kernel._build_combine_kernel(**{**shape, "t_local": t_local})
+
+    plain = kernel._build_combine_kernel(**shape)
+    arrivals = jnp.zeros((264, 2, 128), jnp.bfloat16)
+    pos = jnp.zeros((64, 4), jnp.int32)
+    coef = jnp.zeros((64, 4), jnp.float32)
+    routes = jnp.ones((64, 1), bool)
+
+    with pytest.raises(ValueError, match="pos table"):
+        plain(arrivals, pos.T, coef, routes)
+    with pytest.raises(ValueError, match="coef table"):
+        plain(arrivals, pos, coef[:, :2], routes)
+    with pytest.raises(ValueError, match="one route flag per token"):
+        plain(arrivals, pos, coef, routes[:32])
+
+
 def test_combine_arrivals_isolates_nan_on_unrouted_padded_tokens():
     """NaN arrival rows stay isolated to padded rows and zero out via row_routes."""
     from vllm_torchtpu.kernels.fused_moe.v2.layer import _combine_arrivals
 
-    # Use t_local=8 so combine_step_tokens(t_local) is 0 and the XLA epilogue runs
-    # on CPU without invoking the Pallas TPU combine kernel.
-    t_local, topk, lane_blocks, lanes, tile_m = 8, 4, 2, 128, 128
+    # 264 has no rotated combine schedule, so the XLA epilogue runs on CPU
+    # without invoking the Pallas TPU combine kernel.
+    t_local, topk, lane_blocks, lanes, tile_m = 264, 4, 2, 128, 128
+    assert kernel.combine_step_tokens(t_local) == 0
+    active = t_local - 4
     recv_rows = 32
     arrivals = np.ones((recv_rows, lane_blocks, lanes), dtype=np.float32)
     arrival_scales = np.ones((4, tile_m), dtype=np.float32)
@@ -694,25 +767,28 @@ def test_combine_arrivals_isolates_nan_on_unrouted_padded_tokens():
     mirror_pos = np.full((t_local, topk), 16, dtype=np.int32)
     topk_weights = np.full((t_local, topk), 0.25, dtype=np.float32)
 
-    # Mark rows 4..7 as padded: pos and mirror_pos span [0, 16), topk_weights=0.0.
-    pos[4:] = sentinel_ranks
-    mirror_pos[4:] = sentinel_ranks
-    topk_weights[4:] = 0.0
-    row_routes = jnp.asarray([[True]] * 4 + [[False]] * 4)
+    # Mark the last 4 rows as padded: pos and mirror_pos span [0, 16),
+    # topk_weights=0.0.
+    pos[active:] = sentinel_ranks
+    mirror_pos[active:] = sentinel_ranks
+    topk_weights[active:] = 0.0
+    row_routes = jnp.asarray([[True]] * active + [[False]] * 4)
 
-    combined = _combine_arrivals(
-        jnp.asarray(arrivals),
-        jnp.asarray(arrival_scales),
-        jnp.asarray(pos),
-        jnp.asarray(mirror_pos),
-        jnp.asarray(topk_weights),
-        jnp.bfloat16,
+    out = np.asarray(
+        _combine_arrivals(
+            jnp.asarray(arrivals),
+            jnp.asarray(arrival_scales),
+            jnp.asarray(pos),
+            jnp.asarray(mirror_pos),
+            jnp.asarray(topk_weights),
+            row_routes,
+            jnp.bfloat16,
+        ).astype(jnp.float32)
     )
-    out = np.asarray(jnp.where(row_routes, combined, jnp.zeros_like(combined)))
     assert np.isfinite(out).all()
-    np.testing.assert_allclose(out[:4].astype(np.float32), 1.0)
+    np.testing.assert_allclose(out[:active], 1.0)
     np.testing.assert_array_equal(
-        out[4:].astype(np.float32), np.zeros((4, lane_blocks * lanes), np.float32)
+        out[active:], np.zeros((4, lane_blocks * lanes), np.float32)
     )
 
 
@@ -749,20 +825,21 @@ def test_mirror_rows_per_tile_refuses_a_partial_lane_row():
 @pytest.mark.parametrize(
     "smem,t_local,topk,fits,uses",
     [
-        (None, 8192, 10, True, True),  # 640 KiB <= 992 KiB on v7x (1 MiB SMEM)
-        (None, 12288, 10, True, True),  # 960 KiB <= 992 KiB
-        # 1,015,760 B <= 1,015,808 B upper boundary, but no aligned step.
-        (None, 12697, 10, True, False),
-        (None, 12698, 10, False, False),  # 1,015,840 B > 1,015,808 B
+        # pos and coef plus the int32 route flags: 84 B per token at topk 10.
+        (None, 8192, 10, True, True),  # 672 KiB <= 992 KiB on v7x (1 MiB SMEM)
+        # 1,015,728 B <= 1,015,808 B upper boundary, but no aligned step.
+        (None, 12092, 10, True, False),
+        (None, 12093, 10, False, False),  # 1,015,812 B > 1,015,808 B
         # Over the budget, the tables stream through 4 x 64 x topk windows.
-        (None, 16384, 8, False, True),  # 1,024 KiB > 992 KiB
-        (None, 16384, 10, False, True),  # 1,280 KiB > 1 MiB (1P1D prefill)
-        (None, 32768, 10, False, True),  # 2,560 KiB
+        (None, 12288, 10, False, True),  # 1,008 KiB > 992 KiB
+        (None, 16384, 8, False, True),  # 1,088 KiB > 992 KiB
+        (None, 16384, 10, False, True),  # 1,344 KiB > 1 MiB (1P1D prefill)
+        (None, 32768, 10, False, True),  # 2,688 KiB
         # 64 x 9 = 576 entries is not whole 128-entry HBM tiles: XLA.
         (None, 16384, 9, False, False),
-        (512 * 1024, 4096, 10, True, True),  # 320 KiB <= 480 KiB on 512 KiB
-        (512 * 1024, 8192, 10, False, True),  # 640 KiB > 480 KiB on 512 KiB
-        (2 * 1024 * 1024, 16384, 10, True, True),  # 1,280 KiB <= 2,016 KiB
+        (512 * 1024, 4096, 10, True, True),  # 336 KiB <= 480 KiB on 512 KiB
+        (512 * 1024, 8192, 10, False, True),  # 672 KiB > 480 KiB on 512 KiB
+        (2 * 1024 * 1024, 16384, 10, True, True),  # 1,344 KiB <= 2,016 KiB
     ],
 )
 def test_combine_tables_budget_follows_the_chips_smem(smem, t_local, topk, fits, uses):
@@ -777,14 +854,15 @@ def test_combine_tables_budget_follows_the_chips_smem(smem, t_local, topk, fits,
     assert kernel.combine_uses_kernel(t_local, topk, 4096, info) is uses
 
 
-def test_combine_uses_kernel_skips_device_lookup_below_min_tokens(monkeypatch):
-    """Below COMBINE_MIN_TOKENS, combine_uses_kernel short-circuits before TPU info."""
+def test_combine_uses_kernel_skips_device_lookup_without_a_schedule(monkeypatch):
+    """Without a token schedule, combine_uses_kernel short-circuits before TPU info."""
     monkeypatch.setattr(
         pltpu,
         "get_tpu_info",
         lambda: (_ for _ in ()).throw(AssertionError("should not query TPU info")),
     )
-    assert kernel.combine_uses_kernel(8, 10, 4096) is False
+    for t_local in (13, 330):
+        assert kernel.combine_uses_kernel(t_local, 10, 4096) is False
 
 
 def test_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
@@ -792,11 +870,11 @@ def test_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
     windows fit SMEM, else kernel."""
     from vllm_torchtpu.kernels.fused_moe.v2 import layer
 
-    t_local = kernel.COMBINE_MIN_TOKENS
+    t_local = 256
     topk, lane_blocks, lanes, tile_m = 10, 2, 128, 128
     hidden = lane_blocks * lanes
     assert kernel.combine_step_tokens(t_local) == 64
-    assert kernel.combine_prefetch_bytes(t_local, topk) == 20480
+    assert kernel.combine_prefetch_bytes(t_local, topk) == 21504
 
     rng = np.random.default_rng(42)
     recv_rows = 64
@@ -822,12 +900,13 @@ def test_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
         jnp.asarray(pos_np),
         jnp.asarray(mirror_pos_np),
         jnp.asarray(weights_np),
+        jnp.ones((t_local, 1), jnp.bool_),
         jnp.bfloat16,
     )
 
-    # Small SMEM (48 KiB -> 16 KiB budget < 20 KiB tables, and < 20 KiB of
-    # windows at four steps): must skip kernel and match the weighted sum via
-    # the XLA gather epilogue.
+    # Small SMEM (48 KiB -> 16 KiB budget < 21 KiB tables, which an unrolled
+    # schedule does not stream): must skip kernel and match the weighted sum
+    # via the XLA gather epilogue.
     monkeypatch.setattr(
         pltpu,
         "get_tpu_info",
@@ -847,7 +926,7 @@ def test_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
         np.asarray(got, dtype=np.float32), expected, rtol=1e-2, atol=1e-2
     )
 
-    # Real TPU v7x SMEM (1 MiB -> 992 KiB budget >= 20 KiB tables): must select
+    # Real TPU v7x SMEM (1 MiB -> 992 KiB budget >= 21 KiB tables): must select
     # build_combine_kernel with the exact shape and dtype arguments.
     monkeypatch.setattr(
         pltpu,
@@ -859,7 +938,7 @@ def test_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
 
     def _fake_builder(**kwargs):
         recorded["kwargs"] = kwargs
-        return lambda arrivals, coef, rows: sentinel
+        return lambda arrivals, rows, coef, routes: sentinel
 
     monkeypatch.setattr(layer, "build_combine_kernel", _fake_builder)
     got_kernel = layer._combine_arrivals(*args)
@@ -883,7 +962,7 @@ def test_build_combine_kernel_rejects_oversized_smem_and_unaligned_tokens(monkey
     )
     with pytest.raises(
         ValueError,
-        match=r"1179648 bytes.*1015808-byte SMEM budget.*576 entries are not",
+        match=r"1245184 bytes.*1015808-byte SMEM budget.*576 entries are not",
     ):
         kernel._build_combine_kernel(
             t_local=16384,
@@ -893,9 +972,9 @@ def test_build_combine_kernel_rejects_oversized_smem_and_unaligned_tokens(monkey
             wire_dtype=jnp.bfloat16,
             out_dtype=jnp.bfloat16,
         )
-    with pytest.raises(ValueError, match=r"t_local=8"):
+    with pytest.raises(ValueError, match=r"no schedule for 13 tokens"):
         kernel._build_combine_kernel(
-            t_local=8,
+            t_local=13,
             topk=10,
             hidden=256,
             lane_blocks=2,
