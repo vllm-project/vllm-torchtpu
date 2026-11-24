@@ -62,7 +62,7 @@ class _PaddedBf16Rows(pool_alias.Reinterpret):
 # Named phase scopes for XProf custom-call tracing (KernelConfig.phase_scopes=True).
 PHASE_SCOPES = _config().phase_scopes
 LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beats the direct one (14.2 -> 9.7 us at 64, 25.0 -> 14.4 at 128)
-# Attention DP2 shapes (requests, rows per sequence; plain B48 takes B64's) of the routed expert stream's paired passes and early setup
+# Attention DP2 shapes (requests, rows per sequence; plain B48 takes B64's, B80 B96's) of the routed expert stream's paired passes and early setup
 # (the B8x4 verify: early setup only, its paired passes are slower), and by shape the route selection after which the staged latent
 # gather's host stage runs.
 STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4))
@@ -70,7 +70,7 @@ STREAM_EARLY_SETUP_SHAPES = (*STREAM_EXPERT_LOOP_SHAPES, (8, 4))
 LATENT_STAGED_SELECTIONS = {(96, 1): 6, (32, 4): 4, (64, 1): 10}
 # Attention DP2 plain batches whose residual rows have one owner a rank (half its pair's rows) instead of both ranks of a pair:
 # the output projection reduce-scatters to the owning rank, and each rank mixes, adds and holds only its own rows.
-SINGLE_OWNER_RESIDUAL_BATCHES = (32, 48, 64, 96)
+SINGLE_OWNER_RESIDUAL_BATCHES = (32, 48, 64, 80, 96)
 # Attention DP2 shapes whose KDA chunks run by row and head (kda's chunk_by_head).
 KDA_HEAD_RECURRENCE_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1))
 # The staged latent gather's host-mate stage sends to the other-parity core of each other chip (rank ^ 3, 5, 7, not rank ^ 2, 4, 6), and
@@ -176,10 +176,10 @@ def _scoped(name):
 
 # Largest supported decode batch; SCATTER_BATCHES lists the token-scatter batches.
 MAX_BATCH = 256
-# Kimi-K3.1's attention DP2 plain decode also compiles B48
-# (decode_ops.DSA_DP2_BATCH_SIZES), with the forms of B64 where its rows
-# allow them.
-DP2_PLAIN_BATCHES = (48, 256) if _config().attention_dp == 2 else ()
+# Kimi-K3.1's attention DP2 plain decode also compiles B48 and B80
+# (decode_ops.DSA_DP2_BATCH_SIZES), with the forms of B64 and B96 where
+# their rows allow them.
+DP2_PLAIN_BATCHES = (48, 80, 256) if _config().attention_dp == 2 else ()
 SCATTER_BATCHES = tuple(sorted({8, 12, 16, 20, 24, 28, 32, 64, 96, 128, 256, *DP2_PLAIN_BATCHES}))
 
 
@@ -2468,7 +2468,7 @@ def _pair_lane_rows(batch_size: int) -> int:
     return -(-(7 * batch_size // 2) // 8) * 8
 
 
-def communication_scratch(batch_size: int = 1, attention_dp: int = 1) -> tuple[Any, ...]:
+def communication_scratch(batch_size: int = 1, attention_dp: int = 1, single_owner: bool = False) -> tuple[Any, ...]:
     """Shared for the entire fused stack, including the reduction sequence."""
     # FP32 transport rows per token: 28 for shared outputs and attention
     # projections, 14 for routed outputs, in separate buffers. Above B8 only
@@ -2494,10 +2494,14 @@ def communication_scratch(batch_size: int = 1, attention_dp: int = 1) -> tuple[A
             wide_reduction_rows = max(wide_reduction_rows, -(-7 * batch_size // 2))
         elif (not _vmem_profile()):  # experiment: what needs the 7 rows a token?
             wide_reduction_rows = max(wide_reduction_rows, 7 * batch_size)
-            stride = -(-(batch_size // (4 * attention_dp) * 7168 // 128) // 16) * 16
+            payload = batch_size // (4 * attention_dp) * 7168 // 128
+            stride = -(-payload // 16) * 16
             if stride:
                 unit = math.lcm(8, stride // math.gcd(stride, 16))
                 wide_reduction_rows = -(-wide_reduction_rows // unit) * unit
+            if single_owner and payload % 32:
+                # Single owners' halves on whole tiles of their own (_gather_dp_moe_rows' padded slots).
+                wide_reduction_rows = max(wide_reduction_rows, 2 * _staging_slot_rows(payload // 2))
     # The eight-lane routed reduce-scatter pads the batch to whole tokens per lane.
     if _vmem_profile():
         # Scratch-tree experiment: the pair lanes move to their own buffer (pair_lanes), so these eight lanes only carry the shared
@@ -9849,9 +9853,9 @@ def stack(
     # Kimi-K3.1's plain decode under attention DP2 at 32 to 128 rows.
     plain_dp2 = (bool(index_keys) and attention_dp == 2 and sequence_rows == 1
                  and batch_size in (32, 64, 96, 128, *DP2_PLAIN_BATCHES))
-    # The compile size (requests) whose KernelConfig forms by compile size a call takes: plain B48 those of B64, the
-    # program it replaces.
-    compile_size = 64 if plain_dp2 and batch_size == 48 else batch_size // sequence_rows
+    # The compile size (requests) whose KernelConfig forms by compile size a call takes: plain B48 those of B64 and
+    # B80 those of B96, the programs they replace.
+    compile_size = {48: 64, 80: 96}.get(batch_size, batch_size) if plain_dp2 else batch_size // sequence_rows
     # Attention DP2's MoE output exchanges by DP group (moe's group_routed_output and group_transport).
     dp2_shape = (compile_size, sequence_rows) if attention_dp == 2 and index_keys else None
     # The same keyed by the real request count, for forms B48 does not take from B64.
@@ -10805,10 +10809,12 @@ def stack(
                 # are not communicated or consumed by any later computation.
                 normalize(sp8_rows_vmem, scale)
                 return
-            if batch_size == 48:
-                # B64's native 16-row operand, padded in registers (owned_rows_vmem holds 12 rows).
+            if batch_size in (48, 80):
+                # The operand of the program it replaces (B64's native 16 rows, B96's 12), padded in registers
+                # (owned_rows_vmem holds 12 rows at B48).
+                padded = 16 if batch_size == 48 else 12
                 rows = jnp.concatenate(
-                    (dp_owned_vmem[...], jnp.zeros((16 - group_rows_per_pair, hidden_size), jnp.bfloat16)))
+                    (dp_owned_vmem[...], jnp.zeros((padded - group_rows_per_pair, hidden_size), jnp.bfloat16)))
                 value = rows.astype(jnp.float32)
                 normalized = value * jax.lax.rsqrt(jnp.mean(value * value, axis=1, keepdims=True) + eps) * scale[...]
                 dp_owned_vmem[...] = normalized.astype(jnp.bfloat16)[:group_rows_per_pair]
@@ -11609,7 +11615,7 @@ def stack(
                                 communication_workspace.send_semaphores,
                                 communication_workspace.receive_semaphores,
                                 communication_workspace.shared_local_reduction_vmem,
-                                packed=True, packed_relay=plain_dp2 and batch_size in (48, 64, 96),
+                                packed=True, packed_relay=plain_dp2 and batch_size in (48, 64, 80, 96),
                                 hbm_wires=communication_workspace.attn_gather_hbm, single_owner=single_owner)
                 elif rows_as_ready_dcp32:
                     finish_q2_owned(normalized_vmem, "q2_gather_wait")
@@ -12311,7 +12317,7 @@ def stack(
                                 epsilon=eps,
                                 sequence_rows=sequence_rows,
                                 index=mla_options["index"],
-                                early_fields=(plain_dp2 and batch_size in (32, 48, 64)
+                                early_fields=(plain_dp2 and batch_size in (32, 48, 64, 80)
                                               or verify4_dp2 and batch_size in (16, 32)
                                               or verify8_dp2 and batch_size == 16),
                                 live_ref=live_ref if plain_dp2 and batch_size > 32 or verify4_dp2 and batch_size >= 64 else None,
@@ -12756,7 +12762,7 @@ def stack(
                                            or small_plain_dp2),
                     overlap_shared_reduction=((attention_dp == 2 and batch_size in (48, 64, 128, 256) and sequence_rows == 1)
                                               or verify256_dp2
-                                              or verify_shape == (16, 4) or plain_dp2 and batch_size == 96),
+                                              or verify_shape == (16, 4) or plain_dp2 and batch_size in (80, 96)),
                     poll_shared_reduction=dp2_shape in SHARED_POLLED_SHAPES,
                     shared_during_routing=plain_dp2 and batch_size in SHARED_DURING_ROUTING_PLAIN_DP2,
                     token_scatter_output=moe_token_scatter_output,
@@ -13409,7 +13415,7 @@ def stack(
                                     gathered=index_gather),
         # Kimi-K3.1: the select's inboxes and at chunked batches the index fields', which peers write.
         *dsa_persistent,
-        *communication_scratch(batch_size, attention_dp)[:-1],
+        *communication_scratch(batch_size, attention_dp, single_owner)[:-1],
         tpu.VMEM((batch_size, 4096), jnp.bfloat16),
         *projection_staging_scratch(batch_size, attention_dp, single_owner),
         *(() if routed_send_on_staging else routed_send_scratch(batch_size)),
@@ -13572,7 +13578,7 @@ def stack(
         # B128's and the 96-row verify's register spills exceed the reserve, as
         # do plain B96's with the column-form combine: their arenas do not grow.
         grows = batch_size < 128 and not (sequence_rows > 1 and batch_size > 64) and not (
-            batch_size == 96 and _combine_columns(index_keys, group_rows, sequence_rows, states[2].dtype)
+            batch_size in (80, 96) and _combine_columns(index_keys, group_rows, sequence_rows, states[2].dtype)
         )
         spare = shortfall if shortfall <= available and grows else 0
         if spare > 0:

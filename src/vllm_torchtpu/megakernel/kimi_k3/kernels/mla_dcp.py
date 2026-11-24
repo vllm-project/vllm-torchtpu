@@ -82,23 +82,23 @@ DP4_HEADS = 12  # attention DP4's held heads per rank (four TP32 shards)
 def _lookup_rows(batch, heads=HEADS_PER_RANK):
     """Calls whose page steps find their row by a binary search over SMEM
     bounds (and stage rows one by one): 32, 48 and 64 rows; attention DP2's
-    16 and 24 group rows; attention DP4's 16, 24 and 32 group rows."""
+    16, 24 and 40 group rows; attention DP4's 16, 24 and 32 group rows."""
     if heads == DP4_HEADS:
         return batch in (16, 24, 32)
-    return (batch in (32, 48, 64) or batch in (16, 24) and heads == 6
+    return (batch in (32, 48, 64) or batch in (16, 24, 40) and heads == 6
             or batch == 128 and heads == 6)
 
 
 def chunk_layout(batch: int, heads: int = HEADS_PER_RANK, *, chunk_rows: int | None = None) -> tuple[int, int]:
     """``(chunk rows, ring slots)`` of a chunked call (``batch > MAX_ROWS``):
-    8-row chunks at B16/B32/B48/B64 and attention DP2's and DP4's 24 group rows
-    (amortizing exchanges), else 4 (also attention DP2's B128 and DP4's: 64
+    8-row chunks at B16/B32/B48/B64, attention DP2's 24 and 40 group rows and
+    DP4's 24 (amortizing exchanges), else 4 (also attention DP2's B128 and DP4's: 64
     group rows of six heads, 32 of twelve, for VMEM); ring slots
     4 at B32 with three heads per rank, 3 for 8-row chunks, else 2
     (``persistent_scratch`` uses 4 for FP8 query packets). ``chunk_rows``
     overrides the width and keeps at least three slots for a staged combine."""
     bf16_wire = _config().dcp_query_wire == "bf16"
-    wide = batch <= 16 or batch in (32, 48, 64) and not (batch == 64 and heads == 6) and not (
+    wide = batch <= 16 or batch in (32, 40, 48, 64) and not (batch == 64 and heads == 6) and not (
         batch == 48 and heads == 6 and bf16_wire) or batch == 24 and heads == 6
     if heads == DP4_HEADS:
         wide = batch <= 24
@@ -381,7 +381,7 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
     # retains full-precision owner queries for its causal new-token fold.
     plain = sequence_rows == 1 and (
         (batch in (32, 64) and heads == HEADS_PER_RANK)
-        or (group == 16 and batch in (16, 32, 48, 64, 128) and heads == 6)
+        or (group == 16 and batch in (16, 32, 40, 48, 64, 128) and heads == 6)
         or (group == 8 and batch in (16, 24, 32) and heads == DP4_HEADS))
     # ``bf16_operands`` (DcpAttention.bf16_operands): BF16 query packets.
     # Attention DP2's 128 group rows (B256) always send FP8: with it the 4-slot ring hides the combine's wait (measured: the
@@ -433,14 +433,14 @@ def native_pages(batch, heads=HEADS_PER_RANK, sequence_rows=1, cache_dtype=jnp.b
     """Whether a call stages pages as ``[span * page_tokens, 640]`` in the
     MXU's native tile (retiled by the DMA) rather than as the pool's
     ``[span * 128, packing, 640]`` blocks, whose loads relayout every tile:
-    attention DP2's plain B96 and B128 (48 and 64 group rows of six heads)
+    attention DP2's plain B80, B96 and B128 (40, 48 and 64 group rows of six heads)
     and FP8 B32, B48 and B64 (16, 24 and 32; not under the opt-in ``mla_decode_ktile=2048``);
     attention DP4's plain B96 and B128 and FP8 B64 (24, 32 and 16 rows)."""
     if heads == DP4_HEADS:
         return sequence_rows == 1 and (
             batch in (24, 32) or batch == 16 and cache_dtype == jnp.float8_e4m3fn)
     return heads == 6 and sequence_rows == 1 and (
-        batch in (48, 64) or batch in (16, 24, 32) and cache_dtype == jnp.float8_e4m3fn
+        batch in (40, 48, 64) or batch in (16, 24, 32) and cache_dtype == jnp.float8_e4m3fn
         and _config().mla_decode_ktile == 1024)
 
 
@@ -453,8 +453,8 @@ def native_dp2_verify(batch, heads, sequence_rows, cache_dtype) -> bool:
 
 
 def staged_folds(batch, heads=HEADS_PER_RANK, sequence_rows=1, cache_dtype=jnp.bfloat16) -> int:
-    """Softmax folds per page step. Attention DP2's FP8 B48, B64 and B96 (24,
-    32 and 48 group rows) and DP4's B64 and B96 (16 and 24) stage two: one page wait, row
+    """Softmax folds per page step. Attention DP2's FP8 B48, B64, B80 and B96
+    (24, 32, 40 and 48 group rows) and DP4's B64 and B96 (16 and 24) stage two: one page wait, row
     lookup, pool pick and QK per 2048 tokens, folded as two 1024-token parts
     in order (the normalization and FP8 probability boundaries of 1024-token
     steps, so outputs are unchanged). Their rows end with a static tail
@@ -462,7 +462,7 @@ def staged_folds(batch, heads=HEADS_PER_RANK, sequence_rows=1, cache_dtype=jnp.b
     if heads == DP4_HEADS:
         return 2 if (native_pages(batch, heads, sequence_rows, cache_dtype)
                      and batch in (16, 24) and cache_dtype == jnp.float8_e4m3fn) else 1
-    return 2 if (native_pages(batch, heads, sequence_rows, cache_dtype) and batch in (24, 32, 48)
+    return 2 if (native_pages(batch, heads, sequence_rows, cache_dtype) and batch in (24, 32, 40, 48)
                  and cache_dtype == jnp.float8_e4m3fn and _config().mla_decode_ktile == 1024) else 1
 
 
@@ -3242,7 +3242,7 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
             # Attention DP2's and DP4's B128 and FP8 B96 merge four peers a step; two stages merge the hosts'.
             received, sources = (stage2_recv.at[ring(c)], hosts) if hier else (ws.receive.at[ring(c)], group)
             unroll = next((u for r, s, u in _config().dcp_merge_unroll_shapes if (r, s) == self._dp2_shape()),
-                          4 if self.heads == 6 and (batch == 64 or batch == 48 and self.fp8) else
+                          4 if self.heads == 6 and (batch == 64 or batch in (40, 48) and self.fp8) else
                           4 if self.heads == DP4_HEADS and (batch == 32 or batch == 24 and self.fp8) else 1)
             ws.merged[c, :rows, :] = _merge_received(
                 received, ws.own_rows[c, :rows, :], self._new_rows_of(c, chunk), sources, unroll=unroll,

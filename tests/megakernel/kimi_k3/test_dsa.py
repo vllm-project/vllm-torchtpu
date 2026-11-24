@@ -2466,12 +2466,13 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
     """Plain decode at attention DP2 takes DCP32's forms where they pay: the
     expert order once per layer in scalar words and paired one-hot staging at
     B32-B128; gate/up products per 128 lanes at B32-B128; output rows by gather
-    and the index fields ahead of the kv-down dot at B32-B64; the router's
-    score swap over the latent gather at B32, B64 and B128; the shared expert's
-    projections inside the router's top-k at B32 and B48; the shared expert's
-    reduction during the routed experts and padding rows skipping attention at
-    B48-B128; the pre-attention row gather through the chip's other rank at
-    B48-B128. B48 takes the forms of B64. In a subprocess (the kernel config is
+    at B32-B64 and the index fields ahead of the kv-down dot at B32-B80; the
+    router's score swap over the latent gather at B32, B64 and B128; the shared
+    expert's projections inside the router's top-k at B32 and B48; the shared
+    expert's reduction during the routed experts and padding rows skipping
+    attention at B48-B128; the pre-attention row gather through the chip's
+    other rank at B48-B128. B48 takes the forms of B64, B80 those of B96 but
+    the early index fields. In a subprocess (the kernel config is
     process-wide)."""
     import ast
     import os
@@ -2483,7 +2484,7 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join(path)}
     code = (
         "from tests.megakernel.kimi_k3.test_dsa import _dp2_plain_forms; "
-        "print(repr(_dp2_plain_forms((32, 48, 64, 96, 128))))"
+        "print(repr(_dp2_plain_forms((32, 48, 64, 80, 96, 128))))"
     )
     done = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True
@@ -2515,6 +2516,14 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
             "expert_pieces",
             "output_gather",
             "overlap_router_latent",
+        ),
+        80: (
+            *every,
+            "early_fields",
+            "expert_pieces",
+            "gather_relay",
+            "live_rows",
+            "overlap_shared_reduction",
         ),
         96: (*every, *wide, "expert_pieces"),
         128: (*every, *wide, "expert_pieces", "overlap_router_latent"),

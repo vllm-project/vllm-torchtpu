@@ -302,7 +302,7 @@ def test_attention_dp2_verify_batches_hold_the_fuller_group(
     [
         (
             True,
-            (2, 4, 8, 16, 32, 48, 64, 96, 128),
+            (2, 4, 8, 16, 32, 48, 64, 80, 96, 128),
             {
                 (1, 0): 2,
                 (9, 8): 32,
@@ -310,6 +310,9 @@ def test_attention_dp2_verify_batches_hold_the_fuller_group(
                 (17, 3): 48,
                 (24, 24): 48,
                 (25, 24): 64,
+                (33, 3): 80,
+                (40, 40): 80,
+                (41, 40): 96,
             },
         ),
         (False, (2, 4, 8, 16, 32, 64, 96, 128), {(12, 12): 32, (24, 24): 64}),
@@ -319,7 +322,7 @@ def test_attention_dp2_plain_steps_pad_to_the_fuller_group(dsa, compiled, picks)
     """A plain step under attention DP2 runs the smallest compiled batch whose
     half holds the fuller group, each group's requests on its rows of every
     local row owner (dp_group_rows): Kimi-K3.1 also compiles B48 (24 requests a
-    group, 6 an owner); Kimi-K3 and attention DP4 keep theirs."""
+    group, 6 an owner) and B80 (40, 10); Kimi-K3 and attention DP4 keep theirs."""
     sizes = dp_batch_sizes(decode_batch_sizes(128), 2, dsa)
     assert sizes == compiled
     assert dp_batch_sizes(decode_batch_sizes(128), 4, dsa) == (32, 64, 96, 128)

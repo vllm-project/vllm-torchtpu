@@ -72,8 +72,8 @@ def decode_batch_sizes(max_num_seqs: int) -> tuple[int, ...]:
 
 # Attention DP's compiled plain-decode batches (DP row ownership).
 DP_BATCH_SIZES = (2, 4, 8, 16, 32, 64, 96, 128, 256)
-# Kimi-K3.1's (DSA) at attention DP2: also 48 (24 rows a group).
-DSA_DP2_BATCH_SIZES = (2, 4, 8, 16, 32, 48, 64, 96, 128, 256)
+# Kimi-K3.1's (DSA) at attention DP2: also 48 and 80 (24 and 40 rows a group).
+DSA_DP2_BATCH_SIZES = (2, 4, 8, 16, 32, 48, 64, 80, 96, 128, 256)
 
 
 def dp_batch_sizes(
@@ -172,7 +172,7 @@ def decode_options(batch_size: int) -> dict:
         "moe_routed_reduce_scatter": batch_size
         in (6, 8, 12, 16, 20, 24, 28, 32, 64, 96, 128, 256)
         or dp > 1
-        and batch_size == 48,
+        and batch_size in (48, 80),
         "sequence_parallel_pre_attention": scatter,
     }
 
@@ -644,7 +644,7 @@ class DecodeOps:
     @staticmethod
     def _compiler_options(rows: int) -> dict[str, str]:
         config = kernel_config.active()
-        dp_rows = rows in (2, 4, 48) and config.attention_dp > 1
+        dp_rows = rows in (2, 4, 48, 80) and config.attention_dp > 1
         effort = decode_effort_options()
         if (rows in (8, 16, 32, 64, 96, 128) or dp_rows) and config.decode_no_hlo_calls:
             return {"xla_tpu_enable_deduplicated_calls": "DISABLED", **effort}
@@ -698,7 +698,7 @@ class DecodeOps:
     @staticmethod
     def _run(op: Any, rows: int, *args: Any) -> Any:
         """``op(*args)`` for a ``rows``-row step: at 8, 16, 32, 64, 96 and 128 rows
-        (and attention DP's 2, 4 and 48) with XLA's deduplicated calls off
+        (and attention DP's 2, 4, 48 and 80) with XLA's deduplicated calls off
         (``KernelConfig.decode_no_hlo_calls``)."""
         options = DecodeOps._compiler_options(rows)
         if options:

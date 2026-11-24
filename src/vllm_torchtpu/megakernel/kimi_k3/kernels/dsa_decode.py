@@ -121,7 +121,7 @@ DEBUG_VIEWS = ("query_latent", "absorbed", "merged")  # the check outputs staged
 SCOPED_NAMES = ("dsa row pages", "dsa row starts", "dsa next rows", "dsa fetch cursor", "dsa semaphores")
 FIELD_NAMES = ("dsa field inbox", "dsa field semaphores")  # field_persistent_scratch's entries
 BATCH_CLASSES = (1, 2, 4, 8, 16, 32, 64)  # TP32 decode batches the scorer is built and checked for
-ATTENTION_DP2_ROWS = (24, 48, 128)  # also DP groups' rows at attention DP2 (plain B48, B96 and B256)
+ATTENTION_DP2_ROWS = (24, 40, 48, 128)  # also DP groups' rows at attention DP2 (plain B48, B80, B96 and B256)
 # The most rows one select call takes: its scalars hold twelve 8-row blocks' bounds (dsa_select.TopkSelect).
 SELECT_MAX_ROWS = 96
 # Diagnostic ablations of the scorer (KernelConfig.dcp_skip; results invalid, timing only): never run; no page DMAs
