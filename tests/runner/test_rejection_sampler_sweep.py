@@ -326,3 +326,77 @@ def test_check_flags_an_op_outside_aten():
         torch.ones(2)
     )
     assert _ops_outside_aten(graphs[0]) == ["rotation_sweep_test.exchange.default"]
+
+
+class _KwargsSampler:
+    """Records the static kwargs of every non-greedy (do_sampling) warmup call."""
+
+    def __init__(self, synthetic_mode):
+        self.synthetic_mode = synthetic_mode
+        self.non_greedy: set[frozenset] = set()
+
+    def __call__(self, *, draft_token_ids, do_sampling=False, **kwargs):
+        if do_sampling and "topk_candidates" not in kwargs:
+            static = {
+                key: kwargs[key]
+                for key in ("need_top_k", "need_top_p", "radix_bits", "fast_top_p")
+                if key in kwargs
+            }
+            self.non_greedy.add(frozenset(static.items()))
+        return draft_token_ids
+
+
+@pytest.mark.parametrize("trim", [False, True])
+@pytest.mark.parametrize("synthetic", [False, True])
+@pytest.mark.parametrize(
+    "light,fast_top_p", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_sweep_warms_exactly_what_serving_can_call(
+    monkeypatch, synthetic, light, fast_top_p, trim
+):
+    """The non-greedy verify graphs warmed are the static-kwarg dicts
+    _sampler_kwargs() can return (not {} once a light variant exists), and the
+    fused chain is warmed only where serving can take it (not in synthetic
+    acceptance)."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    runner, _ = _runner()
+    runner.rejection_sampler = _KwargsSampler(synthetic)
+    runner._sampler_light = light
+    runner._sampler_fast_top_p = fast_top_p
+    runner._sampler_radix_bits = 4
+    runner._sampler_light_variants = functools.partial(
+        TPUModelRunner._sampler_light_variants, runner
+    )
+    runner._sampler_fused_chain = True
+    if trim:
+        # The trimmed verify (TPU_SAMPLER_VERIFY_TRIM_ROWS) warms the same
+        # static-kwarg variants at each trim bucket.
+        runner._sampler_verify_trim_rows = (32, 48)
+        runner._sampler_verify_trim = False
+        runner._verify_trim_buckets = functools.partial(
+            TPUModelRunner._verify_trim_buckets, runner
+        )
+        runner.spec_gather_bonus_and_target_logits = (
+            lambda dummy_logits, bonus, target, verify_rows=None: (bonus, dummy_logits)
+        )
+        runner._precompile_trimmed_rejection_sampler = functools.partial(
+            TPUModelRunner._precompile_trimmed_rejection_sampler, runner
+        )
+    fused_warmups = []
+    runner._precompile_spec_sample_verify_fused = lambda *args: fused_warmups.append(
+        args
+    )
+
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+
+    callable_kwargs = set()
+    for need_top_k in (False, True):
+        for need_top_p in (False, True):
+            runner._sampler_need_top_k = need_top_k
+            runner._sampler_need_top_p = need_top_p
+            kwargs = TPUModelRunner._sampler_kwargs(runner)  # type: ignore[arg-type]
+            callable_kwargs.add(frozenset(kwargs.items()))
+    assert runner.rejection_sampler.non_greedy == callable_kwargs
+    assert (frozenset() in callable_kwargs) == (not light and not fast_top_p)
+    assert bool(fused_warmups) == (not synthetic)
