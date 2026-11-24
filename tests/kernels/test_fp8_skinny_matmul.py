@@ -26,6 +26,8 @@ only on a TPU. `test_supports` and the input checks run before any kernel is
 built, so they stay unmarked and run in the CPU lane.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -217,6 +219,18 @@ BAD_INPUTS = [
 def test_unsupported_inputs_raise(x, w, s, match):
     with pytest.raises(ValueError, match=match):
         jax.eval_shape(fp8_skinny.fp8_skinny_matmul, x, w, s)
+
+
+@pytest.mark.parametrize("split", ["N", "x"])
+def test_unknown_split_raises(split):
+    wq, ws = _w(1024, 6144)
+    with pytest.raises(ValueError, match="split must be 'n' or 'k'"):
+        jax.eval_shape(
+            functools.partial(fp8_skinny.fp8_skinny_matmul, config=(split, 1024, 3)),
+            S((4, 1024), BF16),
+            wq,
+            ws,
+        )
 
 
 @pytest.mark.tpu_test
