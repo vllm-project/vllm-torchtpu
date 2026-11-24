@@ -69,7 +69,8 @@ def _combine_arrivals(
     same kernel on the same tables; its XLA fallback logs this layer's name.
 
     The wire's scale mirror here is [sublanes, tile_m], a shape v2 reads
-    through the same flat position.
+    through the same flat position. Every route flag is set: this layer
+    zeroes an unrouted row's weights and leaves its sum unmasked.
     """
     return v2_layer._combine_arrivals(
         arrivals,
@@ -77,6 +78,7 @@ def _combine_arrivals(
         pos,
         mirror_pos,
         topk_weights,
+        jnp.ones((pos.shape[0], 1), jnp.bool_),
         out_dtype,
         log_prefix="adaptive_fused_moe",
     )

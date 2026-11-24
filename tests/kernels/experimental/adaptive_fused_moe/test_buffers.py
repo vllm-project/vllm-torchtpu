@@ -78,7 +78,7 @@ def test_budget_boundary_falls_back_and_rejects_when_minimum_does_not_fit(monkey
 
 def test_adaptive_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
     """adaptive_fused_moe._combine_arrivals uses the shared SMEM budget gate."""
-    t_local = v2_kernel.COMBINE_MIN_TOKENS
+    t_local = 256
     topk, lane_blocks, lanes, tile_m = 10, 2, 128, 128
     hidden = lane_blocks * lanes
 
@@ -141,7 +141,7 @@ def test_adaptive_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
 
         def _fake_builder(**kwargs):
             recorded["kwargs"] = kwargs
-            return lambda arrivals, coef, rows: sentinel
+            return lambda arrivals, rows, coef, routes: sentinel
 
         monkeypatch.setattr(v2_layer, "build_combine_kernel", _fake_builder)
         assert layer._combine_arrivals(*args) is sentinel
@@ -165,11 +165,12 @@ def test_adaptive_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch)
     # the 2048 bytes hidden would give at the f32 item size of `coef` or of
     # the output.
     row_bytes = hidden * 2
-    # 40960 bytes of tables against a 20480-byte budget, which the four
-    # windows of a step's 640 entries just fit.
-    assert v2_kernel.combine_prefetch_bytes(t_local, topk) == 40960
+    # 43008 bytes of tables against a 22528-byte budget, which the four
+    # windows of a step's 640 entries (20480 bytes) and the 2048 bytes of
+    # route flags just fit.
+    assert v2_kernel.combine_prefetch_bytes(t_local, topk) == 43008
     smem = types.SimpleNamespace(
-        smem_capacity_bytes=v2_kernel.host.SMEM_HEADROOM_BYTES + 20480
+        smem_capacity_bytes=v2_kernel.host.SMEM_HEADROOM_BYTES + 22528
     )
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: smem)
     assert not v2_kernel.combine_tables_fit(t_local, topk)
@@ -198,7 +199,7 @@ def test_adaptive_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch)
 
         def _fake_builder(**kwargs):
             built.append(kwargs["hidden"])
-            return lambda arrivals, coef, rows: sentinel
+            return lambda arrivals, rows, coef, routes: sentinel
 
         monkeypatch.setattr(v2_layer, "build_combine_kernel", _fake_builder)
         assert layer._combine_arrivals(*args).shape == (t_local, hidden)

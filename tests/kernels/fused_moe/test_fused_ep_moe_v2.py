@@ -1200,7 +1200,7 @@ def test_slab_run_copy_and_sort_lookup_are_bit_exact(
 
 
 @pytest.mark.parametrize(
-    "t_local", [kernel.COMBINE_MIN_TOKENS, 2 * kernel.COMBINE_MIN_TOKENS]
+    "t_local", [kernel.COMBINE_UNROLLED_TOKENS, 2 * kernel.COMBINE_UNROLLED_TOKENS]
 )
 @pytest.mark.parametrize("wire_dtype", [FP8, jnp.bfloat16], ids=["fp8", "bf16"])
 def test_pallas_combine_landed_matches_row_dma_path_on_chip(
@@ -1208,19 +1208,22 @@ def test_pallas_combine_landed_matches_row_dma_path_on_chip(
 ):
     """`build_combine_kernel(landed=True)` lowers through Mosaic and gives the
     default per-row DMA combine's output bit for bit at a production-like
-    shape (hidden 4096, topk 10), for FP8 and bf16 wire rows. 512 tokens run
-    past COMBINE_PARITIES steps, so the out-buffer wait and the reuse of an
-    output parity run too."""
+    shape (hidden 4096, topk 10), for FP8 and bf16 wire rows, with every third
+    token unrouted. 256 tokens run the unrolled schedule; 512 run past
+    COMBINE_PARITIES steps, so the out-buffer wait and the reuse of an output
+    parity run too."""
     topk, lane_blocks = 10, 32
     hidden = lane_blocks * 128
     recv_rows = t_local * topk + 256
     rng = np.random.default_rng(0)
+    routes_np = np.arange(t_local) % 3 != 2
     with jax.default_device(jax.devices()[0]):
         arrivals = jnp.asarray(
             rng.standard_normal((recv_rows, lane_blocks, 128)), dtype=jnp.float32
         ).astype(wire_dtype)
         pos = jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), dtype=jnp.int32)
         coef = jnp.asarray(rng.standard_normal((t_local, topk)), dtype=jnp.float32)
+        routes = jnp.asarray(routes_np)
         args = dict(
             t_local=t_local,
             topk=topk,
@@ -1232,34 +1235,37 @@ def test_pallas_combine_landed_matches_row_dma_path_on_chip(
         names = record_pallas_names(monkeypatch)
         default_fn = kernel._build_combine_kernel(**args)
         landed_fn = kernel._build_combine_kernel(**args, landed=True)
-        default = np.asarray(default_fn(arrivals, coef, pos), dtype=np.float32)
-        landed = np.asarray(landed_fn(arrivals, coef, pos), dtype=np.float32)
+        default = np.asarray(default_fn(arrivals, pos, coef, routes), dtype=np.float32)
+        landed = np.asarray(landed_fn(arrivals, pos, coef, routes), dtype=np.float32)
     # The arrival buffer fits in VMEM here, so the landed kernel really ran.
     assert any(n.startswith("moe_v2_combine_landed_") for n in names), names
     np.testing.assert_array_equal(landed, default)
     rows = np.asarray(arrivals.astype(jnp.float32)).reshape(recv_rows, hidden)
     expected = (rows[np.asarray(pos)] * np.asarray(coef)[..., None]).sum(axis=1)
+    expected = np.where(routes_np[:, None], expected, 0.0)
     np.testing.assert_allclose(default, expected, rtol=2e-2, atol=1e-1)
 
 
 @pytest.mark.parametrize("wire_dtype", [FP8, jnp.bfloat16], ids=["fp8", "bf16"])
+@pytest.mark.parametrize("t_local", [8, 13, 24, 64, 200, 256, 320, 330])
 def test_pallas_combine_kernel_isolates_nan_arrivals_on_unrouted_padded_tokens(
-    wire_dtype,
+    t_local, wire_dtype
 ):
-    """Pallas `_build_combine_kernel` keeps NaN arrival rows on padded rows.
+    """`layer._combine_arrivals` zeroes padded rows that read NaN arrivals.
 
     In `fused_ep_moe_v2`, a freshly allocated `arrivals` buffer may contain
     zeroes on TPU rather than `NaN`. This single-chip test calls
-    `layer._combine_arrivals` directly at `t_local = COMBINE_MIN_TOKENS` (256),
-    where `kernel.combine_step_tokens(t_local) > 0` dispatches to the Pallas
-    DMA/reduce combine kernel (`_build_combine_kernel`), with `arrivals` and
-    `arrival_scales` explicitly poisoned with `NaN` at all sentinel positions,
-    followed by the layer's `jnp.where(row_routes, combined, jnp.zeros_like(combined))`.
+    `layer._combine_arrivals` directly, with `arrivals` and `arrival_scales`
+    explicitly poisoned with `NaN` at all sentinel positions; the mask is
+    applied inside the combine.
+
+    8 through 256 run on the unrolled schedule, 8, 24 and 200 with a short
+    last step whose relayout reads stale rows; 320 runs on the rotated one;
+    13 (not a multiple of the row alignment) and 330 (no whole rotations)
+    have no kernel schedule and take the XLA epilogue.
     """
-    t_local = kernel.COMBINE_MIN_TOKENS
-    assert kernel.combine_step_tokens(t_local) > 0
+    assert bool(kernel.combine_step_tokens(t_local)) == (t_local not in (13, 330))
     topk, lane_blocks, lanes, tile_m = 4, 2, 128, 128
-    hidden = lane_blocks * lanes
     block = host.routing_block(t_local, topk)
     recv_rows = block + 64
     active = t_local // 2
@@ -1272,7 +1278,7 @@ def test_pallas_combine_kernel_isolates_nan_arrivals_on_unrouted_padded_tokens(
         assert np.isnan(np.asarray(arrivals[:block].astype(jnp.float32))).all()
 
         scales_f32 = np.ones((4, tile_m), dtype=np.float32)
-        scales_f32[: block // tile_m, :] = np.nan
+        scales_f32.reshape(-1)[:block] = np.nan
         arrival_scales = jnp.asarray(scales_f32)
 
         pos = np.full((t_local, topk), block, dtype=np.int32)
@@ -1288,43 +1294,194 @@ def test_pallas_combine_kernel_isolates_nan_arrivals_on_unrouted_padded_tokens(
         topk_weights[active:] = 0.0
         row_routes = jnp.asarray([[True]] * active + [[False]] * padded)
 
-        combined = layer._combine_arrivals(
+        out = layer._combine_arrivals(
             arrivals,
             arrival_scales,
             jnp.asarray(pos),
             jnp.asarray(mirror_pos),
             jnp.asarray(topk_weights),
+            row_routes,
             jnp.bfloat16,
         )
-        out = np.asarray(jnp.where(row_routes, combined, jnp.zeros_like(combined)))
+        out = np.asarray(out.astype(jnp.float32))
 
     assert np.isfinite(out).all()
-    np.testing.assert_allclose(out[:active].astype(np.float32), 1.0)
-    np.testing.assert_array_equal(
-        out[active:].astype(np.float32),
-        np.zeros((padded, hidden), dtype=np.float32),
-    )
+    np.testing.assert_array_equal(out[:active], 1.0)
+    np.testing.assert_array_equal(out[active:], 0.0)
+
+
+# Every t_local the unrolled schedule takes, then the rotated one at 16- and
+# 32-token steps.
+_COMBINE_TOKENS = [
+    *range(
+        kernel.COMBINE_ROW_ALIGN,
+        kernel.COMBINE_UNROLLED_TOKENS + 1,
+        kernel.COMBINE_ROW_ALIGN,
+    ),
+    320,
+    384,
+]
+
+
+def _combine_case(t_local, topk, lane_blocks):
+    """Kernel operands and the exact expected output for one combine.
+
+    Small integer rows and power-of-two coefficients keep every f32 sum exact,
+    so the only rounding is the bf16 one the reference does too. Every third
+    token is unrouted and reads a NaN row at a nonzero coefficient, so only
+    the mask can zero it.
+    """
+    hidden = lane_blocks * 128
+    recv_rows = t_local * topk + 8
+    rng = np.random.default_rng(t_local * 100 + topk * 10 + lane_blocks)
+    arrivals = rng.integers(-8, 9, (recv_rows, lane_blocks, 128)).astype(np.float32)
+    pos = rng.permutation(recv_rows)[: t_local * topk].reshape(t_local, topk)
+    coef = rng.choice([-2.0, -0.5, 0.25, 1.0], (t_local, topk)).astype(np.float32)
+    routes = np.arange(t_local) % 3 != 2
+    want = np.einsum("tk,tkh->th", coef, arrivals[pos].reshape(t_local, topk, hidden))
+    want = np.where(routes[:, None], want, 0.0).astype(jnp.bfloat16)
+    arrivals[pos[~routes, 0]] = np.nan
+    return arrivals, pos, coef, routes, want.astype(np.float32)
+
+
+def _run_combine(t_local, topk, lane_blocks, wire_dtype):
+    arrivals, pos, coef, routes, want = _combine_case(t_local, topk, lane_blocks)
+    with jax.default_device(jax.devices()[0]):
+        combine = kernel.build_combine_kernel(
+            t_local=t_local,
+            topk=topk,
+            hidden=lane_blocks * 128,
+            lane_blocks=lane_blocks,
+            wire_dtype=wire_dtype,
+            out_dtype=jnp.bfloat16,
+        )
+        got = combine(
+            jnp.asarray(arrivals, wire_dtype),
+            jnp.asarray(pos, jnp.int32),
+            jnp.asarray(coef),
+            jnp.asarray(routes),
+        )
+        got = np.asarray(got.astype(jnp.float32))
+    np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("t_local", _COMBINE_TOKENS)
+def test_pallas_combine_kernel_matches_reference(t_local):
+    """Every token's masked weighted sum lands on its own output row.
+
+    Every multiple of 8 through 256 takes the unrolled schedule, at each of
+    its 16-, 32-, 48- and 64-token steps and every short last step, some of
+    which need both the chunk loop and a tail; 320 and 384 take the rotated
+    one.
+    """
+    _run_combine(t_local, 4, 2, jnp.bfloat16)
+
+
+@pytest.mark.parametrize(
+    ("t_local", "topk", "lane_blocks", "wire_dtype"),
+    [
+        pytest.param(256, 8, 8, FP8, id="t256-k8-h1024-fp8"),
+        pytest.param(512, 8, 2, FP8, id="t512-k8-h256-fp8"),
+        pytest.param(40, 1, 4, FP8, id="t40-k1-h512-fp8"),
+        pytest.param(200, 6, 16, jnp.bfloat16, id="t200-k6-h2048-bf16"),
+        pytest.param(32, 10, 32, FP8, id="t32-k10-h4096-fp8"),
+        pytest.param(168, 10, 32, FP8, id="t168-k10-h4096-fp8"),
+        pytest.param(2048, 10, 32, FP8, id="t2048-k10-h4096-fp8"),
+    ],
+)
+def test_pallas_combine_kernel_matches_reference_across_shapes(
+    t_local, topk, lane_blocks, wire_dtype
+):
+    """The fp8 wire, other topk and wider hidden match the reference too.
+
+    256 at topk 8 is the unrolled schedule at full steps over packed-f8 rows;
+    512 is the rotated schedule at 64-token steps over two rotations; topk 1
+    feeds a single DMA queue; topk 6 at hidden 2048 widens the relayout. The
+    last three are the production layer (hidden 4096, topk 10): a decode
+    t_local, a short step after 48-token ones, and the rotated schedule.
+    """
+    _run_combine(t_local, topk, lane_blocks, wire_dtype)
+
+
+@pytest.mark.parametrize("t_local", [32, 200, 512])
+def test_combine_arrivals_kernel_matches_xla_epilogue(t_local, monkeypatch):
+    """`layer._combine_arrivals` gives the same bits on both paths.
+
+    Drives the layer's own wiring into the kernel -- the row clamp, the scale
+    and weight fold, [t_local, 1] route flags -- against the XLA epilogue on
+    the same inputs. Some routed tokens read past the buffer,
+    so both paths must clamp to its last row; unrouted ones read NaN rows.
+    Values are chosen so every sum is exact in bf16, leaving the XLA side no
+    rounding to skip under excess precision.
+    """
+    assert kernel.combine_step_tokens(t_local)
+    topk, lane_blocks, tile_m = 8, 4, 128
+    recv_rows = t_local * topk + 8
+    rng = np.random.default_rng(t_local)
+    arrivals = rng.integers(-4, 5, (recv_rows, lane_blocks, 128)).astype(np.float32)
+    nan_rows = rng.choice(recv_rows - 1, 64, replace=False)
+    arrivals[nan_rows] = np.nan
+    live = np.setdiff1d(np.arange(recv_rows), nan_rows)
+    routes = np.arange(t_local) % 3 != 2
+    pos = rng.choice(live, (t_local, topk))
+    pos[~routes] = rng.choice(nan_rows, (int((~routes).sum()), topk))
+    pos[routes.nonzero()[0][::7], 0] = recv_rows + 5
+    sublanes = -(-recv_rows // tile_m)
+    scales = rng.choice([0.5, 1.0], (sublanes, tile_m)).astype(np.float32)
+    mirror_pos = rng.integers(0, sublanes * tile_m, (t_local, topk))
+    weights = rng.choice([0.5, 1.0], (t_local, topk)).astype(np.float32)
+    weights[~routes] = 0.0
+
+    def combine():
+        out = layer._combine_arrivals(
+            jnp.asarray(arrivals, FP8),
+            jnp.asarray(scales),
+            jnp.asarray(pos, jnp.int32),
+            jnp.asarray(mirror_pos, jnp.int32),
+            jnp.asarray(weights),
+            jnp.asarray(routes[:, None]),
+            jnp.bfloat16,
+        )
+        return np.asarray(out.astype(jnp.float32))
+
+    with jax.default_device(jax.devices()[0]):
+        on_kernel = combine()
+        monkeypatch.setattr(layer, "combine_uses_kernel", lambda *args: False)
+        monkeypatch.setattr(layer, "combine_step_tokens", lambda t_local: 0)
+        on_xla = combine()
+
+    assert np.isfinite(on_kernel).all()
+    np.testing.assert_array_equal(on_kernel[~routes], 0.0)
+    np.testing.assert_array_equal(on_kernel, on_xla)
 
 
 @pytest.mark.parametrize(
     "t_local,topk,combine",
     [
-        (12288, 10, "moe_v2_combine_t"),
+        (8192, 10, "moe_v2_combine_t"),
+        (12288, 10, "moe_v2_combine_windowed_t"),
         (16384, 10, "moe_v2_combine_windowed_t"),
         (32768, 10, "moe_v2_combine_windowed_t"),
         (16384, 9, None),
     ],
-    ids=["t12288_prefetch", "t16384_windowed", "t32768_windowed", "t16384_k9_xla"],
+    ids=[
+        "t8192_prefetch",
+        "t12288_windowed",
+        "t16384_windowed",
+        "t32768_windowed",
+        "t16384_k9_xla",
+    ],
 )
 def test_combine_arrivals_at_prefill_buckets_compiles_and_matches_reference(
     monkeypatch, t_local, topk, combine
 ):
     """The #3694 prefill buckets on the chip (hidden 4096).
 
-    12288 x 10 (960 KiB of pos and coef tables) keeps them in this chip's
-    SMEM; 16384 x 10 and 32768 x 10 (1,280 and 2,560 KiB) stream them through
-    SMEM windows; 16384 x 9 has no whole-tile window and takes the XLA
-    epilogue. Every token must match a reference.
+    8192 x 10 (672 KiB of pos, coef and route tables) keeps them in this
+    chip's SMEM; 12288 x 10, 16384 x 10 and 32768 x 10 (1,008, 1,344 and
+    2,688 KiB) stream pos and coef through SMEM windows; 16384 x 9 has no
+    whole-tile window and takes the XLA epilogue. Every token must match a
+    reference.
     """
     lane_blocks, lanes, tile_m = 32, 128, 128
     hidden = lane_blocks * lanes
@@ -1350,6 +1507,7 @@ def test_combine_arrivals_at_prefill_buckets_compiles_and_matches_reference(
             jnp.asarray(pos),
             jnp.asarray(mirror_pos),
             jnp.asarray(weights),
+            jnp.ones((t_local, 1), jnp.bool_),
             jnp.bfloat16,
         )
         out = np.asarray(combined.astype(jnp.float32))
@@ -1376,8 +1534,9 @@ def test_pallas_combine_windowed_tables_match_prefetch_on_chip(
 ):
     """With SMEM one byte short of the whole tables, the combine streams them
     through windows, compiles, and gives the scalar-prefetch build's output
-    bit for bit (top-10, hidden 4096, FP8 and bf16 wire), with ``landed``
-    either way: a windowed build never takes the landed kernel."""
+    bit for bit (top-10, hidden 4096, FP8 and bf16 wire, every third token
+    unrouted), with ``landed`` either way: a windowed build never takes the
+    landed kernel."""
     topk, lane_blocks = 10, 32
     hidden = lane_blocks * 128
     recv_rows = t_local * topk + 256
@@ -1390,6 +1549,7 @@ def test_pallas_combine_windowed_tables_match_prefetch_on_chip(
         pos = jnp.asarray(rng.permutation(recv_rows)[: t_local * topk], jnp.int32)
         pos = pos.reshape(t_local, topk)
         coef = jnp.asarray(rng.standard_normal((t_local, topk)), dtype=jnp.float32)
+        routes = jnp.asarray(np.arange(t_local) % 3 != 2)
         args = dict(
             t_local=t_local,
             topk=topk,
@@ -1400,7 +1560,9 @@ def test_pallas_combine_windowed_tables_match_prefetch_on_chip(
             landed=landed,
         )
         prefetch_fn = kernel._build_combine_kernel(**args)
-        prefetch = np.asarray(prefetch_fn(arrivals, coef, pos), dtype=np.float32)
+        prefetch = np.asarray(
+            prefetch_fn(arrivals, pos, coef, routes), dtype=np.float32
+        )
         landed_builds = [n for n in names if n.startswith("moe_v2_combine_landed_")]
         info = dataclasses.replace(
             pltpu.get_tpu_info(),
@@ -1410,7 +1572,9 @@ def test_pallas_combine_windowed_tables_match_prefetch_on_chip(
         )
         monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
         windowed_fn = kernel._build_combine_kernel(**args)
-        windowed = np.asarray(windowed_fn(arrivals, coef, pos), dtype=np.float32)
+        windowed = np.asarray(
+            windowed_fn(arrivals, pos, coef, routes), dtype=np.float32
+        )
     assert any(n.startswith("moe_v2_combine_windowed_") for n in names), names
     # The prefetch build lands the arrivals at 512 tokens.
     assert bool(landed_builds) is landed
@@ -1427,13 +1591,11 @@ def test_padded_tokens_on_pallas_combine_and_all_padded_warmup(
 ):
     """Padded rows become exact zero and leave active rows bit-identical.
 
-    Runs at `t_local = 256` (`tokens = EP * 256 = 2048`), where
-    `kernel.combine_step_tokens(t_local) > 0` selects the Pallas combine
-    kernel (`_build_combine_kernel`) rather than the XLA epilogue. Also gates
-    the warmup (`_dummy_run`) case where every row on every shard is NaN-masked.
+    Runs at `t_local = 256` (`tokens = EP * 256`), where the Pallas combine
+    runs on the unrolled schedule at 64-token steps. Also gates the warmup
+    (`_dummy_run`) case where every row on every shard is NaN-masked.
     """
-    t_local = kernel.COMBINE_MIN_TOKENS
-    assert kernel.combine_step_tokens(t_local) > 0
+    t_local = 256
     tokens = EP * t_local
     mesh = _mesh()
     w1, w2, w1_scale, w2_scale = _make_weights(

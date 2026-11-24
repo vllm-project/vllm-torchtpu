@@ -41,6 +41,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     PACK4,
     QB4,
     ROWBLK,
+    align_up,
 )
 
 # The clamped GPT-OSS activation is the grouped-matmul kernel's own tested
@@ -2421,16 +2422,22 @@ COMBINE_GROUP = 16
 # live at once. Unrolled straight-line over a whole step, the list scheduler
 # hoists every arrival load and spills.
 COMBINE_CHUNK = 16
-# Below this many local tokens XLA does not offload the gather at all (b64 and
-# b32 emit no OFFLOAD_GATHER), so there is no round trip to remove and a second
-# Mosaic call's fixed cost would be the whole effect.
-COMBINE_MIN_TOKENS = 256
 COMBINE_PARITIES = 4
 # Steps of row lead. A step's rows are waited at its head, so at one step of
 # lead the DMA queue drains to empty at every boundary and refills from cold;
 # more lead keeps descriptors in flight across it. Must divide the rotation:
 # 0 < COMBINE_LEAD < COMBINE_PARITIES.
 COMBINE_LEAD = 2
+# Up to this many tokens the steps fit one rotation and unroll whole: every
+# step owns a buffer and has a static size, so the last step may be short.
+# Past it the loop runs whole rotations of equal steps, and a t_local that has
+# none takes the layer's XLA epilogue.
+COMBINE_UNROLLED_TOKENS = COMBINE_PARITIES * COMBINE_TOKENS
+# Rows a short step's output copy must come in multiples of:
+# Mosaic only slices a VMEM buffer's tiled sublane dimension a whole tile
+# row at a time (a 1-token copy out of a bf16 buffer does not compile). So an
+# unrolled t_local runs only at a multiple of this.
+COMBINE_ROW_ALIGN = 8
 # landed=True (build arg, default off): land the whole arrival buffer in
 # VMEM with a few contiguous DMAs and reduce from there (see landed_call),
 # where it fits in this share of VMEM.
@@ -2451,19 +2458,29 @@ def _table_bytes(entries: int) -> int:
     return entries * (jnp.dtype(jnp.int32).itemsize + jnp.dtype(jnp.float32).itemsize)
 
 
+def _routes_bytes(t_local: int) -> int:
+    """SMEM bytes of the int32 route flags, one per token. They stay whole in
+    SMEM even where `pos` and `coef` stream."""
+    return t_local * jnp.dtype(jnp.int32).itemsize
+
+
 def combine_prefetch_bytes(t_local: int, topk: int) -> int:
     """SMEM bytes the combine kernel's scalar-prefetched tables occupy.
 
-    `pos` is int32[t_local * topk] and `coef` is float32[t_local * topk];
-    both ride PrefetchScalarGridSpec(num_scalar_prefetch=2) into SMEM.
+    `pos` is int32[t_local * topk], `coef` is float32[t_local * topk] and
+    `routes` is int32[t_local]; all three ride
+    PrefetchScalarGridSpec(num_scalar_prefetch=3) into SMEM.
     """
-    return _table_bytes(t_local * topk)
+    return _table_bytes(t_local * topk) + _routes_bytes(t_local)
 
 
 def combine_window_entries(t_local: int, topk: int) -> int:
     """Entries of `pos` (and of `coef`) one combine step reads, or 0 where
-    the tables cannot be streamed: no aligned step, or a step whose entries
-    are not whole HBM tiles."""
+    the tables cannot be streamed: an unrolled schedule (the windows ride the
+    rotation loop), no aligned step, or a step whose entries are not whole HBM
+    tiles."""
+    if t_local <= COMBINE_UNROLLED_TOKENS:
+        return 0
     entries = combine_step_tokens(t_local) * topk
     return 0 if entries % COMBINE_WINDOW_ALIGNMENT else entries
 
@@ -2478,11 +2495,11 @@ def combine_tables_fit(t_local: int, topk: int, info=None) -> bool:
 
 
 def combine_windows_fit(t_local: int, topk: int, info=None) -> bool:
-    """Whether the streamed tables' windows, one per parity, fit SMEM."""
+    """Whether the streamed tables' windows, one per parity, fit SMEM beside
+    the route flags."""
     entries = combine_window_entries(t_local, topk)
-    return bool(entries) and _table_bytes(
-        COMBINE_PARITIES * entries
-    ) <= host.smem_budget(info)
+    need = _table_bytes(COMBINE_PARITIES * entries) + _routes_bytes(t_local)
+    return bool(entries) and need <= host.smem_budget(info)
 
 
 def combine_streams_tables(t_local: int, topk: int, row_bytes: int, info=None) -> bool:
@@ -2500,17 +2517,19 @@ def combine_misfit_reason(t_local: int, topk: int, row_bytes: int, info=None) ->
         info = pltpu.get_tpu_info()
     budget = host.smem_budget(info)
     entries = combine_step_tokens(t_local) * topk
-    if entries % COMBINE_WINDOW_ALIGNMENT:
+    if t_local <= COMBINE_UNROLLED_TOKENS:
+        streams = "an unrolled schedule does not stream them through SMEM windows"
+    elif entries % COMBINE_WINDOW_ALIGNMENT:
         streams = (
             f"a step's {entries} entries are not a multiple of "
             f"{COMBINE_WINDOW_ALIGNMENT}, so they cannot stream through "
             f"SMEM windows"
         )
     elif not combine_windows_fit(t_local, topk, info=info):
+        windows = _table_bytes(COMBINE_PARITIES * entries) + _routes_bytes(t_local)
         streams = (
             f"the {COMBINE_PARITIES} SMEM windows of a step's {entries} "
-            f"entries need {_table_bytes(COMBINE_PARITIES * entries)} bytes, "
-            f"also over budget"
+            f"entries and the route flags need {windows} bytes, also over budget"
         )
     else:
         streams = (
@@ -2518,7 +2537,7 @@ def combine_misfit_reason(t_local: int, topk: int, row_bytes: int, info=None) ->
             f"{COMBINE_WINDOW_MIN_ROW_BYTES}-byte rows, got {row_bytes}-byte rows"
         )
     return (
-        f"combine pos and coef tables for t_local={t_local}, topk={topk} "
+        f"combine pos, coef and route tables for t_local={t_local}, topk={topk} "
         f"need {combine_prefetch_bytes(t_local, topk)} bytes, exceeding the "
         f"{budget}-byte SMEM budget ({info.smem_capacity_bytes} bytes less "
         f"{host.SMEM_HEADROOM_BYTES} of headroom), and {streams}"
@@ -2528,11 +2547,11 @@ def combine_misfit_reason(t_local: int, topk: int, row_bytes: int, info=None) ->
 def combine_uses_kernel(t_local: int, topk: int, row_bytes: int, info=None) -> bool:
     """Whether combine dispatches to the Pallas kernel instead of XLA.
 
-    Requires an aligned token step (`combine_step_tokens(t_local) > 0`) and
+    Requires a token schedule (`combine_step_tokens(t_local) > 0`) and
     tables that either fit SMEM whole or stream through windows that do,
     the latter only for arrival rows (hidden times the wire's item size) of
     at least COMBINE_WINDOW_MIN_ROW_BYTES. Checks the token count first so
-    below-threshold shapes never query the device.
+    shapes without a schedule never query the device.
     """
     if not combine_step_tokens(t_local):
         return False
@@ -2544,14 +2563,23 @@ def combine_uses_kernel(t_local: int, topk: int, row_bytes: int, info=None) -> b
 
 
 def combine_step_tokens(t_local):
-    """Tokens a combine step stages, or 0 where this path does not apply.
+    """Tokens a combine step stages, or 0 where no schedule fits t_local.
 
-    The step loop is unrolled by parity so that every VMEM store has a static
-    buffer index, which needs an even step count; the group width has to divide
-    the step; and the fixed cost is only worth paying above COMBINE_MIN_TOKENS.
+    Unrolled, a step is the smallest whole number of groups that covers
+    t_local in one rotation, so the rows pipeline over as many steps as there
+    are buffers, the last one short; a short step's copies need
+    COMBINE_ROW_ALIGN rows, so t_local has to be a multiple of it. The
+    rotation loop is unrolled by parity so that every VMEM store has a static
+    buffer index, which needs a whole number of rotations; and the group width
+    has to divide the step.
     """
-    if t_local < COMBINE_MIN_TOKENS:
-        return 0
+    if t_local <= COMBINE_UNROLLED_TOKENS:
+        if t_local % COMBINE_ROW_ALIGN:
+            return 0
+        return min(
+            COMBINE_TOKENS,
+            align_up(pl.cdiv(t_local, COMBINE_PARITIES), COMBINE_GROUP),
+        )
     tb = COMBINE_TOKENS
     while tb >= COMBINE_GROUP:
         steps = t_local // tb
@@ -2568,9 +2596,16 @@ def combine_step_tokens(t_local):
 
 
 def _build_combine_kernel(
-    *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype, landed=False
+    *,
+    t_local,
+    topk,
+    hidden,
+    lane_blocks,
+    wire_dtype,
+    out_dtype,
+    landed=False,
 ):
-    """out[i] = sum_k coef[i, k] * arrivals[pos[i * topk + k]].
+    """out[i] = routes[i] ? sum_k coef[i, k] * arrivals[pos[i * topk + k]] : 0.
 
     `pos` is a scalar-prefetch table of arrival rows, already clamped into the
     buffer; `coef` is the arrival row's scale folded with the router weight and
@@ -2584,6 +2619,13 @@ def _build_combine_kernel(
     combine_uses_kernel applies, so a caller that skips the gate gets a
     ValueError where the layer would keep XLA.
 
+    `routes` is the per-token routing mask, also in SMEM, and whole there
+    even where `pos` and `coef` stream. A token that routed nowhere has zero
+    weights but reads arrival rows nobody wrote, and zero times an unwritten
+    NaN is not zero, so its sum is selected away rather than weighted away --
+    in the kernel, since after it the select would be an XLA pass that reads
+    the sum back from HBM and writes it again.
+
     An arrival row is [lane blocks, 128] -- one register -- while the output
     is [tokens, hidden], which is that layout transposed: a token's hidden
     axis lies along sublanes in the row and along lanes in the output. The sum
@@ -2596,44 +2638,36 @@ def _build_combine_kernel(
     """
     tb = combine_step_tokens(t_local)
     if not tb:
-        raise ValueError(
-            f"combine kernel requires t_local >= {COMBINE_MIN_TOKENS} with an "
-            f"aligned step count, got t_local={t_local}"
-        )
+        raise ValueError(f"the combine has no schedule for {t_local} tokens")
     win = tb * topk
     info = pltpu.get_tpu_info()
     row_bytes = hidden * jnp.dtype(wire_dtype).itemsize
     windowed = not combine_tables_fit(t_local, topk, info=info)
     if windowed and not combine_streams_tables(t_local, topk, row_bytes, info=info):
         raise ValueError(combine_misfit_reason(t_local, topk, row_bytes, info=info))
-    steps = t_local // tb
+    steps = pl.cdiv(t_local, tb)
+    unrolled = t_local <= COMBINE_UNROLLED_TOKENS
+    # combine_window_entries keeps an unrolled schedule off the windows.
+    assert not (windowed and unrolled)
     gt = COMBINE_GROUP
-    groups = tb // gt
     lanes = HIDDEN_LANE_BLOCK
     # A window is refilled COMBINE_LEAD + 1 steps ahead, into the parity whose
     # coef the previous step read.
     assert COMBINE_LEAD + 1 < COMBINE_PARITIES
 
-    def kernel(
-        pos_ref,
-        coef_ref,
-        arr_hbm,
-        out_hbm,
-        rows_vm,
-        tile_vm,
-        out_vm,
-        row_sems,
-        out_sems,
-        *windows,
-    ):
+    def kernel(routes_sm, pos_ref, coef_ref, arr_hbm, *refs):
+        # pallas_call order is scalar prefetch, inputs, output, scratch: the
+        # route flags are always prefetched, `pos` and `coef` too unless they
+        # stream, when they are inputs.
+        out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems, *refs = refs
         # Scalar-prefetched, pos_ref and coef_ref are the whole tables in
         # SMEM. Streamed, they stay in HBM and step s's entries are read from
         # the windows of parity s % COMBINE_PARITIES.
         pos_tab, coef_tab = pos_ref, coef_ref
         if windowed:
-            win_sems = windows[0]
-            pos_tab = windows[1 : 1 + COMBINE_PARITIES]
-            coef_tab = windows[1 + COMBINE_PARITIES :]
+            win_sems = refs[0]
+            pos_tab = refs[1 : 1 + COMBINE_PARITIES]
+            coef_tab = refs[1 + COMBINE_PARITIES :]
 
         def entry(table, base, parity, i, k):
             if windowed:
@@ -2678,15 +2712,65 @@ def _build_combine_kernel(
                     coef_tab, base, parity, i, k
                 )
                 acc = term if acc is None else acc + term
-            tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
+            # The flag is splatted as an int and compared on the vector unit,
+            # so the select's mask is a vector compare, not a broadcast i1.
+            acc = cast(jax.Array, acc)
+            routed = jnp.full(acc.shape, routes_sm[base + i], jnp.int32) != 0
+            tile_vm[i] = jnp.where(routed, acc, 0.0).astype(out_dtype)
 
-        def one_step(step, parity):
-            # The step's rows were started a step ago; the next step's are
-            # started beside this one's reduction, so their descriptor issue
-            # rides in slots the vector work leaves empty. The last step
-            # re-starts its own rows rather than branching -- the copy is never
-            # read and is drained below.
-            nxt = jnp.minimum(step + COMBINE_LEAD, steps - 1) * tb
+        def token_run(lo, hi, reduce_at=None, start_at=None):
+            """Tokens [lo, hi) of a step, each reduced at `reduce_at` and/or
+            its rows started at `start_at` -- both (base, parity)."""
+
+            def one_token(i):
+                if start_at is not None:
+                    base, parity = start_at
+                    for k in range(topk):
+                        start_row(base, parity, i, k)
+                if reduce_at is not None:
+                    base, parity = reduce_at
+                    reduce_token(base, parity, i)
+
+            def one_chunk(chunk, carry):
+                for u in range(COMBINE_CHUNK):
+                    one_token(lo + chunk * COMBINE_CHUNK + u)
+                return carry
+
+            chunks = max(hi - lo, 0) // COMBINE_CHUNK
+            if chunks:
+                lax.fori_loop(0, chunks, one_chunk, jnp.int32(0))
+            for i in range(lo + chunks * COMBINE_CHUNK, hi):
+                one_token(i)
+
+        # The output copies are waited on through the descriptor that started
+        # them, not a VMEM-to-VMEM stand-in: a short step moves part of a VMEM
+        # tile, and a stand-in sized by its own refs need not count what the
+        # real copy signals.
+        def out_copy(base, parity, n):
+            return pltpu.make_async_copy(
+                out_vm.at[parity, pl.ds(0, n)],
+                out_hbm.at[pl.ds(base, n)],
+                out_sems.at[parity],
+            )
+
+        def start_step(base, parity, n):
+            for i in range(n):
+                for k in range(topk):
+                    start_row(base, parity, i, k)
+
+        def wait_rows(parity, n):
+            rows = rows_vm.at[parity, pl.ds(0, topk * n)]
+            pltpu.make_async_copy(rows, rows, row_sems.at[parity]).wait()
+
+        def start_lead(sizes):
+            for s, n in enumerate(sizes):
+                start_step(s * tb, s, n)
+
+        def one_step(step, parity, n, nxt, n_nxt):
+            # The step's n tokens had their rows started COMBINE_LEAD steps
+            # ago; the n_nxt tokens of the step at `nxt` are started beside
+            # this one's reduction, so their descriptor issue rides in slots
+            # the vector work leaves empty.
             base = step * tb
             npar = (parity + COMBINE_LEAD) % COMBINE_PARITIES
             if windowed:
@@ -2700,36 +2784,43 @@ def _build_combine_kernel(
                     c.start()
                 for c in window_copies(step + COMBINE_LEAD, npar):
                     c.wait()
-            pltpu.make_async_copy(
-                rows_vm.at[parity], rows_vm.at[parity], row_sems.at[parity]
-            ).wait()
+            wait_rows(parity, n)
 
             @pl.when(step >= COMBINE_PARITIES)
             def _():
-                pltpu.make_async_copy(
-                    out_vm.at[parity], out_vm.at[parity], out_sems.at[parity]
-                ).wait()
+                out_copy((step - COMBINE_PARITIES) * tb, parity, tb).wait()
 
-            def one_chunk(chunk, carry):
-                for u in range(COMBINE_CHUNK):
-                    i = chunk * COMBINE_CHUNK + u
-                    for k in range(topk):
-                        start_row(nxt, npar, i, k)
-                    reduce_token(base, parity, i)
-                return carry
+            both = min(n, n_nxt)
+            token_run(0, both, (base, parity), (nxt, npar))
+            token_run(both, n, reduce_at=(base, parity))
+            token_run(both, n_nxt, start_at=(nxt, npar))
+            # A short step's last group relays out rows past n too; they are
+            # never stored.
+            for g in range(pl.cdiv(n, gt)):
+                group = pl.ds(g * gt, gt)
+                out_vm[parity, group] = tile_vm[group].reshape(gt, hidden)
+            out_copy(base, parity, n).start()
 
-            lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
-            for g in range(groups):
-                out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(
-                    gt, hidden
-                )
-            pltpu.make_async_copy(
-                out_vm.at[parity], out_hbm.at[pl.ds(step * tb, tb)], out_sems.at[parity]
-            ).start()
+        if unrolled:
+            # Every step has its own buffer and starts its rows COMBINE_LEAD
+            # steps ahead; only the last may be short.
+            sizes = [min(tb, t_local - s * tb) for s in range(steps)]
+            start_lead(sizes[:COMBINE_LEAD])
+            for s in range(steps):
+                ahead = s + COMBINE_LEAD
+                n_ahead = sizes[ahead] if ahead < steps else 0
+                one_step(s, s, sizes[s], ahead * tb, n_ahead)
+            for s in range(steps):
+                out_copy(s * tb, s, sizes[s]).wait()
+            return
 
         def step_pair(pair, carry):
             for parity in range(COMBINE_PARITIES):
-                one_step(pair * COMBINE_PARITIES + parity, parity)
+                step = pair * COMBINE_PARITIES + parity
+                # The last steps re-start the final step's rows rather than
+                # branching -- the copy is never read and is drained below.
+                nxt = jnp.minimum(step + COMBINE_LEAD, steps - 1) * tb
+                one_step(step, parity, tb, nxt, tb)
             return carry
 
         if windowed:
@@ -2739,17 +2830,16 @@ def _build_combine_kernel(
             for p in range(COMBINE_LEAD):
                 for c in window_copies(p, p):
                     c.wait()
-        for p in range(COMBINE_LEAD):
-            for i in range(tb):
-                for k in range(topk):
-                    start_row(p * tb, p, i, k)
+        start_lead([tb] * COMBINE_LEAD)
         lax.fori_loop(0, steps // COMBINE_PARITIES, step_pair, jnp.int32(0))
         # The last COMBINE_LEAD steps re-start the final step's rows into the
         # buffers the loop no longer reads; drain them, and the stores.
         for p in range(COMBINE_LEAD):
-            pltpu.make_async_copy(rows_vm.at[p], rows_vm.at[p], row_sems.at[p]).wait()
+            wait_rows(p, tb)
+        # steps is whole rotations, so the last COMBINE_PARITIES steps hold
+        # buffers 0.. in order.
         for p in range(COMBINE_PARITIES):
-            pltpu.make_async_copy(out_vm.at[p], out_vm.at[p], out_sems.at[p]).wait()
+            out_copy((steps - COMBINE_PARITIES + p) * tb, p, tb).wait()
         if windowed:
             # The last step started the window after the end, which nothing
             # read; steps is a multiple of the rotation, so it is in this one.
@@ -2757,29 +2847,27 @@ def _build_combine_kernel(
                 c.wait()
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
-    windows = ()
+    scratch = [
+        pltpu.VMEM((COMBINE_PARITIES, topk * tb, lane_blocks, lanes), wire_dtype),
+        pltpu.VMEM((tb, lane_blocks, lanes), out_dtype),
+        pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
+        pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+        pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+    ]
     if windowed:
-        windows = (
+        scratch += [
             pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
             *[pltpu.SMEM((win,), jnp.int32)] * COMBINE_PARITIES,
             *[pltpu.SMEM((win,), jnp.float32)] * COMBINE_PARITIES,
-        )
+        ]
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0 if windowed else 2,
-            in_specs=[hbm] * (3 if windowed else 1),
+            # routes, then pos and coef unless they stream as inputs.
+            num_scalar_prefetch=1 if windowed else 3,
+            in_specs=[hbm] * (1 + 2 * windowed),
             out_specs=hbm,
-            scratch_shapes=(
-                pltpu.VMEM(
-                    (COMBINE_PARITIES, topk * tb, lane_blocks, lanes), wire_dtype
-                ),
-                pltpu.VMEM((tb, lane_blocks, lanes), out_dtype),
-                pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
-                pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
-                pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
-                *windows,
-            ),
+            scratch_shapes=tuple(scratch),
             grid=(),
         ),
         out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
@@ -2797,9 +2885,9 @@ def _build_combine_kernel(
 
         The whole arrival buffer lands in VMEM in COMBINE_LAND_CHUNKS contiguous
         DMAs, so the per-row descriptors of the default path disappear; each
-        token then reads its rows by index out of VMEM. The per-token sum is the
-        default path's expression in the same slot order, so the output is
-        bit-identical.
+        token then reads its rows by index out of VMEM. The per-token sum and
+        the mask are the default path's expressions in the same slot order,
+        over the same steps, so the output is bit-identical.
         """
         if recv_rows in landed_calls:
             return landed_calls[recv_rows]
@@ -2823,17 +2911,9 @@ def _build_combine_kernel(
         nch = COMBINE_LAND_CHUNKS
         bounds = [recv_rows * c // nch for c in range(nch + 1)]
 
-        def kernel(
-            pos_sm,
-            coef_sm,
-            arr_hbm,
-            out_hbm,
-            land_vm,
-            tile_vm,
-            out_vm,
-            land_sems,
-            out_sems,
-        ):
+        def kernel(routes_sm, pos_sm, coef_sm, arr_hbm, *refs):
+            # The same order as the default path's prefetched build.
+            out_hbm, land_vm, tile_vm, out_vm, land_sems, out_sems = refs
             for c in range(nch):
                 lo, hi = bounds[c], bounds[c + 1]
                 pltpu.make_async_copy(
@@ -2857,55 +2937,70 @@ def _build_combine_kernel(
                         * coef_sm[(base + i) * topk + k]
                     )
                     acc = term if acc is None else acc + term
-                tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
+                acc = cast(jax.Array, acc)
+                routed = jnp.full(acc.shape, routes_sm[base + i], jnp.int32) != 0
+                tile_vm[i] = jnp.where(routed, acc, 0.0).astype(out_dtype)
 
-            def one_step(step, parity):
+            def out_copy(base, parity, n):
+                return pltpu.make_async_copy(
+                    out_vm.at[parity, pl.ds(0, n)],
+                    out_hbm.at[pl.ds(base, n)],
+                    out_sems.at[parity],
+                )
+
+            def one_step(step, parity, n):
                 base = step * tb
 
                 @pl.when(step >= COMBINE_PARITIES)
                 def _():
-                    pltpu.make_async_copy(
-                        out_vm.at[parity], out_vm.at[parity], out_sems.at[parity]
-                    ).wait()
+                    out_copy((step - COMBINE_PARITIES) * tb, parity, tb).wait()
 
                 def one_chunk(chunk, carry):
                     for u in range(COMBINE_CHUNK):
                         reduce_token(base, chunk * COMBINE_CHUNK + u)
                     return carry
 
-                lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
-                for g in range(groups):
-                    out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[
-                        pl.ds(g * gt, gt)
-                    ].reshape(gt, hidden)
-                pltpu.make_async_copy(
-                    out_vm.at[parity],
-                    out_hbm.at[pl.ds(step * tb, tb)],
-                    out_sems.at[parity],
-                ).start()
+                chunks = n // COMBINE_CHUNK
+                if chunks:
+                    lax.fori_loop(0, chunks, one_chunk, jnp.int32(0))
+                for i in range(chunks * COMBINE_CHUNK, n):
+                    reduce_token(base, i)
+                for g in range(pl.cdiv(n, gt)):
+                    group = pl.ds(g * gt, gt)
+                    out_vm[parity, group] = tile_vm[group].reshape(gt, hidden)
+                out_copy(base, parity, n).start()
+
+            if unrolled:
+                sizes = [min(tb, t_local - s * tb) for s in range(steps)]
+                for s in range(steps):
+                    one_step(s, s, sizes[s])
+                for s in range(steps):
+                    out_copy(s * tb, s, sizes[s]).wait()
+                return
 
             def step_group(sg, carry):
                 for parity in range(COMBINE_PARITIES):
-                    one_step(sg * COMBINE_PARITIES + parity, parity)
+                    one_step(sg * COMBINE_PARITIES + parity, parity, tb)
                 return carry
 
             lax.fori_loop(0, steps // COMBINE_PARITIES, step_group, jnp.int32(0))
             for p in range(COMBINE_PARITIES):
-                pltpu.make_async_copy(out_vm.at[p], out_vm.at[p], out_sems.at[p]).wait()
+                out_copy((steps - COMBINE_PARITIES + p) * tb, p, tb).wait()
 
+        land_scratch = [
+            pltpu.VMEM((recv_rows, lane_blocks, lanes), wire_dtype),
+            pltpu.VMEM((tb, lane_blocks, lanes), out_dtype),
+            pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
+            pltpu.SemaphoreType.DMA((nch,)),
+            pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+        ]
         c = pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=2,
+                num_scalar_prefetch=3,
                 in_specs=[hbm],
                 out_specs=hbm,
-                scratch_shapes=(
-                    pltpu.VMEM((recv_rows, lane_blocks, lanes), wire_dtype),
-                    pltpu.VMEM((tb, lane_blocks, lanes), out_dtype),
-                    pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
-                    pltpu.SemaphoreType.DMA((nch,)),
-                    pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
-                ),
+                scratch_shapes=tuple(land_scratch),
                 grid=(),
             ),
             out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
@@ -2917,17 +3012,28 @@ def _build_combine_kernel(
         landed_calls[recv_rows] = c
         return c
 
-    def fn(arrivals, coef, pos):
-        # Both tables flatten TOKEN-major, so a token's topk entries are one
-        # contiguous SMEM run and its 2 * topk scalar reads share a single
-        # address computation. That is also the order the plan builds them in,
-        # so neither flatten is a transpose.
-        if pos.shape != (t_local, topk) or coef.shape != (t_local, topk):
+    def fn(arrivals, pos, coef, routes):
+        # The tables flatten TOKEN-major, so a token's topk entries are one
+        # contiguous SMEM run and its scalar reads share a single address
+        # computation. That is also the order the plan builds them in, so no
+        # flatten is a transpose.
+        operands = [arrivals]
+        for name, table in (("pos", pos), ("coef", coef)):
+            if table.shape != (t_local, topk):
+                raise ValueError(
+                    f"the combine takes a token-major [{t_local}, {topk}] "
+                    f"{name} table, got {table.shape}"
+                )
+        if routes.size != t_local:
             raise ValueError(
-                f"the combine takes token-major "
-                f"[{t_local}, {topk}] tables, got pos "
-                f"{pos.shape} and coef {coef.shape}"
+                f"the combine takes one route flag per token ({t_local}), "
+                f"got {routes.shape}"
             )
+        tables = [
+            routes.astype(jnp.int32).reshape(-1),
+            pos.astype(jnp.int32).reshape(-1),
+            coef.astype(jnp.float32).reshape(-1),
+        ]
         use = call
         if landed and windowed:
             logger.info_once(
@@ -2942,7 +3048,7 @@ def _build_combine_kernel(
             )
         elif landed:
             use = landed_call(arrivals.shape[0]) or call
-        return use(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
+        return use(*tables, *operands)
 
     return fn
 

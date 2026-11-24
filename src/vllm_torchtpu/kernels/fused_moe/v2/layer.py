@@ -129,14 +129,19 @@ def _combine_arrivals(
     pos,
     mirror_pos,
     topk_weights,
+    row_routes,
     out_dtype,
     log_prefix: str = "fused_ep_moe_v2",
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
 
+    A row with `row_routes` False comes out zero: it read arrival rows nobody
+    wrote, and its weight is zero, but zero times an unwritten NaN is not, so
+    it is selected away.
+
     Two tables index two different objects, so each owns its own clamp.
-    `pos` is the arrival ROW: a row of `arrivals`, and on the kernel path
-    below it is a DMA address. `mirror_pos` is a position in the wire's scale
+    `pos` is the arrival ROW: a row of `arrivals`, and in the combine kernel
+    it is a DMA address. `mirror_pos` is a position in the wire's scale
     mirror, sublane * tile_m + offset, because a transport can only address
     the mirror a sublane at a time and a sublane holds tile_m f32 whatever is
     written in it -- so a whole source TILE's scales are one sublane and the
@@ -145,19 +150,21 @@ def _combine_arrivals(
     kernel stores and returns a sublane as several rows of 128 lanes
     (host.mirror_rows_per_tile), and the shape here is whatever it returned.
 
-    Where the kernel path applies (kernel.combine_uses_kernel) the row gather
-    and the weighted sum are one Mosaic call: XLA answers `arrivals[rows]`
-    with a SparseCore gather whose output is in HBM at any size, so the rows
-    are written out and read straight back before the sum sees them.
-    Everywhere else -- below the minimum token threshold, or where the `pos`
-    and `coef` tables neither fit SMEM nor stream through SMEM windows, or
-    only stream and the rows are under COMBINE_WINDOW_MIN_ROW_BYTES --
-    the fused XLA epilogue below stays.
+    Where the kernel path applies (kernel.combine_uses_kernel) the row gather,
+    the weighted sum and the mask are one Mosaic call: a
+    t_local up to kernel.COMBINE_UNROLLED_TOKENS that is a multiple of
+    kernel.COMBINE_ROW_ALIGN, and past it a t_local that splits into whole
+    rotations of equal steps. Any other t_local takes the fused XLA epilogue
+    below, as does a step whose `pos`, `coef` and route tables neither fit
+    SMEM nor stream through SMEM windows, or only stream and the rows are
+    under COMBINE_WINDOW_MIN_ROW_BYTES.
 
-    Both paths fold the arrival row's scale and the router weight into one
+    Every path folds the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
-    elements is multiplied once rather than twice. `log_prefix` names the
-    calling layer in the XLA fallback's log.
+    elements is multiplied once rather than twice. The kernel applies the mask
+    in the same pass as the sum: after a Mosaic call it would be an XLA pass
+    that reads the sum back from HBM and writes it again.
+    `log_prefix` names the calling layer in the XLA fallback's log.
     """
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
@@ -181,7 +188,7 @@ def _combine_arrivals(
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
         )
-        return combine(arrivals, coef, rows)
+        return combine(arrivals, rows, coef, row_routes)
     if combine_step_tokens(t_local):
         logger.info_once(
             "%s: %s; using XLA combine epilogue",
@@ -197,7 +204,8 @@ def _combine_arrivals(
         )
         slot_coef = lax.slice(coef_k, (k * t_local,), ((k + 1) * t_local,))
         terms.append(slot_rows.astype(jnp.float32) * slot_coef[:, None, None])
-    return cast(jax.Array, sum(terms)).astype(out_dtype).reshape(t_local, hidden)
+    combined = cast(jax.Array, sum(terms)).astype(out_dtype).reshape(t_local, hidden)
+    return jnp.where(row_routes, combined, jnp.zeros_like(combined))
 
 
 def _exchange_layout(t_local, topk, e_total, quantized, per_pair=False):
@@ -1176,11 +1184,9 @@ def fused_ep_moe_v2(
             planned.pos,
             planned.mirror_pos,
             topk_weights,
+            row_routes,
             out_dtype,
         )
-        # A row that routed nowhere read arrival rows nobody wrote; its weight is
-        # zero, but zero times an unwritten NaN is not.
-        combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
         return token_layout.restore(combined, ax)
 
     def compute_local(

@@ -110,8 +110,10 @@ def _compile(name, args):
 
         kernel.pl.pallas_call = recording_pallas_call
         try:
+            # Every token routed, as in a prefill step without padding.
+            routes = jnp.ones((t_local, 1), jnp.bool_)
             compiled = (
-                jax.jit(lambda *a: layer._combine_arrivals(*a, OUT))
+                jax.jit(lambda *a: layer._combine_arrivals(*a, routes, OUT))
                 .lower(*args)
                 .compile()
             )
