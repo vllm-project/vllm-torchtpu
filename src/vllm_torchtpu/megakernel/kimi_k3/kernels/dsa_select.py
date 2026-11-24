@@ -169,9 +169,9 @@ EARLY, BASE, UPPER, OFFSET, AT = range(STATE_PLANES)
 MAX_PAGES = 128  # a tie packet's lanes: tables over this many local pages are refused
 SCOPED_NAMES = ("dsa select scalars",)
 BLOCK_PLANES = 2  # the select scalars' first entry of each 8-row block's plane bound (0: the call's, 1: the tie flag)
-COMPACT_SLOT = 13  # the select scalars' entry of the full-count flag (SelectForm.compact)
-STOP_SLOT = 15  # the select scalars' entry of the stop flag (every row decided)
-DECIDED_SLOT = 14  # with rounds_cap (timing only), where the decided flag goes instead
+COMPACT_SLOT = 29  # the select scalars' entry of the full-count flag (SelectForm.compact)
+STOP_SLOT = 31  # the select scalars' entry of the stop flag (every row decided)
+DECIDED_SLOT = 30  # with rounds_cap (timing only), where the decided flag goes instead
 STOP_BITS = 20  # bits resolved before the first stop check: below it no row was ever decided on real text
 # SelectForm.window's first round by digit bits: the bins, those over negative scores and
 # a bin's key units; every bin edge is a multiple of the units from the FP32 bits of 2^-7.
@@ -180,7 +180,7 @@ WINDOW_NEGATIVE = {8: 20, 4: 5}
 WINDOW_SHIFT = {8: 22, 4: 24}
 WINDOW_LOW = 120 << 23
 COMPACT_SLOTS = 16  # the planes of SelectForm.compact in the forms select_form gives
-CANDIDATE_PLANES_SLOT = 12  # the select scalars' entry of the largest candidate count a lane (SelectForm.compact)
+CANDIDATE_PLANES_SLOT = 28  # the select scalars' entry of the largest candidate count a lane (SelectForm.compact)
 GATHER_BITS = 16  # SelectForm.gather: the unresolved bits of a gathered bin (a key's offset in it, half a lane)
 TAKE_DIGIT_BITS = 3  # the gathered keys' threshold bits resolved a step (TopkSelect._take_gather)
 GATHER_SLOT = 11  # SelectForm.seeded: the select scalars' entry of the flag that the gathered keys go after round 0
@@ -415,8 +415,8 @@ def scratch_shapes(batch: int, local_tokens: int, form: SelectForm,
 def scoped_scratch() -> tuple:
     """The select's scoped SMEM (``SCOPED_NAMES``): the call's largest plane
     bound, the tie round's predicate and each 8-row block's largest plane
-    bound (from ``BLOCK_PLANES``, at most eight blocks)."""
-    return (pltpu.SMEM((16,), jnp.int32),)
+    bound (from ``BLOCK_PLANES``, up to 26 blocks: 208 rows) and the flags at 28 .. 31."""
+    return (pltpu.SMEM((32,), jnp.int32),)
 
 
 def _packet_shape(vrows: int, width: int) -> tuple[int, int]:

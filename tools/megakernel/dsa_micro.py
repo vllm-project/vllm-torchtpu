@@ -2327,7 +2327,10 @@ def _select_rounds_form(rows: int, tokens: int, rounds: int):
 
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select
 
-    form = dsa_select.select_form(rows, tokens)
+    import os
+
+    # K3_MICRO_PASSES=2: the form of one of two back-to-back passes a layer (stop "even").
+    form = dsa_select.select_form(rows, tokens, passes=int(os.environ.get("K3_MICRO_PASSES", "1")))
     return dataclasses.replace(form, stop="any") if rounds else form
 
 

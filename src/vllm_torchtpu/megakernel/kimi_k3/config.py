@@ -257,8 +257,10 @@ class KernelConfig:
     dsa_select_capped_tokens: tuple[tuple[int, ...], ...] = (
         (48, 45568),
         (64, 22528),
+        (128, 11264),
         (48, 43520, 4),
         (64, 57344, 4),
+        (128, 11264, 4),
     )
     # Kimi-K3.1's select at 16 rows and more: virtual rows in descending
     # order of their sequences' positions (one permutation a step), so each
