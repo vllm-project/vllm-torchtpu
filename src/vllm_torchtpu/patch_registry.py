@@ -125,6 +125,11 @@ PATCHES = (
         "vllm_torchtpu.core.block_hash_bytes:install_byte_block_hasher",
         ("engine_core",),
     ),
+    # Inert until a TpuMultiprocExecutor that packs prompts starts.
+    Patch(
+        "vllm_torchtpu.executors.tpu_multiproc_executor:install_prompt_prepack",
+        ("engine_core",),
+    ),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE
