@@ -67,9 +67,10 @@ export VLLM_SHM_BROADCAST_TIMEOUT_S=1200
 export VLLM_ENGINE_ITERATION_TIMEOUT_S=1200
 export VLLM_ENGINE_READY_TIMEOUT_S=14400
 
-# REQUIRED on the Ray path, silent if omitted: vllm only copies prefixed vars
-# into DP engine actors, so the model-defining vars above are dropped and the
-# actors build a different model without failing.
+# vLLM reads this list only for Ray DP engine actors (--data-parallel-backend
+# ray), which this launch does not start: with TPU_MULTIHOST_BACKEND=ray alone
+# the DP engines are local processes, and their Ray workers take the head's
+# environment (docs/deployment/v7x_recipes.md). It has no effect here.
 export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="NEW_MODEL_DESIGN,MODEL_IMPL_TYPE,MOE_REQUANTIZE_WEIGHT_DTYPE,MOE_REQUANTIZE_BLOCK_SIZE,TPU_ROPE_CACHE_ROW_MAJOR,TPU_MOE_HASH_TABLE_ROW_MAJOR,TPU_DSV4_HONOR_CONTINUE_FINAL_MESSAGE,TORCH_DIST_TIMEOUT,USE_MOE_FUSED_EP_KERNEL,MOE_FUSED_EP_ENABLE_W4A8,MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE,TPU_MOE_SKIP_PADDED_TOKENS,RAGGED_GATHER_REDUCE_VERSION,LIBTPU_INIT_ARGS"
 
 # mmlu_llama prefills an assistant turn; renders without a trailing eos_token.
