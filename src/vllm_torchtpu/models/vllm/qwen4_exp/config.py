@@ -619,6 +619,18 @@ def validate_config(cfg):
             f"{MAIN_KV_DCP_ENV}=2 needs the unified pool and an even "
             f"tensor_parallel_size >= 2, got tp={p.tensor_parallel_size}"
         )
+    # VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD is a main-KV DCP path: only the DCP
+    # token-sharded op has the request-sharded decode select. Without DCP the
+    # decode buckets would reach the ragged-prefill token-shard op, whose
+    # "more rows per rank than request slots" assert no decode bucket meets.
+    from .sequence_parallel import decode_req_shard_enabled
+
+    if p.tensor_parallel_size > 1 and main_kv_dcp() < 2 and decode_req_shard_enabled():
+        raise ValueError(
+            "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD=1 needs "
+            f"{MAIN_KV_DCP_ENV}=2 (its request-sharded decode indexer exists "
+            "only in the main-KV DCP op); unset it or turn main-KV DCP on"
+        )
     # SparseCore top-k writes 16-lane vectors; this is a kernel boundary,
     # independent of checkpoint head counts and compression geometry.
     block_topk = t.indexer_budget // t.indexer_compress_ratio

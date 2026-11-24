@@ -247,3 +247,31 @@ def test_get_qsa_kv_cache_bytes_per_block_supports_1arg_and_2arg_vllm(monkeypatc
         ("1arg", ["g0"]),
         ("2arg", ["g0"], resolve_qsa_kv_cache_layout(cfg)),
     ]
+
+
+@pytest.mark.parametrize("req_shard,dcp,raises", [(True, 0, True), (False, 0, False)])
+def test_decode_indexer_req_shard_needs_main_kv_dcp(monkeypatch, req_shard, dcp, raises):
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_COMPRESSED_DCP", False, raising=False)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_MAIN_KV_DCP", dcp, raising=False)
+    monkeypatch.setattr(
+        envs, "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD", req_shard, raising=False
+    )
+    cfg = config(tp=8, dp=1)
+    if raises:
+        with pytest.raises(ValueError, match="VLLM_TPU_QSA_MAIN_KV_DCP=2"):
+            validate_config(cfg)
+    else:
+        validate_config(cfg)
+
+
+def test_decode_indexer_req_shard_ignored_without_tp(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_COMPRESSED_DCP", False, raising=False)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_MAIN_KV_DCP", 0, raising=False)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD", True, raising=False)
+    validate_config(config())  # tp=1: no TP shards, the flag is inert
