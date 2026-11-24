@@ -1372,6 +1372,12 @@ def _fp8_linear_pallas_selected(prefix: str) -> bool:
     return False
 
 
+def _sync_on_tpu(tensors: list[torch.Tensor]) -> None:
+    """Materializes freshly built TPU parameters at load, not in the first forward."""
+    if tensors[0].device.type == "tpu":
+        synchronize_tensors(tensors)
+
+
 def _set_fp8_pallas_copy(layer: torch.nn.Module) -> None:
     """(Re)builds the kernel's zero-padded copy of a flipped `[n_in, n_out]` weight.
 
@@ -1402,6 +1408,8 @@ def _set_fp8_pallas_copy(layer: torch.nn.Module) -> None:
             replace_parameter(layer, name, torch.nn.Parameter(t, requires_grad=False))
         else:
             layer.register_parameter(name, torch.nn.Parameter(t, requires_grad=False))
+    # Synced here so the first load and a reload both materialize it at load.
+    _sync_on_tpu([getattr(layer, FP8_PALLAS_WEIGHT), getattr(layer, FP8_PALLAS_SCALE)])
 
 
 def _fp8_linear_pallas_refusal(
@@ -1788,15 +1796,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         else:
             layer.weight_block_size = requant_block_size
 
-        if layer.weight.device.type == "tpu":
-            synchronize_tensors(
-                [layer.weight, layer.weight_scale]
-                + [
-                    getattr(layer, n)
-                    for n in (FP8_PALLAS_WEIGHT, FP8_PALLAS_SCALE)
-                    if hasattr(layer, n)
-                ]
-            )
+        _sync_on_tpu([layer.weight, layer.weight_scale])
 
         if self.online_fp8:
             layer._tpu_online_fp8_processed = True
@@ -1826,6 +1826,8 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         if prequant is not None:
             # TPU_FUSED_ADD_RMSNORM_QUANT: the norm that produced `x` also
             # emitted its per-row fp8 quant (bit-identical to the one below).
+            # Takes precedence over TPU_FP8_LINEAR_PALLAS_SITES: a paired call
+            # of a listed layer runs here, not on the kernel.
             slot.value = None
             x_q, x_scale = prequant
             out = prequantized_matmul(x_q, x_scale, weight, layer.weight_scale)

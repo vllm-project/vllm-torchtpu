@@ -87,7 +87,9 @@ def _fp8_layer(n_in, n_out, seed=0):
     return layer
 
 
-def test_padded_kernel_copy_moves_bytes():
+def test_padded_kernel_copy_moves_bytes(monkeypatch):
+    synced = []
+    monkeypatch.setattr(fp8_mod, "_sync_on_tpu", synced.append)
     layer = _fp8_layer(64, 200)
     fp8_mod._set_fp8_pallas_copy(layer)
     wp, sp = layer.weight_pallas, layer.weight_scale_pallas
@@ -99,6 +101,10 @@ def test_padded_kernel_copy_moves_bytes():
     assert layer.weight.shape == (64, 200)
     # rebuilding (the reload path) replaces, not duplicates, the copy
     fp8_mod._set_fp8_pallas_copy(layer)
+    # every build, the first and the reload, syncs the copy it made
+    assert len(synced) == 2
+    assert synced[-1][0] is layer.weight_pallas
+    assert synced[-1][1] is layer.weight_scale_pallas
     assert sorted(n for n, _ in layer.named_parameters()) == [
         "weight",
         "weight_pallas",

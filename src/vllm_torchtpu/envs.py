@@ -1331,20 +1331,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_FUSED_ADD_RMSNORM_MIN_TOKENS is 0: the runner logs a warning.
     "TPU_FUSED_ADD_RMSNORM_QUANT": env_bool("TPU_FUSED_ADD_RMSNORM_QUANT"),
     # Comma-separated layer-prefix suffixes, matched on a "." boundary, for
-    # example "self_attn.o_proj". A per-channel FP8 dense linear whose prefix
-    # matches, and whose weight shape is in fp8_skinny.TUNED (TPU v7x only),
-    # runs calls of at most 16 rows as the weight-streaming Pallas kernel
-    # (kernels/quantized_matmul/fp8_skinny.py) and other calls on XLA. Empty, the
-    # default, keeps XLA for every linear. The kernel accumulates in float32, so
-    # its outputs differ slightly from XLA's fp8 x fp8 dot. A matched layer whose
-    # width is not a multiple of 128 also keeps a zero-padded copy of its weight
-    # for the kernel (for a [6144, 2624] FP8 weight, 16.5 MB more per layer).
-    # The copy is a device buffer of its own (fresh_buffer). Its per-step cost
-    # is not measured in that form. Measured on TPU v7x with the copy stored as a
-    # float8 view of a uint8 buffer, it costs more device time per step than the
-    # kernel saves, so measure a padded site before listing it. List only
-    # linears whose weight XLA reads from HBM during the call: for a weight that
-    # XLA already prefetches into VMEM, the kernel is not measured to be faster.
+    # example "self_attn.o_proj". A matched per-channel FP8 dense linear that
+    # fp8_skinny.weight_refusal() accepts (a TUNED shape, TPU v7x) runs calls of
+    # at most 16 rows on the fp8_skinny Pallas kernel and other calls on XLA.
+    # Outputs differ slightly from XLA (float32 accumulation). A matched width
+    # that is not a multiple of 128 keeps a zero-padded weight copy (16.5 MB more
+    # per layer for [6144, 2624]). Empty, the default, keeps XLA for every linear.
     "TPU_FP8_LINEAR_PALLAS_SITES": env_str("TPU_FP8_LINEAR_PALLAS_SITES", ""),
 }
 

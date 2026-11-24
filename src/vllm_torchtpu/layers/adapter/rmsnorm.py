@@ -146,8 +146,8 @@ def _pair(norm, linear, emit_y: bool) -> bool:
     if not _per_channel_fp8_linear(linear):
         return False
     if getattr(linear, FP8_PALLAS_WEIGHT, None) is not None:
-        # Its unpaired path lifts the padded kernel copy, the paired one would
-        # not: the two sides of the rows branch must lift the same buffers.
+        # Both branches of the rows switch must pass the same parameters into
+        # the compiled graph, and only the unpaired one passes the padded copy.
         return False
     if linear.quant_method.w8a16_max_rows >= norm._min_rows:
         # Buckets the norm's Pallas path takes would run the linear as W8A16

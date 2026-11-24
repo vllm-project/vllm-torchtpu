@@ -271,17 +271,18 @@ def _fp8_linear_pallas_jax(
     x: jax.Array,
     w_q: jax.Array,
     w_s: jax.Array,
-    w_k: jax.Array | None = None,
-    s_k: jax.Array | None = None,
+    w_kernel: jax.Array | None = None,
+    s_kernel: jax.Array | None = None,
 ) -> jax.Array:
     """`TPU_FP8_LINEAR_PALLAS_SITES` path: at most 16 rows go to the weight-streaming
     Pallas kernel, every other shape to `xla_quantized_matmul` on `(w_q, w_s)`.
 
-    `(w_k, s_k)`, when given, is the kernel's zero-padded `[n_in, n_pad]` copy of a
-    weight whose width is not a lane multiple; the kernel output is cut back to it.
+    `(w_kernel, s_kernel)`, when given, is the kernel's zero-padded `[n_in, n_pad]`
+    copy of a weight whose width is not a lane multiple; the kernel output is cut
+    back to it.
     """
     n_out = w_q.shape[1]
-    kw, ks = (w_q, w_s) if w_k is None else (w_k, s_k)
+    kw, ks = (w_q, w_s) if w_kernel is None else (w_kernel, s_kernel)
     if fp8_skinny.supports(x, kw, ks):
         return fp8_skinny.fp8_skinny_matmul(x, kw, ks, n_logical=n_out)
     return xla_quantized_matmul(x, w_q, w_s)
