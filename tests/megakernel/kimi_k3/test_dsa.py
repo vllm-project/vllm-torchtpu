@@ -2697,7 +2697,7 @@ def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     "sequence_rows, passes",
     [
         (1, {64: (32,), 96: (24, 48), 128: (32, 64)}),
-        (4, {64: (32,), 96: (24, 48), 128: (32, 64)}),
+        (4, {64: (32,), 96: (48,), 128: (32, 64)}),
     ],
 )
 def test_k31_decode_stack_traces_a_capped_one_pass_beside_the_halves_at_dp2(
@@ -2706,9 +2706,10 @@ def test_k31_decode_stack_traces_a_capped_one_pass_beside_the_halves_at_dp2(
     """B96 and B128 at attention DP2 over 128 pages a row (65536 local tokens,
     halves of 24 and 32 rows) also trace the capped one-pass stack (48 and 64
     rows), whose views fit the attention allocation; the op chooses between the
-    two on the device. B64 keeps its one stack. Of the verifies, B24 x 4 (96
-    rows) and B32 x 4 (128 rows) trace both. In a subprocess (the kernel
-    config is process-wide)."""
+    two on the device. B64 keeps its one stack. Of the verifies, B32 x 4 (128
+    rows) traces both; B24 x 4 (96 rows) selects in one pass at every table
+    width up to 1M tokens, so it traces only the 48-row stack. In a subprocess
+    (the kernel config is process-wide)."""
     import os
     import subprocess
     import sys

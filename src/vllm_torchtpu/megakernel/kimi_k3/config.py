@@ -90,7 +90,7 @@ class KernelConfig:
     # recurrence instead of following it (verifies: in the rolled shard body,
     # kda_rolled_shard_rows). The same values.
     kda_projection_ahead_shapes: tuple[tuple[int, int], ...] = (
-        (32, 1), (64, 1), (96, 1), (32, 4))
+        (32, 1), (64, 1), (96, 1), (8, 4), (16, 4), (24, 4), (32, 4))
     # Attention DP2 at these shapes (as kda_projection_ahead_shapes): the KDA output
     # projection's ring slots lie over the input projection ring's last slots and load
     # once the input's last chunk is consumed, so the input ring is deeper by their
@@ -133,7 +133,7 @@ class KernelConfig:
     # iteration skips a KDA copy and the code that runs next is the overlay that
     # loads next. The same values; more code.
     layer_peeled_groups_shapes: tuple[tuple[int, int], ...] = (
-        (32, 1), (64, 1), (96, 1), (32, 4))
+        (32, 1), (64, 1), (96, 1), (8, 4), (16, 4), (24, 4), (32, 4))
     # At DCP32, at these compile sizes: layer_kind_loops_batches and
     # layer_kda_copies_batches together. The same values; more code.
     layer_copies_dcp32_batches: tuple[int, ...] = (1, 2, 4, 8)
@@ -189,7 +189,8 @@ class KernelConfig:
     # slot from the layer index), and the layer copies of one attention kind
     # (layer_kind_loops_batches) capture only after layers of that kind. The same
     # values.
-    aux_capture_one_body_shapes: tuple[tuple[int, int], ...] = ((24, 4), (32, 4))
+    aux_capture_one_body_shapes: tuple[tuple[int, int], ...] = (
+        (8, 4), (16, 4), (24, 4), (32, 4))
     # Routed experts (MXFP4, the pre-shard format).
     mxfp4_block: int = 2048
     mxfp4_pair_tile: int = 512
@@ -263,7 +264,7 @@ class KernelConfig:
         (48, 45568),
         (64, 22528),
         (128, 11264),
-        (48, 43520, 4),
+        (48, 65536, 4),
         (64, 57344, 4),
         (128, 11264, 4),
     )
@@ -330,7 +331,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
-        (32, 4),
+        (8, 4), (16, 4), (24, 4), (32, 4),
         (64, 4),
     )
     # Kimi-K3.1's gathered sparse fold (kernels/dsa_gather.py): a sparse row of at
@@ -405,7 +406,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
-        (32, 4),
+        (8, 4), (16, 4), (24, 4), (32, 4),
     )
     # At these shapes, gather list words name pool rows (block << 7 | sublane row),
     # resolved from the block table when the lists are compacted, so a listed
@@ -417,7 +418,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
-        (24, 4),
+        (8, 4), (16, 4), (24, 4),
         (32, 4),
         (64, 4),
     )
@@ -460,7 +461,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
-        (32, 4),
+        (8, 4), (16, 4), (24, 4), (32, 4),
     )
     # At these shapes (requests, rows per sequence), a cached verify's gathered step
     # reads each virtual page's list words of its sequence's four rows as one tile and
@@ -471,7 +472,7 @@ class KernelConfig:
     # all-gather crosses to each other chip once and the chip's other rank forwards it
     # (DcpAttention.query_relay). The same values.
     dcp_query_relay_shapes: tuple[tuple[int, int], ...] = (
-        (24, 4),
+        (8, 4), (16, 4), (24, 4),
         (32, 4),
         (64, 4),
         (48, 1),
@@ -516,7 +517,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
-        (32, 4),
+        (8, 4), (16, 4), (24, 4), (32, 4),
     )
     # Plain attention DP2 at these shapes (requests, 1): the chunked combine's last
     # chunk sends its partials in two blocks, the first (the whole BF16 tiles of packet
@@ -563,7 +564,7 @@ class KernelConfig:
     # the DMA, as plain B32-B128 stage them (mla_dcp.native_pages), not as the pool's
     # [rows, packing, 640] blocks, whose loads relayout every tile. The same bytes in
     # the same order.
-    dcp_native_verify_shapes: tuple[tuple[int, int], ...] = ((32, 4),)
+    dcp_native_verify_shapes: tuple[tuple[int, int], ...] = ((8, 4), (16, 4), (32, 4))
     # Kimi-K3.1's indexer at calls of eight rows, at these compile sizes (requests:
     # rows / rows per sequence; B1x8, B2x4 at DCP32, B4x4 at attention DP2): the index fields on
     # their own all-gather (as chunked calls), not on the query packets, so the score
@@ -592,7 +593,7 @@ class KernelConfig:
     # reads instead of walking the rows again. The same DMAs in the same order and
     # the same pages scored: the same bits.
     dsa_fetch_carry_shapes: tuple[tuple[int, int], ...] = (
-        (24, 4),
+        (8, 4), (16, 4), (24, 4),
         (32, 1),
         (32, 4),
         (48, 1),
@@ -715,7 +716,7 @@ class KernelConfig:
         (32, 1),
         (64, 1),
         (96, 1),
-        (24, 4),
+        (8, 4), (16, 4), (24, 4),
         (32, 4),
     )
     # Attention DP2 at these shapes: the MoE output transport sends each row owner
@@ -724,7 +725,7 @@ class KernelConfig:
         (32, 1),
         (64, 1),
         (96, 1),
-        (24, 4),
+        (8, 4), (16, 4), (24, 4),
         (32, 4),
     )
     # routed_tail_chunks: the forwarding tail's five exchanges run as a software pipeline over this many row chunks of every shard (chunk k

@@ -67,7 +67,7 @@ LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beat
 # gather's host stage runs.
 STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4))
 STREAM_EARLY_SETUP_SHAPES = (*STREAM_EXPERT_LOOP_SHAPES, (8, 4))
-LATENT_STAGED_SELECTIONS = {(96, 1): 6, (32, 4): 4, (64, 1): 10}
+LATENT_STAGED_SELECTIONS = {(96, 1): 6, (16, 4): 4, (24, 4): 4, (32, 4): 4, (64, 1): 10}
 # Attention DP2 plain batches whose residual rows have one owner a rank (half its pair's rows) instead of both ranks of a pair:
 # the output projection reduce-scatters to the owning rank, and each rank mixes, adds and holds only its own rows.
 SINGLE_OWNER_RESIDUAL_BATCHES = (32, 48, 64, 80, 96)
@@ -84,21 +84,21 @@ LATENT_STAGE_ONE_CROSSED = True
 ROUTED_TAIL_CROSSED_CHIP_STAGE = True
 # Attention DP2 verifies (requests, rows per sequence) whose rows-as-ready gathers (pre-attention and MoE input) split their pieces over
 # each rank pair's two cores, which hold the same rows: each core sends half and the pair swaps halves, half the gathers' ICI bytes.
-DP_ROWS_PAIR_SPLIT_SHAPES = ((32, 4),)
+DP_ROWS_PAIR_SPLIT_SHAPES = ((16, 4), (24, 4), (32, 4))
 # Attention DP2 shapes (as above) whose grouped routed-output gather (group_routed_output) sends each shard to the other chips' cores
 # in two parts, one a core, which the chip's two cores swap die-to-die: half the gather's chip-to-chip bytes.
-ROUTED_GATHER_PAIR_SPLIT_SHAPES = ((32, 1), (64, 1), (96, 1), (32, 4))
+ROUTED_GATHER_PAIR_SPLIT_SHAPES = ((32, 1), (64, 1), (96, 1), (16, 4), (24, 4), (32, 4))
 # Attention DP2 shapes (as above) whose shared-expert reduce-scatter sends each other host only the rows of that host's DP group, the only
 # rows its output transport (group_transport) passes on: half the cross-host bytes. The same sums.
 SHARED_GROUP_HOST_PLAIN = True  # plain B32-B96
-SHARED_GROUP_HOST_VERIFY = True  # the B32x4 verify
+SHARED_GROUP_HOST_VERIFY = True  # the B16x4, B24x4 and B32x4 verifies
 SHARED_GROUP_HOST_SHAPES = (((32, 1), (64, 1), (96, 1)) if SHARED_GROUP_HOST_PLAIN else ()) + (
-    ((32, 4),) if SHARED_GROUP_HOST_VERIFY else ())
+    ((16, 4), (24, 4), (32, 4)) if SHARED_GROUP_HOST_VERIFY else ())
 # Attention DP2 shapes (as above) without the overlapped shared reduction whose shared-expert reduce-scatter still finishes its in-host
 # sum and starts its cross-host exchange from the expert stream's polls, off the routed tail (moe's poll_shared_reduction).
 SHARED_POLLED_PLAIN = False  # plain B32
-SHARED_POLLED_VERIFY = True  # the B32x4 verify
-SHARED_POLLED_SHAPES = (((32, 1),) if SHARED_POLLED_PLAIN else ()) + (((32, 4),) if SHARED_POLLED_VERIFY else ())
+SHARED_POLLED_VERIFY = True  # the B16x4, B24x4 and B32x4 verifies
+SHARED_POLLED_SHAPES = (((32, 1),) if SHARED_POLLED_PLAIN else ()) + (((16, 4), (24, 4), (32, 4)) if SHARED_POLLED_VERIFY else ())
 # Attention DP2 shapes (as above) whose MoE runs the expert stream, the latent-up copy start and the routed reduction's first sends
 # in one region (moe's routed_send_in_expert_region).
 ROUTED_SEND_IN_EXPERT_REGION = True

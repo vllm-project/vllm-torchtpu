@@ -102,15 +102,17 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
-| c32 | current | 4,368 | 2.33 | 108.0 | 18.20 | 207,828 | 6,494.6 |
-| c48 | current | 6,134 | 2.73 | 83.3 | 24.19 | 262,871 | 8,214.7 |
+| c32 | current | 4,549 | 2.16 | 137.6 | 15.10 | 223,464 | 6,983.3 |
+| c48 | to refresh | 6,134 | 2.73 | 83.3 | 24.19 | 262,871 | 8,214.7 |
 | c64 | current | 9,292 | 6.80 | 91.5 | 26.09 | 348,656 | 10,895.5 |
 | c72 | current | 8,080 | 2.87 | 34.9 | 52.13 | 266,793 | 8,337.3 |
 | c100 | current | 10,233 | 8.10 | 28.3 | 63.30 | 321,801 | 10,056.3 |
 | c150 | current | 10,877 | 29.90 | 24.3 | 95.66 | 329,142 | 10,285.7 |
 | c200 | current | 7,471 | 159.19 | 19.6 | 214.34 | 233,613 | 7,300.4 |
 
-The c32 and c48 runs served 8c2115fb1 (#98). Neither had failed requests. P50 TTFT was 1.10 s (c32) and 1.24 s (c48), and P50 and P90 TPOT were 6.75 and 9.26 ms (c32) and 9.36 and 12.01 ms (c48). The prefill served 97.2% (c32) and 96.7% (c48) of the queried prompt tokens from its HBM prefix cache and 0.1% and 0.4% from the host store.
+The c32 run served 3211e18a2 (#127) with this change. It had no failed requests. Its P50 TTFT was 0.98 s and its P50 and P90 TPOT were 5.12 and 7.27 ms. The prefill served 97.3% of the queried prompt tokens from its HBM prefix cache and 0.1% from the host store, and computed 2.6%.
+
+The c48 run served 8c2115fb1 (#98), before this change, which speeds up the B16x4 and B24x4 verifies its decode runs most of the time. It had no failed requests. Its P50 TTFT was 1.24 s and its P50 and P90 TPOT were 9.36 and 12.01 ms. The prefill served 96.7% of the queried prompt tokens from its HBM prefix cache and 0.4% from the host store.
 
 The c64 run served 7d8d8a5ec (#115). It had no failed requests. Its P50 TTFT was 2.20 s and its P50 and P90 TPOT were 10.44 and 10.93 ms. The prefill served 95.5% of the queried prompt tokens from its HBM prefix cache and 0.9% from the host store, and computed 3.6%.
 
