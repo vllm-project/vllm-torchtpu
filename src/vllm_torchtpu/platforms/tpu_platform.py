@@ -724,10 +724,11 @@ class TpuPlatform(Platform):
         "deepseek_v4_fp8",
     ]
 
-    # Knobs every rank must see the same way: forwarded to vLLM's Ray
-    # data-parallel engine actors (`_forward_knobs_to_ray_dp_actors`), except
-    # the host topology in `_HOST_ENV_VARS` and the names this package writes
-    # itself (`PACKAGE_WRITTEN_ENV_VARS`).
+    # Names vLLM copies to its Ray workers (the Ray executors pass this list as
+    # `additional_vars`). Each one is a process-environment knob that every
+    # Ray actor needs from a copy list; knobs that select the model path or the
+    # KV layout belong in `additional_config`, which is pickled with the
+    # config (TODO: link the issue for that move).
     additional_env_vars: list[str] = [
         "TPU_CHIPS_PER_HOST_BOUNDS",
         "TPU_HOST_BOUNDS",
@@ -775,11 +776,49 @@ class TpuPlatform(Platform):
         "TPU_ROPE_CACHE_ROW_MAJOR",
         "TPU_DSV4_HONOR_CONTINUE_FINAL_MESSAGE",
     ]
-    # Topology each TPU host or pod is given for itself (device plugins, GKE):
-    # the driver's values would override another host's own. The backend
-    # selectors (TPU_MULTIHOST_BACKEND, TPU_BACKEND_TYPE) are the same on every
-    # host and are forwarded.
-    _HOST_ENV_VARS = frozenset({"TPU_CHIPS_PER_HOST_BOUNDS", "TPU_HOST_BOUNDS"})
+    # The names this package knows (`known_env_var_names`) that are NOT
+    # forwarded to vLLM's Ray data-parallel engine actors: each host or each
+    # process has its own value, so the driver's would be wrong on another
+    # host or rank. Every other known name that is set is forwarded
+    # (`_forward_knobs_to_ray_dp_actors`).
+    _NOT_FORWARDED_ENV_VARS = frozenset(
+        {
+            # The host's own topology, identity, hardware and install (device
+            # plugins, GKE, the launcher).
+            "DEBUG_TPU_LOCAL_RANK_OFFSET",
+            "TPU_ACCELERATOR_TYPE",
+            "TPU_CHIPS_PER_HOST_BOUNDS",
+            "TPU_HOST_BOUNDS",
+            "TPU_LIBRARY_PATH",
+            "TPU_LOCAL_RANK_OFFSET",
+            "TPU_NAME",
+            "TPU_NODE_ID",
+            "TPU_RAIDEN_ADVERTISE_HOST",
+            "TPU_WORKER_ID",
+            # Computed by this package in each process: ranks, rendezvous,
+            # topology, chip binding.
+            "ALLOW_MULTIPLE_LIBTPU_LOAD",
+            "LOCAL_RANK",
+            "LOCAL_WORLD_SIZE",
+            "MASTER_ADDR",
+            "MASTER_PORT",
+            "NODE_RANK",
+            "RAIDEN_DISABLE_SINGLETON_WORKER",
+            "RANK",
+            "TORCH_TPU_DP_MASTER_ADDR",
+            "TORCH_TPU_DP_MASTER_PORT",
+            "TORCH_TPU_DP_SIZE",
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            "TORCH_TPU_TOPOLOGY",
+            "TORCH_TPU_XPROF_SESSION_ID",
+            "TPU_NUM_HOSTS",
+            "TPU_VISIBLE_CHIPS",
+            "TPU_VISIBLE_DEVICES",
+            "WORLD_SIZE",
+            # The copy list itself.
+            "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY",
+        }
+    )
 
     @classmethod
     def pre_register_and_update(
@@ -1089,30 +1128,50 @@ class TpuPlatform(Platform):
         """Add this package's set knobs to the env vars vLLM copies to its Ray
         data-parallel engine actors.
 
-        Those actors get only vLLM's own names and the ones listed in
-        VLLM_RAY_EXTRA_ENV_VARS_TO_COPY (vllm/ray/ray_env.py), so they would
-        otherwise build with this package's defaults. The front end reads the
-        list when it starts the actors, after this runs. Names this package
-        writes itself are derived again in every process, and the host
-        topology is each host's own; both stay out.
-        """
-        from vllm_torchtpu.env_validation import PACKAGE_WRITTEN_ENV_VARS
+        Those actors get vLLM's own names, `VLLM_`-prefixed ones and the ones
+        listed in VLLM_RAY_EXTRA_ENV_VARS_TO_COPY (vllm/ray/ray_env.py), so
+        they would otherwise build with this package's defaults. The front end
+        reads the list when it starts the actors, after this runs. Every name
+        this package knows is forwarded when set, except
+        `_NOT_FORWARDED_ENV_VARS`: names each host or process has its own
+        value for. A name the package only defaults or extends (e.g.
+        TPU_PREMAPPED_BUFFER_SIZE, LIBTPU_INIT_ARGS) is forwarded, so an
+        operator's value reaches the actors.
 
+        Raises RuntimeError if vLLM's env cache is on in this process: the
+        copy would then read the old list and drop the names without error.
+        """
         if vllm_config.parallel_config.data_parallel_backend != "ray":
             return
         listed = vllm_envs.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY
         names = [name.strip() for name in listed.split(",") if name.strip()]
-        # Copies the names that are set; reads no values.
-        added = [
+        # Copies the names that are set; reads no values. vLLM copies
+        # `VLLM_`-prefixed names itself.
+        added = sorted(
             name
-            for name in cls.additional_env_vars
-            if name in os.environ
-            and name not in PACKAGE_WRITTEN_ENV_VARS
-            and name not in cls._HOST_ENV_VARS
-            and name not in names
-        ]
-        if added:
-            os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(names + added)
+            for name in cls.known_env_var_names() - cls._NOT_FORWARDED_ENV_VARS
+            if name in os.environ and not name.startswith("VLLM_") and name not in names
+        )
+        if not added:
+            return
+        # TODO: vLLM's CoreEngineActorManager (vllm/v1/engine/utils.py) calls
+        # get_env_vars_to_copy without `current_platform.additional_env_vars`,
+        # which its `additional_vars` parameter exists for. Once the pinned
+        # vLLM passes the platform's names there, pass them that way and drop
+        # this write to the operator's variable.
+        os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(names + added)
+        copied = {
+            name.strip()
+            for name in vllm_envs.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY.split(",")
+        }
+        if missing := [name for name in added if name not in copied]:
+            raise RuntimeError(
+                "vLLM's env cache is on in this process, so the Ray "
+                "data-parallel engine actors would not get these set knobs: "
+                f"{', '.join(missing)}. Start the engine actors before anything "
+                "turns the cache on, or list the names in "
+                "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY."
+            )
 
     @classmethod
     def known_env_var_names(cls) -> set[str]:
