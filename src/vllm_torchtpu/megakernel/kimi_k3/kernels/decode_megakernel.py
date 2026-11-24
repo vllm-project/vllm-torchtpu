@@ -2548,6 +2548,7 @@ class AttentionCommunicationWorkspace:
     routed_send_vmem: Any = None  # above B32: [8 * lane payload, 128] FP32
     attention_gather_vmem: Any = None  # B4: private final-gather packets
     routed_consumed: Any = None  # routed reduce-scatter: host-mates done reading their slots
+    shared_consumed: Any = None  # chunked shared reduction: [2] peers done reading a chunk's lanes / host slots
     pair_semaphores: Any = None  # DP MoE-input gather: the rank pair's half-wire swap
     moe_gather_hbm: Any = None  # scratch-tree experiment (VAR_GATHER_HBM): the MoE-input gather's wires in HBM
     attn_gather_hbm: Any = None  # ... and the pre-attention gather's
@@ -3062,6 +3063,7 @@ def moe(
     )
     routed_send_vmem = communication_workspace.routed_send_vmem
     routed_consumed = communication_workspace.routed_consumed
+    shared_consumed = communication_workspace.shared_consumed
     send_semaphores = communication_workspace.send_semaphores
     receive_semaphores = communication_workspace.receive_semaphores
     reduction_phase = communication_workspace.reduction_phase
@@ -4419,6 +4421,30 @@ def moe(
             pl.ds(pl.multiple_of(chunk * shared_chunk_tokens, shared_chunk_tokens), shared_chunk_tokens)
         ]
 
+    def signal_shared_consumed(index, offsets):
+        for offset in offsets:
+            pl.semaphore_signal(shared_consumed.at[index], 1, device_id=(rank ^ offset,),
+                                device_id_type=pl.DeviceIdType.MESH)
+
+    def finish_shared_chunk_in_host(chunk):
+        """finish_shared_reduction for one chunk: the lanes' sum, then the host sends, each slot reused only once its
+        reader has read the previous chunk's."""
+        payload = shared_chunk_payload
+        for offset in range(7, 0, -1):
+            shared_shard_copy(offset).wait()
+        encode_shared_shard(
+            decode_shared_shard(shared_local_reduction_vmem[:, :payload, :]),
+            shared_host_reduction_vmem.at[rank // 8],
+        )
+        signal_shared_consumed(0, range(1, 8))  # this rank's receive lanes are read
+
+        @pl.when(chunk > 0)
+        def _():
+            pl.semaphore_wait(shared_consumed.at[1], 3)
+
+        for offset in range(3, 0, -1):
+            shared_copy(payload, offset, True).start()
+
     def shared_event_step(state, check_ready):
         """Advance the chunked shared reduction by one event, if its transfers have completed (``check_ready``) or after waiting for them."""
         event = state[0]
@@ -4434,18 +4460,23 @@ def moe(
 
         @pl.when(kind == 0)
         def issue_chunk():
-            begin_shared_reduction(shared_chunk_rows(chunk)[:, :shared_width].astype(jnp.bfloat16))
-            state[0] = event + 1
+            # The chunk's sends land in the host-mates' receive lanes: only once each has read the previous chunk's.
+            def body():
+                pl.semaphore_wait(shared_consumed.at[0], 7)
+                begin_shared_reduction(shared_chunk_rows(chunk)[:, :shared_width].astype(jnp.bfloat16))
+                state[0] = event + 1
+
+            when_ready(pl.semaphore_read(shared_consumed.at[0]) >= 7, body)
 
         @pl.when(kind == 1)
         def sum_in_host():
-            ready = jnp.bool_(True)
+            ready = pl.semaphore_read(shared_consumed.at[1]) >= jnp.where(chunk > 0, 3, 0)
             for peer in range(7):
                 ready = ready & (pl.semaphore_read(shared_send_semaphores.at[peer]) >= expected)
                 ready = ready & (pl.semaphore_read(shared_receive_semaphores.at[peer]) >= expected)
 
             def body():
-                finish_shared_reduction(shared_chunk_payload)
+                finish_shared_chunk_in_host(chunk)
                 state[0] = event + 1
 
             when_ready(ready, body)
@@ -4459,6 +4490,7 @@ def moe(
 
             def body():
                 finish_shared_host_chunk(shared_chunk_payload, shared_chunk_rows(chunk))
+                signal_shared_consumed(1, [8 * offset for offset in (1, 2, 3)])
                 state[0] = event + 1
 
             when_ready(ready, body)
@@ -4478,6 +4510,7 @@ def moe(
     # With the staged latent gather the shared reduction starts after the gather: its sends (about 1.8 MB a core to the host's other cores)
     # would otherwise share the host's links with the gather's host stage and slow it by 3-4x; the reduction has the whole expert loop.
     if shared_chunks > 1:
+        assert shared_consumed is not None, "shared_reduction_chunks needs the routed reduce-scatter's consumed semaphores"
         assert (
             reduce_scatter_shared_output and shared_sharded and overlap_shared_reduction and staged_gather and forward_tail
             and ROUTED_EXPERT_STREAM
@@ -4574,6 +4607,9 @@ def moe(
                     return carry
 
                 jax.lax.fori_loop(0, shared_events, one, 0)
+            # The last chunk's reads, so the next layer's chunk 0 may reuse the lanes and host slots.
+            pl.semaphore_wait(shared_consumed.at[0], 7)
+            pl.semaphore_wait(shared_consumed.at[1], 3)
             return
 
         @pl.when(progress_state[0] == 0)
@@ -10003,11 +10039,13 @@ def stack(
         if pair_split_gather or pair_split_pieces:
             *common, pair_send, pair_receive = common
             pair_semaphores = (pair_send.at[0], pair_receive.at[0])
-        routed_consumed = None
+        routed_consumed = shared_consumed = None
         if moe_routed_reduce_scatter:
-            *common, routed_consumed = common
+            *common, consumed = common
+            routed_consumed, shared_consumed = consumed.at[0], consumed.at[1:3]
         communication_workspace = AttentionCommunicationWorkspace(
             *common, attention_gather_vmem=gather_wire, routed_consumed=routed_consumed,
+            shared_consumed=shared_consumed,
             pair_semaphores=pair_semaphores,
             moe_gather_hbm=gather_hbm_refs[0], attn_gather_hbm=gather_hbm_refs[1], pair_lanes_vmem=pair_lanes,
         )
@@ -13348,7 +13386,7 @@ def stack(
         tpu.VMEM((batch_size, 4096), jnp.bfloat16),
         *projection_staging_scratch(batch_size, attention_dp, single_owner),
         *(() if routed_send_on_staging else routed_send_scratch(batch_size)),
-        *((tpu.SemaphoreType.REGULAR,) if moe_routed_reduce_scatter else ()),
+        *((tpu.SemaphoreType.REGULAR((3,)),) if moe_routed_reduce_scatter else ()),
         *((tpu.SemaphoreType.DMA((1,)), tpu.SemaphoreType.DMA((1,))) if pair_split_gather or pair_split_pieces else ()),
         # Four 7168-element BF16 wires, padded to 64 BF16 transport rows.
         # Private storage (see B4_ATTENTION_GATHER).
