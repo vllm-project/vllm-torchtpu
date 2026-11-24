@@ -265,9 +265,10 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
 
     assert len(graphs) >= 4
-    # The optional paths ran only when enabled.
+    # The optional paths ran only when enabled; the fused chain also only
+    # outside synthetic acceptance, the only mode where serving takes it.
     assert bool(token_graphs) == optional_paths
-    assert bool(fused_graphs) == optional_paths
+    assert bool(fused_graphs) == (optional_paths and not synthetic)
     assert candidate_calls
     assert [
         op
