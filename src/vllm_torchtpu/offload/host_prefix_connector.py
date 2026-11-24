@@ -61,7 +61,8 @@ Ordering rules the worker follows:
 - On preemption (`need_flush`), every in-flight transfer is awaited before the
   step runs, because a preempted request's blocks can be reused at once.
 
-Set `VLLM_TPU_HOST_KV_CHECKSUM=1` to verify every transfer end to end: the
+Set `VLLM_TPU_HOST_KV_CHECKSUM=1` (or `VLLM_TPU_HOST_KV_CHECKSUM_FILE` to a path
+whose existence switches the mode on) to verify every transfer end to end: the
 worker records the SHA-256 of each source block read through torch when its
 store completes, checks the host copy against it, and checks every loaded
 block against the digest of the host block it came from (log lines
@@ -102,6 +103,15 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _CHECKSUM = os.environ.get("VLLM_TPU_HOST_KV_CHECKSUM", "0") == "1"
+# When set, checksum mode is on only while this file exists, so a test can
+# switch it off before a timed phase without restarting the server.
+_CHECKSUM_FILE = os.environ.get("VLLM_TPU_HOST_KV_CHECKSUM_FILE", "")
+
+
+def _checksum_on() -> bool:
+    if _CHECKSUM_FILE:
+        return os.path.exists(_CHECKSUM_FILE)
+    return _CHECKSUM
 # Seconds between `HOSTKV stats` log lines of one worker.
 _STATS_EVERY_S = float(os.environ.get("VLLM_TPU_HOST_KV_STATS_S", "60"))
 
@@ -583,7 +593,7 @@ class TPUHostPrefixWorker:
             done - transfer.issued,
             done - transfer.created,
         )
-        if _CHECKSUM:
+        if _checksum_on():
             self._checksum(transfer)
         if transfer.is_store:
             self._completed_store_events[transfer.event_idx] = 1
@@ -614,24 +624,29 @@ class TPUHostPrefixWorker:
         return digest.hexdigest()
 
     def _checksum(self, transfer: _Transfer) -> None:
-        good = bad = 0
+        good = bad = unknown = 0
         for gpu, cpu in zip(transfer.gpu_blocks, transfer.cpu_blocks):
             device = self._device_digest(gpu)
             if transfer.is_store:
                 host = self._host_digest(cpu)
                 self._digests[cpu] = device
                 ok = host == device
+            elif cpu not in self._digests:
+                # Stored while checksum mode was off.
+                unknown += 1
+                continue
             else:
-                ok = self._digests.get(cpu) == device
+                ok = self._digests[cpu] == device
             good += ok
             bad += not ok
         logger.info(
-            "HOSTKV checksum %s event=%d blocks=%d equal=%d different=%d",
+            "HOSTKV checksum %s event=%d blocks=%d equal=%d different=%d unknown=%d",
             "store" if transfer.is_store else "load",
             transfer.event_idx,
             len(transfer.gpu_blocks),
             good,
             bad,
+            unknown,
         )
 
 
