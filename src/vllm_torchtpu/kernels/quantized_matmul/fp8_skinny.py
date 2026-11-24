@@ -78,11 +78,13 @@ _ROW_TILE = 32
 
 # Per-shape setting: (k, n) -> (split, tile, nbuf). `split` is the tiling ('n' or
 # 'k', see the module docstring), `tile` the tile extent along that axis, and
-# `nbuf` the number of tile copies in flight. Each entry is the fastest setting
-# measured on TPU v7x for that shape with a weight that is not in any cache. No
-# other TPU generation was measured. When two settings tie, the entry is the one
-# with the smaller ring. `supports` routes only these shapes to the kernel; other
-# shapes stay on XLA.
+# `nbuf` the number of tile copies in flight. The entries come from a sweep on TPU
+# v7x with a weight that is not in any cache; no other generation was measured. A
+# later microbenchmark over 1 to 64 rows found faster settings for three shapes:
+# ("n", 2688, 1) for (6144, 2688), ("k", 1024, 2) for (1024, 6144) and
+# ("n", 1536, 1) for (6144, 1536). The entries stay until an end-to-end run
+# measures those. `supports` routes only these shapes to the kernel; other shapes
+# stay on XLA.
 TUNED = {
     (6144, 2688): ("k", 1024, 3),
     (2048, 16384): ("n", 1024, 4),
@@ -179,36 +181,16 @@ def supports(x: jax.Array, w_q: jax.Array, w_s: jax.Array) -> bool:
     )
 
 
-def _kernel(
-    idx_ref,
-    x_ref,
-    ws_ref,
-    w_hbm,
-    o_ref,
-    xq_ref,
-    xs_ref,
-    wbuf,
-    sem,
-    *acc,
-    split,
-    t,
-    n_tiles,
-    nbuf,
-    q_dtype,
-):
-    # Index of the weight in the stack: 0 for a single weight (a [1, k, n] view).
-    s = idx_ref[0]
+_NN = (((1,), (0,)), ((), ()))  # dot_general dims of x [m, k] @ w [k, n]
 
-    def copy(j):
-        if split == "n":
-            src = w_hbm.at[s, :, pl.ds(j * t, t)]
-        else:
-            src = w_hbm.at[s, pl.ds(j * t, t), :]
-        return pltpu.make_async_copy(src, wbuf.at[j % nbuf], sem.at[j % nbuf])
 
-    for j in range(min(nbuf, n_tiles)):
-        copy(j).start()
+def _tile_copy(src, wbuf, sem, j, nbuf):
+    return pltpu.make_async_copy(src, wbuf.at[j % nbuf], sem.at[j % nbuf])
 
+
+def _quantize_rows(x_ref, xq_ref, xs_ref, q_dtype):
+    """Quantizes x per row as util.quantize_tensor does; writes x_q (as bf16) and
+    the row scales."""
     q_max = float(jnp.finfo(q_dtype).max)
     x = x_ref[...]
     scale = jnp.max(jnp.abs(x), axis=1, keepdims=True).astype(
@@ -221,31 +203,101 @@ def _kernel(
     xq_ref[...] = x_q.astype(xq_ref.dtype)
     xs_ref[...] = scale
 
-    dn = (((1,), (0,)), ((), ()))
+
+def _ring(copy, n_tiles, nbuf, prologue, step):
+    """Starts nbuf tile copies, runs prologue, then for each tile j waits for it,
+    runs step(j) and starts the copy of tile j + nbuf into the freed slot."""
+    for j in range(min(nbuf, n_tiles)):
+        copy(j).start()
+    prologue()
     for j in range(n_tiles):
         copy(j).wait()
-        w = wbuf[j % nbuf]
-        if split == "n":
-            cols = slice(j * t, (j + 1) * t)
-            y = jax.lax.dot_general(
-                xq_ref[...], w, dn, preferred_element_type=jnp.float32
-            )
-            o_ref[:, cols] = (y * xs_ref[...] * ws_ref[:, cols]).astype(o_ref.dtype)
-        else:
-            y = jax.lax.dot_general(
-                xq_ref[:, j * t : (j + 1) * t],
-                w,
-                dn,
-                preferred_element_type=jnp.float32,
-            )
-            if j == 0:
-                acc[0][...] = y
-            else:
-                acc[0][...] += y
+        step(j)
         if j + nbuf < n_tiles:
             copy(j + nbuf).start()
-    if split == "k":
-        o_ref[...] = (acc[0][...] * xs_ref[...] * ws_ref[...]).astype(o_ref.dtype)
+
+
+def _kernel_n(
+    idx_ref,
+    x_ref,
+    ws_ref,
+    w_hbm,
+    o_ref,
+    xq_ref,
+    xs_ref,
+    wbuf,
+    sem,
+    *,
+    t,
+    n_tiles,
+    nbuf,
+    q_dtype,
+):
+    """Split 'n': tile j is the column window j and writes its own output columns."""
+    s = idx_ref[0]  # index of the weight in the stack: 0 for a single weight
+
+    def copy(j):
+        return _tile_copy(w_hbm.at[s, :, pl.ds(j * t, t)], wbuf, sem, j, nbuf)
+
+    def step(j):
+        cols = slice(j * t, (j + 1) * t)
+        y = jax.lax.dot_general(
+            xq_ref[...], wbuf[j % nbuf], _NN, preferred_element_type=jnp.float32
+        )
+        o_ref[:, cols] = (y * xs_ref[...] * ws_ref[:, cols]).astype(o_ref.dtype)
+
+    _ring(
+        copy,
+        n_tiles,
+        nbuf,
+        lambda: _quantize_rows(x_ref, xq_ref, xs_ref, q_dtype),
+        step,
+    )
+
+
+def _kernel_k(
+    idx_ref,
+    x_ref,
+    ws_ref,
+    w_hbm,
+    o_ref,
+    xq_ref,
+    xs_ref,
+    wbuf,
+    sem,
+    acc_ref,
+    *,
+    t,
+    n_tiles,
+    nbuf,
+    q_dtype,
+):
+    """Split 'k': tile j is the row window j; acc_ref sums the tiles in float32."""
+    s = idx_ref[0]  # index of the weight in the stack: 0 for a single weight
+
+    def copy(j):
+        return _tile_copy(w_hbm.at[s, pl.ds(j * t, t), :], wbuf, sem, j, nbuf)
+
+    def step(j):
+        y = jax.lax.dot_general(
+            xq_ref[:, j * t : (j + 1) * t],
+            wbuf[j % nbuf],
+            _NN,
+            preferred_element_type=jnp.float32,
+        )
+        if j == 0:
+            acc_ref[...] = y
+        else:
+            acc_ref[...] += y
+
+    _ring(
+        copy,
+        n_tiles,
+        nbuf,
+        lambda: _quantize_rows(x_ref, xq_ref, xs_ref, q_dtype),
+        step,
+    )
+    o_ref[...] = (acc_ref[...] * xs_ref[...] * ws_ref[...]).astype(o_ref.dtype)
 
 
 def _vmem_bytes(m, k, n, out_dtype, split, t, nbuf) -> int:
@@ -289,7 +341,9 @@ def _vmem_bytes(m, k, n, out_dtype, split, t, nbuf) -> int:
 
 
 @functools.cache
-def _build(m, k, n, n_stack, w_dtype, out_dtype, split, t, nbuf):
+def _build(m, k, n, w_dtype, out_dtype, split, t, nbuf):
+    if split not in ("n", "k"):
+        raise ValueError(f"split must be 'n' or 'k', got {split!r}")
     full = k if split == "k" else n
     if full % t or t % LANE:
         raise ValueError(
@@ -315,7 +369,11 @@ def _build(m, k, n, n_stack, w_dtype, out_dtype, split, t, nbuf):
     if split == "k":
         scratch.append(pltpu.VMEM((m, n), jnp.float32))
     kern = functools.partial(
-        _kernel, split=split, t=t, n_tiles=n_tiles, nbuf=nbuf, q_dtype=w_dtype
+        _kernel_n if split == "n" else _kernel_k,
+        t=t,
+        n_tiles=n_tiles,
+        nbuf=nbuf,
+        q_dtype=w_dtype,
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=1,
@@ -372,7 +430,8 @@ def fp8_skinny_matmul(
       ValueError: If ``x`` is not bf16 or does not have 1 to ``MAX_M`` rows, if
         ``w_q`` is not FP8 E4M3, if the ``k`` of ``x`` and ``w_q`` differ, if
         ``n`` is not a multiple of 128, or if ``w_s`` is not of shape ``[n]``.
-        Also if the tile does not divide the split extent (``n`` for ``'n'``,
+        Also if the split is not ``'n'`` or ``'k'``, if the tile does not divide
+        the split extent (``n`` for ``'n'``,
         ``k`` for ``'k'``) or is not a multiple of 128, or if the setting needs
         more than ``VMEM_FRACTION`` of the chip's VMEM (for example the default
         setting of a shape outside ``TUNED``).
@@ -409,7 +468,7 @@ def fp8_skinny_matmul_stacked(x, w_stack, idx, w_s, *, n_logical=None, config=No
       ValueError: As in ``fp8_skinny_matmul``.
     """
     m, k = x.shape
-    n_stack, k_w, n = w_stack.shape
+    _, k_w, n = w_stack.shape
     if not 1 <= m <= MAX_M:
         raise ValueError(f"x has {m} rows; the kernel takes 1 to {MAX_M} rows")
     if x.dtype != jnp.bfloat16:
@@ -429,7 +488,7 @@ def fp8_skinny_matmul_stacked(x, w_stack, idx, w_s, *, n_logical=None, config=No
             f"got {tuple(w_s.shape)}"
         )
     split, t, nbuf = config or pick_config(k, n)
-    call = _build(m, k, n, n_stack, w_stack.dtype, x.dtype, split, t, nbuf)
+    call = _build(m, k, n, w_stack.dtype, x.dtype, split, t, nbuf)
     out = call(idx, x, w_s.reshape(1, n).astype(jnp.float32), w_stack)
     if n_logical is not None and n_logical != n:
         out = out[:, :n_logical]
