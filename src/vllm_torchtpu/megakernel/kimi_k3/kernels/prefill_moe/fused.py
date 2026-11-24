@@ -70,6 +70,12 @@ EP8 = _Experts(local=112, middle=768)
 # dequantization, so their folds cost little; the smaller bodies do not.
 DOWN_PANEL_ROWS_8K = (4, 8, 16, 32)
 
+# DOWN_PANEL_ROWS_8K when the folds read their routing weights from VMEM
+# (_routed_experts' probability_rows): a fold then costs fewer bundles than a
+# route of the combine tail loop, so the 192/256-row bodies fold a whole
+# previous tile.
+VECTOR_DOWN_PANEL_ROWS_8K = (4, 8, 48, 64)
+
 # Routed rows per chunk of the 8K combine loop; rows past whole chunks go to
 # its one-row tail loop.
 COMBINE_ROWS_8K = 8
@@ -1364,6 +1370,20 @@ def _join_tiles(tiles, joined, count):
     return lax.fori_loop(0, count, tile, (jnp.int32(0), jnp.int32(0)))[0]
 
 
+def _lane_splat(rows, index, shape):
+    """Element ``index`` of the flat ``rows`` ``[n, 128]`` as a ``shape``
+    vector, without a scalar load: a sublane-broadcast read of its row and a
+    lane gather."""
+    sublanes = pl.cdiv(shape[0], 8) * 8
+    row = jnp.broadcast_to(rows[pl.ds(_floordiv_pow2(index, 128), 1), :], (sublanes, rows.shape[-1]))
+    lane = jnp.full((*row.shape, 1), _mod_pow2(index, 128), jnp.int32)
+    numbers = lax.GatherDimensionNumbers(
+        offset_dims=(), collapsed_slice_dims=(1,), start_index_map=(1,),
+        operand_batching_dims=(0,), start_indices_batching_dims=(0,))
+    value = lax.gather(row, lane, numbers, (1, 1), mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS)
+    return value[:shape[0]].reshape(1, *shape)
+
+
 def _routed_experts(
     latent,
     gu_weights,
@@ -1384,11 +1404,15 @@ def _routed_experts(
     overlap_last_reduce=None,
     capacity=None,
     experts=EP16,
+    probability_rows=None,
 ):
     """Joint GU/SiTU/first-down pipeline followed by remaining columns.
 
     ``capacity``: the most routes the metadata holds (default: every route
     below 8K tokens, 32768 at 8K); the ring's length is the tables'.
+    ``probability_rows``: ``probabilities`` copied to VMEM ``[capacity / 128,
+    128]``; given, the routes folded into the down panels read their weights
+    from it (_lane_splat) instead of from SMEM.
     ``overlap_last_reduce(reduce)`` runs the last column's reduce-scatter,
     once the columns' VMEM is released: ``reduce(idle, polls)`` drains it,
     calling ``idle(poll)`` after each of at least ``polls`` polls. Without it
@@ -1398,7 +1422,8 @@ def _routed_experts(
     unroll = 8 if tokens < 8192 else COMBINE_ROWS_8K
     gu_unroll = 4 if tokens < 8192 else 8
     first_down_unroll = 2 if tokens < 8192 else 8
-    remaining_down_unroll = (8,) if tokens < 8192 else DOWN_PANEL_ROWS_8K
+    remaining_down_unroll = (8,) if tokens < 8192 else (
+        DOWN_PANEL_ROWS_8K if probability_rows is None else VECTOR_DOWN_PANEL_ROWS_8K)
     poll_stride = 1 if tokens < 8192 else RING_POLL_STRIDE_8K
     if capacity is None:
         capacity = 0 if tokens < 8192 else 32768
@@ -1548,12 +1573,18 @@ def _routed_experts(
                 cast[...] = values.astype(jnp.bfloat16)
                 subtotal_vmem.at[pl.ds(b * store_tile, store_tile)][...] = cast[...]
 
-        def update_group(source, indices, rows, valid=None):
+        def update_group(source, indices, rows, valid=None, *, vector_weights=False):
             """Routes ``indices`` (``source`` rows ``rows``) of one expert tile:
             an expert holds a token at most once, so every sum loads before the
-            first store. Invalid routes add to the spare row ``tokens``."""
+            first store. Invalid routes add to the spare row ``tokens``.
+            ``vector_weights`` reads the weights from ``probability_rows``: it
+            halves the scalar loads, which bound a fold under the MXU's work,
+            but its lane gathers lengthen the standalone combine loop."""
             dests = [destinations[i] for i in indices]
-            weights = [probabilities[i] for i in indices]
+            if vector_weights and probability_rows is not None:
+                weights = [_lane_splat(probability_rows, i, sums.shape[1:]) for i in indices]
+            else:
+                weights = [probabilities[i] for i in indices]
             if valid is not None:
                 dests = [jnp.where(v, d, tokens) for v, d in zip(valid, dests, strict=True)]
             values = [source.at[pl.ds(row, 1)][...].astype(jnp.float32) for row in rows]
@@ -1562,7 +1593,7 @@ def _routed_experts(
             for target, old, value, weight in zip(targets, olds, values, weights, strict=True):
                 target[...] = old + value * weight
 
-        def inline_updates(metadata, g, source, offsets):
+        def inline_updates(metadata, g, source, offsets, *, vector_weights=False):
             previous_g = jnp.maximum(g - 1, 0)
             start = metadata.gm_id_to_m_offset[previous_g]
             end = metadata.gm_id_to_m_offset[previous_g + 1]
@@ -1574,6 +1605,7 @@ def _routed_experts(
                     [jnp.minimum(start + offset, end - 1) for offset in part],
                     [row0 + offset for offset in part],
                     [(g > 0) & (start + offset < end) for offset in part],
+                    vector_weights=vector_weights,
                 )
 
         def consume(metadata, tile_g, source, first=0, *, loop_unroll=unroll):
@@ -1648,7 +1680,7 @@ def _routed_experts(
                 base = (moved_rows if first else 0) + piece * panel_count * down_unroll[-1]
                 inline_updates(metadata, g, previous, [
                     base + panel * panel_rows(bucket) + row for row in range(panel_rows(bucket))
-                ])
+                ], vector_weights=True)
 
             if not first:
 
@@ -1916,8 +1948,10 @@ def _routed_experts(
         run,
         metadata=metadata_scratch(),
         # Products and subtotals as 128-lane panels ([7, 128] at tn=896): no
-        # padding and no masked stores (see _down_inner).
-        packed=pltpu.VMEM((2, remaining_tm, _floordiv_pow2(tn, 128), 128), x.dtype),
+        # padding and no masked stores (see _down_inner). The sublane tile
+        # past remaining_tm rows takes the reads of a joined tile's masked
+        # folds, which add to the spare sums row only.
+        packed=pltpu.VMEM((2, remaining_tm + sub, _floordiv_pow2(tn, 128), 128), x.dtype),
         sums=pltpu.VMEM((tokens + 1, _floordiv_pow2(tn, 128), 128), jnp.float32),
         cast=pltpu.VMEM((store_tile, tn), x.dtype),
         sends=pltpu.SemaphoreType.DMA((streams,)),
@@ -4443,7 +4477,9 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
     of the chip partner's half cross to the partner there, instead of in the
     tail's chip-pair psum_scatter. Returns this core's rows' FP32 sums
     ``[tokens / n, 3584]``, its FP32 shared partial ``[2 tokens / n, hidden]``
-    and the partner's partial of this core's rows ``[tokens / n, hidden]``."""
+    (unsliced in its tile-padded buffer: a static slice here would be copied
+    whole, while the consumer's dynamic slice reads it in place) and the
+    partner's partial of this core's rows ``[tokens / n, hidden]``."""
     ranks = tables.shape[-1]
     local_rows = tokens // ranks
     shape = (capacity // 128, 128)
@@ -4456,10 +4492,11 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
 
     def kernel(tables_ref, counts_ref, layer_ref, latent_ref, ids_ref, probs_ref, gu, gus, down,
                ds, mid_ref, shared_down_ref, out_ref, middle_ref, partial_ref, partner_ref, ids_smem,
-               probs_smem, offset, sems, pair_sems):
+               probs_smem, probs_vmem, offset, sems, pair_sems):
         _enter_pair_exchange(ranks)
         copies = (pltpu.make_async_copy(ids_ref, ids_smem, sems.at[0]),
-                  pltpu.make_async_copy(probs_ref, probs_smem, sems.at[1]))
+                  pltpu.make_async_copy(probs_ref, probs_smem, sems.at[1]),
+                  pltpu.make_async_copy(probs_ref, probs_vmem, sems.at[2]))
         for copy in copies:
             copy.start()
         for copy in copies:
@@ -4469,6 +4506,7 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
             latent_ref, gu, gus, down, ds, counts_ref, _FlatMetadata(ids_smem),
             _FlatMetadata(probs_smem), tables_ref, layer_ref, offset, middle_ref, out_ref,
             tokens=tokens, probabilities_ready=lambda: None, capacity=capacity,
+            probability_rows=probs_vmem,
             overlap_last_reduce=functools.partial(
                 _shared_down_overlapped, mid=mid_ref, down=shared_down_ref.at[layer_ref[0]],
                 partial=partial_ref, partner=partner_ref, sems=pair_sems, tiles=tiles),
@@ -4485,8 +4523,8 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
             in_specs=(hbm,) * 9,
             out_specs=(hbm,) * 4,
             scratch_shapes=(pltpu.SMEM(shape, jnp.int32), pltpu.SMEM(shape, jnp.float32),
-                            pltpu.SMEM((1,), jnp.int32), pltpu.SemaphoreType.DMA((2,)),
-                            pltpu.SemaphoreType.DMA((2,))),
+                            pltpu.VMEM(shape, jnp.float32), pltpu.SMEM((1,), jnp.int32),
+                            pltpu.SemaphoreType.DMA((3,)), pltpu.SemaphoreType.DMA((2,))),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=collective_id,
@@ -4497,4 +4535,4 @@ def routed_experts_ring(latent, ids, probs, counts, layer, expert_gu, expert_gus
         name=f"fused_moe_experts_{tokens}",
     )(jnp.asarray(tables, jnp.int32), counts, layer, latent.reshape(tokens, 2, 1792), ids, probs,
       expert_gu, expert_gus, expert_down, expert_ds, shared_mid, shared_down)
-    return reduced, partial[:2 * local_rows, :hidden], partner[:, :hidden]
+    return reduced, partial, partner[:, :hidden]

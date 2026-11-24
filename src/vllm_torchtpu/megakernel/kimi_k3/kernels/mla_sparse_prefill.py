@@ -113,6 +113,7 @@ def absorb_parts(query, key_value_up):
 
 
 TILE_ROWS = 8  # query rows per tile of the query projection's output
+STEP_ROWS = 8  # query rows per step of the stage's attention kernel (divides TILE_ROWS)
 
 
 def absorb_parts_tiles(query, key_value_up):
@@ -251,22 +252,12 @@ def _row_kernel(count_ref, *refs):
     ``[H, 512]`` and ``[q_rope | 0]`` ``[H, 128]``, the keys, the output. The
     nope part goes in two BF16 parts (its rounding, then the FP32 remainder),
     so the scores lose no BF16 rounding of it. A row of no keys (``count``
-    zero: past the window's tokens) gives zeros without reading its keys,
-    which the gather may leave unwritten."""
+    zero: past the window's tokens) gives zeros (:func:`_attend_step`)."""
     keys_ref, out_ref = refs[-2:]
     step = pl.program_id(0)
     rows = out_ref.shape[0]
     topk = keys_ref.shape[0] // rows if len(keys_ref.shape) == 2 else keys_ref.shape[2] * 4
-    for r in range(rows):
-        count = count_ref[step * rows + r]
-
-        @pl.when(count == 0)
-        def _(r=r):
-            out_ref[r] = jnp.zeros(out_ref.shape[1:], out_ref.dtype)
-
-        @pl.when(count > 0)
-        def _(r=r, count=count):
-            _attend_row(refs, r, count, topk)
+    _attend_step(refs, [count_ref[step * rows + r] for r in range(rows)], topk)
 
 
 def _row_tiles_kernel(count_ref, nope_ref, rope_ref, keys_ref, out_ref, nope_rows, rope_rows):
@@ -278,48 +269,88 @@ def _row_tiles_kernel(count_ref, nope_ref, rope_ref, keys_ref, out_ref, nope_row
     tile, part = pl.program_id(0), pl.program_id(1)
     rows = out_ref.shape[0]
 
-    @pl.when(part == 0)
-    def _():
+    def lay_out():
         for b in range(TILE_ROWS):
             nope_rows[b] = nope_ref[:, b, :]
             rope_rows[b] = rope_ref[0, :, b, :]
 
+    if rows < TILE_ROWS:
+        pl.when(part == 0)(lay_out)
     topk = keys_ref.shape[0] // rows if len(keys_ref.shape) == 2 else keys_ref.shape[2] * 4
     refs = (nope_rows, rope_rows, keys_ref, out_ref)
-    for r in range(rows):
-        row = part * rows + r
-        count = count_ref[tile * TILE_ROWS + row]
-
-        @pl.when(count == 0)
-        def _(r=r):
-            out_ref[r] = jnp.zeros(out_ref.shape[1:], out_ref.dtype)
-
-        @pl.when(count > 0)
-        def _(r=r, count=count, row=row):
-            _attend_row(refs, r, count, topk,
-                        query=lambda: (nope_rows[row], rope_rows[row].astype(jnp.bfloat16)))
+    first = part * rows
+    # A step of the whole tile lays it out in its attended region, under the first row's key latches.
+    _attend_step(refs, [count_ref[tile * TILE_ROWS + first + r] for r in range(rows)], topk,
+                 query=lambda r: (nope_rows[first + r], rope_rows[first + r].astype(jnp.bfloat16)),
+                 prologue=lay_out if rows == TILE_ROWS else None)
 
 
-def _attend_row(refs, r, count, topk, query=None):
-    """:func:`_row_kernel`'s row ``r`` of its step: its first ``count`` keys.
-    ``query``: the row's two query parts, else ``refs``' first two at ``r``."""
-    keys_ref, out_ref = refs[-2:]
-    contract = (((1,), (1,)), ((), ()))
+def _attend_step(refs, counts, topk, query=None, prologue=None):
+    """The step's rows (``counts`` their key counts) in one ``pl.when`` region, so that the scheduler
+    overlaps a row's softmax and P V with the next row's key latches. A row of no keys gives zeros
+    (its keys, which the gather may leave unwritten, are attended but unused); a step of no keys is
+    skipped. ``query(r)``: row ``r``'s two query parts, else ``refs``' first two at ``r``.
+    ``prologue()``: run first in the region."""
+    out_ref = refs[-1]
+    live = functools.reduce(jnp.logical_or, [count > 0 for count in counts])
+
+    @pl.when(jnp.logical_not(live))
+    def _():
+        out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
+
+    @pl.when(live)
+    def _():
+        if prologue is not None:
+            prologue()
+
+        def scores(r):
+            return _row_scores(refs, r, topk, query=None if query is None else functools.partial(query, r))
+
+        ahead = scores(0)
+        for r, count in enumerate(counts):
+            # The next row's score latches reach the MXU before this row's softmax, so they hide it.
+            this, ahead = ahead, scores(r + 1) if r + 1 < len(counts) else None
+            _row_output(refs, r, count, topk, this)
+
+
+def _ones_past_used(rope, axis: int):
+    """The rope plane's lanes ``[USED, LANES)`` (along ``axis``) as ones: P V's denominators."""
+    lane = jax.lax.broadcasted_iota(jnp.int32, rope.shape, axis)
+    return jnp.where(lane < USED - LATENT, rope, jnp.ones((), rope.dtype))
+
+
+def _row_planes(keys_ref, r, topk):
+    """Row ``r``'s keys as their five FP8 ``[topk, 128]`` planes."""
     if len(keys_ref.shape) == 2:
-        keys = keys_ref[pl.ds(r * topk, topk)].astype(jnp.bfloat16)
-    else:
-        keys = jnp.concatenate([pltpu.bitcast(keys_ref[r, p], jnp.float8_e4m3fn).astype(jnp.bfloat16)
-                                for p in range(PLANES)], axis=1)
-    lane = jax.lax.broadcasted_iota(jnp.int32, keys.shape, 1)
-    keys = jnp.where(lane < USED, keys, jnp.ones((), keys.dtype))
+        row_keys = keys_ref[pl.ds(r * topk, topk)]
+        return [row_keys[:, 128 * p:128 * (p + 1)] for p in range(PLANES)]
+    return [pltpu.bitcast(keys_ref[r, p], jnp.float8_e4m3fn) for p in range(PLANES)]
+
+
+def _row_scores(refs, r, topk, query=None):
+    """:func:`_row_kernel`'s row ``r`` of its step: its scores ``[H, topk]`` FP32.
+    ``query``: the row's two query parts, else ``refs``' first two at ``r``."""
+    contract = (((1,), (0,)), ((), ()))
+    planes = _row_planes(refs[-2], r, topk)
+    # The scores latch keys^T as plain MXU weights (twice the rate of a transposing latch), transposed as FP8.
+    keys_t = jnp.concatenate([*(plane.T.astype(jnp.bfloat16) for plane in planes[:-1]),
+                              _ones_past_used(planes[-1].T.astype(jnp.bfloat16), axis=0)], axis=0)
     nope, rope = (refs[0][r], None) if query is None else query()
     high = nope.astype(jnp.bfloat16)
     low = (nope - high.astype(jnp.float32)).astype(jnp.bfloat16)
-    latent = keys[:, :LATENT]
-    scores = (jax.lax.dot_general(high, latent, contract, preferred_element_type=jnp.float32)
-              + jax.lax.dot_general(low, latent, contract, preferred_element_type=jnp.float32)
-              + jax.lax.dot_general(refs[1][r] if rope is None else rope, keys[:, LATENT:], contract,
-                                    preferred_element_type=jnp.float32))
+    latent = keys_t[:LATENT]
+    return (jax.lax.dot_general(high, latent, contract, preferred_element_type=jnp.float32)
+            + jax.lax.dot_general(low, latent, contract, preferred_element_type=jnp.float32)
+            + jax.lax.dot_general(refs[1][r] if rope is None else rope, keys_t[LATENT:], contract,
+                                  preferred_element_type=jnp.float32))
+
+
+def _row_output(refs, r, count, topk, scores):
+    """Row ``r``'s output from its :func:`_row_scores`: the softmax over its first ``count`` keys, and P V."""
+    out_ref = refs[-1]
+    planes = _row_planes(refs[-2], r, topk)
+    keys = jnp.concatenate([*(plane.astype(jnp.bfloat16) for plane in planes[:-1]),
+                            _ones_past_used(planes[-1].astype(jnp.bfloat16), axis=1)], axis=1)
     valid = jax.lax.broadcasted_iota(jnp.int32, scores.shape, 1) < count
     scores = jnp.where(valid, scores, -jnp.inf)
     top = jnp.max(scores, axis=1, keepdims=True)
@@ -328,7 +359,7 @@ def _attend_row(refs, r, count, topk, query=None):
     weighted = jax.lax.dot_general(probabilities, keys, (((1,), (0,)), ((), ())),
                                    preferred_element_type=jnp.float32)  # [H, 640]
     denominator = weighted[:, USED:USED + 1]
-    out_ref[r] = weighted[:, :LATENT] / jnp.where(denominator > 0, denominator, 1.0)
+    out_ref[r] = jnp.where(count > 0, weighted[:, :LATENT] / jnp.where(denominator > 0, denominator, 1.0), 0.0)
 
 
 def mla_sparse_rows(query, keys, counts, *, rows: int = 2, tiles: bool = False):

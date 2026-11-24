@@ -3076,10 +3076,19 @@ def mixture_norm_resident_body(
     *,
     tile,
     eps,
+    chained=None,
 ):
     """``mixture_norm_tiled_body``'s arithmetic with each active block read
     once per tile into VMEM (not twice, each copy waited at once): the next
-    tile's prefix and blocks load during this tile's work."""
+    tile's prefix and blocks load during this tile's work.
+
+    ``chained`` (traced): run only that tile, as one of consecutive calls
+    over tiles ``0, 1, ...`` with the same refs and persistent scratch, so
+    the pipeline spans the calls: the weights and tile 0's rows load in
+    the call of tile 0, each call starts the next tile's rows, and tile
+    t's output store is awaited in the call of tile t + 2, tile 0's in its
+    own call (its rows may be read right after it) and the last two tiles'
+    in the last call."""
     tokens, hidden = prefix_ref.shape
     n_tiles = tokens // tile
     active_count = active_ref[0]
@@ -3088,10 +3097,17 @@ def mixture_norm_resident_body(
         pltpu.make_async_copy(folded_ref, folded_buf, weight_sems.at[0]),
         pltpu.make_async_copy(norm_ref, norm_buf, weight_sems.at[1]),
     )
-    for copy in weights:
-        copy.start()
-    for copy in weights:
-        copy.wait()
+
+    def load_weights():
+        for copy in weights:
+            copy.start()
+        for copy in weights:
+            copy.wait()
+
+    if chained is None:
+        load_weights()
+    else:
+        pl.when(chained == 0)(load_weights)
     folded = folded_buf[...]
     norm = norm_buf[...]
 
@@ -3112,15 +3128,21 @@ def mixture_norm_resident_body(
         return pltpu.make_async_copy(
             output_bufs.at[slot], output_ref.at[pl.ds(t * tile, tile), :], output_sems.at[slot])
 
-    load_prefix(0, 0).start()
-    each_block(lambda block: load_block(0, 0, block).start())
+    def load_first():
+        load_prefix(0, 0).start()
+        each_block(lambda block: load_block(0, 0, block).start())
+
+    if chained is None:
+        load_first()
+    else:
+        pl.when(chained == 0)(load_first)
 
     def tile_body(t):
         slot = t % 2
         load_prefix(t, slot).wait()
         each_block(lambda block: load_block(t, slot, block).wait())
 
-        @pl.when(t >= 2)
+        @pl.when((t >= 2) if chained is None else (t >= 3))  # chained: tile 0's at its call
         def wait_previous_output():
             store_output(t - 2, slot).wait()
 
@@ -3169,10 +3191,20 @@ def mixture_norm_resident_body(
         output_bufs.at[slot][...] = normalized
         store_output(t, slot).start()
 
-    pl.loop(0, n_tiles)(tile_body)
-    store_output(n_tiles - 1, (n_tiles - 1) % 2).wait()
-    if n_tiles > 1:
-        store_output(n_tiles - 2, (n_tiles - 2) % 2).wait()
+    if chained is None:
+        pl.loop(0, n_tiles)(tile_body)
+        store_output(n_tiles - 1, (n_tiles - 1) % 2).wait()
+        if n_tiles > 1:
+            store_output(n_tiles - 2, (n_tiles - 2) % 2).wait()
+        return
+    tile_body(chained)
+    pl.when(chained == 0)(store_output(0, 0).wait)
+
+    @pl.when((chained == n_tiles - 1) & (chained > 0))
+    def drain():
+        store_output(n_tiles - 1, (n_tiles - 1) % 2).wait()
+        if n_tiles > 2:
+            store_output(n_tiles - 2, (n_tiles - 2) % 2).wait()
 
 
 def mixture_norm_resident_scratch_shapes(hidden_size, tile):
@@ -3401,6 +3433,52 @@ def _kda_chunk_apply(prepared, state):
     return (out, new_state)
 
 
+# ``kda_prefill_tiled_body``: rows per slice of a tile's short convolution.
+KDA_CONV_ROWS = 8
+# ``kda_prefill_tiled_body``: concurrent row-chunk copies of a head group's
+# input projection weight (22.75 MiB at hidden 7168).
+KDA_PROJECTION_CHUNKS = 8
+
+
+def _kda_short_convolution(history, rows, taps):
+    """The KDA short convolution with its SiLU, ``[T, C]`` BF16: the 4-tap
+    causal FP32 convolution of ``rows`` ``[T, C]`` (BF16) following
+    ``history`` ``[3, C]`` with ``taps`` ``[4, C]`` FP32, oldest tap first.
+
+    Rows sit on sublanes, so every value fills its vregs. A tap reading
+    the rows ``shift`` before is one sublane rotation of a slice of
+    ``KDA_CONV_ROWS`` rows whose last ``shift`` rows are the previous
+    slice's."""
+    count, columns = rows.shape
+    sublane = jax.lax.broadcasted_iota(jnp.int32, (KDA_CONV_ROWS, columns), 0)
+    head = jnp.zeros((KDA_CONV_ROWS - 3, columns), jnp.float32)
+    previous = jnp.concatenate((head, history.astype(jnp.float32)), axis=0)
+    filtered = []
+    for row0 in range(0, count, KDA_CONV_ROWS):  # short FP32 temporaries: fewer bundles
+        piece = rows[row0 : row0 + KDA_CONV_ROWS].astype(jnp.float32)
+        convolved = jnp.zeros((KDA_CONV_ROWS, columns), jnp.float32)
+        for tap in range(4):
+            shift = 3 - tap
+            window = piece
+            if shift:
+                window = pltpu.roll(jnp.where(sublane >= KDA_CONV_ROWS - shift, previous, piece), shift, 0)
+            convolved = convolved + window * taps[tap]
+        filtered.append((convolved * precision.fla_sigmoid(convolved)).astype(jnp.bfloat16))
+        previous = piece
+    return jnp.concatenate(filtered, axis=0)
+
+
+def _row_chunk_copies(source, destination, semaphore, chunks):
+    """``source`` to ``destination`` as ``chunks`` concurrent copies of
+    consecutive row ranges, all on ``semaphore``."""
+    rows = source.shape[0]
+    if rows % (16 * chunks):
+        raise ValueError(f"{rows} rows do not split into {chunks} chunks of whole BF16 tiles")
+    size = rows // chunks
+    return _Copies([pltpu.make_async_copy(source.at[pl.ds(i * size, size)], destination.at[pl.ds(i * size, size)],
+                                          semaphore) for i in range(chunks)])
+
+
 def kda_prefill_tiled_body(
     hidden_ref,  # [T, hidden + 128] BF16 HBM: the rows, then their gate compression
     fb_w_ref,  # [128, 384] BF16
@@ -3441,6 +3519,7 @@ def kda_prefill_tiled_body(
     on_tile=None,
     rates=None,
     next_group=None,
+    pair_bufs=None,
 ):
     """Run one KDA layer over a packed window, reading and writing tiled
     activations in HBM.
@@ -3494,9 +3573,29 @@ def kda_prefill_tiled_body(
     its rows were started by the previous group. With ``next_group`` the
     weights wait at ``tiles``' ``landed``, the output projection after the
     short convolution of that call's first tile.
+    ``pair_bufs``: ``(projected_vmem, gate_vmem, *prepared, next_hist)``
+    (``[2, tile, columns of proj_w_vmem]`` and ``[2, tile, 384]`` BF16, then
+    ``kda_pair_prepared_scratch_shapes`` and a ``conv_hist_in_ref`` entry,
+    indexed like ``hidden_bufs``): a block's even tiles (its tile count must
+    be even) wait for their rows and the next tile's, run the gate and input
+    projection of both as one product of ``2 * tile`` rows into these buffers,
+    then both tiles' short convolutions and `_kda_chunk_prepare` as one batch
+    into ``prepared``, and start the next pair's rows; every tile reads its
+    own. With ``projection`` the odd
+    tiles run the output projection of both (their attended rows are both
+    in ``out_bufs``) and start both partials' stores. With ``next_group``,
+    the next group's gate and input projection start right after the
+    block's last pair product, their last read. A ``2 * tile``-row
+    product streams twice the rows through each latched weight tile and sums
+    each row as a ``tile``-row one does. Callers run a block's tiles of one
+    group in order with nothing else using the buffers between them.
     """
     if next_group is not None and (len(tiles) != 6 or projection is None or on_tile is not None):
         raise ValueError("next_group needs six tiles entries and projection, and no on_tile")
+    if tile % KDA_CONV_ROWS:
+        raise ValueError(f"the KDA tile convolves rows in slices of {KDA_CONV_ROWS}")
+    if pair_bufs is not None and projection is not None and on_tile is not None:
+        raise ValueError("pair_bufs with projection stores partials a tile late: no on_tile")
     head_count, channels = _HEADS, _CHANNELS
     width = head_count * channels  # 384
     segment_ref, count = segments
@@ -3512,7 +3611,7 @@ def kda_prefill_tiled_body(
         proj_w_ref = proj_w_ref.at[:, pl.ds(0, proj_w_vmem.shape[1])]
     weight_copies = (
         pltpu.make_async_copy(fb_w_ref, fb_w_vmem, weight_sems.at[1]),
-        pltpu.make_async_copy(proj_w_ref, proj_w_vmem, weight_sems.at[2]),
+        _row_chunk_copies(proj_w_ref, proj_w_vmem, weight_sems.at[2], KDA_PROJECTION_CHUNKS),
         pltpu.make_async_copy(conv_w_ref, conv_w_vmem, weight_sems.at[3]),
         pltpu.make_async_copy(alog_ref, alog_vmem, weight_sems.at[4]),
         pltpu.make_async_copy(dt_ref, dt_vmem, weight_sems.at[5]),
@@ -3547,6 +3646,7 @@ def kda_prefill_tiled_body(
         buffers = (fb_w_vmem, proj_w_vmem, conv_w_vmem, alog_vmem, dt_vmem, norm_vmem)
         next_inputs = [pltpu.make_async_copy(source, buffer, weight_sems.at[1 + i])
                        for i, (source, buffer) in enumerate(zip(next_refs[:6], buffers, strict=True))]
+        next_inputs[1] = _row_chunk_copies(next_refs[1], proj_w_vmem, weight_sems.at[2], KDA_PROJECTION_CHUNKS)
         next_output = pltpu.make_async_copy(next_refs[6], projection[1], weight_sems.at[13])
 
     def copy_now(pairs, first_semaphore):
@@ -3591,13 +3691,17 @@ def kda_prefill_tiled_body(
             hidden_sems.at[buf],
         )
 
+    def store_rows(t, buf):
+        return pltpu.make_async_copy(out_bufs.at[buf], out_ref.at[pl.ds(t * tile, tile), :], out_sems.at[buf])
+
+    def store_partial(t, buf):
+        return pltpu.make_async_copy(
+            partial_bufs.at[buf], partial_ref.at[pl.ds(t * tile, tile), :], partial_sems.at[buf])
+
     def store_tile(t, buf):
-        copies = [pltpu.make_async_copy(
-            out_bufs.at[buf], out_ref.at[pl.ds(t * tile, tile), :], out_sems.at[buf])]
+        copies = [store_rows(t, buf)]
         if projection is not None:
-            copies.append(pltpu.make_async_copy(
-                partial_bufs.at[buf], partial_ref.at[pl.ds(t * tile, tile), :],
-                partial_sems.at[buf]))
+            copies.append(store_partial(t, buf))
         return _Copies(copies)
 
     def tile_body(t):
@@ -3611,20 +3715,34 @@ def kda_prefill_tiled_body(
         @pl.when(first_load)
         def load_first_tile():  # the block's later tiles are prefetched
             load_tile(t, buf).start()
+            if pair_bufs is not None:
+                load_tile(t + 1, 1 - buf).start()
 
-        load_tile(t, buf).wait()
+        pairing = in_block % 2 == 0
+
+        if pair_bufs is None:
+            load_tile(t, buf).wait()
+        else:
+            @pl.when(pairing)
+            def wait_pair():
+                load_tile(t, buf).wait()
+                load_tile(t + 1, 1 - buf).wait()
         # The tile's sequence (-1: padding only; offsets are page-aligned, so
         # no tile holds two) and where its rows end. The state copies index
         # that one sequence: unrolled per slot, they would not fit the fused
         # layer's instruction memory at 16 slots.
+        def locate(first_row):  # (sequence, its end) of the tile from first_row
+            segment, segment_end = -1, 0
+            for s in range(count):
+                start = field(0, s)
+                end = start + field(1, s)
+                inside = (first_row >= start) & (first_row < end)
+                segment = jnp.where(inside, s, segment)
+                segment_end = jnp.where(inside, end, segment_end)
+            return segment, segment_end
+
         first_row = t * tile
-        segment, segment_end = -1, 0
-        for s in range(count):
-            start = field(0, s)
-            end = start + field(1, s)
-            inside = (first_row >= start) & (first_row < end)
-            segment = jnp.where(inside, s, segment)
-            segment_end = jnp.where(inside, end, segment_end)
+        segment, segment_end = locate(first_row)
         current = jnp.maximum(segment, 0)
         offset, position = field(0, current), field(2, current)
 
@@ -3637,22 +3755,33 @@ def kda_prefill_tiled_body(
 
         @pl.when(in_block >= 2)
         def wait_previous_store():
-            store_tile(t - 2, buf).wait()
+            if projection is None or pair_bufs is None:
+                store_tile(t - 2, buf).wait()
+            else:  # the partials before the odd tile's pair product
+                store_rows(t - 2, buf).wait()
             if on_tile is not None:
                 on_tile[1](t - 2, buf)
 
-        @pl.when(in_block + 1 < block_tiles)
-        def prefetch_next_tile():
-            load_tile(t + 1, 1 - buf).start()
+        if pair_bufs is None:
+            @pl.when(in_block + 1 < block_tiles)
+            def prefetch_next_tile():
+                load_tile(t + 1, 1 - buf).start()
 
         if rates is not None:  # the block's first group: every group's update rates of the tile
             rate_w_vmem, rates_vmem, rates_first, group, groups = rates
-            rate_rows = pl.ds(pl.multiple_of(in_block * tile, tile), tile)
 
-            @pl.when(rates_first)
-            def every_groups_rates():
-                rows = hidden_bufs.at[buf][..., : hidden_bufs.shape[-1] - 128]
-                rates_vmem[rate_rows, :] = _dot(rows, rate_w_vmem[...]).astype(jnp.bfloat16)
+            def tile_rates_of(source, first_row):
+                rows = hidden_bufs.at[source][..., : hidden_bufs.shape[-1] - 128]
+                at = pl.ds(pl.multiple_of(first_row, tile), tile)
+                rates_vmem[at, :] = _dot(rows, rate_w_vmem[...]).astype(jnp.bfloat16)
+
+            if pair_bufs is None:
+                pl.when(rates_first)(lambda: tile_rates_of(buf, in_block * tile))
+            else:  # the pair's rows are replaced after the even tile
+                @pl.when(rates_first & pairing)
+                def every_groups_rates():
+                    tile_rates_of(buf, in_block * tile)
+                    tile_rates_of(1 - buf, (in_block + 1) * tile)
 
         # The weights are read here: a value live across the loop would be a
         # VMEM copy (22.75 MiB for the projection).
@@ -3660,41 +3789,114 @@ def kda_prefill_tiled_body(
         a_log = jnp.exp(alog_vmem[...])  # [3, 1] FP32
         dt_bias = dt_vmem[...]  # [3, 128] FP32
         norm = norm_vmem[0]
+        chunk_count = tile // _KDA_CHUNK
+
+        def batch(x):  # H x [tile, C] or [tile, H] -> [chunks * H, _KDA_CHUNK(, C)]
+            if isinstance(x, (list, tuple)):
+                return jnp.stack([slab[c * _KDA_CHUNK:(c + 1) * _KDA_CHUNK] for c in range(chunk_count) for slab in x])
+            return x.reshape(chunk_count, _KDA_CHUNK, head_count).transpose(0, 2, 1).reshape(chunk_count * head_count, _KDA_CHUNK)
+
+        def tile_update_rate(projected, rate_row, real):  # [tile, 3] BF16, padding rows masked
+            if rates is None:
+                update_rate = projected[:, 4 * width : 4 * width + head_count]  # [tile, 3]
+            else:
+                tile_rates = rates_vmem[pl.ds(pl.multiple_of(rate_row, tile), tile), :].astype(jnp.float32)
+                update_rate = tile_rates[:, :head_count]
+                for j in range(1, groups):
+                    update_rate = jnp.where(group == j, tile_rates[:, head_count * j:head_count * (j + 1)], update_rate)
+                update_rate = update_rate.astype(jnp.bfloat16)
+            return _row_where(real, update_rate, -1e30)
+
+        # Each head's [tile, 128] lane slab: a [tile, 3, 128] value would fill
+        # 3 of a vreg's 8 sublanes and need a relayout to batch by chunk.
+        def head_slabs(x, first_head=0):
+            return [x[:, (first_head + h) * channels : (first_head + h + 1) * channels] for h in range(head_count)]
+
+        def chunk_inputs(filtered, raw_gate, update_rate, real):
+            query, key, value = [[slab.astype(jnp.float32) for slab in head_slabs(filtered, i * head_count)]
+                                 for i in range(3)]
+            normalized = [kda_normalize_query_key(q, k, channels) for q, k in zip(query, key, strict=True)]
+            query, key = [q for q, _ in normalized], [k for _, k in normalized]
+            decay = [kda_decay(decay_lower_bound, a_log[h:h + 1], _row_where(real, gate, -1e30), dt_bias[h:h + 1],
+                               sigmoid=precision.fla_sigmoid)
+                     for h, gate in enumerate(head_slabs(raw_gate))]  # [tile, 128] FP32 each
+            beta = precision.fla_sigmoid(update_rate.astype(jnp.float32))  # [tile, 3] FP32
+            return tuple(batch(x) for x in (query, key, value, decay, beta))
         # ---- projections ----
         # The gate compression arrives with the rows (see _kda_layer_body).
         hidden_width = hidden_bufs.shape[-1] - 128
-        hidden_tile = hidden_bufs.at[buf][..., :hidden_width]  # [tile, hidden]
-        gate_features = hidden_bufs.at[buf][..., hidden_width:]  # [tile, 128]
-        raw_gate = _dot(gate_features, fb_w_vmem[...]).astype(jnp.bfloat16).reshape(
-            tile, head_count, channels
-        )  # [tile, 3, 128]
-        projected = _dot(hidden_tile, proj_w_vmem[...]).astype(jnp.bfloat16)  # [tile, 1536]
-        qkv = projected[:, : 3 * width].reshape(tile, 3, head_count, channels)
-        output_gate = projected[:, 3 * width : 4 * width].reshape(
-            tile, head_count, channels
-        )
-        if rates is None:
-            update_rate = projected[:, 4 * width : 4 * width + head_count]  # [tile, 3]
+        if pair_bufs is None:
+            hidden_tile = hidden_bufs.at[buf][..., :hidden_width]  # [tile, hidden]
+            gate_features = hidden_bufs.at[buf][..., hidden_width:]  # [tile, 128]
+            raw_gate = _dot(gate_features, fb_w_vmem[...]).astype(jnp.bfloat16)  # [tile, 384]
+            projected = _dot(hidden_tile, proj_w_vmem[...]).astype(jnp.bfloat16)  # [tile, 1536]
         else:
-            tile_rates = rates_vmem[rate_rows, :].astype(jnp.float32)
-            update_rate = tile_rates[:, :head_count]
-            for j in range(1, groups):
-                update_rate = jnp.where(group == j, tile_rates[:, head_count * j:head_count * (j + 1)], update_rate)
-            update_rate = update_rate.astype(jnp.bfloat16)
+            projected_vmem, gate_vmem, *prepared_vmem, next_hist_vmem = pair_bufs
+
+            def next_tile():  # (sequence, its end, whether it starts there) of tile t + 1
+                next_segment, next_end = locate(first_row + tile)
+                return next_segment, next_end, (next_segment >= 0) & (
+                    first_row + tile == field(0, jnp.maximum(next_segment, 0)))
+
+            @pl.when(pairing)
+            def load_next_history():  # the odd tile's, if it starts a sequence
+                next_segment, _, next_starts = next_tile()
+                pl.when(next_starts)(lambda: copy_now(
+                    ((conv_hist_in_ref.at[jnp.maximum(next_segment, 0)], next_hist_vmem),), 7))
+
+            @pl.when(pairing)
+            def project_pair():
+                rows = hidden_bufs[:, :, :hidden_width].reshape(2 * tile, hidden_width)
+                features = hidden_bufs[:, :, hidden_width:].reshape(2 * tile, 128)
+                gate_vmem[...] = _dot(features, fb_w_vmem[...]).astype(jnp.bfloat16).reshape(gate_vmem.shape)
+                projected_vmem[...] = _dot(rows, proj_w_vmem[...]).astype(jnp.bfloat16).reshape(
+                    projected_vmem.shape)
+
+                # Both tiles' state-independent chunk work as one batch: its
+                # triangular solve is a chain of dependent products, which 24
+                # chunks take about as long as 12. The odd tile's history is the
+                # even tile's (buffer ``buf``) last rows unless it starts a sequence.
+                _, next_end, next_starts = next_tile()
+                histories = (conv_hist_vmem[...].reshape(3, 3 * width),
+                             jnp.where(next_starts, next_hist_vmem[...].reshape(3, 3 * width),
+                                       projected_vmem[buf, tile - 3 :, : 3 * width]))
+                inputs = []
+                for b in range(2):
+                    even = buf == b
+                    tile_row = jnp.where(even, t, t + 1) * tile
+                    real = jnp.arange(tile, dtype=jnp.int32) + tile_row < jnp.where(even, row_end, next_end)
+                    filtered = _row_where(real, _kda_short_convolution(
+                        jnp.where(even, *histories), projected_vmem[b, :, : 3 * width],
+                        conv_filter.reshape(4, 3 * width)))
+                    update_rate = tile_update_rate(projected_vmem.at[b], tile_row - (t - in_block) * tile, real)
+                    inputs.append(chunk_inputs(filtered, gate_vmem[b], update_rate, real))
+                prepared = _kda_chunk_prepare(*(jnp.concatenate(pair, axis=0) for pair in zip(*inputs, strict=True)))
+                batch_rows = chunk_count * head_count
+                for ref, x in zip(prepared_vmem, prepared, strict=True):
+                    ref[...] = x.reshape(2, batch_rows, *x.shape[1:])
+
+                @pl.when(in_block + 2 < block_tiles)
+                def prefetch_next_pair():
+                    load_tile(t + 2, buf).start()
+                    load_tile(t + 3, 1 - buf).start()
+
+                if next_group is not None:
+                    @pl.when(passing & (in_block + 2 == block_tiles))
+                    def pass_projection():  # the block's last read of the gate and input projection
+                        for copy in next_inputs[:2]:
+                            copy.start()
+
+            raw_gate = gate_vmem.at[buf]
+            projected = projected_vmem.at[buf]
+        qkv = projected[:, : 3 * width]  # [tile, 1152]: q, k, v, each three heads of 128 lanes
         real_rows = jnp.arange(tile, dtype=jnp.int32) + t * tile < row_end
-        raw_gate = _row_where(real_rows, raw_gate, -1e30)
-        update_rate = _row_where(real_rows, update_rate, -1e30)
 
         # ---- 4-tap causal conv (carrying the 3-token history) ----
-        window = jnp.concatenate((conv_hist_vmem[...], qkv), axis=0)  # [tile+3, 3,3,128]
-        convolved = jnp.zeros((tile, 3, head_count, channels), jnp.float32)
-        for tap in range(4):
-            convolved = (
-                convolved
-                + window[tap : tap + tile].astype(jnp.float32) * conv_filter[tap]
-            )
-        filtered = (convolved * precision.fla_sigmoid(convolved)).astype(jnp.bfloat16)
-        filtered = _row_where(real_rows, filtered)
+        if pair_bufs is None:
+            update_rate = tile_update_rate(projected, in_block * tile, real_rows)
+            filtered = _kda_short_convolution(
+                conv_hist_vmem[...].reshape(3, 3 * width), qkv, conv_filter.reshape(4, 3 * width))
+            filtered = _row_where(real_rows, filtered)
         # The history starts at the end of the real prefix. Mosaic does not
         # lower dynamic_slice on a value, so only the one partial tile uses a
         # masked reduction; full tiles use a static slice.
@@ -3702,10 +3904,12 @@ def kda_prefill_tiled_body(
 
         @pl.when(real_count == tile)
         def carry_full_tile():
-            conv_hist_vmem[...] = window[tile : tile + 3]
+            conv_hist_vmem[...] = projected[tile - 3 :, : 3 * width].reshape(conv_hist_vmem.shape)
 
         @pl.when((real_count > 0) & (real_count < tile))
         def carry_partial_tile():
+            window = jnp.concatenate(
+                (conv_hist_vmem[...], projected[:, : 3 * width].reshape(tile, 3, head_count, channels)), axis=0)
             rows = jnp.arange(tile + 3, dtype=jnp.int32)
             picked = []
             for i in range(3):
@@ -3719,31 +3923,22 @@ def kda_prefill_tiled_body(
 
             @pl.when(passing & (in_block == block_tiles - 1))
             def pass_inputs():
-                for copy in next_inputs:
+                for copy in next_inputs if pair_bufs is None else next_inputs[2:]:
                     copy.start()
                 load_tile(t - in_block, (t - in_block) % 2).start()
+                if pair_bufs is not None:
+                    load_tile(t - in_block + 1, (t - in_block + 1) % 2).start()
 
         if poll is not None and poll[0] >= 1:
             poll[1]()
-        query = filtered[:, 0].astype(jnp.float32)
-        key = filtered[:, 1].astype(jnp.float32)
-        value = filtered[:, 2].astype(jnp.float32)
-        query, key = kda_normalize_query_key(query, key, channels)
-        decay = kda_decay(decay_lower_bound, a_log[None], raw_gate, dt_bias[None], sigmoid=precision.fla_sigmoid)  # [tile, 3, 128] FP32
-        beta = precision.fla_sigmoid(update_rate.astype(jnp.float32))  # [tile, 3] FP32
-
         # ---- chunked delta rule over this tile's 32-token chunks ----
         # The work that needs no incoming state runs for every chunk of the
         # tile as one batch, so it does not sit between the chunks' serial
         # state updates.
-        chunk_count = tile // _KDA_CHUNK
-
-        def batch(x):  # [tile, H, ...] -> [chunks * H, _KDA_CHUNK, ...]
-            if x.ndim == 3:
-                return x.reshape(chunk_count, _KDA_CHUNK, head_count, channels).transpose(0, 2, 1, 3).reshape(chunk_count * head_count, _KDA_CHUNK, channels)
-            return x.reshape(chunk_count, _KDA_CHUNK, head_count).transpose(0, 2, 1).reshape(chunk_count * head_count, _KDA_CHUNK)
-
-        prepared = _kda_chunk_prepare(batch(query), batch(key), batch(value), batch(decay), batch(beta))
+        if pair_bufs is None:
+            prepared = _kda_chunk_prepare(*chunk_inputs(filtered, raw_gate[...], update_rate, real_rows))
+        else:
+            prepared = tuple(ref[buf] for ref in prepared_vmem)
         if poll is not None and poll[0] >= 2:
             poll[1]()
         outputs = []
@@ -3751,23 +3946,40 @@ def kda_prefill_tiled_body(
             selected = tuple(x[c * head_count:(c + 1) * head_count] for x in prepared)
             chunk_out, new_state = _kda_chunk_apply(selected, rec_state_vmem[...])
             rec_state_vmem[...] = new_state
-            outputs.append(chunk_out.transpose(1, 0, 2))
+            outputs.append(chunk_out)
 
-        attended = jnp.concatenate(outputs, axis=0)  # [tile, 3, 128] FP32
-        attended = attended.astype(jnp.bfloat16).astype(jnp.float32)
-        attended *= jax.lax.rsqrt(
-            jnp.mean(attended * attended, axis=-1, keepdims=True) + epsilon
-        )
-        # FusedRMSNormGated: norm, weight and sigmoid gate in FP32, one BF16 rounding.
-        attended = (attended * norm * precision.fla_sigmoid(output_gate.astype(jnp.float32))).astype(jnp.bfloat16)
-        attended = attended.reshape(tile, width)
+        gated = []
+        for h, output_gate in enumerate(head_slabs(projected[:, 3 * width : 4 * width])):
+            attended = jnp.concatenate([out[h] for out in outputs], axis=0)  # [tile, 128] FP32
+            attended = attended.astype(jnp.bfloat16).astype(jnp.float32)
+            attended *= jax.lax.rsqrt(
+                jnp.mean(attended * attended, axis=-1, keepdims=True) + epsilon
+            )
+            # FusedRMSNormGated: norm, weight and sigmoid gate in FP32, one BF16 rounding.
+            gate = precision.fla_sigmoid(output_gate.astype(jnp.float32))
+            gated.append((attended * norm * gate).astype(jnp.bfloat16))
+        attended = jnp.concatenate(gated, axis=-1)  # [tile, 384]
         out_bufs.at[buf][...] = attended
-        if projection is not None:
+        if projection is not None and pair_bufs is None:
             columns = weight_vmem.shape[1] // 4
             for c in range(4):  # in column quarters: bounded temporaries
                 partial_bufs.at[buf, :, pl.ds(c * columns, columns)][...] = _dot(
                     attended, weight_vmem[:, pl.ds(c * columns, columns)]
                 ).astype(jnp.bfloat16)
+        elif projection is not None:
+            @pl.when(jnp.logical_not(pairing))
+            def project_pair_output():  # the pair's attended rows are both in out_bufs
+                @pl.when(in_block >= 2)
+                def wait_previous_pair_partials():  # partial_bufs' next write is just below
+                    store_partial(t - 3, 1 - buf).wait()
+                    store_partial(t - 2, buf).wait()
+
+                rows = out_bufs[...].reshape(2 * tile, width)
+                columns = weight_vmem.shape[1] // 4
+                for c in range(4):  # in column quarters: bounded temporaries
+                    at = pl.ds(c * columns, columns)
+                    partial_bufs[:, :, at] = _dot(rows, weight_vmem[:, at]).astype(jnp.bfloat16).reshape(
+                        2, tile, columns)
         if next_group is not None:
             pl.when(passing & (in_block == block_tiles - 1))(next_output.start)
 
@@ -3781,7 +3993,15 @@ def kda_prefill_tiled_body(
                       (conv_hist_vmem, conv_hist_out_ref.at[current])), 9)
 
         # Write this tile back (overlaps with the next tile's compute).
-        store_tile(t, buf).start()
+        if projection is None or pair_bufs is None:
+            store_tile(t, buf).start()
+        else:  # the pair's partials after its odd tile
+            store_rows(t, buf).start()
+
+            @pl.when(jnp.logical_not(pairing))
+            def store_pair_partials():
+                store_partial(t - 1, 1 - buf).start()
+                store_partial(t, buf).start()
         if on_tile is not None:
             on_tile[0](t, buf)
 
@@ -3814,6 +4034,15 @@ class _Copies:
     def wait(self):
         for copy in self.copies:
             copy.wait()
+
+
+def kda_pair_prepared_scratch_shapes(tile):
+    """FP32 VMEM for a tile pair's `_kda_chunk_prepare` results, in its
+    order (``kda_prefill_tiled_body``'s ``pair_bufs``)."""
+    rows = tile // _KDA_CHUNK * _HEADS
+    chunk, channels = (2, rows, _KDA_CHUNK, _CHANNELS), (2, rows, _CHANNELS)
+    shapes = (chunk, chunk, (2, rows, _KDA_CHUNK, _KDA_CHUNK), chunk, channels, chunk, channels)
+    return tuple(pltpu.VMEM(shape, jnp.float32) for shape in shapes)
 
 
 def kda_prefill_tiled_scratch_shapes(
@@ -6098,9 +6327,10 @@ def _moe_sp_shared_reduce(partial, axis_name, n=32):
 def _moe_sp_shared_pair_sum(partial, partner, axis_name):
     """``_moe_sp_shared_reduce`` from this core's partial ``[2 rows, width]`` and
     the chip partner's partial of this core's rows ``[rows, width]``: the same
-    single FP32 add of the pair's two operands, then BF16."""
+    single FP32 add of the pair's two operands, then BF16. ``partial`` may
+    carry padding rows and columns past those; they are not read."""
     rows = partner.shape[0]
-    mine = jax.lax.dynamic_slice_in_dim(partial, jax.lax.axis_index(axis_name) % 2 * rows, rows)
+    mine = jax.lax.dynamic_slice(partial, (jax.lax.axis_index(axis_name) % 2 * rows, 0), partner.shape)
     return (mine + partner).astype(jnp.bfloat16)
 
 

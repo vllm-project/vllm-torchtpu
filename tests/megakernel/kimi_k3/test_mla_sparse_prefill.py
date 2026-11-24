@@ -223,3 +223,56 @@ def test_split_queries_keep_sharp_softmaxes_exact():
             p = np.exp2(logits - logits.max())
             want[h] = ((p @ lat[:, :512]) @ w[:, h, 128:]) / p.sum()
         np.testing.assert_allclose(out[i], want, atol=5e-3 * np.abs(want).max())
+
+
+def _planes(keys):
+    """``token_keys``' layout of FP8 keys ``[R, topk, 640]``: int32 ``[R, 5, topk / 4,
+    128]``, byte ``k`` of word ``(w, j)`` of plane ``p`` key ``4 w + k``'s lane
+    ``128 p + j``."""
+    rows, topk, _ = keys.shape
+    b = np.asarray(jax.lax.bitcast_convert_type(keys, jnp.uint8))
+    b = b.reshape(rows, topk // 4, 4, 5, 128).transpose(0, 3, 1, 4, 2)
+    return jnp.asarray(np.ascontiguousarray(b).view(np.int32)[..., 0])
+
+
+def test_stage_steps_zero_their_keyless_rows():
+    # The stage's layout (query tiles, token_keys' planes, STEP_ROWS rows a step)
+    # with keyless rows, whose keys may be unwritten (NaN codes), after live rows
+    # of their step; a live row's slots past its count read zero rows.
+    rng = np.random.default_rng(3)
+    rows, heads, topk = 16, 8, 256
+    latent = rng.standard_normal((rows, topk, 640)).astype(np.float32)
+    latent[..., 576:] = 0
+    counts = rng.integers(1, topk + 1, rows).astype(np.int32)
+    counts[[5, 6, 7, 15]] = 0
+    fp8 = jnp.asarray(latent).astype(jnp.float8_e4m3fn)
+    codes = np.array(jax.lax.bitcast_convert_type(fp8, jnp.uint8))
+    for r in range(rows):
+        codes[r, counts[r] :] = 0x7F if counts[r] == 0 else 0
+    keys = jax.lax.bitcast_convert_type(jnp.asarray(codes), jnp.float8_e4m3fn)
+    nope = (rng.standard_normal((heads, rows, 512)) * 0.1).astype(np.float32)
+    rope = np.zeros((rows // sp.TILE_ROWS, heads, sp.TILE_ROWS, 128), np.float32)
+    rope[..., :64] = jnp.asarray(
+        rng.standard_normal(rope[..., :64].shape) * 0.1
+    ).astype(jnp.bfloat16)
+    with pltpu.force_tpu_interpret_mode():
+        out = sp.mla_sparse_rows(
+            (jnp.asarray(nope), jnp.asarray(rope)),
+            _planes(keys),
+            jnp.asarray(counts),
+            rows=sp.STEP_ROWS,
+            tiles=True,
+        )
+    out = np.asarray(out)
+    assert np.isfinite(out).all()
+    k = np.asarray(fp8.astype(jnp.float32), np.float64)
+    for r in range(rows):
+        if not counts[r]:
+            assert not out[r].any()
+            continue
+        kr = k[r, : counts[r]]
+        logits = nope[:, r] @ kr[:, :512].T
+        logits += rope[r // sp.TILE_ROWS, :, r % sp.TILE_ROWS, :64] @ kr[:, 512:576].T
+        p = np.exp2(logits - logits.max(axis=1, keepdims=True))
+        want = (p @ kr[:, :512]) / p.sum(axis=1, keepdims=True)
+        np.testing.assert_allclose(out[r], want, atol=5e-3 * np.abs(want).max())

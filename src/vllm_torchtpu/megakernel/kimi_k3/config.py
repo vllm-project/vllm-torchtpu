@@ -593,7 +593,9 @@ class KernelConfig:
     # pages. "auto" where the window's cached tokens are at least
     # dsa_prefill_exchange_ratio times a rank's real rows times index_topk
     # (decided at run time; on at long prefixes), "on" at every sparse window.
-    # The same values.
+    # The pipeline stage's MLA layer (prefill_stage) at "auto" instead pushes
+    # every cached latent to every rank while the selection runs. The same
+    # values.
     dsa_prefill_exchange: str = "auto"
     dsa_prefill_exchange_ratio: float = 3.0
     # The prefill MoE's routed experts at EP16 (B3): the chip's two cores split

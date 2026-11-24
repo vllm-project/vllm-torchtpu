@@ -19,11 +19,12 @@ sequence's real context, not the arena's capacity.
 
 A grid step takes up to :data:`MOST_ROWS` consecutive window rows (one
 sequence, or padding past it; :func:`row_steps`). Scores go to a VMEM buffer
-as order-preserving int32 keys
-(``key ^ INT32_MIN`` of ``dsa_prefill.order_keys``; an invalid candidate is
-``INT32_MIN``) in compact columns: the arena columns ``[a0, a1)`` around the
-sequence's cached range (``GROUP``-aligned), then every window column. A
-score is ``2^(e - 127) * sum_h w_h ReLU(q_h . k)`` with the key's FP8 codes
+as FP32 values (an invalid candidate is -inf; a score is finite), which
+order and tie as the int32 keys the bisections count (``key ^ INT32_MIN``
+of ``dsa_prefill.order_keys``, invalid ``INT32_MIN``), in compact columns:
+the arena columns ``[a0, a1)`` around the sequence's cached range
+(``GROUP``-aligned), then every window column. A score is
+``2^(e - 127) * sum_h w_h ReLU(q_h . k)`` with the key's FP8 codes
 straight from its gathered index page (the power-of-two scale commutes with
 every rounding), each product's logits reduced as the MXU returns them with
 the heads summed in a pairwise tree (:func:`_reduce_group`). The threshold
@@ -33,8 +34,8 @@ merged while the next pages score), or over the compact columns for each
 8-row group holding a row where a lane may have dropped a key at or above
 it; ties at it go to the
 lower column (a lane prefix sum per group); each ``GROUP`` columns' bits pack
-into 128 words by MXU products of chunk pairs with a power-of-two matrix (16
-bits per product column, exact in FP32). The step writes its rows' words for
+into 128 words by one MXU product with a power-of-two matrix (16 bits per
+product column, exact in FP32). The step writes its rows' words for
 every arena column below the window's cached total (zero outside its own
 range) and for every window column; words above the cached total stay
 unwritten (no sequence's attention reads them).
@@ -64,29 +65,19 @@ KEPT = GROUP // LANES  # the largest keys a row keeps per lane
 TILE = 512  # columns a bisection loop step reads
 RING = 32  # index pages in flight
 ZERO_WORDS = 2048  # a zero tile's words: the copies that write the arena words a step's stage leaves out
+PACK_ROWS = 256  # bit rows (a step's rows times its groups) a pack loop step multiplies at once
 INT32_MIN = -(2**31)
 
 
 def pack_matrix() -> np.ndarray:
-    """``[LANES, LANES]``: a 128-column chunk's bits (lane ``l``, word ``l //
-    32``, bit ``l % 32``) times their powers of two, summed per word: bits
-    ``0..15`` of word ``m`` into column ``m``, bits ``16..31`` into column
-    ``LANES / 2 + m``."""
-    matrix = np.zeros((LANES, LANES), np.float32)
-    lane = np.arange(LANES)
-    word, bit = lane // 32, lane % 32
-    low = bit < 16
-    matrix[lane[low], word[low]] = 2.0 ** bit[low]
-    matrix[lane[~low], LANES // 2 + word[~low]] = 2.0 ** (bit[~low] - 16)
-    return matrix
-
-
-def pair_pack_matrix() -> np.ndarray:
-    """``[2 LANES, LANES]``: :func:`pack_matrix` for two chunks side by
-    side, the second's words in columns ``4 ..`` and ``LANES / 2 + 4 ..``."""
-    matrix = np.zeros((2 * LANES, LANES), np.float32)
-    matrix[:LANES] = pack_matrix()
-    matrix[LANES:] = np.roll(pack_matrix(), 4, axis=1)
+    """``[GROUP, 2 LANES]``: a group's bits (column ``c``: word ``c // 32``,
+    bit ``c % 32``) times their powers of two, summed per word: bits
+    ``0..15`` of word ``w`` into column ``w``, bits ``16..31`` into column
+    ``LANES + w`` (each sum below ``2^16``, exact in FP32)."""
+    column = np.arange(GROUP)
+    word, bit = column // 32, column % 32
+    matrix = np.zeros((GROUP, 2 * LANES), np.float32)
+    matrix[column, word + LANES * (bit >= 16)] = 2.0 ** (bit % 16)
     return matrix
 
 
@@ -202,26 +193,12 @@ def _key_floats(keys):
 
 
 def _float_keys(values):
-    """The order keys of :func:`_key_floats` values (-inf invalid again)."""
+    """The order keys of :func:`_key_floats` values (-0 as +0, -inf invalid
+    again)."""
     bits = pltpu.bitcast(values, jnp.int32)
+    bits = jnp.where(bits == INT32_MIN, 0, bits)
     keys = jnp.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
     return jnp.where(keys == NEG_INF_KEY, INT32_MIN, keys)
-
-
-def _order_keys(scores):
-    """int32 keys ordered as FP32 ``scores`` (-0 as +0)."""
-    bits = pltpu.bitcast(scores, jnp.int32)
-    bits = jnp.where(bits == INT32_MIN, 0, bits)
-    return jnp.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
-
-
-def _order_keys_and_values(scores):
-    """``(keys, values)``: :func:`_order_keys` of FP32 ``scores`` and the
-    scores with -0 as +0, which are :func:`_key_floats` of the keys for every
-    score that is not NaN."""
-    bits = pltpu.bitcast(scores, jnp.int32)
-    bits = jnp.where(bits == INT32_MIN, 0, bits)
-    return jnp.where(bits < 0, bits ^ 0x7FFFFFFF, bits), pltpu.bitcast(bits, jnp.float32)
 
 
 def _phase(name, on):
@@ -239,24 +216,31 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
             score_capacity=None):
     score_capacity = capacity if score_capacity is None else score_capacity
     b = pl.program_id(0)
-    first = position_ref[b * block]
     length = length_ref[0]
-    offset = base = cached = end = jnp.int32(0)
-    for s in range(count):
-        start, size = segment_ref[s], segment_ref[count + s]
-        inside = (start <= first) & (first < start + size)
-        offset = jnp.where(inside, start, offset)
-        end = jnp.where(inside, start + size, end)
-        base = jnp.where(inside, segment_ref[3 * count + s], base)
-        cached = jnp.where(inside, segment_ref[4 * count + s], cached)
+
+    def sequence(step):
+        """Grid step ``step``'s first row and its rows' sequence's ``(offset,
+        end, base, cached)``; ``base`` and ``cached`` zero where its rows are
+        padding."""
+        first = position_ref[step * block]
+        offset = base = cached = end = jnp.int32(0)
+        for s in range(count):
+            start, size = segment_ref[s], segment_ref[count + s]
+            inside = (start <= first) & (first < start + size)
+            offset = jnp.where(inside, start, offset)
+            end = jnp.where(inside, start + size, end)
+            base = jnp.where(inside, segment_ref[3 * count + s], base)
+            cached = jnp.where(inside, segment_ref[4 * count + s], cached)
+        cached = jnp.where(first < jnp.minimum(end, length), cached, 0)
+        return first, offset, end, jnp.where(cached > 0, base, 0), cached
+
+    first, offset, end, base, cached = sequence(b)
     total = segment_ref[4 * count - 1] + segment_ref[5 * count - 1]  # the last slot's base + cached
     total_words = (total + GROUP - 1) // GROUP * (GROUP // 32)
     stop = jnp.minimum(end, length)  # rows from here on are padding
     block_live = first < stop
-    cached = jnp.where(block_live, cached, 0)
     a0 = jnp.where(cached > 0, base // GROUP * GROUP, 0)
     a1 = jnp.where(cached > 0, (base + cached + GROUP - 1) // GROUP * GROUP, 0)
-    base = jnp.where(cached > 0, base, 0)
     arena = a1 - a0
     window_columns = -(-tokens // GROUP) * GROUP  # the window region, padded to whole groups
     columns = arena + window_columns
@@ -265,7 +249,7 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
     lane = jax.lax.broadcasted_iota(jnp.int32, (block, LANES), 1)
     queries = q_ref[...].reshape(block * INDEX_HEADS, INDEX_DIM)
     weights = w_ref[...]
-    invalid = jnp.full((block, LANES), INT32_MIN, jnp.int32)
+    invalid = jnp.full((block, LANES), -jnp.inf, jnp.float32)
 
     # The arena edges around the cached range, and every window column, start invalid.
     @pl.loop(0, (base - a0) // LANES)
@@ -283,9 +267,12 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
     phase = _phase("select_score", scopes)
 
     # The cached tokens, page by page from the gathered index pages.
-    count_pages = jnp.where("score" in skip, 0, cached // page_tokens)
+    def cached_pages(cached):
+        return jnp.where("score" in skip, 0, cached // page_tokens)
 
-    def copy(j, slot, sem):
+    count_pages = cached_pages(cached)
+
+    def copy(j, slot, sem, base=base):
         page = order_ref[1 + base // page_tokens + j]
         return pltpu.make_async_copy(pages_hbm.at[page], pages.at[slot], page_sems.at[sem])
 
@@ -299,13 +286,20 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
     ring_pairs = ring // pair_pages
     paired = count_pages & -pair_pages
 
-    def page_sem(p):
+    def page_sem(p, paired=paired):
         pair_slot = jax.lax.shift_right_logical(p, pair_pages.bit_length() - 1) & (ring_pairs - 1)
         return jnp.where(p < paired, ring + pair_slot, p & (ring - 1))
 
-    @pl.loop(0, jnp.minimum(count_pages, ring) if dma else 0)
-    def _(j):
-        copy(j, j, page_sem(j)).start()
+    def fill_ring(step_base, step_pages):
+        """Start a step's first page copies, as many as the ring holds."""
+        @pl.loop(0, jnp.minimum(step_pages, ring) if dma else 0)
+        def _(j):
+            copy(j, j, page_sem(j, step_pages & -pair_pages), step_base).start()
+
+    # The first step fills its own ring; each later step's ring was filled by the step before it.
+    @pl.when(b == 0)
+    def _():
+        fill_ring(base, count_pages)
 
     chunks_per_page = page_tokens // LANES
     groups_per_block = block // ROWS
@@ -338,9 +332,8 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
 
     def score_page(p, slot, recent=None, at=0):
         """Page ``p``'s scores (in ring slot ``slot``), each product's
-        logits reduced as the MXU returns them; with ``recent``, also
-        their FP32 order values (-0 as +0, -inf invalid) at its column
-        ``at`` on."""
+        logits reduced as the MXU returns them; with ``recent``, the same
+        scores also at its column ``at`` on."""
         for c in range(0, chunks_per_page, 2):
             keys = pltpu.bitcast(pages[slot, pl.ds(LANES * c, 2 * LANES), :], jnp.float8_e4m3fn)
             logits = _logits(queries, keys, skip)
@@ -350,12 +343,11 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
                 column = pl.multiple_of(base - a0 + p * page_tokens + LANES * (c + d), LANES)
                 part = logits[:, d * LANES:(d + 1) * LANES]
                 for g in range(groups_per_block):
-                    value, ordered = _order_keys_and_values(_reduce_group(part, weights, g, skip) * scale)
-                    valid = live[g * ROWS:(g + 1) * ROWS]
-                    scores[group_rows(g), pl.ds(column, LANES)] = jnp.where(valid, value, INT32_MIN)
+                    value = jnp.where(live[g * ROWS:(g + 1) * ROWS], _reduce_group(part, weights, g, skip) * scale,
+                                      -jnp.inf)
+                    scores[group_rows(g), pl.ds(column, LANES)] = value
                     if recent is not None:
-                        recent[group_rows(g), pl.ds(at + LANES * (c + d), LANES)] = jnp.where(
-                            valid, ordered, -jnp.inf)
+                        recent[group_rows(g), pl.ds(at + LANES * (c + d), LANES)] = value
 
     unroll = pipeline_pages(block, page_tokens)
     step_chunks = unroll * chunks_per_page
@@ -368,7 +360,7 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
 
     def merge_unit(source, g, chunk, kept_bin):
         """Merge chunks ``chunk ..`` (``unit_chunks``) of rows ``g``'s
-        FP32 order values ``source`` into kept list ``kept_bin``."""
+        FP32 scores ``source`` into kept list ``kept_bin``."""
         incoming = [source(g, chunk + t) for t in range(unit_chunks)]
         at = kept_bin * KEPT
         kept = [kept_ref[group_rows(g), pl.ds((at + t) * LANES, LANES)] for t in range(KEPT)]
@@ -434,16 +426,22 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
         score_page(p, ring_slot(p))
         ring_fetch(p, ring_slot(p))
 
+    # Every page is scored: the next step's first pages load under this step's window, threshold and pack.
+    @pl.when(b + 1 < pl.num_programs(0))
+    def _():
+        _, _, _, next_base, next_cached = sequence(b + 1)
+        fill_ring(next_base, cached_pages(next_cached))
+
     def score_window(c):
         """Window chunk ``c``'s scores (causal: columns up to each row)."""
         keys = window_ref[pl.ds(pl.multiple_of(c * LANES, LANES), LANES), :]
         logits = _logits(queries, keys, skip)
         column = c * LANES + lane[:ROWS]
         for g in range(groups_per_block):
-            value = _order_keys(_reduce_group(logits, weights, g, skip))
+            value = _reduce_group(logits, weights, g, skip)
             ok = live[g * ROWS:(g + 1) * ROWS] & (column >= offset) & (column <= rows[g * ROWS:(g + 1) * ROWS])
             scores[group_rows(g), pl.ds(pl.multiple_of(arena + c * LANES, LANES), LANES)] = jnp.where(
-                ok, value, INT32_MIN)
+                ok, value, -jnp.inf)
 
     window_start = offset // LANES
     window_steps = jnp.maximum(window_end - window_start, 0) // WINDOW_CHUNKS
@@ -469,7 +467,7 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
         def step(g, acc):
             for t in range(GROUP // TILE):
                 block = scores[:, pl.ds(pl.multiple_of(g * GROUP + t * TILE, TILE), TILE)]
-                acc = acc + test(block).astype(jnp.int32)
+                acc = acc + test(_float_keys(block)).astype(jnp.int32)
             return acc
 
         acc = jax.lax.fori_loop(0, groups, step, jnp.zeros((block, TILE), jnp.int32))
@@ -506,11 +504,13 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
         bits every row of the group shares between its kept threshold and
         ``max(top, kept threshold)`` (``top``: each row's largest 32nd kept
         key): its exact threshold lies between the two (above ``top`` every
-        key is kept)."""
+        key is kept). Returns whether some row's ties overflow its quota, as
+        a scalar: with the drop flags where no group falls back."""
         for i, value in enumerate(values):
             thresholds[i] = jnp.broadcast_to(value, (block, LANES))
         unknown = values[0] ^ jnp.maximum(top, values[0])
-        flag_vmem[...] = jnp.where(lane == 0, dropped, unknown)
+        overflow = -(values[2] > values[1]).astype(jnp.int32)
+        flag_vmem[...] = jnp.where(lane == 0, dropped, jnp.where(lane == 1, unknown, overflow))
         flag_copy = pltpu.make_async_copy(flag_vmem, flag_smem, flag_sem.at[0])
         flag_copy.start()
         flag_copy.wait()
@@ -524,7 +524,7 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
                 def step(g, acc):
                     for t in range(GROUP // TILE):
                         tile = scores[rows, pl.ds(pl.multiple_of(g * GROUP + t * TILE, TILE), TILE)]
-                        acc = acc + test(tile).astype(jnp.int32)
+                        acc = acc + test(_float_keys(tile)).astype(jnp.int32)
                     return acc
 
                 acc = jax.lax.fori_loop(0, groups, step, jnp.zeros((ROWS, TILE), jnp.int32))
@@ -552,19 +552,27 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
                 for i, value in enumerate((tau, quota, ties)):
                     thresholds[i, rows, :] = jnp.broadcast_to(value, (ROWS, LANES))
 
+        # A group's exact thresholds replace its kept ones: their overflow, through SMEM again.
+        @pl.when((sum(flag_smem[r, 0] for r in range(block)) > 0) & ("fallback" not in skip))
+        def _():
+            to_scalar(-(thresholds[2][:, :1] > thresholds[1][:, :1]).astype(jnp.int32))
+
+        return functools.reduce(jnp.minimum, [flag_smem[r, 2] for r in range(block)]) < 0
+
     # Each lane's 32 largest keys per row in each of two kept lists (the
     # score loop merges each step's 16-chunk units, alternately into each
-    # list; the columns after the step pairs' are merged here, two units a
-    # loop step, the chunks at or past the last column -inf). Their k-th
+    # list; the columns after the step pairs' up to the last scored window
+    # chunk are merged here, two units a loop step, the chunks at or past
+    # its end -inf: every column after it is invalid). Their k-th
     # largest is the threshold unless some lane dropped a valid key at or
     # above it (a list's 32nd kept key valid and not below it); then the
     # row's 8-row group bisects every column.
     tail = (base - a0) // LANES + 2 * pairs * step_chunks
-    end, held = columns // LANES, scores.shape[1] // LANES
+    end, held = arena // LANES + window_end, scores.shape[1] // LANES
 
     def score_chunk(g, c):
-        key = scores[group_rows(g), pl.ds(pl.multiple_of(jnp.minimum(c, held - 1) * LANES, LANES), LANES)]
-        return _key_floats(jnp.where(c < end, key, INT32_MIN))
+        value = scores[group_rows(g), pl.ds(pl.multiple_of(jnp.minimum(c, held - 1) * LANES, LANES), LANES)]
+        return jnp.where(c < end, value, -jnp.inf)
 
     @pl.loop(0, jnp.where(merges, (jnp.maximum(end - tail, 0) + bins * unit_chunks - 1) // (bins * unit_chunks), 0))
     def _(u):
@@ -583,23 +591,37 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
 
     lasts = [kept_keys[:, pl.ds(((i + 1) * KEPT - 1) * LANES, LANES)] for i in range(bins)]
 
-    def count_kept(test):
-        acc = sum(test(value).astype(jnp.int32) for value in kept())
-        return jnp.sum(acc, axis=1, keepdims=True)
+    def count_kept(nested, sets):
+        """Per row, the kept keys in each of ``sets`` nested sets
+        (``nested(value)``: masks, each within the one before it) in one
+        pass, a lane's counts summed in one byte each (a lane keeps 64 keys)."""
+        def fields(value):
+            field = jnp.zeros(value.shape, jnp.int32)
+            for n, mask in enumerate(nested(value)):
+                field = jnp.where(mask, sum(1 << (8 * m) for m in range(n + 1)), field)
+            return field
+
+        acc = _tree([fields(value) for value in kept()])
+        return [jnp.sum(jax.lax.shift_right_logical(acc, 8 * n) & 0xFF, axis=1, keepdims=True) for n in range(sets)]
 
     def bisect_kept(i, bound):
-        candidate = bound | (jnp.int32(1) << (31 - i))
-        enough = count_kept(lambda value: value >= (candidate ^ INT32_MIN)) >= topk
-        return jnp.where(enough, candidate, bound)
+        """Bits ``2 i, 2 i + 1`` of the bisection (from the top): three
+        candidates counted in one pass."""
+        candidates = [bound | (jnp.int32(d) << (30 - 2 * i)) for d in (1, 2, 3)]
+        counts = count_kept(lambda value: [value >= (c ^ INT32_MIN) for c in candidates], 3)
+        for candidate, n in zip(candidates, counts):
+            bound = jnp.where(n >= topk, candidate, bound)
+        return bound
 
-    tau = jax.lax.fori_loop(0, 32, bisect_kept, jnp.zeros((block, 1), jnp.int32)) ^ INT32_MIN
-    quota = topk - count_kept(lambda value: value > tau)
-    ties = count_kept(lambda value: (value == tau) & (value > INT32_MIN))
+    tau = jax.lax.fori_loop(0, 16, bisect_kept, jnp.zeros((block, 1), jnp.int32)) ^ INT32_MIN
+    at_least, above = count_kept(lambda value: [(value >= tau) & (value > INT32_MIN), value > tau], 2)
+    quota = topk - above
+    ties = at_least - above
     largest_last = functools.reduce(jnp.maximum, lasts)  # each lane's largest last kept key
     dropped = jnp.max(functools.reduce(jnp.maximum, [((value >= tau) & (value > INT32_MIN)).astype(jnp.int32)
                                                      for value in lasts]), axis=1, keepdims=True)
     if block > ROWS:
-        row_groups_fall_back(dropped, (tau, quota, ties), jnp.max(largest_last, axis=1, keepdims=True))
+        ranked = row_groups_fall_back(dropped, (tau, quota, ties), jnp.max(largest_last, axis=1, keepdims=True))
     else:
         overflow = (to_scalar(-dropped) < 0) & ("fallback" not in skip)
 
@@ -616,12 +638,38 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
             keep(exact_threshold())
 
     tau, quota, ties = (thresholds[i][:, :1] for i in range(3))
-    # Whether some row's ties overflow its quota (then ties are ranked by
-    # column), as a scalar: through SMEM.
-    ranked = to_scalar(-(ties > quota).astype(jnp.int32)) < 0
+    if block == ROWS:
+        # Whether some row's ties overflow its quota (then ties are ranked by
+        # column), as a scalar: through SMEM.
+        ranked = to_scalar(-(ties > quota).astype(jnp.int32)) < 0
 
     phase.__exit__(None, None, None)
     phase = _phase("select_pack", scopes)
+
+    def out_copies(step):
+        """Step ``step``'s rows' words: the stage's in one copy, or with a
+        stage of score_capacity arena words, its arena and window words in
+        two and the arena words above score_capacity from the zero tile."""
+        rows_out = pl.ds(pl.multiple_of(step * block, block), block)
+        if score_capacity == capacity:
+            return [pltpu.make_async_copy(stage, out_hbm.at[rows_out], out_sems.at[0])]
+        held, window_words = score_capacity // 32, stage.shape[1] - score_capacity // 32
+        outs = [
+            pltpu.make_async_copy(stage.at[:, pl.ds(0, held)], out_hbm.at[rows_out, pl.ds(0, held)], out_sems.at[0]),
+            pltpu.make_async_copy(stage.at[:, pl.ds(held, window_words)],
+                                  out_hbm.at[rows_out, pl.ds(capacity // 32, window_words)], out_sems.at[0]),
+        ]
+        for at in range(held, capacity // 32, zeros.shape[1]):
+            size = min(zeros.shape[1], capacity // 32 - at)
+            outs.append(pltpu.make_async_copy(zeros.at[:, pl.ds(0, size)], out_hbm.at[rows_out, pl.ds(at, size)],
+                                              out_sems.at[0]))
+        return outs
+
+    # The previous step's words leave the stage while this step scores.
+    @pl.when(b > 0)
+    def _():
+        for out in out_copies(b - 1):
+            out.wait()
 
     # Zero this block's words of the window's arena outside its own range.
     zero = jnp.zeros((block, LANES), jnp.int32)
@@ -646,70 +694,62 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
 
     # Bits, ties to the lower column, packed per group.
     group_lane = jax.lax.broadcasted_iota(jnp.int32, (block, GROUP), 1)
-    word_lane = jax.lax.broadcasted_iota(jnp.int32, (block, LANES), 1)
-    matrix = pack_ref[...]
-    chunks = GROUP // LANES
-
-    def store_words(g, rolled, word):
-        """Store group ``g``'s words at stage word ``word`` from its two
-        rolled sums (chunks ``t < 16``' 16-bit halves, then the rest's)."""
-        low, high = (x.astype(jnp.int32) for x in rolled)
-        low = low | (pltpu.roll(low, LANES // 2, 1) << 16)
-        high = high | (pltpu.roll(high, LANES // 2, 1) << 16)
-        words = jnp.where(word_lane < LANES // 2, low, pltpu.roll(high, LANES // 2, 1))
-        stage[:, pl.ds(pl.multiple_of(word, LANES), LANES)] = words
-
-    def pack_pairs(items):
-        """Store each ``(g, bits)`` group's words: every group's chunk pairs
-        stacked over sublanes in one product with :func:`pair_pack_matrix`
-        (K = 256), each pair's 8 words then rolled to its lanes ``8 p + ..``."""
-        pairs_per_group = chunks // 2
-        stacked = jnp.concatenate([jnp.where(bits, 1.0, 0.0)[:, p * 2 * LANES:(p + 1) * 2 * LANES]
-                                   for _, bits in items for p in range(pairs_per_group)])
-        packed = jax.lax.dot_general(stacked.astype(jnp.bfloat16), matrix, (((1,), (0,)), ((), ())),
-                                     preferred_element_type=jnp.float32)
+    def pack_words(items):
+        """Store each ``(g, bits)`` group's words: the groups' bits stacked
+        over sublanes in one product with :func:`pack_matrix` (K = ``GROUP``),
+        each group's low and high 16-bit halves in its two 128-lane halves."""
+        stacked = jnp.concatenate([jnp.where(bits, 1.0, 0.0) for _, bits in items])
+        packed = jax.lax.dot_general(stacked.astype(jnp.bfloat16), pack_ref[...], (((1,), (0,)), ((), ())),
+                                     preferred_element_type=jnp.float32).astype(jnp.int32)
         for n, (g, _) in enumerate(items):
-            at = n * pairs_per_group
-            rolled = [packed[(at + p) * block:(at + p + 1) * block] for p in range(pairs_per_group)]
-            half = pairs_per_group // 2
-            rolled = [pltpu.roll(x, 8 * (p % half), 1) if p % half else x for p, x in enumerate(rolled)]
-            while len(rolled) > 2:  # pairs p < 8 into one, the rest into the other
-                rolled = [rolled[i] + rolled[i + 1] for i in range(0, len(rolled), 2)]
-            store_words(g, rolled, g * LANES + jnp.where(g * GROUP < arena, arena_word, window_word))
+            low, high = packed[n * block:(n + 1) * block, :LANES], packed[n * block:(n + 1) * block, LANES:]
+            word = g * LANES + jnp.where(g * GROUP < arena, arena_word, window_word)
+            stage[:, pl.ds(pl.multiple_of(word, LANES), LANES)] = low | (high << 16)
 
     # Each group's first stage word, less g * LANES: its sequence's arena range (a0 / 32 on) or the window's.
     arena_word = jax.lax.shift_right_logical(a0, 5)
     window_word = jax.lax.shift_right_logical(score_capacity - arena, 5)
     pack_groups = jnp.where("pack" in skip, 0, columns // GROUP)
-    floor = jnp.maximum(tau, INT32_MIN + 1)  # every valid key at or above tau
+    # Every valid score at or above tau (scores are finite; at least -FLT_MAX where tau is INT32_MIN).
+    tau_value = _key_floats(tau)
+    floor = _key_floats(jnp.maximum(tau, NEG_INF_KEY + 1))
 
     def plain_bits(g):
         return scores[:, pl.ds(pl.multiple_of(g * GROUP, GROUP), GROUP)] >= floor
 
-    step_groups = max(1, 64 // block)  # groups a pack loop step multiplies at once
+    step_groups = max(1, PACK_ROWS // block)
 
     @pl.when(jnp.logical_not(ranked))
     def _():
+        def pack_step(first):
+            pack_words([(first + j, plain_bits(first + j)) for j in range(step_groups)])
+
         @pl.loop(0, pack_groups // step_groups)
         def _(i):
-            pack_pairs([(i * step_groups + j, plain_bits(i * step_groups + j)) for j in range(step_groups)])
+            pack_step(i * step_groups)
 
-        @pl.loop(pack_groups // step_groups * step_groups, pack_groups)
+        # The groups past the last whole step: one more step ending at the last group (its first groups' words
+        # written again, the same), or one group at a time where there are fewer groups than a step.
+        @pl.when((pack_groups > step_groups) & (pack_groups % step_groups > 0))
+        def _():
+            pack_step(pack_groups - step_groups)
+
+        @pl.loop(jnp.where(pack_groups < step_groups, 0, pack_groups), pack_groups)
         def _(g):
-            pack_pairs([(g, plain_bits(g))])
+            pack_words([(g, plain_bits(g))])
 
     @pl.when(ranked)
     def _():
         def ranked_pack(g, taken):
             tile = scores[:, pl.ds(pl.multiple_of(g * GROUP, GROUP), GROUP)]
-            tie = ((tile == tau) & (tile > INT32_MIN)).astype(jnp.int32)
+            tie = ((tile == tau_value) & (tile > -jnp.inf)).astype(jnp.int32)
             prefix = tie
             shift = 1
             while shift < GROUP:
                 prefix = prefix + jnp.where(group_lane >= shift, pltpu.roll(prefix, shift, 1), 0)
                 shift *= 2
             chosen = jnp.where(taken + prefix - tie < quota, tie, 0)
-            pack_pairs([(g, (tile > tau) | (chosen > 0))])
+            pack_words([(g, (tile > tau_value) | (chosen > 0))])
             return taken + prefix[:, GROUP - 1:GROUP]
 
         jax.lax.fori_loop(0, pack_groups, ranked_pack, jnp.zeros((block, 1), jnp.int32))
@@ -717,27 +757,15 @@ def _kernel(order_ref, segment_ref, length_ref, position_ref, q_ref, w_ref, hm_r
     phase.__exit__(None, None, None)
     phase = _phase("select_out", scopes)
 
-    # Out: the block's rows' words, the stage's in one copy, or with a stage
-    # of score_capacity arena words, its arena and window words in two and
-    # the arena words above score_capacity from the zero tile.
-    rows_out = pl.ds(pl.multiple_of(b * block, block), block)
-    if score_capacity == capacity:
-        outs = [pltpu.make_async_copy(stage, out_hbm.at[rows_out], out_sems.at[0])]
-    else:
-        held, window_words = score_capacity // 32, stage.shape[1] - score_capacity // 32
-        outs = [
-            pltpu.make_async_copy(stage.at[:, pl.ds(0, held)], out_hbm.at[rows_out, pl.ds(0, held)], out_sems.at[0]),
-            pltpu.make_async_copy(stage.at[:, pl.ds(held, window_words)],
-                                  out_hbm.at[rows_out, pl.ds(capacity // 32, window_words)], out_sems.at[0]),
-        ]
-        for at in range(held, capacity // 32, zeros.shape[1]):
-            size = min(zeros.shape[1], capacity // 32 - at)
-            outs.append(pltpu.make_async_copy(zeros.at[:, pl.ds(0, size)], out_hbm.at[rows_out, pl.ds(at, size)],
-                                              out_sems.at[0]))
-    for out in outs:
+    # Out: the block's rows' words, waited by the next step before it writes the stage, or here by the last.
+    for out in out_copies(b):
         out.start()
-    for out in outs:
-        out.wait()
+
+    @pl.when(b == pl.num_programs(0) - 1)
+    def _():
+        for out in out_copies(b):
+            out.wait()
+
     phase.__exit__(None, None, None)
 
 
@@ -747,8 +775,8 @@ VMEM_BUDGET = 62 * 1024**2  # of the kernel's 64 MiB, the rest for Mosaic's own 
 def vmem_bytes(block: int, columns: int, tokens: int, page_tokens: int, stage_words: int) -> int:
     """The kernel's VMEM at ``block`` rows a step: the scores, the lane
     maxima, the word stage, the window's keys, the two one-chunk logit
-    stages, the two recent buffers, the kept values and keys and the page
-    ring, plus Mosaic's own copies of a step's large values (pack tiles,
+    stages, the two recent buffers, the kept values and keys, the page
+    ring and the pack matrix, plus Mosaic's own copies of a step's large values (pack tiles,
     stacked bits, iotas), fitted to TPU7x compiles: about 168 KiB a row
     beyond 2.25 MiB (Mosaic's totals: 66.89 MiB at 16 rows x 917504
     columns, 64.44 at 32 x 376832, both with an 8K window)."""
@@ -756,7 +784,8 @@ def vmem_bytes(block: int, columns: int, tokens: int, page_tokens: int, stage_wo
     return (block * columns * 4 + block * (columns // GROUP * LANES) * 4 + block * stage_words * 4
             + tokens * INDEX_DIM * 2 + 2 * block * INDEX_HEADS * LANES * 4
             + 2 * block * pipeline_pages(block, page_tokens) * page_tokens * 4 + 4 * block * GROUP * 4
-            + pipeline_ring(block, page_tokens) * (page_tokens + dsa_cache.SCALE_ROWS) * INDEX_DIM + own)
+            + pipeline_ring(block, page_tokens) * (page_tokens + dsa_cache.SCALE_ROWS) * INDEX_DIM
+            + GROUP * 2 * LANES * 2 + own)
 
 
 def stage_columns(capacity: int, score_capacity: int, tokens: int) -> int:
@@ -923,7 +952,7 @@ def _select_call(queries, weights, window_keys, index_pages, order, segments, le
     lanes = jnp.broadcast_to(w.reshape(rows * heads, 1), (rows * heads, LANES))
     ring = pipeline_ring(block, page_tokens)
     recent_shape = (block, pipeline_pages(block, page_tokens) * page_tokens)
-    matrix = pair_pack_matrix()
+    matrix = pack_matrix()
     kernel = functools.partial(_kernel, count=count, tokens=tokens, capacity=capacity, page_tokens=page_tokens,
                                topk=topk, block=block, skip=tuple(skip), scopes=_config().phase_scopes,
                                score_capacity=score_capacity)
@@ -945,7 +974,7 @@ def _select_call(queries, weights, window_keys, index_pages, order, segments, le
             ],
             out_specs=hbm,
             scratch_shapes=(
-                pltpu.VMEM((block, columns), jnp.int32),
+                pltpu.VMEM((block, columns), jnp.float32),
                 pltpu.VMEM((block, columns // GROUP * LANES), jnp.int32),
                 pltpu.VMEM((ring, page_tokens + dsa_cache.SCALE_ROWS, dim), jnp.uint8),
                 pltpu.SemaphoreType.DMA((ring + ring // (2 * pipeline_pages(block, page_tokens)),)),
@@ -966,6 +995,7 @@ def _select_call(queries, weights, window_keys, index_pages, order, segments, le
                 pltpu.VMEM((block, 2 * KEPT * LANES), jnp.int32),
             ),
         ),
+        # Steps run in order: a step fills the next one's page ring and waits the previous one's word copy-out.
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",), vmem_limit_bytes=64 * 1024**2),
         name="kimi_dsa_prefill_select",
     )
