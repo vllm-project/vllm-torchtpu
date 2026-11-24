@@ -4916,15 +4916,19 @@ DP_WEIGHT_STREAMS = {
 # Plain attention DP2 B96 (48 group rows): KDA input ring depth. With the output
 # ring's three slots over the input ring (kda_output_over_input_ring_shapes), 8
 # slots load 11 of a layer's first held shard's 13 chunks during the previous
-# layer's MoE tail. 9 exceeds VMEM by 0.4 MiB.
+# layer's MoE tail. 9 exceeds VMEM by 0.4 MiB. The indexer's and attention's
+# buffers grow with the block table's width, so above KDA_RING_DP2_B96_MAX_PAGES
+# local pages a row 8 slots no longer fit and the ring keeps one fewer.
 KDA_RING_DEPTH_DP2_B96 = 8
+KDA_RING_DP2_B96_MAX_PAGES = 88
 
 
-def _dp_dcp_weight_streams(dp: int, group_rows: int, sequence_rows: int) -> dict[str, tuple[int, int]]:
+def _dp_dcp_weight_streams(dp: int, group_rows: int, sequence_rows: int, pages: int) -> dict[str, tuple[int, int]]:
     """Attention DP under DCP: the KDA input projection (13 chunks per held
     shard) and MLA q-down (12) stream so the DCP pages and packets fit, while
-    key-value-up stays resident. Ring depths shrink as the group rows grow;
-    with one group row (DP2 B2) MLA query-up and gate are also copied whole."""
+    key-value-up stays resident. Ring depths shrink as the group rows grow
+    (and at plain DP2 B96 with the block table's ``pages`` a row); with one
+    group row (DP2 B2) MLA query-up and gate are also copied whole."""
     if dp != 2:
         depths = {8: (13, 12), 16: (7, 7)}.get(group_rows, (6, 4))
     elif group_rows <= 8:
@@ -4932,7 +4936,8 @@ def _dp_dcp_weight_streams(dp: int, group_rows: int, sequence_rows: int) -> dict
     else:
         depths = {16: (10, 9), 24: (7, 7), 32: (7, 7)}.get(group_rows, (4, 4))
         if sequence_rows == 1 and group_rows == 48:
-            depths = (KDA_RING_DEPTH_DP2_B96, depths[1])
+            depth = KDA_RING_DEPTH_DP2_B96 if pages <= KDA_RING_DP2_B96_MAX_PAGES else KDA_RING_DEPTH_DP2_B96 - 1
+            depths = (depth, depths[1])
     streams = {"k_projection": (13 * dp, depths[0]), "m_qa": (12, depths[1]), "m_kb": (dp, dp)}
     if dp == 2 and group_rows == 1:
         streams.update(m_qb=(dp, dp), m_gate=(dp, dp))
@@ -9639,7 +9644,7 @@ def stack(
     kda_shard_swap = attention_dp_ownership and sp_owners == 1
     stream_config = {
         **DP_WEIGHT_STREAMS.get(attention_dp, {}),
-        **(_dp_dcp_weight_streams(attention_dp, group_rows, sequence_rows) if attention_dp > 1 else {}),
+        **(_dp_dcp_weight_streams(attention_dp, group_rows, sequence_rows, paged_pages) if attention_dp > 1 else {}),
         **({"k_projection": (attention_dp, 1)} if kda_shard_swap else {}),
         **default_streams,
         **WEIGHT_STREAMS,
