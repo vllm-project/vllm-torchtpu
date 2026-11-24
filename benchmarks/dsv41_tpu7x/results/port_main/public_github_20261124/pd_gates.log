@@ -1,0 +1,12 @@
+[GATE-2+2] pd_passed=True pd=['4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4']
+[GATE-2+2] local_passed=True local=['4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4', '4']
+[GATE-USA] pd_states=50/50 local_states=50/50 pd==local=True tau=4.12 pd_tail='ampshire**, **New Jersey**, **New Mexico**, **North Carolina**, **North Dakota**, **Rhode Island**, **South Carolina**, **South Dakota**, and **West Virginia**.'
+[GATE-EQ] n=64 equal=True first_div=None pd='739204, Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, D' local='739204, Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, D'
+[GATE-EQ] n=700 equal=True first_div=None pd='739204, Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, D' local='739204, Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, D'
+[GATE-EQ] n=1500 equal=True first_div=None pd='739204, Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, D' local='739204, Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, D'
+[GATE-EQ] n=5000 equal=True first_div=None pd='739204, Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, D' local='739204, Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, D'
+[GATE-EQ] n=20000 equal=True first_div=None pd='739204, Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, D' local='739204, Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, D'
+[BENCH-PD] n=16 c=8 in=8192 out=128 ttft_mean=1.0547s p50=0.9985s tpot=10.615ms tau=3.4663 out_tok/s=412.72 int_tok/s=671.68 step_ms=41.29 in_tok/s=26413.86 active_in_tok/s=32078.69
+[BENCH-LOCAL] n=16 c=8 in=8192 out=128 ttft_mean=2.6487s p50=2.3515s tpot=27.855ms tau=3.5823 out_tok/s=164.18
+[BENCH-PD-C64] n=64 c=64 in=1024 out=512 ttft_mean=5.5163s p50=5.1157s tpot=24.562ms tau=2.9865 out_tok/s=1651.93 int_tok/s=5119.9 @3.5=6000.22 step_ms=37.33
+[PD-GATES] hard_gates_passed=True

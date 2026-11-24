@@ -1,0 +1,12 @@
+== prefill
+Traceback: 0
+annotation groups with gaps: 0
+sized globally: 0
+must match world size: 0
+/dev/shm/bootstrap.log /dev/shm/pd_gates.log /dev/shm/pd_prefill.log /dev/shm/pd_proxy.log /dev/shm/vllm_chip0.log /dev/shm/vllm_chip1.log /dev/shm/vllm_chip2.log /dev/shm/vllm_chip3.log
+== decode
+Traceback: 0
+annotation groups with gaps: 0
+sized globally: 0
+must match world size: 0
+/dev/shm/bootstrap.log /dev/shm/pd_decode.log /dev/shm/sweep_rep1.log /dev/shm/sweep_rep2.log /dev/shm/sweep_rep3.log

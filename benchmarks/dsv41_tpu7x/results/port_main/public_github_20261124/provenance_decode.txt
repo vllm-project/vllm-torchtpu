@@ -1,0 +1,7 @@
+head=df3f820493696861a70f2f2b077162e90a0c9c51
+image=docker.io/vllm/vllm-tpu@sha256:b4538ea73a0c962d6cbe9464dd92248b23d3a2675e7ff618ca99aa1d90998163
+count[Traceback]=command terminated with exit code 1
+count[annotation groups with gaps]=command terminated with exit code 1
+count[sized globally]=command terminated with exit code 1
+count[must match world size]=command terminated with exit code 1
+/dev/shm/pd_decode.log

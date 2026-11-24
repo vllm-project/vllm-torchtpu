@@ -1,0 +1,56 @@
+{
+ "rows": [
+  {
+   "conc": 256,
+   "seqs_per_rank": 32,
+   "tokens_per_rank_step": 192,
+   "ctx": 4000,
+   "out_len": 1024,
+   "step_ms": 47.99,
+   "tau": 3.0811,
+   "interior_tok_s": 16436.08,
+   "interior_tok_s_at_3p5": 18670.68,
+   "wall_tok_s": 10633.14,
+   "tpot_ms": 17.307,
+   "ttft_p50_s": 2.7047,
+   "per_pos": [
+    0.7629,
+    0.5404,
+    0.3682,
+    0.2491,
+    0.1606
+   ],
+   "duration_s": 24.653,
+   "per_chip_interior": 4109.02,
+   "per_user_tok_s": 64.2034375
+  },
+  {
+   "conc": 512,
+   "seqs_per_rank": 64,
+   "tokens_per_rank_step": 384,
+   "ctx": 4000,
+   "out_len": 1024,
+   "step_ms": 72.1,
+   "tau": 3.1477,
+   "interior_tok_s": 22352.11,
+   "interior_tok_s_at_3p5": 24853.82,
+   "wall_tok_s": 13713.67,
+   "tpot_ms": 26.604,
+   "ttft_p50_s": 5.6797,
+   "per_pos": [
+    0.7676,
+    0.5513,
+    0.3842,
+    0.2671,
+    0.1775
+   ],
+   "duration_s": 38.231,
+   "per_chip_interior": 5588.0275,
+   "per_user_tok_s": 43.65646484375
+  }
+ ],
+ "fit": {
+  "floor_ms": 23.880000000000038,
+  "slope_ms_per_token": 0.12557291666666653
+ }
+}
