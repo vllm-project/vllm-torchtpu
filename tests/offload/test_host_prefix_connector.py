@@ -351,3 +351,132 @@ def test_block_outer_storage_geometry():
         resolve_block_outer_storages([word], {0: 1000}, 8)
     with pytest.raises(ValueError, match="exceed"):
         resolve_block_outer_storages([word], {0: 512 * 1024}, 9)
+
+
+class _FakeFuture:
+    def __init__(self):
+        self.done = False
+
+    def is_ready(self):
+        return self.done
+
+    def wait(self):
+        self.done = True
+
+
+class _FakeManager:
+    """Records d2h/h2d calls; futures complete when the test says so."""
+
+    def __init__(self):
+        self.calls = []
+        self.futures = []
+
+    def _call(self, kind, *args):
+        self.calls.append((kind, *args))
+        future = _FakeFuture()
+        self.futures.append(future)
+        return future
+
+    def d2h(self, src, dst, sizes):
+        return self._call("d2h", src, dst, sizes)
+
+    def h2d(self, src, dst, sizes):
+        return self._call("h2d", src, dst, sizes)
+
+
+class _FakeEvent:
+    def __init__(self, retired):
+        self.retired = retired
+
+    def query(self):
+        return self.retired[0]
+
+    def synchronize(self):
+        self.retired[0] = True
+
+
+def _worker(monkeypatch, retired):
+    from vllm_torchtpu.offload import host_prefix_connector as hp
+    from vllm_torchtpu.offload import raiden_connector as rc
+
+    monkeypatch.setattr(rc, "_enqueue_pool_writes", lambda tensors: None)
+    monkeypatch.setattr(rc, "_record_fence_event", lambda: _FakeEvent(retired))
+    worker = hp.TPUHostPrefixWorker.__new__(hp.TPUHostPrefixWorker)
+    worker._storages = [
+        HostStorage(torch.zeros(8 * 1024, 128, dtype=torch.int32), 512, 1024),
+        HostStorage(torch.zeros(8 * 1024), 4, 1024),
+    ]
+    worker._managers = [_FakeManager(), _FakeManager()]
+    worker._metadata = None
+    worker._pending = []
+    worker._completed_store_events = {}
+    worker._finished_load_events = []
+    worker._load_event_to_reqs = {}
+    worker._stats = hp._Stats()
+    worker._digests = {}
+    worker._checksum_index = {}
+    return worker
+
+
+def test_worker_fences_stores_and_reports_completions(monkeypatch):
+    from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
+
+    retired = [False]
+    worker = _worker(monkeypatch, retired)
+    worker.bind_connector_metadata(
+        SimpleCPUOffloadMetadata(
+            store_event=3, store_gpu_blocks=[4, 5, 7], store_cpu_blocks=[10, 11, 20]
+        )
+    )
+    worker.wait_for_save()
+    # The fence has not retired: no DMA yet.
+    assert all(not m.calls for m in worker._managers)
+    retired[0] = True
+    worker.get_finished(set())
+    word, scale = worker._managers
+    # Runs are coalesced and scaled to leading-dimension units.
+    assert word.calls == [("d2h", [4096, 7168], [10240, 20480], [2048, 1024])]
+    assert scale.calls == [("d2h", [4096, 7168], [10240, 20480], [2048, 1024])]
+    assert worker.build_connector_worker_meta() is None
+    for m in worker._managers:
+        for f in m.futures:
+            f.done = True
+    worker.get_finished(set())
+    meta = worker.build_connector_worker_meta()
+    assert meta.completed_store_events == {3: 1}
+
+
+def test_worker_loads_and_reports_the_request(monkeypatch):
+    from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
+
+    retired = [True]
+    worker = _worker(monkeypatch, retired)
+    worker.bind_connector_metadata(
+        SimpleCPUOffloadMetadata(
+            load_event=0,
+            load_gpu_blocks=[2],
+            load_cpu_blocks=[9],
+            load_event_to_reqs={0: ["r1"]},
+        )
+    )
+    worker.start_load_kv()
+    assert worker._managers[0].calls == [("h2d", [9216], [2048], [1024])]
+    assert worker.get_finished(set()) == (None, None)
+    for m in worker._managers:
+        for f in m.futures:
+            f.done = True
+    assert worker.get_finished(set()) == (None, {"r1"})
+
+
+def test_worker_drains_on_preemption(monkeypatch):
+    from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
+
+    retired = [False]
+    worker = _worker(monkeypatch, retired)
+    meta = SimpleCPUOffloadMetadata(
+        store_event=1, store_gpu_blocks=[1], store_cpu_blocks=[1], need_flush=True
+    )
+    worker.bind_connector_metadata(meta)
+    worker.handle_preemptions(meta)
+    assert not worker._pending
+    assert worker.build_connector_worker_meta().completed_store_events == {1: 1}
