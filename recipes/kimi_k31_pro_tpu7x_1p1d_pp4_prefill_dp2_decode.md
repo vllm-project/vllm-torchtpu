@@ -1,18 +1,20 @@
-# Kimi-K3.1-Pro on TPU7x: 1P1D, PP4 × PCP8 prefill and attention DP2 decode, AgentX at concurrency 48 to 200
+# Kimi-K3.1-Pro on TPU7x: 1P1D, PP4 × PCP8 prefill and attention DP2 decode, AgentX at concurrency 32 to 200
 
-This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instance (1P1D), each on its own TPU7x 2x2x4 slice: 4 hosts, 16 chips, 32 devices per role. Both roles use the Kimi-K3 megakernel backend of the vllm-torchtpu plugin with presharded weights, an FP8 KV cache and the Raiden prefill-to-decode KV transfer. The prefill is pipeline parallel: PP4 × PCP8 × TP1, one stage of 24, 24, 24 and 21 layers per host, the 8 devices of a host context parallel, 2048-token rank blocks, async scheduling and 512-token prefix matching. The prefill keeps a host-memory KV store that registers with a global registry on the prefill head, and a store node on each decode host lends host memory to that store as a second tier. The decode runs TP32 with attention DP2 × DCP16 in 512-token blocks, up to 128 requests at a time (up to 64 per attention group). The c72 server decodes without speculative decoding; the c48 server runs DSpark on a per-batch-size draft schedule, 7 drafts per step at 1 or 2 requests, 3 drafts at 3 to 32 and none above 32. The draft count follows the engine's whole batch, so both attention groups verify the same width; at startup the engine checks that each range's widest batch fits one group's verify rows (128 rows with up to 3 drafts, 64 with more). Each run ends with a one-hour AgentX benchmark through the router.
+This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instance (1P1D), each on its own TPU7x 2x2x4 slice: 4 hosts, 16 chips, 32 devices per role. Both roles use the Kimi-K3 megakernel backend of the vllm-torchtpu plugin with presharded weights, an FP8 KV cache and the Raiden prefill-to-decode KV transfer. The prefill is pipeline parallel: PP4 × PCP8 × TP1, one stage of 24, 24, 24 and 21 layers per host, the 8 devices of a host context parallel, 2048-token rank blocks, async scheduling and 512-token prefix matching. The prefill keeps a host-memory KV store that registers with a global registry on the prefill head, and a store node on each decode host lends host memory to that store as a second tier. The decode runs TP32 with attention DP2 × DCP16 in 512-token blocks, up to 128 requests at a time (up to 64 per attention group). The c72 server decodes without speculative decoding; the c32, c48 and c64 servers run DSpark on a per-batch-size draft schedule, 7 drafts per step at 1 or 2 requests and 3 drafts at 3 to 32, with at most 32 requests decoding at once. The draft count follows the engine's whole batch, so both attention groups verify the same width; at startup the engine checks that each range's widest batch fits one group's verify rows (128 rows with up to 3 drafts, 64 with more). Each run ends with a one-hour AgentX benchmark through the router.
 
 | Server | AgentX concurrency | Decode | Failed host-store load | Decode-host store nodes |
 |---|---|---|---|---|
-| c48 | 48 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32, none above 32 | computed again on the prefill | 448 GiB per host |
+| c32 | 32 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32 | computed again on the prefill | 448 GiB per host |
+| c48 | 48 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32 | computed again on the prefill | 448 GiB per host |
+| c64 | 64 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32 | computed again on the prefill | 448 GiB per host |
 | c72 | 72 | no drafts | computed again on the prefill | 512 GiB per host |
 | c100 | 100 | DSpark, 7 drafts at 1-2 requests, 3 at 3-64, none above 64 | computed again on the prefill | 512 GiB per host |
 | c150 | 150 | no drafts | computed again on the prefill | 512 GiB per host |
 | c200 | 200 | no drafts | computed again on the prefill | 512 GiB per host |
 
-All keep 34 GiB of KV cache per rank on the decode and 30 GiB on the prefill, the most that runs, except the c200 server's prefill, which keeps 28 GiB so it can admit 16 requests. The commands below are the c72 server; [Other servers](#other-servers) lists what the others change.
+All keep 34 GiB of KV cache per rank on the decode and 30 GiB on the prefill, the most that runs, except the c32, c48, c64 and c200 servers' prefills, which keep 28 GiB so they can admit 16 requests. The commands below are the c72 server; [Other servers](#other-servers) lists what the others change.
 
-**Hardware:** each instance needs its own TPU7x 2x2x4 slice (4 hosts with 4 chips each), so one 1P1D replica needs two slices. The hosts of a slice must reach each other over the data network, and the prefill and decode slices must reach each other for the KV transfer and the host KV store. In addition to what the servers use, each prefill host needs 512 GiB of host memory for the prefill's KV store and each decode host needs 512 GiB for its store node. `$PRESHARDED_DIR`, `$MODEL_DIR`, `$DSPARK_DIR` (c48) and the caches must be visible on every host (shared storage, or a copy on each host).
+**Hardware:** each instance needs its own TPU7x 2x2x4 slice (4 hosts with 4 chips each), so one 1P1D replica needs two slices. The hosts of a slice must reach each other over the data network, and the prefill and decode slices must reach each other for the KV transfer and the host KV store. In addition to what the servers use, each prefill host needs 512 GiB of host memory for the prefill's KV store and each decode host needs 512 GiB for its store node. `$PRESHARDED_DIR`, `$MODEL_DIR`, `$DSPARK_DIR` (DSpark servers) and the caches must be visible on every host (shared storage, or a copy on each host).
 
 The [README](README.md) holds the setup this recipe shares with the others: placeholders, presharded weights, per-host variables, the shared and decode environments, the shared arguments, the global registry, and the router, smoke test, store nodes and benchmark. Both roles here add `export TPU_RAIDEN_POOL_TAGS_PER_LAYER=1` to the shared environment.
 
@@ -76,18 +78,19 @@ KV_TRANSFER_CFG='{"kv_connector":"TPURaidenConnector","kv_connector_module_path"
 
 ## Other servers
 
-The c48 server changes the c72 server's commands as follows:
+The c32, c48 and c64 servers change the c72 server's commands as follows:
 
 - The prefill loads the draft, so its last stage computes the draft's context (the last 2,048 positions' keys and values of its sliding-window layers) and writes it with each request's KDA states: `LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s"}' "$PRESHARDED_DIR" "$DSPARK_DIR")`. Under the stages' default point-to-point hand-off its host-store loads can fail at a burst of long prompts; it keeps the c72 prefill's `kv_load_failure_policy: recompute`, which computes them again.
+- The prefill keeps 28 GiB of KV cache per rank (`--kv-cache-memory-bytes 30064771072`) and adds `export TPU_PP_CHUNK_SLACK=3` to the prefill environment: a step may take up to four times a full prefix-free step before the chunk scheduler shortens its chunks (the default, 0.1, shortens chunks behind long cached prefixes).
 - Each store node runs with `--dram_budget_bytes=481036337152` (448 GiB).
-- The decode runs DSpark with this loader and speculative configuration and adds `--speculative-config "$SPEC_CFG"` to its command:
+- The decode runs DSpark at `--max-num-seqs 32` with this loader and speculative configuration and adds `--speculative-config "$SPEC_CFG"` to its command:
 
 ```bash
 LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"synthetic_acceptance_lengths":{"3":3.08,"7":4.16}}' "$PRESHARDED_DIR")
-SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3],[33,128,0]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
+SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
 ```
 
-The c100 server makes the c48 server's prefill and decode changes, with 3 drafts up to 64 requests (`[[1,2,7],[3,64,3],[65,128,0]]` in `SPEC_CFG`, the widest batch whose verify fits one attention group's 128 rows), and keeps the c72 server's 512 GiB store nodes.
+The c100 server makes only the draft and DSpark changes above (the prefill loads the draft, the decode runs DSpark with that loader configuration), with 3 drafts up to 64 requests (`[[1,2,7],[3,64,3],[65,128,0]]` in `SPEC_CFG`, the widest batch whose verify fits one attention group's 128 rows). It keeps the c72 server's `--max-num-seqs 128`, 30 GiB of prefill KV cache and 512 GiB store nodes.
 
 The c150 server runs the c72 server's commands. The c200 server changes the prefill to `--kv-cache-memory-bytes 30064771072` (28 GiB): on #54, at 30 GiB a stage could not load its window program for 16 requests. The c72 and c150 runs below booted at 30 GiB.
 
@@ -99,13 +102,17 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
-| c48 | current | 6,096 | 2.95 | 81.6 | 24.97 | 260,448 | 8,139.0 |
+| c32 | current | 4,368 | 2.33 | 108.0 | 18.20 | 207,828 | 6,494.6 |
+| c48 | current | 6,134 | 2.73 | 83.3 | 24.19 | 262,871 | 8,214.7 |
+| c64 | current | 9,292 | 6.80 | 91.5 | 26.09 | 348,656 | 10,895.5 |
 | c72 | current | 8,080 | 2.87 | 34.9 | 52.13 | 266,793 | 8,337.3 |
 | c100 | current | 10,233 | 8.10 | 28.3 | 63.30 | 321,801 | 10,056.3 |
 | c150 | current | 10,877 | 29.90 | 24.3 | 95.66 | 329,142 | 10,285.7 |
 | c200 | current | 7,471 | 159.19 | 19.6 | 214.34 | 233,613 | 7,300.4 |
 
-The c48 run served main at 327204a3 with this change. It had no failed requests, failed host-store loads or degenerate completions. Its P50 TTFT was 1.10 s and its P50 and P90 TPOT were 9.42 and 12.26 ms.
+The c32 and c48 runs served 8c2115fb1 (#98). Neither had failed requests. P50 TTFT was 1.10 s (c32) and 1.24 s (c48), and P50 and P90 TPOT were 6.75 and 9.26 ms (c32) and 9.36 and 12.01 ms (c48). The prefill served 97.2% (c32) and 96.7% (c48) of the queried prompt tokens from its HBM prefix cache and 0.1% and 0.4% from the host store.
+
+The c64 run served 7d8d8a5ec (#115). It had no failed requests. Its P50 TTFT was 2.20 s and its P50 and P90 TPOT were 10.44 and 10.93 ms. The prefill served 95.5% of the queried prompt tokens from its HBM prefix cache and 0.9% from the host store, and computed 3.6%.
 
 The c100 run served 32242943 (#113) with #108, #115 and #116. It had no failed requests. Its P50 TTFT was 2.12 s and its P50 TPOT 28.26 ms. Above c100 the prefill limits the server: on the same code, c128 served 10,130.3 and c150 10,186.5 tok/s per chip at P90 TTFT 23.7 and 44.6 s.
 
