@@ -479,6 +479,7 @@ class KernelConfig:
     # a chunk's peer partials folds `unroll` peers a loop trip, in the same order.
     dcp_merge_unroll_shapes: tuple[tuple[int, int, int], ...] = (
         (32, 1, 2),
+        (48, 1, 4),
         (64, 1, 2),
         (64, 4, 2),
     )

@@ -2471,8 +2471,7 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
     projections inside the router's top-k at B32 and B48; the shared expert's
     reduction during the routed experts and padding rows skipping attention at
     B48-B128; the pre-attention row gather through the chip's other rank at
-    B64-B128 (B48's six rows an owner are not whole halves of its wire). B48
-    takes the forms of B64. In a subprocess (the kernel config is
+    B48-B128. B48 takes the forms of B64. In a subprocess (the kernel config is
     process-wide)."""
     import ast
     import os
@@ -2503,11 +2502,10 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
         ),
         48: (
             *every,
+            *wide,
             "early_fields",
             "expert_pieces",
-            "live_rows",
             "output_gather",
-            "overlap_shared_reduction",
             "shared_during_routing",
         ),
         64: (

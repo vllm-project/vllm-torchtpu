@@ -8338,17 +8338,23 @@ def _gather_local_pair_rows(source, destination, sends, recvs, scratch=None, own
             for copy in copies:
                 copy.wait()
         elif packed_relay:
-            assert owners == 4 and payload_rows % 32 == 0
+            # Halves on whole 16-row tiles (as the single owner's own half above).
+            assert owners == 4 and (payload_rows % 32 == 0 or single_owner and payload_rows % 2 == 0)
             half_rows = payload_rows // 2
-            first = pl.multiple_of((rank % 2) * half_rows, 16)
+            stride_rows = _staging_slot_rows(half_rows)
+            first = pl.multiple_of((rank % 2) * stride_rows, 16)
 
             def half_wire(source_owner):
                 return scratch.at[source_owner].bitcast(jnp.bfloat16).at[pl.ds(first, half_rows), :]
 
             own_forward = None
             if single_owner:
-                flat = source[...].reshape(payload_rows, 128)
-                half_wire(owner)[...] = jnp.where(rank % 2 == 0, flat[:half_rows], flat[half_rows:])
+                if stride_rows == half_rows:
+                    flat = source[...].reshape(payload_rows, 128)
+                    half_wire(owner)[...] = jnp.where(rank % 2 == 0, flat[:half_rows], flat[half_rows:])
+                else:
+                    padded_stride = stride_rows
+                    half_wire(owner)[...] = _own_half_wire(source[...], rank % 2)
                 own_forward = tpu.make_async_remote_copy(
                     half_wire(owner), half_wire(owner), sends.at[13], recvs.at[13],
                     device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
@@ -11541,7 +11547,7 @@ def stack(
                                 communication_workspace.send_semaphores,
                                 communication_workspace.receive_semaphores,
                                 communication_workspace.shared_local_reduction_vmem,
-                                packed=True, packed_relay=plain_dp2 and batch_size in (64, 96),
+                                packed=True, packed_relay=plain_dp2 and batch_size in (48, 64, 96),
                                 hbm_wires=communication_workspace.attn_gather_hbm, single_owner=single_owner)
                 elif rows_as_ready_dcp32:
                     finish_q2_owned(normalized_vmem, "q2_gather_wait")
