@@ -116,7 +116,8 @@ def maybe_fp8_draft_lm_head(draft: Any) -> bool:
     if isinstance(head, Fp8DraftLMHead):
         return True
     fp8 = Fp8DraftLMHead(head)
-    object.__setattr__(draft, "bf16_lm_head", head)
+    if getattr(draft, "bf16_lm_head", None) is None:  # not already bound by d2t
+        object.__setattr__(draft, "bf16_lm_head", head)
     draft._modules["lm_head"] = fp8
     return True
 
