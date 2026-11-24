@@ -44,6 +44,7 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
 from .config import mtp_layer_prefixes
 from .draft_lm_head import maybe_fp8_draft_lm_head
+from .draft_vocab import maybe_truncate_draft_vocab
 from .hyperconnection import GatedResidual, legacy_prefill_policy
 from .model import (
     Qwen4ExpDecoderLayer,
@@ -389,10 +390,13 @@ class Qwen4ExpMTP(nn.Module):
         return True
 
     def bind_draft_lm_head(self) -> bool:
-        """VLLM_TPU_DRAFT_LMHEAD_FP8: after the proposer bound the target's head on the
-        draft, give the draft its own FP8 copy (`draft_lm_head.py`; NOT bitwise, the
-        target head is untouched). Returns whether it bound."""
-        return maybe_fp8_draft_lm_head(self)
+        """After the proposer bound the target's head on the draft (both NOT bitwise;
+        the target head is untouched):
+        VLLM_TPU_DRAFT_VOCAB_K: a K-row head + draft->target id map (`draft_vocab.py`);
+        VLLM_TPU_DRAFT_LMHEAD_FP8: an FP8 copy of the (possibly K-row) head
+        (`draft_lm_head.py`). Returns whether either bound."""
+        truncated = maybe_truncate_draft_vocab(self)
+        return maybe_fp8_draft_lm_head(self) or truncated
 
     def carry_shared_selection(self, rows: torch.Tensor, num_tokens: int) -> None:
         """What stock draft step 0 does to the shared selection, for a step 0 that does

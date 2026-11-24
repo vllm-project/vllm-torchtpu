@@ -70,14 +70,22 @@ def _usable(model: Any) -> bool:
 def greedy_draft_token(model: Any, hidden: torch.Tensor) -> torch.Tensor:
     """int32 [rows] = `model.compute_logits(hidden).argmax(-1)`, bit-identical,
     gathering 2 floats per row and rank instead of the vocab-wide logits when
-    VLLM_TPU_DRAFT_SHARD_ARGMAX is on."""
+    VLLM_TPU_DRAFT_SHARD_ARGMAX is on. A draft with `draft_vocab_map`
+    (VLLM_TPU_DRAFT_VOCAB_K) scores its own K rows; the pick is mapped to the
+    target id."""
+    vocab_map = getattr(model, "draft_vocab_map", None)
     if not (envs.VLLM_TPU_DRAFT_SHARD_ARGMAX and _usable(model)):
-        return model.compute_logits(hidden).argmax(dim=-1).to(torch.int32)
-    lp, head = model.logits_processor, model.lm_head
-    local = lp._get_logits(hidden, head, None, skip_gather=True)
-    if lp.soft_cap is not None:
-        local = torch.tanh(local / lp.soft_cap) * lp.soft_cap
-    if lp.scale != 1.0:
-        local = local * lp.scale
-    cand = local_candidates(local, head.tp_rank, lp.org_vocab_size)
-    return combine_candidates(tensor_model_parallel_all_gather(cand, dim=-1))
+        token = model.compute_logits(hidden).argmax(dim=-1).to(torch.int32)
+    else:
+        lp, head = model.logits_processor, model.lm_head
+        local = lp._get_logits(hidden, head, None, skip_gather=True)
+        if lp.soft_cap is not None:
+            local = torch.tanh(local / lp.soft_cap) * lp.soft_cap
+        if lp.scale != 1.0:
+            local = local * lp.scale
+        cand = local_candidates(local, head.tp_rank, lp.org_vocab_size)
+        token = combine_candidates(tensor_model_parallel_all_gather(cand, dim=-1))
+    if vocab_map is None:
+        return token
+    # VLLM_TPU_DRAFT_VOCAB_K: the pick is a draft-vocab row; map it to its target id.
+    return torch.index_select(vocab_map, 0, token)

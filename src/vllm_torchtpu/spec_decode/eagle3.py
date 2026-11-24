@@ -2123,7 +2123,11 @@ class Eagle3Proposer:
         indices = indices.clamp_min(0)
         positions_carry = torch.index_select(positions, positions.ndim - 1, indices)
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
-        if d2t is None and envs.VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX:
+        if d2t is None and (
+            envs.VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX
+            # VLLM_TPU_DRAFT_VOCAB_K: only greedy_draft_token maps draft rows.
+            or getattr(self.draft_model, "draft_vocab_map", None) is not None
+        ):
             token = greedy_draft_token(self.draft_model, last_hidden)
         elif d2t is None:
             token = (

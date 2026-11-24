@@ -490,6 +490,8 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_SHARD_ARGMAX: bool = False
     VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX: bool = False
     VLLM_TPU_DRAFT_LMHEAD_FP8: bool = False
+    VLLM_TPU_DRAFT_VOCAB_K: int = 0
+    VLLM_TPU_DRAFT_VOCAB_MAP: str = ""
     VLLM_TPU_MTP_DRAFT_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
@@ -3120,6 +3122,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bitwise: draft tokens can change where top logits nearly tie; target
     # verify is unchanged, so only the real acceptance length can move.
     "VLLM_TPU_DRAFT_LMHEAD_FP8": env_bool("VLLM_TPU_DRAFT_LMHEAD_FP8", default=False),
+    # Qwen4Exp MTP draft: score only the K most frequent target tokens (0 = off;
+    # K a multiple of tp, e.g. 65536) and map the greedy pick to its target id
+    # (models/vllm/qwen4_exp/draft_vocab.py). NOT bitwise: tokens outside the K
+    # rows are never drafted; target verify is unchanged, so only the real
+    # acceptance length can move. Needs VLLM_TPU_DRAFT_SHARD_ARGMAX and
+    # VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX. Stacks with VLLM_TPU_DRAFT_LMHEAD_FP8.
+    "VLLM_TPU_DRAFT_VOCAB_K": env_nonnegative_int("VLLM_TPU_DRAFT_VOCAB_K", 0),
+    # Frequency ranking for VLLM_TPU_DRAFT_VOCAB_K (gzip uint32 target ids, most
+    # frequent first); empty = the packaged assets/draft_vocab_rank.u32.gz.
+    "VLLM_TPU_DRAFT_VOCAB_MAP": env_str("VLLM_TPU_DRAFT_VOCAB_MAP", ""),
     # MTP draft step 0 on a draft declaring `supports_draft_rows` (Qwen4Exp):
     # write the draft layer's caches for every token of the target's step but
     # run attention, MoE and hyper-connections only at each request's last
