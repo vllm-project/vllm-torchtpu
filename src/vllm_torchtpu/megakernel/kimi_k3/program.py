@@ -407,7 +407,7 @@ def build_decoder(
     dense = spec_tokens_per_batch(config)
     draft = None
     if draft_checkpoint is not None and dense is not None and any(dense):
-        from vllm_torchtpu.megakernel.kimi_k3.draft import draft_class
+        from vllm_torchtpu.megakernel.kimi_k3.draft import DsparkDraft, draft_class
 
         kind = draft_class(draft_checkpoint)
         draft = kind(
@@ -419,6 +419,11 @@ def build_decoder(
             if config.synthetic_acceptance_rates_by_width is not None
             else None,
             **({"block_verification": True} if config.block_verification else {}),
+            **(
+                {"attention_dp": config.draft_attention_dp}
+                if kind is DsparkDraft
+                else {}
+            ),
         )
     # Speculative post-states are temporary; acceptance commits one state
     # into each regular request slot (decode_ops.Control).

@@ -127,6 +127,14 @@ def add_arguments(parser, profile: bool = False) -> None:
         help="with --dspark: probabilistic drafts with block verification",
     )
     decode.add_argument(
+        "--draft-attention-dp",
+        type=int,
+        choices=(1, 2),
+        default=None,
+        help="with a GQA --dspark: the draft's attention DP (the loader config's "
+        "draft_attention_dp; default: the decoder's attention_dp)",
+    )
+    decode.add_argument(
         "--save-tokens",
         default="",
         help="file: rank 0 saves each case's timed greedy tokens [steps, batch] (npz)",
@@ -370,6 +378,11 @@ def run_decode(args, records: harness.Records) -> None:
             presharded=args.presharded,
             synthetic_rates_by_width=rates,
             **({"block_verification": True} if args.block_verification else {}),
+            **(
+                {"attention_dp": args.draft_attention_dp}
+                if args.draft_attention_dp is not None
+                else {}
+            ),
         )
     schedule = None
     if draft is not None and args.spec_drafts:

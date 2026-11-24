@@ -61,7 +61,7 @@ from jax.experimental.pallas import tpu
 from vllm_torchtpu.megakernel.common import collectives32
 from vllm_torchtpu.megakernel.kimi_k3 import layout
 
-from .decode_megakernel import _attention_scores, _dot
+from .decode_megakernel import _attention_scores, _dot, _phase, _phase_end, _phase_start
 
 
 @dataclasses.dataclass(frozen=True)
@@ -627,6 +627,14 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
         forced_count = jnp.stack([scalars[R + j] for j in range(R)])  # [R]: >= 0 fixes the accepted count (prefill); else from the matches
         forced_anchor = jnp.stack([scalars[2 * R + j] for j in range(R)])  # [R]: >= 0 fixes the bonus token (sampled by the caller); else the target at ``count``
 
+        # KernelConfig.phase_scopes: one top-level phase at a time (XProf scopes, else none).
+        current_phase = [None]
+
+        def phase(name):
+            if current_phase[0] is not None:
+                _phase_end(current_phase[0])
+            current_phase[0] = _phase_start(name) if name else None
+
         # ---------------- DMA helpers ----------------
         def copy(src, dst, sem):
             return tpu.make_async_copy(src, dst, dma_sems.at[sem])
@@ -657,12 +665,14 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
         def host_reduce_gather(chunk32, slot):
             """FP32 [T, 896] chunk partial of this host lane -> full [T, 7168] sum over hosts,
             BF16-rounded (the reference casts the reduced value to BF16)."""
-            host_packed[slot, host] = pack(_bf16(chunk32))
-            exchange(lambda o: host_packed.at[slot, host], lambda o: host_packed.at[slot, host], (8, 16, 24), SEM_HOST, slot)
-            reduced = sum(unpack(host_packed[slot, h], T, CHUNK) for h in range(4))
-            gather_recv[slot, lane] = pack(_bf16(reduced))
-            exchange(lambda o: gather_recv.at[slot, lane], lambda o: gather_recv.at[slot, lane], range(1, 8), SEM_GATHER, slot)
-            return jnp.concatenate([unpack(gather_recv[slot, j], T, CHUNK) for j in range(8)], axis=1)
+            with _phase("ar_host"):
+                host_packed[slot, host] = pack(_bf16(chunk32))
+                exchange(lambda o: host_packed.at[slot, host], lambda o: host_packed.at[slot, host], (8, 16, 24), SEM_HOST, slot)
+                reduced = sum(unpack(host_packed[slot, h], T, CHUNK) for h in range(4))
+            with _phase("ar_gather"):
+                gather_recv[slot, lane] = pack(_bf16(reduced))
+                exchange(lambda o: gather_recv.at[slot, lane], lambda o: gather_recv.at[slot, lane], range(1, 8), SEM_GATHER, slot)
+                return jnp.concatenate([unpack(gather_recv[slot, j], T, CHUNK) for j in range(8)], axis=1)
 
         def all_reduce_start(lhs_bf16, weight_ref, slot, refill=None, refill_sem=7):
             """Project ``lhs`` through a chunk-permuted ``[K, 7168]`` weight and issue the
@@ -704,9 +714,10 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
 
         def all_reduce_finish(handles, slot):
             own, copies = handles
-            exchange_wait(copies)
-            own.wait()
-            chunk = sum(unpack(local_recv[slot, k], T, CHUNK) for k in range(8))
+            with _phase("ar_rs"):
+                exchange_wait(copies)
+                own.wait()
+                chunk = sum(unpack(local_recv[slot, k], T, CHUNK) for k in range(8))
             return host_reduce_gather(chunk, slot)
 
         def tiny_exchange(row_i32, slot):
@@ -726,7 +737,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
         def ring_start_in(v):
             b = v % 2
             if ring["out"][b] is not None:
-                ring["out"][b].wait()
+                for item in ring["out"][b]:
+                    item.wait()
                 ring["out"][b] = None
             item = copy(cache_in.at[v % R, v // R], ring_vmem.at[b], SEM_RING + b)
             item.start()
@@ -739,7 +751,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
                     ring["in"][b].wait()
                     ring["in"][b] = None
                 if ring["out"][b] is not None:
-                    ring["out"][b].wait()
+                    for item in ring["out"][b]:
+                        item.wait()
                     ring["out"][b] = None
             for v in range(ring["done"], layers * R):
                 b = v % 2
@@ -751,6 +764,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
                 item.wait()
 
         # ---------------- prologue: barrier and DMA issue ----------------
+        phase("g_prologue")
         collectives32.barrier()
         small_sources = {
             "aux": aux_hbm, "positions": positions_hbm, "previous": previous_hbm,
@@ -773,6 +787,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
         ring_start_in(1)
 
         # ---------------- verify argmax, acceptance, anchor ----------------
+        phase("g_accept")
         for item in small_copies:
             item.wait()
         logits_copy.wait()
@@ -897,6 +912,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
             return [item for item in w1_copies[slot] if item is not None]
 
         # ---------------- fc: context features for the new rows ----------------
+        phase("g_fc")
         fc_copy.wait()
         # Layer-0 weights and the Markov pieces stream in behind the fc phase.
         pending = {name: layer_copy(name, 0) for name in layer_buffers}
@@ -948,6 +964,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
         context = _rms_norm(_bf16(host_reduce_gather(fc_part[...], 0)), small["hidden_norm"][...], eps)  # [T, 7168]
 
         # ---------------- positions, masks, RoPE ----------------
+        phase("g_input")
         positions = small["positions"][...]  # [R, window] int32
         slot_lane = jax.lax.broadcasted_iota(jnp.int32, (R, window), 1)
         new_slots = [[(new_position[j] + k) % window for k in range(block)] for j in range(R)]
@@ -962,9 +979,10 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
             & (positions < anchor_position[:, None])
             & (positions >= anchor_position[:, None] - window)
         )  # [R, window]
-        row_iota = jax.lax.broadcasted_iota(jnp.int32, (rows, 16), 0)
-        col_iota = jax.lax.broadcasted_iota(jnp.int32, (rows, 16), 1)
-        block_allowed = (col_iota <= row_iota) & (col_iota < block)
+        # The block's causal mask for the three heads' rows, head-major.
+        row_iota3 = jax.lax.broadcasted_iota(jnp.int32, (3 * rows, 16), 0) % rows
+        col_iota3 = jax.lax.broadcasted_iota(jnp.int32, (3 * rows, 16), 1)
+        block_allowed3 = (col_iota3 <= row_iota3) & (col_iota3 < block)
 
         for item in rope_copies:
             item.wait()
@@ -1029,6 +1047,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
 
         # ---------------- layers ----------------
         for layer in range(layers):
+            phase("g_qkv")
             h = _rms_norm(x, small["ln1"][layer], eps)
             block_kv = kv_rows(h, layer, cos_kv, sin_kv)  # the block's own K/V (kv weights of this layer)
             if layer + 1 < layers:
@@ -1045,6 +1064,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
             q = _bf16(_f32(_bf16(normed)) * _f32(small["qnorm"][layer]))
             q = _rope(q, small["rot_q"][...], cos_q, sin_q)
 
+            phase("g_attend")
             block_tile = jnp.pad(block_kv.reshape(R, rows, kv_width), ((0, 0), (0, 16 - rows), (0, 0)))  # [R, 16, 128]
             # One ring visit per request: its slice in, new rows, attention,
             # slice back out; the next visit on the buffer streams in behind.
@@ -1052,34 +1072,47 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
             for j in range(R):
                 v = layer * R + j
                 b = v % 2
-                ring["in"][b].wait()
+                with _phase("ring_wait"):
+                    ring["in"][b].wait()
                 ring["in"][b] = None
                 write_context_rows(j, b)
                 ring_tile = ring_vmem[b]  # [window, 128] bf16
                 q_rows = q[j * rows:(j + 1) * rows]
+                # The rank's three query heads share the KV head: one pass over the slice for all of them (head-major
+                # rows), each row's scores, softmax and context sum as a head's own (the same values).
+                heads_q = jnp.concatenate(
+                    [_bf16(_dot(q_rows, small["head_select"][head])) for head in range(3)], axis=0)  # [3 rows, 128]
+                s_ctx = _attention_scores(heads_q, ring_tile) * scale  # [3 rows, window]
+                s_blk = _attention_scores(heads_q, block_tile[j]) * scale  # [3 rows, 16]
+                s_ctx = jnp.where(context_allowed[j], s_ctx, NEG)
+                s_blk = jnp.where(block_allowed3, s_blk, NEG)
+                maximum = jnp.maximum(jnp.max(s_ctx, axis=1, keepdims=True), jnp.max(s_blk, axis=1, keepdims=True))
+                p_ctx = jnp.exp(s_ctx - maximum)
+                p_blk = jnp.exp(s_blk - maximum)
+                denominator = jnp.sum(p_ctx, axis=1, keepdims=True) + jnp.sum(p_blk, axis=1, keepdims=True)
+                inverse = 1.0 / denominator
+                out = _dot(_bf16(p_ctx * inverse), ring_tile) + _dot(_bf16(p_blk * inverse), block_tile[j])  # [3 rows, 128]
                 attended_j = jnp.zeros((rows, q_width), jnp.float32)
                 for head in range(3):
-                    q_head = _bf16(_dot(q_rows, small["head_select"][head]))  # [8, 128], zeros on V lanes
-                    s_ctx = _attention_scores(q_head, ring_tile) * scale  # [8, window]
-                    s_blk = _attention_scores(q_head, block_tile[j]) * scale  # [8, 16]
-                    s_ctx = jnp.where(context_allowed[j], s_ctx, NEG)
-                    s_blk = jnp.where(block_allowed, s_blk, NEG)
-                    maximum = jnp.maximum(jnp.max(s_ctx, axis=1, keepdims=True), jnp.max(s_blk, axis=1, keepdims=True))
-                    p_ctx = jnp.exp(s_ctx - maximum)
-                    p_blk = jnp.exp(s_blk - maximum)
-                    denominator = jnp.sum(p_ctx, axis=1, keepdims=True) + jnp.sum(p_blk, axis=1, keepdims=True)
-                    inverse = 1.0 / denominator
-                    out = _dot(_bf16(p_ctx * inverse), ring_tile) + _dot(_bf16(p_blk * inverse), block_tile[j])
-                    attended_j = attended_j + _dot(_bf16(out), small["head_place"][head])  # V lanes -> head lanes
+                    attended_j = attended_j + _dot(_bf16(out[head * rows:(head + 1) * rows]),
+                                                   small["head_place"][head])  # V lanes -> head lanes
                 attended_rows.append(attended_j)
-                item = copy(ring_vmem.at[b], cache_out.at[j, layer], SEM_RING + 2 + b)
-                item.start()
-                ring["out"][b] = item
+                # The cache is aliased in place (input_output_aliases): only the two 128-row slabs that took the
+                # new rows go back (write_context_rows' slabs; the same slab twice when they coincide).
+                outs = []
+                for slab_start in (new_slots[j][0] // 128 * 128, new_slots[j][block - 1] // 128 * 128):
+                    slab_start = pl.multiple_of(slab_start, 128)
+                    item = copy(ring_vmem.at[b, pl.ds(slab_start, 128)], cache_out.at[j, layer, pl.ds(slab_start, 128)],
+                                SEM_RING + 2 + b)
+                    item.start()
+                    outs.append(item)
+                ring["out"][b] = tuple(outs)
                 ring["done"] += 1
                 if v + 2 < layers * R:
                     ring_start_in(v + 2)
             attended = _bf16(jnp.concatenate(attended_rows, axis=0))
 
+            phase("g_o")
             pending["o"].wait()
             handles = all_reduce_start(attended, o_buf, 1, refill=weights["o"].at[layer], refill_sem=layer_sems["o"])  # [T, 7168] partial, chunked sends
             if layer + 1 < layers:
@@ -1089,6 +1122,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
                 compute_slot0_bias()  # overlaps the reduction's local phase
             x = _bf16(_f32(x) + all_reduce_finish(handles, 1))
 
+            phase("g_mlp")
             h2 = _rms_norm(x, small["ln2"][layer], eps)
             pending["gate"].wait()
             gate = _bf16(_dot(h2, gate_buf[...]))  # [T, 512], zero beyond 448
@@ -1101,6 +1135,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
                 pending["up"].start()
             gate32 = _f32(gate)
             activation = _bf16(_f32(_bf16(gate32 * jax.nn.sigmoid(gate32))) * _f32(up))
+            phase("g_down")
             pending["down"].wait()
             handles = all_reduce_start(activation, down_buf, 0, refill=weights["down"].at[layer])
             if layer + 1 < layers:
@@ -1113,6 +1148,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
             x = _bf16(_f32(x) + all_reduce_finish(handles, 0))
 
         # ---------------- LM head ----------------
+        phase("g_lm")
         hidden_rows = _rms_norm(x, small["final_norm"][...], eps)  # [T, 7168]
         chunk_buffers = (
             a_buf.at[pl.ds(0, hidden), pl.ds(0, LM_CHUNK)],
@@ -1139,6 +1175,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
             logits_vmem[:, :, pl.ds(chunk * LM_CHUNK, LM_CHUNK)] = logits.reshape(R, rows, LM_CHUNK)
 
         # ---------------- exact Markov sampling ----------------
+        phase("g_markov")
         tokens = tokens_v[...]  # [R, 128]
         token_lane = jax.lax.broadcasted_iota(jnp.int32, (R, 128), 1)
         rank_iota = jax.lax.broadcasted_iota(jnp.int32, (RANKS, R, 128), 0)
@@ -1195,6 +1232,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
         tokens_v[...] = tokens
 
         # ---------------- outputs ----------------
+        phase("g_out")
         tokens_copy = tpu.make_async_copy(tokens_v, tokens_out, small_sems.at[0])
         tokens_copy.start()
         ring_drain()
@@ -1204,6 +1242,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
             scores_copy = tpu.make_async_copy(logits_vmem, scores_out, small_sems.at[0])
             scores_copy.start()
             scores_copy.wait()
+        phase(None)
 
     return body
 

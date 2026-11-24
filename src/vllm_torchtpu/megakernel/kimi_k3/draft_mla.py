@@ -89,6 +89,13 @@ class MlaDraftState:
     vector: torch.Tensor
 
 
+def _packed_vectors(requests: int) -> bool:
+    """Whether a batched draft op takes and returns its requests' vectors as one
+    ``[R, 128]`` tensor: above 16 requests (one each would exceed torch's
+    64-argument op schemas)."""
+    return requests > 16
+
+
 def _settled(state: MlaDraftState) -> MlaDraftState:
     from torch_tpu._internal.sync import synchronize
 
@@ -154,6 +161,10 @@ def _batched_fn(
     whole = index == tuple(range(verified))
     picked = np.asarray(index, np.int32)
     rows = (picked[:, None] * k + np.arange(k, dtype=np.int32)[None, :]).reshape(-1)
+    packed = _packed_vectors(
+        R
+    )  # one [R, 128] operand and result (op schemas hold at most 64 arguments)
+    nv = 1 if packed else R
 
     def fn(*args):
         import jax.numpy as jnp
@@ -161,9 +172,9 @@ def _batched_fn(
         weights = {name: args[i][0] for i, name in enumerate(names)}
         pools = args[count : count + layers]
         previous = jnp.concatenate(
-            args[count + layers : count + layers + R], axis=0
+            args[count + layers : count + layers + nv], axis=0
         )  # [R, 128]
-        aux, logits, ids, state, decisions = args[count + layers + R :][:5]
+        aux, logits, ids, state, decisions = args[count + layers + nv :][:5]
         n = verified * k  # the verify's rows
         tokens, positions = ids[:n], ids[n : 2 * n]
         indices = ids[3 * n : 4 * n]
@@ -241,7 +252,7 @@ def _batched_fn(
             )
         )
         return (
-            *(vectors[j : j + 1] for j in range(R)),
+            *((vectors,) if packed else (vectors[j : j + 1] for j in range(R))),
             *pools,
             emitted,
             state,
@@ -706,13 +717,16 @@ class MlaDsparkDraft:
             k,
             sampled,
         )
+        nv = 1 if _packed_vectors(R) else R
         in_specs = (
             (P(AXIS),) * (count + layers)
-            + (P(),) * R
+            + (P(),) * nv
             + (P(), P(AXIS), P(), P(), P())
             + (P(AXIS),) * sampled
         )
-        out_specs = (P(),) * R + (P(AXIS),) * layers + (P(), P()) + (P(AXIS),) * sampled
+        out_specs = (
+            (P(),) * nv + (P(AXIS),) * layers + (P(), P()) + (P(AXIS),) * sampled
+        )
         part = "" if whole else f"_part{index[0]}of{verified}"
         part += "_sampled" if sampled else ""
         self._ops[key] = register_op(
@@ -722,7 +736,7 @@ class MlaDsparkDraft:
             in_specs,
             out_specs,
             donate_argnums=tuple(range(count, count + layers))
-            + (count + layers + R + 5,) * sampled,
+            + (count + layers + nv + 5,) * sampled,
             export_key=repr(
                 (
                     "dspark_mla_batched",
@@ -802,12 +816,14 @@ class MlaDsparkDraft:
         emitted, order = [], []
         for index in self.parts(verified, self.attention_dp, rows_per):
             R = len(index)
+            nv = 1 if _packed_vectors(R) else R
             op = self._build_batched(control, index, verified, rows_per, sampled)
+            given = [states[j].vector for j in index]
             out = _call_with_effort(
                 op,
                 *self._operands(),
                 *self.pools,
-                *(states[j].vector for j in index),
+                *((torch.cat(given),) if nv == 1 and R > 1 else given),
                 aux,
                 logits,
                 ids,
@@ -815,8 +831,10 @@ class MlaDsparkDraft:
                 decisions,
                 *((self.draft_bank(control),) if sampled else ()),
             )
-            vectors, pools = out[:R], out[R : R + layers]
-            part_emitted, control_state = out[R + layers : R + layers + 2]
+            vectors, pools = out[:nv], out[nv : nv + layers]
+            if nv != R:
+                vectors = [vectors[0][j : j + 1] for j in range(R)]
+            part_emitted, control_state = out[nv + layers : nv + layers + 2]
             if sampled and out[-1] is not self.bank:
                 self.bank.set_(out[-1])
             self._adopt(pools)
@@ -895,7 +913,11 @@ class MlaDsparkDraft:
                             (
                                 *operands,
                                 *self.pools,
-                                *((vector,) * len(index)),
+                                *(
+                                    (torch.empty((len(index), 128), dtype=torch.int32),)
+                                    if _packed_vectors(len(index))
+                                    else (vector,) * len(index)
+                                ),
                                 *tail(
                                     rows, 4 * rows + requests * control.pages, requests
                                 ),

@@ -177,16 +177,18 @@ def test_mla_drafting_in_parts_matches_one_call(verified, dp):
             rows_per,
         )
         R = len(index)
-        out = fn(
-            *pools,
-            *(previous[j : j + 1] for j in index),
-            aux,
-            logits,
-            ids,
-            state,
-            decisions,
+        packed = (
+            R > 16
+        )  # one [R, 128] vector operand and result (64-argument op schemas)
+        given = (
+            (previous[np.asarray(index)],)
+            if packed
+            else (previous[j : j + 1] for j in index)
         )
-        return out[:R], out[R : R + 2], out[R + 2], out[R + 3]
+        out = fn(*pools, *given, aux, logits, ids, state, decisions)
+        n = 1 if packed else R
+        vectors = [out[0][j : j + 1] for j in range(R)] if packed else out[:R]
+        return vectors, out[n : n + 2], out[n + 2], out[n + 3]
 
     whole = draft(tuple(range(verified)), state, pools)
     vectors, emitted, order = [None] * verified, [], []

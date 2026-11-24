@@ -66,6 +66,9 @@ class MegakernelEngineConfig:
     # Decoder attention data parallelism: groups of TP / attention_dp ranks,
     # each decoding its own requests with DCP over the group.
     attention_dp: int = 1
+    # The GQA DSpark draft's attention data parallelism: 1 (TP32) or attention_dp
+    # (None: attention_dp, or 1 with block verification; backend.draft_attention_dp).
+    draft_attention_dp: int | None = None
     # False: the decoder keeps Kimi's expert loop over the native layout instead
     # of the new routed expert stream (see ``kimi_k3.kernels.routed_expert_layout``).
     routed_expert_fp8_activations: bool = True
@@ -129,6 +132,7 @@ class MegakernelEngineConfig:
                 spec, backend.synthetic_acceptance_lengths(vllm_config)
             ),
             attention_dp=backend.attention_dp(vllm_config),
+            draft_attention_dp=backend.draft_attention_dp(vllm_config),
             routed_expert_fp8_activations=backend.routed_expert_fp8_activations(
                 vllm_config
             ),

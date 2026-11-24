@@ -40,6 +40,7 @@ half of the batched verify's requests (a single request too).
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -1022,7 +1023,14 @@ class KimiDecoder:
         for row, (_, request) in zip(rows, decoding, strict=True):
             self._drafts[request.req_id] = states[row]
             self._fresh[request.req_id] = k
-        self._pads.extend(states[row] for row in padding)
+        # A padding state's ring only feeds the null slot: untagged, so it can
+        # pad either attention DP group's rows next time.
+        self._pads.extend(
+            dataclasses.replace(states[row], layout=None)
+            if getattr(states[row], "layout", None) is not None
+            else states[row]
+            for row in padding
+        )
         if self.device_plan is not None:
             self.device_plan = self.layout.consumed(self.device_plan, compiled)
         self.stats["batched"] += 1

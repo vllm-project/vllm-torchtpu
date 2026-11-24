@@ -43,6 +43,7 @@ _LOADER_KEYS = {
     "decode": {
         "presharded",
         "attention_dp",
+        "draft_attention_dp",
         "shared_blocks",
         "routed_expert_fp8_activations",
         "synthetic_acceptance_lengths",
@@ -167,6 +168,27 @@ def attention_dp(vllm_config: Any) -> int:
     if role(vllm_config) != "decode":
         return 1
     return int(_loader_config(vllm_config, "decode").get("attention_dp", 1))
+
+
+def draft_attention_dp(vllm_config: Any) -> int | None:
+    """The GQA DSpark draft's attention data parallelism (``draft_attention_dp``
+    in the decode role's loader config): 2 drafts each DP group's requests at
+    TP16 in one call for both groups (``kimi_k3.kernels.dspark_dp2``, greedy
+    drafts only), 1 at TP32 over all ranks. It is 1 or the decoder's
+    ``attention_dp``; None (unset) takes ``attention_dp``, or 1 with block
+    verification. The MLA draft ignores it."""
+    if role(vllm_config) != "decode":
+        return None
+    value = _loader_config(vllm_config, "decode").get("draft_attention_dp")
+    if value is None:
+        return None
+    dp = attention_dp(vllm_config)
+    if int(value) not in (1, dp):
+        raise ValueError(
+            f"draft_attention_dp={value}: the draft runs at attention DP 1 or the "
+            f"decoder's attention_dp ({dp})"
+        )
+    return int(value)
 
 
 def routed_expert_fp8_activations(vllm_config: Any) -> bool:

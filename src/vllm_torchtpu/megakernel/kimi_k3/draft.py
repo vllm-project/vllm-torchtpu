@@ -70,9 +70,13 @@ class DraftState:
     cache: torch.Tensor  # [1, layers, window, 128] bf16, this rank's KV head
     positions: torch.Tensor  # [1, window] int32 (replicated), -1 = empty
     vector: torch.Tensor  # [1, 128] int32 (replicated): the last step's output
+    # The ring's KV-head layout: None (cold: any), "tp32" (rank r holds head r // 2:
+    # the prefill's, the TP32 kernel's) or a DP group g (the DP2 kernel's: rank r
+    # holds head r % 16 for group g's requests).
+    layout: Any = None
 
 
-def _settled(state: DraftState) -> DraftState:
+def _settled(state: DraftState) -> DraftState:  # noqa: D103
     """``state`` with its tensors materialized, so batched draft ops compile
     once rather than per mix of new and continuing states (torch_tpu otherwise
     compiles a tensor's deferred work into the graph of the next op taking it)."""
@@ -220,6 +224,30 @@ def _global_bank(bank: Any, scores: Any, slots: Any, requests: int, rows: int) -
     return jax.vmap(lambda b, s: _bank_scores(b[None], s, slots, rows)[0])(bank, scores)
 
 
+def draft_attention_dp(
+    requested: int | None, decoder_dp: int, block_verification: bool = False
+) -> int:
+    """The GQA draft's attention DP (``draft_attention_dp`` in the decode loader
+    config): 2 runs every batched draft as the DP2 kernel (``kernels.dspark_dp2``:
+    each DP group's requests at TP16, one call for both groups; greedy drafts
+    only), 1 the TP32 kernel's calls of up to 16 requests. ``requested`` None
+    takes the decoder's attention DP, or 1 with block verification."""
+    if requested is None:
+        return 2 if decoder_dp == 2 and not block_verification else 1
+    requested = int(requested)
+    if requested not in (1, decoder_dp) or requested > 2:
+        raise ValueError(
+            f"draft_attention_dp={requested}: the DSpark draft runs at attention "
+            f"DP 1 or the decoder's ({decoder_dp}), at most 2"
+        )
+    if requested == 2 and block_verification:
+        raise NotImplementedError(
+            "the attention DP2 DSpark draft is greedy only: block verification "
+            "needs draft_attention_dp=1"
+        )
+    return requested
+
+
 def draft_class(checkpoint) -> type:
     """The draft implementation for the speculator checkpoint: the MLA draft
     (``Inferact/Kimi-K3-DSpark``, :mod:`draft_mla`) or :class:`DsparkDraft`
@@ -243,6 +271,7 @@ class DsparkDraft:
         synthetic_rates: tuple[float, ...] | None = None,
         synthetic_rates_by_width: dict[int, tuple[float, ...]] | None = None,
         block_verification: bool = False,
+        attention_dp: int | None = None,
     ):
         (self.dspark,) = kernel_modules("dspark")
         self.block_verification = block_verification
@@ -277,6 +306,16 @@ class DsparkDraft:
         )
         self._ops: dict[Any, Any] = {}
         self._aux_layers = tuple(int(layer) for layer in self.config.aux_layers)
+        # At attention DP2 every batched draft runs the DP2 kernel (draft_attention_dp).
+        from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+
+        self.attention_dp = draft_attention_dp(
+            attention_dp, kernel_config.active().attention_dp, block_verification
+        )
+        self.dp2 = None
+        if self.attention_dp == 2:
+            (self.dp2,) = kernel_modules("dspark_dp2")
+            self.names = tuple(self.dp2.WEIGHT_NAMES)
 
     @property
     def aux_layers(self) -> tuple[int, ...]:
@@ -296,6 +335,8 @@ class DsparkDraft:
             or int(index.get("ranks", 0)) != 32
         ):
             raise ValueError(f"{directory}: not a 32-rank DSpark kernel shard set")
+        if self.dp2 is not None:
+            return self._load_dp2_weights(directory, index, started)
         raw = np.fromfile(directory / f"rank{self.rank:02d}.bin", dtype=np.uint8)
         for name in self.names:
             if self.config.shared_head and name in SHARED_HEAD_NAMES:
@@ -325,6 +366,59 @@ class DsparkDraft:
             logger.info(
                 "K3 DSpark: draft weights resident (%.2f GiB per rank, RoPE to %d) "
                 "in %.1f s; HBM %s",
+                gib,
+                self.max_position,
+                wall,
+                hbm(self.rank),
+            )
+        return wall
+
+    def _load_dp2_weights(self, directory: Path, index: dict, started: float) -> float:
+        """The DP2 kernel's weights for this rank, built from the TP32 shard files
+        of the ranks holding its KV head, its twin's MLP channels and its group
+        host's fc columns (``dspark_dp2.dp2_rank_weights``)."""
+        import time
+
+        raws: dict[int, np.ndarray] = {}
+
+        def read(source: int, name: str) -> np.ndarray:
+            if name == "rope":
+                return self.dspark.rope_table(self.config, self.max_position + 96)
+            if source not in raws:
+                raws[source] = np.memmap(
+                    directory / f"rank{source:02d}.bin", dtype=np.uint8, mode="r"
+                )
+            spec = index["arrays"][name]
+            dtype = (
+                np.dtype(spec["dtype"])
+                if spec["dtype"] != "bfloat16"
+                else np.dtype(jax.numpy.bfloat16)
+            )
+            count = int(np.prod(spec["shape"]))
+            return (
+                np.asarray(
+                    raws[source][
+                        spec["offset"] : spec["offset"] + count * dtype.itemsize
+                    ]
+                )
+                .view(dtype)
+                .reshape(spec["shape"])
+            )
+
+        skip = self.dp2.SHARED_NAMES if self.config.shared_head else ()
+        for name, value in self.dp2.dp2_rank_weights(
+            self.config, read, self.rank, skip
+        ).items():
+            self.weights[name] = upload(value)
+        materialize(self.weights["rope"])
+        wall = time.perf_counter() - started
+        if self.rank == 0:
+            gib = (
+                sum(t.numel() * t.element_size() for t in self.weights.values()) / 2**30
+            )
+            logger.info(
+                "K3 DSpark: DP2 draft weights resident (TP16 per group: %.2f GiB "
+                "per rank, RoPE to %d) in %.1f s; HBM %s",
                 gib,
                 self.max_position,
                 wall,
@@ -371,6 +465,24 @@ class DsparkDraft:
             export_key=repr(("dspark_mask_embed", mask, vocab)),
         )
         (self.weights["mask_embed"],) = op(self.weights["embed"])
+        if self.dp2 is not None:
+            # The DP2 rank's LM head and embedding: TP32 vocabulary shards i and
+            # i + 16 (its own and its twin's).
+            dp2 = self.dp2
+
+            def twins(lm_head, embed):
+                return (dp2.twin_vocab(lm_head, 2), dp2.twin_vocab(embed, 1))
+
+            twin_op = register_op(
+                "pallas::k3_dspark_dp2_twin_vocab",
+                self.mesh,
+                twins,
+                (P(AXIS), P(AXIS)),
+                (P(AXIS), P(AXIS)),
+            )
+            self.weights["lm_head"], self.weights["embed"] = twin_op(
+                self.weights["lm_head"], self.weights["embed"]
+            )
 
     def new_state(self, anchor: int | torch.Tensor) -> DraftState:
         """A cold draft state whose next verify is ``anchor`` followed by
@@ -389,7 +501,9 @@ class DsparkDraft:
         (``KdaImporter.import_ring``: ``cache [1, layers, window, 128]``,
         ``positions [1, window]``); its next verify is ``anchor`` with
         placeholder drafts, like :meth:`new_state`'s."""
-        return _settled(DraftState(cache, positions, self._vector(anchor)))
+        return _settled(
+            DraftState(cache, positions, self._vector(anchor), layout="tp32")
+        )
 
     def _vector(self, anchor: int | torch.Tensor) -> torch.Tensor:
         # Built on the device either way, then settled with its state: the
@@ -672,6 +786,10 @@ class DsparkDraft:
         vector = torch.empty((1, 128), dtype=torch.int32)
         state = torch.empty(control.size, dtype=torch.int32)
         calls = []
+        if self.dp2 is not None:
+            return self._dp2_compilation_calls(
+                control, spec_shapes, weights, cache, positions, vector, state
+            )
         drafted = {
             count for r, k in spec_shapes for _, count in self.parts(r, k) if count > 8
         }
@@ -754,6 +872,66 @@ class DsparkDraft:
                     )
         return calls
 
+    def _dp2_compilation_calls(
+        self, control, spec_shapes, weights, cache, positions, vector, state
+    ) -> list:
+        """:meth:`compilation_calls` under attention DP2: each spec shape's stack,
+        draft and unstack ops, and the ring conversion."""
+        from vllm_torchtpu.megakernel.compilation import CompileCall
+
+        c = self.config
+        calls = [CompileCall(self._dp2_op("ring", 1), (cache,), {}, priority=0)]
+        for verified, spec_rows in spec_shapes:
+            R, rows = verified, verified * spec_rows
+            stacked = {
+                "cache": torch.empty(
+                    (1, R, c.layers, c.window, 2 * c.head_dim), dtype=torch.bfloat16
+                ),
+                "positions": torch.empty((1, R, c.window), dtype=torch.int32),
+                "vector": torch.empty((1, R, 128), dtype=torch.int32),
+            }
+            single = {"cache": cache, "positions": positions, "vector": vector}
+            for part in ("cache", "positions", "vector"):
+                calls.append(
+                    CompileCall(
+                        self._dp2_op(f"stack_{part}", R),
+                        (single[part],) * R,
+                        {},
+                        priority=0,
+                    )
+                )
+                calls.append(
+                    CompileCall(
+                        self._dp2_op(f"unstack_{part}", R),
+                        (stacked[part],),
+                        {},
+                        priority=0,
+                    )
+                )
+            calls.append(
+                CompileCall(
+                    self._dp2_op("draft", R, control, spec_rows),
+                    (
+                        *weights,
+                        stacked["cache"],
+                        stacked["positions"],
+                        stacked["vector"],
+                        torch.empty(
+                            (len(self.aux_layers), rows, c.hidden), dtype=torch.bfloat16
+                        ),
+                        torch.empty((1, rows, c.vocab // TP_SIZE), dtype=torch.float32),
+                        torch.empty(
+                            4 * rows + verified * control.pages, dtype=torch.int32
+                        ),
+                        state,
+                        torch.empty((verified, 2), dtype=torch.int32),
+                    ),
+                    {},
+                    priority=2 * rows,
+                )
+            )
+        return calls
+
     def step_batched(
         self,
         states: list[DraftState],
@@ -774,6 +952,18 @@ class DsparkDraft:
         [R, 8] -- each request's accepted drafts then its bonus, -1 padded --
         the control state)``. ``sampled``: Gumbel-max drafts, their scores
         kept in the bank (``draft_bank``) for block verification."""
+        if self.dp2 is not None:
+            return self._step_dp2(
+                states,
+                aux,
+                logits,
+                ids,
+                control_state,
+                decisions,
+                control,
+                rows_per,
+                sampled,
+            )
         verified = len(states)
         new, emitted = [], []
         for first, R in self.parts(verified, rows_per):
@@ -803,6 +993,144 @@ class DsparkDraft:
             emitted.append(out[-2])
             control_state = out[-1]
         emitted = emitted[0] if len(emitted) == 1 else torch.cat(emitted)
+        return new, emitted, control_state
+
+    # ------------------------------------------------------------ attention DP2
+    def _dp2_op(
+        self, kind: str, requests: int, control: Any = None, rows_per: int = 0
+    ) -> Any:
+        """The DP2 step's ops: ``stack_*`` / ``unstack_*`` (the per-request
+        caches, positions and vectors to and from one operand: Torch ops take at
+        most 64 arguments), ``ring`` (a TP32-layout ring to the DP2 layout) and
+        ``draft`` (one DP2 kernel call for both groups' ``requests``, then the
+        control updates: ``_batched_fn``)."""
+        key = ("dp2", kind, requests, rows_per) + (
+            (control.key(),) if control is not None else ()
+        )
+        if key in self._ops:
+            return self._ops[key]
+        import jax.numpy as jnp
+
+        c, R = self.config, requests
+        spec = {"cache": P(AXIS), "positions": P(), "vector": P()}
+        # (Stacking is per rank: shard_map ops on each worker's own [1, ...] tensors.)
+        if kind.startswith("stack_"):
+            part = spec[kind[6:]]
+            op = register_op(
+                f"pallas::k3_dspark_dp2_{kind}_r{R}",
+                self.mesh,
+                lambda *a: (jnp.stack(a, axis=1),),
+                (part,) * R,
+                (part,),
+                export_key=repr(("dspark_dp2", kind, R, dataclasses.astuple(c))),
+            )
+        elif kind.startswith("unstack_"):
+            part = spec[kind[8:]]
+            op = register_op(
+                f"pallas::k3_dspark_dp2_{kind}_r{R}",
+                self.mesh,
+                lambda a: tuple(a[:, j] for j in range(R)),
+                (part,),
+                (part,) * R,
+                donate_argnums=(0,),
+                export_key=repr(("dspark_dp2", kind, R, dataclasses.astuple(c))),
+            )
+        elif kind == "ring":
+            op = register_op(
+                "pallas::k3_dspark_dp2_ring",
+                self.mesh,
+                lambda a: (self.dp2.ring_to_dp2(a),),
+                (P(AXIS),),
+                (P(AXIS),),
+                donate_argnums=(0,),
+                export_key=repr(("dspark_dp2_ring", dataclasses.astuple(c))),
+            )
+        else:
+            fused = self.dp2.make_fused_draft_dp2(c, self.mesh, rows_per, requests=R)
+            batched_fn = _batched_fn(
+                self.dspark, fused, control, self.names, R, rows_per
+            )
+            count = len(self.names)
+            op = register_global_op(
+                f"pallas::k3_dspark_dp2_draft_r{R}x{rows_per}",
+                self.mesh,
+                batched_fn,
+                (P(AXIS),) * count
+                + (P(AXIS), P(), P())
+                + (P(), P(AXIS), P(), P(), P()),
+                (P(), P(AXIS), P(), P(), P()),
+                donate_argnums=(count,),
+                export_key=repr(
+                    (
+                        "dspark_dp2_draft",
+                        control.key(),
+                        R,
+                        rows_per,
+                        self.names,
+                        self.max_position,
+                        dataclasses.astuple(c),
+                    )
+                ),
+            )
+        self._ops[key] = op
+        return op
+
+    def _step_dp2(
+        self,
+        states,
+        aux,
+        logits,
+        ids,
+        control_state,
+        decisions,
+        control,
+        rows_per,
+        sampled,
+    ):
+        """:meth:`step_batched` under attention DP2: group ``g``'s requests are
+        rows ``g R / 2 ..`` (the decoder's placement); one DP2 kernel call drafts
+        both groups."""
+        if sampled:
+            raise NotImplementedError(
+                "the attention DP2 DSpark draft is greedy only (block verification "
+                "needs draft_attention_dp=1)"
+            )
+        R = len(states)
+        share = R // 2
+        ready = []
+        for j, state in enumerate(states):
+            group = j // share
+            if state.layout == "tp32":  # the prefill's ring: once, into the DP2 layout
+                (cache,) = self._dp2_op("ring", 1)(state.cache)
+                state = DraftState(cache, state.positions, state.vector, layout=group)
+            elif state.layout not in (None, group):
+                raise RuntimeError(
+                    f"a draft ring of DP group {state.layout} in group {group}'s rows"
+                )
+            ready.append(state)
+        (caches,) = self._dp2_op("stack_cache", R)(*(s.cache for s in ready))
+        (positions,) = self._dp2_op("stack_positions", R)(*(s.positions for s in ready))
+        (vectors,) = self._dp2_op("stack_vector", R)(*(s.vector for s in ready))
+        vectors, caches, positions, emitted, control_state = self._dp2_op(
+            "draft", R, control, rows_per
+        )(
+            *(self.weights[n] for n in self.names),
+            caches,
+            positions,
+            vectors,
+            aux,
+            logits,
+            ids,
+            control_state,
+            decisions,
+        )
+        caches = self._dp2_op("unstack_cache", R)(caches)
+        positions = self._dp2_op("unstack_positions", R)(positions)
+        vectors = self._dp2_op("unstack_vector", R)(vectors)
+        new = [
+            _settled(DraftState(caches[j], positions[j], vectors[j], layout=j // share))
+            for j in range(R)
+        ]
         return new, emitted, control_state
 
     def step_single(
