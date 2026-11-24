@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A warm AOT load hashes the traced-file list its cold compile hashed."""
+"""A warm AOT load hashes the traced-file list its cold compile hashed, and
+only a list that covers every source file of the artifact."""
 
 import json
 import os
@@ -28,125 +29,155 @@ from vllm_torchtpu.compilation.aot_traced_files import (
     traced_files_path,
 )
 
-COLD = {"/src/model.py", "/src/layers.py", "/src/attention.py"}
-INLINED = {"/src/model.py", "/src/layers/__init__.py"}
 
-
-def _config(local_cache_dir: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        compilation_config=SimpleNamespace(
-            local_cache_dir=local_cache_dir, traced_files=set()
-        ),
-        parallel_config=SimpleNamespace(rank=3, data_parallel_index=0),
-    )
+@pytest.fixture
+def sources(tmp_path):
+    """Readable source files: the cold set and the artifact's inlined subset."""
+    src = tmp_path / "src"
+    src.mkdir()
+    paths = {}
+    for name in ("model", "layers", "attention", "helpers"):
+        f = src / f"{name}.py"
+        f.write_text(f"# {name}\n")
+        paths[name] = str(f)
+    cold = set(paths.values())
+    inlined = {paths["model"], paths["layers"]}
+    return cold, inlined
 
 
 @pytest.fixture
-def hashed(monkeypatch):
-    """Patch over stub originals; returns the traced sets the backend hashed."""
-    hashed_sets: list[set[str]] = []
+def run(monkeypatch, tmp_path, sources):
+    """Patch over stub originals that follow vLLM's order of calls."""
+    cold, inlined = sources
+    hashed: list[set[str]] = []
+    state = {"source": "unchanged"}
 
     def backend_call(self, graph, example_inputs):
-        hashed_sets.append(set(self.compilation_config.traced_files))
+        hashed.append(set(self.compilation_config.traced_files))
         self.compilation_config.traced_files.clear()
 
     def verify(source_info, vllm_config):
         # Like vLLM: the files are added before the checksum is compared.
-        vllm_config.compilation_config.traced_files.update(INLINED)
+        vllm_config.compilation_config.traced_files.update(inlined)
         if source_info == "changed":
             raise RuntimeError("source changed")
 
     def try_load(model, aot_compilation_path):
+        if not os.path.exists(aot_compilation_path):
+            return None
         try:
-            decorators._verify_source_unchanged(source_info, model.vllm_config)
+            decorators._verify_source_unchanged(state["source"], model.vllm_config)
             VllmBackend.__call__(model, None, [])
         except RuntimeError:
             return None
         return "loaded"
 
-    source_info = "unchanged"
     monkeypatch.setattr(VllmBackend, "__call__", backend_call)
     monkeypatch.setattr(decorators, "_verify_source_unchanged", verify)
     monkeypatch.setattr(decorators, "_try_load_aot_compiled_fn", try_load)
     patch_vllm_aot_traced_files()
+    # A missed load from an earlier test in this thread must not carry over.
+    aot_traced_files._COLD_PATH.set(None)
 
-    def set_source(value: str) -> None:
-        nonlocal source_info
-        source_info = value
-
-    return hashed_sets, set_source
-
-
-def _aot_dir(tmp_path) -> str:
-    return str(tmp_path / "torch_compile_cache" / "torch_aot_compile" / "abc123")
-
-
-def _cold_compile(aot_dir: str) -> None:
-    config = _config(aot_dir)
-    config.compilation_config.traced_files.update(COLD)
-    backend = SimpleNamespace(
-        vllm_config=config, compilation_config=config.compilation_config
-    )
-    VllmBackend.__call__(backend, None, [])
-
-
-def test_warm_load_hashes_the_cold_list(tmp_path, hashed):
-    hashed_sets, _ = hashed
-    aot_dir = _aot_dir(tmp_path)
-    _cold_compile(aot_dir)
-    model_path = os.path.join(aot_dir, "rank_3_0", "model")
-    assert read_traced_files(model_path) == sorted(COLD)
-
-    warm = _config(aot_dir)
-    model = SimpleNamespace(
-        vllm_config=warm, compilation_config=warm.compilation_config
-    )
-    assert decorators._try_load_aot_compiled_fn(model, model_path) == "loaded"
-    assert hashed_sets == [COLD, COLD]
-    # The warm load does not rewrite the cold list.
-    assert read_traced_files(model_path) == sorted(COLD)
-
-
-def test_failed_load_restores_the_traced_set(tmp_path, hashed):
-    hashed_sets, set_source = hashed
-    aot_dir = _aot_dir(tmp_path)
-    _cold_compile(aot_dir)
-    set_source("changed")
-    warm = _config(aot_dir)
-    warm.compilation_config.traced_files.add("/src/earlier.py")
-    model = SimpleNamespace(
-        vllm_config=warm, compilation_config=warm.compilation_config
-    )
+    aot_dir = str(tmp_path / "torch_compile_cache" / "torch_aot_compile" / "abc123")
     path = os.path.join(aot_dir, "rank_3_0", "model")
-    assert decorators._try_load_aot_compiled_fn(model, path) is None
-    assert warm.compilation_config.traced_files == {"/src/earlier.py"}
-    assert hashed_sets == [COLD]
 
+    def model(traced=()):
+        compilation_config = SimpleNamespace(
+            local_cache_dir=aot_dir, traced_files=set(traced)
+        )
+        config = SimpleNamespace(compilation_config=compilation_config)
+        return SimpleNamespace(
+            vllm_config=config, compilation_config=compilation_config
+        )
 
-@pytest.mark.parametrize("content", [None, "{not json", json.dumps({"a": 1})])
-def test_absent_or_unreadable_list_keeps_the_inlined_set(tmp_path, hashed, content):
-    hashed_sets, _ = hashed
-    aot_dir = _aot_dir(tmp_path)
-    path = os.path.join(aot_dir, "rank_3_0", "model")
-    if content is not None:
-        os.makedirs(os.path.dirname(path))
-        with open(traced_files_path(path), "w") as f:
-            f.write(content)
-    warm = _config(aot_dir)
-    model = SimpleNamespace(
-        vllm_config=warm, compilation_config=warm.compilation_config
+    def cold_compile():
+        """vLLM's cold call: the load misses, the backend compiles, the
+        artifact is saved."""
+        m = model()
+        assert decorators._try_load_aot_compiled_fn(m, path) is None
+        m.compilation_config.traced_files.update(cold)
+        VllmBackend.__call__(m, None, [])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+
+    def warm_load(traced=()):
+        return decorators._try_load_aot_compiled_fn(model(traced), path)
+
+    return SimpleNamespace(
+        hashed=hashed,
+        state=state,
+        path=path,
+        model=model,
+        cold_compile=cold_compile,
+        warm_load=warm_load,
+        cold=cold,
+        inlined=inlined,
     )
-    assert decorators._try_load_aot_compiled_fn(model, path) == "loaded"
-    assert hashed_sets == [INLINED]
 
 
-def test_backend_outside_the_aot_dir_writes_nothing(tmp_path, hashed):
-    piecewise = tmp_path / "torch_compile_cache" / "1f8038196d" / "rank_3_0"
-    _cold_compile(str(piecewise))
-    assert not list(tmp_path.rglob("*.traced_files.json"))
+def test_warm_load_hashes_the_cold_list(run):
+    run.cold_compile()
+    assert read_traced_files(run.path) == sorted(run.cold)
+    mtime = os.stat(traced_files_path(run.path)).st_mtime_ns
+    assert run.warm_load() == "loaded"
+    assert run.hashed == [run.cold, run.cold]
+    # The load does not rewrite the list.
+    assert os.stat(traced_files_path(run.path)).st_mtime_ns == mtime
 
 
-def test_patch_is_idempotent(hashed):
+def test_failed_load_restores_the_traced_set(run):
+    run.cold_compile()
+    run.state["source"] = "changed"
+    m = run.model({"/earlier.py"})
+    assert decorators._try_load_aot_compiled_fn(m, run.path) is None
+    assert m.compilation_config.traced_files == {"/earlier.py"}
+    assert run.hashed == [run.cold]
+
+
+def _write_list(path, content):
+    with open(traced_files_path(path), "w") as f:
+        f.write(content)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        json.dumps({"a": 1}),
+        json.dumps([]),
+        "MISSING_INLINED",
+        "UNREADABLE",
+    ],
+)
+def test_unusable_list_hashes_the_artifact_sources(run, content):
+    run.cold_compile()
+    if content == "MISSING_INLINED":
+        content = json.dumps(sorted(run.cold - {next(iter(run.inlined))}))
+    elif content == "UNREADABLE":
+        content = json.dumps(sorted(run.cold | {"/nonexistent/other.py"}))
+    _write_list(run.path, content)
+    assert run.warm_load() == "loaded"
+    assert run.hashed[-1] == run.inlined
+
+
+def test_no_list_without_a_missed_load(run):
+    # With the compile cache off vLLM never tries a load, so nothing is saved.
+    m = run.model(run.cold)
+    VllmBackend.__call__(m, None, [])
+    assert read_traced_files(run.path) is None
+
+
+def test_another_models_compile_does_not_take_the_list(run):
+    m = run.model()
+    assert decorators._try_load_aot_compiled_fn(m, run.path) is None
+    other = run.model(run.cold)
+    other.compilation_config.local_cache_dir = "/cache/torch_compile_cache/1f80/r0"
+    VllmBackend.__call__(other, None, [])
+    assert read_traced_files(run.path) is None
+
+
+def test_patch_is_idempotent(run):
     patched = decorators._try_load_aot_compiled_fn
     patch_vllm_aot_traced_files()
     assert decorators._try_load_aot_compiled_fn is patched

@@ -23,9 +23,13 @@ compiles every range of the model again.
 
 The cold compile now leaves the traced-file list it hashed beside its AOT
 artifact (one file per rank, written atomically, rewritten by every cold
-compile). A warm load whose source check passed hashes that same list. The
-hash still reads the files' current contents, and any source change fails the
-AOT source check first, which compiles cold and rewrites the list.
+compile that follows a missed load). A warm load whose source check passed
+hashes that list only if it is non-empty, every file in it is readable, and it
+contains every file the source check covered. The hash then still covers the
+current contents of all the artifact's source files, so two different programs
+cannot share a dir. Any other list (absent, stale, from another layout) is
+ignored and today's set is hashed, which can cost a recompile but never reuses
+the wrong one.
 """
 
 import contextvars
@@ -44,6 +48,12 @@ _SUFFIX = ".traced_files.json"
 _LOADING_PATH: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "tpu_aot_loading_path", default=None
 )
+# The AOT artifact path of a load that missed: the cold compile that follows in
+# the same call saves its list there. Unset when the compile cache is off, since
+# vLLM then never tries a load.
+_COLD_PATH: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "tpu_aot_cold_path", default=None
+)
 
 
 def traced_files_path(aot_compilation_path: str) -> str:
@@ -60,6 +70,9 @@ def write_traced_files(aot_compilation_path: str, files: set[str]) -> None:
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(sorted(files), f)
+        # mkstemp makes the file 0600; a restored cache may be read by another
+        # uid.
+        os.chmod(tmp, 0o644)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -79,19 +92,21 @@ def read_traced_files(aot_compilation_path: str) -> list[str] | None:
     return files
 
 
-def _aot_compilation_path(vllm_config: Any) -> str | None:
-    """The per-rank AOT artifact path the decorator uses, if the backend is
-    compiling the AOT model (``local_cache_dir`` is still the AOT hash dir)."""
-    cache_dir = vllm_config.compilation_config.local_cache_dir
-    if not cache_dir:
-        return None
-    if os.path.basename(os.path.dirname(os.path.normpath(cache_dir))) != (
-        "torch_aot_compile"
-    ):
-        return None
-    parallel_config = vllm_config.parallel_config
-    rank_dir = f"rank_{parallel_config.rank}_{parallel_config.data_parallel_index}"
-    return os.path.join(cache_dir, rank_dir, "model")
+def replayable(files: list[str], covered: set[str]) -> str | None:
+    """Why the saved list must not be hashed, or None if it may be.
+
+    ``covered`` is the traced set after the AOT source check: every source
+    file of the artifact. A list missing one of them could hash equal for an
+    artifact built from different sources, and a list naming files this host
+    cannot read would hash paths only."""
+    if not files:
+        return "empty"
+    if not covered.issubset(files):
+        return "does not contain every source file of the artifact"
+    for name in files:
+        if name != "<string>" and not os.access(name, os.R_OK):
+            return f"{name} is not readable"
+    return None
 
 
 def patch_vllm_aot_traced_files() -> None:
@@ -111,15 +126,17 @@ def patch_vllm_aot_traced_files() -> None:
         traced_files = model.vllm_config.compilation_config.traced_files
         snapshot = set(traced_files)
         token = _LOADING_PATH.set(aot_compilation_path)
+        loaded = None
         try:
             loaded = orig_try_load(model, aot_compilation_path)
         finally:
             _LOADING_PATH.reset(token)
-        if loaded is None:
-            # A failed load must not leave the artifact's files in the set
-            # the fallback compile hashes.
-            traced_files.clear()
-            traced_files.update(snapshot)
+            if loaded is None:
+                # A failed load must not leave the artifact's files in the set
+                # the fallback compile hashes.
+                traced_files.clear()
+                traced_files.update(snapshot)
+                _COLD_PATH.set(aot_compilation_path)
         return loaded
 
     def verify(source_info: Any, vllm_config: Any) -> None:
@@ -131,14 +148,27 @@ def patch_vllm_aot_traced_files() -> None:
         if files is None:
             return
         traced_files = vllm_config.compilation_config.traced_files
+        reason = replayable(files, set(traced_files))
+        if reason is not None:
+            logger.info(
+                "Not hashing %s (%s); hashing the artifact's sources.",
+                traced_files_path(path),
+                reason,
+            )
+            return
+        logger.info("Hashing the cold compile's traced files from %s.", path)
         traced_files.clear()
         traced_files.update(files)
 
     def backend_call(self: Any, graph: Any, example_inputs: Any) -> Any:
-        if _LOADING_PATH.get() is None:
-            path = _aot_compilation_path(self.vllm_config)
+        path = _COLD_PATH.get()
+        if path is not None and _LOADING_PATH.get() is None:
+            _COLD_PATH.set(None)
             traced_files = self.compilation_config.traced_files
-            if path is not None and traced_files:
+            # Only the compile of the model whose load missed: its AOT hash dir
+            # (<dir>/rank_<r>_<dp>/model) is still the backend's cache dir.
+            aot_dir = os.path.dirname(os.path.dirname(path))
+            if traced_files and self.compilation_config.local_cache_dir == aot_dir:
                 try:
                     write_traced_files(path, set(traced_files))
                 except OSError as e:
