@@ -116,20 +116,33 @@ OVERLAP_ROUTER_LATENT_PLAIN_DP2 = (32, 64)
 SHARED_DURING_ROUTING_PLAIN_DP2 = (32, 48)
 
 
-# Routed experts over the repacked weight layout (KernelConfig.routed_expert_stream; off for the aggregate engine): expert_gu (E, 2, 480, 768) and expert_down (E, 104, 3584)
+# The new routed expert stream (KernelConfig.routed_expert_stream) replaces Kimi's expert loop. Over the repacked weight layout
+# (KernelConfig.routed_expert_repacked; not in the aggregate engine, whose prefill shares the native arrays): expert_gu (E, 2, 480, 768) and expert_down (E, 104, 3584)
 # carry their own scales and expert_gus / expert_ds are placeholders; the stream of routed_expert_stream.py replaces Kimi's expert loop.
 ROUTED_EXPERT_STREAM = _config().routed_expert_stream
+ROUTED_EXPERT_REPACKED = _config().routed_expert_repacked
 ROUTED_EXPERT_SLOTS = _config().routed_expert_slots  # expert ring slots (VMEM) of the repacked layout
+# The aggregate engine's stream over the native layout runs from this many rows; at 8 rows (B1x8, B2x4) Kimi's loop with its
+# one-sequence forms is as fast or faster (B1x8 7.64 against 7.93 ms, B2x4 8.44 against 8.45).
+NATIVE_STREAM_MIN_ROWS = 16
+# The aggregate engine's B4x4 verify with the native-layout stream: the stream's early setup and the router's latent overlap
+# (B3 10.41 -> 10.29 ms, B4 11.15 -> 11.02, tokens unchanged; at B8x4 early setup costs 0.12 ms).
+NATIVE_STREAM_EARLY_SHAPES = ((4, 4),)
 
 
-def _loop_shape(rows, cols):
+def _routed_stream(rows):
+    """Whether a program of ``rows`` rows runs the new routed expert stream (Kimi's loop otherwise)."""
+    return ROUTED_EXPERT_STREAM and (ROUTED_EXPERT_REPACKED or rows >= NATIVE_STREAM_MIN_ROWS)
+
+
+def _loop_shape(rows, cols, stream):
     """Shape of a Kimi expert-loop scratch buffer (accumulators, compact sources); the new routed expert stream does not use them."""
-    return (8, 128) if ROUTED_EXPERT_STREAM else (rows, cols)
+    return (8, 128) if stream else (rows, cols)
 
 
 def _expert_dims(gate_up_shape, down_shape):
     """(expert_input_size, expert_width) of an expert weight family's per-layer shapes."""
-    if ROUTED_EXPERT_STREAM:
+    if ROUTED_EXPERT_REPACKED:
         return routed_expert_layout.K, routed_expert_layout.NSL * routed_expert_layout.WS
     return gate_up_shape[1] * 8, down_shape[1] * 8
 
@@ -2787,6 +2800,7 @@ def moe(
     synchronize_devices: bool = True,
     routing_projection_is_prefetched: bool = False,
     group_pending_expert_routes: bool = False,
+    routed_stream: bool | None = None,
     one_sequence: bool = False,
     expert_order_scalar: bool = False,
     parity_routed_gather: bool = False,
@@ -2867,6 +2881,8 @@ def moe(
     and sharded shared outputs, not after the routing.
     """
     batch_size, hidden_size = hidden_ref.shape
+    if routed_stream is None:
+        routed_stream = _routed_stream(batch_size)
     expert_count = weights.routing_projection.shape[1]
     latent_size = weights.latent_normalization.shape[-1]
     expert_output_size = weights.expert_down_projection.shape[-1]
@@ -2917,7 +2933,7 @@ def moe(
     if expert_input_size % 512 or expert_output_size % 128:
         raise ValueError("Expert dimensions must satisfy MXFP4 alignment")
 
-    if not ROUTED_EXPERT_STREAM and (
+    if not ROUTED_EXPERT_REPACKED and (
         weights.expert_gate_up_projection.shape[1:]
         != (expert_input_size // 8, 2 * expert_width)
         or weights.expert_gate_up_scales.shape[1:]
@@ -2925,7 +2941,7 @@ def moe(
         or weights.expert_gate_up_scales.dtype != jnp.uint8
     ):
         raise ValueError("MXFP4 gate/up weights have inconsistent shapes")
-    if not ROUTED_EXPERT_STREAM and (
+    if not ROUTED_EXPERT_REPACKED and (
         weights.expert_down_projection.shape[1] * 8 != expert_width
         or weights.expert_down_scales.dtype != jnp.uint8
     ):
@@ -2955,20 +2971,20 @@ def moe(
         (workspace.routed_outputs_vmem.shape, (batch_size, latent_size)),
         (
             workspace.gate_up_accumulator_vmem.shape,
-            _loop_shape(accumulator_rows[0], 4 * expert_width),
+            _loop_shape(accumulator_rows[0], 4 * expert_width, routed_stream),
         ),
         (
             workspace.down_accumulator_vmem.shape,
-            _loop_shape(accumulator_rows[1], expert_output_size),
+            _loop_shape(accumulator_rows[1], expert_output_size, routed_stream),
         ),
         (workspace.processed_routes_vmem.shape, (batch_size, 128)),
         (
             workspace.first_compact_source_vmem.shape,
-            _loop_shape(max(1, _compact_rows(batch_size)), expert_input_size),
+            _loop_shape(max(1, _compact_rows(batch_size)), expert_input_size, routed_stream),
         ),
         (
             workspace.second_compact_source_vmem.shape,
-            _loop_shape(max(1, _compact_rows(batch_size)), expert_input_size),
+            _loop_shape(max(1, _compact_rows(batch_size)), expert_input_size, routed_stream),
         ),
     )
     if any(actual != expected for actual, expected in expected_workspace_shapes):
@@ -2992,19 +3008,19 @@ def moe(
     expert_workspace_shapes = (
         (
             weights.expert_gate_up_projection_vmem.shape,
-            _expert_slot_shape(weights.expert_gate_up_projection.shape),
+            _expert_slot_shape(weights.expert_gate_up_projection.shape, routed_stream),
         ),
         (
             weights.expert_gate_up_scales_vmem.shape,
-            _expert_slot_shape(weights.expert_gate_up_scales.shape),
+            _expert_slot_shape(weights.expert_gate_up_scales.shape, routed_stream),
         ),
         (
             weights.expert_down_projection_vmem.shape,
-            _expert_slot_shape(weights.expert_down_projection.shape),
+            _expert_slot_shape(weights.expert_down_projection.shape, routed_stream),
         ),
         (
             weights.expert_down_scales_vmem.shape,
-            _expert_slot_shape(weights.expert_down_scales.shape),
+            _expert_slot_shape(weights.expert_down_scales.shape, routed_stream),
         ),
     )
     if any(actual != expected for actual, expected in expert_workspace_shapes):
@@ -3127,7 +3143,7 @@ def moe(
     # then hold to the sibling core, which holds the other 16. Stage 2 runs at the end of
     # the routing and stage 3 inside the expert stream (routed_expert_stream's ``advance_latent``), both after the receives they forward.
     staged_gather = (
-        ROUTED_EXPERT_STREAM and _config().latent_gather_staged
+        routed_stream and _config().latent_gather_staged
         and (overlap_router_latent or staged_latent_selection is not None) and overlap_latent_gather
         and batch_size >= LATENT_STAGED_MIN_ROWS
     )
@@ -3228,7 +3244,7 @@ def moe(
         # prefetch_shared_route_prefix to start the first loads (routed_expert_stream._stream_single), at every other
         # size it starts its own.
         starts_experts_while_routing = not group_pending_expert_routes and not (
-            ROUTED_EXPERT_STREAM and batch_size != routed_expert_stream.EARLY_START_ROWS
+            routed_stream and batch_size != routed_expert_stream.EARLY_START_ROWS
         )
 
         def prefetch_shared_route_prefix(
@@ -3249,7 +3265,7 @@ def moe(
                 jnp.int32
             )
             slot_limit = (
-                ROUTED_EXPERT_SLOTS if ROUTED_EXPERT_STREAM else expert_prefetch_slot_count
+                ROUTED_EXPERT_SLOTS if routed_stream else expert_prefetch_slot_count
             )
             should_prefetch = (
                 shared_route_prefix
@@ -3263,7 +3279,7 @@ def moe(
                     winners[0] % local_expert_count,
                     route_counts[0],
                 )
-                if ROUTED_EXPERT_STREAM:  # the scales ride in the weights' DMAs
+                if ROUTED_EXPERT_REPACKED:  # the scales ride in the weights' DMAs
                     copies = SimpleNamespace(gate_up=copies.gate_up, down=copies.down)
                 _start_async_copies(copies)
 
@@ -3386,7 +3402,7 @@ def moe(
         if staged_gather and not stage_two_issued[0]:
             with _phase("f4_latent_stage_two"):
                 latent_gather_stage_two()
-        if not ROUTED_EXPERT_STREAM:  # the new routed expert stream issues its own first copies
+        if not routed_stream:  # the new routed expert stream issues its own first copies
             _start_initial_expert_weight_copies(
                 selected_experts,
                 local_route_counts,
@@ -3469,7 +3485,7 @@ def moe(
     reduce_scatter_routed_output = routed_reduce_scatter
     # The routed tail's forwarding exchange (config.routed_tail_forward): see the field's comment.
     forward_tail = (
-        ROUTED_EXPERT_STREAM and _config().routed_tail_forward and routed_reduce_scatter and not parity_routed_gather
+        routed_stream and _config().routed_tail_forward and routed_reduce_scatter and not parity_routed_gather
         and overlap_shared_reduction and routed_send_vmem is not None and batch_size == 8 * tokens_per_lane
     )
     shared_shard_width = 1024
@@ -4513,11 +4529,11 @@ def moe(
         assert shared_consumed is not None, "shared_reduction_chunks needs the routed reduce-scatter's consumed semaphores"
         assert (
             reduce_scatter_shared_output and shared_sharded and overlap_shared_reduction and staged_gather and forward_tail
-            and ROUTED_EXPERT_STREAM
+            and routed_stream
         ), "shared_reduction_chunks needs the sharded shared reduction, the polled overlap, the staged gather and the forwarding tail"
     if not staged_gather:
         start_shared_reduction()
-    if overlap_latent_gather and not ROUTED_EXPERT_STREAM:  # Kimi's loop reads the latent from its first step
+    if overlap_latent_gather and not routed_stream:  # Kimi's loop reads the latent from its first step
         wait_for_latent_gather()
     # The new stream waits for the gather itself, right before its first read of the latent (after its routing-only setup).
     stream_options = (
@@ -4528,12 +4544,12 @@ def moe(
             "router_scores": workspace.routing_scores_vmem,  # free once the routes are selected
             "early_setup": expert_early_setup,
         }
-        if ROUTED_EXPERT_STREAM
+        if routed_stream
         else {}
     )
 
     def run_expert_stream(progress):
-        (routed_expert_stream.run_routed_expert_stream if ROUTED_EXPERT_STREAM else _run_routed_expert_stream)(
+        (routed_expert_stream.run_routed_expert_stream if routed_stream else _run_routed_expert_stream)(
             latent_vmem,
             selected_experts_vmem[:, :selected_expert_count],
             selected_probabilities_vmem[:, :selected_expert_count],
@@ -8946,9 +8962,9 @@ MOE_PREPARE_WEIGHTS = ("latent_down", "shared_gu", "shared_down")
 MLA_EXTRA_WEIGHTS = ("m_qb", "m_kb", "m_gate")
 
 
-def _expert_slot_shape(value_shape):
+def _expert_slot_shape(value_shape, stream):
     """VMEM shape of an expert family's weight slots: four experts."""
-    return (ROUTED_EXPERT_SLOTS if ROUTED_EXPERT_STREAM else 4, *value_shape[1:])
+    return (ROUTED_EXPERT_SLOTS if stream else 4, *value_shape[1:])
 
 
 def _pool_layout(
@@ -8957,6 +8973,7 @@ def _pool_layout(
     index_key_weight_bytes: int = 0,
     index_region_b_bytes: int = 0,
     kda_weights: tuple[str, ...] = KDA[:4],
+    routed_stream: bool = False,
 ):
     """Byte offsets of every view in the projection/expert pool.
 
@@ -8976,7 +8993,7 @@ def _pool_layout(
     """
     def storage(name, experts=False):
         value = local_weights[name]
-        shape = _expert_slot_shape(value.shape) if experts else value.shape
+        shape = _expert_slot_shape(value.shape, routed_stream) if experts else value.shape
         return pool_alias.storage_size(shape, value.dtype)
 
     expert_names = (
@@ -9292,6 +9309,7 @@ def _moe_scoped_scratch(
     group_pending_routes: bool = False,
 ):
     """Transient MoE resources not held in the shared projection/expert pool."""
+    routed_stream = _routed_stream(batch_size)
     gate_up = local_weights["expert_gu"]
     down = local_weights["expert_down"]
     latent_size = local_weights["latent_norm"].shape[-1]
@@ -9301,8 +9319,8 @@ def _moe_scoped_scratch(
         batch_size, group_pending_routes=group_pending_routes
     )
     scale_scratch = () if alias_expert_scales else (
-        tpu.VMEM(_expert_slot_shape(local_weights["expert_gus"].shape), local_weights["expert_gus"].dtype),
-        tpu.VMEM(_expert_slot_shape(local_weights["expert_ds"].shape), local_weights["expert_ds"].dtype),
+        tpu.VMEM(_expert_slot_shape(local_weights["expert_gus"].shape, routed_stream), local_weights["expert_gus"].dtype),
+        tpu.VMEM(_expert_slot_shape(local_weights["expert_ds"].shape, routed_stream), local_weights["expert_ds"].dtype),
     )
     owners = token_scatter_owners
     output_shape = (
@@ -9328,13 +9346,13 @@ def _moe_scoped_scratch(
         (tpu.VMEM((8, 128), jnp.float32) if _vmem_profile()  # scratch-tree experiment: a view of output transport
          else tpu.VMEM((batch_size, 1024 if _shared_shards(batch_size) else 7168), jnp.float32)),
         tpu.VMEM((batch_size, latent_size), jnp.float32),
-        tpu.VMEM(_loop_shape(accumulator_rows[0], 4 * expert_width), jnp.float32),
-        tpu.VMEM(_loop_shape(accumulator_rows[1], expert_output_size), jnp.float32),
+        tpu.VMEM(_loop_shape(accumulator_rows[0], 4 * expert_width, routed_stream), jnp.float32),
+        tpu.VMEM(_loop_shape(accumulator_rows[1], expert_output_size, routed_stream), jnp.float32),
         tpu.VMEM((batch_size, 128), jnp.int32),
         *(
-            (tpu.VMEM(_loop_shape(_compact_rows(batch_size), expert_input_size), jnp.float32),) * 2
+            (tpu.VMEM(_loop_shape(_compact_rows(batch_size), expert_input_size, routed_stream), jnp.float32),) * 2
             if _compact_rows(batch_size)
-            else (tpu.VMEM(_loop_shape(1, expert_input_size), jnp.bfloat16),) * 2
+            else (tpu.VMEM(_loop_shape(1, expert_input_size, routed_stream), jnp.bfloat16),) * 2
         ),
         tpu.SemaphoreType.DMA((10,)),
         tpu.SemaphoreType.DMA((10,)),
@@ -9806,6 +9824,7 @@ def stack(
         index_debug=index_debug,
         index_gather=index_gather,
     )
+    routed_stream = _routed_stream(batch_size)
     moe_scoped_scratch = _moe_scoped_scratch(
         local_weights,
         batch_size=batch_size,
@@ -10140,7 +10159,7 @@ def stack(
             offset = base
             for name in names:
                 value = pool_weights[name]
-                view_shape = _expert_slot_shape(value.shape) if experts else value.shape
+                view_shape = _expert_slot_shape(value.shape, routed_stream) if experts else value.shape
                 size = math.prod(view_shape) * value.dtype.itemsize
                 storage_size = pool_alias.storage_size(view_shape, value.dtype)
                 views.append(
@@ -12664,7 +12683,8 @@ def stack(
                     group_transport=group_transport,
                     single_owner_transport=single_owner,
                     staged_latent_selection=None if dp2_shape is None else LATENT_STAGED_SELECTIONS.get(dp2_shape),
-                    expert_early_setup=dp2_shape in STREAM_EARLY_SETUP_SHAPES,
+                    expert_early_setup=dp2_shape in STREAM_EARLY_SETUP_SHAPES or (
+                        routed_stream and not ROUTED_EXPERT_REPACKED and verify_shape in NATIVE_STREAM_EARLY_SHAPES),
                     routed_send_in_expert_region=(dp2_shape in ROUTED_SEND_REGION_SHAPES
                                                   and (batch_size != 48 or ROUTED_SEND_REGION_PLAIN48)),
                     weights=MixtureOfExpertsWeights(
@@ -12718,13 +12738,14 @@ def stack(
                     or verify4_dp2 and batch_size >= 16 or verify8_dp2 or small_plain_dp2 and batch_size == 16,
                     paired_staging=plain_dp2,
                     sixteen_row_passes=attention_dp == 2 and (compile_size, sequence_rows) in (
-                        STREAM_EXPERT_LOOP_SHAPES if ROUTED_EXPERT_STREAM else _config().expert_sixteen_row_pass_shapes),
+                        STREAM_EXPERT_LOOP_SHAPES if routed_stream else _config().expert_sixteen_row_pass_shapes),
                     after_experts=after_experts,
                     after_routing_scores=after_routing_scores,
                     prepare_started=prepare_started,
                     overlap_router_latent=((attention_dp == 2 and batch_size in (128, 256) and sequence_rows == 1)
                                            or verify256_dp2
                                            or verify_shape in ((1, 8), (2, 4), (8, 4)) or plain32
+                                           or routed_stream and not ROUTED_EXPERT_REPACKED and verify_shape in NATIVE_STREAM_EARLY_SHAPES
                                            or plain_dp2 and batch_size in OVERLAP_ROUTER_LATENT_PLAIN_DP2
                                            or verify4_dp2 and batch_size <= 32 or verify8_dp2 and batch_size <= 32
                                            or small_plain_dp2),
@@ -12744,6 +12765,7 @@ def stack(
                     token_scatter_owners=sp_owners,
                     owned_hidden_ref=owned_rows_vmem if shard_routing else None,
                     live_rows=active_rows,
+                    routed_stream=routed_stream,
                 )
 
             def run_dense_mlp():
@@ -13228,7 +13250,7 @@ def stack(
     )
     expert_pool_bytes = sum(
         pool_alias.storage_size(
-            _expert_slot_shape(local_weights[name].shape), local_weights[name].dtype
+            _expert_slot_shape(local_weights[name].shape, routed_stream), local_weights[name].dtype
         )
         for name in pooled_expert_names
     )
@@ -13243,7 +13265,7 @@ def stack(
         else 0
     )
     pool_layout = _pool_layout(
-        pool_weights, alias_expert_scales=alias_expert_scales, pooled=POOLED_WEIGHTS,
+        pool_weights, routed_stream=routed_stream, alias_expert_scales=alias_expert_scales, pooled=POOLED_WEIGHTS,
         managed=pool_managed, dense_bytes=dense_slabs * dense_slab_bytes,
         index_key_weight_bytes=index_key_weight_bytes, index_region_b_bytes=index_region_b_bytes,
         kda_weights=kda_pool_weights,
@@ -13268,7 +13290,7 @@ def stack(
         attention_extra = max(0, -(-(views["region_a_end"] - pool_layout["attention_bytes"]) // 4096) * 4096)
     if attention_extra:
         pool_layout = _pool_layout(
-            pool_weights, alias_expert_scales=alias_expert_scales, pooled=POOLED_WEIGHTS,
+            pool_weights, routed_stream=routed_stream, alias_expert_scales=alias_expert_scales, pooled=POOLED_WEIGHTS,
             managed=pool_managed, dense_bytes=dense_slabs * dense_slab_bytes, attention_extra=attention_extra,
             index_key_weight_bytes=index_key_weight_bytes, index_region_b_bytes=index_region_b_bytes,
             kda_weights=kda_pool_weights,
@@ -13550,7 +13572,7 @@ def stack(
         spare = shortfall if shortfall <= available and grows else 0
         if spare > 0:
             pool_layout = _pool_layout(
-                pool_weights, alias_expert_scales=alias_expert_scales, pooled=POOLED_WEIGHTS,
+                pool_weights, routed_stream=routed_stream, alias_expert_scales=alias_expert_scales, pooled=POOLED_WEIGHTS,
                 managed=True, dense_bytes=dense_slabs * dense_slab_bytes, arena_extra=spare,
                 attention_extra=attention_extra,
                 index_key_weight_bytes=index_key_weight_bytes, index_region_b_bytes=index_region_b_bytes,

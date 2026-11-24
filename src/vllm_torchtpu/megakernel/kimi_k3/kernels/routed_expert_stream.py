@@ -80,6 +80,8 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels.routed_expert_layout import (
 BF16, F32, FP8, I32 = jnp.bfloat16, jnp.float32, jnp.float8_e4m3fn, jnp.int32
 
 SLOTS = _config().routed_expert_slots  # experts in the ring (the decoder sizes its VMEM views the same way)
+# False (the aggregate engine): the rings hold Kimi's native arrays, ``(packed, scales)`` per family (see :func:`_native_rings`).
+REPACKED = _config().routed_expert_repacked
 _PHASE_SCOPES = _config().phase_scopes
 
 TILE = 8  # token rows of one pass
@@ -102,6 +104,18 @@ LEAD_LOADS = 1  # early setup: ring loads started from the count row, before the
 def _phase(name):
     """Named XProf scope (``KernelConfig.phase_scopes``), inert otherwise."""
     return jax.named_scope(name) if _PHASE_SCOPES else contextlib.nullcontext()
+
+
+def _ring_copies(c):
+    """An expert's ring loads: the two repacked families, or Kimi's four native ones (weights and E8M0 scales)."""
+    return [c.gate_up, c.down] if REPACKED else [c.gate_up, c.gate_up_scales, c.down, c.down_scales]
+
+
+def _native_rings(gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring):
+    """The rings the stream reads: the repacked weight rings, or ``(packed, scales)`` pairs of Kimi's native ones."""
+    if REPACKED:
+        return gate_up_ring, down_ring
+    return (gate_up_ring, gate_up_scale_ring), (down_ring, down_scale_ring)
 
 
 def _np_pad(m: int) -> int:
@@ -155,10 +169,13 @@ def _block_dot(act, packed, scales, k, n, *, dot_tile, adt, first_block=0):
     assert min(DOT_BLOCK, k) > dot_tile, (k, dot_tile)
     rows = act.shape[0]
     acc = jnp.zeros((rows, n), F32)
+    parts = packed if isinstance(packed, tuple) else (packed,)  # column parts of one operand (native gate | up columns)
     start = 0
     while start < k:
         size = min(DOT_BLOCK, k - start)
-        values = pltpu.bitcast(packed[start // 8 : (start + size) // 8, :], jnp.float4_e2m1fn).astype(FP8)
+        values = jnp.concatenate(
+            [pltpu.bitcast(part[start // 8 : (start + size) // 8, :], jnp.float4_e2m1fn) for part in parts], axis=1
+        ).astype(FP8)
         a = act[:, start : start + size].astype(adt)
         for off in range(0, size, dot_tile):
             width = min(dot_tile, size - off)
@@ -182,7 +199,16 @@ DOWN_SCALE_ROWS = 3 * DN_SCALE_ROWS  # expanded down multipliers of both entries
 
 def _expand_scales(gate_up_ring, down_ring, gate_up_scales, down_scales, slot):
     """The repacked layout's scale rows of ``slot`` -> f32 multipliers: gate/up row ``b`` of an entry, natural block ``b``; down rows as
-    ``DOWN_SCALE_ROWS`` (see :mod:`routed_expert_layout` for the encodings)."""
+    ``DOWN_SCALE_ROWS`` (see :mod:`routed_expert_layout` for the encodings). Native rings: the same multipliers from Kimi's E8M0 bytes
+    (an E8M0 exponent is the f32 exponent field), entry ``h`` taking the gate and up columns ``[h * WS, (h + 1) * WS)`` of their halves."""
+    if not REPACKED:
+        gate_up_bytes, down_bytes = gate_up_ring[1], down_ring[1]
+        for entry in range(NSL):
+            for half in range(2):
+                exponents = gate_up_bytes[slot, :, pl.ds(half * NSL * WS + entry * WS, WS)].astype(jnp.uint32)
+                gate_up_scales[entry, :, pl.ds(half * WS, WS)] = lax.bitcast_convert_type(exponents << 23, F32)
+        down_scales[...] = lax.bitcast_convert_type(down_bytes[slot].astype(jnp.uint32) << 23, F32)
+        return
     for entry in range(NSL):
         word = gate_up_ring[slot, entry, pl.ds(K // 8, GU_SCALE_ROWS), :]
         for j in range(4):
@@ -206,16 +232,20 @@ class _SplitEntries:
 
 def _gate_up_activation(lhs, row_scale, gate_up_ring, gate_up_scales, slot, entry):
     """Gate/up dot of one entry and the gated activation: ``[rows, WS]`` f32 (bf16 rounded, as Kimi's loop does)."""
-    packed = gate_up_ring.at[slot, entry, pl.ds(0, K // 8), :]
-    r = (_block_dot(lhs, packed, gate_up_scales.at[entry], K, 2 * WS, dot_tile=GATE_UP_DOT_TILE, adt=_ADT)
-         * row_scale).astype(BF16).astype(F32)
+    if REPACKED:
+        packed = gate_up_ring.at[slot, entry, pl.ds(0, K // 8), :]
+        r = _block_dot(lhs, packed, gate_up_scales.at[entry], K, 2 * WS, dot_tile=GATE_UP_DOT_TILE, adt=_ADT)
+    else:  # the entry's gate and up columns of the native array as one operand (the same dot)
+        packed = tuple(gate_up_ring[0].at[slot, :, pl.ds(half * NSL * WS + entry * WS, WS)] for half in range(2))
+        r = _block_dot(lhs, packed, gate_up_scales.at[entry], K, 2 * WS, dot_tile=GATE_UP_DOT_TILE, adt=_ADT)
+    r = (r * row_scale).astype(BF16).astype(F32)
     return _gated_activation(r[:, :WS], r[:, WS:]).astype(BF16).astype(F32)
 
 
 def _down(act, down_ring, down_scales, slot, entry):
     """Down dot of one entry: ``[rows, K]`` f32."""
     q, s = _quantize(act)
-    packed = down_ring.at[slot, pl.ds(entry * (WS // 8), WS // 8), :]
+    packed = (down_ring if REPACKED else down_ring[0]).at[slot, pl.ds(entry * (WS // 8), WS // 8), :]
     return _block_dot(q, packed, down_scales, WS, K, dot_tile=256, adt=_ADT, first_block=entry * DN_BLOCKS) * s
 
 
@@ -384,6 +414,12 @@ def _check_shapes(m, gate_up_ring, down_ring, expert_input_size, expert_width, e
     assert (expert_input_size, expert_width, expert_output_size) == (K, NSL * WS, K), (
         expert_input_size, expert_width, expert_output_size,
     )
+    if not REPACKED:
+        assert gate_up_ring[0].shape == (SLOTS, K // 8, 2 * NSL * WS), gate_up_ring[0].shape
+        assert gate_up_ring[1].shape == (SLOTS, GU_BLOCKS, 2 * NSL * WS), gate_up_ring[1].shape
+        assert down_ring[0].shape == (SLOTS, NSL * WS // 8, K), down_ring[0].shape
+        assert down_ring[1].shape == (SLOTS, NSL * DN_BLOCKS, K), down_ring[1].shape
+        return
     assert gate_up_ring.shape == (SLOTS, NSL, GU_ROWS, 2 * WS), gate_up_ring.shape
     assert down_ring.shape == (SLOTS, DN_ROWS, K), down_ring.shape
     assert 1 <= m <= MAX_ROWS, m
@@ -479,7 +515,7 @@ def _stream(
 
         def copies(visit):
             c = copy_expert(b.table_smem[3, visit], lax.rem(visit, SLOTS))
-            return [c.gate_up, c.down]
+            return _ring_copies(c)
 
         def token_copies():
             """(condition, copy) of the token table's blocks (the compact path: of its tables) to SMEM; ``None``: always."""
@@ -518,9 +554,8 @@ def _stream(
 
                 @pl.when(touched > u)
                 def _(*, u=u):
-                    c = copy_expert(experts[u], u)
-                    c.gate_up.start()
-                    c.down.start()
+                    for cp in _ring_copies(copy_expert(experts[u], u)):
+                        cp.start()
 
         with _phase("expert_stream_routes"):
             masks, counts_row = (_compact_counts if compact else _expert_counts)(
@@ -679,9 +714,8 @@ def _stream(
             _expand_scales(gate_up_ring, down_ring, gate_up_scales, b.down_scales, s_)
 
         def wait_visit(visit, s_):
-            c = copy_expert(b.table_smem[3, visit], s_)
-            c.gate_up.wait()
-            c.down.wait()
+            for cp in _ring_copies(copy_expert(b.table_smem[3, visit], s_)):
+                cp.wait()
 
         # a branch ends the visit's top block before the first pass reads the scales: the count's, or the compact overflow's
         expand_at_top = sixteen_rows or compact
@@ -775,9 +809,8 @@ def _stream(
 
                 @pl.when(done & (j + SLOTS < visits))
                 def _():
-                    c = copy_expert(next_expert, slot)
-                    c.gate_up.start()
-                    c.down.start()
+                    for cp in _ring_copies(copy_expert(next_expert, slot)):
+                        cp.start()
 
             if sixteen_rows:
 
@@ -920,7 +953,7 @@ def _stream_dense(
 
         def copies(visit):
             c = copy_expert(b.ids_smem[0, visit], lax.rem(visit, SLOTS))
-            return [c.gate_up, c.down]
+            return _ring_copies(c)
 
         with _phase("expert_stream_prime"):
             for u in range(SLOTS):
@@ -1024,7 +1057,7 @@ def _stream_single(
 
         def copies(visit):
             c = copy_expert(route_expert(visit), lax.rem(visit, SLOTS))
-            return [c.gate_up, c.down]
+            return _ring_copies(c)
 
         with _phase("expert_stream_quantize"):
             x = latent_vmem[0:1, 0:K].astype(F32)
@@ -1083,6 +1116,7 @@ def run_routed_expert_stream(
     first, as the caller used to. ``sixteen_row_passes``: the gathered and compact paths' paired passes (``_stream``'s ``sixteen_rows``);
     ``early_setup``: ``_stream``'s."""
     m = selected_experts.shape[0]
+    gate_up_ring, down_ring = _native_rings(gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring)
     args = (
         latent_vmem, selected_experts, selected_probabilities, local_route_counts, probability_totals,
         gate_up_ring, down_ring, expert_output, copy_expert,

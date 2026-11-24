@@ -796,12 +796,17 @@ class KernelConfig:
 
     @property
     def routed_expert_stream(self) -> bool:
-        """Whether the decoder holds its routed experts in the repacked layout
-        and runs the new routed expert stream: unless
-        ``routed_expert_fp8_activations`` is off (the fallback to Kimi's loop),
-        or the prefill shares the decoder's experts
-        (``prefill_expert_parallel`` 8), which the repack would change."""
-        return self.routed_expert_fp8_activations and self.prefill_expert_parallel == 16
+        """Whether the decoder runs the new routed expert stream: unless
+        ``routed_expert_fp8_activations`` is off (the fallback to Kimi's loop)."""
+        return self.routed_expert_fp8_activations
+
+    @property
+    def routed_expert_repacked(self) -> bool:
+        """Whether the stream reads the repacked layout: unless the prefill
+        shares the decoder's native experts (``prefill_expert_parallel`` 8, the
+        aggregate engine), which the repack would change; there the stream
+        reads Kimi's native arrays and scale families."""
+        return self.routed_expert_stream and self.prefill_expert_parallel == 16
 
     def key(self) -> str:
         """A stable digest of every field that shapes a kernel, for caches of

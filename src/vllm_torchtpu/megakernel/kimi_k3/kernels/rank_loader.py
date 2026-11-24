@@ -389,8 +389,8 @@ def _family_bytes(spec) -> int:
 
 
 def _expert_jobs(rank_dir: RankDir):
-    """Expert families largest first, one job per file; repacked (``routed_expert_layout``) when ``KernelConfig.routed_expert_stream``."""
-    if _config().routed_expert_stream:
+    """Expert families largest first, one job per file; repacked (``routed_expert_layout``) when ``KernelConfig.routed_expert_repacked``."""
+    if _config().routed_expert_repacked:
         yield from routed_expert_layout.repack_jobs(rank_dir, read_into, read_array, _dtype)
         return
     experts = sorted(EXPERT_FAMILIES, key=lambda n: -_family_bytes(rank_dir.spec(n)))

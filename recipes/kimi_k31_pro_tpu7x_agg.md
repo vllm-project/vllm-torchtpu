@@ -7,9 +7,9 @@ This recipe serves Kimi-K3.1-Pro with one aggregate instance on one TPU7x 2x2x4 
 | c1 | 1 | 1 | 8200 | 7 |
 | c4 | 4 | 2 | 8208 | 7 |
 | c4, schedule | 4 | 4 | 8224 | 7 at batch 1, 3 at batches 2-4 |
-| c8 | 8 | 8 | 8256 | 7 at batch 1, 3 at batches 2-8 |
+| c8 | 8 | 4 | 8256 | 7 at batches 1-2, 3 at batches 3-4 |
 
-`--max-num-batched-tokens` is 8192 prompt tokens plus `--max-num-seqs` times the 8 rows of a 7-draft verify.
+`--max-num-batched-tokens` is 8192 prompt tokens plus the 8 rows of a 7-draft verify for each request: `--max-num-seqs` requests for c1 and c4, 8 for c8.
 
 **Hardware:** one TPU7x 2x2x4 slice (4 hosts with 4 chips each). The hosts of the slice must reach each other over the data network. `$PRESHARDED_DIR`, `$MODEL_DIR`, `$DSPARK_DIR` and the caches must be visible on every host (shared storage, or a copy on each host).
 
@@ -141,10 +141,10 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
 | c1 | current | 306 | 1.11 | 489.9 | 11.49 | 26,415 | 1,651.0 |
-| c4 | current | 681 | 1.51 | 311.5 | 10.31 | 36,147 | 2,259.2 |
-| c4, schedule | current | 692 | 1.08 | 261.8 | 9.69 | 36,472 | 2,279.5 |
-| c8 | current | 1,374 | 0.91 | 155.7 | 11.13 | 59,303 | 3,706.5 |
+| c4 | to refresh | 681 | 1.51 | 311.5 | 10.31 | 36,147 | 2,259.2 |
+| c4, schedule | to refresh | 692 | 1.08 | 261.8 | 9.69 | 36,472 | 2,279.5 |
+| c8 | current | 1,380 | 1.41 | 198.0 | 10.50 | 59,952 | 3,747.0 |
 
-The runs served main at 327204a3 with this change. None had failed requests or degenerate completions. P50 TTFT was 0.46, 0.36, 0.35 and 0.35 s, and P50 and P90 TPOT were 1.95 and 2.04 ms (c1), 2.05 and 3.21 ms (c4), 2.06 and 3.82 ms (c4, schedule) and 3.49 and 6.42 ms (c8).
+The c1 and c4 runs served main at 327204a3, the c8 run main at b369b14f9 with this change. The c4 runs predate this change, which moves their 16-row verify programs (2 requests with 7 drafts, 4 requests with 3 drafts) to the routed expert stream. None had failed requests. The c1 and c4 runs had no degenerate completions; in the c8 run 13 of 1,380 completions (0.9%) degenerated before their end marker, and a repeat of the c8 run had 8 of 1,380 at the same P90 TPOT (5.05 ms). P50 TTFT was 0.46, 0.36, 0.35 and 0.36 s, and P50 and P90 TPOT were 1.95 and 2.04 ms (c1), 2.05 and 3.21 ms (c4), 2.06 and 3.82 ms (c4, schedule) and 3.45 and 5.05 ms (c8).
 
 Accuracy, from an eval-only run of commit 8340c338 with `moonshotai/Kimi-K3.1-Pro` at revision `d9e99b0792a5e93b78ea9bea62a68167e36ddd9e`, the DSpark head at revision `6a2ef20a05efe88aabbf9ecaa12d020c3b0edf94` and the c4 server, drafts verified against the target (no synthetic acceptance fields) and `--enable-auto-tool-choice --tool-call-parser kimi_k3 --reasoning-parser kimi_k3` added: GSM8K exact match 0.9803 (strict) and 0.9795 (flexible extract) over 1,319 questions, and `kimi_tool_call_schema_full` 0.9926 over 408 samples.

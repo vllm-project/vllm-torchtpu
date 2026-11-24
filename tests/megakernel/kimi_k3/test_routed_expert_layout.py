@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from vllm_torchtpu.megakernel.kimi_k3.config import KernelConfig
+from vllm_torchtpu.megakernel.kimi_k3.config import AGGREGATE_PREFILL, KernelConfig
 from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout as layout
 
 pytestmark = pytest.mark.cpu_test
@@ -222,23 +222,18 @@ def test_repack_jobs_cover_every_family_repacked(monkeypatch):
         assert nbytes > 0
 
 
-def test_new_stream_is_default_unless_switched_off_or_the_prefill_shares_experts():
-    assert KernelConfig().routed_expert_stream
+def test_stream_by_default_repacked_unless_prefill_shares_experts():
+    assert KernelConfig().routed_expert_stream and KernelConfig().routed_expert_repacked
     assert not KernelConfig(routed_expert_fp8_activations=False).routed_expert_stream
-    assert not KernelConfig(prefill_expert_parallel=8).routed_expert_stream
+    shared = KernelConfig(prefill_expert_parallel=8, **AGGREGATE_PREFILL)
+    assert shared.routed_expert_stream and not shared.routed_expert_repacked
 
 
 def test_config_digests():
     # where the new stream is off, the digest is the one from before the routed
     # expert fields existed: they change no kernel there
-    for off in (
-        {"prefill_expert_parallel": 8},
-        {"routed_expert_fp8_activations": False},
-    ):
-        assert (
-            KernelConfig(**off).key()
-            == KernelConfig(**off, routed_expert_slots=4).key()
-        )
+    off = {"routed_expert_fp8_activations": False}
+    assert KernelConfig(**off).key() == KernelConfig(**off, routed_expert_slots=4).key()
     base = KernelConfig()
     assert KernelConfig(routed_expert_fp8_activations=False).key() != base.key()
     assert base.key() != KernelConfig(routed_expert_slots=4).key()
