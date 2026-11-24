@@ -220,6 +220,22 @@ def test_rejects_decode_context_parallel_stages(stage_meshes):
         validate_pipeline_parallel_config(_config(pp=2, tp=4, dcp=4))
 
 
+def test_rejects_moe_fused_ep_sorted_gather_with_expert_parallelism(monkeypatch):
+    monkeypatch.setenv("MOE_FUSED_EP_SORTED_GATHER", "1")
+    with pytest.raises(NotImplementedError, match="MOE_FUSED_EP_SORTED_GATHER"):
+        validate_pipeline_parallel_config(_config(pp=2, tp=2, ep=True))
+    # Without expert parallelism no sorted-gather group is formed.
+    validate_pipeline_parallel_config(_config(pp=2, tp=2))
+
+
+def test_rejects_the_fp8_overlap_all_gather(monkeypatch):
+    monkeypatch.setenv("TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", "1")
+    with pytest.raises(
+        NotImplementedError, match="TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER"
+    ):
+        validate_pipeline_parallel_config(_config(pp=2, tp=2))
+
+
 @pytest.mark.parametrize(
     "inner",
     [

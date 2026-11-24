@@ -2258,7 +2258,7 @@ class TestTPURaidenConnectorWorker:
         even for a non-contiguous group (ring_probe.py, split [0,2,4,6],
         8/8 match).
         """
-        worker = _make_raiden_worker(tp_size=1, pcp_size=8)
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, pcp_size=8)
         with patch("vllm_torchtpu.distributed.pcp.get_pcp_rank", return_value=1):
             assert worker._local_raiden_transfer_rank() == 1
 

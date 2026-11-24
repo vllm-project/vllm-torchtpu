@@ -193,6 +193,8 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         if name in os.environ:
             raise ValueError(f"{name} has been removed; {remedy}")
 
+    from vllm_torchtpu import envs
+
     unsupported = None
     remedy = ""
     if (parallel_config.decode_context_parallel_size or 1) > 1:
@@ -205,6 +207,18 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         # _validate_dcp_rank_alignment is tested there).
         unsupported = "decode context parallelism"
         remedy = " Pass --decode-context-parallel-size 1."
+    elif envs.MOE_FUSED_EP_SORTED_GATHER and parallel_config.enable_expert_parallel:
+        # With expert parallelism, ep_sorted_gather_group() forms a process
+        # group lazily over one stage's EP ranks; torch.distributed.new_group()
+        # requires every rank in the world to pass the same ranks in the same order.
+        unsupported = "MOE_FUSED_EP_SORTED_GATHER"
+        remedy = " Unset MOE_FUSED_EP_SORTED_GATHER or set it to 0."
+    elif envs.TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER:
+        # Qwen3.5's FP8 overlap keeps the residual stream sharded over the TP
+        # ranks from layer to layer and gathers it at the model's output,
+        # which a stage before the last returns as IntermediateTensors.
+        unsupported = "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER"
+        remedy = " Unset TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER or set it to 0."
     elif (
         parallel_config.prefill_context_parallel_size > 1
         or (
@@ -285,7 +299,6 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         raise NotImplementedError(
             f"Pipeline parallelism on TPU does not support {unsupported} yet.{remedy}"
         )
-    from vllm_torchtpu import envs
 
     if envs.TPU_PP_HANDOFF_DEPTH < 1:
         # A stage queues at most this many forwards for the next one; with

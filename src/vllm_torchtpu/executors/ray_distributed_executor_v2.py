@@ -50,6 +50,7 @@ from vllm.v1.executor.ray_utils import (
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.distributed.pipeline_stage import stage_size
 from vllm_torchtpu.distributed.slicebuilder_hosts import (
     is_loopback_address,
     make_node_identity_probe,
@@ -1245,7 +1246,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
             # One bundle per pipeline stage, sized to the stage's devices.
             # PACK fills a host before moving to the next, so consecutive
             # stages share a host whenever the stage size allows it.
-            num_devices_per_pp_rank = self.parallel_config.world_size // pp_size
+            num_devices_per_pp_rank = stage_size(self.parallel_config)
             placement_group_specs = [
                 {device_str: num_devices_per_pp_rank} for _ in range(pp_size)
             ]
