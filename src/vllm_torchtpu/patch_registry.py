@@ -134,8 +134,8 @@ PATCHES = (
         "vllm_torchtpu.executors.tpu_multiproc_executor:install_prompt_prepack",
         ("engine_core",),
     ),
-    # EP-DP lockstep agrees each step one step ahead, so the scheduler
-    # announces new work one step before it runs (distributed/dp_step.py).
+    # EP-DP lockstep agrees each step two steps ahead, so the scheduler
+    # announces new work two schedules before it runs (distributed/dp_step.py).
     Patch("vllm_torchtpu.distributed.dp_step:install_admission_gate", ("engine_core",)),
     # Platform runtime configuration.
     Patch(

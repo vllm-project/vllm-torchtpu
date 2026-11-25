@@ -38,7 +38,7 @@ def start_decoder_replay_coordination(
     """Start agreeing on one decoder row bucket across EP participants.
 
     `agreed_rows` is the runner's row count for every stage of this forward,
-    agreed one step ahead (dp_step.AGREED_ROWS): it is already the bucket, so
+    agreed ahead (dp_step.AGREED_ROWS): it is already the bucket, so
     no all-reduce runs. Without it the returned call waits for the DP
     all-reduce and gives the coordinated plan, so the caller can enqueue other
     work while the replicas meet.
