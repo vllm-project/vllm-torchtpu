@@ -508,7 +508,7 @@ def test_the_unplaced_slab_decides_at_the_one_tile_bound():
     occupied_only = kernel.density_choices(
         DENSITY_TILE_M, 49280, 56, DENSITY_EP, occupied_slots=48
     )
-    assert occupied_only == ((128,), False)
+    assert occupied_only == ((64, 128), False)
     both = kernel.density_choices(
         DENSITY_TILE_M,
         49280,
@@ -676,8 +676,9 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
 ):
     """The 1024-token bucket at EP8, 48 logical experts in 56 slots: counting
     the staging slots puts the placed slab (49,792 rows) under the one-tile
-    bound, which takes the short-tile ladder and ships from VMEM; the density
-    inputs keep the unplaced build's choices, full tiles and the HBM slab."""
+    bound, which takes the full height ladder and ships from VMEM; the density
+    inputs keep the unplaced build's choices, the short-tile rungs and the
+    HBM slab."""
     info = module.pltpu.get_tpu_info_for_chip(module.pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(module.pltpu, "get_tpu_info", lambda: info)
     placed, unplaced = _slab(8192, 56), _slab(8192, 48)
@@ -700,5 +701,6 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
         density_rows_alloc=unplaced,
         **extra,
     )
-    assert calls == [((128, placed, 56, 8, 48, unplaced), ((128,), False))]
+    assert calls == [((128, placed, 56, 8, 48, unplaced), ((64, 128), False))]
+    assert kernel.density_choices(128, unplaced, 48, 8) == ((64, 128), False)
     assert kernel.density_choices(128, placed, 56, 8) == ((32, 64, 96, 128), True)
