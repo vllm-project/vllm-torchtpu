@@ -416,6 +416,7 @@ if TYPE_CHECKING:
     VLLM_TPU_HD_STAGE_CPU: bool = False
     VLLM_TPU_HD_REQVEC: bool = False
     VLLM_TPU_HD_AB: int = 0
+    VLLM_TPU_S3_MARKS: bool = False
     VLLM_TPU_PREPROC_IN_WAIT: int = 0
     VLLM_TPU_PREPROC_IN_WAIT_AB_MS: int = 0
     VLLM_TPU_DEFER_FIN: bool = False
@@ -2913,6 +2914,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HD_STAGE_CPU": env_bool("VLLM_TPU_HD_STAGE_CPU", default=False),
     "VLLM_TPU_HD_REQVEC": env_bool("VLLM_TPU_HD_REQVEC", default=False),
     "VLLM_TPU_HD_AB": env_nonnegative_int("VLLM_TPU_HD_AB", 0),
+    # PD consumer workers (q38 B1L1 S3-MARKS, runner/s3_marks.py): host_phases
+    # sub-marks of the Stage-3 submit pass, the LANDX deferred repack and the
+    # early poll's submit-state broadcast, plus per-step landing classes and
+    # admission overruns in 'q38 S3MARKS' lines (log only; needs
+    # VLLM_TPU_HOST_PHASES). Host-only; keys the compile cache only when set.
+    "VLLM_TPU_S3_MARKS": env_bool("VLLM_TPU_S3_MARKS", default=False),
     # Engine core: new requests are built (prompt copy + prefix-cache block
     # hashes) only while the main thread waits on the workers' tokens or an
     # empty input queue; the value caps a request's wait for that window in ms.

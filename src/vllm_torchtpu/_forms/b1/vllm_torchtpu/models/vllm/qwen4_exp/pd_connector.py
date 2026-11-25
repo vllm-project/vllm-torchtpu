@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import kvl_inwait  # q38 SV-KVGC KVL-INWAIT (VLLM_TPU_KVL_INWAIT, default off)
+from vllm_torchtpu.runner import s3_marks  # q38 B1L1 S3-MARKS (VLLM_TPU_S3_MARKS, default off)
 from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
     PoolByteSpan,
     PoolSpanRegistration,
@@ -565,6 +566,8 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         if not names or worker is None:
             return False
         self._landx_pending = None
+        if s3_marks.ON:
+            s3_marks.note_repack(len(names))
         t0 = time.perf_counter_ns()
         worker.repack_landed(names)
         c = self._landx_stats()
@@ -1138,6 +1141,10 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
     def _stage3_admission_wait_hook(self):
         """q38 SV-KVGC KVL-INWAIT: plan units while the batched admission's
         collective is in flight (None without the key)."""
+        if s3_marks.ON:
+            return s3_marks.wrap_admission_hook(
+                kvl_inwait.admission_wait_hook() if kvl_inwait.ACTIVE else None
+            )
         return kvl_inwait.admission_wait_hook() if kvl_inwait.ACTIVE else None
 
     def _repack_landed_shared(self, staging, names) -> None:

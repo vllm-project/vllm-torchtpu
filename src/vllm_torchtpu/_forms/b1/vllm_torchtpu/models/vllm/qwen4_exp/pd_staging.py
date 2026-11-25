@@ -73,6 +73,14 @@ except ImportError:  # loaded by path without the package
 
     logger = logging.getLogger(__name__)
 
+try:  # q38 B1L1 S3-MARKS: log-only repack sub-marks (VLLM_TPU_S3_MARKS, default off)
+    from vllm_torchtpu.runner import s3_marks
+
+    if s3_marks.ON:
+        s3_marks.PD_STAGING = "real"
+except ImportError:  # loaded by path without the package: the marks stay off
+    s3_marks = types.SimpleNamespace(ON=False)
+
 ROW_SUBLANES = 4
 ROW_LANES = 256
 
@@ -3119,13 +3127,20 @@ class StagedConsumer:
                         "Qwen PD landing verify rank%d: %s failed to run",
                         self.rank.tp_rank, check.__name__,
                     )
+        if s3_marks.ON:
+            s3_marks.mark("rp_verify")
 
     def run_repack(self, plan: RepackPlan) -> None:
+        if s3_marks.ON:
+            s3_marks.mark("rp_plan")
+            s3_marks.note_chunks(len(plan.chunks))
         if plan.passes:
             if getattr(self, "landing", None) is None:
                 raise RuntimeError("a shared load landed before enable_shared")
             self.landing.run(plan.passes)
         self._run_chunks(plan.chunks)
+        if s3_marks.ON:
+            s3_marks.mark("rp_run")
 
     def repack(self, uuid: int, dst_tables, num_tokens: int) -> None:
         self.run_repack(self.plan_repack(uuid, dst_tables, num_tokens))
@@ -3139,6 +3154,8 @@ class StagedConsumer:
                         "Qwen PD landing verify rank%d: %s failed to run",
                         self.rank.tp_rank, check.__name__,
                     )
+        if s3_marks.ON:
+            s3_marks.mark("rp_verify")
 
     # --- QWEN4_EXP_PD_VERIFY_SPLIT_KEYS: read-back of split compressed keys
     # and of paired main KV (QWEN4_EXP_PACK_MAIN_KV) ---

@@ -660,6 +660,11 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
         from vllm_torchtpu.kernels.qwen4_exp import qsa_fused_union_keys
 
         factors.update(qsa_fused_union_keys.compile_factors())
+    # q38 B1L1 S3-MARKS (runner/s3_marks.py): log-only host sub-marks. The key is registered in envs.py, so the loop
+    # above sees it; it keys the cache only when set (a non-empty value), so a run with it unset keeps every env
+    # factor of the parent.
+    if not os.environ.get("VLLM_TPU_S3_MARKS", "").strip():
+        factors.pop("VLLM_TPU_S3_MARKS", None)
     return factors
 
 
