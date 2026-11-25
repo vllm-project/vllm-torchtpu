@@ -1431,11 +1431,10 @@ def _fp8_linear_pallas_refusal(
 
     Returns:
       None when the weight is FP8 E4M3 in K-major layout, the scale holds one
-      value per output column, and `fp8_skinny.weight_refusal` accepts
+      value per output column, and `fp8_skinny.supports_weight` accepts
       `(n_in, padded_n(n_out))`, the same check the call-time router makes
       through `fp8_skinny.supports`. Otherwise a short reason for the load-time
-      warning, for example "the weight shape [2048, 4096] is not in
-      fp8_skinny.TUNED".
+      warning.
     """
     if keep_vllm_layout:
         return "the layer keeps vLLM's [n_out, n_in] weight layout"
@@ -1446,7 +1445,12 @@ def _fp8_linear_pallas_refusal(
         )
     if weight.dtype != torch.float8_e4m3fn:
         return f"the weight dtype {weight.dtype} is not float8_e4m3fn"
-    return fp8_skinny.weight_refusal(n_in, padded_n(n_out))
+    if not fp8_skinny.supports_weight(n_in, padded_n(n_out)):
+        return (
+            f"its weight shape [{n_in}, {padded_n(n_out)}] is not in "
+            "fp8_skinny.TUNED, or this TPU is not in fp8_skinny.TUNED_DEVICE_KINDS"
+        )
+    return None
 
 
 @register_weight_loader_v2_supported_method

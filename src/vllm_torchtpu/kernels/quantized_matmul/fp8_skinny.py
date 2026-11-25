@@ -100,29 +100,9 @@ def _on_tuned_generation() -> bool:
     return jax.devices()[0].device_kind in TUNED_DEVICE_KINDS
 
 
-def weight_refusal(k: int, n: int) -> str | None:
-    """Returns why the kernel does not take a ``[k, n]`` weight, or None.
-
-    The one weight-shape and TPU-generation check: ``supports`` and the
-    load-time check of a caller both use it, so the two cannot disagree.
-
-    Args:
-      k: Input features (rows of the K-major weight).
-      n: Output features, already padded to a multiple of 128.
-
-    Returns:
-      None when ``(k, n)`` is in ``TUNED`` and the TPU is in
-      ``TUNED_DEVICE_KINDS``. Otherwise a short reason, for example "the weight
-      shape [2048, 4096] is not in fp8_skinny.TUNED".
-    """
-    if not _on_tuned_generation():
-        return (
-            f"fp8_skinny.TUNED is measured on {sorted(TUNED_DEVICE_KINDS)} only, "
-            f"not on {jax.devices()[0].device_kind}"
-        )
-    if (k, n) not in TUNED:
-        return f"the weight shape [{k}, {n}] is not in fp8_skinny.TUNED"
-    return None
+def supports_weight(k: int, n: int) -> bool:
+    """Whether ``(k, n)`` is in ``TUNED`` and the TPU is in ``TUNED_DEVICE_KINDS``."""
+    return (k, n) in TUNED and _on_tuned_generation()
 
 
 def pick_config(k: int, n: int) -> tuple[str, int, int]:
@@ -157,7 +137,7 @@ def supports(x: jax.Array, w_q: jax.Array, w_s: jax.Array) -> bool:
     exceed VMEM, and it is not measured to be faster than XLA.
 
     ``TUNED`` was measured on TPU v7x only, so this check also requires a TPU
-    in ``TUNED_DEVICE_KINDS`` (see ``weight_refusal``).
+    in ``TUNED_DEVICE_KINDS`` (see ``supports_weight``).
 
     Args:
       x: Activation, expected bf16 ``[m, k]`` (flatten leading dims first).
@@ -167,7 +147,7 @@ def supports(x: jax.Array, w_q: jax.Array, w_s: jax.Array) -> bool:
     Returns:
       True when ``x`` is a 2-D bf16 array with ``m <= MAX_M``, ``w_q`` is a 2-D
       FP8 E4M3 array, ``w_s`` is 1-D with one value per column of ``w_q``, and
-      ``weight_refusal`` accepts the shape of ``w_q``.
+      ``supports_weight`` accepts the shape of ``w_q``.
     """
     return (
         x.ndim == 2
@@ -177,7 +157,7 @@ def supports(x: jax.Array, w_q: jax.Array, w_s: jax.Array) -> bool:
         and w_s.ndim == 1
         and w_q.dtype == jnp.float8_e4m3fn
         and w_s.shape[0] == w_q.shape[1]
-        and weight_refusal(*w_q.shape) is None
+        and supports_weight(*w_q.shape)
     )
 
 
@@ -189,8 +169,7 @@ def _tile_copy(src, wbuf, sem, j, nbuf):
 
 
 def _quantize_rows(x_ref, xq_ref, xs_ref, q_dtype):
-    """Quantizes x per row as util.quantize_tensor does; writes x_q (as bf16) and
-    the row scales."""
+    """Quantizes x per row as util.quantize_tensor does, into xq_ref and xs_ref."""
     q_max = float(jnp.finfo(q_dtype).max)
     x = x_ref[...]
     scale = jnp.max(jnp.abs(x), axis=1, keepdims=True).astype(
@@ -205,8 +184,7 @@ def _quantize_rows(x_ref, xq_ref, xs_ref, q_dtype):
 
 
 def _ring(copy, n_tiles, nbuf, prologue, step):
-    """Starts nbuf tile copies, runs prologue, then for each tile j waits for it,
-    runs step(j) and starts the copy of tile j + nbuf into the freed slot."""
+    """Runs step(j) on each weight tile as it lands, with nbuf copies in flight."""
     for j in range(min(nbuf, n_tiles)):
         copy(j).start()
     prologue()
@@ -272,7 +250,7 @@ def _kernel_k(
     nbuf,
     q_dtype,
 ):
-    """Split 'k': tile j is the row window j; acc_ref sums the tiles in float32."""
+    """Split 'k': tile j is the row window j, summed into acc_ref in float32."""
     s = idx_ref[0]  # index of the weight in the stack: 0 for a single weight
 
     def copy(j):

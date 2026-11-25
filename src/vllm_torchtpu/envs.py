@@ -1332,7 +1332,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FUSED_ADD_RMSNORM_QUANT": env_bool("TPU_FUSED_ADD_RMSNORM_QUANT"),
     # Comma-separated layer-prefix suffixes, matched on a "." boundary, for
     # example "self_attn.o_proj". A matched per-channel FP8 dense linear that
-    # fp8_skinny.weight_refusal() accepts (a TUNED shape, TPU v7x) runs calls of
+    # fp8_skinny.supports_weight() accepts (a TUNED shape, TPU v7x) runs calls of
     # at most 16 rows on the fp8_skinny Pallas kernel and other calls on XLA.
     # Outputs differ slightly from XLA (float32 accumulation). A matched width
     # that is not a multiple of 128 keeps a zero-padded weight copy (16.5 MB more

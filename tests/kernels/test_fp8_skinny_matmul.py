@@ -192,11 +192,11 @@ def test_supports(monkeypatch):
     assert not fp8_skinny.supports(S((16, 6144), BF16), w3, s3)  # pad N at load first
     assert not fp8_skinny.supports(x, wq, ws.reshape(1, 1, 1, -1))  # blockwise scale
     assert not fp8_skinny.supports(x, wq.astype(jnp.bfloat16), ws)
-    assert fp8_skinny.weight_refusal(1024, 6144) is None
-    assert "not in fp8_skinny.TUNED" in fp8_skinny.weight_refusal(512, 640)
+    assert fp8_skinny.supports_weight(1024, 6144)
+    assert not fp8_skinny.supports_weight(512, 640)
     monkeypatch.setattr(fp8_skinny, "_on_tuned_generation", lambda: False)
     assert not fp8_skinny.supports(x, wq, ws)  # TUNED is measured on v7x only
-    assert "TPU7x" in fp8_skinny.weight_refusal(1024, 6144)
+    assert not fp8_skinny.supports_weight(1024, 6144)
 
 
 # (x, weight, scale, part of the error message): inputs outside the kernel's
