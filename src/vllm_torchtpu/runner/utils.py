@@ -64,10 +64,15 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
 )
 
 
+def _additional_config(vllm_config: Any) -> dict[str, Any] | None:
+    extra = vllm_config.additional_config if vllm_config is not None else None
+    return extra if isinstance(extra, dict) else None
+
+
 def peer_replay_scheduler(vllm_config: Any) -> str:
     """Return the validated `additional_config` peer-replay scheduler."""
-    extra = vllm_config.additional_config if vllm_config is not None else None
-    if not isinstance(extra, dict) or PEER_REPLAY_SCHEDULER_KEY not in extra:
+    extra = _additional_config(vllm_config)
+    if extra is None or PEER_REPLAY_SCHEDULER_KEY not in extra:
         return "static"
     scheduler = extra[PEER_REPLAY_SCHEDULER_KEY]
     if scheduler is None:
@@ -83,6 +88,15 @@ def peer_replay_scheduler(vllm_config: Any) -> str:
             "requires TPU_PARALLEL_PRECOMPILE=1 and TPU_PRECOMPILE_PEER_REPLAY=1."
         )
     return scheduler
+
+
+def get_peer_replay_run_id(vllm_config: Any) -> str | None:
+    """Return the per-run token for claim-based peer replay, or None if unset."""
+    extra = _additional_config(vllm_config)
+    if extra is None:
+        return None
+    run_id = extra.get(PEER_REPLAY_RUN_ID_KEY)
+    return run_id if isinstance(run_id, str) and run_id else None
 
 
 class InferencePhase(Enum):

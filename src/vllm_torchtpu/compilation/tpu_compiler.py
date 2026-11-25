@@ -653,10 +653,13 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
             if fingerprint is not None:
                 fp_tmp = f"{path}{_FP_SUFFIX}.{os.getpid()}.tmp"
-                with contextlib.suppress(OSError):
+                try:
                     with open(fp_tmp, "w") as f:
                         f.write(fingerprint)
                     os.replace(fp_tmp, path + _FP_SUFFIX)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.remove(fp_tmp)
             else:
                 with contextlib.suppress(OSError):
                     os.remove(path + _FP_SUFFIX)
@@ -880,12 +883,21 @@ class TpuCompilerAdaptor(CompilerInterface):
             paths = self._peer_paths(key, allowed_dirs=allowed)
         # Try each peer's artifact, not just the first: with peers in other
         # process groups, the first path can be one this rank must refuse.
+        seen_inodes: set[tuple[int, int]] = set()
         for path in paths:
             if not self._peer_fingerprint_matches(path, fingerprint):
+                continue
+            try:
+                st = os.stat(path)
+                inode = (st.st_dev, st.st_ino)
+            except OSError:
+                continue
+            if inode in seen_inodes:
                 continue
             compiled_fn = self._replay(path, graph, was_wrapped, fingerprint)
             if compiled_fn is not None:
                 return compiled_fn, path
+            seen_inodes.add(inode)
         return None
 
     @staticmethod
@@ -899,12 +911,15 @@ class TpuCompilerAdaptor(CompilerInterface):
             if os.path.exists(src_fp):
                 dst_fp = dst + _FP_SUFFIX
                 fp_tmp = f"{dst_fp}.{os.getpid()}.tmp"
-                with contextlib.suppress(OSError):
+                try:
                     try:
                         os.link(src_fp, fp_tmp)
                     except OSError:
                         shutil.copyfile(src_fp, fp_tmp)
                     os.replace(fp_tmp, dst_fp)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.remove(fp_tmp)
             try:
                 os.link(src, tmp)
             except OSError:
