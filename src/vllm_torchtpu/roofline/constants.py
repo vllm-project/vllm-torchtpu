@@ -392,6 +392,10 @@ ZERO_THINK_TIME_WARNING: str = (
     "matches concurrency up to the HBM capacity limit without client request pauses."
 )
 
+NO_FEASIBLE_LAYOUT_WARNING: str = (
+    "No feasible layout met memory and latency constraints."
+)
+
 ACTIVATION_HULL_SCHEMA: str = "vllm_torchtpu.roofline.moe_activation_hull/v1"
 # Float64 slope rounding scales as ulp(active) / spacing (~1e-13 for 512
 # experts); 1e-9 experts/token absorbs JSON float formatting slack.

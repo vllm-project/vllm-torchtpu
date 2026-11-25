@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Literal
 
 import huggingface_hub.constants as hf_constants
 import pytest
@@ -663,3 +664,79 @@ def test_cli_plan_handles_gptq_default_scale_and_catches_invalid_4bit(
     rc_bad = cli.main(["plan", "--config", str(bad_path), "--tp", "8"])
     assert rc_bad == 2
     assert "scale_bytes" in capsys.readouterr().err
+
+
+def test_cli_help_covers_every_solve_flag_and_bound_assumptions(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify every CLI flag has help text and solve --help documents bound caveats."""
+    parser = cli.build_parser()
+    options = _iter_subcommand_options(parser)
+    missing_help = [
+        (subcmd, opt_strs)
+        for subcmd, opt_strs, help_text in options
+        if not help_text or help_text == argparse.SUPPRESS
+    ]
+    assert not missing_help
+
+    all_flags = {opt for _, opt_strs, _ in options for opt in opt_strs}
+    solve_flags = {
+        opt for subcmd, opt_strs, _ in options if subcmd == "solve" for opt in opt_strs
+    }
+    assert "--collective-latency-us" in all_flags
+    assert "--max-num-batched-tokens" in solve_flags
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["solve", "--help"])
+    solve_help = capsys.readouterr().out.lower()
+    assert "--pairs" in solve_help
+    assert "--hbm-reserve-gb" in solve_help
+    assert "full" in solve_help
+    assert "recurrent state" in solve_help or "1 state" in solve_help
+    assert "layout" in solve_help
+    assert "unpadded" in solve_help
+    assert "fp8" in solve_help
+    assert "bf16" in solve_help
+    assert "--kv-dtype" in solve_help
+    assert "--state-dtype" in solve_help
+
+
+@pytest.mark.parametrize("subcmd", ["plan", "explain"])
+@pytest.mark.parametrize("output_mode", ["text", "json"])
+def test_cli_plan_and_explain_emit_hf_config_diffs_to_stderr(
+    subcmd: str,
+    output_mode: Literal["text", "json"],
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify plan and explain emit # HF config diffs to stderr only when active."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    base_argv = [subcmd, "--config", str(cfg_path), "--tp", "8"]
+    if output_mode == "json":
+        base_argv.append("--json")
+    rc_default = cli.main(base_argv)
+    assert rc_default == 0
+    default_cap = capsys.readouterr()
+    assert "# HF config diffs:" in default_cap.err
+    assert "kv_dtype" in default_cap.err
+    assert "state_dtype" in default_cap.err
+    assert "# HF config diffs" not in default_cap.out
+    if output_mode == "json":
+        parsed = json.loads(default_cap.out)
+        assert isinstance(parsed, list)
+        assert parsed
+
+    rc_restored = cli.main([*base_argv, "--kv-dtype", "bf16", "--state-dtype", "fp32"])
+    assert rc_restored == 0
+    restored_cap = capsys.readouterr()
+    assert "# HF config diffs" not in restored_cap.err
+    assert "# HF config diffs" not in restored_cap.out
+
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args([subcmd, "--help"])
+    help_text = capsys.readouterr().out
+    assert "--kv-dtype" in help_text
+    assert "--state-dtype" in help_text
+    assert "FP8" in help_text
+    assert "BF16" in help_text

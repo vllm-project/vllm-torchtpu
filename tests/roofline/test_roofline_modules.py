@@ -37,11 +37,15 @@ from vllm_torchtpu.roofline import (
     TOPOLOGIES,
     Dtypes,
     FloorOptions,
+    LayoutAxes,
     ModelGeometry,
     Parallel,
+    SeqKvLayout,
     StepShape,
     dtypes_from_hf_config,
+    format_layout_label,
     from_hf_config,
+    hbm_breakdown_per_core_bytes,
     pass_costs,
     step_floor,
 )
@@ -1498,6 +1502,13 @@ def test_nope_mla_zero_rope_dim_and_compress_ratios() -> None:
     kv_traffic_uncomp = mods_uncomp["mla"].hbm_bytes - mods_ctx0["mla"].hbm_bytes
     kv_traffic_comp = mods_comp["mla"].hbm_bytes - mods_ctx0["mla"].hbm_bytes
     assert kv_traffic_comp == pytest.approx(kv_traffic_uncomp * (2.75 / 4.0), rel=1e-09)
+    bd_uncomp = hbm_breakdown_per_core_bytes(
+        geom_uncomp, dtypes, parallel, SeqKvLayout(4, 4096)
+    )
+    bd_comp = hbm_breakdown_per_core_bytes(
+        geom_comp, dtypes, parallel, SeqKvLayout(4, 4096)
+    )
+    assert bd_comp.kv == pytest.approx(bd_uncomp.kv * (2.75 / 4.0), rel=1e-09)
     with pytest.raises(ValueError, match="compress_ratios"):
         _from_hf_config_dry_run({**nope_mla_cfg, "compress_ratios": [2.0, 2.0]})
     with pytest.raises(ValueError, match="compress_ratios"):
@@ -1510,6 +1521,13 @@ def test_nope_mla_zero_rope_dim_and_compress_ratios() -> None:
             parallel,
             shape,
             dtypes,
+        )
+    with pytest.raises(ValueError, match="qk_rope_head_dim"):
+        hbm_breakdown_per_core_bytes(
+            _from_hf_config_dry_run({**nope_mla_cfg, "qk_rope_head_dim": -1}),
+            dtypes,
+            parallel,
+            SeqKvLayout(1, 1024),
         )
 
 
@@ -1761,3 +1779,13 @@ def test_a4_activation_wire_comm_never_exceeds_a8_across_locked_fixtures(
     assert floor_a4.ici_s <= floor_a8.ici_s + 1e-12
     with pytest.raises(ValueError, match="Unsupported activation mode"):
         activation_wire_bytes("a32")
+
+
+def test_format_layout_label_accepts_layout_axes_and_parallel() -> None:
+    """Verify format_layout_label formats LayoutAxes and Parallel consistently."""
+    assert format_layout_label(LayoutAxes()) == "TP1"
+    assert (
+        format_layout_label(LayoutAxes(tp=4, dp=2, ep=8, pp=2, pcp=2, kv_split=4))
+        == "TP4 x DP2 x EP8 x PP2 x PCP2 x DCP4"
+    )
+    assert format_layout_label(Parallel(tp=8, ep=8, kv_split=2)) == "TP8 x EP8 x DCP2"

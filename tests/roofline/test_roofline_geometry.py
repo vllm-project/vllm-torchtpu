@@ -102,12 +102,13 @@ def test_core_has_no_engine_imports() -> None:
                 if node.level == 0 and node.module:
                     assert node.module.split(".")[0] not in banned
                 elif node.level > 1:
-                    is_parent_envs = (
+                    is_allowed_head_geom = (
                         node.level == 2
-                        and node.module is None
-                        and all(alias.name == "envs" for alias in node.names)
+                        and node.module == "kernels.gdn.head_geometry"
+                        and tuple(alias.name for alias in node.names)
+                        == ("derive_gdn_head_geometry",)
                     )
-                    assert is_parent_envs, (
+                    assert is_allowed_head_geom, (
                         f"Disallowed parent relative import in {py_file.name}: "
                         f"level={node.level} module={node.module!r}"
                     )

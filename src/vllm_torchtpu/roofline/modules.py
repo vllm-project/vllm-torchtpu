@@ -62,6 +62,17 @@ _DIST_SAMPLING_SCALAR_BYTES: float = 2.0 * FP32_BYTES
 
 
 @dataclass(frozen=True, slots=True)
+class HfConfigDiff:
+    """Record TPU serving-bound or CLI flag overrides differing from HF config."""
+
+    field: str
+    hf_config: str
+    effective: str
+    source: Literal["tpu_serving_bound", "flag"]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class Dtypes:
     """Element widths in bytes for each tensor role and activation peak."""
 
@@ -76,10 +87,17 @@ class Dtypes:
     act: Literal["a4", "a8", "a16"] = "a8"
     w_dense_source: Literal["quantization_config", "flag", "default"] = "default"
     w_expert_source: Literal["quantization_config", "flag", "default"] = "default"
-    kv_source: Literal["quantization_config", "flag", "default"] = "default"
+    kv_source: Literal[
+        "quantization_config", "tpu_serving_bound", "flag", "default"
+    ] = "default"
     w_dense_dtype: str = "bfloat16"
     w_expert_dtype: str = "bfloat16"
     kv_dtype: str = "bfloat16"
+    state_source: Literal[
+        "quantization_config", "config", "tpu_serving_bound", "flag", "default"
+    ] = "default"
+    state_dtype: str = "float32"
+    hf_config_diffs: tuple[HfConfigDiff, ...] = ()
 
 
 def activation_wire_bytes(act: str) -> float:
@@ -3079,3 +3097,31 @@ def pass_costs(
     out.append(_compute_lm_head_cost(geometry, eff_parallel, dtypes, eval_context))
 
     return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutAxes:
+    """Parallelism axis degrees formatted into a canonical layout label."""
+
+    tp: int = 1
+    dp: int = 1
+    ep: int = 1
+    pp: int = 1
+    pcp: int = 1
+    kv_split: int = 1
+
+
+def format_layout_label(axes: LayoutAxes | Parallel) -> str:
+    """Format non-1 parallelism axes joined with ' x ' (returns 'TP1' when all 1)."""
+    parts: list[str] = []
+    for prefix, degree in (
+        ("TP", axes.tp),
+        ("DP", axes.dp),
+        ("EP", axes.ep),
+        ("PP", axes.pp),
+        ("PCP", axes.pcp),
+        ("DCP", axes.kv_split),
+    ):
+        if degree > 1:
+            parts.append(f"{prefix}{degree}")
+    return " x ".join(parts) if parts else "TP1"
