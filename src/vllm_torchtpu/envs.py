@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_OUT_VMEM_MIB: int = 32
     TPU_DCP_MLA_Q_VMEM_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE: str = ""
+    TPU_MLA_SEND_LAYOUT_VMEM_CAP: bool = False
     TPU_SMALL_COLL_HBM_OPERAND: bool = True
     TPU_DCP_MERGE_CHUNKED_SMALL: int = 2
     TPU_DCP_MLA_MERGE_PIECES: int = 2
@@ -891,6 +892,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "",
         ["", "0", "1", "auto", "pairs", "flat"],
         case_sensitive=False,
+    ),
+    # The send-layout decode MLA call (TPU_DCP_MLA_SEND_LAYOUT without the
+    # fused small all-to-all and without TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS; the
+    # 32-token bucket on 4-chip DCP8) takes a 32 MiB scoped VMEM limit, never
+    # below its own scratch plus 8 MiB, instead of all of VMEM, so XLA can keep
+    # o_proj's weight prefetch live across it; its array operands and its send
+    # buffer stay in HBM. Same bits; placement only. Off: unchanged kernel.
+    "TPU_MLA_SEND_LAYOUT_VMEM_CAP": env_bool(
+        "TPU_MLA_SEND_LAYOUT_VMEM_CAP", default=False
     ),
     # The DCP small all-gather (TPU_DCP_INDEXER_SMALL_AG) and small all-to-all
     # (TPU_DCP_MLA_SEND_SMALL_A2A) take their data operand constrained to HBM.
