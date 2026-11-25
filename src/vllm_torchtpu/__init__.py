@@ -797,7 +797,11 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
             hash_block_size,
             metrics_collector=None,
             num_prefill_lookahead=0,
+            **kwargs,
         ):
+            # Pass through keyword arguments this wrapper does not interpret,
+            # such as `allow_partial_hash_hits`, which vLLM's
+            # SimpleCPUOffloadScheduler passes for its host-pool coordinator.
             groups = kv_cache_config.kv_cache_groups
             logical_pcp_world_size = pcp_world_size
             if pcp_world_size == 1 and _is_attention_mamba_hybrid(groups):
@@ -868,6 +872,7 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
                 hash_block_size,
                 metrics_collector,
                 num_prefill_lookahead=num_prefill_lookahead,
+                **kwargs,
             )
 
         _get_coordinator_with_logical_pcp_blocks._tpu_hybrid_pcp_coordinator_patch = (
