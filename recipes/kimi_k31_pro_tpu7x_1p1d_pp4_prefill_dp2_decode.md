@@ -7,6 +7,7 @@ This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instan
 | c32 | 32 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32 | computed again on the prefill | 448 GiB per host |
 | c48 | 48 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32 | computed again on the prefill | 448 GiB per host |
 | c64 | 64 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32 | computed again on the prefill | 448 GiB per host |
+| c64, v2 prefill MoE (with #117 merged) | 64 | DSpark, 7 drafts at 1-2 requests, 3 at 3-32 | computed again on the prefill | 448 GiB per host |
 | c72 | 72 | no drafts | computed again on the prefill | 512 GiB per host |
 | c100 | 100 | DSpark, 7 drafts at 1-2 requests, 3 at 3-64, none above 64 | computed again on the prefill | 512 GiB per host |
 | c150 | 150 | no drafts | computed again on the prefill | 512 GiB per host |
@@ -90,6 +91,8 @@ LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"synthetic_acceptance_l
 SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
 ```
 
+The c64, v2 prefill MoE server needs #117 merged. It runs the c64 server's commands with the prefill's routed experts in the v2 prefill MoE, their block scales pre-expanded to u32 words at load: `LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s","prefill_moe_v2":true,"prefill_moe_v2_preexpand_scales":true}' "$PRESHARDED_DIR" "$DSPARK_DIR")`. The pre-expanded scales add about 7.8 GiB of weights per stage, so its prefill keeps 20 GiB of KV cache per rank (`--kv-cache-memory-bytes 21474836480`); at 28 GiB a stage could not load its window program.
+
 The c100 server makes only the draft and DSpark changes above (the prefill loads the draft, the decode runs DSpark with that loader configuration), with 3 drafts up to 64 requests (`[[1,2,7],[3,64,3],[65,128,0]]` in `SPEC_CFG`, the widest batch whose verify fits one attention group's 128 rows). It keeps the c72 server's `--max-num-seqs 128`, 30 GiB of prefill KV cache and 512 GiB store nodes.
 
 The c150 server runs the c72 server's commands. The c200 server changes the prefill to `--kv-cache-memory-bytes 30064771072` (28 GiB): on #54, at 30 GiB a stage could not load its window program for 16 requests. The c72 and c150 runs below booted at 30 GiB.
@@ -105,6 +108,7 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 | c32 | current | 4,549 | 2.16 | 137.6 | 15.10 | 223,464 | 6,983.3 |
 | c48 | to refresh | 6,134 | 2.73 | 83.3 | 24.19 | 262,871 | 8,214.7 |
 | c64 | current | 9,292 | 6.80 | 91.5 | 26.09 | 348,656 | 10,895.5 |
+| c64, v2 prefill MoE (with #117 merged) | current | 9,611 | 7.12 | 95.2 | 24.54 | 362,911 | 11,341.0 |
 | c72 | current | 8,080 | 2.87 | 34.9 | 52.13 | 266,793 | 8,337.3 |
 | c100 | current | 10,233 | 8.10 | 28.3 | 63.30 | 321,801 | 10,056.3 |
 | c150 | current | 10,877 | 29.90 | 24.3 | 95.66 | 329,142 | 10,285.7 |
@@ -115,6 +119,8 @@ The c32 run served 3211e18a2 (#127) with this change. It had no failed requests.
 The c48 run served 8c2115fb1 (#98), before this change, which speeds up the B16x4 and B24x4 verifies its decode runs most of the time. It had no failed requests. Its P50 TTFT was 1.24 s and its P50 and P90 TPOT were 9.36 and 12.01 ms. The prefill served 96.7% of the queried prompt tokens from its HBM prefix cache and 0.4% from the host store.
 
 The c64 run served 7d8d8a5ec (#115). It had no failed requests. Its P50 TTFT was 2.20 s and its P50 and P90 TPOT were 10.44 and 10.93 ms. The prefill served 95.5% of the queried prompt tokens from its HBM prefix cache and 0.9% from the host store, and computed 3.6%.
+
+The c64, v2 prefill MoE run served 100d73395 (#135) with #117 merged. It had no failed requests. Its P50 TTFT was 1.74 s and its P50 and P90 TPOT were 10.01 and 10.50 ms. The prefill served 93.4% of the queried prompt tokens from its HBM prefix cache and 3.1% from the host store, and computed 3.6%.
 
 The c100 run served 32242943 (#113) with #108, #115 and #116. It had no failed requests. Its P50 TTFT was 2.12 s and its P50 TPOT 28.26 ms. Above c100 the prefill limits the server: on the same code, c128 served 10,130.3 and c150 10,186.5 tok/s per chip at P90 TTFT 23.7 and 44.6 s.
 
