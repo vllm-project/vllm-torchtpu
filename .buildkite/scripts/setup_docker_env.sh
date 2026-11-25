@@ -24,11 +24,11 @@ case "${TARGET}" in
   dev)
     IMAGE_SUFFIX=""
     ;;
-  omni | prod)
+  prod)
     IMAGE_SUFFIX="-${TARGET}"
     ;;
   *)
-    echo "[FATAL] Unsupported target '${TARGET}'; expected dev, omni, or prod." >&2
+    echo "[FATAL] Unsupported target '${TARGET}'; expected dev or prod." >&2
     exit 1
     ;;
 esac
