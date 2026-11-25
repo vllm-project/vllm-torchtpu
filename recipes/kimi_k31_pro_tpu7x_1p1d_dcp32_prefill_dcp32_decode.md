@@ -104,8 +104,8 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
 | c1 | to refresh | 290 | 1.34 | 412.0 | 13.95 | 23,496 | 734.2 |
-| c8 | current | 1,385 | 0.90 | 253.1 | 9.21 | 60,336 | 1,885.5 |
-| c16 | current | 2,572 | 1.47 | 178.7 | 10.09 | 110,346 | 3,448.3 |
+| c8 | to refresh | 1,385 | 0.90 | 253.1 | 9.21 | 60,336 | 1,885.5 |
+| c16 | to refresh | 2,572 | 1.47 | 178.7 | 10.09 | 110,346 | 3,448.3 |
 | c32 | to refresh | 4,011 | 4.95 | 90.6 | 25.68 | 181,062 | 5,658.2 |
 
 The c8 and c16 runs served main at 327204a3 with this change. Neither had failed requests, failed host-store loads or degenerate completions. P50 TTFT was 0.45 s (c8) and 0.46 s (c16), and P50 and P90 TPOT were 2.89 and 3.95 ms (c8) and 3.89 and 5.60 ms (c16). Of all prompt tokens the prefill queried during the benchmark, 96.0% (c8) and 94.7% (c16) were served from the HBM prefix cache, 0.3% and 0.9% were loaded from the host KV store, and 3.7% and 4.4% were computed again.

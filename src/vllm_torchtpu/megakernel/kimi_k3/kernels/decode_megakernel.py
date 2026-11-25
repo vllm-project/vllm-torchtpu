@@ -5460,6 +5460,7 @@ def kda(
     weights_are_prefetched: bool = False,
     token_scatter_output: bool = False,
     host_scatter: bool = False,
+    bf16_host: bool = False,
     sequence_rows: int = 1,
     recurrence_by_head: bool = False,
     wait_for_state=None,
@@ -6076,6 +6077,7 @@ def kda(
             staging=communication_workspace.projection_staging_vmem,
             gather_wire=communication_workspace.attention_gather_vmem,
             host_scatter=host_scatter,
+            bf16_host=bf16_host,
             after_weights=after_output_weights,
         )
 
@@ -6282,6 +6284,7 @@ def mla(
     weights_are_prefetched: bool = False,
     token_scatter_output: bool = False,
     host_scatter: bool = False,
+    bf16_host: bool = False,
     sequence_rows: int = 1,
     output_projection_after_query_down: bool = False,
     streams: dict | None = None,
@@ -6677,6 +6680,7 @@ def mla(
             staging=communication_workspace.projection_staging_vmem,
             gather_wire=communication_workspace.attention_gather_vmem,
             host_scatter=host_scatter,
+            bf16_host=bf16_host,
         )
 
     pl.run_scoped(
@@ -6984,12 +6988,14 @@ def _project_attention_2d(
     attended, weight, out, comm, local, host_reduction, feature_backing,
     output_backing,
     sends, recvs, phase, dot, *, token_scatter_output=False, weight_stream=None,
-    staging=None, gather_wire=None, host_scatter=False, after_weights=None,
+    staging=None, gather_wire=None, host_scatter=False, after_weights=None, bf16_host=False,
 ):
     """``weight_stream`` (optional) is a row ChunkedWeightStream of ``weight``
     whose positions 0 and 1 are this rank's and its pair peer's feature rows.
     ``host_scatter``: the cross-host stage reduce-scatters the pair's rows in
-    FP32 and all-gathers the BF16 sums, the same sums as the all-reduce."""
+    FP32 and all-gathers the BF16 sums, the same sums as the all-reduce.
+    ``bf16_host``: the cross-host all-reduce sends each host's FP32 sum in BF16
+    and adds the four rounded sums in FP32."""
     rank=jax.lax.axis_index('tp');slot=phase[0]%2
     batch_size=attended.shape[0]
     ordered_full_output = (
@@ -7094,8 +7100,10 @@ def _project_attention_2d(
                 )
                 # The caller supplies the four-lane FP32 host workspace
                 # used by MoE after attention.
-                host_receive = host_reduction.at[:, pl.ds(0, payload_rows), :]
-                host_receive[host] = local_sum
+                host_receive = (host_reduction.bitcast(jnp.bfloat16) if bf16_host else host_reduction).at[
+                    :, pl.ds(0, payload_rows), :
+                ]
+                host_receive[host] = local_sum.astype(host_receive.dtype)
             quarter = payload_rows // 4
             host_copies = []
             for offset in range(3, 0, -1):
@@ -7122,7 +7130,7 @@ def _project_attention_2d(
                 ).astype(jnp.float32)
                 reduced_half = jnp.sum(rank_partials, axis=0).astype(jnp.bfloat16)
             elif not host_scatter:
-                reduced_half = jnp.sum(host_receive[...], axis=0).astype(
+                reduced_half = jnp.sum(host_receive[...].astype(jnp.float32), axis=0).astype(
                     jnp.bfloat16
                 )
             pair_send = local.at[2].bitcast(jnp.bfloat16).at[
@@ -11836,6 +11844,7 @@ def stack(
                             weights_are_prefetched=True,
                             token_scatter_output=attention_token_scatter,
                             host_scatter=attention_token_scatter and (verify_shape in ((16, 4), (8, 4)) or plain32),
+                            bf16_host=attention_token_scatter and verify_shape in ((4, 4), (2, 8)),
                             sequence_rows=sequence_rows,
                             recurrence_by_head=one_sequence,
                             after_output_weights=output_weights_hook,
@@ -12115,6 +12124,7 @@ def stack(
                             weights_are_prefetched=True,
                             token_scatter_output=attention_token_scatter,
                             host_scatter=attention_token_scatter and (verify_shape in ((16, 4), (8, 4)) or plain32),
+                            bf16_host=attention_token_scatter and verify_shape in ((4, 4), (2, 8)),
                             sequence_rows=sequence_rows,
                             recurrence_by_head=one_sequence,
                             after_output_weights=output_weights_hook,
@@ -12274,6 +12284,7 @@ def stack(
                         weights_are_prefetched=True,
                         token_scatter_output=attention_token_scatter,
                         host_scatter=attention_token_scatter and (verify_shape in ((16, 4), (8, 4)) or plain32),
+                        bf16_host=attention_token_scatter and verify_shape in ((4, 4), (2, 8)),
                         sequence_rows=sequence_rows,
                     )
                     def hand_out_copies(semaphores):
