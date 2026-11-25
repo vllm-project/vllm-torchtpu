@@ -134,7 +134,8 @@ def _stage(monkeypatch, dsa):
     stage = object.__new__(stage_module.KimiPrefillStage)
     stage.config = SimpleNamespace(kv_cache_dtype="auto", dsa=dsa)
     stage.program = SimpleNamespace(plan=stage_plan(3))
-    stage.stage, stage.mesh, stage.draft, stage._loaded = 3, None, None, True
+    stage.stage, stage.mesh, stage.draft, stage.ring = 3, None, None, None
+    stage._loaded = True
     stage.decode_page = 256
     stage._raw, stage._index, stage._ops = [], None, {}
     return stage
@@ -216,7 +217,7 @@ def test_stage_writes_window_keys_into_the_index_pages_beside_the_latents(
     stage = _stage(monkeypatch, dsa=object())
     monkeypatch.setattr(stage_module, "register_op", register_op)
     stage.bind_kv_caches(caches, _groups(caches))
-    stage._kda_raw = ()  # latents and keys only
+    stage._kda_raw = stage._kda_segments = ()  # latents and keys only
     index = caches[names(STAGE3)[0]]
     window, layers = 512, len(STAGE3)
     generator = torch.Generator().manual_seed(0)

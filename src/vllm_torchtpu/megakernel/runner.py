@@ -373,12 +373,20 @@ class MegakernelModelRunner(TPUModelRunner):
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """The layers' spec without the state blocks ``MambaSpec`` reserves
         per draft token: the program verifies drafts in its own ops, so no
-        request's recurrent state is ever held in them."""
+        request's recurrent state is ever held in them. With packed KDA states
+        (Kimi-K3.1) each pool's third KDA layer has no spec: its state lives in
+        its partners' blocks (pools.kda_state_segments)."""
+        packed = backend.packed_kda_states(self.vllm_config)
         specs = {
             name: dataclasses.replace(spec, num_speculative_blocks=0)
             if isinstance(spec, MambaSpec)
             else spec
             for name, spec in super().get_kv_cache_spec().items()
+            if not (
+                packed
+                and isinstance(spec, MambaSpec)
+                and pools.is_packed_kda_layer(pools.layer_index(name))
+            )
         }
         self._reserve_index_cache(specs)
         return specs

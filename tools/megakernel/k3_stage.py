@@ -561,6 +561,10 @@ def _ring_check_stage(stage_module, mesh, core, stages, dtype, seed):
     )
     ring.pack = lambda caches, metas: StageRing.pack(ring, caches, metas)
     st.ring = ring
+    st._kda_segments = st._kda_raw  # unpacked: one state block per KDA layer
+    st._kda_groups = [(k % 3, None) for k in range(kda)]
+    st._index_slot = {}
+    st._ring_sites = st._place_ring()
     return st, host
 
 
@@ -770,6 +774,16 @@ def run_ring_pool_check(args, records: harness.Records) -> None:
             importer.kda_raw = [k // 3 for k in range(pools.KDA_LAYERS)]
             importer.mla_raw = list(range(24))
             importer.ring_pool_slots = slots
+            importer.segments = tuple((None,) for _ in range(pools.KDA_LAYERS))
+            importer.ring_sites = pools.pool_ring_sites(
+                importer.kda_raw,
+                importer.segments,
+                [k % 3 for k in range(pools.KDA_LAYERS)],
+                importer.mla_raw,
+                None,
+                c,
+                slots,
+            )
             cache, positions = importer.import_ring(
                 c, torch.from_numpy(kda_blocks).to("tpu"), int(metas[0, 0])
             )

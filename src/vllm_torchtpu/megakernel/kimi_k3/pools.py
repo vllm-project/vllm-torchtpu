@@ -17,7 +17,10 @@ connector).
 Each ``KVCacheTensor`` is one raw pool of ``layout.cache_layout()`` blocks,
 shared by one MLA layer and three KDA layers: MLA latent pages and, in a KDA
 group's state block, the layer's state (rows 0-76 recurrent, 77-80 conv taps)
-and the draft-ring rows (81-95), heads in vLLM TP-rank order. The prefill
+and the draft-ring rows (81-115), heads in vLLM TP-rank order. Kimi-K3.1 packs
+each pool's third KDA state into its partners' blocks (:func:`kda_state_segments`)
+and keeps the draft ring in memory of their block ids that no layer uses
+(:func:`ring_sites`). The prefill
 program writes them; the decoder reads the latent pages in place and imports a
 request's KDA state (into its private slot) and draft ring (:class:`KdaImporter`),
 writing the state back at the block boundaries of a recompute.
@@ -27,7 +30,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import jax
@@ -274,13 +277,23 @@ def stage_index_cache(
 def bind_raw_pools(
     caches: Mapping[str, Any],
     kv_cache_dtype: str | None = None,
-) -> tuple[list[torch.Tensor], list[int], list[int], list[str], list[str]]:
+) -> tuple[
+    list[torch.Tensor],
+    list[int],
+    list[int],
+    list[str],
+    list[str],
+    tuple[tuple[StateSegment, ...], ...],
+]:
     """vLLM's unified-pool tensors (``caches``: layer name -> KV cache
     tensor) and which one each layer lives in.
 
     Returns ``(raw_pools, mla_raw, kda_raw, mla_layer_names,
-    kda_layer_names)``: the distinct pools, the pool index of kernel MLA layer
-    ``m`` and KDA layer ``k``, and the layers' names in kernel order.
+    kda_layer_names, kda_segments)``: the distinct pools, the pool index of
+    kernel MLA layer ``m`` and of each KDA layer with a KV cache group (all 69,
+    or with packed KDA states the layers that hold blocks), the layers' names
+    in kernel order, and where each of the 69 KDA states is
+    (:func:`kda_state_segments`).
     """
     raw_pools: list[torch.Tensor] = []
     index_of_ptr: dict[int, int] = {}
@@ -302,25 +315,24 @@ def bind_raw_pools(
     kda = [
         (layer, name, cache) for layer, name, cache in layers if not is_mla_layer(layer)
     ]
-    if len(mla) != MLA_LAYERS or len(kda) != KDA_LAYERS:
-        raise RuntimeError(
-            f"expected {MLA_LAYERS} MLA and {KDA_LAYERS} KDA layers, "
-            f"found {len(mla)} and {len(kda)}"
-        )
+    if len(mla) != MLA_LAYERS:
+        raise RuntimeError(f"expected {MLA_LAYERS} MLA layers, found {len(mla)}")
     mla_raw, mla_names = [0] * MLA_LAYERS, [""] * MLA_LAYERS
     for layer, name, cache in mla:
         mla_raw[mla_state_index(layer)] = index_of(_raw_tensor(cache))
         mla_names[mla_state_index(layer)] = name
-    kda_raw, kda_names = [0] * KDA_LAYERS, [""] * KDA_LAYERS
-    for layer, name, cache in kda:
-        kda_raw[kda_state_index(layer)] = index_of(_raw_tensor(cache))
-        kda_names[kda_state_index(layer)] = name
+    kda_raw = [index_of(_raw_tensor(cache)) for _, _, cache in kda]
+    kda_names = [name for _, name, _ in kda]
+    kda_segments = kda_state_segments(
+        LAYOUT.state_layers,
+        [(layer, raw) for (layer, _, _), raw in zip(kda, kda_raw, strict=True)],
+    )
     if len({tuple(t.shape) for t in raw_pools}) != 1:
         raise NotImplementedError(
             f"the unified pools differ in shape: {[tuple(t.shape) for t in raw_pools]}"
         )
     cache_layout(kv_cache_dtype or str(raw_pools[0].dtype)).check(raw_pools)
-    return raw_pools, mla_raw, kda_raw, mla_names, kda_names
+    return raw_pools, mla_raw, kda_raw, mla_names, kda_names, kda_segments
 
 
 def tp_rank_permutation(tp_rank: int, position: int) -> list[tuple[int, int]] | None:
@@ -354,7 +366,8 @@ def kda_blocks_at_length(
     """Per KDA layer (``kda_groups``: its KV cache group and block size), the
     state block of a request ``seq_len`` tokens long: the block holding
     position ``seq_len - 1``, as vLLM's metadata builders pick the block a
-    step writes; the null block for an empty request. int32 ``[69]``."""
+    step writes; the null block for an empty request. int32, one per KDA layer
+    with a KV cache group."""
     if seq_len <= 0:
         return np.zeros(len(kda_groups), np.int32)
     return np.array(
@@ -368,6 +381,193 @@ def kda_blocks_at_length(
     )
 
 
+# The packed rows start at a multiple of 4 past a state's rows: the region
+# kernels move an unaligned row range in chunks of gcd(first row, rows) rows.
+PACKED_ROW0 = 84
+PACKED_FIRST_ROWS = LAYOUT.block_shape[0] - PACKED_ROW0
+
+
+def is_packed_kda_layer(layer: int) -> bool:
+    """Whether KDA layer ``layer`` is its pool's third. Kimi-K3.1 gives it no
+    KV cache group: its state lives in rows ``PACKED_ROW0`` on of the blocks of
+    its two pool partners (KDA layers ``3p`` and ``3p + 1``)."""
+    return kda_state_index(layer) % 3 == 2
+
+
+@dataclasses.dataclass(frozen=True)
+class StateSegment:
+    """Rows ``state_row .. state_row + rows - 1`` of a KDA layer's state
+    (recurrent then conv rows) at rows ``pool_row`` on of the state block of
+    held layer ``column`` in pool ``raw``."""
+
+    column: int
+    raw: int
+    pool_row: int
+    state_row: int
+    rows: int
+
+
+def kda_state_segments(
+    kda_layers: Sequence[int], held: Sequence[tuple[int, int]]
+) -> tuple[tuple[StateSegment, ...], ...]:
+    """Per KDA layer of ``kda_layers``, where its state is. ``held`` lists the
+    layers with a KV cache group, ``(layer, pool)``, in block-column order:
+    all of ``kda_layers``, or with packed states all but each pool's third. A
+    packed layer splits across its partners' free rows: recurrent rows
+    ``0 .. PACKED_FIRST_ROWS - 1`` in the first's, the conv taps then the rest
+    of the recurrent rows in the second's."""
+    held_layers = [layer for layer, _ in held]
+    packed = [layer for layer in kda_layers if not is_packed_kda_layer(layer)]
+    if held_layers not in (list(kda_layers), packed):
+        raise RuntimeError(
+            f"KDA layers with a KV cache: {held_layers}; expected all of "
+            f"{list(kda_layers)} or, with packed states, {packed}"
+        )
+    column = {layer: (c, raw) for c, (layer, raw) in enumerate(held)}
+    state_rows = SSM_ROWS + CONV_ROWS
+    second = SSM_ROWS - PACKED_FIRST_ROWS
+    segments: list[tuple[StateSegment, ...]] = []
+    for layer in kda_layers:
+        if layer in column:
+            c, raw = column[layer]
+            segments.append((StateSegment(c, raw, 0, 0, state_rows),))
+            continue
+        base = kda_state_index(layer) - 2
+        (ca, raw_a), (cb, raw_b) = (
+            column[LAYOUT.state_layers[base]],
+            column[LAYOUT.state_layers[base + 1]],
+        )
+        segments.append(
+            (
+                StateSegment(ca, raw_a, PACKED_ROW0, 0, PACKED_FIRST_ROWS),
+                StateSegment(
+                    cb, raw_b, PACKED_ROW0 + CONV_ROWS, PACKED_FIRST_ROWS, second
+                ),
+                StateSegment(cb, raw_b, PACKED_ROW0, SSM_ROWS, CONV_ROWS),
+            )
+        )
+    return tuple(segments)
+
+
+def state_pieces(
+    segments: Sequence[StateSegment], first: int, rows: int
+) -> list[tuple[StateSegment, int, int]]:
+    """``(segment, pool row, rows)`` covering state rows ``first .. first +
+    rows - 1`` in order."""
+    pieces = []
+    for segment in segments:
+        lo = max(first, segment.state_row)
+        hi = min(first + rows, segment.state_row + segment.rows)
+        if lo < hi:
+            pieces.append((segment, segment.pool_row + lo - segment.state_row, hi - lo))
+    return pieces
+
+
+def gather_state(
+    raws: Sequence[Any],
+    segments: Sequence[StateSegment],
+    ids_of: Callable[[int], Any],
+    first: int,
+    rows: int,
+    **kwargs: Any,
+) -> Any:
+    """State rows ``first .. first + rows - 1`` of a KDA layer (``segments``)
+    through ``pool_adapters.gather_region``; ``ids_of(column)``: the decode
+    block ids of that held layer's blocks."""
+    from vllm_torchtpu.kernels import pool_adapters
+
+    parts = [
+        pool_adapters.gather_region(
+            raws[segment.raw], ids_of(segment.column), tok0=row, ntok=n, **kwargs
+        )
+        for segment, row, n in state_pieces(segments, first, rows)
+    ]
+    return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
+
+
+def scatter_state(
+    raws: list,
+    segments: Sequence[StateSegment],
+    ids_of: Callable[[int], Any],
+    values: Any,
+    first: int,
+    rows: int,
+    **kwargs: Any,
+) -> None:
+    """Writes ``values`` (``[n, k]``: ``gather_state`` 's values for the same
+    rows flattened per block, the end padding optional) into ``raws`` in place
+    of state rows ``first .. first + rows - 1``."""
+    from vllm_torchtpu.kernels import pool_adapters
+
+    pieces = []
+    for segment, row, n in state_pieces(segments, first, rows):
+        ids = ids_of(segment.column)
+        shape = jax.eval_shape(
+            lambda raw=raws[segment.raw], ids=ids, row=row, n=n: (
+                pool_adapters.gather_region(raw, ids, tok0=row, ntok=n, **kwargs)
+            )
+        ).shape
+        pieces.append((segment, ids, row, n, shape, int(np.prod(shape[1:]))))
+    values = jnp.pad(
+        values, ((0, 0), (0, sum(piece[-1] for piece in pieces) - values.shape[1]))
+    )
+    at = 0
+    for segment, ids, row, n, shape, size in pieces:
+        raws[segment.raw] = pool_adapters.scatter_region(
+            raws[segment.raw],
+            values[:, at : at + size].reshape(shape),
+            ids,
+            tok0=row,
+            ntok=n,
+        )
+        at += size
+
+
+def read_kda_state(
+    raws: Sequence[Any], segments: Sequence[StateSegment], ids_of: Callable[[int], Any]
+) -> tuple[Any, Any]:
+    """(inside an op) A KDA layer's state (``segments``) per block:
+    ``(recurrent, taps)``, ``[n, k]`` float32 recurrent rows ``HEAD_DIM`` lanes
+    wide and ``[n, k]`` bfloat16 conv taps, each followed by padding."""
+    recurrent = gather_state(
+        raws,
+        segments,
+        ids_of,
+        0,
+        SSM_ROWS,
+        out_dtype=jnp.float32,
+        out_lanes=HEAD_DIM,
+    )
+    taps = gather_state(
+        raws, segments, ids_of, SSM_ROWS, CONV_ROWS, out_dtype=jnp.bfloat16
+    )
+    return recurrent.reshape(recurrent.shape[0], -1), taps.reshape(taps.shape[0], -1)
+
+
+def write_kda_state(
+    raws: list,
+    segments: Sequence[StateSegment],
+    ids_of: Callable[[int], Any],
+    recurrent: Any,
+    taps: Any,
+) -> None:
+    """(inside an op) Writes a KDA layer's state (``read_kda_state`` 's
+    ``recurrent`` and ``taps``, the padding optional) into ``raws``."""
+    scatter_state(
+        raws,
+        segments,
+        ids_of,
+        recurrent,
+        0,
+        SSM_ROWS,
+        out_dtype=jnp.float32,
+        out_lanes=HEAD_DIM,
+    )
+    scatter_state(
+        raws, segments, ids_of, taps, SSM_ROWS, CONV_ROWS, out_dtype=jnp.bfloat16
+    )
+
+
 def kda_blocks_at_column(
     block_tables: Sequence[np.ndarray],
     kda_groups: Sequence[tuple[int, int]],
@@ -376,13 +576,26 @@ def kda_blocks_at_column(
     """Per KDA layer, the block in column ``column`` of its group's table. In
     vLLM's hybrid ``align`` mode column ``p`` holds the state after ``(p + 1)
     * block_size`` tokens -- where a prefix-cache hit of ``C`` tokens left it
-    (column ``C // block_size - 1``). int32 ``[69]``."""
+    (column ``C // block_size - 1``). int32, one per KDA layer with a KV cache
+    group."""
     return np.array([block_tables[g][column] for g, _ in kda_groups], np.int32)
 
 
-def ring_layers(count: int) -> range:
-    """The KDA layers whose state blocks carry a draft ring: the last ``count``."""
-    return range(KDA_LAYERS - count, KDA_LAYERS)
+INDEX_ROW_BYTES = 128
+RING_ROW_INDEX_ROWS = 4 * LAYOUT.block_shape[-1] // INDEX_ROW_BYTES  # per pool row
+# With packed KDA states the ring leaves the draft rows for memory of the two
+# KDA block ids of a checkpoint that no layer uses (the last pipeline stage's):
+# the block of the last pool, whose only layer (MLA layer 92) takes MLA block
+# ids, and the index-key pages of MLA layers 75-91. A pool block keeps its
+# last row out: the KV transfer moves a strict part of a stacked state block.
+RING_POOL_ROWS = LAYOUT.block_shape[0] - 1
+RING_INDEX_SLOTS = tuple(range(MLA_LAYERS - 6, MLA_LAYERS - 1))
+
+
+def ring_index_rows(index_page_rows: int) -> int:
+    """Rows of an ``index_page_rows``-row index-key page that hold the ring:
+    whole ring rows (pool rows) from the page's start."""
+    return index_page_rows // RING_ROW_INDEX_ROWS * RING_ROW_INDEX_ROWS
 
 
 def ring_pool_raw(mla_raw: Sequence[int], kda_raw: Sequence[int]) -> int:
@@ -396,78 +609,214 @@ def ring_pool_raw(mla_raw: Sequence[int], kda_raw: Sequence[int]) -> int:
     return raw
 
 
-def write_draft_rings(raws: list, kda_raw: Sequence[int], packed, blocks) -> list:
-    """(inside an op) packed draft rings ``[n, k, DRAFT_ROWS, lanes]``
-    (``kernels.dspark.pack_ring``) into the draft rows of each sequence's
-    last ``k`` KDA state blocks (``blocks`` ``[n, 69]``)."""
+@dataclasses.dataclass(frozen=True)
+class RingSite:
+    """Packed ring rows ``ring_row .. ring_row + rows - 1`` (a rank's half,
+    ``kernels.dspark.pack_ring`` as pool rows) in the block of block column
+    ``column``: rows ``first`` on of raw pool ``raw``, or with ``raw`` None the
+    index-key page of MLA slot ``first``."""
+
+    column: int
+    raw: int | None
+    first: int
+    ring_row: int
+    rows: int
+
+
+def ring_sites(
+    kda_raw: Sequence[int],
+    column_groups: Sequence[int],
+    packed: bool,
+    last_raw: int,
+    slots: Sequence[int],
+    index_page_rows: int,
+    dspark: Any,
+    c: Any,
+    pool_slots: int = 0,
+) -> tuple[RingSite, ...]:
+    """Where a request's DSpark ring (draft config ``c``) is. Unpacked KDA
+    states: the draft rows of the blocks of the last ``RING_STATE_LAYERS``
+    block columns (``kda_raw``: their pools); with ``pool_slots`` (a PP8
+    prefill's last stage and the decodes it feeds, :func:`ring_pool_slots`)
+    the first that many slots are in pool ``last_raw`` instead, rows
+    ``DRAFT_ROWS * i`` on of the block of the first held ring column ``g``
+    (:func:`ring_pool_pages`). Packed: block columns 0 and 1
+    (``column_groups``: each column's KV cache group) give rows 0 ..
+    ``RING_POOL_ROWS - 1`` of pool ``last_raw``'s block, then the ring rows of
+    the index-key pages (``index_page_rows`` rows) of MLA slots ``slots``.
+    Raises unless the sites hold the rows a reader uses."""
+    if not packed:
+        held = dspark.RING_STATE_LAYERS - pool_slots
+        first = len(kda_raw) - held
+        sites = []
+        if pool_slots:
+            ring_pool_raw([last_raw], kda_raw)
+            for g, page_slots in enumerate(ring_pool_pages(pool_slots)):
+                sites += [
+                    RingSite(
+                        first + g, last_raw, i * DRAFT_ROWS, j * DRAFT_ROWS, DRAFT_ROWS
+                    )
+                    for i, j in enumerate(page_slots)
+                ]
+        sites += [
+            RingSite(
+                first + j,
+                kda_raw[first + j],
+                DRAFT_ROW0,
+                (pool_slots + j) * DRAFT_ROWS,
+                DRAFT_ROWS,
+            )
+            for j in range(held)
+        ]
+        sites.sort(key=lambda site: site.ring_row)
+    else:
+        if pool_slots:
+            raise NotImplementedError("packed KDA states keep no ring pool slots")
+        if column_groups[0] == column_groups[1] or last_raw in kda_raw:
+            raise NotImplementedError(
+                "packed KDA states keep the DSpark ring at the block ids of two KV "
+                f"cache groups in a pool without KDA layers, not groups "
+                f"{list(column_groups[:2])} in pool {last_raw}"
+            )
+        per_page = index_page_rows // RING_ROW_INDEX_ROWS
+        sites = [
+            RingSite(column, last_raw, 0, column * RING_POOL_ROWS, RING_POOL_ROWS)
+            for column in (0, 1)
+        ]
+        for column in (0, 1):
+            for slot in slots:
+                row = sites[-1].ring_row + sites[-1].rows
+                sites.append(RingSite(column, None, slot, row, per_page))
+    used, held = dspark.ring_rows(c) // 2 + 1, sites[-1].ring_row + sites[-1].rows
+    if used > held:
+        raise NotImplementedError(
+            f"the DSpark ring uses {used} rows; its sites hold {held}"
+        )
+    return tuple(sites)
+
+
+def pool_ring_sites(
+    kda_raw: Sequence[int],
+    kda_segments: Sequence[Any],
+    column_groups: Sequence[int],
+    mla_raw: Sequence[int],
+    index: Any,
+    c: Any,
+    pool_slots: int = 0,
+) -> tuple[RingSite, ...]:
+    """:func:`ring_sites` of the decoder's layout (the decoder's and the TP32
+    prefill's pools: ``bind_raw_pools`` 's ``kda_raw`` and ``kda_segments``,
+    the index-key cache ``index``)."""
+    from vllm_torchtpu.megakernel.kimi_k3.program import kernel_modules
+
+    (dspark,) = kernel_modules("dspark")
+    packed = len(kda_raw) != len(kda_segments)
+    return ring_sites(
+        kda_raw,
+        column_groups,
+        packed,
+        mla_raw[MLA_LAYERS - 1],
+        RING_INDEX_SLOTS,
+        int(index.shape[2]) if packed else 0,
+        dspark,
+        c,
+        pool_slots,
+    )
+
+
+def _index_rows(index, ids, split: int):
+    """Index-key cache ``[blocks, slots, split * P, 128]`` addresses of decode
+    blocks ``ids`` (``split`` per block): ``(block, first row)``."""
+    page_rows = index.shape[2] // split
+    return ids // split, ids % split * page_rows
+
+
+def write_ring(raws: list, index, sites, packed, ids_of, split: int = 1):
+    """(inside an op) packed rings ``[n, rows, lanes]`` bf16 into ``sites``
+    (``ids_of(column)``: the ``n`` decode block ids, ``split`` per KV cache
+    block); rows past the sites' capacity are padding and stay out. Index-key
+    sites leave the null page as it is. Returns ``(raws, index)``."""
     from vllm_torchtpu.kernels import pool_adapters
 
     n = packed.shape[0]
-    for j, k in enumerate(ring_layers(packed.shape[1])):
-        index = kda_raw[k]
-        shape = jax.eval_shape(
-            lambda raw=raws[index], ids=blocks[:, k]: pool_adapters.gather_region(
-                raw,
-                ids,
-                tok0=DRAFT_ROW0,
-                ntok=DRAFT_ROWS,
-                out_dtype=jnp.bfloat16,
-            )
-        ).shape
-        raws[index] = pool_adapters.scatter_region(
-            raws[index],
-            packed[:, j].reshape(n, *shape[1:]),
-            blocks[:, k],
-            tok0=DRAFT_ROW0,
-            ntok=DRAFT_ROWS,
+    for site in sites:
+        rows = site.rows
+        values, ids = (
+            packed[:, site.ring_row : site.ring_row + rows],
+            ids_of(site.column),
         )
-    return raws
+        if site.raw is not None:
+            shape = jax.eval_shape(
+                lambda raw=raws[site.raw], ids=ids, rows=rows, first=site.first: (
+                    pool_adapters.gather_region(
+                        raw, ids, tok0=first, ntok=rows, out_dtype=jnp.bfloat16
+                    )
+                )
+            ).shape
+            raws[site.raw] = pool_adapters.scatter_region(
+                raws[site.raw],
+                values.reshape(n, *shape[1:]),
+                ids,
+                tok0=site.first,
+                ntok=rows,
+            )
+            continue
+        null = ids // split == 0
+        data = jax.lax.bitcast_convert_type(values, jnp.uint8).reshape(
+            n, 1, 1, -1, INDEX_ROW_BYTES
+        )
+        blocks, firsts = _index_rows(index, ids, split)
+
+        def write(
+            i,
+            index,
+            data=data,
+            slot=site.first,
+            blocks=blocks,
+            firsts=firsts,
+            null=null,
+        ):
+            start = (blocks[i], slot, firsts[i], 0)
+            kept = jax.lax.dynamic_slice(index, start, data.shape[1:])
+            return jax.lax.dynamic_update_slice(
+                index, jnp.where(null[i], kept, data[i]), start
+            )
+
+        # In turn: a scatter over the index-key cache holds a temp its size.
+        index = jax.lax.fori_loop(0, n, write, index)
+    return raws, index
 
 
-def read_draft_rings(
-    raws,
-    kda_raw: Sequence[int],
-    blocks,
-    lanes: int,
-    count: int,
-    pool_raw: int | None = None,
-    pool_slots: int = 0,
-):
-    """(inside an op) the draft rows of each sequence's last ``count`` KDA
-    state blocks (``blocks`` ``[n, 69]``) -> ``[n, count, DRAFT_ROWS, lanes]``
-    bf16. With ``pool_slots``, the first that many slots come from raw pool
-    ``pool_raw`` (:func:`ring_pool_slots`), the rest from the draft rows of
-    the last ``count - pool_slots`` KDA layers."""
+def read_ring(raws, index, sites, ids_of, rows: int, split: int = 1):
+    """(inside an op) ``write_ring`` 's rings back: ``[n, rows, lanes]`` bf16,
+    zero past the sites' capacity."""
     from vllm_torchtpu.kernels import pool_adapters
 
-    n = blocks.shape[0]
-    held = count - pool_slots
-    rows = [
-        pool_adapters.gather_region(
-            raws[kda_raw[k]],
-            blocks[:, k],
-            tok0=DRAFT_ROW0,
-            ntok=DRAFT_ROWS,
-            out_dtype=jnp.bfloat16,
-        ).reshape(n, DRAFT_ROWS, lanes)
-        for k in ring_layers(held)
-    ]
-    if pool_slots:
-        assert pool_raw is not None
-        first = KDA_LAYERS - held
-        pool: list[Any] = [None] * pool_slots
-        for g, slots in enumerate(ring_pool_pages(pool_slots)):
-            page = pool_adapters.gather_region(
-                raws[pool_raw],
-                blocks[:, first + g],
-                tok0=0,
-                ntok=len(slots) * DRAFT_ROWS,
+    parts = []
+    for site in sites:
+        ids = ids_of(site.column)
+        if site.raw is not None:
+            part = pool_adapters.gather_region(
+                raws[site.raw],
+                ids,
+                tok0=site.first,
+                ntok=site.rows,
                 out_dtype=jnp.bfloat16,
-            ).reshape(n, len(slots), DRAFT_ROWS, lanes)
-            for i, j in enumerate(slots):
-                pool[j] = page[:, i]
-        rows = pool + rows
-    return jnp.stack(rows, axis=1)
+            )
+        else:
+            blocks, firsts = _index_rows(index, ids, split)
+            size = site.rows * RING_ROW_INDEX_ROWS
+            part = jax.vmap(
+                lambda block, first, slot=site.first, size=size: jax.lax.dynamic_slice(
+                    index, (block, slot, first, 0), (1, 1, size, INDEX_ROW_BYTES)
+                )
+            )(blocks, firsts)
+            part = jax.lax.bitcast_convert_type(
+                part.reshape(ids.shape[0], site.rows, -1, 2), jnp.bfloat16
+            )
+        parts.append(part.reshape(ids.shape[0], site.rows, -1))
+    out = jnp.concatenate(parts, axis=1)[:, :rows]
+    return jnp.pad(out, ((0, 0), (0, rows - out.shape[1]), (0, 0)))
 
 
 class KdaImporter:
@@ -501,13 +850,16 @@ class KdaImporter:
         self.mla_raw: list[int] = []  # kernel MLA axis -> raw pool index
         self.kda_raw: list[int] = []  # kernel KDA axis -> raw pool index
         self.mla_layer_names: list[str] = []  # kernel MLA axis -> layer name
-        self.kda_layer_names: list[str] = []  # kernel KDA axis -> layer name
-        self._op: Any = None
-        self._export_op: Any = None
-        self._ring_op: Any = None
+        self.kda_layer_names: list[str] = []  # held KDA layers -> layer name
+        self.segments: tuple[tuple[StateSegment, ...], ...] = ()  # KDA axis
+        self.index: torch.Tensor | None = None  # the index-key cache
         # Ring slots the producer keeps in the last MLA layer's pool
         # (ring_pool_slots; 0: all in the KDA blocks' draft rows).
         self.ring_pool_slots = 0
+        self.ring_sites: tuple[RingSite, ...] = ()  # the DSpark ring's
+        self._op: Any = None
+        self._export_op: Any = None
+        self._ring_op: Any = None
 
     def bind(self, caches: Mapping[str, Any], kv_cache_dtype: str = "auto") -> int:
         """Collect the distinct raw pools and each layer's pool; returns num_blocks."""
@@ -517,13 +869,14 @@ class KdaImporter:
             self.kda_raw,
             self.mla_layer_names,
             self.kda_layer_names,
+            self.segments,
         ) = bind_raw_pools(caches, kv_cache_dtype)
+        self.index = index_raw_cache(caches)
         return int(self.raw_pools[0].shape[0])
 
     def _build(self) -> Any:
         if self._op is not None:
             return self._op
-        from vllm_torchtpu.kernels import pool_adapters
         from vllm_torchtpu.megakernel.bridge import register_op
 
         num_raw, kda_raw, perm = (
@@ -531,6 +884,7 @@ class KdaImporter:
             tuple(self.kda_raw),
             self._state_perm,
         )
+        kda_segments = self.segments
         dp, num_slots = self._attention_dp, self._num_slots
         share = group_slots(num_slots, dp) - 1
         world = self._mesh.size
@@ -540,30 +894,24 @@ class KdaImporter:
             conv, recurrent = conv[0], recurrent[0]
             raws, (kda_blocks, slot) = args[:num_raw], args[num_raw:]
             conv_rows, recurrent_rows = [], []
-            for k in range(KDA_LAYERS):
-                raw, ids = raws[kda_raw[k]], kda_blocks[k : k + 1]
-                ssm = pool_adapters.gather_region(
-                    raw,
-                    ids,
-                    tok0=0,
-                    ntok=SSM_ROWS,
-                    out_dtype=jnp.float32,
-                    out_lanes=HEAD_DIM,
-                )
+
+            def ids_of(column):
+                return kda_blocks[column : column + 1]
+
+            for segments in kda_segments:
+                ssm, taps = read_kda_state(raws, segments, ids_of)
                 # Block 0 is padding, not a stored KDA state. FP8 pools
                 # are uninitialized, and warmup also writes MLA latents to
                 # their null blocks; neither byte pattern is valid SSM data.
-                ssm = jnp.where(ids[0] != 0, ssm, jnp.zeros_like(ssm))
+                stored = ids_of(segments[0].column)[0] != 0
+                ssm = jnp.where(stored, ssm, jnp.zeros_like(ssm))
                 recurrent_rows.append(
-                    ssm[0, : KDA_HEADS * HEAD_DIM].reshape(
+                    ssm[0, : KDA_HEADS * HEAD_DIM * HEAD_DIM].reshape(
                         KDA_HEADS, HEAD_DIM, HEAD_DIM
                     )
                 )
-                taps = pool_adapters.gather_region(
-                    raw, ids, tok0=SSM_ROWS, ntok=CONV_ROWS, out_dtype=jnp.bfloat16
-                )
-                taps = jnp.where(ids[0] != 0, taps, jnp.zeros_like(taps))
-                taps = taps.reshape(-1)[: CONV_TAPS * 3 * KDA_HEADS * HEAD_DIM]
+                taps = jnp.where(stored, taps, jnp.zeros_like(taps))
+                taps = taps[0, : CONV_TAPS * 3 * KDA_HEADS * HEAD_DIM]
                 conv_rows.append(
                     jnp.pad(
                         taps.reshape(CONV_TAPS, 3, KDA_HEADS, HEAD_DIM),
@@ -620,8 +968,9 @@ class KdaImporter:
         kda_blocks: torch.Tensor,
         slot: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The states in ``kda_blocks`` (``[69]`` int32) into ``slot``;
-        returns the updated ``(conv, recurrent)`` slot arrays."""
+        """The states in ``kda_blocks`` (int32, one per KDA layer with a KV
+        cache group) into ``slot``; returns the updated ``(conv, recurrent)``
+        slot arrays."""
         slot_tensor = torch.tensor([slot], dtype=torch.int32).to("tpu")
         return self._build()(
             conv,
@@ -634,10 +983,10 @@ class KdaImporter:
     def _build_export(self) -> Any:
         if self._export_op is not None:
             return self._export_op
-        from vllm_torchtpu.kernels import pool_adapters
         from vllm_torchtpu.megakernel.bridge import register_op
 
         num_raw, kda_raw = len(self.raw_pools), tuple(self.kda_raw)
+        kda_segments = self.segments
         perm = (
             None
             if self._state_perm is None
@@ -678,39 +1027,17 @@ class KdaImporter:
             if perm is not None:
                 conv_state = jax.lax.ppermute(conv_state, MESH_AXIS, perm)
                 recurrent_state = jax.lax.ppermute(recurrent_state, MESH_AXIS, perm)
-            for k in range(KDA_LAYERS):
-                index, ids = kda_raw[k], kda_blocks[k : k + 1]
-                ssm_shape = jax.eval_shape(
-                    lambda raw=raws[index], ids=ids: pool_adapters.gather_region(
-                        raw,
-                        ids,
-                        tok0=0,
-                        ntok=SSM_ROWS,
-                        out_dtype=jnp.float32,
-                        out_lanes=HEAD_DIM,
-                    )
-                ).shape
-                ssm = recurrent_state[k].astype(jnp.float32).reshape(1, -1, HEAD_DIM)
-                ssm = jnp.pad(ssm, ((0, 0), (0, ssm_shape[1] - ssm.shape[1]), (0, 0)))
-                raws[index] = pool_adapters.scatter_region(
-                    raws[index], ssm, ids, tok0=0, ntok=SSM_ROWS
-                )
-                conv_shape = jax.eval_shape(
-                    lambda raw=raws[index], ids=ids: pool_adapters.gather_region(
-                        raw, ids, tok0=SSM_ROWS, ntok=CONV_ROWS, out_dtype=jnp.bfloat16
-                    )
-                ).shape
-                taps = conv_state[k, :, :, :KDA_HEADS].astype(jnp.bfloat16)
-                taps = taps.reshape(1, -1)
-                taps = jnp.pad(
-                    taps, ((0, 0), (0, int(np.prod(conv_shape[1:])) - taps.shape[1]))
-                )
-                raws[index] = pool_adapters.scatter_region(
-                    raws[index],
-                    taps.reshape(conv_shape),
-                    ids,
-                    tok0=SSM_ROWS,
-                    ntok=CONV_ROWS,
+
+            def ids_of(column):
+                return kda_blocks[column : column + 1]
+
+            for k, segments in enumerate(kda_segments):
+                write_kda_state(
+                    raws,
+                    segments,
+                    ids_of,
+                    recurrent_state[k].astype(jnp.float32).reshape(1, -1),
+                    conv_state[k, :, :, :KDA_HEADS].astype(jnp.bfloat16).reshape(1, -1),
                 )
             return tuple(raws)
 
@@ -732,7 +1059,8 @@ class KdaImporter:
         kda_blocks: np.ndarray,
         slot: int,
     ) -> None:
-        """``slot``'s states into ``kda_blocks`` (``[69]`` int32), in place."""
+        """``slot``'s states into ``kda_blocks`` (int32, one per KDA layer with a
+        KV cache group), in place."""
         pools = self._build_export()(
             conv,
             recurrent,
@@ -747,35 +1075,33 @@ class KdaImporter:
     def import_ring(
         self, draft_config: Any, kda_blocks: torch.Tensor, length: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """A transferred request's DSpark draft ring from the draft rows of its
-        KDA state blocks (``[69]``): ``(cache [1, layers, window, 128] this
-        rank's KV head, positions [1, window])`` -- all ``-1`` (a cold ring)
-        unless the prefill wrote a ring for ``length`` tokens there."""
+        """A transferred request's DSpark draft ring from ``ring_sites``
+        (:func:`pool_ring_sites`; ``kda_blocks``: the request's state blocks,
+        one per KDA layer with a KV cache group): ``(cache [1, layers, window,
+        128] this rank's KV head, positions [1, window])`` -- all ``-1`` (a
+        cold ring) unless the prefill wrote a ring for ``length`` tokens
+        there."""
+        packed = len(self.kda_raw) != len(self.segments)
+        pools = self.raw_pools + ([self.index] if packed else [])
         if self._ring_op is None:
             from vllm_torchtpu.megakernel.bridge import register_op
             from vllm_torchtpu.megakernel.kimi_k3.program import kernel_modules
 
             (dspark,) = kernel_modules("dspark")
-            num_raw, kda_raw, perm = (
-                len(self.raw_pools),
-                tuple(self.kda_raw),
-                self._state_perm,
-            )
-            c = draft_config
-            pool_slots = self.ring_pool_slots
-            pool_raw = ring_pool_raw(self.mla_raw, kda_raw) if pool_slots else None
+            num_raw, num_pools, perm = len(self.raw_pools), len(pools), self._state_perm
+            c, sites = draft_config, self.ring_sites
+            shape = (dspark.RING_STATE_LAYERS, dspark.RING_BLOCK_ROWS, -1)
 
             def body(*args):
-                raws, (kda_blocks, length) = args[:num_raw], args[num_raw:]
-                packed = read_draft_rings(
+                raws, (kda_blocks, length) = args[:num_raw], args[num_pools:]
+                index = args[num_raw] if num_pools > num_raw else None
+                packed = read_ring(
                     raws,
-                    kda_raw,
-                    kda_blocks[None],
-                    dspark.RING_ROW_LANES,
-                    dspark.RING_STATE_LAYERS,
-                    pool_raw,
-                    pool_slots,
-                )[0]
+                    index,
+                    sites,
+                    lambda column: kda_blocks[column : column + 1],
+                    dspark.RING_STATE_LAYERS * dspark.RING_BLOCK_ROWS,
+                )[0].reshape(shape)
                 if perm is not None:  # pools hold TP-rank order (see the KDA import)
                     packed = jax.lax.ppermute(packed, MESH_AXIS, perm)
                 parity = jax.lax.axis_index(MESH_AXIS) % 2
@@ -785,18 +1111,15 @@ class KdaImporter:
                 return ring[None], dspark.ring_positions(c, meta)[None]
 
             self._ring_op = register_op(
-                f"pallas::k3_decode_import_ring_r{num_raw}",
+                f"pallas::k3_decode_import_ring_r{num_pools}",
                 self._mesh,
                 body,
-                (P(MESH_AXIS),) * num_raw + (P(), P()),
+                (P(MESH_AXIS),) * num_pools + (P(), P()),
                 (P(MESH_AXIS), P()),
-                export_key=repr(
-                    ("import_ring", kda_raw, perm, dataclasses.astuple(c))
-                    + ((("pool", pool_slots, pool_raw),) if pool_slots else ())
-                ),
+                export_key=repr(("import_ring", sites, perm, dataclasses.astuple(c))),
             )
         return self._ring_op(
-            *self.raw_pools,
+            *pools,
             kda_blocks.to(torch.int32).contiguous(),
             torch.tensor([length], dtype=torch.int32).to("tpu"),
         )

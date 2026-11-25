@@ -295,15 +295,53 @@ def ring_pool_slots(vllm_config: Any) -> int:
     return layout.stage_ring_pool_slots(stages)
 
 
+def packed_kda_states(vllm_config: Any) -> bool:
+    """Whether each pool's third KDA state packs into its partners' blocks
+    (pools.kda_state_segments). The states stay unpacked with a BF16 KV cache
+    and a DSpark ring draft (the ring does not fit, pools.ring_sites), and
+    when a PP8 prefill's ring keeps slots in the KDA blocks' draft rows
+    (:func:`ring_pool_slots`)."""
+    if (
+        role(vllm_config) is None
+        or vllm_config.model_config.architecture != K31_ARCHITECTURE
+    ):
+        return False
+    if ring_pool_slots(vllm_config):
+        return False
+    fp8 = str(vllm_config.cache_config.cache_dtype).startswith("fp8")
+    return fp8 or not draft_ring_rows(vllm_config)
+
+
 def ring_sites(vllm_config: Any):
-    """Where the KV transfer finds the DSpark ring slots outside the KDA
-    blocks (``pool_manifest.KimiRingSites``), or None (no such slots)."""
+    """Where the KV transfer finds the DSpark ring outside the KDA blocks'
+    draft rows (``pool_manifest.KimiRingSites``): a PP8 prefill's slots in the
+    last MLA layer's pool, or with packed KDA states the whole ring; None
+    otherwise."""
     slots = ring_pool_slots(vllm_config)
-    if not slots:
+    packed = (
+        not slots
+        and packed_kda_states(vllm_config)
+        and bool(draft_ring_rows(vllm_config))
+    )
+    if not slots and not packed:
         return None
     from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
         KimiRingSites,
     )
+
+    if packed:
+        from vllm_torchtpu.megakernel.kimi_k3 import pools
+
+        dtype = vllm_config.cache_config.cache_dtype
+        page = pools.index_cache_rows(pools.cache_layout(dtype).tokens_per_block, dtype)
+        return KimiRingSites(
+            pool_layer=pools.LAYOUT.attention_layers[-1],
+            pool_rows=pools.RING_POOL_ROWS,
+            index_layers=tuple(
+                pools.LAYOUT.attention_layers[m] for m in pools.RING_INDEX_SLOTS
+            ),
+            index_rows=pools.ring_index_rows(page),
+        )
     from vllm_torchtpu.megakernel.kimi_k3 import layout
 
     kda = layout.LAYOUT.state_layers

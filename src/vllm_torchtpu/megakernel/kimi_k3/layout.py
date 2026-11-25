@@ -23,7 +23,7 @@ also holds KDA layers ``3p .. 3p + 2`` (the last pool none). A block is
   normalized latent, then the 64-lane rope part);
 * a KDA state block holds a layer's state for this rank's 3 heads: rows 0-76
   the recurrent state (f32, ``[3, 128, 128]``), rows 77-80 the conv taps
-  (bf16, ``[3, 3, 3, 128]``), heads in TP-rank order; rows 81-95 carry a
+  (bf16, ``[3, 3, 3, 128]``), heads in TP-rank order; rows 81-115 carry a
   fifteenth of the request's DSpark draft ring (``kernels.dspark.pack_ring``:
   the 69 blocks hold this rank's KV head's ring and its header), written with
   the state by a prefill that computes the ring. A PP8 prefill's last stage

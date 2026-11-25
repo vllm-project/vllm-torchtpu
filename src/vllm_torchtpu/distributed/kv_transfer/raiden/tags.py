@@ -25,11 +25,14 @@ TAG_GDN_SSM = "gdn.ssm"
 TAG_DSA_IDX = "dsa.idx"
 TAG_MLA_NOPE = "mla.nope"
 TAG_MLA_ROPE = "mla.rope"
-# Kimi-K3.1's DSpark ring slots outside the KDA blocks (a PP8 prefill's): rows
-# of the last MLA layer's pool at a KDA group's state block id. Each tag
-# carries a ``.g{ordinal}`` suffix naming that mamba group.
+# Kimi-K3.1's DSpark ring outside the KDA blocks' draft rows: with packed KDA
+# states, rows of a KDA state group's block ids in the last pool and in the
+# index-key pages; a PP8 prefill's slots, rows of the last MLA layer's pool at
+# a KDA group's state block id. Each tag carries a ``.g{ordinal}`` suffix
+# naming the mamba group whose block it is in.
 TAG_KDA_RING_POOL = "kda.ring.pool"
-KDA_RING_TAGS = (TAG_KDA_RING_POOL,)
+TAG_KDA_RING_IDX = "kda.ring.idx"
+KDA_RING_TAGS = (TAG_KDA_RING_POOL, TAG_KDA_RING_IDX)
 
 # DeepSeek-V4. Its logical caches alias one array at the same byte offset and
 # are told apart only by block ID, so every tag carries a ``.g{index}`` suffix

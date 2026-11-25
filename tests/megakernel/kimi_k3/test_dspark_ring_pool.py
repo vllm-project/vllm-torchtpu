@@ -93,7 +93,38 @@ def fake_backend(monkeypatch):
     monkeypatch.setattr(
         backend, "draft_ring_rows", lambda c: DRAFT_ROWS if c.ring else 0
     )
+    monkeypatch.setattr(backend, "packed_kda_states", lambda c: False)
     return backend
+
+
+def test_pp8_ring_keeps_kda_states_unpacked(monkeypatch):
+    from vllm_torchtpu.megakernel import backend
+
+    monkeypatch.setattr(backend, "role", lambda c: c.role)
+    monkeypatch.setattr(
+        backend, "draft_ring_rows", lambda c: DRAFT_ROWS if c.ring else 0
+    )
+
+    def config(pp, ring=True):
+        return types.SimpleNamespace(
+            role="prefill",
+            ring=ring,
+            parallel_config=types.SimpleNamespace(pipeline_parallel_size=pp),
+            model_config=types.SimpleNamespace(architecture=backend.K31_ARCHITECTURE),
+            cache_config=types.SimpleNamespace(cache_dtype="fp8"),
+        )
+
+    assert backend.packed_kda_states(config(4))
+    assert backend.ring_sites(config(4)).index_layers
+    assert not backend.packed_kda_states(config(8))
+    assert backend.ring_sites(config(8)).block_layers == (84, 85, 86)
+    assert backend.packed_kda_states(config(8, ring=False))
+    assert backend.ring_sites(config(8, ring=False)) is None
+    for units, packed in (("64", False), ("32", True)):
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", units)
+        decode = config(1)
+        decode.role = "decode"
+        assert backend.packed_kda_states(decode) == packed
 
 
 def test_backend_slots_and_sites(fake_backend, monkeypatch):
@@ -220,6 +251,10 @@ def _stage(stage_module, stages, dtype, blocks, seed):
     ring = types.SimpleNamespace(dspark=dspark, config=CONFIG, held=HELD, heads=HEADS)
     ring.pack = lambda caches, metas: StageRing.pack(ring, caches, metas)
     st.ring = ring
+    st._kda_segments = st._kda_raw  # unpacked: one state block per KDA layer
+    st._kda_groups = [(k % 3, None) for k in range(kda)]
+    st._index_slot = {}
+    st._ring_sites = st._place_ring()
     return st
 
 
@@ -600,8 +635,8 @@ def _transfer(st, producer, fakes, consumer, consumer_fakes, src_groups, dst_gro
 
 
 def _decode_ring(ranks, dtype, dst_groups, length, pool_slots, rank):
-    """The decoder's ring import for decode rank ``rank`` (pools.read_draft_rings,
-    then the partner join): ``(ring of its KV head, meta)``."""
+    """The decoder's ring import for decode rank ``rank`` (pools.ring_sites and
+    pools.read_ring, then the partner join): ``(ring of its KV head, meta)``."""
 
     def raws(r):
         return [
@@ -617,16 +652,14 @@ def _decode_ring(ranks, dtype, dst_groups, length, pool_slots, rank):
         [[dst_groups[k % 3] for k in range(pools.KDA_LAYERS)]], jnp.int32
     )
     kda_raw = [k // 3 for k in range(pools.KDA_LAYERS)]
+    groups = [k % 3 for k in range(pools.KDA_LAYERS)]
+    sites = pools.ring_sites(
+        kda_raw, groups, False, 23, [], 0, dspark, CONFIG, pool_slots
+    )
     halves = {
-        r: pools.read_draft_rings(
-            raws(r),
-            kda_raw,
-            blocks,
-            LANES,
-            RING,
-            23 if pool_slots else None,
-            pool_slots,
-        )[0]
+        r: pools.read_ring(
+            raws(r), None, sites, lambda column: blocks[:, column], RING * DRAFT_ROWS
+        ).reshape(RING, DRAFT_ROWS, LANES)
         for r in (rank, rank ^ 1)
     }
     return dspark.unpack_ring(CONFIG, halves[rank], halves[rank ^ 1], rank % 2, length)

@@ -13,7 +13,7 @@ The commands below are the c32 server; [Other servers](#other-servers) lists wha
 
 **Hardware:** each instance needs its own TPU7x 2x2x4 slice (4 hosts with 4 chips each), so one 1P1D replica needs two slices. The hosts of a slice must reach each other over the data network, and the prefill and decode slices must reach each other for the KV transfer and the host KV store. In addition to what the servers use, each prefill host needs 512 GiB of host memory for the prefill's KV store and each decode host needs 512 GiB for its store node. `$PRESHARDED_DIR`, `$MODEL_DIR`, `$DSPARK_DIR` and the caches must be visible on every host (shared storage, or a copy on each host).
 
-The [README](README.md) holds the setup this recipe shares with the others: placeholders, presharded weights, per-host variables, the shared and decode environments, the shared arguments, the global registry, and the router, smoke test, store nodes and benchmark.
+The [README](README.md) holds the setup this recipe shares with the others: placeholders, presharded weights, per-host variables, the shared and decode environments, the shared arguments, the global registry, and the router, smoke test, store nodes and benchmark. Both roles here add `export TPU_RAIDEN_POOL_TAGS_PER_LAYER=1` to the shared environment: with packed KDA states, the DSpark ring's transfer pools are tagged per layer.
 
 ## Prefill environment
 

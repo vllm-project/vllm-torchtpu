@@ -74,6 +74,7 @@ from .tags import (
     TAG_FA,
     TAG_GDN_CONV,
     TAG_GDN_SSM,
+    TAG_KDA_RING_IDX,
     TAG_KDA_RING_POOL,
     TAG_MLA_NOPE,
     TAG_MLA_ROPE,
@@ -635,6 +636,7 @@ def _pooled_kda_regions(
     page_bytes: int,
     extra_conv_rows: int = 0,
     sub_blocks: int = 1,
+    whole_block: bool = False,
 ) -> dict[str, tuple[int, tuple[RegionSpec, ...]]]:
     """Expose KDA's live state through Qwen's two state pool tags.
 
@@ -654,6 +656,10 @@ def _pooled_kda_regions(
     out as above over an equal share of the spec's state (a prefill rank
     holding the states of several decode ranks); each region then has one
     unit per stacked block.
+
+    ``whole_block`` extends the convolution region over every row of the
+    state block after the SSM region: with packed KDA states those rows hold
+    the state of each pool's third KDA layer, which has no pool entry.
     """
     shapes = tuple(getattr(spec, "shapes", ()))
     dtypes = tuple(getattr(spec, "dtypes", ()))
@@ -692,6 +698,8 @@ def _pooled_kda_regions(
     if str(ssm_dtype) != "torch.float32" or row_bytes % 4:
         raise ManifestError("KDA transfer requires f32 SSM and word-aligned pool rows")
     conv_rows = layout.conv_tokens + extra_conv_rows
+    if whole_block:
+        conv_rows = page_bytes // row_bytes - layout.ssm_tokens
     conv = _rank_rows_region(row_bytes, conv_rows, page_bytes, sub_blocks)
     if sub_blocks == 1:
         ssm = RegionSpec("gdn_ssm", 0, ssm_bytes, ssm_bytes, 1)
@@ -1029,14 +1037,22 @@ KIMI_INDEX_SCALE_ROWS = 32
 
 @dataclasses.dataclass(frozen=True)
 class KimiRingSites:
-    """Kimi-K3.1's DSpark ring slots outside the KDA blocks
-    (``megakernel.kimi_k3.pools.ring_pool_slots``): rows ``0 .. pool_rows -
-    1`` of each decode-sized block of MLA layer ``pool_layer``'s pool, in the
-    state blocks of KDA layers ``block_layers`` (one per mamba group)."""
+    """Kimi-K3.1's DSpark ring outside the KDA blocks' draft rows. With packed
+    KDA states (``megakernel.kimi_k3.pools.ring_sites``; ``index_layers``
+    set): in the blocks of the first two KDA layers' state groups, rows ``0 ..
+    pool_rows - 1`` of the pool of MLA layer ``pool_layer`` and the first
+    ``index_rows`` rows of the index-key pages of MLA layers ``index_layers``
+    (per decode-sized block). A PP8 prefill's slots
+    (``megakernel.kimi_k3.pools.ring_pool_slots``; ``block_layers`` set): rows
+    ``0 .. pool_rows - 1`` of each decode-sized block of MLA layer
+    ``pool_layer``'s pool, in the state blocks of KDA layers ``block_layers``
+    (one per mamba group)."""
 
     pool_layer: int
     pool_rows: int
-    block_layers: tuple[int, ...]
+    block_layers: tuple[int, ...] = ()
+    index_layers: tuple[int, ...] = ()
+    index_rows: int = 0
 
 
 def build_kimi_k3_pool_manifest(
@@ -1048,6 +1064,7 @@ def build_kimi_k3_pool_manifest(
     extra_state_rows: int = 0,
     per_layer_tags: bool = False,
     sub_blocks: int = 1,
+    whole_state_blocks: bool = False,
     ring: KimiRingSites | None = None,
 ) -> PoolManifest:
     """Describe K3's packed MLA/KDA rows using the shared hybrid pool tags.
@@ -1058,7 +1075,9 @@ def build_kimi_k3_pool_manifest(
     with them (see ``_pooled_kda_regions``); both peers must agree.
     ``per_layer_tags`` suffixes every tag with the layer index, as in
     ``build_qwen35_pool_manifest``. ``sub_blocks``: every block stacks that
-    many decode-sized blocks (see ``_pooled_kda_regions``). Kimi-K3.1's
+    many decode-sized blocks (see ``_pooled_kda_regions``).
+    ``whole_state_blocks``: KDA states are packed, so every state-block row
+    after the SSM region travels (see ``_pooled_kda_regions``). Kimi-K3.1's
     index-key cache adds one ``dsa.idx`` pool per MLA layer (see
     ``_kimi_index_entries``). ``ring``: the DSpark ring's pools (see
     ``_kimi_ring_entries``).
@@ -1130,6 +1149,7 @@ def build_kimi_k3_pool_manifest(
                 page_bytes=page_bytes,
                 extra_conv_rows=extra_state_rows,
                 sub_blocks=sub_blocks,
+                whole_block=whole_state_blocks,
             )
             suffix = _state_tag_suffix(layer_name, mamba_group_ordinal_by_layer)
             tags = (TAG_GDN_CONV, TAG_GDN_SSM)
@@ -1265,11 +1285,78 @@ def _kimi_ring_entries(
     per_layer_tags: bool,
     sub_blocks: int,
 ) -> list[tuple[Any, PoolEntry]]:
-    """The DSpark ring's pools: per KDA layer of ``ring.block_layers``, one
-    ``kda.ring.pool.g{ordinal}`` pool (its mamba group's) over the ring rows
-    of MLA layer ``ring.pool_layer``'s pool, moving them as a KDA conv region;
-    none on a pipeline stage without that layer. They need per-layer tags.
-    ``entries``: the manifest's ``fa``, ``dsa.idx`` and state pools so far."""
+    """The DSpark ring's pools; none on a pipeline stage without the ring's
+    layers. They need per-layer tags (one geometry per tag). ``entries``: the
+    manifest's ``fa``, ``dsa.idx`` and state pools so far. With packed KDA
+    states (``ring.index_layers``): per KDA state group of the first two KDA
+    layers (``.g{ordinal}``), one ``kda.ring.pool`` pool over the ring rows of
+    MLA layer ``ring.pool_layer``'s pool and one ``kda.ring.idx`` pool per
+    ring index-key page; a PP8 prefill's slots (``ring.block_layers``):
+    :func:`_kimi_ring_slot_entries`. Each moves its rows of every
+    decode-sized block as a KDA conv region does."""
+    if not ring.index_layers:
+        return _kimi_ring_slot_entries(
+            ring,
+            entries,
+            group_ordinals,
+            per_layer_tags=per_layer_tags,
+            sub_blocks=sub_blocks,
+        )
+    if not per_layer_tags or group_ordinals is None:
+        raise ManifestError(
+            "Kimi-K3.1's DSpark ring pools need per-layer pool tags and mamba "
+            "group ordinals"
+        )
+    of = {(e.tag, layer_index_from_name(e.layer_name)): (t, e) for t, e in entries}
+    sites = [(TAG_FA, ring.pool_layer, ring.pool_rows)] + [
+        (TAG_DSA_IDX, layer, ring.index_rows) for layer in ring.index_layers
+    ]
+    held = [(tag, layer) in of for tag, layer, _ in sites]
+    if not any(held):
+        return []  # a pipeline stage without the ring's layers
+    if not all(held):
+        raise ManifestError(
+            f"Kimi-K3.1's DSpark ring needs MLA layer {ring.pool_layer}'s pool and "
+            f"the index-key pages of layers {list(ring.index_layers)}"
+        )
+    states = [e.layer_name for _, e in entries if e.tag.startswith(TAG_GDN_SSM)]
+    out = []
+    for ordinal in (group_ordinals[name] for name in states[:2]):
+        for tag, layer, rows in sites:
+            tensor, entry = of[tag, layer]
+            (region,) = entry.regions
+            if tag == TAG_FA:
+                ring_tag, row_bytes = TAG_KDA_RING_POOL, region.unit_bytes
+                page = entry.block_stride_bytes // sub_blocks
+            else:
+                ring_tag, row_bytes = TAG_KDA_RING_IDX, KIMI_INDEX_ROW_BYTES
+                page = region.stride_bytes
+            out.append(
+                (
+                    tensor,
+                    dataclasses.replace(
+                        entry,
+                        tag=f"{ring_tag}.g{ordinal}",
+                        layer_name=f"{entry.layer_name}.kda_ring",
+                        regions=(_rank_rows_region(row_bytes, rows, page, sub_blocks),),
+                    ),
+                )
+            )
+    return out
+
+
+def _kimi_ring_slot_entries(
+    ring: KimiRingSites,
+    entries: Sequence[tuple[Any, PoolEntry]],
+    group_ordinals: Mapping[str, int] | None,
+    *,
+    per_layer_tags: bool,
+    sub_blocks: int,
+) -> list[tuple[Any, PoolEntry]]:
+    """A PP8 prefill's DSpark ring slots: per KDA layer of
+    ``ring.block_layers``, one ``kda.ring.pool.g{ordinal}`` pool (its mamba
+    group's) over the ring rows of MLA layer ``ring.pool_layer``'s pool; none
+    on a pipeline stage without that layer."""
     fa = [
         (tensor, entry)
         for tensor, entry in entries

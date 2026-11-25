@@ -59,12 +59,12 @@ from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
     dp_group_rows,
 )
 from vllm_torchtpu.megakernel.kimi_k3.pools import (
-    KDA_LAYERS,
     KdaImporter,
     SlotMap,
     draft_raw_pools,
     index_raw_cache,
     kda_blocks_at_length,
+    pool_ring_sites,
     tp_rank_permutation,
 )
 from vllm_torchtpu.megakernel.kimi_k3.program import (
@@ -292,6 +292,17 @@ class KimiDecoder:
             (of[n], int(groups[of[n]].block_size))
             for n in self._importer.kda_layer_names
         ]
+        if self._ring:
+            assert self.draft is not None
+            self._importer.ring_sites = pool_ring_sites(
+                self._importer.kda_raw,
+                self._importer.segments,
+                [g for g, _ in self._kda_groups],
+                self._importer.mla_raw,
+                self._importer.index,
+                self.draft.config,
+                self._importer.ring_pool_slots,
+            )
         self._pages = int(groups[self._mla_group].table_width)
         if self.rank == 0:
             logger.info(
@@ -393,7 +404,9 @@ class KimiDecoder:
         """An imported ring from the null block (for warming up)."""
         assert self.draft is not None and self._importer is not None
         return self._importer.import_ring(
-            self.draft.config, torch.zeros(KDA_LAYERS, dtype=torch.int32).to("tpu"), 0
+            self.draft.config,
+            torch.zeros(len(self._kda_groups), dtype=torch.int32).to("tpu"),
+            0,
         )
 
     def _warm_importer(self) -> None:
@@ -401,10 +414,14 @@ class KimiDecoder:
         assert self._importer is not None
         started = time.perf_counter()
         conv, recurrent = self._importer.import_state(
-            *self.ops.slots, torch.zeros(KDA_LAYERS, dtype=torch.int32).to("tpu"), 0
+            *self.ops.slots,
+            torch.zeros(len(self._kda_groups), dtype=torch.int32).to("tpu"),
+            0,
         )
         self.ops.slots = [conv, recurrent]
-        self._importer.export_state(conv, recurrent, np.zeros(KDA_LAYERS, np.int32), 0)
+        self._importer.export_state(
+            conv, recurrent, np.zeros(len(self._kda_groups), np.int32), 0
+        )
         materialize(recurrent)
         materialize(self._importer.raw_pools[0])
         if self.rank == 0:

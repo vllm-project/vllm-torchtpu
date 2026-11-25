@@ -66,21 +66,21 @@ from vllm_torchtpu.megakernel.kimi_k3.layout import (
     stage_cache_layout,
 )
 from vllm_torchtpu.megakernel.kimi_k3.pools import (
-    CONV_ROWS,
     DRAFT_LAYER0,
-    DRAFT_ROW0,
-    DRAFT_ROWS,
     INDEX_CACHE,
+    RING_INDEX_SLOTS,
     RING_POOL_LAYER,
-    RING_POOL_PAGES,
-    SSM_ROWS,
     is_mla_layer,
     kda_blocks_at_length,
+    kda_state_segments,
     layer_index,
-    ring_pool_pages,
-    ring_pool_raw,
+    read_kda_state,
+    read_ring,
     ring_pool_slots,
+    ring_sites,
     stage_index_cache,
+    write_kda_state,
+    write_ring,
 )
 from vllm_torchtpu.megakernel.kimi_k3.prefill import (
     COPY_PAIRS,
@@ -850,6 +850,7 @@ class KimiPrefillStage:
         self._index_slot: dict[int, int] = {}
         self._mla_group = 0
         self._kda_groups: list[tuple[int, int]] = []
+        self._ring_sites: tuple[Any, ...] = ()  # the ring's (_place_ring)
         self._table_widths: tuple[int, ...] = ()
         self._ops: dict[Any, Any] = {}
         self._loaded = False
@@ -917,10 +918,15 @@ class KimiPrefillStage:
         )
         mla = [entry for entry in layers if is_mla_layer(entry[0])]
         kda = [entry for entry in layers if not is_mla_layer(entry[0])]
-        if len(mla) != plan["mla_layers"] or len(kda) != plan["kda_layers"]:
+        kda_layers = [
+            layer
+            for layer in range(plan["first"], plan["last"])
+            if not is_mla_layer(layer)
+        ]
+        if len(mla) != plan["mla_layers"]:
             raise RuntimeError(
-                f"K3 prefill stage {self.stage}: expected {plan['mla_layers']} MLA and "
-                f"{plan['kda_layers']} KDA layers, found {len(mla)} and {len(kda)}"
+                f"K3 prefill stage {self.stage}: expected {plan['mla_layers']} MLA "
+                f"layers, found {len(mla)}"
             )
         self._index = stage_index_cache(caches, [layer for layer, _, _ in mla])
         if (self._index is None) != (self.config.dsa is None):
@@ -957,6 +963,10 @@ class KimiPrefillStage:
                 self._raw.append(tensor)
         self._mla_raw = tuple(index_of[t.data_ptr()] for _, _, t in mla)
         self._kda_raw = tuple(index_of[t.data_ptr()] for _, _, t in kda)
+        self._kda_segments = kda_state_segments(
+            kda_layers,
+            [(layer, raw) for (layer, _, _), raw in zip(kda, self._kda_raw)],
+        )
         self._draft_raw = tuple(index_of[t.data_ptr()] for _, _, t in drafts)
         layout = stage_cache_layout(
             self.config.kv_cache_dtype,
@@ -997,6 +1007,8 @@ class KimiPrefillStage:
             (of[name], int(groups[of[name]].block_size)) for _, name, _ in kda
         ]
         self._table_widths = tuple(int(group.table_width) for group in groups)
+        if self.ring is not None:
+            self._ring_sites = self._place_ring()
 
     def warmup(self) -> None:
         """Precompile every window's ops, then run a step filling each."""
@@ -1123,7 +1135,7 @@ class KimiPrefillStage:
                         *drafts,
                         *self._pools(),
                         i32(1, window // self.decode_page),
-                        i32(count * plan["kda_layers"]),
+                        i32(count * len(self._kda_groups)),
                     ),
                     {},
                     priority=count,
@@ -1484,35 +1496,68 @@ class KimiPrefillStage:
         )
         return after
 
+    def _place_ring(self) -> tuple[Any, ...]:
+        """Where the last stage keeps each sequence's ring, one decode block
+        (a held TP32 rank's half) at a time (``pools.ring_sites``)."""
+        assert self.ring is not None
+        dspark = self.ring.dspark
+        packed = len(self._kda_raw) != len(self._kda_segments)
+        pool_slots = self.ring_pool_slots
+        if (
+            self.ring.held != STAGE_SPLIT
+            or (
+                not packed
+                and len(self._kda_raw) + pool_slots != dspark.RING_STATE_LAYERS
+            )
+            or (packed and pool_slots)
+        ):
+            raise NotImplementedError(
+                f"the last stage's {len(self._kda_raw)} KDA layers and {pool_slots} "
+                f"pool slots x {STAGE_SPLIT} shards do not hold the ring's "
+                f"{dspark.RING_STATE_LAYERS} x {self.ring.held} (packed: {packed})"
+            )
+        slots = (
+            [self._index_slot[LAYOUT.attention_layers[m]] for m in RING_INDEX_SLOTS]
+            if packed
+            else []
+        )
+        return ring_sites(
+            self._kda_raw,
+            [g for g, _ in self._kda_groups],
+            packed,
+            self._mla_raw[-1],
+            slots,
+            0 if self._index is None else int(self._index.shape[2]) // STAGE_SPLIT,
+            dspark,
+            self.ring.config,
+            pool_slots,
+        )
+
+    def _ring_pools(self) -> list[torch.Tensor]:
+        """The tensors the rings' sites are in: the pools, and with packed KDA
+        states the index-key cache."""
+        if len(self._kda_raw) == len(self._kda_segments):
+            return self._raw
+        return self._pools()
+
     def _write_rings(self, rings, kda_blocks: np.ndarray) -> None:
-        """Each sequence's ring, as its held TP32 ranks' halves, into the draft
-        rows of its last-stage KDA state blocks (``kda_blocks`` ``[n * kda]``,
-        as the final states)."""
+        """Each sequence's ring, as its held TP32 ranks' halves, into its sites
+        (``_ring_sites``; ``kda_blocks`` ``[n * kda]``, as the final
+        states)."""
         assert self.ring is not None
         count = len(rings)
         key = ("write_rings", count)
         if key not in self._ops:
-            from vllm_torchtpu.kernels import pool_adapters
-
-            ring, dspark = self.ring, self.ring.dspark
-            num_raw, kda_raw, split = len(self._raw), self._kda_raw, STAGE_SPLIT
-            pool_slots = self.ring_pool_slots
-            if (
-                len(kda_raw) + pool_slots != dspark.RING_STATE_LAYERS
-                or split != ring.held
-            ):
-                raise NotImplementedError(
-                    f"the last stage's {len(kda_raw)} KDA layers and {pool_slots} "
-                    f"pool slots x {split} shards do not hold the ring's "
-                    f"{dspark.RING_STATE_LAYERS} x {ring.held}"
-                )
-            pool_raw = ring_pool_raw(self._mla_raw, kda_raw) if pool_slots else None
+            ring, split = self.ring, STAGE_SPLIT
+            num_raw, num_pools = len(self._raw), len(self._ring_pools())
+            sites = self._ring_sites
 
             def body(*args):
                 pools = args[:num_raw]
-                blocks = args[num_raw]
-                caches = args[num_raw + 1 : num_raw + 1 + count]
-                metas = args[num_raw + 1 + count :]
+                index = args[num_raw] if num_pools > num_raw else None
+                blocks = args[num_pools]
+                caches = args[num_pools + 1 : num_pools + 1 + count]
+                metas = args[num_pools + 1 + count :]
                 raws = [p.reshape(-1, DECODE_PAGE_ROWS, *p.shape[2:]) for p in pools]
                 packed = ring.pack(
                     jnp.stack([cache[0] for cache in caches]), jnp.stack(metas)
@@ -1520,109 +1565,65 @@ class KimiPrefillStage:
                 shards = split * blocks.reshape(count, -1)[:, :, None] + jnp.arange(
                     split
                 )
-                for k, index in enumerate(kda_raw):
-                    ids = shards[:, k].reshape(-1)
-                    shape = jax.eval_shape(
-                        lambda raw=raws[index], ids=ids: pool_adapters.gather_region(
-                            raw,
-                            ids,
-                            tok0=DRAFT_ROW0,
-                            ntok=DRAFT_ROWS,
-                            out_dtype=jnp.bfloat16,
-                        )
-                    ).shape
-                    raws[index] = pool_adapters.scatter_region(
-                        raws[index],
-                        packed[:, :, pool_slots + k].reshape(shape),
-                        ids,
-                        tok0=DRAFT_ROW0,
-                        ntok=DRAFT_ROWS,
-                    )
-                # Slots before the last stage's ring layers: the last MLA
-                # layer's pool, at the blocks of its first ring layers.
-                for g, slots in enumerate(ring_pool_pages(pool_slots)):
-                    ids = shards[:, g].reshape(-1)
-                    rows = len(slots) * DRAFT_ROWS
-                    shape = jax.eval_shape(
-                        lambda raw=raws[pool_raw], ids=ids, rows=rows: (
-                            pool_adapters.gather_region(
-                                raw, ids, tok0=0, ntok=rows, out_dtype=jnp.bfloat16
-                            )
-                        )
-                    ).shape
-                    raws[pool_raw] = pool_adapters.scatter_region(
-                        raws[pool_raw],
-                        packed[:, :, g:pool_slots:RING_POOL_PAGES].reshape(shape),
-                        ids,
-                        tok0=0,
-                        ntok=rows,
-                    )
-                return tuple(
+                raws, index = write_ring(
+                    raws,
+                    index,
+                    sites,
+                    packed.reshape(count * split, -1, packed.shape[-1]),
+                    lambda column: shards[:, column].reshape(-1),
+                    split,
+                )
+                written = tuple(
                     raw.reshape(p.shape) for raw, p in zip(raws, pools, strict=True)
                 )
+                return written + (() if index is None else (index,))
 
             self._ops[key] = register_op(
-                f"pallas::k3_prefill_stage{self.stage}_write_rings{count}_r{num_raw}",
+                f"pallas::k3_prefill_stage{self.stage}_write_rings{count}_r{num_pools}",
                 self.mesh,
                 body,
-                (P(AXIS),) * num_raw + (P(),) + (P(AXIS),) * count + (P(),) * count,
-                (P(AXIS),) * num_raw,
-                donate_argnums=tuple(range(num_raw)),
+                (P(AXIS),) * num_pools + (P(),) + (P(AXIS),) * count + (P(),) * count,
+                (P(AXIS),) * num_pools,
+                donate_argnums=tuple(range(num_pools)),
                 export_key=repr(
-                    ("stage_write_rings", self.stage, count, kda_raw, num_raw)
-                    + ((("pool", pool_slots, pool_raw),) if pool_slots else ())
+                    ("stage_write_rings", self.stage, count, sites, num_pools)
                 ),
             )
         new = self._ops[key](
-            *self._raw,
+            *self._ring_pools(),
             _device_i32(kda_blocks),
             *(cache for cache, _ in rings),
             *(meta for _, meta in rings),
         )
-        self._adopt(new)
+        self._adopt(new, self._ring_pools())
 
     def _read_ring(self, blocks: np.ndarray, length: int):
-        """A resumed request's ring from the draft rows of its last-stage KDA
-        state blocks (``[kda]``) for ``length`` tokens: ``(cache, meta)``, an
-        empty ring covering ``length`` where they hold none for it."""
+        """A resumed request's ring from the sites of its last-stage KDA state
+        blocks (``[kda]``) for ``length`` tokens: ``(cache, meta)``, an empty
+        ring covering ``length`` where they hold none for it."""
         assert self.ring is not None
         key = "read_ring"
         if key not in self._ops:
-            from vllm_torchtpu.kernels import pool_adapters
-
             ring, dspark, c = self.ring, self.ring.dspark, self.ring.config
-            num_raw, kda_raw, split = len(self._raw), self._kda_raw, STAGE_SPLIT
-            lanes = dspark.RING_ROW_LANES
-            pool_slots = self.ring_pool_slots
-            pool_raw = ring_pool_raw(self._mla_raw, kda_raw) if pool_slots else None
+            num_raw, num_pools = len(self._raw), len(self._ring_pools())
+            split = STAGE_SPLIT
+            sites = self._ring_sites
+            shape = (split, dspark.RING_STATE_LAYERS, dspark.RING_BLOCK_ROWS, -1)
 
             def body(*args):
-                pools, ids, length = args[:num_raw], args[num_raw], args[num_raw + 1]
+                pools = args[:num_raw]
+                index = args[num_raw] if num_pools > num_raw else None
+                ids, length = args[num_pools], args[num_pools + 1]
                 raws = [p.reshape(-1, DECODE_PAGE_ROWS, *p.shape[2:]) for p in pools]
-                layers = [
-                    pool_adapters.gather_region(
-                        raws[index],
-                        split * ids[k] + jnp.arange(split, dtype=jnp.int32),
-                        tok0=DRAFT_ROW0,
-                        ntok=DRAFT_ROWS,
-                        out_dtype=jnp.bfloat16,
-                    ).reshape(split, DRAFT_ROWS, lanes)
-                    for k, index in enumerate(kda_raw)
-                ]
-                if pool_slots:
-                    pool: list[Any] = [None] * pool_slots
-                    for g, slots in enumerate(ring_pool_pages(pool_slots)):
-                        page = pool_adapters.gather_region(
-                            raws[pool_raw],
-                            split * ids[g] + jnp.arange(split, dtype=jnp.int32),
-                            tok0=0,
-                            ntok=len(slots) * DRAFT_ROWS,
-                            out_dtype=jnp.bfloat16,
-                        ).reshape(split, len(slots), DRAFT_ROWS, lanes)
-                        for i, j in enumerate(slots):
-                            pool[j] = page[:, i]
-                    layers = pool + layers
-                packed = jnp.stack(layers, axis=1)  # [held, layers, rows, lanes]
+                packed = read_ring(
+                    raws,
+                    index,
+                    sites,
+                    lambda column: split * ids[column]
+                    + jnp.arange(split, dtype=jnp.int32),
+                    dspark.RING_STATE_LAYERS * dspark.RING_BLOCK_ROWS,
+                    split,
+                ).reshape(shape)  # [held, layers, rows, lanes]
                 share = dspark.RANKS // c.kv_heads
                 out = [
                     dspark.unpack_ring(
@@ -1634,54 +1635,41 @@ class KimiPrefillStage:
                 return cache, out[0][1]
 
             self._ops[key] = register_op(
-                f"pallas::k3_prefill_stage{self.stage}_read_ring_r{num_raw}",
+                f"pallas::k3_prefill_stage{self.stage}_read_ring_r{num_pools}",
                 self.mesh,
                 body,
-                (P(AXIS),) * num_raw + (P(), P()),
+                (P(AXIS),) * num_pools + (P(), P()),
                 (P(AXIS), P()),
                 export_key=repr(
-                    ("stage_read_ring", self.stage, kda_raw, dataclasses.astuple(c))
-                    + ((("pool", pool_slots, pool_raw),) if pool_slots else ())
+                    ("stage_read_ring", self.stage, sites, dataclasses.astuple(c))
                 ),
             )
-        return self._ops[key](*self._raw, _device_i32(blocks), _device_i32([length]))
+        return self._ops[key](
+            *self._ring_pools(), _device_i32(blocks), _device_i32([length])
+        )
 
     def _read_states(self, blocks: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
-        """The KDA states in state blocks ``blocks`` (``[kda]``, one per layer),
-        as the ops take one sequence's: ``[1, kda, 1, 4, ...]`` recurrent and
-        conv."""
+        """The KDA states in state blocks ``blocks`` (one per KDA layer with a
+        KV cache group), as the ops take one sequence's: ``[1, kda, 1, 4, ...]``
+        recurrent and conv."""
         if "read" not in self._ops:
-            from vllm_torchtpu.kernels import pool_adapters
-
-            num_raw, kda_raw, split = len(self._raw), self._kda_raw, STAGE_SPLIT
+            num_raw, split = len(self._raw), STAGE_SPLIT
+            kda_segments = self._kda_segments
 
             def body(*args):
                 pools, blocks = args[:num_raw], args[num_raw]
                 raws = [p.reshape(-1, DECODE_PAGE_ROWS, *p.shape[2:]) for p in pools]
                 recurrent, conv = [], []
-                for k, index in enumerate(kda_raw):
-                    ids = split * blocks[k] + jnp.arange(split, dtype=jnp.int32)
-                    ssm = pool_adapters.gather_region(
-                        raws[index],
-                        ids,
-                        tok0=0,
-                        ntok=SSM_ROWS,
-                        out_dtype=jnp.float32,
-                        out_lanes=128,
+
+                def ids_of(column):
+                    return split * blocks[column] + jnp.arange(split, dtype=jnp.int32)
+
+                for segments in kda_segments:
+                    ssm, taps = read_kda_state(raws, segments, ids_of)
+                    recurrent.append(
+                        ssm[:, : 3 * 128 * 128].reshape(split, 3, 128, 128)
                     )
-                    taps = pool_adapters.gather_region(
-                        raws[index],
-                        ids,
-                        tok0=SSM_ROWS,
-                        ntok=CONV_ROWS,
-                        out_dtype=jnp.bfloat16,
-                    )
-                    recurrent.append(ssm[:, : 3 * 128].reshape(split, 3, 128, 128))
-                    conv.append(
-                        taps.reshape(split, -1)[:, : 3 * 3 * 3 * 128].reshape(
-                            split, 3, 3, 3, 128
-                        )
-                    )
+                    conv.append(taps[:, : 3 * 3 * 3 * 128].reshape(split, 3, 3, 3, 128))
                 return (
                     jnp.stack(recurrent)[None, :, None],
                     jnp.stack(conv)[None, :, None],
@@ -1876,10 +1864,10 @@ class KimiPrefillStage:
         key = ("write", window, count, draft)
         if key in self._ops:
             return self._ops[key]
-        from vllm_torchtpu.kernels import pool_adapters
         from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_prefill
 
         num_raw, mla_raw, kda_raw = len(self._raw), self._mla_raw, self._kda_raw
+        kda_segments = self._kda_segments
         indexed = self._index is not None
         num_pools = num_raw + indexed
         draft_raw = self._draft_raw if draft else ()
@@ -1920,38 +1908,13 @@ class KimiPrefillStage:
             shards = split * kda_blocks.reshape(count, -1)[:, :, None] + jnp.arange(
                 split
             )
-            for k, index in enumerate(kda_raw):
-                ids = shards[:, k].reshape(-1)
-                ssm_shape = jax.eval_shape(
-                    lambda raw=raws[index], ids=ids: pool_adapters.gather_region(
-                        raw,
-                        ids,
-                        tok0=0,
-                        ntok=SSM_ROWS,
-                        out_dtype=jnp.float32,
-                        out_lanes=128,
-                    )
-                ).shape
-                ssm = recurrent[k].reshape(count * split, -1, 128)
-                ssm = jnp.pad(ssm, ((0, 0), (0, ssm_shape[1] - ssm.shape[1]), (0, 0)))
-                raws[index] = pool_adapters.scatter_region(
-                    raws[index], ssm, ids, tok0=0, ntok=SSM_ROWS
-                )
-                conv_shape = jax.eval_shape(
-                    lambda raw=raws[index], ids=ids: pool_adapters.gather_region(
-                        raw, ids, tok0=SSM_ROWS, ntok=CONV_ROWS, out_dtype=jnp.bfloat16
-                    )
-                ).shape
-                taps = conv[k].reshape(count * split, -1).astype(jnp.bfloat16)
-                taps = jnp.pad(
-                    taps, ((0, 0), (0, int(np.prod(conv_shape[1:])) - taps.shape[1]))
-                )
-                raws[index] = pool_adapters.scatter_region(
-                    raws[index],
-                    taps.reshape(conv_shape),
-                    ids,
-                    tok0=SSM_ROWS,
-                    ntok=CONV_ROWS,
+            for k, segments in enumerate(kda_segments):
+                write_kda_state(
+                    raws,
+                    segments,
+                    lambda c: shards[:, c].reshape(-1),
+                    recurrent[k].reshape(count * split, -1),
+                    conv[k].reshape(count * split, -1).astype(jnp.bfloat16),
                 )
             written = tuple(
                 raw.reshape(p.shape) for raw, p in zip(raws, pools, strict=True)

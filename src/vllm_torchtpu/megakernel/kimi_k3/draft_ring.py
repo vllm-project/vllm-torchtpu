@@ -18,8 +18,8 @@ projected keys and values of the target's residual streams entering the aux
 layers (block snapshots, or streams the prefill taps: ``PrefillRing.tapped``);
 a decoder that starts it empty drafts poorly until
 it fills. :class:`PrefillRing` computes it window by window from the prefill
-stack's residual streams, the pool writer stores it in the draft rows of the
-request's KDA state blocks (``pools.write_draft_rings``), and the KV transfer
+stack's residual streams, the pool writer stores it beside the request's KDA
+states (``pools.ring_sites``, ``pools.write_ring``), and the KV transfer
 carries it to ``KdaImporter.import_ring``. Each rank gathers the draft's
 ``fc``, ``kv``, ``kvnorm`` and ``hidden_norm`` shards (``dspark-<revision>`` in
 the pre-shard directory) into replicated weights and projects its own window

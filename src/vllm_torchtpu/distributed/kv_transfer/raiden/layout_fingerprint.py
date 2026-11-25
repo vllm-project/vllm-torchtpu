@@ -242,7 +242,8 @@ def measured_kimi_k3_layout_fingerprint(
 
     ``sub_blocks``: decode pages per block of Kimi-K3.1's index-key cache
     (a pipeline stage's block holds those of several decode ranks).
-    ``ring``: where the DSpark ring slots outside the KDA blocks are
+    ``ring``: where the DSpark ring is when it leaves the KDA blocks' draft
+    rows (packed KDA states, or a PP8 prefill's slots in the last MLA pool)
     (``pool_manifest.KimiRingSites``), the same for every stage and peer.
     """
     if state_fragment_heads <= 0:
@@ -291,7 +292,19 @@ def measured_kimi_k3_layout_fingerprint(
     payload["gdn_conv_layout"] = "kda-rank-blocked-tap-qkv-head-dim-fp32-v1"
     payload["state_fragment_heads"] = int(state_fragment_heads)
     if ring is not None:
-        payload["kda_ring"] = dataclasses.asdict(ring)
+        if ring.index_rows:
+            # The ring's first index_rows rows of a page move as one byte range:
+            # whole row groups of the index pages' full-width tiles.
+            tiles = payload["layouts"][TAG_DSA_IDX]["tiles"]
+            if ring.index_rows % (tiles[1][0] if len(tiles) > 1 else 1):
+                raise RuntimeError(
+                    f"index-key rows {ring.index_rows} split tiles {tiles}"
+                )
+        # Only the fields of the ring's placement (packed KDA states or a PP8
+        # prefill's pool slots), so either fingerprint stays as it was.
+        payload["kda_ring"] = {
+            k: v for k, v in dataclasses.asdict(ring).items() if v not in ((), 0)
+        }
     return canonical_layout_fingerprint(payload), payload
 
 
@@ -393,7 +406,7 @@ def _measure_packed_row_layouts(
     for pool in manifest.pools:
         tag = class_tag(pool.tag)
         if tag.startswith(KDA_RING_TAGS):
-            continue  # in pages the fa pools measure; not on every stage
+            continue  # in pages the fa and dsa.idx pools measure; not on every stage
         tensor = manifest.storages[pool.storage_index]
         shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
         word_rows = len(shape) == 3 and int(tensor.element_size()) == 4

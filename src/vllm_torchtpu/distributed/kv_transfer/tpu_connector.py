@@ -2981,6 +2981,7 @@ class TPURaidenConnectorWorker:
             manifest = rpm.build_kimi_k3_pool_manifest(
                 **manifest_args,
                 extra_state_rows=megakernel.draft_ring_rows(self.vllm_config),
+                whole_state_blocks=megakernel.packed_kda_states(self.vllm_config),
                 ring=megakernel.ring_sites(self.vllm_config),
                 per_layer_tags=_use_per_layer_pool_tags(),
                 sub_blocks=_kimi_stage_fan_out(self.vllm_config),
@@ -7305,6 +7306,7 @@ class TPURaidenConnectorWorker:
         RESHARD_BOUNDED_STAGING_DESIGN.md).
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import KDA_RING_TAGS
 
         group_of_layer: dict[str, int] = {}
         for index, group in enumerate(kv_cache_groups or ()):
@@ -7327,6 +7329,10 @@ class TPURaidenConnectorWorker:
                 # Kimi-K3.1's index-key pages sit under the MLA block ids.
                 blocks = fa_pages
                 table = rpm.TAG_DSA_IDX
+            elif tag.startswith(KDA_RING_TAGS):
+                # The DSpark ring's pools sit under their KDA group's block id.
+                blocks = 1
+                table = rpm.class_tag(tag).rsplit(".", 1)[1]
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
                 blocks = 1
             elif tag.startswith(rpm.TAG_KDA_RING_POOL):

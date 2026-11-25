@@ -63,18 +63,21 @@ from vllm_torchtpu.megakernel.config import MegakernelEngineConfig
 from vllm_torchtpu.megakernel.kimi_k3.config import active as active_config
 from vllm_torchtpu.megakernel.kimi_k3.layout import NUM_LAYERS
 from vllm_torchtpu.megakernel.kimi_k3.pools import (
-    CONV_ROWS,
     KDA_LAYERS,
     MLA_LAYERS,
-    SSM_ROWS,
+    RingSite,
+    StateSegment,
     bind_raw_pools,
     draft_raw_pools,
     index_raw_cache,
     kda_blocks_at_column,
     kda_blocks_at_length,
-    read_draft_rings,
+    pool_ring_sites,
+    read_kda_state,
+    read_ring,
     tp_rank_permutation,
-    write_draft_rings,
+    write_kda_state,
+    write_ring,
 )
 from vllm_torchtpu.megakernel.kimi_k3.program import (
     DCP_SIZE,
@@ -993,10 +996,11 @@ class PoolWriter:
     pools, and reads KDA states back (a prefix hit's).
 
     ``raw_pools`` are the distinct pool tensors (``layout.cache_layout()``);
-    ``mla_raw[m]`` / ``kda_raw[k]`` index them for MLA layer ``m`` and KDA
-    layer ``k`` (``pools.bind_raw_pools``). KDA heads are written in
-    vLLM TP-rank order (``state_perm``, from the kernel's mesh order) and
-    read back in mesh order. ``index``: Kimi-K3.1's index-key cache
+    ``mla_raw[m]`` / ``kda_raw[c]`` index them for MLA layer ``m`` and the
+    ``c``-th KDA layer with a KV cache group, and ``kda_segments`` place each
+    KDA state in those layers' blocks (``pools.bind_raw_pools``). KDA heads
+    are written in vLLM TP-rank order (``state_perm``, from the kernel's mesh
+    order) and read back in mesh order. ``index``: Kimi-K3.1's index-key cache
     (``pools.index_raw_cache``, the decoder's layout), written with the
     latents and copied with the pools' blocks.
     """
@@ -1010,6 +1014,8 @@ class PoolWriter:
         kda_raw: list[int],
         state_perm: list[tuple[int, int]] | None,
         index: torch.Tensor | None = None,
+        *,
+        kda_segments: Sequence[tuple[StateSegment, ...]],
     ) -> None:
         self.mesh, self.rank = mesh, rank
         self.raw_pools = raw_pools
@@ -1030,6 +1036,11 @@ class PoolWriter:
                     f"{tuple(index.shape)} {index.dtype}"
                 )
         self.mla_raw, self._kda_raw = tuple(mla_raw), tuple(kda_raw)
+        # Block columns per sequence: one per KDA layer with a KV cache group.
+        self.kda_columns = len(self._kda_raw)
+        self._kda_segments = tuple(kda_segments)
+        # Where each sequence's DSpark ring is (pools.pool_ring_sites).
+        self.ring_sites: tuple[RingSite, ...] = ()
         self._perm = (
             None
             if state_perm is None
@@ -1114,43 +1125,16 @@ class PoolWriter:
 
     def _write_kda(self, raws: list, recurrent, conv, kda_blocks, count: int) -> list:
         """(inside an op) ``count`` sequences' KDA states, ``[69, count,
-        ...]``, into ``kda_blocks`` ``[count * 69]`` (each sequence's 69
+        ...]``, into ``kda_blocks`` ``[count * kda_columns]`` (each sequence's
         blocks in turn; unused sequences aim at the null block)."""
-        from vllm_torchtpu.kernels import pool_adapters
-
-        blocks = kda_blocks.reshape(count, KDA_LAYERS)
-        for k in range(KDA_LAYERS):
-            index, ids = self._kda_raw[k], blocks[:, k]
-            ssm_shape = jax.eval_shape(
-                lambda raw=raws[index], ids=ids: pool_adapters.gather_region(
-                    raw,
-                    ids,
-                    tok0=0,
-                    ntok=SSM_ROWS,
-                    out_dtype=jnp.float32,
-                    out_lanes=128,
-                )
-            ).shape
-            ssm = recurrent[k].reshape(count, -1, 128)
-            ssm = jnp.pad(ssm, ((0, 0), (0, ssm_shape[1] - ssm.shape[1]), (0, 0)))
-            raws[index] = pool_adapters.scatter_region(
-                raws[index], ssm, ids, tok0=0, ntok=SSM_ROWS
-            )
-            conv_shape = jax.eval_shape(
-                lambda raw=raws[index], ids=ids: pool_adapters.gather_region(
-                    raw, ids, tok0=SSM_ROWS, ntok=CONV_ROWS, out_dtype=jnp.bfloat16
-                )
-            ).shape
-            taps = conv[k].reshape(count, -1).astype(jnp.bfloat16)
-            taps = jnp.pad(
-                taps, ((0, 0), (0, int(np.prod(conv_shape[1:])) - taps.shape[1]))
-            )
-            raws[index] = pool_adapters.scatter_region(
-                raws[index],
-                taps.reshape(conv_shape),
-                ids,
-                tok0=SSM_ROWS,
-                ntok=CONV_ROWS,
+        blocks = kda_blocks.reshape(count, self.kda_columns)
+        for k, segments in enumerate(self._kda_segments):
+            write_kda_state(
+                raws,
+                segments,
+                lambda c: blocks[:, c],
+                recurrent[k].reshape(count, -1),
+                conv[k].reshape(count, -1).astype(jnp.bfloat16),
             )
         return raws
 
@@ -1172,15 +1156,15 @@ class PoolWriter:
         key bytes and exponents, its index page too) into block ``table[0, p]``
         (``[1, W / page]``, this rank's own table: the null block for pages it
         does not own or not to write), then sequence ``s``'s KDA states at its
-        checkpoint into ``blocks_at[s * 69:(s + 1) * 69]`` and its final ones
-        into ``kda_blocks[s * 69:...]``. Only the first ``len(kda_blocks) //
-        69`` slots' states are written (:func:`live_slots`: the window's used
-        ones, rounded up); the rest of the window's slots are unused. ``rings``:
-        each of those sequences' DSpark ring ``(cache, meta)`` after the
-        window and at its checkpoint (:meth:`PrefillRing.update`), written
-        with the states."""
+        checkpoint into ``blocks_at[s * C:(s + 1) * C]`` and its final ones
+        into ``kda_blocks[s * C:...]`` (``C``: ``kda_columns``). Only the
+        first ``len(kda_blocks) // C`` slots' states are written
+        (:func:`live_slots`: the window's used ones, rounded up); the rest of
+        the window's slots are unused. ``rings``: each of those sequences'
+        DSpark ring ``(cache, meta)`` after the window and at its checkpoint
+        (:meth:`PrefillRing.update`), written with the states."""
         window, slots = int(latents.shape[2]), int(recurrent.shape[2])
-        count = int(kda_blocks.shape[0]) // KDA_LAYERS
+        count = int(kda_blocks.shape[0]) // self.kda_columns
         self._adopt(
             self._write_op(window, slots, count)(
                 latents,
@@ -1312,64 +1296,76 @@ class PoolWriter:
         return self._ops[key]
 
     def _write_rings(self, rings: list, blocks: torch.Tensor) -> list[torch.Tensor]:
-        """Each sequence's DSpark ring ``(cache, meta)`` into the draft rows of
-        its 69 state blocks (``blocks`` ``[n * 69]``). Its own op: with the
-        window's other writes, 16 sequences' rings would exceed the 64
-        arguments a torch op takes."""
+        """Each sequence's DSpark ring ``(cache, meta)`` into ``ring_sites``
+        (``blocks`` ``[n * kda_columns]``). Its own op: with the window's other
+        writes, 16 sequences' rings would exceed the 64 arguments a torch op
+        takes."""
         return self._adopt(
             self._rings_op(len(rings))(
-                *self.raw_pools,
+                *self._ring_pools(),
                 blocks,
                 *(cache for cache, _ in rings),
                 *(meta for _, meta in rings),
-            )
+            ),
+            self._ring_pools(),
         )
+
+    def _ring_pools(self) -> list[torch.Tensor]:
+        """The tensors the DSpark rings' sites are in: the unified pools, and
+        with packed KDA states the index-key cache."""
+        if self.kda_columns == len(self._kda_segments):
+            return self.raw_pools
+        return self._pools()
 
     def _rings_op(self, count: int) -> Any:
         key = ("write_rings", count)
         if key not in self._ops:
             num_raw, perm = len(self.raw_pools), self._perm
+            num_pools = len(self._ring_pools())
+            columns, sites = self.kda_columns, self.ring_sites
             (dspark,) = kernel_modules("dspark")
 
             def body(*args):
                 raws = list(args[:num_raw])
-                blocks = args[num_raw]
-                caches = args[num_raw + 1 : num_raw + 1 + count]
-                metas = args[num_raw + 1 + count :]
+                index = args[num_raw] if num_pools > num_raw else None
+                blocks = args[num_pools].reshape(count, columns)
+                caches = args[num_pools + 1 : num_pools + 1 + count]
+                metas = args[num_pools + 1 + count :]
                 caches = jnp.stack([cache[0] for cache in caches])
                 parity = jax.lax.axis_index(AXIS) % 2  # kernel rank order
                 packed = dspark.pack_ring(caches, jnp.stack(metas), parity)
                 if perm is not None:
                     packed = jax.lax.ppermute(packed, AXIS, perm)
-                return tuple(
-                    write_draft_rings(
-                        raws, self._kda_raw, packed, blocks.reshape(count, KDA_LAYERS)
-                    )
+                raws, index = write_ring(
+                    raws,
+                    index,
+                    sites,
+                    packed.reshape(count, -1, packed.shape[-1]),
+                    lambda column: blocks[:, column],
                 )
+                return (*raws, *([] if index is None else [index]))
 
             self._ops[key] = register_op(
-                f"pallas::k3_prefill_write_rings{count}_r{num_raw}_halves",
+                f"pallas::k3_prefill_write_rings{count}_r{num_pools}_halves",
                 self.mesh,
                 body,
-                (P(AXIS),) * num_raw + (P(),) + (P(AXIS),) * count + (P(),) * count,
-                (P(AXIS),) * num_raw,
-                donate_argnums=tuple(range(num_raw)),
-                export_key=repr(
-                    ("write_rings", self.layout, count, self._kda_raw, self._perm)
-                ),
+                (P(AXIS),) * num_pools + (P(),) + (P(AXIS),) * count + (P(),) * count,
+                (P(AXIS),) * num_pools,
+                donate_argnums=tuple(range(num_pools)),
+                export_key=repr(("write_rings", self.layout, count, sites, self._perm)),
             )
         return self._ops[key]
 
     def read_rings(
         self, draft_config: Any, kda_blocks: torch.Tensor, lengths: list[int]
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """The DSpark rings in the draft rows of ``kda_blocks`` (``[n *
-        69]``, a prefix hit's state blocks per sequence) for ``lengths``
-        tokens, in mesh order: ``(cache, meta)`` per sequence -- an empty ring
-        covering the length where the blocks hold none for it."""
+        """The DSpark rings at the sites of ``kda_blocks`` (``[n *
+        kda_columns]``, a prefix hit's state blocks per sequence) for
+        ``lengths`` tokens, in mesh order: ``(cache, meta)`` per sequence --
+        an empty ring covering the length where the blocks hold none for it."""
         sequences = len(lengths)
         out = self._read_rings_op(draft_config, sequences)(
-            *self.raw_pools,
+            *self._ring_pools(),
             kda_blocks,
             torch.tensor(lengths, dtype=torch.int32).to("tpu"),
         )
@@ -1379,7 +1375,10 @@ class PoolWriter:
         key = ("read_rings", sequences)
         if key not in self._ops:
             (dspark,) = kernel_modules("dspark")
-            num_raw, kda_raw, c = len(self.raw_pools), self._kda_raw, draft_config
+            num_raw, c = len(self.raw_pools), draft_config
+            num_pools = len(self._ring_pools())
+            columns, sites = self.kda_columns, self.ring_sites
+            shape = (sequences, dspark.RING_STATE_LAYERS, dspark.RING_BLOCK_ROWS, -1)
             perm = (
                 None
                 if self._perm is None
@@ -1387,14 +1386,17 @@ class PoolWriter:
             )
 
             def body(*args):
-                raws, blocks, lengths = args[:num_raw], args[num_raw], args[num_raw + 1]
-                packed = read_draft_rings(
+                raws = args[:num_raw]
+                index = args[num_raw] if num_pools > num_raw else None
+                blocks = args[num_pools].reshape(sequences, columns)
+                lengths = args[num_pools + 1]
+                packed = read_ring(
                     raws,
-                    kda_raw,
-                    blocks.reshape(sequences, KDA_LAYERS),
-                    dspark.RING_ROW_LANES,
-                    dspark.RING_STATE_LAYERS,
-                )
+                    index,
+                    sites,
+                    lambda column: blocks[:, column],
+                    dspark.RING_STATE_LAYERS * dspark.RING_BLOCK_ROWS,
+                ).reshape(shape)
                 if perm is not None:
                     packed = jax.lax.ppermute(packed, AXIS, perm)
                 partner = dspark.ring_partner(packed, AXIS)
@@ -1410,13 +1412,13 @@ class PoolWriter:
                 )
 
             self._ops[key] = register_op(
-                f"pallas::k3_prefill_read_rings_r{num_raw}_s{sequences}",
+                f"pallas::k3_prefill_read_rings_r{num_pools}_s{sequences}",
                 self.mesh,
                 body,
-                (P(AXIS),) * num_raw + (P(), P()),
+                (P(AXIS),) * num_pools + (P(), P()),
                 (P(AXIS),) * sequences + (P(),) * sequences,
                 export_key=repr(
-                    ("read_rings", sequences, kda_raw, perm, dataclasses.astuple(c))
+                    ("read_rings", sequences, sites, perm, dataclasses.astuple(c))
                 ),
             )
         return self._ops[key]
@@ -1424,19 +1426,18 @@ class PoolWriter:
     def read_states(
         self, kda_blocks: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """KDA states: ``kda_blocks`` ``[n * 69]`` (each sequence's 69 blocks
-        in turn) -> ``[1, 69, n, ...]`` recurrent and conv states in mesh
-        order."""
-        sequences = int(kda_blocks.shape[0]) // KDA_LAYERS
+        """KDA states: ``kda_blocks`` ``[n * kda_columns]`` (each sequence's
+        blocks in turn) -> ``[1, 69, n, ...]`` recurrent and conv states in
+        mesh order."""
+        sequences = int(kda_blocks.shape[0]) // self.kda_columns
         recurrent, conv = self._read_states_op(sequences)(*self.raw_pools, kda_blocks)
         return recurrent, conv
 
     def _read_states_op(self, sequences: int) -> Any:
-        from vllm_torchtpu.kernels import pool_adapters
-
         key = ("read", sequences)
         if key not in self._ops:
-            num_raw, kda_raw = len(self.raw_pools), self._kda_raw
+            num_raw, kda_segments = len(self.raw_pools), self._kda_segments
+            columns = self.kda_columns
             perm = (
                 None
                 if self._perm is None
@@ -1446,28 +1447,13 @@ class PoolWriter:
             def body(*args):
                 raws, blocks = (
                     args[:num_raw],
-                    args[num_raw].reshape(sequences, KDA_LAYERS),
+                    args[num_raw].reshape(sequences, columns),
                 )
                 recurrent, conv = [], []
-                for k in range(KDA_LAYERS):
-                    raw, ids = raws[kda_raw[k]], blocks[:, k]
-                    ssm = pool_adapters.gather_region(
-                        raw,
-                        ids,
-                        tok0=0,
-                        ntok=SSM_ROWS,
-                        out_dtype=jnp.float32,
-                        out_lanes=128,
-                    )
-                    recurrent.append(ssm[:, : 3 * 128].reshape(-1, 3, 128, 128))
-                    taps = pool_adapters.gather_region(
-                        raw, ids, tok0=SSM_ROWS, ntok=CONV_ROWS, out_dtype=jnp.bfloat16
-                    )
-                    conv.append(
-                        taps.reshape(sequences, -1)[:, : 3 * 3 * 3 * 128].reshape(
-                            -1, 3, 3, 3, 128
-                        )
-                    )
+                for segments in kda_segments:
+                    ssm, taps = read_kda_state(raws, segments, lambda c: blocks[:, c])
+                    recurrent.append(ssm[:, : 3 * 128 * 128].reshape(-1, 3, 128, 128))
+                    conv.append(taps[:, : 3 * 3 * 3 * 128].reshape(-1, 3, 3, 3, 128))
                 recurrent, conv = jnp.stack(recurrent), jnp.stack(conv)
                 if perm is not None:
                     recurrent = jax.lax.ppermute(recurrent, AXIS, perm)
@@ -1615,8 +1601,8 @@ class KimiPrefiller:
         holds a request's MLA pages and where each KDA layer's state blocks
         are."""
         self.load_weights()
-        raw_pools, mla_raw, kda_raw, mla_names, kda_names = bind_raw_pools(
-            caches, self.config.kv_cache_dtype
+        raw_pools, mla_raw, kda_raw, mla_names, kda_names, kda_segments = (
+            bind_raw_pools(caches, self.config.kv_cache_dtype)
         )
         index = index_raw_cache(caches)
         if (index is None) != (self.config.dsa is None):
@@ -1631,6 +1617,7 @@ class KimiPrefiller:
             kda_raw,
             self._state_perm,
             index,
+            kda_segments=kda_segments,
         )
         if self.draft_latents is not None:
             self.draft_latents.bind(draft_raw_pools(caches))
@@ -1648,6 +1635,15 @@ class KimiPrefiller:
                 f"K3 prefill: KDA layers {missing[:3]}... are in no KV cache group"
             )
         self._kda_groups = [(of[n], int(groups[of[n]].block_size)) for n in kda_names]
+        if self.ring is not None:
+            self._writer.ring_sites = pool_ring_sites(
+                kda_raw,
+                kda_segments,
+                [g for g, _ in self._kda_groups],
+                mla_raw,
+                index,
+                self.ring.config,
+            )
 
     def _zeros(self) -> torch.Tensor:
         if self._zero_logits is None:
@@ -1860,7 +1856,7 @@ class KimiPrefiller:
                     state.ring = ring
 
     def _zero_blocks(self) -> torch.Tensor:
-        return torch.zeros(KDA_LAYERS, dtype=torch.int32).to("tpu")
+        return torch.zeros(len(self._kda_groups), dtype=torch.int32).to("tpu")
 
     def _zero_state(self) -> tuple[torch.Tensor, torch.Tensor]:
         # Only ever an input of stack_states (not donated): one pair serves all.
@@ -2193,8 +2189,8 @@ class KimiPrefiller:
                         conv,
                         *pools,
                         i32(1, window // self.page_tokens),
-                        i32(live * KDA_LAYERS),
-                        i32(live * KDA_LAYERS),
+                        i32(live * writer.kda_columns),
+                        i32(live * writer.kda_columns),
                     ),
                 )
                 if ring is not None and live not in ring_writes:  # shared by windows
@@ -2202,18 +2198,18 @@ class KimiPrefiller:
                     add(
                         writer._rings_op(live),
                         (
-                            *pools,
-                            i32(live * KDA_LAYERS),
+                            *writer._ring_pools(),
+                            i32(live * writer.kda_columns),
                             *(cache,) * live,
                             *(i32(2),) * live,
                         ),
                     )
-        hit = i32(self.slots * KDA_LAYERS)
+        hit = i32(self.slots * writer.kda_columns)
         add(writer._read_states_op(self.slots), (*pools, hit))
         if ring is not None:
             add(
                 writer._read_rings_op(ring.config, self.slots),
-                (*pools, hit, i32(self.slots)),
+                (*writer._ring_pools(), hit, i32(self.slots)),
             )
         add(writer._copy_op(), (*writer._pools(), i32(COPY_PAIRS), i32(COPY_PAIRS)))
         logits = torch.empty((self.config.max_num_seqs, VOCAB), dtype=torch.float32)
@@ -2327,8 +2323,8 @@ class KimiPrefiller:
                     recurrent_at,
                     conv_at,
                     _rank_zeros_i32(window // self.page_tokens),
-                    _zeros_i32(live * KDA_LAYERS),
-                    _zeros_i32(live * KDA_LAYERS),
+                    _zeros_i32(live * writer.kda_columns),
+                    _zeros_i32(live * writer.kda_columns),
                     (ring_out["after"], ring_out["at"])
                     if "after" in ring_out
                     else None,
@@ -2342,11 +2338,13 @@ class KimiPrefiller:
                     writer.layout.block_shape,
                 )
         count = self.slots  # a hit-state read's sequences (_read_hit_states)
-        outputs.append(writer.read_states(_zeros_i32(count * KDA_LAYERS))[0])
+        outputs.append(writer.read_states(_zeros_i32(count * writer.kda_columns))[0])
         if self.ring is not None:
             outputs.append(
                 writer.read_rings(
-                    self.ring.config, _zeros_i32(count * KDA_LAYERS), [0] * count
+                    self.ring.config,
+                    _zeros_i32(count * writer.kda_columns),
+                    [0] * count,
                 )[0][0]
             )
         # Copy-on-write prefix hits (the null block onto itself).
