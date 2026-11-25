@@ -197,7 +197,7 @@ def test_ced_forward_skips_sp_all_gather_on_empty_replay_plan(monkeypatch):
     monkeypatch.setattr(
         v2_model,
         "start_decoder_replay_coordination",
-        lambda plan, count: lambda: SimpleNamespace(
+        lambda plan, count, agreed=None: lambda: SimpleNamespace(
             indices=(),
             padded_num_tokens=4,
             query_start_loc=(0, 0),

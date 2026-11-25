@@ -33,13 +33,19 @@ class DecoderReplayPlan:
 
 
 def start_decoder_replay_coordination(
-    plan: DecoderReplayPlan | None, num_tokens: int
+    plan: DecoderReplayPlan | None, num_tokens: int, agreed_rows: int | None = None
 ) -> Callable[[], DecoderReplayPlan | None]:
     """Start agreeing on one decoder row bucket across EP participants.
 
-    The returned call waits for the DP all-reduce and gives the coordinated
-    plan, so the caller can enqueue other work while the replicas meet.
+    `agreed_rows` is the runner's row count for every stage of this forward,
+    agreed one step ahead (dp_step.AGREED_ROWS): it is already the bucket, so
+    no all-reduce runs. Without it the returned call waits for the DP
+    all-reduce and gives the coordinated plan, so the caller can enqueue other
+    work while the replicas meet.
     """
+    if agreed_rows is not None:
+        agreed = replace(plan, padded_num_tokens=agreed_rows) if plan else None
+        return lambda: agreed
     group = get_dp_group()
     if group.world_size == 1:
         return lambda: plan
