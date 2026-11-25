@@ -52,6 +52,8 @@ every bit resolved keeps its threshold while such a row runs its later rounds.
 Plain decode in 16-rank DCP groups counts the 64-bin window with 4-bit digits
 after it, over each row's candidates, or with 6-bit digits (the window's 64
 counts a row: the same packets), so widths 6, 6, 6, 4.
+Verifies in 16-rank DCP groups and Kimi-K3.1's DCP32 verifies of :data:`mla_dcp.SEEDED_SELECT_SHAPES` take
+the 6-bit digits.
 
 Seeded window (``SelectForm.seeded``). The caller keeps each row's threshold key from the step
 before, for the same MLA layer (its seed, the same on every member: the counts are the group's
@@ -333,13 +335,13 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     (``even`` when passes follow each other with no exchange between them);
     ``KernelConfig.dsa_select_packed_unroll`` packed counts at 16 and 32 rows, and at 64 with the window,
     and ``KernelConfig.dsa_select_count_unroll`` the unroll of the forms of
-    eight rows and below; one or two sequences of eight rows (:func:`mla_dcp.one_sequence_of_eight`,
-    :func:`mla_dcp.two_sequences_of_eight`) and Kimi-K3.1's DCP32 B4x4 verify the 8-row pack16 form with
-    the first round's window and the exchange through the chip's other rank (the select works row by
-    row, so an 8-row block may hold two sequences); at Kimi-K3.1's other DCP32 verify shapes
-    (:func:`mla_dcp.verify_shape`) and at plain B32 with no attention DP the first round's window; calls
-    of ``KernelConfig.dsa_select_window_rows`` rows and more in 16-rank DCP groups (plain decode and
-    verifies) the first round's window, then 4-bit digits over the candidates (6-bit from
+    eight rows and below; one sequence of eight rows (:func:`mla_dcp.one_sequence_of_eight`), and with
+    ``KernelConfig.dsa_select_window_rows`` 0 the shapes of :data:`mla_dcp.SEEDED_SELECT_SHAPES`, the
+    8-row pack16 form with the first round's window and the exchange through the chip's other rank; at
+    Kimi-K3.1's other DCP32 verify shapes (:func:`mla_dcp.verify_shape`) and at plain B32 with no
+    attention DP the first round's window; calls of ``KernelConfig.dsa_select_window_rows`` rows and
+    more in 16-rank DCP groups (plain decode and verifies) and at :data:`mla_dcp.SEEDED_SELECT_SHAPES`
+    the first round's window, then 4-bit digits over the candidates (6-bit from
     ``KernelConfig.dsa_select_window_wide_rows`` rows), and ``KernelConfig.dsa_select_window_gather``
     gathered keys, their counts 16-bit with ``KernelConfig.dsa_select_pack16`` below 2^16 local tokens.
     ``seeded`` (the caller holds each row's seed, :class:`TopkSelect`): that form's first round around
@@ -352,7 +354,9 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
                                 or mla_dcp.verify_shape(rows, sequence_rows) in mla_dcp.VERIFY_SHAPES
                                 or (rows, sequence_rows) == (32, 1) and _config().attention_dp == 1)
     window_rows, wide_rows = _config().dsa_select_window_rows, _config().dsa_select_window_wide_rows
-    if window_rows and mla_dcp.GROUP == 16 and rows >= window_rows and stop != "off":
+    seeded_dcp32 = (mla_dcp.GROUP == 32 and _config().attention_dp == 1 and passes == 1
+                    and mla_dcp.verify_shape(rows, sequence_rows) in mla_dcp.SEEDED_SELECT_SHAPES)
+    if window_rows and (mla_dcp.GROUP == 16 or seeded_dcp32) and rows >= window_rows and stop != "off":
         bits = 6 if wide_rows and rows >= wide_rows else 4
         wire = "pack16" if PACK16 and local_tokens < 2**16 else "int32"
         shape = (rows * passes * _config().attention_dp // sequence_rows, sequence_rows)
@@ -1336,7 +1340,8 @@ class TopkSelect:
 
     def _compact(self, keys):
         """The keys in each row's bin into the ``SelectForm.compact`` planes (lane by lane,
-        in plane order), or the full-count flag: a row that starts over or a lane with more."""
+        in plane order), or the full-count flag: a row that starts over or a lane with more (early rows
+        never count)."""
         slots, tile = self.form.compact, (SUBLANES, LANES)
         assert BLOCK_PLANES + self.blocks <= CANDIDATE_PLANES_SLOT < COMPACT_SLOT
 
@@ -1358,8 +1363,9 @@ class TopkSelect:
                 jnp.zeros(tile, jnp.int32), (jnp.full(tile, INT32_MIN, jnp.int32),) * slots))
             for k, value in enumerate(held):
                 self._state(STATE_PLANES + k)[block, :] = value
-            return (jnp.maximum(full, ((count > slots) | (left >= 32)).astype(jnp.int32)),
-                    jnp.maximum(most, jnp.minimum(count, slots)))
+            late = self._early(self._state(EARLY)[block, :]) == 0
+            return (jnp.maximum(full, (late & ((count > slots) | (left >= 32))).astype(jnp.int32)),
+                    jnp.maximum(most, jnp.where(late, jnp.minimum(count, slots), 0)))
 
         zero = jnp.zeros(tile, jnp.int32)
         full, most = jax.lax.fori_loop(0, self.blocks, per_block, (zero, zero))

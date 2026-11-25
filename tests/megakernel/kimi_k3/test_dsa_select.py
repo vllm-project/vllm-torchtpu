@@ -413,23 +413,25 @@ def test_two_sequences_of_eight_take_the_window_form(monkeypatch):
     monkeypatch.setattr(dsa_select, "PACK16", True)
     monkeypatch.setattr(dsa_select, "STOP", True)
     monkeypatch.setattr(dsa_select, "COUNT_UNROLL", 2)
-    form = dsa_select.select_form(16, 4096, 1, 8)
-    assert (form.bits, form.exchange, form.wire, form.window) == (
-        8,
-        "chip",
-        "pack16",
-        True,
-    )
-    assert form.compact == dsa_select.COMPACT_SLOTS
-    # So does B4x4 (four sequences of four rows, two in each 8-row block).
-    assert dsa_select.select_form(16, 4096, 1, 4) == form
+    # B2x8 and B4x4 at DCP32 take the seeded 16-rank window form.
+    for sequence_rows in (8, 4):
+        form = dsa_select.select_form(16, 4096, 1, sequence_rows)
+        gather = dsa_select._config().dsa_select_window_gather
+        assert (form.bits, form.exchange, form.wire, form.window, form.gather) == (
+            6,
+            "flat",
+            "pack16",
+            True,
+            gather,
+        )
+        assert dsa_select.select_form(16, 4096, 1, sequence_rows, seeded=True).seeded
     # Other 16-row calls keep the 16-row form.
     for args in ((16, 4096, 1, 1), (16, 4096, 2, 8)):
         assert not dsa_select.select_form(*args).window
     # At 2^16 local tokens both take the 16-row window form: 16-bit counts would overflow.
     for args in ((16, 2**16, 1, 8), (16, 2**16, 1, 4)):
         form = dsa_select.select_form(*args)
-        assert (form.bits, form.wire, form.window) == (4, "int32", True)
+        assert (form.bits, form.wire, form.window) == (6, "int32", True)
 
 
 def test_pack16_form_needs_a_flat_exchange_of_packed_counts():

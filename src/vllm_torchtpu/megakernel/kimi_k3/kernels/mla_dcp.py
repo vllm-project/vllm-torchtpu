@@ -343,7 +343,7 @@ def one_sequence_of_eight(rows, sequence_rows) -> bool:
 
 def two_sequences_of_eight(rows, sequence_rows) -> bool:
     """A call of two sequences of 8 rows with no attention DP: Kimi-K3.1's B2x8 at DCP32, whose
-    select takes the 8-row window form."""
+    select takes the 8-row window form with ``KernelConfig.dsa_select_window_rows`` 0."""
     return (rows, sequence_rows) == (16, 8) and _config().attention_dp == 1
 
 
@@ -355,6 +355,8 @@ def verify_shape(rows, sequence_rows):
 
 # Kimi-K3.1's DCP32 verify shapes in serving (:func:`verify_shape`).
 VERIFY_SHAPES = ((1, 8), (2, 4), (2, 8), (4, 4), (8, 4), (16, 4))
+# The DCP32 verify shapes whose select takes the seeded window form (dsa_select.select_form).
+SEEDED_SELECT_SHAPES = ((4, 4), (2, 8))
 # The verify shapes whose rows read a page step's selection as its two mask tiles.
 MASK_TILE_SHAPES = ((2, 4), (4, 4), (8, 4), (16, 4), (2, 8), (4, 8), (8, 8))
 

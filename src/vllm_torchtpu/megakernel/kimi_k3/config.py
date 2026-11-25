@@ -295,10 +295,10 @@ class KernelConfig:
     # planes a loop trip (as dsa_select_count_unroll at 2 or 4).
     dsa_select_packed_unroll: int = 4
     # Kimi-K3.1's select in 16-rank DCP groups (attention DP2) at this many rows
-    # and more, plain decode and verifies (0: off): a first round over the
-    # 64-bin window of the scores' exponents, the keys in each row's bin
-    # compacted, then 4-bit digits over the candidates (dsa_select module
-    # docstring); one pass or halves.
+    # and more, plain decode and verifies, and at the DCP32 B4x4 and B2x8
+    # verifies (0: off): a first round over the 64-bin window of the scores'
+    # exponents, the keys in each row's bin compacted, then 4-bit digits over
+    # the candidates (dsa_select module docstring); one pass or halves.
     dsa_select_window_rows: int = 16
     # Candidate planes a row keeps per lane in that form (a lane with more
     # counts every plane): two passes' select state over half of the index
@@ -317,11 +317,11 @@ class KernelConfig:
     # more in a row's bin, every member finds the row's threshold from them and
     # the later digit rounds have nothing left to resolve. The same selection.
     dsa_select_window_gather: int = 30
-    # Attention DP2's plain and verify steps: that form's first round around each
-    # row's threshold key from the step before (dsa_select.SelectForm.seeded, kept
-    # in the index cache's null block, dsa_cache.select_seeds); when every row's
-    # threshold lands in a fine bin, the gathered keys go a round earlier. The
-    # same selection.
+    # Attention DP2's plain and verify steps and the DCP32 B4x4 and B2x8 verifies:
+    # that form's first round around each row's threshold key from the step
+    # before (dsa_select.SelectForm.seeded, kept in the index cache's null block,
+    # dsa_cache.select_seeds); when every row's threshold lands in a fine bin, the
+    # gathered keys go a round earlier. The same selection.
     dsa_select_seeds: bool = True
     # Kimi-K3.1's window-form select at these attention DP2 shapes (requests, rows
     # per sequence): the marking bounds each row by its local tokens before the new

@@ -125,9 +125,10 @@ ROUTED_EXPERT_SLOTS = _config().routed_expert_slots  # expert ring slots (VMEM) 
 # The aggregate engine's stream over the native layout runs from this many rows; at 8 rows (B1x8, B2x4) Kimi's loop with its
 # one-sequence forms is as fast or faster (B1x8 7.64 against 7.93 ms, B2x4 8.44 against 8.45).
 NATIVE_STREAM_MIN_ROWS = 16
-# The aggregate engine's B4x4 verify with the native-layout stream: the stream's early setup and the router's latent overlap
-# (B3 10.41 -> 10.29 ms, B4 11.15 -> 11.02, tokens unchanged; at B8x4 early setup costs 0.12 ms).
-NATIVE_STREAM_EARLY_SHAPES = ((4, 4),)
+# The aggregate engine's B4x4 and B2x8 verifies with the native-layout stream: the stream's early setup and the router's
+# latent overlap (B3 10.41 -> 10.29 ms, B4 11.15 -> 11.02, B2x8 10.21 -> 10.09, tokens unchanged; at B8x4 early setup costs
+# 0.12 ms).
+NATIVE_STREAM_EARLY_SHAPES = ((4, 4), (2, 8))
 
 
 def _routed_stream(rows):
@@ -6450,12 +6451,14 @@ def mla(
         # One select per score-and-select pass (dsa_decode.select_rows): all rows, or each half.
         rows = batch_size // len(passes)
         positions = position_ref if order is None else order.at[2]
+        form = dsa_select.select_form(rows, local_tokens, len(passes), sequence_rows, seeded=index.seeds is not None)
+        seeds = tuple(ref.at[pl.ds(dcp[0].layer, 1)] for ref in index.seeds) if form.seeded else None
         selections = [dsa_select.TopkSelect(
             scratch, batch=rows, local_tokens=local_tokens,
             position_ref=positions if len(passes) == 1 else positions.at[pl.ds(g * rows, rows)],
             owner=dcp_attention.owner, member=dcp_attention.member, base=dcp_attention.base, group=dcp[0].group,
             page_tokens=dcp[0].page_tokens, skip=dcp_skip, scope=_phase,
-            form=dsa_select.select_form(rows, local_tokens, len(passes), sequence_rows))
+            form=form, seeds=seeds)
             for g, scratch in enumerate(passes)]
         scorer.selection = selections[0] if len(selections) == 1 else selections
         dcp_attention.index = scorer
@@ -6514,6 +6517,10 @@ def mla(
     compressed = _dot(
         hidden_ref[...], weights.key_value_down_projection_vmem[...]
     ).astype(jnp.bfloat16)
+    fields_after_down = (scorer is not None and not scorer.packet_fields and not early_fields
+                         and mla_dcp.verify_shape(batch_size, sequence_rows) == (4, 4))
+    if scorer is not None and fields_after_down:
+        pl.when(scorer.active)(fields)
     if scorer is not None and ring_in_attention:
         scorer.prime()  # the ring overlays the attention allocation, writable once both down dots are done
     key_value_latent = compressed[:, :512].astype(jnp.float32)
@@ -6556,7 +6563,7 @@ def mla(
     if scorer is not None:
         @pl.when(scorer.active)
         def indexer():  # over the consumed down projections: both dots are done
-            if not early_fields:
+            if not early_fields and not fields_after_down:
                 fields()
             index_key()  # the scorer reads the new token's key before the attention
             if scorer.s.debug is not None:
@@ -9489,7 +9496,8 @@ def stack(
     (one pass where the table's width would split the select in halves),
     valid only for steps whose rows all fit them (``dsa_decode.fits_capped``;
     :func:`decode_local` chooses); default the table's. ``select_seeds`` (Kimi-K3.1 under
-    attention DP): int32 ``[24, 128]``, MLA layer ``m``'s seed key of group row ``r`` at ``[m, r]``
+    attention DP or at the DCP32 B4x4 and B2x8 verifies): int32 ``[24, 128]``, MLA layer ``m``'s seed
+    key of group row (at DP1 select slot) ``r`` at ``[m, r]``
     (``dsa_select.SelectForm.seeded``, the same on every member of the DCP group); the stack
     returns the seeds its selects leave after every other output.
     """
@@ -9778,9 +9786,13 @@ def stack(
         raise ValueError("index_debug is Kimi-K3.1's")
     if index_cache is not None and not index_keys:
         raise ValueError("index_cache is Kimi-K3.1's: Kimi-K3's weights have no index-key projection")
-    if select_seeds is not None and (not index_keys or attention_dp == 1 or tuple(select_seeds.shape) != (
+    if select_seeds is not None and (not index_keys
+                                     or (attention_dp == 1 and mla_dcp.verify_shape(batch_size, sequence_rows)
+                                         not in mla_dcp.SEEDED_SELECT_SHAPES)
+                                     or tuple(select_seeds.shape) != (
             MLA_LAYERS, dsa_select.LANES) or select_seeds.dtype != jnp.int32):
-        raise ValueError(f"select_seeds are attention DP's int32 [{MLA_LAYERS}, {dsa_select.LANES}] with index keys")
+        raise ValueError(f"select_seeds are attention DP's or the DCP32 B4x4 and B2x8 verifies' int32 [{MLA_LAYERS}, "
+                         f"{dsa_select.LANES}] with index keys")
     debug_count = len(dsa_decode.DEBUG_OUTPUTS) if index_debug else 0
     seeded = int(select_seeds is not None)
     if index_keys and local_tokens // page_tokens > dsa_select.MAX_PAGES:
