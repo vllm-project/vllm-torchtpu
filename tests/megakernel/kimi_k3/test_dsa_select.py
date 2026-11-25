@@ -111,6 +111,7 @@ def _select_on_ranks(
     stops=None,
     words=False,
     seeds=None,
+    passes=1,
 ):
     """select_rows on ``group`` interpreted ranks (a shard_map over the host
     devices; rank ``d`` the page owner ``owners[d]``, default ``d``; ``form``
@@ -121,7 +122,8 @@ def _select_on_ranks(
     row) the select marks bit words, checked with their summary and counts.
     ``seeds`` (a seeded form): the rows' seed keys from their threshold keys
     (:func:`_threshold_keys`); a row then leaves a key at or at most a window
-    block below its threshold's, and a short row its seed."""
+    block below its threshold's, and a short row its seed. ``passes``: the rows
+    selected in that many passes (dsa_select.select_rows)."""
     import jax
     import jax.numpy as jnp
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call
@@ -175,6 +177,7 @@ def _select_on_ranks(
                 words=words,
                 interpret=interpret,
                 stats=True,
+                passes=passes,
                 **({"seeds": seed[0]} if seed is not None else {}),
             )
 
@@ -294,6 +297,30 @@ def test_dcp16_verifies_take_the_window_form(monkeypatch):
     monkeypatch.setattr(dsa_select, "PACK16", True)
     assert dsa_select.select_form(32, 2**16 - 512, 1, 4).wire == "pack16"
     assert dsa_select.select_form(32, 2**16, 1, 4).wire == "int32"
+
+
+def test_dcp16_b64x4_verify_passes_carry_the_parity(monkeypatch):
+    """Attention DP2's B64x4 verify (dsa_select_carry_parity_shapes) selects its 128
+    group rows in carried, seeded passes stopping after any round: two of 64 rows,
+    or four of 32 at wide tables. Plain B256's two passes keep the even stop. Within
+    dsa_select_capped_tokens' width the verify's 128 rows go in one seeded pass."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode, dsa_select, mla_dcp
+
+    monkeypatch.setattr(mla_dcp, "GROUP", 16)
+    monkeypatch.setattr(dsa_select, "STOP", True)
+    monkeypatch.setattr(dsa_select, "PACKED_UNROLL", 4)
+    config = dsa_select._config().replace(attention_dp=2, dcp_group=16)
+    monkeypatch.setattr(dsa_select, "_config", lambda: config)
+    monkeypatch.setattr(dsa_decode, "_config", lambda: config)
+    for rows, passes in ((64, 2), (32, 4)):
+        form = dsa_select.select_form(rows, 9216, passes, 4, seeded=True)
+        assert (form.carry, form.stop, form.seeded) == (True, "any", True)
+    form = dsa_select.select_form(64, 9216, 2, 1, seeded=True)
+    assert (form.carry, form.stop, form.seeded) == (False, "even", False)
+    assert dsa_decode.select_rows(128, 9216, 4) == 128
+    assert dsa_decode.select_rows(128, 9216, 1) == 64
+    form = dsa_select.select_form(128, 9216, 1, 4, seeded=True)
+    assert (form.carry, form.stop, form.seeded) == (False, "any", True)
 
 
 WORD_POINTS = [
@@ -907,6 +934,26 @@ def test_window_select_with_gathered_keys_has_no_races():
     _select_on_ranks(8, [WINDOW_POINTS[3]], races=True, form=_gathered_form())
 
 
+@pytest.mark.parametrize("passes", [2, 4])
+def test_window_select_in_carried_passes_is_the_reference(passes):
+    """The gathered window form in back-to-back passes over the rows, each stopping
+    after any round and continuing the exchange parity the pass before ended on:
+    exact, ties included."""
+    import dataclasses
+
+    form = dataclasses.replace(_gathered_form(wire="pack16"), carry=True)
+    for point in WINDOW_POINTS:
+        if point[0] // passes >= 8:
+            _select_on_ranks(8, [point], form=form, words=True, passes=passes)
+
+
+def test_window_select_in_carried_passes_has_no_races():
+    import dataclasses
+
+    form = dataclasses.replace(_gathered_form(wire="pack16"), carry=True)
+    _select_on_ranks(8, [WINDOW_POINTS[3]], races=True, form=form, words=True, passes=2)
+
+
 @pytest.mark.parametrize("words", [False, True])
 def test_window_select_with_a_mark_bound_is_the_reference(words):
     """The gathered window form with 16-bit counts and the new token left out of
@@ -983,12 +1030,53 @@ def test_seeded_window_select_resends_overflowed_gathered_keys(mode):
         _select_on_ranks(8, [point], form=form, seeds=SEED_MODES[mode])
 
 
+def test_seeded_window_select_at_128_rows_is_the_reference():
+    """A seeded call of 128 rows (dsa_select.MAX_BLOCKS 8-row blocks, every seed lane):
+    exact, ties included, each row leaving its threshold key."""
+    _select_on_ranks(
+        8,
+        [(128, 512, [3000, 2100, 4097, 2048], "ties")],
+        form=_seeded_form("pack16"),
+        words=True,
+        seeds=SEED_MODES["mixed"],
+    )
+
+
 def test_seeded_window_select_has_no_races():
     _select_on_ranks(
         8,
         [WINDOW_POINTS[3]],
         races=True,
         form=_seeded_form(),
+        seeds=SEED_MODES["exact"],
+    )
+
+
+@pytest.mark.parametrize("mode", ["exact", "mixed"])
+def test_seeded_window_select_in_carried_passes_is_the_reference(mode):
+    """Carried passes of the seeded form, each around its own rows' seeds (a pass
+    the gathered keys alone decide ends after one round): exact, ties included, and
+    every pass leaves its rows' threshold keys."""
+    import dataclasses
+
+    form = dataclasses.replace(_seeded_form("pack16"), carry=True)
+    for point in WINDOW_POINTS:
+        _select_on_ranks(
+            8, [point], form=form, words=True, passes=2, seeds=SEED_MODES[mode]
+        )
+
+
+def test_seeded_window_select_in_carried_passes_has_no_races():
+    import dataclasses
+
+    form = dataclasses.replace(_seeded_form("pack16"), carry=True)
+    _select_on_ranks(
+        8,
+        [WINDOW_POINTS[3]],
+        races=True,
+        form=form,
+        words=True,
+        passes=2,
         seeds=SEED_MODES["exact"],
     )
 

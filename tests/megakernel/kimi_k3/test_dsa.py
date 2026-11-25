@@ -2631,7 +2631,7 @@ GROUP_FORMS = ("group_routed_output", "group_transport")
                 48: GROUP_FORMS,
                 64: GROUP_FORMS,
                 96: GROUP_FORMS,
-                128: (),
+                128: GROUP_FORMS,
             },
         ),
         (4, {64: (), 96: GROUP_FORMS, 128: GROUP_FORMS}),
@@ -2639,8 +2639,8 @@ GROUP_FORMS = ("group_routed_output", "group_transport")
 )
 def test_k31_dp2_moe_output_goes_to_the_dp_group_by_shape(sequence_rows, forms):
     """Attention DP2's MoE output exchanges by DP group, keyed by shape: the routed
-    output and the output transport at plain B32, B48 (B64's forms), B64, B96, B24x4
-    and B32x4, neither at plain B128 or B16x4.
+    output and the output transport at plain B32, B48 (B64's forms), B64, B96, B128,
+    B24x4 and B32x4, neither at B16x4.
     Traced over Kimi's expert loop (the routed expert stream reads the repacked
     expert layout, which ``decode_step`` does not build), in a subprocess (the
     kernel config is process-wide)."""
@@ -2670,9 +2670,9 @@ def test_k31_dp2_moe_output_goes_to_the_dp_group_by_shape(sequence_rows, forms):
 
 def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     """dsa_decode.field_relay: DCP32's four-row verifies and plain B32 (one index
-    head a rank), and attention DP2's plain B128 and B16x4/B24x4/B32x4 verifies (64, 48
-    or 32 group rows over a DCP16 group, two index heads a rank); not DP2's other
-    plain calls or verifies."""
+    head a rank), and attention DP2's plain B128 and B16x4/B24x4/B32x4/B64x4 verifies
+    (64, or 32 to 128 group rows over a DCP16 group, two index heads a rank); not DP2's
+    other plain calls or verifies."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode, mla_dcp
 
     dp2 = dsa_decode._config().replace(attention_dp=2, dcp_group=16)
@@ -2681,7 +2681,7 @@ def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     assert dsa_decode.field_relay(64, 1, 16, 2)
     for rows in (16, 32, 48):
         assert not dsa_decode.field_relay(rows, 1, 16, 2)
-    for rows in (32, 48, 64):
+    for rows in (32, 48, 64, 128):
         assert dsa_decode.field_relay(rows, 4, 16, 2)
     for rows, sequence_rows in ((4, 4), (8, 4), (16, 4), (8, 8), (16, 8), (32, 8)):
         assert not dsa_decode.field_relay(rows, sequence_rows, 16, 2)
@@ -3197,7 +3197,9 @@ def test_field_packet_round_trips_values_and_weight():
     rng = np.random.default_rng(12)
     queries = jnp.asarray(rng.standard_normal((16, 128)) * 5, jnp.float32)
     values, _ = dsa_cache.quantize_index_queries(queries)
-    v = jnp.asarray(rng.standard_normal((16, 1)).astype(BF16).astype(np.float32))
+    v = rng.standard_normal((16, 1)).astype(BF16).astype(np.float32)
+    v[3] = -0.0  # the weight keeps the sign of a zero v
+    v = jnp.asarray(v)
     exponent = jnp.asarray(rng.integers(1, 255, (16, 1)), jnp.int32)
     packet = np.asarray(dsa_decode.field_packet(values, v, exponent, roll=jnp.roll))
     assert packet.shape == (16, 128) and not packet[:, 66:].any()
@@ -3207,8 +3209,10 @@ def test_field_packet_round_trips_values_and_weight():
     np.testing.assert_array_equal(
         np.asarray(got_values).view(np.uint32), np.asarray(values).view(np.uint32)
     )
+    weight = np.asarray(dsa_decode.head_weight(v, exponent))
     np.testing.assert_array_equal(
-        np.asarray(got_weight), np.asarray(dsa_decode.head_weight(v, exponent))
+        np.asarray(got_weight).view(np.uint32),
+        np.broadcast_to(weight, (16, 128)).view(np.uint32),
     )
 
 
@@ -4773,6 +4777,58 @@ def test_merge_received_weights_the_new_token_by_its_flag():
         merge(new_selected=jnp.asarray(flags)), want(flags[:, 0]), rtol=1e-5, atol=1e-6
     )
     np.testing.assert_allclose(merge(), want(np.ones(rows)), rtol=1e-5, atol=1e-6)
+
+
+def test_merge_received_columns_match_row_packets():
+    """``_merge_received(columns=True)``: column packets (four 128-lane columns, then
+    the log-sum-exps' high parts at lane r and low parts at lane 64 + r) merge as the
+    same partials in row packets do, ties and peers with no tokens included."""
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import mla_dcp
+
+    group, rows = 16, 24
+    rng = np.random.default_rng(5)
+    outputs = rng.standard_normal((group, rows, 512)).astype(np.float32)
+    high = rng.standard_normal((group, rows)).astype(np.float32) * 4
+    high[3] = high[2]
+    high[5, :7], outputs[5, :7] = mla_dcp.NEG, 0
+    low = rng.standard_normal((group, rows)).astype(np.float32) * 1e-3
+    by_rows = np.zeros((group, rows, 640), np.float32)
+    by_rows[..., :512], by_rows[..., 512], by_rows[..., 513] = outputs, high, low
+    by_columns = np.zeros((group, 4 * rows + 8, 128), np.float32)
+    by_columns[:, : 4 * rows] = (
+        outputs.reshape(group, rows, 4, 128)
+        .transpose(0, 2, 1, 3)
+        .reshape(group, -1, 128)
+    )
+    by_columns[:, 4 * rows, :rows], by_columns[:, 4 * rows, 64 : 64 + rows] = high, low
+    own = rng.standard_normal((rows, 640)).astype(np.float32) * 0.1
+    new = rng.standard_normal((rows, 640)).astype(np.float32)
+    flags = jnp.asarray(rng.random((rows, 1)) < 0.5, jnp.int32)
+
+    def merge(received, **options):
+        def kernel(received_ref, own_ref, new_ref, flags_ref, out_ref):
+            out_ref[...] = mla_dcp._merge_received(
+                received_ref,
+                own_ref[...],
+                new_ref[...],
+                group,
+                new_selected=flags_ref[...] != 0,
+                **options,
+            )
+
+        return np.asarray(
+            pl.pallas_call(
+                kernel,
+                out_shape=jax.ShapeDtypeStruct((rows, 512), jnp.float32),
+                interpret=True,
+            )(jnp.asarray(received), jnp.asarray(own), jnp.asarray(new), flags)
+        )
+
+    np.testing.assert_allclose(
+        merge(by_columns, columns=True), merge(by_rows), rtol=1e-6, atol=1e-6
+    )
 
 
 def test_new_selected_rows_flag_each_rows_head_slots():

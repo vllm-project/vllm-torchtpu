@@ -428,7 +428,7 @@ def _check_shapes(m, gate_up_ring, down_ring, expert_input_size, expert_width, e
 def _stream(
     latent_vmem, selected_experts, selected_probabilities, local_route_counts, probability_totals,
     gate_up_ring, down_ring, expert_output, copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None,
-    before_latent=None, advance_latent=None, after_latent=None, router_scores=None, sixteen_rows=False, early_setup=False,
+    before_latent=None, advance_latent=None, under_latent=None, after_latent=None, router_scores=None, sixteen_rows=False, early_setup=False,
 ):
     """One layer of the routed-expert stream; see the module docstring. ``compact`` (a trace-time constant of ``m``) picks between the
     two row paths at the four places they differ: the compact row buffers, a pass's row fetch, the accumulator and
@@ -438,8 +438,9 @@ def _stream(
     of ``latent_vmem``. Everything ahead of it depends only on the routing (the tables, the visit order, the first ring loads), so it runs
     under the gather: about 18 us of the layer's front end at B128 DP2, against about 6 us of this work. ``advance_latent`` (the staged
     gather's last forwarding stage) runs after the visit order, before the ring loads past the lead ones are queued, so its remote copies do not wait behind
-    them. ``after_latent`` runs once the gather has landed (the shared-expert reduction starts there, off the gather's links); the
-    gathered path zeroes ``expert_output`` only after it, because until then that buffer still holds the shared activation.
+    them. ``under_latent`` (work that reads no latent: the shared-expert reduction's encode) runs after the ring loads, before the wait;
+    the gathered path zeroes ``expert_output`` only after it, because until then that buffer still holds the shared activation.
+    ``after_latent`` runs once the gather has landed (the shared-expert reduction's sends start there, off the gather's links).
 
     ``router_scores`` (the router's ``[m, 1024]`` f32 score workspace, free once the routes are selected): at 128 rows entry 0's expanded
     gate/up scales live in its first ``2 * WS`` lanes instead of in the stream's own scratch.
@@ -603,13 +604,15 @@ def _stream(
                         for cp in copies(u):
                             cp.start()
 
+        if under_latent is not None:
+            under_latent()
+        if not compact:  # accumulated in place into expert_output (zero in the padding columns too)
+            expert_output[...] = jnp.zeros(expert_output.shape, F32)
         if before_latent is not None:
             with _phase("expert_stream_latent_wait"):
                 before_latent()
         if after_latent is not None:
             after_latent()
-        if not compact:  # accumulated in place into expert_output (zero in the padding columns too)
-            expert_output[...] = jnp.zeros(expert_output.shape, F32)
         looped = m >= 2 * TOKEN_LANES and chunk % 8 == 0 and _config().attention_dp == 2
         with _phase("expert_stream_quantize"):
             if looped:
@@ -1107,13 +1110,13 @@ def run_routed_expert_stream(
     latent_vmem, selected_experts, selected_probabilities, local_route_counts, probability_totals,
     gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring, expert_output,
     gate_up_accumulator, down_accumulator, processed_routes_vmem, first_compact_source_vmem, second_compact_source_vmem,
-    copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None, before_latent=None, advance_latent=None, after_latent=None,
-    router_scores=None, sixteen_row_passes=False, early_setup=False, **unused,
+    copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None, before_latent=None, advance_latent=None,
+    under_latent=None, after_latent=None, router_scores=None, sixteen_row_passes=False, early_setup=False, **unused,
 ):
     """``decode_megakernel._run_routed_expert_stream``'s signature; the scale rings, accumulators and compact sources are Kimi's loop's and
     unused here (the repacked arrays carry the scales; ``unused`` absorbs Kimi's scheduling options). ``before_latent``: the wait for the
     latent all-gather, which only the gathered and compact paths overlap with their routing-only work; the one-row and dense feeds wait
-    first, as the caller used to. ``sixteen_row_passes``: the gathered and compact paths' paired passes (``_stream``'s ``sixteen_rows``);
+    first, as the caller used to (after ``under_latent``, see ``_stream``). ``sixteen_row_passes``: the gathered and compact paths' paired passes (``_stream``'s ``sixteen_rows``);
     ``early_setup``: ``_stream``'s."""
     m = selected_experts.shape[0]
     gate_up_ring, down_ring = _native_rings(gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring)
@@ -1124,11 +1127,13 @@ def run_routed_expert_stream(
     sizes = dict(expert_input_size=expert_input_size, expert_width=expert_width, expert_output_size=expert_output_size, progress=progress)
     if m <= DENSE_MAX:
         assert advance_latent is None, "the staged latent gather needs the gathered or compact stream's progress point"
+        if under_latent is not None:
+            under_latent()
         if before_latent is not None:
             before_latent()
         if after_latent is not None:
             after_latent()
         (_stream_single if m == EARLY_START_ROWS else _stream_dense)(*args, **sizes)
     else:
-        _stream(*args, **sizes, before_latent=before_latent, advance_latent=advance_latent, after_latent=after_latent,
+        _stream(*args, **sizes, before_latent=before_latent, advance_latent=advance_latent, under_latent=under_latent, after_latent=after_latent,
                 router_scores=router_scores, sixteen_rows=sixteen_row_passes, early_setup=early_setup)

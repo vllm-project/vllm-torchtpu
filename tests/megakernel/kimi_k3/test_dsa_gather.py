@@ -74,24 +74,26 @@ def _reference(mask, bounds, capacity, sequence_rows=1, table=None):
 
 
 @pytest.mark.parametrize(
-    "words,sequence_rows,resolved,trip_pages,first_bound",
+    "words,sequence_rows,resolved,trip_pages,bounds",
     [
-        (False, 1, False, 0, None),
-        (True, 1, False, 0, None),
-        (False, 4, False, 0, None),
-        (False, 1, True, 0, None),
-        (False, 4, True, 0, None),
-        (True, 1, True, 32, None),  # by pages, bit words, resolved
-        (False, 1, True, 2, None),
-        (False, 1, False, 1, None),
-        (False, 4, True, 16, None),  # by pages, a verify sequence's union
-        (True, 4, False, 32, None),
-        (True, 1, True, 16, 68),  # by pages, one page past a full trip: a tail trip
-        (False, 4, True, 16, 68),
+        (False, 1, False, 0, (96, 45)),
+        (True, 1, False, 0, (96, 45)),
+        (False, 4, False, 0, (96, 45)),
+        (False, 1, True, 0, (96, 45)),
+        (False, 4, True, 0, (96, 45)),
+        (True, 1, True, 32, (96, 45)),  # by pages, bit words, resolved
+        (False, 1, True, 2, (96, 45)),
+        (False, 1, False, 1, (96, 45)),
+        (False, 4, True, 16, (96, 45)),  # by pages, a verify sequence's union
+        (True, 4, False, 32, (96, 45)),
+        (True, 1, True, 16, (68, 45)),  # by pages, a page past a full trip: folded
+        (False, 4, True, 16, (68, 45)),
+        (True, 4, True, 16, (0, 45)),  # by pages, an empty block beside a marked one
+        (False, 1, True, 16, (68,)),  # by pages, a call of one block
     ],
 )
 def test_compact_lists_each_rows_selected_sublane_rows(
-    words, sequence_rows, resolved, trip_pages, first_bound
+    words, sequence_rows, resolved, trip_pages, bounds
 ):
     import jax
     import jax.numpy as jnp
@@ -100,7 +102,7 @@ def test_compact_lists_each_rows_selected_sublane_rows(
 
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
 
-    vrows, planes, capacity = 16, 96, dsa_gather.capacity(sequence_rows)
+    vrows, planes, capacity = 8 * len(bounds), 96, dsa_gather.capacity(sequence_rows)
     rng = np.random.default_rng(0)
     mask = np.zeros((vrows, planes * 128), np.uint8)
     for v in range(vrows):
@@ -113,11 +115,9 @@ def test_compact_lists_each_rows_selected_sublane_rows(
                 planes * 128 if v % 3 else 4000, min(count, 4000), replace=False
             ),
         ] = 1
-    bounds = np.array(
-        [first_bound or planes, 45], np.int32
-    )  # block 1 marks only its first 45 planes (not whole trips)
-    mask[:8, 128 * bounds[0] :] = 0
-    mask[8:, 128 * bounds[1] :] = 0
+    bounds = np.array(bounds, np.int32)  # 45: not whole trips
+    for b, bound in enumerate(bounds):
+        mask[8 * b : 8 * b + 8, 128 * bound :] = 0
     if words:
         bits = mask.reshape(vrows, planes // 32, 32, 128).astype(np.uint32)
         packed = (bits << np.arange(32, dtype=np.uint32)[None, None, :, None]).sum(

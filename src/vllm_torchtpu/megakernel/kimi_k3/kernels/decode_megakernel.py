@@ -67,32 +67,61 @@ LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beat
 # gather's host stage runs.
 STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4), (64, 4))
 STREAM_EARLY_SETUP_SHAPES = (*STREAM_EXPERT_LOOP_SHAPES, (8, 4))
-LATENT_STAGED_SELECTIONS = {(96, 1): 6, (16, 4): 4, (24, 4): 4, (32, 4): 4, (64, 4): 4, (64, 1): 10}
+LATENT_STAGED_SELECTIONS = {(96, 1): 6, (16, 4): 4, (24, 4): 4, (32, 4): 4, (64, 1): 10, (128, 1): 6, (64, 4): 6}
 # Attention DP2 plain batches whose residual rows have one owner a rank (half its pair's rows) instead of both ranks of a pair:
 # the output projection reduce-scatters to the owning rank, and each rank mixes, adds and holds only its own rows.
 SINGLE_OWNER_RESIDUAL_BATCHES = (32, 48, 64, 80, 96)
 # Attention DP2 shapes whose KDA chunks run by row and head (kda's chunk_by_head).
 KDA_HEAD_RECURRENCE_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1))
+# Attention DP2 verifies (with KernelConfig.kda_projection_ahead_shapes) whose rolled recurrence trips run the next held
+# shard's input-projection dots in the trip's own region (kda's fused_chunk_work), not in a loop after it.
+KDA_FUSED_AHEAD_SHAPES = ((64, 4),)
+# Attention DP2 shapes whose KDA output projection runs after the state stream drains, outside the state chunk buffers'
+# scope: the projection's reduction scratch and those buffers then never share VMEM.
+KDA_PROJECT_AFTER_STATE_SHAPES = ((64, 4),)
+# Rows per KDA state chunk of attention DP2's verifies with three DCP ring slots (mla_dcp.gathered_ring: the B32x4
+# verify), whole four-row sequences: 16 interleaves four independent sequences (KDA scope 11.97 MiB, peak
+# 57.87 + 5 of 64 MiB at 128x4p18; 8 is _kda_row_chunk's value).
+KDA_GATHERED_VERIFY_ROW_CHUNK = 16
+# Rows per KDA state chunk of attention DP2's B64x4 verify (256 rows, four-row sequences): 16 interleaves four
+# independent sequences a rolled trip (8 is _kda_row_chunk's value).
+KDA_VERIFY256_ROW_CHUNK = 16
 # The staged latent gather's host-mate stage sends to the other-parity core of each other chip (rank ^ 3, 5, 7, not rank ^ 2, 4, 6), and
 # the sibling stage then sends the four columns a core holds: every chip-to-chip hop of the stage joins two cores of different parity.
 LATENT_STAGE_TWO_CROSSED = True
 # Its z-line stage sends my shard to the other-parity core of my chip on each other host (rank ^ 8k ^ 1): a core's column then holds the
 # other parity's shards of the other hosts, and the next stages forward them unchanged.
 LATENT_STAGE_ONE_CROSSED = True
+# The order in which the staged latent gather's host stage waits for and forwards its z shards (host (rank // 8) ^ j): the opposite host
+# of the z ring, two hops away, last.
+LATENT_Z_FORWARD_ORDER = (1, 3, 2)
 # The unchunked forwarding routed tail's chip stage sends each pair sum to the other-parity core of the other chip (rank ^ 2k ^ 1): each
 # core sums its own lane and the other parity's lanes of the other chips, so the die-to-die stage before it sends the sibling's set.
 ROUTED_TAIL_CROSSED_CHIP_STAGE = True
 # Attention DP2 verifies (requests, rows per sequence) whose rows-as-ready gathers (pre-attention and MoE input) split their pieces over
 # each rank pair's two cores, which hold the same rows: each core sends half and the pair swaps halves, half the gathers' ICI bytes.
 DP_ROWS_PAIR_SPLIT_SHAPES = ((16, 4), (24, 4), (32, 4))
+# Attention DP2 verifies (as above, pair split) whose rows-as-ready MoE-input gather lands every piece in its rows of the MoE input
+# (_dp_moe_row_pieces_in_out) instead of flat wires reassembled after the last swap.
+MOE_ROWS_IN_OUT_SHAPES = ((32, 4),)
+# The HBM-wire MoE-input gather (B256 VMEM profile) sends each core's half to the other DP group in this many column chunks, and
+# the receiver forwards each to its chip neighbours as soon as it lands, so the forwards overlap the inter-group transfer.
+MOE_GATHER_CROSS_CHUNKS = 2
+# The attention DP2 MoE-input gathers send to the other DP group's core at rank ^ this: 24, on host (rank // 8) ^ 3, one hop
+# away on the z ring (16, host ^ 2, is two). Both hold the same rows: each host's sum of the group's attention projection adds
+# the two host partials in host order (_project_attention_dp).
+MOE_ROWS_CROSS_PEER = 24
 # Attention DP2 shapes (as above) whose grouped routed-output gather (group_routed_output) sends each shard to the other chips' cores
 # in two parts, one a core, which the chip's two cores swap die-to-die: half the gather's chip-to-chip bytes.
-ROUTED_GATHER_PAIR_SPLIT_SHAPES = ((32, 1), (64, 1), (96, 1), (16, 4), (24, 4), (32, 4), (64, 4))
+ROUTED_GATHER_PAIR_SPLIT_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4), (64, 4))
+# Attention DP2 verifies (as above) whose grouped MoE output transport sends each core of another chip only its half of the pair's rows
+# (both cores of a pair hold the same rows), which the pair swaps die-to-die: half the transport's chip-to-chip bytes.
+OUTPUT_TRANSPORT_PAIR_SPLIT_SHAPES = ((32, 4), (64, 4))
 # Attention DP2 shapes (as above) whose shared-expert reduce-scatter sends each other host only the rows of that host's DP group, the only
 # rows its output transport (group_transport) passes on: half the cross-host bytes. The same sums.
-SHARED_GROUP_HOST_PLAIN = True  # plain B32-B96
+SHARED_GROUP_HOST_PLAIN = True  # plain B32-B128
 SHARED_GROUP_HOST_VERIFY = True  # the B16x4, B24x4, B32x4 and B64x4 verifies
-SHARED_GROUP_HOST_SHAPES = (((32, 1), (64, 1), (96, 1)) if SHARED_GROUP_HOST_PLAIN else ()) + (
+SHARED_GROUP_HOST_SHAPES = (((32, 1), (64, 1), (96, 1), (128, 1)) if SHARED_GROUP_HOST_PLAIN else ()) + (
     ((16, 4), (24, 4), (32, 4), (64, 4)) if SHARED_GROUP_HOST_VERIFY else ())
 # Attention DP2 shapes (as above) without the overlapped shared reduction whose shared-expert reduce-scatter still finishes its in-host
 # sum and starts its cross-host exchange from the expert stream's polls, off the routed tail (moe's poll_shared_reduction).
@@ -102,7 +131,7 @@ SHARED_POLLED_SHAPES = (((32, 1),) if SHARED_POLLED_PLAIN else ()) + (((16, 4), 
 # Attention DP2 shapes (as above) whose MoE runs the expert stream, the latent-up copy start and the routed reduction's first sends
 # in one region (moe's routed_send_in_expert_region).
 ROUTED_SEND_IN_EXPERT_REGION = True
-ROUTED_SEND_REGION_SHAPES = ((32, 1), (64, 1), (96, 1), (32, 4)) if ROUTED_SEND_IN_EXPERT_REGION else ()
+ROUTED_SEND_REGION_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (32, 4)) if ROUTED_SEND_IN_EXPERT_REGION else ()
 # Plain DP2 B48 too (it forms by the B64 shape, stack's compile_size); off: the region made its step slower.
 ROUTED_SEND_REGION_PLAIN48 = False
 # Plain attention DP2 batch sizes whose MoE projects and starts the latent gather while the router's score halves cross the chip (moe's
@@ -2567,8 +2596,10 @@ class AttentionCommunicationWorkspace:
     attention_gather_vmem: Any = None  # B4: private final-gather packets
     routed_consumed: Any = None  # routed reduce-scatter: host-mates done reading their slots
     shared_consumed: Any = None  # chunked shared reduction: [2] peers done reading a chunk's lanes / host slots
-    pair_semaphores: Any = None  # DP MoE-input gather: the rank pair's half-wire swap
+    pair_semaphores: Any = None  # the rank pair's half-wire swap: DP MoE-input gather, pair-split routed gather
+    pair_ready: Any = None  # rows mixed by core: the other core's own wire takes this core's half
     moe_gather_hbm: Any = None  # scratch-tree experiment (VAR_GATHER_HBM): the MoE-input gather's wires in HBM
+    moe_gather_swap_receives: Any = None  # ... and its pair swap's receive semaphores, one per wire slot, then one per forwarded slot and the cross chunks'
     attn_gather_hbm: Any = None  # ... and the pre-attention gather's
     pair_lanes_vmem: Any = None  # scratch-tree experiment (VAR_SPLIT_LOCAL): the attention projection's pair send / receive, [2, rows, 128] FP32
 
@@ -2768,10 +2799,10 @@ class MixtureOfExpertsWorkspace:
     shared_send_semaphores: Any  # [10]
     shared_receive_semaphores: Any  # [10]
     output_vmem: Any  # [batch_size, 8192] or token-scatter transport shape
-    output_send_semaphores: Any  # [2] or [7]
-    output_receive_semaphores: Any  # [2] or [7]
+    output_send_semaphores: Any  # [2] or [8]: the token-scatter transport's seven peers, then its pair swap
+    output_receive_semaphores: Any  # [2] or [8]
     latent_send_semaphores: Any  # [2]
-    latent_receive_semaphores: Any  # [6]: stage * 2 + parity (the direct gather uses [parity])
+    latent_receive_semaphores: Any  # [24]: source kind * 2 + parity (moe's latent_shard_copy; the direct gather uses [parity])
     # Sharded routing only: this pair's selection rows and everyone's.
     selection_source_vmem: Any = None  # [batch_size / 4, 128] FP32
     selections_vmem: Any = None  # [batch_size, 128] FP32
@@ -2833,6 +2864,7 @@ def moe(
     group_routed_output: bool = False,
     group_transport: bool = False,
     pair_split_routed_gather: bool = False,
+    pair_split_transport: bool = False,
     group_shared_output: bool = False,
     staged_latent_selection: int | None = None,
     expert_early_setup: bool = False,
@@ -2865,9 +2897,13 @@ def moe(
     row halves, so a rank's rows sit at their pair positions).
     ``pair_split_routed_gather`` (with ``group_routed_output``): see
     :func:`_pair_split_group_gather`.
+    ``pair_split_transport`` (with ``group_transport``, pair owners): each
+    core of another chip gets only its half of its pair's rows from a peer and
+    forwards it to its sibling, which holds the same rows.
     ``group_shared_output`` (with ``group_transport``): the shared-expert
     reduce-scatter's cross-host exchange sends each host only its group's
-    rows; the other group's rows of the shared outputs are left unreduced.
+    rows (per chunk, each chunk holding whole owners' rows); the other
+    group's rows of the shared outputs are left unreduced.
 
     ``poll_shared_reduction``: the shared reduction of
     ``overlap_shared_reduction`` (finished from the expert stream's polls, its
@@ -3142,11 +3178,13 @@ def moe(
         ).wait()
 
     # The staged latent gather (config.latent_gather_staged; ranks are 8 * host + 2 * chip + core): the 31 shards reach every rank in three
-    # forwarding stages, each one shard-wide DMA straight into its natural lane slot, with its own receive semaphore. Stage 1 sends my
-    # shard along the z line (the same chip on the other three hosts, LATENT_STAGE_ONE_CROSSED picks the core), stage 2 sends the four
-    # shards of my z column to the other three chips of my host (LATENT_STAGE_TWO_CROSSED picks the core), stage 3 sends the 16 shards I
-    # then hold to the sibling core, which holds the other 16. Stage 2 runs at the end of
-    # the routing and stage 3 inside the expert stream (routed_expert_stream's ``advance_latent``), both after the receives they forward.
+    # forwarding stages, each one shard-wide DMA straight into its natural lane slot. Stage 1 sends my shard to the other three chips of
+    # my host and along the z line (the same chip on the other three hosts); LATENT_STAGE_TWO_CROSSED and LATENT_STAGE_ONE_CROSSED pick
+    # the core. Stage 2 forwards each host-mate's shard to my two z-ring neighbours and the opposite host's shard to my host-mates, so a
+    # shard crosses at most one ring hop after stage 1 except to the opposite host's diagonal chip. Stage 3 sends the 16 shards I then
+    # hold to the sibling core, which holds the other 16. Every shard moves on as soon as it is here, its source's receives on their own
+    # semaphore: stage 2 in the routing, stage 3 inside the expert stream (routed_expert_stream's ``advance_latent``). Forwarding every z
+    # shard to the host-mates instead loads each chip-to-chip link of a host with 16 shards and each z link with 4; this split, 10-12 each.
     staged_gather = (
         routed_stream and _config().latent_gather_staged
         and (overlap_router_latent or staged_latent_selection is not None) and overlap_latent_gather
@@ -3156,13 +3194,16 @@ def moe(
         _config().latent_stage_two_selection if staged_latent_selection is None else staged_latent_selection
     )
 
-    def latent_shard_copy(shard, peer, stage):
+    # latent_receive_semaphores[2 * kind + latent_slot]: kind j - 1 counts stage 1's shard from host (rank // 8) ^ j, kind 3 + k stage
+    # 1's shard from chip rank ^ stage_two_offsets[k], kind 6 stage 3's 16 shards, kind 7 + n stage 2's three shards from z neighbour
+    # z_neighbours[n], kind 9 + k stage 2's shard from chip rank ^ stage_two_offsets[k] (the direct gather uses kind 0).
+    def latent_shard_copy(shard, peer, kind):
         view = latent_vmem.at[:, pl.ds(shard * 128, 128)]
         return tpu.make_async_remote_copy(
             view,
             view,
             latent_send_semaphores.at[latent_slot],
-            latent_receive_semaphores.at[2 * stage + latent_slot],
+            latent_receive_semaphores.at[2 * kind + latent_slot],
             device_id=(peer,),
             device_id_type=pl.DeviceIdType.MESH,
         )
@@ -3171,26 +3212,39 @@ def moe(
         view = latent_vmem.at[:, : count * 128]
         tpu.make_async_copy(view, view, semaphore).wait()
 
-    # Stage 2's peers (LATENT_STAGE_TWO_CROSSED: the other parity's cores); stage 3 sends the columns of rank ^ m for m in (0,) + those.
+    # The host-mates (LATENT_STAGE_TWO_CROSSED: the other parity's cores) and the z hosts (rank // 8) ^ j one ring hop and two away.
     stage_two_offsets = tuple(offset ^ int(LATENT_STAGE_TWO_CROSSED) for offset in (2, 4, 6))
+    sibling_kind = 6
+    z_neighbours, z_opposite = (1, 3), 2
 
     def column_shard(j):  # my column's shard from host (rank // 8) ^ j: with LATENT_STAGE_ONE_CROSSED, my chip's other core's there
         return rank ^ (8 * j) ^ int(LATENT_STAGE_ONE_CROSSED and j > 0)
 
-    def latent_gather_stage_two():  # my z column's other three shards have landed: forward the column to my host-mates
-        wait_latent_shards(3, latent_receive_semaphores.at[latent_slot])
-        for j in range(4):
-            for offset in stage_two_offsets:
-                latent_shard_copy(column_shard(j), rank ^ offset, 1).start()
+    def latent_gather_stage_two():  # forward each stage-1 shard on once it has landed
+        latent_shard_copy(rank, rank ^ 1, sibling_kind).start()
+        for k, offset in enumerate(stage_two_offsets):  # a host-mate's shard: to my z neighbours and the sibling
+            wait_latent_shards(1, latent_receive_semaphores.at[2 * (3 + k) + latent_slot])
+            for n, j in enumerate(z_neighbours):
+                latent_shard_copy(rank ^ offset, column_shard(j), 7 + n).start()
+            latent_shard_copy(rank ^ offset, rank ^ 1, sibling_kind).start()
+        for j in LATENT_Z_FORWARD_ORDER:  # a z shard: the opposite host's to my host-mates too
+            wait_latent_shards(1, latent_receive_semaphores.at[2 * (j - 1) + latent_slot])
+            if j == z_opposite:
+                for k, offset in enumerate(stage_two_offsets):
+                    latent_shard_copy(column_shard(j), rank ^ offset, 9 + k).start()
+            latent_shard_copy(column_shard(j), rank ^ 1, sibling_kind).start()
 
-    def latent_gather_stage_three():  # my host's columns have landed: send the four columns I hold to the sibling core
-        wait_latent_shards(12, latent_receive_semaphores.at[2 + latent_slot])
-        for j in range(4):
-            for m in (0,) + stage_two_offsets:
-                latent_shard_copy(column_shard(j) ^ m, rank ^ 1, 2).start()
+    def latent_gather_stage_three():  # forward stage 2's shards to the sibling core once each source's copies have landed
+        for n, j in enumerate(z_neighbours):  # z neighbour column_shard(j)'s host-mates' shards
+            wait_latent_shards(3, latent_receive_semaphores.at[2 * (7 + n) + latent_slot])
+            for offset in stage_two_offsets:
+                latent_shard_copy(column_shard(j) ^ offset, rank ^ 1, sibling_kind).start()
+        for k, offset in enumerate(stage_two_offsets):  # host-mate rank ^ offset's shard from the opposite host
+            wait_latent_shards(1, latent_receive_semaphores.at[2 * (9 + k) + latent_slot])
+            latent_shard_copy(column_shard(z_opposite) ^ offset, rank ^ 1, sibling_kind).start()
 
     def wait_for_latent_gather_staged():
-        wait_latent_shards(16, latent_receive_semaphores.at[4 + latent_slot])
+        wait_latent_shards(16, latent_receive_semaphores.at[2 * sibling_kind + latent_slot])
         wait_latent_shards(31, latent_send_semaphores.at[latent_slot])
 
     def start_latent_gather(latent_input_projection_vmem, latent_input_copy):
@@ -3198,9 +3252,11 @@ def moe(
         latent_vmem[:, pl.ds(rank * 128, 128)] = _dot(
             hidden_value(), latent_input_projection_vmem[...]
         ).astype(jnp.bfloat16)
-        if staged_gather:
-            for offset in (8, 16, 24):
-                latent_shard_copy(rank, rank ^ offset ^ int(LATENT_STAGE_ONE_CROSSED), 0).start()
+        if staged_gather:  # the host-mates first: stage 2 forwards their copies first
+            for k, offset in enumerate(stage_two_offsets):
+                latent_shard_copy(rank, rank ^ offset, 3 + k).start()
+            for j in (1, 2, 3):
+                latent_shard_copy(rank, rank ^ (8 * j) ^ int(LATENT_STAGE_ONE_CROSSED), j - 1).start()
             return
         for offset in (
             31, 30, 29, 27, 23, 15, 28, 26, 25, 22, 21, 19,
@@ -3501,14 +3557,17 @@ def moe(
     shared_chunk_tokens = batch_size // shared_chunks
     shared_chunk_payload = shared_chunk_tokens * shared_shard_payload
     # group_shared_output: the shared rows form 2 * owners blocks of the output transport's tokens_per_pair rows, group g's every other one.
+    # A chunk of the chunked reduction holds whole owners' pairs of blocks.
     shared_group_rows = batch_size // (2 * token_scatter_owners) * (
         shared_shard_payload if reduce_scatter_shared_output else shared_payload
     )
     if group_shared_output and not (
-        group_transport and token_scatter_output and shared_chunks == 1
+        group_transport and token_scatter_output and token_scatter_owners % shared_chunks == 0
         and batch_size % (2 * token_scatter_owners) == 0 and shared_group_rows % 8 == 0
     ):
-        raise ValueError("group_shared_output needs the grouped output transport and whole-tile row blocks of the shared outputs")
+        raise ValueError(
+            "group_shared_output needs the grouped output transport, whole-tile row blocks of the shared outputs and chunks of whole owners"
+        )
 
     def encode_shared(value, destination):
         transport_batch_size = value.shape[0]
@@ -3588,9 +3647,9 @@ def moe(
         )
         if across_hosts and group_shared_output:
             # Only the rows of the receiving host's group: offsets 2 and 3 cross to the other group's hosts.
-            assert payload == 2 * token_scatter_owners * shared_group_rows
+            assert payload % (2 * shared_group_rows) == 0
             target_group = (rank // 16) ^ (offset // 2)
-            view = view.reshape(token_scatter_owners, 2 * shared_group_rows, 128).at[
+            view = view.reshape(payload // (2 * shared_group_rows), 2 * shared_group_rows, 128).at[
                 :, pl.ds(pl.multiple_of(target_group * shared_group_rows, 8), shared_group_rows), :
             ]
         semaphore = 6 + offset if across_hosts else offset - 1
@@ -3712,7 +3771,8 @@ def moe(
             device_id_type=pl.DeviceIdType.MESH,
         )
 
-    def begin_shared_reduction(local_shared_outputs):
+    def encode_shared_reduction(local_shared_outputs):
+        """The shared reduction's in-host payload: the projected (sharded) or sliced lane shards, encoded into the send slots."""
         if reduce_scatter_shared_output:
             lane = rank % 8
             for target_lane in range(7):
@@ -3733,9 +3793,6 @@ def moe(
             shared_shard_receive_view(lane)[...] = (
                 shared_shard_send_view(lane)[...]
             )
-            for offset in range(7, 0, -1):
-                shared_shard_copy(offset).start()
-
         else:
             payload = local_shared_outputs.shape[0] * shared_payload
             assert payload <= shared_local_reduction_vmem.shape[1]
@@ -3743,8 +3800,17 @@ def moe(
                 local_shared_outputs,
                 shared_local_reduction_vmem.at[rank % 8],
             )
-            for offset in range(7, 0, -1):
-                shared_copy(payload, offset).start()
+
+    def send_shared_reduction(transport_batch_size):
+        for offset in range(7, 0, -1):
+            if reduce_scatter_shared_output:
+                shared_shard_copy(offset).start()
+            else:
+                shared_copy(transport_batch_size * shared_payload, offset).start()
+
+    def begin_shared_reduction(local_shared_outputs):
+        encode_shared_reduction(local_shared_outputs)
+        send_shared_reduction(local_shared_outputs.shape[0])
 
     def finish_shared_reduction(payload):
         if reduce_scatter_shared_output:
@@ -3799,7 +3865,7 @@ def moe(
     def routed_tail_chunk_count():
         count = _config().routed_tail_chunks
         if count == 0:
-            count = 4 if lane_payload >= 448 else 1
+            count = 4 if lane_payload >= 448 and not group_routed_output else 1
             if lane_payload % count or (lane_payload // count) % 8:
                 count = 1
         if lane_payload % count or (lane_payload // count) % 8:
@@ -4504,10 +4570,12 @@ def moe(
 
         @pl.when(kind == 2)
         def sum_hosts():
+            # Grouped: the half of every block pair that shared_copy's grouped view sends.
+            host_expected = expected // 2 if group_shared_output else expected
             ready = jnp.bool_(True)
             for offset in (1, 2, 3):
-                ready = ready & (pl.semaphore_read(shared_send_semaphores.at[6 + offset]) >= expected)
-                ready = ready & (pl.semaphore_read(shared_receive_semaphores.at[6 + offset]) >= expected)
+                ready = ready & (pl.semaphore_read(shared_send_semaphores.at[6 + offset]) >= host_expected)
+                ready = ready & (pl.semaphore_read(shared_receive_semaphores.at[6 + offset]) >= host_expected)
 
             def body():
                 finish_shared_host_chunk(shared_chunk_payload, shared_chunk_rows(chunk))
@@ -4516,20 +4584,29 @@ def moe(
 
             when_ready(ready, body)
 
-    def start_shared_reduction():
+    def encode_first_shared():  # the shared reduction's first (chunk's) payload, rows 0..shared_chunk_tokens of the batch
         if shared_chunks > 1:
-            begin_shared_reduction(shared_outputs_vmem[pl.ds(0, shared_chunk_tokens), :shared_width].astype(jnp.bfloat16))
-            shared_event[0][0] = 1
+            encode_shared_reduction(shared_outputs_vmem[pl.ds(0, shared_chunk_tokens), :shared_width].astype(jnp.bfloat16))
         elif shared_sharded:
             assert reduce_scatter_shared_output
-            begin_shared_reduction(
+            encode_shared_reduction(
                 routed_outputs_vmem[:, :shared_width].astype(jnp.bfloat16)
             )
         else:
-            begin_shared_reduction(shared_outputs_vmem[...])
+            encode_shared_reduction(shared_outputs_vmem[...])
 
-    # With the staged latent gather the shared reduction starts after the gather: its sends (about 1.8 MB a core to the host's other cores)
-    # would otherwise share the host's links with the gather's host stage and slow it by 3-4x; the reduction has the whole expert loop.
+    def send_first_shared():
+        send_shared_reduction(shared_chunk_tokens)
+        if shared_chunks > 1:
+            shared_event[0][0] = 1
+
+    def start_shared_reduction():
+        encode_first_shared()
+        send_first_shared()
+
+    # With the staged latent gather the shared reduction's sends start after the gather: they (about 1.8 MB a core to the host's other
+    # cores) would otherwise share the host's links with the gather's host stage and slow it by 3-4x; the reduction has the whole expert
+    # loop. Its encode reads no latent, so it runs under the gather's sibling stage, before the stream's wait for it.
     if shared_chunks > 1:
         assert shared_consumed is not None, "shared_reduction_chunks needs the routed reduce-scatter's consumed semaphores"
         assert (
@@ -4545,7 +4622,8 @@ def moe(
         {
             "before_latent": wait_for_latent_gather_staged if staged_gather else wait_for_latent_gather if overlap_latent_gather else None,
             "advance_latent": latent_gather_stage_three if staged_gather else None,
-            "after_latent": start_shared_reduction if staged_gather else None,
+            "under_latent": encode_first_shared if staged_gather else None,
+            "after_latent": send_first_shared if staged_gather else None,
             "router_scores": workspace.routing_scores_vmem,  # free once the routes are selected
             "early_setup": expert_early_setup,
         }
@@ -4659,7 +4737,21 @@ def moe(
         shared_outputs_vmem,
     )
     t7 = _phase_start("t7_latent_up")
-    routed = routed_outputs_vmem[...].astype(jnp.bfloat16).astype(jnp.float32)
+    # group_transport sends on only this host's DP group's rows (block 2 q + group of each pair q), so only they are normalized
+    # and projected, as one block of whole tiles (every row's sums are its own).
+    group_block_tokens = batch_size // token_scatter_owners // 2
+    group_rows_only = token_scatter_output and group_transport and group_block_tokens % 8 == 0
+
+    def held_rows(ref):
+        if not group_rows_only:
+            return ref[...]
+        start = (rank // 16) * group_block_tokens
+        return jnp.concatenate([
+            ref[pl.ds(pl.multiple_of(start + 2 * q * group_block_tokens, 8), group_block_tokens)]
+            for q in range(token_scatter_owners)
+        ], axis=0)
+
+    routed = held_rows(routed_outputs_vmem).astype(jnp.bfloat16).astype(jnp.float32)
     normalized = (
         routed
         * jax.lax.rsqrt(
@@ -4677,10 +4769,10 @@ def moe(
         weights.latent_output_projection_vmem[...],
     )
 
-    local_sum = up + (
-        shared_outputs_vmem[...]
+    local_sum = up + held_rows(
+        shared_outputs_vmem
         if shared_sharded
-        else shared_outputs_vmem[:, pl.ds((rank % 8) * 1024, 1024)]
+        else shared_outputs_vmem.at[:, pl.ds((rank % 8) * 1024, 1024)]
     )
     local_output = local_sum.astype(jnp.bfloat16)
     _phase_end(t7)
@@ -4719,12 +4811,17 @@ def moe(
                 # unreduced by the routed and shared reductions and may hold any bits.
                 # Sliced from the FP32 sum, then rounded: a BF16 slice starting
                 # half-way into a packed row tile gave wrong rows.
-                row_start = 2 * target_pair * tokens_per_pair + target_half * owner_tokens
-                send_slot(target)[...] = jnp.where(
-                    group == 0,
-                    local_sum[row_start : row_start + owner_tokens],
-                    local_sum[row_start + tokens_per_pair : row_start + tokens_per_pair + owner_tokens],
-                ).astype(jnp.bfloat16).reshape(owner_payload, 128)
+                if group_rows_only:
+                    row_start = target_pair * tokens_per_pair + target_half * owner_tokens
+                    rows = local_sum[row_start : row_start + owner_tokens]
+                else:
+                    row_start = 2 * target_pair * tokens_per_pair + target_half * owner_tokens
+                    rows = jnp.where(
+                        group == 0,
+                        local_sum[row_start : row_start + owner_tokens],
+                        local_sum[row_start + tokens_per_pair : row_start + tokens_per_pair + owner_tokens],
+                    )
+                send_slot(target)[...] = rows.astype(jnp.bfloat16).reshape(owner_payload, 128)
             for own_pair in range(owners):
                 @pl.when(pair == own_pair)
                 def keep_own_rows(own_pair=own_pair):
@@ -4732,12 +4829,27 @@ def moe(
                         @pl.when(lane == own_lane)
                         def store(own_lane=own_lane):
                             receive_slot(own_lane)[...] = send_slot(own_lane if split == 2 else own_pair)[...]
+            # pair_split_transport: offsets 2.. reach another chip, whose core of parity t gets half t of the slot (the pair's first or
+            # second half of rows) and forwards it to its sibling (semaphore 7).
+            assert not pair_split_transport or (split == 1 and owners == 4 and owner_payload % 32 == 0)
+            half_payload = owner_payload // 2
+
+            def half_slot(view, half):
+                return view.at[pl.ds(pl.multiple_of(half * half_payload, 16), half_payload)]
+
+            def split_offset(offset):
+                return pair_split_transport and offset > 1
+
             copies = []
             for offset in range(7, 0, -1):
                 target_lane = lane ^ offset
+                source = send_slot(target_lane if split == 2 else target_lane // (8 // owners))
+                target = receive_slot(lane)
+                if split_offset(offset):
+                    source, target = half_slot(source, target_lane % 2), half_slot(target, target_lane % 2)
                 copy = tpu.make_async_remote_copy(
-                    send_slot(target_lane if split == 2 else target_lane // (8 // owners)),
-                    receive_slot(lane),
+                    source,
+                    target,
                     output_send_semaphores.at[offset - 1],
                     output_receive_semaphores.at[offset - 1],
                     device_id=(rank ^ offset,),
@@ -4747,10 +4859,20 @@ def moe(
                 copies.append(copy)
             for offset in range(7, 0, -1):
                 # The data lands in the sender's slot.
-                tpu.make_async_copy(
-                    receive_slot(lane ^ offset), receive_slot(lane ^ offset),
-                    output_receive_semaphores.at[offset - 1],
-                ).wait()
+                landed = receive_slot(lane ^ offset)
+                if split_offset(offset):
+                    landed = half_slot(landed, lane % 2)
+                tpu.make_async_copy(landed, landed, output_receive_semaphores.at[offset - 1]).wait()
+                if split_offset(offset):
+                    copies.append(tpu.make_async_remote_copy(
+                        landed, landed, output_send_semaphores.at[7], output_receive_semaphores.at[7],
+                        device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+                    ))
+                    copies[-1].start()
+            for offset in range(7, 1, -1) if pair_split_transport else ():
+                # The sibling's halves of the same slots.
+                forwarded = half_slot(receive_slot(lane ^ offset), 1 - lane % 2)
+                tpu.make_async_copy(forwarded, forwarded, output_receive_semaphores.at[7]).wait()
             for source_lane in range(7):
                 block = receive_slot(source_lane)[...].reshape(owner_tokens, 1024)
                 # The group's rows in both halves (whole tiles) for the caller's
@@ -5017,6 +5139,7 @@ class ChunkedWeightStream:
         )
         self.slots = None
         self.successor: ChunkedWeightStream | None = None
+        self.pool, self.slot_offsets, self.slot_bytes = pool, (), 0
         if depth < self.chunks:
             if pool is None:
                 raise ValueError("A ring stream needs its weight's pool range")
@@ -5025,16 +5148,18 @@ class ChunkedWeightStream:
             slot_bytes = pool_alias.storage_size(shape, full.dtype)
             if depth * slot_bytes > pool_alias.storage_size(full.shape, full.dtype):
                 raise ValueError("Ring slots exceed the weight's pool range")
+            self.slot_bytes = slot_bytes
+            self.slot_offsets = (
+                *(offset + slot * slot_bytes for slot in range(depth)),
+                *(overflow_offset + slot * slot_bytes for slot in range(self.overflow)),
+            )
             self.slots = tuple(
                 pool_alias.view(
                     pool.at[pl.ds(start // 128, slot_bytes // 128), :],
                     shape,
                     full.dtype,
                 )
-                for start in (
-                    *(offset + slot * slot_bytes for slot in range(depth)),
-                    *(overflow_offset + slot * slot_bytes for slot in range(self.overflow)),
-                )
+                for start in self.slot_offsets
             )
 
     def _chunk(self, position):
@@ -5356,6 +5481,35 @@ def _traced_dot_position(stream, x_ref, position, guard, out_ref):
                 pl.when(guard & (position == stream.chunks - 1))(stream.successor.start)
 
 
+def _traced_slot(stream, position):
+    """Position ``position``'s (traced) ring slot of a column stream of 128-column BF16 chunks and its semaphore:
+    the slot is a row range of one view of the stream's pool at a computed offset, so the caller needs no branch
+    per slot."""
+    if (stream.slots is None or stream.order is not None or set(stream.sizes) != {128}
+            or stream.full.dtype != jnp.bfloat16 or stream.successor is not None):
+        raise ValueError("A traced ring slot needs a ring of 128-column BF16 chunks and no successor")
+    slot = position % stream.depth
+    base_depth = stream.depth - stream.overflow
+    offsets, stride = stream.slot_offsets, stream.slot_bytes
+    if any(offset % 4096 for offset in offsets):
+        raise ValueError("A traced ring slot needs slots on whole (16, 128) BF16 tiles")
+    start = offsets[0] + slot * stride
+    if stream.overflow:
+        start = jnp.where(slot < base_depth, start, offsets[base_depth] + (slot - base_depth) * stride)
+    # A BF16 row of the pool view is 256 bytes; slots start on whole (16, 128) tiles.
+    pool_rows = pool_alias.view(stream.pool, (stream.pool.shape[0] // 2, 128), jnp.bfloat16)
+    view = pool_rows.at[pl.ds(pl.multiple_of(start // 256, 16), stream.full.shape[0])]
+    return view, stream.semaphores.at[stream.base + slot]
+
+
+def _traced_slot_copy(stream, position, chunk=None):
+    """The copy of chunk ``chunk`` (default ``position``) into position ``position``'s ring slot (``_traced_slot``)."""
+    destination, semaphore = _traced_slot(stream, position)
+    chunk = position if chunk is None else chunk
+    source = stream.source.at[:, pl.ds(pl.multiple_of(chunk * 128, 128), 128)]
+    return tpu.make_async_copy(source, destination, semaphore)
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, slots=True)
 class KimiDeltaAttentionWeights:
@@ -5437,7 +5591,8 @@ def _sublane_broadcasts(vectors):
 
 
 def _kda_row_chunk(batch_size: int, attention_dp: int = 1) -> int:
-    """Rows per KDA recurrence chunk above B8 (smaller batches run whole).
+    """Rows per KDA recurrence chunk above B8 (smaller batches run whole; stack() overrides it for the DP2
+    verifies: KDA_GATHERED_VERIFY_ROW_CHUNK, KDA_VERIFY256_ROW_CHUNK).
     TP32 B128 and above use four: eight-row chunks exceed the compiler's VMEM
     although _vmem_budget accepts them. Attention DP's B128 and B256 peak outside KDA
     (the state chunks are scoped, below the attention region) and fit eight: at B256 four-row
@@ -5478,6 +5633,7 @@ def kda(
     after_output_weights=None,
     chunk_by_head: bool = False,
     after_recurrence_chunk=None,
+    fused_chunk_work=None,
 ) -> None:
     """Execute one Kimi Delta Attention layer inside a Pallas program.
 
@@ -5498,7 +5654,9 @@ def kda(
     caller projected ahead. ``chunk_by_head``: a rolled single-row chunk's
     recurrence by row and head (``recurrence_by_row_head``).
     ``after_recurrence_chunk(index)`` runs in a rolled recurrence's chunk loop
-    after chunk ``index`` releases its state.
+    after chunk ``index`` releases its state. ``fused_chunk_work`` (a rolled verify recurrence) adds work to
+    chunk ``index``'s own region: ``count(index)`` items, one of the static ``counts``; each item's ``wait(index,
+    item)`` runs before the recurrence and ``work(index, item)`` beside it.
     """
     streams = streams or {}
     first_shard = shard_index in (None, 0) if first_call is None else first_call
@@ -5549,6 +5707,8 @@ def kda(
     rolled = staged and state_stream is not None
     if after_recurrence_chunk is not None and not rolled:
         raise ValueError("after_recurrence_chunk needs a rolled recurrence")
+    if fused_chunk_work is not None and not (rolled and sequence_rows > 1):
+        raise ValueError("fused_chunk_work needs a rolled verify recurrence")
     row_chunk = state_stream.chunk if state_stream is not None else _kda_row_chunk(batch_size)
     chunk_count = batch_size // row_chunk
 
@@ -5920,18 +6080,21 @@ def kda(
                 ])
                 for offset, (*_, value) in enumerate(prepared):
                     row = first + offset
-                    key_columns, query_columns = (
-                        jnp.stack(broadcasts[(2 * offset + kind) * head_count : (2 * offset + kind + 1) * head_count])
-                        for kind in range(2)
-                    )
-                    decay_columns = jnp.exp(row_decays[row])[..., None]
-                    state = state * decay_columns
-                    predicted_value = jnp.sum(key_columns * state, axis=1)
-                    state_update = jax.nn.sigmoid(row_rates[row]) * (
-                        value - predicted_value
-                    )
-                    state = state + key_columns * state_update[:, None, :]
-                    rows.append(jnp.sum(query_columns * state, axis=1)[None])
+                    decays, rates = jnp.exp(row_decays[row]), jax.nn.sigmoid(row_rates[row])
+                    # One head's [128, 128] state at a time: the same operations on each element as
+                    # the three heads together, with fewer of the broadcasts and products live at once.
+                    head_states, outputs = [], []
+                    for head in range(head_count):
+                        key_columns = broadcasts[2 * offset * head_count + head]
+                        query_columns = broadcasts[(2 * offset + 1) * head_count + head]
+                        head_state = state[head] * decays[head][:, None]
+                        predicted_value = jnp.sum(key_columns * head_state, axis=0)
+                        head_update = rates[head] * (value[head] - predicted_value)
+                        head_state = head_state + key_columns * head_update[None, :]
+                        outputs.append(jnp.sum(query_columns * head_state, axis=0))
+                        head_states.append(head_state)
+                    state = jnp.stack(head_states)
+                    rows.append(jnp.stack(outputs)[None])
                     # Match separate decode steps: the current output uses
                     # FP32 updated state, but the next token sees stored state.
                     saved_state = state.astype(recurrent_state_ref.dtype)
@@ -5980,21 +6143,36 @@ def kda(
                     @pl.loop(0, chunk_count)
                     def run_rolled_sequences(index):
                         history_chunk, state_chunk = state_stream.acquire_rolled(index)
-                        chunk_values = (queries_keys_values[index], update_rate[index], decay[index])
-                        rows = []
-                        for local in range(0, chunk, sequence_rows):
-                            def store(offset, history, state, local=local):
-                                history_chunk[local + offset, :, :, :head_count] = history
-                                state_chunk[local + offset] = state
 
-                            rows += run_sequence(
-                                local,
-                                history_chunk[local, :, :, :head_count],
-                                state_chunk[local],
-                                store,
-                                chunk_values,
-                            )
-                        attended_vmem[pl.ds(pl.multiple_of(index * chunk, chunk), chunk)] = jnp.concatenate(rows, axis=0)
+                        def run_chunk(fused_items=0):
+                            # Every DMA wait first: a wait is a scheduling boundary.
+                            for item in range(fused_items):
+                                fused_chunk_work.wait(index, item)
+                            for item in range(fused_items):
+                                fused_chunk_work.work(index, item)
+                            chunk_values = (queries_keys_values[index], update_rate[index], decay[index])
+                            rows = []
+                            for local in range(0, chunk, sequence_rows):
+                                def store(offset, history, state, local=local):
+                                    history_chunk[local + offset, :, :, :head_count] = history
+                                    state_chunk[local + offset] = state
+
+                                rows += run_sequence(
+                                    local,
+                                    history_chunk[local, :, :, :head_count],
+                                    state_chunk[local],
+                                    store,
+                                    chunk_values,
+                                )
+                            attended_vmem[pl.ds(pl.multiple_of(index * chunk, chunk), chunk)] = (
+                                jnp.concatenate(rows, axis=0))
+
+                        if fused_chunk_work is None:
+                            run_chunk()
+                        else:
+                            fused_count = fused_chunk_work.count(index)
+                            for items in fused_chunk_work.counts:
+                                pl.when(fused_count == items)(functools.partial(run_chunk, items))
                         state_stream.release_rolled(index)
                         if after_recurrence_chunk is not None:
                             after_recurrence_chunk(index)
@@ -6084,7 +6262,9 @@ def kda(
 
     pl.run_scoped(
         run,
-        tpu.VMEM((batch_size, 3584 if batch_size > 32 else 8192), jnp.float32),
+        # A held shard's call (attended_out) leaves the projection to the caller: no reduction scratch.
+        tpu.VMEM((8, 128) if attended_out is not None else (batch_size, 3584 if batch_size > 32 else 8192),
+                 jnp.float32),
         *(
             (tpu.VMEM((batch_size, head_count, channels_per_head), jnp.float32),)
             if batch_size > 8 and (sequence_rows == 1 or state_stream is not None)
@@ -6813,7 +6993,7 @@ def mla_dcp_shards(
             scratch, batch=pass_rows, local_tokens=local_tokens,
             position_ref=position_ref if len(passes) == 1 else position_ref.at[pl.ds(g * pass_rows, pass_rows)],
             owner=dcp_attention.owner, member=dcp_attention.member, base=dcp_attention.base, group=dcp[0].group,
-            page_tokens=dcp[0].page_tokens, form=form, skip=dcp_skip, scope=_phase, seeds=seeds)
+            page_tokens=dcp[0].page_tokens, form=form, skip=dcp_skip, scope=_phase, seeds=seeds, pass_index=g)
             for g, scratch in enumerate(passes)]
         scorer.selection = selections[0] if len(selections) == 1 else selections
         dcp_attention.index = scorer
@@ -7568,8 +7748,51 @@ def _project_attention_dp(
     phase[0] += 1
 
 
+def _hbm_moe_gather_block(out, rows, shards, o=0, k=0):
+    """The HBM-wire MoE-input gather's block of ``out`` holding the rows from relative position (o, k): block (pair ^ k, group ^ o)."""
+    rank = jax.lax.axis_index("tp")
+    group, pair = rank // (32 // shards), (rank % 8) // 2
+    return out.at[pl.ds(pl.multiple_of(((pair ^ k) * shards + (group ^ o)) * rows, 16), rows)]
+
+
+def _hbm_moe_cross_columns(ref, chunk):
+    """Column chunk ``chunk`` (of MOE_GATHER_CROSS_CHUNKS) of a [rows, hidden] view of the HBM-wire MoE-input gather."""
+    columns = ref.shape[1] // MOE_GATHER_CROSS_CHUNKS
+    assert columns * MOE_GATHER_CROSS_CHUNKS == ref.shape[1] and columns % 128 == 0
+    return ref.at[:, pl.ds(chunk * columns, columns)]
+
+
+def _hbm_moe_gather_sends(out, hbm_wires, rows, sends, recvs, shards, cross_receives):
+    """The HBM-wire MoE-input gather's sends of this core's half of its own block of ``out`` (not started): the local pairs'
+    and, for each other group, its column chunks. Core c sends rows c * (rows - half) .. + half; peer (o, k) sees this rank at
+    the same position. A local pair's copy lands in its block of ``out`` (at the same rows on every rank, see
+    :func:`_gather_dp_moe_rows`), another group's in HBM wire 4 o, chunk j on ``cross_receives`` 4 * shards + 3 + (o - 1) *
+    MOE_GATHER_CROSS_CHUNKS + j."""
+    assert shards == 2  # one other group, at rank ^ MOE_ROWS_CROSS_PEER
+    rank = jax.lax.axis_index("tp")
+    half = -(-rows // 32) * 16
+    start = pl.multiple_of((rank % 2) * (rows - half), 16)
+    source = _hbm_moe_gather_block(out, rows, shards).at[pl.ds(start, half)]
+
+    def send(k):
+        return tpu.make_async_remote_copy(
+            source, source, sends.at[7], recvs.at[7], device_id=(rank ^ (2 * k),), device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def cross(o, chunk):
+        return tpu.make_async_remote_copy(
+            _hbm_moe_cross_columns(source, chunk),
+            _hbm_moe_cross_columns(hbm_wires.at[4 * o].at[pl.ds(start, half)], chunk),
+            sends.at[(8, 10, 11)[o - 1]], cross_receives.at[4 * shards + 3 + (o - 1) * MOE_GATHER_CROSS_CHUNKS + chunk],
+            device_id=(rank ^ (MOE_ROWS_CROSS_PEER * o),), device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    return [send(k) for k in range(1, 4)], [
+        [cross(o, chunk) for chunk in range(MOE_GATHER_CROSS_CHUNKS)] for o in range(1, shards)]
+
+
 def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_semaphores=None, hbm_wires=None,
-                        single_owner=False):
+                        single_owner=False, swap_receives=None, halves_by_core=False):
     """Gather the DP groups' rows and the local pairs' rows, overlapped.
 
     Each rank holds [batch / (4 * DP), hidden] for its (DP group, local pair)
@@ -7582,6 +7805,14 @@ def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_s
     ranks (one chip) each carry half of every wire and then swap halves.
     ``single_owner`` (with ``pair_semaphores``): each rank's ``row`` holds only
     its own half of the pair's rows, so the own wire's halves are swapped too.
+    ``swap_receives`` (with ``hbm_wires``): a receive semaphore per wire slot
+    for the pair swap, so each slot is complete as soon as both halves landed,
+    then one per forwarded slot (DP2 only: one other group), so each is
+    swapped as soon as it landed, then one per column chunk of the other
+    group's half, so each is forwarded as soon as it landed.
+    ``halves_by_core`` (with ``hbm_wires``): only the half this core sends is
+    valid in ``row``; the own slot's other half lands by the pair swap, like
+    the other slots'.
     """
     rank = jax.lax.axis_index("tp")
     group_size = 32 // shards
@@ -7589,86 +7820,117 @@ def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_s
     rows, hidden = row.shape
     payload = rows * hidden // 128
     if hbm_wires is not None:
-        # Scratch-tree experiment: the wires live in an HBM operand (slot 4 o + k); the sends and forwards land there, the pair swap and the
-        # reassembly read them back through a double-buffered VMEM stage.
-        assert pair_semaphores is not None and shards == 2 and rows > 2
-        half = -(-payload // 32) * 16
+        # Scratch-tree experiment: another group's wire lands in an HBM operand (slot 4 o of [rows, hidden] slots; the others are unused),
+        # since that peer is not ordered after this rank's attention, which reads out's group rows (group_input_vmem); each core
+        # reads its half back by DMA (and swaps it). The local pairs' wires (sent, forwarded and swapped) land in their blocks of out:
+        # a peer of this group sends after its attention projection, which waits for this rank's partial, so after its attention.
+        assert pair_semaphores is not None and swap_receives is not None and shards == 2 and rows % 16 == 0
+        half = -(-rows // 32) * 16
+        assert not halves_by_core or 2 * half == rows
 
-        def run_hbm(mine, stage, semaphores):
-            start = pl.multiple_of((rank % 2) * (payload - half), 16)
+        def run_hbm(semaphores):
+            start = pl.multiple_of((rank % 2) * (rows - half), 16)
 
-            def wire(o, k, *, whole=False):
-                slot = hbm_wires.at[4 * o + k]
-                return slot.at[pl.ds(0, payload)] if whole else slot.at[pl.ds(start, half)]
+            def block(o, k):
+                return _hbm_moe_gather_block(out, rows, shards, o, k)
 
-            mine[...] = row.reshape(payload, 128)
-            own = tpu.make_async_copy(mine, wire(0, 0, whole=True), semaphores.at[2])
+            def landing(o, k):
+                # This core's half of slot (o, k) in out, at the same rows on the pair's other core.
+                return block(o, k).at[pl.ds(start, half)]
+
+            def wire(o, k):
+                return hbm_wires.at[4 * o].at[pl.ds(start, half)] if o and k == 0 else landing(o, k)
+
+            def owned_block(o):
+                return owned_out.at[pl.ds(pl.multiple_of((group ^ o) * rows, 16), rows)]
+
+            # The own rows go straight into their blocks of out and owned_out; the sends read them from out.
+            mine = block(0, 0)
+            if halves_by_core:
+                # Only this core's half: the other core's half of the own slot lands by its pair swap.
+                mine.at[pl.ds(start, half)][...] = jnp.where(rank % 2 == 0, row[:half], row[half:])
+                own = tpu.make_async_copy(landing(0, 0), owned_block(0).at[pl.ds(start, half)], semaphores.at[1])
+            else:
+                mine[...] = row
+                own = tpu.make_async_copy(mine, owned_block(0), semaphores.at[1])
             own.start()
-            source = mine.at[pl.ds(start, half)]
+            local_copies, group_copies = _hbm_moe_gather_sends(out, hbm_wires, rows, sends, recvs, shards, swap_receives)
+            cross_copies = [copy for chunks in group_copies for copy in chunks]
+            for copy in cross_copies + local_copies:  # the longest chain's first hop first
+                copy.start()
+            swaps = {}
 
-            def send(o, k, semaphore):
+            def swap(o, k, chunk=None):
+                # This core's half of slot (o, k), or its column chunk, to the pair's other core, once it has landed.
+                views = (wire(o, k), landing(o, k))
+                if chunk is not None:
+                    views = tuple(_hbm_moe_cross_columns(view, chunk) for view in views)
                 copy = tpu.make_async_remote_copy(
-                    source, wire(o, k), sends.at[semaphore], recvs.at[semaphore],
-                    device_id=(rank ^ (group_size * o) ^ (2 * k),), device_id_type=pl.DeviceIdType.MESH,
-                )
-                copy.start()
-                return copy
-
-            local_copies = [send(0, k, 7) for k in range(1, 4)]
-            group_copies = [send(o, 0, (8, 10, 11)[o - 1]) for o in range(1, shards)]
-            forwarded = []
-            for o, copy in enumerate(group_copies, 1):
-                copy.wait_recv()
-                for k in range(1, 4):
-                    forwarded.append(tpu.make_async_remote_copy(
-                        wire(o, 0), wire(o, k), sends.at[9], recvs.at[9],
-                        device_id=(rank ^ (2 * k),), device_id_type=pl.DeviceIdType.MESH,
-                    ))
-                    forwarded[-1].start()
-            for copy in group_copies:
-                copy.wait_send()
-            for copy in (*local_copies, *forwarded):
-                copy.wait()
-            own.wait()
-            swaps = []
-            for slot in range(1, 4 * shards):
-                o, k = divmod(slot, 4)
-                swaps.append(tpu.make_async_remote_copy(
-                    wire(o, k), wire(o, k), *pair_semaphores,
+                    *views, pair_semaphores[0], swap_receives.at[4 * o + k],
                     device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
-                ))
-                swaps[-1].start()
-            for copy in swaps:
-                copy.wait()
-            blocks = [(d, p) for d in range(shards) for p in range(4)]
-
-            def fetch(n):
-                d, p = blocks[n]
-                copy = tpu.make_async_copy(
-                    hbm_wires.at[4 * (group ^ d) + (pair ^ p), pl.ds(0, payload)], stage.at[n % 2], semaphores.at[n % 2],
                 )
                 copy.start()
-                return copy
+                swaps.setdefault((o, k), []).append(copy)
 
-            pending = fetch(0)
-            for n, (d, p) in enumerate(blocks):
-                following = fetch(n + 1) if n + 1 < len(blocks) else None
-                pending.wait()
-                value = stage[n % 2].reshape(rows, hidden)
-                first = (p * shards + d) * rows
-                out[first : first + rows, :] = value
+            fetches = []
 
-                @pl.when(pair == p)
-                def owned(d=d, value=value):
-                    owned_out[d * rows : (d + 1) * rows, :] = value
+            def fetch(o, chunk):
+                # Column chunk ``chunk`` of this core's half of wire 4 o (landed) into out and owned_out.
+                copies = [tpu.make_async_copy(*(_hbm_moe_cross_columns(view, chunk) for view in (wire(o, 0), destination)),
+                                              semaphores.at[0])
+                          for destination in (landing(o, 0), owned_block(o).at[pl.ds(start, half)])]
+                for copy in copies:
+                    copy.start()
+                fetches.extend(copies)
 
-                pending = following
+            def own_swapped(o):
+                # The other core's half of slot (o, 0), swapped into out, into owned_out.
+                for copy in swaps[o, 0]:
+                    copy.wait_recv()
+                other = pl.ds(pl.multiple_of((1 - rank % 2) * (rows - half), 16), half)
+                fetches.append(tpu.make_async_copy(block(o, 0).at[other], owned_block(o).at[other], semaphores.at[0]))
+                fetches[-1].start()
+
+            if halves_by_core:
+                swap(0, 0)
+            forwarded = {}
+            for o, chunks in enumerate(group_copies, 1):
+                for chunk, copy in enumerate(chunks):
+                    copy.wait_recv()
+                    for k in range(1, 4):
+                        # Peer rank ^ 2k's slot (o, k) of out, on a receive of its own: each slot is swapped as soon as it lands.
+                        forward = tpu.make_async_remote_copy(
+                            _hbm_moe_cross_columns(wire(o, 0), chunk), _hbm_moe_cross_columns(landing(o, 0), chunk), sends.at[9],
+                            swap_receives.at[4 * shards + k - 1], device_id=(rank ^ (2 * k),), device_id_type=pl.DeviceIdType.MESH,
+                        )
+                        forward.start()
+                        forwarded.setdefault((o, k), []).append(forward)
+                    swap(o, 0, chunk)
+                    fetch(o, chunk)
+            for copy in local_copies:
+                copy.wait_recv()
+            for k in range(1, 4):
+                swap(0, k)
+            for o in range(0 if halves_by_core else 1, shards):
+                own_swapped(o)
+            for (o, k), copies in forwarded.items():
+                for copy in copies:
+                    copy.wait_recv()
+                swap(o, k)
+            own.wait()
+            for copy in cross_copies + local_copies + [copy for copies in forwarded.values() for copy in copies]:
+                copy.wait_send()
+            for (o, k), copies in swaps.items():
+                for copy in copies:
+                    copy.wait_send()
+                    if k:  # the local pairs' slots are complete in out once the other core's half has landed
+                        copy.wait_recv()
+            for copy in fetches:
+                copy.wait()
 
         pl.run_scoped(
             run_hbm,
-            tpu.VMEM((payload, 128), jnp.bfloat16),
-            tpu.VMEM((2, payload, 128), jnp.bfloat16),
-            tpu.SemaphoreType.DMA((3,)),
+            tpu.SemaphoreType.DMA((2,)),
         )
         return
     # A one-row wire (B8 DP2: 56 BF16 rows) starts its slot on a whole tile.
@@ -7707,7 +7969,7 @@ def _gather_dp_moe_rows(row, owned_out, out, local, sends, recvs, shards, pair_s
         # Peer (o, k) sees this rank at the same relative position.
         copy = tpu.make_async_remote_copy(
             source, wire(o, k), sends.at[semaphore], recvs.at[semaphore],
-            device_id=(rank ^ (group_size * o) ^ (2 * k),),
+            device_id=(rank ^ ((MOE_ROWS_CROSS_PEER if shards == 2 else group_size) * o) ^ (2 * k),),
             device_id_type=pl.DeviceIdType.MESH,
         )
         copy.start()
@@ -7857,15 +8119,135 @@ def _pair_split_group_gather(own_tokens, slot, direct_copy, direct_receive, pair
     return finish
 
 
-def _dp_moe_row_pieces(rows, hidden, local, sends, recvs, pieces, pair_semaphores=None):
+def _dp_moe_row_pieces_in_out(rows, out, owned_out, sends, pieces, pair_semaphores, receives, pair_ready=None):
+    """:func:`_dp_moe_row_pieces` with the pair's two cores, which hold the same
+    rows, each sending and forwarding only their half of the pieces (core c:
+    pieces c * pieces / 2 ..) and swapping the halves of every peer's rows, all
+    landing straight in their row blocks of ``out``: block (pair ^ k) * 2 +
+    (group ^ o) holds the rows from relative position (o, k), so a core's own
+    rows sit at the same place on every core and need no reassembly.
+    ``(send_piece, finish)``: ``send_piece(position, value)`` stores that piece
+    in this core's block and sends it; ``finish(wait_scope)``, after the last
+    one, forwards the other group's pieces and copies the pair's rows of both
+    groups into ``owned_out``. With ``pair_ready`` (a REGULAR semaphore) each
+    core calls ``send_piece`` for its own half only, which it also sends to the
+    other core. Peers write ``out`` during this rank's layer:
+    the previous layer's MoE reads it before this rank's reduction sends, which
+    every peer waits for, and the attention reads its own group input buffer
+    (not the VMEM profile's view of ``out``). An aux capture's gather into
+    ``out`` at the end of the previous layer is ordered before a peer of the
+    other group only by its own sends: that peer runs a whole attention before
+    its pieces leave, while the capture's reassembly and copy follow its last
+    receive at once. ``receives``: a receive semaphore per source, so each
+    peer's half is swapped as soon as it lands: 4 o + k for the rows sent from
+    (o, k), 8 + k - 1 for those forwarded from (0, k)."""
+    assert not _vmem_profile()  # its group input buffer is rows of ``out``, which the other group's pieces may overwrite
+    assert MOE_ROWS_CROSS_PEER in (16, 24)  # the other group's core of this pair and parity
+    rank = jax.lax.axis_index("tp")
+    halves_by_core = pair_ready is not None
+    group, pair = rank // 16, (rank % 8) // 2
+    size = rows // pieces
+    sent_pieces = pieces // 2
+    # BF16 rows pack in pairs, so a piece is whole packed rows of its block's tiles.
+    assert rows % 16 == 0 and pieces % 2 == 0 and size * pieces == rows and size % 2 == 0
+    if halves_by_core:
+        _signal_own_wire_free(pair_ready)
+    blocks = out.reshape(out.shape[0] // rows, rows, out.shape[1])
+    first_row = (rank % 2) * (sent_pieces * size)
+
+    def block(o, k):
+        return blocks.at[(pair ^ k) * 2 + (group ^ o)]
+
+    def mine(o, k, index=None):
+        # This core's half of block (o, k), or its piece ``index`` of that half.
+        if index is None:
+            return block(o, k).at[pl.ds(pl.multiple_of(first_row, sent_pieces * size), sent_pieces * size)]
+        return block(o, k).at[pl.ds(pl.multiple_of(first_row + index * size, size), size)]
+
+    def copy_to(position, peer, semaphore, receive):
+        view = block(0, 0).at[pl.ds(position * size, size)]
+        return tpu.make_async_remote_copy(
+            view, view, sends.at[semaphore], receives.at[receive], device_id=(peer,), device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    local_copies = [[copy_to(p, rank ^ (2 * k), 7, k) for k in range(1, 4)] for p in range(pieces)]
+    group_copies = [copy_to(p, rank ^ MOE_ROWS_CROSS_PEER, 8, 4) for p in range(pieces)]
+
+    def send_piece(position, value):
+        block(0, 0)[position * size : (position + 1) * size] = value
+
+        @pl.when(rank % 2 == position // sent_pieces)
+        def start():
+            group_copies[position].start()  # the longest chain's first hop first
+            for copy in local_copies[position]:
+                copy.start()
+            if halves_by_core:  # only the core that owns the piece calls send_piece
+                if position % sent_pieces == 0:
+                    pl.semaphore_wait(pair_ready, 1)
+                view = block(0, 0).at[pl.ds(position * size, size)]
+                tpu.make_async_remote_copy(
+                    view, view, *pair_semaphores, device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+                ).start()
+
+    swaps = []
+
+    def swap(o, k):
+        # This core's half of peer (o, k)'s rows to the pair's other core.
+        swaps.append(tpu.make_async_remote_copy(
+            mine(o, k), mine(o, k), *pair_semaphores, device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+        ))
+        swaps[-1].start()
+
+    def finish(wait_scope):
+        if halves_by_core:
+            # The own block's halves, sent to and received from the other core (never started here).
+            swaps.append(tpu.make_async_remote_copy(
+                mine(0, 0), mine(0, 0), *pair_semaphores, device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+            ))
+        forwarded = {k: [] for k in range(1, 4)}
+        for index in range(sent_pieces):
+            group_copies[index].wait_recv()
+            for k in range(1, 4):
+                forwarded[k].append(tpu.make_async_remote_copy(
+                    mine(1, 0, index), mine(1, 0, index), sends.at[9], receives.at[8 + k - 1],
+                    device_id=(rank ^ (2 * k),), device_id_type=pl.DeviceIdType.MESH,
+                ))
+                forwarded[k][-1].start()
+        swap(1, 0)
+        with _phase(wait_scope):
+            for k in range(1, 4):
+                for copies in local_copies[:sent_pieces]:
+                    copies[k - 1].wait_recv()
+                swap(0, k)
+            for k in range(1, 4):
+                for copy in forwarded[k]:
+                    copy.wait_recv()
+                swap(1, k)
+            for copy in group_copies[:sent_pieces] + [copy for copies in local_copies[:sent_pieces] for copy in copies]:
+                copy.wait_send()
+            for copies in forwarded.values():
+                for copy in copies:
+                    copy.wait_send()
+            for copy in swaps:
+                copy.wait()
+        for d in range(2):
+            owned_out[d * rows : (d + 1) * rows, :] = block(group ^ d, 0)[...]
+
+    return send_piece, finish
+
+
+def _dp_moe_row_pieces(rows, hidden, local, sends, recvs, pieces, pair_semaphores=None, pair_ready=None):
     """:func:`_gather_dp_moe_rows` of whole wires at attention DP2, sent in
     ``pieces``: ``(send_piece, finish)``. ``send_piece(position, value)`` stores
     and sends that piece; ``finish(owned_out, out, wait_scope)``, after the last
     one, forwards the other group's pieces and assembles the rows. With
     ``pair_semaphores`` the pair's two cores, which hold the same rows, each
     send and forward only their half of the pieces (core c: pieces
-    c * pieces / 2 ..) and swap the halves of every peer's wire as each lands."""
+    c * pieces / 2 ..) and swap the halves of every peer's wire as each lands.
+    With ``pair_ready`` (a REGULAR semaphore) as well, each core calls
+    ``send_piece`` for its own half only, which it also sends to the other core."""
     rank = jax.lax.axis_index("tp")
+    halves_by_core = pair_ready is not None
     group, pair = rank // 16, (rank % 8) // 2
     payload = rows * hidden // 128
     stride = -(-payload // 16) * 16
@@ -7875,6 +8257,9 @@ def _dp_moe_row_pieces(rows, hidden, local, sends, recvs, pieces, pair_semaphore
     size = payload // pieces
     split = pair_semaphores is not None
     assert not split or (pieces % 2 == 0 and size % 16 == 0)
+    assert split or not halves_by_core
+    if halves_by_core:
+        _signal_own_wire_free(pair_ready)
     sent_pieces = pieces // 2 if split else pieces
     # The first row of this core's pieces: by count, every core waits sent_pieces pieces a peer.
     first_row = pl.multiple_of((rank % 2) * (sent_pieces * size), 16) if split else 0
@@ -7890,7 +8275,7 @@ def _dp_moe_row_pieces(rows, hidden, local, sends, recvs, pieces, pair_semaphore
         )
 
     local_copies = [[copy_to(p, 0, k, rank ^ (2 * k), 7) for k in range(1, 4)] for p in range(pieces)]
-    group_copies = [copy_to(p, 1, 0, rank ^ 16, 8) for p in range(pieces)]
+    group_copies = [copy_to(p, 1, 0, rank ^ MOE_ROWS_CROSS_PEER, 8) for p in range(pieces)]
 
     def send_piece(position, value):
         piece(0, 0, position)[...] = value.reshape(size, 128)
@@ -7899,6 +8284,13 @@ def _dp_moe_row_pieces(rows, hidden, local, sends, recvs, pieces, pair_semaphore
             for copy in local_copies[position]:
                 copy.start()
             group_copies[position].start()
+            if halves_by_core:  # only the core that owns the piece calls send_piece
+                if position % sent_pieces == 0:
+                    pl.semaphore_wait(pair_ready, 1)
+                tpu.make_async_remote_copy(
+                    piece(0, 0, position), piece(0, 0, position), *pair_semaphores,
+                    device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+                ).start()
 
         if split:
             pl.when(rank % 2 == position // sent_pieces)(start)
@@ -7924,6 +8316,12 @@ def _dp_moe_row_pieces(rows, hidden, local, sends, recvs, pieces, pair_semaphore
         swaps[-1].start()
 
     def finish(owned_out, out, wait_scope):
+        if halves_by_core:
+            # This wire's halves, sent to and received from the other core (never started here).
+            own = wires.at[base, pl.ds(first_row, sent_pieces * size)]
+            swaps.append(tpu.make_async_remote_copy(
+                own, own, *pair_semaphores, device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+            ))
         forwarded = []
         for index in range(sent_pieces):
             group_copies[index].wait_recv()
@@ -8229,7 +8627,7 @@ def _gather_sp8_dp_moe_rows(row, owned_out, out, local, sends, recvs):
     def send(source, o, k, semaphore, *, local_only=False):
         copy = tpu.make_async_remote_copy(
             source, wire(o, k), sends.at[semaphore], recvs.at[semaphore],
-            device_id=(rank ^ (0 if local_only else 16 * o) ^ k,), device_id_type=pl.DeviceIdType.MESH,
+            device_id=(rank ^ (0 if local_only else MOE_ROWS_CROSS_PEER * o) ^ k,), device_id_type=pl.DeviceIdType.MESH,
         )
         copy.start()
         return copy
@@ -8514,21 +8912,91 @@ def _gather_local_pair_rows(source, destination, sends, recvs, scratch=None, own
                 copy.wait()
 
 
-def _local_pair_row_pieces(rows, hidden, scratch, sends, recvs, pieces, owners=4, pair_semaphores=None):
+def _gather_pair_halves_hbm(source, destination, sends, recvs, hbm_wires):
+    """:func:`_gather_local_pair_rows` (``packed``, ``hbm_wires``) of rows whose
+    pair's two cores each hold one half: core c of each rank pair holds rows
+    c * r / 2 .. (c + 1) * r / 2 - 1 of the pair's ``source`` [r, hidden] and
+    sends them to its own wire and the seven other local ranks' (as
+    ``single_owner`` without the relay), so every rank's wires then hold every
+    owner's rows. The wires ``[owners, r, hidden]`` keep the rows' own layout
+    (halves of whole BF16 tiles), so the rows go by DMA alone: from ``source``
+    to every rank's slot, and from the slots into ``destination``."""
+    rank = jax.lax.axis_index("tp")
+    owner, lane = (rank % 8) // 2, rank % 2
+    owners, rows_per_owner = hbm_wires.shape[:2]
+    assert hbm_wires.shape[1:] == source.shape and rows_per_owner % 32 == 0
+    own_rows = pl.ds(pl.multiple_of(lane * (rows_per_owner // 2), 16), rows_per_owner // 2)
+
+    def run(semaphores):
+        mine, slot = source.at[own_rows], hbm_wires.at[owner, own_rows]
+        own = tpu.make_async_copy(mine, slot, semaphores.at[owners])
+        own.start()
+        copies = {}
+        for offset in range(7, 0, -1):
+            # Both cores of another chip share its pair's semaphore.
+            semaphore = (offset >> 1) - 1 if offset >> 1 else 13
+            copy = tpu.make_async_remote_copy(
+                mine, slot, sends.at[semaphore], recvs.at[semaphore],
+                device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH,
+            )
+            copy.start()
+            copies[offset] = copy
+
+        def fetch(chip):
+            """Start the copy of owner ``owner ^ chip``'s slot into ``destination``."""
+            source_owner = owner ^ chip
+            rows = pl.ds(pl.multiple_of(source_owner * rows_per_owner, rows_per_owner), rows_per_owner)
+            copy = tpu.make_async_copy(hbm_wires.at[source_owner], destination.at[rows], semaphores.at[chip])
+            copy.start()
+            return copy
+
+        # Each owner's slot is fetched once both its halves have landed (the two cores of chip owner ^ k send
+        # them, offsets 2k and 2k + 1), so the earlier slots' fetches overlap the later slots' arrivals.
+        own.wait()
+        copies[1].wait_recv()
+        fetches = [fetch(0)]
+        for chip in range(1, owners):
+            copies[2 * chip].wait_recv()
+            copies[2 * chip + 1].wait_recv()
+            fetches.append(fetch(chip))
+        for copy in copies.values():
+            copy.wait_send()
+        for pending in fetches:
+            pending.wait()
+
+    pl.run_scoped(run, tpu.SemaphoreType.DMA((owners + 1,)))
+
+
+def _signal_own_wire_free(pair_ready):
+    """Before the pair's two cores mix their halves of the rows, tell the other
+    core that this core's own wire is free: until this core reaches its mixture,
+    earlier phases may still use that scratch, and only this core writes it."""
+    rank = jax.lax.axis_index("tp")
+    pl.semaphore_signal(pair_ready, 1, device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH)
+
+
+def _local_pair_row_pieces(rows, hidden, scratch, sends, recvs, pieces, owners=4, pair_semaphores=None,
+                           pair_ready=None):
     """:func:`_gather_local_pair_rows` (``packed``) sent in ``pieces``:
     ``(send_piece, finish)``. ``send_piece(position, value)`` stores and sends
     that piece; ``finish(destination, wait_scope)``, after the last one, waits
     and assembles the rows. With ``pair_semaphores`` (owners 4) the pair's two
     cores, which hold the same rows, each send only their half of the pieces
     (core c: pieces c * pieces / 2 ..) and swap the halves of every other
-    owner's wire as each lands."""
+    owner's wire as each lands. With ``pair_ready`` (a REGULAR semaphore) as
+    well, each core calls ``send_piece`` for its own half only, which it also
+    sends to the other core."""
     rank = jax.lax.axis_index("tp")
+    halves_by_core = pair_ready is not None
     stride = 8 // owners
     owner = (rank % 8) // stride
     payload_rows = rows * hidden // 128
     size = payload_rows // pieces
     split = pair_semaphores is not None
     assert not split or (owners == 4 and pieces % 2 == 0 and size % 16 == 0)
+    assert split or not halves_by_core
+    if halves_by_core:
+        _signal_own_wire_free(pair_ready)
     sent_pieces = pieces // 2 if split else pieces
     wire = scratch.at[owner].bitcast(jnp.bfloat16)
     views = [wire.at[pl.ds(position * size, size), :] for position in range(pieces)]
@@ -8549,6 +9017,13 @@ def _local_pair_row_pieces(rows, hidden, scratch, sends, recvs, pieces, owners=4
         def start():
             for copy in copies[position]:
                 copy.start()
+            if halves_by_core:  # only the core that owns the piece calls send_piece
+                if position % sent_pieces == 0:
+                    pl.semaphore_wait(pair_ready, 1)
+                tpu.make_async_remote_copy(
+                    views[position], views[position], *pair_semaphores,
+                    device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+                ).start()
 
         if split:
             pl.when(rank % 2 == position // sent_pieces)(start)
@@ -8561,6 +9036,12 @@ def _local_pair_row_pieces(rows, hidden, scratch, sends, recvs, pieces, owners=4
                 # By count: every core waits sent_pieces pieces from each owner, then swaps that owner's half.
                 half = pl.ds(pl.multiple_of((rank % 2) * (sent_pieces * size), 16), sent_pieces * size)
                 swaps = []
+                if halves_by_core:
+                    # This wire's halves, sent to and received from the other core (never started here).
+                    swaps.append(tpu.make_async_remote_copy(
+                        wire.at[half, :], wire.at[half, :], *pair_semaphores,
+                        device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+                    ))
                 for index, offset in enumerate(range(owners - 1, 0, -1)):
                     for piece_copies in copies[:sent_pieces]:
                         piece_copies[index].wait()
@@ -8805,7 +9286,11 @@ def _relaxed_residual_mixture_rows(
 
 # DP held row counts whose snapshots are stored block by block, a block's rows
 # on sublanes (_relaxed_residual_mixture_tile); others keep two rows a tile.
-RESIDUAL_SNAPSHOT_TILE_ROWS = (16,)
+# At 32 (batch 256) each 16 held rows' eight blocks take eight tiles of their own.
+RESIDUAL_SNAPSHOT_TILE_ROWS = (16, 32)
+# Rows a group of the B256 VMEM profile's normalization (one loop trip of ``normalize``). Its per-core
+# mixtures (KernelConfig.dp_rows_mixed_by_core_shapes) give each core one group of the held rows.
+NORMALIZE_GROUP_ROWS = 16
 
 
 def _sublane_tree_sum(values):
@@ -9381,10 +9866,10 @@ def _moe_scoped_scratch(
         tpu.SemaphoreType.DMA((10,)),
         tpu.SemaphoreType.DMA((10,)),
         tpu.VMEM(output_shape, jnp.bfloat16),
-        tpu.SemaphoreType.DMA((7,) if token_scatter_output else (2,)),
-        tpu.SemaphoreType.DMA((7,) if token_scatter_output else (2,)),
+        tpu.SemaphoreType.DMA((8,) if token_scatter_output else (2,)),
+        tpu.SemaphoreType.DMA((8,) if token_scatter_output else (2,)),
         tpu.SemaphoreType.DMA((2,)),
-        tpu.SemaphoreType.DMA((6,)),  # the latent gather's receives: 3 stages x 2 parities (see LATENT_GATHER_STAGES)
+        tpu.SemaphoreType.DMA((24,)),  # the latent gather's receives: 12 source kinds (moe's latent_shard_copy) x 2 parities
         *(
             (
                 tpu.VMEM((batch_size // 4, 128), jnp.float32),
@@ -9691,7 +10176,7 @@ def stack(
     # block by block (_relaxed_residual_mixture_tile), else 0.
     snapshot_tile_rows = (
         -(-dp_held_rows // 8) * 8
-        if (attention_dp_ownership and residual_reduction_order == "relaxed" and not _vmem_profile()
+        if (attention_dp_ownership and residual_reduction_order == "relaxed"
             and not sp8_residual and not kda_shard_swap and dp_held_rows in RESIDUAL_SNAPSHOT_TILE_ROWS)
         else 0
     )
@@ -9753,13 +10238,17 @@ def stack(
     # Kimi-K3.1's gathered fold (KernelConfig.dsa_gather): FP8 attention DP of 8 group rows and up, plain
     # or (dsa_gather_verify) four-row verify sequences, and plain calls of four group rows; DCP32's B4x4-B16x4 verifies.
     dcp32_gather = mla_dcp.verify_shape(batch_size, sequence_rows) in ((4, 4), (8, 4), (16, 4))
+    # The DCP query packets' HBM wire (mla_dcp.query_wire_shape): an extra output of the call.
+    dcp_query_wires = bool(index_keys and states[2].dtype == jnp.float8_e4m3fn
+                           and _dp2_chunked_shape(group_rows, sequence_rows) in _config().dcp_query_wire_shapes)
     index_gather = bool(index_keys and _config().dsa_gather and (attention_dp > 1 or dcp32_gather)
                         and (sequence_rows == 1 or (sequence_rows == 4 and _config().dsa_gather_verify))
                         and states[2].dtype == jnp.float8_e4m3fn
                         and (group_rows >= 8 or group_rows == 4 and sequence_rows == 1))
     if sequence_rows > 1 and mla_dcp.gathered_ring(group_rows, 3 * attention_dp, sequence_rows, index_gather):
-        # The verifies' three DCP ring slots leave the KDA state chunks of four rows the VMEM.
-        kda_row_chunk = 4
+        kda_row_chunk = KDA_GATHERED_VERIFY_ROW_CHUNK
+    elif index_keys and attention_dp == 2 and sequence_rows == 4 and batch_size == 256:
+        kda_row_chunk = KDA_VERIFY256_ROW_CHUNK
     # Kimi-K3.1's B32x4 at attention DP2: the BF16 query wire leaves 0.64 MiB too little VMEM.
     # The routed send side shares the attention projection's staging: every peer's staging
     # writes of a layer land before this rank's routed send starts, and a peer's next ones
@@ -9884,9 +10373,18 @@ def stack(
     packed_mixture_sums = dp2_request_shape not in _config().residual_mixture_row_sum_shapes
     group_transport = dp2_shape in _config().moe_group_transport_shapes
     pair_split_pieces = dp2_shape in DP_ROWS_PAIR_SPLIT_SHAPES
+    pair_mixed_by_core = pair_split_pieces and dp2_shape in _config().dp_rows_mixed_by_core_shapes
+    # The same under the B256 VMEM profile (the B64x4 verify): each core mixes and normalizes one normalization group,
+    # half its pair's held rows, and sends it whole through the HBM wires (_gather_pair_halves_hbm).
+    hbm_mixed_by_core = (
+        dp2_shape in _config().dp_rows_mixed_by_core_shapes and not pair_split_pieces and _vmem_profile()
+        and attention_dp_ownership and sp_owners == 4 and not sp8_residual and not single_owner
+        and residual_reduction_order == "relaxed" and dp_held_rows == 2 * NORMALIZE_GROUP_ROWS
+    )
     pair_split_routed_gather = dp2_shape in ROUTED_GATHER_PAIR_SPLIT_SHAPES
-    if pair_split_routed_gather and not (pair_split_gather or pair_split_pieces):
-        raise ValueError("ROUTED_GATHER_PAIR_SPLIT_SHAPES needs the pair semaphores of pair_split_gather or DP_ROWS_PAIR_SPLIT_SHAPES")
+    pair_split_transport = group_transport and not single_owner and dp2_shape in OUTPUT_TRANSPORT_PAIR_SPLIT_SHAPES
+    # The rank pair's swap semaphores (communication_workspace.pair_semaphores).
+    pair_semaphores_held = pair_split_gather or pair_split_pieces or pair_split_routed_gather
     # KernelConfig.kda_output_over_input_ring_shapes: the KDA input ring gains the output ring's slot count.
     kda_input_ring, kda_output_ring = (stream_config.get(name, (1, 1)) for name in ("k_projection", "k_o"))
     kda_output_overlay = (
@@ -9938,6 +10436,10 @@ def stack(
     kda_state_early_prime = (
         dp2_request_shape in _config().kda_state_early_prime_shapes and stream_kda_state and attention_dp > 1
     )
+    # KDA_PROJECT_AFTER_STATE_SHAPES (a primed stream's scope spans the whole attention phase).
+    project_after_state = dp2_shape in KDA_PROJECT_AFTER_STATE_SHAPES and stream_kda_state and attention_dp > 1
+    if project_after_state and kda_state_early_prime:
+        raise ValueError("KDA_PROJECT_AFTER_STATE_SHAPES and kda_state_early_prime_shapes exclude each other")
     if (group_routed_output or group_transport) and not (
         sp_owners == 4 and moe_token_scatter_output and moe_routed_reduce_scatter
         and batch_size >= 32 and batch_size % 8 == 0
@@ -10044,11 +10546,12 @@ def stack(
             dense_semaphores,
             stream_semaphores,
             *common,
-        ) = refs[later_outputs + (2 if _vmem_profile() else 0) :]
+        ) = refs[later_outputs + (2 if _vmem_profile() else 0) + int(dcp_query_wires) :]
         gather_hbm_refs = (
             refs[later_outputs : later_outputs + 2]
             if _vmem_profile() else (None, None)
         )
+        query_wires_ref = refs[later_outputs + (2 if _vmem_profile() else 0)] if dcp_query_wires else None
         # Scratch-tree experiment: the blocks' HBM home is the (otherwise unused) second output.
         blocks_hbm = blocks_output_ref if _vmem_profile() else None
         if attention_dp > 1:
@@ -10061,8 +10564,9 @@ def stack(
             ) = common[:5]
             common = common[5:]
             if _vmem_profile():
-                # Attention reads the group rows only until its dots finish; the MoE input gather writes `normalized` after attention
-                # and the next layer's pre-attention gather rewrites these rows after the MoE has read it.
+                # Attention reads the group rows only until its dots finish; the MoE input gather (its local peers too, see
+                # _gather_dp_moe_rows) writes `normalized` after attention and the next layer's pre-attention gather rewrites
+                # these rows after the MoE has read it.
                 group_input_vmem = normalized_vmem.at[pl.ds(0, group_rows)]
         dcp_persistent = common[: len(mla_dcp.PERSISTENT_NAMES)]
         common = common[len(mla_dcp.PERSISTENT_NAMES) :]
@@ -10083,10 +10587,15 @@ def stack(
         gather_wire = None
         if b4_attention_gather:
             *common, gather_wire = common
-        pair_semaphores = None
-        if pair_split_gather or pair_split_pieces:
+        pair_ready = None
+        if pair_mixed_by_core:
+            *common, pair_ready = common
+        pair_semaphores = swap_receives = None
+        if pair_semaphores_held:
             *common, pair_send, pair_receive = common
             pair_semaphores = (pair_send.at[0], pair_receive.at[0])
+            if _vmem_profile() or pair_split_pieces:
+                swap_receives = pair_receive
         routed_consumed = shared_consumed = None
         if moe_routed_reduce_scatter:
             *common, consumed = common
@@ -10094,7 +10603,7 @@ def stack(
         communication_workspace = AttentionCommunicationWorkspace(
             *common, attention_gather_vmem=gather_wire, routed_consumed=routed_consumed,
             shared_consumed=shared_consumed,
-            pair_semaphores=pair_semaphores,
+            pair_semaphores=pair_semaphores, moe_gather_swap_receives=swap_receives, pair_ready=pair_ready,
             moe_gather_hbm=gather_hbm_refs[0], attn_gather_hbm=gather_hbm_refs[1], pair_lanes_vmem=pair_lanes,
         )
         if routed_send_on_staging:
@@ -10430,19 +10939,59 @@ def stack(
                 ref = None
                 shape = blocks_shape
                 dtype = jnp.bfloat16
-                streaming = None  # (HBM ref, semaphores, waited units) while a streamed load is in flight
+                # (HBM ref, semaphores, waited units, other half, loaded) while a streamed load is in flight; other half:
+                # None when every unit loads, else the condition under which the half of the units another core mixes
+                # loads; loaded(unit): None, or the traced condition under which the unit loads (else it was zero-filled).
+                streaming = None
+                core = None  # the core whose branch of when_each(by_core=True) is being traced
 
                 def wait_unit(self, unit):
-                    """Wait for row pair ``unit``'s streamed load (trace-time once; the callers' rows always run)."""
+                    """Wait for unit ``unit``'s streamed load, a row pair or a snapshot tile (trace-time once; the callers' rows always run)."""
                     if self.streaming is None or unit in self.streaming[2]:
                         return
                     self.streaming[2].add(unit)
-                    tpu.make_async_copy(blocks_hbm.at[unit], self.ref.at[unit], self.streaming[1].at[unit]).wait()
+
+                    def wait():
+                        copy = tpu.make_async_copy(blocks_hbm.at[unit], self.ref.at[unit], self.streaming[1].at[unit])
+                        loaded = self.streaming[4](unit)
+                        if loaded is None:
+                            copy.wait()
+                        else:
+                            pl.when(loaded)(copy.wait)
+
+                    other_half = self.streaming[3]
+                    if other_half is None:
+                        wait()
+                        return
+                    if self.core is None:
+                        raise ValueError("a load by core waits for its units in when_each(by_core=True)")
+                    if unit // (blocks_shape[0] // 2) == self.core:
+                        wait()
+                    elif other_half is not False:
+                        pl.when(other_half)(wait)
 
                 def wait_remaining(self):
                     if self.streaming is not None:
                         for unit in range(blocks_shape[0]):
                             self.wait_unit(unit)
+
+                def when_each(self, branches, *, by_core=False):
+                    """``pl.when(condition)(fn)`` for exclusive ``(condition, fn)`` branches: each waits for the units it
+                    reads as it reads them and for the rest after it, so every unit is waited for once on every path.
+                    ``by_core``: branch c runs on core c (``with_blocks(by_core=True)``)."""
+                    waited = None if self.streaming is None else set(self.streaming[2])
+                    for index, (condition, fn) in enumerate(branches):
+                        def branch(fn=fn, index=index):
+                            self.core = index if by_core else None
+                            fn()
+                            self.wait_remaining()
+                            self.core = None
+
+                        pl.when(condition)(branch)
+                        if waited is not None:
+                            self.streaming[2].intersection_update(waited)
+                    if waited is not None:
+                        self.streaming[2].update(range(blocks_shape[0]))
 
                 def __getitem__(self, index):
                     return self.ref[index]
@@ -10456,21 +11005,55 @@ def stack(
 
             blocks_vmem = _BlocksProxy()
 
-            def with_blocks(fn, *, load=True, store=None, stream=False):
+            def with_blocks(fn, *, load=True, store=None, stream=False, by_core=False, after_load=None,
+                            read_blocks=None):
                 """Run ``fn`` with the residual snapshots in a scoped VMEM buffer loaded from (and optionally stored
-                to) their HBM home. ``store``: None, True, or a traced condition."""
+                to) their HBM home. ``store``: None, True, or a traced condition. ``by_core`` (streamed): each core
+                mixes the rows of one half of the units (``when_each(by_core=True)``), so it loads the other core's
+                half only when ``store`` writes every unit back. ``after_load``: run once the load has started.
+                ``read_blocks`` (streamed snapshot tiles): only the tiles of blocks below this count load. A later
+                block weighs exactly zero in the mixture and is not yet written this step: its tile holds the step's
+                zeros (block 0 at layer 0: the embedding, which that layer's snapshot overwrites), so it is
+                zero-filled in VMEM instead; the mixture and any write-back are the same bits."""
+                def tile_loaded(unit):
+                    # snapshot_tile: tile 8g + i holds block i.
+                    return None if read_blocks is None else unit % 8 < read_blocks
+
                 def run(buf, semaphore, unit_semaphores):
                     blocks_vmem.ref = buf
                     if load and stream:
                         # Every row pair's load starts now; each row waits for its own pair (``block_rows``), so the HBM
                         # read overlaps the mixing of the earlier rows.
-                        for unit in range(blocks_shape[0]):
-                            tpu.make_async_copy(blocks_hbm.at[unit], buf.at[unit], unit_semaphores.at[unit]).start()
-                        blocks_vmem.streaming = (blocks_hbm, unit_semaphores, set())
+                        def start(units):
+                            for unit in units:
+                                copy = tpu.make_async_copy(blocks_hbm.at[unit], buf.at[unit], unit_semaphores.at[unit])
+                                loaded = tile_loaded(unit)
+                                if loaded is None:
+                                    copy.start()
+                                    continue
+                                pl.when(loaded)(copy.start)
+
+                                @pl.when(jnp.logical_not(loaded))
+                                def zero_fill(unit=unit):
+                                    buf[unit] = jnp.zeros(blocks_shape[1:], jnp.bfloat16)
+
+                        other_half = None
+                        if by_core and store is not True:
+                            other_half = False if store is None else store
+                            half = blocks_shape[0] // 2
+                            lane = jax.lax.axis_index("tp") % 2
+                            for core in range(2):
+                                loads = lane == core if other_half is False else (lane == core) | other_half
+                                pl.when(loads)(functools.partial(start, range(core * half, (core + 1) * half)))
+                        else:
+                            start(range(blocks_shape[0]))
+                        blocks_vmem.streaming = (blocks_hbm, unit_semaphores, set(), other_half, tile_loaded)
                     elif load:
                         copy = tpu.make_async_copy(blocks_hbm, buf, semaphore)
                         copy.start()
                         copy.wait()
+                    if after_load is not None:
+                        after_load()
                     fn()
                     blocks_vmem.wait_remaining()
                     blocks_vmem.streaming = None
@@ -10491,17 +11074,23 @@ def stack(
                         load=False, store=True)
         else:
             blocks_vmem[...] = jnp.zeros(blocks_vmem.shape, blocks_vmem.dtype)
+        def snapshot_tile(index, row):
+            """The tile holding block ``index`` of held row ``row`` (``snapshot_tile_rows``): held rows
+            16g..16g + 15 keep their eight blocks in tiles 8g..8g + 7, a row on each sublane."""
+            tile = row // 16 * 8 + index
+            if blocks_hbm is not None:
+                blocks_vmem.wait_unit(tile)
+            return blocks_vmem.at[tile]
+
         def block_tile(index, start):
             """Snapshot block ``index`` of held rows start..start + 8 (``snapshot_tile_rows``)."""
-            flat = index * snapshot_tile_rows + start
-            return blocks_vmem.at[flat // 16, pl.ds(flat % 16, 8)]
+            return snapshot_tile(index, start).at[pl.ds(start % 16, 8)]
 
         def block_rows(row, count=8):
             """The residual snapshots of one batch row, ``[count, hidden]``."""
             if snapshot_tile_rows:
                 return jnp.concatenate([
-                    blocks_vmem[(index * snapshot_tile_rows + row) // 16,
-                                pl.ds((index * snapshot_tile_rows + row) % 16, 1)].astype(jnp.float32)
+                    snapshot_tile(index, row)[pl.ds(row % 16, 1)].astype(jnp.float32)
                     for index in range(count)
                 ])
             if blocks_block_major:
@@ -10529,10 +11118,11 @@ def stack(
         def insert_embedding_rows(embedding_ref):
             if snapshot_tile_rows:
                 def initialize_owned_blocks(first):
-                    # Block 0's held rows open the first tile.
-                    blocks_vmem[0, pl.ds(0, dp_held_rows)] = embedding_ref[
-                        pl.ds(first, dp_held_rows)
-                    ].astype(jnp.bfloat16)
+                    # Block 0's held rows open the first tile of each 16 held rows.
+                    for start in range(0, dp_held_rows, 16):
+                        snapshot_tile(0, start)[pl.ds(0, 16)] = embedding_ref[
+                            pl.ds(first + start, 16)
+                        ].astype(jnp.bfloat16)
 
                 for_dp_owned_rows(initialize_owned_blocks)
             elif attention_dp_ownership:
@@ -10638,17 +11228,33 @@ def stack(
                     if after_row is not None:
                         after_row(local_row)
 
+        def normalize_group_rows(destination, scale, index, group):
+            """Normalize rows index * group .. index * group + group - 1 of ``destination`` in place."""
+            rows = pl.ds(pl.multiple_of(index * group, group), group)
+            value = destination[rows].astype(jnp.float32)
+            destination[rows] = (
+                value * jax.lax.rsqrt(jnp.mean(value * value, axis=1, keepdims=True) + eps) * scale[...]
+            ).astype(jnp.bfloat16)
+
+        def normalize_core_rows(scale):
+            """This core's normalization group of its held rows (``hbm_mixed_by_core``), in a loop of one trip as
+            :func:`normalize` runs its groups (whose spills a loop keeps small)."""
+            lane = jax.lax.axis_index("tp") % 2
+
+            def normalize_group(index, carry):
+                normalize_group_rows(dp_owned_vmem, scale, index, NORMALIZE_GROUP_ROWS)
+                return carry
+
+            # Traced bounds: a static one-trip loop is inlined.
+            jax.lax.fori_loop(lane, lane + 1, normalize_group, 0)
+
         def normalize(destination, scale):
-            group = (16 if _vmem_profile() else 0)
+            group = NORMALIZE_GROUP_ROWS if _vmem_profile() else 0
             held = destination.shape[0]
             if group and held > group and held % group == 0:
                 # experiment: row groups in a real loop bound the live FP32 rows (the whole block is held x hidden FP32)
                 def normalize_group(index, carry):
-                    rows = pl.ds(pl.multiple_of(index * group, group), group)
-                    value = destination[rows].astype(jnp.float32)
-                    destination[rows] = (
-                        value * jax.lax.rsqrt(jnp.mean(value * value, axis=1, keepdims=True) + eps) * scale[...]
-                    ).astype(jnp.bfloat16)
+                    normalize_group_rows(destination, scale, index, group)
                     return carry
 
                 jax.lax.fori_loop(0, held // group, normalize_group, 0)
@@ -10696,12 +11302,12 @@ def stack(
 
             pl.run_scoped(run, tpu.VMEM(_residual_mixture_sums_shape(hidden_size, packed_mixture_sums), jnp.float32))
 
-        def store_tile_mixed_rows(folded, active_blocks, destination, after_row=None):
+        def store_tile_mixed_rows(folded, active_blocks, destination, after_row=None, starts=None):
             """The held rows' relaxed mixture from block-by-block snapshots
-            (``_relaxed_residual_mixture_tile``), eight rows a region;
-            ``after_row`` as in :func:`store_mixed_rows`."""
+            (``_relaxed_residual_mixture_tile``), eight rows a region (only the
+            regions from ``starts``); ``after_row`` as in :func:`store_mixed_rows`."""
             never_false = communication_workspace.reduction_phase[0] >= 0
-            for start in range(0, dp_held_rows, 8):
+            for start in range(0, dp_held_rows, 8) if starts is None else starts:
                 size = min(8, dp_held_rows - start)
 
                 @pl.when(never_false)
@@ -10719,8 +11325,31 @@ def stack(
                         for row in range(start, start + size):
                             after_row(row)
 
+        def store_snapshot_tiles(block):
+            """Snapshot block ``block`` of the held rows from ``prefix`` straight into its HBM tiles
+            (``snapshot_tile``: held rows 16g..16g + 15 keep their blocks in tiles 8g..8g + 7), the only tiles
+            a snapshot layer changes. Each core writes its own HBM home whole."""
+            assert blocks_hbm is not None and snapshot_tile_rows and blocks_shape[1] == 16
+
+            def run(semaphores):
+                copies = [
+                    tpu.make_async_copy(prefix_vmem.at[pl.ds(16 * group, 16)], blocks_hbm.at[8 * group + block],
+                                        semaphores.at[group])
+                    for group in range(dp_held_rows // 16)
+                ]
+                for copy in copies:
+                    copy.start()
+                for copy in copies:
+                    copy.wait()
+
+            pl.run_scoped(run, tpu.SemaphoreType.DMA((dp_held_rows // 16,)))
+
         def mix_dp_rows(folded, active_blocks, *, layer_index,
-                        attention_output=False, start_block=False, after_row=None):
+                        attention_output=False, start_block=False, after_row=None, by_core=False, after_load=None):
+            """The held rows' residual mixture; ``after_load`` runs once their snapshots' load has started."""
+            # Rows mixed by core under the B256 profile: a snapshot layer's mixture loads only the core's own tiles
+            # and writes back none; the new block's tiles are stored from prefix after it (store_snapshot_tiles).
+            snapshot_by_core = start_block and by_core and hbm_mixed_by_core
             rows = slice(0, dp_held_rows)
             if attention_output and single_owner:
                 def add_own_output(first):
@@ -10784,7 +11413,26 @@ def stack(
                     for_own_rows(mix_own)
                 else:
                     destination = normalized_vmem if start_block and kda_shard_swap else dp_owned_vmem
-                    if snapshot_tile_rows:
+                    if by_core:
+                        # Each core of the pair mixes only the half of the rows it sends.
+                        half = dp_held_rows // 2
+
+                        def mix_core_rows(core):
+                            if snapshot_tile_rows:
+                                store_tile_mixed_rows(folded, active_blocks, destination, after_row,
+                                                      starts=range(core * half, (core + 1) * half, 8))
+                            else:
+                                assert mix_relaxed_rows and after_row is None
+                                store_relaxed_mixed_rows(folded, active_blocks, destination, core * half, half)
+
+                        branches = [(jax.lax.axis_index("tp") % 2 == core, functools.partial(mix_core_rows, core))
+                                    for core in range(2)]
+                        if blocks_hbm is not None:
+                            blocks_vmem.when_each(branches, by_core=True)
+                        else:
+                            for condition, mix_core in branches:
+                                pl.when(condition)(mix_core)
+                    elif snapshot_tile_rows:
                         store_tile_mixed_rows(folded, active_blocks, destination, after_row)
                     # Rows sent as they are ready (B32x4) keep one region per row,
                     # which measured faster there than two-row passes.
@@ -10794,7 +11442,7 @@ def stack(
                         store_mixed_rows(mix_row, destination, after_row=after_row)
                 if blocks_hbm is not None:
                     blocks_vmem.wait_remaining()  # the snapshot below reads every pair (and runs under a condition)
-                if start_block and snapshot_tile_rows:
+                if start_block and snapshot_tile_rows and not snapshot_by_core:
                     @pl.when(layer_index % 12 == 0)
                     def snapshot_tiles():
                         for start in range(0, dp_held_rows, 8):
@@ -10818,9 +11466,16 @@ def stack(
                         for_own_rows(snapshot_own)
 
             if blocks_hbm is not None:
-                with_blocks(_mix_and_snapshot, store=(layer_index % 12 == 0) if start_block else None,
-                            stream=_config().blocks_stream)
+                with_blocks(_mix_and_snapshot,
+                            store=(layer_index % 12 == 0) if start_block and not snapshot_by_core else None,
+                            # Only at 32 held rows does each core's half of the rows own half of the tiles.
+                            stream=_config().blocks_stream, by_core=by_core and hbm_mixed_by_core,
+                            after_load=after_load, read_blocks=active_blocks if snapshot_tile_rows else None)
+                if snapshot_by_core:
+                    pl.when(layer_index % 12 == 0)(functools.partial(store_snapshot_tiles, layer_index // 12))
             else:
+                if after_load is not None:
+                    after_load()
                 _mix_and_snapshot()
 
         def normalize_dp_rows(scale, *, split=False):
@@ -10871,6 +11526,8 @@ def stack(
             and batch_size // sequence_rows in _config().dp_rows_sent_as_ready_batches
         )
         rows_as_ready_pieces = dp_held_rows // 2
+        # The pair's cores split the mixture as they split the sends (KernelConfig.dp_rows_mixed_by_core_shapes).
+        rows_mixed_by_core = rows_as_ready and pair_mixed_by_core and bool(snapshot_tile_rows)
 
         def send_rows_when_ready(scale, send_piece):
             """``after_row`` of :func:`store_mixed_rows`: after every second row,
@@ -10979,7 +11636,7 @@ def stack(
 
             return rows
 
-        def gather_dp_rows(destination, *, split=False):
+        def gather_dp_rows(destination, *, split=False, halves_by_core=False):
             if split:
                 _gather_sp8_dp_moe_rows(
                     sp8_owned_value(), owned_rows_vmem, destination,
@@ -11002,6 +11659,8 @@ def stack(
                 pair_semaphores=communication_workspace.pair_semaphores if pair_split_gather else None,
                 hbm_wires=communication_workspace.moe_gather_hbm,
                 single_owner=single_owner,
+                swap_receives=communication_workspace.moe_gather_swap_receives,
+                halves_by_core=halves_by_core,
             )
 
         def mla_norm_row(name, index):
@@ -11374,23 +12033,27 @@ def stack(
         if pool is not None and not include_layer_zero:
             request_router(jnp.int32(1))
 
-        def start_moe_prepare_weights(layer_index):
-            """Start layer ``layer_index``'s MoE prepare weights (latent-down, unless one sequence started it with
-            the layer, and the shared expert's) once its attention is done and region B is free: moe() waits for
-            the latent-down a few bundles into the layer's MoE, so its copy would otherwise be exposed. Returns
-            the shared gate/up stream (None: a whole copy) and moe()'s ``prepare_started``."""
+        def moe_prepare_weights(layer_index):
+            """Layer ``layer_index``'s MoE prepare weights (latent-down, unless one sequence started it with the
+            layer, and the shared expert's), to start once its attention is done and region B is free: moe() waits
+            for the latent-down a few bundles into the layer's MoE, so its copy would otherwise be exposed. Returns
+            the shared gate/up stream (None: a whole copy), moe()'s ``prepare_started`` and the function that
+            starts the copies."""
             shared_gate_up_stream = weight_stream(
                 "shared_gu", layer_weights["shared_gu"].at[layer_index - 1], pool_view("shared_gu"),
                 offset=pool_layout["shared_gu"],
             )
-            for slot, name in enumerate(MOE_PREPARE_WEIGHTS):
-                if name == "latent_down" and one_sequence or name == "shared_gu" and shared_gate_up_stream is not None:
-                    continue
-                tpu.make_async_copy(layer_weights[name].at[layer_index - 1], pool_view(name),
-                                    norm_semaphores.at[4 + slot]).start()
-            if shared_gate_up_stream is not None:
-                shared_gate_up_stream.start()
-            return shared_gate_up_stream, (norm_semaphores.at[4], norm_semaphores.at[pl.ds(5, 2)])
+
+            def start():
+                for slot, name in enumerate(MOE_PREPARE_WEIGHTS):
+                    if name == "latent_down" and one_sequence or name == "shared_gu" and shared_gate_up_stream is not None:
+                        continue
+                    tpu.make_async_copy(layer_weights[name].at[layer_index - 1], pool_view(name),
+                                        norm_semaphores.at[4 + slot]).start()
+                if shared_gate_up_stream is not None:
+                    shared_gate_up_stream.start()
+
+            return shared_gate_up_stream, (norm_semaphores.at[4], norm_semaphores.at[pl.ds(5, 2)]), start
 
         # Layer 0 (dense MLP) is peeled out of the loop as straight-line code
         # so the loop body stays the routed-expert body without a conditional
@@ -11409,8 +12072,10 @@ def stack(
             # when its copy was issued, else at the start of the pool.
             attention_base = pool.offset("attention") if pool is not None else 0
             kda_projection_vmem, mla_projection_vmem = attention_views(attention_base)
-            if attention_kind == "kda":
-                start_kda_region_b(layer_index, attention_base)
+            # A mixture whose snapshot tiles stream from HBM starts the region-B ring after the tiles (q1's after_load).
+            start_region_b = functools.partial(start_kda_region_b, layer_index, attention_base)
+            if attention_kind == "kda" and not hbm_mixed_by_core:
+                start_region_b()
 
             def capture_aux_hidden(source=None, gather_owned_rows=False):
                 source = prefix_vmem if source is None else source
@@ -11481,11 +12146,14 @@ def stack(
                         communication_workspace.receive_semaphores,
                         rows_as_ready_pieces,
                         pair_semaphores=communication_workspace.pair_semaphores if pair_split_pieces else None,
+                        pair_ready=communication_workspace.pair_ready if rows_mixed_by_core else None,
                     )
                 mix_dp_rows(
                     attention_residual_vmem, (layer_index - 1) // 12 + 1,
                     layer_index=layer_index, start_block=True,
                     after_row=send_rows_when_ready(attention_norm_vmem, send_q2_piece) if rows_as_ready else None,
+                    by_core=rows_mixed_by_core or hbm_mixed_by_core,
+                    after_load=start_region_b if attention_kind == "kda" and hbm_mixed_by_core else None,
                 )
             elif sequence_parallel_pre_attention:
                 rank = jax.lax.axis_index("tp")
@@ -11619,6 +12287,14 @@ def stack(
                 elif rows_as_ready:
                     with _phase("t0_dp_group_gather"):
                         finish_q2_rows(group_input_vmem, "q2_gather_wait")
+                elif hbm_mixed_by_core:
+                    normalize_core_rows(attention_norm_vmem)
+                    with _phase("t0_dp_group_gather"):
+                        _gather_pair_halves_hbm(
+                            dp_owned_vmem, group_input_vmem,
+                            communication_workspace.send_semaphores,
+                            communication_workspace.receive_semaphores,
+                            communication_workspace.attn_gather_hbm)
                 elif attention_dp_ownership:
                     normalize_dp_rows(attention_norm_vmem, split=sp8_residual)
                     with _phase("t0_dp_group_gather"):
@@ -11921,6 +12597,7 @@ def stack(
                         per_shard = chunk_columns = 0
                         # Rolled shards stage the next shard's projection in their own projection scratch.
                         projection_ahead = dp2_shape in _config().kda_projection_ahead_shapes
+                        fused_ahead = rolled_shards and projection_ahead and dp2_shape in KDA_FUSED_AHEAD_SHAPES
                         if rolled_shards:
                             assert input_stream is not None
                             per_shard = input_stream.chunks // attention_dp
@@ -11945,6 +12622,43 @@ def stack(
 
                             return project_next
 
+                        def fused_project_ahead(projection, shard):
+                            """``project_ahead`` as kda's ``fused_chunk_work`` and an ``after_recurrence_chunk``: each
+                            of this shard's recurrence chunks runs its share of the next shard's input projection dots
+                            in its own region, beside the recurrence, then refills the slots they freed."""
+                            count = projection.shape[0]
+                            starts = [index * count // chunks_per_shard for index in range(chunks_per_shard + 1)]
+                            counts = tuple(sorted({0, *(b - a for a, b in zip(starts, starts[1:]))}))
+
+                            def first(index):
+                                return index * count // chunks_per_shard
+
+                            def trip_count(index):
+                                return jnp.where(shard + 1 < attention_dp, first(index + 1) - first(index), 0)
+
+                            def position(index, item):
+                                return (shard + 1) * count + first(index) + item
+
+                            def wait(index, item):
+                                _traced_slot_copy(input_stream, position(index, item)).wait()
+
+                            def work(index, item):
+                                slot, _ = _traced_slot(input_stream, position(index, item))
+                                projection[first(index) + item] = _dot(
+                                    group_input_vmem[...], slot[...]).astype(jnp.bfloat16)
+
+                            def refill(index):
+                                guard = communication_workspace.reduction_phase[0] >= 0
+                                for item in range(max(counts)):
+                                    at = position(index, item)
+
+                                    @pl.when(guard & (item < trip_count(index))
+                                             & (at + input_stream.depth < input_stream.chunks))
+                                    def start(at=at):
+                                        _traced_slot_copy(input_stream, at, at + input_stream.depth).start()
+
+                            return SimpleNamespace(counts=counts, count=trip_count, wait=wait, work=work), refill
+
                         def run_rolled_shards(projection):
                             """One KDA body for every held shard (traced index): the
                             shared gate features first, then per shard its input
@@ -11963,6 +12677,14 @@ def stack(
                                     auxiliary_vmem[3],
                                     pool_semaphores,
                                 )
+
+                            def rolled_ahead(projection, shard):
+                                if fused_ahead:
+                                    fused, refill = fused_project_ahead(projection, shard)
+                                    return {"fused_chunk_work": fused, "after_recurrence_chunk": refill}
+                                return {"after_recurrence_chunk": (project_ahead(projection, shard)
+                                                                   if projection_ahead else None)}
+
                             copies = shard_weights(0).make_projection_copies()
                             copies.gate.wait()
                             copies.feature_gate.wait()
@@ -12012,8 +12734,7 @@ def stack(
                                     projected_rows=jnp.concatenate(
                                         [projection[c] for c in range(per_shard)], axis=1),
                                     first_call=False,
-                                    after_recurrence_chunk=(project_ahead(projection, shard) if projection_ahead
-                                                            else None),
+                                    **rolled_ahead(projection, shard),
                                 )
 
                         if (projection_ahead and not rolled_shards and ahead_projection is None
@@ -12085,10 +12806,11 @@ def stack(
                                 chunk_by_head=dp2_shape in KDA_HEAD_RECURRENCE_SHAPES,
                                 **ahead,
                             )
-                        if "project" not in DEBUG_SKIP:
+                        if "project" not in DEBUG_SKIP and not project_after_state:
                             project_attention_dp(kda_projection_vmem[3], streams.get("output"))
-                        # The final three writes drained under the projection, which reads no state buffer; they
-                        # are the only outstanding DMAs: every read was acquired and earlier writes drained at reuse.
+                        # The final three writes drained under the projection, which reads no state buffer (before
+                        # it with project_after_state); they are the only outstanding DMAs: every read was acquired
+                        # and earlier writes drained at reuse.
                         if group_rows > 8 and "kda" not in DEBUG_SKIP:
                             shared_state_stream.finish_rolled()
                         else:
@@ -12162,6 +12884,9 @@ def stack(
                             *kda_state_scratch,
                             *kda_ahead_scratch,
                         )
+                        if project_after_state and "project" not in DEBUG_SKIP:
+                            project_attention_dp(kda_projection_vmem[3],
+                                                 kda_streams(state_index, attention_base).get("output"))
                 else:
                     def execute_scoped(history_vmem, state_vmem, state_semaphores):
                         state_copies = (
@@ -12335,13 +13060,13 @@ def stack(
                                                      owner=(None if dcp_owner_table is None
                                                             else mla_dcp.owner_index(dcp_owner_table) % mla_dcp.GROUP),
                                                      table_row=group_table_row),
-                                    mla_dcp.DcpWorkspace(*dcp_persistent, *dcp_scoped),
+                                    mla_dcp.DcpWorkspace(*dcp_persistent, *dcp_scoped, query_wires=query_wires_ref),
                                 ),
                                 epsilon=eps,
                                 sequence_rows=sequence_rows,
                                 index=mla_options["index"],
                                 early_fields=(plain_dp2 and batch_size in (32, 48, 64, 80)
-                                              or verify4_dp2 and batch_size in (16, 32)
+                                              or verify4_dp2 and batch_size in (16, 32, 256)
                                               or verify8_dp2 and batch_size == 16),
                                 live_ref=live_ref if plain_dp2 and batch_size > 32 or verify4_dp2 and batch_size >= 64 else None,
                                 output_after_select=scores_over_output,
@@ -12365,7 +13090,7 @@ def stack(
                                 mla_dcp.DcpCache(pool_ref, table_ref, paged_pages, state_index,
                                                  owner=(None if dcp_owner_table is None
                                                         else mla_dcp.owner_index(dcp_owner_table))),
-                                mla_dcp.DcpWorkspace(*dcp_persistent, *dcp_scoped),
+                                mla_dcp.DcpWorkspace(*dcp_persistent, *dcp_scoped, query_wires=query_wires_ref),
                             ),
                             host_combine=host_combine,
                             live_ref=live_ref,
@@ -12461,40 +13186,69 @@ def stack(
                 pl.run_scoped(gather_and_attend, *kda_state_scratch)
             else:
                 gather_and_attend()
-            if pool is not None and not attention_released:
+            # Releasing the attention weights' arena range starts the router's copy: a mixture whose snapshot tiles
+            # stream from HBM releases it after the tiles (with the MoE prepare weights, below).
+            release_attention = pool is not None and not attention_released
+            if release_attention and not hbm_mixed_by_core:
                 pool.release("attention")
-            shared_gate_up_stream = prepare_started = None
+            shared_gate_up_stream = prepare_started = start_moe_prepare = None
             if POOLED_WEIGHTS and not dense_layer and "moe" not in DEBUG_SKIP:
-                shared_gate_up_stream, prepare_started = start_moe_prepare_weights(layer_index)
+                shared_gate_up_stream, prepare_started, start_moe_prepare = moe_prepare_weights(layer_index)
+                # A mixture whose snapshot tiles stream from HBM starts these after the tiles (mix_dp_rows' after_load),
+                # so the tiles it waits for are not queued behind the MoE weights, which the MoE reads only later.
+                if not hbm_mixed_by_core:
+                    start_moe_prepare()
+
+            def after_post_tiles():
+                if release_attention:
+                    pool.release("attention")
+                if start_moe_prepare is not None:
+                    start_moe_prepare()
+
             post_scope = _phase_start("q9_post_mix")
             with _phase("q9a_post_norm_wait"):
                 norm_copies[1].wait()
                 norm_copies[3].wait()
             if attention_dp_ownership:
                 send_moe_piece = finish_moe_rows = None
-                if rows_as_ready:
-                    send_moe_piece, finish_moe_rows = _dp_moe_row_pieces(
+                if rows_as_ready and dp2_shape in MOE_ROWS_IN_OUT_SHAPES and pair_split_pieces:
+                    send_moe_piece, finish_moe_rows = _dp_moe_row_pieces_in_out(
+                        dp_held_rows, normalized_vmem, owned_rows_vmem,
+                        communication_workspace.send_semaphores,
+                        rows_as_ready_pieces,
+                        communication_workspace.pair_semaphores,
+                        communication_workspace.moe_gather_swap_receives,
+                        pair_ready=communication_workspace.pair_ready if rows_mixed_by_core else None,
+                    )
+                elif rows_as_ready:
+                    send_moe_piece, finish_wires = _dp_moe_row_pieces(
                         dp_held_rows, hidden_size,
                         communication_workspace.shared_local_reduction_vmem,
                         communication_workspace.send_semaphores,
                         communication_workspace.receive_semaphores,
                         rows_as_ready_pieces,
                         pair_semaphores=communication_workspace.pair_semaphores if pair_split_pieces else None,
+                        pair_ready=communication_workspace.pair_ready if rows_mixed_by_core else None,
                     )
+                    finish_moe_rows = functools.partial(finish_wires, owned_rows_vmem, normalized_vmem)
                 with _phase("q9b_post_rows"):
                     mix_dp_rows(
                         mlp_residual_vmem, layer_index // 12 + 1,
                         layer_index=layer_index, attention_output=True,
                         after_row=send_rows_when_ready(ffn_norm_vmem, send_moe_piece) if rows_as_ready else None,
+                        by_core=rows_mixed_by_core or hbm_mixed_by_core,
+                        after_load=after_post_tiles if hbm_mixed_by_core else None,
                     )
-                if not rows_as_ready:
+                if hbm_mixed_by_core:
+                    normalize_core_rows(ffn_norm_vmem)
+                elif not rows_as_ready:
                     normalize_dp_rows(ffn_norm_vmem, split=sp8_residual)
                 _phase_end(post_scope)
                 with _phase("t10_moe_input_gather"):
                     if rows_as_ready:
-                        finish_moe_rows(owned_rows_vmem, normalized_vmem, "t10_gather_wait")
+                        finish_moe_rows("t10_gather_wait")
                     else:
-                        gather_dp_rows(normalized_vmem, split=sp8_residual)
+                        gather_dp_rows(normalized_vmem, split=sp8_residual, halves_by_core=hbm_mixed_by_core)
             elif attention_token_scatter:
                 rank = jax.lax.axis_index("tp")
                 pair = (rank % 8) // (8 // sp_owners)
@@ -12710,9 +13464,10 @@ def stack(
                     ),
                     group_routed_output=group_routed_output,
                     pair_split_routed_gather=pair_split_routed_gather,
+                    pair_split_transport=pair_split_transport,
                     group_shared_output=(
                         dp2_shape in SHARED_GROUP_HOST_SHAPES and group_transport and moe_token_scatter_output
-                        and _shared_reduction_chunks(batch_size) == 1
+                        and sp_owners % _shared_reduction_chunks(batch_size) == 0
                     ),
                     group_transport=group_transport,
                     single_owner_transport=single_owner,
@@ -13272,11 +14027,17 @@ def stack(
     if _vmem_profile():
         # scratch-tree experiment: HBM wires of the MoE-input and pre-attention gathers (slot payload = a row owner's rows)
         _wire_rows = group_rows_per_pair * hidden_size // 128
+        # The halves' pre-attention gather keeps the rows' layout (_gather_pair_halves_hbm).
+        attention_wire = ((sp_owners, group_rows_per_pair, hidden_size) if hbm_mixed_by_core
+                          else (sp_owners, _wire_rows, 128))
         output_shapes = (
             *output_shapes,
-            jax.ShapeDtypeStruct((4 * attention_dp, _wire_rows, 128), jnp.bfloat16),
-            jax.ShapeDtypeStruct((sp_owners, _wire_rows, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((4 * attention_dp, group_rows_per_pair, hidden_size), jnp.bfloat16),
+            jax.ShapeDtypeStruct(attention_wire, jnp.bfloat16),
         )
+    if dcp_query_wires:
+        output_shapes = (*output_shapes, jax.ShapeDtypeStruct(
+            mla_dcp.query_wire_shape(group_rows, mla_dcp.GROUP, 3 * attention_dp), jnp.uint8))
     pooled_expert_names = (
         ("expert_gu", "expert_gus", "expert_down", "expert_ds")
         if alias_expert_scales
@@ -13379,7 +14140,7 @@ def stack(
         tpu.SemaphoreType.DMA((2,)),
         tpu.VMEM((pool_bytes // 128, 128), jnp.uint8),
         tpu.SemaphoreType.DMA((6,)),
-        # The norms, then the MoE prepare weights (start_moe_prepare_weights).
+        # The norms, then the MoE prepare weights (moe_prepare_weights).
         tpu.SemaphoreType.DMA((4 + len(MOE_PREPARE_WEIGHTS),) if POOLED_WEIGHTS else (4,)),
         *(tpu.VMEM(local_weights[name].shape, local_weights[name].dtype) for name in KDA[4:]),
         *(
@@ -13435,7 +14196,9 @@ def stack(
                                     four_slots=(_four_ring_slots(index_keys, group_rows, sequence_rows)
                                                 and (group_rows // sequence_rows, sequence_rows)
                                                 not in _config().dcp_host_combine_shapes),
-                                    gathered=index_gather),
+                                    gathered=index_gather, query_wires=dcp_query_wires,
+                                    double_send=bool(index_keys) and _dp2_chunked_shape(group_rows, sequence_rows)
+                                    in _config().dcp_double_send_shapes),
         # Kimi-K3.1: the select's inboxes and at chunked batches the index fields', which peers write.
         *dsa_persistent,
         *communication_scratch(batch_size, attention_dp, single_owner)[:-1],
@@ -13443,7 +14206,14 @@ def stack(
         *projection_staging_scratch(batch_size, attention_dp, single_owner),
         *(() if routed_send_on_staging else routed_send_scratch(batch_size)),
         *((tpu.SemaphoreType.REGULAR((3,)),) if moe_routed_reduce_scatter else ()),
-        *((tpu.SemaphoreType.DMA((1,)), tpu.SemaphoreType.DMA((1,))) if pair_split_gather or pair_split_pieces else ()),
+        # The HBM-wire MoE-input gather swaps wire slot s on pair receive s (s = 0, the own rows' slot, is the shared receive);
+        # its forwards from peer rank ^ 2k land on pair receive 4 * DP + k - 1, then come the other groups' column chunks.
+        # The pair-split rows-as-ready gather (_dp_moe_row_pieces_in_out) lands its sends and forwards on the same slots.
+        *((tpu.SemaphoreType.DMA((1,)), tpu.SemaphoreType.DMA((
+            4 * attention_dp + 3 + (attention_dp - 1) * MOE_GATHER_CROSS_CHUNKS if _vmem_profile()
+            else 4 * attention_dp + 3 if pair_split_pieces else 1,)))
+          if pair_semaphores_held else ()),
+        *((tpu.SemaphoreType.REGULAR,) if pair_mixed_by_core else ()),
         # Four 7168-element BF16 wires, padded to 64 BF16 transport rows.
         # Private storage (see B4_ATTENTION_GATHER).
         *((tpu.VMEM((4, 32, 128), jnp.float32),)
@@ -13477,7 +14247,8 @@ def stack(
         "receive_semaphores", "reduction_phase", "latent_gather",
         *(("projection_staging", *(() if routed_send_on_staging else ("routed_send",))) if batch_size > 32 else ()),
         *(("routed_consumed",) if moe_routed_reduce_scatter else ()),
-        *(("pair_send_semaphore", "pair_receive_semaphore") if pair_split_gather or pair_split_pieces else ()),
+        *(("pair_send_semaphore", "pair_receive_semaphore") if pair_semaphores_held else ()),
+        *(("pair_ready",) if pair_mixed_by_core else ()),
         *(("attention_gather",) if b4_attention_gather else ()),
         *(("pair_lanes",) if (_vmem_profile() and (not _vmem_profile())) else ()),
         *(("block_rms",) if cached_block_rms else ()),
@@ -13659,6 +14430,7 @@ def stack(
                 *(pl.BlockSpec(memory_space=tpu.HBM) for _ in range(5 + debug_count)),
                 *((pl.BlockSpec(memory_space=tpu.VMEM),) * seeded),
                 *((pl.BlockSpec(memory_space=tpu.HBM),) * 2 if _vmem_profile() else ()),
+                *((pl.BlockSpec(memory_space=tpu.HBM),) if dcp_query_wires else ()),
             ],
             scratch_shapes=scratch,
         ),
@@ -13677,7 +14449,8 @@ def stack(
         *((jnp.asarray(live_rows, jnp.int32).reshape(batch_size),) if live_rows is not None else ()),
         *args,
     )
-    return _outputs[:-2] if _vmem_profile() else _outputs
+    hbm_scratch_outputs = (2 if _vmem_profile() else 0) + int(dcp_query_wires)
+    return _outputs[:len(_outputs) - hbm_scratch_outputs]
 
 
 

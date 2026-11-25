@@ -104,8 +104,10 @@ layers needs every member's partials, sent after its select; a caller with
 no such exchange between two calls uses ``stop="even"``, which stops only
 after an even number of rounds; a call that runs every one of an odd number
 of rounds, as the window's 4-bit form can, then sends its parity-1 slot
-once more and waits for its peers'). The tie inbox is written only after every
-member finished the previous call. With seeds the gathered keys can go twice in a
+once more and waits for its peers'). Passes of one layer's rows with
+``SelectForm.carry`` instead continue the parity the pass before ended on, as one
+call's rounds would, so each stops after any round. The tie inbox is written only
+after every member finished the previous call. With seeds the gathered keys can go twice in a
 call (after round 0, then before round 2): a peer resends them only after receiving
 this member's round 1 packet, which this member sends after taking the first ones.
 
@@ -170,10 +172,12 @@ STATE_PLANES = 5  # early, base (tau ^ INT32_MIN), upper (count > tau), offset (
 EARLY, BASE, UPPER, OFFSET, AT = range(STATE_PLANES)
 MAX_PAGES = 128  # a tie packet's lanes: tables over this many local pages are refused
 SCOPED_NAMES = ("dsa select scalars",)
-BLOCK_PLANES = 2  # the select scalars' first entry of each 8-row block's plane bound (0: the call's, 1: the tie flag)
-COMPACT_SLOT = 29  # the select scalars' entry of the full-count flag (SelectForm.compact)
-STOP_SLOT = 31  # the select scalars' entry of the stop flag (every row decided)
-DECIDED_SLOT = 30  # with rounds_cap (timing only), where the decided flag goes instead
+# The select scalars: 0 the call's plane bound, 1 the tie flag, 10-15 the *_SLOT flags, then each 8-row block's bound.
+BLOCK_PLANES = 16  # the select scalars' entry of the first 8-row block's plane bound
+MAX_BLOCKS = LANES // SUBLANES  # the 8-row blocks' bounds the scalars hold: a seeded call's rows fill the seeds' lanes
+COMPACT_SLOT = 13  # the select scalars' entry of the full-count flag (SelectForm.compact)
+STOP_SLOT = 15  # the select scalars' entry of the stop flag (every row decided)
+DECIDED_SLOT = 14  # with rounds_cap (timing only), where the decided flag goes instead
 STOP_BITS = 20  # bits resolved before the first stop check: below it no row was ever decided on real text
 # SelectForm.window's first round by digit bits: the bins, those over negative scores and
 # a bin's key units; every bin edge is a multiple of the units from the FP32 bits of 2^-7.
@@ -182,11 +186,12 @@ WINDOW_NEGATIVE = {8: 20, 4: 5}
 WINDOW_SHIFT = {8: 22, 4: 24}
 WINDOW_LOW = 120 << 23
 COMPACT_SLOTS = 16  # the planes of SelectForm.compact in the forms select_form gives
-CANDIDATE_PLANES_SLOT = 28  # the select scalars' entry of the largest candidate count a lane (SelectForm.compact)
+CANDIDATE_PLANES_SLOT = 12  # the select scalars' entry of the largest candidate count a lane (SelectForm.compact)
 GATHER_BITS = 16  # SelectForm.gather: the unresolved bits of a gathered bin (a key's offset in it, half a lane)
 TAKE_DIGIT_BITS = 3  # the gathered keys' threshold bits resolved a step (TopkSelect._take_gather)
 GATHER_SLOT = 11  # SelectForm.seeded: the select scalars' entry of the flag that the gathered keys go after round 0
 GATHERED_ALONE = 2  # GATHER_SLOT once those keys decided every row: round 1's counts never went
+PARITY_SLOT = 10  # SelectForm.carry: the select scalars' entry of the exchange parity the next pass starts on
 # SelectForm.seeded's first round over the window, around each row's seed (its threshold key in the
 # step before, the same MLA layer): SEED_FINE_BLOCKS window blocks (2^22 key units, an odd count
 # centred on the seed's) in bins of 2^SEED_FINE_SHIFT units, SEED_COARSE whole blocks on each side, then
@@ -214,7 +219,8 @@ class SelectForm:
     ``TopkSelect._packed_pass_unrolled``) and ``window`` whether the first round
     is over the window (the module docstring), ``compact`` its candidate planes and
     ``gather`` the in-bin candidates a member sends a row (the module docstring); ``seeded`` whether
-    the first round's window is around each row's seed (the module docstring)."""
+    the first round's window is around each row's seed (the module docstring); ``carry`` whether a call's
+    rounds continue the exchange parity the previous pass of the layer's rows ended on (the module docstring)."""
 
     bits: int
     exchange: str
@@ -228,6 +234,7 @@ class SelectForm:
     gather: int = 0
     mark_bound: bool = False
     seeded: bool = False
+    carry: bool = False
 
     def __post_init__(self):
         if self.bits not in ((4, 6, 8) if self.compact else (4, 8)) or self.exchange not in ("flat", "host", "chip") or (
@@ -251,6 +258,8 @@ class SelectForm:
             raise ValueError(f"a mark bound needs the window's flat exchange, not {self}")
         if self.seeded and not (self.gather and self.window_bits == 8 and self.gather_round == 2):
             raise ValueError(f"a seeded window needs the candidates' gathered keys before round 2 (or 1), not {self}")
+        if self.carry and not (self.window and self.stop == "any"):
+            raise ValueError(f"a carried parity needs the window and the stop after any round, not {self}")
 
     @property
     def window_bits(self) -> int:
@@ -343,10 +352,12 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     more in 16-rank DCP groups (plain decode and verifies) and at :data:`mla_dcp.SEEDED_SELECT_SHAPES`
     the first round's window, then 4-bit digits over the candidates (6-bit from
     ``KernelConfig.dsa_select_window_wide_rows`` rows), and ``KernelConfig.dsa_select_window_gather``
-    gathered keys, their counts 16-bit with ``KernelConfig.dsa_select_pack16`` below 2^16 local tokens.
+    gathered keys, their counts 16-bit with ``KernelConfig.dsa_select_pack16`` below 2^16 local tokens;
+    in passes at ``KernelConfig.dsa_select_carry_parity_shapes`` the stop after any round, each pass
+    continuing the parity the one before ended on (``SelectForm.carry``).
     ``seeded`` (the caller holds each row's seed, :class:`TopkSelect`): that form's first round around
-    the seeds at its one-pass calls (plain decode and verifies) of at most 72 rows with 6-bit digits and
-    gathered keys."""
+    the seeds at its one-pass calls (plain decode and verifies) and carried passes of at most 128 rows with
+    6-bit digits and gathered keys."""
     stop = "off" if not STOP else "any" if passes == 1 else "even"
     two_eights = (mla_dcp.two_sequences_of_eight(rows, sequence_rows)
                   or mla_dcp.verify_shape(rows, sequence_rows) == (4, 4))
@@ -361,11 +372,13 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
         wire = "pack16" if PACK16 and local_tokens < 2**16 else "int32"
         shape = (rows * passes * _config().attention_dp // sequence_rows, sequence_rows)
         gather = _config().dsa_select_window_gather
-        return SelectForm(bits, "flat", "packed", "after", wire, stop, PACKED_UNROLL or 4, window=True,
-                          compact=_config().dsa_select_window_slots, gather=gather,
+        carry = (passes > 1 and _config().attention_dp == 2
+                 and shape in _config().dsa_select_carry_parity_shapes)
+        return SelectForm(bits, "flat", "packed", "after", wire, "any" if carry else stop, PACKED_UNROLL or 4,
+                          window=True, compact=_config().dsa_select_window_slots, gather=gather,
                           mark_bound=_config().attention_dp == 2 and shape in _config().dsa_select_mark_bound_shapes,
-                          seeded=seeded and passes == 1 and bits == 6 and gather > 0
-                          and rows <= SUBLANES * (GATHER_SLOT - BLOCK_PLANES))
+                          seeded=seeded and (passes == 1 or carry) and bits == 6 and gather > 0
+                          and rows <= SUBLANES * MAX_BLOCKS, carry=carry)
     if mla_dcp.GROUP == 16 and rows in DCP16_FORMS:
         return dataclasses.replace(DCP16_FORMS[rows], stop=stop, unroll=COUNT_UNROLL)
     if PACK16 and (rows == 8 or two_eights and window) and local_tokens < 2**16:
@@ -419,8 +432,8 @@ def scratch_shapes(batch: int, local_tokens: int, form: SelectForm,
 def scoped_scratch() -> tuple:
     """The select's scoped SMEM (``SCOPED_NAMES``): the call's largest plane
     bound, the tie round's predicate and each 8-row block's largest plane
-    bound (from ``BLOCK_PLANES``, up to 26 blocks: 208 rows) and the flags at 28 .. 31."""
-    return (pltpu.SMEM((32,), jnp.int32),)
+    bound (from ``BLOCK_PLANES``, at most ``MAX_BLOCKS`` blocks)."""
+    return (pltpu.SMEM((BLOCK_PLANES + MAX_BLOCKS,), jnp.int32),)
 
 
 def _packet_shape(vrows: int, width: int) -> tuple[int, int]:
@@ -834,15 +847,17 @@ class TopkSelect:
     none). ``rounds_cap`` (timing only, a ``stop`` form): exactly this many
     rounds, the stop check computed but not obeyed, then every row taken as
     decided (no tie round, as after a real stop). ``seeds`` (``SelectForm.seeded``):
-    ``(seeds_in, seeds_out)``, VMEM int32 ``[1, 128]``, lane ``r`` row ``r``'s seed key, and
-    where :meth:`run` leaves each row's threshold key (a row of at most ``INDEX_TOPK`` tokens
-    keeps its seed). The caller runs :meth:`run`
+    ``(seeds_in, seeds_out)``, VMEM int32 ``[1, 128]``, lane ``r`` the seed key of row ``r`` of the
+    layer's rows (pass ``g``'s rows from lane ``g batch``), and where :meth:`run` leaves each row's
+    threshold key (a row of at most ``INDEX_TOPK`` tokens keeps its seed). ``pass_index``: this
+    call's pass of the layer's rows (``SelectForm.carry``: pass 0 starts at parity 0, a later one
+    where the pass before ended). The caller runs :meth:`run`
     only in steps that score (``dsa_decode.scores_needed``), on every member
     alike."""
 
     def __init__(self, scratch: SelectScratch, *, batch: int, local_tokens: int, position_ref, owner, member, base,
                  group: int, page_tokens: int, form: SelectForm, skip: tuple[str, ...] = (), scope: Any = None,
-                 rounds_cap: int = 0, seeds: tuple | None = None):
+                 rounds_cap: int = 0, seeds: tuple | None = None, pass_index: int = 0):
         self.s, self.batch, self.position_ref, self.form = scratch, batch, position_ref, form
         self.owner, self.member, self.base, self.group, self.page_tokens = owner, member, base, group, page_tokens
         self.vrows, self.parts = dsa_decode.virtual_rows(batch)
@@ -850,8 +865,9 @@ class TopkSelect:
         self.part_tokens = self.planes * LANES
         self.words = -(-self.planes // 4)
         self.blocks = self.vrows // SUBLANES
-        if self.blocks > DECIDED_SLOT - BLOCK_PLANES:
+        if self.blocks > MAX_BLOCKS:
             raise ValueError(f"select: {self.vrows} virtual rows exceed the scalars' block bounds")
+        self.pass_index = pass_index
         self.bins = 2**form.bits
         self.width = _histogram_width(form)  # the packet's counts a row (the window round's bins with a window)
         self.bin_lanes = max(self.bins, LANES)
@@ -898,10 +914,13 @@ class TopkSelect:
         self.rounds_cap = rounds_cap
         if (seeds is not None) != form.seeded:
             raise ValueError(f"select: seeds go with a seeded form, not {form}")
-        if form.seeded and (self.parts != 1 or self.vrows > LANES or BLOCK_PLANES + self.blocks > GATHER_SLOT):
+        if form.seeded and (self.parts != 1 or self.vrows > LANES):
             raise ValueError(f"select: a seeded window takes one virtual row a row, at most {LANES} rows "
-                             f"of seeds and {GATHER_SLOT - BLOCK_PLANES} 8-row blocks, not {self.vrows}")
+                             f"of seeds, not {self.vrows}")
         self.seeds = seeds
+        self.seed_lane = pass_index * batch  # lane of this pass's first row's seed
+        if form.seeded and self.seed_lane + self.vrows > LANES:
+            raise ValueError(f"select: pass {pass_index}'s seeds pass the seeds' {LANES} lanes")
         self.word_mode = scratch.words is not None
         if self.word_mode and self.parts != 1:
             raise ValueError("select: bit words need one virtual row a row")
@@ -927,18 +946,18 @@ class TopkSelect:
         shape = (rows, LANES)
         lane, sub = (jax.lax.broadcasted_iota(jnp.int32, shape, axis) for axis in (1, 0))
         seeds = jnp.broadcast_to(self.seeds[0][...], shape)
-        return jnp.broadcast_to(_row_sum(jnp.where(lane == first + sub, seeds, 0)), shape)
+        return jnp.broadcast_to(_row_sum(jnp.where(lane == self.seed_lane + first + sub, seeds, 0)), shape)
 
     def _store_seeds(self):
         """Each row's threshold key into its lane of the seeds out; a row of at most ``INDEX_TOPK``
-        tokens keeps its seed."""
+        tokens keeps its seed, and a later pass every earlier pass's lanes."""
         shape = (self.vrows, LANES)
         lane, sub = (jax.lax.broadcasted_iota(jnp.int32, shape, axis) for axis in (1, 0))
-        mine = lane == sub
+        mine = lane == self.seed_lane + sub
         tau = jnp.sum(jnp.where(mine, self._state(BASE)[...] ^ INT32_MIN, 0), axis=0, keepdims=True)
         late = jnp.sum(jnp.where(mine & (self._early(self._state(EARLY)[...]) == 0), 1, 0), axis=0, keepdims=True)
         seeds_in, seeds_out = self.seeds
-        seeds_out[...] = jnp.where(late != 0, tau, seeds_in[...])
+        seeds_out[...] = jnp.where(late != 0, tau, (seeds_out if self.pass_index else seeds_in)[...])
 
     def _bounds(self):
         """Each virtual row's bound and early flag (a rolled loop over 8-row
@@ -1236,8 +1255,8 @@ class TopkSelect:
     def _round_wires(self):
         return [(self.s.wires[2 * i], self.s.wires[2 * i + 1]) for i in range(len(self.stages))]
 
-    def _round(self, j, keys):
-        """Round ``j``: count, exchange (parity ``j % 2``) and decide the digit."""
+    def _round(self, j, keys, start=None):
+        """Round ``j``: count, exchange (parity :meth:`_parity` from ``start``) and decide the digit."""
         bits, g = self.form.bits, self.parts
         base_ref, upper_ref, at_ref = self._state(BASE), self._state(UPPER), self._state(AT)
         shift = 32 - bits * (j + 1)
@@ -1286,7 +1305,8 @@ class TopkSelect:
         wires = self._round_wires()
         member = self.member
         # This parity's slot was last sent from two rounds ago: those sends must be done before it is rewritten.
-        pl.when(j >= 2)(lambda: _wait_sent(self.stages, wires, j % 2))
+        parity = self._parity(j, start)
+        pl.when(j >= 2)(lambda: _wait_sent(self.stages, wires, parity))
         # With seeds the gathered keys go before the round's counts (_gather_alone).
         gather_here = self.form.gather and not self.form.seeded
         hooks, gather = self.round_hooks, (j == self.form.gather_round) if gather_here else None
@@ -1297,7 +1317,7 @@ class TopkSelect:
             if gather is not None:
                 pl.when(gather)(self._send_gather)
 
-        total, _ = _exchange_sum(member, self.stages, wires, packet, j % 2, False,
+        total, _ = _exchange_sum(member, self.stages, wires, packet, parity, False,
                                  lambda slots, stride: (member // stride) % slots, self.base, wait_sent=False,
                                  unpack=unpack, during=None if not hooks and gather is None else during,
                                  far_first=self.form.window)
@@ -1338,12 +1358,17 @@ class TopkSelect:
         at = _reaching_count(counts, in_bins, exact)
         at_ref[...] = jnp.broadcast_to(at, shape)
 
+    @staticmethod
+    def _parity(j, start=None):
+        """Round ``j``'s exchange parity: ``j % 2``, or a later carried pass's from the ``start`` the pass
+        before left (:meth:`_run`)."""
+        return j % 2 if start is None else (j + start) % 2
+
     def _compact(self, keys):
         """The keys in each row's bin into the ``SelectForm.compact`` planes (lane by lane,
         in plane order), or the full-count flag: a row that starts over or a lane with more (early rows
         never count)."""
         slots, tile = self.form.compact, (SUBLANES, LANES)
-        assert BLOCK_PLANES + self.blocks <= CANDIDATE_PLANES_SLOT < COMPACT_SLOT
 
         def per_block(b, carry):
             full, most = carry
@@ -1767,6 +1792,7 @@ class TopkSelect:
 
     def _run(self, scores):
         keys = _Keys(scores)
+        start = self.s.smem[PARITY_SLOT] if self.form.carry and self.pass_index else None
         self._state(BASE)[...] = jnp.zeros((self.vrows, LANES), jnp.int32)
         self._state(UPPER)[...] = jnp.zeros((self.vrows, LANES), jnp.int32)
         self.s.histogram[...] = jnp.zeros(self.s.histogram.shape, jnp.int32)
@@ -1796,7 +1822,9 @@ class TopkSelect:
 
                 @pl.when(self.s.smem[STOP_SLOT] == 0)
                 def _():
-                    self._round(j, keys)
+                    self._round(j, keys, start)
+                    if form.carry:
+                        self.s.smem[PARITY_SLOT] = 1 - self._parity(j, start)
                     first_stop = j >= form.first_stop
                     if form.seeded:  # round 1 may decide the rows the gathered keys alone left open
                         first_stop = first_stop | ((j == 1) & (self.s.smem[GATHER_SLOT] != 0))
@@ -1831,11 +1859,12 @@ class TopkSelect:
                                         (self.member // stride) % slots, self.base, wait_sent=False)
         # The last two rounds' sends (one of each parity; the first stop check follows the third round), or round 0's
         # alone when the gathered keys alone decided every row.
-        _wait_sent(self.stages, self._round_wires(), 0)
+        _wait_sent(self.stages, self._round_wires(), self._parity(0, start))
         if form.seeded:
-            pl.when(self.s.smem[GATHER_SLOT] != GATHERED_ALONE)(lambda: _wait_sent(self.stages, self._round_wires(), 1))
+            pl.when(self.s.smem[GATHER_SLOT] != GATHERED_ALONE)(
+                lambda: _wait_sent(self.stages, self._round_wires(), self._parity(1, start)))
         else:
-            _wait_sent(self.stages, self._round_wires(), 1)
+            _wait_sent(self.stages, self._round_wires(), self._parity(1, start))
         if form.gather:  # sent before the first stop check, so in every call (a resend waited for the first's sends)
             _wait_sent([(self.group, 1)], [self.gather_wires], 0)
         if form.seeded:
@@ -1960,7 +1989,7 @@ def unpack_words(words, rows: int, local_tokens: int):
 
 
 def select_rows(scores, positions, new_scores, *, page_tokens: int, group: int, form: SelectForm, owners=None,
-                words: bool = False, interpret=None, stats: bool = False, seeds=None):
+                words: bool = False, interpret=None, stats: bool = False, seeds=None, passes: int = 1):
     """The select as a standalone call (tests), inside a ``shard_map`` over
     ``"tp"`` whose groups of ``group`` ranks start at mesh rank 0, member =
     the rank, page owner ``owners[member]`` (an int32 ``[group]`` permutation;
@@ -1972,12 +2001,17 @@ def select_rows(scores, positions, new_scores, *, page_tokens: int, group: int, 
     ``words`` (one virtual row a row) ``(bit words, summary, count)``
     (:func:`scratch_shapes`), and with ``stats`` whether the rounds stopped
     early (``stop``, ``[1]``), and with ``seeds`` (``SelectForm.seeded``: int32 ``[128]``, lane ``r``
-    row ``r``'s seed key) the seeds the select leaves last. Interpret mode only (``interpret``: its
-    parameters): the call has no entry barrier."""
+    row ``r``'s seed key) the seeds the select leaves last. ``passes``: the rows' equal parts selected one
+    after another, as a layer's passes are (one virtual row a row; their own state, the other views and the
+    scalars shared). Interpret mode only (``interpret``: its parameters): the call has no entry barrier."""
     planes, vrows, _ = scores.shape
     rows = positions.shape[0]
     local_tokens = planes * dsa_decode.virtual_rows(rows)[1] * LANES
+    pass_rows = rows // passes
+    if passes > 1 and (rows % passes or pass_rows % SUBLANES):
+        raise ValueError(f"select: {rows} rows do not split into {passes} passes of whole 8-row blocks")
     shapes = scratch_shapes(rows, local_tokens, form, words=words)
+    pass_shapes = scratch_shapes(pass_rows, local_tokens, form, words=words)
     selection_names = ("words", "summary", "count") if words else ("mask",)
 
     seeded = seeds is not None
@@ -1987,27 +2021,43 @@ def select_rows(scores, positions, new_scores, *, page_tokens: int, group: int, 
         outs, refs = refs[:len(selection_names)], refs[len(selection_names):]
         flags_ref, _, *refs = refs
         seeds_out, refs = (refs[0], refs[1:]) if seeded else (None, refs)
-        bounds, state, histogram, smem, *wires = refs
+        bounds, histogram, smem, *refs = refs
+        states, wires = refs[:passes], refs[passes:]
         member = jax.lax.axis_index("tp")
+
+        def of_pass(ref, g):
+            """Pass ``g``'s rows of a ``[.., V, 128]`` or ``[V, 128]`` view."""
+            if passes == 1:
+                return ref
+            rows_of = pl.ds(g * pass_rows, pass_rows)
+            return ref.at[rows_of] if len(ref.shape) == 2 else ref.at[:, rows_of]
+
         views = dict(zip(selection_names, outs))
-        select = TopkSelect(SelectScratch(views.get("mask"), bounds, state, histogram, smem, tuple(wires),
-                                          words=views.get("words"), summary=views.get("summary"),
-                                          count=views.get("count")),
-                            batch=rows, local_tokens=local_tokens, position_ref=position_ref, owner=owner_ref[member],
-                            member=member, base=0, group=group, page_tokens=page_tokens, form=form,
-                            seeds=(seeds_in, seeds_out) if seeded else None)
+        selects = [TopkSelect(SelectScratch(
+            of_pass(views["mask"], g) if "mask" in views else None, of_pass(bounds, g), state, of_pass(histogram, g),
+            smem, tuple(wires), words=of_pass(views["words"], g) if words else None,
+            summary=of_pass(views["summary"], g) if words else None,
+            count=of_pass(views["count"], g) if words else None),
+            batch=pass_rows, local_tokens=local_tokens,
+            position_ref=position_ref if passes == 1 else position_ref.at[pl.ds(g * pass_rows, pass_rows)],
+            owner=owner_ref[member], member=member, base=0, group=group, page_tokens=page_tokens, form=form,
+            seeds=(seeds_in, seeds_out) if seeded else None, pass_index=g) for g, state in enumerate(states)]
         for out in outs:
             out[...] = jnp.zeros(out.shape, jnp.int32)
         if seeded:
             seeds_out[...] = seeds_in[...]
         smem[STOP_SLOT] = 0
-        pl.when(dsa_decode.scores_needed(position_ref, rows))(lambda: select.run(scores_ref))
+        for g, select in enumerate(selects):
+            pl.when(dsa_decode.scores_needed(position_ref, rows))(
+                lambda select=select, g=g: select.run(of_pass(scores_ref, g)))
         flags_ref[rows] = smem[STOP_SLOT]
 
-        @pl.loop(0, rows)
-        def flag(r):
-            chosen = select.new_selected(r, new_ref[pl.ds(r, 1), :])
-            flags_ref[r] = jnp.where(position_ref[r] + 1 <= INDEX_TOPK, 1, chosen.astype(jnp.int32))
+        for g, select in enumerate(selects):
+            @pl.loop(0, pass_rows)
+            def flag(r, select=select, g=g):
+                chosen = select.new_selected(r, new_ref[pl.ds(g * pass_rows + r, 1), :])
+                flags_ref[g * pass_rows + r] = jnp.where(position_ref[g * pass_rows + r] + 1 <= INDEX_TOPK, 1,
+                                                         chosen.astype(jnp.int32))
 
     vmem, smem = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.SMEM)
     seed_shape = jax.ShapeDtypeStruct((1, LANES), jnp.int32)
@@ -2020,8 +2070,9 @@ def select_rows(scores, positions, new_scores, *, page_tokens: int, group: int, 
             num_scalar_prefetch=2,
             in_specs=[vmem, vmem] + [vmem] * seeded,
             out_specs=[*(vmem for _ in selection_names), smem, vmem] + [vmem] * seeded,
-            scratch_shapes=(*(pltpu.VMEM(*shapes[name]) for name in ("bounds", "state", "histogram")),
-                            *scoped_scratch(), *persistent_scratch(rows, local_tokens, page_tokens, group, form)),
+            scratch_shapes=(*(pltpu.VMEM(*shapes[name]) for name in ("bounds", "histogram")), *scoped_scratch(),
+                            *(pltpu.VMEM(*pass_shapes["state"]) for _ in range(passes)),
+                            *persistent_scratch(pass_rows, local_tokens, page_tokens, group, form)),
         ),
         input_output_aliases={2: len(selection_names) + 1},
         interpret=interpret,

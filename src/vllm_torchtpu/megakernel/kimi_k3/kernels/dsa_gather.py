@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 from typing import Any
 
 import jax
@@ -80,10 +81,13 @@ def flat_rows(batch: int, sequence_rows: int) -> bool:
 # Attention DP2's shapes (requests, rows per sequence) whose lists are compacted by pages: pages a loop trip.
 PAGE_LISTS = {(16, 1): 16, (32, 1): 16, (48, 1): 16, (64, 1): 16, (80, 1): 16, (96, 1): 16, (128, 1): 16, (8, 4): 32, (16, 4): 16, (24, 4): 16,
               (32, 4): 16, (64, 4): 16}
-# A block's pages past its last full trip, when they need at most TAIL_TRIPS trips of TAIL_PAGES pages, go in
-# those short trips instead of one more full trip (whose other pages hold nothing).
-TAIL_PAGES = 1
-TAIL_TRIPS = 4
+# A block's pages past its last full trip, when there are at most LAST_TRIP_PAGES of them, go in that trip (a body
+# of LAST_TRIP_PAGES more pages) rather than in a trip of their own: a trip's time is mostly its serial chain of
+# MXU dots and lane gathers, which a trip of one page pays as a full one does.
+LAST_TRIP_PAGES = 4
+# 8-row blocks a trip compacts together (the call's blocks' greatest common divisor with it): they share the trip's
+# dots, and each block's searches and gathers fill the others' latencies.
+GROUP_BLOCKS = 2
 
 
 def page_lists(batch: int, sequence_rows: int) -> int:
@@ -221,19 +225,19 @@ def _lanes_at(x, index):
 
 
 def _trip_planes(selection, first, count: int, bound, block):
-    """Int32 ``[8, 128]`` 0/1 masks of the ``count`` planes ``first ..`` (traced ``first``, a multiple of ``count``;
-    ``count`` a multiple of 4 dividing 32, or of 32) of the virtual rows ``block``, zero from plane ``bound`` on: one
-    tile read a word or a page, the planes at or past the bound cleared in it."""
+    """Int32 ``[8, 128]`` 0/1 masks of the ``count`` planes ``first ..`` (traced ``first``, a multiple of 4 and, with
+    bit words, of 32 unless the planes sit in one word; ``count`` a multiple of 4) of the virtual rows ``block``, zero
+    from plane ``bound`` on: one tile read a word or a page, the planes at or past the bound cleared in it."""
     srl = jax.lax.shift_right_logical
-    last = bound - 1
+    last = jnp.maximum(bound - 1, 0)  # a block of no planes (beside a longer one in its trip) reads tile 0
     masks = []
     if selection.word_mode:
-        for w in range(max(1, count // 32)):
+        for w in range(-(-count // 32)):
             at = first + 32 * w
             left = bound - at
             keep = jnp.where(left >= 32, -1, jnp.left_shift(1, jnp.clip(left, 0, 31)) - 1)
             word = srl(selection.plane_tile(srl(jnp.minimum(at, last), 5), block), at & 31) & keep
-            masks += [srl(word, u) & 1 for u in range(min(count, 32))]
+            masks += [srl(word, u) & 1 for u in range(min(count - 32 * w, 32))]
         return masks
     for k in range(count // 4):
         at = first + 4 * k
@@ -252,91 +256,126 @@ def _compact_by_pages(selection, scratch: GatherScratch, offset: int, blocks: Po
     of the flags' union over the sequence's rows, summed on the MXU between);
     each list place's sublane row by a radix-4 search over the counts (lane
     gathers), then the page's words gathered into the row's list from its
-    running count on; a block's last pages past its full trips in trips of
-    ``TAIL_PAGES`` pages when there are few of them."""
+    running count on; a block's last pages past its full trips in its last
+    trip when there are at most ``LAST_TRIP_PAGES`` of them; ``GROUP_BLOCKS``
+    blocks' pages a trip, as many trips as the longest of them takes (the
+    others' planes past their bounds are clear: no places). Four-row sequences
+    whose trips hold whole tiles of sequence pages sum their rows' flags into
+    one row a sequence and page, and search each tile of those once: a
+    sequence's rows share their places and counts."""
     tiles = scratch.codes.shape[1] // LANES
+    planes = 4 * pages
+    if selection.word_mode and planes % 32:
+        raise ValueError(f"lists by pages of bit words take trips of whole words, not {pages} pages")
     tokens_of, held_of = _page_selectors()
 
     def sequences_of(pages):  # a sequence's rows: 4 aligned sublanes of a page's tile
-        chunk = min(pages, 8) * SUBLANES  # the page tiles one union dot sums over
+        chunk = min(pages, 8) * SUBLANES  # the page tiles one union dot sums over (the last one may take fewer)
         row = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 0)
         col = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 1)
         return jnp.where(row // sequence_rows == col // sequence_rows, 1.0, 0.0).astype(jnp.bfloat16)
+
+    def sequence_sums(rows):  # [rows / 4, rows]: each aligned four-row sequence's sum on one row
+        row = jax.lax.broadcasted_iota(jnp.int32, (rows // 4, rows), 0)
+        col = jax.lax.broadcasted_iota(jnp.int32, (rows // 4, rows), 1)
+        return jnp.where(col // 4 == row, 1.0, 0.0).astype(jnp.bfloat16)
+
+    def search(page_held):
+        # Place l's sublane row: the lanes whose running count is at most l (a prefix: the counts rise).
+        source = jnp.zeros((SUBLANES, LANES), jnp.int32)
+        for unit in (32, 8, 2):
+            step = jnp.zeros((SUBLANES, LANES), jnp.int32)
+            for m in (1, 2, 3):
+                step = jnp.where(_lanes_at(page_held, source + (m * unit - 1)) <= lane, m * unit, step)
+            source = source + step
+        return jnp.where(_lanes_at(page_held, source) <= lane, source + 1, source)
+
+    def spread(tile, k):  # page k's two sequence rows of a summed tile, each on its sequence's four rows
+        return jnp.concatenate([jnp.broadcast_to(tile[2 * k + s:2 * k + s + 1], (4, LANES)) for s in range(2)],
+                               axis=0)
     field_bits = CODE_BITS if blocks is None else ROW_BITS
     lane = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, LANES), 1)
     sub = jax.lax.broadcasted_iota(jnp.int32, (SUBLANES, LANES), 0)
     position = [t * LANES + lane for t in range(tiles)]
-    planes = 4 * pages
     srl = jax.lax.shift_right_logical
+    group = math.gcd(GROUP_BLOCKS, selection.blocks)
 
-    def per_block(b, _):
-        block = pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES)
-        out = pl.ds(pl.multiple_of(offset + SUBLANES * b, SUBLANES), SUBLANES)
-        bound = selection._block_planes(b)
-        bases = None if blocks is None else [blocks.row_base(offset + SUBLANES * b + r) for r in range(SUBLANES)]
+    def per_group(g, _):
+        members = [group * g + j for j in range(group)]
+        block = [pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES) for b in members]
+        out = [pl.ds(pl.multiple_of(offset + SUBLANES * b, SUBLANES), SUBLANES) for b in members]
+        bounds = [selection._block_planes(b) for b in members]
+        bound = functools.reduce(jnp.maximum, bounds)
+        bases = None if blocks is None else [[blocks.row_base(offset + SUBLANES * b + r) for r in range(SUBLANES)]
+                                             for b in members]
 
         def trip(i, carry, pages=pages, base=0):
-            run, lists = carry
             first = base + 4 * pages * i
-            masks = _trip_planes(selection, first, 4 * pages, bound, block)
-            stacked = jnp.concatenate([jnp.concatenate(masks[4 * k:4 * k + 4], axis=1) for k in range(pages)], axis=0)
+            masks = [_trip_planes(selection, first, 4 * pages, bounds[j], block[j]) for j in range(group)]
+            stacked = jnp.concatenate([jnp.concatenate(masks[j][4 * k:4 * k + 4], axis=1)
+                                       for j in range(group) for k in range(pages)], axis=0)
             tokens = jax.lax.dot(stacked.astype(jnp.bfloat16), tokens_of,
                                  preferred_element_type=jnp.float32).astype(jnp.int32)
             flags = jnp.where(tokens > 0, 1.0, 0.0).astype(jnp.bfloat16)
-            if sequence_rows > 1:
+            total = SUBLANES * pages * group
+            summed = sequence_rows == 4 and total % (4 * SUBLANES) == 0
+            if summed:
+                flags = jax.lax.dot(sequence_sums(total), flags, preferred_element_type=jnp.float32)
+                flags = jnp.where(flags > 0, 1.0, 0.0).astype(jnp.bfloat16)
+            elif sequence_rows > 1:
                 sequences = sequences_of(pages)
                 chunk = sequences.shape[0]
-                flags = jnp.concatenate([jax.lax.dot(sequences, flags[c:c + chunk], preferred_element_type=jnp.float32)
-                                         for c in range(0, SUBLANES * pages, chunk)], axis=0)
+                flags = jnp.concatenate([jax.lax.dot(sequences[:min(chunk, total - c), :min(chunk, total - c)],
+                                                     flags[c:c + chunk], preferred_element_type=jnp.float32)
+                                         for c in range(0, total, chunk)], axis=0)
                 flags = jnp.where(flags > 0, 1.0, 0.0).astype(jnp.bfloat16)
             held = jax.lax.dot(flags, held_of, preferred_element_type=jnp.float32).astype(jnp.int32)
-            for k in range(pages):
-                rows = slice(SUBLANES * k, SUBLANES * (k + 1))
-                page_held, count = held[rows, :LANES], held[rows, LANES:]
-                # Place l's sublane row: the lanes whose running count is at most l (a prefix: the counts rise).
-                source = jnp.zeros((SUBLANES, LANES), jnp.int32)
-                for unit in (32, 8, 2):
-                    step = jnp.zeros((SUBLANES, LANES), jnp.int32)
-                    for m in (1, 2, 3):
-                        step = jnp.where(_lanes_at(page_held, source + (m * unit - 1)) <= lane, m * unit, step)
-                    source = source + step
-                source = jnp.where(_lanes_at(page_held, source) <= lane, source + 1, source)
-                page = srl(first, 2) + k
-                if blocks is None:
-                    high = page
-                else:
-                    entry = blocks.entry(page)
-                    high = jnp.zeros((SUBLANES, LANES), jnp.int32)
-                    for r in range(SUBLANES):
-                        high = jnp.where(sub == r, blocks.table[bases[r] + entry], high)
-                word = (jnp.left_shift(high, 7) | source
-                        | jnp.left_shift(_lanes_at(tokens[rows], source), field_bits))
-                new = []
-                for t in range(tiles):
-                    at = position[t] - run
-                    inside = at.astype(jnp.uint32) < count.astype(jnp.uint32)
-                    new.append(jnp.where(inside, _lanes_at(word, at & (LANES - 1)), lists[t]))
-                run, lists = run + count, new
-            return run, lists
+            if summed:  # tile q: pages 4 q .. 4 q + 3, two sequence rows each
+                tiles_of = [held[SUBLANES * q:SUBLANES * (q + 1)] for q in range(total // (4 * SUBLANES))]
+                places = [search(tile[:, :LANES]) for tile in tiles_of]
+            carried = []
+            for j, (run, lists) in enumerate(carry):
+                for k in range(pages):
+                    rows = slice(SUBLANES * (j * pages + k), SUBLANES * (j * pages + k + 1))
+                    if summed:
+                        p = j * pages + k
+                        source, count = spread(places[p // 4], p % 4), spread(tiles_of[p // 4][:, LANES:], p % 4)
+                    else:
+                        source = search(held[rows, :LANES])
+                        count = held[rows, LANES:]
+                    page = srl(first, 2) + k
+                    if blocks is None:
+                        high = page
+                    else:
+                        entry = blocks.entry(page)
+                        high = jnp.zeros((SUBLANES, LANES), jnp.int32)
+                        for r in range(SUBLANES):
+                            high = jnp.where(sub == r, blocks.table[bases[j][r] + entry], high)
+                    word = (jnp.left_shift(high, 7) | source
+                            | jnp.left_shift(_lanes_at(tokens[rows], source), field_bits))
+                    new = []
+                    for t in range(tiles):
+                        at = position[t] - run
+                        inside = at.astype(jnp.uint32) < count.astype(jnp.uint32)
+                        new.append(jnp.where(inside, _lanes_at(word, at & (LANES - 1)), lists[t]))
+                    run, lists = run + count, new
+                carried.append((run, lists))
+            return carried
 
         zero = jnp.zeros((SUBLANES, LANES), jnp.int32)
-        carry, trips = (zero, [zero] * tiles), (bound + planes - 1) // planes
-        if pages <= TAIL_PAGES:
-            run, lists = jax.lax.fori_loop(0, trips, trip, carry)
-        else:
-            if pages % TAIL_PAGES:
-                raise ValueError(f"{TAIL_PAGES}-page tail trips must divide {pages}-page trips")
-            full = bound // planes
-            tails = (bound - full * planes + 4 * TAIL_PAGES - 1) // (4 * TAIL_PAGES)
-            short = tails <= TAIL_TRIPS
-            carry = jax.lax.fori_loop(0, jnp.where(short, full, trips), trip, carry)
-            tail = functools.partial(trip, pages=TAIL_PAGES, base=full * planes)
-            run, lists = jax.lax.fori_loop(0, jnp.where(short, tails, 0), tail, carry)
-        for t in range(tiles):
-            scratch.codes[out, pl.ds(t * LANES, LANES)] = lists[t]
-        scratch.counts[out, :] = run
+        full = bound // planes
+        rest = bound - full * planes
+        fold = (rest > 0) & (rest <= 4 * LAST_TRIP_PAGES)
+        regular = jnp.where(fold, jnp.maximum(full - 1, 0), (bound + planes - 1) // planes)
+        carry = jax.lax.fori_loop(0, regular, trip, [(zero, [zero] * tiles)] * group)
+        last = functools.partial(trip, 0, pages=pages + LAST_TRIP_PAGES, base=regular * planes)
+        carry = jax.lax.cond(fold, last, lambda carry: carry, carry)
+        for j, (run, lists) in enumerate(carry):
+            for t in range(tiles):
+                scratch.codes[out[j], pl.ds(t * LANES, LANES)] = lists[t]
+            scratch.counts[out[j], :] = run
 
-    jax.lax.fori_loop(0, selection.blocks, per_block, None)
+    jax.lax.fori_loop(0, selection.blocks // group, per_group, None)
 
 
 def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int = 1, block_of=None,

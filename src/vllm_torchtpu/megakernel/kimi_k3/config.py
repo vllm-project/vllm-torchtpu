@@ -92,7 +92,7 @@ class KernelConfig:
     # recurrence instead of following it (verifies: in the rolled shard body,
     # kda_rolled_shard_rows). The same values.
     kda_projection_ahead_shapes: tuple[tuple[int, int], ...] = (
-        (32, 1), (64, 1), (96, 1), (8, 4), (16, 4), (24, 4), (32, 4), (64, 4))
+        (32, 1), (64, 1), (96, 1), (128, 1), (8, 4), (16, 4), (24, 4), (32, 4), (64, 4))
     # Attention DP2 at these shapes (as kda_projection_ahead_shapes): the KDA output
     # projection's ring slots lie over the input projection ring's last slots and load
     # once the input's last chunk is consumed, so the input ring is deeper by their
@@ -100,7 +100,7 @@ class KernelConfig:
     # tail. The same values. Not the B32x4 verify: its rolled shard body reads the
     # output projection soon after the input's last chunk, and waits on the late load.
     kda_output_over_input_ring_shapes: tuple[tuple[int, int], ...] = (
-        (32, 1), (64, 1), (96, 1))
+        (32, 1), (64, 1), (96, 1), (128, 1))
     # Attention DP2 at these shapes (requests, rows per sequence; plain B48 and B80 are
     # (48, 1) and (80, 1), not B64's and B96's): a KDA layer's state stream is
     # allocated before its pre-attention row gather and fills every chunk buffer then,
@@ -111,6 +111,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
     )
     # Attention DP2 at these shapes (as kda_state_early_prime_shapes): the KDA input
     # projection's ring gains slots in pool region B, which a KDA layer leaves free from
@@ -119,7 +120,8 @@ class KernelConfig:
     # mix and row gather, so less of the projection streams inside KDA. The same values.
     # Not the B32x4 verify: those loads share HBM with its pre-attention sends; not B32:
     # flat there.
-    kda_input_region_b_shapes: tuple[tuple[int, int], ...] = ((64, 1), (80, 1), (96, 1))
+    kda_input_region_b_shapes: tuple[tuple[int, int], ...] = (
+        (64, 1), (80, 1), (96, 1), (128, 1), (64, 4))
     # The decoder's rolled layers at these compile sizes (requests: rows / rows per
     # sequence) in two loops, the KDA layers of each group nested before its MLA layer,
     # each kind with its own copy of the layer code: a KDA layer's code runs without
@@ -135,7 +137,7 @@ class KernelConfig:
     # iteration skips a KDA copy and the code that runs next is the overlay that
     # loads next. The same values; more code.
     layer_peeled_groups_shapes: tuple[tuple[int, int], ...] = (
-        (32, 1), (64, 1), (96, 1), (8, 4), (16, 4), (24, 4), (32, 4))
+        (32, 1), (64, 1), (96, 1), (128, 1), (8, 4), (16, 4), (24, 4), (32, 4))
     # At DCP32, at these compile sizes: layer_kind_loops_batches and
     # layer_kda_copies_batches together. The same values; more code.
     layer_copies_dcp32_batches: tuple[int, ...] = (1, 2, 4, 8)
@@ -151,6 +153,13 @@ class KernelConfig:
     # per sequence): the row all-gathers before attention and before the MoE send every
     # two rows as they are mixed and normalized, not all rows after. The same values.
     dp_rows_sent_as_ready_batches: tuple[int, ...] = (8, 16, 24, 32)
+    # At these attention-DP2 verify shapes (requests, rows per sequence), whose rank
+    # pair's two cores hold the same rows: each core mixes and normalizes only the
+    # half of the rows it sends and gets the other half from the other core. The same
+    # values. (32, 4) sends rows as ready, its pieces split over the pair; (64, 4),
+    # under the B256 VMEM profile, sends both mixtures' halves whole through the
+    # HBM wires.
+    dp_rows_mixed_by_core_shapes: tuple[tuple[int, int], ...] = ((32, 4), (64, 4))
     # At DCP32, at these compile sizes (0: none): the same row sends in four-row
     # verifies with four row owners.
     dcp32_rows_sent_as_ready_batches: tuple[int, ...] = (4,)
@@ -333,9 +342,15 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
         (8, 4), (16, 4), (24, 4), (32, 4),
         (64, 4),
     )
+    # Kimi-K3.1's window-form select at these attention DP2 shapes (requests, rows
+    # per sequence), whose DP group rows select in passes (dsa_decode.select_rows): a
+    # pass's rounds continue the exchange parity the pass before it ended on, so each
+    # pass stops after any round, not only after an even number. The same selection.
+    dsa_select_carry_parity_shapes: tuple[tuple[int, int], ...] = ((64, 4),)
     # Kimi-K3.1's gathered sparse fold (kernels/dsa_gather.py): a sparse row of at
     # least dsa_gather_min_pages local pages whose selection lists at most
     # dsa_gather_capacity sublane rows folds only those rows; other rows fold
@@ -409,7 +424,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
-        (8, 4), (16, 4), (24, 4), (32, 4),
+        (8, 4), (16, 4), (24, 4), (32, 4), (64, 4),
     )
     # At these shapes, gather list words name pool rows (block << 7 | sublane row),
     # resolved from the block table when the lists are compacted, so a listed
@@ -435,6 +450,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
+        (64, 4),
     )
     # At these shapes, a staged row's partial last step takes one of two branches by
     # whether the row folds its list: a listed row's tail computes its list's token
@@ -455,22 +471,23 @@ class KernelConfig:
     )
     # At these shapes (requests, rows per sequence), a staged chunk of short listed rows
     # (dcp_short_tail_shapes), a listed row's one step, partial or whole (plain B32), and a
-    # cached verify's listed steps (B32 x 4) are not cleaned in place: the QK and P V operands
-    # take each step's bytes masked as they load, so the fold needs no stores, loop or
-    # stale-row branches before it. The same values.
+    # cached verify's listed steps (B32 x 4, B64 x 4) are not cleaned in place: the QK
+    # and P V operands take each step's bytes masked as they load, so the fold needs no
+    # stores, loop or stale-row branches before it. The same values.
     dsa_gather_masked_operand_shapes: tuple[tuple[int, int], ...] = (
         (32, 1),
         (48, 1),
         (64, 1),
         (80, 1),
         (96, 1),
-        (8, 4), (16, 4), (24, 4), (32, 4),
+        (8, 4), (16, 4), (24, 4), (32, 4), (64, 4),
     )
     # At these shapes (requests, rows per sequence), a cached verify's gathered step
     # reads each virtual page's list words of its sequence's four rows as one tile and
     # spreads every row's and page's token bits to lanes with lane gathers, instead of
     # a tile read and an MXU spread a row and page. The same masks.
-    dsa_gather_verify_lane_spread_shapes: tuple[tuple[int, int], ...] = ((32, 4),)
+    dsa_gather_verify_lane_spread_shapes: tuple[tuple[int, int], ...] = (
+        (32, 4), (64, 4))
     # Attention DP2 at these shapes (requests, rows per sequence): the chunked query
     # all-gather crosses to each other chip once and the chip's other rank forwards it
     # (DcpAttention.query_relay). The same values.
@@ -499,18 +516,16 @@ class KernelConfig:
         (96, 1),
         (128, 1),
     )
-    # Attention DP2 at these shapes (requests, rows per sequence, unroll): the merge of
-    # a chunk's peer partials folds `unroll` peers a loop trip, in the same order.
-    dcp_merge_unroll_shapes: tuple[tuple[int, int, int], ...] = (
-        (32, 1, 2),
-        (48, 1, 4),
-        (64, 1, 2),
-        (64, 4, 2),
-    )
     # Attention DP2 at these shapes (requests, rows per sequence): a chunked call waits
     # for its last chunk's partials to leave after its last merges, which then run while
     # they cross. The same values.
-    dcp_send_wait_last_shapes: tuple[tuple[int, int], ...] = ((32, 1), (80, 1), (96, 1))
+    dcp_send_wait_last_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1),
+        (80, 1),
+        (96, 1),
+        (32, 4),
+        (64, 4),
+    )
     # Attention DP2 at these shapes (requests, rows per sequence): a chunked call merges
     # in its chunk loop only the chunks whose ring slots a later query of the call
     # reuses; the last ring-slots chunks merge after the loop, under the last chunk's
@@ -520,7 +535,17 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
-        (8, 4), (16, 4), (24, 4), (32, 4),
+        (8, 4), (16, 4), (24, 4),
+    )
+    # Kimi-K3.1 attention DP2 at these shapes (requests, rows per sequence), whose FP8
+    # query packets relay: a chunked call sends every chunk's query packets before the
+    # indexer scores, into per-chunk slots of an HBM wire, so the query all-gather
+    # crosses the group under the score and select instead of sharing the chunk loop's
+    # links with the combine. Its loop merges every chunk but the last two (not
+    # dcp_tail_merge_shapes). The same values.
+    dcp_query_wire_shapes: tuple[tuple[int, int], ...] = (
+        (32, 4),
+        (64, 4),
     )
     # Plain attention DP2 at these shapes (requests, 1): the chunked combine's last
     # chunk sends its partials in two blocks, the first (the whole BF16 tiles of packet
@@ -531,12 +556,26 @@ class KernelConfig:
     dcp_split_last_send_shapes: tuple[tuple[int, int], ...] = (
         (32, 1),
     )
+    # Attention DP2 at these shapes (requests, rows per sequence): a chunked call sends
+    # each chunk's partials to its peers in descending offset, peer ``member ^ offset``
+    # (the farthest first, every member to a different peer at each offset), not every
+    # member to peer 0, then 1, ... The same packets.
+    dcp_combine_far_first_shapes: tuple[tuple[int, int], ...] = ((32, 4), (64, 4))
+    # Attention DP2 at these shapes (requests, rows per sequence): a chunked call packs
+    # its partials into two send buffers in turn, so a chunk packs and sends while the
+    # chunk before it still leaves the other one, waiting only for the sends of two
+    # chunks back. The same packets.
+    dcp_double_send_shapes: tuple[tuple[int, int], ...] = ((32, 4), (64, 4))
     # Attention DP2 at these shapes (requests, rows per sequence): a chunked call runs the
     # caller's independent work (DcpAttention.attend's ``between``: the output gates) once
     # its last chunk's partials have left, while they cross the group, instead of before
     # the score, where nothing waits on the query all-gather until the select is done. The
     # same values.
-    dcp_between_under_last_combine_shapes: tuple[tuple[int, int], ...] = ((32, 1),)
+    dcp_between_under_last_combine_shapes: tuple[tuple[int, int], ...] = (
+        (32, 1),
+        (32, 4),
+        (64, 4),
+    )
     # Kimi-K3.1 at attention DP2 at these shapes (requests, rows per sequence): a chunked
     # call's first chunk takes its steps before the attention (the next query's send, the
     # relay's forwards, the wait for and the build of its queries) while the select's first
@@ -567,7 +606,8 @@ class KernelConfig:
     # the DMA, as plain B32-B128 stage them (mla_dcp.native_pages), not as the pool's
     # [rows, packing, 640] blocks, whose loads relayout every tile. The same bytes in
     # the same order.
-    dcp_native_verify_shapes: tuple[tuple[int, int], ...] = ((8, 4), (16, 4), (32, 4))
+    dcp_native_verify_shapes: tuple[tuple[int, int], ...] = (
+        (8, 4), (16, 4), (32, 4), (64, 4))
     # Kimi-K3.1's indexer at calls of eight rows, at these compile sizes (requests:
     # rows / rows per sequence; B1x8, B2x4 at DCP32, B4x4 at attention DP2): the index fields on
     # their own all-gather (as chunked calls), not on the query packets, so the score
@@ -602,8 +642,10 @@ class KernelConfig:
         (64, 4),
         (48, 1),
         (64, 1),
+        (64, 4),
         (80, 1),
         (96, 1),
+        (128, 1),
     )
     # Kimi-K3.1's prefill attention: "off" expands the arena per head and
     # masks the flash kernel by the selection; "rows" attends a rank's own rows
@@ -720,6 +762,7 @@ class KernelConfig:
         (32, 1),
         (64, 1),
         (96, 1),
+        (128, 1),
         (8, 4), (16, 4), (24, 4),
         (32, 4),
         (64, 4),
@@ -730,6 +773,7 @@ class KernelConfig:
         (32, 1),
         (64, 1),
         (96, 1),
+        (128, 1),
         (8, 4), (16, 4), (24, 4),
         (32, 4),
         (64, 4),
@@ -740,7 +784,8 @@ class KernelConfig:
     # unchunked exchange. 0: by payload: 4 chunks from 448 rows of 128 lanes a shard (B256), else 1 (a count that does not give whole
     # 8-row tiles falls back to 1). Whole MoE layer, 32 cores, the decoder's flags: B256 (224 KiB shards) 257.2 / 249.7 / 241.8 us for
     # 1 / 2 / 4 chunks; B128 (112 KiB) 181.6 / 186.2 / 189.9 us, so B128 stays unchunked. In the one-kernel tail benchmark each chunk
-    # beyond the best count costs about 3 us (one wait for all copies per step).
+    # beyond the best count costs about 3 us (one wait for all copies per step). 0 at moe_group_output_shapes: 1, the only count whose
+    # tail runs the grouped exchange.
     routed_tail_chunks: int = 0
     # routed_tail_async: with chunks > 1, schedule the chunks per chunk instead of in lockstep: every (stage, chunk) has its own receive
     # semaphore, a chunk waits only for its own stage's receives before summing and starting its next stage, and all sends are waited at the

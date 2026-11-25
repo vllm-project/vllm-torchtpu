@@ -112,6 +112,9 @@ VERIFY_WIDE_BLOCK_UNITS = 16
 # the step's fetches past them take the walk's loop. Verify calls keep two, matching their 16-item steps.
 FETCH_ROWS = 3
 VERIFY_FETCH_ROWS = 2
+# Rows a trip of the chunked calls' field read (IndexScorer.receive_fields): each row's gathers and stores are a
+# dependent chain, so rows of one trip overlap.
+FIELD_READ_UNROLL = 4
 FIELD_SLOTS = 8  # the fields buffer's rows a batch row: one FP32 tile (packet head slots are at most 4)
 BF16_FIELD_LANE = 64  # of the packet's fifth lane tile: BF16 packet lanes 576:640
 FP8_FIELD_LANE = 72  # uint8 packet lanes 584:640; 576:584 keep the latent query's scale bytes
@@ -122,7 +125,8 @@ SCOPED_NAMES = ("dsa row pages", "dsa row starts", "dsa next rows", "dsa fetch c
 FIELD_NAMES = ("dsa field inbox", "dsa field semaphores")  # field_persistent_scratch's entries
 BATCH_CLASSES = (1, 2, 4, 8, 16, 32, 64)  # TP32 decode batches the scorer is built and checked for
 ATTENTION_DP2_ROWS = (24, 40, 48, 128)  # also DP groups' rows at attention DP2 (plain B48, B80, B96 and B256)
-# The most rows one select call takes: its scalars hold twelve 8-row blocks' bounds (dsa_select.TopkSelect).
+# The most rows one select call takes outside KernelConfig.dsa_select_capped_tokens (whose calls may take up to
+# dsa_select.MAX_BLOCKS 8-row blocks): plain B256's 128 group rows keep their halves.
 SELECT_MAX_ROWS = 96
 # Diagnostic ablations of the scorer (KernelConfig.dcp_skip; results invalid, timing only): never run; no page DMAs
 # (each fetch's table read and slot are kept, sunk into SMEM); no cursor walk or table reads; no dots (a constant
@@ -424,15 +428,18 @@ def field_packet(values, v, exponent, *, roll=pltpu.roll):
 
 
 def read_field_packet(packet, *, roll=pltpu.roll):
-    """``(values f32 [G, 128], w f32 [G, 1])`` of every member from its
-    :func:`field_packet` ``[G, 128]`` (lanes past 65 ignored)."""
+    """``(values f32 [G, 128], w f32 [G, 128])`` of every member from its
+    :func:`field_packet` ``[G, 128]`` (lanes past 65 ignored), ``w`` on every
+    lane: ``v`` and the exponent come by lane gathers (as ``dsa_gather._lanes_at``), not
+    lane sums, whose cross-lane reductions are the row loop's critical path."""
     lane = jax.lax.broadcasted_iota(jnp.int32, packet.shape, 1)
     low = jax.lax.bitcast_convert_type(jnp.left_shift(packet, 16), jnp.float32)
     high = jax.lax.bitcast_convert_type(packet & jnp.int32(-65536), jnp.float32)
     values = jnp.where(lane < 64, low, roll(high, 64, 1))
 
     def lane_value(at):
-        return jnp.sum(jnp.where(lane == at, packet, 0), axis=1, keepdims=True)
+        return jnp.take_along_axis(packet, jnp.full(packet.shape, at, jnp.int32), axis=1,
+                                   mode="promise_in_bounds", wrap_negative_indices=False)
 
     v = jax.lax.bitcast_convert_type(lane_value(64), jnp.float32)
     return values, head_weight(v, lane_value(65))
@@ -465,11 +472,12 @@ def packed_field_packet(values, v, exponent, *, roll=pltpu.roll):
 def field_relay(batch: int, sequence_rows: int, group: int, heads: int) -> bool:
     """Whether a call relays the fields' all-gather through the chip's other rank: the
     verifies of four-row sequences and plain B32 (32 ranks, one index head a rank) at DCP32,
-    and attention DP2's plain B128 and B16x4, B24x4 and B32x4 verifies (64, 48 or 32 group
-    rows, 16 ranks, two index heads a rank)."""
+    and attention DP2's plain B128 (64 group rows) and B16x4, B24x4, B32x4 and B64x4 verifies
+    (32 to 128 group rows), 16 ranks, two index heads a rank."""
     return (mla_dcp.verify_shape(batch, sequence_rows) in ((2, 4), (4, 4), (8, 4), (16, 4))
             or (batch, sequence_rows, group, heads) == (32, 1, 32, 1) and _config().attention_dp == 1
-            or (batch, sequence_rows, group, heads) in ((64, 1, 16, 2), (32, 4, 16, 2), (48, 4, 16, 2), (64, 4, 16, 2))
+            or (batch, sequence_rows, group, heads) in ((64, 1, 16, 2), (32, 4, 16, 2), (48, 4, 16, 2), (64, 4, 16, 2),
+                                                        (128, 4, 16, 2))
             and _config().attention_dp == 2)
 
 
@@ -655,6 +663,14 @@ def _on_sublanes(values, sublanes):
     for value, at in zip(values[:-1], sublanes[:-1], strict=True):
         out = jnp.where(sub == at, value, out)
     return out
+
+
+def _div_mod(x, d: int):
+    """``(x // d, x % d)`` of a traced int32 ``x``: a shift and a mask when ``d`` is a power of two (the
+    same floor and remainder for every ``x``), else the division."""
+    if d & (d - 1):
+        return x // d, x % d
+    return jax.lax.shift_right_arithmetic(x, d.bit_length() - 1), x & (d - 1)
 
 
 def _scale(exponents):
@@ -891,7 +907,7 @@ class IndexScorer:
     def receive_fields(self):
         """Chunked batches: wait for every peer's field packet and for this
         rank's to have left, then read every member's fields of each row (a
-        rolled loop over rows) into the scorer's queries and weights (when
+        loop of ``FIELD_READ_UNROLL`` rows a trip) into the scorer's queries and weights (when
         active). A peer sends a layer's packet only after this rank's previous
         layer combined with it, so slots and semaphore counts never mix."""
         inbox, semaphores = self.s.field_inbox, self.s.field_semaphores
@@ -944,7 +960,7 @@ class IndexScorer:
                     read_rows(True)
                     return
 
-                @pl.loop(0, self.batch)
+                @pl.loop(0, self.batch, unroll=FIELD_READ_UNROLL)
                 def row(r):
                     # head k of member m is query k members + m (TP32 rank order)
                     heads = [read_field_packet(inbox[:, pl.ds(k * self.batch + r if k else r, 1), :].reshape(members, 128))
@@ -955,7 +971,7 @@ class IndexScorer:
                         values = jnp.concatenate([head[0] for head in heads], axis=0)
                         weight = jnp.concatenate([head[1] for head in heads], axis=0)
                     self.s.queries[r] = values.astype(jnp.bfloat16)
-                    self.s.weights[r] = jnp.broadcast_to(weight, values.shape)
+                    self.s.weights[r] = weight
 
     def send_packet(self, dest, own, first, rows):
         """Store this rank's query packet ``own`` (``[slots rows, 640]`` FP32,
@@ -1596,17 +1612,28 @@ class IndexScorer:
                                 mask=sublane == b % 8)
         owner_scope = self._region("score_owner")
         owner_scope.__enter__()
-        for j in rows:
-            for t in range(j - j % W, j + 1):
-                position = self.position_ref[batch_rows[t]]
-                global_page = position // tokens
-
-                @pl.when(global_page % self.group == self.owner)
-                def owned(j=j, t=t, position=position, global_page=global_page):
-                    local = global_page // self.group * tokens + position % tokens
+        # One owner test a token, then its stores into its row and its sequence's later rows (each row's stores
+        # still in position order). Every address is formed before the tests, not inside each branch.
+        slots = [self._slot(b) for b in batch_rows]
+        tests = []
+        for t in rows:
+            position = self.position_ref[batch_rows[t]]
+            global_page, offset = _div_mod(position, tokens)
+            local_page, member = _div_mod(global_page, self.group)
+            plane, token_lane = _div_mod(local_page * tokens + offset, 128)
+            later = range(t, t - t % W + W)
+            if self.parts == 1:  # every local token in the one part: its plane, the row's slot
+                targets = [(plane, self._score_vrow(batch_rows[j], 0, slots[j])[1]) for j in later]
+            else:
+                targets = [self._score_vrow(batch_rows[j], plane * 128, slots[j]) for j in later]
+            tests.append((member == self.owner, token_lane, later, targets))
+        for t, (owns, token_lane, later, targets) in enumerate(tests):
+            @pl.when(owns)
+            def owned(t=t, token_lane=token_lane, later=later, targets=targets):
+                for j, (plane, vrow) in zip(later, targets, strict=True):
                     if store:
-                        self._store(batch_rows[j], local // 128 * 128,
-                                    jnp.where(lane == local % 128, values[j][t], -jnp.inf), lane >= local % 128)
+                        self._store_at(plane, vrow, jnp.where(lane == token_lane, values[j][t], -jnp.inf),
+                                       lane >= token_lane)
         owner_scope.__exit__(None, None, None)
 
     def _score_row(self, row, new_tokens: bool = True):
@@ -1760,14 +1787,14 @@ class IndexScorer:
                     self._store(row, local // 128 * 128, jnp.where(lane == local % 128, value, -jnp.inf),
                                 lane >= local % 128)
 
-    def _score_vrow(self, row, token):
+    def _score_vrow(self, row, token, slot=None):
         """``(plane, virtual row)`` of batch row ``row``'s local tokens
         ``token ..`` (``token`` a multiple of 128) in the scores: every score
         store goes through it. With one part a row (``parts`` 1) the plane is
         ``token // 128`` and a verify sequence's rows are consecutive virtual
         rows (the one-tile store relies on both; the select's row order keeps
         a sequence's rows together)."""
-        slot = self._slot(row)
+        slot = self._slot(row) if slot is None else slot
         if self.select_rows < self.batch:  # a pass's slots: one select's virtual rows
             slot = slot % self.select_rows
         return token % self.part_tokens // 128, slot * self.parts + token // self.part_tokens
@@ -1797,9 +1824,13 @@ class IndexScorer:
         ``row``'s local tokens ``token .. token + 128`` (``token`` a multiple of
         128), only ``lanes`` if given: one masked store into its virtual row's
         tile."""
-        plane, vrow = self._score_vrow(row, token)
-        base = pl.multiple_of(vrow // 8 * 8, 8)
-        keep = jax.lax.broadcasted_iota(jnp.int32, value.shape, 0) == vrow % 8
+        self._store_at(*self._score_vrow(row, token), value, lanes)
+
+    def _store_at(self, plane, vrow, value, lanes=None):
+        """:meth:`_store` at the ``(plane, virtual row)`` of :meth:`_score_vrow`."""
+        tile, sublane = _div_mod(vrow, 8)
+        base = pl.multiple_of(tile * 8, 8)
+        keep = jax.lax.broadcasted_iota(jnp.int32, value.shape, 0) == sublane
         if lanes is not None:
             keep = keep & lanes
         pltpu.store(self.s.scores.at[plane, pl.ds(base, 8), :], value, mask=keep)
