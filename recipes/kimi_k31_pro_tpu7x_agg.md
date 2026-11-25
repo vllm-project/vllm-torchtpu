@@ -140,11 +140,11 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
-| c1 | current | 306 | 1.11 | 489.9 | 11.49 | 26,415 | 1,651.0 |
+| c1 | to refresh | 306 | 1.11 | 489.9 | 11.49 | 26,415 | 1,651.0 |
 | c4 | to refresh | 681 | 1.51 | 311.5 | 10.31 | 36,147 | 2,259.2 |
 | c4, schedule | to refresh | 692 | 1.08 | 261.8 | 9.69 | 36,472 | 2,279.5 |
-| c8 | current | 1,380 | 1.41 | 198.0 | 10.50 | 59,952 | 3,747.0 |
+| c8 | current | 1,382 | 1.29 | 199.2 | 10.41 | 60,295 | 3,768.5 |
 
-The c1 and c4 runs served main at 327204a3, the c8 run main at b369b14f9 with this change. The c4 runs predate this change, which moves their 16-row verify programs (2 requests with 7 drafts, 4 requests with 3 drafts) to the routed expert stream. None had failed requests. The c1 and c4 runs had no degenerate completions; in the c8 run 13 of 1,380 completions (0.9%) degenerated before their end marker, and a repeat of the c8 run had 8 of 1,380 at the same P90 TPOT (5.05 ms). P50 TTFT was 0.46, 0.36, 0.35 and 0.36 s, and P50 and P90 TPOT were 1.95 and 2.04 ms (c1), 2.05 and 3.21 ms (c4), 2.06 and 3.82 ms (c4, schedule) and 3.45 and 5.05 ms (c8).
+The c1 and c4 runs served main at 327204a3, the c8 run 100d73395 with this change. The c1 and c4 runs predate this change's prefill switches, and the c4 runs also the routed expert stream at their 16-row verifies (2 requests with 7 drafts, 4 requests with 3 drafts) and this change's two-stage combine at 2 requests with 7 drafts. None had failed requests. The c1 and c4 runs had no degenerate completions; in the c8 run 7 of 1,382 completions (0.5%) degenerated before their end marker. P50 TTFT was 0.46, 0.36, 0.35 and 0.34 s, and P50 and P90 TPOT were 1.95 and 2.04 ms (c1), 2.05 and 3.21 ms (c4), 2.06 and 3.82 ms (c4, schedule) and 3.18 and 5.02 ms (c8).
 
 Accuracy, from an eval-only run of commit 8340c338 with `moonshotai/Kimi-K3.1-Pro` at revision `d9e99b0792a5e93b78ea9bea62a68167e36ddd9e`, the DSpark head at revision `6a2ef20a05efe88aabbf9ecaa12d020c3b0edf94` and the c4 server, drafts verified against the target (no synthetic acceptance fields) and `--enable-auto-tool-choice --tool-call-parser kimi_k3 --reasoning-parser kimi_k3` added: GSM8K exact match 0.9803 (strict) and 0.9795 (flexible extract) over 1,319 questions, and `kimi_tool_call_schema_full` 0.9926 over 408 samples.

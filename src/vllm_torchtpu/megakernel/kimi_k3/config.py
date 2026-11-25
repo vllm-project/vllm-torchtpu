@@ -55,6 +55,7 @@ class KernelConfig:
     dcp_host_combine_shapes: tuple[tuple[int, int], ...] = (
         (4, 4),
         (8, 4),
+        (2, 8),
         (4, 8),
         (16, 4),
         (32, 1),
@@ -920,19 +921,12 @@ def _coerce(config: KernelConfig, name: str, value: Any) -> Any:
 
 
 # The aggregate engine's prefill (prefill_expert_parallel 8, beside the
-# decoder) keeps the former form of every prefill switch whose default changed:
-# B3 and C3 are EP16's, and the other switches' HBM and timing were budgeted
-# and measured for the disaggregated prefill only.
+# decoder): B3 and C3 are EP16's, and the DSA prefill exchange gains nothing
+# there. The other prefill switches keep their defaults: moe_latent_tp2's
+# 5.0 GiB less HBM a core holds the KDA and MLA output groups' 7.1 GiB more.
 AGGREGATE_PREFILL: dict[str, Any] = dict(
     moe_b3=False,
     moe_c3=False,
-    moe_latent_tp2=False,
-    kda_output_group=0,
-    kda_output_depth=2,
-    kda_output_early=False,
-    kda_weight_prefetch=False,
-    kda_ring_poll=0,
-    mla_output_group=0,
     dsa_prefill_exchange="off",
 )
 
