@@ -165,6 +165,19 @@ class _Harness:
         cpu_bytes = HOST_BLOCKS * PAGE_BYTES
         config = _vllm_config(cpu_bytes)
         register_all_kvcache_specs(config)
+        # The engine core of a served instance runs with these patches; one of
+        # them wraps vLLM's coordinator factory, which the host pool also uses.
+        from vllm_torchtpu import patch_registry
+
+        patch_registry.apply("engine_core")
+        # In a served engine core the host-pool manager module is imported
+        # after the patches, so its name binds the wrapped factory.
+        from vllm.v1.core import kv_cache_coordinator
+        from vllm.v1.simple_kv_offload import manager as simple_manager
+
+        simple_manager.get_kv_cache_coordinator = (
+            kv_cache_coordinator.get_kv_cache_coordinator
+        )
         self.kv_cache_config = kv_cache_config
         self.scheduler = Scheduler(
             vllm_config=config,
