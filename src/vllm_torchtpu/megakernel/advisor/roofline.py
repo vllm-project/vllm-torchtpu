@@ -56,6 +56,7 @@ from .constants import (
     LSE_SCALARS_PER_HEAD,
     MEGACORE_CORES,
     MIN_FIRST_DMA_SLOT_BYTES,
+    MULTI_LAYER_FUSED_SCOPES,
     PER_OP_COLLECTIVE_CALL_FACTOR,
     PER_OP_DSA_KV_ROUNDTRIP_FACTOR,
     PER_OP_INDEXER_SCORE_ROUNDTRIP_BYTES,
@@ -468,6 +469,15 @@ def compute_break_even_host_head_delta_us(
     return round(max(0.0, scope_device_us - per_op_device_us), 2)
 
 
+def is_hbm_pool_overflow(
+    hbm_used_bytes: float,
+    hbm_capacity_bytes: float,
+    hbm_utilization_cap: float,
+) -> bool:
+    """Return whether used HBM bytes exceed the capped HBM pool."""
+    return hbm_used_bytes > hbm_utilization_cap * hbm_capacity_bytes
+
+
 def validate_workload(
     profile: ModelProfile | str | Mapping[str, object],
     chip: ChipSpec | str,
@@ -486,9 +496,10 @@ def validate_workload(
     if has_hard:
         return tuple(reasons)
     scope_context = _build_scope_context(resolved_profile, workload, chip_spec)
-    if (
-        scope_context.hbm_used
-        > workload.hbm_utilization_cap * chip_spec.hbm_capacity_bytes
+    if is_hbm_pool_overflow(
+        scope_context.hbm_used,
+        chip_spec.hbm_capacity_bytes,
+        workload.hbm_utilization_cap,
     ):
         reasons.append("hbm_pool_overflow")
     return tuple(reasons)
@@ -2160,8 +2171,10 @@ def _evaluate_whole_step_microbatched(
     workload: WorkloadSpec,
     scope_cfg: _ScopeEvalConfig,
     measurements: MeasurementsData | None = None,
+    *,
+    scope: FusionScope = "whole_step",
 ) -> tuple[ScopeEstimate, float, float]:
-    """Price whole_step above its single-call row limit using unrounded sums."""
+    """Price multi-layer fused scope above single-call row limit using raw sums."""
     tokens_per_req = scope_context.active_tokens // scope_context.batch_local
     per_call = scope_context.single_call_rows // tokens_per_req
     full_calls = scope_context.batch_local // per_call
@@ -2180,6 +2193,11 @@ def _evaluate_whole_step_microbatched(
         )
         sub_ctx = replace(
             built_sub,
+            first_slot_bytes=(
+                0.0
+                if scope_context.first_slot_bytes == 0.0
+                else built_sub.first_slot_bytes
+            ),
             lat_coll=scope_context.lat_coll,
             lat_coll_upper=scope_context.lat_coll_upper,
             ar_base_lat_s=scope_context.ar_base_lat_s,
@@ -2189,9 +2207,7 @@ def _evaluate_whole_step_microbatched(
             ),
             launch_gap_upper_us=scope_context.launch_gap_upper_us,
         )
-        parts.append(
-            _ScopePricer("whole_step", sub_ctx, profile, sub_wl).price(scope_cfg)
-        )
+        parts.append(_ScopePricer(scope, sub_ctx, profile, sub_wl).price(scope_cfg))
 
     full_est, full_step_us, sub_pure_us, full_raw = parts[0]
     rest_est, rest_step_us, _, rest_raw = (
@@ -2255,7 +2271,7 @@ def _evaluate_whole_step_microbatched(
         else ("ep" if workload.ep > 1 else "tp")
     )
     combined = _build_scope_estimate(
-        "whole_step",
+        scope,
         scope_context,
         profile,
         workload,
@@ -2305,11 +2321,16 @@ def _evaluate_scopes(
             upper_per_op_coll_factor=upper_per_op_coll_factor,
         )
         if (
-            scope == "whole_step"
+            scope in MULTI_LAYER_FUSED_SCOPES
             and 0 < scope_context.single_call_rows < scope_context.active_tokens
         ):
             scope_est, step_us, sub_pure_us = _evaluate_whole_step_microbatched(
-                scope_context, profile, workload, cfg, measurements=measurements
+                scope_context,
+                profile,
+                workload,
+                cfg,
+                measurements=measurements,
+                scope=scope,
             )
         else:
             scope_est, step_us, sub_pure_us, _ = _ScopePricer(
