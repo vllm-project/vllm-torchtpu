@@ -591,10 +591,18 @@ def test_precompile_gathers_every_budget_under_data_parallelism(
     assert sizes == (expected if use_dp else [])
 
 
+class _AudioWarmupModel:
+    def __init__(self):
+        self.precompile_audio_encoder = Mock()
+
+
 @pytest.mark.parametrize(("mm_budget_tokens", "expected"), [(24, 24), (None, 16)])
+@pytest.mark.parametrize("audio_warmup", [True, False], ids=["audio", "no_audio"])
 def test_capture_model_passes_encoder_step_budget_to_precompile(
-    monkeypatch, mm_budget_tokens, expected
+    monkeypatch, mm_budget_tokens, expected, audio_warmup
 ):
+    """The vision manager and, for a model with the audio warmup capability,
+    its audio warmup get the same budget; other models skip the audio warmup."""
     from vllm_torchtpu.runner import tpu_runner
 
     encoder_mgr = Mock()
@@ -605,7 +613,8 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
     runner.enforce_eager = False
     runner.lora_config = None
-    runner.vllm_config = runner.device = runner.model = None
+    runner.vllm_config = runner.device = None
+    runner.model = _AudioWarmupModel() if audio_warmup else SimpleNamespace()
     runner.mm_budget = (
         SimpleNamespace(get_encoder_budget=lambda: mm_budget_tokens)
         if mm_budget_tokens is not None
@@ -618,6 +627,11 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     encoder_mgr.precompile_vision_encoder.assert_called_once_with(
         max_step_tokens=expected
     )
+    assert isinstance(runner.model, mm.SupportsAudioEncoderWarmup) == audio_warmup
+    if audio_warmup:
+        runner.model.precompile_audio_encoder.assert_called_once_with(
+            max_step_tokens=expected
+        )
 
 
 @pytest.mark.parametrize("capture_axes", [(), ((1, 2),)])

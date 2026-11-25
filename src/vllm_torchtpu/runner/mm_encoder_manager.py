@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Any, cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 import torch
 from vllm.config import VllmConfig
@@ -33,6 +33,16 @@ from vllm_torchtpu.runner.mm_video_chunking import (
 from vllm_torchtpu.utils import align_to, synchronize_tensors
 
 logger = init_logger(__name__)
+
+
+@runtime_checkable
+class SupportsAudioEncoderWarmup(Protocol):
+    """Capability of a model whose audio encoder runs bucketed shapes, which
+    the runner's warmup compiles before serving."""
+
+    def precompile_audio_encoder(self, max_step_tokens: int) -> None:
+        """Run every audio shape reachable within ``max_step_tokens``."""
+        ...
 
 
 def _group_encoder_items(

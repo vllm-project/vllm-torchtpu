@@ -194,6 +194,7 @@ from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
     MMEncoderManager,
+    SupportsAudioEncoderWarmup,
     maybe_create_mm_encoder_manager,
 )
 from vllm_torchtpu.runner.mm_video_chunking import chunked_video_encoding
@@ -8178,16 +8179,22 @@ class TPUModelRunner(GPUModelRunner):
             self.encoder_cudagraph_manager = maybe_create_mm_encoder_manager(
                 self.vllm_config, self.device, self.model
             )
+            max_step_tokens = (
+                self.mm_budget.get_encoder_budget()
+                if self.mm_budget is not None
+                else self.scheduler_config.max_num_encoder_input_tokens
+            )
             if self.encoder_cudagraph_manager is not None:
-                max_step_tokens = (
-                    self.mm_budget.get_encoder_budget()
-                    if self.mm_budget is not None
-                    else self.scheduler_config.max_num_encoder_input_tokens
-                )
                 with self._precompile_timed("multimodal vision encoder"):
                     self.encoder_cudagraph_manager.precompile_vision_encoder(
                         max_step_tokens=max_step_tokens
                     )
+            # nn.Module.__getattr__ makes the overlap check fire; the protocol
+            # only tests for precompile_audio_encoder on the model class.
+            # pyrefly: ignore[unsafe-overlap]
+            if isinstance(self.model, SupportsAudioEncoderWarmup):
+                with self._precompile_timed("multimodal audio encoder"):
+                    self.model.precompile_audio_encoder(max_step_tokens=max_step_tokens)
 
             # Warm the drafter's forward + sampling subgraphs at every
             # bucket shape it may see at runtime.

@@ -1,0 +1,353 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Bucketed waveform encoding and its warmup for the Muse Spark audio tower."""
+
+import random
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch import nn
+from vllm.models.muse_spark.common import audio as upstream_audio
+
+from vllm_torchtpu.models.vllm.muse_spark.audio import (
+    AutoEncoder,
+    audio_bucket_tokens,
+    reachable_audio_shapes,
+)
+from vllm_torchtpu.models.vllm.muse_spark.layers import MuseRMSNorm
+from vllm_torchtpu.models.vllm.muse_spark.multimodal import (
+    MuseSparkForConditionalGeneration,
+)
+
+PATCH_SIZES = (2, 3)
+PATCH_SIZE = 6
+LATENT_CHANNELS = 8
+
+
+def _build_encoder(dtype=torch.float32, device="cpu"):
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    config = VllmConfig(device_config=DeviceConfig("cpu")) if device == "cpu" else None
+    with (
+        set_current_vllm_config(config or VllmConfig()),
+        set_default_torch_dtype(dtype),
+    ):
+        return AutoEncoder(
+            latent_channels=LATENT_CHANNELS,
+            patch_size=PATCH_SIZE,
+            kernel_size=3,
+            patchify_sizes=PATCH_SIZES,
+            d_models=(4, 8),
+            n_layers=(2, 2),
+            prefix="model.audio_tower",
+        ).eval()
+
+
+@pytest.fixture
+def encoder(monkeypatch):
+    """The CPU reference: FP32, with torch's RMSNorm in place of vLLM's."""
+    monkeypatch.setattr(
+        "vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(upstream_audio, "RMSNorm", nn.RMSNorm)
+        model = _build_encoder()
+    torch.manual_seed(5)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.normal_(0, 0.3)
+    # This fixture bypasses the loader that installs CPU GEMM dispatch.
+    for module in model.modules():
+        if isinstance(
+            module,
+            upstream_audio.ColumnParallelLinear | upstream_audio.RowParallelLinear,
+        ):
+            module.cpu_linear = F.linear
+    return model
+
+
+def upstream_encode(encoder: AutoEncoder, wav: torch.Tensor) -> torch.Tensor:
+    return upstream_audio.AutoEncoder.forward(encoder, [wav])[0]
+
+
+def waveforms(*lengths: int) -> list[torch.Tensor]:
+    generator = torch.Generator().manual_seed(11)
+    return [torch.randn(n, generator=generator) for n in lengths]
+
+
+def waveforms_of_tokens(counts: list[int], seed: int) -> list[torch.Tensor]:
+    """Waveforms of these token counts, each of a random raw length."""
+    rng = random.Random(seed)
+    return waveforms(
+        *(rng.randint((n - 1) * PATCH_SIZE + 1, n * PATCH_SIZE) for n in counts)
+    )
+
+
+def omni_with_audio(
+    encoder: AutoEncoder, *, max_model_len=64, max_audio_items=4
+) -> MuseSparkForConditionalGeneration:
+    model = MuseSparkForConditionalGeneration.__new__(MuseSparkForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.model = nn.Module()
+    model.model.language_model = nn.Module()
+    model.model.language_model.tok_embeddings_norm = MuseRMSNorm(
+        LATENT_CHANNELS, 1e-6, has_weight=False
+    )
+    model.model.audio_tower = encoder
+    model._max_model_len = max_model_len
+    model._max_audio_items = max_audio_items
+    return model
+
+
+def _forward_shapes(token_counts: list[int]) -> set[tuple[int, int]]:
+    """The (bucket, padded batch) shapes forward runs for these waveforms."""
+    sizes: dict[int, int] = {}
+    for count in token_counts:
+        bucket = audio_bucket_tokens(count)
+        sizes[bucket] = sizes.get(bucket, 0) + 1
+    return {(bucket, 1 << (n - 1).bit_length()) for bucket, n in sizes.items()}
+
+
+def _requests(max_tokens: int, max_items: int, max_step_tokens: int, seed: int):
+    """Random waveform token counts within the three limits."""
+    rng = random.Random(seed)
+    for _ in range(300):
+        counts: list[int] = []
+        for _ in range(rng.randint(1, max_items)):
+            room = min(max_tokens, max_step_tokens - sum(counts))
+            if room < 1:
+                break
+            counts.append(rng.randint(1, room))
+        yield counts
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "bucket"),
+    [(1, 16), (16, 16), (17, 32), (33, 64), (512, 512), (513, 1024)],
+)
+def test_audio_bucket_tokens_rounds_up_to_power_of_two(num_tokens, bucket):
+    assert audio_bucket_tokens(num_tokens) == bucket
+
+
+def test_reachable_audio_shapes_cover_every_request_within_the_limits():
+    shapes = reachable_audio_shapes(max_tokens=100, max_items=8, max_step_tokens=200)
+    # 200 tokens hold at most 11 waveforms of more than 16 tokens, 6 of more
+    # than 32, and 3 of more than 64.
+    assert shapes == [
+        *((16, b) for b in (1, 2, 4, 8)),
+        *((32, b) for b in (1, 2, 4, 8)),
+        *((64, b) for b in (1, 2, 4, 8)),
+        *((128, b) for b in (1, 2, 4)),
+    ]
+    for counts in _requests(100, 8, 200, seed=0):
+        assert _forward_shapes(counts) <= set(shapes), counts
+
+
+@torch.inference_mode()
+def test_bucketed_forward_matches_upstream_per_waveform(encoder):
+    wavs = waveforms(1, 6, 7, 95, 96, 97, 200)
+    expected = [upstream_encode(encoder, wav) for wav in wavs]
+    shapes = []
+    encode = encoder._encode_prefill
+
+    def record(x):
+        shapes.append(tuple(x.shape))
+        return encode(x)
+
+    encoder._encode_prefill = record
+
+    actual = encoder(wavs)
+
+    assert len(actual) == len(expected)
+    for got, want in zip(actual, expected, strict=True):
+        assert got.shape == want.shape
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+    # Five waveforms share the 16-token bucket and pad to a batch of eight.
+    assert shapes == [
+        (8, 16 * PATCH_SIZE, 1),
+        (1, 32 * PATCH_SIZE, 1),
+        (1, 64 * PATCH_SIZE, 1),
+    ]
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("layout", ["list", "stacked", "flat"])
+def test_encode_audio_normalizes_each_waveform_in_input_order(encoder, layout):
+    model = omni_with_audio(encoder)
+    wavs = waveforms(40, 40, 40) if layout == "stacked" else waveforms(130, 5, 40)
+    norm = model.model.language_model.tok_embeddings_norm
+    expected = [norm(upstream_encode(encoder, wav)) for wav in wavs]
+
+    if layout == "list":
+        actual = model._encode_audio(wavs)
+    elif layout == "stacked":
+        actual = model._encode_audio(torch.stack(wavs))
+    else:
+        counts = torch.tensor([wav.numel() for wav in wavs])
+        actual = model._encode_audio(torch.cat(wavs), counts)
+
+    assert len(actual) == len(expected)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+def test_processor_keeps_raw_waveforms_on_the_host():
+    """Batching for the device leaves raw waveforms on the CPU, where the audio
+    tower pads them, and still moves images."""
+    from transformers import BatchFeature
+    from vllm.multimodal.inputs import MultiModalKwargsItems
+    from vllm.multimodal.utils import group_and_batch_mm_kwargs
+
+    from vllm_torchtpu.models.vllm.muse_spark.multimodal import (
+        MuseSparkHostAudioProcessor,
+    )
+
+    factory = MuseSparkForConditionalGeneration._processor_factory
+    assert factory.processor is MuseSparkHostAudioProcessor
+    hf_inputs = BatchFeature(
+        {
+            "input_features": [torch.randn(30), torch.randn(50)],
+            "audio_token_counts": torch.tensor([5, 9]),
+            "images": [torch.randn(3, 8, 8)],
+            "image_patch_counts": torch.tensor([4]),
+        }
+    )
+    processor = MuseSparkHostAudioProcessor.__new__(MuseSparkHostAudioProcessor)
+    items = MultiModalKwargsItems.from_hf_inputs(
+        hf_inputs, processor._get_mm_fields_config(hf_inputs, {})
+    )
+
+    batches = {
+        modality: kwargs
+        for modality, _, kwargs in group_and_batch_mm_kwargs(
+            [(m, item) for m, its in items.items() for item in its], device="meta"
+        )
+    }
+
+    assert [w.device.type for w in batches["audio"]["input_features"]] == ["cpu"] * 2
+    assert [x.device.type for x in batches["image"]["images"]] == ["meta"]
+
+
+def test_encode_audio_rejects_flat_samples_that_disagree_with_counts(encoder):
+    model = omni_with_audio(encoder)
+    with pytest.raises(ValueError, match="do not match audio_sample_counts"):
+        model._encode_audio(torch.zeros(10), torch.tensor([4, 5]))
+
+
+def test_model_has_the_runner_audio_warmup_capability():
+    from vllm_torchtpu.runner.mm_encoder_manager import SupportsAudioEncoderWarmup
+
+    assert issubclass(MuseSparkForConditionalGeneration, SupportsAudioEncoderWarmup)
+
+
+@torch.inference_mode()
+def test_audio_warmup_compiles_every_serving_shape(encoder, monkeypatch):
+    """After the warmup, requests of any raw length and count within the limits
+    reuse its graphs: the compile records one graph per shape, then none."""
+    graphs = []
+
+    def counting_backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    # Above the shape count; serving widens Dynamo's limit the same way.
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 64)
+    torch._dynamo.reset()
+    encoder._encode_prefill = torch.compile(
+        encoder._encode_prefill, backend=counting_backend, fullgraph=True, dynamic=False
+    )
+    model = omni_with_audio(encoder, max_model_len=64, max_audio_items=4)
+
+    model.precompile_audio_encoder(max_step_tokens=128)
+
+    warmed = len(graphs)
+    assert warmed == len(reachable_audio_shapes(64, 4, 128))
+    for seed, counts in enumerate(_requests(64, 4, 128, seed=1)):
+        model._encode_audio(waveforms_of_tokens(counts, seed))
+    assert len(graphs) == warmed
+
+
+def _tpu_encoder(reference: AutoEncoder) -> AutoEncoder:
+    """The reference's weights in a BF16 TPU encoder built from the production
+    modules (vLLM's RMSNorm), processed as the loader processes them."""
+    model = _build_encoder(torch.bfloat16, device="tpu")
+    model.load_state_dict(reference.state_dict())
+    model.to("tpu")
+    for module in model.modules():
+        quant_method = getattr(module, "quant_method", None)
+        if quant_method is not None:
+            quant_method.process_weights_after_loading(module)
+    return model
+
+
+def _round_to_bfloat16(model: nn.Module) -> None:
+    """Hold the reference to the BF16 weights the TPU encoder runs."""
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.copy_(parameter.bfloat16().float())
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@torch.inference_mode()
+def test_tpu_bf16_encoder_matches_cpu_reference(encoder, compiled):
+    _round_to_bfloat16(encoder)
+    # Five waveforms share the 16-token bucket and pad to a batch of eight.
+    wavs = waveforms(1, 6, 7, 95, 96, 97, 200)
+    norm = omni_with_audio(encoder).model.language_model.tok_embeddings_norm
+    expected = [norm(upstream_encode(encoder, wav)) for wav in wavs]
+    model = omni_with_audio(_tpu_encoder(encoder)).to("tpu")
+    if compiled:
+        # As MuseSparkForConditionalGeneration compiles it with compile_mm_encoder.
+        tower = model.model.audio_tower
+        tower._encode_prefill = torch.compile(
+            tower._encode_prefill, backend="tpu", fullgraph=True, dynamic=False
+        )
+
+    actual = [x.cpu().float() for x in model._encode_audio([w.to("tpu") for w in wavs])]
+
+    for got, want in zip(actual, expected, strict=True):
+        assert got.shape == want.shape
+        torch.testing.assert_close(got, want, rtol=5e-2, atol=5e-2)
+        assert (got - want).abs().mean() < 1e-2
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@torch.inference_mode()
+def test_tpu_audio_warmup_covers_the_bucket_encoder(encoder, monkeypatch, compiled):
+    """Requests of new raw lengths and counts after the warmup add no TPU
+    programs to what `_encode_audio` runs: the host padding, the bucket encoder
+    and the norm. Consuming the per-waveform slices it returns (the runner's
+    merge into the text embeddings) runs programs shaped by each request's token
+    count, which this does not cover."""
+    model = omni_with_audio(_tpu_encoder(encoder), max_model_len=64).to("tpu")
+    if compiled:
+        monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 64)
+        tower = model.model.audio_tower
+        tower._encode_prefill = torch.compile(
+            tower._encode_prefill, backend="tpu", fullgraph=True, dynamic=False
+        )
+    model.precompile_audio_encoder(max_step_tokens=128)
+    entries = len(torch.tpu._get_cache_stats().per_entry_stats)
+
+    for seed, counts in enumerate(list(_requests(64, 4, 128, seed=2))[:20]):
+        model._encode_audio([w.to("tpu") for w in waveforms_of_tokens(counts, seed)])
+
+    assert len(torch.tpu._get_cache_stats().per_entry_stats) == entries

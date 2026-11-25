@@ -21,6 +21,7 @@ import torch
 from torch import nn
 from vllm.models.muse_spark.common.layers import MulTanhSoftCap
 
+from tests.models.vllm.muse_spark_test_utils import text_config, text_vllm_config
 from vllm_torchtpu.models.vllm.muse_spark.layers import (
     MuseRMSNormWithInputScale,
     attention_layout,
@@ -81,20 +82,27 @@ def decode_expert_weight(parts: dict[str, torch.Tensor], name: str) -> torch.Ten
 
 
 @pytest.mark.parametrize(
-    "arch", ["MuseSparkForCausalLM", "MuseSparkForConditionalGeneration"]
+    ("arch", "module"),
+    [
+        ("MuseSparkForCausalLM", "model"),
+        ("MuseSparkForConditionalGeneration", "multimodal"),
+    ],
 )
-def test_architectures_register_the_text_model(arch):
-    """The released checkpoints declare MuseSparkForConditionalGeneration;
-    both names load the TPU text model instead of upstream's classes."""
+def test_architectures_register_the_tpu_models(arch, module):
+    """Both architectures load the TPU classes instead of upstream's."""
+    import importlib
+
     from vllm.model_executor.models import ModelRegistry
 
     from vllm_torchtpu.models.vllm import register_models
-    from vllm_torchtpu.models.vllm.muse_spark.model import MuseSparkForCausalLM
 
+    expected = getattr(
+        importlib.import_module(f"vllm_torchtpu.models.vllm.muse_spark.{module}"), arch
+    )
     previous = ModelRegistry.models.get(arch)
     try:
         register_models()
-        assert ModelRegistry.models[arch].load_model_cls() is MuseSparkForCausalLM
+        assert ModelRegistry.models[arch].load_model_cls() is expected
     finally:
         if previous is None:
             ModelRegistry.models.pop(arch, None)
@@ -911,66 +919,6 @@ class _ReferenceAttention(nn.Module):
         return out.reshape(tokens, -1).to(torch.bfloat16)
 
 
-def _text_config(**overrides):
-    values = dict(
-        vocab_size=48,
-        hidden_size=64,
-        head_dim=64,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        num_hidden_layers=2,
-        rms_norm_eps=1e-5,
-        post_norm_eps=1e-8,
-        layer_rope_theta=[500000.0, 0.0],
-        layer_types=["sliding_attention", "full_attention"],
-        mlp_layer_types=["sparse", "sparse"],
-        sliding_window=4,
-        qk_scale_factor=1.5,
-        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
-        num_experts_per_tok=2,
-        num_local_experts=4,
-        moe_hidden_size=32,
-        moe_intermediate_size=32,
-        output_multiplier=0.25,
-        routed_scaling_factor=1.0,
-        residual_gate_temperature=0.3,
-        tie_word_embeddings=False,
-        final_logit_softcapping=30.0,
-    )
-    values.update(overrides)
-    return SimpleNamespace(**values)
-
-
-def _text_vllm_config(config, parallel=None, **model):
-    from vllm.config.compilation import CompilationMode
-
-    parallel_config = dict(
-        pipeline_parallel_size=1,
-        prefill_context_parallel_size=1,
-        decode_context_parallel_size=1,
-        enable_eplb=False,
-        enable_expert_parallel=False,
-        data_parallel_size=1,
-        expert_placement_strategy="linear",
-    )
-    parallel_config.update(parallel or {})
-    model_config = dict(
-        hf_text_config=config,
-        dtype=torch.bfloat16,
-        max_model_len=64,
-        quantization=None,
-    )
-    model_config.update(model)
-    return SimpleNamespace(
-        model_config=SimpleNamespace(**model_config),
-        parallel_config=SimpleNamespace(**parallel_config),
-        load_config=SimpleNamespace(load_format="safetensors"),
-        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
-        cache_config=None,
-        quant_config=None,
-    )
-
-
 @pytest.fixture
 def text_stack(dist_ctx, monkeypatch):
     """The Muse text modules on CPU, with reference attention and BF16 experts.
@@ -1018,9 +966,9 @@ def _initialize_text_weights(module, seed):
 @pytest.mark.parametrize("layer_idx", [0, 1], ids=["sliding_rope", "full_nope"])
 @torch.inference_mode()
 def test_attention_uses_native_head_size_64(text_stack, layer_idx):
-    config = _text_config()
+    config = text_config()
     attention = text_stack.MuseAttention(
-        config, _text_vllm_config(config), layer_idx, "layers.0.self_attn"
+        config, text_vllm_config(config), layer_idx, "layers.0.self_attn"
     )
     _initialize_text_weights(attention, 11)
     assert attention.attn.head_size == 64
@@ -1043,8 +991,8 @@ def test_attention_uses_native_head_size_64(text_stack, layer_idx):
 def test_attention_rope_matches_complex_rotation_across_window_boundary(text_stack):
     """The sliding layer's rotary embedding as MuseAttention builds it: an FP32
     table, NeoX-style on the checkpoint's [even | odd] q/k rows."""
-    config = _text_config()
-    vllm_config = _text_vllm_config(config, max_model_len=2050)
+    config = text_config()
+    vllm_config = text_vllm_config(config, max_model_len=2050)
     attention = text_stack.MuseAttention(config, vllm_config, 0, "layers.0.self_attn")
     rope = attention.rotary_emb
     generator = torch.Generator().manual_seed(7)
@@ -1064,9 +1012,9 @@ def test_attention_rope_matches_complex_rotation_across_window_boundary(text_sta
 
 @torch.inference_mode()
 def test_model_embeds_runs_every_layer_and_normalizes(text_stack, monkeypatch):
-    config = _text_config()
+    config = text_config()
     model = text_stack.MuseModel(
-        vllm_config=_text_vllm_config(config), prefix="model.language_model"
+        vllm_config=text_vllm_config(config), prefix="model.language_model"
     )
     assert len(model.layers) == 2 and model.prefix == "model.language_model"
     _initialize_text_weights(model, 15)
@@ -1093,8 +1041,8 @@ def test_model_embeds_runs_every_layer_and_normalizes(text_stack, monkeypatch):
 
 @torch.inference_mode()
 def test_causal_lm_builds_text_stack_and_returns_capped_logits(text_stack):
-    config = _text_config()
-    lm = text_stack.MuseSparkForCausalLM(vllm_config=_text_vllm_config(config))
+    config = text_config()
+    lm = text_stack.MuseSparkForCausalLM(vllm_config=text_vllm_config(config))
     assert isinstance(lm.model.language_model, text_stack.MuseModel)
     assert lm.lm_head.org_vocab_size == 48 and lm.lm_head.weight.shape[1] == 64
     assert lm.soft_cap is not None and not lm._dummy_load
@@ -1149,8 +1097,8 @@ def test_causal_lm_builds_text_stack_and_returns_capped_logits(text_stack):
     ],
 )
 def test_causal_lm_rejects_unsupported_setups(text_stack, overrides, message):
-    config = _text_config(**overrides.get("config", {}))
-    vllm_config = _text_vllm_config(
+    config = text_config(**overrides.get("config", {}))
+    vllm_config = text_vllm_config(
         config, overrides.get("parallel"), **overrides.get("model", {})
     )
     with pytest.raises(ValueError, match=message):
@@ -1167,7 +1115,7 @@ def test_causal_lm_rejects_silu_bf16_reference_parity(text_stack, monkeypatch):
         "get_moe_reference_parity",
         lambda _: MoEReferenceParity(silu_bf16=True),
     )
-    vllm_config = _text_vllm_config(_text_config())
+    vllm_config = text_vllm_config(text_config())
     with pytest.raises(ValueError, match="tpu_moe_silu_bf16"):
         text_stack.MuseSparkForCausalLM(vllm_config=vllm_config)
 
@@ -1178,8 +1126,8 @@ def test_causal_lm_rejects_expert_count_not_divisible_by_ep(text_stack, monkeypa
         "get_ep_group",
         lambda: SimpleNamespace(world_size=3, rank_in_group=0),
     )
-    config = _text_config()
-    vllm_config = _text_vllm_config(config, {"enable_expert_parallel": True})
+    config = text_config()
+    vllm_config = text_vllm_config(config, {"enable_expert_parallel": True})
     with pytest.raises(ValueError, match="divisible by EP"):
         text_stack.MuseSparkForCausalLM(vllm_config=vllm_config)
 
@@ -1195,7 +1143,7 @@ def test_causal_lm_rejects_quantize_on_load_of_router_and_experts(
     """Routing reads the router weight and the expert rows read the experts
     directly, so an FP8 quantize-on-load method would bypass its scales."""
     monkeypatch.setenv("QUANTIZE_ON_LOAD_PREFIXES", prefixes)
-    vllm_config = _text_vllm_config(_text_config())
+    vllm_config = text_vllm_config(text_config())
     with pytest.raises(ValueError, match=message):
         text_stack.MuseSparkForCausalLM(vllm_config=vllm_config)
 
@@ -1238,10 +1186,8 @@ def test_decoder_layer_matches_upstream(text_stack):
     from vllm.models.muse_spark.common.layers import norm_then_gated_residual
     from vllm.models.muse_spark.nvidia.model import MuseSparkDecoderLayer
 
-    config = _text_config()
-    layer = text_stack.MuseDecoderLayer(
-        config, _text_vllm_config(config), 0, "layers.0"
-    )
+    config = text_config()
+    layer = text_stack.MuseDecoderLayer(config, text_vllm_config(config), 0, "layers.0")
     _initialize_text_weights(layer, 21)
     rng = torch.Generator().manual_seed(22)
     layer.self_attn = _StubAttention(
