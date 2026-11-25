@@ -79,7 +79,7 @@ def flat_rows(batch: int, sequence_rows: int) -> bool:
 
 # Attention DP2's shapes (requests, rows per sequence) whose lists are compacted by pages: pages a loop trip.
 PAGE_LISTS = {(16, 1): 16, (32, 1): 16, (48, 1): 16, (64, 1): 16, (80, 1): 16, (96, 1): 16, (128, 1): 16, (8, 4): 32, (16, 4): 16, (24, 4): 16,
-              (32, 4): 16}
+              (32, 4): 16, (64, 4): 16}
 # A block's pages past its last full trip, when they need at most TAIL_TRIPS trips of TAIL_PAGES pages, go in
 # those short trips instead of one more full trip (whose other pages hold nothing).
 TAIL_PAGES = 1

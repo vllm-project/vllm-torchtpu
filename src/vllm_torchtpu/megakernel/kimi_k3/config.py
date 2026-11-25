@@ -31,7 +31,8 @@ ROUTED_EXPERT_FIELDS = ("routed_expert_slots", "routed_expert_fp8_activations", 
 # Listed rows a trip of a gathered step's DMA issue at attention DP2's plain shapes
 # (dsa_gather_issue_unroll_shapes).
 PLAIN_GATHER_ISSUE_UNROLL = 16
-# The same at the B32 x 4 verify (requests, rows per sequence (32, 4)).
+# The same at the B32 x 4 and B64 x 4 verifies (requests, rows per sequence
+# (32, 4) and (64, 4)).
 VERIFY_GATHER_ISSUE_UNROLL = 16
 
 
@@ -91,7 +92,7 @@ class KernelConfig:
     # recurrence instead of following it (verifies: in the rolled shard body,
     # kda_rolled_shard_rows). The same values.
     kda_projection_ahead_shapes: tuple[tuple[int, int], ...] = (
-        (32, 1), (64, 1), (96, 1), (8, 4), (16, 4), (24, 4), (32, 4))
+        (32, 1), (64, 1), (96, 1), (8, 4), (16, 4), (24, 4), (32, 4), (64, 4))
     # Attention DP2 at these shapes (as kda_projection_ahead_shapes): the KDA output
     # projection's ring slots lie over the input projection ring's last slots and load
     # once the input's last chunk is consumed, so the input ring is deeper by their
@@ -173,7 +174,7 @@ class KernelConfig:
     # Kimi-K3.1 attention DP2 in DSpark verifies, at these compile sizes: the expert
     # order comes once per layer from the used experts and each pair computes only its
     # own masks, not the next experts over every pending route. The same values.
-    expert_order_once_batches: tuple[int, ...] = (2, 4, 8, 16, 24, 32)
+    expert_order_once_batches: tuple[int, ...] = (2, 4, 8, 16, 24, 32, 64)
     # Attention DP2 at these shapes (requests, rows per sequence), with eight-row
     # compact overflow passes: an expert of more than eight rows runs sixteen rows a
     # pass, its two eight-row halves sharing each converted gate/up tile. The
@@ -191,7 +192,7 @@ class KernelConfig:
     # (layer_kind_loops_batches) capture only after layers of that kind. The same
     # values.
     aux_capture_one_body_shapes: tuple[tuple[int, int], ...] = (
-        (8, 4), (16, 4), (24, 4), (32, 4))
+        (8, 4), (16, 4), (24, 4), (32, 4), (64, 4))
     # Routed experts (MXFP4, the pre-shard format).
     mxfp4_block: int = 2048
     mxfp4_pair_tile: int = 512
@@ -359,7 +360,7 @@ class KernelConfig:
         (96, 1, PLAIN_GATHER_ISSUE_UNROLL),
         (24, 4, 4),
         (32, 4, VERIFY_GATHER_ISSUE_UNROLL),
-        (64, 4, 4),
+        (64, 4, VERIFY_GATHER_ISSUE_UNROLL),
     )
     # At these shapes (requests, rows per sequence) of the above, a resolved step's rows
     # past its last whole group of `unroll` issue as one more such group, each row under
@@ -397,6 +398,7 @@ class KernelConfig:
         (80, 1),
         (96, 1),
         (32, 4),
+        (64, 4),
     )
     # At these shapes (requests, rows per sequence), native page buffers' gathered
     # steps wait once per set bit of their row count, on untiled pool slices of
@@ -597,6 +599,7 @@ class KernelConfig:
         (8, 4), (16, 4), (24, 4),
         (32, 1),
         (32, 4),
+        (64, 4),
         (48, 1),
         (64, 1),
         (80, 1),
@@ -719,6 +722,7 @@ class KernelConfig:
         (96, 1),
         (8, 4), (16, 4), (24, 4),
         (32, 4),
+        (64, 4),
     )
     # Attention DP2 at these shapes: the MoE output transport sends each row owner
     # only its DP group's rows. The same values.
@@ -728,6 +732,7 @@ class KernelConfig:
         (96, 1),
         (8, 4), (16, 4), (24, 4),
         (32, 4),
+        (64, 4),
     )
     # routed_tail_chunks: the forwarding tail's five exchanges run as a software pipeline over this many row chunks of every shard (chunk k
     # takes stage s at step k + s; each step starts its stages' copies, waits for all of them, then does the sums), so the stages of
