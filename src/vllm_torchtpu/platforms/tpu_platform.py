@@ -728,7 +728,7 @@ class TpuPlatform(Platform):
     # `additional_vars`). Each one is a process-environment knob that every
     # Ray actor needs from a copy list; knobs that select the model path or the
     # KV layout belong in `additional_config`, which is pickled with the
-    # config (TODO: link the issue for that move).
+    # config (https://github.com/vllm-project/vllm-torchtpu/issues/3780).
     additional_env_vars: list[str] = [
         "TPU_CHIPS_PER_HOST_BOUNDS",
         "TPU_HOST_BOUNDS",
