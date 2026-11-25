@@ -48,6 +48,7 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
+from vllm_torchtpu.gqa_head_padding import pads_query_heads
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import (
     apply_default_runai_streamer_memory_limit,
@@ -584,6 +585,9 @@ def _validate_lora_config(vllm_config: "VllmConfig") -> None:
     LoRA runs on a dense generative model without speculative decoding, on
     one chip or with tensor parallelism. Other settings fail here with the
     reason.
+
+    The model's config hook has run by now, so padded query heads are already
+    recorded on the model config.
     """
     lora_config = vllm_config.lora_config
     if lora_config is None:
@@ -591,6 +595,17 @@ def _validate_lora_config(vllm_config: "VllmConfig") -> None:
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
     unsupported = {
+        # vLLM slices q_proj's LoRA B and o_proj's LoRA A by the checkpoint's
+        # head layout. gqa_head_padding inserts zero heads into the layers, so
+        # each rank would take the wrong slice of the adapter.
+        "tensor_parallel_size that pads the query heads": pads_query_heads(
+            model_config
+        ),
+        # vLLM does not wrap a sharded subclass of MergedColumnParallelLinear,
+        # so the adapter weights of the GDN projections would be dropped.
+        "tensor_parallel_size > 1 on a hybrid model": (
+            parallel_config.tensor_parallel_size > 1 and model_config.is_hybrid
+        ),
         # Untested; each DP engine has its own LoRA manager.
         "data_parallel_size > 1": parallel_config.data_parallel_size > 1,
         # Untested.
