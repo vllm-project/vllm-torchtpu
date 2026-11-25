@@ -130,7 +130,7 @@ def _should_skip_weight_tpu(
     return _should_skip(weight_name, local_expert_ids)
 
 
-def _compute_local_expert_ids() -> set[int] | None:
+def _compute_local_expert_ids(model_config=None) -> set[int] | None:
     """Local expert ids for this rank, or None when filtering is off.
 
     Mirrors ``DefaultModelLoader._init_ep_weight_filter`` (vLLM 0.26) so the
@@ -140,7 +140,8 @@ def _compute_local_expert_ids() -> set[int] | None:
     from vllm.model_executor.model_loader import default_loader
 
     vllm_config = get_current_vllm_config()
-    model_config = vllm_config.model_config
+    if model_config is None:
+        model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
 
     if not (
@@ -467,10 +468,12 @@ def patch_runai_sharded_expert_streaming() -> None:
 
     def load_weights(self, model, model_config):
         self._loading_model = model
+        self._loading_model_config = model_config
         try:
             return original_load_weights(self, model, model_config)
         finally:
             self._loading_model = None
+            self._loading_model_config = None
 
     def _get_weights_iterator(
         self,
@@ -479,7 +482,7 @@ def patch_runai_sharded_expert_streaming() -> None:
         is_unused_weight: Callable[[str], bool] | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         try:
-            local_expert_ids = _compute_local_expert_ids()
+            local_expert_ids = _compute_local_expert_ids(self._loading_model_config)
         except AttributeError:
             # A vLLM without the EP weight filter (no
             # enable_ep_weight_filter / expert_placement_strategy fields).
@@ -519,6 +522,8 @@ def patch_runai_sharded_expert_streaming() -> None:
         )
 
     rsl.RunaiModelStreamerLoader._loading_model = None
+    # Default class attr for direct _get_weights_iterator calls.
+    rsl.RunaiModelStreamerLoader._loading_model_config = None
     rsl.RunaiModelStreamerLoader.load_weights = load_weights
     rsl.RunaiModelStreamerLoader._get_weights_iterator = _get_weights_iterator
     rsl.RunaiModelStreamerLoader._tpu_sharded_ep_patch = True
