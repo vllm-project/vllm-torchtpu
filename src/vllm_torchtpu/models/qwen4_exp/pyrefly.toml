@@ -46,7 +46,6 @@ ignore-missing-imports = [
     "tqdm", "tqdm.*",
     "transformers", "transformers.*",
     "vllm", "vllm.*",
-    "vllm_omni", "vllm_omni.*",
 ]
 
 [errors]
