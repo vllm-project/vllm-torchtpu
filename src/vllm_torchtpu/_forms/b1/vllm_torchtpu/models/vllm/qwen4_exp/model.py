@@ -874,18 +874,23 @@ class Qwen4ExpBackbone(nn.Module):
         # layer's row-shard op (None off the row-shard graphs).
         qsa_plan = None
         if getattr(self, "_step_plan_layer", None) is not None and not sequence_parallel:
-            qsa_plan = cast(
+            plan_attn = cast(
                 Qwen4ExpDecoderLayer, self.layers[self._step_plan_layer]
-            ).self_attn.qsa_step_plan(
-                num_tokens,
-                positions.to(torch.int64),
-                QSAMetadata(
-                    query_start_loc,
-                    context_lens,
-                    state_slots,
-                    main_block_table,
-                    compressed_block_table,
-                ),
+            ).self_attn
+            plan_metadata = QSAMetadata(
+                query_start_loc,
+                context_lens,
+                state_slots,
+                main_block_table,
+                compressed_block_table,
+            )
+            # q38 QSAGLUE-6 (U2): the plan op's operands are read here in a fixed
+            # order on every graph, so the row-shard graphs (plan built here) and
+            # the row-plain graphs (no plan) lift them to graph inputs in the same
+            # order and shape_variants can hand buckets between their traces.
+            plan_attn.step_plan_touch(positions, plan_metadata)
+            qsa_plan = plan_attn.qsa_step_plan(
+                num_tokens, positions.to(torch.int64), plan_metadata
             )
         for position, index in enumerate(stage):
             layer = self.layers[index]

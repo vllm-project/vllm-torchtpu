@@ -1308,6 +1308,27 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             int(self.index_head_dim),
         )
 
+    def step_plan_touch(self, positions, metadata: "QSAMetadata") -> None:
+        """q38 QSAGLUE-6 (U2, VLLM_TPU_QSA_STEP_PLAN): read the plan op's tensor
+        operands in its operand order before ``qsa_step_plan`` decides whether
+        this graph takes the plan. Dynamo lifts a tensor to a graph input when it
+        first reads it, so the row-shard traces (the plan op reads these before
+        the layers) and the row-plain traces (the layer reads them after its
+        projections) would otherwise number their placeholders differently and
+        shape_variants could not hand a bucket between them. Shapes only: no
+        graph op, no value read, no import, no logging."""
+        per_layer = cast(dict[str, AttentionMetadata], get_forward_context().attn_metadata)
+        for tensor in (
+            metadata.query_start_loc,
+            metadata.context_lens,
+            positions,
+            self.cache_owners[0],
+            per_layer[self.compressed_cache_name].block_tables,
+            self.row_shard_index,
+            self.dcp_rank,
+        ):
+            tensor.shape  # noqa: B018 - the read is the point (see above)
+
     def qsa_step_plan(self, tokens: int, positions, metadata: "QSAMetadata"):
         """q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN): ``(key, plan tensors)`` for a
         graph of ``tokens`` rows that takes the row-sharded owned-group indexer,
