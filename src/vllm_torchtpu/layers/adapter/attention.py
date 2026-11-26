@@ -187,11 +187,19 @@ def sparse_mla_sc_gather_ring(vllm_config: VllmConfig | None) -> bool:
     return value
 
 
-def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
+def is_8bit_float_dtype(dtype: torch.dtype | None) -> bool:
+    """Return True for 8-bit floating dtypes (excludes int8/uint8 packed FP4)."""
+    return dtype is not None and dtype.is_floating_point and dtype.itemsize == 1
+
+
+def is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
     """Whether the name's storage dtype is fp8, so K/V are quantized; this
     covers a name a model directory registered with an fp8 storage dtype."""
     dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE.get(cache_dtype_str.lower().strip())
-    return dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    return is_8bit_float_dtype(dtype)
+
+
+_is_fp8_kv_cache_dtype = is_fp8_kv_cache_dtype
 
 
 def _resolve_kv_cache_dtype(cache_dtype: str | torch.dtype) -> torch.dtype:
@@ -732,11 +740,6 @@ def batched_rpa_kernel_module(name: str | None = None) -> ModuleType | None:
 # ======================================================================================
 
 
-def is_8bit_float_dtype(dtype: torch.dtype | None) -> bool:
-    """Return True for 8-bit floating dtypes (excludes int8/uint8 packed FP4)."""
-    return dtype is not None and dtype.is_floating_point and dtype.itemsize == 1
-
-
 def is_subspace_rpa_model_config(model_config: Any) -> bool:
     """Return True if ``model_config`` is Gemma 4 eligible for Subspace-RPA."""
     if model_config is None:
@@ -1206,7 +1209,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
 
         self.kv_cache_quantized_dtype = None
         # Only set kv_cache_quantized_dtype for fp8 KV cache
-        if _is_fp8_kv_cache_dtype(kv_cache_dtype):
+        if is_fp8_kv_cache_dtype(kv_cache_dtype):
             self.kv_cache_quantized_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[
                 kv_cache_dtype.lower().strip()
             ]
