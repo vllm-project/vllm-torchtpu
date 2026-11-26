@@ -65,7 +65,7 @@ LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beat
 # Attention DP2 shapes (requests, rows per sequence; plain B48 takes B64's, B80 B96's) of the routed expert stream's paired passes and early setup
 # (the B2x8, B4x4 and B8x4 verifies: early setup only, B8x4's paired passes are slower), and by shape the route selection after which
 # the staged latent gather's host stage runs.
-STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4), (64, 4))
+STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4), (64, 4), (4, 8))
 STREAM_EARLY_SETUP_SHAPES = (*STREAM_EXPERT_LOOP_SHAPES, (2, 8), (4, 4), (8, 4))
 LATENT_STAGED_SELECTIONS = {(96, 1): 6, (16, 4): 4, (24, 4): 4, (32, 4): 4, (64, 1): 10, (128, 1): 6, (64, 4): 6}
 # Attention DP2 plain batches whose residual rows have one owner a rank (half its pair's rows) instead of both ranks of a pair:
@@ -75,7 +75,7 @@ SINGLE_OWNER_RESIDUAL_BATCHES = (32, 48, 64, 80, 96)
 KDA_HEAD_RECURRENCE_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1))
 # Attention DP2 verifies (with KernelConfig.kda_projection_ahead_shapes) whose rolled recurrence trips run the next held
 # shard's input-projection dots in the trip's own region (kda's fused_chunk_work), not in a loop after it.
-KDA_FUSED_AHEAD_SHAPES = ((64, 4),)
+KDA_FUSED_AHEAD_SHAPES = ((64, 4), (4, 8), (16, 4), (24, 4))
 # Attention DP2 shapes whose KDA output projection runs after the state stream drains, outside the state chunk buffers'
 # scope: the projection's reduction scratch and those buffers then never share VMEM.
 KDA_PROJECT_AFTER_STATE_SHAPES = ((64, 4),)
@@ -106,7 +106,8 @@ ROUTED_TAIL_SHARD_PIPELINE_SHAPES = ((96, 1), (128, 1))
 ROUTED_TAIL_SHARD_SEMAPHORES = (10, 13, 14, 15)
 # Attention DP2 verifies (requests, rows per sequence) whose rows-as-ready gathers (pre-attention and MoE input) split their pieces over
 # each rank pair's two cores, which hold the same rows: each core sends half and the pair swaps halves, half the gathers' ICI bytes.
-DP_ROWS_PAIR_SPLIT_SHAPES = ((16, 4), (24, 4), (32, 4))
+# The B4x8 verify, whose rows are not sent as ready, only holds the pair's semaphores.
+DP_ROWS_PAIR_SPLIT_SHAPES = ((16, 4), (24, 4), (32, 4), (4, 8))
 # Attention DP2 verifies (as above, pair split) whose rows-as-ready MoE-input gather lands every piece in its rows of the MoE input
 # (_dp_moe_row_pieces_in_out) instead of flat wires reassembled after the last swap.
 MOE_ROWS_IN_OUT_SHAPES = ((32, 4),)
@@ -122,10 +123,10 @@ MOE_ROWS_CROSS_PEER = 24
 SP8_MOE_GATHER_RELAY_OFFSETS = (7, 5, 3)
 # Attention DP2 shapes (as above) whose grouped routed-output gather (group_routed_output) sends each shard to the other chips' cores
 # in two parts, one a core, which the chip's two cores swap die-to-die: half the gather's chip-to-chip bytes.
-ROUTED_GATHER_PAIR_SPLIT_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4), (64, 4))
+ROUTED_GATHER_PAIR_SPLIT_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4), (64, 4), (4, 8))
 # Attention DP2 verifies (as above) whose grouped MoE output transport sends each core of another chip only its half of the pair's rows
 # (both cores of a pair hold the same rows), which the pair swaps die-to-die: half the transport's chip-to-chip bytes.
-OUTPUT_TRANSPORT_PAIR_SPLIT_SHAPES = ((32, 4), (64, 4))
+OUTPUT_TRANSPORT_PAIR_SPLIT_SHAPES = ((32, 4), (64, 4), (4, 8), (16, 4), (24, 4))
 # Attention DP2 shapes (as above) whose shared-expert reduce-scatter sends each other host only the rows of that host's DP group, the only
 # rows its output transport (group_transport) passes on: half the cross-host bytes. The same sums.
 SHARED_GROUP_HOST_PLAIN = True  # plain B32-B128
@@ -170,7 +171,7 @@ SHARED_DURING_ROUTING_PLAIN_DP2 = (32, 48)
 SHARED_DURING_ROUTING_VERIFY_DP2 = ((8, 4), (16, 4), (24, 4), (32, 4))
 # Attention DP2 shapes (requests, rows per sequence) whose KDA state stream rolls four row-chunk buffers, reading three chunks ahead
 # instead of two (KdaStateStream's deep_ring): at plain B96 the second held shard's shorter recurrence chunks outrun the two-ahead reads.
-KDA_STATE_DEEP_RING_SHAPES = ((96, 1),)
+KDA_STATE_DEEP_RING_SHAPES = ((96, 1), (4, 8), (16, 4), (24, 4))
 
 
 # The new routed expert stream (KernelConfig.routed_expert_stream) replaces Kimi's expert loop. Over the repacked weight layout
