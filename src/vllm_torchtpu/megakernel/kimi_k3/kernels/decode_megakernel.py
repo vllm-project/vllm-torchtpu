@@ -10090,7 +10090,7 @@ def stack(
     (one pass where the table's width would split the select in halves),
     valid only for steps whose rows all fit them (``dsa_decode.fits_capped``;
     :func:`decode_local` chooses); default the table's. ``select_seeds`` (Kimi-K3.1 under
-    attention DP or at the DCP32 B4x4 and B2x8 verifies): int32 ``[24, 128]``, MLA layer ``m``'s seed
+    attention DP or at the DCP32 verifies of ``mla_dcp.SEEDED_SELECT_SHAPES``): int32 ``[24, 128]``, MLA layer ``m``'s seed
     key of group row (at DP1 select slot) ``r`` at ``[m, r]``
     (``dsa_select.SelectForm.seeded``, the same on every member of the DCP group); the stack
     returns the seeds its selects leave after every other output.
@@ -10389,7 +10389,7 @@ def stack(
                                          not in mla_dcp.SEEDED_SELECT_SHAPES)
                                      or tuple(select_seeds.shape) != (
             MLA_LAYERS, dsa_select.LANES) or select_seeds.dtype != jnp.int32):
-        raise ValueError(f"select_seeds are attention DP's or the DCP32 B4x4 and B2x8 verifies' int32 [{MLA_LAYERS}, "
+        raise ValueError(f"select_seeds are attention DP's or the DCP32 SEEDED_SELECT_SHAPES verifies' int32 [{MLA_LAYERS}, "
                          f"{dsa_select.LANES}] with index keys")
     debug_count = len(dsa_decode.DEBUG_OUTPUTS) if index_debug else 0
     seeded = int(select_seeds is not None)

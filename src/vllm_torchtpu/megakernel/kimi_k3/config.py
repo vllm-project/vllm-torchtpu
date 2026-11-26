@@ -58,8 +58,10 @@ class KernelConfig:
         (8, 4),
         (2, 8),
         (4, 8),
+        (8, 8),
         (16, 4),
         (32, 1),
+        (64, 1),
     )
     # The compile sizes (requests: rows / rows per sequence) whose decode layer's
     # attention cond has the delta-attention (KDA) branch as its first region and
@@ -140,15 +142,15 @@ class KernelConfig:
         (32, 1), (64, 1), (96, 1), (128, 1), (8, 4), (16, 4), (24, 4), (32, 4))
     # At DCP32, at these compile sizes: layer_kind_loops_batches and
     # layer_kda_copies_batches together. The same values; more code.
-    layer_copies_dcp32_batches: tuple[int, ...] = (1, 2, 4, 8)
+    layer_copies_dcp32_batches: tuple[int, ...] = (1, 2, 4, 8, 64)
     # Plain attention DP2 at B96 with the BF16 query wire (only with (96, 1) out of
     # dcp_fp8_query_shapes): the query and partial-output ring slots (2, 3 or 4; 4 sends
     # a chunk's queries ahead). The same values.
     dcp_ring_slots_b96: int = 3
     # At DCP32, in verifies at these compile sizes: the latent all-gather starts before
-    # the route's scores. Kimi-K3.1's B8x4 verify, whose router overlaps the latent
-    # gather, starts it after the score send.
-    dcp32_latent_gather_first_verify_batches: tuple[int, ...] = (8,)
+    # the route's scores. Kimi-K3.1's B8x4 verify and the aggregate engine's B4x4
+    # verify, whose routers overlap the latent gather, start it after the score send.
+    dcp32_latent_gather_first_verify_batches: tuple[int, ...] = (4, 8)
     # Attention DP2 in four-row verifies, at these compile sizes (requests: rows / rows
     # per sequence): the row all-gathers before attention and before the MoE send every
     # two rows as they are mixed and normalized, not all rows after. The same values.
@@ -162,7 +164,7 @@ class KernelConfig:
     dp_rows_mixed_by_core_shapes: tuple[tuple[int, int], ...] = ((32, 4), (64, 4))
     # At DCP32, at these compile sizes (0: none): the same row sends in four-row
     # verifies with four row owners.
-    dcp32_rows_sent_as_ready_batches: tuple[int, ...] = (4,)
+    dcp32_rows_sent_as_ready_batches: tuple[int, ...] = (4, 8)
     # The DCP query all-gathers' wire (target and MLA DSpark draft): "bf16"
     # sends the BF16-rounded queries and Kimi-K3.1's index fields (FP8 values,
     # exact in BF16) and each receiver quantizes the queries to FP8 exactly as
@@ -310,10 +312,11 @@ class KernelConfig:
     # planes a loop trip (as dsa_select_count_unroll at 2 or 4).
     dsa_select_packed_unroll: int = 4
     # Kimi-K3.1's select in 16-rank DCP groups (attention DP2) at this many rows
-    # and more, plain decode and verifies, and at the DCP32 B4x4 and B2x8
-    # verifies (0: off): a first round over the 64-bin window of the scores'
-    # exponents, the keys in each row's bin compacted, then 4-bit digits over
-    # the candidates (dsa_select module docstring); one pass or halves.
+    # and more, plain decode and verifies, and at the DCP32 verifies of
+    # mla_dcp.SEEDED_SELECT_SHAPES (0: off): a first round over the 64-bin
+    # window of the scores' exponents, the keys in each row's bin compacted,
+    # then 4-bit digits over the candidates (dsa_select module docstring); one
+    # pass or halves.
     dsa_select_window_rows: int = 16
     # Candidate planes a row keeps per lane in that form (a lane with more
     # counts every plane): two passes' select state over half of the index
@@ -332,7 +335,8 @@ class KernelConfig:
     # more in a row's bin, every member finds the row's threshold from them and
     # the later digit rounds have nothing left to resolve. The same selection.
     dsa_select_window_gather: int = 30
-    # Attention DP2's plain and verify steps and the DCP32 B4x4 and B2x8 verifies:
+    # Attention DP2's plain and verify steps and the DCP32 verifies of
+    # mla_dcp.SEEDED_SELECT_SHAPES:
     # that form's first round around each row's threshold key from the step
     # before (dsa_select.SelectForm.seeded, kept in the index cache's null block,
     # dsa_cache.select_seeds); when every row's threshold lands in a fine bin, the

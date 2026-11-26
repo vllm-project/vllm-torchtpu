@@ -345,7 +345,7 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     ``KernelConfig.dsa_select_packed_unroll`` packed counts at 16 and 32 rows, and at 64 with the window,
     and ``KernelConfig.dsa_select_count_unroll`` the unroll of the forms of
     eight rows and below; one sequence of eight rows (:func:`mla_dcp.one_sequence_of_eight`), and with
-    ``KernelConfig.dsa_select_window_rows`` 0 the shapes of :data:`mla_dcp.SEEDED_SELECT_SHAPES`, the
+    ``KernelConfig.dsa_select_window_rows`` 0 the DCP32 B2x8 and B4x4 verifies, the
     8-row pack16 form with the first round's window and the exchange through the chip's other rank; at
     Kimi-K3.1's other DCP32 verify shapes (:func:`mla_dcp.verify_shape`) and at plain B32 with no
     attention DP the first round's window; calls of ``KernelConfig.dsa_select_window_rows`` rows and

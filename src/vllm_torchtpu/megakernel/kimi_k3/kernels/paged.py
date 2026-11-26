@@ -577,7 +577,7 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     and it is returned after ``pool``
     (callers donate it). It is also the stack's read-only operand (the scorer
     reads the cached keys), and with ``index_debug=True`` the indexer's check
-    outputs follow it. Under attention DP and at Kimi-K3.1's DCP32 B4x4 and B2x8 verifies the step's DSA select seeds
+    outputs follow it. Under attention DP and at Kimi-K3.1's DCP32 verifies of ``mla_dcp.SEEDED_SELECT_SHAPES`` the step's DSA select seeds
     (``KernelConfig.dsa_select_seeds``) are read from it and written back
     (``dsa_cache.select_seeds``).
     """
