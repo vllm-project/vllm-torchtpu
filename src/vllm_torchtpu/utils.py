@@ -448,3 +448,15 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
         else:
             out = out + 0
     return out
+
+
+class TokenLookbackModel:
+    """Mixin requesting per-step host token lookback windows.
+
+    Set ``token_lookback_depth`` to the number of preceding token IDs per
+    request that ``TPUModelRunner`` stages and passes as
+    ``lookback_token_ids``. ``0`` disables lookback staging and omits the
+    kwarg from ``model.forward``.
+    """
+
+    token_lookback_depth: int = 0
