@@ -837,11 +837,24 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 if getattr(self, "step_plan_enabled", False):
                     from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import (
                         build_qsa_step_plan_op,
+                        build_qsa_step_plan_select_op,
                     )
 
                     # q38 QSAGLUE-2: the plan op (used by the backbone through
                     # qsa_step_plan on one layer per step).
                     self._step_plan_op = build_qsa_step_plan_op()
+                    # q38 QSAGLUE-8 (U3): the row-shard op again, holding the
+                    # plan's select op built here (bind, eager), so its run never
+                    # builds an op inside the compiled forward. Same group, pair,
+                    # DCP size and keywords as above (step_plan_key unchanged).
+                    self._row_shard_dcp_op = partial(
+                        build_pooled_qsa_token_shard_compressed_dcp_op(
+                            group, pair, self.main_kv_dcp, decode_rows=True,
+                            plan_select=build_qsa_step_plan_select_op(),
+                        ),
+                        kv_heads=self.num_kv_heads,
+                        **keywords,
+                    )
                 _log_row_shard_bind(
                     self.tp_rank,
                     self.tp_size,

@@ -1704,6 +1704,17 @@ def build_qsa_step_plan_op():
     return plan
 
 
+def build_qsa_step_plan_select_op():
+    """q38 QSAGLUE-8 (U3, VLLM_TPU_QSA_STEP_PLAN): the row-shard select op that
+    consumes the step plan (``_step_plan_ops``' second op), for the
+    ``plan_select`` argument of ``build_pooled_qsa_token_shard_compressed_dcp_op``.
+    Called when the layer binds (eager), like ``build_qsa_step_plan_op``: dynamo
+    ignores the functools.cache wrapper and would re-trace the op's construction
+    (pallas.jax_op) if a forward called ``_step_plan_ops``."""
+    _, select = _step_plan_ops()
+    return select
+
+
 @functools.cache
 def _row_plain_compressed_dcp_op():
     """q38 BLSTACK-IDX (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD): the owned-group
@@ -1824,7 +1835,7 @@ def build_pooled_qsa_compressed_dcp_op(pair_group, size: int):
 
 
 def build_pooled_qsa_token_shard_compressed_dcp_op(
-    tp_group, pair_group, size: int, decode_rows: bool = False
+    tp_group, pair_group, size: int, decode_rows: bool = False, plan_select=None
 ):
     """``build_pooled_qsa_compressed_dcp_op`` for the prefill sequence-parallel
     graph: each DCP pair scores one token shard (``TP / size`` shards, both
@@ -1834,7 +1845,11 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
 
     ``decode_rows`` (q38 BLSTACK-IDX, VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD): the
     same op on the target layers' decode / verify-shaped graphs; each shard
-    keeps the decode indexer (``pooled_qsa_token_select_compressed_dcp_step``)."""
+    keeps the decode indexer (``pooled_qsa_token_select_compressed_dcp_step``).
+
+    ``plan_select`` (q38 QSAGLUE-8 U3, VLLM_TPU_QSA_STEP_PLAN): the plan's select
+    op from ``build_qsa_step_plan_select_op``, built at bind time. A call with
+    ``qsa_plan`` runs it and raises without it; no op is built in a forward."""
     world = int(tp_group.world_size)
     row_kwargs = {"decode_rows": True} if decode_rows else {}
     _, attend, token_select = _compressed_dcp_ops()
@@ -1859,7 +1874,13 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
         )
         pool = args[10]
         if qsa_plan is not None:
-            updated, q, gate, lengths, req, starts, vals, pos = _step_plan_ops()[1](
+            # q38 QSAGLUE-8 (U3): the select op bound at build time (plan_select),
+            # never the cached op builder here: this runs inside the compiled forward.
+            if plan_select is None:
+                raise ValueError(
+                    "qsa_plan needs plan_select (build_qsa_step_plan_select_op at bind)"
+                )
+            updated, q, gate, lengths, req, starts, vals, pos = plan_select(
                 *args, torch.div(shard_index, size, rounding_mode="floor"), dcp_rank,
                 list(qsa_plan), shard_size=world // size, dcp_size=size, **row_kwargs,
                 **kwargs,
