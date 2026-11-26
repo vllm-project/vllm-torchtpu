@@ -193,8 +193,8 @@ def is_8bit_float_dtype(dtype: torch.dtype | None) -> bool:
 
 
 def is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
-    """Whether the name's storage dtype is fp8, so K/V are quantized; this
-    covers a name a model directory registered with an fp8 storage dtype."""
+    """Return True if the cache dtype's storage dtype is FP8 (including model-
+    registered names, excluding uint8 like fp8_ds_mla)."""
     dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE.get(cache_dtype_str.lower().strip())
     return is_8bit_float_dtype(dtype)
 
