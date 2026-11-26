@@ -142,9 +142,7 @@ def test_flagged_mtp_is_refused_outside_prefill_kv(
 def test_flagged_mtp_still_refuses_async_scheduling(pp_mtp_flag):
     with pytest.raises(NotImplementedError, match="async scheduling"):
         validate_pipeline_parallel_config(
-            _config(
-                pp=2, async_scheduling=True, speculative=MTP1, kv_transfer=OFFLOAD
-            )
+            _config(pp=2, async_scheduling=True, speculative=MTP1, kv_transfer=OFFLOAD)
         )
 
 

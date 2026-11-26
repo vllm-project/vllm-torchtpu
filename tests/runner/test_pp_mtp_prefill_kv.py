@@ -20,9 +20,7 @@ from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode import utils as spec_utils
 
-MTP1 = SimpleNamespace(
-    method="mtp", num_speculative_tokens=1, use_eagle=lambda: True
-)
+MTP1 = SimpleNamespace(method="mtp", num_speculative_tokens=1, use_eagle=lambda: True)
 
 
 class _FakeProposer:
@@ -195,9 +193,7 @@ def test_offload_registers_the_drafter_layer_of_the_last_stage():
     for layer in [*range(42, 78), 78]:
         mla = torch.zeros(NUM_BLOCKS, 32, dtype=torch.uint8)
         idx = torch.zeros(NUM_BLOCKS, 8, dtype=torch.uint8)
-        prefix = (
-            "model.layers.78.mtp_block" if layer == 78 else f"model.layers.{layer}"
-        )
+        prefix = "model.layers.78.mtp_block" if layer == 78 else f"model.layers.{layer}"
         kv_caches[f"{prefix}.self_attn.attn"] = mla
         kv_caches[f"{prefix}.self_attn.indexer.k_cache"] = idx
         storages[layer] = (mla.untyped_storage(), idx.untyped_storage())
@@ -222,8 +218,6 @@ def test_offload_capacity_counts_the_drafter_layer_of_the_last_stage():
         )
 
     # Stage 0 holds 42 layers; the last stage 36 plus the drafter's.
-    total = raiden_store.record_all_ranks_kv_bytes_per_block(
-        [worker(42), worker(37)]
-    )
+    total = raiden_store.record_all_ranks_kv_bytes_per_block([worker(42), worker(37)])
     assert total == 40 * (42 + 37)
     assert raiden_store.all_ranks_kv_bytes_per_block() == total
