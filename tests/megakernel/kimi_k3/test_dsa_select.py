@@ -318,7 +318,9 @@ def test_dcp16_b64x4_verify_passes_carry_the_parity(monkeypatch):
     form = dsa_select.select_form(64, 9216, 2, 1, seeded=True)
     assert (form.carry, form.stop, form.seeded) == (False, "even", False)
     assert dsa_decode.select_rows(128, 9216, 4) == 128
-    assert dsa_decode.select_rows(128, 9216, 1) == 64
+    # Plain B128: one pass within its capped width (11264 tokens), halves above.
+    assert dsa_decode.select_rows(128, 9216, 1) == 128
+    assert dsa_decode.select_rows(128, 12288, 1) == 64
     form = dsa_select.select_form(128, 9216, 1, 4, seeded=True)
     assert (form.carry, form.stop, form.seeded) == (False, "any", True)
 
