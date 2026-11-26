@@ -59,11 +59,12 @@ def _run_generation_worker(
     max_num_seqs: int,
     monkeypatch_tpu_runner_refresh,
     queue: multiprocessing.Queue,
-    repetition_penalties: list[float] | None = None,
+    sampling_kwargs: list[dict] | None = None,
 ):
     """
     Helper function to instantiate LLM and run generation within a child process.
-    With `repetition_penalties`, prompt `i` gets `repetition_penalties[i]`.
+    With `sampling_kwargs`, prompt `i` gets `SamplingParams(**sampling_kwargs[i])`
+    (greedy, `max_tokens` long).
     """
     try:
         # We apply the monkeypatch dynamically
@@ -81,14 +82,12 @@ def _run_generation_worker(
         )
 
         sampling_params: SamplingParams | list[SamplingParams]
-        if repetition_penalties is None:
+        if sampling_kwargs is None:
             sampling_params = SamplingParams(temperature=0.0, max_tokens=max_tokens)
         else:
             sampling_params = [
-                SamplingParams(
-                    temperature=0.0, max_tokens=max_tokens, repetition_penalty=penalty
-                )
-                for penalty in repetition_penalties
+                SamplingParams(temperature=0.0, max_tokens=max_tokens, **kwargs)
+                for kwargs in sampling_kwargs
             ]
         outputs = llm.generate(prompts, sampling_params=sampling_params)
 
@@ -108,7 +107,7 @@ def run_llm_generation_in_isolated_process(
     max_tokens: int,
     max_num_seqs: int,
     monkeypatch_tpu_runner_refresh=None,
-    repetition_penalties: list[float] | None = None,
+    sampling_kwargs: list[dict] | None = None,
 ) -> list[list[int]]:
     """
     Spawns a clean OS process to run the LLM generation and retrieves the token IDs.
@@ -124,7 +123,7 @@ def run_llm_generation_in_isolated_process(
             max_num_seqs,
             monkeypatch_tpu_runner_refresh,
             queue,
-            repetition_penalties,
+            sampling_kwargs,
         ),
     )
     p.start()
@@ -232,7 +231,7 @@ def test_sync_scheduling_applies_repetition_penalty():
         prompts=[prompt, prompt],
         max_tokens=16,
         max_num_seqs=2,
-        repetition_penalties=[1.0, 100.0],
+        sampling_kwargs=[{}, {"repetition_penalty": 100.0}],
     )
     prompt_tokens = set(AutoTokenizer.from_pretrained(MODEL_NAME)(prompt).input_ids)
 
@@ -244,3 +243,32 @@ def test_sync_scheduling_applies_repetition_penalty():
     assert prompt_tokens.isdisjoint(penalized_tokens), (
         "A penalized request repeated a prompt token."
     )
+
+
+@pytest.mark.timeout(1200)
+def test_sync_scheduling_applies_presence_and_frequency_penalties():
+    """
+    Requests with `presence_penalty` or `frequency_penalty` go through
+    `execute_model` and `sample_tokens` on the TPU, in one batch with the same
+    prompt without them. Both only lower tokens already in the output, so at
+    the maximum (2.0) the greedy output repeats fewer tokens than without
+    them. They are applied with sync scheduling only.
+    """
+    prompt = "Repeat the word banana ten times: banana banana banana"
+    plain, presence, frequency = run_llm_generation_in_isolated_process(
+        async_scheduling=False,
+        prompts=[prompt] * 3,
+        max_tokens=16,
+        max_num_seqs=3,
+        sampling_kwargs=[{}, {"presence_penalty": 2.0}, {"frequency_penalty": 2.0}],
+    )
+
+    def repeats(tokens):
+        return len(tokens) - len(set(tokens))
+
+    # Control: without the penalties, the greedy output repeats tokens.
+    assert repeats(plain) > 0
+    for name, tokens in (("presence", presence), ("frequency", frequency)):
+        assert repeats(tokens) < repeats(plain), (
+            f"{name}_penalty did not reduce repeated output tokens: {tokens} vs {plain}"
+        )
