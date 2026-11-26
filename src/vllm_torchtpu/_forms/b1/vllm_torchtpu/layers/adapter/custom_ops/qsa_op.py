@@ -1500,6 +1500,107 @@ def _compressed_dcp_ops():
     return select, attend, token_select
 
 
+def _jnp_dtype(dtype: torch.dtype):
+    """The jax dtype of a torch dtype the step plan's fakes see (shapes only)."""
+    import jax.numpy as jnp
+
+    table = {
+        torch.int32: jnp.int32,
+        torch.int64: jnp.int64,
+        torch.bool: jnp.bool_,
+        torch.uint8: jnp.uint8,
+        torch.int8: jnp.int8,
+        torch.bfloat16: jnp.bfloat16,
+        torch.float16: jnp.float16,
+        torch.float32: jnp.float32,
+        torch.float8_e4m3fn: jnp.float8_e4m3fn,
+    }
+    if dtype not in table:
+        raise ValueError(f"step plan fake: no jax dtype for {dtype}")
+    return table[dtype]
+
+
+@functools.cache
+def _step_plan_ops():
+    """q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN, default off): the per-step plan op
+    and the row-shard select op that consumes it (``qsa_step_plan``). Built only
+    when the key is on; the default ops are untouched."""
+    import jax
+
+    from vllm_torchtpu.kernels.qwen4_exp import qsa_step_plan
+    from vllm_torchtpu.kernels.qwen4_exp.pooled_qsa import (
+        pooled_qsa_token_select_compressed_dcp_plan_step,
+    )
+
+    plan_op = pallas.jax_op("qwen4_exp::qsa_step_plan", qsa_step_plan.qsa_step_plan_step)
+
+    @plan_op.register_fake
+    def plan_fake(starts, context, positions, pool, compressed_table, shard_index, dcp_rank,
+                  compress_ratio, token_topk, shard_size, dcp_size, compressed_slot,
+                  max_query_len, index_heads, index_dim):
+        operands = (starts, context, positions, pool, compressed_table, shard_index, dcp_rank)
+        specs, _ = qsa_step_plan.plan_specs(
+            *(jax.ShapeDtypeStruct(tuple(t.shape), _jnp_dtype(t.dtype)) for t in operands),
+            compress_ratio=compress_ratio, token_topk=token_topk, shard_size=shard_size,
+            dcp_size=dcp_size, compressed_slot=compressed_slot, max_query_len=max_query_len,
+            index_heads=index_heads, index_dim=index_dim,
+        )
+        return [
+            positions.new_empty(
+                tuple(spec.shape),
+                dtype=torch.bool if spec.dtype == jax.numpy.bool_ else torch.int32,
+            )
+            for spec in specs
+        ]
+
+    select = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_token_select_compressed_dcp_plan",
+        pooled_qsa_token_select_compressed_dcp_plan_step,
+        donate_argnums=(10,),
+    )
+
+    @select.register_fake
+    def select_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig, pool,
+                    starts, context, ring_ids, main_table, compressed_table, shard_index,
+                    dcp_rank, plan, compress_ratio, token_topk, norm_eps, rotary_dim,
+                    shard_size, dcp_size=2, k_scale=1.0, v_scale=1.0, compressed_slot=0,
+                    main_slot=-1, max_query_len=1, decode_rows=False):
+        # pooled_qsa_token_select_compressed_dcp's outputs (the plan changes none).
+        tokens, head_dim = qgate.shape[0], nq.shape[0]
+        heads = qgate.shape[1] // (2 * head_dim)
+        k = token_topk // compress_ratio
+        rows = tokens // shard_size
+        return (
+            torch.empty_like(pool),
+            qgate.new_empty((tokens, heads, head_dim)),
+            qgate.new_empty((tokens, heads, head_dim)),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((starts.shape[0],), dtype=torch.int32),
+            qgate.new_empty((rows, k), dtype=torch.float32),
+            positions.new_empty((rows, k), dtype=torch.int32),
+        )
+
+    return plan_op, select
+
+
+def build_qsa_step_plan_op():
+    """q38 QSAGLUE-2: ``plan(starts, context, positions, pool, compressed_table,
+    pair_shard, dcp_rank, **statics)`` -> the step plan's tensors (a list), for
+    the ``qsa_plan`` keyword of the row-shard op
+    (``build_pooled_qsa_token_shard_compressed_dcp_op`` with ``decode_rows``)."""
+    plan_op, _ = _step_plan_ops()
+
+    def plan(starts, context, positions, pool, compressed_table, pair_shard, dcp_rank,
+             **statics):
+        return plan_op(
+            starts.to(torch.int32), context.to(torch.int32), positions.to(torch.int32),
+            pool, compressed_table.to(torch.int32), pair_shard, dcp_rank, **statics,
+        )
+
+    return plan
+
+
 @functools.cache
 def _row_plain_compressed_dcp_op():
     """q38 BLSTACK-IDX (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD): the owned-group
@@ -1640,6 +1741,11 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
     def run(*args, shard_index, dcp_rank, kv_heads, global_selection=False, **kwargs):
         check = kwargs.pop("merge_check", None)
         group_qgate = kwargs.pop("group_qgate", False)
+        # q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN): the step plan's tensors, only
+        # on decode-shaped graphs (decode_rows) whose plan the caller built.
+        qsa_plan = kwargs.pop("qsa_plan", None)
+        if qsa_plan is not None and not decode_rows:
+            raise ValueError("qsa_plan covers the row-shard op with decode_rows")
         args = list(args)
         for index in (8, 11, 12, 13, 14, 15):
             args[index] = args[index].to(torch.int32)
@@ -1649,10 +1755,17 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
             qgate, pair_group, dcp_rank, size, group_qgate, kwargs, merge, head_dim
         )
         pool = args[10]
-        updated, q, gate, lengths, req, starts, vals, pos = token_select(
-            *args, torch.div(shard_index, size, rounding_mode="floor"), dcp_rank,
-            shard_size=world // size, dcp_size=size, **row_kwargs, **kwargs,
-        )
+        if qsa_plan is not None:
+            updated, q, gate, lengths, req, starts, vals, pos = _step_plan_ops()[1](
+                *args, torch.div(shard_index, size, rounding_mode="floor"), dcp_rank,
+                list(qsa_plan), shard_size=world // size, dcp_size=size, **row_kwargs,
+                **kwargs,
+            )
+        else:
+            updated, q, gate, lengths, req, starts, vals, pos = token_select(
+                *args, torch.div(shard_index, size, rounding_mode="floor"), dcp_rank,
+                shard_size=world // size, dcp_size=size, **row_kwargs, **kwargs,
+            )
         pool.copy_(updated)
         vals_pair, pos_pair = _gathered_lists(vals, pos, tp_group, size, tokens)
         attend_kwargs = {

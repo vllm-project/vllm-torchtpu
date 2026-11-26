@@ -264,14 +264,21 @@ def _indexer_updates(
     rotary_dim,
     rows_are_slots=False,
     prefill_rows=False,
+    token_meta=None,
 ):
     """``rows_are_slots``: request row ``r`` owns ring row ``r`` (``ring`` and
     ``tags`` hold one row per request and ``slots`` is ``r`` or -1, as in the
     pooled layer), so the whole-row ring gathers and the final scatter
     become selects.
+
+    ``token_meta`` (q38 QSAGLUE-2, VLLM_TPU_QSA_STEP_PLAN): ``(req, logical,
+    valid)`` already computed by ``_token_metadata`` for these operands.
     """
     count = len(raw)
-    req, logical, valid = _token_metadata(count, starts, context, slots)
+    if token_meta is not None:
+        req, logical, valid = token_meta
+    else:
+        req, logical, valid = _token_metadata(count, starts, context, slots)
     safe_slots = (
         jnp.arange(len(slots), dtype=jnp.int32)
         if rows_are_slots
