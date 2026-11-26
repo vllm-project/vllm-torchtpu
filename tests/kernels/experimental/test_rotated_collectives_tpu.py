@@ -240,3 +240,37 @@ def test_lse_merge_reduce_scatter(plane):
         worst = max(worst, float(np.nanmax(err)))
     print(f"LSE merge RS: worst error {worst / 2.0**-8:.2f} bf16 ulps")
     assert worst <= 6 * 2.0**-8
+
+
+@pytest.mark.parametrize("kind", ["scatter", "gather"])
+def test_prefill_split_ops_run_rotated_on_the_plane(plane, monkeypatch, kind):
+    """TPU_PREFILL_SEQ_PARALLEL inside a pipeline stage: prefill_token_split's
+    rotated reduce-scatter and all-gather (rotated_fn, what TokenSplit builds
+    from the stage mesh's places) over the 8 cores, against token_fn's XLA
+    ones, bit for bit (integer partials), with the rotated kernel called."""
+    from vllm_torchtpu.layers.adapter import prefill_token_split as pts
+
+    mesh, places = plane
+    calls = []
+    for name in ("reduce_scatter_chunks", "all_gather_chunks"):
+        real = getattr(rc, name)
+
+        def counted(*args, _real=real, _name=name, **kwargs):
+            calls.append(_name)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(rc, name, counted)
+    tokens = 2048
+    rows = tokens if kind == "scatter" else tokens // N
+    x = np.random.default_rng(4).integers(-16, 17, (N * rows, HIDDEN))
+    x = jnp.asarray(x, jnp.bfloat16)
+    rank = jnp.arange(N, dtype=jnp.int32).reshape(N, 1)
+    rotated, _, _ = pts.rotated_fn(mesh, kind, places)
+    xla, _, _ = pts.token_fn(mesh, kind)
+
+    got = np.asarray(jax.jit(rotated)(x, rank))
+    want = np.asarray(jax.jit(xla)(x))
+    assert np.array_equal(_bits(got), _bits(want))
+    want_call = "reduce_scatter_chunks" if kind == "scatter" else "all_gather_chunks"
+    assert want_call in calls, calls
+    print(f"SP_ROT8_PLANE {kind} T={tokens}: rotated kernel calls {calls}")

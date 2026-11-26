@@ -684,3 +684,54 @@ def test_stages_agree(monkeypatch, mine, theirs, error):
         assert reason is None
     else:
         assert error in reason
+
+
+_PLANE = [(((c >> 1) & 1, (c >> 2) & 1, 1), c & 1) for c in (5, 0, 7, 2, 4, 1, 6, 3)]
+_SLICE = [
+    (((c >> 1) & 1, (c >> 2) & 1, (c >> 3) & 1), c & 1) for c in reversed(range(16))
+]
+# 8 cores on 4 chips that span all three axes: no plane.
+_SKEW = [
+    (coords, core)
+    for coords in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 1))
+    for core in (0, 1)
+]
+
+
+@pytest.mark.parametrize(
+    "places,cores",
+    [(_PLANE, 8), (_SLICE, 16), (_SKEW, None)],
+    ids=["stage-plane", "slice", "not-a-plane"],
+)
+def test_stage_mesh_takes_the_rotated_collectives(monkeypatch, places, cores):
+    """TPU_PREFILL_ROTATED_COLLECTIVES with the split inside a pipeline stage:
+    the stage's 8-core EP mesh, whose ranks report a 2x2 plane of the slice,
+    arms the rotated collectives with 8-core peer tables, as PP=1's 16-core
+    mesh arms 16-core ones; 8 cores off a plane keep XLA's."""
+    import jax
+
+    from vllm_torchtpu.distributed import ep_mesh
+    from vllm_torchtpu.kernels.experimental import rotated_collectives
+    from vllm_torchtpu.layers.adapter import small_all_reduce_op
+
+    n = len(places)
+    seen = [
+        dict(mesh_index=m, id=100 + m, coords=places[m][0], core=places[m][1])
+        for m in reversed(range(n))
+    ]
+    me = SimpleNamespace(id=100, coords=places[0][0], core_on_chip=places[0][1])
+    monkeypatch.setattr(jax, "local_devices", lambda: [me])
+    monkeypatch.setattr(small_all_reduce_op, "_gather", lambda mine: list(seen))
+    monkeypatch.setattr(small_all_reduce_op, "_RANK", object())
+    monkeypatch.setattr(ep_mesh, "ep_mesh_index", lambda: 0)
+    devices = SimpleNamespace(flat=[SimpleNamespace(id=100 + m) for m in range(n)])
+    mesh = SimpleNamespace(size=n, devices=devices)
+
+    found = prefill_token_split._rotated_places(mesh)
+    if cores is None:
+        assert found is None
+        return
+    assert found == places
+    for kind in ("reduce_scatter", "all_gather"):
+        table = rotated_collectives.peer_table(found, kind)
+        assert rotated_collectives.table_cores(table) == cores

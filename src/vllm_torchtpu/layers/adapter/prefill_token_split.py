@@ -43,8 +43,9 @@ gathers the final norm's output. Every stage takes the same decision for a
 bucket (`applies`), and `arm` turns the split off on every stage unless
 all of them armed it alike.
 
-With TPU_PREFILL_ROTATED_COLLECTIVES on a 2x2x2 slice of 2-core chips,
-o_proj's reduce-scatter and the latents' all-gather run as rotated
+With TPU_PREFILL_ROTATED_COLLECTIVES on a 2x2x2 slice of 2-core chips, or
+on a pipeline stage's 2x2 plane of one (its 8-core MoE mesh), o_proj's
+reduce-scatter and the latents' all-gather run as rotated
 halving-doubling (kernels/experimental/rotated_collectives.py), one kernel per
 combine chunk, over the same rows; the final norm's all-gather keeps XLA's.
 
