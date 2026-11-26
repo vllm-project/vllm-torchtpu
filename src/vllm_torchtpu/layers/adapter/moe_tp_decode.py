@@ -58,6 +58,7 @@ from vllm.distributed import parallel_state
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_mesh_index, get_ep_group
+from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
 from vllm_torchtpu.kernels.experimental import moe_tp_decode as kernel
 from vllm_torchtpu.kernels.experimental import rotated_collectives
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
@@ -208,7 +209,16 @@ def _topology() -> _Topology | str:
     if tp_ranks != ep_ranks:
         return f"TP ranks {tp_ranks} != EP ranks {ep_ranks} (needs dp 1, pcp 1)"
     world = torch.distributed.get_world_size()
-    if len(tp_ranks) != world:
+    _, stages = get_pipeline_stage()
+    # Under pipeline parallelism the op's mesh is the stage's TP group
+    # (build_ep_mesh); armed for TPU_PREFILL_SEQ_PARALLEL only, which needs
+    # it, so a pipeline without the split keeps today's MoE.
+    if stages > 1 and not envs.TPU_PREFILL_SEQ_PARALLEL:
+        return (
+            f"the TP group has {len(tp_ranks)} of {world} ranks (pipeline "
+            "parallelism without TPU_PREFILL_SEQ_PARALLEL)"
+        )
+    if len(tp_ranks) * stages != world:
         return f"the TP group has {len(tp_ranks)} of {world} ranks"
     mesh = build_ep_mesh()
     mesh_index = ep_mesh_index()
