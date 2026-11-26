@@ -30,8 +30,8 @@ from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
-    install_vocab_parallel_draft_argmax,
     install_draft_embed_shard,
+    install_vocab_parallel_draft_argmax,
     iter_mtp_shared_heads,
     maybe_share_embeddings,
     maybe_share_lm_head,
