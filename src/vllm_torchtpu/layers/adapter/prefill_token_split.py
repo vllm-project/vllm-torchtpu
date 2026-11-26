@@ -203,9 +203,12 @@ def quantized_gather_fn(mesh, places, projections: int = 1):
         rest_width = rest.shape[1]
         chunk = rows // token_chunks(rows * ranks)
         block_width = rest_width + 2 + (-(rest_width + 2) % rotated_collectives.LANES)
+        cores = rotated_collectives.table_cores(table)
         if not (
-            rotated_collectives.all_gather_supports(chunk, width, weights[0][0].dtype)
-            and rotated_collectives.all_gather_supports(chunk, block_width)
+            rotated_collectives.all_gather_supports(
+                chunk, width, weights[0][0].dtype, cores
+            )
+            and rotated_collectives.all_gather_supports(chunk, block_width, cores=cores)
         ):
             block = rotated_gather_rows(padded([q, rest], rows), rank, table, axis)
             return (
@@ -323,7 +326,11 @@ def fused_projection_fn(mesh, places):
         chunk = x.shape[0] // token_chunks(x.shape[0])
         if chunk < envs.TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS or not (
             rotated_collectives.matmul_reduce_scatter_supports(
-                chunk, x.shape[1], w_q.shape[1], w_q.dtype
+                chunk,
+                x.shape[1],
+                w_q.shape[1],
+                w_q.dtype,
+                rotated_collectives.table_cores(table),
             )
         ):
             partial = xla_quantized_matmul(x, w_q, w_s)
@@ -815,6 +822,7 @@ def _rotated_places(mesh):
         ep_mesh_index(),
         "TPU_PREFILL_ROTATED_COLLECTIVES",
         "o_proj's reduce-scatter and the latents' all-gather (halving-doubling)",
+        cores=tuple(rotated_collectives.SCHEDULES),
     )
 
 

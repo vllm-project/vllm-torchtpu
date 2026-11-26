@@ -359,16 +359,23 @@ def _chip_places(
 
 
 def rotated_places(
-    mesh, mesh_index: int, flag: str, what: str, gather=None
+    mesh,
+    mesh_index: int,
+    flag: str,
+    what: str,
+    gather=None,
+    cores: tuple[int, ...] = (rotated_collectives.CORES,),
 ) -> list | None:
     """(chip coords, core on chip) per index of ``mesh`` when the rotated
     collectives (kernels/experimental/rotated_collectives.py) can run over it,
     else None with the reason logged under ``flag``; ``what`` names the
     collectives that run rotated, for the log. Shared by every switch that
     arms them, so the MoE and attention paths agree on the mapping.
-    Collective (see _chip_places); the same answer on every rank."""
-    if int(mesh.size) != rotated_collectives.CORES:
-        reason = f"the mesh has {int(mesh.size)} cores, not {rotated_collectives.CORES}"
+    Collective (see _chip_places); the same answer on every rank. `cores`:
+    the group sizes the caller's kernels take (16, or 8 too: a 2x2 plane of
+    chips, a pipeline stage of a 2x2x2 slice)."""
+    if int(mesh.size) not in cores:
+        reason = f"the mesh has {int(mesh.size)} cores, not {cores}"
     else:
         try:
             places = _chip_places(mesh, mesh_index, gather, who=flag)

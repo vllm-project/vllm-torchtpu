@@ -287,7 +287,9 @@ def lse_rs_applies(
         and chunks <= _LSE_RS_O_PARTS
         and num_tokens % chunks == 0
         and (num_tokens // chunks) % lse_reduce_scatter.CHUNK_TOKENS == 0
-        and lse_reduce_scatter.chunks_supports(num_tokens, heads, latent, vdim, w_bytes)
+        and lse_reduce_scatter.chunks_supports(
+            num_tokens, heads, latent, vdim, w_bytes, cores=_LSE_RS_WORLD
+        )
     )
 
 
@@ -321,7 +323,7 @@ def prebuild_lse_reduce_scatter(world: int) -> None:
     `world` ranks at model build, not inside a trace (TPU_DCP_MERGE_LSE_RS).
     Collective: every rank reports its chip place. Leaves them unbuilt, with
     the reason logged, when the DCP mesh is not a 2x2x2 slice of 2-core chips
-    with one lane."""
+    (or a 2x2 plane of one: a pipeline stage's 8 cores) with one lane."""
     global _DCP_RANK, _LSE_RS_WORLD
     if _LSE_RS_WORLD:
         return

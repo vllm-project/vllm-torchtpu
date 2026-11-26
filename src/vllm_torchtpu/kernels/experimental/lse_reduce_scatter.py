@@ -13,8 +13,8 @@
 # limitations under the License.
 """Reduce-scatter of projected attention partials that merges their
 log-sum-exps on the way, over the 16 cores of a 2x2x2 slice of 2-core chips
-(rotated halving-doubling by remote DMAs, as
-``rotated_collectives.reduce_scatter``).
+or the 8 of a 2x2 plane of one (rotated halving-doubling by remote DMAs, as
+``rotated_collectives.reduce_scatter``; the group size is the peer table's).
 
 Each core holds, for every row of every head, a partial output ``v`` (bf16,
 normalized by its own softmax sum) and its log-sum-exp ``l``. Two partials of
@@ -47,20 +47,13 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.rotated_collectives import (
-    _BASE,
-    _MATE,
-    _PARTNER,
-    _PRIORITY,
-    _RS_OWN,
-    _RS_TO_MATE,
-    _SENDS,
-    _SLOTS,
     CORES,
     LANES,
     MESH,
-    ROTATIONS,
     TABLE_WIDTH,
     _wait,
+    schedule,
+    table_cores,
 )
 
 COLLECTIVE_ID = 15
@@ -76,21 +69,23 @@ def _column(w):
     return jnp.transpose(jnp.broadcast_to(w, (ROW_TILE, ROW_TILE)))
 
 
-def head_part_rows(tokens):
+def head_part_rows(tokens, cores=CORES):
     """Rows per head of each part of `tokens` rows: whole 32-row units, as
     even as they go, so a part of 4 heads fills whole 128-row tiles."""
-    parts = len(ROTATIONS)
+    parts = schedule(cores).parts
     units = tokens // ROW_UNIT
     return [ROW_UNIT * (units // parts + (j < units % parts)) for j in range(parts)]
 
 
-def _chunk_supported(tokens, heads, latent, vdim):
-    """Whether a chunk of `tokens` rows splits into 16 head blocks of whole
-    128-row part tiles (at most 2,048 rows each), with whole lane tiles."""
-    if heads % CORES or tokens % ROW_UNIT or tokens < len(ROTATIONS) * ROW_UNIT:
+def _chunk_supported(tokens, heads, latent, vdim, cores=CORES):
+    """Whether a chunk of `tokens` rows splits into `cores` head blocks of
+    whole 128-row part tiles (at most 2,048 rows each), with whole lane
+    tiles."""
+    parts = schedule(cores).parts
+    if heads % cores or tokens % ROW_UNIT or tokens < parts * ROW_UNIT:
         return False
-    hb = heads // CORES
-    rows = [hb * p for p in head_part_rows(tokens)]
+    hb = heads // cores
+    rows = [hb * p for p in head_part_rows(tokens, cores)]
     return (
         all(r % ROW_TILE == 0 for r in rows)
         and max(rows) <= MAX_PART_ROWS
@@ -99,23 +94,23 @@ def _chunk_supported(tokens, heads, latent, vdim):
     )
 
 
-def head_lse_tiles(lse, hb):
-    """[t, H] f32 log-sum-exps -> [16 * 3, 16, 128] f32: per head block and
-    part, the values of its heads' part rows in (head, row) order, padded with
-    -inf."""
+def head_lse_tiles(lse, hb, cores=CORES):
+    """[t, H] f32 log-sum-exps -> [cores * parts, 16, 128] f32: per head block
+    and part, the values of its heads' part rows in (head, row) order, padded
+    with -inf."""
     tokens, heads = lse.shape
-    blocks = jnp.transpose(lse).reshape(CORES, hb, tokens)
+    blocks = jnp.transpose(lse).reshape(cores, hb, tokens)
     tiles = []
     start = 0
-    for size in head_part_rows(tokens):
-        part = blocks[:, :, start : start + size].reshape(CORES, hb * size)
+    for size in head_part_rows(tokens, cores):
+        part = blocks[:, :, start : start + size].reshape(cores, hb * size)
         part = jnp.pad(
             part, ((0, 0), (0, MAX_PART_ROWS - hb * size)), constant_values=-jnp.inf
         )
-        tiles.append(part.reshape(CORES, 1, LSE_ROWS, LANES))
+        tiles.append(part.reshape(cores, 1, LSE_ROWS, LANES))
         start += size
     return jnp.concatenate(tiles, axis=1).reshape(
-        CORES * len(ROTATIONS), LSE_ROWS, LANES
+        cores * schedule(cores).parts, LSE_ROWS, LANES
     )
 
 
@@ -166,32 +161,44 @@ DEPTH = 3
 OBUFS = 3
 
 
-def _chunks_need(chunk_tokens, heads, latent, vdim, w_bytes):
+def _obufs(parts, heads):
+    """o buffers for `parts` x heads / 16 groups per chunk: the fewest, at
+    least OBUFS, that divide the group count, so group n of every chunk uses
+    buffer n mod it (3 on the slice; 4 for 2 parts of 4 groups), else 0."""
+    groups = parts * (heads // HEAD_GROUP)
+    return next((k for k in range(OBUFS, groups + 1) if groups % k == 0), 0)
+
+
+def _chunks_need(chunk_tokens, heads, latent, vdim, w_bytes, cores=CORES):
     """Scoped VMEM bytes of `lse_matmul_reduce_scatter_chunks`."""
-    nsub = len(ROTATIONS)
-    per_head = head_part_rows(chunk_tokens)
-    RS = heads // CORES * max(per_head)
+    sch = schedule(cores)
+    nsub = sch.parts
+    per_head = head_part_rows(chunk_tokens, cores)
+    RS = heads // cores * max(per_head)
     return (
-        (DEPTH * nsub * _SLOTS + 2 * 8 * nsub) * RS * vdim * 2
-        + DEPTH * (nsub * _SLOTS + CORES * nsub) * LSE_ROWS * LANES * 4
+        (DEPTH * nsub * sch.slots + 2 * sch.mate * nsub) * RS * vdim * 2
+        + DEPTH * (nsub * sch.slots + cores * nsub) * LSE_ROWS * LANES * 4
         + heads * latent * vdim * w_bytes
         + heads * vdim * 4
-        + OBUFS * max(per_head) * HEAD_GROUP * latent * 2
+        + _obufs(nsub, heads) * max(per_head) * HEAD_GROUP * latent * 2
     )
 
 
-def chunks_supports(tokens, heads, latent, vdim, w_bytes=1, chunk_tokens=CHUNK_TOKENS):
-    """Shapes `lse_matmul_reduce_scatter_chunks` is written for: whole chunks
-    of whole head-block part tiles, in 16-head groups of whole head blocks,
-    with every buffer in scoped VMEM."""
-    hb = heads // CORES
+def chunks_supports(
+    tokens, heads, latent, vdim, w_bytes=1, chunk_tokens=CHUNK_TOKENS, cores=CORES
+):
+    """Shapes `lse_matmul_reduce_scatter_chunks` over `cores` is written for:
+    whole chunks of whole head-block part tiles, in 16-head groups of whole
+    head blocks, with every buffer in scoped VMEM."""
+    hb = heads // cores
     if not (
-        _chunk_supported(chunk_tokens, heads, latent, vdim)
+        _chunk_supported(chunk_tokens, heads, latent, vdim, cores)
         and heads % HEAD_GROUP == 0
+        and _obufs(schedule(cores).parts, heads)
         and (heads // HEAD_GROUP) % 2 == 0
         and HEAD_GROUP % hb == 0
         and hb % 2 == 0
-        and _chunks_need(chunk_tokens, heads, latent, vdim, w_bytes) + (4 << 20)
+        and _chunks_need(chunk_tokens, heads, latent, vdim, w_bytes, cores) + (4 << 20)
         <= VMEM_CAP
     ):
         return False
@@ -238,10 +245,10 @@ def lse_matmul_reduce_scatter_chunks(
     attention calls' latent partials of every head, in row order; the last
     may repeat to fill a fixed count), w [H, C, V] (W_UV, fp8 or bf16),
     w_scale [H, V] f32 or None, lse [t, H] f32 for rows [0, t). Returns
-    [H / 16, t, V] bf16: the merge of head block `rank`, heads-major. rank
-    int32 [1] (this core's mesh index), table int32 [CORES * TABLE_WIDTH]
-    (``rotated_collectives.peer_table`` "reduce_scatter"). other_ids: this
-    core's index on each other mesh axis, if the mesh has any.
+    [H / cores, t, V] bf16: the merge of head block `rank`, heads-major. rank
+    int32 [1] (this core's mesh index), table int32 [cores * TABLE_WIDTH]
+    (``rotated_collectives.peer_table`` "reduce_scatter"), cores 16 or 8.
+    other_ids: this core's index on each other mesh axis, if the mesh has any.
 
     The rows run as t / chunk_tokens chunks. Part by part, each group of 16
     heads of a chunk is copied once and projected (o_h @ W_UV_h on the MXU,
@@ -252,7 +259,7 @@ def lse_matmul_reduce_scatter_chunks(
     before the call. One barrier and one W_UV load serve every chunk; the W_UV
     load and chunk 0's first o copies start before the barrier, whose wait
     comes just before chunk 0's first mate send. Each o group's copies start 2
-    groups before its projection (3 o buffers).
+    groups before its projection (3 o buffers, or 4 for 8 groups).
 
     Loop step i merges chunk i - 1's phase 2 (sending its phase 1), merges
     chunk i - 2's phase 1 (sending its phase 0), projects chunk i (sending its
@@ -280,10 +287,12 @@ def lse_matmul_reduce_scatter_chunks(
     tokens = lse.shape[0]
     V = w.shape[2]
     w_bytes = jnp.dtype(w.dtype).itemsize
+    cores = table_cores(table)
+    sch = schedule(cores)
     if (
         tokens > nparts * span
         or span % chunk_tokens
-        or not chunks_supports(tokens, H, C, V, w_bytes, chunk_tokens)
+        or not chunks_supports(tokens, H, C, V, w_bytes, chunk_tokens, cores)
     ):
         raise ValueError(
             "lse_matmul_reduce_scatter_chunks does not take o parts "
@@ -292,19 +301,20 @@ def lse_matmul_reduce_scatter_chunks(
         )
     per_part = span // chunk_tokens
     chunks = tokens // chunk_tokens
-    hb = H // CORES
-    nsub = len(ROTATIONS)
-    per_head = head_part_rows(chunk_tokens)
+    hb = H // cores
+    nsub = sch.parts
+    per_head = head_part_rows(chunk_tokens, cores)
     starts = [sum(per_head[:j]) for j in range(nsub)]
     sizes = [hb * p for p in per_head]
     RS = max(sizes)
     RH = max(per_head)
     scaled = w_scale is not None
     groups = [(j, q) for j in range(nsub) for q in range(H // HEAD_GROUP)]
-    # Group n of every chunk uses o buffer n mod OBUFS, so the rotation runs
+    # Group n of every chunk uses o buffer n mod obufs, so the rotation runs
     # on across chunks.
-    assert len(groups) % OBUFS == 0 and len(groups) >= 2
-    ltiles = CORES * nsub
+    obufs = _obufs(nsub, H)
+    assert obufs and len(groups) % obufs == 0 and len(groups) >= 2
+    ltiles = cores * nsub
     SENT, KEPT = 0, 1
 
     def peer(p):
@@ -338,8 +348,8 @@ def lse_matmul_reduce_scatter_chunks(
         def at(column):
             return t_ref[base + column]
 
-        mate = at(_MATE)
-        peers = [mate] + [at(_PARTNER + k) for k in range(3)]
+        mate = at(sch.mate_col)
+        peers = [mate] + [at(sch.partner + k) for k in range(sch.n)]
         barrier = pltpu.get_barrier_semaphore()
 
         weights = [pltpu.make_async_copy(w_ref, wbuf, wsem.at[0])]
@@ -349,13 +359,13 @@ def lse_matmul_reduce_scatter_chunks(
             c.start()
 
         def slot(b, j, s):
-            return buf.at[(b * nsub + j) * _SLOTS + s, pl.ds(0, sizes[j])]
+            return buf.at[(b * nsub + j) * sch.slots + s, pl.ds(0, sizes[j])]
 
         def lslot(b, j, s):
-            return lbuf.at[(b * nsub + j) * _SLOTS + s]
+            return lbuf.at[(b * nsub + j) * sch.slots + s]
 
         def rsem(b, j, s):
-            return recv.at[(b * nsub + j) * _SLOTS + s]
+            return recv.at[(b * nsub + j) * sch.slots + s]
 
         def o_group(o_ref, row, n):
             j, q = groups[n]
@@ -366,8 +376,8 @@ def lse_matmul_reduce_scatter_chunks(
                         pl.ds(q * HEAD_GROUP, HEAD_GROUP),
                         pl.ds(t * LANES, LANES),
                     ],
-                    obuf.at[n % OBUFS, t, pl.ds(0, per_head[j])],
-                    osem_in.at[n % OBUFS],
+                    obuf.at[n % obufs, t, pl.ds(0, per_head[j])],
+                    osem_in.at[n % obufs],
                 )
                 for t in range(C // LANES)
             ]
@@ -397,9 +407,9 @@ def lse_matmul_reduce_scatter_chunks(
             """(slot i, SENT or KEPT) of head block `block` in part j."""
             i = jnp.int32(0)
             side = jnp.int32(KEPT)
-            for k in range(8):
-                to_mate = at(_RS_TO_MATE + j * 8 + k) == block
-                kept = at(_RS_OWN + j * 8 + k) == block
+            for k in range(sch.mate):
+                to_mate = at(sch.rs_to_mate + j * sch.mate + k) == block
+                kept = at(sch.rs_own + j * sch.mate + k) == block
                 i = jnp.where(to_mate | kept, k, i)
                 side = jnp.where(to_mate, SENT, side)
             return i, side
@@ -409,10 +419,12 @@ def lse_matmul_reduce_scatter_chunks(
             in set b."""
             for j in range(nsub):
                 _wait(
-                    buf.at[pl.ds((b * nsub + j) * _SLOTS, 8), pl.ds(0, sizes[j])],
+                    buf.at[
+                        pl.ds((b * nsub + j) * sch.slots, sch.mate), pl.ds(0, sizes[j])
+                    ],
                     msend.at[b],
                 )
-            _wait(lbuf.at[pl.ds(b * nsub * _SLOTS, 8 * nsub)], msend.at[b])
+            _wait(lbuf.at[pl.ds(b * nsub * sch.slots, sch.mate * nsub)], msend.at[b])
 
         def project(c, n):
             b = lax.rem(c, DEPTH)
@@ -441,11 +453,11 @@ def lse_matmul_reduce_scatter_chunks(
             for blk in range(HEAD_GROUP // hb):
                 block = q * (HEAD_GROUP // hb) + blk
                 i, side = place(block, j)
-                dst = pair.at[j * 8 + i, side]
+                dst = pair.at[j * sch.mate + i, side]
                 for h in range(0, hb, 2):
                     g = blk * hb + h
                     for k, x in enumerate(
-                        _head_pair(obuf, n % OBUFS, g, rows, C, interpret)
+                        _head_pair(obuf, n % obufs, g, rows, C, interpret)
                     ):
                         head = q * HEAD_GROUP + g + k
                         y = lax.dot_general(
@@ -473,8 +485,11 @@ def lse_matmul_reduce_scatter_chunks(
                 def _(*, i=i, block=block):
                     rv = rsem(b, j, i)
                     for src, dst_ in (
-                        (pair.at[j * 8 + i, SENT, pl.ds(0, sizes[j])], slot(b, j, i)),
-                        (l_ref.at[(c * CORES + block) * nsub + j], lslot(b, j, i)),
+                        (
+                            pair.at[j * sch.mate + i, SENT, pl.ds(0, sizes[j])],
+                            slot(b, j, i),
+                        ),
+                        (l_ref.at[(c * cores + block) * nsub + j], lslot(b, j, i)),
                     ):
                         pltpu.make_async_remote_copy(
                             src,
@@ -494,11 +509,11 @@ def lse_matmul_reduce_scatter_chunks(
             core's own block."""
             b = lax.rem(c, DEPTH)
             arrived(b, j, i)
-            own = lown.at[b * ltiles + at(_RS_OWN + j * 8 + i) * nsub + j]
+            own = lown.at[b * ltiles + at(sch.rs_own + j * sch.mate + i) * nsub + j]
             _merge_rows(
                 slot(b, j, i),
                 lslot(b, j, i),
-                pair.at[j * 8 + i, KEPT, pl.ds(0, sizes[j])],
+                pair.at[j * sch.mate + i, KEPT, pl.ds(0, sizes[j])],
                 own,
                 sizes[j],
                 V,
@@ -507,8 +522,8 @@ def lse_matmul_reduce_scatter_chunks(
         def send_slot(c, j, k, i):
             """Send slot i of part j, chip phase k, to its partner."""
             b = lax.rem(c, DEPTH)
-            dst = _BASE[k] + i - 2**k
-            partner = at(_PARTNER + j * 3 + k)
+            dst = sch.base[k] + i - 2**k
+            partner = at(sch.partner + j * sch.n + k)
             for src, dst_ in (
                 (slot(b, j, i), slot(b, j, dst)),
                 (lslot(b, j, i), lslot(b, j, dst)),
@@ -525,21 +540,21 @@ def lse_matmul_reduce_scatter_chunks(
         def send_phase2(c, j):
             if j == 0:
                 own_lses(c, lax.rem(c, DEPTH)).wait()
-            for i in _SENDS[2]:
+            for i in sch.sends[sch.top]:
                 complete(c, j, i)
-                send_slot(c, j, 2, i)
+                send_slot(c, j, sch.top, i)
 
         def merge_phase(c, j, k):
             """Phase k's merges of part j; for k > 0 each slot that phase
             k - 1 sends goes out as soon as it and the slots sent before it
-            are merged (the send order stays _SENDS[k - 1])."""
+            are merged (the send order stays the schedule's sends[k - 1])."""
             b = lax.rem(c, DEPTH)
-            pending = list(_SENDS[k - 1]) if k else []
+            pending = list(sch.sends[k - 1]) if k else []
             merged = set()
-            for i in _PRIORITY[k]:
-                if k == 2:
+            for i in sch.priority[k]:
+                if k == sch.top:
                     complete(c, j, i)
-                s = _BASE[k] + i
+                s = sch.base[k] + i
                 arrived(b, j, s)
                 _merge_rows(
                     slot(b, j, i),
@@ -559,7 +574,7 @@ def lse_matmul_reduce_scatter_chunks(
             outs = [
                 pltpu.make_async_copy(
                     buf.at[
-                        b * nsub * _SLOTS + j * _SLOTS,
+                        b * nsub * sch.slots + j * sch.slots,
                         pl.ds(h * per_head[j], per_head[j]),
                     ],
                     out_ref.at[h, pl.ds(c * chunk_tokens + starts[j], per_head[j])],
@@ -571,9 +586,9 @@ def lse_matmul_reduce_scatter_chunks(
             for d in outs:
                 d.start()
             for j in range(nsub):
-                first = (b * nsub + j) * _SLOTS
-                _wait(buf.at[pl.ds(first, 7), pl.ds(0, sizes[j])], send.at[b])
-            _wait(lbuf.at[pl.ds(b * nsub * _SLOTS, 7 * nsub)], send.at[b])
+                first = (b * nsub + j) * sch.slots
+                _wait(buf.at[pl.ds(first, sch.chip), pl.ds(0, sizes[j])], send.at[b])
+            _wait(lbuf.at[pl.ds(b * nsub * sch.slots, sch.chip * nsub)], send.at[b])
 
             # The next chunk's projection waited for these mate sends.
             @pl.when(c + 1 >= chunks)
@@ -625,9 +640,12 @@ def lse_matmul_reduce_scatter_chunks(
         # ahead.
         def body(i, carry):
             for j in range(nsub):
-                pl.when((i >= 1) & (i <= chunks))(lambda j=j: merge_phase(i - 1, j, 2))
-            for j in range(nsub):
-                pl.when(i >= 2)(lambda j=j: merge_phase(i - 2, j, 1))
+                pl.when((i >= 1) & (i <= chunks))(
+                    lambda j=j: merge_phase(i - 1, j, sch.top)
+                )
+            for k in range(sch.top - 1, 0, -1):
+                for j in range(nsub):
+                    pl.when(i >= 2)(lambda j=j, k=k: merge_phase(i - 2, j, k))
             for step in proj_steps(i):
                 pl.when(i < chunks)(step)
             for j in range(nsub):
@@ -637,10 +655,10 @@ def lse_matmul_reduce_scatter_chunks(
 
         lax.fori_loop(0, chunks + DEPTH - 1, body, 0)
 
-    need = _chunks_need(chunk_tokens, H, C, V, w_bytes)
+    need = _chunks_need(chunk_tokens, H, C, V, w_bytes, cores)
     kw = {"interpret": interpret} if interpret is not None else {}
     scale = (w_scale if scaled else jnp.zeros((H, V), jnp.float32)).astype(jnp.float32)
-    lses = jax.vmap(lambda x: head_lse_tiles(x, hb))(
+    lses = jax.vmap(lambda x: head_lse_tiles(x, hb, cores))(
         lse.astype(jnp.float32).reshape(chunks, chunk_tokens, H)
     ).reshape(chunks * ltiles, LSE_ROWS, LANES)
     return pl.pallas_call(
@@ -650,18 +668,18 @@ def lse_matmul_reduce_scatter_chunks(
         + [pl.BlockSpec(memory_space=pl.ANY)] * (nparts + 3),
         out_specs=pl.BlockSpec(memory_space=pl.ANY),
         scratch_shapes=[
-            pltpu.VMEM((DEPTH * nsub * _SLOTS, RS, V), jnp.bfloat16),
-            pltpu.VMEM((DEPTH * nsub * _SLOTS, LSE_ROWS, LANES), jnp.float32),
-            pltpu.VMEM((8 * nsub, 2, RS, V), jnp.bfloat16),
+            pltpu.VMEM((DEPTH * nsub * sch.slots, RS, V), jnp.bfloat16),
+            pltpu.VMEM((DEPTH * nsub * sch.slots, LSE_ROWS, LANES), jnp.float32),
+            pltpu.VMEM((sch.mate * nsub, 2, RS, V), jnp.bfloat16),
             pltpu.VMEM((DEPTH * ltiles, LSE_ROWS, LANES), jnp.float32),
             pltpu.VMEM((H, C, V), w.dtype),
             pltpu.VMEM((H, V), jnp.float32),
-            pltpu.VMEM((OBUFS, C // LANES, RH, HEAD_GROUP, LANES), o_parts[0].dtype),
+            pltpu.VMEM((obufs, C // LANES, RH, HEAD_GROUP, LANES), o_parts[0].dtype),
             pltpu.SemaphoreType.DMA((2,)),
-            pltpu.SemaphoreType.DMA((OBUFS,)),
+            pltpu.SemaphoreType.DMA((obufs,)),
             pltpu.SemaphoreType.DMA((DEPTH,)),
             pltpu.SemaphoreType.DMA((DEPTH,)),
-            pltpu.SemaphoreType.DMA((DEPTH * nsub * _SLOTS,)),
+            pltpu.SemaphoreType.DMA((DEPTH * nsub * sch.slots,)),
             pltpu.SemaphoreType.DMA((DEPTH,)),
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.REGULAR((DEPTH,)),

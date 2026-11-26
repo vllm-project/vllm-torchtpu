@@ -71,6 +71,8 @@ def all_gather(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None
     r = x.shape[0]
     if not supports(x.shape, x.dtype):
         raise ValueError(f"row all_gather does not take {x.dtype} {x.shape}")
+    if rc.table_cores(table) != rc.CORES:
+        raise ValueError(f"row all_gather runs over {rc.CORES} cores")
     counts = part_rows(r, row_align(x.shape, x.dtype))
     starts = [sum(counts[:j]) for j in range(PARTS)]
 

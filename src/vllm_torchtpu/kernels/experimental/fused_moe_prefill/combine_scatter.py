@@ -82,6 +82,8 @@ def scatter_table(places):
     half then its own, per offset of CHIP_ORDER) and the slot each part of an
     offset's block takes."""
     layout = rc.Layout(places)
+    if layout.cores != CORES:
+        raise ValueError(f"combine_scatter runs over {CORES} cores, not {layout.cores}")
     rows = []
     for m in range(CORES):
         coords, core = layout.places[m]

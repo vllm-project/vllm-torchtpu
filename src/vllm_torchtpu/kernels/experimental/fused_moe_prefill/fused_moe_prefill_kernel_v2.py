@@ -1680,8 +1680,9 @@ def rotated_scatter_rows(x, rank, table, axis_name):
     [1]); the same bf16 terms, added in another order. Another dtype, or a
     chunk shape the kernel does not take, keeps scatter_rows."""
     chunk = x.shape[0] // token_chunks(x.shape[0])
+    cores = rotated_collectives.table_cores(table)
     if x.dtype != jnp.bfloat16 or not rotated_collectives.reduce_scatter_supports(
-        chunk, x.shape[1]
+        chunk, x.shape[1], cores
     ):
         return scatter_rows(x, axis_name)
     return rotated_collectives.reduce_scatter_chunks(
@@ -1696,8 +1697,9 @@ def rotated_gather_rows(x, rank, table, axis_name):
     rows, copied. Another dtype, or a chunk shape the kernel does not take,
     keeps gather_rows."""
     chunk = x.shape[0] // token_chunks(x.shape[0] * lax.axis_size(axis_name))
+    cores = rotated_collectives.table_cores(table)
     if x.dtype != jnp.bfloat16 or not rotated_collectives.all_gather_supports(
-        chunk, x.shape[1]
+        chunk, x.shape[1], cores=cores
     ):
         return gather_rows(x, axis_name)
     return rotated_collectives.all_gather_chunks(
@@ -1718,7 +1720,7 @@ def rotated_gather_words(w, rank, table, axis_name):
     lanes = rotated_collectives.LANES
     tile = 16 * lanes
     packed_rows = -(-words // tile) * 16
-    width = len(rotated_collectives.ROTATIONS) * lanes
+    width = rotated_collectives.schedule(ranks).parts * lanes
     table = jnp.asarray(table)
 
     def call(c):

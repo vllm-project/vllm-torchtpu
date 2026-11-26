@@ -12,15 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Reduce-scatter and all-gather of a bf16 [rows, hidden] block over the 16
-cores of a 2x2x2 slice of 2-core chips, as rotated halving-doubling by remote
-DMAs.
+cores of a 2x2x2 slice of 2-core chips, or the 8 cores of a 2x2 plane of one
+(a pipeline stage's 4 chips), as rotated halving-doubling by remote DMAs.
 
 Today's XLA collectives over the 16 cores run one ring in mesh order, which
 keeps one chip link per direction busy. Halving-doubling crosses the chip-mate
 link and the x, y and z chip links one after another. The rotated form splits
 the columns into three parts and runs three halving-doublings at once, each
 taking the chip axes in another order (x y z, y z x, z x y), so every chip link
-carries a part in every phase.
+carries a part in every phase. Over 8 cores it is two parts on the plane's two
+chip axes (x y, y x), each with two chip phases.
 
     reduce_scatter  The chip-mate phase first (each core sends its mate the 8
                     row blocks the mate's chip half owns and adds the 8 it
@@ -35,17 +36,21 @@ carries a part in every phase.
                     as it lands. No arithmetic: the output is bitwise the
                     tiled all-gather's.
 
-Row block m of the [16 r, hidden] block is the sum (reduce-scatter) or the
+(Over 8 cores: 4 blocks to the mate and two chip phases.)
+
+Row block m of the [cores r, hidden] block is the sum (reduce-scatter) or the
 shard (all-gather) of the core at mesh index m, as ``lax.psum_scatter`` and
 ``lax.all_gather`` with ``tiled=True`` over the mesh axis leave them. The mesh
 may list the cores in any order: ``peer_table`` reads each core's chip
 coordinates and core index and writes, per mesh index, the peers and the row
-blocks of every phase.
+blocks of every phase. The kernels read the group size off the table's length.
 
 Under the torch bridge the core's own index arrives as data (an int32 [1] in
 SMEM) and peers take the dict form keyed by the axis name; every wait goes on a
 local descriptor of the same bytes (small_collectives/common.py).
 """
+
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -59,35 +64,93 @@ LANES = 128
 # Barrier semaphore group; the other collective kernels use 0, 5, 7, 9, 11 and
 # 13. Both kernels here signal the same four peers, so they share one group.
 COLLECTIVE_ID = 15
-ROTATIONS = (("x", "y", "z"), ("y", "z", "x"), ("z", "x", "y"))
-PARTS = len(ROTATIONS)
 AXES = ("x", "y", "z")
 TABLE_WIDTH = 64
 MESH = pl.DeviceIdType.MESH
 
-# Reduce-scatter scratch per part: 8 slots for the chip-mate's partial sums
-# (they become the sums), then 4, 2 and 1 slots for the blocks received in the
-# three chip phases (phase k, the part's k-th gather axis, receives 2^k).
-_SLOTS = 15
-_BASE = {2: 8, 1: 12, 0: 14}
 # Within chip phase k: the received slots in the order the next phase needs
-# them, and the sends in the order that fills them.
-_PRIORITY = {2: (2, 3, 1, 0), 1: (1, 0), 0: (0,)}
-_SENDS = {k: tuple(s + 2**k for s in _PRIORITY[k]) for k in _PRIORITY}
-_MATE_ORDER = _SENDS[2] + _PRIORITY[2]
+# them (a group of n chip axes takes the phases k < n).
+_PRIORITIES = {2: (2, 3, 1, 0), 1: (1, 0), 0: (0,)}
 
-# Table columns, per part j and chip phase k.
-_PARTNER = 0
-_MATE = 3 * len(ROTATIONS)
-_RS_TO_MATE = _MATE + 1
-_RS_OWN = _RS_TO_MATE + 8 * len(ROTATIONS)
-_AG_SEND = _MATE + 1
-_AG_RECV = _AG_SEND + 7 * len(ROTATIONS)
+
+class Schedule:
+    """The rotated halving-doubling over 2^n chips of 2 cores on n chip axes
+    (n = 3: a 2x2x2 slice, 16 cores; n = 2: a 2x2 plane, 8 cores): n parts,
+    each taking the chip axes in another rotation.
+
+    Reduce-scatter scratch per part: 2^n slots for the chip-mate's partial
+    sums (they become the sums), then 2^(n-1), ..., 1 slots for the blocks
+    received in the chip phases (phase k, the part's k-th gather axis,
+    receives 2^k). Table columns: the partner per (part, chip phase), the
+    mate, then the per-part block columns of each kind."""
+
+    def __init__(self, n):
+        self.n = n
+        self.cores = 2 ** (n + 1)
+        self.parts = n
+        self.mate = 2**n
+        self.chip = 2**n - 1
+        self.slots = 2 ** (n + 1) - 1
+        self.top = n - 1
+        self.base = {self.top: 2**n}
+        for k in range(self.top, 0, -1):
+            self.base[k - 1] = self.base[k] + 2**k
+        self.priority = {k: _PRIORITIES[k] for k in range(n)}
+        self.sends = {
+            k: tuple(s + 2**k for s in self.priority[k]) for k in self.priority
+        }
+        self.mate_order = self.sends[self.top] + self.priority[self.top]
+        self.partner = 0
+        self.mate_col = n * self.parts
+        self.rs_to_mate = self.mate_col + 1
+        self.rs_own = self.rs_to_mate + self.mate * self.parts
+        self.ag_send = self.mate_col + 1
+        self.ag_recv = self.ag_send + self.chip * self.parts
+        assert self.rs_own + self.mate * self.parts <= TABLE_WIDTH
+
+
+SCHEDULES = {s.cores: s for s in (Schedule(3), Schedule(2))}
+_S16 = SCHEDULES[CORES]
+
+
+def schedule(cores=CORES):
+    """The Schedule of a group of `cores` cores (16 or 8)."""
+    if cores not in SCHEDULES:
+        raise ValueError(f"the rotated collectives run over 16 or 8 cores, not {cores}")
+    return SCHEDULES[cores]
+
+
+def table_cores(table):
+    """The group size a peer table was written for (its static length)."""
+    return int(table.shape[0]) // TABLE_WIDTH
+
+
+def rotations(axes):
+    """The parts' chip-axis orders over `axes`: every rotation of them."""
+    axes = tuple(axes)
+    return tuple(axes[j:] + axes[:j] for j in range(len(axes)))
+
+
+# The 2x2x2 slice's schedule, under the names the other kernels import.
+ROTATIONS = rotations(AXES)
+PARTS = len(ROTATIONS)
+_SLOTS = _S16.slots
+_BASE = _S16.base
+_PRIORITY = _S16.priority
+_SENDS = _S16.sends
+_MATE_ORDER = _S16.mate_order
+_PARTNER = _S16.partner
+_MATE = _S16.mate_col
+_RS_TO_MATE = _S16.rs_to_mate
+_RS_OWN = _S16.rs_own
+_AG_SEND = _S16.ag_send
+_AG_RECV = _S16.ag_recv
 
 
 class Layout:
-    """The cores of a 2x2x2 slice of 2-core chips by mesh index: each core's
-    peer on every chip axis (same core index) and its chip-mate."""
+    """The cores of a 2x2x2 slice of 2-core chips, or of a 2x2 plane of one,
+    by mesh index: each core's peer on every chip axis of the group (same core
+    index) and its chip-mate. ``axes`` are the chip axes the group spans."""
 
     def __init__(self, places):
         """``places``: (chip coords (x, y, z), core on chip) per mesh index."""
@@ -96,22 +159,34 @@ class Layout:
         ]
         self.index = {p: m for m, p in enumerate(self.places)}
         chips = {coords for coords, _ in self.places}
+        self.values = [sorted({c[a] for c in chips if len(c) == 3}) for a in range(3)]
+        self.axes = tuple(AXES[a] for a in range(3) if len(self.values[a]) > 1)
+        n = len(self.axes)
+        self.cores = 2 ** (n + 1)
         if (
-            len(self.places) != CORES
-            or len(self.index) != CORES
-            or chips
-            != {(x, y, z) for x in range(2) for y in range(2) for z in range(2)}
+            n not in (2, 3)
+            or len(self.places) != self.cores
+            or len(self.index) != self.cores
+            or any(len(v) > 2 for v in self.values)
+            or any(len(c) != 3 for c in chips)
+            or chips != set(itertools.product(*self.values))
+            or {core for _, core in self.places} - {0, 1}
         ):
             raise ValueError(
-                f"the cores {self.places} are not a 2x2x2 slice of 2-core chips"
+                f"the cores {self.places} are not a 2x2x2 slice of 2-core chips "
+                "nor a 2x2 plane of one"
             )
+        self.rotations = rotations(self.axes)
+        self.schedule = SCHEDULES[self.cores]
 
     def peer(self, m, axis):
         coords, core = self.places[m]
         if axis == "c":
             return self.index[(coords, 1 - core)]
         moved = list(coords)
-        moved[AXES.index(axis)] ^= 1
+        a = AXES.index(axis)
+        lo, hi = self.values[a]
+        moved[a] = hi if moved[a] == lo else lo
         return self.index[(tuple(moved), core)]
 
     def flipped(self, m, axes):
@@ -126,12 +201,13 @@ class Layout:
         the holder's on the axes of i's set bits (bit t: the part's t-th gather
         axis); in chip phase k the holder sends slot i (bit k set) to its
         axis-k partner, whose slot i - 2^k names the same block."""
+        n = len(self.axes)
         mate = self.peer(m, "c")
         partners, to_mate, own = [], [], []
-        for order in ROTATIONS:
-            partners += [self.peer(m, order[k]) for k in range(3)]
-            to_mate += [self.flipped(mate, _bits(order, i)) for i in range(8)]
-            own += [self.flipped(m, _bits(order, i)) for i in range(8)]
+        for order in self.rotations:
+            partners += [self.peer(m, order[k]) for k in range(n)]
+            to_mate += [self.flipped(mate, _bits(order, i)) for i in range(2**n)]
+            own += [self.flipped(m, _bits(order, i)) for i in range(2**n)]
         return partners + [mate] + to_mate + own
 
     def all_gather_row(self, m):
@@ -140,8 +216,8 @@ class Layout:
         of phase k is the core whose chip differs from the holder's on the axes
         of i's set bits; the partner receives the list in the same order."""
         partners, sends, recvs = [], [], []
-        for order in ROTATIONS:
-            for k in range(3):
+        for order in self.rotations:
+            for k in range(len(order)):
                 partner = self.peer(m, order[k])
                 partners.append(partner)
                 for i in range(2**k):
@@ -152,19 +228,19 @@ class Layout:
 
 
 def _bits(order, i):
-    return [order[t] for t in range(3) if i >> t & 1]
+    return [order[t] for t in range(len(order)) if i >> t & 1]
 
 
 def peer_table(places, kind):
-    """int32 [CORES * TABLE_WIDTH]: row m is mesh index m's table for `kind`
-    ("reduce_scatter" or "all_gather")."""
+    """int32 [cores * TABLE_WIDTH]: row m is mesh index m's table for `kind`
+    ("reduce_scatter" or "all_gather"), over the 16 or 8 cores of `places`."""
     layout = Layout(places)
     row_of = {
         "reduce_scatter": layout.reduce_scatter_row,
         "all_gather": layout.all_gather_row,
     }[kind]
     rows = []
-    for m in range(CORES):
+    for m in range(layout.cores):
         row = row_of(m)
         rows.append(row + [0] * (TABLE_WIDTH - len(row)))
     return np.asarray(rows, dtype=np.int32).reshape(-1)
@@ -178,20 +254,21 @@ def part_widths(hidden, parts=PARTS):
     return [LANES * (tiles // parts + (j < tiles % parts)) for j in range(parts)]
 
 
-def reduce_scatter_supports(rows, hidden):
-    """Shapes the reduce-scatter is written for: 16-row blocks of whole tiles,
-    three equal parts."""
-    return rows % (CORES * 16) == 0 and hidden % (len(ROTATIONS) * LANES) == 0
+def reduce_scatter_supports(rows, hidden, cores=CORES):
+    """Shapes the reduce-scatter over `cores` is written for: 16-row blocks of
+    whole tiles, one equal part per rotation."""
+    return rows % (cores * 16) == 0 and hidden % (schedule(cores).parts * LANES) == 0
 
 
-def all_gather_supports(rows, hidden, dtype=jnp.bfloat16):
-    """Whether all_gather takes [rows, hidden] of `dtype`: whole packed row
-    tiles (16 bf16 rows, 32 fp8 rows) and at least one lane tile per part."""
+def all_gather_supports(rows, hidden, dtype=jnp.bfloat16, cores=CORES):
+    """Whether all_gather over `cores` takes [rows, hidden] of `dtype`: whole
+    packed row tiles (16 bf16 rows, 32 fp8 rows) and at least one lane tile
+    per part."""
     tile_rows = 8 * 4 // jnp.dtype(dtype).itemsize
     return (
         rows % max(tile_rows, 16) == 0
         and hidden % LANES == 0
-        and hidden >= len(ROTATIONS) * LANES
+        and hidden >= schedule(cores).parts * LANES
     )
 
 
@@ -213,20 +290,23 @@ def _barrier(peers, axis, dict_ids):
 
 
 def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None):
-    """x [16 r, hidden] bf16 (this core's partial sum) -> [r, hidden] bf16, the
-    sum over the cores of row block `rank`. rank int32 [1] (this core's mesh
-    index), table int32 [CORES * TABLE_WIDTH] (peer_table "reduce_scatter")."""
+    """x [cores r, hidden] bf16 (this core's partial sum) -> [r, hidden] bf16,
+    the sum over the cores of row block `rank`. rank int32 [1] (this core's
+    mesh index), table int32 [cores * TABLE_WIDTH] (peer_table
+    "reduce_scatter"), cores 16 or 8."""
     T, H = x.shape
-    if not reduce_scatter_supports(T, H):
-        raise ValueError(f"reduce_scatter does not take [{T}, {H}]")
-    r = T // CORES
-    nsub = len(ROTATIONS)
+    cores = table_cores(table)
+    if not reduce_scatter_supports(T, H, cores):
+        raise ValueError(f"reduce_scatter over {cores} cores does not take [{T}, {H}]")
+    g = schedule(cores)
+    r = T // cores
+    nsub = g.parts
     W = H // nsub
     RC = 16
     CC = 512 if W % 512 == 0 else LANES
 
     def slot(buf, j, s):
-        return buf.at[j * _SLOTS + s]
+        return buf.at[j * g.slots + s]
 
     def add_into(dst, src):
         """dst += src over [r, W] bf16 VMEM blocks: float32 add, rounded to bf16."""
@@ -251,8 +331,8 @@ def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=
         def at(column):
             return t_ref[base + column]
 
-        mate = at(_MATE)
-        _barrier([mate] + [at(_PARTNER + k) for k in range(3)], axis, dict_ids)
+        mate = at(g.mate_col)
+        _barrier([mate] + [at(g.partner + k) for k in range(g.n)], axis, dict_ids)
 
         def remote(src, dst, s, rv, p):
             pltpu.make_async_remote_copy(
@@ -262,24 +342,24 @@ def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=
         def rows_of(ref, block, j):
             return ref.at[pl.ds(block * r, r), pl.ds(j * W, W)]
 
-        seq = [(j, i) for i in _MATE_ORDER for j in range(nsub)]
+        seq = [(j, i) for i in g.mate_order for j in range(nsub)]
 
         def own_copy(n):
             j, i = seq[n]
             return pltpu.make_async_copy(
-                rows_of(x_ref, at(_RS_OWN + j * 8 + i), j),
+                rows_of(x_ref, at(g.rs_own + j * g.mate + i), j),
                 tmp.at[n % 2],
                 lsem.at[n % 2],
             )
 
         own_copy(0).start()
-        for i in _MATE_ORDER:
+        for i in g.mate_order:
             for j in range(nsub):
                 remote(
-                    rows_of(x_ref, at(_RS_TO_MATE + j * 8 + i), j),
+                    rows_of(x_ref, at(g.rs_to_mate + j * g.mate + i), j),
                     slot(buf, j, i),
                     msend,
-                    recv.at[j * _SLOTS + i],
+                    recv.at[j * g.slots + i],
                     mate,
                 )
 
@@ -292,43 +372,44 @@ def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=
             if n + 1 < len(seq):
                 own_copy(n + 1).start()
             own_copy(n).wait()
-            _wait(slot(buf, j, i), recv.at[j * _SLOTS + i])
+            _wait(slot(buf, j, i), recv.at[j * g.slots + i])
             add_into(slot(buf, j, i), tmp.at[n % 2])
             done.append((j, i))
 
-        for k in (2, 1, 0):
-            for i in _SENDS[k]:
+        for k in range(g.top, -1, -1):
+            for i in g.sends[k]:
                 for j in range(nsub):
-                    if k == 2:
+                    if k == g.top:
                         complete(j, i)
-                    dst = _BASE[k] + i - 2**k
+                    dst = g.base[k] + i - 2**k
                     remote(
                         slot(buf, j, i),
                         slot(buf, j, dst),
                         send,
-                        recv.at[j * _SLOTS + dst],
-                        at(_PARTNER + j * 3 + k),
+                        recv.at[j * g.slots + dst],
+                        at(g.partner + j * g.n + k),
                     )
-            for i in _PRIORITY[k]:
+            for i in g.priority[k]:
                 for j in range(nsub):
-                    if k == 2:
+                    if k == g.top:
                         complete(j, i)
                     _wait(
-                        slot(buf, j, _BASE[k] + i), recv.at[j * _SLOTS + _BASE[k] + i]
+                        slot(buf, j, g.base[k] + i),
+                        recv.at[j * g.slots + g.base[k] + i],
                     )
-                    add_into(slot(buf, j, i), slot(buf, j, _BASE[k] + i))
+                    add_into(slot(buf, j, i), slot(buf, j, g.base[k] + i))
         outs = [
             pltpu.make_async_copy(slot(buf, j, 0), o_ref.at[:, pl.ds(j * W, W)], osem)
             for j in range(nsub)
         ]
         for c in outs:
             c.start()
-        _wait(x_ref.at[pl.ds(0, 8 * r)], msend)
-        _wait(x_ref.at[pl.ds(0, 7 * r)], send)
+        _wait(x_ref.at[pl.ds(0, g.mate * r)], msend)
+        _wait(x_ref.at[pl.ds(0, g.chip * r)], send)
         for c in outs:
             c.wait()
 
-    need = (nsub * _SLOTS + 2) * r * W * 2
+    need = (nsub * g.slots + 2) * r * W * 2
     kw = {"interpret": interpret} if interpret is not None else {}
     return pl.pallas_call(
         kernel,
@@ -340,11 +421,11 @@ def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=
         ],
         out_specs=pl.BlockSpec(memory_space=pl.ANY),
         scratch_shapes=[
-            pltpu.VMEM((nsub * _SLOTS, r, W), jnp.bfloat16),
+            pltpu.VMEM((nsub * g.slots, r, W), jnp.bfloat16),
             pltpu.VMEM((2, r, W), jnp.bfloat16),
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA,
-            pltpu.SemaphoreType.DMA((nsub * _SLOTS,)),
+            pltpu.SemaphoreType.DMA((nsub * g.slots,)),
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA,
         ],
@@ -358,9 +439,10 @@ def reduce_scatter(x, rank, table, *, axis, dict_ids=True, interpret=None, name=
 
 
 def all_gather(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None):
-    """x [r, hidden] bf16 (this core's shard) -> [16 r, hidden] bf16, row
+    """x [r, hidden] bf16 (this core's shard) -> [cores r, hidden] bf16, row
     block m the shard of mesh index m. rank int32 [1] (this core's mesh index),
-    table int32 [CORES * TABLE_WIDTH] (peer_table "all_gather")."""
+    table int32 [cores * TABLE_WIDTH] (peer_table "all_gather"), cores 16 or
+    8."""
     (out,) = all_gather_many(
         (x.astype(jnp.bfloat16),),
         rank,
@@ -375,16 +457,19 @@ def all_gather(x, rank, table, *, axis, dict_ids=True, interpret=None, name=None
 
 def all_gather_many(xs, rank, table, *, axis, dict_ids=True, interpret=None, name=None):
     """`all_gather` of several arrays of the same row count, each in its own
-    type, in one kernel: xs [r, hidden_i] -> [16 r, hidden_i], every array
+    type, in one kernel: xs [r, hidden_i] -> [cores r, hidden_i], every array
     sent part by part along the same rotations as one block would be."""
     r = xs[0].shape[0]
+    cores = table_cores(table)
     for x in xs:
-        if x.shape[0] != r or not all_gather_supports(r, x.shape[1], x.dtype):
+        if x.shape[0] != r or not all_gather_supports(r, x.shape[1], x.dtype, cores):
             raise ValueError(
-                f"all_gather does not take {x.dtype}[{x.shape[0]}, {x.shape[1]}]"
+                f"all_gather over {cores} cores does not take "
+                f"{x.dtype}[{x.shape[0]}, {x.shape[1]}]"
             )
-    T = CORES * r
-    nsub = len(ROTATIONS)
+    g = schedule(cores)
+    T = cores * r
+    nsub = g.parts
     count = len(xs)
     widths = [part_widths(x.shape[1], nsub) for x in xs]
     starts = [[sum(w[:j]) for j in range(nsub)] for w in widths]
@@ -405,9 +490,9 @@ def all_gather_many(xs, rank, table, *, axis, dict_ids=True, interpret=None, nam
         def own(a, j):
             return x_refs[a].at[:, pl.ds(starts[a][j], widths[a][j])]
 
-        mate = at(_MATE)
-        peers = [at(_PARTNER + j * 3 + k) for j in range(nsub) for k in range(3)]
-        _barrier([mate] + peers[:3], axis, dict_ids)
+        mate = at(g.mate_col)
+        peers = [at(g.partner + j * g.n + k) for j in range(nsub) for k in range(g.n)]
+        _barrier([mate] + peers[: g.n], axis, dict_ids)
 
         local_in = [
             pltpu.make_async_copy(x_refs[a], stages[a], lsem.at[a])
@@ -424,30 +509,30 @@ def all_gather_many(xs, rank, table, *, axis, dict_ids=True, interpret=None, nam
         for j in range(nsub):
             for a in range(count):
                 remote(own(a, j), blk(a, me, j), msend, mrecv, mate)
-        for k in range(4):
+        for k in range(g.n + 1):
             for j in range(nsub):
                 if k > 0:
                     for i in range(2 ** (k - 1)):
-                        n = j * 7 + 2 ** (k - 1) - 1 + i
-                        block = at(_AG_RECV + n)
+                        n = j * g.chip + 2 ** (k - 1) - 1 + i
+                        block = at(g.ag_recv + n)
                         for a in range(count):
-                            _wait(blk(a, block, j), recv.at[a * 7 * nsub + n])
+                            _wait(blk(a, block, j), recv.at[a * g.chip * nsub + n])
                         for a in range(count):
                             remote(
                                 blk(a, block, j), blk(a, block, j), msend, mrecv, mate
                             )
-                if k < 3:
-                    partner = peers[j * 3 + k]
+                if k < g.n:
+                    partner = peers[j * g.n + k]
                     for i in range(2**k):
-                        n = j * 7 + 2**k - 1 + i
-                        block = at(_AG_SEND + n)
+                        n = j * g.chip + 2**k - 1 + i
+                        block = at(g.ag_send + n)
                         for a in range(count):
                             src = own(a, j) if i == 0 else blk(a, block, j)
                             remote(
                                 src,
                                 blk(a, block, j),
                                 send,
-                                recv.at[a * 7 * nsub + n],
+                                recv.at[a * g.chip * nsub + n],
                                 partner,
                             )
         local_out = []
@@ -459,9 +544,9 @@ def all_gather_many(xs, rank, table, *, axis, dict_ids=True, interpret=None, nam
             copy.start()
             local_out.append(copy)
         for a in range(count):
-            _wait(o_refs[a].at[pl.ds(0, 7 * r)], send)
-            _wait(o_refs[a].at[pl.ds(0, 8 * r)], msend)
-            _wait(o_refs[a].at[pl.ds(0, 8 * r)], mrecv)
+            _wait(o_refs[a].at[pl.ds(0, g.chip * r)], send)
+            _wait(o_refs[a].at[pl.ds(0, g.mate * r)], msend)
+            _wait(o_refs[a].at[pl.ds(0, g.mate * r)], mrecv)
         for copy in local_out:
             copy.wait()
 
@@ -480,7 +565,7 @@ def all_gather_many(xs, rank, table, *, axis, dict_ids=True, interpret=None, nam
             *(pltpu.VMEM(x.shape, x.dtype) for x in xs),
             pltpu.SemaphoreType.DMA((2 * count,)),
             pltpu.SemaphoreType.DMA,
-            pltpu.SemaphoreType.DMA((7 * nsub * count,)),
+            pltpu.SemaphoreType.DMA((g.chip * nsub * count,)),
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA,
         ],
@@ -535,28 +620,29 @@ def all_gather_many_chunks(xs, rank, table, *, axis, chunk, dict_ids=True):
 _FUSED_VMEM_MAX = 56 << 20
 
 
-def matmul_reduce_scatter_supports(rows, k, hidden, w_dtype):
-    """Shapes the fused projection and reduce-scatter is written for: the
-    reduce-scatter's shapes, an fp8 weight of whole lane tiles, and the weight,
-    the quantized rows and the scratch inside the core's VMEM."""
-    if not reduce_scatter_supports(rows, hidden) or w_dtype != jnp.float8_e4m3fn:
+def matmul_reduce_scatter_supports(rows, k, hidden, w_dtype, cores=CORES):
+    """Shapes the fused projection and reduce-scatter over `cores` is written
+    for: the reduce-scatter's shapes, an fp8 weight of whole lane tiles, and
+    the weight, the quantized rows and the scratch inside the core's VMEM."""
+    if not reduce_scatter_supports(rows, hidden, cores) or w_dtype != jnp.float8_e4m3fn:
         return False
     if k % LANES:
         return False
-    return _matmul_reduce_scatter_vmem(rows, k, hidden) <= _FUSED_VMEM_MAX
+    return _matmul_reduce_scatter_vmem(rows, k, hidden, cores) <= _FUSED_VMEM_MAX
 
 
-def _matmul_reduce_scatter_vmem(rows, k, hidden):
-    r = rows // CORES
-    nsub = len(ROTATIONS)
+def _matmul_reduce_scatter_vmem(rows, k, hidden, cores=CORES):
+    g = schedule(cores)
+    r = rows // cores
+    nsub = g.parts
     W = hidden // nsub
-    blocks = (nsub * _SLOTS + 8 * nsub + 2) * r * W * 2
+    blocks = (nsub * g.slots + g.mate * nsub + 2) * r * W * 2
     padded_r = -(-r // 32) * 32
     return (
         blocks
         + k * hidden
-        + CORES * padded_r * k
-        + CORES * padded_r * LANES * 4
+        + cores * padded_r * k
+        + cores * padded_r * LANES * 4
         + 8 * hidden * 4
     )
 
@@ -579,7 +665,7 @@ def matmul_reduce_scatter(
     in the order the rotated reduce-scatter sends them, each sent while the
     next is computed.
 
-    x_q [16 r, k] fp8 and x_scale [16 r, 1] float32 are ``quantize_tensor``
+    x_q [cores r, k] fp8 and x_scale [cores r, 1] float32 are ``quantize_tensor``
     of the core's activations x; w_q [k, hidden] fp8 and w_s [hidden] float32
     the weight and its per-channel scale. Each block is
     bf16(float32(x_q . w_q) * x_scale * w_s), ``xla_quantized_matmul``'s
@@ -587,16 +673,21 @@ def matmul_reduce_scatter(
     row block `rank` of the sum."""
     T, K = x_q.shape
     H = w_q.shape[1]
-    if not matmul_reduce_scatter_supports(T, K, H, w_q.dtype):
-        raise ValueError(f"matmul_reduce_scatter does not take [{T}, {K}] x [{K}, {H}]")
-    r = T // CORES
-    nsub = len(ROTATIONS)
+    cores = table_cores(table)
+    if not matmul_reduce_scatter_supports(T, K, H, w_q.dtype, cores):
+        raise ValueError(
+            f"matmul_reduce_scatter over {cores} cores does not take "
+            f"[{T}, {K}] x [{K}, {H}]"
+        )
+    g = schedule(cores)
+    r = T // cores
+    nsub = g.parts
     W = H // nsub
     RC = 16
     CC = 512 if W % 512 == 0 else LANES
 
     def slot(buf, j, s):
-        return buf.at[j * _SLOTS + s]
+        return buf.at[j * g.slots + s]
 
     def add_into(dst, src):
         def rows(a, carry):
@@ -654,8 +745,8 @@ def matmul_reduce_scatter(
 
             lax.fori_loop(0, W // CC, cols, 0)
 
-        mate = at(_MATE)
-        _barrier([mate] + [at(_PARTNER + k) for k in range(3)], axis, dict_ids)
+        mate = at(g.mate_col)
+        _barrier([mate] + [at(g.partner + k) for k in range(g.n)], axis, dict_ids)
 
         def remote(src, dst, s, rv, p):
             pltpu.make_async_remote_copy(
@@ -663,11 +754,11 @@ def matmul_reduce_scatter(
             ).start()
 
         n = 0
-        for i in _MATE_ORDER:
+        for i in g.mate_order:
             for j in range(nsub):
-                project(stage.at[n], at(_RS_TO_MATE + j * 8 + i), j)
+                project(stage.at[n], at(g.rs_to_mate + j * g.mate + i), j)
                 remote(
-                    stage.at[n], slot(buf, j, i), msend, recv.at[j * _SLOTS + i], mate
+                    stage.at[n], slot(buf, j, i), msend, recv.at[j * g.slots + i], mate
                 )
                 n += 1
 
@@ -676,32 +767,33 @@ def matmul_reduce_scatter(
         def complete(j, i):
             """Slot i of part j = the mate's partial sum + this core's own block."""
             k = len(done)
-            project(tmp.at[k % 2], at(_RS_OWN + j * 8 + i), j)
-            _wait(slot(buf, j, i), recv.at[j * _SLOTS + i])
+            project(tmp.at[k % 2], at(g.rs_own + j * g.mate + i), j)
+            _wait(slot(buf, j, i), recv.at[j * g.slots + i])
             add_into(slot(buf, j, i), tmp.at[k % 2])
             done.append((j, i))
 
-        for k in (2, 1, 0):
-            for i in _SENDS[k]:
+        for k in range(g.top, -1, -1):
+            for i in g.sends[k]:
                 for j in range(nsub):
-                    if k == 2:
+                    if k == g.top:
                         complete(j, i)
-                    dst = _BASE[k] + i - 2**k
+                    dst = g.base[k] + i - 2**k
                     remote(
                         slot(buf, j, i),
                         slot(buf, j, dst),
                         send,
-                        recv.at[j * _SLOTS + dst],
-                        at(_PARTNER + j * 3 + k),
+                        recv.at[j * g.slots + dst],
+                        at(g.partner + j * g.n + k),
                     )
-            for i in _PRIORITY[k]:
+            for i in g.priority[k]:
                 for j in range(nsub):
-                    if k == 2:
+                    if k == g.top:
                         complete(j, i)
                     _wait(
-                        slot(buf, j, _BASE[k] + i), recv.at[j * _SLOTS + _BASE[k] + i]
+                        slot(buf, j, g.base[k] + i),
+                        recv.at[j * g.slots + g.base[k] + i],
                     )
-                    add_into(slot(buf, j, i), slot(buf, j, _BASE[k] + i))
+                    add_into(slot(buf, j, i), slot(buf, j, g.base[k] + i))
         outs = [
             pltpu.make_async_copy(slot(buf, j, 0), o_ref.at[:, pl.ds(j * W, W)], osem)
             for j in range(nsub)
@@ -709,11 +801,11 @@ def matmul_reduce_scatter(
         for c in outs:
             c.start()
         _wait(stage, msend)
-        _wait(buf.at[pl.ds(0, 7 * nsub)], send)
+        _wait(buf.at[pl.ds(0, g.chip * nsub)], send)
         for c in outs:
             c.wait()
 
-    need = _matmul_reduce_scatter_vmem(T, K, H)
+    need = _matmul_reduce_scatter_vmem(T, K, H, cores)
     kw = {"interpret": interpret} if interpret is not None else {}
     return pl.pallas_call(
         kernel,
@@ -728,11 +820,11 @@ def matmul_reduce_scatter(
         ],
         out_specs=pl.BlockSpec(memory_space=pl.ANY),
         scratch_shapes=[
-            pltpu.VMEM((nsub * _SLOTS, r, W), jnp.bfloat16),
-            pltpu.VMEM((8 * nsub, r, W), jnp.bfloat16),
+            pltpu.VMEM((nsub * g.slots, r, W), jnp.bfloat16),
+            pltpu.VMEM((g.mate * nsub, r, W), jnp.bfloat16),
             pltpu.VMEM((2, r, W), jnp.bfloat16),
             pltpu.SemaphoreType.DMA,
-            pltpu.SemaphoreType.DMA((nsub * _SLOTS,)),
+            pltpu.SemaphoreType.DMA((nsub * g.slots,)),
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA,
         ],
@@ -745,8 +837,8 @@ def matmul_reduce_scatter(
     )(
         rank.reshape(1).astype(jnp.int32),
         table,
-        x_q.reshape(CORES, r, K),
-        x_scale.astype(jnp.float32).reshape(CORES, r, 1),
+        x_q.reshape(cores, r, K),
+        x_scale.astype(jnp.float32).reshape(cores, r, 1),
         w_q,
         w_s.astype(jnp.float32).reshape(1, H),
     )

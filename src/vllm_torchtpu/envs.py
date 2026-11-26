@@ -938,12 +938,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_DCP_MERGE_VSPACE_FUSED is on, once a serving run shows it no slower
     # at every prefill size.
     "TPU_DCP_MERGE_LSE_ROW_PAIRS": env_bool("TPU_DCP_MERGE_LSE_ROW_PAIRS"),
-    # With TPU_DCP_MERGE_VSPACE_FUSED on a 2x2x2 slice of 2-core chips: the
-    # V-space merge projects every head's unweighted partial through W_UV and
-    # sends it with its log-sum-exps through one rotated halving-doubling
-    # reduce-scatter that merges them on the way
-    # (kernels/experimental/lse_reduce_scatter.py), so the lse all-gather
-    # before the merge goes away.
+    # With TPU_DCP_MERGE_VSPACE_FUSED on a 2x2x2 slice of 2-core chips, or a 2x2 plane
+    # of one (DCP8 in a pipeline stage): the V-space merge projects every head's
+    # unweighted partial through W_UV and sends it with its log-sum-exps through one
+    # rotated halving-doubling reduce-scatter that merges them on the way
+    # (kernels/experimental/lse_reduce_scatter.py), so the lse all-gather before the
+    # merge goes away.
     "TPU_DCP_MERGE_LSE_RS": env_bool("TPU_DCP_MERGE_LSE_RS"),
     # With TPU_DCP_MERGE_LSE_RS: only buckets of at most this many tokens take
     # it; 0 = no cap.
@@ -2592,8 +2592,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_PREFILL_SEQ_PARALLEL is on, once an EP model's serving run shows the
     # split no slower at every prefill size.
     "TPU_PREFILL_SEQ_PARALLEL_EP": env_bool("TPU_PREFILL_SEQ_PARALLEL_EP"),
-    # TPU_PREFILL_SEQ_PARALLEL_EP on a 2x2x2 slice of 2-core chips: the split
-    # EP MoE op's reduce-scatter runs as the rotated halving-doubling kernel
+    # TPU_PREFILL_SEQ_PARALLEL_EP on a 2x2x2 slice of 2-core chips (or a 2x2
+    # plane of one: a pipeline stage's 8 cores): the split EP MoE op's
+    # reduce-scatter runs as the rotated halving-doubling kernel
     # (kernels/experimental/rotated_collectives.py) on the TensorCores, one
     # kernel per combine chunk, instead of XLA's reduce-scatter. Same rows on
     # each core; the bf16 sums may add their terms in another order. Other
@@ -2602,13 +2603,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER": env_bool(
         "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER"
     ),
-    # TPU_PREFILL_SEQ_PARALLEL_EP on a 2x2x2 slice of 2-core chips: the split
-    # EP MoE op gathers each combine chunk's rows and routes with the rotated
-    # halving-doubling all-gather (kernels/experimental/rotated_collectives.py)
-    # on the TensorCores, one kernel each, instead of XLA's ring all-gathers.
-    # A gather copies: the same values. Other meshes log a warning and keep
-    # XLA's. Migration switch: delete it, taking the rotated kernel on every
-    # 2x2x2 slice, with TPU_PREFILL_SEQ_PARALLEL_EP.
+    # TPU_PREFILL_SEQ_PARALLEL_EP on a 2x2x2 slice of 2-core chips (or a 2x2 plane of
+    # one): the split EP MoE op gathers each combine chunk's rows and routes with the
+    # rotated halving-doubling all-gather (kernels/experimental/rotated_collectives.py)
+    # on the TensorCores, one kernel each, instead of XLA's ring all-gathers. A gather
+    # copies: the same values. Other meshes log a warning and keep XLA's. Migration
+    # switch: delete it, taking the rotated kernel on every 2x2x2 slice, with
+    # TPU_PREFILL_SEQ_PARALLEL_EP.
     "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER": env_bool(
         "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_GATHER"
     ),
@@ -2638,7 +2639,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # halving-doubling as soon as it is summed, so the chip links work beside
     # the combine. Bitwise the combine followed by the rotated reduce-scatter.
     "TPU_MOE_PREFILL_COMBINE_SCATTER": env_bool("TPU_MOE_PREFILL_COMBINE_SCATTER"),
-    # With TPU_PREFILL_SEQ_PARALLEL on a 2x2x2 slice of 2-core chips: o_proj's
+    # With TPU_PREFILL_SEQ_PARALLEL on a 2x2x2 slice of 2-core chips, or a 2x2
+    # plane of one (a pipeline stage's 8 cores, two chip axes): o_proj's
     # reduce-scatter and the latents' all-gather run as rotated
     # halving-doubling by remote DMAs (kernels/experimental/
     # rotated_collectives.py), every chip link busy in every phase, instead of

@@ -11,7 +11,8 @@ V-space merge over a 16-core mesh.
 - The shape gate takes the served buckets (1,024 and 2,048 tokens, bf16 or
   fp8 W_UV) and refuses chunks that do not fill whole head-block tiles.
 
-The kernel tests run on 16 devices; CPU virtual devices are sufficient, e.g.
+The kernel tests run on 16 devices (the 2x2x2 slice, and the 8 cores of its
+z = 1 plane on the first 8); CPU virtual devices are sufficient, e.g.
 XLA_FLAGS=--xla_force_host_platform_device_count=16."""
 
 import jax
@@ -25,17 +26,18 @@ from jax.sharding import PartitionSpec as P
 from vllm_torchtpu.kernels.experimental import lse_reduce_scatter as lrs
 from vllm_torchtpu.kernels.experimental import rotated_collectives
 
-RANKS, H, C, V = 16, 64, 128, 256
+H, C, V = 64, 128, 256
 CHUNK, CHUNKS = 96, 3
 O_PARTS = 4
 ULPS = 6
 
 
-@pytest.fixture(scope="module")
-def merge():
-    """(kernel result [cores, H / 16, t, V], projections [cores, H, t, V],
+@pytest.fixture(scope="module", params=[16, 8], ids=["slice", "plane"])
+def merge(request):
+    """(kernel result [cores, H / cores, t, V], projections [cores, H, t, V],
     log-sum-exps [cores, H, t]) in float64."""
-    if jax.device_count() < RANKS:
+    RANKS = request.param
+    if jax.device_count() < 16:
         pytest.skip("requires 16 devices; CPU virtual devices are sufficient")
     t = CHUNK * CHUNKS
     rng = np.random.default_rng(0)
@@ -52,6 +54,7 @@ def merge():
         for x in range(2)
         for y in range(2)
         for z in range(2)
+        if RANKS == 16 or z == 1
         for k in range(2)
     ]
     order = rng.permutation(RANKS)
@@ -111,6 +114,7 @@ def merge():
 def _elements_off(got, proj, weights):
     """Elements of `got` more than ULPS bf16 ulps of the largest live term
     away from the `weights` merge of `proj`, over every core's head block."""
+    RANKS = got.shape[0]
     terms = np.where(weights[..., None] > 0, proj, 0.0)
     want = (terms * weights[..., None]).sum(axis=0)
     hb = H // RANKS
@@ -140,14 +144,15 @@ def test_result_is_the_softmax_merge_of_the_projections(merge):
 @pytest.mark.multichip
 def test_the_comparison_sees_the_merge_weights(merge):
     got, proj, lse = merge
-    equal = np.where(np.isfinite(lse), 1.0, 0.0) / RANKS
+    equal = np.where(np.isfinite(lse), 1.0, 0.0) / got.shape[0]
     assert _elements_off(got, proj, equal) > 0
 
 
 @pytest.mark.parametrize("tokens", [1024, 2048])
 @pytest.mark.parametrize("w_bytes", [1, 2])
-def test_takes_the_served_buckets(tokens, w_bytes):
-    assert lrs.chunks_supports(tokens, 64, 512, 256, w_bytes)
+@pytest.mark.parametrize("cores", [16, 8])
+def test_takes_the_served_buckets(tokens, w_bytes, cores):
+    assert lrs.chunks_supports(tokens, 64, 512, 256, w_bytes, cores=cores)
 
 
 @pytest.mark.parametrize(

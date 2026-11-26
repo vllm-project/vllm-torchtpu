@@ -1036,6 +1036,7 @@ def _ep_scatter_places(mesh) -> list | None:
         index,
         "TPU_PREFILL_SEQ_PARALLEL_EP_ROTATED_SCATTER/_GATHER",
         "the split EP MoE's reduce-scatter or gathers",
+        cores=tuple(rotated_collectives.SCHEDULES),
     )
 
 
