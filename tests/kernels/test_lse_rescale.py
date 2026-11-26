@@ -109,7 +109,7 @@ TPU7X = jax.sharding.AbstractMesh(
 )
 
 
-def _scoped_vmem_bytes(tokens, heads=64, dim=512):
+def _scoped_vmem_bytes(tokens, heads=64, dim=512, out_dtype="bfloat16"):
     """The scoped VMEM size in the lowered call's tpu_custom_call config."""
     sds = jax.ShapeDtypeStruct
     with jax.sharding.use_abstract_mesh(TPU7X):
@@ -119,14 +119,16 @@ def _scoped_vmem_bytes(tokens, heads=64, dim=512):
                 sds((tokens, heads, dim), jnp.bfloat16),
                 sds((tokens, heads), jnp.float32),
                 sds((tokens, heads), jnp.float32),
-                "bfloat16",
+                out_dtype,
             )
             .lower(lowering_platforms=("tpu",))
         )
     configs = [
         # MLIR prints the JSON's quotes as \22; the config has no other escapes.
         json.loads(m.group(1).replace("\\22", '"'))
-        for m in re.finditer(r'backend_config = "(.*?)"', lowered.as_text())
+        for line in lowered.as_text().splitlines()
+        if "tpu_custom_call" in line
+        and (m := re.search(r'backend_config = "(.*?)"', line))
     ]
     assert len(configs) == 1
     (scoped,) = configs[0]["scoped_memory_configs"]
@@ -134,9 +136,35 @@ def _scoped_vmem_bytes(tokens, heads=64, dim=512):
 
 
 @pytest.mark.parametrize("tokens,mib", [(64, 36), (80, 44), (96, 48), (4096, 48)])
-def test_vmem_limit_leaves_room_for_the_o_proj_prefetch(tokens, mib):
-    # 64 heads x 512 lanes, bf16 in and out: 128 KiB a token, and one block of
-    # up to 128 tokens on TPU7x (64 MiB of VMEM). The limit is 4 x the in + out
-    # block + 4 MiB, at most 3/4 of VMEM, so a 64- or 80-token decode leaves
-    # room for o_proj's 12 MiB weight prefetch.
+def test_vmem_limit_at_the_decode_shapes(tokens, mib):
+    # 64 heads x 512 lanes, bf16 in and out (the GLM-5.2 DCP decode): 128 KiB
+    # a token, one block of up to 128 tokens on TPU7x (64 MiB of VMEM). The
+    # limit is 4 x the in + out block + 4 MiB, at most 3/4 of VMEM: a 64- or
+    # 80-token call no longer reserves 48 MiB.
     assert _scoped_vmem_bytes(tokens) == mib << 20
+
+
+def _padded(rows, cols, itemsize):
+    """A [rows, cols] VMEM buffer's bytes: 128 lanes by an 8 x 32-bit tile."""
+    sublanes = 8 * 4 // itemsize
+    return -(-rows // sublanes) * sublanes * -(-cols // 128) * 128 * itemsize
+
+
+@pytest.mark.parametrize("out_dtype", ["bfloat16", "float32"])
+@pytest.mark.parametrize("heads,dim", [(64, 512), (16, 128), (8, 128), (4, 64)])
+@pytest.mark.parametrize("tokens", [1, 4, 15, 16, 200, 4096])
+def test_vmem_limit_covers_the_padded_blocks(tokens, heads, dim, out_dtype):
+    # The shapes test_matches_reference runs on TPU. The limit is never more
+    # than 3/4 of VMEM (48 MiB, the old limit), and wherever it is less it
+    # still holds two buffers of the tile-padded partial and result blocks and
+    # a whole-block relayout.
+    limit = _scoped_vmem_bytes(tokens, heads, dim, out_dtype)
+    out_itemsize = jnp.dtype(out_dtype).itemsize
+    row_bytes = heads * dim * (2 + out_itemsize)
+    tile = 8 * 4 // min(2, out_itemsize)
+    block = min(max(tile, (64 << 20) // 4 // row_bytes // tile * tile), tokens)
+    partial = block * _padded(heads, dim, 2)
+    result = heads * _padded(block, dim, out_itemsize)
+    relayout = heads * _padded(block, dim, 2)
+    assert limit <= 48 << 20
+    assert limit == 48 << 20 or limit >= 2 * (partial + result) + relayout
