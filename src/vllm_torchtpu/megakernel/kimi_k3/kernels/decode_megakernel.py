@@ -234,6 +234,9 @@ def _scoped(name):
 
 # Largest supported decode batch; SCATTER_BATCHES lists the token-scatter batches.
 MAX_BATCH = 256
+# DCP32 verify shapes (rows, rows per sequence) whose stack takes each embedding row from its owner (exchanged under the
+# first weight loads) instead of an XLA TP sum of the gathered rows; B1x8 always does (one_sequence_of_eight).
+EMBEDDING_OWNER_SHAPES = ((16, 4), (16, 8))
 # Kimi-K3.1's attention DP2 plain decode also compiles B48 and B80
 # (decode_ops.DSA_DP2_BATCH_SIZES), with the forms of B64 and B96 where
 # their rows allow them.
@@ -15018,7 +15021,8 @@ def decode_local(
     vocabulary = weights["embedding"].shape[0]
 
     embedding_owners = None
-    if index_cache is not None and mla_dcp.one_sequence_of_eight(batch_size, sequence_rows):
+    if index_cache is not None and (mla_dcp.one_sequence_of_eight(batch_size, sequence_rows) or (
+            (batch_size, sequence_rows) in EMBEDDING_OWNER_SHAPES and _config().attention_dp == 1)):
         # The stack takes each row from its owner: zero rows elsewhere (signed zeros cleared, as the TP sum clears
         # them), BF16 column halves packed in 32-bit words.
         local_ids = tokens - rank * vocabulary

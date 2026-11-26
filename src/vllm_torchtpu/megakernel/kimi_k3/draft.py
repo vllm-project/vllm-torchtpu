@@ -54,6 +54,10 @@ from vllm_torchtpu.megakernel.bridge import (
     upload,
 )
 from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
+    call_with_effort,
+    decode_effort_options,
+)
 from vllm_torchtpu.megakernel.kimi_k3.draft_mla import _bank_scores, _draft_noise
 from vllm_torchtpu.megakernel.kimi_k3.program import TP_SIZE, kernel_modules
 
@@ -378,6 +382,11 @@ class DsparkDraft:
                     .view(dtype)
                     .reshape(spec["shape"])
                 )
+                if name == "q":
+                    # [layers, 192, hidden]: 192 is not a whole lane tile, so
+                    # [layers, hidden, 192] was laid out hidden-minor and relaid
+                    # on every call; the kernel contracts it transposed.
+                    value = np.ascontiguousarray(np.swapaxes(value, -1, -2))
             self.weights[name] = upload(value)
         materialize(self.weights["rope"])
         wall = time.perf_counter() - started
@@ -859,7 +868,7 @@ class DsparkDraft:
                             decisions,
                             *scores,
                         ),
-                        {},
+                        decode_effort_options(),
                         priority=2 * rows,
                     )
                 )
@@ -888,7 +897,7 @@ class DsparkDraft:
                                 ),
                                 *scores,
                             ),
-                            {},
+                            decode_effort_options(),
                             priority=2 * rows,
                         )
                     )
@@ -996,7 +1005,8 @@ class DsparkDraft:
             metadata = tuple(s.positions for s in part) + tuple(s.vector for s in part)
             if R > 8:
                 metadata = self._build_metadata(R)(*metadata)
-            out = op(
+            out = call_with_effort(
+                op,
                 *(self.weights[n] for n in self.names),
                 *(s.cache for s in part),
                 *metadata,
@@ -1236,7 +1246,8 @@ class DsparkDraft:
         position and state row (the accepted count)."""
         state = self._own_ring(state)
         op = self._build_single(control, sampled)
-        vector, cache, positions, emitted, following, control_state, *bank = op(
+        outputs = call_with_effort(
+            op,
             *(self.weights[n] for n in self.names),
             state.cache,
             state.positions,
@@ -1248,6 +1259,7 @@ class DsparkDraft:
             decisions,
             *((self.draft_bank(control),) if sampled else ()),
         )
+        vector, cache, positions, emitted, following, control_state, *bank = outputs
         if sampled:
             self._keep_bank(bank[0])
         state = _settled(DraftState(cache, positions, vector))

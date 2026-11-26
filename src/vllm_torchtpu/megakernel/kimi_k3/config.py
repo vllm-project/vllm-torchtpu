@@ -218,9 +218,9 @@ class KernelConfig:
         (2, 8),
         (4, 4),
         (8, 4), (16, 4), (24, 4), (32, 4), (64, 4))
-    # Attention DP2 batched DSpark verifies at these shapes (requests, rows per
-    # sequence): the step's verify operand is built with one op per field for all
-    # requests, not a few small ops per request. The same values.
+    # Batched DSpark verifies at these shapes (requests, rows per sequence), at
+    # attention DP1 or DP2: the step's verify operand is built with one op per field
+    # for all requests, not a few small ops per request. The same values.
     dspark_enter_one_pass_shapes: tuple[tuple[int, int], ...] = (
         (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
     # Routed experts (MXFP4, the pre-shard format).

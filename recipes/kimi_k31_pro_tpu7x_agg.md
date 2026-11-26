@@ -1,4 +1,4 @@
-# Kimi-K3.1-Pro on TPU7x: aggregate, AgentX at concurrency 1, 4 and 8
+# Kimi-K3.1-Pro on TPU7x: aggregate, AgentX at concurrency 1, 4, 8 and 10
 
 This recipe serves Kimi-K3.1-Pro with one aggregate instance on one TPU7x 2x2x4 slice: 4 hosts, 16 chips, 32 devices, tensor parallelism 32. The same engine runs both the prefill and the decode megakernel programs, so there is no KV transfer, no router and no host-memory KV store. It uses the Kimi-K3 megakernel backend of the vllm-torchtpu plugin with presharded weights, DCP32 and an FP8 KV cache in 512-token blocks. The decode runs DSpark speculative decoding; the servers below differ only in how many requests decode at once and how many drafts each batch size gets. Requests above `--max-num-seqs` wait for a decode slot. Each run ends with a one-hour AgentX benchmark against the server.
 
@@ -8,8 +8,9 @@ This recipe serves Kimi-K3.1-Pro with one aggregate instance on one TPU7x 2x2x4 
 | c4 | 4 | 2 | 8208 | 7 |
 | c4, schedule | 4 | 4 | 8224 | 7 at batch 1, 3 at batches 2-4 |
 | c8 | 8 | 4 | 8256 | 7 at batches 1-2, 3 at batches 3-4 |
+| c10 | 10 | 4 | 8256 | 7 at batches 1-2, 3 at batches 3-4 |
 
-`--max-num-batched-tokens` is 8192 prompt tokens plus the 8 rows of a 7-draft verify for each request: `--max-num-seqs` requests for c1 and c4, 8 for c8.
+`--max-num-batched-tokens` is 8192 prompt tokens plus the 8 rows of a 7-draft verify for each request: `--max-num-seqs` requests for c1 and c4, 8 for c8 and c10.
 
 **Hardware:** one TPU7x 2x2x4 slice (4 hosts with 4 chips each). The hosts of the slice must reach each other over the data network. `$PRESHARDED_DIR`, `$MODEL_DIR`, `$DSPARK_DIR` and the caches must be visible on every host (shared storage, or a copy on each host).
 
@@ -144,7 +145,8 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 | c4 | to refresh | 681 | 1.51 | 311.5 | 10.31 | 36,147 | 2,259.2 |
 | c4, schedule | to refresh | 692 | 1.08 | 261.8 | 9.69 | 36,472 | 2,279.5 |
 | c8 | current | 1,386 | 1.29 | 213.1 | 9.66 | 60,740 | 3,796.3 |
+| c10 | current | 1,564 | 1.43 | 209.7 | 10.50 | 70,517 | 4,407.3 |
 
-The c1 and c4 runs served main at 327204a3, the c8 run 573b87fd0 with this change. The c1 and c4 runs predate the aggregate prefill switches, and the c4 runs also the routed expert stream at their 16-row verifies (2 requests with 7 drafts, 4 requests with 3 drafts), the two-stage combine at 2 requests with 7 drafts and the B4x4 and B2x8 verify changes of 573b87fd0 and this change. None had failed requests. The c1 and c4 runs had no degenerate completions; in the c8 run 8 of 1,386 completions (0.6%) degenerated before their end marker. P50 TTFT was 0.46, 0.36, 0.35 and 0.34 s, and P50 and P90 TPOT were 1.95 and 2.04 ms (c1), 2.05 and 3.21 ms (c4), 2.06 and 3.82 ms (c4, schedule) and 3.05 and 4.69 ms (c8).
+The c1 and c4 runs served main at 327204a3, the c8 run 573b87fd0 with the B4x4 and B2x8 verify changes, and the c10 run 22b40843a with the vectorized batched row entry, the owner embedding rows at B4x4 and B2x8 and the draft and entry ops at the decoder's compile effort (this change without the transposed draft q weight). The c1 and c4 runs predate the aggregate prefill switches, and the c4 runs also the routed expert stream at their 16-row verifies (2 requests with 7 drafts, 4 requests with 3 drafts), the two-stage combine at 2 requests with 7 drafts and the B4x4 and B2x8 verify changes of 573b87fd0. None had failed requests. The c1 and c4 runs had no degenerate completions; in the c8 run 8 of 1,386 completions (0.6%) and in the c10 run 8 of 1,564 (0.5%) degenerated before their end marker. P50 TTFT was 0.46, 0.36, 0.35, 0.34 and 0.36 s, and P50 and P90 TPOT were 1.95 and 2.04 ms (c1), 2.05 and 3.21 ms (c4), 2.06 and 3.82 ms (c4, schedule), 3.05 and 4.69 ms (c8) and 3.40 and 4.77 ms (c10).
 
 Accuracy, from an eval-only run of commit 8340c338 with `moonshotai/Kimi-K3.1-Pro` at revision `d9e99b0792a5e93b78ea9bea62a68167e36ddd9e`, the DSpark head at revision `6a2ef20a05efe88aabbf9ecaa12d020c3b0edf94` and the c4 server, drafts verified against the target (no synthetic acceptance fields) and `--enable-auto-tool-choice --tool-call-parser kimi_k3 --reasoning-parser kimi_k3` added: GSM8K exact match 0.9803 (strict) and 0.9795 (flexible extract) over 1,319 questions, and `kimi_tool_call_schema_full` 0.9926 over 408 samples.

@@ -1055,7 +1055,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
                 pending["kv"].start()
 
             pending["q"].wait()
-            q = _bf16(_dot(h, q_buf[...]))  # [T, 192]
+            q = _bf16(_attention_scores(h, q_buf[...]))  # [T, 192] from the [192, hidden] q weight
             if layer + 1 < layers:
                 pending["q"] = layer_copy("q", layer + 1)
                 pending["q"].start()
@@ -1313,7 +1313,7 @@ def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = No
         scratch = (
             *(tpu.VMEM(small_shapes[name].shape, small_shapes[name].dtype) for name in SMALL_NAMES),
             tpu.VMEM((FC_IN, CHUNK), jnp.bfloat16),  # a_buf: fc columns, then projection/LM scratch
-            tpu.VMEM((hidden, 3 * c.head_dim), jnp.bfloat16),  # q_buf
+            tpu.VMEM((3 * c.head_dim, hidden), jnp.bfloat16),  # q_buf (transposed: see DsparkDraft's loader)
             tpu.VMEM((hidden, 2 * c.head_dim), jnp.bfloat16),  # kv_buf
             tpu.VMEM((3 * c.head_dim, CHUNK if R > 4 else hidden), jnp.bfloat16),  # o_buf
             tpu.VMEM((hidden, LM_CHUNK), jnp.bfloat16),  # gate_buf: MLP lanes 0..447, or an LM chunk

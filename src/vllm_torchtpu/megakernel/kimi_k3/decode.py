@@ -57,6 +57,7 @@ from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
     GREEDY,
     Control,
     DecodeOps,
+    call_with_effort,
     dp_group_rows,
 )
 from vllm_torchtpu.megakernel.kimi_k3.pools import (
@@ -543,10 +544,7 @@ class KimiDecoder:
             # tensor ([ENTER_PACK, 1, 128], see ``_pack_vectors``), and ``vectors[j]`` is the same [1, 128] vector either way.
             packs = -(-R // ENTER_PACK) if R > ENTER_PACK else 0
             settings = kernel_config.active()
-            one_pass = (
-                settings.attention_dp == 2
-                and (R, k) in settings.dspark_enter_one_pass_shapes
-            )
+            one_pass = (R, k) in settings.dspark_enter_one_pass_shapes
 
             def fn(control, *rest):
                 if packs:
@@ -1040,8 +1038,11 @@ class KimiDecoder:
                 self._pads.pop() if self._pads else self.draft.new_state(self._zero)
             )
         modes_t = self._modes_for(tuple(modes))
-        (ids,) = self._enter_batched(compiled, k)(
-            self.control, *(s.vector for s in states), modes_t
+        (ids,) = call_with_effort(
+            self._enter_batched(compiled, k),
+            self.control,
+            *(s.vector for s in states),
+            modes_t,
         )
         block = self.block and sampled
         sharded, aux, decisions = self.ops.verify_batched(
