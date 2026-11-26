@@ -1532,26 +1532,129 @@ def _step_plan_ops():
         pooled_qsa_token_select_compressed_dcp_plan_step,
     )
 
+    import fractions
+    import operator
+
     plan_op = pallas.jax_op("qwen4_exp::qsa_step_plan", qsa_step_plan.qsa_step_plan_step)
+
+    # q38 QSAGLUE-6 (U1): the plan's layout for concrete operand shapes, i.e. the
+    # real builder under jax.eval_shape (ints only), cached across fake calls.
+    layouts: dict = {}
+
+    def layout(shapes, dtypes, statics):
+        key = (shapes, dtypes, statics)
+        if key not in layouts:
+            specs, treedef = qsa_step_plan.plan_specs(
+                *(jax.ShapeDtypeStruct(s, d) for s, d in zip(shapes, dtypes)),
+                **dict(statics),
+            )
+            layouts[key] = (
+                treedef,
+                tuple((tuple(int(n) for n in spec.shape), spec.dtype) for spec in specs),
+            )
+        return layouts[key]
 
     @plan_op.register_fake
     def plan_fake(starts, context, positions, pool, compressed_table, shard_index, dcp_rank,
                   compress_ratio, token_topk, shard_size, dcp_size, compressed_slot,
                   main_slot, max_query_len, index_heads, index_dim):
+        """The plan's leaves (shapes only).
+
+        q38 QSAGLUE-6 (U1): under the served Dynamo trace the token dim
+        (``positions`` dim 0) is a SymInt. It is never converted to int here:
+        jax.ShapeDtypeStruct would int() it, which specializes the trace to the
+        example bucket (torch_tpu's default fake refuses SymInt dims for the same
+        reason, pallas.py fake_fn). Instead the layout is the real builder's at
+        the trace's example token count (the SymInt's backed hint, ``node.hint``:
+        no guard) and at nearby
+        counts (+-1, +-2 steps of 8 rows per shard) that give the same layout;
+        each leaf dim is a constant or ``(p * tokens + c) // q``, exact at every
+        probe including the example count, else this raises (fail closed)."""
         operands = (starts, context, positions, pool, compressed_table, shard_index, dcp_rank)
-        specs, _ = qsa_step_plan.plan_specs(
-            *(jax.ShapeDtypeStruct(tuple(t.shape), _jnp_dtype(t.dtype)) for t in operands),
-            compress_ratio=compress_ratio, token_topk=token_topk, shard_size=shard_size,
-            dcp_size=dcp_size, compressed_slot=compressed_slot, main_slot=main_slot,
-            max_query_len=max_query_len, index_heads=index_heads, index_dim=index_dim,
+        statics = (
+            ("compress_ratio", compress_ratio), ("token_topk", token_topk),
+            ("shard_size", shard_size), ("dcp_size", dcp_size),
+            ("compressed_slot", compressed_slot), ("main_slot", main_slot),
+            ("max_query_len", max_query_len), ("index_heads", index_heads),
+            ("index_dim", index_dim),
         )
-        return [
-            positions.new_empty(
-                tuple(spec.shape),
-                dtype=torch.bool if spec.dtype == jax.numpy.bool_ else torch.int32,
+        dtypes = tuple(_jnp_dtype(t.dtype) for t in operands)
+        tokens = positions.shape[0]
+        for i, t in enumerate(operands):
+            for j, d in enumerate(t.shape):
+                if isinstance(d, torch.SymInt) and (i, j) != (2, 0):
+                    raise RuntimeError(
+                        f"step plan fake: operand {i} dim {j} is symbolic; only the "
+                        "token dim (positions dim 0) may be"
+                    )
+
+        def shapes_at(count):
+            return tuple(
+                (count, *positions.shape[1:]) if i == 2 else tuple(t.shape)
+                for i, t in enumerate(operands)
             )
-            for spec in specs
-        ]
+
+        def empties(leaves):
+            return [
+                positions.new_empty(
+                    shape, dtype=torch.bool if dtype == jax.numpy.bool_ else torch.int32
+                )
+                for shape, dtype in leaves
+            ]
+
+        if not isinstance(tokens, torch.SymInt):
+            return empties(layout(shapes_at(tokens), dtypes, statics)[1])
+        # q38 QSAGLUE-8 (U1 fix2): torch 2.13.0 has no symbolic_shapes.hint_int
+        # (p2fr ImportError). The example count is the backed SymInt's hint, read
+        # as torch_tpu's dynamic-shape passes read it (``val.node.hint``; no
+        # guard). An unbacked dim (hint None) or a non-integer hint fails closed.
+        hint = getattr(getattr(tokens, "node", None), "hint", None)
+        if hint is None or isinstance(hint, bool):
+            raise RuntimeError(
+                f"step plan fake: token dim {tokens!r} has no backed hint (node.hint); "
+                "the plan layout needs the trace's example token count"
+            )
+        hint = operator.index(hint)
+        treedef, exact = layout(shapes_at(hint), dtypes, statics)
+        form = [(len(shape), dtype) for shape, dtype in exact]
+        step = 8 * int(shard_size)
+        points = [(hint, exact)]
+        for k in (-2, -1, 1, 2):
+            count = hint + k * step
+            if count <= 0:
+                continue
+            try:
+                probe_treedef, probe = layout(shapes_at(count), dtypes, statics)
+            except Exception:  # noqa: BLE001 - a count the builder rejects is no probe
+                continue
+            if probe_treedef == treedef and [(len(s), d) for s, d in probe] == form:
+                points.append((count, probe))
+        if len(points) < 3:
+            raise RuntimeError(
+                f"step plan fake: {len(points) - 1} probe token count(s) near {hint} give "
+                "this bucket's plan layout; 2 are needed to keep the token dim symbolic"
+            )
+        leaves = []
+        for i, (shape, dtype) in enumerate(exact):
+            dims = []
+            for j, d0 in enumerate(shape):
+                values = [(count, probe[i][0][j]) for count, probe in points]
+                if all(d == d0 for _, d in values):
+                    dims.append(d0)
+                    continue
+                count1, d1 = values[1]
+                slope = fractions.Fraction(d1 - d0, count1 - hint)
+                p, q = slope.numerator, slope.denominator
+                c = q * d0 - p * hint
+                if p <= 0 or any(q * d != p * count + c for count, d in values):
+                    raise RuntimeError(
+                        f"step plan fake: leaf {i} dim {j} is not affine in the token "
+                        f"count (count, dim): {values}"
+                    )
+                dim = tokens if (p, c) == (1, 0) else p * tokens + c
+                dims.append(dim if q == 1 else dim // q)
+            leaves.append((tuple(dims), dtype))
+        return empties(leaves)
 
     select = pallas.jax_op(
         "qwen4_exp::pooled_qsa_token_select_compressed_dcp_plan",
