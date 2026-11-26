@@ -984,12 +984,18 @@ def test_runner_passes_the_padding_answer_and_prefill_requests_to_step_phase(
         def on_step(self, step, reduced, phase):
             seen.append(phase)
 
+    def dp_step_max(t, group):
+        # The branch's per-step reduce; its gloo fallback is all_reduce(MAX).
+        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MAX, group=group)
+        return t
+
     runner = SimpleNamespace(
         _dp_lockstep_enabled=lambda: True,
         num_tokens_paddings=[96, 2048],
         _expert_relayout=Controller(),
         _dp_step_index=0,
         max_num_reqs=64,
+        _dp_step_max=dp_step_max,
     )
 
     def reduce(tensor, **kwargs):
