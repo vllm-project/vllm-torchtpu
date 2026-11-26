@@ -51,7 +51,7 @@ def _partial(tokens, heads, dim, ranks=4):
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("out_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("heads,dim", [(64, 512), (16, 128), (8, 128), (4, 64)])
-@pytest.mark.parametrize("tokens", [1, 4, 16, 200, 4096])
+@pytest.mark.parametrize("tokens", [1, 4, 15, 16, 64, 80, 200, 4096])
 def test_matches_reference(tokens, heads, dim, out_dtype):
     output, lse, merged = _partial(tokens, heads, dim)
     got = np.asarray(lse_rescale_head_major(output, lse, merged, out_dtype), np.float32)
@@ -152,7 +152,7 @@ def _padded(rows, cols, itemsize):
 
 @pytest.mark.parametrize("out_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("heads,dim", [(64, 512), (16, 128), (8, 128), (4, 64)])
-@pytest.mark.parametrize("tokens", [1, 4, 15, 16, 200, 4096])
+@pytest.mark.parametrize("tokens", [1, 4, 15, 16, 64, 80, 200, 4096])
 def test_vmem_limit_covers_the_padded_blocks(tokens, heads, dim, out_dtype):
     # The shapes test_matches_reference runs on TPU. The limit is never more
     # than 3/4 of VMEM (48 MiB, the old limit), and wherever it is less it
