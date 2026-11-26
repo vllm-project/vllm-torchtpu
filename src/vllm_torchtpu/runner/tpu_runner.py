@@ -6851,8 +6851,20 @@ class TPUModelRunner(GPUModelRunner):
                     f"{self._pp_topk_buffer.shape[0]} rows, fewer than the "
                     f"{self.max_num_tokens} tokens a hand-off carries"
                 )
+            hidden_rows = self._pp_hidden_rows_fn()
+            hidden_max_rows = None
+            if hidden_rows is not None:
+                self._pp_check_split_buckets()
+                hidden_max_rows = max(
+                    hidden_rows(n)
+                    for n in (*self.num_tokens_paddings, self.max_num_tokens)
+                )
             self._pp_wave = PPWave(
-                self.device, self.max_num_tokens, self._pp_intermediate_template
+                self.device,
+                self.max_num_tokens,
+                self._pp_intermediate_template,
+                hidden_rows=hidden_rows,
+                hidden_max_rows=hidden_max_rows,
             )
             self._pp_wave.warmup()
         if self.enforce_eager:
@@ -7807,6 +7819,31 @@ class TPUModelRunner(GPUModelRunner):
                     (num_tokens, *shape), dtype=dtype, device=self.device
                 )
         return IntermediateTensors(tensors)
+
+    def _pp_check_split_buckets(self) -> None:
+        """The pipeline chunk buckets come after the split armed: refuse one
+        the split would serve but cannot divide into the MoE's chunk blocks."""
+        from vllm_torchtpu.layers.adapter import prefill_token_split
+
+        uneven = prefill_token_split.uneven_split_buckets(
+            self.model, self.num_tokens_paddings
+        )
+        if uneven:
+            raise RuntimeError(
+                f"TPU_PREFILL_SEQ_PARALLEL: pipeline chunk buckets {uneven} do "
+                "not split into the MoE's chunk blocks; turn the split off or "
+                "choose another chunk granularity"
+            )
+
+    def _pp_hidden_rows_fn(self):
+        """TPU_PREFILL_SEQ_PARALLEL: padded token count -> the hidden-state
+        rows per device a pipeline hand-off carries, or None (every token's
+        row)."""
+        if not envs.TPU_PREFILL_SEQ_PARALLEL:
+            return None
+        from vllm_torchtpu.layers.adapter import prefill_token_split
+
+        return prefill_token_split.handoff_rows_fn(self.model)
 
     def _pp_take_topk_indices(
         self, intermediate_tensors: IntermediateTensors | None, rows: int

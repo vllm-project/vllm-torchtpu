@@ -154,7 +154,15 @@ class PPWave:
         device: torch.device,
         max_rows: int,
         template: dict[str, tuple[tuple[int, ...], torch.dtype]],
+        hidden_rows: Any = None,
+        hidden_max_rows: int | None = None,
     ):
+        """`hidden_rows` maps a forward's padded token count to the rows of
+        hidden states it hands on per device (TPU_PREFILL_SEQ_PARALLEL: a
+        core's rows of a split bucket), at most `hidden_max_rows`; by default
+        every token's row. Only those rows travel; the receiving stage gets
+        them at the top of a [tokens, hidden] tensor. The side tensors always
+        carry every token's row."""
         from vllm.distributed.parallel_state import get_pp_group
 
         from vllm_torchtpu.distributed.pcp import get_pcp_rank, get_pcp_world_size
@@ -184,18 +192,35 @@ class PPWave:
         # so the order matches across stages.
         self.carried = (HIDDEN_STATES, *extras)
         self.max_rows = int(max_rows)
+        self.hidden_rows = hidden_rows if hidden_rows is not None else (lambda n: n)
+        self.hidden_max_rows = int(
+            hidden_max_rows if hidden_max_rows is not None else max_rows
+        )
         self.op = pp_permute_op(get_or_create_pp_mesh(), num_tensors=len(self.carried))
         # See the module docstring.
         self.drain_before_handoff = stage_chips() > 1
         self.zeros = tuple(
             torch.zeros(
-                (self.max_rows, *template[key][0]),
+                (
+                    self.hidden_max_rows if key == HIDDEN_STATES else self.max_rows,
+                    *template[key][0],
+                ),
                 dtype=template[key][1],
                 device=device,
             )
             for key in self.carried
         )
         self.zero = self.zeros[0]
+        # The residual and the padding of a split hand-off: every token's row.
+        self.zero_rows = (
+            self.zero
+            if self.hidden_max_rows == self.max_rows
+            else torch.zeros(
+                (self.max_rows, *template[HIDDEN_STATES][0]),
+                dtype=template[HIDDEN_STATES][1],
+                device=device,
+            )
+        )
         self.launches = 0
         self.bursts = 0
         self.burst_open = False
@@ -209,8 +234,8 @@ class PPWave:
             self.column,
             self.columns,
             ", ".join(
-                f"{key}[{self.max_rows}, {template[key][0][0]}] {template[key][1]}"
-                for key in self.carried
+                f"{key}[{z.shape[0]}, {template[key][0][0]}] {template[key][1]}"
+                for key, z in zip(self.carried, self.zeros)
             ),
         )
 
@@ -226,9 +251,12 @@ class PPWave:
     def _pad(
         self, carried: tuple[torch.Tensor, ...], rows: int
     ) -> tuple[torch.Tensor, ...]:
-        if rows == self.max_rows:
-            return carried
-        return tuple(torch.cat([t, z[rows:]]) for t, z in zip(carried, self.zeros))
+        # Each tensor to its buffer's rows; the hidden states may carry fewer
+        # rows than the side tensors (`hidden_rows`).
+        return tuple(
+            t if t.shape[0] == z.shape[0] else torch.cat([t, z[t.shape[0] :]])
+            for t, z in zip(carried, self.zeros)
+        )
 
     def warmup(self) -> None:
         """One launch outside any burst on every device, carrying a value
@@ -284,7 +312,15 @@ class PPWave:
         # Copies: the next launch overwrites the received buffers. The
         # residual is zero: the sum arrived as the hidden states.
         tensors = {key: x[:rows].clone() for key, x in zip(self.carried, out)}
-        tensors[RESIDUAL] = self.zero[:rows].clone()
+        hidden = self.hidden_rows(rows)
+        if hidden < rows:
+            # The model takes [rows, hidden] intermediate tensors (its traced
+            # shapes follow the token count); the rows past what arrived are
+            # zeros it does not read.
+            tensors[HIDDEN_STATES] = torch.cat(
+                [out[0][:hidden], self.zero_rows[: rows - hidden]]
+            )
+        tensors[RESIDUAL] = self.zero_rows[:rows].clone()
         return IntermediateTensors(tensors)
 
     def end_forward(self, tensors: dict[str, torch.Tensor] | None, rows: int) -> None:
