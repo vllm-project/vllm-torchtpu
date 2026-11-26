@@ -105,6 +105,7 @@ def build_fields(
     shard_size: int,
     dcp_size: int,
     compressed_slot: int,
+    main_slot: int,
     max_query_len: int,
     index_heads: int,
     index_dim: int,
@@ -113,16 +114,45 @@ def build_fields(
     (``pooled_qsa``). ``pool`` / ``compressed_table`` give static shapes only;
     their values are never read. ``shard_index`` is the pair's shard (TP rank
     // DCP), as the layer's select op takes it."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.qwen4_exp import fused_kv_write as fkw
     from vllm_torchtpu.kernels.qwen4_exp import pooled_qsa as pq
+    from vllm_torchtpu.kernels.qwen4_exp import qsa as qk
 
     plan = StepPlan()
     tokens, slots = len(positions), len(context)
     dcp = (dcp_rank, dcp_size)
-    _, _, req, logical, valid, _, _ = plan.site(
+    _, _, req, logical, valid, main_valid, main_rows = plan.site(
         "tokmeta",
         lambda: pq._token_fields(tokens, starts, context, slots, pool.shape[1], dcp),
     )
     lengths = plan.site("lengths", lambda: pq._plan_lengths(valid, logical))
+    # (d) The cache writers' table-free lists: _indexer_updates' ``complete``,
+    # compressed_pairs' write / mask / value index and the LEAN writer's lists,
+    # on the layer's own fused-writer decision (qsa_cache_writes).
+    complete = plan.site("complete", lambda: qk.complete_mask(valid, logical, compress_ratio))
+    fused = (
+        envs.VLLM_TPU_QSA_FUSED_KV_WRITE
+        and tokens <= slots * max_query_len
+        and fkw.fused_write_supported(pool, tokens, slots, main_slot if main_slot >= 0 else None)
+    )
+    if fused:
+        write, _, mask, _ = plan.site(
+            "pairs",
+            lambda: pq._pair_fields(
+                complete, req, logical, starts, context, compress_ratio, pool.shape[1], dcp,
+                tokens,
+            ),
+        )
+        if fkw.lean_writer_enabled():
+            plan.site(
+                "lean_main",
+                lambda: fkw.lean_main_fields(
+                    main_rows, main_valid, starts[:-1], starts[1:] - starts[:-1],
+                    max_query_len, tokens, pool.shape[1],
+                ),
+            )
+            plan.site("lean_comp", lambda: fkw.lean_comp_fields(write, mask, pool.shape[-1]))
     width = tokens // shard_size
     _, sub_starts, sub_context, own_lengths, own_req = plan.site(
         "shard",
@@ -175,6 +205,7 @@ def qsa_step_plan_step(
     shard_size: int,
     dcp_size: int,
     compressed_slot: int,
+    main_slot: int,
     max_query_len: int,
     index_heads: int,
     index_dim: int,
@@ -191,8 +222,8 @@ def qsa_step_plan_step(
     fields = build_fields(
         starts, context, positions, pool, compressed_table, shard_index, dcp_rank,
         compress_ratio=compress_ratio, token_topk=token_topk, shard_size=shard_size,
-        dcp_size=dcp_size, compressed_slot=compressed_slot, max_query_len=max_query_len,
-        index_heads=index_heads, index_dim=index_dim,
+        dcp_size=dcp_size, compressed_slot=compressed_slot, main_slot=main_slot,
+        max_query_len=max_query_len, index_heads=index_heads, index_dim=index_dim,
     )
     leaves = jax.tree_util.tree_leaves(fields)
     _check_leaves(leaves)

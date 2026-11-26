@@ -527,9 +527,33 @@ def merged_span(slot: int) -> int:
     return -slot % MERGED_SPAN_CODES + 1
 
 
+def _pair_fields(complete, req, logical, starts, context, ratio, page_rows, dcp, count):
+    """``compressed_pairs``' table-free parts (the step plan's ``pairs`` site):
+    ``(write, row_pair, mask, local_index)``; the pair index is
+    ``table[req, logical // span] * pairs_per_page + row_pair`` (+ the slot's
+    offset) and the values ``keys[local_index]``."""
+    group = logical // ratio
+    end = context[req] + starts[req + 1] - starts[req]
+    write = complete & ((group % 2 == 1) | (logical + ratio >= end))
+    if dcp is not None:
+        rank, size = dcp
+        owner = (logical // page_rows) % size
+        write = write & (owner == jnp.asarray(rank).reshape(()).astype(owner.dtype))
+    row_pair = (logical % page_rows) // (2 * ratio)
+    first_end = (group // 2 * 2 + 1) * ratio - 1
+    local = (
+        starts[req, None]
+        + first_end[:, None]
+        + jnp.arange(2)[None] * ratio
+        - context[req, None]
+    )
+    mask = (local >= starts[req, None]) & (local < starts[req + 1, None])
+    return write, row_pair, mask, jnp.clip(local, 0, count - 1)
+
+
 def compressed_pairs(
     pool, keys, complete, req, logical, starts, context, table, ratio, slot=0, dcp=None,
-    prefill_rows=False,
+    prefill_rows=False, step_plan=None,
 ):
     """Pair destinations, writers, half masks and values of ``write_compressed``.
 
@@ -545,6 +569,31 @@ def compressed_pairs(
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
     width = pool.shape[-1]
     pairs_per_page = math.prod(pool.shape[1:-1]) // packing
+    if step_plan is not None:
+        # q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN): the table-free parts from the
+        # plan (``_pair_fields``); the table gather and the values stay here.
+        if slot < 0:
+            raise ValueError("step_plan covers unmerged compressed keys (slot >= 0)")
+        write, row_pair, mask, local_index = step_plan.site(
+            "pairs",
+            lambda: _pair_fields(
+                complete, req, logical, starts, context, ratio, pool.shape[1], dcp, len(keys)
+            ),
+        )
+        span = pool.shape[1] if dcp is None else dcp[1] * pool.shape[1]
+        layer_pairs = pool.shape[1] // (2 * ratio)
+        pair = table[req, logical // span] * pairs_per_page + row_pair
+        if slot > 0:
+            assert (slot + 1) * layer_pairs <= pairs_per_page, (
+                "packed compressed-key slot exceeds its pool page"
+            )
+            pair = pair + slot * layer_pairs
+        if glueb.value_shift_applies(keys, ratio, prefill_rows):  # q38 PSTEP-GLUEB G2b (default off)
+            values = glueb.value_shift(keys, starts, context)
+        else:
+            values = keys[local_index]
+        values = jnp.pad(values, ((0, 0), (0, 0), (0, width - keys.shape[-1])))
+        return pair, write, mask, values
     group = logical // ratio
     end = context[req] + starts[req + 1] - starts[req]
     write = complete & ((group % 2 == 1) | (logical + ratio >= end))
@@ -2012,8 +2061,13 @@ def qsa_cache_writes(
         # Request row r reads and writes ring row r (slots is r or -1).
         rows_are_slots=fused or envs.VLLM_TPU_QSA_RING_SELECT,
         **({"prefill_rows": True} if glueb.prefill_step(len(k), len(ring_ids), max_query_len) else {}),
-        # q38 QSAGLUE-2: the plan's token metadata (the same _token_metadata values).
-        **({"token_meta": (req, logical, valid)} if step_plan is not None else {}),
+        # q38 QSAGLUE-2: the plan's token metadata (the same _token_metadata values)
+        # and its ``complete`` site.
+        **(
+            {"token_meta": (req, logical, valid), "step_plan": step_plan}
+            if step_plan is not None
+            else {}
+        ),
     )
     ids = jnp.where(active, ring_ids, 0)
     if fused:
@@ -2029,6 +2083,7 @@ def qsa_cache_writes(
             compress_ratio,
             compressed_slot,
             **({"dcp": compressed_dcp} if compressed_dcp is not None else {}),
+            **({"step_plan": step_plan} if step_plan is not None else {}),
         )
         pool = fused_layer_write(
             pool,
@@ -2054,6 +2109,7 @@ def qsa_cache_writes(
             run_starts=starts[:-1],
             run_lengths=starts[1:] - starts[:-1],
             run_length=max_query_len,
+            **({"step_plan": step_plan} if step_plan is not None else {}),
         )
         pool = write_ring_and_tags(
             pool, ring.reshape(len(ids), -1), tags.reshape(len(ids), -1), ids
@@ -3487,7 +3543,8 @@ def pooled_qsa_token_select_compressed_dcp_plan_step(
     step_plan = qsa_step_plan.consume(
         plan, starts, context, positions, pool, compressed_table, shard_index, dcp_rank,
         compress_ratio=compress_ratio, token_topk=token_topk, shard_size=shard_size,
-        dcp_size=dcp_size, compressed_slot=compressed_slot, max_query_len=max_query_len,
+        dcp_size=dcp_size, compressed_slot=compressed_slot, main_slot=main_slot,
+        max_query_len=max_query_len,
         index_heads=index_qk.shape[1] // niq.shape[0] - 1, index_dim=niq.shape[0],
     )
     qsa_glue_keys.engaged(

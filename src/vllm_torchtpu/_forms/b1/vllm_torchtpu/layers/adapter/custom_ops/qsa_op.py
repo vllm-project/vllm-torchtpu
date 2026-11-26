@@ -1537,13 +1537,13 @@ def _step_plan_ops():
     @plan_op.register_fake
     def plan_fake(starts, context, positions, pool, compressed_table, shard_index, dcp_rank,
                   compress_ratio, token_topk, shard_size, dcp_size, compressed_slot,
-                  max_query_len, index_heads, index_dim):
+                  main_slot, max_query_len, index_heads, index_dim):
         operands = (starts, context, positions, pool, compressed_table, shard_index, dcp_rank)
         specs, _ = qsa_step_plan.plan_specs(
             *(jax.ShapeDtypeStruct(tuple(t.shape), _jnp_dtype(t.dtype)) for t in operands),
             compress_ratio=compress_ratio, token_topk=token_topk, shard_size=shard_size,
-            dcp_size=dcp_size, compressed_slot=compressed_slot, max_query_len=max_query_len,
-            index_heads=index_heads, index_dim=index_dim,
+            dcp_size=dcp_size, compressed_slot=compressed_slot, main_slot=main_slot,
+            max_query_len=max_query_len, index_heads=index_heads, index_dim=index_dim,
         )
         return [
             positions.new_empty(

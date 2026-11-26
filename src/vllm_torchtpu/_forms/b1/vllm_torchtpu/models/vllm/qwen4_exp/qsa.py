@@ -1340,6 +1340,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             shard_size=self.tp_size // self.main_kv_dcp,
             dcp_size=int(self.main_kv_dcp),
             compressed_slot=int(kw.get("compressed_slot", 0)),
+            main_slot=int(kw.get("main_slot", -1)),
             max_query_len=int(kw.get("max_query_len", 1)),
             index_heads=int(self.index_n_heads),
             index_dim=int(self.index_head_dim),
