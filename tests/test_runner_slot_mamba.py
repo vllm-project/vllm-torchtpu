@@ -13,9 +13,9 @@
 # limitations under the License.
 """GDN and KDA groups that take no scheduler blocks
 (core/runner_slot_mamba.py): the gate and its TPU_SKIP_MAMBA_SCHEDULER_BLOCKS=0
-opt-out, the slot-pool check, vLLM's registry and layer grouping, and
-admission / decode / free through vLLM's own KVCacheManager. No model weights
-or TPU execution."""
+opt-out, the slot-pool check, vLLM's registry and layer grouping, admission /
+decode / free through vLLM's own KVCacheManager, and vLLM's capacity
+estimates. No model weights or TPU execution."""
 
 import dataclasses
 from unittest.mock import MagicMock, patch
@@ -27,7 +27,8 @@ from vllm.v1 import kv_cache_spec_registry
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinatorNoPrefixCache
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+from vllm.v1.core.kv_cache_planning import get_kv_cache_groups, max_memory_usage_bytes
+from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -62,6 +63,12 @@ GDN = MambaAttentionBackendEnum.GDN_ATTN
 # KDA layers (Kimi, OLMo 3.5) report LINEAR.
 KDA = MambaAttentionBackendEnum.LINEAR
 ATTN_PAGE_BYTES = 2 * BLOCK * 8 * 128 * 2  # K and V, 8 heads x 128, bf16
+# Both layouts, for the tests that count blocks per request.
+MAMBA_GROUP_LAYOUTS = pytest.mark.parametrize(
+    "mamba_type, num_groups",
+    [(GDN, NUM_GDN_GROUPS), (KDA, NUM_KDA_GROUPS)],
+    ids=["gdn", "kda"],
+)
 
 
 def _attn_spec() -> FullAttentionSpec:
@@ -289,16 +296,13 @@ class TestSchedulerAccounting:
 
     def _manager(
         self,
-        spec_cls,
+        mamba_spec: MambaSpec,
         num_blocks: int = 131,
-        mamba_type=GDN,
         num_mamba_groups: int = NUM_GDN_GROUPS,
     ) -> KVCacheManager:
         groups = [KVCacheGroupSpec(["attn_0"], _attn_spec())]
         groups += [
-            KVCacheGroupSpec(
-                [f"mamba_{i}"], _mamba_spec(spec_cls, mamba_type=mamba_type)
-            )
+            KVCacheGroupSpec([f"mamba_{i}"], mamba_spec)
             for i in range(num_mamba_groups)
         ]
         config = KVCacheConfig(
@@ -332,17 +336,37 @@ class TestSchedulerAccounting:
             admitted.append(req)
         return admitted
 
-    def test_stock_spec_charges_gdn_blocks(self):
-        # 130 usable blocks; each request takes 10 attention + 3 GDN.
-        manager = self._manager(MambaSpec)
+    @MAMBA_GROUP_LAYOUTS
+    def test_stock_spec_charges_mamba_blocks(self, mamba_type, num_groups):
+        # 130 usable blocks; each request takes 10 attention blocks plus one
+        # per mamba group: 130 // 13 = 10 with 3 GDN groups, 130 // 17 = 7
+        # with 7 KDA groups.
+        manager = self._manager(
+            _mamba_spec(mamba_type=mamba_type), num_mamba_groups=num_groups
+        )
         assert not any(
             isinstance(m, RunnerSlotMambaManager)
             for m in manager.coordinator.single_type_managers
         )
-        assert len(self._fill(manager, 13)) == 10
+        admitted = self._fill(manager, 14)
+        assert len(admitted) == 130 // (10 + num_groups)
+        for req in admitted:
+            attn_ids, *mamba_ids = manager.get_block_ids(req.request_id)
+            assert len(attn_ids) == 10
+            assert [len(ids) for ids in mamba_ids] == [1] * num_groups
 
-    def test_runner_slot_spec_charges_attention_only(self):
-        manager = self._manager(RunnerSlotMambaSpec)
+    @MAMBA_GROUP_LAYOUTS
+    def test_runner_slot_spec_charges_attention_only(
+        self, flag_default, mamba_type, num_groups
+    ):
+        # The spec as the gate hands it to vLLM on the compact layout.
+        spec = maybe_runner_slot_mamba_spec(
+            _mamba_spec(mamba_type=mamba_type),
+            _vllm_config(),
+            runner_owns_slots=True,
+        )
+        assert type(spec) is RunnerSlotMambaSpec
+        manager = self._manager(spec, num_mamba_groups=num_groups)
         assert type(manager.coordinator) is KVCacheCoordinatorNoPrefixCache
         managers = manager.coordinator.single_type_managers
         assert all(type(m) is RunnerSlotMambaManager for m in managers[1:])
@@ -351,38 +375,51 @@ class TestSchedulerAccounting:
         assert len(admitted) == 13
         assert manager.block_pool.get_num_free_blocks() == 0
         for req in admitted:
-            attn_ids, *gdn_ids = manager.get_block_ids(req.request_id)
+            attn_ids, *mamba_ids = manager.get_block_ids(req.request_id)
             assert len(attn_ids) == 10
-            assert gdn_ids == [[]] * NUM_GDN_GROUPS
+            assert mamba_ids == [[]] * num_groups
 
-    @pytest.mark.parametrize(
-        "spec_cls, expected_admitted",
-        # 130 usable blocks; each request takes 10 attention blocks, plus one
-        # per KDA group on the stock spec: 130 // 17 = 7 against 130 // 10.
-        [(MambaSpec, 7), (RunnerSlotMambaSpec, 13)],
-        ids=["stock_spec", "runner_slot_spec"],
-    )
-    def test_kda_groups(self, spec_cls, expected_admitted):
-        manager = self._manager(
-            spec_cls, mamba_type=KDA, num_mamba_groups=NUM_KDA_GROUPS
-        )
-        admitted = self._fill(manager, 14)
-        assert len(admitted) == expected_admitted
-        expected_kda_blocks = 1 if spec_cls is MambaSpec else 0
-        for req in admitted:
-            attn_ids, *kda_ids = manager.get_block_ids(req.request_id)
-            assert len(attn_ids) == 10
-            assert [len(ids) for ids in kda_ids] == (
-                [expected_kda_blocks] * NUM_KDA_GROUPS
+    @MAMBA_GROUP_LAYOUTS
+    def test_capacity_estimates_count_attention_only(self, mamba_type, num_groups):
+        """vLLM's startup memory check and its "Maximum concurrency" estimate
+        size a request from max_memory_usage_bytes, and the worker sizes the
+        block-table row from max_num_blocks_per_req."""
+        vllm_config = _vllm_config()
+        vllm_config.model_config.max_model_len = MAX_MODEL_LEN
+        vllm_config.parallel_config.decode_context_parallel_size = 1
+        vllm_config.parallel_config.prefill_context_parallel_size = 1
+        # A request at max_model_len holds 1024 / 16 = 64 attention blocks.
+        attn_blocks = MAX_MODEL_LEN // BLOCK
+        stock = _mamba_spec(mamba_type=mamba_type)
+        slot = _mamba_spec(RunnerSlotMambaSpec, mamba_type=mamba_type)
+
+        def concurrency(spec: MambaSpec) -> float:
+            groups = [KVCacheGroupSpec(["attn_0"], _attn_spec())]
+            groups += [
+                KVCacheGroupSpec([f"mamba_{i}"], spec) for i in range(num_groups)
+            ]
+            config = KVCacheConfig(
+                num_blocks=1300, kv_cache_tensors=[], kv_cache_groups=groups
             )
+            return get_max_concurrency_for_kv_cache_config(vllm_config, config)
+
+        assert concurrency(stock) == pytest.approx(1300 / (attn_blocks + num_groups))
+        assert concurrency(slot) == pytest.approx(1300 / attn_blocks)
+        assert slot.max_memory_usage_bytes(vllm_config) == 0
+        assert max_memory_usage_bytes(
+            vllm_config, [_attn_spec()] + [slot] * num_groups
+        ) == _attn_spec().max_memory_usage_bytes(vllm_config)
+        # One block-table column, as the stock spec has with caching off.
+        assert slot.max_num_blocks_per_req(vllm_config, MAX_MODEL_LEN) == 1
+        assert stock.max_num_blocks_per_req(vllm_config, MAX_MODEL_LEN) == 1
 
     def test_usage_is_attention_usage(self):
-        manager = self._manager(RunnerSlotMambaSpec)
+        manager = self._manager(_mamba_spec(RunnerSlotMambaSpec))
         assert len(self._fill(manager, 1)) == 1
         assert manager.usage == pytest.approx(10 / 130)
 
     def test_decode_steps_free_and_refill(self):
-        manager = self._manager(RunnerSlotMambaSpec)
+        manager = self._manager(_mamba_spec(RunnerSlotMambaSpec))
         req = self._fill(manager, 1)[0]
         req.num_computed_tokens = TOKENS
         # Decode to 192 tokens: the attention row grows to 12 blocks, and

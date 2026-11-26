@@ -32,7 +32,9 @@ Where the runner owns the slots, it hands vLLM its GDN and KDA specs as
 ``RunnerSlotMambaSpec``. vLLM picks each group's manager from the spec's class,
 and TpuPlatform registers ``RunnerSlotMambaManager`` for this one: a
 MambaManager that allocates nothing. The coordinator, block pool and the rest
-of the scheduler stay on vLLM's stock caching-off path.
+of the scheduler stay on vLLM's stock caching-off path. The spec also reports
+no per-request memory, so vLLM's startup memory check and its "Maximum
+concurrency" estimate count attention blocks only.
 
 That holds on the compact layout (the unified pool stores mamba state in those
 very blocks), for GDN and KDA layers, with mamba cache mode "none", no
@@ -77,6 +79,20 @@ class RunnerSlotMambaSpec(MambaSpec):
     keep them from loading.
     """
 
+    def max_memory_usage_bytes(self, vllm_config: "VllmConfig") -> int:
+        # A request holds no blocks of this group (RunnerSlotMambaManager), so
+        # vLLM's startup memory check and its "Maximum concurrency" estimate
+        # must not count one either.
+        return 0
+
+    def max_num_blocks_per_req(self, vllm_config: "VllmConfig", max_len: int) -> int:
+        # MambaSpec derives the block-table width from max_memory_usage_bytes,
+        # which is now 0. Keep the one column the stock spec has with mamba
+        # cache mode "none" and no speculative blocks (both enforced by the
+        # gate). The runner's attention metadata builds mamba groups with one
+        # block-table column.
+        return 1
+
 
 class RunnerSlotMambaManager(MambaManager):
     """A MambaManager that allocates no blocks.
@@ -119,11 +135,9 @@ class RunnerSlotMambaManager(MambaManager):
 
 # The layer types whose ops index state by the runner's slot ids on the compact
 # layout: GDN, and KDA (which reports LINEAR). The only LINEAR layers that run
-# on this plugin are the KDA layers (Kimi, OLMo 3.5). Upstream vLLM's other
-# LINEAR layer, MiniMax-Text-01's lightning attention, runs Triton kernels and
-# is not served here; a new LINEAR layer must index its state by
-# `mamba_state_indices` on the compact layout, or this gate needs a narrower
-# check.
+# on this plugin are the KDA layers (Kimi, OLMo 3.5). A new LINEAR layer must
+# index its state by `mamba_state_indices` on the compact layout, or this gate
+# needs a narrower check.
 _RUNNER_SLOT_MAMBA_TYPES = frozenset(
     {MambaAttentionBackendEnum.GDN_ATTN, MambaAttentionBackendEnum.LINEAR}
 )
