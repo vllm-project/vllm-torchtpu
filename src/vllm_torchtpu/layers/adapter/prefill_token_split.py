@@ -32,6 +32,17 @@ The layers before the first MoE layer, smaller buckets and the drafter keep
 today's path. Every sum adds the same terms; o_proj's reduce-scatter and the
 norms' kernel (fewer rows per core) may round in another order.
 
+Under pipeline parallelism each stage splits its own layers over its TP group
+(the MoE op's mesh is the stage's), from the model's first MoE layer, which
+must be on the first stage. A stage before the last hands the next one its
+rows of hidden states and residual, [tokens / TP, hidden], TP rank i to TP
+rank i of the next stage (only those rows travel; the next stage reads them
+from the top of [tokens, hidden] intermediate tensors, the shape its traced
+graph expects); that stage starts split, and the last stage
+gathers the final norm's output. Every stage takes the same decision for a
+bucket (`applies`), and `arm` turns the split off on every stage unless
+all of them armed it alike.
+
 With TPU_PREFILL_ROTATED_COLLECTIVES on a 2x2x2 slice of 2-core chips,
 o_proj's reduce-scatter and the latents' all-gather run as rotated
 halving-doubling (kernels/experimental/rotated_collectives.py), one kernel per
@@ -433,6 +444,11 @@ def _token_op(mesh, kind: str):
 class TokenSplit:
     """The split of a model's residual stream; holds no module."""
 
+    # Pipeline parallelism: the stage's input arrives split (a stage after
+    # the first) and its output leaves split (a stage before the last).
+    input_split = False
+    output_split = False
+
     def __init__(
         self,
         mesh,
@@ -441,6 +457,8 @@ class TokenSplit:
         moe_slot: PrequantSlot,
         rank_path: str,
         places=None,
+        input_split: bool = False,
+        output_split: bool = False,
     ):
         """`rank_path`: the attribute path from the first split layer to the
         MoE stage that holds this core's index in `mesh` as int32 [1, 1] data
@@ -449,8 +467,11 @@ class TokenSplit:
         buckets with and without the split share their compiled pieces.
         `places` ((chip coords, core on chip) per mesh index) turns on the
         rotated reduce-scatter and all-gather; they read the core's index from
-        small_all_reduce_op's rank buffer, which o_proj's path already lifts."""
+        small_all_reduce_op's rank buffer, which o_proj's path already lifts.
+        `input_split` / `output_split`: see the class attributes."""
         self.ranks = int(mesh.size)
+        self.input_split = input_split
+        self.output_split = output_split
         self.rank_path = rank_path
         self.first_layer = first_layer
         self.edge = edge
@@ -473,6 +494,19 @@ class TokenSplit:
 
     def applies(self, tokens: int) -> bool:
         return tokens > self.edge and tokens % self.ranks == 0
+
+    def uneven_buckets(self, buckets) -> list[int]:
+        """The buckets the split would serve that do not divide into the MoE's
+        chunk blocks over its cores (python ints; `applies` cannot ask
+        this of a traced token count)."""
+        return [
+            n for n in buckets if self.applies(n) and n % (token_chunks(n) * self.ranks)
+        ]
+
+    def handoff_rows(self, tokens: int) -> int:
+        """The hidden-state rows per core a pipeline hand-off of a `tokens`
+        bucket carries: this core's rows when the bucket splits."""
+        return tokens // self.ranks if self.applies(tokens) else tokens
 
     def rank_of(self, layer) -> torch.Tensor:
         stage = layer
@@ -558,28 +592,40 @@ def _layer_forward(layer, positions, hidden_states, residual, split: TokenSplit)
     return split.moe(layer.mlp, hidden_states), residual
 
 
-def split_model_forward(model, positions, hidden_states, split: TokenSplit):
-    """DeepseekV2Model.forward's layers and final norm from the embedding,
-    with the residual stream split from `split.first_layer` on."""
+def split_model_forward(
+    model, positions, hidden_states, split: TokenSplit, residual=None
+):
+    """DeepseekV2Model.forward's layers of this pipeline stage and, on the
+    last stage, the final norm, with the residual stream split from
+    `split.first_layer` on. `hidden_states` is the embedding, or this core's
+    rows of the previous stage's output (`split.input_split`, with
+    `residual`). A stage before the last returns its rows of hidden states
+    and residual as IntermediateTensors."""
     from vllm_torchtpu.layers.adapter import rmsnorm
 
     tokens = positions.shape[0]
     torch._check(tokens % split.ranks == 0)
-    residual = None
     with rmsnorm.norm_qkva_off():
-        for index, layer in enumerate(model.layers):
+        for index in range(model.start_layer, model.end_layer):
+            layer = model.layers[index]
             if index < split.first_layer:
                 hidden_states, residual = layer(
                     positions, hidden_states, residual, None
                 )
                 continue
-            if index == split.first_layer:
+            if index == split.first_layer and not split.input_split:
                 rank = split.rank_of(layer)
                 hidden_states = split.own_rows(hidden_states, rank)
                 if residual is not None:
                     residual = split.own_rows(residual, rank)
             hidden_states, residual = _layer_forward(
                 layer, positions, hidden_states, residual, split
+            )
+        if split.output_split:
+            from vllm.sequence import IntermediateTensors
+
+            return IntermediateTensors(
+                {"hidden_states": hidden_states, "residual": residual}
             )
         hidden_states, _ = model.norm(hidden_states, residual)
     return split.gather(hidden_states, tokens)
@@ -603,6 +649,18 @@ def _model_forward(
     ):
         return _UPSTREAM_MODEL_FORWARD(
             self, input_ids, positions, intermediate_tensors, inputs_embeds
+        )
+    if split.input_split:
+        # The hand-off delivers this core's rows at the top of [tokens,
+        # hidden] tensors, whose traced shape follows the token count.
+        assert intermediate_tensors is not None
+        rows = positions.shape[0] // split.ranks
+        return split_model_forward(
+            self,
+            positions,
+            intermediate_tensors["hidden_states"][:rows],
+            split,
+            intermediate_tensors["residual"][:rows],
         )
     if inputs_embeds is None:
         assert input_ids is not None
@@ -643,10 +701,50 @@ def maybe_patch_deepseek_v2(*args: object, **kwargs: object) -> None:
 
 
 def _first_moe_layer(model) -> int | None:
+    """The first MoE layer this pipeline stage holds (the model's, without
+    pipeline parallelism)."""
     from vllm.model_executor.models.deepseek_v2 import DeepseekV2MoE
 
-    moe = [isinstance(layer.mlp, DeepseekV2MoE) for layer in model.layers]
-    return moe.index(True) if True in moe else None
+    for index in range(model.start_layer, model.end_layer):
+        if isinstance(model.layers[index].mlp, DeepseekV2MoE):
+            return index
+    return None
+
+
+def _pipeline_refusal(model) -> str | None:
+    """Why this pipeline stage of `model` cannot run split, or None. The
+    split starts at the model's first MoE layer (DeepseekV2's
+    ``first_k_dense_replace``), which must be on the first stage, so every
+    hand-off carries split rows."""
+    import torch.distributed as dist
+    from vllm.distributed import get_tensor_model_parallel_world_size
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV2MoE
+
+    from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
+
+    stage, stages = get_pipeline_stage()
+    tp = get_tensor_model_parallel_world_size()
+    if dist.is_initialized() and tp * stages != dist.get_world_size():
+        return f"a pipeline stage is not one TP group (TP {tp} x {stages} stages)"
+    config = model.config
+    first = getattr(config, "first_k_dense_replace", None)
+    if first is None or getattr(config, "moe_layer_freq", 1) != 1:
+        return "the config does not place the MoE layers after first_k_dense_replace"
+    start, end = model.start_layer, model.end_layer
+    if stage == 0 and first >= end:
+        return (
+            f"the first stage ends at layer {end}, before the first MoE layer {first}"
+        )
+    if stage > 0 and start <= first:
+        return (
+            f"stage {stage} starts at layer {start}, not after the first MoE "
+            f"layer {first}"
+        )
+    for index in range(start, end):
+        moe = isinstance(model.layers[index].mlp, DeepseekV2MoE)
+        if moe != (index >= first):
+            return f"layer {index} is {'' if moe else 'not '}MoE"
+    return None
 
 
 def _refusal(model, mesh_size: int | None = None) -> str | None:
@@ -663,22 +761,25 @@ def _refusal(model, mesh_size: int | None = None) -> str | None:
 
     if _UPSTREAM_MODEL_FORWARD is None:
         return "the model forward is not patched"
-    if get_pp_group().world_size != 1:
-        return "pipeline parallelism"
+    pipeline = get_pp_group().world_size != 1
+    if pipeline and (reason := _pipeline_refusal(model)) is not None:
+        return f"pipeline parallelism: {reason}"
     if get_tensor_model_parallel_world_size() < 2:
         return "no tensor parallelism"
     if getattr(model.config, "llama_4_scaling", None) is not None:
         return "llama-4 attention scaling"
-    if (model.start_layer, model.end_layer) != (0, len(model.layers)):
+    held = (model.start_layer, model.end_layer)
+    if not pipeline and held != (0, len(model.layers)):
         return "the model holds a slice of the layers"
     first = _first_moe_layer(model)
+    split_layers = [] if first is None else model.layers[first : model.end_layer]
     if first is None or not all(
-        isinstance(layer.mlp, DeepseekV2MoE) for layer in model.layers[first:]
+        isinstance(layer.mlp, DeepseekV2MoE) for layer in split_layers
     ):
         return "the MoE layers are not the last layers"
     if mesh_size is not None and mesh_size != get_tensor_model_parallel_world_size():
         return f"the MoE ops' mesh has {mesh_size} cores, not the TP group's"
-    for layer in model.layers[first:]:
+    for layer in split_layers:
         attn = getattr(layer.self_attn, "mla_attn", None)
         if not isinstance(layer.self_attn, DeepseekV2MLAAttention) or not isinstance(
             attn, VllmTPUMultiHeadLatentAttentionWrapper
@@ -748,22 +849,80 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
     TPU_PREFILL_SEQ_PARALLEL_EP, is an expert-parallel moe_tp_decode layer),
     the attention is the TPU MLA wrapper and every bucket the split serves
     divides into the MoE's chunk blocks; otherwise log why and keep today's
-    path. Same decision on every rank (it reads only the model and the
-    config)."""
-    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+    path. Same decision on every rank of a stage (it reads only the model and
+    the config); under pipeline parallelism the stages then agree, so a
+    hand-off is split on both of its ends or on neither."""
     from vllm.model_executor.models.deepseek_v2 import DeepseekV2Model
 
-    from vllm_torchtpu.layers.adapter.moe_tp_decode import arm_token_split_op
+    from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
 
     backbones = [m for m in model.modules() if isinstance(m, DeepseekV2Model)]
+    split, reason, backbone = None, None, None
     if len(backbones) != 1:
-        logger.warning("TPU_PREFILL_SEQ_PARALLEL: no single DeepseekV2Model; off")
+        reason = "no single DeepseekV2Model"
+    else:
+        backbone = backbones[0]
+        split, reason = _build_split(backbone, token_buckets)
+    _, stages = get_pipeline_stage()
+    if stages > 1:
+        reason = _stages_agree(split, reason)
+    if reason is not None:
+        logger.warning("TPU_PREFILL_SEQ_PARALLEL: %s; off", reason)
         return False
-    backbone = backbones[0]
+    assert split is not None and backbone is not None
+    setattr(backbone, TOKEN_SPLIT_ATTR, split)
+    if split.quantized_gather:
+        _arm_quantized_gather(backbone)
+    logger.info(
+        "TPU_PREFILL_SEQ_PARALLEL: buckets above %d tokens split the residual "
+        "stream over %d cores from layer %d of %d (layers %d-%d here, input "
+        "split %s, output split %s)",
+        split.edge,
+        split.ranks,
+        split.first_layer,
+        len(backbone.layers),
+        backbone.start_layer,
+        backbone.end_layer - 1,
+        split.input_split,
+        split.output_split,
+    )
+    return True
+
+
+def _stages_agree(split: "TokenSplit | None", reason: str | None) -> str | None:
+    """`reason`, or why another pipeline stage keeps today's path or splits
+    differently. Collective over the pipeline group."""
+    from vllm.distributed import get_pp_group
+
+    group = get_pp_group()
+    mine = None if split is None else (split.ranks, split.edge)
+    seen: list = [None] * int(group.world_size)
+    torch.distributed.all_gather_object(seen, mine, group=group.cpu_group)
+    if reason is not None:
+        return reason
+    if any(other is None for other in seen):
+        return f"a pipeline stage keeps today's path (per stage: {seen})"
+    if len(set(seen)) != 1:
+        return f"the pipeline stages split differently (ranks, edge): {seen}"
+    return None
+
+
+def _build_split(
+    backbone, token_buckets: list[int]
+) -> tuple["TokenSplit | None", str | None]:
+    """This stage's TokenSplit, or why there is none."""
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
+    from vllm_torchtpu.layers.adapter.moe_tp_decode import arm_token_split_op
+
     reason = _refusal(backbone)
     runners = []
     if reason is None:
-        for layer in backbone.layers[_first_moe_layer(backbone) :]:
+        first = _first_moe_layer(backbone)
+        assert first is not None
+        for index in range(first, backbone.end_layer):
+            layer = backbone.layers[index]
             mlp = cast(torch.nn.Module, layer.mlp)
             found = [m for m in mlp.modules() if isinstance(m, MoERunner)]
             if len(found) != 1:
@@ -787,8 +946,7 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
     if reason is None:
         reason = _refusal(backbone, int(armed[0][0].size))
     if reason is not None:
-        logger.warning("TPU_PREFILL_SEQ_PARALLEL: %s; off", reason)
-        return False
+        return None, reason
     mesh = armed[0][0]
     ranks = int(mesh.size)
     prefill_above = max(above for _, above, _ in armed)
@@ -801,28 +959,49 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
         if n > edge and n % ranks == 0 and n % (token_chunks(n) * ranks)
     ]
     if uneven:
-        logger.warning(
-            "TPU_PREFILL_SEQ_PARALLEL: buckets %s do not split into the MoE's "
-            "chunk blocks over %d cores; off",
-            uneven,
-            ranks,
+        return None, (
+            f"buckets {uneven} do not split into the MoE's chunk blocks over "
+            f"{ranks} cores"
         )
-        return False
     first = _first_moe_layer(backbone)
     assert first is not None
     stage = runners[0].routed_experts
     rank_path = next(n for n, m in backbone.layers[first].named_modules() if m is stage)
     places = _rotated_places(mesh) if envs.TPU_PREFILL_ROTATED_COLLECTIVES else None
-    split = TokenSplit(mesh, first, edge, slot, rank_path, places)
-    setattr(backbone, TOKEN_SPLIT_ATTR, split)
-    if split.quantized_gather:
-        _arm_quantized_gather(backbone)
-    logger.info(
-        "TPU_PREFILL_SEQ_PARALLEL: buckets above %d tokens split the residual "
-        "stream over %d cores from layer %d of %d",
-        edge,
-        ranks,
+    pp_rank, stages = get_pipeline_stage()
+    split = TokenSplit(
+        mesh,
         first,
-        len(backbone.layers),
+        edge,
+        slot,
+        rank_path,
+        places,
+        input_split=pp_rank > 0,
+        output_split=pp_rank < stages - 1,
     )
-    return True
+    return split, None
+
+
+def handoff_rows_fn(model: torch.nn.Module):
+    """The armed split's `TokenSplit.handoff_rows` when it splits a pipeline
+    hand-off, else None (hand-offs carry every token's row)."""
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV2Model
+
+    for m in model.modules():
+        if isinstance(m, DeepseekV2Model):
+            split = getattr(m, TOKEN_SPLIT_ATTR, None)
+            if split is not None and (split.input_split or split.output_split):
+                return split.handoff_rows
+            return None
+    return None
+
+
+def uneven_split_buckets(model: torch.nn.Module, buckets) -> list[int]:
+    """`TokenSplit.uneven_buckets` of the armed split; [] when none is armed."""
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV2Model
+
+    for m in model.modules():
+        if isinstance(m, DeepseekV2Model):
+            split = getattr(m, TOKEN_SPLIT_ATTR, None)
+            return [] if split is None else split.uneven_buckets(buckets)
+    return []

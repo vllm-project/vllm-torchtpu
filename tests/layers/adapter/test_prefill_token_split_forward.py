@@ -167,7 +167,7 @@ class Model:
         self.start_layer, self.end_layer = 0, len(self.layers)
         self.norm = Norm(w["norm_final"])
         self.aux_hidden_state_layers = ()
-        self.config = SimpleNamespace()
+        self.config = SimpleNamespace(first_k_dense_replace=DENSE, moe_layer_freq=1)
 
     def embed_input_ids(self, input_ids):
         return self.embedding[input_ids]
@@ -176,9 +176,21 @@ class Model:
 class Split(prefill_token_split.TokenSplit):
     """TokenSplit with its three collectives on the rank threads."""
 
-    def __init__(self, rank, group, slot, take=own, scatter=own):
+    def __init__(
+        self,
+        rank,
+        group,
+        slot,
+        take=own,
+        scatter=own,
+        first_layer=DENSE,
+        input_split=False,
+        output_split=False,
+    ):
         self.ranks = RANKS
-        self.first_layer = DENSE
+        self.first_layer = first_layer
+        self.input_split = input_split
+        self.output_split = output_split
         self.edge = 128
         self.moe_slot = slot
         self.rotated = False
@@ -350,3 +362,325 @@ def test_ep_switches_need_the_split(monkeypatch, split, ep, scatter, gather, err
     with pytest.raises(ValueError, match=error):
         prefill_token_split.maybe_patch_deepseek_v2()
     assert deepseek_v2.DeepseekV2Model.forward is forward
+
+
+# Pipeline parallelism: two stages of RANKS TP ranks each, layers [0, 3) and
+# [3, 5) (the first MoE layer, 2, on the first stage), handed over by the real
+# PPWave on a fake ring per TP column.
+PP_START = (0, DENSE + 1)
+PP_END = (DENSE + 1, DENSE + MOE)
+PP_BUCKETS = (64, 256, 264, 384)
+
+
+class _Ring:
+    """Two pipeline stages of one TP column: a launch completes once both
+    stages issued it, and stage r receives stage r-1's block (closed cycle)."""
+
+    def __init__(self):
+        self.count = [0, 0]
+        self.slots = {}
+        self.cv = threading.Condition()
+
+    def launch(self, stage, carried):
+        with self.cv:
+            pos = self.count[stage]
+            self.slots[(stage, pos)] = tuple(x.clone() for x in carried)
+            self.count[stage] += 1
+            self.cv.notify_all()
+            if not self.cv.wait_for(lambda: min(self.count) > pos, timeout=120):
+                raise TimeoutError(f"stage {stage} launch {pos} never paired")
+            return tuple(x.clone() for x in self.slots[((stage + 1) % 2, pos)])
+
+
+def _cast(w, dtype):
+    if isinstance(w, torch.Tensor):
+        return w.to(dtype)
+    if isinstance(w, dict):
+        return {k: _cast(v, dtype) for k, v in w.items()}
+    return [_cast(v, dtype) for v in w]
+
+
+def _pp_waves(monkeypatch, split_on, dtype):
+    """waves[stage][rank]: the real PPWave of TP rank `rank` of `stage`."""
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.distributed import pp_wave
+
+    current = {}
+    rings = [_Ring() for _ in range(RANKS)]
+    monkeypatch.setattr(pp_wave, "get_or_create_pp_mesh", lambda: None)
+    monkeypatch.setattr(
+        pp_wave,
+        "pp_permute_op",
+        lambda mesh, num_tensors=1: (
+            lambda *xs, ring=rings[current["rank"]], stage=current["stage"]: (
+                ring.launch(stage, xs)
+            )
+        ),
+    )
+    monkeypatch.setattr(pp_wave, "_launch_now", lambda op, carried: op(*carried))
+    monkeypatch.setattr(
+        parallel_state,
+        "get_pp_group",
+        lambda: SimpleNamespace(rank_in_group=current["stage"], world_size=2),
+    )
+    template = {
+        "hidden_states": ((H,), dtype),
+        "residual": ((H,), dtype),
+    }
+    probe = Split(0, None, None)
+    kwargs = {}
+    if split_on:
+        kwargs = dict(
+            hidden_rows=probe.handoff_rows,
+            hidden_max_rows=max(probe.handoff_rows(n) for n in PP_BUCKETS),
+        )
+    waves = [[None] * RANKS for _ in range(2)]
+    for stage in range(2):
+        for rank in range(RANKS):
+            current.update(stage=stage, rank=rank)
+            waves[stage][rank] = pp_wave.PPWave(
+                torch.device("cpu"), max(PP_BUCKETS), template, **kwargs
+            )
+    _BUFFER_ROWS[split_on] = waves[0][0].zeros[0].shape[0]
+    return waves
+
+
+_BUFFER_ROWS: dict[bool, int] = {}
+
+
+def _run_pp(monkeypatch, split_on, dtype):
+    """Per bucket: per stage and rank (stage output or final hidden states,
+    the hidden-state rows the hand-off carried)."""
+    waves = _pp_waves(monkeypatch, split_on, dtype)
+    w = _cast(_weights(), dtype)
+    groups = [Group(), Group()]
+    local = threading.local()
+    single = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    # _single_stage's threads see one stage holding every layer.
+    monkeypatch.setattr(
+        deepseek_v2, "get_pp_group", lambda: getattr(local, "pp", single)
+    )
+    results = {n: [[None] * RANKS for _ in range(2)] for n in PP_BUCKETS}
+    errors = []
+
+    def rank_main(stage, rank):
+        try:
+            local.pp = SimpleNamespace(
+                is_first_rank=stage == 0, is_last_rank=stage == 1
+            )
+            slot = PrequantSlot()
+            model = Model(w, rank, groups[stage], slot)
+            model.start_layer, model.end_layer = PP_START[stage], PP_END[stage]
+            for index in range(len(model.layers)):
+                if not model.start_layer <= index < model.end_layer:
+                    model.layers[index] = None  # PPMissingLayer: never touched
+            if split_on:
+                split = Split(
+                    rank,
+                    groups[stage],
+                    slot,
+                    first_layer=max(DENSE, model.start_layer),
+                    input_split=stage > 0,
+                    output_split=stage == 0,
+                )
+                setattr(model, prefill_token_split.TOKEN_SPLIT_ATTR, split)
+            wave = waves[stage][rank]
+            for tokens in PP_BUCKETS:
+                input_ids = torch.randint(
+                    0, 512, (tokens,), generator=torch.Generator().manual_seed(1)
+                )
+                positions = torch.arange(tokens, dtype=dtype)
+                received = wave.start_forward(tokens)
+                carried = None
+                if received is not None:
+                    assert received["hidden_states"].shape == (tokens, H)
+                    carried = wave.hidden_rows(tokens)
+                out = prefill_token_split._model_forward(
+                    model, input_ids, positions, received
+                )
+                if stage == 0:
+                    wave.end_forward(out.tensors, tokens)
+                    out = out["hidden_states"] + out["residual"]
+                else:
+                    wave.end_forward(None, tokens)
+                results[tokens][stage][rank] = (out, carried)
+            wave.settle()
+        except BaseException as e:  # noqa: BLE001 - re-raised below
+            errors.append(e)
+            for g in groups:
+                g.barrier.abort()
+
+    threads = [
+        threading.Thread(target=rank_main, args=(s, r))
+        for s in range(2)
+        for r in range(RANKS)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    return results
+
+
+def _single_stage(tokens, dtype):
+    """PP=1, split off: rank 0's final hidden states."""
+    w = _cast(_weights(), dtype)
+    group = Group()
+    out = [None] * RANKS
+    input_ids = torch.randint(
+        0, 512, (tokens,), generator=torch.Generator().manual_seed(1)
+    )
+    positions = torch.arange(tokens, dtype=dtype)
+
+    def rank_main(rank):
+        model = Model(w, rank, group, PrequantSlot())
+        out[rank] = deepseek_v2.DeepseekV2Model.forward(
+            model, input_ids, positions, None
+        )
+
+    threads = [threading.Thread(target=rank_main, args=(r,)) for r in range(RANKS)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return out[0]
+
+
+def _close(got, want, dtype):
+    """f64: elementwise to 1e-12. bf16: the stacks round in another order
+    (o_proj's reduce-scatter, rows per matmul), which a random-weight
+    residual stream amplifies on a few rows, so the bar is the relative
+    Frobenius error."""
+    got, want = got.double(), want.double()
+    if dtype == torch.float64:
+        torch.testing.assert_close(got, want, rtol=1e-12, atol=1e-12)
+    else:
+        rel = ((got - want).norm() / want.norm()).item()
+        assert rel < BF16_REL, rel
+
+
+BF16_REL = 2e-2
+
+
+def _errors(got, want):
+    """(max abs, relative Frobenius) error of got against want."""
+    got, want = got.double(), want.double()
+    return (
+        (got - want).abs().max().item(),
+        ((got - want).norm() / want.norm()).item(),
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.bfloat16], ids=["f64", "bf16"])
+def test_split_pipeline_matches_unsplit(upstream, monkeypatch, dtype):
+    """PP=2 with the split on vs off vs PP=1: the stage boundary (the sum the
+    hand-off carries) and the final hidden states agree, for split buckets
+    (256; 384 in three chunk blocks), a bucket the TP ranks do not divide
+    (264) and one below the edge (64); a split bucket hands on a core's rows
+    only."""
+    monkeypatch.setattr(v2, "_COMBINE_CHUNK_TOKENS", 128)
+    on = _run_pp(monkeypatch, True, dtype)
+    off = _run_pp(monkeypatch, False, dtype)
+    # The hand-off buffer holds the largest bucket that does not split (264)
+    # rather than the largest bucket (384).
+    assert {True: 264, False: max(PP_BUCKETS)} == _BUFFER_ROWS
+    report = {}
+    for tokens in PP_BUCKETS:
+        split = tokens > 128 and tokens % RANKS == 0
+        single = _single_stage(tokens, dtype)
+        boundary_off = off[tokens][0][0][0]
+        assert boundary_off.shape == (tokens, H)
+        rows = [on[tokens][0][r][0] for r in range(RANKS)]
+        boundary_on = put_back(rows) if split else rows[0]
+        assert rows[0].shape == ((tokens // RANKS) if split else tokens, H)
+        for r in range(RANKS):
+            assert on[tokens][1][r][1] == (tokens // RANKS if split else tokens)
+            assert off[tokens][1][r][1] == tokens
+        final_off = off[tokens][1][0][0]
+        _close(final_off, single, dtype)
+        _close(boundary_on, boundary_off, dtype)
+        for r in range(RANKS):
+            final_on = on[tokens][1][r][0]
+            assert final_on.shape == (tokens, H)
+            _close(final_on, final_off, dtype)
+            _close(final_on, single, dtype)
+        report[tokens] = dict(
+            boundary=_errors(boundary_on, boundary_off),
+            final_vs_pp2_off=_errors(on[tokens][1][0][0], final_off),
+            final_vs_pp1_off=_errors(on[tokens][1][0][0], single),
+        )
+    print(f"\nPP2 split-on errors (max abs, rel Frobenius), {dtype}: {report}")
+
+
+def _stage_model(start, end, first=DENSE, layers=DENSE + MOE):
+    moe = type("MoE", (), {})
+    return SimpleNamespace(
+        start_layer=start,
+        end_layer=end,
+        layers=[
+            SimpleNamespace(mlp=moe() if i >= first else object())
+            for i in range(layers)
+        ],
+        config=SimpleNamespace(first_k_dense_replace=first, moe_layer_freq=1),
+    ), moe
+
+
+@pytest.mark.parametrize(
+    "stage,start,end,error",
+    [
+        (0, 0, 3, None),
+        (1, 3, 5, None),
+        (0, 0, 2, "ends at layer 2, before the first MoE layer 2"),
+        (1, 2, 5, "starts at layer 2, not after the first MoE layer 2"),
+    ],
+)
+def test_pipeline_refusal(monkeypatch, stage, start, end, error):
+    """The split must start on the first stage, so every hand-off is split."""
+    import vllm.distributed
+
+    from vllm_torchtpu.distributed import mesh_utils
+
+    model, moe = _stage_model(start, end)
+    monkeypatch.setattr(deepseek_v2, "DeepseekV2MoE", moe)
+    monkeypatch.setattr(mesh_utils, "get_pipeline_stage", lambda: (stage, 2))
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: RANKS
+    )
+    reason = prefill_token_split._pipeline_refusal(model)
+    if error is None:
+        assert reason is None
+    else:
+        assert error in reason
+
+
+@pytest.mark.parametrize(
+    "mine,theirs,error",
+    [
+        ((16, 128), (16, 128), None),
+        ((16, 128), None, "keeps today's path"),
+        ((16, 128), (16, 256), "split differently"),
+    ],
+)
+def test_stages_agree(monkeypatch, mine, theirs, error):
+    """A stage arms only when every stage armed alike."""
+    import vllm.distributed
+
+    monkeypatch.setattr(
+        vllm.distributed,
+        "get_pp_group",
+        lambda: SimpleNamespace(world_size=2, cpu_group=None),
+    )
+
+    def gather(seen, obj, group=None):
+        seen[0], seen[1] = obj, theirs
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    split = SimpleNamespace(ranks=mine[0], edge=mine[1])
+    reason = prefill_token_split._stages_agree(split, None)
+    if error is None:
+        assert reason is None
+    else:
+        assert error in reason
