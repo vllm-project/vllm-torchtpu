@@ -375,7 +375,8 @@ def rotated_places(
     the group sizes the caller's kernels take (16, or 8 too: a 2x2 plane of
     chips, a pipeline stage of a 2x2x2 slice)."""
     if int(mesh.size) not in cores:
-        reason = f"the mesh has {int(mesh.size)} cores, not {cores}"
+        allowed = " or ".join(map(str, cores))
+        reason = f"the mesh has {int(mesh.size)} cores, not {allowed}"
     else:
         try:
             places = _chip_places(mesh, mesh_index, gather, who=flag)

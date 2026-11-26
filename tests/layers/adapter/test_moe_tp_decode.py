@@ -757,7 +757,7 @@ def test_ep_split_body_gives_each_core_its_rows_of_the_psum_path(
         monkeypatch.setattr(
             moe_tp_decode.rotated_collectives,
             "reduce_scatter_supports",
-            lambda rows, hidden: False,
+            lambda rows, hidden, cores=16: False,
         )
     # Never read: with reduce_scatter_supports False, rotated_scatter_rows
     # falls back to scatter_rows. The table only routes the split through it.
@@ -995,7 +995,7 @@ def test_rotated_scatter_finds_each_ep_mesh_places_once(monkeypatch, switch):
 @pytest.mark.parametrize(
     ("size", "index", "places", "reason"),
     [
-        (8, 0, None, "the mesh has 8 cores, not 16"),
+        (4, 0, None, "the mesh has 4 cores, not 16 or 8"),
         (16, None, None, "there is no EP group"),
         (16, 0, ValueError("not a 2x2x2 slice"), "not a 2x2x2 slice"),
         (16, 0, _PLACES, None),
