@@ -36,6 +36,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -95,6 +97,25 @@ class ShortPromptsFirstScheduler(AsyncScheduler):
             self._connector_tier() if envs.TPU_PREFIX_AWARE_RANK_WITH_TIER else None
         )
         self._tier_prefix_by_request: dict[str, int] = {}
+
+    # Without async scheduling (pipeline parallelism), AsyncScheduler's output
+    # placeholders reschedule a request before its token is back.
+    def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        if self.scheduler_config.async_scheduling:
+            super()._update_after_schedule(scheduler_output)
+        else:
+            Scheduler._update_after_schedule(self, scheduler_output)
+
+    def _update_request_with_output(
+        self, request: Request, new_token_ids: list[int], is_stale: bool = False
+    ) -> tuple[list[int], bool]:
+        if self.scheduler_config.async_scheduling:
+            return super()._update_request_with_output(
+                request, new_token_ids, is_stale=is_stale
+            )
+        return Scheduler._update_request_with_output(
+            self, request, new_token_ids, is_stale=is_stale
+        )
 
     def _connector_tier(self) -> OffloadingConnectorScheduler:
         """The offloading KV connector's scheduler side: the tier admission
