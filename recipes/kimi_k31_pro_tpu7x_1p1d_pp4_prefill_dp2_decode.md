@@ -105,7 +105,7 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
-| c32 | current | 4,549 | 2.16 | 137.6 | 15.10 | 223,464 | 6,983.3 |
+| c32 | current | 4,595 | 1.87 | 146.8 | 14.40 | 225,750 | 7,054.7 |
 | c48 | to refresh | 6,134 | 2.73 | 83.3 | 24.19 | 262,871 | 8,214.7 |
 | c64 | current | 9,292 | 6.80 | 91.5 | 26.09 | 348,656 | 10,895.5 |
 | c64, v2 prefill MoE (with #117 merged) | current | 9,611 | 7.12 | 95.2 | 24.54 | 362,911 | 11,341.0 |
@@ -114,7 +114,7 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 | c150 | current | 10,877 | 29.90 | 24.3 | 95.66 | 329,142 | 10,285.7 |
 | c200 | current | 7,471 | 159.19 | 19.6 | 214.34 | 233,613 | 7,300.4 |
 
-The c32 run served 3211e18a2 (#127) with this change. It had no failed requests. Its P50 TTFT was 0.98 s and its P50 and P90 TPOT were 5.12 and 7.27 ms. The prefill served 97.3% of the queried prompt tokens from its HBM prefix cache and 0.1% from the host store, and computed 2.6%.
+The c32 run served a53890ec0 (#143) with the attention output reduction's two-hop form at 32 rows per DP group. It had no failed requests. Its P50 TTFT was 0.88 s and its P50 and P90 TPOT were 4.81 and 6.81 ms. The prefill served 97.3% of the queried prompt tokens from its HBM prefix cache and 0.1% from the host store, and computed 2.6%.
 
 The c48 run served 8c2115fb1 (#98), before this change, which speeds up the B16x4 and B24x4 verifies its decode runs most of the time. It had no failed requests. Its P50 TTFT was 1.24 s and its P50 and P90 TPOT were 9.36 and 12.01 ms. The prefill served 96.7% of the queried prompt tokens from its HBM prefix cache and 0.4% from the host store.
 
