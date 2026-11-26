@@ -73,6 +73,12 @@ def lse_rescale_head_major(
     tile = info.num_sublanes * 4 // min(output.dtype.itemsize, dtype.itemsize)
     block = max(tile, info.vmem_capacity_bytes // 4 // row_bytes // tile * tile)
     block = min(block, tokens)
+    # The double-buffered blocks and as much again for the kernel's
+    # temporaries, as lse_rescale_quantize: the o_proj matmul that follows
+    # prefetches its weight into the VMEM left free while this runs.
+    vmem_limit = min(
+        4 * block * row_bytes + (4 << 20), info.vmem_capacity_bytes * 3 // 4
+    )
     return pl.pallas_call(
         _kernel,
         grid=(pl.cdiv(tokens, block),),
@@ -85,7 +91,7 @@ def lse_rescale_head_major(
         out_shape=jax.ShapeDtypeStruct((heads, tokens, dim), dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=info.vmem_capacity_bytes * 3 // 4,
+            vmem_limit_bytes=vmem_limit,
         ),
     )(lse, merged_lse, output)
 

@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Pallas `lse_rescale_head_major` and `lse_rescale_quantize` vs the XLA
-expressions they replace."""
+expressions they replace, and the VMEM limit `lse_rescale_head_major` asks for."""
+
+import json
+import re
 
 import jax
 import jax.numpy as jnp
@@ -93,3 +96,47 @@ def test_quantized_matches_reference(tokens, heads, dim):
     np.testing.assert_array_less(
         np.abs(got - want), np.abs(want) / 8 + np.asarray(scale) / 256
     )
+
+
+# Lowering off-device has to name the target TPU: the kernel sizes its block
+# and its VMEM limit from the chip's VMEM.
+TPU7X = jax.sharding.AbstractMesh(
+    (1,),
+    ("x",),
+    abstract_device=jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    ),
+)
+
+
+def _scoped_vmem_bytes(tokens, heads=64, dim=512):
+    """The scoped VMEM size in the lowered call's tpu_custom_call config."""
+    sds = jax.ShapeDtypeStruct
+    with jax.sharding.use_abstract_mesh(TPU7X):
+        lowered = (
+            jax.jit(lse_rescale_head_major, static_argnums=3)
+            .trace(
+                sds((tokens, heads, dim), jnp.bfloat16),
+                sds((tokens, heads), jnp.float32),
+                sds((tokens, heads), jnp.float32),
+                "bfloat16",
+            )
+            .lower(lowering_platforms=("tpu",))
+        )
+    configs = [
+        # MLIR prints the JSON's quotes as \22; the config has no other escapes.
+        json.loads(m.group(1).replace("\\22", '"'))
+        for m in re.finditer(r'backend_config = "(.*?)"', lowered.as_text())
+    ]
+    assert len(configs) == 1
+    (scoped,) = configs[0]["scoped_memory_configs"]
+    return scoped["size"]
+
+
+@pytest.mark.parametrize("tokens,mib", [(64, 36), (80, 44), (96, 48), (4096, 48)])
+def test_vmem_limit_leaves_room_for_the_o_proj_prefetch(tokens, mib):
+    # 64 heads x 512 lanes, bf16 in and out: 128 KiB a token, and one block of
+    # up to 128 tokens on TPU7x (64 MiB of VMEM). The limit is 4 x the in + out
+    # block + 4 MiB, at most 3/4 of VMEM, so a 64- or 80-token decode leaves
+    # room for o_proj's 12 MiB weight prefetch.
+    assert _scoped_vmem_bytes(tokens) == mib << 20
