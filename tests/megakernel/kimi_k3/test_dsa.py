@@ -2466,14 +2466,13 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
     """Plain decode at attention DP2 takes DCP32's forms where they pay: the
     expert order once per layer in scalar words and paired one-hot staging at
     B32-B128; gate/up products per 128 lanes at B32-B128; output rows by gather
-    at B32-B64 and the index fields ahead of the kv-down dot at B32-B80; the
+    at B32-B64 and the index fields ahead of the kv-down dot at B32-B128; the
     router's score swap over the latent gather at B32, B64 and B128; the shared
     expert's projections inside the router's top-k at B32 and B48; the shared
     expert's reduction during the routed experts and padding rows skipping
     attention at B48-B128; the pre-attention row gather through the chip's
-    other rank at B48-B128. B48 takes the forms of B64, B80 those of B96 but
-    the early index fields. In a subprocess (the kernel config is
-    process-wide)."""
+    other rank at B48-B128. B48 takes the forms of B64, B80 those of B96. In
+    a subprocess (the kernel config is process-wide)."""
     import ast
     import os
     import subprocess
@@ -2525,8 +2524,14 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
             "live_rows",
             "overlap_shared_reduction",
         ),
-        96: (*every, *wide, "expert_pieces"),
-        128: (*every, *wide, "expert_pieces", "overlap_router_latent"),
+        96: (*every, *wide, "early_fields", "expert_pieces"),
+        128: (
+            *every,
+            *wide,
+            "early_fields",
+            "expert_pieces",
+            "overlap_router_latent",
+        ),
     }
     assert ast.literal_eval(done.stdout.strip().splitlines()[-1]) == {
         batch: tuple(sorted(names)) for batch, names in forms.items()

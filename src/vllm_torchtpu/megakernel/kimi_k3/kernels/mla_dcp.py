@@ -95,7 +95,8 @@ def chunk_layout(batch: int, heads: int = HEADS_PER_RANK, *, chunk_rows: int | N
     DP4's 24 (amortizing exchanges), else 4 (also attention DP2's B128 and DP4's: 64
     group rows of six heads, 32 of twelve, for VMEM); ring slots
     4 at B32 with three heads per rank, 3 for 8-row chunks, else 2
-    (``persistent_scratch`` uses 4 for FP8 query packets). ``chunk_rows``
+    (``persistent_scratch`` uses 4 for FP8 query packets, 5 at
+    ``KernelConfig.dcp_five_ring_slots_shapes``). ``chunk_rows``
     overrides the width and keeps at least three slots for a staged combine."""
     bf16_wire = _config().dcp_query_wire == "bf16"
     wide = batch <= 16 or batch in (32, 40, 48, 64) and not (batch == 64 and heads == 6) and not (
@@ -169,7 +170,8 @@ ONE_PASS_VERIFY_STEPS = 2
 
 def gathered_ring(batch: int, heads: int, sequence_rows: int, gathered: bool) -> bool:
     """Kimi-K3.1's gathered fold at attention DP2's 64 group rows (plain B128, B32 x 4 verifies): three
-    query/partial ring slots instead of two, so each chunk's combine is waited a chunk after its send. The
+    query/partial ring slots instead of two (four with FP8 query packets, see ``persistent_scratch``), so each
+    chunk's combine is waited a chunk after its send. The
     gathered fold reads few pages a row, so the decoder stack keeps fewer page steps in flight for the VMEM
     (:func:`target_page_plan`)."""
     return gathered and heads == 6 and batch == 64 and sequence_rows in (1, 4)
@@ -413,6 +415,8 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
             # Attention DP's verifies keep one chunk ahead, except at 128 group rows
             # and at dcp_fp8_query_shapes.
             ring = 4
+            if listed and (batch * 2 // sequence_rows, sequence_rows) in _config().dcp_five_ring_slots_shapes:
+                ring = 5  # queries three chunks ahead
         elif gathered_ring(batch, heads, sequence_rows, gathered) and chunk_rows is None:
             ring = 3
         if four_slots or (group == 16 and heads == 6 and batch == 128 and sequence_rows in (2, 4) and query_dtype == jnp.bfloat16):
@@ -1489,7 +1493,16 @@ class DcpAttention:
     def _attend_range(self, first, end, base, rows=None):
         """Steps ``first .. end - 1``: those of the chunk's rows ``base + lo .. base + hi`` (``rows`` = (lo, hi),
         default the whole chunk), whose form is chosen over every row of the chunk."""
-        if not self._row_tails() or "attend" in self.skip or "pagecompute" in self.skip:
+        skipped = "attend" in self.skip or "pagecompute" in self.skip
+        if skipped or not self._row_tails():
+            if not skipped and self._short_tails():
+                # Short tails without row tails (unstaged, e.g. plain B128): a chunk of short listed rows pipelines
+                # as at B32, any other chunk as whole steps.
+                chunk = chunk_layout(self.batch, self.heads, chunk_rows=self.chunk_rows)[0]
+                short = self._short_chunk(base, chunk)
+                pl.when(short)(lambda: self._attend_short_tails(first, end, base, 0 if rows is None else rows[0]))
+                pl.when(jnp.logical_not(short))(lambda: self._attend_pipeline(first, end, base))
+                return
             return self._attend_pipeline(first, end, base)
         chunk = chunk_layout(self.batch, self.heads, chunk_rows=self.chunk_rows)[0]
         lo, hi = rows if rows is not None else (0, chunk)
@@ -1554,10 +1567,7 @@ class DcpAttention:
             # and run others row by row (one inlined page loop): a chunk's rows
             # rarely all end on a whole step.
             if self._short_tails():
-                short = jnp.bool_(True)
-                for j in range(chunk):
-                    count = self.ws.lookup_counts[base + j]
-                    short = short & self._listed(base + j) & (count >= 1) & (count <= self.span // self.folds)
+                short = self._short_chunk(base, chunk)
                 pl.when(short)(lambda: (self._attend_short_ring if self._short_ring() else self._attend_short_tails)(
                     first, end, base, lo))
                 pl.when(jnp.logical_not(short))(split)
@@ -1574,6 +1584,14 @@ class DcpAttention:
             self._attend_pipeline(first, end, base)
 
         pl.when(remainder != 0)(split)
+
+    def _short_chunk(self, base, chunk):
+        """Whether every row of the chunk at ``base`` folds a list of 1 .. ``span // folds`` virtual pages (traced)."""
+        short = jnp.bool_(True)
+        for j in range(chunk):
+            count = self.ws.lookup_counts[base + j]
+            short = short & self._listed(base + j) & (count >= 1) & (count <= self.span // self.folds)
+        return short
 
     def _short_tails(self) -> bool:
         """Whether a chunk whose rows each fold a list of at most one part's virtual pages pipelines them
@@ -3007,8 +3025,8 @@ def _unpack_fp8_query(packet):
 
 def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid=None):
     """``attend`` for a batch of ``C`` chunks (``chunk_layout``), pipelined:
-    queries run two chunks ahead with four ring slots, else one; earlier
-    chunks' combines overlap the current chunk's page attention. Packets
+    queries run two chunks ahead with four ring slots, three with five, else
+    one; earlier chunks' combines overlap the current chunk's page attention. Packets
     rotate through ``R`` slots across layers (chunk c of MLA layer L: slot
     ``(L C + c) % R``). A query for chunk q leaves only after chunk q - R has
     merged: every peer has then sent that chunk's partials, so it has read the
@@ -3033,7 +3051,7 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         raise ValueError("the combine packet by columns is the one-stage combine's")
     # The two-stage combine sends a chunk's merged partials a chunk later:
     # queries one chunk ahead leave its final merge three chunks behind.
-    lookahead = 2 if ring_slots == 4 and not hier else 1
+    lookahead = ring_slots - 2 if ring_slots >= 4 and not hier else 1
     # Chunks merged after the loop: the last ring_slots (whose slots no later query of the call reuses) or only
     # the ones the loop's merges have not reached.
     tail_merges = not hier and self._dp2_shape() in _config().dcp_tail_merge_shapes

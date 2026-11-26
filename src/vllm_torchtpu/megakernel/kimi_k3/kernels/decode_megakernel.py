@@ -98,6 +98,12 @@ LATENT_Z_FORWARD_ORDER = (1, 3, 2)
 # The unchunked forwarding routed tail's chip stage sends each pair sum to the other-parity core of the other chip (rank ^ 2k ^ 1): each
 # core sums its own lane and the other parity's lanes of the other chips, so the die-to-die stage before it sends the sibling's set.
 ROUTED_TAIL_CROSSED_CHIP_STAGE = True
+# Attention DP2 shapes (requests, rows per sequence) whose unchunked crossed forwarding tail sends the sibling each of its four shards
+# as soon as it is encoded (those of this core's parity first), each on its own receive semaphore, and sums each pair and starts its
+# chip-stage send as its shard lands (its own pair last), instead of after all eight encodes and all four shards. The same sums.
+ROUTED_TAIL_SHARD_PIPELINE_SHAPES = ((96, 1), (128, 1))
+# Their receive semaphores by the chip of the shard's lane (13-15 are free in the grouped tail: its other paths alone use them).
+ROUTED_TAIL_SHARD_SEMAPHORES = (10, 13, 14, 15)
 # Attention DP2 verifies (requests, rows per sequence) whose rows-as-ready gathers (pre-attention and MoE input) split their pieces over
 # each rank pair's two cores, which hold the same rows: each core sends half and the pair swaps halves, half the gathers' ICI bytes.
 DP_ROWS_PAIR_SPLIT_SHAPES = ((16, 4), (24, 4), (32, 4))
@@ -111,6 +117,9 @@ MOE_GATHER_CROSS_CHUNKS = 2
 # away on the z ring (16, host ^ 2, is two). Both hold the same rows: each host's sum of the group's attention projection adds
 # the two host partials in host order (_project_attention_dp).
 MOE_ROWS_CROSS_PEER = 24
+# Plain DP2 B128's MoE-input gather (_gather_sp8_dp_moe_rows' relay) sends each wire to these ranks of the host's other chips
+# (rank ^ offset; 7, 5, 3: the other-parity cores, as LATENT_STAGE_TWO_CROSSED) and to the chip's other rank, which takes them on.
+SP8_MOE_GATHER_RELAY_OFFSETS = (7, 5, 3)
 # Attention DP2 shapes (as above) whose grouped routed-output gather (group_routed_output) sends each shard to the other chips' cores
 # in two parts, one a core, which the chip's two cores swap die-to-die: half the gather's chip-to-chip bytes.
 ROUTED_GATHER_PAIR_SPLIT_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4), (64, 4))
@@ -143,6 +152,9 @@ OVERLAP_ROUTER_LATENT_PLAIN_DP2 = (32, 64)
 # shared_during_routing): its MXU work fills the picks' vector-bound chain instead of running between the routing and the expert stream.
 # Not B64: there the router's latent overlap fills the same window, and the two together cost ~100 us/step against the overlap alone.
 SHARED_DURING_ROUTING_PLAIN_DP2 = (32, 48)
+# Attention DP2 shapes (requests, rows per sequence) whose KDA state stream rolls four row-chunk buffers, reading three chunks ahead
+# instead of two (KdaStateStream's deep_ring): at plain B96 the second held shard's shorter recurrence chunks outrun the two-ahead reads.
+KDA_STATE_DEEP_RING_SHAPES = ((96, 1),)
 
 
 # The new routed expert stream (KernelConfig.routed_expert_stream) replaces Kimi's expert loop. Over the repacked weight layout
@@ -2871,6 +2883,7 @@ def moe(
     single_owner_transport: bool = False,
     routed_send_in_expert_region: bool = False,
     shared_during_routing: bool = False,
+    pipelined_sibling_tail: bool = False,
 ) -> None:
     """Execute one mixture-of-experts layer inside a Pallas program.
 
@@ -2917,6 +2930,7 @@ def moe(
     ``routed_send_in_expert_region``: the expert stream, the latent-up copy
     start and the routed reduction's first sends run in a loop of one trip,
     which the instruction overlays place as one region.
+    ``pipelined_sibling_tail``: see ROUTED_TAIL_SHARD_PIPELINE_SHAPES.
     ``shared_during_routing``: the shared expert's projections run inside the
     router's top-k loop, after selection 7, as with ``overlap_router_latent``
     and sharded shared outputs, not after the routing.
@@ -3549,6 +3563,8 @@ def moe(
         routed_stream and _config().routed_tail_forward and routed_reduce_scatter and not parity_routed_gather
         and overlap_shared_reduction and routed_send_vmem is not None and batch_size == 8 * tokens_per_lane
     )
+    # The pipelined tail needs the crossed forwarding tail with the grouped routed output; without them the old tail runs.
+    pipelined_sibling_tail = pipelined_sibling_tail and forward_tail and ROUTED_TAIL_CROSSED_CHIP_STAGE and group_routed_output
     shared_shard_width = 1024
     shared_shard_rows = shared_shard_width // 128
     shared_shard_payload = shared_shard_rows // 2
@@ -3895,6 +3911,24 @@ def moe(
             for slot in slots
         ]
 
+    def sibling_shard_copy(slot, lane_chip):
+        """pipelined_sibling_tail: the shard in ``slot`` (of a lane of chip ``lane_chip``, static or traced) to the sibling,
+        die-to-die, on that chip's receive semaphore."""
+        if isinstance(lane_chip, int):
+            semaphore = ROUTED_TAIL_SHARD_SEMAPHORES[lane_chip]
+        else:
+            semaphore = ROUTED_TAIL_SHARD_SEMAPHORES[0]
+            for c in range(1, 4):
+                semaphore = jnp.where(lane_chip == c, ROUTED_TAIL_SHARD_SEMAPHORES[c], semaphore)
+        return tpu.make_async_remote_copy(
+            routed_send_storage().reshape(8, lane_payload, 128).at[slot],
+            expert_local_reduction_vmem.at[slot, :lane_payload, :],
+            send_semaphores.at[10],
+            receive_semaphores.at[semaphore],
+            device_id=(rank ^ 1,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
     def start_routed_reduction(local_expert_outputs):
         """The latent-up copy and the routed reduction's first sends (forwarding: the shards' encode and the die-to-die start)."""
         expert_transport_payload = local_expert_outputs.shape[0] * expert_payload
@@ -3906,7 +3940,21 @@ def moe(
         if reduce_scatter_routed_output:
             t1 = _phase_start("t1_routed_send")
             routed_scatter_storage = routed_send_storage()
-            if forward_tail:
+            if forward_tail and pipelined_sibling_tail:
+                assert routed_tail_chunk_count() == 1
+                chip = rank % 8 // 2
+                for parity in range(2):
+                    @pl.when(rank % 2 == parity)
+                    def encode_and_send(parity=parity):
+                        # The sibling sums this parity's shards of the other chips and its own lane's (2 * chip + 1 - parity).
+                        for t in [*range(parity, 8, 2), *range(1 - parity, 8, 2)]:
+                            encode_expert(
+                                local_expert_outputs[t * tokens_per_lane : (t + 1) * tokens_per_lane],
+                                routed_scatter_storage.reshape(8, lane_payload, 128).at[(t & 1) * 4 + t // 2],
+                            )
+                            copy = sibling_shard_copy((t & 1) * 4 + t // 2, t // 2)
+                            pl.when((t // 2 != chip) == (t % 2 == parity))(copy.start)
+            elif forward_tail:
                 # Shard t (the tokens of lane t) in slot (t & 1) * 4 + t // 2: each core's shards are contiguous by lane parity.
                 for t in range(8):
                     encode_expert(
@@ -4214,24 +4262,45 @@ def moe(
 
             # Die-to-die: the four shards whose pair sums the sibling makes, started with their encode (t1).
             local_sends = forward_sibling_copies()
-            for copy in local_sends:
-                copy.wait_recv()
-            # Each pair sum adds the pair's two partials (on either core: a + b == b + a).
-            for slot in forward_pair_slots(rank):
+
+            def pair_sum(slot):
+                # Each pair sum adds the pair's two partials (on either core: a + b == b + a).
                 send_slots.at[slot][...] = encode_shard_value(
                     decode_shard(send_slots[slot]) + decode_shard(receive_slots[slot, :lane_payload, :])
                 )
+
             # Chip to chip: each pair sum I made for another chip's lane, to that lane's core (ROUTED_TAIL_CROSSED_CHIP_STAGE: the other
             # parity), into the slot by my chip of my other parity block (crossed: the receiver's own block, which its sibling leaves free).
             crossed = int(ROUTED_TAIL_CROSSED_CHIP_STAGE)
             sent_block, received_block = (other, block) if crossed else (block, other)
-            local_sends += start_and_receive([
-                tail_copy(
+
+            def chip_copy(offset):
+                return tail_copy(
                     send_slots.at[sent_block + (chip ^ (offset // 2))], receive_slots.at[other + chip, :lane_payload, :],
                     rank ^ offset ^ crossed, 11,
                 )
-                for offset in (2, 4, 6)
-            ])
+
+            if pipelined_sibling_tail:
+                # The sibling's shards of the other chips' lanes of my other parity, each summed and sent on as it lands, then my own.
+                for source_chip in range(4):
+                    @pl.when(source_chip != chip)
+                    def sum_and_send(source_chip=source_chip):
+                        sibling_shard_copy(other + source_chip, source_chip).wait_recv()
+                        pair_sum(other + source_chip)
+                        chip_copy(2 * (source_chip ^ chip)).start()
+
+                sibling_shard_copy(block + chip, chip).wait_recv()
+                pair_sum(block + chip)
+                chip_copies = [chip_copy(offset) for offset in (2, 4, 6)]
+                for copy in chip_copies:
+                    copy.wait_recv()
+                local_sends += chip_copies
+            else:
+                for copy in local_sends:
+                    copy.wait_recv()
+                for slot in forward_pair_slots(rank):
+                    pair_sum(slot)
+                local_sends += start_and_receive([chip_copy(offset) for offset in (2, 4, 6)])
             host_sum = decode_shard(send_slots[block + chip])
             for offset in (2, 4, 6):
                 host_sum = host_sum + decode_shard(receive_slots[received_block + (chip ^ (offset // 2)), :lane_payload, :])
@@ -5259,18 +5328,20 @@ class _ConditionalCopy:
 
 
 class KdaStateStream:
-    """KDA state streamed through three rolling or four private VMEM buffers.
+    """KDA state streamed through three (deep_ring: four) rolling or four private VMEM buffers.
 
     Normally buffer c % 3 is reused only after its write has landed. B32's
     unrolled path uses four buffers: prime chunks 0/1 before projection,
     then start chunks 2/3 at recurrence entry. Final writes drain on exit.
     With slots, read each sequence's initial state directly from the bank;
     subsequent verifier rows are produced by the recurrence before use.
+    ``deep_ring``: every buffer rolls, chunk c + buffers - 1 read ahead (four
+    rolling buffers: three chunks ahead, not two).
     """
 
     def __init__(self, history_hbm, state_hbm, history_output_hbm, state_output_hbm,
                  history_buffers, state_buffers, read_semaphores, write_semaphores, *, chunk, chunks, slots=None, sequence_rows=1,
-                 inplace_period=None):
+                 inplace_period=None, deep_ring=False):
         self.history_hbm, self.state_hbm = history_hbm, state_hbm
         self.history_output_hbm, self.state_output_hbm = history_output_hbm, state_output_hbm
         self.history_buffers, self.state_buffers = history_buffers, state_buffers
@@ -5284,8 +5355,10 @@ class KdaStateStream:
         assert inplace_period is None or (slots is not None and sequence_rows == 1)
         self.pending_writes = []
         self.buffer_count = history_buffers.shape[0]
-        self.four_buffers = self.buffer_count == 4
+        self.four_buffers = self.buffer_count == 4 and not deep_ring
         assert not self.four_buffers or (self.chunks == 4 and self.chunk == 8 and not KDA_STAGED)
+        # Rolling buffers: chunk c + lookahead is read once chunk c - 1's write has left its buffer.
+        self.lookahead = self.buffer_count - 1 if deep_ring else 2
 
     def _reads(self, index):
         rows, slot = pl.ds(index * self.chunk, self.chunk), index % self.buffer_count
@@ -5330,8 +5403,9 @@ class KdaStateStream:
                                 self.write_semaphores.at[slot, 1]),
         )
 
-    def prime(self, count=2):
-        """Start the first ``count`` chunks' reads; releases refill from there."""
+    def prime(self, count=None):
+        """Start the first ``count`` chunks' reads (default: the lookahead); releases refill from there."""
+        count = self.lookahead if count is None else count
         assert count <= self.buffer_count
         self.primed = min(count, self.chunks)
         for index in range(self.primed):
@@ -5354,13 +5428,13 @@ class KdaStateStream:
         self.pending_writes.append(index)
         if self.four_buffers:
             return
-        ahead = index + 2
+        ahead, ring = index + self.lookahead, self.lookahead + 1
         if self.primed <= ahead < self.chunks:
-            if ahead >= 3:
-                # Buffer ahead % 3 last held chunk ahead - 3.
-                for copy in self._writes(ahead - 3):
+            if ahead >= ring:
+                # Buffer ahead % ring last held chunk ahead - ring.
+                for copy in self._writes(ahead - ring):
                     copy.wait()
-                self.pending_writes.remove(ahead - 3)
+                self.pending_writes.remove(ahead - ring)
             for copy in self._reads(ahead):
                 copy.start()
 
@@ -5370,36 +5444,36 @@ class KdaStateStream:
                 copy.wait()
         self.pending_writes.clear()
 
-    # Traced-index variants for a rolled chunk loop: chunk c's writes are
-    # drained when chunk c + 3 is read into its buffer, the last three in
-    # finish_rolled.
+    # Traced-index variants for a rolled chunk loop of a ring of lookahead + 1
+    # buffers: chunk c's writes are drained when chunk c + ring is read into
+    # its buffer, the last ring in finish_rolled.
     def acquire_rolled(self, index):
         for copy in self._reads(index):
             copy.wait()
-        slot = index % 3
+        slot = index % (self.lookahead + 1)
         return self.history_buffers.at[slot], self.state_buffers.at[slot]
 
     def release_rolled(self, index):
         for copy in self._writes(index):
             copy.start()
-        ahead = index + 2
-        # ahead >= 2 always: a deeper prime alone needs the lower bound.
+        ahead, ring = index + self.lookahead, self.lookahead + 1
+        # ahead >= lookahead always: a deeper prime alone needs the lower bound.
         refill_condition = ahead < self.chunks
-        if self.primed > 2:
+        if self.primed > self.lookahead:
             refill_condition &= ahead >= self.primed
 
         @pl.when(refill_condition)
         def refill():
-            @pl.when(ahead >= 3)
+            @pl.when(ahead >= ring)
             def drain():
-                for copy in self._writes(ahead - 3):
+                for copy in self._writes(ahead - ring):
                     copy.wait()
 
             for copy in self._reads(ahead):
                 copy.start()
 
     def finish_rolled(self):
-        for index in range(max(0, self.chunks - 3), self.chunks):
+        for index in range(max(0, self.chunks - (self.lookahead + 1)), self.chunks):
             for copy in self._writes(index):
                 copy.wait()
 
@@ -8604,12 +8678,16 @@ def _gather_sp8_local_rows(row, out, local, sends, recvs, relay=False):
              wires[2 * pair + 1].reshape(rows, hidden)), axis=0)
 
 
-def _gather_sp8_dp_moe_rows(row, owned_out, out, local, sends, recvs):
+def _gather_sp8_dp_moe_rows(row, owned_out, out, local, sends, recvs, relay=False):
     """DP2 MoE-input all-gather, eight owners, existing pair-major ABI out.
 
     Payload slots are relative (DP group XOR, local core XOR). The upper
     half of the existing transport allocation is disjoint from pre gather.
     No separate pair reconstruction collective is needed.
+    ``relay``: each rank sends its rows, and the other group's rows once they
+    land, to the chip's other rank and to one rank of each of the host's other
+    chips (SP8_MOE_GATHER_RELAY_OFFSETS), which passes them on to its chip's
+    other rank, so each chip receives every row once, not twice.
     """
     rank = jax.lax.axis_index("tp")
     group, owner = rank // 16, rank % 8
@@ -8632,14 +8710,45 @@ def _gather_sp8_dp_moe_rows(row, owned_out, out, local, sends, recvs):
         copy.start()
         return copy
 
+    def to_sibling(o, k):
+        # Wire (o, k) here holds rank ^ 16 o ^ k's rows: slot (o, k ^ 1) relative to rank ^ 1.
+        copy = tpu.make_async_remote_copy(
+            wire(o, k), wire(o, k ^ 1), sends.at[9], recvs.at[9],
+            device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+        )
+        copy.start()
+        return copy
+
     wire(0, 0)[...] = row.reshape(payload, 128)
-    local_copies = [send(wire(0, 0), 0, k, 7) for k in range(1, 8)]
-    group_copy = send(wire(0, 0), 1, 0, 8)
-    group_copy.wait_recv()
-    forwarded = [send(wire(1, 0), 1, k, 9, local_only=True) for k in range(1, 8)]
-    group_copy.wait_send()
-    for copy in (*local_copies, *forwarded):
-        copy.wait()
+    if relay:
+        # The other group's rows take three hops (across, to the other chips, to the sibling): they go first.
+        group_copy = send(wire(0, 0), 1, 0, 8)
+        chip_copies = [send(wire(0, 0), 0, k, 7) for k in SP8_MOE_GATHER_RELAY_OFFSETS]
+        sibling_copies = [to_sibling(0, 0)]
+        group_copy.wait_recv()
+        # Semaphore 4 is free here: a peer sends on it only once it holds its group wire, while this rank is in t9 (which
+        # does not use it at B128) or here, and keep it so.
+        group_chip_copies = [send(wire(1, 0), 1, k, 4, local_only=True) for k in SP8_MOE_GATHER_RELAY_OFFSETS]
+        sibling_copies.append(to_sibling(1, 0))
+        for copy in chip_copies:
+            copy.wait_recv()
+        sibling_copies += [to_sibling(0, k) for k in SP8_MOE_GATHER_RELAY_OFFSETS]
+        for copy in group_chip_copies:
+            copy.wait_recv()
+        sibling_copies += [to_sibling(1, k) for k in SP8_MOE_GATHER_RELAY_OFFSETS]
+        group_copy.wait_send()
+        for copy in (*chip_copies, *group_chip_copies):
+            copy.wait_send()
+        for copy in sibling_copies:
+            copy.wait()
+    else:
+        local_copies = [send(wire(0, 0), 0, k, 7) for k in range(1, 8)]
+        group_copy = send(wire(0, 0), 1, 0, 8)
+        group_copy.wait_recv()
+        forwarded = [send(wire(1, 0), 1, k, 9, local_only=True) for k in range(1, 8)]
+        group_copy.wait_send()
+        for copy in (*local_copies, *forwarded):
+            copy.wait()
     for d in range(2):
         for p in range(4):
             even = wire(group ^ d, owner ^ (2 * p))[...].reshape(rows, hidden)
@@ -10425,7 +10534,8 @@ def stack(
         if dp2_shape in _config().kda_projection_ahead_shapes and stream_kda_state and sequence_rows == 1 else ()
     )
     # A streamed KDA state's row-chunk buffers and their read and write semaphores (KdaStateStream).
-    kda_state_buffer_count = 4 if batch_size == 32 and attention_dp == 1 and not KDA_STAGED else 3
+    kda_state_deep_ring = dp2_request_shape in KDA_STATE_DEEP_RING_SHAPES
+    kda_state_buffer_count = 4 if (batch_size == 32 and attention_dp == 1 and not KDA_STAGED) or kda_state_deep_ring else 3
     kda_state_scratch = (
         tpu.VMEM((kda_state_buffer_count, kda_row_chunk, *states[0].shape[2:]), states[0].dtype),
         tpu.VMEM((kda_state_buffer_count, kda_row_chunk, *states[1].shape[2:]), states[1].dtype),
@@ -10660,7 +10770,7 @@ def stack(
         def dp_kda_state_stream(state_index, history_buffers, state_buffers, read_semaphores, write_semaphores):
             """Attention DP's state stream of one KDA layer, unprimed. State rows are
             head-shard-major, then the group's sequences (shard k of group row p at
-            k * G + p). One flattened stream keeps its two-chunk lookahead across
+            k * G + p). One flattened stream keeps its lookahead across
             those shards without allocating another state buffer."""
             return KdaStateStream(
                 convolution_ref.at[:, state_index],
@@ -10676,6 +10786,7 @@ def stack(
                 slots=slots_ref if slot_reads else None,
                 sequence_rows=sequence_rows,
                 inplace_period=kda_inplace_period,
+                deep_ring=kda_state_deep_ring,
             )
 
         def pool_view(name, base=0):
@@ -11642,7 +11753,8 @@ def stack(
                     sp8_owned_value(), owned_rows_vmem, destination,
                     communication_workspace.shared_local_reduction_vmem,
                     communication_workspace.send_semaphores,
-                    communication_workspace.receive_semaphores)
+                    communication_workspace.receive_semaphores,
+                    relay=plain_dp2)
                 return
             # Restore the router's owned input as well as the complete MoE
             # input. No arithmetic occurs after normalization. Scratch lanes
@@ -13065,7 +13177,7 @@ def stack(
                                 epsilon=eps,
                                 sequence_rows=sequence_rows,
                                 index=mla_options["index"],
-                                early_fields=(plain_dp2 and batch_size in (32, 48, 64, 80)
+                                early_fields=(plain_dp2 and batch_size in (32, 48, 64, 80, 96, 128)
                                               or verify4_dp2 and batch_size in (16, 32, 256)
                                               or verify8_dp2 and batch_size == 16),
                                 live_ref=live_ref if plain_dp2 and batch_size > 32 or verify4_dp2 and batch_size >= 64 else None,
@@ -13476,6 +13588,7 @@ def stack(
                         routed_stream and not ROUTED_EXPERT_REPACKED and verify_shape in NATIVE_STREAM_EARLY_SHAPES),
                     routed_send_in_expert_region=(dp2_shape in ROUTED_SEND_REGION_SHAPES
                                                   and (batch_size != 48 or ROUTED_SEND_REGION_PLAIN48)),
+                    pipelined_sibling_tail=dp2_request_shape in ROUTED_TAIL_SHARD_PIPELINE_SHAPES,
                     weights=MixtureOfExpertsWeights(
                         layer_weights["router"].at[layer_index - 1],
                         layer_router_vmem,
@@ -14294,8 +14407,8 @@ def stack(
             []
             if persist_kda_state
             else [
-                ("kda history chunks", tpu.VMEM((3, kda_row_chunk, *states[0].shape[2:]), states[0].dtype)),
-                ("kda state chunks", tpu.VMEM((3, kda_row_chunk, *states[1].shape[2:]), states[1].dtype)),
+                ("kda history chunks", tpu.VMEM((kda_state_buffer_count, kda_row_chunk, *states[0].shape[2:]), states[0].dtype)),
+                ("kda state chunks", tpu.VMEM((kda_state_buffer_count, kda_row_chunk, *states[1].shape[2:]), states[1].dtype)),
                 *(("kda projection ahead", scratch) for scratch in kda_ahead_scratch),
             ]
             if stream_kda_state

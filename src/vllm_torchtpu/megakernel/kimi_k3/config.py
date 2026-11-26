@@ -178,8 +178,14 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
         (32, 4),
     )
+    # Of dcp_fp8_query_shapes, at these: five ring slots, queries three chunks ahead,
+    # so the relay forwards a chunk's packets a chunk time after they left (with
+    # four, the 4-row chunks of plain B96 waited on them). The same values. Their
+    # BF16 wire's depth is dcp_ring_slots_b96's.
+    dcp_five_ring_slots_shapes: tuple[tuple[int, int], ...] = ((96, 1),)
     # Kimi-K3.1 attention DP2 in DSpark verifies, at these compile sizes: the expert
     # order comes once per layer from the used experts and each pair computes only its
     # own masks, not the next experts over every pending route. The same values.
@@ -373,6 +379,7 @@ class KernelConfig:
         (64, 1, PLAIN_GATHER_ISSUE_UNROLL),
         (80, 1, PLAIN_GATHER_ISSUE_UNROLL),
         (96, 1, PLAIN_GATHER_ISSUE_UNROLL),
+        (128, 1, PLAIN_GATHER_ISSUE_UNROLL),
         (24, 4, 4),
         (32, 4, VERIFY_GATHER_ISSUE_UNROLL),
         (64, 4, VERIFY_GATHER_ISSUE_UNROLL),
@@ -383,15 +390,16 @@ class KernelConfig:
     dsa_gather_guarded_tail_shapes: tuple[tuple[int, int], ...] = ((64, 1),)
     # Attention DP2 at these shapes (requests, rows per sequence): a DCP chunk whose rows
     # each fold a gathered list of one or two virtual pages folds each as one 1024-token
-    # part (staged B48-B96) or step (plain B32) and issues the next row's QK before this
-    # row's softmax and P V, instead of a row-by-row tail of one or two pages. The same
-    # values.
+    # part (staged B48-B96) or step (plain B32, B128) and issues the next row's QK
+    # before this row's softmax and P V, instead of a row-by-row tail of one or two
+    # pages (plain B128: instead of whole steps cleaned in place). The same values.
     dcp_short_tail_shapes: tuple[tuple[int, int], ...] = (
         (32, 1),
         (48, 1),
         (64, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
     )
     # At these shapes (requests, rows per sequence; staged dcp_short_tail_shapes from masked
     # operands), a chunk of short rows keeps two rows a page buffer, one in each 1024-token
@@ -412,6 +420,7 @@ class KernelConfig:
         (48, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
         (32, 4),
         (64, 4),
     )
@@ -424,6 +433,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
         (8, 4), (16, 4), (24, 4), (32, 4), (64, 4),
     )
     # At these shapes, gather list words name pool rows (block << 7 | sublane row),
@@ -436,6 +446,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
         (8, 4), (16, 4), (24, 4),
         (32, 4),
         (64, 4),
@@ -450,6 +461,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
         (64, 4),
     )
     # At these shapes, a staged row's partial last step takes one of two branches by
@@ -470,16 +482,18 @@ class KernelConfig:
         (96, 1),
     )
     # At these shapes (requests, rows per sequence), a staged chunk of short listed rows
-    # (dcp_short_tail_shapes), a listed row's one step, partial or whole (plain B32), and a
-    # cached verify's listed steps (B32 x 4, B64 x 4) are not cleaned in place: the QK
-    # and P V operands take each step's bytes masked as they load, so the fold needs no
-    # stores, loop or stale-row branches before it. The same values.
+    # (dcp_short_tail_shapes), an unstaged one (plain B32, B128), a listed row's one
+    # step, partial or whole (plain B32), and a cached verify's listed steps (B32 x 4,
+    # B64 x 4) are not cleaned in place: the QK and P V operands take each step's bytes
+    # masked as they load, so the fold needs no stores, loop or stale-row branches
+    # before it. The same values.
     dsa_gather_masked_operand_shapes: tuple[tuple[int, int], ...] = (
         (32, 1),
         (48, 1),
         (64, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
         (8, 4), (16, 4), (24, 4), (32, 4), (64, 4),
     )
     # At these shapes (requests, rows per sequence), a cached verify's gathered step
@@ -499,6 +513,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
     )
     # Attention DP2 at these shapes (requests, rows per sequence): the combine's packet
     # by columns (DcpAttention.combine_columns), the 512 latent lanes and one row of
@@ -535,6 +550,7 @@ class KernelConfig:
         (64, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
         (8, 4), (16, 4), (24, 4),
     )
     # Kimi-K3.1 attention DP2 at these shapes (requests, rows per sequence), whose FP8
@@ -596,6 +612,7 @@ class KernelConfig:
         (48, 1),
         (64, 1),
         (96, 1),
+        (128, 1),
     )
     # Attention DP2 verifies at these shapes (requests, rows per sequence): a sequence's
     # rows share one QK and one PV dot a page step, each row keeping its own softmax and
