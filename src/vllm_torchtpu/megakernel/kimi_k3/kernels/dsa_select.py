@@ -349,7 +349,8 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     8-row pack16 form with the first round's window and the exchange through the chip's other rank; at
     Kimi-K3.1's other DCP32 verify shapes (:func:`mla_dcp.verify_shape`) and at plain B32 with no
     attention DP the first round's window; calls of ``KernelConfig.dsa_select_window_rows`` rows and
-    more in 16-rank DCP groups (plain decode and verifies) and at :data:`mla_dcp.SEEDED_SELECT_SHAPES`
+    more in 16-rank DCP groups (plain decode and verifies; also attention DP2's
+    ``KernelConfig.dsa_select_window_shapes``, 6-bit) and at :data:`mla_dcp.SEEDED_SELECT_SHAPES`
     the first round's window, then 4-bit digits over the candidates (6-bit from
     ``KernelConfig.dsa_select_window_wide_rows`` rows), and ``KernelConfig.dsa_select_window_gather``
     gathered keys, their counts 16-bit with ``KernelConfig.dsa_select_pack16`` below 2^16 local tokens;
@@ -367,10 +368,12 @@ def select_form(rows: int, local_tokens: int, passes: int = 1, sequence_rows: in
     window_rows, wide_rows = _config().dsa_select_window_rows, _config().dsa_select_window_wide_rows
     seeded_dcp32 = (mla_dcp.GROUP == 32 and _config().attention_dp == 1 and passes == 1
                     and mla_dcp.verify_shape(rows, sequence_rows) in mla_dcp.SEEDED_SELECT_SHAPES)
-    if window_rows and (mla_dcp.GROUP == 16 or seeded_dcp32) and rows >= window_rows and stop != "off":
-        bits = 6 if wide_rows and rows >= wide_rows else 4
+    shape = (rows * passes * _config().attention_dp // sequence_rows, sequence_rows)
+    listed = _config().attention_dp == 2 and shape in _config().dsa_select_window_shapes
+    if (window_rows and (mla_dcp.GROUP == 16 or seeded_dcp32) and (rows >= window_rows or listed)
+            and stop != "off"):
+        bits = 6 if wide_rows and (rows >= wide_rows or listed) else 4
         wire = "pack16" if PACK16 and local_tokens < 2**16 else "int32"
-        shape = (rows * passes * _config().attention_dp // sequence_rows, sequence_rows)
         gather = _config().dsa_select_window_gather
         carry = (passes > 1 and _config().attention_dp == 2
                  and shape in _config().dsa_select_carry_parity_shapes)

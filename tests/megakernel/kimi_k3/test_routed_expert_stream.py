@@ -62,7 +62,16 @@ def _inputs(m, experts, seed):
     return latent, selections, probabilities, counts, totals, gate_up, down
 
 
-def _run(monkeypatch, inputs, sixteen_row_passes=False, early_setup=False, **constants):
+def _run(
+    monkeypatch,
+    inputs,
+    sixteen_row_passes=False,
+    early_setup=False,
+    final_groups=False,
+    **constants,
+):
+    """The stream's output bits; with ``final_groups`` also each 4-token group's
+    rows as ``final_groups`` handed them over."""
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -96,10 +105,11 @@ def _run(monkeypatch, inputs, sixteen_row_passes=False, early_setup=False, **con
         gate_up_hbm,
         down_hbm,
         out,
-        gate_up,
-        down,
-        semaphores,
+        *refs,
     ):
+        sent = refs[0] if final_groups else None
+        gate_up, down, semaphores = refs[-3:]
+
         def copy_expert(expert, slot):
             return SimpleNamespace(
                 gate_up=pltpu.make_async_copy(
@@ -110,6 +120,9 @@ def _run(monkeypatch, inputs, sixteen_row_passes=False, early_setup=False, **con
                 ),
             )
 
+        def hand_over(g, rows):
+            sent[pl.ds(g * 4, 4), : layout.K] = rows
+
         unused = (None,) * 5  # Kimi's loop's accumulators and compact sources
         stream.run_routed_expert_stream(
             latent, selections[...], probabilities[...], counts[...][:, 0],
@@ -117,14 +130,15 @@ def _run(monkeypatch, inputs, sixteen_row_passes=False, early_setup=False, **con
             expert_input_size=layout.K, expert_width=layout.NSL * layout.WS,
             expert_output_size=layout.K, sixteen_row_passes=sixteen_row_passes,
             early_setup=early_setup,
+            final_groups=(4, hand_over) if final_groups else None,
         )  # fmt: skip
 
     vmem, hbm = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pl.ANY)
     call = pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((m, 4096), jnp.float32),
+        out_shape=[jax.ShapeDtypeStruct((m, 4096), jnp.float32)] * (1 + final_groups),
         in_specs=[vmem] * 5 + [hbm] * 2,
-        out_specs=vmem,
+        out_specs=[vmem] * (1 + final_groups),
         scratch_shapes=[
             pltpu.VMEM((slots, layout.NSL, layout.GU_ROWS, 2 * layout.WS), jnp.uint32),
             pltpu.VMEM((slots, layout.DN_ROWS, layout.K), jnp.uint32),
@@ -133,7 +147,9 @@ def _run(monkeypatch, inputs, sixteen_row_passes=False, early_setup=False, **con
         interpret=pltpu.InterpretParams(),
     )
     latent, *rest = inputs
-    return np.asarray(call(jnp.asarray(latent, jnp.bfloat16), *rest)).view(np.uint32)
+    results = call(jnp.asarray(latent, jnp.bfloat16), *rest)
+    outputs = [np.asarray(o).view(np.uint32) for o in results]
+    return outputs if final_groups else outputs[0]
 
 
 @pytest.mark.parametrize("m,experts", [(24, 3), (40, 30)])
@@ -182,3 +198,47 @@ def test_early_setup_keeps_the_bits(monkeypatch, precopy_max):
             PRECOPY_MAX=precopy_max,
         )
         np.testing.assert_array_equal(early, base)
+
+
+@pytest.mark.parametrize("m", [64, 96, 128])
+def test_group_order_sorts_groups_by_their_last_expert(m):
+    """final_groups' order: every 4-token group once, by the last local expert
+    its tokens picked (-1: none), ties by group."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
+
+    class Rows:
+        def __init__(self):
+            self.rows = np.zeros((8, 128), np.int32)
+
+        def __setitem__(self, index, value):
+            self.rows[index] = np.asarray(value)
+
+    rng = np.random.default_rng(m)
+    for counts_high in (0, 6):
+        selections = rng.integers(0, 112, (m, SELECTIONS)).astype(np.int32)
+        counts = rng.integers(0, counts_high + 1, (m,)).astype(np.int32)
+        table = Rows()
+        stream._group_order(
+            m, 4, jnp.asarray(selections), jnp.asarray(counts), table, 1
+        )
+        picks = [max([-1, *selections[t, : counts[t]]]) for t in range(m)]
+        last = np.array(picks).reshape(-1, 4).max(axis=1)
+        order = sorted(range(m // 4), key=lambda g: (last[g], g))
+        assert table.rows[1, : m // 4].tolist() == order
+        assert table.rows[2, : m // 4].tolist() == last[order].tolist()
+
+
+@pytest.mark.parametrize("precopy_max", [128, 8])
+def test_final_groups_hand_over_the_final_rows(monkeypatch, precopy_max):
+    """Each 4-token group is handed over once its rows are final, on both row
+    paths: the rows handed over are the stream's output bits, and the output is
+    unchanged."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels.routed_expert_layout import K
+
+    inputs = _inputs(40, 30, seed=11)
+    base = _run(monkeypatch, inputs, PRECOPY_MAX=precopy_max)
+    out, sent = _run(monkeypatch, inputs, final_groups=True, PRECOPY_MAX=precopy_max)
+    np.testing.assert_array_equal(out, base)
+    np.testing.assert_array_equal(sent[:, :K], base[:, :K])

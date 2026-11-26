@@ -347,3 +347,138 @@ def test_attention_dp2_speculates_up_to_32_requests():
         spec_tokens_per_batch(_config(1, schedule))
     with pytest.raises(NotImplementedError):
         spec_tokens_per_batch(_config(2, ((1, 16, 7),)))
+
+
+@pytest.mark.parametrize("requests, rows_per", [(2, 8), (16, 4), (24, 4), (32, 4)])
+def test_enter_one_pass_ids_match_the_request_loop(monkeypatch, requests, rows_per):
+    """KernelConfig.dspark_enter_one_pass_shapes builds the batched verify's ids
+    with one op per field; they are the per-request loop's."""
+    from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+    from vllm_torchtpu.megakernel.kimi_k3 import decode
+
+    monkeypatch.setattr(
+        decode, "register_global_op", lambda name, mesh, fn, *a, **k: fn
+    )
+    rng = np.random.default_rng(requests)
+    slots, pages = 48, 6
+    layout = Control(slots, requests, pages)
+    layout.key = lambda: "test"
+    control = rng.integers(0, 1000, layout.size).astype(np.int32)
+    plan = control[layout.plan_start : layout.tables_start].reshape(requests, 8)
+    plan[:, Control.SLOT] = rng.integers(0, slots, requests)
+    plan[:, Control.RESET] = rng.integers(0, 2, requests)
+    control[2 * slots : 3 * slots] = rng.integers(0, Control.BANK + 1, slots)
+    vectors = [
+        jnp.asarray(rng.integers(-5, 1 << 20, (1, 128)), jnp.int32)
+        for _ in range(requests)
+    ]
+    modes = jnp.asarray(rng.integers(0, 2, requests), jnp.int32)
+    owner = types.SimpleNamespace(
+        layout=layout,
+        ops=types.SimpleNamespace(mesh=None, cached_op=lambda key, build: build()),
+    )
+    ids = []
+    for shapes in (((requests, rows_per),), ()):
+        settings = kernel_config.active().replace(
+            attention_dp=2, dspark_enter_one_pass_shapes=shapes
+        )
+        monkeypatch.setattr(kernel_config, "active", lambda s=settings: s)
+        fn = KimiDecoder._enter_batched(owner, requests, rows_per)
+        ids.append(np.asarray(fn(jnp.asarray(control), *vectors, modes)[0]))
+    np.testing.assert_array_equal(ids[0], ids[1])
+
+
+def _stub_dp2_draft(monkeypatch, shapes, calls):
+    """A DsparkDraft whose DP2 ops are torch stand-ins, recording each op's kind."""
+    import torch
+
+    from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+
+    settings = kernel_config.active().replace(draft_stacked_ring_shapes=shapes)
+    monkeypatch.setattr(kernel_config, "active", lambda: settings)
+    monkeypatch.setattr(
+        "torch_tpu._internal.sync.synchronize", lambda *a, **k: None, raising=False
+    )
+
+    def op(kind, requests, control=None, rows_per=0):
+        def run(*args):
+            calls.append(kind)
+            if kind.startswith("stack_"):
+                return (torch.stack(args, dim=1),)
+            if kind.startswith("unstack_"):
+                return tuple(args[0][:, j] for j in range(requests))
+            caches, positions, vectors = args[:3]
+            step = args[3]  # the stand-in's aux: this step's increment
+            return vectors + step, caches * 2 + step, positions + step, None, None
+
+        return run
+
+    draft = object.__new__(DsparkDraft)
+    draft.weights, draft.names = {}, ()
+    draft._dp2_op = op
+    return draft
+
+
+@pytest.mark.parametrize("requests, rows_per", [(2, 8), (32, 4)])
+def test_dp2_draft_stacked_rings_match_per_request_states(
+    monkeypatch, requests, rows_per
+):
+    """KernelConfig.draft_stacked_ring_shapes: consecutive DP2 drafts of the same
+    requests in the same rows pass the stacked rings on, and every request's ring,
+    positions and vector equal the per-request states' (a new request in row 0
+    on the last step: split and stacked again)."""
+    import torch
+
+    from vllm_torchtpu.megakernel.kimi_k3.draft import DraftState
+
+    def initial():
+        return [
+            DraftState(
+                torch.full((1, 2, 3), float(j)),
+                torch.full((1, 4), j, dtype=torch.int32),
+                torch.full((1, 128), -j, dtype=torch.int32),
+            )
+            for j in range(requests)
+        ]
+
+    results, counts = [], []
+    for shapes in (((requests, rows_per),), ()):
+        calls = []
+        draft = _stub_dp2_draft(monkeypatch, shapes, calls)
+        states = initial()
+        for step in range(1, 5):
+            if step == 4:  # a request joins
+                states[0] = initial()[0]
+            states, _, _ = draft._step_dp2(
+                states, step, None, None, None, None, None, rows_per, False
+            )
+        states = [draft._own_ring(s) for s in states]
+        results.append([(s.cache, s.positions, s.vector) for s in states])
+        counts.append({kind: calls.count(kind) for kind in set(calls)})
+    for kept, reference in zip(*results, strict=True):
+        for a, b in zip(kept, reference, strict=True):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+    assert counts[1]["stack_cache"] == counts[1]["unstack_cache"] == 4
+    # Steps 1 and 4 stack (cold states; a new one), step 4 and the end split.
+    assert counts[0]["stack_cache"] == counts[0]["unstack_cache"] == 2
+    assert counts[0]["draft"] == counts[0]["unstack_vector"] == 4
+
+
+def test_dp2_draft_state_of_a_taken_stack_is_refused(monkeypatch):
+    import torch
+
+    from vllm_torchtpu.megakernel.kimi_k3.draft import DraftState
+
+    draft = _stub_dp2_draft(monkeypatch, ((2, 8),), [])
+    states = [
+        DraftState(torch.zeros(1, 2), torch.zeros(1, 2), torch.zeros(1, 128))
+        for _ in range(2)
+    ]
+    first, _, _ = draft._step_dp2(states, 1, None, None, None, None, None, 8, False)
+    draft._step_dp2(first, 1, None, None, None, None, None, 8, False)
+    with pytest.raises(RuntimeError, match="later draft call took"):
+        draft._own_ring(first[0])
+    second, _, _ = draft._step_dp2(states, 1, None, None, None, None, None, 8, False)
+    draft._own_ring(second[0])
+    with pytest.raises(RuntimeError, match="another state took"):
+        draft._own_ring(second[0])

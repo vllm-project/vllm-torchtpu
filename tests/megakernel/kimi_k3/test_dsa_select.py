@@ -325,6 +325,26 @@ def test_dcp16_b64x4_verify_passes_carry_the_parity(monkeypatch):
     assert (form.carry, form.stop, form.seeded) == (False, "any", True)
 
 
+def test_dcp16_eight_row_verifies_take_the_listed_window_form(monkeypatch):
+    """Attention DP2's B4x4 and B2x8 verifies (8 group rows, dsa_select_window_shapes)
+    take the window form with 6-bit digits and seeds; other 8-row calls keep theirs."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_select, mla_dcp
+
+    monkeypatch.setattr(mla_dcp, "GROUP", 16)
+    monkeypatch.setattr(dsa_select, "STOP", True)
+    monkeypatch.setattr(dsa_select, "PACKED_UNROLL", 4)
+    dp2 = dsa_select._config().replace(attention_dp=2, dcp_group=16)
+    monkeypatch.setattr(dsa_select, "_config", lambda: dp2)
+    for sequence_rows in (4, 8):
+        form = dsa_select.select_form(8, 2**16, 1, sequence_rows, seeded=True)
+        assert (form.window, form.bits, form.seeded) == (True, 6, True)
+        assert form.mark_bound
+    assert not dsa_select.select_form(8, 2**16, 1, 1).window
+    dp1 = dp2.replace(attention_dp=1, dcp_group=32)
+    monkeypatch.setattr(dsa_select, "_config", lambda: dp1)
+    assert not dsa_select.select_form(8, 2**16, 1, 4).window
+
+
 WORD_POINTS = [
     # rows, page tokens, positions (cycled), scores: one virtual row a row
     (8, 512, [12287, 100, 4000, 2049, 7000, 12000, 3000, 2048], "normal"),
@@ -1042,6 +1062,24 @@ def test_seeded_window_select_at_128_rows_is_the_reference():
         words=True,
         seeds=SEED_MODES["mixed"],
     )
+
+
+# Eight rows (attention DP2's B4x4 and B2x8 verifies, dsa_select_window_shapes).
+EIGHT_ROW_WINDOW_POINTS = [
+    (8, 256, [6000, 2000, 9000, 4097], "normal"),
+    (8, 256, [6000, 2000, 9000, 4097], "ties"),
+    (8, 512, [5000, 2047, 2048, 9999], "exact"),
+]
+
+
+@pytest.mark.parametrize("mode", ["exact", "mixed", "far"])
+def test_seeded_window_select_at_eight_rows_is_the_reference(mode):
+    """The seeded window form with a mark bound at eight rows: exact, ties included."""
+    import dataclasses
+
+    form = dataclasses.replace(_seeded_form("pack16"), mark_bound=True)
+    for point in EIGHT_ROW_WINDOW_POINTS:
+        _select_on_ranks(8, [point], form=form, seeds=SEED_MODES[mode])
 
 
 def test_seeded_window_select_has_no_races():

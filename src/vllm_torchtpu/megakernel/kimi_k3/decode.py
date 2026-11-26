@@ -52,6 +52,7 @@ from jax.sharding import PartitionSpec as P
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.bridge import hbm, materialize, register_global_op
 from vllm_torchtpu.megakernel.config import MegakernelEngineConfig
+from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
     GREEDY,
     Control,
@@ -541,6 +542,11 @@ class KimiDecoder:
             # Torch's custom-op schema holds 64 arguments: from ``ENTER_PACK`` + 1 requests the vectors arrive packed, ``ENTER_PACK`` to a
             # tensor ([ENTER_PACK, 1, 128], see ``_pack_vectors``), and ``vectors[j]`` is the same [1, 128] vector either way.
             packs = -(-R // ENTER_PACK) if R > ENTER_PACK else 0
+            settings = kernel_config.active()
+            one_pass = (
+                settings.attention_dp == 2
+                and (R, k) in settings.dspark_enter_one_pass_shapes
+            )
 
             def fn(control, *rest):
                 if packs:
@@ -550,6 +556,29 @@ class KimiDecoder:
                     vectors, modes = rest[:R], rest[R]
                 slot, token, position, row, _, tables = layout.inputs(control, R)
                 others = jnp.arange(1, layout.BANK + 1, dtype=jnp.int32)
+                if one_pass:  # the loop's ids below, one op per field for all requests
+                    drafts = jnp.concatenate(vectors)[
+                        :, dspark.OUT_DRAFTS : dspark.OUT_DRAFTS + k - 1
+                    ]
+                    first = token[:, None]
+                    tokens = jnp.where(
+                        (modes != 0)[:, None],
+                        jnp.concatenate((first, drafts), axis=1),
+                        first,
+                    )
+                    rest_entries = jnp.where(others <= row[:, None], others - 1, others)
+                    entry = jnp.concatenate(
+                        (row[:, None], rest_entries[:, : k - 1]), axis=1
+                    )
+                    fields = (
+                        tokens,
+                        position[:, None] + jnp.arange(k, dtype=jnp.int32),
+                        layout.state_slot(slot[:, None], entry),
+                        entry,
+                        tables,
+                    )
+                    ids = jnp.concatenate([field.reshape(-1) for field in fields])
+                    return (ids.astype(jnp.int32),)
                 tokens, positions, slots, indices = [], [], [], []
                 for j in range(R):
                     drafts = vectors[j][

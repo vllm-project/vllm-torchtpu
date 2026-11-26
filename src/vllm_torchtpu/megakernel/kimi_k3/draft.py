@@ -53,6 +53,7 @@ from vllm_torchtpu.megakernel.bridge import (
     register_op,
     upload,
 )
+from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 from vllm_torchtpu.megakernel.kimi_k3.draft_mla import _bank_scores, _draft_noise
 from vllm_torchtpu.megakernel.kimi_k3.program import TP_SIZE, kernel_modules
 
@@ -67,13 +68,33 @@ SHARED_HEAD_NAMES = ("lm_head", "embed", "mask_embed")
 class DraftState:
     """One speculating sequence's draft state (device tensors)."""
 
-    cache: torch.Tensor  # [1, layers, window, 128] bf16, this rank's KV head
-    positions: torch.Tensor  # [1, window] int32 (replicated), -1 = empty
+    # None while ``stacked`` holds them.
+    cache: torch.Tensor | None  # [1, layers, window, 128] bf16, this rank's KV head
+    positions: torch.Tensor | None  # [1, window] int32 (replicated), -1 = empty
     vector: torch.Tensor  # [1, 128] int32 (replicated): the last step's output
     # The ring's KV-head layout: None (cold: any), "tp32" (rank r holds head r // 2:
     # the prefill's, the TP32 kernel's) or a DP group g (the DP2 kernel's: rank r
     # holds head r % 16 for group g's requests).
     layout: Any = None
+    # The ring and positions as entry ``index`` of a DP2 draft call's outputs
+    # (DsparkDraft._step_dp2, DsparkDraft._own_ring).
+    stacked: StackedRings | None = None
+    index: int = 0
+
+
+class StackedRings:
+    """A DP2 draft call's rings ``[1, R, layers, window, 128]`` and positions
+    ``[1, R, window]`` on its request axis: passed to the next call as they are
+    (``caches`` None then), or split per request once (``split``)."""
+
+    def __init__(self, caches: torch.Tensor, positions: torch.Tensor) -> None:
+        from torch_tpu._internal.sync import synchronize
+
+        synchronize([caches, positions], wait=False)  # as _settled
+        self.caches: torch.Tensor | None = caches
+        self.positions: torch.Tensor | None = positions
+        # Each request's (ring, positions) until its state takes them.
+        self.split: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None
 
 
 def _settled(state: DraftState) -> DraftState:  # noqa: D103
@@ -82,7 +103,8 @@ def _settled(state: DraftState) -> DraftState:  # noqa: D103
     compiles a tensor's deferred work into the graph of the next op taking it)."""
     from torch_tpu._internal.sync import synchronize
 
-    synchronize([state.cache, state.positions, state.vector], wait=False)
+    tensors = (state.cache, state.positions, state.vector)
+    synchronize([t for t in tensors if t is not None], wait=False)
     return state
 
 
@@ -948,7 +970,9 @@ class DsparkDraft:
         ``decisions`` [R, 2] contains its accepted counts and bonus tokens.
         Packing and splitting happen inside the JAX op; each returned
         Torch state owns a canonical per-request buffer, including after
-        requests join or leave. Returns ``(states, tokens
+        requests join or leave (under attention DP2 at
+        ``draft_stacked_ring_shapes``, a share of the call's stacked rings until
+        it needs its own: ``DraftState.stacked``). Returns ``(states, tokens
         [R, 8] -- each request's accepted drafts then its bonus, -1 padded --
         the control state)``. ``sampled``: Gumbel-max drafts, their scores
         kept in the bank (``draft_bank``) for block verification."""
@@ -1108,8 +1132,24 @@ class DsparkDraft:
                     f"a draft ring of DP group {state.layout} in group {group}'s rows"
                 )
             ready.append(state)
-        (caches,) = self._dp2_op("stack_cache", R)(*(s.cache for s in ready))
-        (positions,) = self._dp2_op("stack_positions", R)(*(s.positions for s in ready))
+        keep_stacked = (R, rows_per) in kernel_config.active().draft_stacked_ring_shapes
+        rings = ready[0].stacked
+        if (
+            keep_stacked
+            and rings is not None
+            and rings.caches is not None
+            and rings.caches.shape[1] == R
+            and all(s.stacked is rings and s.index == j for j, s in enumerate(ready))
+        ):
+            # Row j holds the last call's request j: its outputs as they are.
+            caches, positions = rings.caches, rings.positions
+            rings.caches = rings.positions = None  # donated to this call
+        else:
+            ready = [self._own_ring(s) for s in ready]
+            (caches,) = self._dp2_op("stack_cache", R)(*(s.cache for s in ready))
+            (positions,) = self._dp2_op("stack_positions", R)(
+                *(s.positions for s in ready)
+            )
         (vectors,) = self._dp2_op("stack_vector", R)(*(s.vector for s in ready))
         vectors, caches, positions, emitted, control_state = self._dp2_op(
             "draft", R, control, rows_per
@@ -1124,6 +1164,23 @@ class DsparkDraft:
             control_state,
             decisions,
         )
+        if keep_stacked:
+            vectors = self._dp2_op("unstack_vector", R)(vectors)
+            rings = StackedRings(caches, positions)
+            new = [
+                _settled(
+                    DraftState(
+                        None,
+                        None,
+                        vectors[j],
+                        layout=j // share,
+                        stacked=rings,
+                        index=j,
+                    )
+                )
+                for j in range(R)
+            ]
+            return new, emitted, control_state
         caches = self._dp2_op("unstack_cache", R)(caches)
         positions = self._dp2_op("unstack_positions", R)(positions)
         vectors = self._dp2_op("unstack_vector", R)(vectors)
@@ -1132,6 +1189,33 @@ class DsparkDraft:
             for j in range(R)
         ]
         return new, emitted, control_state
+
+    def _own_ring(self, state: DraftState) -> DraftState:
+        """``state`` with its own ring and positions tensors: a stacked state's
+        draft call outputs are split per request once, for all their states."""
+        rings = state.stacked
+        if rings is None:
+            return state
+        if rings.split is None:
+            if rings.caches is None or rings.positions is None:
+                raise RuntimeError(
+                    "a DP2 draft state whose stacked ring a later draft call took"
+                )
+            R = rings.caches.shape[1]
+            rings.split = list(
+                zip(
+                    self._dp2_op("unstack_cache", R)(rings.caches),
+                    self._dp2_op("unstack_positions", R)(rings.positions),
+                    strict=True,
+                )
+            )
+            rings.caches = rings.positions = None  # donated to the split
+        entry = rings.split[state.index]
+        if entry is None:
+            raise RuntimeError("a DP2 draft state whose ring another state took")
+        rings.split[state.index] = None  # held by its state alone from here
+        cache, positions = entry
+        return _settled(DraftState(cache, positions, state.vector, layout=state.layout))
 
     def step_single(
         self,
@@ -1150,6 +1234,7 @@ class DsparkDraft:
         drafts then the bonus, -1 padded -- the next verify's packed operand,
         the control state)``, the control recording the slot's next token,
         position and state row (the accepted count)."""
+        state = self._own_ring(state)
         op = self._build_single(control, sampled)
         vector, cache, positions, emitted, following, control_state, *bank = op(
             *(self.weights[n] for n in self.names),

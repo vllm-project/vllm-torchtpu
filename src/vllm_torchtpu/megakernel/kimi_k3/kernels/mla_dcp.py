@@ -66,6 +66,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.megakernel.kimi_k3.config import VERIFY_DCP_MERGE_UNROLL
 from vllm_torchtpu.megakernel.kimi_k3.config import active as _config
 from vllm_torchtpu.megakernel.kimi_k3.dsa import INDEX_TOPK
 
@@ -3361,7 +3362,8 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         if self.sequence_rows == 1 or self.cache_verify_rows:
             # Attention DP2's and DP4's B128 and FP8 B96 merge four peers a step; two stages merge the hosts'.
             received, sources = (stage2_recv.at[ring(c)], hosts) if hier else (ws.receive.at[ring(c)], group)
-            unroll = (4 if self.heads == 6 and (batch == 64 or batch in (40, 48) and self.fp8) else
+            unroll = (VERIFY_DCP_MERGE_UNROLL if self._dp2_shape() in _config().dcp_merge_unroll_verify_shapes else
+                      4 if self.heads == 6 and (batch == 64 or batch in (40, 48) and self.fp8) else
                       4 if self.heads == DP4_HEADS and (batch == 32 or batch == 24 and self.fp8) else 1)
             ws.merged[c, :rows, :] = _merge_received(
                 received, ws.own_rows[c, :rows, :], self._new_rows_of(c, chunk), sources, unroll=unroll,

@@ -45,6 +45,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu
 
 from vllm_torchtpu.megakernel.common import collectives32
+from vllm_torchtpu.megakernel.kimi_k3.config import active as _config
 
 from .decode_megakernel import _attention_scores, _dot, _phase, _phase_end, _phase_start
 from .dspark import (
@@ -176,7 +177,9 @@ def ring_to_dp2(cache, axis_name: str = "tp"):
 # The kernel
 
 
-def _make_body(c: DraftConfig, block: int, eps: float, total: int):
+def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs: bool = False):
+    """``slab_outputs``: the third output is the group's new-row slabs ``[R, layers, 2, 128, 2 head_dim]``
+    (:func:`_commit_slabs` writes them), not the ring cache."""
     layers, window, hidden = c.layers, c.window, c.hidden
     RT = total
     R = total // 2  # requests per group
@@ -320,7 +323,9 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int):
             return copy(cache_in.at[first + request, layer], ring_vmem.at[b], SEM_RING + b)
 
         def slab_out(b, i, request=0, layer=0, start=0):
-            return copy(slab_buf.at[b, i], cache_out.at[first + request, layer, pl.ds(start, 128)], SEM_RING + 2 + b)
+            target = (cache_out.at[request, layer, i] if slab_outputs
+                      else cache_out.at[first + request, layer, pl.ds(start, 128)])
+            return copy(slab_buf.at[b, i], target, SEM_RING + 2 + b)
 
         # ---------------- prologue ----------------
         phase("g_prologue")
@@ -804,6 +809,48 @@ def _small_shape(c: DraftConfig, name: str):
     }[name]
 
 
+def _commit_slabs(scalars, slabs, cache, block: int):
+    """(inside the draft's shard_map) This rank's group's new-row slabs ``slabs [R, layers, 2, 128, 128]`` (as the
+    kernel's ``slab_outputs``) into ``cache [RT, layers, window, 128]`` in place, where the kernel's slab writes land:
+    request ``j``'s two slabs hold its first and last new rows (one slab twice when they share it)."""
+    R, layers = slabs.shape[:2]
+    window = cache.shape[2]
+
+    def body(scalars_ref, slabs_ref, cache_in, cache_out, semaphore):
+        first = jax.lax.axis_index("tp") // GROUP * R
+
+        def slab_copy(j, layer, i):
+            slot = (scalars_ref[first + j] + (block - 1) * i) % window
+            return tpu.make_async_copy(slabs_ref.at[j, layer, i],
+                                       cache_out.at[first + j, layer, pl.ds(pl.multiple_of(slot // 128 * 128, 128), 128)],
+                                       semaphore.at[0])
+
+        @pl.loop(0, R)
+        def issue(j):
+            for layer in range(layers):
+                for i in range(2):
+                    slab_copy(j, layer, i).start()
+
+        @pl.loop(0, R)
+        def retire(j):
+            for layer in range(layers):
+                for i in range(2):
+                    slab_copy(j, layer, i).wait()
+
+    return pl.pallas_call(
+        body,
+        name="dspark_dp2_slab_commit",
+        out_shape=jax.ShapeDtypeStruct(cache.shape, cache.dtype),
+        grid_spec=tpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * 2,
+            out_specs=pl.BlockSpec(memory_space=tpu.HBM),
+            scratch_shapes=(tpu.SemaphoreType.DMA((1,)),),
+        ),
+        input_output_aliases={2: 0},
+    )(scalars, slabs, cache)
+
+
 def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps: float | None = None):
     """As :func:`dspark.make_fused_draft` (greedy) for ``requests`` over both data groups: ``(weights, cache
     [32, RT, layers, window, 128], positions [1, RT, window], aux, logits [32, RT, 8, 5120], previous [1, RT,
@@ -815,7 +862,10 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
     if requests % 2 or not 2 <= block <= ROWS or (block > 4 and requests > 16):
         raise ValueError("the DP2 draft takes an even request count, a block of 2..8 (above 4: up to 16 requests)")
     eps = c.eps if eps is None else eps
-    body, (R, rows, T, TT, dma_sems) = _make_body(c, block, eps, requests)
+    # A kernel that communicates has its outputs copied out and an aliased operand copied in (the ring cache, every
+    # request's window); at these shapes it returns only the new-row slabs and a local kernel writes them.
+    slab_outputs = (requests, block) in _config().draft_slab_commit_shapes
+    body, (R, rows, T, TT, dma_sems) = _make_body(c, block, eps, requests, slab_outputs)
     RT, window, hidden = requests, c.window, c.hidden
     packed = T * CHUNK // 256
     n_aux = len(c.aux_layers)
@@ -871,13 +921,14 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
         )
         cache_index = 1 + 4 + len(WEIGHT_NAMES)
+        slabs_shape = (R, c.layers, 2, 128, 2 * c.head_dim)
         tokens, positions_out, cache_out = pl.pallas_call(
             body,
             name="dspark_dp2_fused_draft",
             out_shape=(
                 jax.ShapeDtypeStruct((2, R, 128), jnp.int32),
                 jax.ShapeDtypeStruct((2, R, window), jnp.int32),
-                jax.ShapeDtypeStruct(cache.shape, cache.dtype),
+                jax.ShapeDtypeStruct(slabs_shape if slab_outputs else cache.shape, cache.dtype),
             ),
             grid_spec=tpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
@@ -885,9 +936,11 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
                 out_specs=[pl.BlockSpec(memory_space=tpu.HBM) for _ in range(3)],
                 scratch_shapes=scratch,
             ),
-            input_output_aliases={cache_index: 2},
+            input_output_aliases={} if slab_outputs else {cache_index: 2},
             compiler_params=tpu.CompilerParams(collective_id=25, vmem_limit_bytes=64 * 1024**2),
         )(scalars, aux, positions, logits, previous, *[weights[name] for name in WEIGHT_NAMES], cache)
+        if slab_outputs:
+            cache_out = _commit_slabs(scalars, cache_out, cache, block)
         return tokens.reshape(RT, 128), cache_out[None], positions_out.reshape(1, RT, window)
 
     program = jax.jit(

@@ -79,8 +79,8 @@ def flat_rows(batch: int, sequence_rows: int) -> bool:
 
 
 # Attention DP2's shapes (requests, rows per sequence) whose lists are compacted by pages: pages a loop trip.
-PAGE_LISTS = {(16, 1): 16, (32, 1): 16, (48, 1): 16, (64, 1): 16, (80, 1): 16, (96, 1): 16, (128, 1): 16, (8, 4): 32, (16, 4): 16, (24, 4): 16,
-              (32, 4): 16, (64, 4): 16}
+PAGE_LISTS = {(16, 1): 16, (32, 1): 16, (48, 1): 16, (64, 1): 16, (80, 1): 16, (96, 1): 16, (128, 1): 16,
+              (4, 4): 32, (8, 4): 32, (16, 4): 16, (24, 4): 16, (32, 4): 16, (64, 4): 16}
 # A block's pages past its last full trip, when there are at most LAST_TRIP_PAGES of them, go in that trip (a body
 # of LAST_TRIP_PAGES more pages) rather than in a trip of their own: a trip's time is mostly its serial chain of
 # MXU dots and lane gathers, which a trip of one page pays as a full one does.

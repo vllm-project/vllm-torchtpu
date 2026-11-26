@@ -31,9 +31,12 @@ ROUTED_EXPERT_FIELDS = ("routed_expert_slots", "routed_expert_fp8_activations", 
 # Listed rows a trip of a gathered step's DMA issue at attention DP2's plain shapes
 # (dsa_gather_issue_unroll_shapes).
 PLAIN_GATHER_ISSUE_UNROLL = 16
-# The same at the B32 x 4 and B64 x 4 verifies (requests, rows per sequence
-# (32, 4) and (64, 4)).
+# The same at the B4 x 4, B8 x 4, B16 x 4, B32 x 4 and B64 x 4 verifies ((4, 4),
+# (8, 4), (16, 4), (32, 4) and (64, 4)).
 VERIFY_GATHER_ISSUE_UNROLL = 16
+# DCP peers a merge loop trip at the B8 x 4 and B16 x 4 verifies
+# (dcp_merge_unroll_verify_shapes).
+VERIFY_DCP_MERGE_UNROLL = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,7 +77,7 @@ class KernelConfig:
     # host by host as the two hops do (at attention_output_bf16_host_rows each host sum
     # rounded to BF16 as the two-hop wire rounds it). The same values; only BF16
     # partials on the wire.
-    attention_output_one_hop_rows: tuple[int, ...] = (16, 24)
+    attention_output_one_hop_rows: tuple[int, ...] = (8, 16, 24)
     # The two-hop form's host all-reduce at these rows of a DP group (0: none): each
     # host's FP32 partial sum crosses to the group's other host in BF16, and both
     # hosts add the two rounded sums in FP32. One more BF16 rounding a host; the
@@ -128,18 +131,19 @@ class KernelConfig:
     # sequence) in two loops, the KDA layers of each group nested before its MLA layer,
     # each kind with its own copy of the layer code: a KDA layer's code runs without
     # jumping over the MLA attention. The same values. 0: none.
-    layer_kind_loops_batches: tuple[int, ...] = (2, 8, 16, 24, 32, 64, 96, 128)
+    layer_kind_loops_batches: tuple[int, ...] = (2, 4, 8, 16, 24, 32, 64, 96, 128)
     # With layer_kind_loops_batches, at these compile sizes each of a group's three KDA
     # layers has its own copy of the code (no nested loop), so every overlay in a group
     # follows the one before it. The same values; more code. 0: none.
-    layer_kda_copies_batches: tuple[int, ...] = (2, 8, 16, 24, 32, 64, 96, 128)
+    layer_kda_copies_batches: tuple[int, ...] = (2, 4, 8, 16, 24, 32, 64, 96, 128)
     # Attention DP2 with layer_kda_copies_batches, at these shapes (requests, rows per
     # sequence; plain B48 counts as 64 requests, B80 as 96): layers 1, 2 and M 3 run
     # before the group loop and M 92 after it (as Kimi-K3.1's B1x8 does), so no
     # iteration skips a KDA copy and the code that runs next is the overlay that
     # loads next. The same values; more code.
     layer_peeled_groups_shapes: tuple[tuple[int, int], ...] = (
-        (32, 1), (64, 1), (96, 1), (128, 1), (8, 4), (16, 4), (24, 4), (32, 4))
+        (32, 1), (64, 1), (96, 1), (128, 1),
+        (4, 4), (2, 8), (8, 4), (16, 4), (24, 4), (32, 4))
     # At DCP32, at these compile sizes: layer_kind_loops_batches and
     # layer_kda_copies_batches together. The same values; more code.
     layer_copies_dcp32_batches: tuple[int, ...] = (1, 2, 4, 8, 64)
@@ -182,6 +186,8 @@ class KernelConfig:
         (96, 1),
         (128, 1),
         (32, 4),
+        (8, 4), (16, 4), (24, 4),
+        (2, 8), (4, 4),
     )
     # Of dcp_fp8_query_shapes, at these: five ring slots, queries three chunks ahead,
     # so the relay forwards a chunk's packets a chunk time after they left (with
@@ -209,7 +215,14 @@ class KernelConfig:
     # (layer_kind_loops_batches) capture only after layers of that kind. The same
     # values.
     aux_capture_one_body_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8),
+        (4, 4),
         (8, 4), (16, 4), (24, 4), (32, 4), (64, 4))
+    # Attention DP2 batched DSpark verifies at these shapes (requests, rows per
+    # sequence): the step's verify operand is built with one op per field for all
+    # requests, not a few small ops per request. The same values.
+    dspark_enter_one_pass_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
     # Routed experts (MXFP4, the pre-shard format).
     mxfp4_block: int = 2048
     mxfp4_pair_tile: int = 512
@@ -230,6 +243,11 @@ class KernelConfig:
     # Kimi-K3.1: the fused cache commit also writes the index keys (key row
     # and exponent byte); off: two XLA scatters after it.
     fused_index_commit: bool = True
+    # Attention DP2 verifies at these shapes (requests, rows per sequence): the fused
+    # commit writes each latent tile's owned rows and their index keys together, one
+    # read and one write of each tile, not a row at a time. The same bytes.
+    commit_tile_rows_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
     decode_no_hlo_calls: bool = True  # no deduplicated HLO calls at B8..B128, DP B2/B4
     shard_routing: bool = False
     kda_staged: bool = False
@@ -253,6 +271,17 @@ class KernelConfig:
         (8, 4),
         (16, 4),
     )
+    # The attention DP2 DSpark draft at these shapes (requests, rows per sequence): the
+    # kernel returns each request's new ring rows as slabs, and a separate kernel
+    # without collectives writes them into the ring cache in place. The same values.
+    draft_slab_commit_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
+    # The same draft at these shapes: a step whose requests hold the last draft call's
+    # rings in the same rows passes its stacked rings and positions to the next call
+    # as they are, not split per request and stacked again (DsparkDraft._step_dp2).
+    # The same values.
+    draft_stacked_ring_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
     # The MLA DSpark draft's DCP attention over an FP8 cache: "fp8" quantizes
     # the queries per head row and the probabilities as the target's verify
     # does; "bf16" keeps both BF16 against the FP8 pages (converted exactly).
@@ -326,6 +355,10 @@ class KernelConfig:
     # the candidates instead of 4-bit: the window round's 64 counts a row, so
     # the same packets, and fewer rounds.
     dsa_select_window_wide_rows: int = 16
+    # Attention DP2 at these shapes (requests, rows per sequence) below
+    # dsa_select_window_rows: that form, with 6-bit digits while
+    # dsa_select_window_wide_rows is set, as at 16 rows. The same selection.
+    dsa_select_window_shapes: tuple[tuple[int, int], ...] = ((2, 8), (4, 4))
     # Kimi-K3.1's select marking bit words (attention DP's two passes): key
     # planes and word tiles a loop trip (1: rolled), so the tiles' summaries
     # overlap.
@@ -353,6 +386,8 @@ class KernelConfig:
         (80, 1),
         (96, 1),
         (128, 1),
+        (2, 8),
+        (4, 4),
         (8, 4), (16, 4), (24, 4), (32, 4),
         (64, 4),
     )
@@ -384,6 +419,8 @@ class KernelConfig:
         (80, 1, PLAIN_GATHER_ISSUE_UNROLL),
         (96, 1, PLAIN_GATHER_ISSUE_UNROLL),
         (128, 1, PLAIN_GATHER_ISSUE_UNROLL),
+        (8, 4, VERIFY_GATHER_ISSUE_UNROLL), (16, 4, VERIFY_GATHER_ISSUE_UNROLL),
+        (4, 4, VERIFY_GATHER_ISSUE_UNROLL),
         (24, 4, 4),
         (32, 4, VERIFY_GATHER_ISSUE_UNROLL),
         (64, 4, VERIFY_GATHER_ISSUE_UNROLL),
@@ -426,6 +463,8 @@ class KernelConfig:
         (96, 1),
         (128, 1),
         (32, 4),
+        (8, 4), (16, 4), (24, 4),
+        (4, 4),
         (64, 4),
     )
     # At these shapes (requests, rows per sequence), native page buffers' gathered
@@ -438,6 +477,7 @@ class KernelConfig:
         (80, 1),
         (96, 1),
         (128, 1),
+        (4, 4),
         (8, 4), (16, 4), (24, 4), (32, 4), (64, 4),
     )
     # At these shapes, gather list words name pool rows (block << 7 | sublane row),
@@ -452,6 +492,7 @@ class KernelConfig:
         (96, 1),
         (128, 1),
         (8, 4), (16, 4), (24, 4),
+        (4, 4),
         (32, 4),
         (64, 4),
     )
@@ -498,6 +539,7 @@ class KernelConfig:
         (80, 1),
         (96, 1),
         (128, 1),
+        (4, 4),
         (8, 4), (16, 4), (24, 4), (32, 4), (64, 4),
     )
     # At these shapes (requests, rows per sequence), a cached verify's gathered step
@@ -505,7 +547,8 @@ class KernelConfig:
     # spreads every row's and page's token bits to lanes with lane gathers, instead of
     # a tile read and an MXU spread a row and page. The same masks.
     dsa_gather_verify_lane_spread_shapes: tuple[tuple[int, int], ...] = (
-        (32, 4), (64, 4))
+        (4, 4),
+        (8, 4), (16, 4), (32, 4), (64, 4))
     # Attention DP2 at these shapes (requests, rows per sequence): the chunked query
     # all-gather crosses to each other chip once and the chip's other rank forwards it
     # (DcpAttention.query_relay). The same values.
@@ -535,6 +578,10 @@ class KernelConfig:
         (96, 1),
         (128, 1),
     )
+    # Attention DP2 verifies at these shapes (requests, rows per sequence): the merge
+    # of a chunk's peer partials folds VERIFY_DCP_MERGE_UNROLL peers a loop trip, in
+    # the same order.
+    dcp_merge_unroll_verify_shapes: tuple[tuple[int, int], ...] = ((8, 4), (16, 4))
     # Attention DP2 at these shapes (requests, rows per sequence): a chunked call waits
     # for its last chunk's partials to leave after its last merges, which then run while
     # they cross. The same values.
@@ -628,7 +675,8 @@ class KernelConfig:
     # [rows, packing, 640] blocks, whose loads relayout every tile. The same bytes in
     # the same order.
     dcp_native_verify_shapes: tuple[tuple[int, int], ...] = (
-        (8, 4), (16, 4), (32, 4), (64, 4))
+        (4, 4),
+        (8, 4), (16, 4), (24, 4), (32, 4), (64, 4))
     # Kimi-K3.1's indexer at calls of eight rows, at these compile sizes (requests:
     # rows / rows per sequence; B1x8, B2x4 at DCP32, B4x4 at attention DP2): the index fields on
     # their own all-gather (as chunked calls), not on the query packets, so the score
@@ -657,7 +705,7 @@ class KernelConfig:
     # reads instead of walking the rows again. The same DMAs in the same order and
     # the same pages scored: the same bits.
     dsa_fetch_carry_shapes: tuple[tuple[int, int], ...] = (
-        (8, 4), (16, 4), (24, 4),
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4),
         (32, 1),
         (32, 4),
         (64, 4),
