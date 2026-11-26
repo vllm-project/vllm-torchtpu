@@ -400,7 +400,19 @@ def _kernel(
             """Zeroes the value rows of the ring slots from the group's pages
             to `span`, which the step reads: they are stale (any bytes at first
             use), and p @ v multiplies them by p = 0 (`attend_t` reads the keys
-            too: its additive mask needs finite scores)."""
+            too: its additive mask needs finite scores). 4-bit slots: their
+            scales, which `attend_t` folds into bf16 rows, where a finite but
+            huge stale scale makes inf keys and values (p = NaN, not 0)."""
+            if fp4:
+                if transposed:
+
+                    def zero_scales(g, carry):
+                        scales = scale_buf_ref.at[half, g]
+                        scales[...] = jnp.zeros(scales.shape, scales.dtype)
+                        return carry
+
+                    jax.lax.fori_loop(count, span, zero_scales, 0)
+                return
             if not (direct or direct_t):
                 return
 
@@ -540,8 +552,9 @@ def _kernel(
                     # score; each value's into v^T, where the scales are a lane
                     # vector broadcast down the sublanes: no lane broadcasts of
                     # a column (half the XLU work, kernel bench c48 2048-token
-                    # call -2..-4 %). int4 rows and the sanitized scales are
-                    # finite, so masked keys and values meet p = 0 harmlessly.
+                    # call -2..-4 %). Masked keys and values meet p = 0
+                    # harmlessly only while they stay finite: stale ring slots'
+                    # scales are zeroed (`zero_to`), unbounded ones read 0.
                     if fp4_rows == "head":
                         k_row = 2 * head_ref[0]
                         v_row = k_row + 1
@@ -713,7 +726,9 @@ def _kernel(
                 if fp4:
                     # Stale or unwritten slots hold finite int4 values and
                     # scales that `_fp4_page` reads as 0 unless bounded, so
-                    # their p = 0 contributes nothing.
+                    # their p = 0 contributes nothing (scores are masked to
+                    # -inf after scaling; `attend_t` folds the scales into its
+                    # rows first, hence its `zero_to`).
                     if fp4_rows == "head":
                         k_row = 2 * head_ref[0]
                         v_row = k_row + 1

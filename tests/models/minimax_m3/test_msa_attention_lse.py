@@ -18,6 +18,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from tests.models.minimax_m3.packing import CACHE_DTYPES, pack, rounded
 from vllm_torchtpu.models.minimax_m3.kernels import (
@@ -280,6 +281,58 @@ def _fp4_cache(rng, num_kv_heads):
         np.asarray(scale).reshape(PAGES, PAGE, -1).transpose(0, 2, 1)
     )
     return kv, scales, rows
+
+
+@pytest.mark.parametrize("block_q", [16, 32])
+def test_fp4_stale_ring_scales_zeroed(block_q, monkeypatch, request):
+    """Transposed 4-bit tiles fold each slot's scale into bf16 rows, where a
+    finite but huge scale left in a ring slot past the group's pages (by an
+    earlier kernel) overflows to inf keys the additive mask cannot cancel:
+    `zero_to` must zero those slots' scales. With `_fp4_page`'s finiteness
+    check taken out, the slots' uninitialized scratch (NaN in interpret
+    mode) stands in for such bytes."""
+
+    def unsanitized(kv_ref, scale_ref, k_row, v_row):
+        words = kv_ref.bitcast(jnp.uint32)[0, :, 0, :]
+        rows = pltpu.bitcast(words, jnp.int4).astype(jnp.bfloat16)
+        page = scale_ref[0]
+        return rows, page[k_row : k_row + 1], page[v_row : v_row + 1]
+
+    monkeypatch.setattr(msa_attention, "_fp4_page", unsanitized)
+    # The jitted op caches its trace by signature, not by `_fp4_page`: trace
+    # it anew with the patch, and drop that trace for the tests after this.
+    jax.clear_caches()
+    request.addfinalizer(jax.clear_caches)
+    rng = np.random.default_rng(31)
+    q, _, _, table, keys, local_key, local_limit = _inputs(rng, 70, 66, 1, jnp.bfloat16)
+    for row in keys[:, 0]:  # a page counts once per token
+        _, first = np.unique(row, return_index=True)
+        row[np.setdiff1d(np.arange(row.size), first)] = -1
+    local_limit[local_key >= 0] = PAGE  # every slot of a selected page is written
+    kv, scales, rows = _fp4_cache(rng, 1)
+    got = msa_sparse_attention_lse(
+        q,
+        kv,
+        jnp.asarray(keys[:, 0]),
+        jnp.asarray(local_key),
+        jnp.asarray(local_limit),
+        jnp.asarray(table),
+        sm_scale=SCALE,
+        block_q=block_q,
+        scale_cache=jnp.asarray(scales),
+        interpret=True,
+    )
+    assert np.isfinite(np.asarray(got[0].astype(jnp.float32))).all()
+    want = _reference(
+        np.asarray(q.astype(jnp.float32)),
+        rows,
+        keys[:, 0],
+        local_key,
+        local_limit,
+        table,
+        0,
+    )
+    _check(got, want)
 
 
 @pytest.mark.parametrize(
