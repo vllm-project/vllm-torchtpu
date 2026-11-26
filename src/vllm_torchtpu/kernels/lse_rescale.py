@@ -84,10 +84,10 @@ def lse_rescale_head_major(
     block_bytes = block * padded(heads, dim, output.dtype.itemsize) + heads * padded(
         block, dim, dtype.itemsize
     )
-    # Two buffers of each, the whole-block relayout and as much again, plus
-    # 4 MiB (the lse blocks and Mosaic's own scratch), as lse_rescale_quantize
-    # sizes its limit: the o_proj matmul that follows prefetches its weight
-    # into the VMEM left free while this runs.
+    # Two buffers of each, the whole-block relayout and as much again (which
+    # also holds the two lane-padded lse blocks), plus 4 MiB for Mosaic's own
+    # scratch, as lse_rescale_quantize sizes its limit: the o_proj matmul that
+    # follows prefetches its weight into the VMEM left free while this runs.
     vmem_limit = min(4 * block_bytes + (4 << 20), info.vmem_capacity_bytes * 3 // 4)
     return pl.pallas_call(
         _kernel,
