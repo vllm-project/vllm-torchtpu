@@ -102,11 +102,13 @@ class ShortPromptsFirstScheduler(AsyncScheduler):
         for its one offloading child."""
         connector = self.connector
         children = getattr(connector, "_connectors", None) or (connector,)
-        schedulers = (getattr(child, "connector_scheduler", None) for child in children)
-        tiers: list[OffloadingConnectorScheduler] = [
-            scheduler
-            for scheduler in schedulers
-            if isinstance(scheduler, OffloadingConnectorScheduler)
+        tiers = [
+            child.connector_scheduler
+            for child in children
+            if isinstance(
+                getattr(child, "connector_scheduler", None),
+                OffloadingConnectorScheduler,
+            )
         ]
         if len(tiers) != 1:
             raise NotImplementedError(
