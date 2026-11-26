@@ -73,12 +73,22 @@ def lse_rescale_head_major(
     tile = info.num_sublanes * 4 // min(output.dtype.itemsize, dtype.itemsize)
     block = max(tile, info.vmem_capacity_bytes // 4 // row_bytes // tile * tile)
     block = min(block, tokens)
-    # The double-buffered blocks and as much again for the kernel's
-    # temporaries, as lse_rescale_quantize: the o_proj matmul that follows
-    # prefetches its weight into the VMEM left free while this runs.
-    vmem_limit = min(
-        4 * block * row_bytes + (4 << 20), info.vmem_capacity_bytes * 3 // 4
+
+    def padded(rows, cols, itemsize):
+        """Bytes of a [rows, cols] buffer in VMEM: Mosaic pads the last dim to
+        128 lanes and the second-minor dim to the dtype's sublane tile."""
+        sublanes = info.num_sublanes * 4 // itemsize
+        return pl.cdiv(rows, sublanes) * sublanes * pl.cdiv(cols, 128) * 128 * itemsize
+
+    # One step's partial and result blocks as Mosaic lays them out.
+    block_bytes = block * padded(heads, dim, output.dtype.itemsize) + heads * padded(
+        block, dim, dtype.itemsize
     )
+    # Two buffers of each, the whole-block relayout and as much again, plus
+    # 4 MiB (the lse blocks and Mosaic's own scratch), as lse_rescale_quantize
+    # sizes its limit: the o_proj matmul that follows prefetches its weight
+    # into the VMEM left free while this runs.
+    vmem_limit = min(4 * block_bytes + (4 << 20), info.vmem_capacity_bytes * 3 // 4)
     return pl.pallas_call(
         _kernel,
         grid=(pl.cdiv(tokens, block),),
