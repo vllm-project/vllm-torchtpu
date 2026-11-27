@@ -240,6 +240,7 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         self._transfer_poller: TransferPoller | None = (
             self.connector if isinstance(self.connector, TransferPoller) else None
         )
+        self._poll_failures = 0
         self._retention: HybridStateRetention | None = None
         # The platform's check refuses the option off a KV producer.
         if options.hybrid_state_retention and self._is_kv_producer:
@@ -640,8 +641,18 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
             try:
                 finished = poller.poll_and_complete_transfers(not self.running)
             except Exception:
-                logger.exception(
-                    "Pipeline chunk scheduler: poll_and_complete_transfers failed."
+                # Scheduling goes on without the poll's transfers this step;
+                # the traceback is logged once.
+                if self._poll_failures == 0:
+                    logger.exception(
+                        "Pipeline chunk scheduler: poll_and_complete_transfers "
+                        "failed; later failures are counted at debug level."
+                    )
+                self._poll_failures += 1
+                logger.debug(
+                    "Pipeline chunk scheduler: poll_and_complete_transfers "
+                    "failures: %d",
+                    self._poll_failures,
                 )
             else:
                 if finished is not None:
