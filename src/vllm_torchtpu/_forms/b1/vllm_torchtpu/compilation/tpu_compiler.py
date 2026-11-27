@@ -671,6 +671,10 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     # factor of the parent.
     if not os.environ.get("VLLM_TPU_S3_MARKS", "").strip():
         factors.pop("VLLM_TPU_S3_MARKS", None)
+    # q38 FP4D (layers/adapter/fused_moe_decode.py FP4_EXPERTS_ENV): unregistered, so it keys the cache only when set;
+    # unset leaves the factors unchanged.
+    if os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip():
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = os.environ["VLLM_TPU_FP4_DECODE_EXPERTS"].strip()
     return factors
 
 

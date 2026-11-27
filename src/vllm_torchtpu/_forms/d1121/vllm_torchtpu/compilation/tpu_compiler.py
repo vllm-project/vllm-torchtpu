@@ -662,6 +662,10 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
         from vllm_torchtpu.kernels.collectives import tp8_ar_decode_fn
 
         factors.update(tp8_ar_decode_fn.compile_factors())
+    # q38 FP4D (layers/adapter/fused_moe_decode.py FP4_EXPERTS_ENV): unregistered, so it keys the cache only when set;
+    # unset leaves the factors unchanged.
+    if os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip():
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = os.environ["VLLM_TPU_FP4_DECODE_EXPERTS"].strip()
     return factors
 
 
