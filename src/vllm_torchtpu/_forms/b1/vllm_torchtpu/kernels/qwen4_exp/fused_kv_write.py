@@ -582,8 +582,14 @@ def _lean_layer_write(
             first = run_page = run_offset = jnp.zeros((1,), jnp.int32)
             run_live = jnp.zeros((1,), jnp.bool_)
             row_valid = main_valid
-        use_runs = None  # handled above
+        # q38 QSAFAM-3 R2 fix: the kernel below reads ``use_runs`` to issue the
+        # run DMAs, so it must stay the same boolean as on the default path.
+        # (QSAGLUE-2 set it to None here: no run was ever written while the
+        # covered rows were still dropped from ``row_valid``; smk4 class R2.)
+        use_runs = lean_uses_runs(run_starts, run_length, tokens)
+        plan_lists = True
     else:
+        plan_lists = False
         main_valid = main_valid.astype(jnp.int32)
         page_safe = jnp.where(main_valid != 0, main_page, 0).astype(jnp.int32)
         offset = (main_offset % page_rows).astype(jnp.int32)
@@ -596,7 +602,7 @@ def _lean_layer_write(
         duplicate = jnp.any((ordered[1:] == ordered[:-1]) & (ordered[1:] >= 0))
         unique = jnp.logical_not(duplicate).astype(jnp.int32).reshape(1)
         use_runs = run_starts is not None and run_length > 1 and tokens >= run_length
-    if use_runs is None:
+    if plan_lists:
         pass
     elif use_runs:
         assert run_lengths is not None
