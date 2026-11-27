@@ -75,6 +75,8 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 from vllm_torchtpu.kernels.experimental.fused_moe_decode.fused_moe_decode_kernel import (
     ROUTED_BLOCK,
     ar2d_applies,
+    ar2d_pad_rows,
+    ar2d_split_qlo,
     routed_tile_rows,
 )
 from vllm_torchtpu.layers.adapter import token_padding
@@ -119,6 +121,56 @@ def prime_early_enabled() -> bool:
     if v == "1":
         return True
     raise ValueError(f"{PRIME_EARLY_ENV}={v!r}: want unset, 0 or 1")
+
+
+# q38 BFMOE AR2D-PAD (fused_moe_decode_kernel.py ar2d_pad_rows): not in envs.py,
+# so an unset key leaves the compile-cache factors unchanged; the compiler keys
+# it only when set (compilation/tpu_compiler.py).
+AR2D_PAD_ENV = "FUSED_MOE_DECODE_KERNEL_AR2D_PAD"
+
+
+def ar2d_pad_enabled() -> bool:
+    """FUSED_MOE_DECODE_KERNEL_AR2D_PAD: unset, "" or "0" off; "1" on; any other
+    value raises (fail-closed)."""
+    v = os.environ.get(AR2D_PAD_ENV, "").strip()
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"{AR2D_PAD_ENV}={v!r}: want unset, 0 or 1")
+
+
+# q38 BFMOE AR2D-SPLIT (fused_moe_decode_kernel.py ar2d_split_qlo / _ar2d_exchange_split):
+# same pattern as AR2D-PAD (unregistered; keyed only when set).
+AR2D_SPLIT_ENV = "FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT"
+
+
+def ar2d_split_enabled() -> bool:
+    """FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT: unset, "" or "0" off; "1" on; any
+    other value raises (fail-closed)."""
+    v = os.environ.get(AR2D_SPLIT_ENV, "").strip()
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"{AR2D_SPLIT_ENV}={v!r}: want unset, 0 or 1")
+
+
+# q38 BFMOE AR2D-RS (fused_moe_decode_kernel.py _row_rs_2d_exchange): the row_rs
+# exit (D1a, HC-1 SP decode) by a two-level row reduce-scatter. Same pattern
+# (unregistered; keyed only when set); acts only on calls that take row_rs.
+ROW_RS_2D_ENV = "FUSED_MOE_DECODE_KERNEL_ROW_RS_2D"
+
+
+def row_rs_2d_enabled() -> bool:
+    """FUSED_MOE_DECODE_KERNEL_ROW_RS_2D: unset, "" or "0" off; "1" on; any other
+    value raises (fail-closed)."""
+    v = os.environ.get(ROW_RS_2D_ENV, "").strip()
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"{ROW_RS_2D_ENV}={v!r}: want unset, 0 or 1")
 # Per rank [[mesh index, first global expert]]: the kernel addresses peers by
 # mesh index, and the expert range follows vLLM's EP placement, which is not
 # tied to mesh order.
@@ -242,14 +294,25 @@ def _layer(
     exact_width=False,
     padding_mask=False,
     prime_early=False,
+    ar2d_pad=False,
+    ar2d_split=False,
+    row_rs=False,
+    row_rs_2d=False,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
     (fixed op arity); shared_gated=False ignores it. With fold, kernel calls of
     at least routed_min padded rows (0: none) run the kernel's routed mode.
     padding_mask (needs fold): rank is [1, 3], rank[0, 2] the real-row count;
-    rows from it on are computed as zero hidden states with zero route weights."""
+    rows from it on are computed as zero hidden states with zero route weights.
+    row_rs (HC-1 SP decode, off by default; no env key, since the output shape
+    changes): the kernel's row reduce-scatter exit, this rank's rows only, in
+    the shared rows table's layout (tp8_row_rs_ag.make_rows_table; [rw, H], rw =
+    hcrs_row.h_rows, the largest block rounded up to 16); refused above
+    max_tokens and on AR2D calls."""
     start = rank[0, 1] if expert_parallel else None
+    if row_rs and x.shape[0] > max_tokens:
+        raise ValueError(f"row_rs needs the kernel (tokens {x.shape[0]} > max_tokens {max_tokens})")
     if x.shape[0] > max_tokens:
         if padding_mask:
             # The decoder layer's mask and zero_routing_weights_for_padding.
@@ -293,16 +356,51 @@ def _layer(
     )
     ar2d = ar2d_applies(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
     pe = {"prime_early": True} if prime_early else {}
+    qlo = None
+    if row_rs:
+        ar2d_split = ar2d_pad = False  # the row exit runs the all-to-all (flat or two-level), never AR2D
+        if row_rs_2d:
+            logger.info(
+                "q38 BFMOE AR2D-RS engaged for %d tokens (two-level row reduce-scatter exit)", x.shape[0]
+            )
+    if ar2d_split:
+        if fold == "off":
+            raise ValueError(f"{AR2D_SPLIT_ENV}=1 needs FUSED_MOE_DECODE_KERNEL_FOLD")
+        pe["ar2d_split"] = True
+        qlo = None if ar2d else ar2d_split_qlo(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
+        if qlo is not None:
+            ar2d = True
+            logger.info(
+                "q38 BFMOE AR2D-SPLIT engaged for %d tokens (row quarters %d + %d, AR2D exchange)",
+                x.shape[0],
+                qlo,
+                m // 2 - qlo,
+            )
+    if ar2d_pad:
+        if fold == "off":
+            raise ValueError(f"{AR2D_PAD_ENV}=1 needs FUSED_MOE_DECODE_KERNEL_FOLD")
+        pe["ar2d_pad"] = True
+        m_ap = None if qlo is not None else ar2d_pad_rows(x.shape[0], x.shape[1], n_ranks, ar2d_min, ib is None)
+        if m_ap is not None:
+            ar2d = True
+            logger.info(
+                "q38 BFMOE AR2D-PAD engaged for %d tokens (padded to %d rows, AR2D exchange)",
+                x.shape[0],
+                m_ap,
+            )
     if prime_early:
         logger.info("q38 MOE1P PRIME-EARLY engaged for %d tokens", x.shape[0])
     logger.info(
-        "Fused MoE decode kernel traced for %d tokens (%s, ring %d, %s, %s)",
+        "Fused MoE decode kernel traced for %d tokens (%s, ring %d, %s, %s%s)",
         x.shape[0],
         "whole experts" if ib is None else f"blocked ib={ib}",
         nb,
         "dense" if routed is None else f"routed block {routed[0]} tile {routed[1]}",
         "AR2D exchange" if ar2d else "all-to-all exchange",
+        (", row-RS exit (two-level)" if row_rs_2d else ", row-RS exit") if row_rs else "",
     )
+    if row_rs and ar2d:
+        raise ValueError(f"row_rs is not built for AR2D calls ({m} rows)")
     if fold != "off":
         # Operands as stored: per-call reshapes are XLA ops of their own.
         return _kernel_body(
@@ -329,6 +427,8 @@ def _layer(
             exact_width=exact_width,
             valid_rows=padding_mask,
             **pe,
+            **({"row_rs": True} if row_rs else {}),
+            **({"row_rs_2d": True} if row_rs and row_rs_2d else {}),
         )
     assert not padding_mask, "padding_mask needs fold"
     return _kernel_body(
@@ -351,6 +451,7 @@ def _layer(
         ar2d_min_tokens=ar2d_min,
         exact_width=exact_width,
         **pe,
+        **({"row_rs": True} if row_rs else {}),
     )
 
 
@@ -369,6 +470,9 @@ def _build_op(
     ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
     exact_width = envs.FUSED_MOE_DECODE_EXACT_WIDTH
     prime_early = prime_early_enabled()
+    ar2d_pad = ar2d_pad_enabled()
+    ar2d_split = ar2d_split_enabled()
+    row_rs_2d = row_rs_2d_enabled()
     key = (
         id(mesh),
         n_ranks,
@@ -382,7 +486,9 @@ def _build_op(
         ar2d_min,
         exact_width,
         padding_mask,
-    ) + (("prime_early",) if prime_early else ())
+    ) + (("prime_early",) if prime_early else ()) + (("ar2d_pad",) if ar2d_pad else ()) + (
+        ("ar2d_split",) if ar2d_split else ()
+    ) + (("row_rs_2d",) if row_rs_2d else ())
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -401,9 +507,26 @@ def _build_op(
         exact_width=exact_width,
         padding_mask=padding_mask,
         **({"prime_early": True} if prime_early else {}),
+        **({"ar2d_pad": True} if ar2d_pad else {}),
+        **({"ar2d_split": True} if ar2d_split else {}),
+        **({"row_rs_2d": True} if row_rs_2d else {}),
     )
     if prime_early:
         logger.info("q38 MOE1P PRIME-EARLY ARMED: %s=1 (weight ring primed before the prologue)", PRIME_EARLY_ENV)
+    if row_rs_2d:
+        logger.info("q38 BFMOE AR2D-RS ARMED: %s=1 (row_rs calls use the two-level row reduce-scatter exit)", ROW_RS_2D_ENV)
+    if ar2d_split:
+        logger.info(
+            "q38 BFMOE AR2D-SPLIT ARMED: %s=1 (calls with m %% 64 == 32 at or above AR2D_MIN %d run AR2D with unequal row quarters)",
+            AR2D_SPLIT_ENV,
+            ar2d_min,
+        )
+    if ar2d_pad:
+        logger.info(
+            "q38 BFMOE AR2D-PAD ARMED: %s=1 (calls with m %% 64 != 0 at or above AR2D_MIN %d pad to 64 rows, AR2D exchange)",
+            AR2D_PAD_ENV,
+            ar2d_min,
+        )
 
     # torch_tpu infers static arguments from annotations: every operand is a
     # jax.Array. Per-rank operands are sharded on axis 0; the gate is replicated.
