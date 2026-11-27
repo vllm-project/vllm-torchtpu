@@ -146,9 +146,37 @@ def test_flagged_mtp_still_refuses_async_scheduling(pp_mtp_flag):
         )
 
 
-def test_single_stage_mtp_is_not_prefill_kv_only():
+def test_single_stage_mtp_is_not_prefill_kv_only(pp_mtp_flag):
     assert not pp_validation.pp_mtp_prefill_kv_only(_config(pp=1, speculative=MTP1))
     assert not pp_validation.pp_mtp_prefill_kv_only(_config(pp=2))
+
+
+def test_prefill_kv_only_needs_the_flag():
+    assert not pp_validation.pp_mtp_prefill_kv_only(_config(pp=2, speculative=MTP1))
+
+
+def test_prefill_kv_only_needs_mtp(pp_mtp_flag):
+    eagle = SimpleNamespace(method="eagle3", num_speculative_tokens=1)
+    assert not pp_validation.pp_mtp_prefill_kv_only(_config(pp=2, speculative=eagle))
+
+
+@pytest.mark.parametrize("role, warns", [("kv_both", True), ("kv_producer", False)])
+def test_kv_both_warns_that_local_decodes_run_without_mtp(
+    pp_mtp_flag, monkeypatch, role, warns
+):
+    calls = []
+    monkeypatch.setattr(
+        pp_validation.logger, "warning_once", lambda msg, *a, **k: calls.append(msg)
+    )
+    offload = SimpleNamespace(
+        kv_connector="TPURaidenOffloadingConnector", is_kv_producer=True, kv_role=role
+    )
+    validate_pipeline_parallel_config(
+        _config(pp=2, speculative=MTP1, kv_transfer=offload)
+    )
+    assert bool(calls) == warns
+    if warns:
+        assert "without speculation" in calls[0]
 
 
 def test_rejects_kv_transfer_connectors_other_than_raiden():
