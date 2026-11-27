@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """TPU_LSE_RESCALE_RIGHT_SIZE and TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS are read at
-the call sites of `lse_rescale_head_major` (`dcp_comm.lse_rescale_head_major_op`)
-and reach the kernel as its `sized` argument; the kernel module reads no
-settings. Covers the op's schema and fake, what each call site passes, the
-setting's parsing, and that no other call site exists."""
+the two call sites of the `lse_rescale_head_major` op (`dcp_comm._sized`) and
+reach the kernel as its `sized` argument, only for a listed token count; the
+kernel module reads no settings. Covers the op's schema and fake, what each call
+site passes, the setting's parsing, and that no other call site exists."""
 
 import pathlib
 import re
@@ -122,53 +122,61 @@ class _Group:
         return x.narrow(dim, 0, x.shape[dim] // 2)
 
 
+def _lse(tokens):
+    return torch.zeros((tokens, 8), dtype=torch.float32)
+
+
 @pytest.mark.parametrize(
-    "flag,tokens,want",
+    "flag,tokens,rows,want",
     [
-        (None, None, ()),
-        ("0", "64", ()),
-        ("0", "abc", ()),
-        ("1", None, ("64,80",)),
-        ("1", "64", ("64",)),
-        ("1", "80,64,64", ("64,80",)),
+        (None, None, 64, ()),
+        ("0", "64", 64, ()),
+        ("0", "abc", 64, ()),
+        ("1", None, 64, ("64",)),
+        ("1", None, 80, ("80",)),
+        ("1", None, 48, ()),
+        ("1", "64", 64, ("64",)),
+        ("1", "64", 80, ()),
+        ("1", "80,64,64", 80, ("80",)),
+        ("1", "48,64", 48, ("48",)),
     ],
 )
-def test_op_wrapper_passes_sized(monkeypatch, flag, tokens, want):
+def test_sized_reads_the_settings_per_call(monkeypatch, flag, tokens, rows, want):
     _settings(monkeypatch, flag, tokens)
-    rec = _Recorder()
-    monkeypatch.setattr(dcp_comm, "_lse_rescale_head_major", rec)
-    out = torch.zeros((64, 8, 16), dtype=torch.bfloat16)
-    lse = torch.zeros((64, 8), dtype=torch.float32)
-    dcp_comm.lse_rescale_head_major_op(out, lse, lse, "bfloat16")
-    assert rec.calls == [("bfloat16", want)]
+    assert dcp_comm._sized(_lse(rows)) == want
 
 
-def test_op_wrapper_bad_tokens_with_the_flag_on_raises(monkeypatch):
+def test_sized_bad_tokens_with_the_flag_on_raises(monkeypatch):
     _settings(monkeypatch, "1", "abc")
-    monkeypatch.setattr(dcp_comm, "_lse_rescale_head_major", _Recorder())
-    t = torch.zeros((64, 8, 16), dtype=torch.bfloat16)
     with pytest.raises(ValueError):
-        dcp_comm.lse_rescale_head_major_op(t, t[..., 0], t[..., 0], "bfloat16")
+        dcp_comm._sized(_lse(64))
 
 
-@pytest.mark.parametrize("flag,tokens,want", [(None, None, ()), ("1", "64", ("64",))])
-def test_cp_lse_ag_out_rs_tpu_branch(monkeypatch, flag, tokens, want):
+@pytest.mark.parametrize(
+    "flag,tokens,rows,want",
+    [(None, None, 64, ()), ("1", "64", 64, ("64",)), ("1", "64", 80, ())],
+)
+def test_cp_lse_ag_out_rs_tpu_branch(monkeypatch, flag, tokens, rows, want):
     _settings(monkeypatch, flag, tokens)
     rec = _Recorder()
     monkeypatch.setattr(dcp_comm, "_lse_rescale_head_major", rec)
-    out = torch.zeros((64, 8, 16), dtype=torch.bfloat16)
-    lse = torch.zeros((64, 8), dtype=torch.float32)
-    dcp_comm.cp_lse_ag_out_rs(_OnTpu(out), lse, _Group(), rs_dtype=torch.bfloat16)
+    out = torch.zeros((rows, 8, 16), dtype=torch.bfloat16)
+    dcp_comm.cp_lse_ag_out_rs(
+        _OnTpu(out), _lse(rows), _Group(), rs_dtype=torch.bfloat16
+    )
     assert rec.calls == [("bfloat16", want)]
 
 
-@pytest.mark.parametrize("flag,tokens,want", [(None, None, ()), ("1", "64", ("64",))])
-def test_cp_mla_heads_major_tpu_branch(monkeypatch, flag, tokens, want):
+@pytest.mark.parametrize(
+    "flag,tokens,rows,want",
+    [(None, None, 64, ()), ("1", "64", 64, ("64",)), ("1", "64", 80, ())],
+)
+def test_cp_mla_heads_major_tpu_branch(monkeypatch, flag, tokens, rows, want):
     _settings(monkeypatch, flag, tokens)
     rec = _Recorder()
     monkeypatch.setattr(dcp_comm, "_lse_rescale_head_major", rec)
-    out = torch.zeros((64, 8, 16), dtype=torch.bfloat16)
-    lse = torch.zeros((64, 8), dtype=torch.float32)
+    out = torch.zeros((rows, 8, 16), dtype=torch.bfloat16)
+    lse = _lse(rows)
     cp_mla._weighted_reduce_scatter_heads_major(
         _OnTpu(out), lse, lse, _Group(), rs_dtype=torch.bfloat16
     )
@@ -176,19 +184,18 @@ def test_cp_mla_heads_major_tpu_branch(monkeypatch, flag, tokens, want):
     assert len(rec.calls) == 1
 
 
-def test_every_call_of_the_op_goes_through_the_wrapper():
-    # The jax_op is called in exactly one place (the wrapper), and the wrapper
-    # at the two call sites the tests above cover.
-    op_calls, wrapper_calls = [], []
+def test_the_op_is_called_at_the_two_call_sites_with_sized():
+    # The op is called directly (no wrapper frame in its call stack) at exactly
+    # the two call sites the tests above cover, each passing *_sized(<lse>).
+    calls = []
     for path in SRC.rglob("*.py"):
         for n, line in enumerate(path.read_text().splitlines(), 1):
             if re.search(r"(?<![\w.])_lse_rescale_head_major\(", line):
-                op_calls.append(f"{path.relative_to(SRC)}:{n}")
-            if re.search(r"(?<!def )lse_rescale_head_major_op\(", line):
-                wrapper_calls.append(str(path.relative_to(SRC)))
-    assert len(op_calls) == 2, op_calls  # the four- and the five-argument call
-    assert all(c.startswith("distributed/dcp_comm.py:") for c in op_calls), op_calls
-    assert sorted(wrapper_calls) == [
+                calls.append((str(path.relative_to(SRC)), line.strip()))
+    assert sorted(f for f, _ in calls) == [
         "distributed/dcp_comm.py",
         "layers/adapter/cp_mla_attention.py",
-    ], wrapper_calls
+    ], calls
+    assert all(re.search(r"\*_sized\(lse(_f32)?\)\)$", line) for _, line in calls), (
+        calls
+    )
