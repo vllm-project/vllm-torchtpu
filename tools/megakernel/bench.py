@@ -41,6 +41,7 @@ case's last repeat.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 import statistics
@@ -601,6 +602,8 @@ def run_prefill(args, records: harness.Records) -> None:
 
     from vllm_torchtpu.megakernel import bridge
     from vllm_torchtpu.megakernel import program as mk
+    from vllm_torchtpu.megakernel.kimi_k3 import aggregate as k3_aggregate
+    from vllm_torchtpu.megakernel.kimi_k3 import config as k3_config
     from vllm_torchtpu.megakernel.kimi_k3 import prefill as k3_prefill
     from vllm_torchtpu.megakernel.kimi_k3 import program as k3_program
 
@@ -624,17 +627,27 @@ def run_prefill(args, records: harness.Records) -> None:
     totals = [length + prefix for length, _, prefix in cases]
     longest_len = max(*totals, args.max_model_len)
     max_model_len = -(-longest_len // k3.LOGICAL) * k3.LOGICAL
-    prefiller = k3_program.build(
-        k3.engine_config(
-            "prefill",
-            max_num_seqs=max(max_seqs, args.max_num_seqs),
-            max_model_len=max_model_len,
-            max_num_batched_tokens=k3_program.MAX_STEP_TOKENS,
-        ),
-        args.presharded,
-        tp_rank=torch.distributed.get_rank(),
+    prefill_config = k3.engine_config(
+        "prefill",
+        max_num_seqs=max(max_seqs, args.max_num_seqs),
+        max_model_len=max_model_len,
+        max_num_batched_tokens=k3_program.MAX_STEP_TOKENS,
     )
-    prefiller.load_weights()
+    prefiller = k3_program.build(
+        prefill_config, args.presharded, tp_rank=torch.distributed.get_rank()
+    )
+    shared = None
+    if k3_config.active().prefill_expert_parallel == 8:
+        # The aggregate engine's prefill shares weights with its decoder.
+        decoder = k3_program.build_decoder(
+            dataclasses.replace(prefill_config, role="decode"),
+            args.presharded,
+            tp_rank=torch.distributed.get_rank(),
+            pools_in_tp_order=True,
+        )
+        decoder.load_weights()
+        shared = k3_aggregate.shared_weights(prefill_config, decoder.ops.weights)
+    prefiller.load_weights(shared)
     # Per request slot: real MLA pages for the longest case that uses it (the
     # window reads and writes them), but a KDA state block only at the
     # columns a step touches -- a hit's and the final one; the rest of the

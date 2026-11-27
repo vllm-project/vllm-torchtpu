@@ -1438,7 +1438,8 @@ def _routed_experts(
     if capacity is None:
         capacity = 0 if tokens < 8192 else 32768
     metadata_row_capacity = capacity
-    ring_dtype = jnp.float32
+    # EP8 (the aggregate engine's prefill): BF16 running sums, half the ring's bytes.
+    ring_dtype = jnp.bfloat16 if experts is EP8 else jnp.float32
     group_size = 8
     ranks = tables.shape[-1]
     stride = 2 + ranks
@@ -2888,9 +2889,10 @@ def _ready_reduce(
     are cached. Neither a failed receive nor a failed credit poll needs a
     payload address. ``members``: the ring's length (default: every rank of
     the tables). ``store``: writes the reduced payload out after the drain
-    (default: one copy to ``o_ref``). ``load(rows, cols)``: a contribution
-    in the payload's dtype (default: ``x_ref``'s, converted). ``idle(poll)``
-    runs after each poll of a drain, which polls at least ``polls`` times.
+    (default: a copy to ``o_ref``, cast to its dtype first).
+    ``load(rows, cols)``: a contribution in the payload's dtype (default:
+    ``x_ref``'s, converted). ``idle(poll)`` runs after each poll of a drain,
+    which polls at least ``polls`` times.
     """
     assert buffers == 2
     count = len(streams)
@@ -2944,7 +2946,7 @@ def _ready_reduce(
             begin, size, col_begin, width = region
             base = (stream % 6) * stride
             rows, cols = pl.ds(begin, size), pl.ds(col_begin, width)
-            units = _floordiv_pow2(size * width * 4, 32)
+            units = _floordiv_pow2(size * width * jnp.dtype(payload.dtype).itemsize, 32)
             step = state[1 + stream]
 
             @pl.when(state[1 + count + stream] == 0)
@@ -2961,7 +2963,11 @@ def _ready_reduce(
                     target = (ring_meta[base],)
                     remote(stream, rows, cols, target, bank).wait()
                     source_rows = pl.ds(pl.multiple_of(ring_meta[base + 2 + step], o_ref.shape[0]) + begin, size)
-                    payload.at[rows, cols][...] = load(source_rows, cols) + received.at[bank, rows, cols][...]
+                    # Add in FP32; a BF16 ring rounds the running sum for the wire.
+                    payload.at[rows, cols][...] = (
+                        load(source_rows, cols).astype(jnp.float32)
+                        + received.at[bank, rows, cols][...].astype(jnp.float32)
+                    ).astype(payload.dtype)
                     pl.semaphore_signal(
                         credits.at[stream], 1, device_id=(ring_meta[base + 1],), device_id_type=pl.DeviceIdType.MESH
                     )
@@ -3001,7 +3007,15 @@ def _ready_reduce(
             return i + 1
 
         jax.lax.while_loop(pending, iterate, jnp.int32(0))
-        if store is None:
+        if store is None and payload.dtype != o_ref.dtype:
+            def staged(stage):
+                stage[...] = payload[...].astype(o_ref.dtype)
+                output = pltpu.make_async_copy(stage, o_ref, store_sem)
+                output.start()
+                output.wait()
+
+            pl.run_scoped(staged, pltpu.VMEM(payload.shape, o_ref.dtype))
+        elif store is None:
             output = pltpu.make_async_copy(payload, o_ref, store_sem)
             output.start()
             output.wait()
