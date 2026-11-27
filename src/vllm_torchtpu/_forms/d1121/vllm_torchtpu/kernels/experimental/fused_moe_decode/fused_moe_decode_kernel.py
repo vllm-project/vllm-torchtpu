@@ -133,6 +133,9 @@ def _kernel(
     valid_rows=False,
     prime_early=False,
     late=None,
+    ar2d_split=None,
+    row_rs=None,
+    partial=False,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -226,6 +229,15 @@ def _kernel(
         b // 16 (a sum of distinct powers of two below 2**16, exact in f32);
       list_ref SMEM [m / block] int32: the current expert's block ids;
       grp_ref SMEM [ngroups] int32: the current expert's flag groups.
+
+    partial (static, q38 L3 D62(b) MFC-AR, ported by MOED-3): False (default)
+    is the program above. True writes this rank's partial, bf16(acc_ref), to
+    out_ref [m, h] and runs no collective at all (no barrier, no all-to-all, no
+    all-gather, no AR2D, no row exit); the caller reduces it
+    (layers/adapter/fused_moe_decode.py: H8 or an XLA psum). It is the exact
+    value this rank sends to every peer in the default program (acc_bf16), so
+    the default output is bf16 of the f32 sum, in rank order, of the n ranks'
+    partials.
     """
     nblk = 1 if ib is None else i // ib
     me = rank_ref[0, 0] if folded else rank_ref[0]
@@ -246,14 +258,15 @@ def _kernel(
     # chunk is lane aligned (Qwen3.8-Flash: h 2560 over 8 ranks pads to 3072).
     hp = _padded_hidden(h, n_ranks)
     chunk = hp // n_ranks
-    barrier = pltpu.get_barrier_semaphore()
-    for d in range(n_ranks):
-        pl.semaphore_signal(
-            barrier,
-            inc=1,
-            device_id=(jnp.int32(d),),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
+    if not partial:
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(n_ranks):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id=(jnp.int32(d),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
 
     shared_copies = [
         pltpu.make_async_copy(shared_w1_hbm, shared_w1_vmem, shared_sem.at[0]),
@@ -694,6 +707,12 @@ def _kernel(
             first_matmul(w1_ring.at[0]),
         )
 
+    if partial:
+        # q38 MFC-AR: this rank's partial, rounded as the all-reduce source
+        # (acc_bf16 below) rounds it; no collective in this call.
+        out_ref[...] = acc_ref[...].astype(out_ref.dtype)
+        return
+
     def all_to_all_sum(send_slice, dst):
         """Reduce-scatter semantics by a direct all-to-all and a local sum,
         which both output modes end with. send_slice(d) is this rank's partial
@@ -725,6 +744,83 @@ def _kernel(
         for copy in copies:
             copy.wait_send()
 
+    if row_rs is not None and len(row_rs) == 3 and row_rs[2] == "2d":
+        # q38 BFMOE AR2D-RS: the same rows-table exit by a two-level (hypercube)
+        # row reduce-scatter instead of the flat one (_row_rs_2d_exchange).
+        _row_rs_2d_exchange(
+            me, barrier, n_ranks, acc_ref, acc_bf16, recv, out_ref, a2a_send, a2a_recv,
+            row_rs[0], row_rs[1], h,
+        )
+        return
+    if row_rs is not None:
+        # Row reduce-scatter exit (HC-1 SP decode; off by default): rank r keeps
+        # rows [start_r, start_r + len_r) of the reduced output, the shared rows
+        # table (tp8_row_rs_ag.make_rows_table: 8-row units in mesh-index order,
+        # every offset and count a multiple of 8), as [rw, h] with rw = HCRS's
+        # h_rows (the largest block rounded up to 16, the HC-1 residual buffer)
+        # and rows len_r to rw zero; no all-gather runs. Send slice d is
+        # this rank's partial of rank d's rows rounded to bf16, as the all-to-all
+        # below rounds it, carried as u32 pairs (the bf16 bits of column c in the
+        # high half, of column c + h / 2 in the low half) so a slice tiles by 8
+        # rows, and only len_d rows cross the wire. The receiver sums the n slots
+        # in rank order in FP32 and rounds once, the flat exchange's sum, so each
+        # row equals the all-reduce's row.
+        table, rw = row_rs
+        half = h // 2
+        for d, (s0, ln) in enumerate(table):
+            bits = lax.bitcast_convert_type(
+                acc_ref[s0 : s0 + ln, :].astype(out_ref.dtype).astype(jnp.float32),
+                jnp.uint32,
+            )
+            acc_bf16[d, :ln, :] = bits[:, :half] | (bits[:, half:] >> 16)
+        # Every peer has entered this call, so its receive buffer is live.
+        pl.semaphore_wait(barrier, n_ranks)
+        copies = [
+            pltpu.make_async_remote_copy(
+                acc_bf16.at[d, pl.ds(0, ln)],
+                recv.at[me, pl.ds(0, ln)],
+                a2a_send.at[d],
+                a2a_recv,
+                device_id=(jnp.int32(d),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            for d, (_, ln) in enumerate(table)
+        ]
+        for copy in copies:
+            copy.start()
+
+        def unpack(s, ln):
+            u = recv[s, :ln, :]
+            return (
+                lax.bitcast_convert_type(u & jnp.uint32(0xFFFF0000), jnp.float32),
+                lax.bitcast_convert_type(u << 16, jnp.float32),
+            )
+
+        # One branch per block length (static shapes); the receive wait counts
+        # the n slots of this rank's len rows.
+        for ln in sorted({n for _, n in table}):
+            mine = functools.reduce(
+                jnp.logical_or, [me == r for r, (_, n) in enumerate(table) if n == ln]
+            )
+
+            @pl.when(mine)
+            def reduce_rows(ln=ln):
+                received = recv.at[:, pl.ds(0, ln)]
+                pltpu.make_async_copy(received, received, a2a_recv).wait()
+                left, right = unpack(0, ln)
+                for s in range(1, n_ranks):
+                    a, b = unpack(s, ln)
+                    left = left + a
+                    right = right + b
+                out_ref[:ln, :half] = left.astype(out_ref.dtype)
+                out_ref[:ln, half:] = right.astype(out_ref.dtype)
+                if rw > ln:
+                    out_ref[ln:, :] = jnp.zeros((rw - ln, h), out_ref.dtype)
+
+        for copy in copies:
+            copy.wait_send()
+        return
+
     if rows is not None:
         # DP attention: all-to-all + local sum over token rows, no all-gather.
         # Send slice d is this rank's partial of tokens [d * rows, (d + 1) *
@@ -738,7 +834,9 @@ def _kernel(
         return
 
     if ar2d:
-        _ar2d_exchange(
+        # q38 BFMOE AR2D-SPLIT: m % 64 == 32 calls run the AR2D exchange with
+        # unequal (whole-tile) row quarters; every other AR2D call is unchanged.
+        (functools.partial(_ar2d_exchange_split, qlo=ar2d_split) if ar2d_split else _ar2d_exchange)(
             me,
             barrier,
             n_ranks,
@@ -869,13 +967,287 @@ def ar2d_applies(m, h, n_ranks, min_tokens, scatter_rows=False, whole_experts=Tr
     )
 
 
-def _ar2d_scratch(m, h, wire):
+def ar2d_pad_rows(tokens, h, n_ranks, min_tokens, whole_experts=True):
+    """q38 BFMOE AR2D-PAD (FUSED_MOE_DECODE_KERNEL_AR2D_PAD): the padded row count
+    m of a `tokens`-row folded call that pads to a multiple of 64 so the AR2D
+    exchange serves it, or None when the pad does not apply. It applies when the
+    16-row padded count would run the all-to-all only because m % 64 != 0
+    (Car K's 288-row bucket: 288 -> 320) and the 64-row count passes
+    ar2d_applies. The extra rows enter as the fold's padded rows do: zero
+    hidden states, zero route weights, no routed block; the caller reads only
+    the first `tokens` rows."""
+    m16 = tokens + (-tokens) % 16
+    if m16 % 64 == 0 or not 0 < min_tokens <= m16:
+        return None
+    m64 = tokens + (-tokens) % 64
+    return m64 if ar2d_applies(m64, h, n_ranks, min_tokens, whole_experts=whole_experts) else None
+
+
+def ar2d_split_qlo(m, h, n_ranks, min_tokens, scatter_rows=False, whole_experts=True):
+    """q38 BFMOE AR2D-SPLIT (FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT): the row count of
+    quarter 0 for an m-row call (m padded to 16) that ar2d_applies refuses only
+    because m % 64 == 32 (Car K's 288-row bucket), or None. Each row half (m / 2
+    = k whole 16-row bf16 tiles, k odd) splits into quarters of 16 (k // 2) and
+    16 (k - k // 2) rows (288: 144 = 64 + 80), so every copied region stays
+    whole tiles; _ar2d_exchange_split then runs the AR2D stages with them."""
+    ok = (
+        0 < min_tokens <= m
+        and n_ranks == _AR2D_RANKS
+        and h == _AR2D_HIDDEN
+        and not scatter_rows
+        and whole_experts
+        and m % 64 == 32
+    )
+    return 16 * ((m // 32) // 2) if ok else None
+
+
+def _ar2d_exchange_split(
+    me, barrier, n_ranks, acc_ref, a, s1_recv, af, out_ref, ssem, rsem, bufs, m, h,
+    delay_ns, partial_ref, *, qlo,
+):
+    """_ar2d_exchange for m % 64 == 32 with unequal row quarters: quarter 0 of a
+    row half is rows [0, qlo), quarter 1 rows [qlo, m / 2). Stages s1, r1, r4
+    and s3 are _ar2d_exchange's; r2 and r3 send and receive the quarter sizes
+    each side holds (static per branch on the rank's bit), and form_c sums the
+    kept quarter at its size. The sums, their operands and their order are
+    _ar2d_exchange's (ar2d_reference.py with these quarters): each kept element
+    is the rank's own f32 value plus the bf16 value that crossed the wire,
+    rounded once at C. delay_ns and partial_ref are unsupported (test-only)."""
+    assert delay_ns is None and partial_ref is None
+    r1x, r1y, b0, b1, r2y, r2x, b0f, b1f = bufs
+    f32, bf16 = jnp.float32, a.dtype
+    half, part = h // 2, h // 4
+    rh = m // 2
+    qhi = rh - qlo
+    qsz, qoff = (qlo, qhi), (0, qlo)
+    c, yb, xb = me % 2, (me // 2) % 2, me // 4
+    idx = {name: k for k, name in enumerate(AR2D_STREAMS)}
+
+    def copy(src, dst, name, peer):
+        return pltpu.make_async_remote_copy(
+            src,
+            dst,
+            ssem.at[idx[name]],
+            rsem.at[idx[name]],
+            device_id=(peer,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def rows(bit, n):
+        return pl.ds(pl.multiple_of(bit * n, 16), n)
+
+    def quarter(q):
+        return pl.ds(qoff[q], qsz[q])
+
+    def add(x, y):
+        return (x.astype(f32) + y.astype(f32)).astype(bf16)
+
+    def per_half(fn):
+        for cc in (0, 1):
+            pl.when(c == cc)(functools.partial(fn, cc * half))
+
+    def per_bit(bit, fn):
+        # Quarter sizes are static per branch on the rank's (dynamic) bit.
+        for bv in (0, 1):
+            pl.when(bit == bv)(functools.partial(fn, bv))
+
+    # r2: B quarter (1 - bit) to the peer's r2 receive (its kept quarter); the
+    # wait counts this rank's kept quarter (size qsz[bit]).
+    def r2_copy(src, dst, name, peer, sent):
+        return copy(src.at[quarter(sent)], dst.at[pl.ds(0, qsz[sent])], name, peer)
+
+    # r3: C quarter (bit) to the peer's B*f at the same rows; this rank receives
+    # the peer's quarter (1 - bit).
+    def r3_copy(buf, name, peer, q):
+        return copy(buf.at[quarter(q)], buf.at[quarter(q)], name, peer)
+
+    pl.semaphore_wait(barrier, n_ranks)
+    a[...] = acc_ref[...].astype(bf16)
+    own = pl.multiple_of(c * half, 128)
+    mate = pl.multiple_of((1 - c) * half, 128)
+
+    d_s1 = copy(a.at[:, pl.ds(mate, half)], s1_recv, "s1", me ^ 1)
+    d_s1.start()
+    d_s1.wait_recv()
+
+    def form_a(c0):
+        v = acc_ref[:, c0 : c0 + half] + s1_recv[...].astype(f32)
+        acc_ref[:, c0 : c0 + half] = v
+        a[:, c0 : c0 + half] = v.astype(bf16)
+
+    per_half(form_a)
+
+    d_r1 = [
+        copy(a.at[rows(1 - xb, rh), pl.ds(own, part)], r1x, "r1x", me ^ 4),
+        copy(a.at[rows(1 - yb, rh), pl.ds(own + part, part)], r1y, "r1y", me ^ 2),
+    ]
+    for d in d_r1:
+        d.start()
+    for d in d_r1:
+        d.wait_recv()
+
+    def form_b(c0):
+        v0 = acc_ref[rows(xb, rh), c0 : c0 + part] + r1x[...].astype(f32)
+        acc_ref[rows(xb, rh), c0 : c0 + part] = v0
+        b0[...] = v0.astype(bf16)
+        v1 = acc_ref[rows(yb, rh), c0 + part : c0 + half] + r1y[...].astype(f32)
+        acc_ref[rows(yb, rh), c0 + part : c0 + half] = v1
+        b1[...] = v1.astype(bf16)
+
+    per_half(form_b)
+
+    per_bit(yb, lambda bv: r2_copy(b0, r2y, "r2y", me ^ 2, 1 - bv).start())
+    per_bit(xb, lambda bv: r2_copy(b1, r2x, "r2x", me ^ 4, 1 - bv).start())
+    per_bit(yb, lambda bv: r2_copy(b0, r2y, "r2y", me ^ 2, bv).wait_recv())
+    per_bit(xb, lambda bv: r2_copy(b1, r2x, "r2x", me ^ 4, bv).wait_recv())
+
+    def form_c(c0):
+        # Part 0 keeps quarter yb of row half xb; part 1 quarter xb of row half yb.
+        def part0(bv):
+            q0 = pl.ds(pl.multiple_of(xb * rh + qoff[bv], 16), qsz[bv])
+            b0f[quarter(bv), :] = add(acc_ref[q0, c0 : c0 + part], r2y[pl.ds(0, qsz[bv]), :])
+
+        def part1(bv):
+            q1 = pl.ds(pl.multiple_of(yb * rh + qoff[bv], 16), qsz[bv])
+            b1f[quarter(bv), :] = add(acc_ref[q1, c0 + part : c0 + half], r2x[pl.ds(0, qsz[bv]), :])
+
+        per_bit(yb, part0)
+        per_bit(xb, part1)
+
+    per_half(form_c)
+
+    per_bit(yb, lambda bv: r3_copy(b0f, "r3y", me ^ 2, bv).start())
+    per_bit(xb, lambda bv: r3_copy(b1f, "r3x", me ^ 4, bv).start())
+    per_bit(yb, lambda bv: r3_copy(b0f, "r3y", me ^ 2, 1 - bv).wait_recv())
+    per_bit(xb, lambda bv: r3_copy(b1f, "r3x", me ^ 4, 1 - bv).wait_recv())
+
+    d_r4 = [
+        copy(b0f, af.at[rows(xb, rh), pl.ds(0, part)], "r4x", me ^ 4),
+        copy(b1f, af.at[rows(yb, rh), pl.ds(part, part)], "r4y", me ^ 2),
+    ]
+    for d in d_r4:
+        d.start()
+    af[rows(xb, rh), :part] = b0f[...]
+    af[rows(yb, rh), part:] = b1f[...]
+    for d in d_r4:
+        d.wait_recv()
+
+    d_s3 = copy(af, out_ref.at[:, pl.ds(own, half)], "s3", me ^ 1)
+    d_s3.start()
+
+    def store_own(c0):
+        out_ref[:, c0 : c0 + half] = af[...]
+
+    per_half(store_own)
+    d_s3.wait_recv()
+    for d in (d_s1, *d_r1):
+        d.wait_send()
+    per_bit(yb, lambda bv: r2_copy(b0, r2y, "r2y", me ^ 2, 1 - bv).wait_send())
+    per_bit(xb, lambda bv: r2_copy(b1, r2x, "r2x", me ^ 4, 1 - bv).wait_send())
+    per_bit(yb, lambda bv: r3_copy(b0f, "r3y", me ^ 2, bv).wait_send())
+    per_bit(xb, lambda bv: r3_copy(b1f, "r3x", me ^ 4, bv).wait_send())
+    for d in (*d_r4, d_s3):
+        d.wait_send()
+
+
+def _row_rs_2d_exchange(me, barrier, n_ranks, acc_ref, send, recv, out_ref, ssem, rsem, table, rw, h):
+    """q38 BFMOE AR2D-RS (FUSED_MOE_DECODE_KERNEL_ROW_RS_2D, with D1a's row_rs):
+    the row_rs exit's output (rank r keeps rows [start_r, start_r + len_r) of
+    the reduced sum, the shared rows table in mesh-index order, as [rw, h] with
+    rows past len_r zero) by a hypercube row reduce-scatter over the chip mate
+    (me ^ 1), then me ^ 4, then me ^ 2, instead of the flat all-to-all:
+
+      A  keep the rows of members with this rank's bit 0; send the other four
+         members' rows (full width) to me ^ 1; A = own f32 + received
+      B  of those, keep the members with this rank's bit 2; send the other two
+         members' A rows to me ^ 4; B = A + received
+      C  keep this rank's own rows; send me ^ 2's B rows to it; C = B +
+         received, rounded once to bf16 into out_ref
+
+    Every received operand crossed the wire as bf16 (D1a's u32 pairs: column c
+    in the high half, column c + h / 2 in the low half, so a slice tiles by 8
+    rows) and is added to the rank's own f32 value: the AR2D rounding class
+    (not bitwise the flat exchange). Member t's rows go to slot t >> 1 (A),
+    4 + (t >> 1) % 2 (B) and 6 (C) of send / recv, each with its own send
+    semaphore; each stage has its own receive semaphore (rsem[0..2]) so a peer
+    that is ahead never satisfies an earlier stage's wait. One static branch
+    per mesh index: every slice start and length is static."""
+    f32, u32 = jnp.float32, jnp.uint32
+    half = h // 2
+
+    def pack(v):
+        bits = lax.bitcast_convert_type(v.astype(out_ref.dtype).astype(f32), u32)
+        return bits[:, :half] | (bits[:, half:] >> 16)
+
+    def unpack(u):
+        return (
+            lax.bitcast_convert_type(u & jnp.uint32(0xFFFF0000), f32),
+            lax.bitcast_convert_type(u << 16, f32),
+        )
+
+    def copy(slot, n, stage, peer):
+        return pltpu.make_async_remote_copy(
+            send.at[slot, pl.ds(0, n)],
+            recv.at[slot, pl.ds(0, n)],
+            ssem.at[slot],
+            rsem.at[stage],
+            device_id=(jnp.int32(peer),),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def body(r):
+        c, x = r & 1, r >> 2
+        slot_a = lambda t: t >> 1  # noqa: E731
+        slot_b = lambda t: 4 + (t >> 1) % 2  # noqa: E731
+        keep_a = [t for t in range(n_ranks) if t & 1 == c]
+        send_a = [t for t in range(n_ranks) if t & 1 != c]
+        keep_b = [t for t in keep_a if t >> 2 == x]
+        send_b = [t for t in keep_a if t >> 2 != x]
+        sent = []
+
+        def stage(targets, keep, slot, k, peer):
+            for t in targets:
+                s0, n = table[t]
+                if n:
+                    send[slot(t), :n, :] = pack(acc_ref[s0 : s0 + n, :])
+                    d = copy(slot(t), n, k, peer)
+                    d.start()
+                    sent.append(d)
+            for t in keep:
+                s0, n = table[t]
+                if n:
+                    copy(slot(t), n, k, peer).wait_recv()
+            for t in keep:
+                s0, n = table[t]
+                if n:
+                    left, right = unpack(recv[slot(t), :n, :])
+                    acc_ref[s0 : s0 + n, :half] = acc_ref[s0 : s0 + n, :half] + left
+                    acc_ref[s0 : s0 + n, half:] = acc_ref[s0 : s0 + n, half:] + right
+
+        stage(send_a, keep_a, slot_a, 0, r ^ 1)
+        stage(send_b, keep_b, slot_b, 1, r ^ 4)
+        stage([r ^ 2], [r], lambda t: 6, 2, r ^ 2)
+        s0, n = table[r]
+        if n:
+            out_ref[:n, :] = acc_ref[s0 : s0 + n, :].astype(out_ref.dtype)
+        if rw > n:
+            out_ref[n:, :] = jnp.zeros((rw - n, h), out_ref.dtype)
+        for d in sent:
+            d.wait_send()
+
+    # Every peer has entered this call, so its receive buffers are live.
+    pl.semaphore_wait(barrier, n_ranks)
+    for r in range(n_ranks):
+        pl.when(me == r)(functools.partial(body, r))
+
+
+def _ar2d_scratch(m, h, wire, qhi=None):
     """The AR2D exchange's buffers beyond acc_bf16 [m, h], the s1 receive
     [m, h / 2] and AF [m, h / 2]: r1x, r1y, B0, B1 [m / 2, h / 4], r2y, r2x
     [m / 4, h / 4], B0f, B1f [m / 2, h / 4]. Every receive region is its own
     storage."""
     part = h // 4
-    half_rows, quarter_rows = (m // 2, part), (m // 4, part)
+    half_rows, quarter_rows = (m // 2, part), (m // 4 if qhi is None else qhi, part)
     shapes = [half_rows] * 4 + [quarter_rows] * 2 + [half_rows] * 2
     return [pltpu.VMEM(s, wire) for s in shapes]
 
@@ -1440,6 +1812,11 @@ def fused_moe_decode(
     exact_width=False,
     valid_rows=False,
     prime_early=False,
+    ar2d_pad=False,
+    ar2d_split=False,
+    row_rs=False,
+    row_rs_2d=False,
+    partial_sum=False,
 ):
     """Per-rank body; call inside shard_map over the TP mesh.
 
@@ -1481,6 +1858,16 @@ def fused_moe_decode(
         H], and no all-gather runs. Needs tokens
         % n_ranks == 0. The wire is BF16 when tokens / n_ranks is a multiple
         of 16, else FP32.
+      row_rs: the TP all-reduce's rows, reduce-scattered (HC-1 SP decode;
+        default off; the kernel name gains -rowrs): rank r (mesh index)
+        returns rows [start_r, start_r + len_r) of the all-reduced output,
+        bit for bit, with (start_r, len_r) = the shared rows table
+        tp8_row_rs_ag.make_rows_table(tokens) (8-row units, mesh-index
+        order), as [rw, H] with rw = hcrs_row.h_rows(table) (the largest
+        block rounded up to 16, HC-1's residual buffer) and rows past len_r
+        zero; no all-gather runs. The wire carries the bf16 partials as u32
+        pairs. Needs bf16 hidden, 8 ranks, tokens a multiple of 8 with every
+        rank owning rows, H % 256 == 0, not AR2D.
       routed_scale: multiplies the routed experts' sum only, never the shared
         expert, as vLLM's MoERunner applies routed_scaling_factor to the
         routed output before adding the shared one (GLM-5.2: 2.5). Folded
@@ -1528,6 +1915,27 @@ def fused_moe_decode(
       prime_early: FUSED_MOE_DECODE_KERNEL_PRIME_EARLY (see _kernel): the weight
         ring's first transfers start before the prologue. Bitwise the same
         output; the kernel name gains "-pe".
+      ar2d_pad: q38 BFMOE AR2D-PAD (FUSED_MOE_DECODE_KERNEL_AR2D_PAD), needs fold:
+        a call whose 16-row padded count is not a multiple of 64 but would
+        otherwise qualify for AR2D pads to the next multiple of 64 inside the
+        kernel (ar2d_pad_rows) and runs the AR2D exchange; the output is
+        sliced back to `tokens` rows. It rounds as the AR2D exchange does (not
+        bitwise the all-to-all). The kernel name gains "-ap".
+      ar2d_split: q38 BFMOE AR2D-SPLIT (FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT): a call
+        that AR2D refuses only because m % 64 == 32 runs _ar2d_exchange_split
+        (unequal whole-tile row quarters, ar2d_split_qlo) with no padded rows.
+        Rounds as AR2D does. The kernel name gains "-as". With both set, a call
+        AR2D-SPLIT serves is not padded; AR2D-PAD pads the others.
+      partial_sum: q38 L3 D62(b) MFC-AR (ported by MOED-3). False (default):
+        the program above. True: return this rank's own (shared + routed)
+        partial, BF16 [tokens, hidden], without any collective (no barrier, no
+        all-to-all, no all-gather, no AR2D, no collective_id); the caller
+        all-reduces it (the adapter: H8 or an XLA psum at buckets of at least
+        VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS rows). It is bitwise the partial each
+        rank sends in the default program, so the default output equals bf16 of
+        the f32 sum, in rank order 0..n-1, of the n partials. Not with
+        scatter_rows, row_rs, ar2d_pad, ar2d_split or the AR2D test hooks. The
+        kernel name gains "_ps".
 
     The weights' dtype (FP8 in production) is also the dtype the kernel
     quantizes the hidden states and the activated intermediate to (one scale
@@ -1539,10 +1947,37 @@ def fused_moe_decode(
         raise ValueError(f"hidden size {h} must be a multiple of {_Q_BLOCK}")
     if scatter_rows and tokens % n_ranks:
         raise ValueError(f"scatter_rows needs tokens % n_ranks == 0; got {tokens}")
+    if partial_sum and (scatter_rows or row_rs or row_rs_2d or ar2d_pad or ar2d_split or ar2d_partials or ar2d_delay_ns is not None):
+        raise ValueError(
+            "partial_sum (q38 MFC-AR) does not support scatter_rows, row_rs, ar2d_pad, ar2d_split, ar2d_partials or ar2d_delay_ns"
+        )
+    partial_sum = bool(partial_sum)
     rows = tokens // n_ranks if scatter_rows else None
+    if row_rs_2d and not row_rs:
+        raise ValueError("row_rs_2d (q38 BFMOE AR2D-RS) needs row_rs")
+    if row_rs and (scatter_rows or n_ranks != 8 or h % 256 or hidden.dtype != jnp.bfloat16):
+        raise ValueError(
+            f"row_rs needs bf16 hidden, no scatter_rows, 8 ranks and h % 256 == 0: {hidden.shape} {hidden.dtype} n {n_ranks}"
+        )
+    if row_rs:
+        # The one rows table of the HC-1 chain (HCRS's helper, shared, not re-implemented).
+        from vllm_torchtpu.kernels.collectives import hcrs_row, tp8_row_rs_ag
+
+        rows_table = tp8_row_rs_ag.check_rows_table(tp8_row_rs_ag.make_rows_table(tokens), tokens)
+        if min(n for _, n in rows_table) == 0:
+            raise ValueError(f"row_rs: a rank owns no rows at {tokens} tokens: {rows_table}")
     experts, i, _ = w2.shape
     pad = (-tokens) % 16
     m = tokens + pad
+    ar2d_padded = False
+    if ar2d_pad and not row_rs:
+        if not fold or rows is not None:
+            raise ValueError("ar2d_pad needs fold and the all-reduce output")
+        m_ap = ar2d_pad_rows(tokens, h, n_ranks, ar2d_min_tokens, i_block is None)
+        if ar2d_split and ar2d_split_qlo(m, h, n_ranks, ar2d_min_tokens, False, i_block is None):
+            m_ap = None  # AR2D-SPLIT serves this m without padded rows
+        if m_ap is not None:
+            m, pad, ar2d_padded = m_ap, m_ap - tokens, True
     if routed is not None:
         if not fold or rows is not None or i_block is not None:
             raise ValueError("routed needs fold, the all-reduce output and whole experts")
@@ -1605,6 +2040,16 @@ def fused_moe_decode(
     chunk = hp // n_ranks
     out_cols = h
     ar2d = ar2d_applies(m, h, n_ranks, ar2d_min_tokens, rows is not None, ib is None)
+    if partial_sum:
+        ar2d = False  # q38 MFC-AR: no exchange runs in this call (the caller reduces the partial)
+    if row_rs and ar2d:
+        raise ValueError("row_rs is not built for AR2D calls")
+    qlo = None
+    if ar2d_split and not ar2d and not row_rs:
+        qlo = ar2d_split_qlo(m, h, n_ranks, ar2d_min_tokens, rows is not None, ib is None)
+        ar2d = qlo is not None
+        if qlo is not None and (ar2d_delay_ns is not None or ar2d_partials):
+            raise ValueError("ar2d_split does not support ar2d_delay_ns / ar2d_partials")
     if ar2d_delay_ns is not None and (not ar2d or len(ar2d_delay_ns) != n_ranks):
         raise ValueError(f"ar2d_delay_ns needs an AR2D call and {n_ranks} delays")
     if ar2d_partials and not (ar2d and fold):
@@ -1612,9 +2057,21 @@ def fused_moe_decode(
     n_sem = len(AR2D_STREAMS) if ar2d else n_ranks
     if rows is None:
         exact_width = exact_width and h // 128 >= n_ranks
-    if ar2d:
+    if partial_sum:
+        # q38 MFC-AR: out = this rank's bf16 partial [m, h]; the all-reduce
+        # buffers are never touched (one minimal tile each).
+        out_rows, wire, out_cols = m, hidden.dtype, h
+        acc_bf16_shape = red_shape = (16, 128)
+        recv_shape = (1, 16, 128)
+    elif ar2d:
         out_rows, wire, out_cols = m, hidden.dtype, h if exact_width else hp
         acc_bf16_shape, recv_shape, red_shape = (m, h), (m, h // 2), (m, h // 2)
+    elif row_rs:
+        # bf16 partials as u32 pairs: a send slice tiles by 8 rows.
+        # Wire buffers hold the largest block; the output is HC-1's residual buffer (h_rows).
+        out_rows, wire, out_cols = hcrs_row.h_rows(rows_table), jnp.uint32, h
+        acc_bf16_shape = recv_shape = (n_ranks, tp8_row_rs_ag.r_pad(rows_table), h // 2)
+        red_shape = (8, 128)  # unused
     elif rows is None:
         out_rows, wire, out_cols = m, hidden.dtype, h if exact_width else hp
         acc_bf16_shape, recv_shape, red_shape = (
@@ -1648,12 +2105,12 @@ def fused_moe_decode(
         pltpu.SemaphoreType.DMA((nb, 4 if ib is None else 6)),
         pltpu.SemaphoreType.DMA((4,)),
         pltpu.SemaphoreType.DMA((n_sem,)),
-        pltpu.SemaphoreType.DMA((n_sem,) if ar2d else ()),
+        pltpu.SemaphoreType.DMA((n_sem,) if ar2d else ((3,) if row_rs and row_rs_2d else ())),
         pltpu.SemaphoreType.DMA((n_ranks,)),
         pltpu.SemaphoreType.DMA(()),
     ]
     if ar2d:
-        scratch_shapes += _ar2d_scratch(m, h, wire)
+        scratch_shapes += _ar2d_scratch(m, h, wire, None if qlo is None else m // 2 - qlo)
     if routed is not None:
         ngroups = -(-(m // block) // 16)
         nbt = 2 if pipeline else 1  # tile buffers
@@ -1702,6 +2159,8 @@ def fused_moe_decode(
         kernel_kwargs["routed"] = tuple(routed)
     if ar2d:
         kernel_kwargs["ar2d"] = True
+        if qlo is not None:
+            kernel_kwargs["ar2d_split"] = qlo
         kernel_kwargs["ar2d_delay_ns"] = (
             None if ar2d_delay_ns is None else tuple(int(t) for t in ar2d_delay_ns)
         )
@@ -1709,6 +2168,10 @@ def fused_moe_decode(
         kernel_kwargs["exact_width"] = True
     if prime_early:
         kernel_kwargs["prime_early"] = True
+    if row_rs:
+        kernel_kwargs["row_rs"] = (rows_table, out_rows) + (("2d",) if row_rs_2d else ())
+    if partial_sum:
+        kernel_kwargs["partial"] = True
     if fold:
         scratch_shapes += [
             pltpu.VMEM((m, experts + (-experts) % 128), jnp.float32),
@@ -1746,7 +2209,7 @@ def fused_moe_decode(
         + ("-sa" if routed[3] else "")
         + ("-pp" if routed[4] else "")
     )
-    out_shape = jax.ShapeDtypeStruct((out_rows, out_cols), wire)
+    out_shape = jax.ShapeDtypeStruct((out_rows, out_cols), hidden.dtype if row_rs else wire)
     out_specs = pl.BlockSpec(memory_space=pltpu.VMEM)
     staged = routed is not None and routed[2] == "hbm"
     outs, specs = [out_shape], [out_specs]
@@ -1769,15 +2232,17 @@ def fused_moe_decode(
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=0,
+            collective_id=None if partial_sum else 0,
             vmem_limit_bytes=_vmem_capacity(),
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}{'_fold' if fold else ''}"
+        f"{'_ps' if partial_sum else ''}"
         f"-e_{experts}-m_{m}-h_{h}"
         f"-i_{i}-is_{i_s}{'' if shared_w1.dtype == act_dtype else '_bf16'}"
         f"-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
         f"{routed_tag}{'-ar2d' if ar2d else ''}{'-vr' if valid_rows else ''}{'-w4' if fp4 else ''}"
-        f"{'-pe' if prime_early else ''}",
+        f"{'-pe' if prime_early else ''}{'-ap' if ar2d_padded else ''}{'-as' if qlo is not None else ''}"
+        f"{'-rowrs' if row_rs else ''}{'2d' if row_rs and row_rs_2d else ''}",
         interpret=pltpu.InterpretParams() if interpret else False,
     )(*operands)
     partials = None
@@ -1787,9 +2252,11 @@ def fused_moe_decode(
         out = out[0]
     if partials is not None:
         return (out[:, :h][:tokens], partials)
+    if row_rs:
+        return out
     if rows is not None:
         return out[:rows].astype(hidden.dtype)
-    if hp != h and not exact_width:
+    if hp != h and not exact_width and not partial_sum:
         out = out[:, :h]
     return out[:tokens] if pad else out
 
