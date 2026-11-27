@@ -3726,7 +3726,7 @@ class TPUModelRunner(GPUModelRunner):
                 request_major_input_ids_cpu
             )
             # A host tensor built for this step: staging keeps it alive until
-            # the upload is fenced.
+            # the next `_wait_input_staging_fence()`.
             request_major_input_ids = stage_h2d_upload(
                 self, request_major_input_ids_cpu_padded
             )
@@ -3912,7 +3912,7 @@ class TPUModelRunner(GPUModelRunner):
                 # Indices at which we sample (positions of last token in the
                 # sequence). Padded to avoid recompiling when `num_reqs` varies.
                 # The subtraction makes a temporary host tensor; staging keeps
-                # it alive until the upload is fenced.
+                # it alive until the next `_wait_input_staging_fence()`.
                 logits_indices = stage_h2d_upload(
                     self, self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
                 )
