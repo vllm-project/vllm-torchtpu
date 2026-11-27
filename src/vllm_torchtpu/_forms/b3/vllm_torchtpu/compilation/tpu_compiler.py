@@ -587,6 +587,10 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
                  "VLLM_TPU_QSA_DCP_FUSED_MERGE"):
         if os.environ.get(name, "").strip():
             factors[name] = os.environ[name].strip()
+    # q38 FP4D (layers/adapter/fused_moe_decode.py FP4_EXPERTS_ENV): unregistered, so it keys the cache only when set;
+    # unset leaves the factors unchanged.
+    if os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip():
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = os.environ["VLLM_TPU_FP4_DECODE_EXPERTS"].strip()
     return factors
 
 

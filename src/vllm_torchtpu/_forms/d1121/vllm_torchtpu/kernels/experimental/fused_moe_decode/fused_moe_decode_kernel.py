@@ -62,6 +62,10 @@ _NUM_BUFFERS = 6
 # block gmm_v2 uses on the GMM path, so one outlier channel coarsens only its
 # own block. Each block's partial product is scaled before it is summed.
 _Q_BLOCK = 512
+# q38 FP4D: fp4 experts only. 0 widens each [_Q_BLOCK, 2 i] w1 slab whole before
+# its matmul; > 0 widens and multiplies it in column chunks of this many lanes
+# (shorter live ranges for the widened fp8 copy). Never used with fp8 weights.
+_FP4_W1_CHUNK = 0
 
 
 # The expert loop, plus the layer's shared expert (its TP slice, gated by
@@ -117,6 +121,7 @@ def _kernel(
     nb,
     n_ranks,
     weight_dtype,
+    act_dtype=None,
     rows=None,
     ib=None,
     folded=False,
@@ -218,7 +223,14 @@ def _kernel(
         keep = lax.broadcasted_iota(jnp.int32, (m, 1), 0) < rank_ref[0, 2]
     if ar2d:
         ar2d_refs, routed_refs = routed_refs[:8], routed_refs[8:]
-    qmax = float(jnp.finfo(weight_dtype).max)
+    # q38 FP4D: act_dtype (fp4 experts only) is the fp8 dtype both matmuls run in; the
+    # ring holds weight_dtype (fp4) and each slab widens to it at the MXU feed (W4A8).
+    qdt = weight_dtype if act_dtype is None else act_dtype
+    qmax = float(jnp.finfo(qdt).max)
+
+    def _widen(w):
+        return w if w.dtype == qdt else w.astype(qdt)
+
     # Column chunk each rank reduces: h padded to n_ranks lanes of 128, so every
     # chunk is lane aligned (Qwen3.8-Flash: h 2560 over 8 ranks pads to 3072).
     hp = _padded_hidden(h, n_ranks)
@@ -238,7 +250,7 @@ def _kernel(
     ]
     # The folded call hands a BF16 shared expert's unused scales over as
     # stored (1-D), so they are not copied.
-    if not (folded and shared_w1_vmem.dtype != weight_dtype):
+    if not (folded and shared_w1_vmem.dtype != qdt):
         shared_copies += [
             pltpu.make_async_copy(
                 shared_w1_scale_hbm, shared_w1_scale_vmem, shared_sem.at[2]
@@ -264,7 +276,7 @@ def _kernel(
         if keep is not None:
             x = jnp.where(keep, x, 0.0)
         xsc = jnp.max(jnp.abs(x), axis=1, keepdims=True) / qmax
-        xq = (x * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(weight_dtype)
+        xq = (x * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(qdt)
         xq_ref[:, k : k + _Q_BLOCK] = xq
         if routed is not None:
             xqf_ref[:, k : k + _Q_BLOCK] = xq.astype(jnp.float32)
@@ -363,11 +375,24 @@ def _kernel(
         xs_src = xs_ref if xs_src is None else xs_src
         acc = None
         for k in range(0, h, _Q_BLOCK):
-            part = jnp.matmul(
-                xq_src[:, k : k + _Q_BLOCK],
-                w1[k : k + _Q_BLOCK, :],
-                preferred_element_type=jnp.float32,
-            )
+            if _FP4_W1_CHUNK and w1.dtype != qdt:
+                part = jnp.concatenate(
+                    [
+                        jnp.matmul(
+                            xq_src[:, k : k + _Q_BLOCK],
+                            _widen(w1[k : k + _Q_BLOCK, c : c + _FP4_W1_CHUNK]),
+                            preferred_element_type=jnp.float32,
+                        )
+                        for c in range(0, w1.shape[1], _FP4_W1_CHUNK)
+                    ],
+                    axis=1,
+                )
+            else:
+                part = jnp.matmul(
+                    xq_src[:, k : k + _Q_BLOCK],
+                    _widen(w1[k : k + _Q_BLOCK, :]),
+                    preferred_element_type=jnp.float32,
+                )
             xs = xs_src[k // _Q_BLOCK]
             part = part * jnp.concatenate([xs] * (part.shape[1] // 128), axis=1)
             acc = part if acc is None else acc + part
@@ -392,7 +417,7 @@ def _kernel(
             ms = jnp.max(jnp.abs(blk), axis=1, keepdims=True) / qmax
             blocks.append(
                 (
-                    (blk * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(weight_dtype),
+                    (blk * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(qdt),
                     ms,
                     k,
                 )
@@ -402,7 +427,7 @@ def _kernel(
             for mq, ms, k in blocks:
                 part = jnp.matmul(
                     mq,
-                    w2[k : k + mq.shape[1], n : n + _N_CHUNK],
+                    _widen(w2[k : k + mq.shape[1], n : n + _N_CHUNK]),
                     preferred_element_type=jnp.float32,
                 )
                 part = part * ms
@@ -454,7 +479,7 @@ def _kernel(
     for copy in shared_copies:
         copy.wait()
     shared_coeff = jnp.max(shared_gate_ref[...], axis=1, keepdims=True)
-    if shared_w1_vmem.dtype == weight_dtype:
+    if shared_w1_vmem.dtype == qdt:
         accumulate(
             first_matmul(shared_w1_vmem),
             shared_coeff,
@@ -504,7 +529,7 @@ def _kernel(
             xqt_f32[buf, rows_j, :] = xqf_ref[pl.ds(src, block), :]
             xs_t[buf, :, rows_j, :] = xs_ref[:, pl.ds(src, block), :]
             c_t[buf, rows_j, :] = coeff_ref[pl.ds(src, block), :]
-        xq_t[buf] = xqt_f32[buf].astype(weight_dtype)
+        xq_t[buf] = xqt_f32[buf].astype(qdt)
 
     def finish(acc1, slot, e, n_blocks, srcs, t, buf):
         """Accumulates tile t of expert e from its first-matmul result."""
@@ -1516,6 +1541,9 @@ def fused_moe_decode(
         )
     i_s = shared_w2.shape[0]
     weight_dtype = w1.dtype
+    # q38 FP4D: fp4 (e2m1) expert weights run W4A8 (fp8 activations); every other dtype is unchanged.
+    fp4 = jnp.dtype(weight_dtype) == jnp.dtype(jnp.float4_e2m1fn)
+    act_dtype = jnp.dtype(jnp.float8_e4m3fn) if fp4 else weight_dtype
     ib, nb = plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block)
     if routed is not None:
         routed = tuple(routed) + ("table", True, False)[len(routed) - 2 :]
@@ -1565,7 +1593,7 @@ def fused_moe_decode(
         pltpu.VMEM((1, 2 * i_s), jnp.float32),
         pltpu.VMEM((i_s, h), shared_w2.dtype),
         pltpu.VMEM((1, h), jnp.float32),
-        pltpu.VMEM((m, h), weight_dtype),
+        pltpu.VMEM((m, h), act_dtype),
         pltpu.VMEM((h // _Q_BLOCK, m, 128), jnp.float32),
         pltpu.VMEM((m, h), jnp.float32),
         pltpu.VMEM(acc_bf16_shape, wire),
@@ -1587,7 +1615,7 @@ def fused_moe_decode(
         scratch_shapes += [
             pltpu.VMEM((m, h), jnp.float32),
             pltpu.VMEM((nbt, tile_rows, h), jnp.float32),
-            pltpu.VMEM((nbt, tile_rows, h), weight_dtype),
+            pltpu.VMEM((nbt, tile_rows, h), act_dtype),
             pltpu.VMEM((nbt, h // _Q_BLOCK, tile_rows, 128), jnp.float32),
             pltpu.VMEM((nbt, tile_rows, experts + (-experts) % 128), jnp.float32),
             pltpu.VMEM((-(-ngroups // 8) * 8, experts + (-experts) % 128), jnp.float32),
@@ -1623,6 +1651,8 @@ def fused_moe_decode(
         rows=rows,
         ib=ib,
     )
+    if fp4:
+        kernel_kwargs["act_dtype"] = act_dtype
     if routed is not None:
         kernel_kwargs["routed"] = tuple(routed)
     if ar2d:
@@ -1697,9 +1727,9 @@ def fused_moe_decode(
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}{'_fold' if fold else ''}"
         f"-e_{experts}-m_{m}-h_{h}"
-        f"-i_{i}-is_{i_s}{'' if shared_w1.dtype == weight_dtype else '_bf16'}"
+        f"-i_{i}-is_{i_s}{'' if shared_w1.dtype == act_dtype else '_bf16'}"
         f"-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
-        f"{routed_tag}{'-ar2d' if ar2d else ''}{'-vr' if valid_rows else ''}",
+        f"{routed_tag}{'-ar2d' if ar2d else ''}{'-vr' if valid_rows else ''}{'-w4' if fp4 else ''}",
         interpret=pltpu.InterpretParams() if interpret else False,
     )(*operands)
     partials = None
