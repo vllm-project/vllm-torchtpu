@@ -390,6 +390,8 @@ def _make_raiden_worker(
     send_completion: bool = False,
     load_failure_policy: str = "recompute",
     extra_config: dict[str, Any] | None = None,
+    async_scheduling: bool = True,
+    kv_role: str | None = None,
 ) -> TPURaidenConnectorWorker:
     cfg = _make_vllm_config(
         is_producer=is_producer,
@@ -406,6 +408,9 @@ def _make_raiden_worker(
     cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
     cfg.kv_transfer_config.kv_load_failure_policy = load_failure_policy
     cfg.kv_transfer_config.kv_connector_extra_config = dict(extra_config or {})
+    cfg.scheduler_config.async_scheduling = async_scheduling
+    if kv_role is not None:
+        cfg.kv_transfer_config.kv_role = kv_role
     with (
         patch(f"{_MOD}.get_tensor_model_parallel_rank", return_value=tp_rank),
         patch(f"{_MOD}.get_tensor_model_parallel_world_size", return_value=tp_size),
