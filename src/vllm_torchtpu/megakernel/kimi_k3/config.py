@@ -26,7 +26,7 @@ from typing import Any
 
 from vllm_torchtpu.megakernel.config import set_active_kernel_config
 
-LOAD_FIELDS = ("read_streams", "load_inflight_gb")
+LOAD_FIELDS = ("read_streams", "load_inflight_gb", "load_sync_joins")
 ROUTED_EXPERT_FIELDS = ("routed_expert_slots", "routed_expert_fp8_activations", "latent_gather_staged", "routed_tail_forward", "routed_tail_chunks", "routed_tail_async", "latent_stage_two_selection", "shared_reduction_chunks", "shared_reduction_poll", "vmem_profile")
 # Listed rows a trip of a gathered step's DMA issue at attention DP2's plain shapes
 # (dsa_gather_issue_unroll_shapes).
@@ -926,6 +926,10 @@ class KernelConfig:
     # Weight loading.
     read_streams: int = 4
     load_inflight_gb: float = 16.0
+    # Run each split family's device join before the next upload is queued: a fast
+    # (page-cache) read can otherwise land the other families first, and the deferred
+    # join's output then no longer fits in HBM.
+    load_sync_joins: bool = False
     # Diagnostics (off in serving): dcp_skip and debug_skip skip named work, so
     # results are invalid (timing or hang bisection only); the rest add trace
     # scopes, VMEM reports or VMEM padding.
