@@ -330,6 +330,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     "QWEN4_EXP_PD_EARLY_POLL",
     # Per-step host phase logging (runner/host_phases.py).
     "VLLM_TPU_HOST_PHASES",
+    # q38 L4 D98 / X-H14-D98R direct cache-entry dispatch, guard memo, GLOBAL_STATE guard
+    # filter and engagement log: host-side dispatch of the same compiled programs
+    # (compilation/fast_compiled_call.py; q38 IDLEHG-1 port from the hix form).
+    "VLLM_TPU_FAST_COMPILED_CALL",
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO",
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE",
+    "VLLM_TPU_FAST_CALL_LOG_EVERY",
     # q38 SV-KNOB GIL-SW: the interpreter's thread switch interval and its A/B
     # windows, set per process at its first step (core/host_knobs.py).
     "VLLM_TPU_HOST_SWITCH_US",
