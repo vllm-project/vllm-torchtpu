@@ -1249,6 +1249,25 @@ def test_the_promotion_counts_a_host_tier_hit_only_if_its_load_fits():
     assert ranked[1] == ranked[0]
 
 
+def test_a_waiting_host_tier_hit_counts_as_done_under_quadratic_cost():
+    kvm = SimpleNamespace(enable_caching=True)
+    quad = _sched(cost=_model(), kv_cache_manager=kvm, _quadratic_cost=True)
+    quad._prefix_warmth = lambda request: 2_048
+    quad._get_block_size = lambda: 2_176
+    quad._hit_estimator = SimpleNamespace(
+        estimate_external_hit_tokens=lambda r, n: 4_096
+    )
+    assert quad._waiting_warmth(_req(0, 16_384)) == 2_048 + 4_096
+    # Capped at the prefill end (the prompt here).
+    quad._hit_estimator = SimpleNamespace(
+        estimate_external_hit_tokens=lambda r, n: 100_000
+    )
+    assert quad._waiting_warmth(_req(0, 8_192)) == 8_192
+    # Without quadratic_cost the pending work is computed tokens only.
+    quad._quadratic_cost = False
+    assert quad._waiting_warmth(_req(0, 16_384)) == 0
+
+
 def test_a_failing_poll_is_not_swallowed():
     """A connector handles the poll failures it can recover from itself (the
     Raiden offloading connector falls back to the worker echo); schedule()
