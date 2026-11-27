@@ -645,6 +645,20 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
     if pe:
         factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
+    # q38 BFMOE AR2D-PAD (layers/adapter/fused_moe_decode.py ar2d_pad_enabled): same pattern, keyed only when set.
+    ap = os.environ.get("FUSED_MOE_DECODE_KERNEL_AR2D_PAD", "").strip()
+    if ap:
+        factors["FUSED_MOE_DECODE_KERNEL_AR2D_PAD"] = ap
+    asp = os.environ.get("FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT", "").strip()
+    if asp:
+        factors["FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT"] = asp
+    rs2 = os.environ.get("FUSED_MOE_DECODE_KERNEL_ROW_RS_2D", "").strip()
+    if rs2:
+        factors["FUSED_MOE_DECODE_KERNEL_ROW_RS_2D"] = rs2
+    # q38 MOED-2 ROW-EXIT (layers/adapter/fused_moe_decode.py row_exit_mode): same pattern, keyed only when set.
+    rx = os.environ.get("FUSED_MOE_DECODE_ROW_EXIT", "").strip()
+    if rx:
+        factors["FUSED_MOE_DECODE_ROW_EXIT"] = rx
     # q38 AR-FIX decode TP all-reduce kernel (layers/adapter/tp_ar_decode.py; BLSTACK-H8 port onto Benliang Wang's
     # d523c2ce0): not registered in envs.py, so the loop above never sees it; it keys the cache only when set. Import
     # only when the flag is set (q38 INT-4, ffd6a8c81): compile_factors() is {} whenever it is empty, so unset leaves

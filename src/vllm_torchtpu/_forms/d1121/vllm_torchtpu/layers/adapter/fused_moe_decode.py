@@ -171,6 +171,50 @@ def row_rs_2d_enabled() -> bool:
     if v == "1":
         return True
     raise ValueError(f"{ROW_RS_2D_ENV}={v!r}: want unset, 0 or 1")
+
+
+# q38 MOED-2 ROW-EXIT (DMOE-M D1a as a served exchange form): kernel calls at the
+# all-to-all buckets take the kernel's row reduce-scatter exit (row_rs, this
+# rank's rows of the TP all-reduce) and an XLA all-gather of the rows replaces
+# the kernel's own all-gather, so the op's output ([tokens, H] on every rank) is
+# unchanged. Same pattern as the keys above (unregistered; keyed only when set).
+ROW_EXIT_ENV = "FUSED_MOE_DECODE_ROW_EXIT"
+
+
+def row_exit_mode() -> str:
+    """FUSED_MOE_DECODE_ROW_EXIT: unset, "" or "0" off (returns ""); "xla" on
+    (row_rs exit + XLA row all-gather); any other value raises (fail-closed)."""
+    v = os.environ.get(ROW_EXIT_ENV, "").strip()
+    if v in ("", "0"):
+        return ""
+    if v == "xla":
+        return "xla"
+    raise ValueError(f"{ROW_EXIT_ENV}={v!r}: want unset, 0 or xla")
+
+
+def row_exit_applies(tokens, h, i, i_s, experts, n_ranks, weight_dtype, max_tokens, ar2d_min) -> bool:
+    """Whether a `tokens`-row call takes the ROW-EXIT form: a kernel call
+    (tokens <= max_tokens) of whole 16-row tiles at which every one of the 8
+    ranks owns rows of the rows table (tokens // 8 >= 8) and the base exchange
+    is the all-to-all (not AR2D)."""
+    if not (tokens <= max_tokens and tokens % 16 == 0 and tokens // 8 >= n_ranks == 8):
+        return False
+    ib, _ = plan_weight_ring(tokens, h, i, i_s, experts, n_ranks, weight_dtype)
+    return not ar2d_applies(tokens, h, n_ranks, ar2d_min, whole_experts=ib is None)
+
+
+def row_exit_gather(y, tokens, axis):
+    """The [tokens, H] rows on every rank from each rank's row_rs block y
+    ([h_rows, H], rows len_r..h_rows zero): an XLA all-gather over `axis`, then
+    each rank's len_r rows in mesh-index order (static slices). = MOEDX
+    gather_rows_xla (scratch/moed1/wt_moedx/tests/q38_moed/moedx_rowrs.py)."""
+    from vllm_torchtpu.kernels.collectives import tp8_row_rs_ag
+
+    table = tp8_row_rs_ag.check_rows_table(tp8_row_rs_ag.make_rows_table(tokens), tokens)
+    g = jax.lax.all_gather(y, axis)
+    return jnp.concatenate([g[r, :ln] for r, (_, ln) in enumerate(table)], 0)
+
+
 # Per rank [[mesh index, first global expert]]: the kernel addresses peers by
 # mesh index, and the expert range follows vLLM's EP placement, which is not
 # tied to mesh order.
@@ -298,6 +342,8 @@ def _layer(
     ar2d_split=False,
     row_rs=False,
     row_rs_2d=False,
+    row_exit="",
+    row_exit_axis=EP_AXIS_NAME,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
@@ -309,7 +355,55 @@ def _layer(
     changes): the kernel's row reduce-scatter exit, this rank's rows only, in
     the shared rows table's layout (tp8_row_rs_ag.make_rows_table; [rw, H], rw =
     hcrs_row.h_rows, the largest block rounded up to 16); refused above
-    max_tokens and on AR2D calls."""
+    max_tokens and on AR2D calls.
+    row_exit (q38 MOED-2 ROW-EXIT, FUSED_MOE_DECODE_ROW_EXIT=xla): calls that
+    row_exit_applies to run this body with row_rs (AR2D-PAD / AR2D-SPLIT off;
+    AR2D-RS's two-level exit if row_rs_2d) and row_exit_gather the rows over
+    row_exit_axis; the output is [tokens, H] as without it. Other calls are
+    unchanged."""
+    if row_exit and not row_rs:
+        if row_exit_applies(
+            x.shape[0],
+            x.shape[1],
+            w2.shape[1],
+            shared_w2.shape[0],
+            w2.shape[0],
+            n_ranks,
+            w1.dtype,
+            max_tokens,
+            ar2d_min,
+        ):
+            logger.info("q38 MOED-2 ROW-EXIT engaged for %d tokens", x.shape[0])
+            y = _layer(
+                rank,
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                shared_gate_weight,
+                tw,
+                ti,
+                n_ranks=n_ranks,
+                topk=topk,
+                expert_parallel=expert_parallel,
+                max_tokens=max_tokens,
+                shared_gated=shared_gated,
+                routed_scale=routed_scale,
+                fold=fold,
+                routed_min=routed_min,
+                ar2d_min=ar2d_min,
+                exact_width=exact_width,
+                padding_mask=padding_mask,
+                prime_early=prime_early,
+                row_rs=True,
+                row_rs_2d=row_rs_2d,
+            )
+            return row_exit_gather(y, x.shape[0], row_exit_axis)
     start = rank[0, 1] if expert_parallel else None
     if row_rs and x.shape[0] > max_tokens:
         raise ValueError(f"row_rs needs the kernel (tokens {x.shape[0]} > max_tokens {max_tokens})")
@@ -473,6 +567,7 @@ def _build_op(
     ar2d_pad = ar2d_pad_enabled()
     ar2d_split = ar2d_split_enabled()
     row_rs_2d = row_rs_2d_enabled()
+    row_exit = row_exit_mode()
     key = (
         id(mesh),
         n_ranks,
@@ -488,7 +583,7 @@ def _build_op(
         padding_mask,
     ) + (("prime_early",) if prime_early else ()) + (("ar2d_pad",) if ar2d_pad else ()) + (
         ("ar2d_split",) if ar2d_split else ()
-    ) + (("row_rs_2d",) if row_rs_2d else ())
+    ) + (("row_rs_2d",) if row_rs_2d else ()) + ((("row_exit", row_exit),) if row_exit else ())
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -510,9 +605,16 @@ def _build_op(
         **({"ar2d_pad": True} if ar2d_pad else {}),
         **({"ar2d_split": True} if ar2d_split else {}),
         **({"row_rs_2d": True} if row_rs_2d else {}),
+        **({"row_exit": row_exit} if row_exit else {}),
     )
     if prime_early:
         logger.info("q38 MOE1P PRIME-EARLY ARMED: %s=1 (weight ring primed before the prologue)", PRIME_EARLY_ENV)
+    if row_exit:
+        logger.info(
+            "q38 MOED-2 ROW-EXIT ARMED: %s=%s (all-to-all kernel calls of >= 64 rows, whole 16-row tiles: row reduce-scatter exit + XLA row all-gather)",
+            ROW_EXIT_ENV,
+            row_exit,
+        )
     if row_rs_2d:
         logger.info("q38 BFMOE AR2D-RS ARMED: %s=1 (row_rs calls use the two-level row reduce-scatter exit)", ROW_RS_2D_ENV)
     if ar2d_split:
