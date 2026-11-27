@@ -249,6 +249,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_HISTORY_ROW_KERNEL: bool = False
     VLLM_TPU_PLE_WRDEFER: str = "0"
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
+    VLLM_TPU_PLE_CONV_HISTORY_FAST: bool = False
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -1328,6 +1329,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # uniform-window path (history for the T // window leading rows, static slices) and the
     # stock path; bitwise the stock op. Off = the stock op, no cond. Hashed (changes programs).
     "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND"),
+    # Qwen4-exp PLE short conv (request-owned history): skip history at tap
+    # distance 0 and gather only each request's first `distance` history rows
+    # for the others when requests * distance < token_count (bit-identical).
+    # q38 GLUED-1 PLEFAST port (default off).
+    "VLLM_TPU_PLE_CONV_HISTORY_FAST": env_bool("VLLM_TPU_PLE_CONV_HISTORY_FAST"),
     # Register the DeepSeek-V4 tokenizer that honors continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; the DSv4
     # eval config turns it on, since a prefilled assistant turn needs it.
