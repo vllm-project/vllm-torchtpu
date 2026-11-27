@@ -107,6 +107,7 @@ def _sched(cost=None, running=(), waiting=(), **attrs) -> TpuPipelineChunkSchedu
     s._clips = 0
     s._waits = 0
     s._retention = None
+    s._hit_estimator = None
     s._paw_aging_tok_per_s = 0.0
     s._step_wall_time = None
     s._transfer_poller = None
@@ -460,6 +461,21 @@ def test_the_connector_hooks_are_read_through_named_interfaces():
     assert s._hit_resolver is None
 
 
+def test_a_connector_without_the_hooks_is_named_in_a_warning(caplog):
+    """The prefix-aware admission runs without the poll and the divergent-hit
+    decision when the connector has neither, and says so instead of skipping
+    them silently."""
+    with caplog.at_level("WARNING"):
+        s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
+    assert s._transfer_poller is None and s._hit_resolver is None
+    assert "has no poll_and_complete_transfers or" in caplog.text
+    caplog.clear()
+    # Without the prefix-aware admission nothing calls them, so nothing is said.
+    with caplog.at_level("WARNING"):
+        _built(connector=object())
+    assert "has no" not in caplog.text
+
+
 _RETAIN = {"tpu_pp_scheduler": {"hybrid_state_retention": True}}
 
 
@@ -604,6 +620,7 @@ def test_without_options_the_step_limit_is_mains():
             _quadratic_cost=True,
         )
         q._prefix_warmth = lambda request: 0
+        q._external_warmth = lambda request, local: 0
         q._pp_size = pp
         differs += q._pending_step_limit() != want
         # With lone-prompt chunking off no step limit is set, option or not.
@@ -1003,6 +1020,7 @@ def test_a_waiting_prefix_hit_counts_as_done_only_under_quadratic_cost():
     bare = _sched(kv_cache_manager=kvm, _granularity=2048, _quadratic_cost=True)
     for s in (plain, quad, bare):
         s._prefix_warmth = lambda request: 4096
+        s._external_warmth = lambda request, local: 0
     waiting = _req(0, 8192)
     assert plain._waiting_warmth(waiting) == 0
     assert quad._waiting_warmth(waiting) == 4096
@@ -1273,3 +1291,16 @@ def test_free_blocks_count_the_blocks_retention_pins():
     assert s._get_num_free_blocks() == 10
     s._retention = SimpleNamespace(num_pinned_blocks=lambda: 5)
     assert s._get_num_free_blocks() == 15
+
+
+def test_the_connector_estimate_is_read_through_the_named_interface():
+    class Estimator:
+        def estimate_external_hit_tokens(self, request, num_local_tokens):
+            return 0
+
+    connector = Estimator()
+    s, _ = _built(connector=connector)
+    assert s._hit_estimator is connector
+    # A connector without the method (main's connectors) gives no estimate.
+    s, _ = _built(connector=SimpleNamespace())
+    assert s._hit_estimator is None
