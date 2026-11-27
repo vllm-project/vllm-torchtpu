@@ -815,9 +815,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         in HBM when HBM has a divergent hybrid hit (FullAttention > Mamba), or
         None if Raiden CPU cannot advance past ``num_reconciled``.
 
-        The pipeline chunk scheduler's local-hit lookup, which a follow-up
-        change adds, asks this when the connector reports divergent local
-        hybrid hits."""
+        The pipeline chunk scheduler's local-hit lookup
+        (``TpuPipelineChunkScheduler._get_local_prefix_cache_hit``) asks this
+        when the connector reports divergent local hybrid hits."""
         if getattr(request, "skip_reading_prefix_cache", False):
             return None
         req_status = self._req_status.get(request.request_id)
