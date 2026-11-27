@@ -742,21 +742,42 @@ def test_without_prefix_aware_the_local_hit_is_the_base_schedulers():
         assert not hasattr(request, "_tpu_local_hit_tokens")
 
 
-def test_prefix_aware_resolves_a_divergent_hit_through_the_connector():
+@pytest.mark.parametrize(
+    ("answer", "expected", "local_hit"),
+    [
+        # Truncated to the connector's answer: the host tier loads the rest.
+        (4096, ("blocks[:4096]", 4096, 0, True), 4096),
+        # No host-tier hit past the reconciled hit: the hit every group
+        # agrees on, which no longer diverges.
+        (None, ("reconciled", 2048, 777, False), 2048),
+        # Nothing to keep: empty blocks at the reconciled boundary.
+        (0, ("empty", 0, 777, False), 0),
+        # The whole local hit (or more) to keep: the base hit, unchanged.
+        (8192, ("blocks", 8192, 0, True), 8192),
+        (12288, ("blocks", 8192, 0, True), 8192),
+    ],
+)
+def test_prefix_aware_resolves_a_divergent_hit_through_the_connector(
+    answer, expected, local_hit
+):
     seen = []
+    asked = []
 
     def base(self, request, max_cache_hit_length=None):
         seen.append(max_cache_hit_length)
         return "blocks", 8192, 0, True
 
     kvm = SimpleNamespace(
-        get_computed_blocks=lambda request, cap: ("reconciled", 2048, 0),
+        get_computed_blocks=lambda request, cap: ("reconciled", 2048, 777),
         truncate_computed_blocks=lambda blocks, n: f"{blocks}[:{n}]",
         empty_kv_cache_blocks="empty",
     )
     connector = SimpleNamespace(
         supports_divergent_local_hybrid_hits=True,
-        resolve_divergent_local_hit_tokens=lambda req, n, rec, bs: 4096,
+        resolve_divergent_local_hit_tokens=lambda req, n, rec, bs: asked.append(
+            (n, rec, bs)
+        )
+        or answer,
     )
     request = _req(0, 16384)
     with patch.object(Scheduler, "_get_local_prefix_cache_hit", base):
@@ -768,10 +789,11 @@ def test_prefix_aware_resolves_a_divergent_hit_through_the_connector():
         )
         s._get_block_size = lambda: 2048
         got = s._get_local_prefix_cache_hit(request, 12288)
-    assert got == ("blocks[:4096]", 4096, 0, True)
-    assert request._tpu_local_hit_tokens == 4096
+    assert got == expected
+    assert asked == [(8192, 2048, 2048)]
+    assert request._tpu_local_hit_tokens == local_hit
     # The Raiden offloading connector reads the hit under the same name.
-    assert raiden_connector._local_hit_tokens(request) == 4096
+    assert raiden_connector._local_hit_tokens(request) == local_hit
     assert seen == [12288]
 
 
