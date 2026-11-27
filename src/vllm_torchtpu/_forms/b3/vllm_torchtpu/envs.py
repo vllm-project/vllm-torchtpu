@@ -434,6 +434,10 @@ if TYPE_CHECKING:
     VLLM_TPU_WEIGHT_DIGEST_RANKS: str = ""
     VLLM_TPU_HOST_COPY_CHECK: bool = False
     VLLM_TPU_HOST_PHASES: int = 0
+    VLLM_TPU_FAST_COMPILED_CALL: bool = False
+    VLLM_TPU_FAST_CALL_GUARD_MEMO: str = ""
+    VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE: bool = False
+    VLLM_TPU_FAST_CALL_LOG_EVERY: int = 200
     VLLM_TPU_HOSTADMIT_PROBE: str = ""
     VLLM_TPU_HOSTADMIT_PYSPY: str = ""
     VLLM_TPU_HOSTADMIT_PYSPY_RANKS: str = "0"
@@ -2917,6 +2921,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Log each rank's per-step host time by runner phase every N steps
     # (0 = off); runner/host_phases.py.
     "VLLM_TPU_HOST_PHASES": env_nonnegative_int("VLLM_TPU_HOST_PHASES", 0),
+    # q38 L4 D98 / X-H14-D98R (compilation/fast_compiled_call.py, port of IX
+    # QX_FAST_COMPILED_CALL / VLLM_TPU_T3_GUARD_MEMO / QX_TPU_DROP_GLOBAL_STATE_GUARD and
+    # MM FD-H option D; q38 IDLEHG-1 port from the hix form): eligible
+    # torch.compile(backend="tpu", fullgraph=True, dynamic=False) helpers dispatch their
+    # guard-checked cache entry's transformed code directly, skipping Dynamo's frame; any
+    # miss takes the normal call. Never compiles.
+    "VLLM_TPU_FAST_COMPILED_CALL": env_bool("VLLM_TPU_FAST_COMPILED_CALL", default=False),
+    # On top of the fast call: "1" memoizes the entry per argument signature (incl.
+    # storage_offset) and skips the guards on a memo hit; "check" also runs the guards
+    # on every hit and counts mismatches; "" / "0" off.
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO": env_str("VLLM_TPU_FAST_CALL_GUARD_MEMO", ""),
+    # Compile those helpers without Dynamo's GLOBAL_STATE guard (same graphs).
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE": env_bool(
+        "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE", default=False
+    ),
+    # With the fast call on: a per-rank D98FAST engagement line every N runner steps
+    # (0 = none).
+    "VLLM_TPU_FAST_CALL_LOG_EVERY": env_nonnegative_int(
+        "VLLM_TPU_FAST_CALL_LOG_EVERY", 200
+    ),
     # Host timeline of the admission path in profile windows, as
     # "<start_s>:<duration_s>[+...]" after the first Stage-3 load each process
     # sees ("" = off); runner/host_admit_probe.py.
