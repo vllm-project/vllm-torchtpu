@@ -188,3 +188,14 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 | `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of concurrent DMA transfer streams per worker. |
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | KV resharding implementation (`controller` or `host`) when Prefill and Decode shardings differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"zmq"` | Transport protocol for host-side KV resharding (`zmq` or `tcp`). |
+
+---
+
+## 7. Raiden Connector Options
+
+These opt-in options go in a connector's own `kv_connector_extra_config` in `--kv-transfer-config` (for a `TPUMultiConnector`, in the child's entry of `connectors`). Unset, each connector behaves as it does without the option. `vllm_torchtpu/distributed/kv_transfer/connector_options.py` reads them: a value must be a JSON boolean or a non-negative JSON integer as listed, and an option set on another connector than the one below is refused at start-up. Other keys of `kv_connector_extra_config` (such as `cpu_bytes_to_use`) belong to their own readers.
+
+| Option | Connector | Default | Role | Effect | Limits |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `async_complete` | `TPURaidenConnector` | `false` | KV producer | Issues the post-transfer `complete_request_blocks` RPC on a background thread instead of inside the engine step. | A failed call is retried on that thread, up to 5 attempts 0.1 s apart; the next poll raises a call that failed every attempt. |
+| `async_register` | `TPURaidenConnector` | `false` | KV producer | Registers a step's request blocks on a side thread that starts once the forward is dispatched (or after 10 ms). | Only the default admission path; DSv4, GLM and Kimi-K3 admission register synchronously. |
