@@ -5432,8 +5432,9 @@ class TestQuietLookup(unittest.TestCase):
 
 class TestPartialTailLookup(unittest.TestCase):
     """_lookup under host_tier_recency is upstream's: partial-tail boundaries
-    are probed from the top down, and a pending boundary makes a lookup with
-    no complete hit wait."""
+    are probed from the top down, a pending boundary makes a lookup with no
+    complete hit wait, and the override of _lookup_partial_tail skips the
+    boundaries at or below the local HBM hit."""
 
     def _sched(self, results, complete_hit=0, local_hit=0, margins=None):
         """``results`` maps a boundary to the store's answer per group, or,
@@ -5532,6 +5533,14 @@ class TestPartialTailLookup(unittest.TestCase):
         self.assertEqual(sched._lookup(status), 0)
         self.assertIsNone(status.partial_tail_boundary)
         self.assertEqual(probed, [(0, 6)])
+
+    def test_the_local_hit_floor_applies_only_in_the_local_hits_block(self):
+        hit = (LookupResult.HIT, LookupResult.HIT)
+        # Past a complete hit, a boundary at or below a recorded local hit
+        # lies beyond the block HBM holds, so it is probed and loads.
+        sched, status, probed = self._sched({12: hit}, complete_hit=8, local_hit=12)
+        self.assertEqual(sched._lookup(status), 12)
+        self.assertEqual(status.partial_tail_boundary, 12)
 
     def test_a_pending_boundary_without_a_complete_hit_waits(self):
         for pending in (LookupResult.HIT_PENDING, LookupResult.RETRY):

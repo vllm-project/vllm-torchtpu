@@ -128,6 +128,13 @@ def _load_failed(finished_job: Any) -> bool:
     return finished_job.op == AdmissionOp.LOAD and not finished_job.success
 
 
+def _local_hit_tokens(request: Request) -> int:
+    """The local HBM hit that the pipeline chunk scheduler records on a
+    request (``_tpu_local_hit_tokens``), with the sub-block tail it strips
+    before asking the connector; 0 for a request it did not record."""
+    return getattr(request, "_tpu_local_hit_tokens", 0)
+
+
 def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
     """Asynchronously dispatches graph execution for KV pool buffers without blocking.
 
@@ -543,6 +550,22 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             failed_load_req_ids=failed_load_req_ids,
         )
 
+    def _lookup_partial_tail(
+        self, req_status: Any, boundary: int, bridge_pending: bool
+    ) -> tuple[bool, bool]:
+        """Upstream's partial-tail lookup, which skips under host_tier_recency
+        a boundary at or below the local HBM hit inside the block that starts
+        at the locally computed tokens: HBM already holds those tokens, so a
+        hit there loads nothing it lacks. ``_local_hit_tokens`` keeps the
+        sub-block tail the scheduler strips before asking the connector, so
+        the hit ends inside that block."""
+        if self._host_tier_recency:
+            local_tokens = req_status.num_locally_computed_tokens
+            in_local_block = boundary < local_tokens + self._partial_tail_block_size
+            if in_local_block and boundary <= _local_hit_tokens(req_status.req):
+                return False, bridge_pending
+        return super()._lookup_partial_tail(req_status, boundary, bridge_pending)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
@@ -606,28 +629,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             # did not).
             self._touch(req_status)
         if num_hit_tokens == 0:
-            local_hit = int(getattr(request, "_tpu_local_hit_tokens", 0) or 0)
+            local_hit = _local_hit_tokens(request)
             if local_hit > num_computed_tokens and req_status is not None:
                 req_status.num_locally_computed_tokens = local_hit
                 if (
                     self.config.supports_partial_tail
                     and local_hit % self._partial_tail_block_size != 0
                     and local_hit % self.config.tokens_per_hash == 0
-                    and local_hit // self.config.tokens_per_hash - 1
-                    < len(request.block_hashes)
                 ):
-                    self.manager.touch(
-                        tuple(
-                            self._make_boundary_key(
-                                request,
-                                group.group_idx,
-                                local_hit,
-                                req_status.req_context,
-                            )
-                            for group in self.config.kv_group_configs
-                        ),
-                        req_status.req_context,
-                    )
+                    self._touch_partial_tail(request, req_status.req_context, local_hit)
         return num_hit_tokens, load_async
 
     def update_state_after_alloc(
@@ -670,7 +680,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         what an active conversation loses first under host pressure.
         """
         local_tokens = req_status.num_locally_computed_tokens
-        local_hit = int(getattr(req_status.req, "_tpu_local_hit_tokens", 0) or 0)
+        local_hit = _local_hit_tokens(req_status.req)
         if local_hit > local_tokens:
             local_tokens = local_hit
         shared_boundary = int(getattr(req_status.req, "shared_prefix_boundary", 0) or 0)
