@@ -128,6 +128,21 @@ def fp4_experts_requested() -> bool:
     if value == "1":
         return True
     raise ValueError(f"{FP4_EXPERTS_ENV}={value!r}: must be unset, 0 or 1")
+# q38 MOE1P PRIME-EARLY (fused_moe_decode_kernel.py `_kernel` prime_early): not in
+# envs.py, so an unset key leaves the compile-cache factors unchanged; the
+# compiler keys it only when set (compilation/tpu_compiler.py).
+PRIME_EARLY_ENV = "FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"
+
+
+def prime_early_enabled() -> bool:
+    """FUSED_MOE_DECODE_KERNEL_PRIME_EARLY: unset, "" or "0" off; "1" on; any
+    other value raises (fail-closed)."""
+    v = os.environ.get(PRIME_EARLY_ENV, "").strip()
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"{PRIME_EARLY_ENV}={v!r}: want unset, 0 or 1")
 # Per rank [[mesh index, first global expert]]: the kernel addresses peers by
 # mesh index, and the expert range follows vLLM's EP placement, which is not
 # tied to mesh order.
@@ -250,6 +265,7 @@ def _layer(
     ar2d_min=0,
     exact_width=False,
     padding_mask=False,
+    prime_early=False,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
@@ -304,6 +320,9 @@ def _layer(
         else None
     )
     ar2d = ar2d_applies(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
+    pe = {"prime_early": True} if prime_early else {}
+    if prime_early:
+        logger.info("q38 MOE1P PRIME-EARLY engaged for %d tokens", x.shape[0])
     logger.info(
         "Fused MoE decode kernel traced for %d tokens (%s, ring %d, %s, %s)",
         x.shape[0],
@@ -337,6 +356,7 @@ def _layer(
             ar2d_min_tokens=ar2d_min,
             exact_width=exact_width,
             valid_rows=padding_mask,
+            **pe,
         )
     assert not padding_mask, "padding_mask needs fold"
     return _kernel_body(
@@ -358,6 +378,7 @@ def _layer(
         routed_scale=routed_scale,
         ar2d_min_tokens=ar2d_min,
         exact_width=exact_width,
+        **pe,
     )
 
 
@@ -376,6 +397,7 @@ def _build_op(
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
     ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
     exact_width = envs.FUSED_MOE_DECODE_EXACT_WIDTH
+    prime_early = prime_early_enabled()
     key = (
         id(mesh),
         n_ranks,
@@ -390,7 +412,7 @@ def _build_op(
         exact_width,
         padding_mask,
         fp4,
-    )
+    ) + (("prime_early",) if prime_early else ())
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -408,7 +430,10 @@ def _build_op(
         ar2d_min=ar2d_min,
         exact_width=exact_width,
         padding_mask=padding_mask,
+        **({"prime_early": True} if prime_early else {}),
     )
+    if prime_early:
+        logger.info("q38 MOE1P PRIME-EARLY ARMED: %s=1 (weight ring primed before the prologue)", PRIME_EARLY_ENV)
 
     # torch_tpu infers static arguments from annotations: every operand is a
     # jax.Array. Per-rank operands are sharded on axis 0; the gate is replicated.

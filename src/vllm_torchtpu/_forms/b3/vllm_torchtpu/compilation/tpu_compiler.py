@@ -573,6 +573,11 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
+    # q38 MOE1P PRIME-EARLY (layers/adapter/fused_moe_decode.py prime_early_enabled): not registered in envs.py; keys the
+    # cache only when set, so an unset key leaves the factors unchanged.
+    pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
+    if pe:
+        factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
     # q38 AR-FIX decode TP all-reduce kernel (layers/adapter/tp_ar_decode.py; BLSTACK-H8 port onto Benliang Wang's
     # d523c2ce0): not registered in envs.py, so the loop above never sees it; it keys the cache only when set. Import
     # only when the flag is set (q38 INT-4, ffd6a8c81): compile_factors() is {} whenever it is empty, so unset leaves
