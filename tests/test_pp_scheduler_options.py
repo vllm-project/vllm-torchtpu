@@ -441,6 +441,9 @@ class _HookedConnector:
     """A connector with the hooks the prefix-aware admission calls, as the
     multi-connector and the Raiden offloading connector define them."""
 
+    def estimate_external_hit_tokens(self, request, num_local_tokens):
+        return 0
+
     def poll_and_complete_transfers(self, idle):
         return None
 
@@ -468,7 +471,10 @@ def test_a_connector_without_the_hooks_is_named_in_a_warning(caplog):
     with caplog.at_level("WARNING"):
         s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
     assert s._transfer_poller is None and s._hit_resolver is None
-    assert "has no poll_and_complete_transfers or" in caplog.text
+    assert (
+        "has no estimate_external_hit_tokens or poll_and_complete_transfers or "
+        "resolve_divergent_local_hit_tokens" in caplog.text
+    )
     caplog.clear()
     # Without the prefix-aware admission nothing calls them, so nothing is said.
     with caplog.at_level("WARNING"):

@@ -239,7 +239,9 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
             options.prefix_aware
             and scheduler_options.get(self.vllm_config).promote_warmest
         )
-        # The connector's host-tier estimate, read by _external_warmth.
+        # The connector's host-tier estimate, read by _external_warmth: in the
+        # prefix-aware sort and promotion, and under quadratic_cost in the
+        # pending-work estimate (_waiting_warmth).
         self._hit_estimator: ExternalHitEstimator | None = (
             self.connector if isinstance(self.connector, ExternalHitEstimator) else None
         )
@@ -261,6 +263,7 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
             missing = [
                 name
                 for name, hook in (
+                    ("estimate_external_hit_tokens", self._hit_estimator),
                     ("poll_and_complete_transfers", self._transfer_poller),
                     ("resolve_divergent_local_hit_tokens", self._hit_resolver),
                 )
