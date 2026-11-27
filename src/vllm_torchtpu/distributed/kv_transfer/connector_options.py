@@ -65,8 +65,22 @@ class RaidenOffloadingOptions:
     max_async_loads: int = 0
 
 
+@dataclasses.dataclass(frozen=True)
+class MultiConnectorOptions:
+    """``TPUMultiConnector``'s options.
+
+    Attributes:
+        producer_divergent_hits: On a KV producer, report divergent local
+            hybrid hits when any child can complete them, instead of
+            upstream's every-child rule.
+    """
+
+    producer_divergent_hits: bool = False
+
+
 # The options of each connector, by the class name --kv-transfer-config gives.
 CONNECTOR_OPTIONS: dict[str, type] = {
+    "TPUMultiConnector": MultiConnectorOptions,
     "TPURaidenConnector": RaidenTransferOptions,
     "TPURaidenOffloadingConnector": RaidenOffloadingOptions,
 }
