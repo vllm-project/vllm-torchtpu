@@ -33,6 +33,7 @@ from vllm.config import (
 )
 from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.compilation import DynamicShapesType
+from vllm.config.ec_transfer import ECTransferConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCoreProc
@@ -412,6 +413,7 @@ class TestTpuPlatform:
         vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
         vllm_config.parallel_config.decode_context_parallel_size = 1
         vllm_config.kv_transfer_config = None
+        vllm_config.ec_transfer_config = None
         vllm_config.additional_config = {}
         return vllm_config
 
@@ -763,6 +765,57 @@ class TestTpuPlatform:
         vllm_config.cache_config.block_size = 16
 
         TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        ("connector", "ec_role", "parallel_field", "error", "message"),
+        [
+            # The stock file connector asks safetensors for the "tpu" device.
+            (
+                "ECExampleConnector",
+                "ec_consumer",
+                None,
+                ValueError,
+                "TPUECExampleConnector",
+            ),
+            # Combinations whose EC connector output the runner would drop.
+            (
+                "TPUECExampleConnector",
+                "ec_consumer",
+                "enable_expert_parallel",
+                NotImplementedError,
+                "Encoder-cache transfer",
+            ),
+            ("TPUECExampleConnector", "ec_consumer", None, None, None),
+            ("ECExampleConnector", "ec_producer", None, None, None),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_validates_ec_transfer(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        connector,
+        ec_role,
+        parallel_field,
+        error,
+        message,
+    ):
+        vllm_config.ec_transfer_config = ECTransferConfig(
+            ec_connector=connector, ec_role=ec_role
+        )
+        vllm_config.cache_config.block_size = 16
+        if parallel_field is not None:
+            setattr(vllm_config.parallel_config, parallel_field, True)
+
+        if error is None:
+            TpuPlatform.check_and_update_config(vllm_config)
+        else:
+            with pytest.raises(error, match=message):
+                TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
         ("compile_sizes", "shapes_type", "expected_type"),

@@ -47,6 +47,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.distributed import get_pcp_group
+from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
@@ -81,6 +82,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     DraftTokenIds,
+    ECConnectorOutput,
     KVConnectorOutput,
     LogprobsTensors,
     ModelRunnerOutput,
@@ -276,6 +278,7 @@ class ExecuteModelState:
     prompt_logprobs_chunks: list[prompt_logprobs.PromptLogprobsChunk] = field(
         default_factory=list
     )
+    ec_connector_output: ECConnectorOutput | None = None
 
 
 @dataclass(frozen=True)
@@ -4149,7 +4152,18 @@ class TPUModelRunner(GPUModelRunner):
             chunked_video_encoding(self.model, self.model_config),
             host_encoder_batches(self),
         ):
-            return super()._execute_mm_encoder(scheduler_output)
+            encoder_outputs = super()._execute_mm_encoder(scheduler_output)
+        if encoder_outputs and has_ec_transfer():
+            connector = get_ec_transfer()
+            if connector.is_consumer and not connector.is_producer:
+                logger.warning(
+                    "[ec_transfer] EC consumer encoded %d multi-modal item(s) "
+                    "itself: the connector did not hold them when the request "
+                    "was scheduled. The encoder instance must publish an item "
+                    "before the request reaches this instance.",
+                    len(encoder_outputs),
+                )
+        return encoder_outputs
 
     def _maybe_enable_layout_free_encoder(self, manager: MMEncoderManager) -> None:
         """Keep encoder outputs as row handles (see `runner.mm_encoder_rows`)
@@ -4649,19 +4663,25 @@ class TPUModelRunner(GPUModelRunner):
         # GPUModelRunner.execute_model does this; our override must do it
         # explicitly, otherwise the encoder never runs, image placeholder
         # tokens get plain text embeddings, and the model produces garbage.
+        ec_connector_output = None
         if self.supports_mm_inputs and self._pp_is_first:
             if self._dp_lockstep_enabled():
                 self._execute_dp_mm_encoder(scheduler_output)
             else:
-                has_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
-                if has_encoder_inputs:
-                    synchronize_tensors()
-                self._execute_mm_encoder(scheduler_output)
-                if has_encoder_inputs:
-                    # Enqueue the encoder as programs of its own, then prepare
-                    # the LM inputs while it runs rather than with the device
-                    # idle.
-                    synchronize_tensors(wait=False)
+                # An EC consumer loads the embeddings the encoder instance
+                # published; an EC producer publishes the ones encoded here.
+                with self.maybe_get_ec_connector_output(
+                    scheduler_output, encoder_cache=self.encoder_cache
+                ) as ec_connector_output:
+                    has_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
+                    if has_encoder_inputs:
+                        synchronize_tensors()
+                    self._execute_mm_encoder(scheduler_output)
+                    if has_encoder_inputs:
+                        # Enqueue the encoder as programs of its own, then prepare
+                        # the LM inputs while it runs rather than with the device
+                        # idle.
+                        synchronize_tensors(wait=False)
 
         # Profile the current batch composition (prefill vs decode) if phased profiling
         # is enabled.
@@ -5072,6 +5092,7 @@ class TPUModelRunner(GPUModelRunner):
             top_tokens=top_tokens,
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
+            ec_connector_output=ec_connector_output,
         )
 
         if self.is_pooling_model:
@@ -6416,6 +6437,7 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 pooler_output=pooler_output,
                 kv_connector_output=kv_connector_output,
+                ec_connector_output=state.ec_connector_output,
             )
             # Read by SrptPrefillScheduler.update_from_output.
             # pyrefly: ignore[missing-attribute]

@@ -1406,6 +1406,34 @@ class TpuPlatform(Platform):
                     scheduler_config.scheduler_cls,
                 )
 
+        ec_transfer_config = vllm_config.ec_transfer_config
+        if (
+            ec_transfer_config is not None
+            and ec_transfer_config.is_ec_transfer_instance
+            and (
+                parallel_config.pipeline_parallel_size > 1
+                or parallel_config.enable_expert_parallel
+            )
+        ):
+            # TODO: Return the EC connector output from a non-final pipeline
+            # stage, and load or publish around the lockstep DP encoder.
+            raise NotImplementedError(
+                "Encoder-cache transfer (--ec-transfer-config) is not supported "
+                "on TPU with pipeline parallelism or expert parallelism. Run "
+                "the instance with PP=1 and without --enable-expert-parallel."
+            )
+        if (
+            ec_transfer_config is not None
+            and ec_transfer_config.is_ec_consumer
+            and ec_transfer_config.ec_connector == "ECExampleConnector"
+        ):
+            raise ValueError(
+                "ECExampleConnector cannot load encoder caches on TPU: "
+                "safetensors rejects the 'tpu' device. Set ec_connector to "
+                "TPUECExampleConnector and ec_connector_module_path to "
+                "vllm_torchtpu.distributed.ec_transfer.tpu_example_connector."
+            )
+
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
             _TPU_SUPPORTED_KV_CONNECTORS = {

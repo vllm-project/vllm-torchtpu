@@ -1016,13 +1016,14 @@ def test_release_free_host_heap_falls_back_to_malloc_trim(monkeypatch):
     assert calls == [0]
 
 
-def _init_device(binding, *, dp_size, env):
+def _init_device(binding, *, dp_size, env, encoder_only=False):
     """Runs TPUWorker.init_device with `binding` and no real device or group.
 
     Returns the worker, the mocks that the call reached and the environment
     after the call.
     """
     vllm_config = _make_vllm_config()
+    vllm_config.is_mm_encoder_only = encoder_only
     pc = vllm_config.parallel_config
     pc.world_size = 1
     pc.tensor_parallel_size = 1
@@ -1033,13 +1034,15 @@ def _init_device(binding, *, dp_size, env):
     worker = _build_worker(vllm_config)
     worker.distributed_init_method = "file:///tmp/vllm_dist_test"
     worker.is_driver_worker = True
-    worker.model_runner_cls = MagicMock()
+    default_runner_cls = MagicMock()
+    worker.model_runner_cls = default_runner_cls
     module = "vllm_torchtpu.worker.tpu_worker."
     with (
         patch.dict(os.environ, env, clear=True),
         patch(module + "get_tpu_worker_binding", return_value=binding),
         patch(module + "init_distributed_environment") as init_distributed,
         patch(module + "ensure_model_parallel_initialized"),
+        patch(module + "ensure_ec_transfer_initialized") as init_ec_transfer,
         patch(module + "pcp_topology_order", return_value=contextlib.nullcontext()),
         patch(
             module + "set_current_vllm_config", return_value=contextlib.nullcontext()
@@ -1050,12 +1053,16 @@ def _init_device(binding, *, dp_size, env):
         ),
         patch(module + "dist_utils"),
         patch(module + "vllm_utils"),
+        patch(module + "TPUMMEncoderModelRunner") as encoder_runner_cls,
     ):
         worker.init_device()
         env_after = dict(os.environ)
+    init_ec_transfer.assert_called_once_with(vllm_config)
     return SimpleNamespace(
         worker=worker,
         init_distributed=init_distributed,
+        default_runner_cls=default_runner_cls,
+        encoder_runner_cls=encoder_runner_cls,
         env=env_after,
     )
 
@@ -1142,6 +1149,63 @@ def test_init_device_keeps_the_dp_wide_slice_for_a_host_slice_replica():
         distributed_init_method="file:///tmp/vllm_dist_test",
         backend="gloo",
     )
+
+
+@pytest.mark.parametrize("encoder_only", [False, True])
+def test_init_device_builds_the_encode_only_runner_for_an_encoder_instance(
+    encoder_only,
+):
+    """An EC producer-only instance loads no language model to run."""
+    result = _init_device(
+        _host_slice_binding(7), dp_size=1, env={}, encoder_only=encoder_only
+    )
+
+    used, unused = (
+        (result.encoder_runner_cls, result.default_runner_cls)
+        if encoder_only
+        else (result.default_runner_cls, result.encoder_runner_cls)
+    )
+    used.assert_called_once()
+    unused.assert_not_called()
+    assert result.worker.model_runner is used.return_value
+
+
+def test_load_model_starts_the_ec_connector_services_after_the_weights(monkeypatch):
+    events = []
+    connector = SimpleNamespace(start_worker_services=lambda: events.append("ec"))
+    monkeypatch.setattr(patch_registry, "apply", lambda stage, **kwargs: None)
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker._release_free_host_heap", lambda: None
+    )
+    monkeypatch.setattr("vllm_torchtpu.worker.tpu_worker.has_ec_transfer", lambda: True)
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker.get_ec_transfer", lambda: connector
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker.set_torch_threads_for_runtime", lambda: None
+    )
+    worker = SimpleNamespace(
+        model_config=object(),
+        model_runner=SimpleNamespace(load_model=lambda: events.append("load")),
+    )
+
+    TPUWorker.load_model(worker)
+
+    assert events == ["load", "ec"]
+
+
+def test_shutdown_stops_the_ec_connector(monkeypatch):
+    shutdown_ec_transfer = MagicMock()
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker.ensure_ec_transfer_shutdown",
+        shutdown_ec_transfer,
+    )
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, None)
+
+    worker.shutdown()
+
+    shutdown_ec_transfer.assert_called_once_with()
 
 
 if __name__ == "__mp_main__":
