@@ -418,6 +418,8 @@ if TYPE_CHECKING:
     VLLM_TPU_HD_REQVEC: bool = False
     VLLM_TPU_HD_AB: int = 0
     VLLM_TPU_S3_MARKS: bool = False
+    VLLM_TPU_LAND_PACE: str = ""
+    VLLM_TPU_VERIFY_ASYNC: bool = False
     VLLM_TPU_PREPROC_IN_WAIT: int = 0
     VLLM_TPU_PREPROC_IN_WAIT_AB_MS: int = 0
     VLLM_TPU_DEFER_FIN: bool = False
@@ -2925,6 +2927,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # admission overruns in 'q38 S3MARKS' lines (log only; needs
     # VLLM_TPU_HOST_PHASES). Host-only; keys the compile cache only when set.
     "VLLM_TPU_S3_MARKS": env_bool("VLLM_TPU_S3_MARKS", default=False),
+    # q38 SVGAP-3 LAND-PACE (models/vllm/qwen4_exp/land_pace.py), engine core of a
+    # staged PD consumer with QWEN4_EXP_PD_LANDX_DEFER_REPACK: "<budget_tokens>[:<max_hold_steps>]".
+    # Each step names the held landed loads oldest first while their landed tokens
+    # stay within the budget (always at least one, and every load held max_hold_steps
+    # extra steps); the rest stay held for a later step. Empty / unset / "0" is off.
+    # Scheduler only: the repack programs and bytes are the same.
+    "VLLM_TPU_LAND_PACE": env_str("VLLM_TPU_LAND_PACE", ""),
+    # q38 SVGAP-3 VERIFY-ASYNC (models/vllm/qwen4_exp/verify_async.py): the staged
+    # decode's landing verify (QWEN4_EXP_PD_VERIFY_SPLIT_KEYS) dispatches the same
+    # read-back program on the same rows at the same point, copies its outputs to
+    # the host without blocking, and compares and logs on a verify thread. Host
+    # only; no program changes.
+    "VLLM_TPU_VERIFY_ASYNC": env_bool("VLLM_TPU_VERIFY_ASYNC", default=False),
     # Engine core: new requests are built (prompt copy + prefix-cache block
     # hashes) only while the main thread waits on the workers' tokens or an
     # empty input queue; the value caps a request's wait for that window in ms.

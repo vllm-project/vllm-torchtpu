@@ -383,6 +383,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GC_WORKER",
     "VLLM_TPU_GC_WORKER_LOG",
     "VLLM_TPU_KVL_INWAIT",
+    # q38 SVGAP-3 LAND-PACE (which step names a held landed load; scheduler only)
+    # and VERIFY-ASYNC (when the landing verify's read-back is waited for and
+    # compared; the same read program): host only, every program is the same.
+    "VLLM_TPU_LAND_PACE",
+    "VLLM_TPU_VERIFY_ASYNC",
     # Decode host-cycle diet (q38 SV-HOSTDIET, runner/hostdiet.py): host only,
     # every program and input is the same.
     "VLLM_TPU_HD_MARKS",
