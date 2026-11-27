@@ -50,7 +50,7 @@ sets none of them is scheduled as before.
 import math
 import time
 from itertools import islice
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 
@@ -94,6 +94,15 @@ def _wait_seconds(request: Any, now: float) -> float:
     time in ``running``, and does not reset on preemption.
     """
     return max(now - request.arrival_time, 0.0)
+
+
+@runtime_checkable
+class TransferPoller(Protocol):
+    """A KV connector that completes finished async loads when the scheduler
+    polls it at the start of a step (the TPU multi-connector and the Raiden
+    offloading connector)."""
+
+    def poll_and_complete_transfers(self, scheduler: Any) -> Any: ...
 
 
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
@@ -223,6 +232,11 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         self._promote_waiting = (
             options.prefix_aware
             and scheduler_options.get(self.vllm_config).promote_warmest
+        )
+        # The connector's async-load poll, which the prefix-aware admission
+        # uses.
+        self._transfer_poller: TransferPoller | None = (
+            self.connector if isinstance(self.connector, TransferPoller) else None
         )
         self._retention: HybridStateRetention | None = None
         # The platform's check refuses the option off a KV producer.
@@ -617,6 +631,15 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
 
     def schedule(self, throttle_prefills: bool = False):
         prefix_aware = self._prefix_aware
+        poller = self._transfer_poller
+        if prefix_aware and poller is not None:
+            # Completed async loads promote their requests this step.
+            try:
+                poller.poll_and_complete_transfers(self)
+            except Exception:
+                logger.exception(
+                    "Pipeline chunk scheduler: poll_and_complete_transfers failed."
+                )
         if self._retention is not None:
             try:
                 self._retention.pin_running(self.running)

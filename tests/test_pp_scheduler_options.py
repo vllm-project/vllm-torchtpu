@@ -107,6 +107,7 @@ def _sched(cost=None, running=(), waiting=(), **attrs) -> TpuPipelineChunkSchedu
     s._retention = None
     s._paw_aging_tok_per_s = 0.0
     s._step_wall_time = None
+    s._transfer_poller = None
     s.kv_cache_manager = SimpleNamespace(enable_caching=False)
     s.connector = None
     s._is_kv_consumer = False
@@ -432,6 +433,21 @@ def test_kv_both_is_not_a_kv_consumer(kv_role, consumer):
     assert s._is_kv_producer is (kv_role == "kv_producer")
 
 
+class _HookedConnector:
+    """A connector with the two hooks the prefix-aware admission calls, as
+    the multi-connector and the Raiden offloading connector define them."""
+
+    def poll_and_complete_transfers(self, scheduler):
+        return 0, 0, 0, False
+
+
+def test_the_connector_hooks_are_read_through_named_interfaces(caplog):
+    connector = _HookedConnector()
+    with caplog.at_level("WARNING"):
+        s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=connector)
+    assert "has no" not in caplog.text
+
+
 _RETAIN = {"tpu_pp_scheduler": {"hybrid_state_retention": True}}
 
 
@@ -595,7 +611,10 @@ def test_without_options_the_step_limit_is_mains():
 
 
 def test_without_options_schedule_runs_none_of_the_prefix_aware_steps():
-    packs = []
+    polls, packs = [], []
+    connector = SimpleNamespace(
+        poll_and_complete_transfers=lambda idle: polls.append(idle),
+    )
     deep = _req(163840, 163840 + 3800, "deep")
     shallow = _req(0, 4096, "shallow")
     step = SimpleNamespace(total_num_scheduled_tokens=0, scheduled_new_reqs=[1])
@@ -603,6 +622,8 @@ def test_without_options_schedule_runs_none_of_the_prefix_aware_steps():
         s = _sched(
             cost=_model(),
             running=[deep, shallow],
+            connector=connector,
+            _transfer_poller=connector,
             _prefix_aware=prefix_aware,
             _srpf_running=prefix_aware,
             _quadratic_cost=True,
@@ -618,7 +639,7 @@ def test_without_options_schedule_runs_none_of_the_prefix_aware_steps():
             assert order == ["shallow", "deep"]
         else:
             assert order == ["deep", "shallow"]
-    assert packs == [True]
+    assert len(polls) == 1 and packs == [True]
 
 
 def test_promotion_and_sort_run_when_their_flags_are_set():
