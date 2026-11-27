@@ -388,6 +388,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         sp_pad=0,
         combine_from=None,
         defer_combine=False,
+        qsa_plan=None,
     ):
         """``sequence_parallel``: ``hidden`` and the result are this TP rank's
         token shard; the token-indexed inputs still cover the whole step.
@@ -398,7 +399,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ``(hc, block_output, residuals)``, in place of ``hidden``; it runs as
         ``hc.combine_mix`` into this layer's attn mix (a layer without PLE).
         ``defer_combine``: return this layer's mlp combine inputs,
-        ``(block_output, residuals)``, instead of its output."""
+        ``(block_output, residuals)``, instead of its output.
+        ``qsa_plan`` (q38 QSAGLUE-2, VLLM_TPU_QSA_STEP_PLAN): the backbone's step
+        plan for the QSA layer's row-shard op."""
         num_tokens = input_ids.shape[0] if sequence_parallel else None
         rows = num_tokens // sp.tp_world_size() if sp_pad else None
         if combine_from is not None:
@@ -451,6 +454,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 token_shard=(
                     sequence_parallel and envs.VLLM_TPU_QSA_INDEXER_TOKEN_SHARD
                 ),
+                **({"qsa_plan": qsa_plan} if qsa_plan is not None else {}),
             )[0]
             block = sp.reduce(block, sequence_parallel)
         if digests is not None:
@@ -695,6 +699,22 @@ class Qwen4ExpBackbone(nn.Module):
         ]
         for attention in attentions[1:]:
             attention.rope_cache = attentions[0].rope_cache
+        # q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN, default off): the first target
+        # QSA layer builds the step plan for the row-shard graphs (its index,
+        # not the module: a module attribute would register a second parent).
+        self._step_plan_layer = next(
+            (
+                i
+                for i in self.stage
+                if cast(Qwen4ExpDecoderLayer, self.layers[i]).layer_type == "full_attention"
+                and getattr(
+                    cast(Qwen4ExpDecoderLayer, self.layers[i]).self_attn,
+                    "step_plan_enabled",
+                    False,
+                )
+            ),
+            None,
+        )
         hc_up_tile = int(
             cfg.additional_config.get("qwen4_exp", {}).get("hc_prefill_up_tile", 0)
         )
@@ -850,6 +870,28 @@ class Qwen4ExpBackbone(nn.Module):
         ) and not sequence_parallel
         stage = list(self.stage)
         pending = None
+        # q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN): one step plan for every QSA
+        # layer's row-shard op (None off the row-shard graphs).
+        qsa_plan = None
+        if getattr(self, "_step_plan_layer", None) is not None and not sequence_parallel:
+            plan_attn = cast(
+                Qwen4ExpDecoderLayer, self.layers[self._step_plan_layer]
+            ).self_attn
+            plan_metadata = QSAMetadata(
+                query_start_loc,
+                context_lens,
+                state_slots,
+                main_block_table,
+                compressed_block_table,
+            )
+            # q38 QSAGLUE-6 (U2): the plan op's operands are read here in a fixed
+            # order on every graph, so the row-shard graphs (plan built here) and
+            # the row-plain graphs (no plan) lift them to graph inputs in the same
+            # order and shape_variants can hand buckets between their traces.
+            plan_attn.step_plan_touch(positions, plan_metadata)
+            qsa_plan = plan_attn.qsa_step_plan(
+                num_tokens, positions.to(torch.int64), plan_metadata
+            )
         for position, index in enumerate(stage):
             layer = self.layers[index]
             if ple_token is not None and index == self.host_ple_index:
@@ -875,6 +917,7 @@ class Qwen4ExpBackbone(nn.Module):
                 sp_pad=sp_pad,
                 combine_from=pending,
                 defer_combine=defer,
+                **({"qsa_plan": qsa_plan} if qsa_plan is not None else {}),
             )
             if defer:
                 pending, hidden = (layer.mlp_hyper_connection, *output), None

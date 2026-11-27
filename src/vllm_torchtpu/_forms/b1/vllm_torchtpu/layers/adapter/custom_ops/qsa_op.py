@@ -1500,6 +1500,221 @@ def _compressed_dcp_ops():
     return select, attend, token_select
 
 
+def _jnp_dtype(dtype: torch.dtype):
+    """The jax dtype of a torch dtype the step plan's fakes see (shapes only)."""
+    import jax.numpy as jnp
+
+    table = {
+        torch.int32: jnp.int32,
+        torch.int64: jnp.int64,
+        torch.bool: jnp.bool_,
+        torch.uint8: jnp.uint8,
+        torch.int8: jnp.int8,
+        torch.bfloat16: jnp.bfloat16,
+        torch.float16: jnp.float16,
+        torch.float32: jnp.float32,
+        torch.float8_e4m3fn: jnp.float8_e4m3fn,
+    }
+    if dtype not in table:
+        raise ValueError(f"step plan fake: no jax dtype for {dtype}")
+    return table[dtype]
+
+
+@functools.cache
+def _step_plan_ops():
+    """q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN, default off): the per-step plan op
+    and the row-shard select op that consumes it (``qsa_step_plan``). Built only
+    when the key is on; the default ops are untouched."""
+    import jax
+
+    from vllm_torchtpu.kernels.qwen4_exp import qsa_step_plan
+    from vllm_torchtpu.kernels.qwen4_exp.pooled_qsa import (
+        pooled_qsa_token_select_compressed_dcp_plan_step,
+    )
+
+    import fractions
+    import operator
+
+    plan_op = pallas.jax_op("qwen4_exp::qsa_step_plan", qsa_step_plan.qsa_step_plan_step)
+
+    # q38 QSAGLUE-6 (U1): the plan's layout for concrete operand shapes, i.e. the
+    # real builder under jax.eval_shape (ints only), cached across fake calls.
+    layouts: dict = {}
+
+    def layout(shapes, dtypes, statics):
+        key = (shapes, dtypes, statics)
+        if key not in layouts:
+            specs, treedef = qsa_step_plan.plan_specs(
+                *(jax.ShapeDtypeStruct(s, d) for s, d in zip(shapes, dtypes)),
+                **dict(statics),
+            )
+            layouts[key] = (
+                treedef,
+                tuple((tuple(int(n) for n in spec.shape), spec.dtype) for spec in specs),
+            )
+        return layouts[key]
+
+    @plan_op.register_fake
+    def plan_fake(starts, context, positions, pool, compressed_table, shard_index, dcp_rank,
+                  compress_ratio, token_topk, shard_size, dcp_size, compressed_slot,
+                  main_slot, max_query_len, index_heads, index_dim):
+        """The plan's leaves (shapes only).
+
+        q38 QSAGLUE-6 (U1): under the served Dynamo trace the token dim
+        (``positions`` dim 0) is a SymInt. It is never converted to int here:
+        jax.ShapeDtypeStruct would int() it, which specializes the trace to the
+        example bucket (torch_tpu's default fake refuses SymInt dims for the same
+        reason, pallas.py fake_fn). Instead the layout is the real builder's at
+        the trace's example token count (the SymInt's backed hint, ``node.hint``:
+        no guard) and at nearby
+        counts (+-1, +-2 steps of 8 rows per shard) that give the same layout;
+        each leaf dim is a constant or ``(p * tokens + c) // q``, exact at every
+        probe including the example count, else this raises (fail closed)."""
+        operands = (starts, context, positions, pool, compressed_table, shard_index, dcp_rank)
+        statics = (
+            ("compress_ratio", compress_ratio), ("token_topk", token_topk),
+            ("shard_size", shard_size), ("dcp_size", dcp_size),
+            ("compressed_slot", compressed_slot), ("main_slot", main_slot),
+            ("max_query_len", max_query_len), ("index_heads", index_heads),
+            ("index_dim", index_dim),
+        )
+        dtypes = tuple(_jnp_dtype(t.dtype) for t in operands)
+        tokens = positions.shape[0]
+        for i, t in enumerate(operands):
+            for j, d in enumerate(t.shape):
+                if isinstance(d, torch.SymInt) and (i, j) != (2, 0):
+                    raise RuntimeError(
+                        f"step plan fake: operand {i} dim {j} is symbolic; only the "
+                        "token dim (positions dim 0) may be"
+                    )
+
+        def shapes_at(count):
+            return tuple(
+                (count, *positions.shape[1:]) if i == 2 else tuple(t.shape)
+                for i, t in enumerate(operands)
+            )
+
+        def empties(leaves):
+            return [
+                positions.new_empty(
+                    shape, dtype=torch.bool if dtype == jax.numpy.bool_ else torch.int32
+                )
+                for shape, dtype in leaves
+            ]
+
+        if not isinstance(tokens, torch.SymInt):
+            return empties(layout(shapes_at(tokens), dtypes, statics)[1])
+        # q38 QSAGLUE-8 (U1 fix2): torch 2.13.0 has no symbolic_shapes.hint_int
+        # (p2fr ImportError). The example count is the backed SymInt's hint, read
+        # as torch_tpu's dynamic-shape passes read it (``val.node.hint``; no
+        # guard). An unbacked dim (hint None) or a non-integer hint fails closed.
+        hint = getattr(getattr(tokens, "node", None), "hint", None)
+        if hint is None or isinstance(hint, bool):
+            raise RuntimeError(
+                f"step plan fake: token dim {tokens!r} has no backed hint (node.hint); "
+                "the plan layout needs the trace's example token count"
+            )
+        hint = operator.index(hint)
+        treedef, exact = layout(shapes_at(hint), dtypes, statics)
+        form = [(len(shape), dtype) for shape, dtype in exact]
+        step = 8 * int(shard_size)
+        points = [(hint, exact)]
+        for k in (-2, -1, 1, 2):
+            count = hint + k * step
+            if count <= 0:
+                continue
+            try:
+                probe_treedef, probe = layout(shapes_at(count), dtypes, statics)
+            except Exception:  # noqa: BLE001 - a count the builder rejects is no probe
+                continue
+            if probe_treedef == treedef and [(len(s), d) for s, d in probe] == form:
+                points.append((count, probe))
+        if len(points) < 3:
+            raise RuntimeError(
+                f"step plan fake: {len(points) - 1} probe token count(s) near {hint} give "
+                "this bucket's plan layout; 2 are needed to keep the token dim symbolic"
+            )
+        leaves = []
+        for i, (shape, dtype) in enumerate(exact):
+            dims = []
+            for j, d0 in enumerate(shape):
+                values = [(count, probe[i][0][j]) for count, probe in points]
+                if all(d == d0 for _, d in values):
+                    dims.append(d0)
+                    continue
+                count1, d1 = values[1]
+                slope = fractions.Fraction(d1 - d0, count1 - hint)
+                p, q = slope.numerator, slope.denominator
+                c = q * d0 - p * hint
+                if p <= 0 or any(q * d != p * count + c for count, d in values):
+                    raise RuntimeError(
+                        f"step plan fake: leaf {i} dim {j} is not affine in the token "
+                        f"count (count, dim): {values}"
+                    )
+                dim = tokens if (p, c) == (1, 0) else p * tokens + c
+                dims.append(dim if q == 1 else dim // q)
+            leaves.append((tuple(dims), dtype))
+        return empties(leaves)
+
+    select = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_token_select_compressed_dcp_plan",
+        pooled_qsa_token_select_compressed_dcp_plan_step,
+        donate_argnums=(10,),
+    )
+
+    @select.register_fake
+    def select_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig, pool,
+                    starts, context, ring_ids, main_table, compressed_table, shard_index,
+                    dcp_rank, plan, compress_ratio, token_topk, norm_eps, rotary_dim,
+                    shard_size, dcp_size=2, k_scale=1.0, v_scale=1.0, compressed_slot=0,
+                    main_slot=-1, max_query_len=1, decode_rows=False):
+        # pooled_qsa_token_select_compressed_dcp's outputs (the plan changes none).
+        tokens, head_dim = qgate.shape[0], nq.shape[0]
+        heads = qgate.shape[1] // (2 * head_dim)
+        k = token_topk // compress_ratio
+        rows = tokens // shard_size
+        return (
+            torch.empty_like(pool),
+            qgate.new_empty((tokens, heads, head_dim)),
+            qgate.new_empty((tokens, heads, head_dim)),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((starts.shape[0],), dtype=torch.int32),
+            qgate.new_empty((rows, k), dtype=torch.float32),
+            positions.new_empty((rows, k), dtype=torch.int32),
+        )
+
+    return plan_op, select
+
+
+def build_qsa_step_plan_op():
+    """q38 QSAGLUE-2: ``plan(starts, context, positions, pool, compressed_table,
+    pair_shard, dcp_rank, **statics)`` -> the step plan's tensors (a list), for
+    the ``qsa_plan`` keyword of the row-shard op
+    (``build_pooled_qsa_token_shard_compressed_dcp_op`` with ``decode_rows``)."""
+    plan_op, _ = _step_plan_ops()
+
+    def plan(starts, context, positions, pool, compressed_table, pair_shard, dcp_rank,
+             **statics):
+        return plan_op(
+            starts.to(torch.int32), context.to(torch.int32), positions.to(torch.int32),
+            pool, compressed_table.to(torch.int32), pair_shard, dcp_rank, **statics,
+        )
+
+    return plan
+
+
+def build_qsa_step_plan_select_op():
+    """q38 QSAGLUE-8 (U3, VLLM_TPU_QSA_STEP_PLAN): the row-shard select op that
+    consumes the step plan (``_step_plan_ops``' second op), for the
+    ``plan_select`` argument of ``build_pooled_qsa_token_shard_compressed_dcp_op``.
+    Called when the layer binds (eager), like ``build_qsa_step_plan_op``: dynamo
+    ignores the functools.cache wrapper and would re-trace the op's construction
+    (pallas.jax_op) if a forward called ``_step_plan_ops``."""
+    _, select = _step_plan_ops()
+    return select
+
+
 @functools.cache
 def _row_plain_compressed_dcp_op():
     """q38 BLSTACK-IDX (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD): the owned-group
@@ -1620,7 +1835,7 @@ def build_pooled_qsa_compressed_dcp_op(pair_group, size: int):
 
 
 def build_pooled_qsa_token_shard_compressed_dcp_op(
-    tp_group, pair_group, size: int, decode_rows: bool = False
+    tp_group, pair_group, size: int, decode_rows: bool = False, plan_select=None
 ):
     """``build_pooled_qsa_compressed_dcp_op`` for the prefill sequence-parallel
     graph: each DCP pair scores one token shard (``TP / size`` shards, both
@@ -1630,7 +1845,11 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
 
     ``decode_rows`` (q38 BLSTACK-IDX, VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD): the
     same op on the target layers' decode / verify-shaped graphs; each shard
-    keeps the decode indexer (``pooled_qsa_token_select_compressed_dcp_step``)."""
+    keeps the decode indexer (``pooled_qsa_token_select_compressed_dcp_step``).
+
+    ``plan_select`` (q38 QSAGLUE-8 U3, VLLM_TPU_QSA_STEP_PLAN): the plan's select
+    op from ``build_qsa_step_plan_select_op``, built at bind time. A call with
+    ``qsa_plan`` runs it and raises without it; no op is built in a forward."""
     world = int(tp_group.world_size)
     row_kwargs = {"decode_rows": True} if decode_rows else {}
     _, attend, token_select = _compressed_dcp_ops()
@@ -1640,6 +1859,11 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
     def run(*args, shard_index, dcp_rank, kv_heads, global_selection=False, **kwargs):
         check = kwargs.pop("merge_check", None)
         group_qgate = kwargs.pop("group_qgate", False)
+        # q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN): the step plan's tensors, only
+        # on decode-shaped graphs (decode_rows) whose plan the caller built.
+        qsa_plan = kwargs.pop("qsa_plan", None)
+        if qsa_plan is not None and not decode_rows:
+            raise ValueError("qsa_plan covers the row-shard op with decode_rows")
         args = list(args)
         for index in (8, 11, 12, 13, 14, 15):
             args[index] = args[index].to(torch.int32)
@@ -1649,10 +1873,23 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
             qgate, pair_group, dcp_rank, size, group_qgate, kwargs, merge, head_dim
         )
         pool = args[10]
-        updated, q, gate, lengths, req, starts, vals, pos = token_select(
-            *args, torch.div(shard_index, size, rounding_mode="floor"), dcp_rank,
-            shard_size=world // size, dcp_size=size, **row_kwargs, **kwargs,
-        )
+        if qsa_plan is not None:
+            # q38 QSAGLUE-8 (U3): the select op bound at build time (plan_select),
+            # never the cached op builder here: this runs inside the compiled forward.
+            if plan_select is None:
+                raise ValueError(
+                    "qsa_plan needs plan_select (build_qsa_step_plan_select_op at bind)"
+                )
+            updated, q, gate, lengths, req, starts, vals, pos = plan_select(
+                *args, torch.div(shard_index, size, rounding_mode="floor"), dcp_rank,
+                list(qsa_plan), shard_size=world // size, dcp_size=size, **row_kwargs,
+                **kwargs,
+            )
+        else:
+            updated, q, gate, lengths, req, starts, vals, pos = token_select(
+                *args, torch.div(shard_index, size, rounding_mode="floor"), dcp_rank,
+                shard_size=world // size, dcp_size=size, **row_kwargs, **kwargs,
+            )
         pool.copy_(updated)
         vals_pair, pos_pair = _gathered_lists(vals, pos, tp_group, size, tokens)
         attend_kwargs = {
