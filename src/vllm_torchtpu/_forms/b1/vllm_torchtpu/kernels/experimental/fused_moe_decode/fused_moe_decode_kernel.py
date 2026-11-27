@@ -126,6 +126,8 @@ def _kernel(
     ar2d_partial_ref=None,
     exact_width=False,
     valid_rows=False,
+    prime_early=False,
+    late=None,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -190,6 +192,15 @@ def _kernel(
     rows; rows from n on read as zero hidden states, whatever x_ref holds
     there. The caller zeroes their coefficients and gives them a finite gate.
 
+    prime_early (static, FUSED_MOE_DECODE_KERNEL_PRIME_EARLY): compact the
+    active experts and start the weight ring's first transfers right after
+    the shared expert's copies start, before the accumulator zero, the hidden
+    state quantization and the routed block table, so the weight stream runs
+    under that prologue. late: the folded call's own remaining prologue (the
+    hidden-state padding and the shared gate), run right after those primes.
+    The same ops on the same values in another issue order: the output is
+    bitwise the same.
+
     routed (static): None runs every active expert over all m rows (dense).
     (block, tile_rows) runs each active expert only over the aligned blocks
     of `block` rows that hold at least one of its routed rows: the blocks
@@ -250,60 +261,12 @@ def _kernel(
     for copy in shared_copies:
         copy.start()
 
-    acc_ref[...] = jnp.zeros((m, h), jnp.float32)
-    # K blocks lead xs_ref so each block's scales are one contiguous [m, 128]
-    # plane (as in moe_dense_expert.py); K between tokens and lanes relayouts.
-    if routed is not None:
-        block, tile_rows, lists, store_all, pipeline = routed
-        xqf_ref, xqt_f32, xq_t, xs_t, c_t, gm_ref, list_ref, grp_ref = routed_refs[:8]
-        if lists != "scan":
-            tab_v, tab_s, tab_sem = routed_refs[8:11]
-            tab_hbm = routed_refs[11] if lists == "hbm" else None
-    for k in range(0, h, _Q_BLOCK):
-        x = x_ref[:, k : k + _Q_BLOCK].astype(jnp.float32)
-        if keep is not None:
-            x = jnp.where(keep, x, 0.0)
-        xsc = jnp.max(jnp.abs(x), axis=1, keepdims=True) / qmax
-        xq = (x * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(weight_dtype)
-        xq_ref[:, k : k + _Q_BLOCK] = xq
-        if routed is not None:
-            xqf_ref[:, k : k + _Q_BLOCK] = xq.astype(jnp.float32)
-        xs_ref[k // _Q_BLOCK] = jnp.broadcast_to(xsc, (m, 128))
-    cols = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
-    if routed is not None:
-        nblk = m // block
-        ngroups = -(-nblk // 16)
-        count_row = tab_v.shape[0] - 8 if lists != "scan" else 0
-        if lists == "scan":
-            for g, flags in enumerate(routed_block_flags(coeff_ref[...], block)):
-                gm_ref[g : g + 1, :] = flags
-        else:
-            # Every expert's block list at once, then one copy into SMEM:
-            # tab[s, e] is the s-th block holding a routed row of local expert
-            # e (ascending), tab[count_row, e] how many there are.
-            routed_block_table(coeff_ref[...], block, tab_v, count_row)
-            if lists == "vmem":
-                copy = pltpu.make_async_copy(tab_v, tab_s, tab_sem)
-                copy.start()
-                copy.wait()
-            else:
-                copy = pltpu.make_async_copy(tab_v, tab_hbm, tab_sem)
-                copy.start()
-                copy.wait()
-                copy = pltpu.make_async_copy(tab_hbm, tab_s, tab_sem)
-                copy.start()
-                copy.wait()
-
     def compact(e, count):
         @pl.when(active_ref[e] != 0)
         def record():
             ids_ref[count] = e
 
         return count + (active_ref[e] != 0).astype(jnp.int32)
-
-    count = lax.fori_loop(0, experts, compact, jnp.int32(0))
-    # Ring units: one per active expert, or nblk per active expert (blocked).
-    units = count if ib is None else count * nblk
 
     def transfers(step):
         if ib is not None:
@@ -353,6 +316,74 @@ def _kernel(
             )
         )
         return copies
+
+    def start_primes():
+        @pl.when(count > 0)
+        def prime_routed():
+            for initial in range(nb):
+
+                @pl.when(units > initial)
+                def prime(*, initial=initial):
+                    for copy in transfers(jnp.int32(initial)):
+                        copy.start()
+
+    if prime_early:
+        # PRIME-EARLY: the weight stream starts here, under the prologue below.
+        assert routed is None or ib is None
+        count = lax.fori_loop(0, experts, compact, jnp.int32(0))
+        units = count if ib is None else count * nblk
+        start_primes()
+        if late is not None:
+            late()
+
+    acc_ref[...] = jnp.zeros((m, h), jnp.float32)
+    # K blocks lead xs_ref so each block's scales are one contiguous [m, 128]
+    # plane (as in moe_dense_expert.py); K between tokens and lanes relayouts.
+    if routed is not None:
+        block, tile_rows, lists, store_all, pipeline = routed
+        xqf_ref, xqt_f32, xq_t, xs_t, c_t, gm_ref, list_ref, grp_ref = routed_refs[:8]
+        if lists != "scan":
+            tab_v, tab_s, tab_sem = routed_refs[8:11]
+            tab_hbm = routed_refs[11] if lists == "hbm" else None
+    for k in range(0, h, _Q_BLOCK):
+        x = x_ref[:, k : k + _Q_BLOCK].astype(jnp.float32)
+        if keep is not None:
+            x = jnp.where(keep, x, 0.0)
+        xsc = jnp.max(jnp.abs(x), axis=1, keepdims=True) / qmax
+        xq = (x * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(weight_dtype)
+        xq_ref[:, k : k + _Q_BLOCK] = xq
+        if routed is not None:
+            xqf_ref[:, k : k + _Q_BLOCK] = xq.astype(jnp.float32)
+        xs_ref[k // _Q_BLOCK] = jnp.broadcast_to(xsc, (m, 128))
+    cols = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
+    if routed is not None:
+        nblk = m // block
+        ngroups = -(-nblk // 16)
+        count_row = tab_v.shape[0] - 8 if lists != "scan" else 0
+        if lists == "scan":
+            for g, flags in enumerate(routed_block_flags(coeff_ref[...], block)):
+                gm_ref[g : g + 1, :] = flags
+        else:
+            # Every expert's block list at once, then one copy into SMEM:
+            # tab[s, e] is the s-th block holding a routed row of local expert
+            # e (ascending), tab[count_row, e] how many there are.
+            routed_block_table(coeff_ref[...], block, tab_v, count_row)
+            if lists == "vmem":
+                copy = pltpu.make_async_copy(tab_v, tab_s, tab_sem)
+                copy.start()
+                copy.wait()
+            else:
+                copy = pltpu.make_async_copy(tab_v, tab_hbm, tab_sem)
+                copy.start()
+                copy.wait()
+                copy = pltpu.make_async_copy(tab_hbm, tab_s, tab_sem)
+                copy.start()
+                copy.wait()
+
+    if not prime_early:
+        count = lax.fori_loop(0, experts, compact, jnp.int32(0))
+        # Ring units: one per active expert, or nblk per active expert (blocked).
+        units = count if ib is None else count * nblk
 
     def first_matmul(w1, xq_src=None, xs_src=None):
         """xq @ w1 ([h, 2 width] ref) in f32, each _Q_BLOCK-row slab of w1
@@ -441,14 +472,8 @@ def _kernel(
     # 0 .. nb - 1 now, so they stream from HBM while the shared expert below
     # computes. The expert loop then waits on slot step % nb and refills it
     # with unit step + nb.
-    @pl.when(count > 0)
-    def prime_routed():
-        for initial in range(nb):
-
-            @pl.when(units > initial)
-            def prime(*, initial=initial):
-                for copy in transfers(jnp.int32(initial)):
-                    copy.start()
+    if not prime_early:
+        start_primes()
 
     # Shared expert first; its weights were issued at entry with the routed primes.
     for copy in shared_copies:
@@ -1062,12 +1087,18 @@ def _folded_kernel(
         scratch = [*scratch, tab_hbm]
     f32 = jnp.float32
     h = x_ref.shape[1]
-    if pad:
+    prime_early = kwargs.get("prime_early", False)
+
+    def pad_x():
         for k in range(0, h, _Q_BLOCK):
             x = x_ref[:, k : k + _Q_BLOCK].astype(f32)
             xpad_ref[:, k : k + _Q_BLOCK] = jnp.concatenate(
                 [x, jnp.zeros((pad, _Q_BLOCK), f32)], axis=0
             ).astype(xpad_ref.dtype)
+
+    if pad:
+        if not prime_early:
+            pad_x()
         x_src = xpad_ref
     else:
         x_src = x_ref
@@ -1105,30 +1136,39 @@ def _folded_kernel(
             jnp.sum(jnp.where(inside, act * bit.astype(f32), 0.0)).astype(jnp.int32)
         )
 
-    if gate is None:
-        g = jnp.ones((m, 1), f32)
-    elif gate == "xla":
-        g = gate_ref[...]
-        if pad:
-            g = jnp.concatenate([g, jnp.ones((pad, 1), f32)], axis=0)
-    else:
-        # w_g repeated over 128 rows, so the MXU returns the gate already
-        # broadcast over lanes (an N=1 dot does not lower).
-        wg = gate_ref[...].astype(x_ref.dtype)
-        wg = wg if wg.shape[0] == 1 else wg.T
-        g = jax.nn.sigmoid(
-            lax.dot_general(
-                x_src[...],
-                jnp.broadcast_to(wg, (128, h)),
-                (((1,), (1,)), ((), ())),
-                preferred_element_type=f32,
+    def gate_store():
+        if gate is None:
+            g = jnp.ones((m, 1), f32)
+        elif gate == "xla":
+            g = gate_ref[...]
+            if pad:
+                g = jnp.concatenate([g, jnp.ones((pad, 1), f32)], axis=0)
+        else:
+            # w_g repeated over 128 rows, so the MXU returns the gate already
+            # broadcast over lanes (an N=1 dot does not lower).
+            wg = gate_ref[...].astype(x_ref.dtype)
+            wg = wg if wg.shape[0] == 1 else wg.T
+            g = jax.nn.sigmoid(
+                lax.dot_general(
+                    x_src[...],
+                    jnp.broadcast_to(wg, (128, h)),
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=f32,
+                )
             )
-        )
-    if keep is not None and gate is not None:
-        # sigmoid(0), the gate of a zero row. Any finite positive gate gives
-        # the same output: the row's shared expert output is a signed zero.
-        g = jnp.where(keep, g, 0.5)
-    shared_gate_ref[...] = jnp.broadcast_to(g, (m, 128))
+        if keep is not None and gate is not None:
+            # sigmoid(0), the gate of a zero row. Any finite positive gate gives
+            # the same output: the row's shared expert output is a signed zero.
+            g = jnp.where(keep, g, 0.5)
+        shared_gate_ref[...] = jnp.broadcast_to(g, (m, 128))
+
+    if not prime_early:
+        gate_store()
+
+    def late():
+        if pad:
+            pad_x()
+        gate_store()
 
     _kernel(
         _ActiveBits(groups),
@@ -1143,6 +1183,7 @@ def _folded_kernel(
         experts=experts,
         folded=True,
         valid_rows=valid_rows,
+        late=late if prime_early else None,
         **kwargs,
     )
 
@@ -1373,6 +1414,7 @@ def fused_moe_decode(
     ar2d_partials=False,
     exact_width=False,
     valid_rows=False,
+    prime_early=False,
 ):
     """Per-rank body; call inside shard_map over the TP mesh.
 
@@ -1458,6 +1500,9 @@ def fused_moe_decode(
         computed as zero hidden states with zero route weights, so the caller
         passes them unmasked (they may hold any bits, NaN included) and the
         output is bitwise the output for the masked inputs.
+      prime_early: FUSED_MOE_DECODE_KERNEL_PRIME_EARLY (see _kernel): the weight
+        ring's first transfers start before the prologue. Bitwise the same
+        output; the kernel name gains "-pe".
 
     The weights' dtype (FP8 in production) is also the dtype the kernel
     quantizes the hidden states and the activated intermediate to (one scale
@@ -1632,6 +1677,8 @@ def fused_moe_decode(
         )
     if exact_width and rows is None:
         kernel_kwargs["exact_width"] = True
+    if prime_early:
+        kernel_kwargs["prime_early"] = True
     if fold:
         scratch_shapes += [
             pltpu.VMEM((m, experts + (-experts) % 128), jnp.float32),
@@ -1699,7 +1746,8 @@ def fused_moe_decode(
         f"-e_{experts}-m_{m}-h_{h}"
         f"-i_{i}-is_{i_s}{'' if shared_w1.dtype == weight_dtype else '_bf16'}"
         f"-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
-        f"{routed_tag}{'-ar2d' if ar2d else ''}{'-vr' if valid_rows else ''}",
+        f"{routed_tag}{'-ar2d' if ar2d else ''}{'-vr' if valid_rows else ''}"
+        f"{'-pe' if prime_early else ''}",
         interpret=pltpu.InterpretParams() if interpret else False,
     )(*operands)
     partials = None
