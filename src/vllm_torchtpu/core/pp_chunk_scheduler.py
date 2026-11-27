@@ -99,6 +99,18 @@ def _wait_seconds(request: Any, now: float) -> float:
     return max(now - request.arrival_time, 0.0)
 
 
+@runtime_checkable
+class DivergentHitResolver(Protocol):
+    """A KV connector that decides how much of a diverged local hybrid hit to
+    keep: None keeps the reconciled hit, otherwise the number of local tokens
+    to keep (the TPU multi-connector and the Raiden offloading
+    connector)."""
+
+    def resolve_divergent_local_hit_tokens(
+        self, request: Any, num_local: int, num_reconciled: int, block_size: int
+    ) -> int | None: ...
+
+
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
     """Whether this configuration sizes pipeline chunks; the platform
     installs the scheduler class only when it does."""
@@ -227,10 +239,13 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
             options.prefix_aware
             and scheduler_options.get(self.vllm_config).promote_warmest
         )
-        # The connector's async-load poll, which the prefix-aware admission
-        # uses.
+        # The connector's async-load poll and divergent-hit decision, which
+        # the prefix-aware admission uses.
         self._transfer_poller: TransferPoller | None = (
             self.connector if isinstance(self.connector, TransferPoller) else None
+        )
+        self._hit_resolver: DivergentHitResolver | None = (
+            self.connector if isinstance(self.connector, DivergentHitResolver) else None
         )
         self._retention: HybridStateRetention | None = None
         # The platform's check refuses the option off a KV producer.
@@ -546,13 +561,46 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
     def _get_local_prefix_cache_hit(
         self, request: Any, max_cache_hit_length: int | None = None
     ) -> tuple["KVCacheBlocks", int, int, bool]:
-        """With prefix_aware, the admission lookup is answered from a
-        still-exact memo when it can be (as in PrefixAwareScheduler)."""
-        if self._prefix_aware:
-            hit = memo_local_prefix_cache_hit(self, request, max_cache_hit_length)
-            if hit is not None:
-                return hit
-        return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        if not self._prefix_aware:
+            return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        hit = memo_local_prefix_cache_hit(self, request, max_cache_hit_length)
+        if hit is not None:
+            request._tpu_local_hit_tokens = hit[1]
+            return hit
+        resolver = self._hit_resolver
+        blocks, num_local, shared_prefix_boundary, hit_diverged = (
+            super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        )
+        if hit_diverged and resolver is not None:
+            kvm = self.kv_cache_manager
+            reconciled_blocks, num_reconciled, reconciled_boundary = (
+                kvm.get_computed_blocks(request, max_cache_hit_length)
+            )
+            block_size = self._get_block_size()
+            target_local = resolver.resolve_divergent_local_hit_tokens(
+                request, num_local, num_reconciled, block_size
+            )
+            if target_local is None:
+                request._tpu_local_hit_tokens = num_reconciled
+                return (
+                    reconciled_blocks,
+                    num_reconciled,
+                    reconciled_boundary,
+                    False,
+                )
+            if target_local <= 0:
+                request._tpu_local_hit_tokens = 0
+                return (
+                    kvm.empty_kv_cache_blocks,
+                    0,
+                    reconciled_boundary,
+                    False,
+                )
+            if target_local < num_local:
+                blocks = kvm.truncate_computed_blocks(blocks, target_local)
+                num_local = target_local
+        request._tpu_local_hit_tokens = num_local
+        return blocks, num_local, shared_prefix_boundary, hit_diverged
 
     def install_chunk_limits(
         self, granularity: int, schedule: tuple[int, int, int] | None
