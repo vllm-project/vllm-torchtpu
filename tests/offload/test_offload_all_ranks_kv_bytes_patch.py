@@ -11,12 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for _patch_vllm_offload_all_ranks_kv_bytes.
-
-The patch records the sum of every worker's KV bytes per block where the
-per-worker KV cache configs pass by: the engine core's scheduler-config
-derivation and the worker wrapper's config hand-off.
-"""
+"""Unit tests for _patch_vllm_offload_all_ranks_kv_bytes."""
 
 from types import SimpleNamespace
 from unittest.mock import patch

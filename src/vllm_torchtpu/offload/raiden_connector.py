@@ -42,19 +42,7 @@ Core mechanisms:
   stores are cancelled before launching, while active transfers are drained
   synchronously before shipping metadata, preventing torn reads upon block reuse.
 
-- Lazy offload (`"lazy_offload": true` in kv_connector_extra_config): blocks
-  are stored only on their way out of HBM instead of as they are computed.
-  Each step the scheduler scans the first `lazy_window_blocks` free HBM blocks
-  (the ones the allocator hands out next, evicting what they cache) and stores
-  every whole cached block the tier does not hold yet. The tier then holds
-  what HBM dropped rather than a copy of what HBM still has, so it adds its
-  capacity to HBM's even when smaller. A scanned block stays where it is in
-  the free queue (no pin): if the allocator takes it before its store
-  finishes, the memory-reuse flush above cancels or drains the store. Blocks
-  are stored as the HBM prefix cache holds them, so a tier hit serves what an
-  HBM hit on the same block would. A lookup refreshes only the tier's copies
-  past the request's HBM hit, so the tier's LRU order follows what HBM
-  dropped.
+- Lazy offload (`"lazy_offload": true`): store blocks only as they leave HBM.
 """
 
 from __future__ import annotations
@@ -119,11 +107,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Lazy offload scans this many free HBM blocks by default: 64 DCP16 blocks
-# (4096 tokens each) cover a ~256K-token tier load, the largest allocation a
-# single prefill step makes in practice. A block the allocator takes before
-# its store completes is not offloaded, so the window must run ahead of a
-# step's allocations.
+# Default lazy scan window: 64 DCP16 blocks cover a ~256K-token prefill step.
 _DEFAULT_LAZY_WINDOW_BLOCKS = 64
 # Lazy store jobs belong to no request; this stands in for the owner.
 _LAZY_JOB_OWNER = "raiden-lazy-offload"
@@ -236,11 +220,9 @@ class _LazyOffload:
     gpu_block_pool: BlockPool | None = None
     # In-flight lazy store jobs; they belong to no request.
     jobs: set[int] = field(default_factory=set)
-    # Keys whose store failed, not offered again while their block waits in
-    # the window (a retry would most likely fail the same way).
+    # Keys whose store failed, not re-offered while their block stays in window.
     failed_keys: set[OffloadKey] = field(default_factory=set)
-    # stored: jobs created; cancelled: flushed before launch (the block was
-    # reused first); drained: flushed in flight (waited for); failed.
+    # Counters: stored, cancelled (pre-launch flush), drained (in flight), failed.
     stats: Counter = field(default_factory=Counter)
     logged_stats: Counter = field(default_factory=Counter)
     last_log: float = 0.0
@@ -275,8 +257,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
     ) -> _LazyOffload:
-        # A lazy store copies one HBM block under the key its cached hash
-        # names, so every group must offload whole blocks, one chunk each.
+        # A lazy store copies one HBM block, so every group offloads whole blocks.
         parallel_config = vllm_config.parallel_config
         cp_size = int(parallel_config.decode_context_parallel_size or 1) * int(
             parallel_config.prefill_context_parallel_size or 1
@@ -324,15 +305,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._lazy.gpu_block_pool = gpu_block_pool
 
     def _touch(self, req_status: RequestOffloadState) -> None:
-        """Under lazy offload, refresh only the chunks past the HBM hit.
-
-        A lookup touches every key of the request, the prefix HBM serves
-        included. A lazy tier holds what HBM dropped, so refreshing its copies
-        of blocks HBM still serves would keep them at the Most Recently Used
-        end, and the tier would evict the blocks HBM actually dropped first.
-        The tier holds no partial-tail entries in lazy mode (request stores
-        are off), so there is no boundary key to refresh either.
-        """
+        """Under lazy offload, refresh only the chunks past the HBM hit."""
         if self._lazy is None:
             super()._touch(req_status)
             return
@@ -347,15 +320,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
 
     def _schedule_lazy_stores(self) -> set[int]:
-        """Park store jobs for the cached HBM blocks the allocator takes next.
-
-        Scans the first `window_blocks` blocks of the free queue in eviction
-        order and parks one store job per whole cached block the tier does
-        not hold yet. The block is left in place: a store job is watched
-        through `_block_id_to_pending_jobs`, so when the allocator takes the
-        block, `build_connector_meta` cancels the job if it has not launched
-        and drains it if it has, before the block is written.
-        """
+        """Park store jobs for the cached HBM blocks the allocator takes next."""
         lazy = self._lazy
         assert lazy is not None
         pool = lazy.gpu_block_pool
@@ -376,8 +341,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 continue
             chunk_tokens = lazy.chunk_tokens.get(get_group_id(block_hash))
             num_tokens = block.block_hash_num_tokens
-            # A partial entry (a fine prefix hit ending inside the block) is
-            # no whole chunk; neither the lookup nor a load can use it.
+            # Skip partial entries: neither the lookup nor a load can use them.
             if chunk_tokens is None or not num_tokens or num_tokens % chunk_tokens:
                 continue
             key = make_offload_key(get_block_hash(block_hash), get_group_id(block_hash))
@@ -416,8 +380,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def _complete_lazy_jobs(
         self, connector_output: KVConnectorOutput, meta: OffloadingWorkerMetadata
     ) -> KVConnectorOutput:
-        """Retire echoed lazy store jobs, and hand the rest to the base class,
-        which looks every job's request up and would find none for these."""
+        """Retire echoed lazy store jobs and pass the rest to the base class."""
         lazy = self._lazy
         assert lazy is not None
         others: dict[int, int] = {}
@@ -558,8 +521,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 failed_load_block_ids.extend(finished_job.failed_device_block_ids)
 
         if lazy is not None:
-            # After the flush above: every block this step allocated has left
-            # the free queue, so the scan sees only blocks still free.
+            # After the flush, so the scan sees only blocks still free.
             new_fence_ids.update(self._schedule_lazy_stores())
             self._maybe_log_lazy_stats()
 

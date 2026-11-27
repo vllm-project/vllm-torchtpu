@@ -857,15 +857,7 @@ def _patch_vllm_offloading_config_build() -> None:
 
 
 def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
-    """Record every worker's KV bytes per block where the per-worker configs
-    pass by.
-
-    The engine core turns the per-worker KV cache configs into the scheduler's
-    config and keeps only that one; each worker is handed the whole list and
-    keeps its own entry. The Raiden offloading spec sizes the host capacity
-    from the bytes behind one block on all ranks, which under pipeline
-    parallelism differ between stages, so both places record the sum first.
-    """
+    """Record the all-ranks KV bytes per block for Raiden offload sizing."""
     from vllm.v1.engine import core as engine_core_module
     from vllm.v1.worker.worker_base import WorkerWrapperBase
 
@@ -1287,18 +1279,12 @@ def _patch_vllm_offload_fine_prefix_alignment() -> None:
     )
 
 
-# Children a TPUMultiConnector may pair with the Raiden P/D connector without
-# changing what the DCP identity patches assume: the Raiden CPU offload tier
-# copies whole rank-local pages (any interleave) and takes its tokens_per_hash
-# from the runtime resolve (_patch_vllm_offloading_config_build).
+# Connectors a TPUMultiConnector may pair with Raiden P/D under DCP identity.
 _RAIDEN_IDENTITY_COMPANIONS = frozenset({"TPURaidenOffloadingConnector"})
 
 
 def _raiden_children(kv_transfer_config) -> list[dict] | None:
-    """The children of a TPUMultiConnector made of Raiden connectors only.
-
-    Returns [] for a plain TPURaidenConnector config and None for anything
-    else (another connector, or a multi-connector with a foreign child)."""
+    """Return Raiden-only multi-connector children, [] if plain, else None."""
     if kv_transfer_config.kv_connector == "TPURaidenConnector":
         return []
     if kv_transfer_config.kv_connector != "TPUMultiConnector":
@@ -1317,8 +1303,7 @@ def _raiden_children(kv_transfer_config) -> list[dict] | None:
 
 
 def _is_raiden_glm_dcp_identity_producer(kv_transfer_config) -> bool:
-    """A TPURaidenConnector producer under TPU_RAIDEN_GLM_DCP_IDENTITY, alone or
-    as the single P/D child of a TPUMultiConnector next to Raiden offload tiers."""
+    """Return whether this is a Raiden GLM DCP identity producer config."""
     if not (envs.use_raiden_glm_admission() and envs.TPU_RAIDEN_GLM_DCP_IDENTITY):
         return False
     children = _raiden_children(kv_transfer_config)
@@ -1333,13 +1318,7 @@ def _is_raiden_glm_dcp_identity_producer(kv_transfer_config) -> bool:
 
 
 def _fine_prefix_hashes_safe(kv_transfer_config) -> bool:
-    """Whether this connector config tolerates sub-block (fine) block hashes.
-
-    The Raiden GLM DCP identity producer reads none, and under the identity
-    transfer a Raiden CPU offload tier takes its tokens_per_hash from this same
-    resolve (_patch_vllm_offloading_config_build). A TPUMultiConnector child is
-    resolved against its own config (the child's), so the offload child must
-    reach the same answer as the engine, which sees the parent."""
+    """Return whether this connector config tolerates sub-block block hashes."""
     if _is_raiden_glm_dcp_identity_producer(kv_transfer_config):
         return True
     return bool(
@@ -1350,14 +1329,7 @@ def _fine_prefix_hashes_safe(kv_transfer_config) -> bool:
 
 
 def _patch_raiden_identity_keeps_cp_interleave() -> None:
-    """Keep the configured DCP interleave under the GLM DCP identity transfer.
-
-    The pinned vLLM sets cp_kv_cache_interleave_size to the block size for any
-    KV connector (#50611, for NIXL's block-level transfers); upstream later
-    scoped that to NixlConnector and an unset interleave (#54803, #55531). The
-    identity transfer ships whole pages from producer rank k to consumer rank
-    k, so it works at any interleave both legs share, which every load checks.
-    """
+    """Keep the configured DCP interleave under the GLM DCP identity transfer."""
     if not (envs.use_raiden_glm_admission() and envs.TPU_RAIDEN_GLM_DCP_IDENTITY):
         return
     from functools import wraps
@@ -1371,8 +1343,7 @@ def _patch_raiden_identity_keeps_cp_interleave() -> None:
     @wraps(original)
     def adjust_dcp_kv_cache_interleave_size(self, kv_cache_config) -> None:
         transfer = self.kv_transfer_config
-        # Standalone TPURaidenOffloadingConnector stores rank-local pages under
-        # GLM DCP identity, matching TPUMultiConnector on disaggregated legs.
+        # Standalone Raiden offload stores rank-local pages under DCP identity.
         keep_interleave = transfer is not None and (
             _raiden_children(transfer) is not None
             or (
@@ -1418,8 +1389,7 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
     Offloading connectors chunk at the logical block and key each chunk by its
     last fine hash, so they work with a finer hash unit; see
     ``_patch_vllm_offload_fine_prefix_alignment`` for the one load case that
-    needs care. A Raiden GLM DCP identity producer reads no block hashes: it
-    ships whole pages.
+    needs care.
     """
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
@@ -1435,10 +1405,7 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
         or not cache_config.enable_prefix_caching
         or dcp <= 1
         or parallel_config.prefill_context_parallel_size != 1
-        # P/D connectors consume block hashes at block granularity. CPU
-        # offloading connectors do not, nor does a Raiden GLM DCP identity
-        # producer (it ships whole pages) with a Raiden offload tier next to it
-        # (keyed by the runtime hash size).
+        # P/D connectors use block-granular hashes; Raiden identity producers don't.
         or (
             vllm_config.kv_transfer_config is not None
             and not _is_offloading_connector(vllm_config.kv_transfer_config)

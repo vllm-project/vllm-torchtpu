@@ -36,9 +36,7 @@ logger = init_logger(__name__)
 
 # The JAX mesh axis the DCP kernels shard the KV cache over.
 DCP_AXIS_NAME = "dcp"
-# The TP lanes DCP does not shard over. No kernel collects over it; it is
-# there so the mesh spans the world (or the pipeline stage), which torch_tpu
-# requires of a Pallas kernel mesh.
+# TP lanes DCP does not shard over; torch_tpu needs the mesh to span the stage.
 DCP_LANE_AXIS_NAME = "dcp_lane"
 
 # DCP builds its own mesh rather than going through Torchtpu-free helpers, so
@@ -177,8 +175,7 @@ def _single_device_dcp_mesh(axis_names: tuple[str, str]) -> Any:
 def _dcp_stage_mesh(
     axis_names: tuple[str, str], shape: tuple[int, int], stage_size: int
 ) -> Any:
-    """The ``(lane, DCP)`` mesh over one pipeline stage, built on the stage's
-    TP group so its kernels launch on the stage's devices only."""
+    """Build the ``(lane, DCP)`` mesh over one pipeline stage's TP group."""
     from vllm.distributed.parallel_state import get_tp_group
 
     tp_group = get_tp_group()
@@ -197,7 +194,8 @@ def get_or_create_dcp_mesh(axis_name: str | None = None) -> Any:
     The mesh spans the whole world, or this worker's pipeline stage under
     pipeline parallelism, so it carries a leading axis for the TP lanes DCP
     does not shard over. The kernels still collect only over `axis_name`,
-    which gives one independent DCP group per lane. Under `dcp == tp` the shape is `(1, world)` and the
+    which gives one independent DCP group per lane. Under `dcp == tp` the
+    shape is `(1, world)` and the
     device order is the one the single-axis builder used to produce.
 
     The axis name defaults to `DCP_AXIS_NAME`; the kernels take the same
@@ -235,8 +233,7 @@ def get_or_create_dcp_mesh(axis_name: str | None = None) -> Any:
     else:
         from torch_tpu._internal.pallas import get_pallas_mesh
 
-        # No device array: get_pallas_mesh numbers mesh positions by PyTorch
-        # rank, which is the binding torch_tpu#3522 guarantees.
+        # No device array: torch_tpu#3522 numbers mesh positions by PyTorch rank.
         mesh = get_pallas_mesh(axis_names=axis_names, mesh_shape=shape)
     logger.info(
         "DCP device mesh | axes=%s shape=%s rank_in_group=%d ranks=%s",

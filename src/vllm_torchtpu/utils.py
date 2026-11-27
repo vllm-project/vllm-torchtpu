@@ -397,10 +397,9 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
     `torch.empty(...).copy_(t)` is not enough: torch_tpu may satisfy a
     same-shape, same-dtype `copy_` by aliasing the destination's storage to
     `t`'s base buffer, which keeps the shape mismatch. On TPU a real op forces
-    an output buffer of `t`'s logical shape: `+ 0`, or for float8 a round trip
-    through bfloat16, since torch_tpu 0.3.0 has no float8 `add` (casts remain).
-    Every non-NaN value comes back bit-identical. Other devices get a plain
-    contiguous clone (CPU has no `add` kernel for float8 dtypes).
+    an output buffer of `t`'s logical shape: `+ 0`, or a bfloat16 round trip
+    for float8. Other devices get a plain contiguous clone (CPU has no `add`
+    kernel for float8 dtypes).
     """
     out = torch.clone(t, memory_format=torch.contiguous_format)
     if out.device.type == "tpu":

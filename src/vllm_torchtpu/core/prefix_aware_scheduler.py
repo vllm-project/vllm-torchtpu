@@ -66,10 +66,7 @@ class PrefixAwareScheduler(AsyncScheduler):
 
         logger.info("PrefixAwareScheduler ACTIVE (window=%d)", self.WINDOW)
 
-    # Without async scheduling, keep the synchronous Scheduler's bookkeeping.
-    # AsyncScheduler's output placeholders let a request be scheduled again
-    # before its sampled token returns; under pipeline parallelism the first
-    # stage then gets no token for it (IndexError in `_update_states`).
+    # Sync bookkeeping: async placeholders starve the first PP stage of tokens.
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         if self.scheduler_config.async_scheduling:
             super()._update_after_schedule(scheduler_output)

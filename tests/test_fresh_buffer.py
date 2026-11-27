@@ -31,8 +31,7 @@ FLOAT8_DTYPES = [
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("dtype", FLOAT8_DTYPES, ids=str)
 def test_fresh_buffer_keeps_every_float8_code(dtype):
-    """The bfloat16 round trip keeps every non-NaN byte pattern; NaNs stay NaN
-    (their sign or payload may change)."""
+    """The bfloat16 round trip keeps every non-NaN byte pattern; NaNs stay NaN."""
     codes = torch.arange(256, dtype=torch.int32).to(torch.uint8).view(dtype)
     x = codes.to("tpu")
     out = fresh_buffer(x)
@@ -58,9 +57,7 @@ class _RecordOps(TorchDispatchMode):
 
 @pytest.mark.tpu_test
 def test_fresh_buffer_float8_never_adds():
-    """Float8 never reaches `aten.add`, which torch_tpu rejects for float8 after
-    0.2.0, so a revert to `+ 0` fails here even on builds that still have it.
-    The input is a transposed view, like the FP8 linear weight in `fp8.py`."""
+    """Float8 never reaches `aten.add`, which torch_tpu rejects after 0.2.0."""
     w = torch.randn(8, 4).to(torch.float8_e4m3fn)
     x = w.to("tpu").t()
     with _RecordOps() as rec:

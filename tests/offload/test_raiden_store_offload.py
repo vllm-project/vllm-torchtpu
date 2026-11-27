@@ -39,13 +39,7 @@ physical TPU hardware or native C++ wheels:
    - Plumbing: BackendConfigs reach the store and every worker, and nothing
      new is passed while the tier is off.
 
-5. Lazy Offload:
-   - Eviction-queue scan: only whole cached blocks within the window are
-     stored, under the key a later request looks up; the request path offers
-     nothing.
-   - Job lifecycle without a request: fence, launch, completion echo, and the
-     memory-reuse flush (cancel before launch, drain after).
-   - Touch order: a request's keys are released tail first.
+5. Lazy Offload: eviction-queue scan, request-less job lifecycle, touch order.
 """
 
 import enum
@@ -2592,9 +2586,7 @@ def _worker_config(bytes_per_block, *, num_blocks=1):
 
 def _build_spec(extra_config, *, tp_size=4, pp_size=1, pcp_size=1):
     """A real TPURaidenStoreOffloadingSpec over stub configs, with kernel
-    geometry, the block-major contract, and the namespace patched out. Under
-    pipeline parallelism the spec needs the recorded all-ranks bytes, so
-    every worker is recorded at the stub's 4096 bytes per block."""
+    geometry, the block-major contract, and the namespace patched out."""
     from vllm_torchtpu.offload import raiden_store as rs
 
     if pp_size == 1:
@@ -2641,9 +2633,7 @@ def _build_spec(extra_config, *, tp_size=4, pp_size=1, pcp_size=1):
 
 
 class TestAllRanksKvBytesPerBlock(unittest.TestCase):
-    """Host capacity is sized from the bytes behind one block on every rank:
-    the recorded sum over the per-worker configs, or one worker's bytes times
-    the world size when nothing is recorded on a single stage."""
+    """Host capacity is sized from the bytes behind one block on every rank."""
 
     def setUp(self):
         from vllm_torchtpu.offload import raiden_store as rs
@@ -2664,8 +2654,7 @@ class TestAllRanksKvBytesPerBlock(unittest.TestCase):
     def test_zero_without_tensors(self):
         from vllm_torchtpu.offload import raiden_store as rs
 
-        # vLLM v0.29.0's build_offloading_config reports 0 bytes per block for a
-        # config without a backing allocation; the recorder matches it.
+        # No backing allocation reports 0 bytes per block, as vLLM v0.29.0 does.
         cfg = SimpleNamespace(num_blocks=4, kv_cache_tensors=[])
         self.assertEqual(rs.record_all_ranks_kv_bytes_per_block([cfg]), 0)
 
@@ -3412,9 +3401,7 @@ class TestStoragePlumbing(unittest.TestCase):
 
 
 class TestLazyOffload(unittest.TestCase):
-    """Lazy offload against the real upstream scheduler state machine: the
-    scan of a real free-block queue, and full store-job lifecycles through
-    the stock build_connector_meta / update_connector_output."""
+    """Lazy offload against the real upstream scheduler state machine."""
 
     TPC = 4  # tokens per chunk = tokens per block (blocks_per_chunk=1)
     NUM_WORKERS = 2
@@ -3444,8 +3431,7 @@ class TestLazyOffload(unittest.TestCase):
         )
 
     def _make(self, num_blocks=8, window=4, config=None):
-        """A lazy scheduler over a real free queue of `num_blocks` blocks
-        (block 0 is the null block, as in vLLM's BlockPool)."""
+        """Build a lazy scheduler over a real free queue of `num_blocks` blocks."""
         from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
 
         from vllm_torchtpu.offload.raiden_connector import (
@@ -3529,9 +3515,7 @@ class TestLazyOffload(unittest.TestCase):
 
     def test_scan_stores_whole_cached_blocks_in_window_only(self):
         sched = self._make(num_blocks=8, window=4)
-        # Free queue (eviction order): 1 uncached, 2 whole, 3 partial (a fine
-        # prefix entry ending inside the block), 4 whole, 5 whole but past
-        # the 4-block window.
+        # Free queue: 1 uncached, 2 whole, 3 partial, 4 whole, 5 past the window.
         self._cache(2, b"h2", 2 * self.TPC)
         self._cache(3, b"h3", 2 * self.TPC + 1)
         self._cache(4, b"h4", 3 * self.TPC)
@@ -3565,8 +3549,7 @@ class TestLazyOffload(unittest.TestCase):
         self.assertEqual(parked.device_block_ids, [2])
 
     def test_lazy_key_is_the_key_a_request_looks_up(self):
-        # A block hashes at the scheduler block size, offload keys at
-        # hashes_per_chunk hashes per chunk; both must name the same prefix.
+        # Block hashes and offload keys must name the same prefix.
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
             RequestOffloadState,
         )
@@ -3617,8 +3600,7 @@ class TestLazyOffload(unittest.TestCase):
         self.assertEqual(out.keys_to_store, [])
         self.assertNotIn(_key(0), self.manager._inflight_store_keys)
 
-        # A finished request with two computed blocks: the stock path builds
-        # no store job and moves its cursor past both chunks.
+        # The stock path builds no store job and moves past both chunks.
         req = _FakeFinishedRequest("r1", 8, 7, RequestStatus.FINISHED_STOPPED)
         state = RequestOffloadState(
             config=sched.config,
@@ -3640,8 +3622,7 @@ class TestLazyOffload(unittest.TestCase):
         self.assertEqual(out.keys_to_store, [_key(0)])
 
     def _waiting_request(self, sched, num_chunks):
-        """A request of `num_chunks` chunks whose keys all sit in the tier, as
-        the scheduler's lookup sees it; returns it and its chunk keys."""
+        """Return a request whose `num_chunks` keys all sit in the tier, and keys."""
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
             RequestOffloadState,
         )
@@ -3670,8 +3651,7 @@ class TestLazyOffload(unittest.TestCase):
         return req, keys
 
     def _refreshed(self):
-        """The keys refreshed so far: a touch pins each resident key's
-        sub-hashes and releases them, which moves them to the MRU end."""
+        """Return the keys refreshed (pinned then released) so far."""
         return [list(call.args[0]) for call in self.store.calls_named("release")]
 
     def test_lookup_refreshes_only_chunks_past_the_hbm_hit(self):
@@ -3682,8 +3662,7 @@ class TestLazyOffload(unittest.TestCase):
         hit, load_async = sched.get_num_new_matched_tokens(req, 2 * self.TPC)
 
         self.assertEqual((hit, load_async), (2 * self.TPC, True))
-        # Only the tier-served chunks move, tail first (touch's order), and
-        # nothing stays pinned.
+        # Only tier-served chunks move, tail first, and nothing stays pinned.
         self.assertEqual(self._refreshed(), [sub_hashes(keys[3]), sub_hashes(keys[2])])
         self.assertEqual(self.store.pinned_hashes(), {})
 
@@ -3706,8 +3685,7 @@ class TestLazyOffload(unittest.TestCase):
         self.assertEqual(self._refreshed(), [sub_hashes(key) for key in reversed(keys)])
 
     def test_eager_lookup_still_refreshes_every_chunk(self):
-        # Without lazy offload the tier mirrors HBM: the stock touch keeps the
-        # whole request warm, the prefix HBM serves included.
+        # Without lazy offload the stock touch keeps the whole request warm.
         sched = self._make()
         sched._lazy = None
         req, keys = self._waiting_request(sched, 4)
@@ -3732,8 +3710,7 @@ class TestLazyOffload(unittest.TestCase):
         meta = self._step(sched)
         self.assertIn(job_id, meta.finished_store_job_ids)
 
-        # Their echo retires the job; the stock path, which looks every job's
-        # request up, never sees it.
+        # Their echo retires the job; the stock path never sees it.
         sched.update_connector_output(self._worker_output(completed=[job_id]))
         self.assertNotIn(job_id, sched._jobs)
         self.assertNotIn(job_id, sched._lazy.jobs)
@@ -3774,8 +3751,7 @@ class TestLazyOffload(unittest.TestCase):
         sched.update_connector_output(self._worker_output(fenced=[job_id]))
         self.assertTrue(self.manager.is_job_launched(job_id))
 
-        # The DMA lands while the scheduler drains it, before the block is
-        # handed to its new owner.
+        # The DMA lands while the scheduler drains it, before the block is reused.
         self.store.complete_save(sub_hashes(self._okey(b"h1")))
         self._allocate(sched, 1)
         meta = self._step(sched)

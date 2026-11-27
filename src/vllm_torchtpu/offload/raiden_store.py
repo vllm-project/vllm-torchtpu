@@ -133,30 +133,19 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 
 _DEFAULT_CONTROLLER_PORT = 51515
 
-# Host bytes behind one offloaded block, summed over every worker rank, as
-# recorded from the per-worker KV cache configs before the offloading spec is
-# built (see ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
+# Host bytes per offloaded block summed over all worker ranks; None until recorded.
 _all_ranks_kv_bytes_per_block: int | None = None
 
 
 def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
-    """One worker's bytes per block, as vLLM v0.29.0's
-    ``build_offloading_config`` derives ``worker_kv_bytes_per_block``: the
-    shared backing allocation's size over the block count, 0 without either."""
+    """Return one worker's KV bytes per block, as vLLM's offloading config does."""
     if kv_cache_config.num_blocks <= 0 or not kv_cache_config.kv_cache_tensors:
         return 0
     return kv_cache_config.kv_cache_tensors[0].size // kv_cache_config.num_blocks
 
 
 def record_all_ranks_kv_bytes_per_block(kv_cache_configs: Sequence[Any]) -> int:
-    """Sum the per-worker bytes per block over all workers and remember it.
-
-    Every process that builds the offloading spec (the engine core and each
-    worker) sees the same list, so each computes the same host capacity.
-    Under pipeline parallelism the stages hold different layers, and the sum
-    over the per-worker configs is what one worker's figure times the world
-    size cannot give.
-    """
+    """Sum the per-worker bytes per block over all workers and remember it."""
     global _all_ranks_kv_bytes_per_block
     total = sum(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
     _all_ranks_kv_bytes_per_block = total
@@ -430,9 +419,7 @@ class RaidenOffloadingManager(OffloadingManager):
         self._hash_to_admission: dict[bytes, Admission] = {}
         self._finished: list[FinishedJob] = []
 
-        # Cleared by lazy offload (disable_request_stores): blocks are then
-        # stored only on their way out of HBM, and the request path offers
-        # nothing.
+        # Cleared by lazy offload (disable_request_stores).
         self._request_stores_enabled = True
 
     # -- sub-hash / block-id expansion ----------------------------------
@@ -627,11 +614,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # hashes past the first host-pool miss without the host pool having
         # been asked about them, so the pool may still hold the same hash,
         # pinned by an in-flight job, and a release would drop that job's pin.
-        #
-        # The scheduler touches a request's keys prefix first. Released in
-        # that order, the prefix would end up least recent, so the LRU would
-        # drop a conversation's head first and strand the rest (a hit needs
-        # the prefix). Releasing the tail first leaves the prefix most recent.
+        # Release tail first so the prefix ends up most recent.
         skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
         for key in reversed(list(keys)):
             sub_hashes = self._sub_hashes(key)
@@ -724,18 +707,12 @@ class RaidenOffloadingManager(OffloadingManager):
         return RaidenLoadStoreSpec(keys)
 
     def disable_request_stores(self) -> None:
-        """Lazy offload: store blocks only on their way out of HBM.
-
-        The scheduler then admits stores through `prepare_evicting_store`
-        alone, and `prepare_store` (the request path) offers nothing.
-        """
+        """Lazy offload: store blocks only on their way out of HBM."""
         self._request_stores_enabled = False
 
     def prepare_store(self, keys, req_context: ReqContext) -> PrepareStoreOutput | None:
         if not self._request_stores_enabled:
-            # An empty answer, not None (which counts as an allocation
-            # failure): the scheduler advances past these chunks exactly as
-            # it does for chunks already stored.
+            # Empty, not None: None counts as an allocation failure.
             return PrepareStoreOutput(
                 keys_to_store=[],
                 store_spec=RaidenLoadStoreSpec([]),
@@ -744,11 +721,7 @@ class RaidenOffloadingManager(OffloadingManager):
         return self._admit_store_keys(keys)
 
     def prepare_evicting_store(self, keys) -> PrepareStoreOutput | None:
-        """Admit stores for HBM blocks the allocator is about to evict.
-
-        The lazy-offload counterpart of `prepare_store`, answered the same
-        way: a key already resident or in flight is skipped.
-        """
+        """Admit stores for HBM blocks the allocator is about to evict."""
         return self._admit_store_keys(keys)
 
     def _admit_store_keys(self, keys) -> PrepareStoreOutput | None:
@@ -2304,9 +2277,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
 
         # Calculate host block capacity from total bytes per logical block across
         # all worker ranks, sizing both manager and worker pools consistently.
-        # The recorded sum over the per-worker configs covers pipeline stages
-        # that hold different layers; without it, every rank holds the same
-        # bytes only on a single stage.
         bytes_per_block_all_ranks = all_ranks_kv_bytes_per_block()
         if bytes_per_block_all_ranks is None:
             if parallel.pp_size > 1:

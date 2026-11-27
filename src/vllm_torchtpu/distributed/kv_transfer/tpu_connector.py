@@ -694,8 +694,7 @@ def _raiden_glm_dcp_identity() -> bool:
 
 
 def _glm_indexer_seq_along_lane(vllm_config: VllmConfig) -> bool:
-    """Whether the GLM indexer K cache was allocated SEQ_ALONG_LANE, which
-    only the DCP identity transfer admits."""
+    """Return whether the GLM indexer K cache is SEQ_ALONG_LANE."""
     if not _raiden_glm_dcp_identity():
         return False
     from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
@@ -1651,8 +1650,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                     f"engine tp={tp_size}, dcp={dcp_size}, "
                     f"interleave={interleave_size}"
                 )
-            # A DCP identity producer ships its rank k pages to rank k: both
-            # peers must run that mode over the same token shards.
+            # DCP identity ships rank k pages to rank k: both peers need that mode.
             src_dcp_size = _as_int(params.get("src_dcp_size"))
             if _raiden_glm_dcp_identity() != (src_dcp_size is not None) or (
                 src_dcp_size is not None
@@ -3150,8 +3148,7 @@ class TPURaidenConnectorWorker:
                 )
             if _raiden_glm_dcp_identity():
                 return self._glm_dcp_identity_producer_topology()
-            # A DCP producer holds a token shard, not a replica: only the
-            # identity lowering knows which tokens its pages hold.
+            # A DCP producer holds a token shard; only identity lowering handles it.
             if int(parallel_config.decode_context_parallel_size or 1) > 1:
                 raise ValueError(
                     f"{supported}; a DCP producer needs "
@@ -3194,13 +3191,7 @@ class TPURaidenConnectorWorker:
         return f"dp{dp_size}_decode"
 
     def _glm_dcp_identity_producer_topology(self) -> str:
-        """Validates a TPU_RAIDEN_GLM_DCP_IDENTITY producer.
-
-        Its TP workers are its DCP ranks, and the destination runs the same DCP
-        size and interleave over as many shards, so producer rank k holds
-        exactly the tokens of destination rank k. Equal page sizes are checked
-        by the layout fingerprint, which carries page_tokens.
-        """
+        """Validates a TPU_RAIDEN_GLM_DCP_IDENTITY producer."""
         parallel_config = self.vllm_config.parallel_config
         tp_size = int(self.tp_size)
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
@@ -3451,8 +3442,7 @@ class TPURaidenConnectorWorker:
         )
 
         # Pipeline stage may hold no indexer layer, so the indexer class stays out of
-        # the fingerprint on both sides. A DCP identity peer holds every layer, and
-        # its indexer layout (packed rows or SEQ_ALONG_LANE) must match.
+        # the fingerprint on both sides.
         return measured_glm_layout_fingerprint(
             manifest,
             page_tokens=page_tokens,
@@ -4537,8 +4527,7 @@ class TPURaidenConnectorWorker:
         parallelism = self._raiden_transfer_parallelism()
         transfer_rank = self._local_raiden_transfer_rank()
         self._maybe_delay_stage3_registration_for_test(metadata)
-        # A DCP identity producer's transfer rank is its DCP rank (admission
-        # checks dcp_rank == tp_rank) and it ships its own pages whole.
+        # A DCP identity producer's transfer rank is its DCP rank.
         dcp_identity = _raiden_glm_dcp_identity()
 
         now = time.perf_counter()
@@ -4559,8 +4548,7 @@ class TPURaidenConnectorWorker:
         pipeline = _engine_is_pipeline(self.vllm_config)
         lowering_parallelism = 1 if pipeline else parallelism
         lowering_rank = 0 if pipeline else transfer_rank
-        # A DCP destination (admitted for pipeline producers and DCP identity
-        # producers) shards each page's tokens over its ranks.
+        # A DCP destination shards each page's tokens over its ranks.
         dst_dcp_size = (
             _raiden_dst_dcp_size(self.vllm_config) if _use_raiden_glm_admission() else 1
         )
@@ -6851,11 +6839,7 @@ class TPURaidenConnectorWorker:
         self, kv_caches: list[Any], *, num_slots: int | None = None
     ) -> "KVCacheManager":
         max_blocks = self._max_request_blocks()
-        # Under DCP a rank holds 1/dcp of every request's tokens, so a request
-        # spans at most ceil(max_model_len / (block_size * dcp)) of its blocks.
-        # Sizing for the whole request reserved dcp x the host memory per
-        # storage: at 1M tokens and DCP16 a full-mirror GLM storage covered
-        # 4096 blocks instead of its ~2,100-block pool (~27 GB more per rank).
+        # Under DCP a rank holds 1/dcp of each request's tokens, so size per rank.
         dcp = int(self.vllm_config.parallel_config.decode_context_parallel_size or 1)
         if dcp > 1:
             max_blocks = max(1, -(-max_blocks // dcp))

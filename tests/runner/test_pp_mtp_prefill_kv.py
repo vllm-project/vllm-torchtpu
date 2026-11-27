@@ -1,11 +1,17 @@
-# SPDX-License-Identifier: Apache-2.0
-"""MTP for prefill KV under pipeline parallelism (TPU_PP_MTP_PREFILL_KV).
-
-CPU tests of the runner side: only the last stage builds the drafter, the
-scheduler never receives drafts, a step that verifies drafts is refused, the
-first stage's embedding shard reaches the last stage's draft, and the offload
-connector registers the drafter layer's KV with the last stage's own layers.
-"""
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests MTP for prefill KV under pipeline parallelism (TPU_PP_MTP_PREFILL_KV)."""
 
 import os
 import tempfile
@@ -101,9 +107,7 @@ def test_a_step_that_verifies_drafts_is_refused():
         tr._refuse_pp_spec_tokens(_scheduled({"a": [], "b": [7]}))
 
 
-# ---------------------------------------------------------------------------
 # Embedding hand-off
-# ---------------------------------------------------------------------------
 
 
 def _target_with_embed(embed):
@@ -175,17 +179,13 @@ def test_the_first_stage_hands_its_embedding_to_the_last(dtype):
     assert torch.equal(got, expected)
 
 
-# ---------------------------------------------------------------------------
 # Offload registration
-# ---------------------------------------------------------------------------
 
 NUM_BLOCKS = 4
 
 
 def test_offload_registers_the_drafter_layer_of_the_last_stage():
-    """GLM-5.2 keeps one MLA and one indexer-K cache per layer; on the last
-    stage of a 42,36 partition the drafter's layer 78 sits beside 42-77, and
-    its caches must be registered like theirs."""
+    """The drafter's layer 78 caches register like the last stage's own layers."""
     captured = []
     worker = SimpleNamespace(
         kv_cache_config=SimpleNamespace(

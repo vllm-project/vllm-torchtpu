@@ -230,8 +230,7 @@ def _bookkeeping_calls(monkeypatch, async_scheduling: bool) -> list[str]:
 
 
 def test_sync_scheduling_skips_async_placeholders(monkeypatch):
-    # Pipeline parallelism runs without async scheduling; the async output
-    # placeholders would reschedule a request before its token is back.
+    # PP runs without async scheduling, whose placeholders would reschedule early.
     assert _bookkeeping_calls(monkeypatch, async_scheduling=False) == [
         "sync:schedule",
         "sync:output",

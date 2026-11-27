@@ -1,11 +1,17 @@
-# SPDX-License-Identifier: Apache-2.0
-"""GLM-5.2 MTP under pipeline parallelism through create_engine_config.
-
-The engine args path the API server takes: SpeculativeConfig verifies the
-draft (`deepseek_mtp`, not SupportsPP) against the target's pipeline size.
-TPU_PP_MTP_PREFILL_KV makes it verify as one stage; without it the upstream
-refusal stands. Uses the real GLM-5.2-FP8 config.json; no weights are read.
-"""
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests GLM-5.2 MTP under pipeline parallelism through create_engine_config."""
 
 import os
 import shutil

@@ -11,14 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The pipeline hand-off program is named after its devices.
-
-Every pipeline column traces the same permute program; only the device
-assignment differs, and torch_tpu's compile cache does not key on it. A shared
-cache then hands one column another column's executable. The two stages of a
-column trace it for different local devices, and a restart can swap which host
-holds which stage, so the name also carries the device it runs on.
-"""
+"""Tests that the pipeline hand-off program is named after its devices."""
 
 from types import SimpleNamespace
 
@@ -63,8 +56,7 @@ def test_columns_get_distinct_program_names(monkeypatch):
 
 
 def test_stages_of_a_column_get_distinct_program_names(monkeypatch):
-    # j-883084e3: restarts warm from the first attempt's per-host cache died
-    # in the hand-off warmup; this name was one cache key on both hosts.
+    # j-883084e3: this name was one cache key on both hosts after a restart.
     first = _built_names(monkeypatch, (6, 14), local=6)
     last = _built_names(monkeypatch, (6, 14), local=14)
 

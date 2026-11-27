@@ -1,12 +1,17 @@
-# SPDX-License-Identifier: Apache-2.0
-"""GLM DCP producer -> DCP decode (TPU_RAIDEN_GLM_DCP_IDENTITY).
-
-Producer rank k ships its whole pages to decode rank k. The spans are replayed
-through the planner's page split and coverage rules, every token is placed on
-the producer by the same DCP cache writer (`_get_dcp_page_and_slot`) the decode
-uses, and must land where that writer puts it on the decode. No TPU runtime or
-transport is involved.
-"""
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests GLM DCP producer -> DCP decode (TPU_RAIDEN_GLM_DCP_IDENTITY)."""
 
 import math
 from types import SimpleNamespace
@@ -31,9 +36,7 @@ from .raiden_test_utils import glm_named_kv_caches
 from .test_glm_dcp_spans import _FILLER, _TOKEN_BYTES, _dcp_owner_slots, _token_bytes
 from .test_tpu_connector import _MOD, _make_raiden_scheduler, _make_raiden_worker
 
-# ---------------------------------------------------------------------------
 # Byte goldens.
-# ---------------------------------------------------------------------------
 
 _CASES = [
     # (page_tokens, dcp, interleave)
@@ -116,8 +119,7 @@ def test_identity_spans_land_where_the_decode_writer_puts_each_token(
             ]
             coverage[rank][index].append((in_page, in_page + span.size_bytes))
 
-    # ValidateSpanCoverage: a prefix per destination block, full except the
-    # last, and the same extents on every destination unit.
+    # ValidateSpanCoverage: per-block prefixes, same extents on every unit.
     extents = None
     for unit in range(dcp):
         unit_extents = []
@@ -167,9 +169,7 @@ def test_identity_lowering_fails_closed(overrides, message):
         lower_glm_dcp_identity_spans(**kwargs)
 
 
-# ---------------------------------------------------------------------------
 # SEQ_ALONG_LANE indexer cache: manifest, fingerprint, layout selection.
-# ---------------------------------------------------------------------------
 
 _SAL_BLOCK = 256
 
@@ -288,9 +288,7 @@ def test_explicit_sal_needs_dcp_identity_under_raiden_glm_admission(monkeypatch)
     assert indexer_kv_layout(_SAL_BLOCK) == KVLayout.SEQ_ALONG_LANE
 
 
-# ---------------------------------------------------------------------------
 # Admission topology.
-# ---------------------------------------------------------------------------
 
 
 def _dcp_worker(
@@ -355,9 +353,7 @@ def test_identity_decode_must_be_tp_dcp():
         _topology(_dcp_worker(is_producer=False, tp_rank=0, tp_size=1, dcp=1))
 
 
-# ---------------------------------------------------------------------------
 # Producer send metadata and the decode's check.
-# ---------------------------------------------------------------------------
 
 
 def _identity_producer():
@@ -383,8 +379,7 @@ def test_identity_producer_publishes_scheduler_blocks_and_source_geometry(identi
         status=RequestStatus.FINISHED_LENGTH_CAPPED,
         kv_transfer_params=None,
     )
-    # 9999 transfer tokens over 256-token pages at DCP16: three 4096-token
-    # scheduler blocks.
+    # 9999 tokens at 256-token pages and DCP16: three 4096-token blocks.
     block_ids = [100, 101, 102]
     with (
         patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
@@ -458,9 +453,7 @@ def test_decode_requires_matching_identity_producer(identity, overrides, accepte
         assert "DCP identity" in error
 
 
-# ---------------------------------------------------------------------------
 # The pinned vLLM's P/D interleave override.
-# ---------------------------------------------------------------------------
 
 
 def _interleave_config(connector, *, interleave=4, dcp=16, dcp_interleave=1):

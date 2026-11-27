@@ -1068,11 +1068,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # must set it identically.
     "TPU_RAIDEN_POOL_TAGS_PER_LAYER": env_bool("TPU_RAIDEN_POOL_TAGS_PER_LAYER"),
     "TPU_RAIDEN_GLM_ADMISSION": env_bool("TPU_RAIDEN_GLM_ADMISSION"),
-    # GLM Stage-3 from a TP/DCP producer to a TP/DCP decode with the same TP =
-    # DCP size, interleave and block size: each producer rank ships its whole
-    # pages to the decode rank with the same index. Both peers must set it.
-    # Whole pages need no packed-row geometry, so the indexer K cache may keep
-    # its SEQ_ALONG_LANE layout under Raiden GLM admission.
+    # GLM TP/DCP P/D: each rank ships whole pages to the same rank; set on both.
     "TPU_RAIDEN_GLM_DCP_IDENTITY": env_bool("TPU_RAIDEN_GLM_DCP_IDENTITY"),
     # DeepSeek-V4 admits several attention KV cache groups at once: CSA,
     # indexer, HCA, SWA and the compressor states. Every other model here has
@@ -2013,11 +2009,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS": env_nonnegative_int(
         "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS", 0
     ),
-    # Admit an MTP speculative config under pipeline parallelism on a KV
-    # producer: the drafter lives on the last stage and writes its layer's KV
-    # for every scheduled token, but never proposes, so the server decodes
-    # without speculation and the consumer receives the drafter KV with the
-    # target's (platforms/pp_validation.py).
+    # Admit MTP under PP on a KV producer: drafter writes KV but never proposes.
     "TPU_PP_MTP_PREFILL_KV": env_bool("TPU_PP_MTP_PREFILL_KV"),
     # Bits of the float32 threshold bisection resolved per vocab pass in
     # top-k/top-p masking (2**bits - 1 candidate thresholds per pass, same

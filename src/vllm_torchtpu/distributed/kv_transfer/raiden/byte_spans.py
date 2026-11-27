@@ -591,14 +591,7 @@ def lower_glm_dcp_identity_spans(
     live_bytes_per_block: int,
     block_ids: Sequence[int],
 ) -> PoolSpanRegistration:
-    """Lower one DCP rank's GLM cache to the same DCP rank of the destination.
-
-    Producer and destination run the same DCP size, interleave and page, so
-    each holds the same tokens of every scheduler block in the same page
-    order. Every page ships whole, including the last one, so every
-    destination rank gets the same extent; bytes past the request are never
-    read before decode overwrites them.
-    """
+    """Lower one DCP rank's GLM cache to the same DCP rank of the destination."""
     if not tag:
         raise ValueError("pool tag must not be empty")
     if num_tokens <= 0:

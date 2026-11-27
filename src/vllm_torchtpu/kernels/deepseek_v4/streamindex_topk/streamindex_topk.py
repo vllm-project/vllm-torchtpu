@@ -1105,8 +1105,7 @@ def indexer_kv_layout(
     `KVLayout.HEAD_ALONG_SUBLANE` (logging a one-time warning) so cache
     allocation and op execution always agree on the layout. Explicitly
     requesting `sal` while Raiden GLM admission is enabled raises `ValueError`.
-    `TPU_RAIDEN_GLM_DCP_IDENTITY` lifts that restriction: its transfers ship
-    whole pages, so they need no packed-row geometry.
+    `TPU_RAIDEN_GLM_DCP_IDENTITY` lifts that restriction (it ships whole pages).
     """
     try:
         from vllm_torchtpu import envs

@@ -343,8 +343,7 @@ def _glm52(**overrides):
 
 
 def test_rejects_a_stage_starting_on_a_shared_topk_layer(monkeypatch):
-    # The default 39/39 split starts stage 1 at layer 39, which reuses layer
-    # 38's top-k.
+    # The default 39/39 split starts stage 1 at layer 39, which reuses 38's top-k.
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
     with pytest.raises(
         NotImplementedError,

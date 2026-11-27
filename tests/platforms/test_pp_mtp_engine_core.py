@@ -11,12 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MTP prefill KV under a pipeline: the engine core never asks for drafts.
-
-vLLM's post_step calls take_draft_token_ids after every synchronous step, a
-blocking RPC that waits for the step to leave the last stage, which keeps a
-second batch out of the pipeline. Runs vLLM's real post_step on a stub core.
-"""
+"""MTP prefill KV under a pipeline: the engine core never asks for drafts."""
 
 from types import SimpleNamespace
 from unittest import mock

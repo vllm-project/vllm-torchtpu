@@ -282,9 +282,7 @@ def measured_glm_layout_fingerprint(
     layer's top-k holds no indexer cache, yet must fingerprint identically to
     a destination holding every layer.
 
-    ``indexer_seq_along_lane`` checks the indexer page by its lane width (one
-    token per lane). Its page shape differs from the packed-row one, so the
-    two layouts never fingerprint alike.
+    ``indexer_seq_along_lane`` checks the indexer page by its lane width.
     """
     layouts = _measure_packed_row_layouts(
         manifest,

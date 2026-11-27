@@ -178,14 +178,7 @@ _EMBED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 def hand_embedding_to_last_stage(
     target_model: torch.nn.Module, is_first: bool, is_last: bool
 ) -> torch.Tensor | None:
-    """Send the first stage's embedding shard to the last stage's same TP rank.
-
-    An MTP draft embeds its input tokens with the target's embedding, which a
-    pipeline keeps on the first stage while the draft runs on the last. Each
-    TP rank of the first stage sends its vocab shard over the pipeline group's
-    CPU group; the last stage's rank of the same TP index returns it (host
-    tensor), every other stage returns None. Call it on every stage.
-    """
+    """Send the first stage's embedding shard to the last stage's same TP rank."""
     from vllm.distributed.parallel_state import get_pp_group
 
     group = get_pp_group()

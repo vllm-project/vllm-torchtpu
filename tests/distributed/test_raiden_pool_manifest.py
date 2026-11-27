@@ -1060,8 +1060,7 @@ def _glm_sparsecore_caches(
 
 
 def test_glm_manifest_sparsecore_layout_keeps_tensorcore_geometry():
-    # Both layouts hold a page as the same whole 512-byte rows, so the
-    # transfer lowering must not see a difference.
+    # Both layouts hold a page as the same 512-byte rows; lowering must match.
     def build(named):
         return rpm.build_glm_mla_pool_manifest(
             named_kv_caches=named,

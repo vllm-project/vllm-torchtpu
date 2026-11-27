@@ -554,11 +554,7 @@ _PP_CARRIED_FILL: dict[str, int] = {_TOPK_INDICES: -1}
 
 
 def _refuse_pp_spec_tokens(scheduler_output: "SchedulerOutput") -> None:
-    """Raise on a step that verifies drafts under a pipeline.
-
-    The MTP drafter of a pipeline runs for its KV only and hands the scheduler
-    no drafts, so a draft here came from somewhere this path does not serve.
-    """
+    """Raise on a step that verifies drafts under a pipeline."""
     spec = {r: t for r, t in scheduler_output.scheduled_spec_decode_tokens.items() if t}
     if spec:
         raise RuntimeError(
@@ -1040,8 +1036,7 @@ class TPUModelRunner(GPUModelRunner):
         self._h2d_reuse: dict[str, tuple[tuple, torch.Tensor, torch.Tensor]] = {}
 
         self.speculative_config = self.vllm_config.speculative_config
-        # TPU_PP_MTP_PREFILL_KV: under a pipeline the MTP drafter lives on the
-        # last stage and writes its layer's KV, but never proposes.
+        # Under PP the MTP drafter writes its KV on the last stage, never proposes.
         self._pp_mtp_kv_only = pp_mtp_prefill_kv_only(self.vllm_config)
         # Maximum query length to be considered a decode.
         self.reorder_batch_threshold = 1
@@ -1375,8 +1370,7 @@ class TPUModelRunner(GPUModelRunner):
         self.drafter = None
         self.rejection_sampler = None
         if self._pp_mtp_kv_only and not pp_rank_flags(self.parallel_config)[1]:
-            # The drafter reads the final hidden states, which only the last
-            # pipeline stage has; earlier stages neither load nor run it.
+            # Only the last pipeline stage has the hidden states the drafter reads.
             return
         if self.speculative_config:
             self.rejection_sampler = RejectionSampler(
@@ -4243,8 +4237,7 @@ class TPUModelRunner(GPUModelRunner):
             return None
         drafts = self.spec_decode_manager.take_draft_token_ids()
         if getattr(self, "_pp_mtp_kv_only", False):
-            # The drafter ran for its KV only: hand the scheduler no drafts,
-            # so no step ever verifies one across the pipeline.
+            # The drafter ran for its KV only: hand the scheduler no drafts.
             return None
         return drafts
 
@@ -4997,8 +4990,7 @@ class TPUModelRunner(GPUModelRunner):
         # keeps proposing from the host-materialized output in the sync block
         # below.
         is_async = bool(self.scheduler_config.async_scheduling)
-        # MTP for prefill KV under a pipeline discards the drafts: keep them on
-        # the device rather than wait on a host copy nothing reads.
+        # PP prefill-KV MTP discards drafts: skip the host copy.
         return_device = is_async or self._pp_mtp_kv_only
         eagle3_drafts = None
         if self._is_async_drafter and combined_selected_tokens:
@@ -5035,8 +5027,7 @@ class TPUModelRunner(GPUModelRunner):
                     )
 
         if self._pp_mtp_kv_only and isinstance(eagle3_drafts, torch.Tensor):
-            # Enqueue the drafter's graph through its output, so its KV
-            # writes run before the connector saves below.
+            # Enqueue the drafter so its KV writes run before the connector saves.
             synchronize_tensors([eagle3_drafts], wait=False)
 
         # Save, poll and clear the KV connector only after the drafter. Its
@@ -5297,8 +5288,7 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if self._pp_mtp_kv_only:
-            # The MTP draft on the last stage embeds with the target's
-            # embedding, which the pipeline put on the first stage.
+            # The draft needs the target's embedding, which lives on the first stage.
             from vllm_torchtpu.spec_decode.utils import hand_embedding_to_last_stage
 
             self._pp_draft_embed_shard = hand_embedding_to_last_stage(
@@ -6791,10 +6781,7 @@ class TPUModelRunner(GPUModelRunner):
             if self._is_async_drafter:
                 self._async_drafter.precompile()
                 if self._pp_mtp_kv_only:
-                    # The real-path warmups run the target forward on this
-                    # stage alone, which would wait on a hand-off no other
-                    # stage sends; and no step verifies drafts here. The
-                    # draft forward compiles on the first prefill.
+                    # Real-path warmups would wait on a hand-off no stage sends.
                     logger.info(
                         "Skipping rejection and spec-decode warmups for MTP "
                         "prefill KV under pipeline parallelism"

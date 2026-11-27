@@ -223,11 +223,7 @@ def _pipeline_environment(monkeypatch, rank, tp_size=8, stages=2, dp=1):
 
 @pytest.mark.parametrize("rank", [0, 5, 8, 15])
 def test_pipeline_stage_mesh_spans_the_stage_not_the_world(monkeypatch, rank):
-    """PP=2 x TP=DCP=8: each stage's kernels launch on its 8 devices only.
-
-    A world-size (2, 8) mesh would name the other stage's devices, which never
-    launch the kernel.
-    """
+    """PP=2 x TP=DCP=8: each stage's kernels launch on its 8 devices only."""
     native, stage_mesh, group, device_ids = _pipeline_environment(monkeypatch, rank)
 
     dcp.get_or_create_dcp_mesh()

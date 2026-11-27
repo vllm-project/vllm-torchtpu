@@ -30,9 +30,7 @@ def _torch_tpu_builds_stage_meshes() -> bool:
 
 _FULL_ATTENTION_LAYER_TYPES = ["full_attention", "deepseek_sparse_attention"]
 
-# KV transfer connectors that register each stage's own layers: the
-# disaggregation connector with the stage's peer, the offloading connector
-# with the offload controller.
+# KV transfer connectors that register each stage's own layers.
 _RAIDEN_CONNECTORS = ("TPURaidenConnector", "TPURaidenOffloadingConnector")
 
 
@@ -78,8 +76,7 @@ def _stage_without_full_attention(vllm_config: Any) -> str | None:
 
 
 def _skips_topk(hf_config: Any, layer: int) -> bool:
-    """Whether `layer` reuses an earlier layer's top-k (IndexCache), by the
-    rule vLLM v0.29.0's DeepseekV2 attention builds its layers with."""
+    """Return whether `layer` reuses an earlier layer's top-k (IndexCache)."""
     pattern = getattr(hf_config, "index_topk_pattern", None)
     if pattern is not None:
         return 0 <= layer < len(pattern) and pattern[layer] == "S"
@@ -89,7 +86,7 @@ def _skips_topk(hf_config: Any, layer: int) -> bool:
 
 
 def _stage_starting_on_shared_topk(vllm_config: Any) -> str | None:
-    """Describe the first stage whose first layer reuses an earlier top-k, or None."""
+    """Describe the first stage starting on a top-k-reusing layer, or None."""
     from vllm.distributed.utils import get_pp_indices
 
     hf_config = vllm_config.model_config.hf_text_config
@@ -105,14 +102,7 @@ def _stage_starting_on_shared_topk(vllm_config: Any) -> str | None:
 
 
 def _speculative_refusal(vllm_config: Any) -> tuple[str, str] | None:
-    """Why the pipeline refuses this speculative config, or None.
-
-    One case is served: a KV producer running MTP only for its drafter's KV,
-    opted into with TPU_PP_MTP_PREFILL_KV. The drafter lives on the last stage
-    and never proposes, so no step verifies drafts and no draft token crosses
-    a stage. kv_both counts as a producer, and such a server may still decode
-    a request itself; it decodes without speculation.
-    """
+    """Return why the pipeline refuses this speculative config, or None."""
     from vllm_torchtpu import envs
 
     spec = vllm_config.speculative_config
@@ -150,16 +140,7 @@ def pp_mtp_prefill_kv_only(vllm_config: Any) -> bool:
 
 
 def patch_engine_core_for_pp_mtp_prefill_kv(vllm_config: Any) -> None:
-    """Stop the engine core asking the workers for drafts after every step.
-
-    Without async scheduling, EngineCore.post_step calls
-    take_draft_token_ids, a blocking collective RPC that queues behind the
-    step on the last stage: the engine waits for each batch to leave the
-    pipeline before it schedules the next, so the stages never overlap. Here
-    the drafter runs for its KV only and returns no drafts, so there is
-    nothing to ask for. Installed from the platform's config check and the
-    engine-core process entry point; idempotent.
-    """
+    """Stop the engine core asking the workers for drafts after every step."""
     if vllm_config is None or not pp_mtp_prefill_kv_only(vllm_config):
         return
     from vllm.v1.engine.core import EngineCore
@@ -192,10 +173,7 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         parallel_config.tensor_parallel_size > 1
         and not _torch_tpu_builds_stage_meshes()
     ):
-        # On torch_tpu builds with world-size meshes only (dev20260813), a
-        # stage's TP collectives stall on the first serving step, when the
-        # other stages are not launching the same collectives. A torch_tpu that
-        # builds meshes over a stage's group (0.3.0) runs them.
+        # torch_tpu with world-size meshes only (dev20260813) stalls stage TP.
         unsupported = "tensor parallelism inside a stage with this torch_tpu"
         remedy = (
             " Use --tensor-parallel-size 1, or a torch_tpu that builds Pallas"
@@ -292,15 +270,7 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
 
 
 def patch_mtp_draft_verify_as_one_stage() -> bool | None:
-    """Verify an MTP draft's model config as one stage under the PP gate.
-
-    SpeculativeConfig verifies the draft against the target's pipeline size,
-    and the DeepSeek-style MTP draft (``deepseek_mtp``) does not implement
-    SupportsPP. Under TPU_PP_MTP_PREFILL_KV the draft is built whole on the
-    last stage only, so it is checked with a pipeline size of 1. The API
-    server's create_engine_config builds that config before platform
-    activation, so TpuPlatform.pre_register_and_update installs it there.
-    """
+    """Verify an MTP draft's model config as one stage under the PP gate."""
     try:
         from vllm.config.model import ModelConfig
     except ImportError:

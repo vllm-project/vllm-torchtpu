@@ -1258,11 +1258,7 @@ def build_glm_mla_pool_manifest(
     so a pipeline stage, which holds only some layers, sends each layer's
     cache to the same layer on the destination.
 
-    ``indexer_seq_along_lane`` admits the indexer K cache in its
-    SEQ_ALONG_LANE layout ([blocks, head_dim // 4 + 1, 4, block_size], one
-    token per lane). A token range is no byte range there, so the page is
-    declared as a single unit, which only whole-page transfers
-    (TPU_RAIDEN_GLM_DCP_IDENTITY) can use.
+    ``indexer_seq_along_lane`` declares a SEQ_ALONG_LANE indexer page whole.
     """
     if block_size_tokens <= 0:
         raise ManifestError("block_size_tokens must be positive")
