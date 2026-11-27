@@ -20,8 +20,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-if _q38_os.environ.get("Q38_FORM", "").strip() != "b1":
-    pytest.skip("needs Q38_FORM=b1 (the key exists only in _forms/b1)", allow_module_level=True)
+if _q38_os.environ.get("Q38_FORM", "").strip() not in ("b1", "b3", "d1121"):
+    pytest.skip("needs Q38_FORM=b1, b3 or d1121 (the key exists only in those forms)", allow_module_level=True)
 
 from vllm_torchtpu.kernels.qwen4_exp import ple
 
