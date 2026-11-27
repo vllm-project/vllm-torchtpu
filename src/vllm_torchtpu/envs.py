@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_LSE_RS_MAX_TOKENS: int = 2048
     TPU_LSE_RS_NATIVE_FP8_WEIGHT: bool = False
     TPU_DCP_MLA_OPROJ_ALL_REDUCE: bool = False
+    TPU_LSE_RESCALE_RIGHT_SIZE: bool = False
     TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS: int = 512
     TPU_MLA_SPARSE_SPLIT_Q: bool = True
     TPU_DCP_LSE_MERGE_A2A_PACK: bool = False
@@ -1036,6 +1037,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_MLA_OPROJ_ALL_REDUCE": env_bool(
         "TPU_DCP_MLA_OPROJ_ALL_REDUCE", default=False
     ),
+    # Size lse_rescale_head_major's scoped VMEM limit to its blocks (4 x the
+    # tile-padded partial + result block + 4 MiB, at most 3/4 of VMEM) at the
+    # decode token counts in lse_rescale.LSE_RESCALE_RIGHT_SIZE_TOKENS (64, 80)
+    # instead of reserving 3/4 of VMEM, so the o_proj weight prefetch that
+    # follows can start while it runs. Read at trace time. Off by default.
+    "TPU_LSE_RESCALE_RIGHT_SIZE": env_bool("TPU_LSE_RESCALE_RIGHT_SIZE", default=False),
     # Its o_proj and all-reduce run in chunks of this many tokens (a multiple
     # of 128), pipelined: each chunk's all-reduce under the next chunk's
     # o_proj. 0 = one chunk. A 512-token chunk's all-reduce is 6 MiB, over the
