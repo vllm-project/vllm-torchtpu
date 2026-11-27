@@ -1974,7 +1974,6 @@ class TestOffloadConnectorOptions(unittest.TestCase):
         sched._raiden_manager = MagicMock()
         sched._raiden_manager.poll_finished_jobs.return_value = []
         sched._fence_pending = {}
-        sched._scheduler = None
         with patch.object(
             OffloadingConnectorScheduler, "get_num_new_matched_tokens"
         ) as upstream_hook:
