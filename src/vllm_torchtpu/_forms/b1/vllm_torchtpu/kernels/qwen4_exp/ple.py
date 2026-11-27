@@ -157,16 +157,18 @@ def short_conv(
     for tap in range(weight.shape[-1]):
         distance = state_len - tap * dilation
         position = relative - distance
-        current = x[jnp.clip(t - distance, 0, token_count - 1)]
+        # q38 SB1-3-PORT: `current` is gathered inside each branch, after the history in
+        # the stock one, so the key-off trace keeps b1's op order.
         if fast_history and distance == 0:
             # Packed positions are nonnegative, so distance 0 reads no history.
-            value = current
+            value = x[jnp.clip(t - distance, 0, token_count - 1)]
         elif (
             fast_history
             and state_len
             and distance > 0
             and requests * distance < token_count
         ):
+            current = x[jnp.clip(t - distance, 0, token_count - 1)]
             # History supplies only rows with relative < distance: gather
             # O(R*distance*C) elements instead of one history row per token.
             # Inactive scatter destinations are out of bounds and dropped.
@@ -191,6 +193,7 @@ def short_conv(
                 else jnp.zeros_like(x)
             )
             past = jnp.where(has_initial_states[req, None], past, 0)
+            current = x[jnp.clip(t - distance, 0, token_count - 1)]
             value = jnp.where((position >= 0)[:, None], current, past)
         accum = accum + value.astype(jnp.float32) * weight[:, tap].astype(jnp.float32)
     pre = _bf16(accum)

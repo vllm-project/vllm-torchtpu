@@ -665,6 +665,10 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     # factor of the parent.
     if not os.environ.get("VLLM_TPU_S3_MARKS", "").strip():
         factors.pop("VLLM_TPU_S3_MARKS", None)
+    # q38 GLUED-1 PLEFAST (port of SB1-3-PORT fixup D for this one key): VLLM_TPU_PLE_CONV_HISTORY_FAST changes the
+    # traced short_conv, so it keys the cache when set; unset, the env factors equal the parent b1's.
+    if not os.environ.get("VLLM_TPU_PLE_CONV_HISTORY_FAST", "").strip():
+        factors.pop("VLLM_TPU_PLE_CONV_HISTORY_FAST", None)
     return factors
 
 
