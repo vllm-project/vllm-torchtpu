@@ -3539,6 +3539,12 @@ def test_padded_sampling_params_reuse_the_last_upload():
     assert changed.temperatures is not first.temperatures
     assert changed.temperatures.view(-1).tolist() == pytest.approx([0.5, 1.0, 0.0, 1.0])
 
+    # Fewer active rows under the same padding: a miss, re-padded.
+    fewer = build(runner, 0, 2, logits)
+    assert fewer.temperatures is not changed.temperatures
+    assert fewer.temperatures.view(-1).tolist() == pytest.approx([0.5, 1.0, 1.0, 1.0])
+    assert fewer.top_k.view(-1).tolist() == [5, 0, 0, 0]
+
 
 def test_upload_unchanged_reuses_the_device_copy_until_values_change():
     from vllm_torchtpu.runner.tpu_runner import _upload_unchanged
