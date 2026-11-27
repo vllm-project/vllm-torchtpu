@@ -23,6 +23,13 @@ from vllm_torchtpu.spec_decode import utils as spec_utils
 MTP1 = SimpleNamespace(method="mtp", num_speculative_tokens=1, use_eagle=lambda: True)
 
 
+@pytest.fixture(autouse=True)
+def _pp_mtp_flag(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_PP_MTP_PREFILL_KV", True)
+
+
 class _FakeProposer:
     def __init__(self, runner, vllm_config):
         self.runner = runner
