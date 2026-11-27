@@ -52,18 +52,18 @@ def lse_rescale_head_major(
     lse: jax.Array,
     merged_lse: jax.Array,
     out_dtype: str,
+    sized: str = "",
 ) -> jax.Array:
     """`out[h, t] = output[t, h] * exp(lse[t, h] - merged_lse[t, h])` in
     `out_dtype`, and 0 where that weight is 0.
 
     Args:
       output: `[T, H, D]`, a rank's partial attention output.
-      lse: `[T, H]` f32, its log-sum-exp.
-      merged_lse: `[T, H]` f32, the log-sum-exp over every rank.
+      lse: `[T, H]` f32, its log-sum-exp; merged_lse: the same over every rank.
       out_dtype: dtype name of the result.
-
-    Returns:
-      `[H, T, D]` in `out_dtype`.
+      sized: comma list of the token counts whose scoped VMEM limit is sized to
+        the blocks instead of 3/4 of VMEM ("" = none); the caller chooses it.
+    Returns `[H, T, D]` in `out_dtype`.
     """
     tokens, heads, dim = output.shape
     dtype = jnp.dtype(out_dtype)
@@ -85,7 +85,7 @@ def lse_rescale_head_major(
         out_shape=jax.ShapeDtypeStruct((heads, tokens, dim), dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=_head_major_vmem_limit(info, block, output, dtype),
+            vmem_limit_bytes=_head_major_vmem_limit(info, block, output, dtype, sized),
         ),
     )(lse, merged_lse, output)
 
@@ -174,27 +174,30 @@ def lse_rescale_quantize(
     )(lse, merged_lse, output)
 
 
-# TPU_LSE_RESCALE_RIGHT_SIZE: lse_rescale_head_major's scoped VMEM limit is sized
-# to its blocks, as lse_rescale_quantize sizes its own, instead of 3/4 of VMEM,
-# for the decode token counts in LSE_RESCALE_RIGHT_SIZE_TOKENS only. At those
-# counts the full reservation leaves no VMEM for the o_proj matmul that follows,
-# so its 12 MiB weight prefetch cannot start until this kernel ends. Every other
-# token count keeps 3/4 of VMEM. These helpers sit after the kernels so that no
-# line above them moves: with the flag off the lowered program is the one
-# without them, debug locations included.
-LSE_RESCALE_RIGHT_SIZE_TOKENS = (64, 80)
+# `sized`: lse_rescale_head_major's scoped VMEM limit is sized to its blocks, as
+# lse_rescale_quantize sizes its own, instead of 3/4 of VMEM, for the token counts
+# the caller lists (TPU_LSE_RESCALE_RIGHT_SIZE with
+# TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS, read at the call site; this module reads no
+# settings). At 64 tokens the full reservation leaves no VMEM for the o_proj matmul
+# that follows, so its 12 MiB weight prefetch cannot start until this kernel ends.
+# Every other token count keeps 3/4 of VMEM. These helpers sit after the kernels
+# so that no line above them moves: with `sized` empty the lowered program is the
+# one without them, debug locations included.
+LSE_RESCALE_RIGHT_SIZE_TOKENS = (64, 80)  # the default list of the setting
 
 
-def _head_major_vmem_limit(info, block: int, output: jax.Array, dtype) -> int:
+def _sized_tokens(sized: str) -> tuple[int, ...]:
+    """The token counts of a comma list such as "64" or "64,80"."""
+    return tuple(sorted({int(t) for t in sized.split(",") if t.strip()}))
+
+
+def _head_major_vmem_limit(
+    info, block: int, output: jax.Array, dtype, sized: str = ""
+) -> int:
     """Scoped VMEM limit of lse_rescale_head_major. Read at trace time."""
-    from vllm_torchtpu import envs
-
     tokens, heads, dim = output.shape
     full = info.vmem_capacity_bytes * 3 // 4
-    if (
-        not envs.TPU_LSE_RESCALE_RIGHT_SIZE
-        or tokens not in LSE_RESCALE_RIGHT_SIZE_TOKENS
-    ):
+    if tokens not in _sized_tokens(sized):
         return full
 
     def padded(rows, cols, itemsize):
