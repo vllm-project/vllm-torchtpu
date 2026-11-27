@@ -1923,6 +1923,12 @@ class TestOffloadConnectorOptions(unittest.TestCase):
         self.assertEqual(self._capped(1), ((None, False), False))
         self.assertEqual(self._capped(2), ((8, True), True))
 
+    def test_at_the_cap_a_request_without_a_host_tier_hit_is_not_deferred(self):
+        # The probe finds nothing to load: upstream's lookup runs as usual.
+        self.assertEqual(
+            self._capped(1, probe=MagicMock(return_value=0)), ((8, True), True)
+        )
+
     def test_the_cap_probe_runs_in_the_step_region(self):
         """On a step's first request the cap's probe is the hook's first
         manager call: the hook opens schedule()'s step region for it, as
