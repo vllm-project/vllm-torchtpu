@@ -73,22 +73,6 @@ def lse_rescale_head_major(
     tile = info.num_sublanes * 4 // min(output.dtype.itemsize, dtype.itemsize)
     block = max(tile, info.vmem_capacity_bytes // 4 // row_bytes // tile * tile)
     block = min(block, tokens)
-
-    def padded(rows, cols, itemsize):
-        """Bytes of a [rows, cols] buffer in VMEM: Mosaic pads the last dim to
-        128 lanes and the second-minor dim to the dtype's sublane tile."""
-        sublanes = info.num_sublanes * 4 // itemsize
-        return pl.cdiv(rows, sublanes) * sublanes * pl.cdiv(cols, 128) * 128 * itemsize
-
-    # One step's partial and result blocks as Mosaic lays them out.
-    block_bytes = block * padded(heads, dim, output.dtype.itemsize) + heads * padded(
-        block, dim, dtype.itemsize
-    )
-    # Two buffers of each, the whole-block relayout and as much again (which
-    # also holds the two lane-padded lse blocks), plus 4 MiB for Mosaic's own
-    # scratch, as lse_rescale_quantize sizes its limit: the o_proj matmul that
-    # follows prefetches its weight into the VMEM left free while this runs.
-    vmem_limit = min(4 * block_bytes + (4 << 20), info.vmem_capacity_bytes * 3 // 4)
     return pl.pallas_call(
         _kernel,
         grid=(pl.cdiv(tokens, block),),
@@ -101,7 +85,7 @@ def lse_rescale_head_major(
         out_shape=jax.ShapeDtypeStruct((heads, tokens, dim), dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=vmem_limit,
+            vmem_limit_bytes=_head_major_vmem_limit(info, block, output, dtype),
         ),
     )(lse, merged_lse, output)
 
@@ -188,3 +172,42 @@ def lse_rescale_quantize(
             vmem_limit_bytes=4 * block_bytes + (4 << 20),
         ),
     )(lse, merged_lse, output)
+
+
+# TPU_LSE_RESCALE_RIGHT_SIZE: lse_rescale_head_major's scoped VMEM limit is sized
+# to its blocks, as lse_rescale_quantize sizes its own, instead of 3/4 of VMEM,
+# for the decode token counts in LSE_RESCALE_RIGHT_SIZE_TOKENS only. At those
+# counts the full reservation leaves no VMEM for the o_proj matmul that follows,
+# so its 12 MiB weight prefetch cannot start until this kernel ends. Every other
+# token count keeps 3/4 of VMEM. These helpers sit after the kernels so that no
+# line above them moves: with the flag off the lowered program is the one
+# without them, debug locations included.
+LSE_RESCALE_RIGHT_SIZE_TOKENS = (64, 80)
+
+
+def _head_major_vmem_limit(info, block: int, output: jax.Array, dtype) -> int:
+    """Scoped VMEM limit of lse_rescale_head_major. Read at trace time."""
+    from vllm_torchtpu import envs
+
+    tokens, heads, dim = output.shape
+    full = info.vmem_capacity_bytes * 3 // 4
+    if (
+        not envs.TPU_LSE_RESCALE_RIGHT_SIZE
+        or tokens not in LSE_RESCALE_RIGHT_SIZE_TOKENS
+    ):
+        return full
+
+    def padded(rows, cols, itemsize):
+        """Bytes of a [rows, cols] buffer in VMEM: Mosaic pads the last dim to
+        128 lanes and the second-minor dim to the dtype's sublane tile."""
+        sublanes = info.num_sublanes * 4 // itemsize
+        return pl.cdiv(rows, sublanes) * sublanes * pl.cdiv(cols, 128) * 128 * itemsize
+
+    # One step's partial and result blocks as Mosaic lays them out.
+    block_bytes = block * padded(heads, dim, output.dtype.itemsize) + heads * padded(
+        block, dim, dtype.itemsize
+    )
+    # Two buffers of each, the whole-block relayout and as much again (which
+    # also holds the two lane-padded lse blocks), plus 4 MiB for Mosaic's own
+    # scratch.
+    return min(4 * block_bytes + (4 << 20), full)

@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Pallas `lse_rescale_head_major` and `lse_rescale_quantize` vs the XLA
-expressions they replace, and the VMEM limit `lse_rescale_head_major` asks for."""
+expressions they replace, and the VMEM limit `lse_rescale_head_major` asks for
+with TPU_LSE_RESCALE_RIGHT_SIZE off and on."""
 
 import json
 import re
@@ -23,6 +24,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.lse_rescale import (
+    LSE_RESCALE_RIGHT_SIZE_TOKENS,
     lse_rescale_head_major,
     lse_rescale_quantize,
 )
@@ -48,11 +50,22 @@ def _partial(tokens, heads, dim, ranks=4):
     return jnp.asarray(output, jnp.bfloat16), jnp.asarray(lses[0]), merged
 
 
+FLAG = "TPU_LSE_RESCALE_RIGHT_SIZE"
+
+
+def _set_flag(monkeypatch, on):
+    monkeypatch.setenv(FLAG, "1" if on else "0")
+    # The flag is read at trace time; drop traces made under the other value.
+    jax.clear_caches()
+
+
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("right_size", [False, True])
 @pytest.mark.parametrize("out_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("heads,dim", [(64, 512), (16, 128), (8, 128), (4, 64)])
 @pytest.mark.parametrize("tokens", [1, 4, 15, 16, 64, 80, 200, 4096])
-def test_matches_reference(tokens, heads, dim, out_dtype):
+def test_matches_reference(monkeypatch, tokens, heads, dim, out_dtype, right_size):
+    _set_flag(monkeypatch, right_size)
     output, lse, merged = _partial(tokens, heads, dim)
     got = np.asarray(lse_rescale_head_major(output, lse, merged, out_dtype), np.float32)
     want = np.asarray(_reference(output, lse, merged, out_dtype), np.float32)
@@ -135,12 +148,26 @@ def _scoped_vmem_bytes(tokens, heads=64, dim=512, out_dtype="bfloat16"):
     return scoped["size"]
 
 
-@pytest.mark.parametrize("tokens,mib", [(64, 36), (80, 44), (96, 48), (4096, 48)])
-def test_vmem_limit_at_the_decode_shapes(tokens, mib):
+def test_token_set_is_the_decode_buckets():
+    assert LSE_RESCALE_RIGHT_SIZE_TOKENS == (64, 80)
+
+
+@pytest.mark.parametrize("tokens", [4, 16, 48, 64, 80, 96, 128, 256, 4096])
+def test_vmem_limit_flag_off_is_three_quarters(monkeypatch, tokens):
+    # Off (the default): every call reserves 3/4 of TPU7x's 64 MiB, as before.
+    _set_flag(monkeypatch, False)
+    assert _scoped_vmem_bytes(tokens) == 48 << 20
+
+
+@pytest.mark.parametrize(
+    "tokens,mib", [(48, 48), (64, 36), (80, 44), (96, 48), (128, 48), (4096, 48)]
+)
+def test_vmem_limit_at_the_decode_shapes(monkeypatch, tokens, mib):
     # 64 heads x 512 lanes, bf16 in and out (the GLM-5.2 DCP decode): 128 KiB
-    # a token, one block of up to 128 tokens on TPU7x (64 MiB of VMEM). The
-    # limit is 4 x the in + out block + 4 MiB, at most 3/4 of VMEM: a 64- or
-    # 80-token call no longer reserves 48 MiB.
+    # a token, one block of up to 128 tokens on TPU7x (64 MiB of VMEM). On,
+    # a 64- or 80-token call asks for 4 x the in + out block + 4 MiB instead of
+    # 48 MiB; every other token count keeps 48 MiB.
+    _set_flag(monkeypatch, True)
     assert _scoped_vmem_bytes(tokens) == mib << 20
 
 
@@ -153,12 +180,18 @@ def _padded(rows, cols, itemsize):
 @pytest.mark.parametrize("out_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("heads,dim", [(64, 512), (16, 128), (8, 128), (4, 64)])
 @pytest.mark.parametrize("tokens", [1, 4, 15, 16, 64, 80, 200, 4096])
-def test_vmem_limit_covers_the_padded_blocks(tokens, heads, dim, out_dtype):
-    # The shapes test_matches_reference runs on TPU. The limit is never more
-    # than 3/4 of VMEM (48 MiB, the old limit), and wherever it is less it
-    # still holds two buffers of the tile-padded partial and result blocks and
-    # a whole-block relayout.
+def test_vmem_limit_covers_the_padded_blocks(
+    monkeypatch, tokens, heads, dim, out_dtype
+):
+    # The shapes test_matches_reference runs on TPU, flag on. The limit is never
+    # more than 3/4 of VMEM (48 MiB, the flag-off limit); it is less only at
+    # the token counts in the set, and there it still holds two buffers of the
+    # tile-padded partial and result blocks and a whole-block relayout.
+    _set_flag(monkeypatch, True)
     limit = _scoped_vmem_bytes(tokens, heads, dim, out_dtype)
+    if tokens not in LSE_RESCALE_RIGHT_SIZE_TOKENS:
+        assert limit == 48 << 20
+        return
     out_itemsize = jnp.dtype(out_dtype).itemsize
     row_bytes = heads * dim * (2 + out_itemsize)
     tile = 8 * 4 // min(2, out_itemsize)
