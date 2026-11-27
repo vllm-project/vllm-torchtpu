@@ -172,7 +172,7 @@ def decode_options(batch_size: int) -> dict:
         "moe_routed_reduce_scatter": batch_size
         in (6, 8, 12, 16, 20, 24, 28, 32, 64, 96, 128, 256)
         or dp > 1
-        and batch_size in (48, 80),
+        and batch_size in (48, 80, 192),
         "sequence_parallel_pre_attention": scatter,
     }
 

@@ -6,7 +6,7 @@ These are the decode and prefill shapes we use to benchmark megakernel step time
 
 Serving runs compiled programs of fixed sizes, so every step falls into a bucket, and each shape below stands for one bucket:
 
-- **Decode batch sizes.** A step runs in the next compiled batch size: at DCP32, 1, 2, 4, 8, 16; at attention DP2, 2, 4, 8, 16, 32 (Kimi-K3.1 with drafts also 24), and without drafts also 64, 96, 128 (Kimi-K3.1 also 48 and 80). So 3 requests run in the 4-request program and 9-15 in the 16. At attention DP2 the bucket is the smallest size of at least 2 x the larger DP group's load, so imbalance between groups pads further.
+- **Decode batch sizes.** A step runs in the next compiled batch size: at DCP32, 1, 2, 4, 8, 16; at attention DP2, 2, 4, 8, 16, 32 (Kimi-K3.1 with drafts also 24, 48 and 64), and without drafts also 64, 96, 128 (Kimi-K3.1 also 48 and 80). So 3 requests run in the 4-request program and 9-15 in the 16. At attention DP2 the bucket is the smallest size of at least 2 x the larger DP group's load, so imbalance between groups pads further.
 - **Padded slots.** The spare rows still cost time: in the K3 submission runs they are 11% of request slots at c8, 18% at c16, 19% at c32, 21% at c48 with drafts and 20% at c72, as lower bounds at attention DP2. To time a real count inside a bucket, pass a smaller `--mix` with a larger `--compiled`.
 - **Prefill windows.** A step packs new tokens into a compiled window of 512, 1,024, 2,048, 4,096 or 8,192 tokens, so a prompt's length decides its bucket. The prefill bench names the windows each case compiled.
 - **Contexts.** Context length has no bucket in the program, apart from table width. Each batch's list is that batch's real spread, so do not replace a mix with one uniform context.
@@ -162,6 +162,7 @@ The `--acceptance` rates are the recipes' synthetic acceptance lengths (3.08 wit
 | B24x4, Kimi-K3.1 | DP2 x DCP16 | 3 | `B24` | 24 | 1152 | `--table-pages 128` | 1537 |
 | B32x4 | DP2 x DCP16 | 3 | `B32` | 32 | 1152 | `--table-pages 128` | 2049 |
 | B32x4 at 1M | DP2 x DCP16 | 3 | `B32M1` | 32 | 1036864 | | 2049 |
+| B48x4, Kimi-K3.1 | DP2 x DCP16 | 3 | `B48` | 48 | 1152 | `--table-pages 128 --compact-tables` | 495 |
 | B16x4 | DCP32 | 3 | `B16` | 2,4,8,16 | 1028672 | | 1025 |
 | B1x4 | DCP32 | 3 | `B1` | 1,16 | 1028672 | `--pool-blocks 1025` | 1025 |
 | B2x4, B4x4, B8x4 | DCP32 | 3 | `B2 B4 B8` | 2,4,8 | 1028672 | | 513 |

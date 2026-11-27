@@ -83,11 +83,11 @@ DP4_HEADS = 12  # attention DP4's held heads per rank (four TP32 shards)
 def _lookup_rows(batch, heads=HEADS_PER_RANK):
     """Calls whose page steps find their row by a binary search over SMEM
     bounds (and stage rows one by one): 32, 48 and 64 rows; attention DP2's
-    16, 24 and 40 group rows; attention DP4's 16, 24 and 32 group rows."""
+    16, 24, 40, 96 and 128 group rows; attention DP4's 16, 24 and 32 group rows."""
     if heads == DP4_HEADS:
         return batch in (16, 24, 32)
     return (batch in (32, 48, 64) or batch in (16, 24, 40) and heads == 6
-            or batch == 128 and heads == 6)
+            or batch in (96, 128) and heads == 6)
 
 
 def chunk_layout(batch: int, heads: int = HEADS_PER_RANK, *, chunk_rows: int | None = None) -> tuple[int, int]:
@@ -428,12 +428,12 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
         gather_semaphores = tpu.SemaphoreType.DMA((2, 2 * ring if query_relay else ring))
         if query_wires:
             # The wire holds the gathered packets (query_wire_shape): one slot a chunk's packets are staged in from
-            # it, then this rank's packets of every chunk; semaphores of each chunk's direct and forwarded packets,
-            # then the staging copy's.
+            # it, then this rank's packets of every chunk (group a slot); semaphores of each chunk's direct and
+            # forwarded packets, then the staging copy's.
             count = batch // chunk
-            if query_dtype != jnp.uint8 or not query_relay or chunk_rows is not None or count % group:
-                raise ValueError("query wires take relayed FP8 query packets of a whole number of chunks a member")
-            queries = tpu.VMEM((1 + count // group, group, rows, LANES), query_dtype)
+            if query_dtype != jnp.uint8 or not query_relay or chunk_rows is not None:
+                raise ValueError("query wires take relayed FP8 query packets")
+            queries = tpu.VMEM((1 + -(-count // group), group, rows, LANES), query_dtype)
             gather_semaphores = tpu.SemaphoreType.DMA((2, 2 * count + 1))
         # ``double_send``: two send buffers, alternate chunks' (_attend_chunked).
         sends = (2, ) if double_send else ()

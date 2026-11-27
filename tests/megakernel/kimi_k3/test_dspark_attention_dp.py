@@ -244,7 +244,7 @@ def test_mla_draft_parts_fit_the_kernel(verified, dp, rows_per, calls):
         )
 
 
-def _config(attention_dp, schedule, max_num_seqs=32):
+def _config(attention_dp, schedule, max_num_seqs=32, dsa=None):
     return MegakernelEngineConfig(
         role="decode",
         tensor_parallel_size=32,
@@ -257,6 +257,7 @@ def _config(attention_dp, schedule, max_num_seqs=32):
         num_speculative_tokens=7,
         num_speculative_tokens_per_batch_size=schedule,
         attention_dp=attention_dp,
+        dsa=dsa,
     )
 
 
@@ -270,6 +271,12 @@ _K31_PICKS = {(1, 0): 2, (4, 4): 8, (8, 8): 16, (9, 8): 24, (12, 5): 24, (12, 12
         (True, 32, (2, 4, 8, 16, 24, 32), {**_K31_PICKS, (13, 11): 32, (16, 16): 32}),
         (True, 24, (2, 4, 8, 16, 24), _K31_PICKS),
         (True, 16, (2, 4, 8, 16), {(4, 4): 8, (8, 8): 16, (9, 7): 0}),
+        (
+            True,
+            48,
+            (2, 4, 8, 16, 24, 32, 48),
+            {(16, 16): 32, (17, 16): 48, (24, 24): 48},
+        ),
         (False, 32, (2, 4, 8, 16, 32), {(8, 8): 16, (9, 8): 32, (12, 12): 32}),
         (False, 24, (2, 4, 8, 16, 32), {(9, 8): 32, (12, 12): 32}),
     ],
@@ -281,13 +288,16 @@ def test_attention_dp2_verify_batches_hold_the_fuller_group(
     from the one holding its even split to the one holding its fuller group, and a
     step takes the smallest whose group share holds the fuller group (0: none, it
     decodes plainly): Kimi-K3.1's 24-request verify (48 rows a group) takes 17 to
-    24 requests with at most 12 a group; Kimi-K3 keeps 32."""
-    config = _config(2, ((1, max_num_seqs, 3),), max_num_seqs)
+    24 requests with at most 12 a group, its 48-request one (96 rows a group) 33 to
+    48 with at most 24; Kimi-K3 keeps 32."""
+    config = _config(
+        2, ((1, max_num_seqs, 3),), max_num_seqs, object() if dsa else None
+    )
     ops = types.SimpleNamespace(
         num_slots=Control.total_slots(2 * max_num_seqs + 1),
         attention_dp=2,
         rank=0,
-        batch_sizes=(2, 4, 8, 16, 32),
+        batch_sizes=dp_batch_sizes(decode_batch_sizes(max(32, max_num_seqs)), 2, dsa),
         dsa=object() if dsa else None,
     )
     decoder = KimiDecoder(config, ops, types.SimpleNamespace(), tp_rank=0)

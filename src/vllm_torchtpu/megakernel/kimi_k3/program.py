@@ -36,8 +36,9 @@ DRAFT_TOKENS = 7  # DSpark: the verify is the anchor and 7 drafts
 SPEC_BATCHES = (1, 2, 4, 8, 16)  # the batched speculation's compiled request counts
 # Attention DP2's compiled request counts: half of each are one group's.
 DP_SPEC_BATCHES = (2, 4, 8, 16, 32)
-# Kimi-K3.1's (DSA): also 24 requests, 48 verify rows a group, and 64 (256 verify rows at three drafts: B64x4).
-DSA_DP_SPEC_BATCHES = (2, 4, 8, 16, 24, 32, 64)
+# Kimi-K3.1's (DSA): also 24 requests, 48 verify rows a group, and at three drafts
+# 48 (192 verify rows: B48x4) and 64 (256: B64x4).
+DSA_DP_SPEC_BATCHES = (2, 4, 8, 16, 24, 32, 48, 64)
 MAX_STEP_TOKENS = 8192  # the prefill's largest window
 # The prefill as pipeline stages: one host's 8 cores per stage (kimi_k3.stage),
 # four (a 2x2x4) or eight (a 2x4x4).
