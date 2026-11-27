@@ -623,7 +623,7 @@ def test_without_options_the_step_limit_is_mains():
 def test_without_options_schedule_runs_none_of_the_prefix_aware_steps():
     polls, packs = [], []
     connector = SimpleNamespace(
-        poll_and_complete_transfers=lambda sched: polls.append(sched),
+        poll_and_complete_transfers=lambda idle: polls.append(idle),
         supports_divergent_local_hybrid_hits=False,
     )
     deep = _req(163840, 163840 + 3800, "deep")
