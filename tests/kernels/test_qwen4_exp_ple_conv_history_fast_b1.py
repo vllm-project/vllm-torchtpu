@@ -6,10 +6,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-# q38 SB1-3-PORT: ported into the living b1 form; run with Q38_FORM=b1 (the keys exist only in _forms/b1).
+# q38 SB1-3-PORT: ported into the living b1 form; q38 GLUED-1 put the same key in the b3 and d1121 forms
+# (their ple.py is byte-identical to b1's), so run with Q38_FORM=b1, b3 or d1121.
 import os as _q38_os  # noqa: E402
-if _q38_os.environ.get("Q38_FORM", "").strip() != "b1":
-    pytest.skip("needs Q38_FORM=b1 (SB1-3 port into the b1 form)", allow_module_level=True)
+if _q38_os.environ.get("Q38_FORM", "").strip() not in ("b1", "b3", "d1121"):
+    pytest.skip("needs Q38_FORM=b1, b3 or d1121 (the key exists only in those forms)", allow_module_level=True)
 
 from vllm_torchtpu.kernels.qwen4_exp import ple
 
