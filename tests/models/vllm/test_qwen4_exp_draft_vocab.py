@@ -168,10 +168,14 @@ def test_carry_body_maps_even_without_carry_flag(monkeypatch, env):
     assert torch.equal(tok, _restricted_ref(env.w, env.hidden, env.kept))
 
 
-def test_requires_shard_argmax_flags(monkeypatch, env):
+def test_full_logits_branch_maps(monkeypatch, env):
+    """Without the vocab-shard argmax the full (K-wide) logits argmax is mapped too."""
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_SHARD_ARGMAX", False)
     monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX", False)
-    with pytest.raises(ValueError, match="SHARD_ARGMAX"):
-        _bind(monkeypatch, _Draft(_Head(env.w)), K)
+    draft = _Draft(_Head(env.w))
+    _bind(monkeypatch, draft, K)
+    tok = shard_argmax.greedy_draft_token(draft, env.hidden)
+    assert torch.equal(tok, _restricted_ref(env.w, env.hidden, env.kept))
 
 
 def test_k_must_divide_tp(monkeypatch, env):

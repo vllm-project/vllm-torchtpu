@@ -3126,8 +3126,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # K a multiple of tp, e.g. 65536) and map the greedy pick to its target id
     # (models/vllm/qwen4_exp/draft_vocab.py). NOT bitwise: tokens outside the K
     # rows are never drafted; target verify is unchanged, so only the real
-    # acceptance length can move. Needs VLLM_TPU_DRAFT_SHARD_ARGMAX and
-    # VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX. Stacks with VLLM_TPU_DRAFT_LMHEAD_FP8.
+    # acceptance length can move. Stacks with VLLM_TPU_DRAFT_LMHEAD_FP8.
     "VLLM_TPU_DRAFT_VOCAB_K": env_nonnegative_int("VLLM_TPU_DRAFT_VOCAB_K", 0),
     # Frequency ranking for VLLM_TPU_DRAFT_VOCAB_K (gzip uint32 target ids, most
     # frequent first); empty = the packaged assets/draft_vocab_rank.u32.gz.
