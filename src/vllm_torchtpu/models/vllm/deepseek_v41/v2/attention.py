@@ -1620,8 +1620,13 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             if not swa_published:
                 if publish_records is None:
                     publish_records = csa2_write_records
+                # The records come from `prepare_swa_metadata`.
                 csa2_adapter.publish_swa(
-                    swa_cache, publish_records, kv.reshape(-1, 512), publish_shift
+                    swa_cache,
+                    publish_records,
+                    kv.reshape(-1, 512),
+                    publish_shift,
+                    adjacent=True,
                 )
         else:
             _insert(swa_cache, swa_slots, kv, swa_valid)

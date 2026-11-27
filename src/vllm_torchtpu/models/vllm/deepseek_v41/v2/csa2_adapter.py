@@ -56,9 +56,16 @@ def _publish_main_banked(
 
 
 def _publish_swa(
-    raw: jax.Array, records: jax.Array, values: jax.Array, page_size: int, shift: int
+    raw: jax.Array,
+    records: jax.Array,
+    values: jax.Array,
+    page_size: int,
+    shift: int,
+    adjacent: bool,
 ) -> jax.Array:
-    return write_swa_word_pool(raw, records, values, page_size=page_size, shift=shift)
+    return write_swa_word_pool(
+        raw, records, values, page_size=page_size, shift=shift, adjacent=adjacent
+    )
 
 
 def _publish_swa_banked(
@@ -68,9 +75,10 @@ def _publish_swa_banked(
     values: jax.Array,
     page_size: int,
     shift: int,
+    adjacent: bool,
 ) -> tuple[jax.Array, jax.Array]:
     return write_swa_word_pool(
-        (raw, high), records, values, page_size=page_size, shift=shift
+        (raw, high), records, values, page_size=page_size, shift=shift, adjacent=adjacent
     )
 
 
@@ -304,7 +312,7 @@ def _prepare_publish_swa(
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
-    owner = write_swa_word_pool(raw, records, values, page_size=64)
+    owner = write_swa_word_pool(raw, records, values, page_size=64, adjacent=True)
     return owner, metadata, bounds, records
 
 
@@ -322,7 +330,9 @@ def _prepare_publish_swa_banked(
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
-    owner = write_swa_word_pool((raw, high), records, values, page_size=64)
+    owner = write_swa_word_pool(
+        (raw, high), records, values, page_size=64, adjacent=True
+    )
     return *owner, metadata, bounds, records
 
 
@@ -430,13 +440,13 @@ def initialize_csa2_ops() -> None:
         (
             "publish_swa",
             _publish_swa,
-            (P(),) * 3 + (None,) * 2,
+            (P(),) * 3 + (None,) * 3,
             lambda r, *_: torch.empty_like(r),
         ),
         (
             "publish_swa_banked",
             _publish_swa_banked,
-            (P(),) * 4 + (None,) * 2,
+            (P(),) * 4 + (None,) * 3,
             lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
         ),
         (
@@ -538,15 +548,24 @@ def publish_swa(
     records: torch.Tensor,
     values: torch.Tensor,
     shift: int = 0,
+    adjacent: bool = False,
 ) -> None:
     """Publish ``values`` at ``records + shift`` (see `write_swa_word_pool`)."""
     if cache.raw_hi is None:
         cache.raw.copy_(
-            _ops["publish_swa"](cache.raw, records.int(), values, cache.shape[1], shift)
+            _ops["publish_swa"](
+                cache.raw, records.int(), values, cache.shape[1], shift, adjacent
+            )
         )
     else:
         low, high = _ops["publish_swa_banked"](
-            cache.raw, cache.raw_hi, records.int(), values, cache.shape[1], shift
+            cache.raw,
+            cache.raw_hi,
+            records.int(),
+            values,
+            cache.shape[1],
+            shift,
+            adjacent,
         )
         cache.raw.copy_(low)
         cache.raw_hi.copy_(high)
