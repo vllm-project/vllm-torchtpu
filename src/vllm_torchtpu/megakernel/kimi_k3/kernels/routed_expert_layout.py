@@ -42,11 +42,16 @@ decoder still allocates the families, so the loader yields small placeholders of
 The prefill shares the decoder's expert tensors only at ``prefill_expert_parallel`` 8 (the aggregate engine), which the repack
 would change, so the repacked layout applies at 16 and the aggregate engine keeps Kimi's native layout and loop
 (:attr:`KernelConfig.routed_expert_stream`).
+
+With ``KernelConfig.routed_expert_replica_shapes`` the arrays hold :func:`stored_experts` experts a core: its 112, then the replica
+slots (:mod:`expert_replicas`), each read from the copied expert's pre-shard at the same TP quarter.
 """
 
 from __future__ import annotations
 
 import numpy as np
+
+from vllm_torchtpu.megakernel.kimi_k3.kernels import expert_replicas
 
 K = 3584  # contraction of gate/up, output of down (the latent size)
 WS = 384  # channels of one entry
@@ -60,12 +65,17 @@ PLACEHOLDER_SCALE_SHAPE = (32, 128)  # per expert, for the unused expert_gus / e
 PLACEHOLDER_SCALE_VALUE = 120
 
 
-def repacked_gate_up_shape(experts: int = EXPERTS) -> tuple[int, ...]:
-    return (experts, NSL, GU_ROWS, 2 * WS)
+def stored_experts() -> int:
+    """Experts a core's repacked arrays hold: its own, and the replica slots when replicas are on."""
+    return EXPERTS + expert_replicas.slots()
 
 
-def repacked_down_shape(experts: int = EXPERTS) -> tuple[int, ...]:
-    return (experts, DN_ROWS, K)
+def repacked_gate_up_shape(experts: int | None = None) -> tuple[int, ...]:
+    return (stored_experts() if experts is None else experts, NSL, GU_ROWS, 2 * WS)
+
+
+def repacked_down_shape(experts: int | None = None) -> tuple[int, ...]:
+    return (stored_experts() if experts is None else experts, DN_ROWS, K)
 
 
 def _pack_bytes(scales: np.ndarray, rows: int) -> np.ndarray:
@@ -114,11 +124,13 @@ def repack_down(down: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return out
 
 
-def repack_jobs(rank_dir, read_into, read_array, dtype_of):
+def repack_jobs(rank_dir, read_into, read_array, dtype_of, replica_dirs=()):
     """``(label, nbytes, reader)`` jobs like ``RankDir.expert_parts`` for every expert family, repacked.
 
     The caller (``rank_loader._expert_jobs``) joins the layer ranges of each family as for the native layout. ``nbytes`` is the host
     memory one job holds (its native input plus its repacked output), which the loader's in-flight budget counts.
+    ``replica_dirs``: per replica slot, ``(RankDir, local expert)`` of the expert it copies (:func:`expert_replicas.source`); each
+    job appends those experts, the same layers, after the core's own.
     """
     for name, repack, scales_name, expert_words in (
         ("expert_gu", repack_gate_up, "expert_gus", NSL * GU_ROWS * 2 * WS),
@@ -135,7 +147,8 @@ def repack_jobs(rank_dir, read_into, read_array, dtype_of):
         dtype, scales_dtype = dtype_of(spec["dtype"]), dtype_of(scales_spec["dtype"])
         per_layer = int(np.prod(shape[1:])) * dtype.itemsize
         scales_per_layer = int(np.prod(scales_shape[1:])) * scales_dtype.itemsize
-        repacked_per_layer = EXPERTS * expert_words * 4
+        replicas = len(replica_dirs)
+        repacked_per_layer = (EXPERTS + replicas) * expert_words * 4
         count = len(spec["files"])
         scales_file, scales_first = scales_spec["files"][0], scales_spec["layer_ranges"][0][0]
         for index, (filename, (lo, hi)) in enumerate(zip(spec["files"], spec["layer_ranges"])):
@@ -150,9 +163,17 @@ def repack_jobs(rank_dir, read_into, read_array, dtype_of):
                     rank_dir.path / scales_file, (lo - scales_first) * scales_per_layer,
                     (hi - lo, *scales_shape[1:]), scales_dtype,
                 )
+                if replicas:  # each slot's expert from its group's pre-shard, the same layers and TP quarter
+                    copies, copy_scales = [], []
+                    for source, local in replica_dirs:
+                        source_scales = np.memmap(source.path / scales_file, scales_dtype, "r", shape=scales_shape)
+                        copies.append(np.memmap(source.path / filename, dtype, "r", shape=(hi - lo, *shape[1:]))[:, local])
+                        copy_scales.append(source_scales[lo - scales_first:hi - scales_first, local])
+                    weights = np.concatenate([weights, np.stack(copies, axis=1)], axis=1)
+                    scales = np.concatenate([scales, np.stack(copy_scales, axis=1)], axis=1)
                 return repack(weights, scales)
 
-            yield f"{name}@{index}/{count}", (hi - lo) * (per_layer + repacked_per_layer), reader
+            yield f"{name}@{index}/{count}", (hi - lo) * (per_layer * (EXPERTS + replicas) // EXPERTS + repacked_per_layer), reader
     layers = int(rank_dir.spec("expert_gu")["shape"][0])
     for scales_name in ("expert_gus", "expert_ds"):
 

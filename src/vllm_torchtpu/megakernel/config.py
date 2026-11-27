@@ -72,6 +72,9 @@ class MegakernelEngineConfig:
     # False: the decoder keeps Kimi's expert loop over the native layout instead
     # of the new routed expert stream (see ``kimi_k3.kernels.routed_expert_layout``).
     routed_expert_fp8_activations: bool = True
+    # Attention DP2 verify shapes (requests, rows per sequence) at which the
+    # decoder runs data-free hot-expert replicas (backend.routed_expert_replica_shapes).
+    routed_expert_replica_shapes: tuple[tuple[int, int], ...] = ()
     # A pipeline stage's program: stages, and the stage's context-parallel ranks.
     pipeline_parallel_size: int = 1
     prefill_context_parallel_size: int = 1
@@ -134,6 +137,9 @@ class MegakernelEngineConfig:
             attention_dp=backend.attention_dp(vllm_config),
             draft_attention_dp=backend.draft_attention_dp(vllm_config),
             routed_expert_fp8_activations=backend.routed_expert_fp8_activations(
+                vllm_config
+            ),
+            routed_expert_replica_shapes=backend.routed_expert_replica_shapes(
                 vllm_config
             ),
             pipeline_parallel_size=int(parallel.pipeline_parallel_size),

@@ -46,6 +46,7 @@ _LOADER_KEYS = {
         "draft_attention_dp",
         "shared_blocks",
         "routed_expert_fp8_activations",
+        "routed_expert_replica_shapes",
         "synthetic_acceptance_lengths",
         "synthetic_indexer",
         "indexer_seed",
@@ -203,6 +204,23 @@ def routed_expert_fp8_activations(vllm_config: Any) -> bool:
     return bool(
         _loader_config(vllm_config, "decode").get("routed_expert_fp8_activations", True)
     )
+
+
+def routed_expert_replica_shapes(vllm_config: Any) -> tuple[tuple[int, int], ...]:
+    """The attention DP2 verify shapes (requests, rows per sequence) at which
+    Kimi-K3.1's decoder runs data-free hot-expert replicas
+    (``routed_expert_replica_shapes`` in the decode role's loader config, e.g.
+    ``[[32, 4], [16, 4]]``; default none; ``kimi_k3.kernels.expert_replicas``).
+    The replicas hold 6.09 GiB more weights a device."""
+    if role(vllm_config) != "decode":
+        return ()
+    value = _loader_config(vllm_config, "decode").get(
+        "routed_expert_replica_shapes", ()
+    )
+    shapes = tuple((int(requests), int(rows)) for requests, rows in value)
+    if shapes and attention_dp(vllm_config) != 2:
+        raise ValueError("routed_expert_replica_shapes needs attention_dp 2")
+    return shapes
 
 
 def shared_blocks(vllm_config: Any) -> int | None:

@@ -39,6 +39,7 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels import (
     dsa_decode,
     dsa_gather,
     dsa_select,
+    expert_replicas,
     mla_dcp,
     routed_expert_layout,
     routed_expert_stream,
@@ -183,6 +184,8 @@ KDA_STATE_DEEP_RING_SHAPES = ((96, 1), (4, 8), (16, 4), (24, 4))
 ROUTED_EXPERT_STREAM = _config().routed_expert_stream
 ROUTED_EXPERT_REPACKED = _config().routed_expert_repacked
 ROUTED_EXPERT_SLOTS = _config().routed_expert_slots  # expert ring slots (VMEM) of the repacked layout
+# The routed expert arrays' replica slots a core (KernelConfig.routed_expert_replica_shapes; 0: off).
+EXPERT_REPLICA_SLOTS = expert_replicas.slots()
 # The aggregate engine's stream over the native layout runs from this many rows; at 8 rows (B1x8, B2x4) Kimi's loop with its
 # one-sequence forms is as fast or faster (B1x8 7.64 against 7.93 ms, B2x4 8.44 against 8.45).
 NATIVE_STREAM_MIN_ROWS = 16
@@ -307,7 +310,7 @@ LANE_PICKS_PER_PART_SUM = 8
 LANE_PICK_MAX_ROWS = 64
 
 
-def _pick_routes_by_lane(scores_vmem, probabilities, selected_expert_count, after_selection):
+def _pick_routes_by_lane(scores_vmem, probabilities, selected_expert_count, after_selection, final_parts=None):
     """``_route_hidden_states``'s top-k with the 896 scores in registers, one 128-lane vreg
     per part: a list of (expert ids, probabilities), one entry a pick.
 
@@ -320,6 +323,7 @@ def _pick_routes_by_lane(scores_vmem, probabilities, selected_expert_count, afte
     group of LANE_PICKS_PER_PART_SUM) shares one exact FP32 lane sum with the rest of its
     group. The probability is read through the pick's part masks rather than carried
     through the tree: a third value in every tree node spills at 64 rows and more.
+    ``final_parts`` (a list): receives the seven parts after the picks (-inf where picked).
     """
     part_count = 7
     parts = [scores_vmem[:, pl.ds(k * 128, 128)] for k in range(part_count)]
@@ -365,6 +369,8 @@ def _pick_routes_by_lane(scores_vmem, probabilities, selected_expert_count, afte
             group_lanes, group_probabilities = [], []
             part_codes = jnp.zeros(lane.shape, jnp.float32)
         after_selection(selection)
+    if final_parts is not None:
+        final_parts.extend(parts)
     return routes
 
 
@@ -385,6 +391,7 @@ def _route_hidden_states(
     after_score_send=None,
     live_rows=None,
     lane_picks=False,
+    replicas=0,
 ):
     """Project and select local expert routes through one shared B1/B2 path.
 
@@ -393,7 +400,9 @@ def _route_hidden_states(
     iteration advances all batch rows together. Selected local routes are
     returned as [batch_size, top_k] values for scalar SMEM materialization by
     the caller. ``lane_picks``: the picks of ``_pick_routes_by_lane``, all made
-    before the first ``on_local_selection``.
+    before the first ``on_local_selection``. ``replicas`` (expert_replicas, 0: off): the
+    routes cover only the non-hot local experts, and a fifth result holds this core's hot
+    routes (``expert_replicas.hot_routes``).
     """
     rank = jax.lax.axis_index("tp")
     batch_size = hidden_states.shape[0]
@@ -444,9 +453,11 @@ def _route_hidden_states(
     local_route_counts = jnp.zeros((batch_size,), jnp.int32)
     probability_totals = jnp.zeros((batch_size,), jnp.float32)
     route_slots = jnp.arange(selected_expert_count)[None, :]
+    final_parts = [] if replicas else None
     lane_routes = (
         _pick_routes_by_lane(
-            routing_scores_vmem, uncorrected_probabilities, selected_expert_count, after_selection
+            routing_scores_vmem, uncorrected_probabilities, selected_expert_count, after_selection,
+            final_parts,
         )
         if lane_picks
         else None
@@ -454,6 +465,7 @@ def _route_hidden_states(
     # Winners are non-negative, so a range check and a subtraction give the
     # same ownership and local id as // and %, without a vector division.
     first_local_expert = rank // expert_tensor_parallel * local_expert_count
+    owned_expert_count = local_expert_count - replicas  # the hot experts go through the copy choice
     probability_parts = [uncorrected_probabilities[:, k * 128:(k + 1) * 128] for k in range(7)]
     lane = jax.lax.broadcasted_iota(jnp.int32, (batch_size, 128), 1)
     # Only top-k rank is sequential. Every score reduction and ownership
@@ -491,7 +503,7 @@ def _route_hidden_states(
 
         counts_before_selection = local_route_counts
         local_winners = winners - first_local_expert
-        owned_locally = (local_winners >= 0) & (local_winners < local_expert_count)
+        owned_locally = (local_winners >= 0) & (local_winners < owned_expert_count)
         if live_rows is not None:
             owned_locally &= live_rows
         destination_mask = (
@@ -517,12 +529,19 @@ def _route_hidden_states(
         if lane_routes is None:
             after_selection(selection)
 
-    return (
+    routes = (
         selected_experts,
         selected_probabilities,
         local_route_counts,
         probability_totals if live_rows is None else jnp.where(live_rows, probability_totals, 1.0),
     )
+    if not replicas:
+        return routes
+    picked = []  # the picks are the -inf scores
+    for k in range(7):
+        part = final_parts[k] if lane_routes is not None else routing_scores_vmem[:, pl.ds(k * 128, 128)]
+        picked.append(part == -jnp.inf)
+    return (*routes, expert_replicas.hot_routes(picked, probability_parts, live_rows, rank // expert_tensor_parallel, replicas))
 
 
 def _route_owned_rows(
@@ -2913,6 +2932,7 @@ def moe(
     pipelined_sibling_tail: bool = False,
     early_routed_sends: bool = False,
     routed_tail_by_groups: bool = False,
+    hot_expert_replicas: bool = False,
 ) -> None:
     """Execute one mixture-of-experts layer inside a Pallas program.
 
@@ -2974,6 +2994,10 @@ def moe(
     receive semaphores, so a group's in-host sum, cross-host exchange, final
     sum and gather sends run as soon as its partials have landed, under the
     later groups' waits; the same rows are summed in the same order.
+
+    ``hot_expert_replicas`` (KernelConfig.routed_expert_replica_shapes): the
+    hot experts' visits go to the copy each step's choice picks; the router
+    leaves this core's hot routes in the score workspace for the stream.
     """
     batch_size, hidden_size = hidden_ref.shape
     if routed_stream is None:
@@ -2981,7 +3005,7 @@ def moe(
     expert_count = weights.routing_projection.shape[1]
     latent_size = weights.latent_normalization.shape[-1]
     expert_output_size = weights.expert_down_projection.shape[-1]
-    local_expert_count = weights.expert_gate_up_projection.shape[0]
+    local_expert_count = weights.expert_gate_up_projection.shape[0] - EXPERT_REPLICA_SLOTS
     expert_tensor_parallel = 32 * local_expert_count // expert_count
     expert_input_size, expert_width = _expert_dims(
         weights.expert_gate_up_projection.shape, weights.expert_down_projection.shape
@@ -2991,6 +3015,12 @@ def moe(
 
     if not 1 <= batch_size <= MAX_BATCH:
         raise ValueError(f"MoE supports 1 to {MAX_BATCH} rows")
+    if hot_expert_replicas and not (
+        EXPERT_REPLICA_SLOTS and routed_stream and ROUTED_EXPERT_REPACKED and owned_hidden_ref is None
+        and batch_size > routed_expert_stream.DENSE_MAX
+        and (expert_count, local_expert_count) == (expert_replicas.EXPERTS, expert_replicas.HOME)
+    ):
+        raise ValueError("Expert replicas need the repacked stream above DENSE_MAX rows, the replicated router and 112 of 896 experts a core")
     if token_scatter_output and batch_size not in SCATTER_BATCHES and not (
         batch_size in (2, 4) and token_scatter_owners == 1
     ):
@@ -3460,6 +3490,7 @@ def moe(
             selected_probabilities,
             local_route_counts,
             selected_probability_totals,
+            *hot_routes,
           ) = (
             _route_owned_rows(
                 owned_hidden_ref,
@@ -3499,8 +3530,11 @@ def moe(
                 live_rows=live_rows,
                 # No pick waits for an earlier one's expert id.
                 lane_picks=not starts_experts_while_routing and batch_size <= LANE_PICK_MAX_ROWS,
+                replicas=EXPERT_REPLICA_SLOTS if hot_expert_replicas else 0,
             )
         )
+        if hot_expert_replicas:
+            workspace.routing_scores_vmem[:, pl.ds(expert_replicas.ROUTES_LANE, 128)] = hot_routes[0]
         selected_experts_vmem[...] = jnp.pad(
             selected_experts,
             ((0, 0), (0, 128 - selected_expert_count)),
@@ -4895,6 +4929,7 @@ def moe(
             "router_scores": workspace.routing_scores_vmem,  # free once the routes are selected
             "early_setup": expert_early_setup,
             "final_groups": (ROUTED_SEND_GROUP_TOKENS, send_routed_group) if early_routed_sends else None,
+            "hot_routes": EXPERT_REPLICA_SLOTS if hot_expert_replicas else 0,
         }
         if routed_stream
         else {}
@@ -14179,6 +14214,7 @@ def stack(
                     owned_hidden_ref=owned_rows_vmem if shard_routing else None,
                     live_rows=active_rows,
                     routed_stream=routed_stream,
+                    hot_expert_replicas=dp2_shape in _config().routed_expert_replica_shapes,
                 )
 
             def run_dense_mlp():
