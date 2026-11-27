@@ -1411,6 +1411,7 @@ def _routed_experts(
     experts=EP16,
     probability_rows=None,
     route_slack=0,
+    ring_poll_stride=RING_POLL_STRIDE_8K,
 ):
     """Joint GU/SiTU/first-down pipeline followed by remaining columns.
 
@@ -1426,7 +1427,9 @@ def _routed_experts(
     ``overlap_last_reduce(reduce)`` runs the last column's reduce-scatter,
     once the columns' VMEM is released: ``reduce(idle, polls)`` drains it,
     calling ``idle(poll)`` after each of at least ``polls`` polls. Without it
-    the reduce-scatter drains with nothing overlapped."""
+    the reduce-scatter drains with nothing overlapped.
+    ``ring_poll_stride``: 8K remaining-column grid steps per poll of the
+    previous column's ring."""
     columns = 1792 if tokens < 8192 else 896
     tile = 128 if tokens < 8192 else 256
     unroll = 8 if tokens < 8192 else COMBINE_ROWS_8K
@@ -1434,7 +1437,7 @@ def _routed_experts(
     first_down_unroll = 2 if tokens < 8192 else FIRST_DOWN_PANEL_ROWS_8K
     remaining_down_unroll = (8,) if tokens < 8192 else (
         DOWN_PANEL_ROWS_8K if probability_rows is None else VECTOR_DOWN_PANEL_ROWS_8K)
-    poll_stride = 1 if tokens < 8192 else RING_POLL_STRIDE_8K
+    poll_stride = 1 if tokens < 8192 else ring_poll_stride
     if capacity is None:
         capacity = 0 if tokens < 8192 else 32768
     metadata_row_capacity = capacity
@@ -3300,6 +3303,12 @@ def _layer_kernel(
     rows = hidden.shape[0]
     tokens = rows * 32
     capacity = tokens * 16 if tokens < 8192 else 32768
+    routes = pl.ds(0, _floordiv_pow2(capacity, 128))
+    # The aggregate's EP8 layout at 8K: the remaining down columns' folds read
+    # their routing weights from a VMEM copy, past a remaining-column row tile
+    # of slack after the last route, and every step polls the ring.
+    aggregate_8k = tokens == 8192 and experts == EP8
+    route_rows = routes.size + (pl.cdiv(REMAINING_TILE_M_8K, 128) if aggregate_8k else 0)
     shape = (_floordiv_pow2(tokens, 8), 128)
     vmem, smem, dma = pltpu.VMEM, pltpu.SMEM, pltpu.SemaphoreType.DMA
 
@@ -3323,14 +3332,14 @@ def _layer_kernel(
 
         def probability_copy(probs_v):
             return pltpu.make_async_copy(
-                probs_v.at[: _floordiv_pow2(capacity, 128), :],
-                s["probs"],
+                probs_v.at[routes],
+                s["probs"].at[routes],
                 s["prob_sem"],
             )
 
         def prepare(ids_v, probs_v):
             indices = pltpu.make_async_copy(
-                ids_v.at[: _floordiv_pow2(capacity, 128), :], s["ids"], s["index_sem"])
+                ids_v.at[routes], s["ids"].at[routes], s["index_sem"])
             def metadata_ready():
                 indices.start()
                 probability_copy(probs_v).start()
@@ -3376,6 +3385,10 @@ def _layer_kernel(
             indices.wait()
             if tokens == 8192:
                 probability_copy(probs_v).wait()
+                if aggregate_8k:
+                    rows_copy = pltpu.make_async_copy(probs_v.at[routes], s["probs_rows"].at[routes], s["prob_sem"])
+                    rows_copy.start()
+                    rows_copy.wait()
 
         if tokens == 8192:
             # The compact path completes both metadata DMAs before expert work.
@@ -3413,6 +3426,8 @@ def _layer_kernel(
                 s["reduced"],
                 tokens=tokens,
                 probabilities_ready=probabilities_ready,
+                **(dict(probability_rows=s["probs_rows"], route_slack=REMAINING_TILE_M_8K, ring_poll_stride=1)
+                   if aggregate_8k else {}),
             )
             if k._config().moe_latent_tp2:
                 _epilogue_tp2(control, s["reduced"], s["shared"], norm, latent_up, prefix, output, s["ready"])
@@ -3438,8 +3453,9 @@ def _layer_kernel(
             counts_v=vmem((experts.local,), jnp.int32),
             counts=smem((experts.local,), jnp.int32),
             maximum=smem((1,), jnp.int32) if tokens == 8192 else None,
-            ids=smem((_floordiv_pow2(capacity, 128), 128), jnp.int32),
-            probs=smem((_floordiv_pow2(capacity, 128), 128), jnp.float32),
+            ids=smem((route_rows, 128), jnp.int32),
+            probs=smem((route_rows, 128), jnp.float32),
+            probs_rows=vmem((route_rows, 128), jnp.float32) if aggregate_8k else None,
             family=smem((1,), jnp.int32),
             offset=smem((1,), jnp.int32),
             ready=pltpu.SemaphoreType.REGULAR if k._config().moe_latent_tp2 else None,
