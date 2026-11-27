@@ -566,7 +566,12 @@ class Eagle3Proposer:
         # derived from the borrowed one (Qwen4ExpMTP, VLLM_TPU_DRAFT_LMHEAD_FP8).
         bind_head = getattr(self.draft_model, "bind_draft_lm_head", None)
         if bind_head is not None and bind_head():
-            logger.info("MTP draft lm_head: own FP8 copy (target lm_head unchanged).")
+            logger.info(
+                "MTP draft lm_head: own head (FP8=%s, vocab K=%d; target lm_head "
+                "unchanged).",
+                envs.VLLM_TPU_DRAFT_LMHEAD_FP8,
+                envs.VLLM_TPU_DRAFT_VOCAB_K,
+            )
         _check_mk_step0_loop_program_prereq()
         if self._share_mtp_indices:
             self._build_mtp_loop_model()
