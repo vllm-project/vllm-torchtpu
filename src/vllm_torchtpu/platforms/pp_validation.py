@@ -4,6 +4,10 @@
 import copy
 from typing import Any
 
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
 
 def _legacy_ray_executor() -> bool:
     import vllm.envs as vllm_envs
@@ -133,10 +137,15 @@ def _speculative_refusal(vllm_config: Any) -> tuple[str, str] | None:
 
 
 def pp_mtp_prefill_kv_only(vllm_config: Any) -> bool:
-    """Whether this config runs the drafter for its KV only (validated above)."""
-    return (
-        vllm_config.parallel_config.pipeline_parallel_size > 1
-        and vllm_config.speculative_config is not None
+    """Whether this config runs the drafter for its KV only."""
+    from vllm_torchtpu import envs
+
+    spec = vllm_config.speculative_config
+    return bool(
+        envs.TPU_PP_MTP_PREFILL_KV
+        and vllm_config.parallel_config.pipeline_parallel_size > 1
+        and spec is not None
+        and spec.method == "mtp"
     )
 
 
@@ -269,6 +278,16 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     if unsupported is not None:
         raise NotImplementedError(
             f"Pipeline parallelism on TPU does not support {unsupported} yet.{remedy}"
+        )
+    transfer = vllm_config.kv_transfer_config
+    if (
+        pp_mtp_prefill_kv_only(vllm_config)
+        and getattr(transfer, "kv_role", None) == "kv_both"
+    ):
+        logger.warning_once(
+            "TPU_PP_MTP_PREFILL_KV: the MTP drafter only writes KV under the "
+            "pipeline; requests this kv_both server decodes itself run "
+            "without speculation."
         )
 
 

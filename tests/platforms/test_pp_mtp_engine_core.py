@@ -36,6 +36,13 @@ def _config(pp: int, spec: bool):
     )
 
 
+@pytest.fixture(autouse=True)
+def _pp_mtp_flag(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_PP_MTP_PREFILL_KV", True)
+
+
 @pytest.fixture
 def stub_init(monkeypatch):
     def init(self, vllm_config):
@@ -92,3 +99,13 @@ def test_one_stage_spec_engine_in_a_patched_process_still_asks(stub_init):
     # The patch is class-wide; an engine without a pipeline keeps its drafts.
     patch_engine_core_for_pp_mtp_prefill_kv(_config(pp=2, spec=True))
     assert _post_step_rpcs(_config(pp=1, spec=True)) == 3
+
+
+def test_without_the_flag_the_patch_is_not_installed(stub_init, monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_PP_MTP_PREFILL_KV", False)
+    config = _config(pp=2, spec=True)
+    patch_engine_core_for_pp_mtp_prefill_kv(config)
+    assert not EngineCore._tpu_pp_mtp_kv_patch
+    assert _post_step_rpcs(config) == 3
