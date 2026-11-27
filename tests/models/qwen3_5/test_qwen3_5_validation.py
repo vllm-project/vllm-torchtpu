@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 
@@ -125,6 +126,18 @@ def test_point_does_not_pass_additional_config_inline(path):
     entry = _load(path)
     for leg in entry["legs"].values():
         assert "--additional-config" not in leg["serve_args"]
+
+
+def _serve_arg(leg: dict, flag: str) -> str | None:
+    args = leg["serve_args"]
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+def _connector_configs(config: dict):
+    """A --kv-transfer-config, then each child of a multi-connector."""
+    yield config
+    for child in config.get("kv_connector_extra_config", {}).get("connectors", ()):
+        yield from _connector_configs(child)
 
 
 def _qwen3_5_sections(entry: dict):

@@ -2707,7 +2707,7 @@ class TPURaidenConnectorWorker:
         self._async_complete = options.async_complete
         self._async_register = options.async_register
         # Public: TPUWorker reads it to find the connectors it late-polls.
-        self.late_poll_enabled = _connector_option(vllm_config, "late_poll")
+        self.late_poll_enabled = options.late_poll
         for name, on in (
             ("async_complete", self._async_complete),
             ("async_register", self._async_register),
