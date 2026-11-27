@@ -1789,7 +1789,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     swa.query_start_loc,
                     positions,
                     self.attn_sink,
-                    self._tpu_rope_cache,
+                    self._rope_rows(positions),
                     csa2_metadata,
                     csa2_bounds,
                     self.compress_ratio,
