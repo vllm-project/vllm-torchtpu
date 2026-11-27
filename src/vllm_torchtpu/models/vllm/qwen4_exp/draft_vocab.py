@@ -102,12 +102,9 @@ def maybe_truncate_draft_vocab(draft: Any) -> bool:
         return False
     if getattr(draft, "draft_vocab_map", None) is not None:
         return True
-    if not (envs.VLLM_TPU_DRAFT_SHARD_ARGMAX and envs.VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX):
-        # Every greedy draft pick must go through greedy_draft_token (which maps).
-        raise ValueError(
-            "VLLM_TPU_DRAFT_VOCAB_K needs VLLM_TPU_DRAFT_SHARD_ARGMAX=1 and "
-            "VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX=1"
-        )
+    # Every stock greedy draft pick goes through greedy_draft_token, which maps the
+    # pick on both its vocab-shard and its full-logits branch (the step-0 carry
+    # routes there whenever `draft_vocab_map` is bound).
     head = draft.lm_head
     lp = draft.logits_processor
     kept = kept_ids(k, int(lp.org_vocab_size), int(getattr(head, "tp_size", 1)),
