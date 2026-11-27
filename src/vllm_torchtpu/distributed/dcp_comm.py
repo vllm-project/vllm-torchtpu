@@ -20,6 +20,7 @@ from typing import Any, Literal, overload
 import torch
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.lse_rescale import lse_rescale_head_major
 
 
@@ -28,6 +29,7 @@ def _fake_lse_rescale_head_major(
     lse: torch.Tensor,
     merged_lse: torch.Tensor,
     out_dtype: str,
+    sized: str = "",
 ) -> torch.Tensor:
     tokens, heads, dim = output.shape
     return output.new_empty((heads, tokens, dim), dtype=getattr(torch, out_dtype))
@@ -38,6 +40,21 @@ _lse_rescale_head_major = pallas.jax_op(
     "pallas::lse_rescale_head_major", lse_rescale_head_major
 )
 _lse_rescale_head_major.register_fake(_fake_lse_rescale_head_major)
+
+
+def lse_rescale_head_major_op(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    merged_lse: torch.Tensor,
+    out_dtype: str,
+) -> torch.Tensor:
+    """`lse_rescale_head_major` through its Pallas op. TPU_LSE_RESCALE_RIGHT_SIZE and
+    its token list are read here and passed in as `sized`, so the kernel module
+    reads no settings. With the flag off the op gets today's four arguments."""
+    if envs.TPU_LSE_RESCALE_RIGHT_SIZE:
+        sized = ",".join(str(t) for t in envs.TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS)
+        return _lse_rescale_head_major(output, lse, merged_lse, out_dtype, sized)
+    return _lse_rescale_head_major(output, lse, merged_lse, out_dtype)
 
 
 @overload
@@ -96,7 +113,7 @@ def cp_lse_ag_out_rs(
         # Head-major, so the reduce-scatter's leading axis is the heads and
         # it reads the weighted partial without a transposing copy.
         wire_dtype = str(rs_dtype or torch.float32).removeprefix("torch.")
-        weighted = _lse_rescale_head_major(output, lse, merged_lse, wire_dtype)
+        weighted = lse_rescale_head_major_op(output, lse, merged_lse, wire_dtype)
         merged = group.reduce_scatter(weighted, dim=0).transpose(0, 1).contiguous()
     else:
         # where, not *: a zero-weight partial may be NaN (NaN * 0 = NaN).
