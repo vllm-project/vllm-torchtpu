@@ -269,6 +269,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_FUSED_KV_WRITE: bool = False
     VLLM_TPU_QSA_FUSED_KV_WRITE_LEAN: bool = False
     VLLM_TPU_QSA_PAIRED_MAIN_PAD_TILE: bool = False
+    VLLM_TPU_QSA_MAIN_PAD_TILE: bool = False
     VLLM_TPU_QSA_INDEXER_SHARD: bool = False
     VLLM_TPU_QSA_INDEXER_SHARD_A2A_MIN_TOKENS: int = 0
     VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP: bool = False
@@ -1456,6 +1457,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gather and scatter.
     "VLLM_TPU_QSA_PAIRED_MAIN_PAD_TILE": env_bool(
         "VLLM_TPU_QSA_PAIRED_MAIN_PAD_TILE", default=False
+    ),
+    # q38 MTPD-3 DRAFT-MK-H H0a: the same padding for the whole-row main KV
+    # writer (write_main_cache with slot None, e.g. the MTP draft's 96 / 32
+    # rows), so those steps take the tiled writer kernels instead of the XLA
+    # scatter fallback in _write_main_cache_universal. Default off.
+    "VLLM_TPU_QSA_MAIN_PAD_TILE": env_bool(
+        "VLLM_TPU_QSA_MAIN_PAD_TILE", default=False
     ),
     # Qwen4-exp pooled QSA: split the lightning indexer across the TP group.
     # Each rank scores an interleaved 1/TP of every request's compressed keys,
