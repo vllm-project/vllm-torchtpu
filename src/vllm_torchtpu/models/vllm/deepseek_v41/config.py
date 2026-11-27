@@ -161,6 +161,7 @@ def validate_environment(policy: DeepseekV41Config) -> None:
                 "TPU_DEEPSEEK_V41_ENGRAM_HBM",
                 "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT",
                 "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT",
+                "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS",
             )
         ):
             logger.warning_once(
