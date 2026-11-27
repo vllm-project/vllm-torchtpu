@@ -673,6 +673,13 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     rx = os.environ.get("FUSED_MOE_DECODE_ROW_EXIT", "").strip()
     if rx:
         factors["FUSED_MOE_DECODE_ROW_EXIT"] = rx
+    # q38 L3 D62(b) MFC-AR (kernels/collectives/moe_ar_h8.py): the MoE partial + outside all-reduce bucket threshold
+    # (and its reducer, VLLM_TPU_MOE_DECODE_AR_REDUCE) changes the fused MoE decode op's programs at buckets >= it:
+    # keyed only when set (unset imports nothing, keys unchanged).
+    if os.environ.get("VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS", "").strip():
+        from vllm_torchtpu.kernels.collectives import moe_ar_h8
+
+        factors.update(moe_ar_h8.compile_factors())
     # q38 AR-FIX decode TP all-reduce kernel (layers/adapter/tp_ar_decode.py; BLSTACK-H8 port onto Benliang Wang's
     # d523c2ce0): not registered in envs.py, so the loop above never sees it; it keys the cache only when set. Import
     # only when the flag is set (q38 INT-4, ffd6a8c81): compile_factors() is {} whenever it is empty, so unset leaves

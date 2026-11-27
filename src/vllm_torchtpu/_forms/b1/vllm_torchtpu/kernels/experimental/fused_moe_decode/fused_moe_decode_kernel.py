@@ -130,6 +130,7 @@ def _kernel(
     late=None,
     ar2d_split=None,
     row_rs=None,
+    partial=False,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -223,6 +224,15 @@ def _kernel(
         b // 16 (a sum of distinct powers of two below 2**16, exact in f32);
       list_ref SMEM [m / block] int32: the current expert's block ids;
       grp_ref SMEM [ngroups] int32: the current expert's flag groups.
+
+    partial (static, q38 L3 D62(b) MFC-AR, ported by MOED-3): False (default)
+    is the program above. True writes this rank's partial, bf16(acc_ref), to
+    out_ref [m, h] and runs no collective at all (no barrier, no all-to-all, no
+    all-gather, no AR2D, no row exit); the caller reduces it
+    (layers/adapter/fused_moe_decode.py: H8 or an XLA psum). It is the exact
+    value this rank sends to every peer in the default program (acc_bf16), so
+    the default output is bf16 of the f32 sum, in rank order, of the n ranks'
+    partials.
     """
     nblk = 1 if ib is None else i // ib
     me = rank_ref[0, 0] if folded else rank_ref[0]
@@ -236,14 +246,15 @@ def _kernel(
     # chunk is lane aligned (Qwen3.8-Flash: h 2560 over 8 ranks pads to 3072).
     hp = _padded_hidden(h, n_ranks)
     chunk = hp // n_ranks
-    barrier = pltpu.get_barrier_semaphore()
-    for d in range(n_ranks):
-        pl.semaphore_signal(
-            barrier,
-            inc=1,
-            device_id=(jnp.int32(d),),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
+    if not partial:
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(n_ranks):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id=(jnp.int32(d),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
 
     shared_copies = [
         pltpu.make_async_copy(shared_w1_hbm, shared_w1_vmem, shared_sem.at[0]),
@@ -670,6 +681,12 @@ def _kernel(
             expert_body,
             first_matmul(w1_ring.at[0]),
         )
+
+    if partial:
+        # q38 MFC-AR: this rank's partial, rounded as the all-reduce source
+        # (acc_bf16 below) rounds it; no collective in this call.
+        out_ref[...] = acc_ref[...].astype(out_ref.dtype)
+        return
 
     def all_to_all_sum(send_slice, dst):
         """Reduce-scatter semantics by a direct all-to-all and a local sum,
@@ -1774,6 +1791,7 @@ def fused_moe_decode(
     ar2d_split=False,
     row_rs=False,
     row_rs_2d=False,
+    partial_sum=False,
 ):
     """Per-rank body; call inside shard_map over the TP mesh.
 
@@ -1883,6 +1901,16 @@ def fused_moe_decode(
         (unequal whole-tile row quarters, ar2d_split_qlo) with no padded rows.
         Rounds as AR2D does. The kernel name gains "-as". With both set, a call
         AR2D-SPLIT serves is not padded; AR2D-PAD pads the others.
+      partial_sum: q38 L3 D62(b) MFC-AR (ported by MOED-3). False (default):
+        the program above. True: return this rank's own (shared + routed)
+        partial, BF16 [tokens, hidden], without any collective (no barrier, no
+        all-to-all, no all-gather, no AR2D, no collective_id); the caller
+        all-reduces it (the adapter: H8 or an XLA psum at buckets of at least
+        VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS rows). It is bitwise the partial each
+        rank sends in the default program, so the default output equals bf16 of
+        the f32 sum, in rank order 0..n-1, of the n partials. Not with
+        scatter_rows, row_rs, ar2d_pad, ar2d_split or the AR2D test hooks. The
+        kernel name gains "_ps".
 
     The weights' dtype (FP8 in production) is also the dtype the kernel
     quantizes the hidden states and the activated intermediate to (one scale
@@ -1894,6 +1922,11 @@ def fused_moe_decode(
         raise ValueError(f"hidden size {h} must be a multiple of {_Q_BLOCK}")
     if scatter_rows and tokens % n_ranks:
         raise ValueError(f"scatter_rows needs tokens % n_ranks == 0; got {tokens}")
+    if partial_sum and (scatter_rows or row_rs or row_rs_2d or ar2d_pad or ar2d_split or ar2d_partials or ar2d_delay_ns is not None):
+        raise ValueError(
+            "partial_sum (q38 MFC-AR) does not support scatter_rows, row_rs, ar2d_pad, ar2d_split, ar2d_partials or ar2d_delay_ns"
+        )
+    partial_sum = bool(partial_sum)
     rows = tokens // n_ranks if scatter_rows else None
     if row_rs_2d and not row_rs:
         raise ValueError("row_rs_2d (q38 BFMOE AR2D-RS) needs row_rs")
@@ -1979,6 +2012,8 @@ def fused_moe_decode(
     chunk = hp // n_ranks
     out_cols = h
     ar2d = ar2d_applies(m, h, n_ranks, ar2d_min_tokens, rows is not None, ib is None)
+    if partial_sum:
+        ar2d = False  # q38 MFC-AR: no exchange runs in this call (the caller reduces the partial)
     if row_rs and ar2d:
         raise ValueError("row_rs is not built for AR2D calls")
     qlo = None
@@ -1994,7 +2029,13 @@ def fused_moe_decode(
     n_sem = len(AR2D_STREAMS) if ar2d else n_ranks
     if rows is None:
         exact_width = exact_width and h // 128 >= n_ranks
-    if ar2d:
+    if partial_sum:
+        # q38 MFC-AR: out = this rank's bf16 partial [m, h]; the all-reduce
+        # buffers are never touched (one minimal tile each).
+        out_rows, wire, out_cols = m, hidden.dtype, h
+        acc_bf16_shape = red_shape = (16, 128)
+        recv_shape = (1, 16, 128)
+    elif ar2d:
         out_rows, wire, out_cols = m, hidden.dtype, h if exact_width else hp
         acc_bf16_shape, recv_shape, red_shape = (m, h), (m, h // 2), (m, h // 2)
     elif row_rs:
@@ -2099,6 +2140,8 @@ def fused_moe_decode(
         kernel_kwargs["prime_early"] = True
     if row_rs:
         kernel_kwargs["row_rs"] = (rows_table, out_rows) + (("2d",) if row_rs_2d else ())
+    if partial_sum:
+        kernel_kwargs["partial"] = True
     if fold:
         scratch_shapes += [
             pltpu.VMEM((m, experts + (-experts) % 128), jnp.float32),
@@ -2159,10 +2202,11 @@ def fused_moe_decode(
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=0,
+            collective_id=None if partial_sum else 0,
             vmem_limit_bytes=_vmem_capacity(),
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}{'_fold' if fold else ''}"
+        f"{'_ps' if partial_sum else ''}"
         f"-e_{experts}-m_{m}-h_{h}"
         f"-i_{i}-is_{i_s}{'' if shared_w1.dtype == weight_dtype else '_bf16'}"
         f"-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
@@ -2182,7 +2226,7 @@ def fused_moe_decode(
         return out
     if rows is not None:
         return out[:rows].astype(hidden.dtype)
-    if hp != h and not exact_width:
+    if hp != h and not exact_width and not partial_sum:
         out = out[:, :h]
     return out[:tokens] if pad else out
 
