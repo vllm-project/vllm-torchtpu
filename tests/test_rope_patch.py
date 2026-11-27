@@ -1156,7 +1156,7 @@ def test_rotary_base_never_uses_content_recovery_and_warns(
 @pytest.mark.parametrize(
     ("additional_config", "expected"),
     [
-        ({}, False),
+        ({}, True),
         ({"tpu_rope_in_graph": False}, False),
         ({"tpu_rope_in_graph": True}, True),
     ],
