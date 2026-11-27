@@ -108,7 +108,7 @@ class TPUMultiConnector(MultiConnector):
         requests of all children, and each child's worker metadata in its
         slot, which ``update_connector_output`` hands back to that child.
         None when no child has anything (asked by the pipeline chunk
-        scheduler's prefix-aware admission, which a follow-up change adds)."""
+        scheduler's prefix-aware admission at the start of each step)."""
         finished_recving: set[str] = set()
         metadata: list[KVConnectorWorkerMetadata | None] = []
         polled = False
