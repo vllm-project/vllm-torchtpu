@@ -105,22 +105,22 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
-| c32 | current | 4,630 | 1.89 | 161.7 | 13.22 | 228,581 | 7,143.2 |
+| c32 | current | 4,639 | 1.87 | 165.1 | 13.12 | 229,559 | 7,173.7 |
 | c48 | to refresh | 6,134 | 2.73 | 83.3 | 24.19 | 262,871 | 8,214.7 |
 | c64 | current | 9,292 | 6.80 | 91.5 | 26.09 | 348,656 | 10,895.5 |
-| c64, v2 prefill MoE (with #117 merged) | current | 9,611 | 7.12 | 95.2 | 24.54 | 362,911 | 11,341.0 |
+| c64, v2 prefill MoE (with #117 merged) | current | 10,163 | 5.20 | 108.4 | 21.30 | 388,410 | 12,137.8 |
 | c72 | current | 8,080 | 2.87 | 34.9 | 52.13 | 266,793 | 8,337.3 |
 | c100 | current | 10,233 | 8.10 | 28.3 | 63.30 | 321,801 | 10,056.3 |
 | c150 | current | 10,877 | 29.90 | 24.3 | 95.66 | 329,142 | 10,285.7 |
 | c200 | current | 7,471 | 159.19 | 19.6 | 214.34 | 233,613 | 7,300.4 |
 
-The c32 run served a56ccb4f1 (#151) with the DP2 decode forms of this change at the B16x4, B24x4 and B4x8 verifies. It had no failed requests. Its P50 TTFT was 0.87 s and its P50 and P90 TPOT were 4.45 and 6.19 ms. The prefill served 97.3% of the queried prompt tokens from its HBM prefix cache and 0.1% from the host store, and computed 2.6%.
+The c32 run served 6ae1f956b (#152). It had no failed requests. Its P50 TTFT was 0.87 s and its P50 and P90 TPOT were 4.46 and 6.06 ms. The prefill served 97.3% of the queried prompt tokens from its HBM prefix cache and 0.1% from the host store, and computed 2.6%.
 
 The c48 run served 8c2115fb1 (#98), before this change, which speeds up the B16x4 and B24x4 verifies its decode runs most of the time. It had no failed requests. Its P50 TTFT was 1.24 s and its P50 and P90 TPOT were 9.36 and 12.01 ms. The prefill served 96.7% of the queried prompt tokens from its HBM prefix cache and 0.4% from the host store.
 
 The c64 run served 7d8d8a5ec (#115). It had no failed requests. Its P50 TTFT was 2.20 s and its P50 and P90 TPOT were 10.44 and 10.93 ms. The prefill served 95.5% of the queried prompt tokens from its HBM prefix cache and 0.9% from the host store, and computed 3.6%.
 
-The c64, v2 prefill MoE run served 100d73395 (#135) with #117 merged. It had no failed requests. Its P50 TTFT was 1.74 s and its P50 and P90 TPOT were 10.01 and 10.50 ms. The prefill served 93.4% of the queried prompt tokens from its HBM prefix cache and 3.1% from the host store, and computed 3.6%.
+The c64, v2 prefill MoE run served 6ae1f956b (#152) with #117 merged. It had no failed requests. Its P50 TTFT was 1.58 s and its P50 and P90 TPOT were 8.60 and 9.22 ms. The prefill served 94.5% of the queried prompt tokens from its HBM prefix cache and 2.0% from the host store, and computed 3.5%.
 
 The c100 run served 32242943 (#113) with #108, #115 and #116. It had no failed requests. Its P50 TTFT was 2.12 s and its P50 TPOT 28.26 ms. Above c100 the prefill limits the server: on the same code, c128 served 10,130.3 and c150 10,186.5 tok/s per chip at P90 TTFT 23.7 and 44.6 s.
 
