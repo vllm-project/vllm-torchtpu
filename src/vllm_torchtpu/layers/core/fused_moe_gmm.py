@@ -658,6 +658,19 @@ def moe_gmm(
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
+    combine_args = (w2.shape[-1], topk, group_sizes.shape[0])
+    if (
+        shared_down is not None
+        and use_ep
+        and use_sparse_core
+        and envs.TPU_MOE_TC_COMBINE
+        and _combine_pieces(num_tokens, combine_args, x.dtype) > 1
+    ):
+        # The shared expert's activation before the routed GMMs, under the
+        # SparseCore row gather that feeds them, not deferred to a later
+        # combine piece after them.
+        x, act = jax.lax.optimization_barrier((x, shared_down[0]))
+        shared_down = (act, *shared_down[1:])
 
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
