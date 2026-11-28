@@ -21,7 +21,7 @@ Env knobs (read at trace time): `MOE_ADAPTIVE_AG_LEAD_AXIS` (default 1),
 `MOE_ADAPTIVE_PREFILL_RUNGS` (default 1 as in the job; upstream reads it at import, default 0),
 `Q38MM_MOE_SPREAD_PAD_ROWS` (default 0 here: prefill chunks have no zero pad rows),
 `Q38JAX_PALLAS_INTERPRET`, `Q38JAX_MOE_DENSE` (default 1: dense wire below),
-`Q38JAX_MOE_CAP` (tile height / capacity, default 128; 256 needs the dense wire).
+`Q38JAX_MOE_CAP` (tile height / capacity, default 256 with the dense wire, else 128).
 
 q38jax dense wire (kernel.dense_wire): every token-row buffer (all-gathered rows, contrib,
 arrivals) is u32 [rows * 5, 128] with no per-row padding, so a run of rows is one DMA chunk

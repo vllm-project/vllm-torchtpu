@@ -302,7 +302,8 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     stacked = layer is not None
     wi = 1 if stacked else 0
     dense = _env_on("Q38JAX_MOE_DENSE", "1")
-    capacity = int(os.environ.get("Q38JAX_MOE_CAP", str(capacity)))
+    # One 256-row tile covers a balanced expert (~160 rows) instead of 128 + a tail tile.
+    capacity = int(os.environ.get("Q38JAX_MOE_CAP", "256" if dense else str(capacity)))
     t_local, hidden = x_l.shape
     g_local = w1.shape[wi]  # local weight slots
     e_total = gate_l.shape[1]
