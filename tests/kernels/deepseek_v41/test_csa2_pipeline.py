@@ -11,6 +11,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import (
     encode_csa2_kv,
+    gather_csa2_kv_sc,
     prepare_swa_metadata,
 )
 from vllm_torchtpu.kernels.deepseek_v41.csa2.csa2 import csa2
@@ -353,3 +354,31 @@ def test_gather_chunk_size_splits_only_measured_small_buckets():
         assert csa2_gather_chunk_size(tokens) == tokens
     for tokens in (513, 2048, 8192):
         assert csa2_gather_chunk_size(tokens) == 128
+
+
+@pytest.mark.parametrize("banked", [False, True])
+def test_deep_gather_into_owner_rows(sparsecore_device, banked):
+    # Gathers into rows [row, row + T) of an owner write exactly what a
+    # standalone gather returns there and leave every other row as it was.
+    rng = np.random.default_rng(13)
+    words, scales = encode_csa2_kv(
+        jnp.asarray(rng.standard_normal((4096, 512)) * 0.2, jnp.bfloat16)
+    )
+    word_banks = (words[:3072], words[3072:]) if banked else words
+    scale_banks = (scales[:3072], scales[3072:]) if banked else scales
+    records = jnp.asarray(rng.integers(-1, 4096, (2, 128, 512)), jnp.int32)
+    owner = (
+        jnp.asarray(rng.integers(-(2**31), 2**31, (384, 512, 128)), jnp.int32),
+        jnp.asarray(rng.standard_normal((384, 512)), jnp.float32),
+    )
+    got = owner
+    for part, row in zip(records, (0, 256), strict=True):
+        got = gather_csa2_kv_sc(
+            word_banks, scale_banks, part, deep=True, into=got, row=row
+        )
+    for part, row in zip(records, (0, 256), strict=True):
+        expected = gather_csa2_kv_sc(word_banks, scale_banks, part, deep=True)
+        for value, want in zip(got, expected, strict=True):
+            np.testing.assert_array_equal(value[row : row + 128], want)
+    for value, before in zip(got, owner, strict=True):
+        np.testing.assert_array_equal(value[128:256], before[128:256])
