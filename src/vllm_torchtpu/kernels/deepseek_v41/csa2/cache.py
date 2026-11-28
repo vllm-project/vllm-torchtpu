@@ -36,18 +36,22 @@ def encode_csa2_kv(latent: jax.Array) -> tuple[jax.Array, jax.Array]:
     return jax.lax.bitcast_convert_type(words, jnp.int32), scales
 
 
-@functools.partial(jax.jit, static_argnames=("deep",))
+@functools.partial(jax.jit, static_argnames=("deep", "row"))
 def gather_csa2_kv_sc(
     words: jax.Array | tuple[jax.Array, jax.Array],
     scales: jax.Array | tuple[jax.Array, jax.Array],
     records: jax.Array,
     *,
     deep: bool = False,
+    into: tuple[jax.Array, jax.Array] | None = None,
+    row: int = 0,
 ) -> tuple[jax.Array, jax.Array]:
     """SparseCore producer; invalid rows are zeroed once before any reuse.
 
     ``deep`` keeps three staging slots in flight and zeroes invalid rows with
     a masked DMA instead of clearing every slot with vector stores.
+    ``into``: [R,512,128] words and [R,512] scales whose rows from ``row``
+    the deep gather writes in place, returning them whole.
     """
     banks = words if isinstance(words, tuple) else (words,)
     scale_banks = scales if isinstance(scales, tuple) else (scales,)
@@ -64,12 +68,22 @@ def gather_csa2_kv_sc(
             raise ValueError("CSA2 scale banks must be nonempty FP32 [records]")
     if records.ndim != 2 or records.shape[1] != 512 or records.dtype != jnp.int32:
         raise ValueError("CSA2 selection IDs must be INT32 [T,512]")
+    if into is not None and (
+        not deep
+        or into[0].ndim != 3
+        or into[0].shape[1:] != (512, 128)
+        or into[1].shape != into[0].shape[:2]
+        or not 0 <= row <= into[0].shape[0] - records.shape[0]
+    ):
+        raise ValueError("CSA2 gathers into [R,512,128] words and [R,512] scales")
     if not records.size:
+        if into is not None:
+            return into
         return jnp.zeros((*records.shape, 128), jnp.int32), jnp.zeros(
             records.shape, jnp.float32
         )
     if deep:
-        return _gather_sc_banked_deep(banks, scale_banks, records)
+        return _gather_sc_banked_deep(banks, scale_banks, records, into, row)
     return _gather_sc_banked(banks, scale_banks, records)
 
 
@@ -231,7 +245,7 @@ def _gather_sc_banked(words, scales, records):
     )
 
 
-def _gather_sc_banked_deep(words, scales, records):
+def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
     """``_gather_sc_banked`` with three slots and DMA-zeroed invalid rows.
 
     The gather for step i + 2 is issued while step i's rows are written, so
@@ -259,6 +273,9 @@ def _gather_sc_banked_deep(words, scales, records):
     subchunks = _subchunks(count, cores, lanes, streams, min_steps=2)
     block = cores * lanes * subchunks
     padding = -count % block
+    if into is not None and padding:
+        raise ValueError("In-place CSA2 gathers need whole SparseCore blocks")
+    first = row * records.shape[1]
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
     zero_rows = 2 * cores * streams * lanes
     zero_words = jnp.zeros((zero_rows, 128), jnp.int32)
@@ -336,7 +353,7 @@ def _gather_sc_banked_deep(words, scales, records):
             def write(step, wait=False):
                 slot = step % slots
                 for stream in range(streams):
-                    offset = base + (step * streams + stream) * lanes
+                    offset = first + base + (step * streams + stream) * lanes
                     for kind, (src, dst) in enumerate(
                         ((word_buf, word_out), (scale_buf, scale_out))
                     ):
@@ -375,36 +392,40 @@ def _gather_sc_banked_deep(words, scales, records):
             ),
         )(ids_ref)
 
-    out, scale_out = cast(
-        tuple[jax.Array, jax.Array],
-        pl.kernel(
-            kernel,
-            out_type=(
+    call = pl.kernel(
+        kernel,
+        out_type=(
+            ()
+            if into is not None
+            else (
                 jax.ShapeDtypeStruct((count + padding, 128), jnp.int32),
                 jax.ShapeDtypeStruct((count + padding,), jnp.float32),
-            ),
-            scratch_types=(
-                pltpu.VMEM((slots, streams, lanes, 128), jnp.int32),
-                pltpu.VMEM((slots, streams, lanes), jnp.float32),
-                pltpu.SemaphoreType.DMA((slots, streams)),
-                pltpu.SemaphoreType.DMA((slots, streams)),
-            ),
-            compiler_params=pltpu.CompilerParams(
-                use_tc_tiling_on_sc=False,
-                needs_layout_passes=True,
-                disable_bounds_checks=True,
-            ),
-            mesh=mesh,
-            name="csa2_banked_word_scale_gather",
-        )(
-            words,
-            # pyrefly: ignore[bad-argument-count]
-            scales,
-            zero_words,
-            zero_scales,
-            indices,
+            )
         ),
+        scratch_types=(
+            pltpu.VMEM((slots, streams, lanes, 128), jnp.int32),
+            pltpu.VMEM((slots, streams, lanes), jnp.float32),
+            pltpu.SemaphoreType.DMA((slots, streams)),
+            pltpu.SemaphoreType.DMA((slots, streams)),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=False,
+            needs_layout_passes=True,
+            disable_bounds_checks=True,
+        ),
+        mesh=mesh,
+        name="csa2_banked_word_scale_gather",
     )
+    inputs = (words, scales, zero_words, zero_scales, indices)
+    if into is not None:
+        # The owners' flat views are passed as refs the kernel writes into.
+        refs = (
+            jax.new_ref(into[0].reshape(-1, 128)),
+            jax.new_ref(into[1].reshape(-1)),
+        )
+        call(*inputs, *refs)
+        return refs[0][...].reshape(into[0].shape), refs[1][...].reshape(into[1].shape)
+    out, scale_out = cast(tuple[jax.Array, jax.Array], call(*inputs))
     return out[:count].reshape(*records.shape, 128), scale_out[:count].reshape(
         records.shape
     )
@@ -710,9 +731,34 @@ def prepare_main_records(
     ):
         inputs = (selected, physical_pages, starts)
         return prep.main_records_call(inputs, page_size=page_size)(*inputs)
-    tokens, width = selected.shape
-    req = _requests(starts, tokens, onehot=onehot_requests)
-    valid = (selected >= 0) & (jnp.arange(tokens)[:, None] < starts[-1])
+    return resolve_main_records(
+        selected,
+        physical_pages,
+        *record_rows(starts, selected.shape[0], onehot=onehot_requests),
+        page_size=page_size,
+    )
+
+
+def record_rows(
+    starts: jax.Array, tokens: int, *, onehot: bool
+) -> tuple[jax.Array, jax.Array]:
+    """Each of ``tokens`` rows' request and liveness under ``starts`` [R + 1],
+    as `resolve_main_records` takes them."""
+    return _requests(starts, tokens, onehot=onehot), jnp.arange(tokens) < starts[-1]
+
+
+def resolve_main_records(
+    selected: jax.Array,
+    physical_pages: jax.Array,
+    requests: jax.Array,
+    live: jax.Array,
+    *,
+    page_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    """`prepare_main_records` of rows whose [T] request and liveness are given,
+    so any row range of a batch resolves on its own."""
+    width = selected.shape[1]
+    valid = (selected >= 0) & live[:, None]
     logical = jnp.maximum(selected, 0)
     if jax.default_backend() == "tpu":
         from vllm_torchtpu.kernels.deepseek_v4.core_attention import sparse_mla
@@ -723,11 +769,11 @@ def prepare_main_records(
         pages = sparse_mla.gather_page_ids(
             physical_pages.reshape(-1),
             padded // page_size,
-            req,
+            requests,
             physical_pages.shape[0],
         )[:, :width]
     else:
-        pages = physical_pages[req[:, None], logical // page_size]
+        pages = physical_pages[requests[:, None], logical // page_size]
     records = jnp.where(valid, pages * page_size + logical % page_size, -1)
     records = jnp.pad(records, ((0, 0), (0, 512 - width)), constant_values=-1)
     return records.astype(jnp.int32), jnp.sum(valid, axis=1, dtype=jnp.int32)
