@@ -860,8 +860,7 @@ def _kernel(
         lse_ref[...] = jnp.concatenate(lse_tiles, axis=0)
 
 
-@functools.partial(
-    jax.jit,
+@envs.jit_on_env(
     static_argnames=(
         "ratio",
         "kv_heads",

@@ -4,7 +4,12 @@ Defaults are the q38mm baseline job's settings (job j-a962ec31), not the baselin
 """
 from __future__ import annotations
 
+import functools
 import os
+from collections.abc import Callable
+from typing import ParamSpec, TypeVar
+
+import jax
 
 _DEFAULTS: dict[str, int] = {
     "VLLM_TPU_QSA_PREFILL_UNION_KV_TILE": 512,
@@ -35,3 +40,33 @@ def __getattr__(name: str) -> int:
     if raw.lower() in ("true", "false"):
         return int(raw.lower() == "true")
     return int(raw)
+
+
+# q38jax knobs the baseline kernels read outside the VLLM_TPU_* set.
+_EXTRA = ("Q38JAX_BITSET_DIRECT",)
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def snapshot() -> tuple[int | str | None, ...]:
+    """Every knob's value as the kernels will read it."""
+    return tuple(__getattr__(n) for n in _DEFAULTS) + tuple(os.environ.get(n) for n in _EXTRA)
+
+
+def jit_on_env(static_argnames: tuple[str, ...]) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    """jax.jit whose cache is also keyed on snapshot(): a changed knob retraces instead of
+    reusing a trace that read the old value."""
+    def deco(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+        def keyed(*args, env_key, **kwargs):
+            del env_key
+            return fn(*args, **kwargs)
+
+        keyed.__name__ = keyed.__qualname__ = fn.__name__  # profile scope jit(<fn>) as before
+        jitted = jax.jit(keyed, static_argnames=static_argnames + ("env_key",))
+
+        @functools.wraps(fn)
+        def call(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            return jitted(*args, env_key=snapshot(), **kwargs)
+        return call
+    return deco
