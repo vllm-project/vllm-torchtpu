@@ -259,19 +259,17 @@ def _metadata_tables(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``_metadata`` for G [R,W] block tables at row offset 0, in one program.
 
-    The tables stay separate inputs: stacking them would copy every full
-    table each stage. Only the page lookups depend on the table; XLA shares
-    the request, window and bound computation across the G calls.
+    Each page lookup runs once over the stacked tables: a small TensorCore
+    gather costs ~1-2 us of fixed overhead, so G per-table lookups in every
+    stage cost more than copying G small tables once. The request, window
+    and bound computation does not depend on the table.
     """
-    results = [
-        _metadata(
+    metadata, bounds, records = jax.vmap(
+        lambda table: _metadata(
             table, starts, positions, minimum, page_size, page_stride, 0, non_causal
         )
-        for table in tables
-    ]
-    metadata = jnp.stack([result[0] for result in results])
-    records = jnp.stack([result[2] for result in results])
-    return metadata, results[0][1], records
+    )(jnp.stack(tables))
+    return metadata, bounds[0], records
 
 
 def _fake_metadata_tables(tables, starts, positions, minimum, page_size, *_):
