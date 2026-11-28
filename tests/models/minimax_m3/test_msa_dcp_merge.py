@@ -96,9 +96,11 @@ def test_pair_merge_matches_sequential_topk_as_sets(num_heads, num_tokens):
             )
 
 
+@pytest.mark.parametrize("slots_major", [False, True])
 @pytest.mark.parametrize("num_heads,num_tokens", [(1, 37), (4, 300)])
-def test_kernel_merge_matches_sequential_topk(num_heads, num_tokens):
-    """The DCP 8 merge kernel (`_merge_kernel`), per head, head-major packing."""
+def test_kernel_merge_matches_sequential_topk(num_heads, num_tokens, slots_major):
+    """The DCP 8 merge kernel (`_merge_kernel`), per head, head-major packing
+    (with `slots_major`, tokens on the lanes)."""
     dcp, topk = 8, 16
     rng = np.random.default_rng(num_heads * 1000 + num_tokens)
     heads = [
@@ -106,17 +108,27 @@ def test_kernel_merge_matches_sequential_topk(num_heads, num_tokens):
         for _ in range(num_heads)
     ]
     packed = np.concatenate(heads, axis=-1)  # [dcp, T, G * 2 * topk]
+    if slots_major:
+        packed = packed.transpose(0, 2, 1)
     got = np.asarray(
-        msa_dcp.merge_head_candidates(jnp.asarray(packed), topk, interpret=True)
+        msa_dcp.merge_head_candidates(
+            jnp.asarray(packed), topk, interpret=True, slots_major=slots_major
+        )
     )
     for g, head in enumerate(heads):
         np.testing.assert_array_equal(got[:, g], _reference(head, topk))
 
 
+@pytest.mark.parametrize("slots_major", [False, True])
 @pytest.mark.parametrize("num_heads,num_tokens", [(4, 512), (4, 8192), (1, 8192)])
-def test_kernel_merge_lowers_for_tpu(num_heads, num_tokens):
-    arg = jax.ShapeDtypeStruct((8, num_tokens, num_heads * 32), jnp.float32)
-    merge = functools.partial(msa_dcp.merge_head_candidates, topk=16)
+def test_kernel_merge_lowers_for_tpu(num_heads, num_tokens, slots_major):
+    shape = (8, num_tokens, num_heads * 32)
+    if slots_major:
+        shape = (8, num_heads * 32, num_tokens)
+    arg = jax.ShapeDtypeStruct(shape, jnp.float32)
+    merge = functools.partial(
+        msa_dcp.merge_head_candidates, topk=16, slots_major=slots_major
+    )
     tpu7x = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
     with use_abstract_mesh(tpu7x):
         lowered = jax.jit(merge).trace(arg).lower(lowering_platforms=("tpu",))

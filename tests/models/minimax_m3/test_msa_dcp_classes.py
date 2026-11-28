@@ -56,6 +56,8 @@ def _caches(dtype, num_pages, rng, heads=1):
         # DCP 8 at 4 KV heads: the heads fold into the query rows.
         (jnp.float8_e4m3fn, 5, 8, 4, 16),
         ("int4", 3, 8, 4, 16),
+        # DCP 4 at 2 KV heads (the c64 mixed steps' shape).
+        ("int4", 1, 4, 2, 16),
         # Over 256 pages per request: the decode rows score 256-page groups
         # (`msa.wide_page_groups`), the first request in two of them.
         (jnp.float8_e4m3fn, 1, 2, 1, 264),
@@ -129,3 +131,64 @@ def test_fold_rotated_queries_match_xla(num_tokens, heads):
     np.testing.assert_array_equal(
         np.asarray(got).view(np.uint32), np.asarray(want).view(np.uint32)
     )
+
+
+@pytest.mark.parametrize("heads", [1, 2, 4])
+@pytest.mark.parametrize("num_tokens,tight", [(640, False), (1000, False), (640, True)])
+def test_unfold_candidates_matches_column_gather(heads, num_tokens, tight):
+    """`msa_dcp.unfold_candidates` against each folded row's column, read
+    directly: requests of varied lengths in two classes, runs of requests
+    that share a shift, padding rows past the last request, and (`tight`)
+    tables ending in a partial lane column that holds picks, as row-major
+    picks may."""
+    rng = np.random.default_rng(heads * num_tokens)
+    q_lens = [8] * 6 + list(rng.integers(1, 9, 10)) + [130, 3, 250]
+    cu = np.concatenate([[0], np.cumsum(q_lens)])
+    num_real = cu[-1]
+    assert num_real < num_tokens
+    lo, hi = heads * cu[:-1], heads * cu[1:]
+    req_class = np.array([q > 64 for q in q_lens], np.int32)
+    # Each class's requests in order, at aligned starts as `_class_scores`
+    # tiles them (requests 0-5 share one shift), and padded columns after.
+    shift = np.zeros(len(q_lens), np.int64)
+    widths = []
+    for c in (0, 1):
+        reqs = np.flatnonzero(req_class == c)
+        cols = [-(-(hi[r] - lo[r] // 8 * 8) // 64) * 64 for r in reqs]
+        col = 64 if tight and sum(cols) % 128 == 0 else 0
+        for r, n in zip(reqs, cols):
+            shift[r] = col - lo[r] // 8 * 8
+            col += n
+        widths.append(col if tight else -(-col // 128) * 128 + 128)
+    picks = [
+        (
+            rng.standard_normal((TOPK, w)).astype(np.float32),
+            rng.integers(-1, 5000, (TOPK, w)).astype(np.int32),
+        )
+        for w in widths
+    ]
+    got = np.asarray(
+        msa_dcp.unfold_candidates(
+            [tuple(jnp.asarray(x) for x in p) for p in picks],
+            jnp.asarray(req_class),
+            jnp.asarray(lo, jnp.int32),
+            jnp.asarray(hi, jnp.int32),
+            jnp.asarray(shift, jnp.int32),
+            heads=heads,
+            num_tokens=num_tokens,
+            interpret=True,
+        )
+    )
+    want = np.concatenate(
+        [np.full((TOPK, num_tokens), -np.inf), np.full((TOPK, num_tokens), -1.0)]
+    )
+    want = np.tile(want, (heads, 1)).astype(np.float32)
+    for r in range(len(q_lens)):
+        s, b = picks[req_class[r]]
+        for f in range(lo[r], hi[r]):
+            t, h = divmod(f, heads)
+            col = f + shift[r]
+            want[2 * TOPK * h : 2 * TOPK * (h + 1), t] = np.concatenate(
+                [s[:, col], b[:, col].astype(np.float32)]
+            )
+    np.testing.assert_array_equal(got, want)

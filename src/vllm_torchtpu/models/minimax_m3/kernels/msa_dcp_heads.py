@@ -882,25 +882,33 @@ def _own_selection(
     candidates, *, dcp, replicas, topk, axis, interpret, share_only=False
 ):
     """The selection ``[T, topk]`` of this rank's KV head, from every rank's
-    packed ``candidates [T, G * 2 * topk]``. Each replica of the head merges
+    packed candidates ``[G * 2 * topk, T]`` (tokens on the lanes, as
+    `msa_dcp.unfold_candidates` leaves them). Each replica of the head merges
     the candidates of a ``1 / replicas`` share of the tokens (an all-to-all
     of that share) and the replicas all-gather the merged selections, which
-    are 1/8 the candidates' bytes. With `share_only` (the tokens split
-    evenly), the replica's own share ``[T / replicas, topk]`` comes back
-    instead, with no all-gather."""
-    num_tokens = candidates.shape[0]
+    are 1/8 the candidates' bytes. With `share_only` (two replicas, each
+    attending alternate `_INTERLEAVE_TOKENS`-token blocks, `_replica_rows`),
+    the replica's own share ``[T / 2, topk]`` comes back instead, in
+    `_interleave` order, with no all-gather."""
+    num_tokens = candidates.shape[1]
     heads = dcp // replicas
     split = replicas if num_tokens % replicas == 0 else 1
     part = num_tokens // split
-    per_head = candidates.reshape(num_tokens, heads, 2 * topk).transpose(1, 0, 2)
     # Destination rank d = h * replicas + j gets head h's tokens of share j
-    # (every share, when the tokens do not split).
-    send = per_head.reshape(heads, split, part, 2 * topk)
-    send = jnp.repeat(send, replicas // split, axis=1).reshape(dcp, part, 2 * topk)
-    own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, T / split, 2K]
-    selected = msa_dcp.merge_head_candidates(own, topk, interpret)[:, 0]
+    # (every share, when the tokens do not split), lane-dense: [2K, part]
+    # rows pad their 2K lanes to 128 four times over.
     if share_only:
-        assert split == replicas, (num_tokens, replicas)
+        assert replicas == 2 and num_tokens % (2 * _INTERLEAVE_TOKENS) == 0
+        send = candidates.reshape(heads, 2 * topk, -1, 2, _INTERLEAVE_TOKENS)
+        send = send.transpose(0, 3, 1, 2, 4)
+    else:
+        send = candidates.reshape(heads, 2 * topk, split, part).transpose(0, 2, 1, 3)
+        send = jnp.repeat(send, replicas // split, axis=1)
+    send = send.reshape(dcp, 2 * topk, part)
+    own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, 2K, T / split]
+    selected = msa_dcp.merge_head_candidates(own, topk, interpret, slots_major=True)
+    selected = selected[:, 0]
+    if share_only:
         return selected
     if split > 1:
         groups = [list(range(h * replicas, (h + 1) * replicas)) for h in range(heads)]
@@ -957,11 +965,10 @@ def _head_parallel_attend(
     rows = num_tokens // replicas if split else num_tokens
     offset = rank % replicas * rows if split else 0
     if split:
-        candidates = _interleave(candidates)
         tokens = tuple(_interleave(x) for x in tokens)
 
     selected = _own_selection(
-        candidates,
+        candidates.T,  # [G * 2K, T]: the score op's layout
         dcp=dcp,
         replicas=replicas,
         topk=topk,
