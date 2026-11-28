@@ -58,6 +58,18 @@ def _fit(x: Any, n: int) -> Any:
     return x
 
 
+def ring_page_ids(ring_tables: list[Any], n_req: int) -> Any:
+    """Column 0 of each layer's `[n_req * cols]` ring table (flat, as the runner hands
+    it over), `[layers, n_req]` int32. One concatenate and one strided slice: a
+    per-layer `[n_req, cols]` view is a relayout per layer (cols is not a lane
+    multiple)."""
+    size = ring_tables[0].size
+    assert size % n_req == 0, "ring tables of n_req rows"
+    assert all(t.size == size for t in ring_tables), "one ring table width"
+    flat = jnp.concatenate([t.reshape(-1).astype(jnp.int32) for t in ring_tables])
+    return flat[:: size // n_req].reshape(len(ring_tables), n_req)
+
+
 def carrier_pages_per_block(pool: Any) -> int:
     """Compressed-key carrier pages (32 groups of 2 x 128 BF16 lanes) per pool block."""
     rows, width = 128 // GROUP, pool.shape[-1]
@@ -95,9 +107,8 @@ def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per
     cktab = comp[..., None] * physical + first[:, None, None, :]
     cktab = cktab.reshape(len(tables), nreq, cols * lp)
     cktab = cktab[:, :, :n_ck].astype(jnp.int32)
-    ids = jnp.stack(
-        [_fit(tab[0].reshape(n_req, -1)[:, 0].astype(jnp.int32), nreq) for tab in tables]
-    )
+    ids = ring_page_ids([tab[0] for tab in tables], n_req)[:, :nreq]
+    ids = jnp.pad(ids, ((0, 0), (0, nreq - ids.shape[1])))
     ids = jnp.where(live[None], ids, 0).reshape(-1)
     raw = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
     ring = raw[0].reshape(len(tables), nreq, RING_ROWS, IDX_DIM)

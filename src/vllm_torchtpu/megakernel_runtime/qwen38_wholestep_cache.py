@@ -52,6 +52,8 @@ from vllm_torchtpu.kernels.qwen4_exp.qsa_state import (
     write_ring_and_tags,
 )
 
+from .qwen38_wholestep_inputs import ring_page_ids
+
 
 @dataclasses.dataclass(frozen=True)
 class QSALayerCache:
@@ -122,9 +124,10 @@ def wholestep_qsa_writes(
             for x in ring_tags
         )
     context, starts = context[:nreq], starts[: nreq + 1]
+    ring_ids = ring_page_ids([r for r, _, _ in tables], n)[:, :nreq]
     tables = [
-        (r.reshape(n, -1)[:nreq, 0], m.reshape(n, -1)[:nreq], c.reshape(n, -1)[:nreq])
-        for r, m, c in tables
+        (ring_ids[o], m.reshape(n, -1)[:nreq], c.reshape(n, -1)[:nreq])
+        for o, (_, m, c) in enumerate(tables)
     ]
     if batched and not envs.VLLM_TPU_QSA_FUSED_KV_WRITE:
         if _stacked_ok(pool, layers, len(positions)):
