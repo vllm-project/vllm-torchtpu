@@ -128,16 +128,13 @@ SWA_PLAN_MAX_TOKENS = 1024
 class SwaPublishPlan(NamedTuple):
     """Record-only part of SWA publishes, for G record vectors at once (one
     per SWA block table); layers using one vector differ by a whole-page row
-    shift (see `swa_publish_plan`).
+    shift (see `swa_publish_plan`)."""
 
-    Publisher rows come in blocks of L (SparseCore lanes) rows: block 4q + j
-    holds 128-word segment j of the pairs of sorted slots [qL, qL + L).
-    """
-
-    # [G * 3 * 4P], flat as the SparseCore writer reads it: per group, per
-    # publisher row, the pool row it writes before the shift (4 * pair +
-    # segment, -1 for none), then the rows of its low and high values in
-    # `_value_rows` order (masks drop the halves a pair does not write).
+    # [G * 3 * P], flat as the SparseCore writer reads it: per group, per
+    # sorted slot, the first pool row its pair writes before the shift
+    # (4 * pair, -1 for none), then the segment-0 rows of its low and high
+    # values in `_value_rows` (masks drop the halves the pair does not
+    # write). Value rows are -1 only in writer blocks without a record.
     rows: jax.Array
     masks: jax.Array  # [G * P, 128] per slot: the BF16 halves its pair writes
 
@@ -185,29 +182,27 @@ def _plan_records(records, lanes):
     next_order = jnp.concatenate((order[1:], jnp.zeros(1, jnp.int32)))[:n]
     even = ids % 2 == 0
     has_odd = (~even) | (next_ids // 2 == pairs)
-    # Only a pair's first slot writes. Every row gathers real value rows
-    # (ignored lanes in these gathers gave intermittently wrong words on v7x);
-    # the slot's own token stands in for a half its mask drops.
-    spare = jnp.arange(slots - n, dtype=jnp.int32) % n
-    low = jnp.concatenate((order, spare))
-    high = jnp.concatenate((jnp.where(even & has_odd, next_order, order), spare))
     pad = (0, slots - n)
-    pool_row = jnp.pad(jnp.where(first, pairs * 4, -1), pad, constant_values=-1)
-    segment = jnp.arange(4, dtype=jnp.int32)[None, :, None]
+    # Only a pair's first slot writes. Records sort first, so a writer block
+    # past the last record holds none; it is skipped. In the others every
+    # lane gathers real value rows (ignored lanes in these gathers gave
+    # intermittently wrong words on v7x): a slot's own token stands in for a
+    # half its mask drops.
+    spare = jnp.arange(slots - n, dtype=jnp.int32) % n
+    written = jnp.arange(slots) // lanes * lanes < jnp.sum(records >= 0)
 
-    def rows(per_slot, row):
-        per_slot = per_slot.reshape(slots // lanes, 1, lanes)
-        return row(per_slot, segment).reshape(-1)
+    def value_rows(token):
+        return jnp.where(written, _value_row(jnp.concatenate((token, spare)), 0), -1)
 
     masks = jnp.where(even, jnp.int32(65535), 0) | jnp.where(
         has_odd, jnp.int32(-65536), 0
     )
     return (
-        jnp.stack(
+        jnp.concatenate(
             (
-                rows(pool_row, lambda r, j: jnp.where(r >= 0, r + j, -1)),
-                rows(low, _value_row),
-                rows(high, _value_row),
+                jnp.pad(jnp.where(first, pairs * 4, -1), pad, constant_values=-1),
+                value_rows(order),
+                value_rows(jnp.where(even & has_odd, next_order, order)),
             )
         ),
         jnp.broadcast_to(jnp.pad(masks, pad)[:, None], (slots, 128)),
@@ -257,18 +252,21 @@ def write_swa_word_pool_planned(
 def _publish_planned(banks, values, plan, group, shift, page_size, capacity, info, raw):
     """Pack and read-modify-write planned, shifted SWA rows on SparseCore.
 
-    Each writer block gathers its pairs' low and high value segments by row,
-    so the TensorCore only widens the values to one 32-bit word per BF16.
+    Writer block (q, j) holds 128-word segment j of the pairs of slots
+    [qL, qL + L) (L lanes); it gathers their low and high value segments by
+    row, so the TensorCore only widens the values to one 32-bit word per BF16.
     """
     if shift % page_size:
         raise ValueError("SWA plans move by whole pages only")
     lanes, cores = info.num_lanes, info.num_cores * info.num_subcores
     slots = swa_plan_slots(values.shape[0])
-    if plan.masks.shape[0] * 12 != plan.rows.size or plan.masks.shape[0] % slots:
+    if plan.masks.shape[0] * 3 != plan.rows.size or plan.masks.shape[0] % slots:
         raise ValueError("SWA plan does not match the layer's token count")
     if not 0 <= group < plan.masks.shape[0] // slots:
         raise ValueError(f"SWA plan has no group {group}")
-    blocks = 4 * slots // lanes  # per group
+    if cores % 4:
+        raise ValueError("SWA writer workers must split into whole segment sets")
+    slot_blocks = slots // lanes  # per group
     bits = _value_rows(values)
     mesh = plsc.VectorSubcoreMesh(
         num_cores=info.num_cores,
@@ -282,6 +280,7 @@ def _publish_planned(banks, values, plan, group, shift, page_size, capacity, inf
         rows_ref, masks_ref, bits_ref, out_refs, old_ref, word_ref, high_ref, sem
     ):
         core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
+        segment = core % 4  # worker w writes blocks 4q + w % 4
 
         def gather(source, indices, target, semaphore):
             copy = pltpu.make_async_copy(
@@ -291,52 +290,61 @@ def _publish_planned(banks, values, plan, group, shift, page_size, capacity, inf
             return copy
 
         def store(pool_ref, low_ref, hi_ref, mask_ref):
-            low = gather(bits_ref, low_ref[...], word_ref, sem.at[len(banks)])
-            high = gather(bits_ref, hi_ref[...], high_ref, sem.at[len(banks) + 1])
-            # Shift and page are even: the pair moves by shift // 2.
-            moved = pool_ref[...] + 2 * shift
-            selected = jnp.where(
-                (pool_ref[...] >= 0)
-                & (moved >= 2 * page_size)
-                & (moved < 2 * capacity),
-                moved,
-                -1,
-            )
-            mask = mask_ref[...]
-            base = 0
-            for bank in range(len(banks)):
-                valid = (selected >= base) & (selected < base + banks[bank].shape[0])
-                indices = jnp.where(valid, selected - base, -1)
-                read = gather(out_refs[bank], indices, old_ref, sem.at[bank])
-                if bank == 0:
-                    low.wait()
-                    high.wait()
-                    word_ref[...] = (word_ref[...] | (high_ref[...] << 16)) & mask
-                read.wait()
-                old_ref[...] = (old_ref[...] & ~mask) | word_ref[...]
-                write = pltpu.make_async_copy(
-                    old_ref,
-                    out_refs[bank].at[plsc.Indices(indices, ignored_value=-1)],
-                    sem.at[bank],
-                )
-                write.start()
-                write.wait()
-                base += banks[bank].shape[0]
+            lows = low_ref[...]
 
-        def row_block(field):
-            first = (group * 3 + field) * blocks
-            return pl.BlockSpec((lanes,), lambda b: (first + b * cores + core,))
+            @pl.when(lows[0] >= 0)
+            def _():
+                rows = 8 * segment  # `_value_row` steps 8 rows per segment
+                low = gather(bits_ref, lows + rows, word_ref, sem.at[len(banks)])
+                high = gather(
+                    bits_ref, hi_ref[...] + rows, high_ref, sem.at[len(banks) + 1]
+                )
+                # Shift and page are even: the pair moves by shift // 2.
+                moved = pool_ref[...] + segment + 2 * shift
+                selected = jnp.where(
+                    (pool_ref[...] >= 0)
+                    & (moved >= 2 * page_size)
+                    & (moved < 2 * capacity),
+                    moved,
+                    -1,
+                )
+                mask = mask_ref[...]
+                base = 0
+                for bank in range(len(banks)):
+                    valid = (selected >= base) & (
+                        selected < base + banks[bank].shape[0]
+                    )
+                    indices = jnp.where(valid, selected - base, -1)
+                    read = gather(out_refs[bank], indices, old_ref, sem.at[bank])
+                    if bank == 0:
+                        low.wait()
+                        high.wait()
+                        word_ref[...] = (word_ref[...] | (high_ref[...] << 16)) & mask
+                    read.wait()
+                    old_ref[...] = (old_ref[...] & ~mask) | word_ref[...]
+                    write = pltpu.make_async_copy(
+                        old_ref,
+                        out_refs[bank].at[plsc.Indices(indices, ignored_value=-1)],
+                        sem.at[bank],
+                    )
+                    write.start()
+                    write.wait()
+                    base += banks[bank].shape[0]
+
+        def slot_block(field):
+            first = (group * 3 + field) * slot_blocks
+            return pl.BlockSpec((lanes,), lambda b: (first + (b * cores + core) // 4,))
 
         pltpu.emit_pipeline(
             store,
-            grid=(blocks // cores,),
+            grid=(4 * slot_blocks // cores,),
             in_specs=(
-                row_block(0),
-                row_block(1),
-                row_block(2),
+                slot_block(0),
+                slot_block(1),
+                slot_block(2),
                 pl.BlockSpec(
                     (lanes, 128),
-                    lambda b: (group * (slots // lanes) + (b * cores + core) // 4, 0),
+                    lambda b: (group * slot_blocks + (b * cores + core) // 4, 0),
                 ),
             ),
         )(rows_ref, rows_ref, rows_ref, masks_ref)
