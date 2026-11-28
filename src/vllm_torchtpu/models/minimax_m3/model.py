@@ -182,7 +182,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         pre-attention one, so the next fused add + norm sees
         ``ffn + attn + residual``."""
         attn = self.self_attn(positions, hidden_states, half=whole)
-        shard = tensor_model_parallel_reduce_scatter(attn + residual / self.tp_size, 0)
+        shard = _reduce_scatter_rows(attn + residual / self.tp_size)
         normed = _all_gather_rows(
             self.post_attention_layernorm(shard), envs.TPU_MINIMAX_M3_SP_FP8_GATHER
         )
@@ -269,9 +269,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 shard = sp_o_proj.sp_o_proj(o_proj, attn) + rows
             else:
                 attn = self.self_attn(positions, normed, half=whole)
-                shard = tensor_model_parallel_reduce_scatter(
-                    attn + hidden_states / self.tp_size, 0
-                )
+                shard = _reduce_scatter_rows(attn + hidden_states / self.tp_size)
         else:
             gather = (
                 self._norm_gather_pieces
@@ -298,7 +296,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 update = sp_o_proj.sp_o_proj(o_proj, attn, pieces)
             else:
                 attn = self.self_attn(positions, normed, half=whole)
-                update = tensor_model_parallel_reduce_scatter(attn, 0)
+                update = _reduce_scatter_rows(attn)
         shard, update = self._ffn_sp(shard, update, halves is not None)
         return layer_input, shard, update
 
@@ -345,7 +343,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
         )
         if n == 1:
-            return shard, tensor_model_parallel_reduce_scatter(ffn(gathered), 0)
+            return shard, _reduce_scatter_rows(ffn(gathered))
         # The MoE's padding mask is indexed by row: give it piece-major rows
         # (the halves layout gathers the step's rows in order).
         rows = (
@@ -360,13 +358,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 piece_rows = functools.partial(_rows_slice, rows, i * per, per)
                 with token_padding.padding_of_rows(piece_rows):
                     out = ffn(piece)
-                out_updates.append(tensor_model_parallel_reduce_scatter(out, 0))
+                out_updates.append(_reduce_scatter_rows(out))
             return shard, torch.cat(out_updates)
         with (
             contextlib.nullcontext() if halves else token_padding.padding_of_rows(rows)
         ):
             out = ffn(gathered)
-        out_updates = [tensor_model_parallel_reduce_scatter(o, 0) for o in out.chunk(n)]
+        out_updates = [_reduce_scatter_rows(o) for o in out.chunk(n)]
         return shard, torch.cat(out_updates)
 
     def _norm_gather_pieces(
@@ -472,6 +470,20 @@ _PIECE_ROW_TILE = 32
 
 
 _FP8_MAX = 448.0
+
+
+def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
+    """Reduce-scatter step rows ``x`` over TP: rank r gets rows block r.
+
+    Scattered over a leading [tp] axis of a [tp, rows / tp, ...] view, so a
+    shard that is not a whole number of bf16 sublane tiles (16 rows; the
+    40-60-row shards of the 320-480-token decode buckets) still lowers to a
+    reduce-scatter: scattered over the row axis itself, XLA lowered those
+    steps' reduce-scatters as all-reduces.
+    """
+    tp = get_tensor_model_parallel_world_size()
+    shards = x.view(tp, x.shape[0] // tp, *x.shape[1:])
+    return tensor_model_parallel_reduce_scatter(shards, 0).view(-1, *x.shape[1:])
 
 
 def _all_gather_rows(x: torch.Tensor, fp8: bool) -> torch.Tensor:
