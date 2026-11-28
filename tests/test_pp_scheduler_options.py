@@ -967,6 +967,18 @@ def test_a_decode_leg_keeps_a_divergent_hit_for_its_transfer_connector(
         assert got == ("blocks", 8192, 0, True)
 
 
+def test_the_ext_room_reads_vllms_reservation_not_the_prefetch_counter():
+    """_free_blocks_for_ext runs on every sort and promotion. It reads vLLM's
+    own _inflight_prefill_reserved_blocks (a sum of block counts taken with
+    the admission cap, which writes no state), not PrefixAwareScheduler's
+    override, which counts a call at the prefetch cap as a refused load."""
+    assert PrefixAwareScheduler not in TpuPipelineChunkScheduler.__mro__
+    assert (
+        TpuPipelineChunkScheduler._inflight_prefill_reserved_blocks
+        is Scheduler._inflight_prefill_reserved_blocks
+    )
+
+
 def test_prefix_aware_answers_the_admission_lookup_from_the_memo():
     memo = []
 
