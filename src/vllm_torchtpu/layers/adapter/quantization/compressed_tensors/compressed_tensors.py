@@ -47,6 +47,7 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8Config,
     VllmFp8LinearMethodTPU,
 )
+from vllm_torchtpu.layers.adapter.quantization.int8 import VllmInt8LinearMethodTPU
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
 from vllm_torchtpu.layers.core.quant_methods import (
     COMPRESSED_TENSORS,
@@ -65,6 +66,27 @@ def _is_weight_fp8(weight_quant: QuantizationArgs | None) -> bool:
         weight_quant is not None
         and weight_quant.type == QuantizationType.FLOAT
         and weight_quant.num_bits == 8
+    )
+
+
+def _is_w8a8_int8_channel(
+    weight_quant: QuantizationArgs | None,
+    input_quant: QuantizationArgs | None,
+) -> bool:
+    """Static symmetric INT8 weights per output channel, dynamic INT8 tokens."""
+    return (
+        weight_quant is not None
+        and input_quant is not None
+        and weight_quant.type == QuantizationType.INT
+        and int(weight_quant.num_bits) == 8
+        and weight_quant.strategy == QuantizationStrategy.CHANNEL
+        and weight_quant.symmetric
+        and not weight_quant.dynamic
+        and input_quant.type == QuantizationType.INT
+        and int(input_quant.num_bits) == 8
+        and input_quant.strategy == QuantizationStrategy.TOKEN
+        and input_quant.symmetric
+        and input_quant.dynamic
     )
 
 
@@ -87,7 +109,7 @@ def _build_fp8_config(
     weight_quant: QuantizationArgs,
     input_quant: QuantizationArgs | None,
 ) -> VllmFp8Config:
-    """Adapt a matched compressed-tensors FP8 scheme into a VllmFp8Config.
+    """Adapt a matched compressed-tensors FP8 or INT8 scheme into a VllmFp8Config.
 
     This reuses VllmFp8Config/VllmFp8LinearMethodTPU/VllmFp8MoEMethodTPU's
     existing dequant/requant runtime path instead of duplicating it.
@@ -115,7 +137,12 @@ def _build_fp8_linear_method(
     input_quant: QuantizationArgs | None,
 ) -> VllmFp8LinearMethodTPU:
     fp8_config = _build_fp8_config(weight_quant, input_quant)
-    return VllmFp8LinearMethodTPU(fp8_config, fp8_config.get_linear_config(layer))
+    method_cls = (
+        VllmInt8LinearMethodTPU
+        if _is_w8a8_int8_channel(weight_quant, input_quant)
+        else VllmFp8LinearMethodTPU
+    )
+    return method_cls(fp8_config, fp8_config.get_linear_config(layer))
 
 
 def _raise_not_implemented(scheme_class: str) -> None:
@@ -227,7 +254,9 @@ class VllmCompressedTensorsConfig(CompressedTensorsConfig, VllmQuantConfig):
                 # This is a bypass way of handling FP8 as a compressed tensors method
                 # for this is not implemented yet in vllm-torchtpu. Since this was an
                 # existing code, it has been moved here to ensure backward compatibility
-                if _is_weight_fp8(weight_quant):
+                if _is_weight_fp8(weight_quant) or _is_w8a8_int8_channel(
+                    weight_quant, input_quant
+                ):
                     return _build_fp8_linear_method(layer, weight_quant, input_quant)
 
                 # get_scheme will raise NotImplementedError since custom
