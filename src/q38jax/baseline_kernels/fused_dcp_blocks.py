@@ -75,7 +75,7 @@ def _sort(x):
     return x
 
 
-def _kernel(vals_ref, pos_ref, out_ref, *, k):
+def _kernel(vals_ref, pos_ref, out_ref, *, k, own_local=None):
     d, tr, w = vals_ref.shape
     parts_b, parts_p = [], []
     for r in range(d):
@@ -124,6 +124,15 @@ def _kernel(vals_ref, pos_ref, out_ref, *, k):
     fullb = jnp.broadcast_to(full[None], key.shape)
     keep_full = (key > kth[None]) | ((key == kth[None]) & (pos <= thr_pos[None]))
     keep = filled & ((fullb & keep_full) | (jnp.logical_not(fullb) & (key >= KEY_NEG_INF)))
+    if own_local is not None:
+        # q38jax: this rank's winners only (candidates of vals_ref[0]), as rank-local group ids in
+        # candidate order; no sort. own_local = (interleave, world).
+        il, world = own_local
+        own = keep.reshape(d * w, tr)[:w]
+        p0 = pos.reshape(d * w, tr)[:w]
+        local = (p0 // (il * world)) * il + p0 % il
+        out_ref[...] = jnp.where(own, local, -1).T
+        return
     masked = jnp.where(keep, pos, EMPTY)
     srt = _sort(masked)
     first = srt.reshape(d * w, tr)[:k]  # (k, tr)
@@ -151,3 +160,26 @@ def fused_dcp_blocks(vals_pair, pos_pair, block_topk, *, tr=128, interpret=False
         interpret=pltpu.InterpretParams() if interpret else False,
     )(vals_pair, pos_pair)
     return out[:t]
+
+
+@functools.partial(jax.jit, static_argnames=("block_topk", "interleave", "world", "tr", "interpret"))
+def dcp_own_selection(vals_pair, pos_pair, block_topk, *, interleave, world, tr=128, interpret=False):
+    """q38jax: fused_dcp_blocks' winners restricted to this rank's list (vals_pair[0] / pos_pair[0],
+    global group ids), returned as rank-local group ids in list order, -1 elsewhere [t, w]. The
+    same keep rule (radix k-th, lower group id wins ties), so the two ranks' outputs together are
+    exactly fused_dcp_blocks' selection; the bitonic sort and the global ids drop out."""
+    d, t, w = vals_pair.shape
+    if t % tr or w != block_topk:
+        raise ValueError(f"rows {t} must be a multiple of {tr} and lists {w} wide = k {block_topk}")
+    return pl.pallas_call(
+        functools.partial(_kernel, k=block_topk, own_local=(interleave, world)),
+        grid=(t // tr,),
+        in_specs=[
+            pl.BlockSpec((d, tr, w), lambda i: (0, i, 0)),
+            pl.BlockSpec((d, tr, w), lambda i: (0, i, 0)),
+        ],
+        out_specs=pl.BlockSpec((tr, w), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((t, w), jnp.int32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=pltpu.InterpretParams() if interpret else False,
+    )(vals_pair, pos_pair)

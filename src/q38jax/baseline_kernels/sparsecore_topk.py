@@ -40,6 +40,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
+from .tpu_info import tpu_info as _tpu_info
 from jax.experimental.pallas import tpu_sc as plsc
 
 LANES = 16
@@ -749,7 +750,7 @@ def _sc_topk_direct(
     b, n = scores.shape
     if bounded_copy and (p != 1 or local_idxs is not None):
         raise ValueError("bounded_copy reads one whole row per subcore (p == 1)")
-    info = pltpu.get_tpu_info()
+    info = _tpu_info()
     sc = info.sparse_core
     if sc is None:
         raise NotImplementedError("SparseCore is not available")

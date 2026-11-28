@@ -7,6 +7,8 @@ read them (q38jax.baseline_kernels).
 """
 from __future__ import annotations
 
+import os
+
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding
@@ -16,6 +18,17 @@ from q38jax import config as C
 from q38jax.config import BF16, F32, FP8
 
 AX = "x"
+SP_PAGE = 512  # sequence-parallel QSA: KV page rows (tokens), one table entry each
+
+
+def qsa_sp() -> bool:
+    """Q38JAX_QSA_LAYOUT=sp: sequence-parallel QSA (each device its own tokens with all 24 heads,
+    full replicated KV / indexer caches, rows hold both kv heads: K0, V0, K1, V1); dcp: the q38mm
+    baseline's head-parallel DCP-pair layout. Read per call (anvil applies --env after import)."""
+    mode = os.environ.get("Q38JAX_QSA_LAYOUT", "sp")
+    if mode not in ("sp", "dcp"):
+        raise ValueError(f"Q38JAX_QSA_LAYOUT={mode}: sp or dcp")
+    return mode == "sp"
 
 
 def _s(mesh: Mesh | None, shape, dtype, spec: P):
@@ -46,7 +59,8 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E) 
     }
     col = P(None, None, AX)
     qsa = {
-        "wq": _s(mesh, (nq, C.H, C.NQ * 2 * C.HD), BF16, col),  # per head [q; gate], 3 heads / device
+        # per head [q; gate]; dcp: 3 heads / device, sp: all heads on every device
+        "wq": _s(mesh, (nq, C.H, C.NQ * 2 * C.HD), BF16, R if qsa_sp() else col),
         "wk": _s(mesh, (nq, C.H, C.NKV * C.HD), BF16, R),
         "wv": _s(mesh, (nq, C.H, C.NKV * C.HD), BF16, R),
         "q_norm": _s(mesh, (nq, C.HD), BF16, R),
@@ -104,10 +118,12 @@ def state_specs(mesh: Mesh | None, max_len: int, layers: int = C.LAYERS) -> dict
         raise ValueError(f"max_len {max_len} must be a multiple of {C.DCP * C.DCP_PAGE}")
     pages = max_len // (C.DCP * C.DCP_PAGE)
     kpages = max_len // (C.DCP * C.COMPRESS * C.KC_PAGE)
+    if qsa_sp():  # every device a full copy: max_len rows, all groups
+        pages, kpages = max_len // SP_PAGE, max_len // (C.COMPRESS * C.KC_PAGE)
     return {
         # One array per QSA layer: the kernels read them in place, and a write never shares a
         # buffer with another layer's read (layer-paired pages made XLA copy the whole cache).
-        "kv": [_s(mesh, (C.NDEV, pages, C.DCP_PAGE, 1, C.KV_SLOTS, C.HD), FP8, dev)
+        "kv": [_s(mesh, (C.NDEV, pages, SP_PAGE if qsa_sp() else C.DCP_PAGE, 1, C.KV_SLOTS, C.HD), FP8, dev)
                for _ in range(nq)],
         "kc": [_s(mesh, (C.NDEV, kpages, C.KC_PAGE // 2, 2, C.KC_LANES), BF16, dev)
                for _ in range(nq)],
@@ -131,11 +147,24 @@ def _kv_dev(x: jax.Array) -> jax.Array:
     return x.reshape(C.NKV, C.NDEV // (C.NKV * C.DCP), C.DCP, *x.shape[1:])
 
 
+def max_len_of(kv: jax.Array) -> int:
+    """Cache rows of a layer's kv state (global or per-device shape)."""
+    return kv.shape[1] * (SP_PAGE if qsa_sp() else C.DCP * C.DCP_PAGE)
+
+
 def kv_tokens(kv: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """A layer's K, V [L, NKV, HD] from its cache kv [NDEV, pages, DCP_PAGE, 1, 4, HD]."""
+    """A layer's K, V [L, NKV, HD] from its cache kv [NDEV, pages, page, 1, 4, HD]."""
+    if qsa_sp():
+        x = kv[0].reshape(-1, C.KV_SLOTS, C.HD)
+        return x[:, 0::2], x[:, 1::2]
     x = _kv_dev(kv)[:, 0, :, :, :, 0]  # [NKV, DCP, pages, DCP_PAGE, 4, HD]
     x = x.transpose(2, 1, 3, 0, 4, 5).reshape(-1, C.NKV, C.KV_SLOTS, C.HD)
     return x[:, :, 0], x[:, :, 1]
+
+
+def kv_rows_sp(k: jax.Array, v: jax.Array) -> jax.Array:
+    """Sequence-parallel cache rows [..., 1, 4, HD] of fp8 K, V [..., NKV, HD]: K0, V0, K1, V1."""
+    return jnp.stack([k, v], -2).reshape(*k.shape[:-2], 1, C.KV_SLOTS, C.HD)
 
 
 def kv_rows(k: jax.Array, v: jax.Array) -> jax.Array:
@@ -147,6 +176,10 @@ def kv_rows(k: jax.Array, v: jax.Array) -> jax.Array:
 def kv_write(kv: jax.Array, k: jax.Array, v: jax.Array, c0) -> jax.Array:
     """Write a chunk's fp8 K, V [T, NKV, HD] (c0, T multiples of DCP * DCP_PAGE) into every replica."""
     t = k.shape[0]
+    if qsa_sp():
+        x = kv_rows_sp(k, v).reshape(1, t // SP_PAGE, SP_PAGE, 1, C.KV_SLOTS, C.HD)
+        x = jnp.broadcast_to(x, (kv.shape[0],) + x.shape[1:])
+        return jax.lax.dynamic_update_slice(kv, x, (0, c0 // SP_PAGE, 0, 0, 0, 0))
     x = kv_rows(k, v).reshape(t // (C.DCP * C.DCP_PAGE), C.DCP, C.DCP_PAGE, C.NKV, 1, C.KV_SLOTS, C.HD)
     x = x.transpose(3, 1, 0, 2, 4, 5, 6)[:, None]  # [NKV, 1, DCP, pages, DCP_PAGE, 1, 4, HD]
     x = jnp.broadcast_to(x, (C.NKV, C.NDEV // (C.NKV * C.DCP)) + x.shape[2:])
@@ -156,12 +189,16 @@ def kv_write(kv: jax.Array, k: jax.Array, v: jax.Array, c0) -> jax.Array:
 
 def kv_replicate(kv: jax.Array) -> jax.Array:
     """Copy replica 0 of every (kv head, DCP rank) to the other devices holding it (test inits)."""
+    if qsa_sp():
+        return jnp.broadcast_to(kv[:1], kv.shape)
     x = _kv_dev(kv)
     return jnp.broadcast_to(x[:, :1], x.shape).reshape(kv.shape)
 
 
 def kc_replicate(kc: jax.Array) -> jax.Array:
     """Copy devices 0, 1 (DCP ranks 0, 1) to the other devices (test inits)."""
+    if qsa_sp():
+        return jnp.broadcast_to(kc[:1], kc.shape)
     return jnp.tile(kc[: C.DCP], (C.NDEV // C.DCP,) + (1,) * (kc.ndim - 1))
 
 
@@ -170,8 +207,16 @@ _KC_OWN = C.DCP_PAGE // C.COMPRESS  # consecutive groups one DCP rank owns
 
 def kc_groups(kc: jax.Array) -> jax.Array:
     """Compressed keys [G, DIDX] from a layer's kc [NDEV, kpages, 16, 2, KC_LANES]."""
+    if qsa_sp():
+        return kc[0].reshape(-1, C.KC_LANES)[:, : C.DIDX]
     x = kc[: C.DCP].reshape(C.DCP, -1, _KC_OWN, C.KC_LANES)[..., : C.DIDX]  # device r holds rank r
     return x.transpose(1, 0, 2, 3).reshape(-1, C.DIDX)
+
+
+def kc_chunk_sp(g: jax.Array) -> jax.Array:
+    """Sequence-parallel: a chunk's groups [T/4, DIDX] -> pages [T/128, 16, 2, KC_LANES]."""
+    x = jnp.pad(g, ((0, 0), (0, C.KC_LANES - C.DIDX)))
+    return x.reshape(-1, C.KC_PAGE // 2, 2, C.KC_LANES)
 
 
 def kc_chunk(g: jax.Array) -> jax.Array:
@@ -183,5 +228,8 @@ def kc_chunk(g: jax.Array) -> jax.Array:
 
 def kc_write(kc: jax.Array, g: jax.Array, c0) -> jax.Array:
     """Write a chunk's groups [T/4, DIDX] (c0, T multiples of DCP * DCP_PAGE) into every replica."""
+    if qsa_sp():
+        x = jnp.broadcast_to(kc_chunk_sp(g)[None], (kc.shape[0],) + kc_chunk_sp(g).shape)
+        return jax.lax.dynamic_update_slice(kc, x, (0, c0 // (C.COMPRESS * C.KC_PAGE), 0, 0, 0))
     x = jnp.tile(kc_chunk(g), (C.NDEV // C.DCP, 1, 1, 1, 1))
     return jax.lax.dynamic_update_slice(kc, x, (0, c0 // (C.DCP * C.COMPRESS * C.KC_PAGE), 0, 0, 0))

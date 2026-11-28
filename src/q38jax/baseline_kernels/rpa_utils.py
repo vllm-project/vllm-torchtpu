@@ -16,6 +16,7 @@
 import jax
 import jax.experimental.pallas as pl
 import jax.experimental.pallas.tpu as pltpu
+from .tpu_info import tpu_info as _tpu_info
 import jax.numpy as jnp
 
 
@@ -51,7 +52,7 @@ def broadcast_minor(src, shape):
     """Broadcasts 'src' to 'shape' in the minor dimension."""
     if src.shape == shape:
         return src
-    num_lanes = pltpu.get_tpu_info().num_lanes
+    num_lanes = _tpu_info().num_lanes
     assert src.shape[:-1] == shape[:-1]
     assert src.shape[-1] % num_lanes == 0
     target_minor = align_to(shape[-1], src.shape[-1])
@@ -71,7 +72,7 @@ def get_dtype_bits(dtype):
 def strided_load(ref, start_row, num_rows, step, *, dtype=None):
     """Loads data from HBM with strided access, handling 128-lane alignment."""
     _, row_width = ref.shape
-    num_lanes = pltpu.get_tpu_info().num_lanes
+    num_lanes = _tpu_info().num_lanes
     num_sub_lanes = row_width // num_lanes
     ref_flat = ref.reshape(-1, num_lanes)
 
@@ -97,7 +98,7 @@ def strided_store(ref, start, sz, step, val):
     assert ref.shape == val.shape
     assert ref.ndim == 2
     rows, cols = ref.shape
-    num_lanes = pltpu.get_tpu_info().num_lanes
+    num_lanes = _tpu_info().num_lanes
     assert cols % num_lanes == 0
     folds = cols // num_lanes
     ref = ref.reshape(rows * folds, num_lanes)
