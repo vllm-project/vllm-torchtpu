@@ -187,7 +187,7 @@ def ngram_ids(
             blocks.append(
                 torch.remainder(mixed.unsqueeze(-1), vocab_sizes[heads]) + offsets[heads]
             )
-        else:  # trace-time constants (VLLM_TPU_MK_PLE_TRIM): same int64 math
+        else:  # trace-time constants: same int64 math
             blocks.append(
                 torch.stack(
                     [
@@ -440,6 +440,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self.register_buffer("layer_multipliers", torch.tensor(multipliers))
         self.register_buffer("ngram_heads_vocab_sizes", torch.tensor(sizes))
         self.register_buffer("ngram_heads_offsets", torch.tensor(offsets))
+        # The hash buffers as Python ints, traced as constants: int64 operands cost an
+        # X64 split op each per step. load_weights refreshes them from the checkpoint.
+        self._hash_constants = (multipliers, sizes, offsets)
         divisor = config.make_ngram_vocab_size_divisible_by
         table_prefix = f"{prefix}.ngram_embedding"
         self.ngram_embedding = table_factory(
@@ -478,15 +481,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 f"request; ngram_size={self.ngram_size} needs "
                 f"{self.ngram_size - 1}."
             )
-        consts = getattr(self, "_hash_constants", None)
-        if envs.VLLM_TPU_MK_PLE_TRIM and consts is not None:
-            multipliers, sizes, offsets = consts
-        else:
-            multipliers, sizes, offsets = (
-                self.layer_multipliers,
-                self.ngram_heads_vocab_sizes,
-                self.ngram_heads_offsets,
-            )
+        multipliers, sizes, offsets = self._hash_constants
         return ngram_ids(
             input_ids,
             ngram_context,
@@ -553,8 +548,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             else:
                 raise ValueError(f"Unexpected PLE embedding weight {name!r}.")
             loaded.add(name)
-        # The loaded hash buffers as Python ints: VLLM_TPU_MK_PLE_TRIM traces them
-        # as constants (no int64 operands to split per step).
         self._hash_constants = tuple(
             [int(v) for v in self.get_buffer(n).cpu().tolist()]
             for n in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
