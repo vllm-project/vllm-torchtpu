@@ -152,6 +152,27 @@ def test_fused_gates_are_bitwise_identical(tokens):
 
 
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
+@pytest.mark.parametrize("tokens", [16, 48, 128])
+def test_unpinned_seam_inputs_are_bitwise_identical(tokens):
+    fused = {
+        "unpadded_gates": True,
+        "gate_input_mode": mhc.GateInputMode.HBM,
+        "early_prep": True,
+        "fused_gates": True,
+    }
+    args = _inputs(tokens)
+    ref = jax.jit(lambda *a: _layers(fused, *a))(*args)
+    unpinned = {**fused, "unpinned_seam_inputs": True}
+    got = jax.jit(lambda *a: _layers(unpinned, *a))(*args)
+    for r, g in zip(ref, got, strict=True):
+        assert r.shape == g.shape and r.dtype == g.dtype
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(r).view(np.uint8),
+            np.ascontiguousarray(g).view(np.uint8),
+        )
+
+
+@pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
 def test_one_gate_block_matches_the_wide_form_bitwise():
     # Gate columns are independent: a 128-column block (one vreg per comb
     # entry) must equal the same columns of a 256-column [M,M,N] block.

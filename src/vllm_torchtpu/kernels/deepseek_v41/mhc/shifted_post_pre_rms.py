@@ -80,6 +80,7 @@ def shifted_post_pre_rms(
     sinkhorn_repeat: int = 20,
     gate_input_mode: GateInputMode = GateInputMode.HBM,
     constrain_activations_to_hbm: bool = True,
+    unpinned_seam_inputs: bool = False,
     norm_weight: jax.Array | None = None,
     norm_eps: float = 1e-06,
     unpadded_gates: bool = False,
@@ -107,6 +108,9 @@ def shifted_post_pre_rms(
         second ``pallas_call``; with the next call in ``GateInputMode.HBM``
         they reach it through HBM, so they do not have to come back into VMEM
         ahead of it (bitwise identical to the separate gate kernel).
+        ``unpinned_seam_inputs`` leaves ``x`` and the HBM-mode gates unconstrained,
+        so XLA can hand over a producer's VMEM output instead of evicting it
+        to HBM right before the call (an exposed copy at decode sizes).
     """
     t, d = x.shape
     token_tile = _token_tile(t)
@@ -512,12 +516,15 @@ def shifted_post_pre_rms(
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    seam = pl.BlockSpec(memory_space=pl.ANY) if unpinned_seam_inputs else hbm
     gate_args = (post.reshape(t, m).T, comb.transpose(1, 2, 0), pre.T)
     if gate_input_mode == GateInputMode.HBM:
-        gate_spec = hbm
-        gate_args = tuple(
-            pltpu.with_memory_space_constraint(gate, pltpu.HBM) for gate in gate_args
-        )
+        gate_spec = seam
+        if not unpinned_seam_inputs:
+            gate_args = tuple(
+                pltpu.with_memory_space_constraint(gate, pltpu.HBM)
+                for gate in gate_args
+            )
         gate_scratch_shapes = tuple(
             pltpu.VMEM(gate.shape, gate.dtype) for gate in gate_args
         )
@@ -564,7 +571,7 @@ def shifted_post_pre_rms(
 
     outputs = pl.pallas_call(
         wrapped,
-        in_specs=[hbm, hbm, gate_spec, gate_spec, gate_spec, hbm]
+        in_specs=[seam, hbm, gate_spec, gate_spec, gate_spec, hbm]
         + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
         + [tuple(hbm for _ in param_args)],
         out_specs=[hbm, hbm] + [vmem] * len(logit_outputs) + gate_out_specs,
@@ -606,7 +613,7 @@ def shifted_post_pre_rms(
         ),
     )(
         pltpu.with_memory_space_constraint(x, pltpu.HBM)
-        if constrain_activations_to_hbm
+        if constrain_activations_to_hbm and not unpinned_seam_inputs
         else x,
         pltpu.with_memory_space_constraint(flat, pltpu.HBM)
         if constrain_activations_to_hbm

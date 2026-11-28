@@ -13,6 +13,10 @@ from vllm_torchtpu.kernels.deepseek_v41.mhc import shifted_post_pre_rms
 
 _post_pre_rms_op = None
 
+# Decode-size seams take x and the gates wherever their producers left them:
+# at these sizes an eviction to HBM right before the call is not hidden.
+_VMEM_SEAM_MAX_TOKENS = 128
+
 
 def _post_pre_rms_jax(
     x: jax.Array,
@@ -103,6 +107,7 @@ def _post_pre_rms_jax(
         sinkhorn_repeat=repeats,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
+        unpinned_seam_inputs=flat.shape[0] <= _VMEM_SEAM_MAX_TOKENS,
         **_gate_layout(),
     )
 
