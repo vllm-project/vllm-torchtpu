@@ -20,6 +20,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from ..tpu_info import tpu_info as _tpu_info
 from jax.experimental.pallas import tpu_sc as plsc
 
 SCAN_UNROLL = 8
@@ -196,7 +197,7 @@ def pack_owned_winners(
         raise ValueError(f"slots must be int32, got {slots.dtype}")
     if idxs is not None and idxs.dtype != jnp.int32:
         raise ValueError(f"idxs must be int32, got {idxs.dtype}")
-    sc = pltpu.get_tpu_info().sparse_core
+    sc = _tpu_info().sparse_core
     if sc is None:
         raise NotImplementedError("SparseCore is not available")
 

@@ -63,7 +63,7 @@ class Q38JaxQsa(JaxBenchCase):
         "tokens": [8192], "context": [0, 4096, 131072, 253952], "xprof": ["tokens8192-context131072"]}
 
     def mesh(self, devices: Sequence[jax.Device]) -> Mesh:
-        self._mesh = Mesh(np.array(devices).reshape(-1), ("x",))
+        self._mesh = fast.dcp_mesh(devices)
         return self._mesh
 
     def bucket(self, s: ChunkBucket) -> ChunkBucket:
@@ -112,6 +112,8 @@ class Q38JaxQsa(JaxBenchCase):
         wspec = jax.tree.map(lambda s: P(*s[1:]), layout.weight_specs(None, LAYERS)["qsa"])
         sspec = layout.state_specs(None, MAX_LEN, LAYERS)
 
+        bad_chunk = fast.check_chunk(inputs["c0"], bucket.tokens)
+
         def body(w, kv, kc, a, c0):
             tl = a.shape[0]
             pos = c0 + jax.lax.axis_index("x") * tl + jnp.arange(tl, dtype=jnp.int32)
@@ -126,7 +128,7 @@ class Q38JaxQsa(JaxBenchCase):
             ref_blocks = self._ref_select(w, inputs["a_in"], layout.kc_groups(kc), inputs["c0"])
             bad = jnp.sum(jnp.any(ref_blocks != blocks, axis=1)).astype(jnp.float32)
         new = dict(inputs, kv=kv, kc=kc)
-        return (out, blocks, (1.0 + bad).reshape(1)), new
+        return (fast.poison(out, bad_chunk), blocks, (1.0 + bad).reshape(1)), new
 
     def reference_forward(self, weights: Any, inputs: Any, bucket: ChunkBucket) -> Any:
         w = self._w(weights)

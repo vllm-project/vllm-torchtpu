@@ -74,7 +74,7 @@ class Q38JaxPrefill(JaxBenchCase):
         "xprof": ["tokens8192-context4096", "tokens8192-context131072"]}
 
     def mesh(self, devices: Sequence[jax.Device]) -> Mesh:
-        self._mesh = Mesh(np.array(devices).reshape(-1), ("x",))
+        self._mesh = fast.dcp_mesh(devices)
         return self._mesh
 
     def bucket(self, s: ChunkBucket) -> ChunkBucket:

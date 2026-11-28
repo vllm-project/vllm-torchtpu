@@ -21,6 +21,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from ..tpu_info import tpu_info as _tpu_info
 
 # --------------------------------------------------------------------------- #
 # Context-parallel helpers.
@@ -122,7 +123,7 @@ def generate_max_steps(
         + 11  # num_steps and other scalar inputs
     ) * 4  # 4 bytes per int32 element
 
-    tpu_info = pltpu.get_tpu_info()
+    tpu_info = _tpu_info()
     smem_limit_bytes = tpu_info.smem_capacity_bytes - (32 * 1024)
     smem_limit_bytes //= 2  # Use half of the SMEM for metadata.
     available_bytes = max(0, smem_limit_bytes - fixed_bytes)

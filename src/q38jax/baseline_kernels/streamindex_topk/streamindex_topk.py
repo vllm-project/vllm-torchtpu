@@ -25,6 +25,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
+from ..tpu_info import tpu_info as _tpu_info
 from jax.sharding import PartitionSpec as P
 
 from ..sparsecore_topk import (
@@ -123,7 +124,7 @@ class _BlockedPrefillConfig:
         """Computes the blocked-prefill layout parameters for a kernel pass."""
         tok_blk = math.gcd(bq_sz, 32)
         num_tok_blks = bq_sz // tok_blk
-        num_head_groups = math.gcd(num_q_heads, pltpu.get_tpu_info().num_mxus)
+        num_head_groups = math.gcd(num_q_heads, _tpu_info().num_mxus)
         heads_per_group = num_q_heads // num_head_groups
 
         lane_chunk = math.gcd(bkv_sz, 256)
@@ -1196,6 +1197,7 @@ def _effective_row_lengths(
         "tile_aligned_scores",
         "skip_empty_seqs",
         "rowlen_onehot",
+        "scheduling_group_slot",
     ),
 )
 def streamindex_topk(
@@ -1232,8 +1234,13 @@ def streamindex_topk(
     short_split: jax.Array | None = None,
     skip_empty_seqs: bool = False,
     rowlen_onehot: bool = False,
+    scheduling_group_slot: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """StreamIndex Top-K retrieval.
+
+    ``scheduling_group_slot`` (from the main tree's streamindex_topk): a per-call-site slot owning a
+    fixed block of scheduling group ids, so jit-cached calls of later layers do not reuse the first
+    layer's ids (one group across layers fails the compile with "annotation groups with gaps").
 
     ``skip_empty_seqs`` (q38mm-kernidx F2): in single-chunk schedules the
     variable-length passes give zero-length sequences no query block instead
@@ -1764,7 +1771,9 @@ def streamindex_topk(
         # Ids count from 1, so the 0 is never a real group: a single chunk has no
         # pair to annotate and takes the `None` branch below both times.
         group_base = 0
-        if num_chunks > 1 and topk_backend.overlaps_scoring:
+        if num_chunks > 1 and topk_backend.overlaps_scoring and scheduling_group_slot is not None:
+            group_base = config.slot_scheduling_group_ids(scheduling_group_slot, num_chunks - 1)
+        elif num_chunks > 1 and topk_backend.overlaps_scoring:
             group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
         topk_idxs = []

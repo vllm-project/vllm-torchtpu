@@ -7,6 +7,7 @@ device.
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import functools
@@ -14,8 +15,11 @@ from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import pallas as pl
+from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 from q38jax import config as C
@@ -25,11 +29,12 @@ from q38jax import hc_kernel, layout
 from q38jax.baseline_kernels.moe import layer as moe_fused
 from q38jax.baseline_kernels import dcp_select
 from q38jax.baseline_kernels.block_sparse_gqa_prefill import block_sparse_gqa_prefill
-from q38jax.baseline_kernels.fused_dcp_blocks import fused_dcp_blocks
+from q38jax.baseline_kernels.fused_dcp_blocks import dcp_own_selection, fused_dcp_blocks
 from q38jax.baseline_kernels.indexer_components import qsa_indexing
 from q38jax.baseline_kernels.sparsecore_topk import BITS_NEG_INF
 from q38jax.baseline_kernels.streamindex_topk.metadata import cp_local_to_global
 from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streamindex_topk
+from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
 from q38jax.layout import AX
 
@@ -337,6 +342,40 @@ def gdn_local(a_full: list[jax.Array], nd: int, w: dict, cq: jax.Array, ck: jax.
 # QSA, sequence-parallel
 
 
+CHUNK_ALIGN = C.DCP * C.DCP_PAGE  # c0 and T: whole DCP page pairs (one dynamic_update_slice per device)
+
+
+def dcp_mesh(devices) -> Mesh:
+    """1-D mesh for fast.prefill; raises unless devices 2i, 2i + 1 (a DCP pair) share a chip."""
+    devs = list(np.array(devices).reshape(-1))
+    if len(devs) % C.DCP:
+        raise ValueError(f"{len(devs)} devices do not split into DCP pairs")
+    for i in range(0, len(devs), C.DCP):
+        a, b = devs[i], devs[i + 1]
+        if tuple(getattr(a, "coords", ())) != tuple(getattr(b, "coords", ())):
+            raise ValueError(f"DCP pair {a} / {b} spans chips: _partner assumes chip-grouped order")
+    return Mesh(np.array(devs), (AX,))
+
+
+def check_chunk(c0, tokens: int):
+    """T and c0 must be multiples of CHUNK_ALIGN (the QSA cache writes cover whole DCP page pairs).
+    T and a concrete c0 raise at trace time; a traced c0 returns a flag that poisons the outputs
+    with NaN (anvil executables cannot carry host callbacks, and a silent misaligned write must not
+    pass)."""
+    if tokens % CHUNK_ALIGN:
+        raise ValueError(f"chunk of {tokens} tokens is not a multiple of {CHUNK_ALIGN}")
+    if not isinstance(c0, jax.core.Tracer):
+        if int(c0) % CHUNK_ALIGN:
+            raise ValueError(f"chunk start c0={int(c0)} is not a multiple of {CHUNK_ALIGN}")
+        return None
+    return c0 % CHUNK_ALIGN != 0
+
+
+def poison(x: jax.Array, bad) -> jax.Array:
+    """x, or NaN everywhere when check_chunk's runtime flag is set."""
+    return x if bad is None else jnp.where(bad, jnp.nan, x).astype(x.dtype)
+
+
 def _partner(x: jax.Array) -> jax.Array:
     """x of the other rank of this device's DCP pair (devices 2i, 2i + 1)."""
     return jax.lax.ppermute(x, AX, [(i, i ^ 1) for i in range(jax.lax.axis_size(AX))])
@@ -350,9 +389,12 @@ def _pair_gather(x: jax.Array) -> jax.Array:
 
 
 def _sc_backend() -> SparseCoreTopK:
-    """Q38JAX_SC_BOUNDED=1: copy only each row's live score prefix (no gain measured). The scoring
-    overlap (SparseCoreTopK()) fails to compile here as in the baseline ("annotation groups with gaps")."""
-    return _SequentialSparseCoreTopK(bounded_copy=os.environ.get("Q38JAX_SC_BOUNDED", "0") == "1")
+    """Q38JAX_SC_OVERLAP=1 (default): SparseCore top-k of chunk g overlaps the scoring of chunk g + 1
+    (per-layer scheduling group slots). Q38JAX_SC_BOUNDED=1: copy only each row's live score prefix."""
+    bounded = os.environ.get("Q38JAX_SC_BOUNDED", "0") == "1"
+    if os.environ.get("Q38JAX_SC_OVERLAP", "1") == "1":
+        return SparseCoreTopK(bounded_copy=bounded)
+    return _SequentialSparseCoreTopK(bounded_copy=bounded)
 
 
 class _SequentialSparseCoreTopK(SparseCoreTopK):
@@ -361,25 +403,45 @@ class _SequentialSparseCoreTopK(SparseCoreTopK):
     overlaps_scoring: ClassVar[bool] = False
 
 
-def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: jax.Array):
+def _proj_groups(layer: int, rows: int):
+    """Q38JAX_QPROJ_GROUPS=1: put the selection-independent projections into the SparseCore top-k
+    scheduling groups (section i -> group i), so they run while the SparseCore selects."""
+    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    n = rows // chunk if rows % chunk == 0 else 1
+    on = (os.environ.get("Q38JAX_QPROJ_GROUPS", "1") == "1" and n > 1
+          and os.environ.get("Q38JAX_SC_OVERLAP", "1") == "1")
+    base = slot_scheduling_group_ids(layer, n - 1) if on else 0
+
+    def grp(i: int):
+        if not on:
+            return contextlib.nullcontext()
+        return xla_metadata.set_xla_metadata(_scheduling_group_id=base + min(i, n - 2))
+    return grp
+
+
+def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: jax.Array, layer: int,
+                  page_indices: jax.Array | None = None):
     """Local top-512 of this DCP rank's owned groups for its pair's token shard (the baseline's _dcp_topk).
 
     qi_pair [rows, NIDX, DIDX]: queries of the shard, the request's last rows up to seq_len.
     Returns (f32 scores, global group ids; EMPTY unfilled) [rows, 512].
     """
     rows = qi_pair.shape[0]
+    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
     q = jnp.pad(qi_pair, ((0, 0), (0, 0), (0, C.KC_LANES - C.DIDX)))
     idx, bits = streamindex_topk(
         q, jnp.ones((rows, C.NIDX), F32),  # unit weights: score = sum_h relu(q_h . k) as the reference
-        kc, seq_len.reshape(1), jnp.arange(kc.shape[0], dtype=jnp.int32),
+        kc, seq_len.reshape(1),
+        jnp.arange(kc.shape[0], dtype=jnp.int32) if page_indices is None else page_indices,
         jnp.array([0, rows], jnp.int32), jnp.array([0, 0, 1], jnp.int32),
         k=C.TOPK_BLOCKS, compression_ratio=C.COMPRESS,
         num_kv_pages_per_block=(256 // C.KC_PAGE, 1024 // C.KC_PAGE, 1024 // C.KC_PAGE),
         num_queries_per_block=(1, 128, 128), decode_req_batch_size=8,
-        chunk_tokens=512 if rows % 512 == 0 else None, cp_size=C.DCP, cp_rank=rank,
+        chunk_tokens=chunk if rows % chunk == 0 else None, cp_size=C.DCP, cp_rank=rank,
         interleave_size=C.DCP_PAGE, return_scores=True,
         components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
-        skip_empty_seqs=True, rowlen_onehot=True, hoist_step_metadata=True)
+        skip_empty_seqs=True, rowlen_onehot=True, hoist_step_metadata=True,
+        scheduling_group_slot=layer if rows > chunk else None)
     filled = idx >= 0
     gid = jnp.where(filled, cp_local_to_global(idx, rank, C.DCP, C.DCP_PAGE // C.COMPRESS), dcp_select.EMPTY)
     if bits.dtype != jnp.int32:
@@ -388,19 +450,116 @@ def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: j
     return jax.lax.bitcast_convert_type(bits, F32), gid.astype(jnp.int32)
 
 
-def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False):
+def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int) -> jax.Array:
+    """Top-512 global group ids [rows, 512] (-1 unfilled, any order) of this device's rows qi
+    [rows, NIDX, DIDX], the request's last rows up to seq_len, over the full indexer cache."""
+    rows = qi.shape[0]
+    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    q = jnp.pad(qi, ((0, 0), (0, 0), (0, C.KC_LANES - C.DIDX)))
+    return streamindex_topk(
+        q, jnp.ones((rows, C.NIDX), F32), kc, seq_len.reshape(1), jnp.arange(kc.shape[0], dtype=jnp.int32),
+        jnp.array([0, rows], jnp.int32), jnp.array([0, 0, 1], jnp.int32),
+        k=C.TOPK_BLOCKS, compression_ratio=C.COMPRESS,
+        num_kv_pages_per_block=(256 // C.KC_PAGE, 1024 // C.KC_PAGE, 1024 // C.KC_PAGE),
+        num_queries_per_block=(1, 128, 128), decode_req_batch_size=8,
+        chunk_tokens=chunk if rows % chunk == 0 else None,
+        components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
+        skip_empty_seqs=True, rowlen_onehot=True, hoist_step_metadata=True,
+        scheduling_group_slot=layer if rows > chunk else None)
+
+
+def _select_sp_pair(qi: jax.Array, kc: jax.Array, c0, d, layer: int) -> jax.Array:
+    """_select_sp split over the DCP pair the way the baseline selects: each rank scores both
+    ranks' rows over its half of the groups (owned kc pages through page_indices, SparseCore rows
+    of half the length), keeps its winners of the pair merge, and the ranks swap the winners of
+    each other's rows. Returns global group ids [Tl, 2 * 512], -1 holes."""
+    tl = qi.shape[0]
+    r = d % C.DCP
+    per = C.DCP_PAGE // (C.COMPRESS * C.KC_PAGE)  # kc pages per owned DCP page
+    j = jnp.arange(kc.shape[0] // C.DCP, dtype=jnp.int32)
+    pages = (j // per) * (per * C.DCP) + r * per + j % per
+    vals, gid = _select_shard(_pair_gather(qi).reshape(2 * tl, C.NIDX, C.DIDX), kc,
+                              c0 + (d // C.DCP + 1) * 2 * tl, r, layer, page_indices=pages)
+    own = dcp_own_selection(jnp.stack([vals, _partner(vals)]), jnp.stack([gid, _partner(gid)]),
+                            C.TOPK_BLOCKS, interleave=C.DCP_PAGE // C.COMPRESS, world=C.DCP,
+                            interpret=pallas_interpret())
+    g = jnp.where(own >= 0, cp_local_to_global(own, r, C.DCP, C.DCP_PAGE // C.COMPRESS), -1)
+    half = lambda x, i: jax.lax.dynamic_slice_in_dim(x, i * tl, tl, 0)
+    return jnp.concatenate([half(g, r), _partner(half(g, 1 - r))], 1)
+
+
+def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: int = 0):
+    """Sequence-parallel QSA (layout.qsa_sp): this device's tokens a_in [Tl, H] with all 24 q heads
+    against full replicated caches kv [1, max_len / SP_PAGE, SP_PAGE, 1, 4, HD] (rows K0, V0, K1,
+    V1) and kc [1, max_len / 128, 16, 2, KC_LANES]. Only the chunk's new K / V / indexer keys are
+    all-gathered; no head exchange, pair merge or output all-to-all."""
+    tl = a_in.shape[0]
+    nd = jax.lax.axis_size(AX)
+    d = jax.lax.axis_index(AX)
+    t = tl * nd
+    if t % CHUNK_ALIGN or tl % layout.SP_PAGE:
+        raise ValueError(f"chunk of {t} tokens: needs multiples of {CHUNK_ALIGN} and {layout.SP_PAGE} per device")
+    idx = mm(a_in, w["widx"])
+    qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
+                                    w["iq_norm"])), pos_l))
+    k_raw = _bf(idx[:, C.NIDX * C.DIDX :])
+    pooled = _bf(jnp.mean(k_raw.astype(F32).reshape(tl // C.COMPRESS, C.COMPRESS, C.DIDX), 1))
+    kc_l = _bf(R.rope(_bf(R.gemma_rms(pooled, w["ik_norm"])), pos_l[:: C.COMPRESS]))
+    kc_new = layout.kc_chunk_sp(jax.lax.all_gather(kc_l, AX, tiled=True))[None]
+    kc = jax.lax.dynamic_update_slice(kc, kc_new, (0, c0 // (C.COMPRESS * C.KC_PAGE), 0, 0, 0))
+
+    grp = _proj_groups(layer, tl)
+    with grp(0):
+        q_all = mm(a_in, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
+        q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_l)
+        gate = _bf(q_all[:, :, 1])
+        q8 = q.astype(FP8).astype(BF16)
+    with grp(1):
+        k = R.rope(_bf(R.gemma_rms(_bf(mm(a_in, w["wk"]).reshape(tl, C.NKV, C.HD)), w["k_norm"])), pos_l)
+        v = _bf(mm(a_in, w["wv"]).reshape(tl, C.NKV, C.HD))
+        rows = layout.kv_rows_sp(k.astype(FP8), v.astype(FP8))  # [Tl, 1, 4, HD]
+    rows = jax.lax.all_gather(rows, AX, tiled=True).reshape(1, t // layout.SP_PAGE, layout.SP_PAGE, 1, C.KV_SLOTS, C.HD)
+    kv = jax.lax.dynamic_update_slice(kv, rows, (0, c0 // layout.SP_PAGE, 0, 0, 0, 0))
+
+    if os.environ.get("Q38JAX_SP_PAIR_SEL", "1") == "1":
+        sel = _select_sp_pair(qi, kc[0], c0, d, layer)
+    else:
+        sel = _select_sp(qi, kc[0], c0 + (d + 1) * tl, layer)
+        sel = jnp.where(sel >= 0, sel, -1)
+    pages = kv.shape[1]
+    table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (tl, pages))
+    qb = int(os.environ.get("Q38JAX_SP_QB", "256"))
+    o = block_sparse_gqa_prefill(
+        q8, sel, pos_l + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=C.NKV, query_block=qb,
+        kv_tile=int(os.environ.get("Q38JAX_SP_KVT", str(layout.SP_PAGE))), bf16_io=True,
+        query_tile=int(os.environ.get("Q38JAX_SP_QT", "128")))
+    y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(tl, C.NQ * C.HD)
+    out = _bf(mm(y, w["wo"]))
+    if not return_blocks:
+        return out, kv, kc
+    big = jnp.iinfo(jnp.int32).max
+    srt = jnp.sort(jnp.where(sel >= 0, sel, big), axis=1)[:, : C.TOPK_BLOCKS]
+    blocks = jax.lax.all_gather(jnp.where(srt == big, -1, srt), AX, tiled=True)
+    return out, kv, kc, blocks
+
+
+def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: int = 0):
     """The q38mm baseline's QSA layout (token_shard_compressed_dcp, shard merge) on SP tokens a_in [Tl, H].
 
     kv [1, pages, DCP_PAGE, 1, 4, HD] fp8: this device's cache of this layer; kc [1, kpages,
     16, 2, KC_LANES] bf16: its owned compressed keys. c0 and T multiples of 1024.
     Returns (out [Tl, H], kv, kc), plus the selection [T, 512] with return_blocks (checks).
     """
+    if layout.qsa_sp():
+        return qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks, layer)
     tl = a_in.shape[0]
     nd = jax.lax.axis_size(AX)
     d = jax.lax.axis_index(AX)
     r = d % C.DCP
     t = tl * nd
-    entry = C.DCP * C.DCP_PAGE
+    entry = CHUNK_ALIGN
+    if t % entry:
+        raise ValueError(f"chunk of {t} tokens is not a multiple of {entry} (callers run check_chunk on c0)")
     # Indexer projections on the local tokens; the pair's token shard is its two ranks' rows.
     idx = mm(a_in, w["widx"])
     qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
@@ -415,42 +574,64 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False):
     # Head-parallel projections on all tokens: 3 q heads, and K/V of kv head d // 4 for owned rows.
     a_full = jax.lax.all_gather(a_in, AX, tiled=True)
     hq = C.NQ // nd
-    q_all = mm(a_full, w["wq"]).reshape(t, hq, 2, C.HD)
-    pos = c0 + jnp.arange(t, dtype=jnp.int32)
-    q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos)
-    gate = _bf(q_all[:, :, 1])
-    a_own = jax.lax.dynamic_index_in_dim(a_full.reshape(t // entry, C.DCP, C.DCP_PAGE, C.H), r, 1, False)
-    a_own = a_own.reshape(t // C.DCP, C.H)
-    pos_own = jax.lax.dynamic_index_in_dim(pos.reshape(t // entry, C.DCP, C.DCP_PAGE), r, 1, False).reshape(-1)
-    head = d // (nd // C.NKV)
-    wk = jax.lax.dynamic_slice_in_dim(w["wk"], head * C.HD, C.HD, 1)
-    wv = jax.lax.dynamic_slice_in_dim(w["wv"], head * C.HD, C.HD, 1)
-    k = R.rope(_bf(R.gemma_rms(_bf(mm(a_own, wk)), w["k_norm"])), pos_own)
-    v = _bf(mm(a_own, wv))
-    kv_new = layout.kv_rows(k.astype(FP8), v.astype(FP8)).reshape(1, t // entry, C.DCP_PAGE, 1, C.KV_SLOTS, C.HD)
-    kv = jax.lax.dynamic_update_slice(kv, kv_new, (0, c0 // entry, 0, 0, 0, 0))
+    grp = _proj_groups(layer, 2 * tl)
+    with grp(0):
+        q_all = mm(a_full, w["wq"]).reshape(t, hq, 2, C.HD)
+        pos = c0 + jnp.arange(t, dtype=jnp.int32)
+        q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos)
+        gate = _bf(q_all[:, :, 1])
+    with grp(1):
+        a_own = jax.lax.dynamic_index_in_dim(a_full.reshape(t // entry, C.DCP, C.DCP_PAGE, C.H), r, 1, False)
+        a_own = a_own.reshape(t // C.DCP, C.H)
+        pos_own = jax.lax.dynamic_index_in_dim(pos.reshape(t // entry, C.DCP, C.DCP_PAGE), r, 1, False).reshape(-1)
+        head = d // (nd // C.NKV)
+        wk = jax.lax.dynamic_slice_in_dim(w["wk"], head * C.HD, C.HD, 1)
+        wv = jax.lax.dynamic_slice_in_dim(w["wv"], head * C.HD, C.HD, 1)
+        k = R.rope(_bf(R.gemma_rms(_bf(mm(a_own, wk)), w["k_norm"])), pos_own)
+        v = _bf(mm(a_own, wv))
+    with grp(2):
+        kv_new = layout.kv_rows(k.astype(FP8), v.astype(FP8)).reshape(1, t // entry, C.DCP_PAGE, 1, C.KV_SLOTS, C.HD)
+        kv = jax.lax.dynamic_update_slice(kv, kv_new, (0, c0 // entry, 0, 0, 0, 0))
+        q8 = q.astype(FP8).astype(BF16)
 
     # Selection: local top-512 per pair rank over the pair's token shard; rank r merges shard rows
     # [r * Tl, (r + 1) * Tl) (its own tokens) from both ranks' lists, and an all-gather restores
     # token order. The merge is order-free in its candidates, so no rank ordering is needed.
     qi_pair = _pair_gather(qi).reshape(2 * tl, C.NIDX, C.DIDX)
     seq_len = c0 + (d // C.DCP + 1) * 2 * tl
-    vals, gid = _select_shard(qi_pair, kc[0], seq_len, r)
+    vals, gid = _select_shard(qi_pair, kc[0], seq_len, r, layer)
     half = lambda x, i: jax.lax.dynamic_slice_in_dim(x, i * tl, tl, 0)
-    pair = lambda x: jnp.stack([half(x, r), _partner(half(x, 1 - r))])
-    blocks = fused_dcp_blocks(pair(vals), pair(gid), C.TOPK_BLOCKS, interpret=pallas_interpret())
-    blocks = jax.lax.all_gather(blocks, AX, tiled=True)  # [T, 512] ascending, -1 padded
+    local_sel = os.environ.get("Q38JAX_QSA_LOCAL_SEL", "1") == "1"
+    if local_sel:
+        # Each rank keeps its own winners of the pair merge as rank-local ids (no sort, no global
+        # ids), then gathers them over the ranks owning the same pages: [T, 512], -1 elsewhere.
+        own = dcp_own_selection(jnp.stack([vals, _partner(vals)]), jnp.stack([gid, _partner(gid)]),
+                                C.TOPK_BLOCKS, interleave=C.DCP_PAGE // C.COMPRESS, world=C.DCP,
+                                interpret=pallas_interpret())
+        groups = [list(range(i, nd, C.DCP)) for i in range(C.DCP)]
+        sel = jax.lax.all_gather(own, AX, axis_index_groups=groups, tiled=True)
+        blocks = None
+        if return_blocks:  # checks only: the global ascending list of fused_dcp_blocks
+            g_own = jnp.where(own >= 0, cp_local_to_global(own, r, C.DCP, C.DCP_PAGE // C.COMPRESS), -1)
+            both = jnp.concatenate([g_own, _partner(g_own)], 1)
+            big = jnp.iinfo(jnp.int32).max
+            srt = jnp.sort(jnp.where(both >= 0, both, big), axis=1)[:, : C.TOPK_BLOCKS]
+            blocks = jax.lax.all_gather(half(jnp.where(srt == big, -1, srt), r), AX, tiled=True)
+    else:
+        pair = lambda x: jnp.stack([half(x, r), _partner(half(x, 1 - r))])
+        blocks = fused_dcp_blocks(pair(vals), pair(gid), C.TOPK_BLOCKS, interpret=pallas_interpret())
+        blocks = jax.lax.all_gather(blocks, AX, tiled=True)  # [T, 512] ascending, -1 padded
+        sel = blocks
 
     # Attention over this rank's owned pages with the pair's 6 heads (own heads first: the kernel
     # treats heads alike); Q is e4m3-rounded as in the reference.
-    q8 = q.astype(FP8).astype(BF16)
     q_pair = jnp.concatenate([q8, _partner(q8)], 1)
     pages = kv.shape[1]
     table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (t, pages))
     out, lse = block_sparse_gqa_prefill(
-        q_pair, blocks, pos + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1, query_block=1024,
+        q_pair, sel, pos + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1, query_block=1024,
         kv_tile=C.DCP_PAGE, bf16_io=True, query_tile=256, return_lse=True,
-        dcp_rank=r.reshape(1), dcp_world=C.DCP)
+        dcp_rank=r.reshape(1), dcp_world=C.DCP, local_blocks=local_sel)
 
     # Pair head exchange, LSE merge, then the gate (rounded as the reference).
     o0, l0 = out[:, :hq], lse[:, :hq]
@@ -548,7 +729,7 @@ def _body(weights, state, e_l, ple_e_l, c0):
             with jax.named_scope("qsa"):
                 st["kv"], st["kc"] = list(st["kv"]), list(st["kc"])
                 out, st["kv"][qi], st["kc"][qi] = qsa_local(
-                    a_in, w, st["kv"][qi], st["kc"][qi], c0, pos_l)
+                    a_in, w, st["kv"][qi], st["kc"][qi], c0, pos_l, layer=qi)
             qi += 1
         else:
             w = jax.tree.map(lambda a: a[gi], weights["gdn"])
@@ -582,12 +763,14 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
     """Under the caller's mesh context (anvil sets it; tests use jax.set_mesh)."""
     layers = weights["hc"]["norm"].shape[0]
     experts = weights["moe"]["w13"].shape[1]
-    max_len = state["kv"][0].shape[1] * C.DCP * C.DCP_PAGE
+    max_len = layout.max_len_of(state["kv"][0])
     wspec = layout.weight_specs(None, layers, experts)
     sspec = layout.state_specs(None, max_len, layers)
+    bad = check_chunk(c0, ids.shape[0])
     e = weights["embed"][ids]
     body_w = {k: v for k, v in weights.items() if k != "embed"}
     body_ws = {k: v for k, v in wspec.items() if k != "embed"}
     f = jax.shard_map(_body, in_specs=(body_ws, sspec, P(AX), P(AX), P()),
                       out_specs=(P(AX), sspec), check_vma=False)
-    return f(body_w, state, e, ple_e, c0)
+    h, st = f(body_w, state, e, ple_e, c0)
+    return poison(h, bad), st

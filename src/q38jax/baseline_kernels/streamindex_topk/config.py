@@ -136,3 +136,16 @@ def reset_scheduling_group_ids() -> None:
     global _scheduling_group_ids
     with _scheduling_group_ids_lock:
         _scheduling_group_ids = itertools.count(1)
+
+
+# Slot ids (from the main tree's scheduling_groups.py): slot s owns [SLOT_ID_BASE + s *
+# MAX_IDS_PER_SLOT, + MAX_IDS_PER_SLOT), clear of the counter's ids.
+SLOT_ID_BASE = 1 << 20
+MAX_IDS_PER_SLOT = 1 << 16
+
+
+def slot_scheduling_group_ids(slot: int, count: int) -> int:
+    """The first of count scheduling group ids owned by call site slot."""
+    if not 0 <= slot < 1 << 12 or not 1 <= count <= MAX_IDS_PER_SLOT:
+        raise ValueError(f"scheduling group slot {slot} / count {count} out of range")
+    return SLOT_ID_BASE + slot * MAX_IDS_PER_SLOT
