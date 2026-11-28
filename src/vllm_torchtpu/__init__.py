@@ -650,6 +650,34 @@ def _patch_vllm_compile_all_ranges() -> None:
                 )
                 range_entry.compiled = True
 
+        # VllmBackend.__call__ ran compiler_manager.save_to_file() right after
+        # tracing, while every bucket was still deferred and is_cache_updated
+        # was False. Persist the entries compiled above; traces sharing one
+        # cache_file_path initialized before any compiled, so merge their
+        # caches so a later trace does not clobber an earlier one's handles.
+        by_path = {}
+        seen_managers = set()
+        for backend in backends:
+            cm = backend.vllm_backend.compiler_manager
+            if id(cm) in seen_managers:
+                continue
+            seen_managers.add(id(cm))
+            cache_file_path = getattr(cm, "cache_file_path", None)
+            if cache_file_path is not None and callable(
+                getattr(cm, "save_to_file", None)
+            ):
+                by_path.setdefault(cache_file_path, []).append(cm)
+        for managers in by_path.values():
+            if not any(getattr(cm, "is_cache_updated", False) for cm in managers):
+                continue
+            merged = {}
+            for cm in managers:
+                merged.update(cm.cache)
+            target = managers[-1]
+            target.cache.update(merged)
+            target.is_cache_updated = True
+            target.save_to_file()
+
     if envs.TPU_PARALLEL_PRECOMPILE:
         from vllm_torchtpu.compilation import shape_variants
 

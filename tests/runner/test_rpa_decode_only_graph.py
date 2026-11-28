@@ -201,9 +201,9 @@ def _install_fake_jax_op(monkeypatch: pytest.MonkeyPatch):
         calls: list[Any] = []
 
         def _invoke(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kw):
-            del kv_cache, args, kw
+            del args, kw
             calls.append((op_name, query.shape))
-            return torch.zeros_like(query)
+            return torch.zeros_like(kv_cache), torch.zeros_like(query)
 
         op = MagicMock(side_effect=_invoke)
         built.append((op_name, fn, calls))
