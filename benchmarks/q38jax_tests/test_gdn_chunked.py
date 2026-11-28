@@ -50,7 +50,7 @@ def rel(a, b):
 o_r, s_r = jax.jit(scan_ref)(q, k, v, g, beta, s0)
 for chunk in (64, 128):
     flat = lambda x: x.reshape(T, -1)
-    y_f, s_f = jax.jit(lambda *a: Fz.gdn_chunked(*a, chunk=chunk))(
+    y_f, s_f = jax.jit(lambda *a, c=chunk: Fz.gdn_chunked(*a, chunk=c))(
         flat(q), flat(k), flat(v), flat(z), g, beta, norm_w, s0)
     print(f"T={T} chunk={chunk} mean g={float(g.mean()):.3f} y rel={rel(y_f.reshape(T, HV, D), gate(o_r)):.2e} "
           f"state rel={rel(s_f, s_r):.2e}")

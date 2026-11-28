@@ -165,7 +165,7 @@ def gdn_chunked(q, k, v, z, g, beta, norm_w, s0, chunk: int = 128, block: int = 
 
 def gdn_local(a_full, w, cq, ck, cv, ssm):
     """a_full [T, H]; local heads: 2 qk, 6 v. Returns gated y [T, 6 * DV] bf16 and new states."""
-    t = a_full.shape[0]
+    hk = cq.shape[-1] // C.DK
     hk, hv = cq.shape[-1] // C.DK, cv.shape[-1] // C.DV
     names = ("wq", "wk", "wv", "wz", "wb", "wa")
     # One pass over a_full (42 MB) instead of six; the weight concat is ~10 MB.
