@@ -113,7 +113,11 @@ def gdn_blocks(
         qsl = _fit(qsl, NS + 1)
         q_len = qsl[1:] - qsl[:-1]
         live = q_len > 0
-        rb = jnp.take_along_axis(ck, idx[:, None], axis=1)[:, 0]
+        # `ck[q, idx[q]]` (idx: the read offset, in [0, T_VERIFY)) as selects, not a
+        # gather.
+        rb = ck[:, 0]
+        for c in range(1, ck.shape[1]):
+            rb = jnp.where(idx >= c, ck[:, c], rb)
         return (
             inside(jnp.where(live, rb, 0)),
             inside(jnp.where(live[:, None] & write, ck, 0)),
