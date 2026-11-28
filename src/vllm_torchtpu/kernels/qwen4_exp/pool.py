@@ -27,8 +27,18 @@ def read_region(pool, ids, *, elements, dtype, tok0=0):
     return values.reshape(len(ids), rows * pool.shape[-1])[:, :elements]
 
 
+# Rows one write_region grid step stages: at most this many, in at most this
+# many bytes of values (staged twice: the values block and the encoded rows).
+WRITE_GROUP_ROWS = 32
+WRITE_GROUP_BYTES = 4 << 20
+
+
 def write_region(pool, values, ids, *, tok0=0):
-    """Write unique positive manager IDs; idle/null IDs leave all bytes intact."""
+    """Write unique positive manager IDs; idle/null IDs leave all bytes intact.
+
+    Each grid step stages a group of rows, starts all of their DMAs and then
+    waits for them, so the row copies overlap.
+    """
     count, elements = values.shape
     ntok, rows = region_rows(pool, elements, values.dtype)
     assert tok0 + ntok <= pool.shape[1], "state region exceeds its manager page"
@@ -37,29 +47,43 @@ def write_region(pool, values, ids, *, tok0=0):
         count, rows, lanes
     )
     payload = tuple(pool.shape[2:])
+    row_bytes = rows * lanes * values.dtype.itemsize
+    group = max(1, min(count, WRITE_GROUP_ROWS, WRITE_GROUP_BYTES // row_bytes))
 
     def kernel(indices, source, old, target):
-        @pl.when(indices[pl.program_id(0)] > 0)
-        def store():
-            def copy(encoded, semaphore):
-                typed_ldst.store_typed(encoded, source[0])
-                pltpu.async_copy(
-                    encoded,
-                    target.at[indices[pl.program_id(0)], pl.ds(tok0, ntok)],
-                    semaphore,
-                ).wait()
+        def copy(*scratch):
+            *encoded, semaphores = scratch
+            copies = []
+            for j in range(group):
+                row = pl.program_id(0) * group + j
+                block = indices[jnp.minimum(row, count - 1)]
+                dma = pltpu.make_async_copy(
+                    encoded[j], target.at[block, pl.ds(tok0, ntok)], semaphores.at[j]
+                )
+                copies.append(((row < count) & (block > 0), dma))
+            for j, (write, dma) in enumerate(copies):
 
-            pl.run_scoped(
-                copy, pltpu.VMEM((ntok,) + payload, pool.dtype), pltpu.SemaphoreType.DMA
-            )
+                @pl.when(write)
+                def start(*, j=j, dma=dma):
+                    typed_ldst.store_typed(encoded[j], source[j])
+                    dma.start()
+
+            for write, dma in copies:
+                pl.when(write)(dma.wait)
+
+        pl.run_scoped(
+            copy,
+            *[pltpu.VMEM((ntok,) + payload, pool.dtype)] * group,
+            pltpu.SemaphoreType.DMA((group,)),
+        )
 
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            grid=(count,),
+            grid=(pl.cdiv(count, group),),
             in_specs=[
-                pl.BlockSpec((1, rows, lanes), lambda i, indices: (i, 0, 0)),
+                pl.BlockSpec((group, rows, lanes), lambda i, indices: (i, 0, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
