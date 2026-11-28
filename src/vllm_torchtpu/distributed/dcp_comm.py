@@ -121,17 +121,18 @@ def cp_lse_ag_out_rs(
 # The fake above takes `*args` (out_dtype, then the optional `sized`) for the
 # same reason.
 def _sized(lse: torch.Tensor) -> tuple[str, ...]:
-    """The optional `sized` argument of the lse_rescale_head_major op for a call
-    of `lse.shape[0]` tokens: TPU_LSE_RESCALE_RIGHT_SIZE and its token list are
-    read here, at the call site, so the kernel module reads no settings. The
-    argument is passed only when the call's token count is in the list; every
-    other call (and every call with the flag off) is the op's four-argument call
-    as before."""
+    """The optional `sized` argument of the lse_rescale_head_major op.
+    TPU_LSE_RESCALE_RIGHT_SIZE and its token list are read here, at the call
+    site, so the kernel module reads no settings. Flag on: every call passes
+    the whole list as one comma string, and the kernel sizes a call only if its
+    own token count (static there) is listed. Flag off: the op's four-argument
+    call as before. Nothing here reads `lse`: the backbone traces with the token
+    dim symbolic, so a branch or a str() on its size cannot trace, and a token
+    gate must not live in the traced caller. `lse` stays in the signature so
+    that the call sites' lines do not change."""
     from vllm_torchtpu import envs
 
-    tokens = int(lse.shape[0])
-    if envs.TPU_LSE_RESCALE_RIGHT_SIZE and tokens in (
-        envs.TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS
-    ):
-        return (str(tokens),)
-    return ()
+    del lse
+    if not envs.TPU_LSE_RESCALE_RIGHT_SIZE:
+        return ()
+    return (",".join([str(t) for t in envs.TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS]),)
