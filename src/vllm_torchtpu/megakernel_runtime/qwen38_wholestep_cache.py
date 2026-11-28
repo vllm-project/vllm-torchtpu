@@ -295,11 +295,20 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         lead = [g[0] for g in groups.values()]
         main = jnp.stack([tables[i][1] for i in lead])
         page = jnp.where(main_valid[None], main[:, req, logical // span], len(pool))
-        old = pool[jnp.minimum(page, len(pool) - 1), offsets[None]]
         packing = pool.shape[-2]
+        # A group whose layers write every head slot of its rows (served: both) needs no
+        # read of the old rows.
+        full = [{layers[i].main_slot for i in m} == set(range(packing // 2))
+                for m in groups.values()]
+        if not all(full):
+            old = pool[jnp.minimum(page, len(pool) - 1), offsets[None]]
         merged = []
         for g, members in enumerate(groups.values()):
-            row = old[g]
+            row = (
+                jnp.zeros(page.shape[1:] + pool.shape[2:], pool.dtype)
+                if full[g]
+                else old[g]
+            )
             for i in members:
                 mine = (jnp.arange(packing) // 2 == layers[i].main_slot)[:, None]
                 row = jnp.where(mine, main_slot_rows(packed[i], layers[i].main_slot), row)
