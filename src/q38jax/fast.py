@@ -146,19 +146,14 @@ def _dot3(a: jax.Array, b: jax.Array) -> jax.Array:
     return d(a1, b1) + (d(a1, b2) + d(a2, b1))
 
 
-def _couple_kernel(td_ref, kk_ref, gc_ref, gr_ref, bc_ref, t_ref):
-    """Full T from its diagonal blocks: T21 = -T22 E21 T11, E21 = A[h:, :h] built from the
-    bottom rows of k k^T; refs [nb, ...], gc/bc [nb, c, Hv] columns, gr [nb, Hv, c] rows."""
+def _couple_kernel(td_ref, e_ref, t_ref):
+    """Full T from its diagonal blocks: T21 = -T22 E21 T11; refs [nb, Hv, ...]."""
     nb, hv, _, h, _ = td_ref.shape
-    rep = hv // kk_ref.shape[1]
     zero = jnp.zeros((h, h), F32)
     for ci in range(nb):
         for v in range(hv):
-            gcol = gc_ref[ci, pl.ds(h, h), pl.ds(v, 1)]
-            dec = jnp.exp(gcol - gr_ref[ci, pl.ds(v, 1), pl.ds(0, h)])
-            e21 = bc_ref[ci, pl.ds(h, h), pl.ds(v, 1)] * kk_ref[ci, v // rep, :, pl.ds(0, h)] * dec
             t11, t22 = td_ref[ci, v, 0], td_ref[ci, v, 1]
-            t21 = -_dot3(t22, _dot3(e21, t11))
+            t21 = -_dot3(t22, _dot3(e_ref[ci, v], t11))
             t_ref[ci, v] = jnp.concatenate([jnp.concatenate([t11, zero], 1),
                                             jnp.concatenate([t21, t22], 1)], 0)
 
@@ -179,35 +174,32 @@ def _wy_inverse(k: jax.Array, gc: jax.Array, beta: jax.Array) -> jax.Array:
     # Lanes = (chunk, qk head, diagonal block), padded to the lane tile.
     lanes, lt = n * hk * m, 128
     pad = lambda x: jnp.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, -lanes % lt)])
-    with jax.named_scope("fs_in"):
+    with jax.named_scope("fs"):
         kk_l = jnp.stack([kk[:, :, i * fs:(i + 1) * fs, i * fs:(i + 1) * fs] for i in range(m)], 2)
         kk_l = pad(kk_l.reshape(lanes, fs, fs).transpose(1, 2, 0))
         to_l = lambda x: pad(x.reshape(n, hk, rep, m, fs).transpose(2, 4, 0, 1, 3)
                              .reshape(rep, fs, lanes))
-        g_l, b_l = to_l(g), to_l(bt)
-    vec = lambda *s: pl.BlockSpec(s + (lt,), lambda i: (0,) * len(s) + (i,))
-    with jax.named_scope("fs"):
+        vec = lambda *s: pl.BlockSpec(s + (lt,), lambda i: (0,) * len(s) + (i,))
         t_l = pl.pallas_call(
             _fs_kernel, grid=(kk_l.shape[-1] // lt,),
             in_specs=[vec(fs, fs), vec(rep, fs), vec(rep, fs)], out_specs=vec(rep, fs, fs),
             out_shape=jax.ShapeDtypeStruct((rep, fs, fs, kk_l.shape[-1]), F32),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-            interpret=PALLAS_INTERPRET)(kk_l, g_l, b_l)
-    with jax.named_scope("fs_out"):
+            interpret=PALLAS_INTERPRET)(kk_l, to_l(g), to_l(bt))
         t = t_l[..., :lanes].reshape(rep, fs, fs, n, hk, m).transpose(3, 4, 0, 5, 1, 2)
-        t = t.reshape(n, hv, m, fs, fs)
     with jax.named_scope("lvl"):
+        lo, hi_ = slice(0, fs), slice(fs, c)
+        dec = jnp.exp(g[..., hi_, None] - g[..., None, lo])
+        e21 = bt[..., hi_, None] * kk[:, :, None, hi_, lo] * dec
         nb = math.gcd(n, 8)
-        blk = lambda *s: pl.BlockSpec((nb,) + s, lambda i: (i,) + (0,) * len(s))
         t = pl.pallas_call(
             _couple_kernel, grid=(n // nb,),
-            in_specs=[blk(hv, m, fs, fs),
-                      pl.BlockSpec((nb, hk, fs, c), lambda i: (i, 0, 1, 0)),
-                      blk(c, hv), blk(hv, c), blk(c, hv)],
-            out_specs=blk(hv, c, c),
+            in_specs=[pl.BlockSpec((nb, hv, m, fs, fs), lambda i: (i, 0, 0, 0, 0)),
+                      pl.BlockSpec((nb, hv, fs, fs), lambda i: (i, 0, 0, 0))],
+            out_specs=pl.BlockSpec((nb, hv, c, c), lambda i: (i, 0, 0, 0)),
             out_shape=jax.ShapeDtypeStruct((n, hv, c, c), F32),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-            interpret=PALLAS_INTERPRET)(t, kk, gc, jnp.swapaxes(gc, 1, 2), beta.reshape(n, c, hv))
+            interpret=PALLAS_INTERPRET)(t.reshape(n, hv, m, fs, fs), e21.reshape(n, hv, fs, fs))
     return t
 
 
@@ -276,6 +268,7 @@ def gdn_chunked(q, k, v, z, g, beta, norm_w, s0, chunk: int = 128, block: int = 
     t, hv = g.shape
     dk, dv = C.DK, C.DV
     n = t // chunk
+    block = math.gcd(n, block)
     gc = jnp.cumsum(g.reshape(n, chunk, hv), 1)  # [n, c, Hv]
     bcol = beta.reshape(n, chunk, hv)
     with jax.named_scope("inv"):
