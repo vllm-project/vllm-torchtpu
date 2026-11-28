@@ -5,6 +5,7 @@ weights at the served geometry (routed experts fp8 block-128, rest bf16), KV / i
 wide as the 256k model (context is a runtime input: one program serves every context). The PLE
 table lives on the host as in serving, so its looked-up rows are an input. forward = q38jax.fast,
 reference_forward = q38jax.reference. Sweep with --checkout <wt> --roots src.
+Knobs (--env, read at trace time): Q38JAX_LAYERS, Q38JAX_HC_KERNEL (0: XLA HC path).
 """
 from __future__ import annotations
 

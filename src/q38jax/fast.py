@@ -28,9 +28,7 @@ mm = R.mm
 def _combine_mix(x, out, inj, p, idx: tuple[int, ...] = (), emit_x: bool = True):
     """Residual combine (skipped when out is None) then the HC mix of module p[idx]."""
     if os.environ.get("Q38JAX_HC_KERNEL", "1") == "1":  # read per trace: --env lands after import
-        tm = int(os.environ.get("Q38JAX_HC_TM", "128"))
-        return hc_kernel.combine_mix(x, out, inj, p, idx, emit_x, tm=tm,
-                                     interpret=PALLAS_INTERPRET)
+        return hc_kernel.combine_mix(x, out, inj, p, idx, emit_x, interpret=PALLAS_INTERPRET)
     if out is not None:
         x = R.hc_combine(x, out, inj)
     p = jax.tree.map(lambda a: a[idx], p)
