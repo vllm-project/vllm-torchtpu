@@ -813,3 +813,36 @@ def test_ro_slot_group_shapes_cover_each_capacity(monkeypatch, stacked):
     runner.attn_groups = [[group(0, False)]]
     runner._ro_group_shapes = {}
     assert TPUModelRunner._ro_slot_group_shapes(runner) == set()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("seed", range(6))
+def test_dense_rejection_output_matches_scatter_assembly(seed):
+    """assemble_rejection_output_dense (the candidate verify program's
+    assembly) gives assemble_rejection_output's tokens on spec-decode
+    metadata: per-request draft counts 0..K, padded slots with the batch
+    size as segment, any accept / recover pattern."""
+    g = torch.Generator().manual_seed(seed)
+    k = 3
+    for batch in (1, 2, 4, 8):
+        num_draft = torch.randint(0, k + 1, (batch,), generator=g, dtype=torch.int32)
+        if seed % 2:
+            num_draft[:] = k  # steady decode: every request has K drafts
+        slots = int(num_draft.sum())
+        padded = slots + int(torch.randint(0, 5, (1,), generator=g))
+        if padded == 0:
+            padded = 1
+        segment = torch.full((padded,), batch, dtype=torch.int64)
+        group = torch.zeros(padded, dtype=torch.int32)
+        segment[:slots] = torch.repeat_interleave(torch.arange(batch), num_draft.long())
+        if slots:
+            group[:slots] = torch.cat([torch.arange(int(n)) for n in num_draft])
+        draft = torch.randint(0, 1000, (padded,), generator=g, dtype=torch.int32)
+        recovered = torch.randint(0, 1000, (padded,), generator=g, dtype=torch.int32)
+        bonus = torch.randint(0, 1000, (batch,), generator=g, dtype=torch.int32)
+        accepted = torch.rand(padded, generator=g) < 0.6
+        args = (accepted, recovered, draft, num_draft, bonus, segment, group, k)
+        want = rs.assemble_rejection_output(*args)
+        got = rs.assemble_rejection_output_dense(*args)
+        assert got.dtype == want.dtype
+        assert torch.equal(got, want), (batch, num_draft, accepted)

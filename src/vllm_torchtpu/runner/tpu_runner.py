@@ -123,7 +123,7 @@ from vllm_torchtpu.layers.adapter.sample.candidate_sampling import (
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     RejectionSampler,
     _random_rejection_sample_impl,
-    assemble_rejection_output,
+    assemble_rejection_output_dense,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
@@ -626,6 +626,21 @@ def _candidate_uniforms_count(
     return (num_bonus + num_targets) * width + num_drafts + 2
 
 
+def _rows_at(values: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """`values[index]` for a short [n, 1] table, index clamped into [0, n) as
+    the TPU gather clamps it, as a compare-and-max instead of a gather (on the
+    TPU each gather of a few values is its own HBM round trip)."""
+    n = values.shape[0]
+    rows = torch.arange(n, dtype=torch.int32, device=values.device)
+    hit = index.to(torch.int32).clamp(min=0, max=n - 1)[:, None] == rows[None, :]
+    floor = (
+        torch.finfo(values.dtype).min
+        if values.dtype.is_floating_point
+        else torch.iinfo(values.dtype).min
+    )
+    return torch.where(hit, values[:, 0][None, :], floor).amax(dim=1, keepdim=True)
+
+
 def _candidate_verify_operands(
     local_logits: torch.Tensor,
     bonus_logits_indices: torch.Tensor,
@@ -659,7 +674,7 @@ def _candidate_verify_operands(
     rates = (
         accept_u
         if synthetic_conditional_rates is None
-        else synthetic_conditional_rates[group_indices.to(torch.int64)]
+        else _rows_at(synthetic_conditional_rates[:, None], group_indices)[:, 0]
     )
     operands = (
         local_logits,
@@ -670,9 +685,9 @@ def _candidate_verify_operands(
         temperatures,
         top_k,
         top_p,
-        temperatures[segment_ids],
-        top_k[segment_ids],
-        top_p[segment_ids],
+        _rows_at(temperatures, segment_ids),
+        _rows_at(top_k, segment_ids),
+        _rows_at(top_p, segment_ids),
         bonus_u,
         accept_u,
         recover_u,
@@ -693,7 +708,7 @@ def _candidate_verify_tokens(
     """`candidate_rejection_output` on the candidate op's outputs as it
     returns them ([1, ...] per rank)."""
     bonus_token_ids, accepted, recovered_token_ids = (o[0] for o in outs[:3])
-    return assemble_rejection_output(
+    return assemble_rejection_output_dense(
         accepted != 0,
         recovered_token_ids,
         draft_token_ids,
