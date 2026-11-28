@@ -38,11 +38,13 @@ class SparseCoreTopK:
     """The original selector, including its score/next-chunk overlap schedule.
 
     ``bounded_copy`` copies only each row's live prefix of the score buffer
-    (see ``sparsecore_topk``); same winners.
+    (see ``sparsecore_topk``); same winners. q38jax ``prefilter``: compact each row to its
+    possible winners first (see ``sparsecore_topk``); same winners.
     """
 
     overlaps_scoring: ClassVar[bool] = True
     bounded_copy: bool = False
+    prefilter: bool = False
 
     def select(
         self,
@@ -61,4 +63,5 @@ class SparseCoreTopK:
             scheduling_group_id=scheduling_group_id,
             return_scores=return_scores,
             bounded_copy=self.bounded_copy,
+            prefilter=self.prefilter,
         )

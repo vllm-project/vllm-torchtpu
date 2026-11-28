@@ -614,11 +614,13 @@ def _pair_gather(x: jax.Array) -> jax.Array:
 
 def _sc_backend() -> SparseCoreTopK:
     """Q38JAX_SC_OVERLAP=1 (default): SparseCore top-k of chunk g overlaps the scoring of chunk g + 1
-    (per-layer scheduling group slots). Q38JAX_SC_BOUNDED=1: copy only each row's live score prefix."""
+    (per-layer scheduling group slots). Q38JAX_SC_BOUNDED=1: copy only each row's live score prefix.
+    Q38JAX_SC_PREFILTER=1 (default): compact each long row to its possible winners first."""
     bounded = env_bool("Q38JAX_SC_BOUNDED", False)
+    prefilter = env_bool("Q38JAX_SC_PREFILTER", True)
     if env_bool("Q38JAX_SC_OVERLAP", True):
-        return SparseCoreTopK(bounded_copy=bounded)
-    return _SequentialSparseCoreTopK(bounded_copy=bounded)
+        return SparseCoreTopK(bounded_copy=bounded, prefilter=prefilter)
+    return _SequentialSparseCoreTopK(bounded_copy=bounded, prefilter=prefilter)
 
 
 class _SequentialSparseCoreTopK(SparseCoreTopK):

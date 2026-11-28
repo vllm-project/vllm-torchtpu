@@ -56,6 +56,8 @@ SCAN_UNROLL = 8
 # score DMA.
 BOUNDED_MAX_WORDS = 96 * 1024
 BOUNDED_CHUNK_WORDS = 2048
+# q38jax prefilter: rows of at least this many 16-lane vectors are compacted first.
+PREFILTER_MIN_CHUNKS = 512
 
 L0_SHIFT = 24
 REFINEMENT_LEVELS = ((16, 0xFF), (8, 0xFF), (0, 0xFF))
@@ -93,6 +95,7 @@ def _topk_body(
     shared_key_vmem,
     bounded_vmem=None,
     bounded_sem=None,
+    cand_idx_vmem=None,
     *,
     b: int,
     n: int,
@@ -104,6 +107,7 @@ def _topk_body(
     return_scores: bool,
     local_idxs_hbm: Any = None,
     bounded_copy: bool = False,
+    prefilter: bool = False,
 ):
     dcp_merge = local_idxs_hbm is not None
     num_subcores = 16
@@ -222,6 +226,142 @@ def _topk_body(
             body
         )  # pytype: disable=bad-argument-type
 
+    def _prefilter(scores_vmem, i_hi, walk_chunks, use):
+        """q38jax: compacts the row in place to the keys that can win, original columns in
+        cand_idx_vmem; returns the candidate count. L = min over the k column classes (column % k)
+        of the class max, so >= k keys are >= L: keep keys > L and the first k keys == L (ties
+        go to lower columns). Same winners, in the same column order."""
+        # Rows under PREFILTER_MIN_CHUNKS vectors skip it (its fixed per-row cost dominates).
+        glob_vmem[pl.ds(3 * LANES, LANES)] = jnp.full((LANES,), i_hi, jnp.int32)
+
+        @pl.when(use)
+        def _():
+            nacc = k // LANES
+            nblk = (walk_chunks + nacc - 1) // nacc
+            int_min = jnp.int32(np.iinfo(np.int32).min)
+
+            @pl.when(i_hi > 0)
+            def _():
+                tail = (walk_chunks - 1) * LANES
+                scores_vmem[pl.ds(tail, LANES)] = jnp.where(
+                    tail + lane_iota < i_hi,
+                    scores_vmem[pl.ds(tail, LANES)],
+                    jnp.int32(BITS_NEG_INF),
+                )
+
+            def pad(i):  # whole k-column blocks for the class maxima
+                scores_vmem[pl.ds(i * LANES, LANES)] = jnp.full((LANES,), int_min, jnp.int32)
+
+            plsc.parallel_loop(walk_chunks, nblk * nacc, unroll=1)(pad)
+
+            # Raw bits: a class holding a key >= 0 has its true max; a min below 0 (a class without
+            # nonnegative scores) disables the filter.
+            def blk(r, accs):
+                return tuple(
+                    jnp.maximum(a, scores_vmem[pl.ds((r * nacc + j) * LANES, LANES)])
+                    for j, a in enumerate(accs)
+                )
+
+            accs = plsc.parallel_loop(
+                0, nblk, unroll=1,
+                carry=tuple(jnp.full((LANES,), int_min, jnp.int32) for _ in range(nacc)),
+            )(blk)  # pytype: disable=bad-argument-type
+            m = accs[0]
+            for a in accs[1:]:
+                m = jnp.minimum(m, a)
+            glob_vmem[pl.ds(0, LANES)] = m
+            lim = vec_at(glob_vmem, 0)
+            for lane in range(1, LANES):
+                lim = jnp.minimum(lim, glob_vmem[pl.ds(lane, LANES)][0])
+            # Bits >= 0 order as keys and every negative-float bit pattern is below lim >= 0.
+            lim = jnp.where(lim >= 0, lim, int_min)
+
+            def compact(col_cap):
+                # Columns below col_cap (whole vectors) keep keys >= L, the rest keys > L: two loops,
+                # each with a loop-invariant threshold.
+                def run(lo, hi, thr, woff):
+                    def comp(i, woff):
+                        keep = scores_vmem[pl.ds(i * LANES, LANES)] >= thr
+                        plsc.store_compressed(
+                            cand_idx_vmem.at[pl.ds(woff, LANES)], i * LANES + lane_iota, mask=keep
+                        )
+                        return woff + plsc.all_reduce_population_count(keep)[0]
+
+                    return plsc.parallel_loop(lo, hi, unroll=8, carry=woff)(
+                        comp
+                    )  # pytype: disable=bad-argument-type
+
+                split = jnp.minimum(col_cap // LANES, walk_chunks)
+                return run(split, walk_chunks, lim + 1, run(0, split, lim, jnp.int32(0)))
+
+            # Ties at L go to lower columns: keep the ties below the SCAN_UNROLL-vector block holding
+            # the k-th one. Blocks past walk_chunks hold padding (int_min), which ties only
+            # lim == int_min, after every real column.
+            big = jnp.int32(np.iinfo(np.int32).max)
+            tie_blocks = (walk_chunks + SCAN_UNROLL - 1) // SCAN_UNROLL
+
+            def tie_blk(r, carry):
+                total, cap = carry
+                acc = jnp.zeros((LANES,), jnp.int32)
+                for u in range(SCAN_UNROLL):
+                    row = scores_vmem[pl.ds((r * SCAN_UNROLL + u) * LANES, LANES)]
+                    acc = acc + (row == lim).astype(jnp.int32)
+                total = total + plsc.cumsum(acc)[LANES - 1]
+                cap = jnp.where((cap == big) & (total >= k), (r + 1) * SCAN_UNROLL * LANES, cap)
+                return total, cap
+
+            def tie_cap():
+                # Ties usually sit early (prior context scoring 0): a short prefix first.
+                head = jnp.minimum(tie_blocks, 8)
+                total, cap = plsc.parallel_loop(0, head, carry=(jnp.int32(0), big))(
+                    tie_blk
+                )  # pytype: disable=bad-argument-type
+                return plsc.parallel_loop(
+                    head, jnp.where(cap == big, tie_blocks, head), carry=(total, cap)
+                )(tie_blk)[1]  # pytype: disable=bad-argument-type
+
+            def put(slot, x):  # a scalar out of a pl.when branch, through glob_vmem
+                glob_vmem[pl.ds(slot * LANES, LANES)] = jnp.full((LANES,), x, jnp.int32)
+
+            # Many classes topping out at exactly L (all-zero prior context) predict a tie at the
+            # k-th key: find the tie cap first and compact once. Otherwise compact the keys above
+            # L, and only under k of them add the ties in a second pass.
+            eq_classes = jnp.zeros((LANES,), jnp.int32)
+            for a in accs:
+                eq_classes = eq_classes + (a == lim).astype(jnp.int32)
+            ties_first = plsc.cumsum(eq_classes)[LANES - 1] > 1
+            put(1, 0)
+
+            @pl.when(ties_first)
+            def _():
+                put(1, tie_cap())
+
+            put(2, compact(vec_at(glob_vmem, LANES)))
+
+            @pl.when(jnp.logical_not(ties_first) & (vec_at(glob_vmem, 2 * LANES) < k))
+            def _():
+                put(2, compact(tie_cap()))
+
+            cnt = vec_at(glob_vmem, 2 * LANES)
+
+            # Candidate keys to the row's front, in place: a slot's column is >= the slot, so a
+            # block's gathers all read before its stores and no later block's key is overwritten.
+            def gather(j, carry):
+                keys = []
+                for u in range(SCAN_UNROLL):
+                    v = j * SCAN_UNROLL + u
+                    ok = v * LANES + lane_iota < cnt
+                    idx = jnp.where(ok, cand_idx_vmem[pl.ds(v * LANES, LANES)], 0)
+                    keys.append(plsc.load_gather(scores_vmem, (idx,)))
+                for u, key in enumerate(keys):
+                    scores_vmem[pl.ds((j * SCAN_UNROLL + u) * LANES, LANES)] = key
+                return carry
+
+            lax.fori_loop(0, (_cdiv_dyn(cnt) + SCAN_UNROLL - 1) // SCAN_UNROLL, gather, 0)
+            glob_vmem[pl.ds(3 * LANES, LANES)] = jnp.full((LANES,), cnt, jnp.int32)
+
+        return vec_at(glob_vmem, 3 * LANES)
+
     def _run_step(
         scores_vmem,
         len_slice_vmem,
@@ -246,6 +386,10 @@ def _topk_body(
         else:
             i_hi = jnp.clip(row_eff_len - col_base, 0, slice_len)
         walk_chunks = _cdiv_dyn(i_hi)
+        use_pf = walk_chunks >= PREFILTER_MIN_CHUNKS
+        if prefilter:
+            i_hi = _prefilter(scores_vmem, i_hi, walk_chunks, use_pf)
+            walk_chunks = _cdiv_dyn(i_hi)
 
         zero_hist(l0_chunks)
 
@@ -408,6 +552,10 @@ def _topk_body(
             if dcp_merge:
                 col_offset = local_idxs_vmem[pl.ds(i * LANES, LANES)]
                 sel = sel & (col_offset >= 0)
+            elif prefilter:
+                col_offset = jnp.where(
+                    use_pf, cand_idx_vmem[pl.ds(i * LANES, LANES)], i * LANES + lane_iota
+                )
             else:
                 col_offset = (
                     i * LANES + lane_iota
@@ -753,6 +901,7 @@ def _sc_topk_direct(
     return_scores: bool = True,
     scheduling_group_id: int | None = None,
     bounded_copy: bool = False,
+    prefilter: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Single-stage SparseCore top-k on 32 subcores.
 
@@ -766,6 +915,8 @@ def _sc_topk_direct(
     b, n = scores.shape
     if bounded_copy and (p != 1 or local_idxs is not None):
         raise ValueError("bounded_copy reads one whole row per subcore (p == 1)")
+    if prefilter and (p != 1 or local_idxs is not None or k % LANES):
+        raise ValueError(f"prefilter needs whole rows per subcore (p == 1), no local_idxs: {p=}")
     info = _tpu_info()
     sc = info.sparse_core
     if sc is None:
@@ -785,6 +936,8 @@ def _sc_topk_direct(
     if pad_b > 0 or pad_n > 0:
         words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
 
+    if prefilter and slice_len % k:
+        raise ValueError(f"prefilter reads whole k-column blocks: {slice_len=} % {k=}")
     lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b))
     if p > 1:
         lengths = jnp.repeat(lengths, p)
@@ -835,6 +988,7 @@ def _sc_topk_direct(
         else None,  # shared_key_vmem
         pltpu.VMEM((slice_len,), jnp.int32) if bounded_copy else None,  # bounded_vmem
         pltpu.SemaphoreType.DMA(()) if bounded_copy else None,  # bounded_sem
+        pltpu.VMEM((slice_len,), jnp.int32) if prefilter else None,  # cand_idx_vmem
     )
 
     body_fn = functools.partial(
@@ -848,6 +1002,7 @@ def _sc_topk_direct(
         write_empty=write_empty,
         return_scores=return_scores,
         bounded_copy=bounded_copy,
+        prefilter=prefilter,
     )
     if local_idxs is not None:
         orig_body = body_fn
@@ -910,6 +1065,7 @@ def _pick_partition(b: int, n: int, k: int) -> int:
         "scheduling_group_id",
         "return_scores",
         "bounded_copy",
+        "prefilter",
     ),
 )
 def sparsecore_topk(
@@ -921,6 +1077,7 @@ def sparsecore_topk(
     scheduling_group_id: int | None = None,
     return_scores: bool = False,
     bounded_copy: bool = False,
+    prefilter: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:  # i32[b, k] or (i32[b, k], i32[b, k])
     """Exact top-k indices per row, unsorted, -1 suffix-padded.
 
@@ -965,6 +1122,7 @@ def sparsecore_topk(
         return_scores=return_scores,
         scheduling_group_id=scheduling_group_id,
         bounded_copy=bounded,
+        prefilter=prefilter,
     )
 
 
