@@ -230,7 +230,9 @@ def ple_speculative_state(metadata):
     assert offsets is not None and distribution is not None
     ckpt = cast(torch.Tensor, ckpt).to(torch.int32)
     offset = offsets[state.long()].to(torch.int64).clamp(0, ckpt.shape[1] - 1)
-    read_ids = torch.gather(ckpt, 1, offset[:, None]).squeeze(1)
+    # A compare-select over the few window columns fuses with its neighbours.
+    columns = torch.arange(ckpt.shape[1], device=ckpt.device)
+    read_ids = torch.where(offset[:, None] == columns, ckpt, 0).sum(1, dtype=ckpt.dtype)
     rows = torch.arange(ckpt.shape[0], device=ckpt.device)
     windowed = rows < distribution[0].to(rows.dtype)
     return read_ids, ckpt, windowed

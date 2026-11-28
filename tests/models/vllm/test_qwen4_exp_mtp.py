@@ -336,7 +336,7 @@ def test_ple_checkpoint_addressing_follows_read_offsets():
         )
     )
     assert read.tolist() == [12, 23, 5, 0]
-    assert ckpt.dtype == torch.int32
+    assert read.dtype == ckpt.dtype == torch.int32
     assert windowed.tolist() == [True, True, False, False]
 
 

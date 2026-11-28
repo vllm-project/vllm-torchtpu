@@ -155,6 +155,10 @@ def resident_lookup(
 # Per-token reads of per-request tables are one-hot selects up to this many
 # [tokens, requests] pairs (decode and verify steps) and gathers above it.
 SELECT_MAX_PAIRS = 4096
+# The torch-side reads (models/vllm/qwen4_exp/ple.py) are traced once for all the
+# buckets of a program, so they choose by the table size only: selects up to this many
+# requests.
+SELECT_MAX_REQUESTS = 16
 
 
 def request_rows(table, req, column=None):

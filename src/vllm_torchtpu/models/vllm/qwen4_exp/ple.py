@@ -49,6 +49,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
 from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.qwen4_exp.ple import SELECT_MAX_REQUESTS
 
 try:
     from transformers import Qwen4ExpTextConfig
@@ -114,6 +115,32 @@ def head_vocab_sizes(
     return sizes[ple_layer_index * ngram_heads :]
 
 
+def request_rows(
+    table: torch.Tensor, request: torch.Tensor, column: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``table[request]`` (``table[request, column]``) for in-range per-token
+    indices: compare-selects over up to ``SELECT_MAX_REQUESTS`` rows, gathers
+    from larger tables. Exactly one entry is picked."""
+    num_reqs = table.shape[0]
+    if num_reqs > SELECT_MAX_REQUESTS:
+        return table[request] if column is None else table[request, column]
+    hit = request[:, None] == torch.arange(
+        num_reqs, dtype=request.dtype, device=request.device
+    )
+    rows = _pick(hit.view(hit.shape + (1,) * (table.dim() - 1)), table.unsqueeze(0))
+    if column is None:
+        return rows
+    columns = torch.arange(rows.shape[1], dtype=column.dtype, device=column.device)
+    return _pick(column[:, None] == columns, rows)
+
+
+def _pick(hit: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """The one entry of ``values`` per row that ``hit`` marks along dim 1."""
+    if values.dtype == torch.bool:
+        return (hit & values).any(dim=1)
+    return torch.where(hit, values, 0).sum(dim=1, dtype=values.dtype)
+
+
 def token_requests(
     query_start_loc: torch.Tensor, num_tokens: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -121,11 +148,20 @@ def token_requests(
 
     Marks the interior request starts and takes a cumsum, the form
     kda_attention_op._token_sequence_ids measured as cheaper on TPU than a
-    [num_tokens, num_reqs] comparison. Starts at or past ``num_tokens`` land
-    in a dropped overflow slot, and batch padding maps to the last request.
+    [num_tokens, num_reqs] comparison; up to SELECT_MAX_REQUESTS requests the
+    comparison, which counts the same starts. Starts at or past ``num_tokens`` count
+    for no token, and batch padding maps to the last request.
     """
     num_reqs = query_start_loc.numel() - 1
     query_start_loc = query_start_loc.to(torch.int32)
+    positions = torch.arange(
+        num_tokens, dtype=torch.int32, device=query_start_loc.device
+    )
+    if 0 < num_reqs <= SELECT_MAX_REQUESTS:
+        request = (positions[:, None] >= query_start_loc[None, 1:num_reqs]).sum(
+            1, dtype=torch.int32
+        )
+        return request, positions - request_rows(query_start_loc[:num_reqs], request)
     starts = query_start_loc[1:num_reqs].clamp(max=num_tokens)
     # Keep the overflow slot inside a tensor op: a symbolic `num_tokens + 1`
     # would otherwise escape as a scalar output across the host PLE boundary.
@@ -135,9 +171,6 @@ def token_requests(
     )
     marks.index_add_(0, starts, torch.ones_like(starts))
     request = marks[:num_tokens].cumsum(0, dtype=torch.int32).clamp(max=num_reqs - 1)
-    positions = torch.arange(
-        num_tokens, dtype=torch.int32, device=query_start_loc.device
-    )
     return request, positions - query_start_loc[request]
 
 
@@ -173,9 +206,8 @@ def ngram_ids(
     blocks = []
     for shift in range(1, context_len + 1):
         from_step = F.pad(tokens, (shift, 0))[:num_tokens]
-        from_context = context[
-            request, (context_len - shift + chunk_pos).clamp(0, context_len - 1)
-        ]
+        column = (context_len - shift + chunk_pos).clamp(0, context_len - 1)
+        from_context = request_rows(context, request, column)
         token = torch.where(chunk_pos >= shift, from_step, from_context)
         token = torch.where(crossed, eos, token)
         crossed = crossed | (token == eos_token_id)
