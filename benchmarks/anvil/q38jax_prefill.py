@@ -1,0 +1,112 @@
+"""Qwen3.8-Flash-Next 8k prefill chunk, from-scratch JAX (src/q38jax) on one tpu7x 2x2x1 host.
+
+One request: a chunk of `tokens` new tokens after `context` cached ones, all 48 layers, synthetic
+weights at the served geometry (routed experts fp8 block-128, rest bf16), KV / indexer caches as
+wide as the 256k model (context is a runtime input: one program serves every context). The PLE
+table lives on the host as in serving, so its looked-up rows are an input. forward = q38jax.fast,
+reference_forward = q38jax.reference. Sweep with --checkout <wt> --roots src.
+"""
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, ClassVar
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
+
+from anvil.agent_sdk.lib import Bucket, JaxBenchCase, Unsupported, bucket_param, run_param
+
+SOURCE = {"repo": "vllm", "branch": "main",
+          "commit": "aa710ea68a0d9a8f03ac1b65d4ea6ade63d3a1b4"}
+TOPOLOGY = "2x2x1"
+
+MAX_LEN = 262144  # max_model_len: cache rows
+LAYERS = int(os.environ.get("Q38JAX_LAYERS", "48"))
+
+
+@dataclass(frozen=True, order=True)
+class ChunkBucket(Bucket):
+    tokens: int = bucket_param("prefill chunk tokens (one request)")
+    context: int = run_param("tokens the request has cached")
+
+
+def _pattern(shape, dtype, salt: int, scale: float = 0.05):
+    n = int(np.prod(shape))
+    i = jax.lax.iota(jnp.float32, n).reshape(shape)
+    return (jnp.sin(i * 0.61803 + salt) * scale).astype(dtype)
+
+
+class Q38JaxPrefill(JaxBenchCase):
+    BUCKET = ChunkBucket
+    RUNTIME: ClassVar[str] = "vllm"
+    MODEL = "q38jax-prefill"
+    WEIGHT_ENV = ("Q38JAX_LAYERS",)
+    DONATE_INPUTS: ClassVar[bool] = True
+    GRID: ClassVar[dict[str, list[Any]]] = {
+        "tokens": [8192], "context": [0, 4096, 65536, 131072, 253952],
+        "llo": ["tokens8192"],
+        "xprof": ["tokens8192-context4096", "tokens8192-context131072"]}
+
+    def mesh(self, devices: Sequence[jax.Device]) -> Mesh:
+        self._mesh = Mesh(np.array(devices).reshape(-1), ("x",))
+        return self._mesh
+
+    def bucket(self, s: ChunkBucket) -> ChunkBucket:
+        if s.tokens % 1024:
+            raise Unsupported(f"{s.label()}: tokens must be a multiple of 1024")
+        if s.context % 4 or s.context + s.tokens > MAX_LEN:
+            raise Unsupported(f"{s.label()}: context % 4 != 0 or past {MAX_LEN}")
+        return ChunkBucket(s.tokens, 0)
+
+    def weight_specs(self, mesh: Mesh) -> Any:
+        from q38jax import layout
+        return layout.weight_specs(mesh, LAYERS)
+
+    def load_weights(self, mesh: Mesh) -> Any:
+        from q38jax import layout
+        w = super().load_weights(mesh)
+        specs = self.weight_specs(mesh)
+        for k in layout.SCALE_KEYS:  # fp8 block scales near what a real checkpoint holds
+            s = specs["moe"][k]
+            w["moe"][k] = jax.jit(lambda: jnp.full(s.shape, 0.02 / 16, s.dtype),
+                                  out_shardings=s.sharding)()
+        return w
+
+    def input_specs(self, mesh: Mesh, bucket: ChunkBucket) -> Any:
+        from q38jax import config as C
+        from q38jax import layout
+        rep = NamedSharding(mesh, P())
+        return {"state": layout.state_specs(mesh, MAX_LEN, LAYERS),
+                "ids": jax.ShapeDtypeStruct((bucket.tokens,), jnp.int32, sharding=rep),
+                "ple_e": jax.ShapeDtypeStruct((bucket.tokens, C.H), C.BF16, sharding=rep),
+                "c0": jax.ShapeDtypeStruct((), jnp.int32, sharding=rep)}
+
+    def init_inputs(self, mesh: Mesh, bucket: ChunkBucket,
+                    run_params: Mapping[str, jax.Array]) -> Any:
+        from q38jax import config as C
+        specs = self.input_specs(mesh, bucket)
+        st = {k: _pattern(s.shape, s.dtype, i) for i, (k, s) in enumerate(specs["state"].items())}
+        st["gdn_ssm"] = st["gdn_ssm"] * 0.1
+        t = bucket.tokens
+        ids = (jax.lax.iota(jnp.int32, t) * 7919) % C.VOCAB
+        return {"state": st, "ids": ids, "ple_e": _pattern((t, C.H), C.BF16, 99, 0.02),
+                "c0": run_params["context"]}
+
+    def forward(self, weights: Any, inputs: Any, bucket: ChunkBucket) -> Any:
+        from q38jax import fast
+        h, st = fast.prefill(weights, inputs["state"], inputs["ids"], inputs["ple_e"],
+                             inputs["c0"])
+        specs = self.input_specs(self._mesh, bucket)["state"]  # donated: next step's input
+        st = jax.tree.map(lambda a, s: jax.lax.with_sharding_constraint(a, s.sharding), st, specs)
+        return h, dict(inputs, state=st)
+
+    def reference_forward(self, weights: Any, inputs: Any, bucket: ChunkBucket) -> Any:
+        from q38jax import reference
+        h, _ = reference.prefill(weights, inputs["state"], inputs["ids"], inputs["ple_e"],
+                                 inputs["c0"])
+        return h
