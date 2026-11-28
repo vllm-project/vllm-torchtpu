@@ -210,28 +210,34 @@ def _kernel(
     ring = buf_ref.shape[0]  # prefetched groups + the running one
     steps = pl.num_programs(0) if steps_per_call is None else steps_per_call
     num_groups = block_start_ref[steps]
-    row_width = buf_ref.shape[-1]
-    ring_page_size = buf_ref.shape[3] * (
-        msa_fp4.TOKENS_PER_WORD if fp4 else buf_ref.shape[4]
-    )
+    if fp4:  # a slot's word rows interleave K and V (`_kernel_scratch`)
+        head_lanes = buf_ref.shape[-1]
+        row_width = 2 * head_lanes
+        ring_page_size = buf_ref.shape[3] // 2 * msa_fp4.TOKENS_PER_WORD
+    else:
+        row_width = buf_ref.shape[-1]
+        ring_page_size = buf_ref.shape[3] * buf_ref.shape[4]
 
     def page_copies(half, g, page, n=1):
         """Copies of ``n`` pages from `page` on into slots ``g ..``: every
         copy of a ring slot signals its one semaphore, so a wait sized to
         ``n`` pages waits for any ``n`` of them."""
-        if fp4:  # the words of each row: dense [S / 8, W] uint32 in the ring
-            src = kv_hbm_ref.bitcast(jnp.uint32).at[
-                pl.ds(page, n), :, 0, pl.ds(head_ref[0] * row_width, row_width)
-            ]
+        if fp4:
+            # The cache's words as [pages, S / 8, row blocks, D]: the KV head's
+            # K and V blocks of every row land as rows 2r, 2r + 1 of the slot
+            # (`_fp4_slot_page` reads them back), one plain strided copy.
+            pages, rows = kv_hbm_ref.shape[:2]
+            words = kv_hbm_ref.bitcast(jnp.uint32).reshape(
+                pages, rows, kv_hbm_ref.shape[-1] // head_lanes, head_lanes
+            )
+            src = words.at[pl.ds(page, n), :, pl.ds(2 * head_ref[0], 2), :]
+            dst = buf_ref.at[half, pl.ds(g, n), 0].reshape(n, rows, 2, head_lanes)
         else:
             src = kv_hbm_ref.at[
                 pl.ds(page, n), :, :, pl.ds(head_ref[0] * row_width, row_width)
             ]
-        copies = [
-            pltpu.make_async_copy(
-                src, buf_ref.at[half, pl.ds(g, n), 0], sem_ref.at[half, 0]
-            )
-        ]
+            dst = buf_ref.at[half, pl.ds(g, n), 0]
+        copies = [pltpu.make_async_copy(src, dst, sem_ref.at[half, 0])]
         if fp4:
             copies.append(
                 pltpu.make_async_copy(
@@ -318,7 +324,7 @@ def _kernel(
             return jnp.concatenate([r[...] for r in q_refs], axis=0)
 
         if fp4:
-            rows_per_page, row_width = buf_ref.shape[3:]
+            rows_per_page, row_width = buf_ref.shape[3] // 2, 2 * buf_ref.shape[4]
             packing = 4  # the uint8 cache's; the 4-bit paths do not read it
         else:
             rows_per_page, packing, row_width = buf_ref.shape[3:]
@@ -518,7 +524,7 @@ def _kernel(
                         v_row = k_row + 1
                     else:
                         k_row, v_row = fp4_rows
-                    rows, sk, sv = msa_attention._fp4_page(
+                    rows, sk, sv = _fp4_slot_page(
                         kv_ref, scale_buf_ref.at[half, g], k_row, v_row
                     )
                     k_col = (sk * (sm_scale * _LOG2_E)).reshape(page_size, 1)
@@ -677,7 +683,7 @@ def _kernel(
                         v_row = k_row + 1
                     else:
                         k_row, v_row = fp4_rows
-                    rows, sk, sv = msa_attention._fp4_page(
+                    rows, sk, sv = _fp4_slot_page(
                         kv_ref, scale_buf_ref.at[half, g], k_row, v_row
                     )
                     values.append(rows[:, head_dim:])
@@ -918,6 +924,18 @@ def _kernel(
 
     jax.lax.fori_loop(0, full, full_unit, 0)
     jax.lax.fori_loop(start + full * unit_groups, end, one, 0)
+
+
+def _fp4_slot_page(kv_ref, scale_ref, k_row, v_row):
+    """`msa_attention._fp4_page` of a 4-bit ring slot, whose word rows ``[1,
+    2 * S / 8, D]`` interleave the page's K (even) and V (odd) rows."""
+    slot, rows = kv_ref.at[0], kv_ref.shape[1] // 2
+    words = [slot[pl.ds(part, rows, stride=2), :] for part in range(2)]
+    kv = jnp.concatenate([pltpu.bitcast(w, jnp.int4) for w in words], axis=1)
+    return (
+        kv.astype(jnp.bfloat16),
+        *msa_attention._fp4_scales(scale_ref, k_row, v_row),
+    )
 
 
 def _pack_table16(page_table: jax.Array) -> jax.Array:
@@ -1287,11 +1305,12 @@ def _kernel_scratch(
     else:
         softmax = [(rows, 1), (rows, 1), (rows, head_dim)]
     scratch = [pltpu.VMEM(shape, jnp.float32) for shape in softmax]
-    # A 4-bit page lands as its rows' 32-bit words: the uint8 [S / 8, 4, W]
+    # A 4-bit page lands as its rows' 32-bit words, its K and V words of row
+    # r as rows 2r and 2r + 1 (`_fp4_slot_page`): the uint8 [S / 8, 4, W]
     # page bitcast in VMEM to [S / 8, W] words cost two relayouts per page
     # (AOT, 4-group unit body of 32-page groups: 6,358 -> 5,530 bundles).
     page_shape = (
-        (rows_per_page, 2 * head_dim)
+        (2 * rows_per_page, head_dim)
         if scale_cache is not None
         else (rows_per_page, packing, 2 * head_dim)
     )

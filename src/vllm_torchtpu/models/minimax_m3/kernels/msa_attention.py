@@ -235,14 +235,19 @@ def _fp4_page(kv_ref, scale_ref, k_row, v_row):
     `k_row` / `v_row`, static ints or run-time scalars) as ``[1, S]`` lane
     vectors. An unwritten slot's scale may be any bits: non-finite reads 0
     (int4 data itself has no NaN code)."""
-    rows = _fp4_rows(kv_ref)
+    return (_fp4_rows(kv_ref), *_fp4_scales(scale_ref, k_row, v_row))
+
+
+def _fp4_scales(scale_ref, k_row, v_row):
+    """`_fp4_page`'s K / V scales: scale-page rows `k_row` / `v_row` (static
+    ints or run-time scalars) as ``[1, S]`` lane vectors, non-finite as 0."""
     if isinstance(k_row, int):  # static rows
         page = scale_ref[0]  # [R, S]
         sk, sv = page[k_row : k_row + 1], page[v_row : v_row + 1]
     else:  # rows picked at run time (one kernel for every KV head)
         sk = scale_ref[0, pl.ds(k_row, 1), :]
         sv = scale_ref[0, pl.ds(v_row, 1), :]
-    return rows, _finite_scales(sk), _finite_scales(sv)
+    return _finite_scales(sk), _finite_scales(sv)
 
 
 def _fp4_rows(kv_ref):
