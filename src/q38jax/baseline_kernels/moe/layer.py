@@ -426,10 +426,12 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     select_rows = MAX_ROUTING_BLOCK
     while t_local % select_rows:
         select_rows //= 2
-    topk_weights, topk_idx = pallas_select(scores, topk=topk, block_rows=select_rows)
+    topk_weights, topk_idx, expert_counts = pallas_select(
+        scores, topk=topk, block_rows=select_rows, counts=True)
     probe = os.environ.get("Q38JAX_MOE_PROBE_ROUTE", "")
     if probe:  # timing probe only (wrong output): a fixed routing shape replaces the router's
         topk_idx = _probe_route(probe, me, t_local, topk, e_total, ep).astype(topk_idx.dtype)
+        expert_counts = None
     # A row of scores carrying no real value routes nowhere (see the baseline).
     row_routes = jnp.any(jnp.isfinite(scores), axis=-1, keepdims=True)
     if renormalize:
@@ -444,13 +446,15 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         spread = (row_id * topk + jnp.arange(topk, dtype=jnp.int32)[None, :]) % e_total
         topk_idx = jnp.where(zero_row, spread.astype(topk_idx.dtype), topk_idx)
         topk_weights = jnp.where(zero_row, jnp.zeros_like(topk_weights), topk_weights)
+        expert_counts = None
     local_blocks = topk_idx.astype(jnp.int32).reshape(t_local * topk // block, block)
     block_hist = pair_block_hist(local_blocks, e_total)
     scale_bits_l = jnp.repeat(
         lax.bitcast_convert_type(row_scale_l[:, 0].astype(jnp.float32), jnp.int32), topk)
     layout = _exchange_layout(t_local, topk, e_total, True)
     payload = _pack_routing_exchange(
-        local_blocks.reshape(-1), scale_bits_l, block_hist.sum(axis=0), layout
+        local_blocks.reshape(-1), scale_bits_l,
+        block_hist.sum(axis=0) if expert_counts is None else expert_counts, layout
     )
     exchange = lax.all_gather(payload, ax, axis=0, tiled=True).reshape(ep, layout[-1])
     pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
