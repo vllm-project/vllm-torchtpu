@@ -83,12 +83,16 @@ def _op_bodies(
                 reduce(x, rank), residual, norm_w, eps
             )
             return proj(normed, w, s), r
-        if qkv and fold and not e4m3:
-            if kernel.fold_supported(m, h, n, max_rows, w.shape):
-                return kernel.ar_add_norm_matmul(
-                    x, residual, norm_w, w, s, rank, n, eps, fold=True
-                )
-        elif qkv and kernel.qkv_supported(m, h, n, max_rows, w.shape):
+        if (
+            qkv
+            and fold
+            and not e4m3
+            and kernel.fold_supported(m, h, n, max_rows, w.shape)
+        ):
+            return kernel.ar_add_norm_matmul(
+                x, residual, norm_w, w, s, rank, n, eps, fold=True
+            )
+        if qkv and kernel.qkv_supported(m, h, n, max_rows, w.shape):
             return kernel.ar_add_norm_matmul(
                 x, residual, norm_w, w, s, rank, n, eps, quant=e4m3
             )
