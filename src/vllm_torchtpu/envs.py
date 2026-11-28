@@ -158,6 +158,12 @@ if TYPE_CHECKING:
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_RAGGED_A2A: bool = False
     TPU_MOE_A2A_CAPACITY: float | None = None
+    TPU_MOE_A2A_FP8_DISPATCH: bool = False
+    TPU_MOE_ROUTE_PLAN_KERNEL: bool = False
+    TPU_MOE_A2A_SC_DISPATCH: bool = False
+    TPU_MOE_A2A_FP8_COMBINE: bool = False
+    TPU_MOE_SC_DISPATCH_STAGE: tuple[tuple[int, int], ...] = ()
+    TPU_MOE_SCATTER_STAGE_SLOTS: int = 3
     TPU_MOE_A2A_ROUTE_CAPACITY: float | None = None
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
@@ -415,6 +421,28 @@ def env_str(env_name: str, default: str) -> Callable[[], str]:
         return value.strip()
 
     return _get_str_env
+
+
+def env_wave_stages(env_name: str) -> Callable[[], tuple[tuple[int, int], ...]]:
+    """Comma-separated ``first:value`` integer pairs (empty: none). A malformed
+    pair raises."""
+
+    def _get_wave_stages_env() -> tuple[tuple[int, int], ...]:
+        value = os.getenv(env_name, "").strip()
+        if not value:
+            return ()
+        try:
+            return tuple(
+                (int(first), int(nanos))
+                for first, nanos in (pair.split(":") for pair in value.split(","))
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be comma-separated "
+                "wave:nanoseconds integer pairs, e.g. '1:8000'."
+            ) from exc
+
+    return _get_wave_stages_env
 
 
 def env_optional_bool(env_name: str) -> Callable[[], bool | None]:
@@ -1203,6 +1231,46 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_A2A_ROUTE_CAPACITY": env_optional_nonnegative_float(
         "TPU_MOE_A2A_ROUTE_CAPACITY"
     ),
+    # Ragged all-to-all capacity exchange where the SC dispatch is not taken:
+    # send the token rows as fp8 e4m3 with one float32 scale per token
+    # (amax / 448), which travels with the routing all-gather, and dequantize
+    # to bf16 in the row gather. Halves the exchange's bytes; changes the
+    # expert inputs by fp8 rounding. The SC dispatch sends fp8 rows either way.
+    "TPU_MOE_A2A_FP8_DISPATCH": env_bool("TPU_MOE_A2A_FP8_DISPATCH", default=False),
+    # Ragged all-to-all capacity exchange with the plan kernel: order the
+    # local routes (and place the fp8 rows' scales) with one counting-sort
+    # kernel over the gathered routing instead of XLA's sort and scatters.
+    # Same arrays; shortens the work that runs under the all-to-all. The SC
+    # dispatch uses this kernel either way.
+    "TPU_MOE_ROUTE_PLAN_KERNEL": env_bool("TPU_MOE_ROUTE_PLAN_KERNEL", default=False),
+    # Ragged all-to-all with the owner combine and the a2a_sorted_plan /
+    # a2a_plan_kernel / a2a_row_gather / a2a_row_scatter paths, sized for the
+    # whole DP group (no full-size fallback), whatever TPU_MOE_A2A_FP8_DISPATCH
+    # and TPU_MOE_ROUTE_PLAN_KERNEL say: a SparseCore kernel sends each route's
+    # fp8 row into its sender's region of the receiver's buffer, planned from
+    # the sender's own routing, so the dispatch starts right after top-k
+    # instead of after the routing all-gather; the route plan kernel maps the
+    # regions to the route order, and the expert kernel computes on each local
+    # expert's rows as they land, instead of the send copy, the all-to-all and
+    # the row gather. Changes the expert inputs by fp8 rounding.
+    # Needs LIBTPU_INIT_ARGS=--xla_mosaic_unsafe_allow_multicore_remote_dma=true.
+    "TPU_MOE_A2A_SC_DISPATCH": env_bool("TPU_MOE_A2A_SC_DISPATCH", default=False),
+    # With TPU_MOE_A2A_SC_DISPATCH (owner combine with the owner tail): the
+    # expert kernel sends each expert output row to its owner as fp8 e4m3 with
+    # one float32 scale (amax / 448) in the same row DMA, and the tail
+    # dequantizes before its f32 sums. 9 KiB instead of 16 KiB per row at
+    # H 8192; changes the route outputs by fp8 rounding. Wherever the SC
+    # dispatch is not taken, the combine stays bf16.
+    "TPU_MOE_A2A_FP8_COMBINE": env_bool("TPU_MOE_A2A_FP8_COMBINE", default=False),
+    # With TPU_MOE_A2A_SC_DISPATCH: comma-separated wave:nanoseconds stages of
+    # the SC dispatch (empty: none). Each member pauses that long before its
+    # first row of that wave or later, so the earlier waves land first.
+    "TPU_MOE_SC_DISPATCH_STAGE": env_wave_stages("TPU_MOE_SC_DISPATCH_STAGE"),
+    # Row stage slots of the ragged all-to-all owner combine's expert kernel
+    # with a2a_sorted_plan (gmm_v2_mlp_scatter's stage_slots, at least 2):
+    # each takes a tile's output rows of VMEM while they leave. Same result;
+    # for A/B runs.
+    "TPU_MOE_SCATTER_STAGE_SLOTS": env_int("TPU_MOE_SCATTER_STAGE_SLOTS", 3),
     # Row-quantize MoE activations to fp8 before the DP/PCP all-gather and
     # restore them on arrival, so the gather moves one byte per element
     # instead of two while everything downstream of it is unchanged. Costs one

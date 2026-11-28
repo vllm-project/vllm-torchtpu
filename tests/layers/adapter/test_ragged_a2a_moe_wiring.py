@@ -363,6 +363,45 @@ def test_plan_kernel_needs_the_sorted_plan(monkeypatch):
     assert seen["plan_kernel"] is False
 
 
+@pytest.mark.parametrize(
+    "name,keyword",
+    [
+        ("TPU_MOE_A2A_FP8_DISPATCH", "fp8_dispatch"),
+        ("TPU_MOE_ROUTE_PLAN_KERNEL", "route_plan_kernel"),
+        ("TPU_MOE_A2A_SC_DISPATCH", "sc_dispatch"),
+    ],
+)
+@pytest.mark.parametrize("on", [False, True])
+def test_dispatch_options_follow_their_env(monkeypatch, name, keyword, on):
+    _set_env(monkeypatch, **{name: "1" if on else "0"})
+    seen = _exchange_keywords(monkeypatch, owner_combine=True)
+    assert seen[keyword] is on
+
+
+@pytest.mark.parametrize(
+    "value,want",
+    [(None, ()), ("2:12000", ((2, 12000),)), ("1:8,3:5", ((1, 8), (3, 5)))],
+)
+def test_sc_dispatch_stages_follow_their_env(monkeypatch, value, want):
+    _set_env(monkeypatch, TPU_MOE_SC_DISPATCH_STAGE=value)
+    seen = _exchange_keywords(monkeypatch, owner_combine=True)
+    assert seen["sc_dispatch_stages"] == want
+
+
+@pytest.mark.parametrize("fp8_combine", [False, True])
+def test_fp8_combine_follows_its_env(monkeypatch, fp8_combine):
+    _set_env(monkeypatch, TPU_MOE_A2A_FP8_COMBINE="1" if fp8_combine else "0")
+    seen = _exchange_keywords(monkeypatch, owner_combine=True)
+    assert seen["fp8_combine"] is fp8_combine
+
+
+@pytest.mark.parametrize("value, want", [(None, 3), ("2", 2), ("4", 4)])
+def test_scatter_stage_slots_follow_their_env(monkeypatch, value, want):
+    _set_env(monkeypatch, TPU_MOE_SCATTER_STAGE_SLOTS=value)
+    seen = _exchange_keywords(monkeypatch, owner_combine=True)
+    assert seen["scatter_stage_slots"] == want
+
+
 # EP rank 3 of the 8 ranks the admission tests run on.
 WORLD, RANK = 8, 3
 
