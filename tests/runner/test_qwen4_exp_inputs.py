@@ -433,6 +433,7 @@ def test_fused_prepare_inputs_matches_eager(
                 query_start_loc=starts,
                 seq_lens=seq_lens,
                 mamba_state_indices=torch.tensor([5, 3, 1, 0], dtype=torch.int32),
+                steady_hit=False,
             )
             store = adapter.begin_step()
             outs.append(
@@ -528,6 +529,7 @@ def test_fused_prepare_inputs_runs_the_steady_substitution(monkeypatch, pooled, 
                 query_start_loc=starts,
                 seq_lens=seq_lens,
                 mamba_state_indices=torch.tensor([5, 3, 1, 0], dtype=torch.int32),
+                steady_hit=False,
             )
             store = adapter.begin_step()
             outs.append(
@@ -545,3 +547,92 @@ def test_fused_prepare_inputs_runs_the_steady_substitution(monkeypatch, pooled, 
             assert torch.equal(ref[key], sub[key]), (step, key)
         for got, want in zip(a_sub._recent[1], a_ref._recent[1]):
             assert torch.equal(got, want), step
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_steady_window_reuse_matches_a_fresh_window(monkeypatch, pooled):
+    """VLLM_TPU_QWEN4_NGRAM_WINDOW: on steady-decode steps (same requests,
+    ``spec + 1`` tokens each, contexts advancing by 1..spec+1) the fused input
+    preparation reuses the previous step's device window and returns the same
+    kwargs and records as with the window uploaded fresh every step."""
+    import numpy as np
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.vllm.qwen4_exp import inputs as inputs_mod
+
+    rows, max_reqs, max_len, num_tokens, spec = 4, 6, 256, 16, 3
+    rng = np.random.default_rng(11 + pooled)
+    tokens = rng.integers(100, 999, (max_reqs, max_len)).astype(np.int32)
+
+    def make():
+        runner = NS(device="cpu", max_num_reqs=max_reqs, **_h2d_staging())
+        runner.model_config = NS(hf_text_config=q4exp_text_config())
+        runner.cache_config = NS(block_size=128)
+        runner.input_batch = NS(
+            token_ids_cpu_tensor=torch.from_numpy(tokens.copy()),
+            num_computed_tokens_cpu=np.zeros(max_reqs, dtype=np.int64),
+            req_ids=[],
+        )
+        adapter = Qwen4ExpAdapter(runner)
+        adapter.pooled = pooled
+        adapter.spec_window = spec + 1
+        monkeypatch.setattr(adapter, "_fused_fn", lambda: inputs_mod.fused_step_inputs)
+        return runner, adapter
+
+    monkeypatch.setattr(envs, "VLLM_TPU_QWEN4_FUSED_PREP", True, raising=False)
+    monkeypatch.setattr(envs, "VLLM_TPU_QWEN4_FUSED_PREP_CHECK", "", raising=False)
+    monkeypatch.setattr(
+        envs, "VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL", True, raising=False
+    )
+    monkeypatch.setattr(envs, "VLLM_TPU_QWEN4_NGRAM_WINDOW", "1", raising=False)
+    (r_fresh, a_fresh), (r_reuse, a_reuse) = make(), make()
+    attention = f"{a_fresh.attention_prefix}.self_attn"
+    tables = {
+        a_fresh._main_owner(attention): NS(block_tables=torch.zeros(rows, 3)),
+        a_fresh._compressed_owner(attention): NS(block_tables=torch.zeros(rows, 2)),
+    }
+    req_ids = ["a", "b"]
+    n = len(req_ids)
+    starts = torch.zeros(rows + 1, dtype=torch.int32)
+    starts[1 : n + 1] = torch.arange(1, n + 1, dtype=torch.int32) * (spec + 1)
+    starts[n + 1 :] = starts[n]
+    ctx_lens = np.array([1, 40])
+    reused = 0
+    for step in range(16):
+        if step:
+            ctx_lens = ctx_lens + rng.integers(1, spec + 2, n)
+        seq_lens = torch.zeros(rows, dtype=torch.int32)
+        seq_lens[:n] = torch.tensor(ctx_lens + spec + 1, dtype=torch.int32)
+        # Async spec: the host context runs up to `spec` tokens ahead.
+        host_ctx = ctx_lens + rng.integers(0, spec + 1, n)
+        ids = torch.from_numpy(rng.integers(100, 999, num_tokens).astype(np.int32))
+        outs = []
+        for runner, adapter, steady in (
+            (r_fresh, a_fresh, False),
+            (r_reuse, a_reuse, True),
+        ):
+            runner.input_batch.req_ids = req_ids
+            runner.input_batch.num_computed_tokens_cpu[:n] = host_ctx
+            runner.query_start_loc_np = starts.numpy()
+            runner._attn_metadata_builder_ctx = NS(
+                query_start_loc=starts,
+                seq_lens=seq_lens,
+                mamba_state_indices=torch.tensor([5, 3, 1, 0], dtype=torch.int32),
+                steady_hit=steady and step > 0,
+            )
+            prev = adapter._window_prev
+            store = adapter.begin_step()
+            outs.append(
+                adapter.prepare_inputs(
+                    ModelInputSnapshot(store, 0, n, num_tokens, tables, ids)
+                )
+            )
+            if steady and prev is not None and adapter._window_prev is prev:
+                reused += 1
+        fresh, reuse = outs
+        assert fresh.keys() == reuse.keys()
+        for key in fresh:
+            assert torch.equal(fresh[key], reuse[key]), (step, key)
+        for got, want in zip(a_reuse._recent[1], a_fresh._recent[1]):
+            assert torch.equal(got, want), step
+    assert reused == 15

@@ -250,6 +250,8 @@ class Qwen4ExpAdapter:
         self._recent: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._previous_rows: dict[str, int] = {}
         self._current_rows: dict[str, int] = {}
+        # The previous fused call's device n-gram window (see `_steady_window`).
+        self._window_prev: torch.Tensor | None = None
 
     def bind_model(self, model):
         if self.pooled:
@@ -538,18 +540,21 @@ class Qwen4ExpAdapter:
             previous = current = None
         window = envs.VLLM_TPU_QWEN4_NGRAM_WINDOW == "1"
         if window:
-            width = max(self.spec_window - 1, 0) + self.config.ngram_size - 1
-            store = self._host_upload(
-                ngram_window_from_host(
-                    runner.input_batch.token_ids_cpu_tensor.numpy(),
-                    runner.input_batch.num_computed_tokens_cpu,
-                    snapshot.row_start,
-                    snapshot.num_requests,
-                    rows,
-                    width,
-                    self.config.eos_token_id,
+            store = self._steady_window(snapshot, ctx, rows, scalars)
+            if store is None:
+                width = max(self.spec_window - 1, 0) + self.config.ngram_size - 1
+                store = self._host_upload(
+                    ngram_window_from_host(
+                        runner.input_batch.token_ids_cpu_tensor.numpy(),
+                        runner.input_batch.num_computed_tokens_cpu,
+                        snapshot.row_start,
+                        snapshot.num_requests,
+                        rows,
+                        width,
+                        self.config.eos_token_id,
+                    )
                 )
-            )
+            self._window_prev = store
         else:
             store = snapshot.token_store
         state_indices = starts if self.pooled else ctx.mamba_state_indices
@@ -608,6 +613,42 @@ class Qwen4ExpAdapter:
                 substituted
             )
         return kwargs
+
+    def _steady_window(self, snapshot, ctx, rows, scalars):
+        """The previous call's device n-gram window, when this step's live
+        rows read none of its values; None when the window must be built.
+
+        On a steady-decode step (the previous step ran the same requests with
+        the same token counts) where every live row ran in the previous step
+        and both steps verify ``spec_window`` tokens per row, a row's context
+        ``c`` is ``base + 1 + accepted``, with ``base`` the previous step's
+        context. `merge_recent_ngram_context` then replaces every context
+        position ``[c - ngram_size + 1, c - 1]`` that is >= 0 from the
+        previous step's record (it covers ``[base - ngram_size + 1,
+        base + spec_window)``), and positions < 0 read eos either way. Padded
+        rows read the zeros the original upload of the same shape held.
+        The previous step's counts come from the runner: its steady cache
+        (`_steady_decode_lookup`) holds one entry, keyed on the request ids and
+        per-request token counts, so a hit means the previous step ran these
+        rows with the counts checked here.
+        """
+        import numpy as np
+
+        prev = self._window_prev
+        n = snapshot.num_requests
+        if (
+            prev is None
+            or prev.shape[0] != rows
+            or not ctx.steady_hit
+            or not self.spec_window
+            or not n
+            or (scalars[2 : 2 + n] < 0).any()
+        ):
+            return None
+        starts = self.runner.query_start_loc_np[: n + 1]
+        if (np.diff(starts) != self.spec_window).any():
+            return None
+        return prev
 
     def _check_fused(
         self, n, reference, current, context, history, slots, valid_tokens
