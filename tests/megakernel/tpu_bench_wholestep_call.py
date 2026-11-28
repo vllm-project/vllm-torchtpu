@@ -91,6 +91,46 @@ def _with_ecopy(smalls, off, g, R, tp):
     return jax.device_put(jnp.asarray(host), tp)
 
 
+def _true_copies(ws, at, g, R, L, mesh):
+    """`ws` with the copy operands (`e13x`, `e2x`, `esx`) holding the experts the ecopy
+    table places in them (`default_eplb_cores`: slot k of layer l = local expert
+    (l + k) % ER of another rank). With --same-ranks every rank holds the same local
+    experts, so each rank takes them from its own operands (numerics arms)."""
+    ER = g.E // R
+    X = wsc.expert_slots(g, R) - ER
+    sel = [np.array([(lyr + k) % ER for k in range(X)]) for lyr in range(L)]
+
+    def local(e13s, e2s, es):
+        def pick(t, lyr):
+            return t.reshape(ER, -1, t.shape[-1])[sel[lyr]]
+
+        return (
+            jnp.stack([pick(e13s[lyr], lyr) for lyr in range(L)]),
+            jnp.stack([pick(e2s[lyr], lyr) for lyr in range(L)]),
+            jnp.stack([es[lyr][sel[lyr]] for lyr in range(L)]),
+        )
+
+    i13, i2 = at["e13"], at["e2"]
+    e13s, e2s = tuple(ws[i13 : i13 + L]), tuple(ws[i2 : i2 + L])
+    es = ws[at["es"]]  # [R * L, ER, 1, X]
+    tp = P("tp")
+    f = jax.jit(
+        jax.shard_map(
+            local,
+            mesh=mesh,
+            in_specs=((tp,) * L, (tp,) * L, tp),
+            out_specs=(tp, tp, tp),
+            check_vma=False,
+        )
+    )
+    x13, x2, xs = f(e13s, e2s, es)
+    out = list(ws)
+    for name, val in (("e13x", x13), ("e2x", x2), ("esx", xs)):
+        tgt = out[at[name]]
+        out[at[name]] = val.reshape(tgt.shape).astype(tgt.dtype)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--buckets", default="4,8,16")
@@ -130,6 +170,9 @@ def main():
     ap.add_argument("--same-ranks", action="store_true",
                     help="every rank gets the same weight shard and (with --rand-pool) the same "
                          "pool, so ranks sharing a KV head hold identical K / V (numerics arms)")
+    ap.add_argument("--true-copies", action="store_true",
+                    help="with VLLM_TPU_MK_EXPERT_COPIES and --same-ranks: the copy operands "
+                    "hold the experts the ecopy table places in them (numerics arms)")
     ap.add_argument("--save-res", default="",
                     help="directory: save the first call's residual output per bucket (b<B>.npy)")
     ap.add_argument("--fill-keys", action="store_true",
@@ -156,6 +199,8 @@ def main():
     ap.add_argument("--ledger", action="store_true",
                     help="print each kernel's planned VMEM scratch (name, shape, dtype, MiB, phase)")
     a = ap.parse_args()
+    if a.true_copies and not (a.same_ranks and envs.VLLM_TPU_MK_EXPERT_COPIES):
+        ap.error("--true-copies needs --same-ranks and VLLM_TPU_MK_EXPERT_COPIES")
     _apply_removals(a.remove)
     if a.ledger:
         _install_ledger()
@@ -295,19 +340,32 @@ def main():
             return jax.device_put(jnp.zeros(shape, dtype), tp)
 
         ws = []
+        first_idx: dict[str, int] = {}
         for sp in specs:
             _, info = kernel.make_step(mesh, sp, ex)
             p, wsh = info["plan"], info["wshape"]
             for n in p.w_names:
+                first_idx.setdefault(n, len(ws))
                 s = wsh[n]
                 if kernel.is_tupled_weight(s):
                     ws += [rnd((R * x.shape[0],) + tuple(x.shape[1:]), x.dtype) for x in s]
                 else:
-                    ws.append(rnd((R * s[0][0],) + tuple(s[0][1:]), s[1]))
                     real = not (a.trace_only or a.aot)
+                    shape = (R * s[0][0],) + tuple(s[0][1:])
+                    if n in ("e13x", "e2x", "esx") and real:
+                        # Zeros outside the random stream (--true-copies fills them), so
+                        # every other weight and the input equal a run without copies.
+                        zeros = jax.jit(
+                            lambda sh=shape, dt=s[1]: jnp.zeros(sh, dt), out_shardings=tp
+                        )
+                        ws.append(zeros())
+                    else:
+                        ws.append(rnd(shape, s[1]))
                     if n == "smalls" and "ecopy" in p.smalls_layout and real:
                         off = p.smalls_layout["ecopy"][0]
                         ws[-1] = _with_ecopy(ws[-1], off, g, R, tp)
+        if a.true_copies and "e13x" in first_idx and not (a.trace_only or a.aot):
+            ws = _true_copies(ws, first_idx, g, R, L, mesh)
         rng = np.random.default_rng(0)
         # GDN ids are manager blocks (4 kernel blocks each), QSA ids are kernel blocks
         # (128 tokens): draw them from disjoint ranges of the kernel-granularity pool.
