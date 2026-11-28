@@ -921,9 +921,9 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
 
 
 def _sp_pipe() -> int:
-    """Q38JAX_SP_PIPE row batches (default 2): the SparseCore top-k of each batch's two group
-    halves runs while the TensorCore scores the next call and attends the finished batches."""
-    return int(env_choice("Q38JAX_SP_PIPE", "2", ("1", "2", "4")))
+    """Q38JAX_SP_PIPE row batches: the SparseCore top-k of each batch's two group halves runs
+    while the TensorCore scores the next call. Default 1: 2 costs ~0.5 ms @4k for ~0.6 ms @254k."""
+    return int(env_choice("Q38JAX_SP_PIPE", "1", ("1", "2", "4")))
 
 
 def _sp_pipelined(qi: jax.Array, kc: jax.Array, row0: jax.Array, layer: int, nb: int,
