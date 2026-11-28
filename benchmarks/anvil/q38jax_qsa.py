@@ -112,7 +112,7 @@ class Q38JaxQsa(JaxBenchCase):
         wspec = jax.tree.map(lambda s: P(*s[1:]), layout.weight_specs(None, LAYERS)["qsa"])
         sspec = layout.state_specs(None, MAX_LEN, LAYERS)
 
-        bad_chunk = fast.check_chunk(inputs["c0"], bucket.tokens)
+        bad_chunk = fast.check_chunk(inputs["c0"], bucket.tokens, MAX_LEN)
 
         def body(w, kv, kc, a, c0):
             tl = a.shape[0]

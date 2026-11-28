@@ -38,7 +38,7 @@ from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streaminde
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
 from q38jax import qsa_proj
-from q38jax.layout import AX
+from q38jax.layout import AX, CHUNK_ALIGN, any_bad, check_chunk, check_ids, poison
 
 _bf = R._bf
 mm = R.mm
@@ -435,9 +435,6 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int, conv: tuple[jax.Array, ...], ss
 # QSA, sequence-parallel
 
 
-CHUNK_ALIGN = C.DCP * C.DCP_PAGE  # c0 and T: whole DCP page pairs (one dynamic_update_slice per device)
-
-
 def dcp_mesh(devices) -> Mesh:
     """1-D mesh for fast.prefill; raises unless devices 2i, 2i + 1 (a DCP pair) share a chip."""
     devs = list(np.array(devices).reshape(-1))
@@ -448,25 +445,6 @@ def dcp_mesh(devices) -> Mesh:
         if tuple(getattr(a, "coords", ())) != tuple(getattr(b, "coords", ())):
             raise ValueError(f"DCP pair {a} / {b} spans chips: _partner assumes chip-grouped order")
     return Mesh(np.array(devs), (AX,))
-
-
-def check_chunk(c0, tokens: int):
-    """T and c0 must be multiples of CHUNK_ALIGN (the QSA cache writes cover whole DCP page pairs).
-    T and a concrete c0 raise at trace time; a traced c0 returns a flag that poisons the outputs
-    with NaN (anvil executables cannot carry host callbacks, and a silent misaligned write must not
-    pass)."""
-    if tokens % CHUNK_ALIGN:
-        raise ValueError(f"chunk of {tokens} tokens is not a multiple of {CHUNK_ALIGN}")
-    if not isinstance(c0, jax.core.Tracer):
-        if int(c0) % CHUNK_ALIGN:
-            raise ValueError(f"chunk start c0={int(c0)} is not a multiple of {CHUNK_ALIGN}")
-        return None
-    return c0 % CHUNK_ALIGN != 0
-
-
-def poison(x: jax.Array, bad) -> jax.Array:
-    """x, or NaN everywhere when check_chunk's runtime flag is set."""
-    return x if bad is None else jnp.where(bad, jnp.nan, x).astype(x.dtype)
 
 
 def _partner(x: jax.Array) -> jax.Array:
@@ -934,8 +912,9 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
     max_len = layout.max_len_of(state["kv"][0])
     wspec = layout.weight_specs(None, layers, experts)
     sspec = layout.state_specs(None, max_len, layers)
-    bad = check_chunk(c0, ids.shape[0])
-    e = weights["embed"][ids]
+    # A bad chunk poisons its embeddings: every output and state write of the chunk is NaN.
+    bad = any_bad(check_chunk(c0, ids.shape[0], max_len), check_ids(ids))
+    e = poison(weights["embed"][ids], bad)
     body_w = {k: v for k, v in weights.items() if k != "embed"}
     body_ws = {k: v for k, v in wspec.items() if k != "embed"}
     f = jax.shard_map(_body, in_specs=(body_ws, sspec, P(AX), P(AX), P()),

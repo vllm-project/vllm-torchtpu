@@ -271,7 +271,9 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
     t = ids.shape[0]
     n_layers = weights["hc"]["norm"].shape[0]
     pos = c0 + jnp.arange(t, dtype=jnp.int32)
-    x = jnp.tile(weights["embed"][ids], (1, C.S))
+    bad = layout.any_bad(layout.check_chunk(c0, t, layout.max_len_of(state["kv"][0])),
+                         layout.check_ids(ids))
+    x = jnp.tile(layout.poison(weights["embed"][ids], bad), (1, C.S))
     st = dict(state)
     pend = None
     qi = gi = 0
@@ -307,4 +309,4 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
         pend = (moe_layer(m_in, jax.tree.map(lambda a: a[l], weights["moe"])), inj_m)
     x = hc_combine(x, *pend)
     h, _ = hc_mix(x, weights["final"], inject=False)
-    return h, st
+    return layout.poison(h, bad), st
