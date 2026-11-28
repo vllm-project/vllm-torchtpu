@@ -100,6 +100,7 @@ def _fake_runner(k=3, max_num_reqs=32):
         num_tokens_paddings=list(PADDINGS),
         num_reqs_max_model_len=max_num_reqs,
         num_reqs_most_model_len=None,
+        uses_mrope=False,
         device=torch.device("cpu"),
         _precompile_timed=lambda name: contextlib.nullcontext(),
     )
@@ -149,6 +150,7 @@ def test_subtract_rejected_warm_grad_mode(monkeypatch, flag):
 
     monkeypatch.setattr(tpu_runner, "_pad_rejected_rows_compiled", pad)
     monkeypatch.setattr(tpu_runner, "_subtract_num_rejected_tokens_compiled", subtract)
+    monkeypatch.setattr(tpu_runner, "_subtract_rejected_packed_compiled", subtract)
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a: None)
     with torch.enable_grad():
         TPUModelRunner._precompile_subtract_rejected(_fake_runner())

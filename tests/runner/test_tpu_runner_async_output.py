@@ -149,6 +149,28 @@ def test_subtract_num_rejected_tokens_padded_rows_bitwise(device):
             assert torch.equal(got_pos, ref_pos)
 
 
+def test_subtract_rejected_packed_matches_two_inputs():
+    """The packed correction (seq_lens and positions uploaded as one tensor)
+    returns what the two-tensor correction returns, bitwise."""
+    from vllm_torchtpu.runner.tpu_runner import _subtract_rejected_packed_impl
+
+    gen = torch.Generator().manual_seed(1)
+    for rows, tokens, target in ((1, 4, 16), (2, 8, 16), (4, 16, 32), (16, 64, 16)):
+        num_rejected = torch.randint(0, 4, (rows,), generator=gen).to(torch.int32)
+        seq_lens = torch.randint(1, 1 << 20, (target,), generator=gen).to(torch.int32)
+        positions = torch.randint(0, 1 << 20, (tokens,), generator=gen).to(torch.int32)
+        seq_idx = torch.randint(-1, rows, (target,), generator=gen).to(torch.int32)
+        pos_idx = torch.randint(-1, rows, (tokens,), generator=gen).to(torch.int32)
+        ref = subtract_num_rejected_tokens(
+            seq_lens, positions, num_rejected, seq_idx, pos_idx
+        )
+        got = _subtract_rejected_packed_impl(
+            torch.cat([seq_lens, positions]), target, num_rejected, seq_idx, pos_idx
+        )
+        for g, r in zip(got, ref):
+            assert g.dtype == r.dtype and torch.equal(g, r)
+
+
 def test_pad_rejected_rows_keeps_full_and_wider_inputs():
     full = torch.arange(24, dtype=torch.int32)
     assert _pad_rejected_rows(full, 24) is full

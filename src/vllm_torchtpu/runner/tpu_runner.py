@@ -991,6 +991,31 @@ def _subtract_num_rejected_tokens_compiled(*args):
 _subtract_num_rejected_tokens_fn = None
 
 
+def _subtract_rejected_packed_impl(
+    seq_lens_positions, num_seq, num_rejected, seq_idx, pos_idx
+):
+    """`subtract_num_rejected_tokens` on seq_lens and positions uploaded as
+    one tensor, ``[seq_lens (num_seq), positions]``."""
+    from vllm_torchtpu.runner.tpu_runner_async_output import (
+        subtract_num_rejected_tokens,
+    )
+
+    return subtract_num_rejected_tokens(
+        seq_lens_positions[:num_seq],
+        seq_lens_positions[num_seq:],
+        num_rejected,
+        seq_idx,
+        pos_idx,
+    )
+
+
+# The compiled rejected-count correction with non-mrope inputs (warmed by
+# `_precompile_subtract_rejected` in place of the unpacked program).
+_subtract_rejected_packed_compiled = _static_shape_args(
+    tpu_compile(_subtract_rejected_packed_impl)
+)
+
+
 def _extract_drafts_compiled(*args):
     """VLLM_TPU_EXTRACT_DRAFTS_COMPILED: `extract_draft_token_ids` as one
     static-shape compiled program per (input ids, logits indices) length pair,
@@ -1769,6 +1794,14 @@ class TPUModelRunner(GPUModelRunner):
             self.max_num_tokens, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
         )
         self.seq_lens_np = self.seq_lens_cpu.numpy()
+        # seq_lens then positions, staged for one upload into the compiled
+        # rejected-count correction (`_subtract_rejected_packed`).
+        self._seq_lens_positions_cpu = torch.zeros(
+            2 * self.max_num_tokens,
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=PIN_MEMORY,
+        )
         # Persistent scratch for VLLM_TPU_BLOCK_TABLE_PACK_DELTA only.
         self._block_table_stage_cpu: torch.Tensor | None = None
         if self.supports_mm_inputs:
@@ -4613,21 +4646,18 @@ class TPUModelRunner(GPUModelRunner):
             self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
                 self.device, non_blocking=True
             )
-        else:
-            self.position_ids = self.positions_cpu[local_token_slice].to(
-                self.device, non_blocking=True
-            )
+        # Non-mrope positions and seq_lens are uploaded below, as one transfer
+        # when the compiled rejected-count correction consumes them.
+        step_positions_cpu = (
+            None if self.uses_mrope else self.positions_cpu[local_token_slice]
+        )
         if use_max_model_len:
-            seq_lens = self.seq_lens_cpu[: self.num_reqs_max_model_len].to(
-                self.device, non_blocking=True
-            )
             target_num_reqs = self.num_reqs_max_model_len
         else:
             assert self.num_reqs_most_model_len is not None
-            seq_lens = self.seq_lens_cpu[: self.num_reqs_most_model_len].to(
-                self.device, non_blocking=True
-            )
             target_num_reqs = self.num_reqs_most_model_len
+        step_seq_lens_cpu = self.seq_lens_cpu[:target_num_reqs]
+        seq_lens = None
 
         # Async spec: seq_lens/positions were advanced optimistically (every
         # draft from the previous step assumed accepted). Subtract the real
@@ -4691,8 +4721,12 @@ class TPUModelRunner(GPUModelRunner):
             compiled_shapes = self.__dict__.get("_subtract_compiled_shapes", ())
             subtract_shape = (
                 num_rejected.shape[0],
-                self.position_ids.shape[-1],
-                seq_lens.shape[0],
+                (
+                    self.position_ids.shape[-1]
+                    if step_positions_cpu is None
+                    else step_positions_cpu.shape[0]
+                ),
+                step_seq_lens_cpu.shape[0],
             )
             if (
                 envs.VLLM_TPU_SUBTRACT_REJECTED_PAD_ROWS
@@ -4706,18 +4740,37 @@ class TPUModelRunner(GPUModelRunner):
                     num_rejected, self.max_num_reqs
                 )
                 subtract_shape = (num_rejected.shape[0], *subtract_shape[1:])
-            subtract = (
-                _subtract_num_rejected_tokens_compiled
-                if envs.VLLM_TPU_SUBTRACT_REJECTED_COMPILED
+            compiled = (
+                envs.VLLM_TPU_SUBTRACT_REJECTED_COMPILED
                 and subtract_shape in compiled_shapes
-                else subtract_num_rejected_tokens
             )
-            seq_lens, self.position_ids = subtract(
-                seq_lens,
-                self.position_ids,
-                num_rejected,
-                *subtract_idx,
-            )
+            if compiled and step_positions_cpu is not None:
+                seq_lens, self.position_ids = self._subtract_rejected_packed(
+                    step_seq_lens_cpu, step_positions_cpu, num_rejected, *subtract_idx
+                )
+            else:
+                seq_lens = step_seq_lens_cpu.to(self.device, non_blocking=True)
+                if step_positions_cpu is not None:
+                    self.position_ids = step_positions_cpu.to(
+                        self.device, non_blocking=True
+                    )
+                subtract = (
+                    _subtract_num_rejected_tokens_compiled
+                    if compiled
+                    else subtract_num_rejected_tokens
+                )
+                seq_lens, self.position_ids = subtract(
+                    seq_lens,
+                    self.position_ids,
+                    num_rejected,
+                    *subtract_idx,
+                )
+        if seq_lens is None:
+            seq_lens = step_seq_lens_cpu.to(self.device, non_blocking=True)
+            if step_positions_cpu is not None:
+                self.position_ids = step_positions_cpu.to(
+                    self.device, non_blocking=True
+                )
 
         # For decode-only case, cache constant device tensors to skip H2D.
         # query_start_loc, logits_indices, and request_distribution don't
@@ -5017,6 +5070,30 @@ class TPUModelRunner(GPUModelRunner):
         self._flush_mamba_state_seed_copies()
         self._reset_read_offsets_for_new_requests(start_index, num_reqs)
         self._record_input_staging_fence()
+
+    def _subtract_rejected_packed(
+        self,
+        seq_lens_cpu: torch.Tensor,
+        positions_cpu: torch.Tensor,
+        num_rejected: torch.Tensor,
+        seq_lens_subtract_indices: torch.Tensor,
+        positions_subtract_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The compiled rejected-count correction of this step's host seq_lens
+        and positions, staged into one buffer and uploaded as one transfer
+        (the input-staging fence covers the buffer like the other staging
+        tensors)."""
+        num_seq = seq_lens_cpu.shape[0]
+        staged = self._seq_lens_positions_cpu[: num_seq + positions_cpu.shape[0]]
+        staged[:num_seq].copy_(seq_lens_cpu)
+        staged[num_seq:].copy_(positions_cpu)
+        return _subtract_rejected_packed_compiled(
+            staged.to(self.device, non_blocking=True),
+            num_seq,
+            num_rejected,
+            seq_lens_subtract_indices,
+            positions_subtract_indices,
+        )
 
     def _record_input_staging_fence(self) -> None:
         """Fence the uploads issued from the reusable host staging tensors.
@@ -9526,15 +9603,27 @@ class TPUModelRunner(GPUModelRunner):
                         )
                     )
             for rows, tokens, target in sorted(shapes):
-                synchronize_tensors(
-                    _subtract_num_rejected_tokens_compiled(
+                indices = (
+                    torch.zeros(rows, dtype=torch.int32).to(self.device),
+                    torch.full((target,), -1, dtype=torch.int32).to(self.device),
+                    torch.full((tokens,), -1, dtype=torch.int32).to(self.device),
+                )
+                if self.uses_mrope:
+                    out = _subtract_num_rejected_tokens_compiled(
                         torch.zeros(target, dtype=torch.int32).to(self.device),
                         torch.zeros(tokens, dtype=torch.int32).to(self.device),
-                        torch.zeros(rows, dtype=torch.int32).to(self.device),
-                        torch.full((target,), -1, dtype=torch.int32).to(self.device),
-                        torch.full((tokens,), -1, dtype=torch.int32).to(self.device),
+                        *indices,
                     )
-                )
+                else:
+                    # Serving's packed upload (`_subtract_rejected_packed`).
+                    out = _subtract_rejected_packed_compiled(
+                        torch.zeros(target + tokens, dtype=torch.int32).to(
+                            self.device
+                        ),
+                        target,
+                        *indices,
+                    )
+                synchronize_tensors(out)
         self._subtract_compiled_shapes = frozenset(shapes)
 
     def _precompile_extract_drafts(self) -> None:
