@@ -23,7 +23,6 @@ from vllm.model_executor.models.interfaces import (
     supports_encoder_cudagraph,
 )
 from vllm.utils.jsontree import json_map_leaves
-from vllm.v1.worker import gpu_model_runner
 from vllm.v1.worker.encoder_cudagraph import (
     CaptureAxisKeys,
     EncoderCudaGraphManager,
@@ -38,6 +37,7 @@ from vllm_torchtpu.runner.mm_video_chunking import (
     embed_multimodal_chunked,
     get_video_chunk_patch_size,
 )
+from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
 from vllm_torchtpu.utils import align_to, synchronize_tensors
 
 logger = init_logger(__name__)
