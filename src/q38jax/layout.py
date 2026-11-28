@@ -42,7 +42,7 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E) 
         "wd": _s(mesh, (C.HS, C.HC_RANK), BF16, R),
         "wu": _s(mesh, (C.HC_RANK, C.HS), BF16, R),
     }
-    col, row = P(None, None, AX), P(None, AX, None)
+    col = P(None, None, AX)
     qsa = {
         "wq": _s(mesh, (nq, C.H, C.NQ * 2 * C.HD), BF16, R),  # per head [q; gate]; QSA is SP
         "wk": _s(mesh, (nq, C.H, C.NKV * C.HD), BF16, R),
@@ -67,7 +67,7 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E) 
         "A_log": _s(mesh, (ng, C.HV), F32, P(None, AX)),
         "dt_bias": _s(mesh, (ng, C.HV), BF16, P(None, AX)),
         "norm": _s(mesh, (ng, C.DV), BF16, R),
-        "wout": _s(mesh, (ng, C.VAL_DIM, C.H), BF16, row),
+        "wout": _s(mesh, (ng, C.VAL_DIM, C.H), BF16, R),  # out_proj runs token-parallel
     }
     ex = P(None, AX, None, None)
     moe = {

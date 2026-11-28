@@ -6,8 +6,12 @@ all-gathered tokens (2 qk / 6 v heads per device). MoE: experts split 64 per dev
 """
 from __future__ import annotations
 
+import os
+
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
 from q38jax import config as C
@@ -32,40 +36,111 @@ def _conv(x, state, w):
     return _bf(jax.nn.silu(acc)), xp[t:]
 
 
-def gdn_chunked(q, k, v, g, beta, s0, chunk: int = 64):
-    """q, k [T, Hv, DK] (scaled q), v [T, Hv, DV], g/beta [T, Hv] f32, s0 [Hv, DV, DK] f32."""
-    t, hv, dk = k.shape
-    n = t // chunk
-    rs = lambda a: a.reshape(n, chunk, *a.shape[1:]).swapaxes(1, 2)  # [n, Hv, c, ...]
-    q, k, v = rs(q.astype(F32)), rs(k.astype(F32)), rs(v.astype(F32))
-    g, beta = rs(g), rs(beta)  # [n, Hv, c]
+_HI = jax.lax.Precision.HIGHEST
+# CPU tests set this; anvil compiles for TPU on CPU hosts, so the backend can't decide it.
+PALLAS_INTERPRET = False
+
+
+def _tri_inv(a: jax.Array) -> jax.Array:
+    """(I + a)^-1 for strictly lower a [..., c, c]: recursive block inversion, matmuls only.
+
+    With T = D^-1 over b-blocks and E the coupling inside each 2b-block, (D + E)^-1 = T - T E T.
+    """
+    c = a.shape[-1]
+    i = jnp.arange(c)
+    t = jnp.broadcast_to(jnp.eye(c, dtype=F32), a.shape)
+    b = 1
+    while b < c:
+        m = (i[:, None] // (2 * b) == i[None, :] // (2 * b)) & (i[:, None] // b != i[None, :] // b)
+        e = jnp.where(m, a, 0.0)
+        t = t - jnp.matmul(t, jnp.matmul(e, t, precision=_HI), precision=_HI)
+        b *= 2
+    return t
+
+
+def _gdn_prep(q, k, v, g, beta, chunk: int):
+    """Chunk-parallel WY terms. q, k [T, Hk, DK] (scaled q), v [T, Hv, DV], g/beta [T, Hv] f32.
+
+    Returns w, qg [n, Hv, c, DK], u [n, Hv, c, DV], kdt [n, Hv, DK, c], qk [n, Hv, c, c] (all f32),
+    glast [n * Hv] f32. v heads are grouped [Hk, rep] so q / k are never repeated.
+    """
+    t, hk, dk = k.shape
+    hv = v.shape[1]
+    rep, n = hv // hk, t // chunk
+    rs = lambda a: a.reshape(n, chunk, *a.shape[1:]).swapaxes(1, 2)  # [n, H, c, ...]
+    q, k = rs(q.astype(F32)), rs(k.astype(F32))  # [n, Hk, c, DK]
+    v = rs(v.astype(F32)).reshape(n, hk, rep, chunk, -1)
+    g, beta = rs(g).reshape(n, hk, rep, chunk), rs(beta).reshape(n, hk, rep, chunk)
     gc = jnp.cumsum(g, -1)
-    tri = jnp.tril(jnp.ones((chunk, chunk), bool), -1)
-    decay = jnp.exp(jnp.where(tri | jnp.eye(chunk, dtype=bool), gc[..., :, None] - gc[..., None, :], -jnp.inf))
-    kk = jnp.einsum("nhid,nhjd->nhij", k, k)
-    a = jnp.where(tri, beta[..., :, None] * kk * decay, 0.0)
-    eye = jnp.eye(chunk, dtype=F32)
-    tinv = jax.scipy.linalg.solve_triangular(eye + a, jnp.broadcast_to(eye, a.shape), lower=True)
-    w = jnp.einsum("nhij,nhjd->nhid", tinv, (beta * jnp.exp(gc))[..., None] * k)
-    u = jnp.einsum("nhij,nhjd->nhid", tinv, beta[..., None] * v)
-    qk = jnp.einsum("nhid,nhjd->nhij", q, k) * decay  # i >= j via decay mask
-    qg = q * jnp.exp(gc)[..., None]
-    kd = k * jnp.exp(gc[..., -1:] - gc)[..., None]
-    glast = jnp.exp(gc[..., -1])
+    low = jnp.tril(jnp.ones((chunk, chunk), bool))
+    decay = jnp.exp(jnp.where(low, gc[..., :, None] - gc[..., None, :], -jnp.inf))
+    kk = jnp.einsum("nhid,nhjd->nhij", k, k)[:, :, None]
+    strict = jnp.tril(jnp.ones((chunk, chunk), bool), -1)
+    tinv = _tri_inv(jnp.where(strict, beta[..., :, None] * kk * decay, 0.0))
+    eg = jnp.exp(gc)
+    w = jnp.einsum("nhrij,nhrjd->nhrid", tinv, (beta * eg)[..., None] * k[:, :, None])
+    u = jnp.einsum("nhrij,nhrjd->nhrid", tinv, beta[..., None] * v)
+    qk = jnp.einsum("nhid,nhjd->nhij", q, k)[:, :, None] * decay
+    qg = q[:, :, None] * eg[..., None]
+    kdt = jnp.swapaxes(k[:, :, None] * jnp.exp(gc[..., -1:] - gc)[..., None], -1, -2)
+    hvs = lambda a: a.reshape(n, hv, *a.shape[3:])
+    return hvs(w), hvs(qg), hvs(u), hvs(kdt), hvs(qk), eg[..., -1].reshape(n * hv)
 
-    def step(s, xs):
-        w_, u_, qk_, qg_, kd_, gl_ = xs
-        vn = u_ - jnp.einsum("hid,hvd->hiv", w_, s)
-        o = jnp.einsum("hid,hvd->hiv", qg_, s) + jnp.einsum("hij,hjv->hiv", qk_, vn)
-        s = gl_[:, None, None] * s + jnp.einsum("hiv,hid->hvd", vn, kd_)
-        return s, o
 
-    s, o = jax.lax.scan(step, s0, (w, u, qk, qg, kd, glast))  # o [n, Hv, c, DV]
-    return o.swapaxes(1, 2).reshape(t, hv, -1), s
+def _gdn_scan_kernel(gl_ref, w_ref, qg_ref, u_ref, kdt_ref, qk_ref, s0_ref, o_ref, s_ref, st_scr):
+    i = pl.program_id(0)
+    nb, hv = w_ref.shape[:2]
+
+    @pl.when(i == 0)
+    def _():
+        st_scr[...] = s0_ref[...]
+
+    mx = w_ref.dtype  # MXU operand dtype; state and accumulation stay f32
+    dot = lambda a, b: jnp.dot(a.astype(mx), b.astype(mx), preferred_element_type=F32)
+    for c in range(nb):
+        for h in range(hv):  # unrolled: the 6 independent head chains interleave
+            st = st_scr[h]  # S^T [DK, DV]
+            vn = u_ref[c, h] - dot(w_ref[c, h], st)
+            o_ref[c, h] = (dot(qg_ref[c, h], st) + dot(qk_ref[c, h], vn)).astype(o_ref.dtype)
+            st_scr[h] = gl_ref[(i * nb + c) * hv + h] * st + dot(kdt_ref[c, h], vn)
+
+    @pl.when(i == pl.num_programs(0) - 1)
+    def _():
+        s_ref[...] = st_scr[...]
+
+
+def gdn_chunked(q, k, v, g, beta, s0, chunk: int = 64, block: int = 4):
+    """q, k [T, Hk, DK] (scaled q), v [T, Hv, DV], g/beta [T, Hv] f32, s0 [Hv, DV, DK] f32.
+
+    Returns o [T, Hv, DV] bf16 and the new state. The serial chunk recurrence runs in one Pallas
+    kernel with S^T resident in VMEM; block chunks per grid step amortize step overhead.
+    """
+    t, hv, dv = v.shape
+    dk = k.shape[-1]
+    n = t // chunk
+    w, qg, u, kdt, qk, gl = _gdn_prep(q, k, v, g, beta, chunk)
+    if os.environ.get("Q38JAX_GDN_BF16", "0") == "1":  # EXPERIMENT knob, remove
+        w, qg, kdt, qk = (a.astype(BF16) for a in (w, qg, kdt, qk))
+    blk = lambda *s: pl.BlockSpec((block, hv, *s), lambda i: (i, 0, 0, 0))
+    full = pl.BlockSpec((hv, dk, dv), lambda i: (0, 0, 0))
+    o, st = pl.pallas_call(
+        _gdn_scan_kernel,
+        grid=(n // block,),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), blk(chunk, dk), blk(chunk, dk),
+                  blk(chunk, dv), blk(dk, chunk), blk(chunk, chunk), full],
+        out_specs=[blk(chunk, dv), full],
+        out_shape=[jax.ShapeDtypeStruct((n, hv, chunk, dv), BF16),
+                   jax.ShapeDtypeStruct((hv, dk, dv), F32)],
+        scratch_shapes=[pltpu.VMEM((hv, dk, dv), F32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
+                                             vmem_limit_bytes=48 * 1024 * 1024),
+        interpret=PALLAS_INTERPRET,
+    )(gl, w, qg, u, kdt, qk, jnp.swapaxes(s0, -1, -2))
+    return o.swapaxes(1, 2).reshape(t, hv, dv), jnp.swapaxes(st, -1, -2)
 
 
 def gdn_local(a_full, w, cq, ck, cv, ssm):
-    """a_full [T, H]; local heads: 2 qk, 6 v. Returns partial out [T, H] f32 and new states."""
+    """a_full [T, H]; local heads: 2 qk, 6 v. Returns gated y [T, 6 * DV] bf16 and new states."""
     t = a_full.shape[0]
     hk, hv = cq.shape[-1] // C.DK, cv.shape[-1] // C.DV
     xq, cq = _conv(_bf(mm(a_full, w["wq"])), cq, w["conv_q"])
@@ -79,15 +154,11 @@ def gdn_local(a_full, w, cq, ck, cv, ssm):
     v = xv.reshape(t, hv, C.DV)
     g = -jnp.exp(w["A_log"].astype(F32)) * jax.nn.softplus(a + w["dt_bias"].astype(F32))
     beta = jax.nn.sigmoid(b)
-    rep = hv // hk
-    qv = jnp.repeat(q, rep, axis=1).astype(F32) * C.DK ** -0.5
-    kv = jnp.repeat(k, rep, axis=1)
-    o, ssm = gdn_chunked(qv, kv, v, g, beta, ssm)
-    o = _bf(o)
+    o, ssm = gdn_chunked(q.astype(F32) * C.DK ** -0.5, k, v, g, beta, ssm)
     of = o.astype(F32)
     y = of * jax.lax.rsqrt(jnp.mean(of * of, -1, keepdims=True) + C.EPS) * w["norm"].astype(F32)
     y = _bf(y * jax.nn.sigmoid(z.astype(F32))).reshape(t, hv * C.DV)
-    return mm(y, w["wout"]), cq, ck, cv, ssm
+    return y, cq, ck, cv, ssm
 
 
 # ---------------------------------------------------------------------------------------------
@@ -262,10 +333,13 @@ def _body(weights, state, e_l, ple_e_l, c0):
             with jax.named_scope("gdn_ag"):
                 a_full = jax.lax.all_gather(a_in, AX, tiled=True)
             with jax.named_scope("gdn"):
-                part, cq, ck, cv, ss = gdn_local(a_full, w, st["conv_q"][gi], st["conv_k"][gi],
-                                                 st["conv_v"][gi], st["gdn_ssm"][gi])
+                y, cq, ck, cv, ss = gdn_local(a_full, w, st["conv_q"][gi], st["conv_k"][gi],
+                                              st["conv_v"][gi], st["gdn_ssm"][gi])
+            # y back to token-parallel (12.6 MB bf16) instead of reduce-scattering f32 partials.
             with jax.named_scope("gdn_rs"):
-                out = _bf(jax.lax.psum_scatter(part, AX, scatter_dimension=0, tiled=True))
+                y_sp = jax.lax.all_to_all(y, AX, split_axis=0, concat_axis=1, tiled=True)
+            with jax.named_scope("gdn"):
+                out = _bf(mm(y_sp, w["wout"]))
             for name, val in zip(("conv_q", "conv_k", "conv_v", "gdn_ssm"), (cq, ck, cv, ss)):
                 st[name] = st[name].at[gi].set(val)
             gi += 1
