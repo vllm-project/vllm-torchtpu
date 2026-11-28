@@ -355,7 +355,7 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     elif replicas > 1:
         pairs_g, rows_by_dest = balanced_slots(
             pairs_g, rows_by_dest, e_total=e_total, ep=ep, replicas=replicas,
-            expert_cost=int(os.environ.get("Q38JAX_MOE_EXPERT_COST", "160")),
+            expert_cost=int(os.environ.get("Q38JAX_MOE_EXPERT_COST", "0")),
         )
         local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
         block_hist = pair_block_hist(local_blocks, e_slots)
