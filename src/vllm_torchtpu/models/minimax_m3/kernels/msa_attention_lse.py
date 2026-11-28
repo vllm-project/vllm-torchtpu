@@ -49,7 +49,7 @@ PREFILL_TILES_PER_STEP_4BIT = 16
 # 2206 -> 2026, forced 2150 -> 2075 us per call), 8/16-bit ones do not.
 _FP4_PREFETCH = 2
 # Page copies a group's start loop issues per iteration (`_kernel`).
-_START_UNROLL = 4
+_START_UNROLL = 4  # a power of two: `start_group` splits counts by a shift
 # Rows of ones `attend_t` appends to v^T for the softmax sums: one sublane tile.
 _SUM_ROWS = 8
 # Groups of more pages than this issue the next group's page copies from
@@ -227,6 +227,15 @@ def _kernel(
     spread_ref = tail[-1] if spreads else None
     pages_per_step = buf_ref.shape[1]
     ring = buf_ref.shape[0]  # prefetched groups + the running one
+    # Units: the groups in flight, in a ring of a power of two slots
+    # (`_kernel_scratch`): per-group slot and semaphore arithmetic stays free
+    # of scalar divisions.
+    window = (1 + UNIT_PREFETCH) * unit_groups if units else ring
+    assert window <= ring, (window, ring)  # a slot is free again past the window
+
+    def slot_of(w):  # w % ring
+        return w & (ring - 1) if ring & (ring - 1) == 0 else w % ring
+
     steps = pl.num_programs(0) if steps_per_call is None else steps_per_call
     num_groups = block_start_ref[steps]
     if fp4:  # a slot's word rows interleave K and V (`_kernel_scratch`)
@@ -268,11 +277,11 @@ def _kernel(
             )
         return copies
 
-    def start_group(group, half):
+    def start_group(group, half, parity=None):
         base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
         sem = None
         if unit_waits:  # the groups of whole units: their unit's semaphore
-            sem = jnp.where(group < unit_waited, ring + group // unit_groups % 2, half)
+            sem = jnp.where(group < unit_waited, ring + parity, half)
 
         def start(g, queue=0):
             page = _table_page(page_table_ref, work_page_ref[base + g])
@@ -288,8 +297,9 @@ def _kernel(
                 start(_START_UNROLL * i + j, j % 2)
             return carry
 
-        jax.lax.fori_loop(0, count // _START_UNROLL, start4, 0)
-        done = count - count % _START_UNROLL
+        quads = jax.lax.shift_right_logical(count, _START_UNROLL.bit_length() - 1)
+        jax.lax.fori_loop(0, quads, start4, 0)
+        done = quads * _START_UNROLL
 
         def start1(g, carry):
             start(g)
@@ -323,7 +333,8 @@ def _kernel(
         if tiles_per_step > 1:
             tile = msa_attention._meta_tile(work_meta_ref[w], groups_per_tile)
             bq = q_refs[0].shape[1] // tiles_per_step
-            start = tile % tiles_per_step * bq
+            tile = tile - first_tile  # the step's tiles are its block's rows
+            start = tile * bq
             rows = pl.ds(pl.multiple_of(start, bq), bq)
             q_refs = tuple(r.at[:, rows, :] for r in q_refs)
             packed = _merged_store_rows(bq, o_ref.shape[0], o_ref.dtype, packed_stores)
@@ -335,7 +346,7 @@ def _kernel(
             selected_ref = selected_ref.at[rows, :]
             local_page_ref = local_page_ref.at[rows, :]
             local_limit_ref = local_limit_ref.at[rows, :]
-            lse_ref = lse_ref.at[:, pl.ds(tile % tiles_per_step, 1)]
+            lse_ref = lse_ref.at[:, pl.ds(tile, 1)]
         meta = work_meta_ref[w]
         count = work_count_ref[w]
         _, block_q, head_dim = q_refs[0].shape
@@ -364,7 +375,7 @@ def _kernel(
             and MAX_FREE
             and block_q <= head_dim
         )
-        half = w % ring
+        half = slot_of(w)
         first = (meta & msa_attention._FIRST_BIT) != 0
         last = (meta & msa_attention._LAST_BIT) != 0
 
@@ -815,6 +826,7 @@ def _kernel(
     b = pl.program_id(0)
     if steps_per_call is not None:
         b = b % steps_per_call
+    first_tile = b * tiles_per_step
     start, end = block_start_ref[b], block_start_ref[b + 1]
     if unit_groups == 1:
         jax.lax.fori_loop(start, end, loop, 0)
@@ -850,16 +862,16 @@ def _kernel(
             for l_cur, pv in parts
         ]
         for i in range(0, n, 2):
-            tile = groups[i].tile % tiles_per_step
+            tile = groups[i].tile
             rows = pl.ds(pl.multiple_of(tile * block_q, 2 * block_q), 2 * block_q)
             out = jnp.concatenate(outs[i : i + 2], axis=1)
             o_ref[:, rows, :] = out.astype(o_ref.dtype)
             lse_ref[:, pl.ds(tile, 2)] = lse[:, i : i + 2]
 
-    def unit_wait(w0, total):
+    def unit_wait(w0, total, parity):
         """Waits for the `total` pages of the whole unit at group `w0` on its
         semaphore (`_unit_wait_parts`)."""
-        sem, half = ring + w0 // unit_groups % 2, w0 % ring
+        sem, half = ring + parity, slot_of(w0)
         full, parts = _unit_wait_parts(total, pages_per_step)
         for n, wait in parts:
             for copy in page_copies(half, 0, 0, n, sem=sem):
@@ -872,15 +884,18 @@ def _kernel(
 
         jax.lax.fori_loop(0, full, wait_full, 0)
 
-    def run_unit(w0, size):
+    def run_unit(w0, size, u=0):
         """Groups ``w0 .. w0 + size - 1`` side by side, after issuing the page
-        copies of every group up to ``w0 + ring - 1``: their ring slots held
-        groups before `w0`, all done (the call's first unit: its first ring)."""
+        copies of every group up to ``w0 + window - 1``: their ring slots held
+        groups before `w0`, all done (the call's first unit: its first two
+        units). `u` is the unit's index in the step (its semaphore's parity,
+        `unit_waits`)."""
         lo = jnp.where(w0 == 0, 0, issued_ref[0])
-        hi = jnp.minimum(w0 + ring, num_groups)
+        hi = jnp.minimum(w0 + window, num_groups)
 
         def issue(g, carry):
-            start_group(g, g % ring)
+            # this unit's groups (the call's first unit) or the next unit's
+            start_group(g, slot_of(g), (u + (g >= w0 + size)) & 1)
             return carry
 
         jax.lax.fori_loop(lo, hi, issue, 0)
@@ -888,7 +903,7 @@ def _kernel(
         whole = unit_waits and size == unit_groups
         groups = [group(w0 + i, unit=True, waited=whole) for i in range(size)]
         if whole:
-            unit_wait(w0, sum(g.count for g in groups))
+            unit_wait(w0, sum(g.count for g in groups), u & 1)
         if size == 1:
             groups[0].alone()
             return
@@ -961,7 +976,7 @@ def _kernel(
     unit_waited = start + full * unit_groups
 
     def full_unit(u, carry):
-        run_unit(start + u * unit_groups, unit_groups)
+        run_unit(start + u * unit_groups, unit_groups, u)
         return carry
 
     def one(w, carry):
@@ -1374,8 +1389,8 @@ def _kernel_scratch(
     pages in flight, and with `unit_waits` take two semaphores more (a
     unit's parity)."""
     _, rows_per_page, packing, _ = kv_cache.shape
-    if unit_groups > 1:
-        ring = (1 + UNIT_PREFETCH) * unit_groups
+    if unit_groups > 1:  # slots indexed by a mask (`_kernel`'s `slot_of`)
+        ring = 1 << ((1 + UNIT_PREFETCH) * unit_groups - 1).bit_length()
     else:
         ring = 1 + (_FP4_PREFETCH if scale_cache is not None else 1)
     if transposed:
