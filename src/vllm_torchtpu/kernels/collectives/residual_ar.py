@@ -523,7 +523,9 @@ def _in_hbm(a: jax.Array) -> jax.Array:
     """Pin an operand to HBM. Left free, XLA's memory-space assignment moves
     the call's operands into VMEM with async copies it issues right at the
     call, exposed ~0.6-0.9 us each (c4 twin j-951f7341); the weight:
-    kernels/dspark_mlp.py."""
+    kernels/dspark_mlp.py. Not the FFN partial x: the MoE kernel writes it
+    to VMEM, and pinned it took an exposed VMEM -> HBM copy per layer
+    (0.62 us, served c4 j-cd7264a0); the kernel DMAs x from either."""
     return pltpu.with_memory_space_constraint(a, pltpu.HBM)
 
 
@@ -550,7 +552,7 @@ def ar_add_norm(
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[hbm] * 3,
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY), hbm, hbm],
             out_specs=[hbm] * len(out_shape),
             scratch_shapes=[
                 pltpu.VMEM(x.shape, x.dtype),
@@ -570,7 +572,9 @@ def ar_add_norm(
         interpret=interpret,
     )(
         rank.reshape(1, 1).astype(jnp.int32),
-        *(_in_hbm(a) for a in (x, residual, norm_w)),
+        # x stays where its producer wrote it (`_in_hbm`).
+        x,
+        *(_in_hbm(a) for a in (residual, norm_w)),
     )
 
 
@@ -745,7 +749,7 @@ def ar_add_norm_matmul(
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[hbm] * 5,
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY), *[hbm] * 4],
             out_specs=[vmem, hbm],
             scratch_shapes=[
                 pltpu.VMEM(x.shape, x.dtype),
@@ -770,7 +774,8 @@ def ar_add_norm_matmul(
         interpret=interpret,
     )(
         rank.reshape(1, 1).astype(jnp.int32),
-        *(_in_hbm(v) for v in (x, residual, norm_w, s, w)),
+        x,
+        *(_in_hbm(v) for v in (residual, norm_w, s, w)),
     )
 
 
