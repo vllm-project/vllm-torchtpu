@@ -557,6 +557,22 @@ def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int) -> 
         scheduling_group_slot=layer if rows > chunk else None)
 
 
+def _select_sp_split(qi: jax.Array, kc: jax.Array, seq_len, layer: int) -> jax.Array:
+    """_select_sp as the baseline's two DCP halves on one device: SparseCore rows over each half
+    of the groups (owned kc pages of DCP rank h via page_indices: half-length rows, no
+    cooperative subcores), then fused_dcp_blocks merges the two lists. Returns global group ids
+    [Tl, 512], ascending, -1 padded."""
+    per = C.DCP_PAGE // (C.COMPRESS * C.KC_PAGE)
+    j = jnp.arange(kc.shape[0] // C.DCP, dtype=jnp.int32)
+    vals, gids = [], []
+    for h in range(C.DCP):
+        pages = (j // per) * (per * C.DCP) + h * per + j % per
+        v, g = _select_shard(qi, kc, seq_len, jnp.int32(h), layer * C.DCP + h, page_indices=pages)
+        vals.append(v)
+        gids.append(g)
+    return fused_dcp_blocks(jnp.stack(vals), jnp.stack(gids), C.TOPK_BLOCKS, interpret=pallas_interpret())
+
+
 def _select_sp_pair(qi: jax.Array, kc: jax.Array, c0, d, layer: int) -> jax.Array:
     """_select_sp split over the DCP pair the way the baseline selects: each rank scores both
     ranks' rows over its half of the groups (owned kc pages through page_indices, SparseCore rows
@@ -597,7 +613,11 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     kc_new = layout.kc_chunk_sp(jax.lax.all_gather(kc_l, AX, tiled=True))[None]
     kc = jax.lax.dynamic_update_slice(kc, kc_new, (0, c0 // (C.COMPRESS * C.KC_PAGE), 0, 0, 0))
 
-    grp = _proj_groups(layer, tl)
+    sel_mode = os.environ.get("Q38JAX_SP_SEL", "split")
+    # The SparseCore call whose scheduling groups the projections join: split mode's first half
+    # (slot 2 * layer, Tl rows), pair mode's pair call (slot layer, 2 * Tl rows).
+    grp = (_proj_groups(layer * C.DCP, tl) if sel_mode == "split"
+           else _proj_groups(layer, 2 * tl if sel_mode == "pair" else tl))
     with grp(0):
         q_all = mm(a_in, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
         q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_l)
@@ -610,18 +630,35 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     rows = jax.lax.all_gather(rows, AX, tiled=True).reshape(1, t // layout.SP_PAGE, layout.SP_PAGE, 1, C.KV_SLOTS, C.HD)
     kv = jax.lax.dynamic_update_slice(kv, rows, (0, c0 // layout.SP_PAGE, 0, 0, 0, 0))
 
-    if os.environ.get("Q38JAX_SP_PAIR_SEL", "1") == "1":
+    mode = sel_mode
+    if mode == "split":
+        sel = _select_sp_split(qi, kc[0], c0 + (d + 1) * tl, layer)
+    elif mode == "pair":
         sel = _select_sp_pair(qi, kc[0], c0, d, layer)
-    else:
+    elif mode == "single":
         sel = _select_sp(qi, kc[0], c0 + (d + 1) * tl, layer)
         sel = jnp.where(sel >= 0, sel, -1)
+    else:
+        raise ValueError(f"Q38JAX_SP_SEL={mode}: split, pair or single")
     pages = kv.shape[1]
     table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (tl, pages))
-    qb = int(os.environ.get("Q38JAX_SP_QB", "256"))
-    o = block_sparse_gqa_prefill(
-        q8, sel, pos_l + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=C.NKV, query_block=qb,
-        kv_tile=int(os.environ.get("Q38JAX_SP_KVT", str(layout.SP_PAGE))), bf16_io=True,
-        query_tile=int(os.environ.get("Q38JAX_SP_QT", "128")))
+    kvt = int(os.environ.get("Q38JAX_SP_KVT", str(layout.SP_PAGE)))
+    split = int(os.environ.get("Q38JAX_SP_HEADSPLIT", "1"))
+    if split == 1:
+        qb = int(os.environ.get("Q38JAX_SP_QB", "256"))
+        o = block_sparse_gqa_prefill(
+            q8, sel, pos_l + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=C.NKV, query_block=qb,
+            kv_tile=kvt, bf16_io=True, query_tile=int(os.environ.get("Q38JAX_SP_QT", "128")))
+    else:
+        # Head groups of one kv head each, so the whole Tl-row block shares every decoded KV tile
+        # (query_block * heads stays within the kernel's state footprint).
+        per = C.NQ // split
+        if split % C.NKV or (C.NQ // C.NKV) % per:
+            raise ValueError(f"Q38JAX_SP_HEADSPLIT={split} must split each kv head's q heads")
+        o = jnp.concatenate([block_sparse_gqa_prefill(
+            q8[:, g * per:(g + 1) * per], sel, pos_l + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1,
+            kv_head_offset=(g * per) // (C.NQ // C.NKV), query_block=tl, kv_tile=kvt, bf16_io=True,
+            query_tile=int(os.environ.get("Q38JAX_SP_QT", "256"))) for g in range(split)], 1)
     y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(tl, C.NQ * C.HD)
     out = _bf(mm(y, w["wo"]))
     if not return_blocks:
