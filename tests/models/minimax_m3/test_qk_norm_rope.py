@@ -49,7 +49,13 @@ def _reference(qkv, cos_sin, weight, nq, nkv):
 @pytest.mark.parametrize("q_head_major", [False, True])
 @pytest.mark.parametrize(
     "num_tokens,nq,nkv,block_tokens",
-    [(8, 8, 1, 256), (24, 8, 1, 256), (512, 8, 1, 256), (300, 4, 2, 128)],
+    [
+        (8, 8, 1, 256),
+        (24, 8, 1, 256),
+        (512, 8, 1, 256),
+        (300, 4, 2, 128),
+        (2048, 4, 1, qk_norm_rope.DEFAULT_BLOCK_TOKENS),
+    ],
 )
 def test_matches_reference(num_tokens, nq, nkv, block_tokens, q_head_major, rotate):
     rng = np.random.default_rng(num_tokens + nq)
@@ -87,9 +93,27 @@ def test_matches_reference(num_tokens, nq, nkv, block_tokens, q_head_major, rota
         )
 
 
+def test_step_tokens():
+    # The largest 16-row divisor from 256 up to the cap giving >= 2 steps.
+    step = functools.partial(
+        qk_norm_rope._step_tokens, block_tokens=qk_norm_rope.DEFAULT_BLOCK_TOKENS
+    )
+    assert [step(t) for t in (8192, 7680, 4096, 2048, 512)] == [
+        1024,
+        1280,
+        1024,
+        1024,
+        256,
+    ]
+    assert step(300) == 300  # no such divisor: whole-array blocks
+    assert step(8200) == qk_norm_rope.DEFAULT_BLOCK_TOKENS
+    assert qk_norm_rope._step_tokens(300, 128) == 128
+    assert qk_norm_rope._step_tokens(2047, 1074) == 1072
+
+
 @pytest.mark.parametrize("rotate", [False, True])
 @pytest.mark.parametrize("q_head_major", [False, True])
-@pytest.mark.parametrize("num_tokens", [8, 300, 8192])
+@pytest.mark.parametrize("num_tokens", [8, 300, 7680, 8192])
 def test_lowers_for_tpu(num_tokens, q_head_major, rotate):
     nq, nkv = 8, 1
     args = (

@@ -41,7 +41,11 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 
-DEFAULT_BLOCK_TOKENS = 256
+DEFAULT_BLOCK_TOKENS = 1280
+_MIN_STEP_TOKENS = 256
+# Double-buffered qkv (each piece's), cos_sin and output blocks: half the
+# default 32 MiB of scoped VMEM, the rest left to the f32 temporaries.
+_BLOCK_BYTES = 16 << 20
 
 
 def _rope_matrices(head_dim: int, rotary_dim: int) -> tuple[np.ndarray, np.ndarray]:
@@ -87,36 +91,37 @@ def _kernel(
     sin = dot(cos_sin, factors_ref[1])
     lane = jax.lax.broadcasted_iota(jnp.int32, cos.shape, 1)
 
-    def norm_rope(col, w_row):
+    def rotated(x):
+        # msa_fp4.rotate_queries (q and index_q): one bf16 pass, f32
+        # accumulation, then 1 / D.
+        return (dot(x, hadamard_ref[...]) * (1.0 / head_dim)).astype(dtype)
+
+    def norm_rope(out, col, w_row, query=False):
         x = qkv_ref[:, col * head_dim : (col + 1) * head_dim].astype(jnp.float32)
         variance = jnp.mean(x * x, axis=1, keepdims=True)
         x = x * jax.lax.rsqrt(variance + eps) * weight_ref[pl.ds(w_row, 1), :]
         n = x.astype(dtype)
         partner = dot(n.astype(jnp.bfloat16), partner_ref[...])
-        n = n.astype(jnp.float32)
-        return jnp.where(lane < rotary_dim, n * cos + partner * sin, n).astype(dtype)
-
-    def rotated(x):
-        # msa_fp4.rotate_queries: one bf16 pass, f32 accumulation, then 1 / D.
-        if hadamard_ref is None:
-            return x
-        return (dot(x, hadamard_ref[...]) * (1.0 / head_dim)).astype(dtype)
+        rope = n.astype(jnp.float32) * cos + partner * sin
+        if query and hadamard_ref is not None:
+            rope = jnp.where(lane < rotary_dim, rope, n.astype(jnp.float32))
+            out[...] = rotated(rope.astype(dtype))
+        else:
+            # The normed head, then its rotated lanes over it (a masked store
+            # in place of a select per element).
+            out[...] = n
+            out[:, :rotary_dim] = rope[:, :rotary_dim].astype(dtype)
 
     nq, nkv, d = num_heads, num_kv_heads, head_dim
     for h in range(nq):
-        if q_head_major:
-            q_ref[h] = rotated(norm_rope(h, h))
-        else:
-            q_ref[:, h * d : (h + 1) * d] = rotated(norm_rope(h, h))
+        q_out = q_ref.at[h] if q_head_major else q_ref.at[:, pl.ds(h * d, d)]
+        norm_rope(q_out, h, h, query=True)
     for h in range(nkv):
-        k_ref[:, h * d : (h + 1) * d] = norm_rope(nq + h, nq + h)
-        v_ref[:, h * d : (h + 1) * d] = qkv_ref[
-            :, (nq + nkv + h) * d : (nq + nkv + h + 1) * d
-        ]
-        iq_ref[:, h * d : (h + 1) * d] = rotated(
-            norm_rope(nq + 2 * nkv + h, nq + nkv + h)
-        )
-    ik_ref[...] = norm_rope(nq + 3 * nkv, nq + 2 * nkv)
+        cols = pl.ds(h * d, d)
+        norm_rope(k_ref.at[:, cols], nq + h, nq + h)
+        v_ref[:, cols] = qkv_ref[:, (nq + nkv + h) * d : (nq + nkv + h + 1) * d]
+        norm_rope(iq_ref.at[:, cols], nq + 2 * nkv + h, nq + nkv + h, query=True)
+    norm_rope(ik_ref, nq + 3 * nkv, nq + 2 * nkv)
 
 
 @functools.partial(
@@ -174,13 +179,14 @@ def qk_norm_rope(
         # The rope's partner lanes move on the MXU, exact for bf16 values.
         raise NotImplementedError(f"qk_norm_rope takes bf16 qkv, got {qkv.dtype}.")
     rotary_dim = cos_sin.shape[1]
-    # Whole-array blocks for small batches (any row count); else multiples
-    # of the 16-row bf16 tile, the last block partial.
-    block_t = max(1, min(num_tokens, block_tokens))
     rows = lambda i: (i, 0)  # noqa: E731
+    width = (len(pieces) + 1) * qkv.shape[1] + rotary_dim  # inputs and outputs
+    block_tokens = min(block_tokens, _BLOCK_BYTES // (2 * qkv.dtype.itemsize * width))
     if len(pieces) > 1:
+        block_t = max(1, min(num_tokens, block_tokens))
         piece_specs, block_t = _piece_rows(pieces, piece_ranks, block_t)
     else:
+        block_t = _step_tokens(num_tokens, block_tokens)
         piece_specs = [pl.BlockSpec((block_t, qkv.shape[1]), rows)]
     kv_shape = jax.ShapeDtypeStruct((num_tokens, nkv * d), qkv.dtype)
     if q_head_major:
@@ -248,6 +254,26 @@ def qk_norm_rope(
         interpret=interpret,
         name="minimax_m3_qk_norm_rope",
     )(*pieces, cos_sin, weight.astype(jnp.float32), *mats)
+
+
+def _step_tokens(num_tokens: int, block_tokens: int) -> int:
+    """Rows of one grid step over one qkv block: the largest multiple of 16
+    (the bf16 row tile) from _MIN_STEP_TOKENS up to `block_tokens` dividing
+    the rows into at least two steps; else one whole-array block up to
+    `block_tokens` rows (any row count), or 16-row multiples up to it, the
+    last block partial.
+
+    Every grid step costs fixed DMA turnaround, and a partial block computes
+    its padding: 8192 rows took 39.3 us in 256-row steps, 27.6 us in 1024-row
+    and 29.1 us in 1280-row ones (a partial last step); 7680 rows 27.5 us in
+    1024-row steps and 25.6 us in 1280-row ones (tpu7x, one TensorCore)."""
+    top = min(block_tokens, num_tokens // 2) // 16 * 16
+    for tokens in range(top, _MIN_STEP_TOKENS - 1, -16):
+        if num_tokens % tokens == 0:
+            return tokens
+    if num_tokens <= block_tokens:
+        return max(1, num_tokens)
+    return max(16, block_tokens // 16 * 16)
 
 
 def _piece_rows(
