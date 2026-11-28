@@ -26,7 +26,11 @@ SOURCE = {"repo": "vllm", "branch": "main",
 TOPOLOGY = "2x2x1"
 
 MAX_LEN = 262144  # max_model_len: cache rows
-LAYERS = int(os.environ.get("Q38JAX_LAYERS", "48"))
+
+
+def _layers() -> int:
+    """Read per call: the env may be applied after this module is imported."""
+    return int(os.environ.get("Q38JAX_LAYERS", "48"))
 
 
 @dataclass(frozen=True, order=True)
@@ -50,7 +54,7 @@ class Q38JaxPrefill(JaxBenchCase):
         import hashlib
 
         from q38jax import layout
-        specs = layout.weight_specs(None, LAYERS)
+        specs = layout.weight_specs(None, _layers())
         return "q38jax-prefill-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
     WEIGHT_ENV = ("Q38JAX_LAYERS",)
     DONATE_INPUTS: ClassVar[bool] = True
@@ -72,7 +76,7 @@ class Q38JaxPrefill(JaxBenchCase):
 
     def weight_specs(self, mesh: Mesh) -> Any:
         from q38jax import layout
-        return layout.weight_specs(mesh, LAYERS)
+        return layout.weight_specs(mesh, _layers())
 
     def load_weights(self, mesh: Mesh) -> Any:
         from q38jax import layout
@@ -88,7 +92,7 @@ class Q38JaxPrefill(JaxBenchCase):
         from q38jax import config as C
         from q38jax import layout
         rep = NamedSharding(mesh, P())
-        return {"state": layout.state_specs(mesh, MAX_LEN, LAYERS),
+        return {"state": layout.state_specs(mesh, MAX_LEN, _layers()),
                 "ids": jax.ShapeDtypeStruct((bucket.tokens,), jnp.int32, sharding=rep),
                 "ple_e": jax.ShapeDtypeStruct((bucket.tokens, C.H), C.BF16, sharding=rep),
                 "c0": jax.ShapeDtypeStruct((), jnp.int32, sharding=rep)}
