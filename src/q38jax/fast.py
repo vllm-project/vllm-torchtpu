@@ -13,7 +13,7 @@ from jax.sharding import PartitionSpec as P
 
 from q38jax import config as C
 from q38jax import reference as R
-from q38jax.config import BF16, F32, FP8
+from q38jax.config import F32, FP8
 from q38jax import layout, moe
 from q38jax.layout import AX
 
@@ -160,11 +160,11 @@ def qsa_local(a_in, w, kv_k, kv_v, kc, c0, pos_l, q_block: int = 128):
 # MoE: all-gather fp8 tokens, local experts in Pallas (q38jax.moe), bf16 reduce-scatter
 
 
-def moe_local(m_in, w, l: int):
-    """w: layer-stacked MoE weights; the Pallas BlockSpecs index layer l (no weight copy)."""
+def moe_local(m_in, w, layer: int):
+    """w: layer-stacked MoE weights; the Pallas BlockSpecs index the layer (no weight copy)."""
     d = jax.lax.axis_index(AX)
     e_loc = w["w13"].shape[1]
-    tw, ti = moe.route(_bf(mm(m_in, w["router"][l])).astype(F32))
+    tw, ti = moe.route(_bf(mm(m_in, w["router"][layer])).astype(F32))
     xq, xs = R.quant_act(m_in)  # per token, so quantizing before the gather matches the reference
     ti_all = jax.lax.all_gather(ti, AX, tiled=True)
     tw_all = jax.lax.all_gather(tw, AX, tiled=True)
@@ -173,13 +173,13 @@ def moe_local(m_in, w, l: int):
     rows = moe.invert(plan)
     if moe.fp8_mxu():
         xp = jax.lax.all_gather(moe.pack_fp8_rows(xq, xs), AX, tiled=True)
-        y = moe.expert_ffn8(xp, plan, rows, w["w13"], w["w13_s"], w["w2"], w["w2_s"], l)
+        y = moe.expert_ffn8(xp, plan, rows, w["w13"], w["w13_s"], w["w2"], w["w2_s"], layer)
     else:
         xq_all = jax.lax.all_gather(xq, AX, tiled=True)
         xs_all = jax.lax.all_gather(xs, AX, tiled=True)
         xd = _bf((xq_all.astype(F32).reshape(t, -1, C.QBLOCK) * xs_all[..., None]).reshape(t, C.H))
         y = moe.expert_ffn(moe.pack_rows(xd), plan, rows, w["w13"], w["w13_s"], w["w2"],
-                           w["w2_s"], l)
+                           w["w2_s"], layer)
     # Part q combines the q-th slice of every device's tokens, so its reduce-scatter can run
     # while part q + 1 combines.
     tl = m_in.shape[0]
@@ -193,9 +193,9 @@ def moe_local(m_in, w, l: int):
         parts.append(jax.lax.psum_scatter(moe.combine(y, plan, t, tiles), AX,
                                           scatter_dimension=0, tiled=True))
     routed = jnp.concatenate(parts, 0)  # [Tl, H]
-    sgu = mm(m_in, w["sw13"][l])
+    sgu = mm(m_in, w["sw13"][layer])
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
-    shared = mm(sh, w["sw2"][l]) * jax.nn.sigmoid(mm(m_in, w["sgate"][l]))
+    shared = mm(sh, w["sw2"][layer]) * jax.nn.sigmoid(mm(m_in, w["sgate"][layer]))
     return _bf(routed.astype(F32) + shared)
 
 

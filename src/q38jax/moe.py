@@ -423,7 +423,6 @@ def pack_fp8_rows(xq: jax.Array, xs: jax.Array) -> jax.Array:
 def _ffn8_kernel(ntile_ref, toff_ref, tvalid_ref, total_ref, rows_ref, gstart_ref,
                  x_hbm, w13_ref, s13_ref, w2_ref, s2_ref, y_hbm, xbuf, obuf, sem_x, sem_o):
     nk1, nk2 = C.H // C.QBLOCK, C.FF // C.QBLOCK
-    half = C.H // 2
 
     def compute(xref):
         # Full-width dots per K-block: narrow (128-column) dots measured slower on the MXU.

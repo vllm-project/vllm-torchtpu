@@ -15,10 +15,9 @@ from typing import Any, ClassVar
 import jax
 import jax.numpy as jnp
 import numpy as np
+from anvil.agent_sdk.lib import Bucket, JaxBenchCase, Unsupported, bucket_param
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
-
-from anvil.agent_sdk.lib import Bucket, JaxBenchCase, Unsupported, bucket_param
 
 SOURCE = {"repo": "vllm", "branch": "main",
           "commit": "aa710ea68a0d9a8f03ac1b65d4ea6ade63d3a1b4"}
@@ -71,7 +70,7 @@ class Q38JaxMoe(JaxBenchCase):
         specs = self.weight_specs(mesh)
         for k in layout.SCALE_KEYS:
             s = specs[k]
-            w[k] = jax.jit(lambda: jnp.full(s.shape, 0.02 / 16, s.dtype),
+            w[k] = jax.jit(lambda s=s: jnp.full(s.shape, 0.02 / 16, s.dtype),
                            out_shardings=s.sharding)()
         return w
 
@@ -91,9 +90,9 @@ class Q38JaxMoe(JaxBenchCase):
         wspec = layout.weight_specs(None, layers)["moe"]
 
         def body(w, x):
-            for l in range(layers):
+            for li in range(layers):
                 with jax.named_scope("moe"):
-                    x = fast.moe_local(x, w, l)
+                    x = fast.moe_local(x, w, li)
             return x
 
         f = jax.shard_map(body, in_specs=(wspec, P("x")), out_specs=P("x"), check_vma=False)
@@ -101,6 +100,6 @@ class Q38JaxMoe(JaxBenchCase):
 
     def reference_forward(self, weights: Any, inputs: Any, bucket: TokBucket) -> Any:
         x = inputs["x"]
-        for l in range(_layers()):
-            x = reference.moe_layer(x, jax.tree.map(lambda a: a[l], weights))
+        for li in range(_layers()):
+            x = reference.moe_layer(x, jax.tree.map(lambda a, li=li: a[li], weights))
         return x
