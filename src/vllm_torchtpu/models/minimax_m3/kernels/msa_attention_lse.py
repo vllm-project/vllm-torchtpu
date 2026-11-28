@@ -69,11 +69,17 @@ _INLINE_ISSUE_PAGES = 16
 # decode 117.9 -> 101.0 us per call (rho .85), 100.7 -> 82.4 (rho .97);
 # planned fp8 5 requests 13.3 -> 12.3. Which calls run units: `_unit_groups`.
 DECODE_UNIT_GROUPS = 4
-# 8-bit units hold groups of at most this many pages; wider 8-bit groups run
-# one at a time (their unit bodies spill: twin c16, j-7ca00ad7, 3-5 requests
-# +0.26-0.42 ms/step as units of 32-page groups). 4-bit units take any width
-# (capping them halved the c64 gain, j-504fb617).
-UNIT_MAX_PAGES_8BIT = 16
+# Units hold groups of at most this many pages; wider groups run one at a
+# time. 8-bit unit bodies of 32-page groups spill (twin c16, j-7ca00ad7, 3-5
+# requests +0.26-0.42 ms/step). 4-bit units once took any width (capping
+# them halved the c64 gain, j-504fb617), but units of 24 and 32 pages took
+# the 4-bit kernel to 27.2K bundles (20.9K without), and after a code-heavy
+# kernel (24K bundles, as a served layer's other kernels) its calls of
+# 48-256 tokens paid ~5 us each (kernel bench, served decode layer, lse us
+# per layer at 48 / 256 tokens: 22.2 -> 11.5 / 42.3 -> 31.4). The price is
+# paid by 384-token calls whose tiles hold 17-32 pages: +4% when a
+# request's tokens share 11 of their 16 blocks, +10% when each draws its own.
+UNIT_MAX_PAGES = 16
 # Units whose pages are in flight ahead of the running one.
 UNIT_PREFETCH = 1
 # Decode calls of at least this many tiles run their tile pairs in width
@@ -873,15 +879,15 @@ def _kernel(
         whole = unit_waits and size == unit_groups
         groups = [group(w0 + i, unit=True, waited=whole) for i in range(size)]
         if whole:
-            unit_wait(w0, sum(g.count for g in groups[1:]) + groups[0].count)
+            unit_wait(w0, sum(g.count for g in groups))
         if size == 1:
             groups[0].alone()
             return
         widest = groups[0].count
         for g in groups[1:]:
             widest = jnp.maximum(widest, g.count)
-        cap = pages_per_step if fp4 else UNIT_MAX_PAGES_8BIT
-        unit_widths = [n for n in widths if n < cap] + [min(cap, pages_per_step)]
+        unit_widths = [n for n in widths if n < UNIT_MAX_PAGES]
+        unit_widths.append(min(UNIT_MAX_PAGES, pages_per_step))
         for i, width in enumerate(unit_widths):
             fits = widest > (unit_widths[i - 1] if i else 0)
             if width < pages_per_step:
@@ -912,9 +918,9 @@ def _kernel(
                 pl.when(paired)(lambda: _paired_finish(groups, parts))
                 pl.when(jnp.logical_not(paired))(folds)
 
-        if cap < pages_per_step:
+        if pages_per_step > UNIT_MAX_PAGES:
 
-            @pl.when(widest > cap)
+            @pl.when(widest > UNIT_MAX_PAGES)
             def _alone():  # one body per width for all of them (code size)
                 def alone(w, carry):
                     group(w, unit=True, waited=True).alone()
