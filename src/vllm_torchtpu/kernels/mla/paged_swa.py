@@ -185,12 +185,13 @@ def _plan_records(records, lanes):
     has_odd = (~even) | (next_ids // 2 == pairs)
     pad = (0, slots - n)
     # Only a pair's first slot writes. Records sort first, so a writer block
-    # past the last record holds none; it is skipped. In the others every
-    # lane gathers real value rows (ignored lanes in these gathers gave
+    # holds one iff its first slot does; the others are skipped. In the rest
+    # every lane gathers real value rows (ignored lanes in these gathers gave
     # intermittently wrong words on v7x): a slot's own token stands in for a
     # half its mask drops.
     spare = jnp.arange(slots - n, dtype=jnp.int32) % n
-    written = jnp.arange(slots) // lanes * lanes < jnp.sum(records >= 0)
+    sorted_ids = jnp.pad(ids, pad, constant_values=padding)
+    written = jnp.repeat(sorted_ids[::lanes] < padding, lanes)
 
     def value_rows(token):
         return jnp.where(written, _value_row(jnp.concatenate((token, spare)), 0), -1)
