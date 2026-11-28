@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
     TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
+    TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL: bool = False
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
@@ -527,6 +528,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "auto",
         ["auto", "off", "first", "all"],
         case_sensitive=False,
+    ),
+    # DP>1 / EP / TP1: in steps of at most 32 tokens per rank, split the
+    # Engram K/V projection's columns between the TensorCores of each chip:
+    # each multiplies both cores' rows by its slice and an on-chip all-to-all
+    # returns the columns, so a chip streams the projection weight once
+    # instead of once per core (common/engram_columns.py). Same outputs as the
+    # replicated projection on tpu7x (checked on TPU by
+    # test_dsv41_engram_columns.py); each rank also holds its half of the
+    # weight (~79 MB of HBM per Engram layer for DeepSeek-V4.1-Flash).
+    "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL": env_bool(
+        "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL", default=False
     ),
     # DSv4.1 decode preparation region fusions (decode_preparation.admit).
     # "auto" (default): fuse measured decode buckets and log one warning per

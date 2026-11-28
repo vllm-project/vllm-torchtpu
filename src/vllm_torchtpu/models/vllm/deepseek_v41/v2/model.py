@@ -586,14 +586,16 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
 
         return EngramHashDownload()
 
-    def _hbm_engrams(self) -> list:
-        """Engram layers served from HBM (``TPU_DEEPSEEK_V41_ENGRAM_HBM``)."""
+    def _engrams(self) -> list:
         return [
             layer.engram
             for layer in islice(self.layers, self.start_layer, self.end_layer)
             if isinstance(getattr(layer, "engram", None), Engram)
-            and layer.engram.uses_hbm_lookup
         ]
+
+    def _hbm_engrams(self) -> list:
+        """Engram layers served from HBM (``TPU_DEEPSEEK_V41_ENGRAM_HBM``)."""
+        return [engram for engram in self._engrams() if engram.uses_hbm_lookup]
 
     def _uses_hbm_engram(self) -> bool:
         if self._hbm_engram_cached is None:
@@ -1770,6 +1772,12 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
     model_cls = DeepseekV41Model
 
     def load_weights(self, weights):
+        if any(engram._wkv_columns_op is not None for engram in self.model._engrams()):
+            # The slices are copies of the processed weights, taken once.
+            raise RuntimeError(
+                "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL=1 does not support "
+                "reloading weights"
+            )
         loaded = super().load_weights(weights)
         # TPU_DEEPSEEK_V41_ENGRAM_HBM: place the host Engram head shards in HBM
         # before the KV cache is sized from what remains.
@@ -1781,6 +1789,13 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
             else:  # A weight reload: the slices are copies.
                 self.vocab_parallel_heads.reload(self.lm_head.weight)
         return loaded
+
+    def shard_engram_projections(self) -> None:
+        """TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL: slice every Engram layer's
+        K/V projection; the runner calls this once the loader has processed
+        the weights into their runtime FP8 layout."""
+        for engram in self.model._engrams():
+            engram.shard_wkv_columns()
 
     def _build_vocab_parallel_heads(self) -> None:
         from vllm_torchtpu.distributed.ep_mesh import get_ep_group

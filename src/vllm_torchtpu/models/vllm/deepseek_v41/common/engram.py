@@ -1113,6 +1113,9 @@ class Engram(upstream.Engram):
         # The lookup op, built with the table (it builds the EP mesh, a
         # collective that must not run first inside a trace).
         self._hbm_op = None
+        # TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL (``engram_columns``), built
+        # after the weights are processed (``shard_wkv_columns``).
+        self._wkv_columns_op = None
         if getattr(self.embed_tokens, "host_offload", False):
             # Host DRAM tables: the host only gathers raw FP8 bytes and scale
             # bytes (a memcpy-bound index_select); dequantization runs inside
@@ -1368,6 +1371,69 @@ class Engram(upstream.Engram):
             self._hbm_rank_index,
         )
 
+    def shard_wkv_columns(self) -> None:
+        """Keep this rank's column slice of the processed ``wkv`` weight, split
+        over the ranks of its chip, and project decode steps on it
+        (``engram_columns``)."""
+        from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index, get_ep_group
+        from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+        from .engram_columns import build_projection_op, column_slice
+
+        assert self._wkv_columns_op is None, "wkv columns are sliced once"
+        wkv = self.wkv
+        weight, scale = wkv.weight, wkv.weight_scale
+        group = get_ep_group()
+        index, slices = (
+            column_slice(cast(int, ep_mesh_index())) if group is not None else (0, 1)
+        )
+        reasons = [
+            reason
+            for reason, bad in (
+                ("there is no expert-parallel group", group is None),
+                ("tensor parallelism is > 1", self.embed_tokens.tp_size != 1),
+                (
+                    "wkv is not a bias-free (k, n) FP8 weight with per-column scales",
+                    weight.dtype != torch.float8_e4m3fn
+                    or not getattr(wkv, WEIGHT_FLIPPED_ATTR, False)
+                    or scale.shape != (weight.shape[1],)
+                    or wkv.bias is not None,
+                ),
+                (
+                    f"wkv's {weight.shape[1]} columns do not split {slices} ways",
+                    weight.shape[1] % slices != 0,
+                ),
+            )
+            if bad
+        ]
+        if reasons:
+            raise ValueError(
+                "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL=1 cannot apply: "
+                + "; ".join(reasons)
+            )
+        shard = weight.shape[1] // slices
+        start = index * shard
+        cols = torch.empty(
+            (weight.shape[0], shard), dtype=weight.dtype, device=weight.device
+        ).copy_(weight[:, start : start + shard])
+        col_scale = scale[start : start + shard].reshape(1, shard).clone()
+        # Buffers, so the compiled stage takes them as module state;
+        # non-persistent, so they never enter the state dict.
+        self.register_buffer("_wkv_cols", cols, persistent=False)
+        self.register_buffer("_wkv_col_scale", col_scale, persistent=False)
+        self._wkv_columns_op = build_projection_op(int(weight.shape[1]))
+
+    def _project_kv(self, x: torch.Tensor) -> torch.Tensor:
+        if self._wkv_columns_op is None:
+            return self.wkv(x)
+        return self._wkv_columns_op(
+            x,
+            self.wkv.weight,
+            self.wkv.weight_scale.reshape(1, -1),
+            self._wkv_cols,
+            self._wkv_col_scale,
+        )
+
     def _rows_for(self, hash_ids: torch.Tensor) -> torch.Tensor:
         if self._staged_raw is not None and self.uses_hbm_lookup:
             return self._hbm_lookup(hash_ids)
@@ -1436,7 +1502,7 @@ class Engram(upstream.Engram):
             embedded = self._sp_embed(hash_ids)
         else:
             embedded = self.embed(hash_ids)
-        kv = self.wkv(embedded.flatten(-2))
+        kv = self._project_kv(embedded.flatten(-2))
         if (
             envs.TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE
             and _GATE_OPS
