@@ -1,0 +1,113 @@
+"""QSA input projections with the per-head Gemma RMSNorm + NeoX RoPE-64 epilogue (Pallas).
+
+Each weight column block is [nn normed head lanes | nr raw lanes] (wq: one head's [q | gate],
+wk: both k heads, widx: [4 iq heads | k_raw]); the kernel writes the normed part roped and the
+raw part as is, both bf16, so neither the f32 projection nor a norm / rope pass goes through HBM.
+The baseline tree has no fused projection prologue to reuse: its QSA runs XLA gemma_norm /
+main_rope, and its index RoPE kernel (rope only, Triton FMA rounding contract) neither projects
+nor normalizes, nor matches the reference's rope rounding.
+"""
+from __future__ import annotations
+
+import functools
+import os
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from q38jax import config as C
+from q38jax import reference as R
+from q38jax.config import BF16, F32
+
+_L = 128  # lanes holding the rotary dims
+
+
+def enabled() -> bool:
+    """Q38JAX_QSA_PROJ_KERNEL=0: the reference's XLA ops (A/B). Read at trace time."""
+    return os.environ.get("Q38JAX_QSA_PROJ_KERNEL", "1") == "1"
+
+
+def rope_tables(pos: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """[T, 128] f32 cos / sin over a head's first 128 lanes (1 / 0 past the rotary dims)."""
+    inv = 1.0 / (C.ROPE_THETA ** (jnp.arange(0, C.ROT, 2, dtype=F32) / C.ROT))
+    ang = pos.astype(F32)[:, None] * inv[None, :]
+    cos, sin = R._bf(jnp.cos(ang)).astype(F32), R._bf(jnp.sin(ang)).astype(F32)
+    t, pad = pos.shape[0], _L - C.ROT
+    cosf = jnp.concatenate([cos, cos, jnp.ones((t, pad), F32)], 1)
+    sinf = jnp.concatenate([sin, sin, jnp.zeros((t, pad), F32)], 1)
+    return cosf, sinf
+
+
+def _rotate_half() -> np.ndarray:
+    """x @ P = [-x2, x1, 0] on the rotary lanes; exact on bf16 inputs (one +-1 per column)."""
+    p, h = np.zeros((_L, _L), np.float32), C.ROT // 2
+    for j in range(h):
+        p[j + h, j] = -1.0
+        p[j, j + h] = 1.0
+    return p
+
+
+def _kernel(x_ref, w_ref, nw_ref, cos_ref, sin_ref, p_ref, n_ref, *r_ref, hd: int, nn: int):
+    acc = jnp.dot(x_ref[...], w_ref[...], preferred_element_type=F32)
+    y = acc[:, :nn].astype(BF16).astype(F32)
+    for h in range(nn // hd):
+        yh = y[:, h * hd:(h + 1) * hd]
+        z = (yh * jax.lax.rsqrt(jnp.mean(yh * yh, -1, keepdims=True) + C.EPS)
+             * nw_ref[...]).astype(BF16)
+        z0 = z[:, :_L]
+        rot = jnp.dot(z0, p_ref[...], preferred_element_type=F32)
+        n_ref[:, pl.ds(h * hd, _L)] = (z0.astype(F32) * cos_ref[...]
+                                       + rot * sin_ref[...]).astype(BF16)
+        if hd > _L:
+            n_ref[:, pl.ds(h * hd + _L, hd - _L)] = z[:, _L:]
+    if r_ref:
+        r_ref[0][...] = acc[:, nn:].astype(BF16)
+
+
+def proj_norm_rope(x: jax.Array, w: jax.Array, li: int, norm: jax.Array, hd: int, nn: int,
+                   nr: int, cos: jax.Array, sin: jax.Array,
+                   tm: int = 1024) -> tuple[jax.Array, jax.Array | None]:
+    """y = x [T, H] @ w[li] (w [L, H, N] stacked: the BlockSpec reads layer li, no copy), N in
+    blocks of nn + nr columns. Per block the first nn are hd-wide heads, returned as
+    bf16(rope(bf16(gemma_rms(bf16(y), norm)))) in [T, N nn / (nn + nr)]; the rest as bf16(y)
+    in [T, N nr / (nn + nr)] (None when nr = 0)."""
+    t, h = x.shape
+    bn, nb = nn + nr, w.shape[-1] // (nn + nr)
+    tm = min(tm, t)
+    if t % tm or nn % hd or hd % _L or w.shape[-1] % bn:
+        raise ValueError(f"proj_norm_rope: T {t} / tm {tm}, N {w.shape[-1]} / {nn} + {nr}, hd {hd}")
+    rows = lambda c: pl.BlockSpec((tm, c), lambda i, j: (i, 0))
+    cols = lambda c: pl.BlockSpec((tm, c), lambda i, j: (i, j))
+    outs = [jax.ShapeDtypeStruct((t, nb * nn), BF16)] + (
+        [jax.ShapeDtypeStruct((t, nb * nr), BF16)] if nr else [])
+    res = pl.pallas_call(
+        functools.partial(_kernel, hd=hd, nn=nn),
+        grid=(t // tm, nb),
+        in_specs=[rows(h), pl.BlockSpec((None, h, bn), lambda i, j: (li, 0, j)),
+                  pl.BlockSpec((1, hd), lambda i, j: (0, 0)), rows(_L), rows(_L),
+                  pl.BlockSpec((_L, _L), lambda i, j: (0, 0))],
+        out_specs=[cols(nn)] + ([cols(nr)] if nr else []),
+        out_shape=outs,
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel"),
+                                             vmem_limit_bytes=48 * 1024 * 1024),
+        interpret=os.environ.get("Q38JAX_PALLAS_INTERPRET", "0") == "1",
+    )(x, w, (1.0 + norm.astype(F32)).reshape(1, hd), cos, sin, jnp.asarray(_rotate_half(), BF16))
+    return res[0], (res[1] if nr else None)
+
+
+def project(a: jax.Array, ws: dict, li: int, pos: jax.Array):
+    """SP QSA projections of layer li from the stacked weights ws on local tokens a [T, H].
+    Returns q, gate [T, NQ, HD], k, v [T, NKV, HD] (q, k normed + roped), qi [T, NIDX, DIDX]
+    (normed + roped) and k_raw [T, DIDX]."""
+    t = a.shape[0]
+    cos, sin = rope_tables(pos)
+    q, gate = proj_norm_rope(a, ws["wq"], li, ws["q_norm"][li], C.HD, C.HD, C.HD, cos, sin)
+    k, _ = proj_norm_rope(a, ws["wk"], li, ws["k_norm"][li], C.HD, C.NKV * C.HD, 0, cos, sin)
+    qi, k_raw = proj_norm_rope(a, ws["widx"], li, ws["iq_norm"][li], C.DIDX, C.NIDX * C.DIDX,
+                               C.DIDX, cos, sin)
+    v = R._bf(R.mm(a, ws["wv"][li]))
+    return (q.reshape(t, C.NQ, C.HD), gate.reshape(t, C.NQ, C.HD), k.reshape(t, C.NKV, C.HD),
+            v.reshape(t, C.NKV, C.HD), qi.reshape(t, C.NIDX, C.DIDX), k_raw)

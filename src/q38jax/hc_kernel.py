@@ -123,7 +123,7 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, idx: tuple[int, ..
 
 @functools.partial(jax.jit, static_argnames=("idx", "emit_x", "tm", "lc", "interpret"))
 def combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None, p: dict,
-                idx: tuple[int, ...] = (), emit_x: bool = True, tm: int = 128, lc: int = 512,
+                idx: tuple[int, ...] = (), emit_x: bool = True, tm: int = 128, lc: int = 1280,
                 interpret: bool = False) -> tuple[jax.Array | None, jax.Array, jax.Array | None]:
     """x [Tl, HS]; out [Tl, H] / inj_prev [Tl, S] or None (no combine); p: norm, wd, wu, wi?
     stacked over leading dims that idx selects (no per-layer weight copy). tm / lc: phase-1 row
@@ -134,6 +134,10 @@ def combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None,
     t = x.shape[0]
     combine, inject = out is not None, "wi" in p
     emit = combine and emit_x
+    if lc <= 0 or C.H % lc or lc % 128:
+        raise ValueError(f"combine_mix: lc {lc} must be a positive multiple of 128 dividing {C.H}")
+    if tm <= 0 or tm % 16:
+        raise ValueError(f"combine_mix: tm {tm} must be a positive multiple of 16")
     rows = min(tm, t)
     if t % rows or x.dtype != BF16:
         raise ValueError(f"combine_mix: rows {t} not a multiple of {rows}, or x {x.dtype} not bf16")

@@ -8,7 +8,7 @@ from jax.sharding import Mesh
 from q38jax import layout, reference as R, fast as Fz, config as C
 from synth import synth
 mesh = Mesh(np.array(jax.devices()), ("x",))
-L, E, T, ML = int(os.environ.get("L", 4)), 16, 512, 2048
+L, E, T, ML = int(os.environ.get("L", 4)), 16, 1024, 2048  # QSA: T, c0 multiples of 1024
 w = synth(layout.weight_specs(mesh, L, E), jax.random.key(0))
 for k in ("w13_s", "w2_s"): w["moe"][k] = jnp.full(w["moe"][k].shape, 0.02/16, jnp.float32)
 st = jax.tree.map(lambda s: jax.device_put((jax.random.normal(jax.random.key(3), s.shape)*0.05).astype(s.dtype), s.sharding), layout.state_specs(mesh, ML, L))
