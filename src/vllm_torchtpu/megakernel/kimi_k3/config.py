@@ -26,7 +26,7 @@ from typing import Any
 
 from vllm_torchtpu.megakernel.config import set_active_kernel_config
 
-LOAD_FIELDS = ("read_streams", "load_inflight_gb")
+LOAD_FIELDS = ("read_streams", "load_inflight_gb", "load_sync_joins")
 ROUTED_EXPERT_FIELDS = ("routed_expert_slots", "routed_expert_fp8_activations", "latent_gather_staged", "routed_tail_forward", "routed_tail_chunks", "routed_tail_async", "latent_stage_two_selection", "shared_reduction_chunks", "shared_reduction_poll", "vmem_profile")
 # Listed rows a trip of a gathered step's DMA issue at attention DP2's plain shapes
 # (dsa_gather_issue_unroll_shapes).
@@ -926,6 +926,10 @@ class KernelConfig:
     # Weight loading.
     read_streams: int = 4
     load_inflight_gb: float = 16.0
+    # Run each split family's device join before the next upload is queued: a fast
+    # (page-cache) read can otherwise land the other families first, and the deferred
+    # join's output then no longer fits in HBM.
+    load_sync_joins: bool = False
     # Diagnostics (off in serving): dcp_skip and debug_skip skip named work, so
     # results are invalid (timing or hang bisection only); the rest add trace
     # scopes, VMEM reports or VMEM padding.
@@ -935,6 +939,9 @@ class KernelConfig:
     pool_report: bool = False
     vmem_report: bool = False
     vmem_pad_kb: int = 0
+    # Hot-expert replicas at these DP2 verify shapes (kernels/expert_replicas.py; empty:
+    # off). On, every shape's program reads routed expert arrays with 16 more experts.
+    routed_expert_replica_shapes: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if self.dsa_select_count_unroll not in (1, 2, 4):
@@ -952,6 +959,8 @@ class KernelConfig:
             raise ValueError("prefill_expert_parallel is 8 or 16")
         if self.routed_expert_slots not in (3, 4):
             raise ValueError("routed_expert_slots is 3 or 4")
+        if self.routed_expert_replica_shapes and not self.routed_expert_repacked:
+            raise ValueError("routed_expert_replica_shapes needs the repacked stream")
         if self.mla_sparse_prefill not in ("off", "rows"):
             raise ValueError("mla_sparse_prefill is off or rows")
         if self.dsa_prefill_exchange not in ("off", "on", "auto"):
@@ -1035,6 +1044,8 @@ class KernelConfig:
             # fields existed (they change no kernel there).
             for name in ROUTED_EXPERT_FIELDS:
                 del fields[name]
+        if not fields["routed_expert_replica_shapes"]:
+            del fields["routed_expert_replica_shapes"]  # the digests from before it
         blob = json.dumps(fields, sort_keys=True, default=list)
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 

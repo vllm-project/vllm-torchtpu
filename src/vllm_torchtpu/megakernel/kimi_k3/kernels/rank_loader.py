@@ -39,7 +39,10 @@ import numpy as np
 
 from vllm_torchtpu.megakernel.kimi_k3 import dsa
 from vllm_torchtpu.megakernel.kimi_k3.config import active as _config
-from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout
+from vllm_torchtpu.megakernel.kimi_k3.kernels import (
+    expert_replicas,
+    routed_expert_layout,
+)
 
 CHUNK = 64 << 20
 EXPERT_FAMILIES = ("expert_gu", "expert_gus", "expert_down", "expert_ds")
@@ -388,10 +391,27 @@ def _family_bytes(spec) -> int:
     return int(np.prod(spec["shape"])) * _dtype(spec["dtype"]).itemsize
 
 
-def _expert_jobs(rank_dir: RankDir):
-    """Expert families largest first, one job per file; repacked (``routed_expert_layout``) when ``KernelConfig.routed_expert_repacked``."""
+def _replica_dirs(rank_dir: RankDir, presharded, rank: int, layers: int):
+    """Per replica slot (``KernelConfig.routed_expert_replica_shapes``), the pre-shard and local expert it copies."""
+    replicas = expert_replicas.slots()
+    out = []
+    for slot in range(replicas):
+        source_rank, local = expert_replicas.source(rank, slot, replicas)
+        source = RankDir(presharded, source_rank, layers)
+        for name in EXPERT_FAMILIES:
+            fields = ("shape", "dtype", "files", "layer_ranges")
+            if any(source.spec(name).get(f) != rank_dir.spec(name).get(f) for f in fields):
+                raise ValueError(f"replica source rank {source_rank}'s {name} is laid out unlike rank {rank}'s")
+        out.append((source, local))
+    return out
+
+
+def _expert_jobs(rank_dir: RankDir, presharded=None, rank: int = 0, layers: int = 93):
+    """Expert families largest first, one job per file; repacked (``routed_expert_layout``, with any replica slots) when
+    ``KernelConfig.routed_expert_repacked``."""
     if _config().routed_expert_repacked:
-        yield from routed_expert_layout.repack_jobs(rank_dir, read_into, read_array, _dtype)
+        replica_dirs = _replica_dirs(rank_dir, presharded, rank, layers) if expert_replicas.slots() else ()
+        yield from routed_expert_layout.repack_jobs(rank_dir, read_into, read_array, _dtype, replica_dirs)
         return
     experts = sorted(EXPERT_FAMILIES, key=lambda n: -_family_bytes(rank_dir.spec(n)))
     for name in experts:
@@ -439,7 +459,7 @@ def iter_decode_rank(presharded, rank: int, *, layers: int = 93,
     indexer = indexer or synthetic_indexer is not None
     with_head = _index_head(presharded, layers, synthetic_indexer) if indexer else None
     rank_dir = RankDir(presharded, rank, layers)
-    jobs: list[tuple] = list(_expert_jobs(rank_dir))
+    jobs: list[tuple] = list(_expert_jobs(rank_dir, presharded, rank, layers))
     jobs.append(("dense", _dense_bytes(rank_dir), rank_dir.read_dense_all))
     for key, value in _budgeted(jobs):
         if key == "dense":

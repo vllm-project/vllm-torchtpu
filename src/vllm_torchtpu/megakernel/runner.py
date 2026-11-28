@@ -154,6 +154,10 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
     query_wire = "bf16" if k31 else "fp8"
     if config.attention_dp > 1:
         k3.check(config)
+    if config.routed_expert_replica_shapes and not k31:
+        raise NotImplementedError(
+            "the hot-expert replicas run at Kimi-K3.1's DP2 verifies"
+        )
     if (
         config.attention_dp > 1
         or sparse_prefill != "off"
@@ -174,6 +178,9 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
                 # The aggregate prefill shares the decoder's EP8 experts.
                 prefill_expert_parallel=8 if aggregate else 16,
                 routed_expert_fp8_activations=config.routed_expert_fp8_activations,
+                routed_expert_replica_shapes=config.routed_expert_replica_shapes,
+                # The replicas' larger expert_gu join runs right after its parts.
+                load_sync_joins=bool(config.routed_expert_replica_shapes),
                 **(kernel_config.AGGREGATE_PREFILL if aggregate else {}),
             )
         )

@@ -13,7 +13,7 @@ This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instan
 | c150 | 150 | no drafts | computed again on the prefill | 512 GiB per host |
 | c200 | 200 | no drafts | computed again on the prefill | 512 GiB per host |
 
-All keep 34 GiB of KV cache per rank on the decode and 30 GiB on the prefill, the most that runs, except the c32, c48, c64 and c200 servers' prefills, which keep 28 GiB so they can admit 16 requests. The commands below are the c72 server; [Other servers](#other-servers) lists what the others change.
+All keep 34 GiB of KV cache per rank on the decode and 30 GiB on the prefill, the most that runs, except the c32, c48, c64 and c200 servers' prefills, which keep 28 GiB so they can admit 16 requests, and the c32, c48 and c64 servers' decodes, which keep 27.5 GiB beside their hot-expert replicas. The commands below are the c72 server; [Other servers](#other-servers) lists what the others change.
 
 **Hardware:** each instance needs its own TPU7x 2x2x4 slice (4 hosts with 4 chips each), so one 1P1D replica needs two slices. The hosts of a slice must reach each other over the data network, and the prefill and decode slices must reach each other for the KV transfer and the host KV store. In addition to what the servers use, each prefill host needs 512 GiB of host memory for the prefill's KV store and each decode host needs 512 GiB for its store node. `$PRESHARDED_DIR`, `$MODEL_DIR`, `$DSPARK_DIR` (DSpark servers) and the caches must be visible on every host (shared storage, or a copy on each host).
 
@@ -84,16 +84,16 @@ The c32, c48 and c64 servers change the c72 server's commands as follows:
 - The prefill loads the draft, so its last stage computes the draft's context (the last 2,048 positions' keys and values of its sliding-window layers) and writes it with each request's KDA states: `LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s"}' "$PRESHARDED_DIR" "$DSPARK_DIR")`. Under the stages' default point-to-point hand-off its host-store loads can fail at a burst of long prompts; it keeps the c72 prefill's `kv_load_failure_policy: recompute`, which computes them again.
 - The prefill keeps 28 GiB of KV cache per rank (`--kv-cache-memory-bytes 30064771072`) and adds `export TPU_PP_CHUNK_SLACK=3` to the prefill environment: a step may take up to four times a full prefix-free step before the chunk scheduler shortens its chunks (the default, 0.1, shortens chunks behind long cached prefixes).
 - Each store node runs with `--dram_budget_bytes=481036337152` (448 GiB).
-- The decode runs DSpark at `--max-num-seqs 32` with this loader and speculative configuration and adds `--speculative-config "$SPEC_CFG"` to its command:
+- The decode runs DSpark at `--max-num-seqs 32` with this loader and speculative configuration, adds `--speculative-config "$SPEC_CFG"` to its command and keeps 27.5 GiB of KV cache per rank (`--kv-cache-memory-bytes 29527900160`). Its MoE runs data-free hot-expert replicas at the B16x4 and B32x4 verifies (`routed_expert_replica_shapes`): each EP group's last 16 experts have a copy on another group, and every step all cores pick the same copy of each from the step's routing, which evens out the EP groups' expert work. The copies hold 6.09 GiB more weights per device, hence the smaller KV cache:
 
 ```bash
-LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"synthetic_acceptance_lengths":{"3":3.08,"7":4.16}}' "$PRESHARDED_DIR")
+LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"routed_expert_replica_shapes":[[32,4],[16,4]],"synthetic_acceptance_lengths":{"3":3.08,"7":4.16}}' "$PRESHARDED_DIR")
 SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
 ```
 
 The c64, v2 prefill MoE server needs #117 merged. It runs the c64 server's commands with the prefill's routed experts in the v2 prefill MoE, their block scales pre-expanded to u32 words at load: `LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s","prefill_moe_v2":true,"prefill_moe_v2_preexpand_scales":true}' "$PRESHARDED_DIR" "$DSPARK_DIR")`. The pre-expanded scales add about 7.8 GiB of weights per stage, so its prefill keeps 20 GiB of KV cache per rank (`--kv-cache-memory-bytes 21474836480`); at 28 GiB a stage could not load its window program.
 
-The c100 server makes only the draft and DSpark changes above (the prefill loads the draft, the decode runs DSpark with that loader configuration), with 3 drafts up to 64 requests (`[[1,2,7],[3,64,3],[65,128,0]]` in `SPEC_CFG`, the widest batch whose verify fits one attention group's 128 rows). It keeps the c72 server's `--max-num-seqs 128`, 30 GiB of prefill KV cache and 512 GiB store nodes.
+The c100 server makes only the draft and DSpark changes above (the prefill loads the draft, the decode runs DSpark with that loader configuration without `routed_expert_replica_shapes`, at 34 GiB of KV cache), with 3 drafts up to 64 requests (`[[1,2,7],[3,64,3],[65,128,0]]` in `SPEC_CFG`, the widest batch whose verify fits one attention group's 128 rows). It keeps the c72 server's `--max-num-seqs 128`, 30 GiB of prefill KV cache and 512 GiB store nodes.
 
 The c150 server runs the c72 server's commands. The c200 server changes the prefill to `--kv-cache-memory-bytes 30064771072` (28 GiB): on #54, at 30 GiB a stage could not load its window program for 16 requests. The c72 and c150 runs below booted at 30 GiB.
 

@@ -64,6 +64,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.kimi_k3.config import active as _config
+from vllm_torchtpu.megakernel.kimi_k3.kernels import expert_replicas
 from vllm_torchtpu.megakernel.kimi_k3.kernels.routed_expert_layout import (
     DN_BLOCKS,
     DN_ROWS,
@@ -261,17 +262,20 @@ def _token_rows(m: int) -> int:
     return -(-(max(m, TILE) + 1 if DIRECT_TOKENS and m > PRECOPY_MAX else m + 1) // 8) * 8
 
 
-def _route_masks(m, selections, probabilities, counts, totals, weights_ref):
+def _route_masks(m, selections, probabilities, counts, totals, weights_ref, hot=None):
     """The routing weights and, per half of the batch, the ``[128 tokens, 128 experts]`` int32 mask of the (token, expert) picks.
 
     ``selections`` ``[m, SEL]`` int32: local expert ids, the first ``counts[t]`` slots of token ``t`` valid. Writes
     ``weights_ref [NLP, 128 * halves]`` (weight of token ``t`` in expert ``e``: summed probability over its slots / ``totals[t]``). The token axis
     is one 128-lane tile, so above 128 tokens the tables are built per half of the batch (``halves`` = ceil(m / 128)).
+    ``hot`` (``[m, 128]`` FP32, ``expert_replicas.hot_routes``): also the picks of the hot local experts and replica slots, lane ``e``
+    the probability where token ``t`` picked expert ``e`` (-1: not); ``weights_ref`` then has a row for each of them.
     """
     slots = selections.shape[1]
     halves = -(-m // TOKEN_LANES)
-    expert = lax.broadcasted_iota(I32, (EXPERTS, 128), 0)
-    lane = lax.broadcasted_iota(I32, (EXPERTS, 128), 1)
+    experts = weights_ref.shape[0]
+    expert = lax.broadcasted_iota(I32, (experts, 128), 0)
+    lane = lax.broadcasted_iota(I32, (experts, 128), 1)
     remaining = []
     for h in range(halves):
         lo, n = h * TOKEN_LANES, min(TOKEN_LANES, m - h * TOKEN_LANES)
@@ -280,22 +284,29 @@ def _route_masks(m, selections, probabilities, counts, totals, weights_ref):
         probability_t = _lane_major(probabilities[rows], n)
         count_row = _lane_major(jnp.broadcast_to(counts[rows][:, None], (n, 128)), n)[0:1, :]
         total_row = _lane_major(jnp.broadcast_to(totals[rows][:, None], (n, 128)), n, 1.0)[0:1, :]
-        hit = jnp.zeros((EXPERTS, 128), jnp.bool_)
-        weight = jnp.zeros((EXPERTS, 128), F32)
+        hit = jnp.zeros((experts, 128), jnp.bool_)
+        weight = jnp.zeros((experts, 128), F32)
         for s in range(slots):
             match = (selection_t[s : s + 1, :] == expert) & (s < count_row)
             hit = hit | match
             weight = weight + jnp.where(match, probability_t[s : s + 1, :], 0.0)
+        if hot is not None:  # one pick a (token, hot expert): the weight is its probability, as from its slot
+            hot_t = _lane_major(hot[rows], n, -1.0)[:experts]
+            hit = hit | (hot_t >= 0.0)
+            weight = weight + jnp.where(hot_t >= 0.0, hot_t, 0.0)
         picked = hit & (lane < n)
         weights_ref[:, h * TOKEN_LANES : (h + 1) * TOKEN_LANES] = jnp.where(picked, weight * (1.0 / total_row), 0.0)
-        remaining.append(jnp.concatenate([picked.astype(I32), jnp.zeros((128 - EXPERTS, 128), I32)], axis=0).T)
+        mask = picked.astype(I32)
+        if experts < 128:
+            mask = jnp.concatenate([mask, jnp.zeros((128 - experts, 128), I32)], axis=0)
+        remaining.append(mask.T)
     return remaining
 
 
-def _expert_counts(m, selections, probabilities, counts, totals, weights_ref):
+def _expert_counts(m, selections, probabilities, counts, totals, weights_ref, hot=None):
     """The gathered path's routes: writes the weights of :func:`_route_masks` and returns its per-half masks and their ``[1, 128]`` count
     row (lane ``e``: the tokens of expert ``e`` in both halves of the batch)."""
-    remaining = _route_masks(m, selections, probabilities, counts, totals, weights_ref)
+    remaining = _route_masks(m, selections, probabilities, counts, totals, weights_ref, hot)
     return remaining, sum(jnp.sum(r, axis=0, keepdims=True) for r in remaining)
 
 
@@ -318,7 +329,7 @@ def _expert_tables(m, remaining, counts_row, tokens_ref):
     tokens_ref[m : m + 1, :] = counts_row
 
 
-def _visit_order(tokens_smem, table_smem, token_count, fill_rows, *, split=False):
+def _visit_order(tokens_smem, table_smem, token_count, fill_rows, *, split=False, experts=EXPERTS):
     """Scalar loop over the experts: the visit list (``table_smem[3]``: expert ids with tokens, ascending), where each expert's rows start
     (``[4]``) and, through ``fill_rows(expert, first_row, count)``, its token rows
     (``[1]``). Returns (visits, total rows).
@@ -335,7 +346,7 @@ def _visit_order(tokens_smem, table_smem, token_count, fill_rows, *, split=False
             fill_rows(e, row, count)
         return visit + (count > 0).astype(I32), row + count
 
-    visits, rows = lax.fori_loop(0, EXPERTS, per_expert, (jnp.int32(0), jnp.int32(0)), **({"unroll": 8} if split else {}))
+    visits, rows = lax.fori_loop(0, experts, per_expert, (jnp.int32(0), jnp.int32(0)), **({"unroll": 8} if split else {}))
     table_smem[4, visits] = rows
     table_smem[5, 0] = visits
     if split:
@@ -348,11 +359,11 @@ def _visit_order(tokens_smem, table_smem, token_count, fill_rows, *, split=False
         lax.fori_loop(0, visits, per_visit, 0)
 
 
-def _compact_counts(m, selections, probabilities, counts, totals, weights_ref):
+def _compact_counts(m, selections, probabilities, counts, totals, weights_ref, hot=None):
     """The compact path's routes: writes the weights of :func:`_route_masks` and returns the ``[128 tokens, 128 experts]`` int32 mask of the
     picks and its ``[1, 128]`` count row (lane ``e``: the tokens of expert ``e``), all the ring's first loads need."""
     assert m <= TOKEN_LANES, m
-    (picked,) = _route_masks(m, selections, probabilities, counts, totals, weights_ref)
+    (picked,) = _route_masks(m, selections, probabilities, counts, totals, weights_ref, hot)
     return picked, jnp.sum(picked, axis=0, keepdims=True)
 
 
@@ -393,7 +404,7 @@ def _compact_tables(picked, counts_row, table_ref):
             table_ref[1:2, lo : lo + 128] = jnp.sum(jnp.where(match, sub, 0), axis=0, keepdims=True)
 
 
-def _visit_list(tokens_smem, table_smem, token_count):
+def _visit_list(tokens_smem, table_smem, token_count, experts=EXPERTS):
     """The visit list alone (``table_smem[3]``: expert ids with tokens, ascending) and its length (``[5, 0]``), for the path that reads its
     token rows straight from ``tokens_smem``. A scan with nothing to carry but the visit count, so the loop unrolls: eight experts' loads,
     compares and stores are in flight together (the expert id is stored at the current visit slot whether or not the expert has tokens, and
@@ -404,18 +415,18 @@ def _visit_list(tokens_smem, table_smem, token_count):
         table_smem[3, visit] = e
         return visit + (count > 0).astype(I32)
 
-    visits = lax.fori_loop(0, EXPERTS, per_expert, jnp.int32(0), unroll=8)
+    visits = lax.fori_loop(0, experts, per_expert, jnp.int32(0), unroll=8)
     table_smem[5, 0] = visits
     # The entry after the last visit, which the last visit stages as the next one's (unused) rows: when the last expert has
     # tokens the scan leaves it unwritten, and an id out of range would read past the token table.
     table_smem[3, visits] = jnp.int32(0)
 
 
-def _group_order(m, group, selections, counts, ref, row):
+def _group_order(m, group, selections, counts, ref, row, hot=None):
     """``final_groups``' order: the groups of ``group`` consecutive tokens sorted by the last local expert any of their tokens picked (ties by
     group). Writes lanes 0-127 of ``ref[row]`` (lane ``r``: the ``r``-th group) and ``ref[row + 1]`` (lane ``r``: its last expert, -1 if its
     tokens picked none). The visits run in ascending expert id, so a group's output rows are final once the visit of that expert has
-    accumulated."""
+    accumulated. ``hot`` (:func:`_route_masks`'): the hot picks count too (local ids past the selections', so they come last)."""
     assert m <= TOKEN_LANES and m % group == 0, (m, group)
     groups = m // group
     selection_t = _lane_major(selections[0:m], m)
@@ -425,6 +436,8 @@ def _group_order(m, group, selections, counts, ref, row):
         last = jnp.maximum(last, jnp.where(s < count_row, selection_t[s : s + 1, :], -1))
     sub = lax.broadcasted_iota(I32, (128, 128), 0)
     lane = lax.broadcasted_iota(I32, (128, 128), 1)
+    if hot is not None:  # sublane e of the transpose: local expert e
+        last = jnp.maximum(last, jnp.max(jnp.where(_lane_major(hot[0:m], m, -1.0) >= 0.0, sub, -1), axis=0, keepdims=True))
     after = jnp.int32(1 << 20)  # the padding groups' key: after every real group
     group_col = jnp.max(jnp.where((lane // group == sub) & (lane < m), last, -1), axis=1, keepdims=True)  # sublane g
     group_col = jnp.where(sub[:, 0:1] < groups, group_col, after)
@@ -456,7 +469,7 @@ def _stream(
     latent_vmem, selected_experts, selected_probabilities, local_route_counts, probability_totals,
     gate_up_ring, down_ring, expert_output, copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None,
     before_latent=None, advance_latent=None, under_latent=None, after_latent=None, router_scores=None, sixteen_rows=False, early_setup=False,
-    final_groups=None,
+    final_groups=None, hot_routes=0,
 ):
     """One layer of the routed-expert stream; see the module docstring. ``compact`` (a trace-time constant of ``m``) picks between the
     two row paths at the four places they differ: the compact row buffers, a pass's row fetch, the accumulator and
@@ -489,8 +502,13 @@ def _stream(
     ``final_groups`` (``(group, send)``): as soon as a visit has accumulated the last expert of a group of ``group`` consecutive tokens,
     ``send(g, rows)`` gets that group's final ``[group, K]`` output rows (``g``: the group's index; the compact path's from its f32
     accumulator, which holds the values it writes to ``expert_output`` after the stream), so the caller can start their transfer while later
-    experts stream; every group is sent by the time the stream returns (order: :func:`_group_order`)."""
+    experts stream; every group is sent by the time the stream returns (order: :func:`_group_order`).
+
+    ``hot_routes`` (replica slots, 0: off): the hot routes come from ``router_scores``' lanes ``expert_replicas.ROUTES_LANE``.. and the
+    tables cover ``EXPERTS + hot_routes`` local experts, so the replica slots are visited last (and count in a group's last expert)."""
     m, _ = selected_experts.shape
+    experts = EXPERTS + hot_routes
+    hot = router_scores.at[:, pl.ds(expert_replicas.ROUTES_LANE, 128)] if hot_routes else None
     _check_shapes(m, gate_up_ring, down_ring, expert_input_size, expert_width, expert_output_size)
     compact = m <= PRECOPY_MAX
     if final_groups is not None:
@@ -506,7 +524,7 @@ def _stream(
     staged = (not compact) and STAGE_NEXT_ROWS
     borrow = router_scores is not None and router_scores.shape[0] >= 128 and router_scores.shape[1] >= 2 * WS
     direct = (not compact) and DIRECT_TOKENS  # rows are read as ``tokens_smem[k, expert]``: ``k`` counts from the expert's first row
-    table_width = EXPERTS + 8 * SLOTS if direct else -(-m * selected_experts.shape[1] // 128) * 128 + 128
+    table_width = experts + 8 * SLOTS if direct else -(-m * selected_experts.shape[1] // 128) * 128 + 128
     capacity = PAIR if sixteen_rows else TILE  # rows of the largest pass
 
     # scoped scratch in allocation order: name -> spec
@@ -533,7 +551,7 @@ def _stream(
                 "lhs_ref": pltpu.VMEM((TILE, K), _ADT),  # the next visit's first pass: its rows (FP8, the layout the dots take)
             }
     specs |= {
-        "weights_ref": pltpu.VMEM((EXPERTS, TOKEN_LANES * -(-m // TOKEN_LANES)), F32),
+        "weights_ref": pltpu.VMEM((experts, TOKEN_LANES * -(-m // TOKEN_LANES)), F32),
     }
     if compact:
         specs |= {"table_vmem": pltpu.VMEM((8, table_width), I32)}  # table_smem's rows, built by ``_compact_tables``
@@ -598,7 +616,7 @@ def _stream(
 
         with _phase("expert_stream_routes"):
             masks, counts_row = (_compact_counts if compact else _expert_counts)(
-                m, selected_experts, selected_probabilities, local_route_counts, probability_totals, b.weights_ref)
+                m, selected_experts, selected_probabilities, local_route_counts, probability_totals, b.weights_ref, hot)
         lead = min(LEAD_LOADS, SLOTS) if early_setup else 0
         if lead:
             with _phase("expert_stream_prime"):
@@ -610,7 +628,7 @@ def _stream(
                 _expert_tables(m, masks, counts_row, b.tokens_vmem)
             if final_groups is not None:  # gathered: in the count row's block, which always goes to SMEM
                 _group_order(m, final_groups[0], selected_experts, local_route_counts, b.table_vmem if compact else b.tokens_vmem,
-                             order_row)
+                             order_row, hot)
             tokens_copies = token_copies()
             run_copies(tokens_copies, "start")
         with _phase("expert_stream_tablewait"):
@@ -625,9 +643,9 @@ def _stream(
 
         with _phase("expert_stream_visit_order"):
             if direct:
-                _visit_list(b.tokens_smem, b.table_smem, m)
+                _visit_list(b.tokens_smem, b.table_smem, m, experts)
             elif not compact:
-                _visit_order(b.tokens_smem, b.table_smem, m, fill_rows, split=early_setup)
+                _visit_order(b.tokens_smem, b.table_smem, m, fill_rows, split=early_setup, experts=experts)
             visits = b.table_smem[5, 0]
             if compact:
                 b.mix[...] = jnp.zeros(b.mix.shape, F32)
@@ -1184,13 +1202,14 @@ def run_routed_expert_stream(
     gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring, expert_output,
     gate_up_accumulator, down_accumulator, processed_routes_vmem, first_compact_source_vmem, second_compact_source_vmem,
     copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None, before_latent=None, advance_latent=None,
-    under_latent=None, after_latent=None, router_scores=None, sixteen_row_passes=False, early_setup=False, final_groups=None, **unused,
+    under_latent=None, after_latent=None, router_scores=None, sixteen_row_passes=False, early_setup=False, final_groups=None, hot_routes=0,
+    **unused,
 ):
     """``decode_megakernel._run_routed_expert_stream``'s signature; the scale rings, accumulators and compact sources are Kimi's loop's and
     unused here (the repacked arrays carry the scales; ``unused`` absorbs Kimi's scheduling options). ``before_latent``: the wait for the
     latent all-gather, which only the gathered and compact paths overlap with their routing-only work; the one-row and dense feeds wait
     first, as the caller used to (after ``under_latent``, see ``_stream``). ``sixteen_row_passes``: the gathered and compact paths' paired passes (``_stream``'s ``sixteen_rows``);
-    ``early_setup``, ``final_groups``: ``_stream``'s."""
+    ``early_setup``, ``final_groups``, ``hot_routes``: ``_stream``'s."""
     m = selected_experts.shape[0]
     gate_up_ring, down_ring = _native_rings(gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring)
     args = (
@@ -1201,6 +1220,7 @@ def run_routed_expert_stream(
     if m <= DENSE_MAX:
         assert final_groups is None, "final_groups needs the gathered or compact stream"
         assert advance_latent is None, "the staged latent gather needs the gathered or compact stream's progress point"
+        assert not hot_routes, "expert replicas need the gathered or compact stream"
         if under_latent is not None:
             under_latent()
         if before_latent is not None:
@@ -1210,4 +1230,5 @@ def run_routed_expert_stream(
         (_stream_single if m == EARLY_START_ROWS else _stream_dense)(*args, **sizes)
     else:
         _stream(*args, **sizes, before_latent=before_latent, advance_latent=advance_latent, under_latent=under_latent, after_latent=after_latent,
-                router_scores=router_scores, sixteen_rows=sixteen_row_passes, early_setup=early_setup, final_groups=final_groups)
+                router_scores=router_scores, sixteen_rows=sixteen_row_passes, early_setup=early_setup, final_groups=final_groups,
+                hot_routes=hot_routes)

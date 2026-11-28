@@ -262,7 +262,9 @@ def stream_to_device(iterator, store) -> dict[str, float]:
     Uploads run concurrently on ``UPLOAD_THREADS`` threads with at most that
     many arrays and ``UPLOAD_INFLIGHT_BYTES`` of host buffers pending. Arrays
     named ``family@index/count`` (``rank_loader.iter_*_rank``'s expert files)
-    are joined on the device along the layer axis once all parts are up.
+    are joined on the device along the layer axis once all parts are up; with
+    the active kernel config's ``load_sync_joins`` the join is forced before
+    the next array is queued (only uploads already in flight land ahead of it).
     Returns wall time, time blocked on the reader, time blocked on uploads
     and the GiB moved.
     """
@@ -273,6 +275,7 @@ def stream_to_device(iterator, store) -> dict[str, float]:
     total = 0
     pending: list[Any] = []  # (future, nbytes)
     parts: dict[tuple[str, str], dict[int, torch.Tensor]] = {}
+    sync_joins = bool(getattr(get_active_kernel_config(), "load_sync_joins", False))
 
     def finish(future) -> None:
         group, name, tensor = future.result()
@@ -287,6 +290,8 @@ def stream_to_device(iterator, store) -> dict[str, float]:
             joined = torch.cat([collected[i] for i in range(count)], dim=1)
             del parts[(group, family)]
             collected.clear()
+            if sync_joins:
+                materialize(joined)
             store(group, family, joined)
 
     def drain(limit_count: int, limit_bytes: int) -> float:
