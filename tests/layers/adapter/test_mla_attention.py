@@ -1458,19 +1458,22 @@ def test_sparse_attn_indexer_streamidx_op_xla_has_sal_equivalence(monkeypatch):
     # `__getattr__`, so it raises on a module dict without the name.
     if "VLLM_TPU_INDEXER_KV_CACHE_MODE" in vars(envs):
         monkeypatch.delattr(envs, "VLLM_TPU_INDEXER_KV_CACHE_MODE")
+    # The mode comes only from the attribute: with the variable unset, an op
+    # that re-read the environment would get the default ("sal") and fail the
+    # "xla" and "has" cases below.
+    monkeypatch.delenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", raising=False)
     results = {}
     for mode, init_cache in [
         ("xla", init_has),
         ("has", init_has),
         ("sal", init_sal),
     ]:
-        monkeypatch.setenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", mode)
         indexer = mla_attention_op.VllmTPUSparseAttnIndexer.__new__(
             mla_attention_op.VllmTPUSparseAttnIndexer
         )
         indexer.topk_tokens = topk
         indexer.k_cache = SimpleNamespace(prefix="model.layers.0.indexer")
-        indexer.kv_cache_mode = mla_attention_op._explicit_indexer_kv_cache_mode()
+        indexer.kv_cache_mode = mode
         indexer._build_streamidx_op()
         assert captured["donate_argnums"] == (2,)
         new_cache, topk_out = captured["fn"](
