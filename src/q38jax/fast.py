@@ -94,8 +94,77 @@ def gdn_local(a_full, w, cq, ck, cv, ssm):
 # QSA, sequence-parallel
 
 
-def qsa_local(a_in, w, kv_k, kv_v, kc, c0, pos_l, q_block: int = 128):
-    """a_in [Tl, H] local tokens; caches replicated (every device writes the same chunk)."""
+_LANES = 128
+_SPARSE_BUCKETS = (1024, 2048, 4096, 8192, 16384, 32768, 65536)  # indexer width per query block
+
+
+def _count_ge(key: jax.Array, t: jax.Array) -> jax.Array:
+    """key [B, G] int32, t [B, n] -> [B, n] counts of key >= t."""
+    return jnp.sum((key[:, :, None] >= t[:, None, :]).astype(jnp.int32), 1)
+
+
+def _kth_key(key: jax.Array, kv: jax.Array) -> jax.Array:
+    """Largest t >= 0 with count(key >= t) >= kv, per row; 2-bit radix search, 16 count passes."""
+    t = jnp.zeros(kv.shape, jnp.int32)
+    hi = t | (1 << 30)
+    t = jnp.where(_count_ge(key, hi[:, None])[:, 0] >= kv, hi, t)
+    digits = jnp.arange(1, 4, dtype=jnp.int32)
+    for b in range(28, -1, -2):
+        c = _count_ge(key, t[:, None] | (digits[None, :] << b))  # non-increasing in the digit
+        t = t | (jnp.sum((c >= kv[:, None]).astype(jnp.int32), 1) << b)
+    return t
+
+
+def _compact(m: jax.Array, slot: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Index of the slot-th True of each row of m [B, G]; slot [B, K]. Returns (idx, ok) [B, K]."""
+    b, g = m.shape
+    nc = g // _LANES
+    mc = m.reshape(b, nc, _LANES)
+    cnt = jnp.sum(mc.astype(jnp.int32), -1)
+    incl = jnp.cumsum(cnt, -1)
+    ok = (slot >= 0) & (slot < incl[:, -1:])
+    j = jnp.minimum(jnp.sum((incl[:, None, :] <= slot[:, :, None]).astype(jnp.int32), -1), nc - 1)
+    r = slot - jnp.take_along_axis(incl - cnt, j, 1)
+    rows = jnp.take_along_axis(mc, j[:, :, None], 1).astype(BF16)  # [B, K, 128]
+    tri = jnp.triu(jnp.ones((_LANES, _LANES), BF16))
+    cum = jnp.einsum("bkl,lm->bkm", rows, tri, preferred_element_type=F32).astype(jnp.int32)
+    lane = jnp.sum((cum <= r[:, :, None]).astype(jnp.int32), -1)
+    return j * _LANES + lane, ok
+
+
+def select_groups(qib: jax.Array, kc: jax.Array, vis: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Exact top-min(512, vis) indexer groups per query (ties: lowest index), as an unordered set.
+
+    qib [B, NIDX, DIDX] bf16, kc [G, DIDX] (G = width the caller bounded to cover vis), vis [B].
+    Returns (groups, ok) [B, 512].
+    """
+    g = kc.shape[0]
+    sc = jnp.einsum("bhd,gd->bhg", qib, kc, preferred_element_type=F32)
+    sc = jnp.sum(jax.nn.relu(sc), 1)
+    gid = jnp.arange(g, dtype=jnp.int32)
+    key = jnp.where(gid[None, :] < vis[:, None],
+                    jax.lax.bitcast_convert_type(sc, jnp.int32) & 0x7FFFFFFF, -1)  # +-0 -> 0
+    kv = jnp.minimum(vis, C.TOPK_BLOCKS)
+    t = _kth_key(key, kv)
+    gt = key > t[:, None]
+    c_gt = jnp.sum(gt.astype(jnp.int32), 1)
+    k = jnp.arange(C.TOPK_BLOCKS, dtype=jnp.int32)[None, :]
+    g_gt, ok_gt = _compact(gt, jnp.broadcast_to(k, (qib.shape[0], C.TOPK_BLOCKS)))
+    tie = k - c_gt[:, None]
+    g_eq, ok_eq = _compact(key == t[:, None], tie)
+    ok_eq &= tie < (kv - c_gt)[:, None]
+    return jnp.where(ok_gt, g_gt, g_eq), ok_gt | ok_eq
+
+
+def _dense_groups(vis: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """vis <= 512 for the whole block: every visible group is selected."""
+    k = jnp.arange(C.TOPK_BLOCKS, dtype=jnp.int32)
+    return jnp.broadcast_to(k, (vis.shape[0], C.TOPK_BLOCKS)), k[None, :] < vis[:, None]
+
+
+def qsa_local(a_in, w, kv_k, kv_v, kc, li: int, c0, pos_l, q_block: int = 128):
+    """a_in [Tl, H] local tokens; stacked caches (layer li updated in place, every device writes
+    the same chunk since caches are replicated)."""
     tl = a_in.shape[0]
     q_all = mm(a_in, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
     q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_l)
@@ -113,37 +182,39 @@ def qsa_local(a_in, w, kv_k, kv_v, kc, c0, pos_l, q_block: int = 128):
     k_all = jax.lax.all_gather(k.astype(FP8), AX, tiled=True)
     v_all = jax.lax.all_gather(v.astype(FP8), AX, tiled=True)
     kc_all = jax.lax.all_gather(kc_l, AX, tiled=True)
-    kv_k = jax.lax.dynamic_update_slice(kv_k, k_all, (c0, 0, 0))
-    kv_v = jax.lax.dynamic_update_slice(kv_v, v_all, (c0, 0, 0))
-    kc = jax.lax.dynamic_update_slice(kc, kc_all, (c0 // C.COMPRESS, 0))
+    kv_k = jax.lax.dynamic_update_slice(kv_k, k_all[None], (li, c0, 0, 0))
+    kv_v = jax.lax.dynamic_update_slice(kv_v, v_all[None], (li, c0, 0, 0))
+    kc = jax.lax.dynamic_update_slice(kc, kc_all[None], (li, c0 // C.COMPRESS, 0))
 
-    n_groups = kc.shape[0]
-    kb = min(C.TOPK_BLOCKS, n_groups)
-    q8 = q.astype(FP8).astype(F32)
+    n_groups = kc.shape[1]
+    widths = tuple(b for b in _SPARSE_BUCKETS if b < n_groups) + (n_groups,)
+    bounds = jnp.array((C.TOPK_BLOCKS,) + widths[:-1], jnp.int32)
+    kc_li = kc[li]
+    branches = [lambda qib, vis: _dense_groups(vis)] + [
+        (lambda wd: lambda qib, vis: select_groups(qib, kc_li[:wd], vis))(wd) for wd in widths]
+    q8 = q.astype(FP8).astype(BF16)  # exact: e4m3 fits bf16
     scale = C.HD ** -0.5
 
     def one_block(args):
         qb, qib, gb, pb = args
         vis = (pb + 1) // C.COMPRESS
-        sc = jnp.einsum("bhd,gd->bhg", qib, kc, preferred_element_type=F32)
-        sc = jnp.sum(jax.nn.relu(sc), 1)
-        gid = jnp.arange(n_groups, dtype=jnp.int32)
-        sc = jnp.where(gid[None, :] < vis[:, None], sc, -jnp.inf)
-        top_s, top_g = jax.lax.top_k(sc, kb)
-        ok = top_s > -jnp.inf
-        toks = (top_g[:, :, None] * C.COMPRESS + jnp.arange(C.COMPRESS, dtype=jnp.int32))
-        toks = toks.reshape(qb.shape[0], kb * C.COMPRESS)
+        # Branch 0 is the exact dense regime (vis <= 512); others bound the indexer to cover vis.
+        sel, ok = jax.lax.switch(jnp.sum((jnp.max(vis) > bounds).astype(jnp.int32)), branches,
+                                 qib, vis)
+        toks = (sel[:, :, None] * C.COMPRESS + jnp.arange(C.COMPRESS, dtype=jnp.int32))
+        toks = toks.reshape(qb.shape[0], C.BUDGET)
         tok_ok = jnp.repeat(ok, C.COMPRESS, axis=1)
         tail = vis[:, None] * C.COMPRESS + jnp.arange(C.COMPRESS - 1, dtype=jnp.int32)
         toks = jnp.concatenate([toks, tail], 1)
         valid = jnp.concatenate([tok_ok, tail <= pb[:, None]], 1)
         toks = jnp.where(valid, toks, 0)
-        kk = kv_k[toks]  # [Bq, SEL, NKV, HD] fp8
-        vv = kv_v[toks]
+        kk = kv_k[li, toks].astype(BF16)  # [Bq, SEL, NKV, HD]
+        vv = kv_v[li, toks].astype(BF16)
         qg = qb.reshape(-1, C.NKV, C.NQ // C.NKV, C.HD)
-        s = jnp.einsum("bjhd,bsjd->bjhs", qg, kk.astype(F32)) * scale
+        s = jnp.einsum("bjhd,bsjd->bjhs", qg, kk, preferred_element_type=F32) * scale
         s = jnp.where(valid[:, None, None, :], s, -jnp.inf)
-        o = jnp.einsum("bjhs,bsjd->bjhd", jax.nn.softmax(s, -1), vv.astype(F32))
+        p = _bf(jax.nn.softmax(s, -1))  # what a DEFAULT-precision f32 dot feeds the MXU on TPU
+        o = jnp.einsum("bjhs,bsjd->bjhd", p, vv, preferred_element_type=F32)
         o = _bf(o.reshape(-1, C.NQ, C.HD))
         return _bf(o.astype(F32) * jax.nn.sigmoid(gb.astype(F32)))
 
@@ -251,11 +322,8 @@ def _body(weights, state, e_l, ple_e_l, c0):
         if C.is_qsa(l):
             w = jax.tree.map(lambda a: a[qi], weights["qsa"])
             with jax.named_scope("qsa"):
-                out, k_, v_, kc_ = qsa_local(a_in, w, st["kv_k"][qi], st["kv_v"][qi],
-                                             st["kc"][qi], c0, pos_l)
-            st["kv_k"] = st["kv_k"].at[qi].set(k_)
-            st["kv_v"] = st["kv_v"].at[qi].set(v_)
-            st["kc"] = st["kc"].at[qi].set(kc_)
+                out, st["kv_k"], st["kv_v"], st["kc"] = qsa_local(
+                    a_in, w, st["kv_k"], st["kv_v"], st["kc"], qi, c0, pos_l)
             qi += 1
         else:
             w = jax.tree.map(lambda a: a[gi], weights["gdn"])
