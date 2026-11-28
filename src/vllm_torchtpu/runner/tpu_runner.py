@@ -4168,10 +4168,12 @@ class TPUModelRunner(GPUModelRunner):
     def _maybe_enable_layout_free_encoder(self, manager: MMEncoderManager) -> None:
         """Keep encoder outputs as row handles (see `runner.mm_encoder_rows`)
         unless this config needs vLLM's per-item output tensors."""
-        from vllm.distributed.ec_transfer import has_ec_transfer
+        from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 
         spec = self.speculative_config
-        if has_ec_transfer():
+        if has_ec_transfer() and not getattr(
+            get_ec_transfer(), "supports_row_handles", False
+        ):
             reason = "an EC connector saves and loads encoder outputs as tensors"
         elif self._dp_lockstep_enabled():
             reason = "DP-coordinated encoding"
@@ -8128,6 +8130,17 @@ class TPUModelRunner(GPUModelRunner):
                         max_step_tokens=max_step_tokens
                     )
                     self._precompile_layout_free_embeds()
+                    if self.encoder_cudagraph_manager.layout_free and has_ec_transfer():
+                        connector = get_ec_transfer()
+                        configure = getattr(connector, "configure_row_handles", None)
+                        if callable(configure):
+                            configure(
+                                sorted(
+                                    set(
+                                        self.encoder_cudagraph_manager.output_rows.values()
+                                    )
+                                )
+                            )
 
             # Warm the drafter's forward + sampling subgraphs at every
             # bucket shape it may see at runtime.

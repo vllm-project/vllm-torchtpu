@@ -679,6 +679,11 @@ class _PostprocessingModel(_BudgetInputsModel):
         (Mock, {}, False),
         (_PostprocessingModel, {}, False),
         (_BudgetInputsModel, {"ec_transfer": True}, False),
+        (
+            _BudgetInputsModel,
+            {"ec_transfer": True, "ec_supports_row_handles": True},
+            True,
+        ),
         (_BudgetInputsModel, {"_dp_lockstep_enabled": lambda: True}, False),
         (_BudgetInputsModel, {"is_multimodal_pruning_enabled": True}, False),
         (_BudgetInputsModel, {"requires_sequential_video_encoding": True}, False),
@@ -707,7 +712,13 @@ def test_layout_free_encoder_only_where_outputs_need_no_tensors(
         **runner_config,
     }
     has_ec_transfer = config.pop("ec_transfer", False)
+    ec_supports_row_handles = config.pop("ec_supports_row_handles", False)
     monkeypatch.setattr(ec_transfer, "has_ec_transfer", lambda: has_ec_transfer)
+    monkeypatch.setattr(
+        ec_transfer,
+        "get_ec_transfer",
+        lambda: SimpleNamespace(supports_row_handles=ec_supports_row_handles),
+    )
     manager = _make_manager(
         lambda budget: {"pixels": torch.zeros(budget, 2)}, model_cls=model_cls
     )

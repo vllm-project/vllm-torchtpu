@@ -137,7 +137,12 @@ def test_encode_only_step_without_encoder_inputs_skips_the_device_sync():
 
 def test_encode_only_runner_has_no_kv_cache():
     runner = TPUMMEncoderModelRunner.__new__(TPUMMEncoderModelRunner)
-    runner.input_batch = SimpleNamespace(thinking_budget_state_holder=object())
+    reset = Mock()
+    runner.input_batch = SimpleNamespace(
+        thinking_budget_state_holder=object(),
+        batch_update_builder=SimpleNamespace(reset=reset),
+        refresh_metadata=Mock(),
+    )
     kv_cache_config = KVCacheConfig(
         num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
     )
@@ -151,6 +156,7 @@ def test_encode_only_runner_has_no_kv_cache():
     reinit.assert_called_once_with(runner, kv_cache_config)
     assert runner.kv_cache_config is kv_cache_config
     assert runner.input_batch.thinking_budget_state_holder is None
+    assert runner.input_batch.refresh_metadata is reset
 
 
 def test_encode_only_runner_rejects_kv_cache_groups():
@@ -174,6 +180,7 @@ def test_encode_only_warm_up_compiles_the_vision_encoder_only(enforce_eager):
     runner.mm_budget = None
     runner.scheduler_config = SimpleNamespace(max_num_encoder_input_tokens=4096)
     runner.encoder_cudagraph_manager = None
+    runner._maybe_enable_layout_free_encoder = Mock()
     runner._precompile_timed = MagicMock()
     runner._precompile_backbone = Mock()
     runner._precompile_sampling_subgraphs = Mock()
@@ -188,9 +195,11 @@ def test_encode_only_warm_up_compiles_the_vision_encoder_only(enforce_eager):
     runner._precompile_sampling_subgraphs.assert_not_called()
     if enforce_eager:
         create.assert_not_called()
+        runner._maybe_enable_layout_free_encoder.assert_not_called()
         assert runner.encoder_cudagraph_manager is None
     else:
         create.assert_called_once_with(runner.vllm_config, runner.device, runner.model)
+        runner._maybe_enable_layout_free_encoder.assert_called_once_with(manager)
         assert runner.encoder_cudagraph_manager is manager
         manager.precompile_vision_encoder.assert_called_once_with(max_step_tokens=4096)
 
@@ -312,3 +321,59 @@ def test_step_without_ec_transfer_has_no_connector_output():
     assert steps == ["encode", "gather"]
     assert output.sampled_token_ids == [[7]]
     assert output.ec_connector_output is None
+
+
+def test_capture_model_configures_connector_row_handles_and_warms_deepstack():
+    """capture_model warms deepstack slices and passes output_rows to EC."""
+    encoder_mgr = Mock()
+    encoder_mgr.layout_free = True
+    encoder_mgr.output_rows = {64: 64, 128: 128, 256: 256}
+    connector = _connector(producer=False, consumer=True)
+    connector.configure_row_handles = Mock()
+
+    runner = MagicMock(spec=TPUModelRunner)
+    runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
+    runner.enforce_eager = False
+    runner.lora_config = None
+    runner.vllm_config = runner.device = runner.model = None
+    runner.mm_budget = SimpleNamespace(get_encoder_budget=lambda: 256)
+    runner.scheduler_config = SimpleNamespace(max_num_encoder_input_tokens=256)
+    runner._mtp_prefill_only = False
+    runner._is_async_drafter = False
+
+    with (
+        _ec_transfer(connector),
+        patch.object(
+            tpu_runner, "maybe_create_mm_encoder_manager", return_value=encoder_mgr
+        ),
+    ):
+        TPUModelRunner.capture_model(runner)
+
+    runner._precompile_deepstack_slices.assert_called_once_with()
+    connector.configure_row_handles.assert_called_once_with([64, 128, 256])
+
+
+def test_precompile_deepstack_slices_materializes_and_compiles_each_bucket():
+    bufs = [torch.zeros(4, 2), torch.zeros(4, 2)]
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner.model = SimpleNamespace(
+        deepstack_input_embeds=bufs,
+        _get_deepstack_input_embeds=lambda n: SimpleNamespace(
+            tensors={
+                "deepstack_input_embeds_0": bufs[0][:n],
+                "deepstack_input_embeds_1": bufs[1][:n],
+            }
+        ),
+    )
+    runner.num_tokens_paddings = [2, 4]
+
+    with (
+        patch.object(
+            tpu_runner.torch, "compile", side_effect=lambda **kw: lambda fn: fn
+        ),
+        patch.object(tpu_runner, "synchronize_tensors") as sync,
+    ):
+        runner._precompile_deepstack_slices()
+
+    assert sync.call_count == 3
+    assert sync.call_args_list[0].args == (bufs,)

@@ -15,6 +15,7 @@
 
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.config.ec_transfer import ECTransferConfig
@@ -29,6 +30,7 @@ from vllm_torchtpu.distributed.ec_transfer import tpu_example_connector
 from vllm_torchtpu.distributed.ec_transfer.tpu_example_connector import (
     TPUECExampleConnector,
 )
+from vllm_torchtpu.runner.mm_encoder_rows import EncoderRows, split_batch_output
 
 
 def _vllm_config(ec_role, storage_path):
@@ -126,3 +128,71 @@ def test_factory_resolves_the_connector_from_its_module_path(tmp_path):
     )
 
     assert type(connector) is TPUECExampleConnector
+
+
+def test_save_row_handles_copies_batch_output_once_and_slices_on_cpu(tmp_path):
+    """Items sharing one encoder batch output trigger a single D2H transfer."""
+    producer = _connector("ec_producer", tmp_path)
+    consumer = _connector("ec_consumer", tmp_path)
+    batch_output = torch.randn(128, 32).to(torch.bfloat16)
+    item_a, item_b = split_batch_output(batch_output, [50, 72])
+    encoder_cache = {"img-a": item_a, "img-b": item_b}
+
+    with patch.object(tpu_example_connector, "synchronize_tensors") as sync:
+        producer.save_caches(encoder_cache, "img-a")
+        producer.save_caches(encoder_cache, "img-b")
+
+    sync.assert_called_once_with(batch_output, wait=True)
+    assert id(batch_output) in producer._host_sources
+    producer.clear_connector_metadata()
+    assert not producer._host_sources
+
+    loaded: dict[str, torch.Tensor] = {}
+    _load(consumer, ["img-a", "img-b"], loaded)
+    assert torch.equal(loaded["img-a"], batch_output[:50])
+    assert torch.equal(loaded["img-b"], batch_output[50:122])
+
+
+def test_save_row_handles_supports_non_contiguous_indices(tmp_path):
+    producer = _connector("ec_producer", tmp_path)
+    consumer = _connector("ec_consumer", tmp_path)
+    batch_output = torch.arange(40, dtype=torch.float32).reshape(10, 4)
+    rows = np.array([1, 4, 7], dtype=np.int64)
+    encoder_cache = {"img": EncoderRows(batch_output, rows)}
+
+    with patch.object(tpu_example_connector, "synchronize_tensors"):
+        producer.save_caches(encoder_cache, "img")
+
+    loaded: dict[str, torch.Tensor] = {}
+    _load(consumer, ["img"], loaded)
+    assert torch.equal(loaded["img"], batch_output[[1, 4, 7]])
+
+
+def test_load_pads_to_smallest_row_bucket_and_returns_row_handle(tmp_path):
+    """Consumer pads loaded embeddings on CPU to a precompiled bucket shape."""
+    producer = _connector("ec_producer", tmp_path)
+    consumer = _connector("ec_consumer", tmp_path)
+    consumer.configure_row_handles([64, 128, 256])
+
+    small = torch.randn(72, 16).to(torch.bfloat16)
+    exact = torch.randn(128, 16).to(torch.bfloat16)
+    oversized = torch.randn(300, 16).to(torch.bfloat16)
+    producer.save_caches({"small": small, "exact": exact, "big": oversized}, "small")
+    producer.save_caches({"small": small, "exact": exact, "big": oversized}, "exact")
+    producer.save_caches({"small": small, "exact": exact, "big": oversized}, "big")
+
+    loaded = {}
+    _load(consumer, ["small", "exact", "big"], loaded)
+
+    assert isinstance(loaded["small"], EncoderRows)
+    assert loaded["small"].source.shape == (128, 16)
+    assert len(loaded["small"]) == 72
+    assert torch.equal(loaded["small"].source[:72], small)
+    assert not loaded["small"].source[72:].any()
+
+    assert isinstance(loaded["exact"], EncoderRows)
+    assert loaded["exact"].source.shape == (128, 16)
+    assert torch.equal(loaded["exact"].source, exact)
+
+    assert isinstance(loaded["big"], torch.Tensor)
+    assert torch.equal(loaded["big"], oversized)

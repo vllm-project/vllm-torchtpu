@@ -55,6 +55,9 @@ class TPUMMEncoderModelRunner(TPUModelRunner):
         # size attention state from the first block table.
         GPUModelRunner.may_reinitialize_input_batch(self, kv_cache_config)
         self.input_batch.thinking_budget_state_holder = None
+        # An encode-only instance never samples; skip SamplingMetadata refresh
+        # so dynamic-shape H2D copies (temperature, top_p, top_k) do not run.
+        self.input_batch.refresh_metadata = self.input_batch.batch_update_builder.reset
 
     def capture_model(self) -> None:
         """Precompile the vision encoder at every token budget."""
@@ -65,6 +68,7 @@ class TPUMMEncoderModelRunner(TPUModelRunner):
         )
         if self.encoder_cudagraph_manager is None:
             return
+        self._maybe_enable_layout_free_encoder(self.encoder_cudagraph_manager)
         max_step_tokens = (
             self.mm_budget.get_encoder_budget()
             if self.mm_budget is not None
