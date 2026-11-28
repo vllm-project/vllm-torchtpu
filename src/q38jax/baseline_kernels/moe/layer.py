@@ -187,13 +187,13 @@ def _exclusive_cumsum(m):
     return (within + blk[:, None, :]).astype(jnp.int32).reshape(-1, s)[:n]
 
 
-def balanced_slots(pairs, counts, *, e_total, ep, replicas, expert_cost=0):
+def balanced_slots(pairs, counts, *, e_total, ep, replicas):
     """Exact per-device balance inside each replica group of `replicas` devices.
 
     Group g (devices g*R .. g*R+R-1) holds experts [g*span, (g+1)*span) on every device
-    (span = R * e_total / ep). Its rows, ordered by (expert, gathered pair position), with
-    expert_cost rows of weight-load cost ahead of each nonempty expert, are cut into R
-    contiguous ranges of equal cost; range j computes on device g*R + j, in slot e - g*span.
+    (span = R * e_total / ep). Its rows, ordered by (expert, gathered pair position), are cut
+    into R contiguous ranges of floor/ceil(n_g / R) rows; range j computes on device g*R + j,
+    in slot e - g*span.
     So at most R - 1 experts per group are split, and each device keeps a contiguous run of
     experts. pairs [ep, n] real expert ids (gathered, device-major), counts
     [ep, e_total] per-source rows. Returns slot ids [ep, n] in [0, ep*span) and the per-source
@@ -204,9 +204,8 @@ def balanced_slots(pairs, counts, *, e_total, ep, replicas, expert_cost=0):
     ng = ep // r
     c = counts.sum(axis=0)
     cg = c.reshape(ng, span)
-    w = cg + expert_cost * (cg > 0).astype(cg.dtype)  # cost of each expert
-    start = (jnp.cumsum(w, axis=1) - cg).reshape(e_total)  # cost position of e's first row
-    n_g = w.sum(axis=1)
+    start = (jnp.cumsum(cg, axis=1) - cg).reshape(e_total)  # group rank of e's first row
+    n_g = cg.sum(axis=1)
     cut = (jnp.arange(r + 1)[None, :] * n_g[:, None] + r - 1) // r  # [ng, R+1]: range j = [cut_j, cut_j+1)
     grp = jnp.arange(e_total) // span
     # Range j of expert e in within-expert ranks; source d holds ranks [lo_d, lo_d + counts[d, e]).
@@ -354,8 +353,7 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         block_hist = pair_block_hist(local_blocks, e_slots)
     elif replicas > 1:
         pairs_g, rows_by_dest = balanced_slots(
-            pairs_g, rows_by_dest, e_total=e_total, ep=ep, replicas=replicas,
-            expert_cost=int(os.environ.get("Q38JAX_MOE_EXPERT_COST", "0")),
+            pairs_g, rows_by_dest, e_total=e_total, ep=ep, replicas=replicas
         )
         local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
         block_hist = pair_block_hist(local_blocks, e_slots)

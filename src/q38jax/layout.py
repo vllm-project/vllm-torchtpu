@@ -125,6 +125,8 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E,
 def mirror_experts(a: jax.Array, replicas: int) -> jax.Array:
     """Canonical [L, E, ...] -> slots [L, R * E, ...]: device d's E / NDEV * R slots hold the experts
     of its replica group d // R, i.e. canonical devices [d // R * R, d // R * R + R)."""
+    if replicas < 1 or C.NDEV % replicas or a.shape[1] % C.NDEV:
+        raise ValueError(f"replicas {replicas}, experts {a.shape[1]}: need NDEV % R == 0 == E % NDEV")
     ng = C.NDEV // replicas
     x = a.reshape(a.shape[0], ng, 1, -1, *a.shape[2:])
     x = jnp.broadcast_to(x, (x.shape[0], ng, replicas) + x.shape[3:])
@@ -134,6 +136,8 @@ def mirror_experts(a: jax.Array, replicas: int) -> jax.Array:
 def canonical_experts(a: jax.Array, experts: int) -> jax.Array:
     """Inverse of mirror_experts on one layer: slots [R * E, ...] -> [E, ...]."""
     replicas = a.shape[0] // experts
+    if a.shape[0] % experts or C.NDEV % replicas:
+        raise ValueError(f"{a.shape[0]} expert slots are not a replica set of {experts} experts")
     if replicas == 1:
         return a
     return a.reshape(C.NDEV // replicas, replicas, -1, *a.shape[1:])[:, 0].reshape(experts, *a.shape[1:])
@@ -146,12 +150,23 @@ def mirror_moe(moe: dict, replicas: int) -> dict:
 
 def place_moe(moe: dict, specs: dict) -> dict:
     """Mirror a loaded canonical moe dict onto weight_specs(mesh)["moe"], one array at a time
-    (each canonical array is donated, so the peak is one canonical plus the mirrored set)."""
+    (each canonical array is dropped once mirrored)."""
     out = dict(moe)
     for k in MOE_KEYS:
         out[k] = jax.jit(lambda a, k=k: mirror_experts(a, specs[k].shape[1] // a.shape[1]),
-                         out_shardings=specs[k].sharding, donate_argnums=0)(out.pop(k))
+                         out_shardings=specs[k].sharding)(out.pop(k))
     return out
+
+
+def check_replica_groups(devices, replicas: int | None = None) -> None:
+    """At R = 2 each replica group (mesh devices 2i, 2i + 1) must be one chip's two TensorCores."""
+    r = moe_replicas() if replicas is None else replicas
+    if r != 2 or devices[0].platform != "tpu":
+        return
+    for i in range(0, len(devices), 2):
+        a, b = devices[i], devices[i + 1]
+        if tuple(a.coords) != tuple(b.coords) or a.core_on_chip == b.core_on_chip:
+            raise ValueError(f"mesh devices {i}, {i + 1} ({a}, {b}) are not one chip's two cores")
 
 
 def state_specs(mesh: Mesh | None, max_len: int, layers: int = C.LAYERS) -> dict:

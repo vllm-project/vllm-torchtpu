@@ -20,7 +20,7 @@ the job), vllm_adapter.py.
 Env knobs (read at trace time): `MOE_ADAPTIVE_AG_LEAD_AXIS` (default 1),
 `MOE_ADAPTIVE_PREFILL_RUNGS` (default 1 as in the job; upstream reads it at import, default 0),
 `Q38MM_MOE_SPREAD_PAD_ROWS` (default 0 here: prefill chunks have no zero pad rows),
-`Q38JAX_MOE_EXPERT_COST` (balancing, below), `Q38JAX_PALLAS_INTERPRET`.
+`Q38JAX_PALLAS_INTERPRET`.
 
 Weight format: fp8 e4m3 with per-output-channel f32 scales (the baseline requantizes the
 block-128 checkpoint this way at load); activations, intermediates and the EP wire are
@@ -28,6 +28,6 @@ per-row dynamic fp8.
 
 q38jax load balancing (layer.balanced_slots): with layout.mirror_experts weights, each group of
 R devices (a chip's 2 TensorCores at the default R=2) holds the group's R * 64 experts. The group's
-rows, with Q38JAX_MOE_EXPERT_COST rows of weight-load cost per nonempty expert, are cut into R equal
+rows are cut into R equal
 contiguous ranges (at most R - 1 experts split by row); range j's pairs are renamed to slot ids of
 device g*R + j and the unchanged plan / expert / combine kernels run on R * 512 slots.

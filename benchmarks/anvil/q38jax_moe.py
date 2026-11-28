@@ -72,6 +72,7 @@ class Q38JaxMoe(JaxBenchCase):
         "tokens": [8192], "xprof": ["tokens8192"], "llo": ["tokens8192"]}
 
     def mesh(self, devices: Sequence[jax.Device]) -> Mesh:
+        layout.check_replica_groups(list(devices))
         self._mesh = Mesh(np.array(devices).reshape(-1), ("x",))
         return self._mesh
 
