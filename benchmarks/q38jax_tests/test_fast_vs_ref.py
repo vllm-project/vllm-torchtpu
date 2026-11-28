@@ -5,6 +5,7 @@ import jax, jax.numpy as jnp, numpy as np
 from jax.sharding import Mesh
 from q38jax import layout, reference as R, fast as Fz, config as C
 from synth import synth
+Fz.PALLAS_INTERPRET = True
 mesh = Mesh(np.array(jax.devices()), ("x",))
 L, E, T, ML = int(os.environ.get("L", 4)), 16, 512, 2048
 w = synth(layout.weight_specs(mesh, L, E), jax.random.key(0))
