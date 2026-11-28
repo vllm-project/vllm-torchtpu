@@ -30,11 +30,8 @@ x_q = fp8(clip(f32(x) * (1 / scale))). The x_q and scale values are therefore
 bit for bit those of ``util.quantize_tensor``. The kernel then holds x_q as
 bf16, which represents every E4M3 value exactly, and runs a bf16 x fp8 MXU dot
 with float32 accumulation. XLA's fp8 x fp8 dot accumulates with less precision
-than float32. In the accuracy test against XLA on TPU v7x (three weight shapes,
-1 to 16 rows), the largest per-row error relative to the row maximum, against
-the float64 product of the same quantized operands, was 0.66 % to 1.1 % for XLA
-and 0.22 % to 0.37 % for this kernel. The output of this kernel therefore
-differs from ``util.xla_quantized_matmul`` and is closer to the float64 product.
+than float32, so the output of this kernel differs from
+``util.xla_quantized_matmul`` and is closer to the float64 product.
 
 Tilings. Both multiply in NN form on the K-major ``[k, n]`` weight, which needs
 ``n % 128 == 0``. A weight whose width is not a multiple of 128 is padded once
@@ -65,6 +62,8 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.quantized_matmul import util
 
 MAX_M = 16
 LANE = 128
@@ -407,7 +406,8 @@ def fp8_skinny_matmul(
     Raises:
       ValueError: If ``x`` is not bf16 or does not have 1 to ``MAX_M`` rows, if
         ``w_q`` is not FP8 E4M3, if the ``k`` of ``x`` and ``w_q`` differ, if
-        ``n`` is not a multiple of 128, or if ``w_s`` is not of shape ``[n]``.
+        ``n`` is not a multiple of 128, if ``w_s`` is not of shape ``[n]``, or if
+        ``n_logical`` is not 1 to ``n``.
         Also if the split is not ``'n'`` or ``'k'``, if the tile does not divide
         the split extent (``n`` for ``'n'``,
         ``k`` for ``'k'``) or is not a multiple of 128, or if the setting needs
@@ -465,6 +465,10 @@ def fp8_skinny_matmul_stacked(x, w_stack, idx, w_s, *, n_logical=None, config=No
             f"weight scale must have shape ({n},), one value per output column, "
             f"got {tuple(w_s.shape)}"
         )
+    if n_logical is not None and not 1 <= n_logical <= n:
+        raise ValueError(
+            f"n_logical must be 1 to the weight width {n}, got {n_logical}"
+        )
     split, t, nbuf = config or pick_config(k, n)
     call = _build(m, k, n, w_stack.dtype, x.dtype, split, t, nbuf)
     out = call(idx, x, w_s.reshape(1, n).astype(jnp.float32), w_stack)
@@ -486,4 +490,4 @@ def padded_n(n: int, multiple: int = LANE) -> int:
     Returns:
       The smallest multiple of ``multiple`` that is at least ``n``.
     """
-    return -(-n // multiple) * multiple
+    return util.next_multiple(n, multiple)
