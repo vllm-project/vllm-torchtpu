@@ -191,6 +191,15 @@ def arrival_mirror_rows(recv_rows, e_total, tile_m):
     return recv_rows // tile_m + 2 * e_total + 2
 
 
+def mirror_rows_per_tile(tile_m):
+    """128-lane rows one tile's mirror sublane of tile_m f32 occupies (fused_moe/v2 #3389)."""
+    if tile_m <= HIDDEN_LANE_BLOCK:
+        return 1
+    if tile_m % HIDDEN_LANE_BLOCK:
+        raise ValueError(f"tile_m {tile_m} above a lane block must be a multiple of it")
+    return tile_m // HIDDEN_LANE_BLOCK
+
+
 def row_lane_blocks(hidden):
     """Lane blocks one token row is staged as: a row is (this many, 128)."""
     return hidden // HIDDEN_LANE_BLOCK
@@ -1437,7 +1446,12 @@ def vmem_scratch_arrays(
             (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
             form.wire_dtype,
         ),
-        ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
+        (
+            "oscl_vm",
+            (OUT_PARITIES, mirror_rows_per_tile(capacity),
+             capacity // mirror_rows_per_tile(capacity)),
+            jnp.float32,
+        ),
     ]
 
 

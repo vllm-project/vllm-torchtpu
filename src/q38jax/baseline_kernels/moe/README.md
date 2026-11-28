@@ -20,7 +20,15 @@ the job), vllm_adapter.py.
 Env knobs (read at trace time): `MOE_ADAPTIVE_AG_LEAD_AXIS` (default 1),
 `MOE_ADAPTIVE_PREFILL_RUNGS` (default 1 as in the job; upstream reads it at import, default 0),
 `Q38MM_MOE_SPREAD_PAD_ROWS` (default 0 here: prefill chunks have no zero pad rows),
-`Q38JAX_PALLAS_INTERPRET`.
+`Q38JAX_PALLAS_INTERPRET`, `Q38JAX_MOE_DENSE` (default 1: dense wire below),
+`Q38JAX_MOE_CAP` (tile height / capacity, default 128; 256 needs the dense wire).
+
+q38jax dense wire (kernel.dense_wire): every token-row buffer (all-gathered rows, contrib,
+arrivals) is u32 [rows * 5, 128] with no per-row padding, so a run of rows is one DMA chunk
+(the [rows, 20, 128] fp8 layout pads each row to its own 4 KiB tile and the DMA engine moves
+it as a separate chunk; the remote push was bound by that). The kernel byte-transposes rows
+to and from native fp8 tiles in VMEM, and gathers a tile's rows by straight-line DMAs from a
+full SMEM token table inside the compute block. Bit-identical output.
 
 Weight format: fp8 e4m3 with per-output-channel f32 scales (the baseline requantizes the
 block-128 checkpoint this way at load); activations, intermediates and the EP wire are

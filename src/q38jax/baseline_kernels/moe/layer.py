@@ -59,7 +59,7 @@ from q38jax.baseline_kernels.moe.router_ops import pallas_select
 
 
 def _combine_arrivals(
-    arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
+    arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype, hidden=None
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
 
@@ -83,16 +83,22 @@ def _combine_arrivals(
     elements is multiplied once rather than twice.
     """
     t_local, topk = pos.shape
-    recv_rows, lane_blocks, lanes = arrivals.shape
-    mirror_sublanes, tile_m = arrival_scales.shape
+    dense_words = 0
+    if arrivals.ndim == 2:  # dense wire: a row is hidden / 512 u32 rows of 128 lanes
+        lanes = arrivals.shape[1]
+        dense_words = hidden // (4 * lanes)
+        recv_rows, lane_blocks = arrivals.shape[0] // dense_words, 4 * dense_words
+    else:
+        recv_rows, lane_blocks, lanes = arrivals.shape
+    scale_rows, scale_lanes = arrival_scales.shape  # flat position, any row grouping
     hidden = lane_blocks * lanes
     # A gather clamps an out-of-range index to the last one; a DMA does not,
     # and a sublane index clamped on its own would pair the last sublane with
     # the wrong lane. Neither position is ever negative.
     rows = jnp.minimum(pos, recv_rows - 1)
-    shift = pow2_shift(tile_m, "the mirror's lane count")
-    scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
-    row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (tile_m - 1)]
+    shift = pow2_shift(scale_lanes, "the mirror's lane count")
+    scl = jnp.minimum(mirror_pos, scale_rows * scale_lanes - 1)
+    row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (scale_lanes - 1)]
     coef = row_scales * topk_weights.astype(jnp.float32)
     use_kernel = combine_step_tokens(t_local) > 0
     if not use_kernel and t_local >= COMBINE_MIN_TOKENS:
@@ -103,10 +109,19 @@ def _combine_arrivals(
             topk=topk,
             hidden=hidden,
             lane_blocks=lane_blocks,
-            wire_dtype=arrivals.dtype,
+            wire_dtype=jnp.float8_e4m3fn if dense_words else arrivals.dtype,
             out_dtype=out_dtype,
+            dense_words=dense_words,
         )
         return combine(arrivals, coef, rows)
+    if dense_words:
+        arrivals = (
+            lax.bitcast_convert_type(
+                arrivals.reshape(recv_rows, dense_words, lanes), jnp.float8_e4m3fn
+            )
+            .transpose(0, 1, 3, 2)
+            .reshape(recv_rows, lane_blocks, lanes)
+        )
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []
@@ -286,6 +301,8 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     """
     stacked = layer is not None
     wi = 1 if stacked else 0
+    dense = _env_on("Q38JAX_MOE_DENSE", "1")
+    capacity = int(os.environ.get("Q38JAX_MOE_CAP", str(capacity)))
     t_local, hidden = x_l.shape
     g_local = w1.shape[wi]  # local weight slots
     e_total = gate_l.shape[1]
@@ -315,6 +332,7 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         expert_replicas=replicas,
         push_mode=os.environ.get("Q38JAX_MOE_PUSH", "auto"),
         early_push=_env_on("Q38JAX_MOE_EARLY_PUSH", "1"),
+        dense_wire=dense,
     )
     ax = axis_name
     rank_l = jnp.asarray(me, jnp.int32).reshape(1, 1)
@@ -322,12 +340,18 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     rows_bf16 = x_l.astype(jnp.bfloat16)
     q_l, row_scale_l = rowquant_fp8(rows_bf16)
     q_rows = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
+    if dense:  # kernel.FP8_PER_WORD lane blocks per u32 word, low byte first
+        q_rows = lax.bitcast_convert_type(
+            q_l.reshape(t_local, hidden // (4 * HIDDEN_LANE_BLOCK), 4, HIDDEN_LANE_BLOCK)
+            .transpose(0, 1, 3, 2),
+            jnp.uint32,
+        ).reshape(-1, HIDDEN_LANE_BLOCK)
     if _env_on("MOE_ADAPTIVE_AG_LEAD_AXIS", "1"):
         # Gathered over a new leading axis, XLA lands the rows in the
         # row-major layout the kernel reads; tiled on the token axis it
         # gathers in {2,0,1} and relayouts the whole block afterwards.
         q_g = lax.all_gather(q_rows[None], ax, axis=0, tiled=True).reshape(
-            T, *q_rows.shape[1:]
+            ep * q_rows.shape[0], *q_rows.shape[1:]
         )
     else:
         q_g = lax.all_gather(q_rows, ax, axis=0, tiled=True)
@@ -435,5 +459,6 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         layer=layer,
     )
     return _combine_arrivals(
-        arrivals, arrival_scales, routing.pos, routing.mirror_pos, topk_weights, x_l.dtype
+        arrivals, arrival_scales, routing.pos, routing.mirror_pos, topk_weights, x_l.dtype,
+        hidden=hidden,
     )
