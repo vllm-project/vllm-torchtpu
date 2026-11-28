@@ -62,6 +62,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
+from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
 from vllm_torchtpu.layers.adapter import pcp_kv_gather as kvg
 from vllm_torchtpu.layers.adapter.attention import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE,
@@ -353,16 +354,14 @@ def indexer_k_append(
     # rows to match before scattering.
     k_packed = jnp.pad(k_packed, ((0, 0), (0, lkv_dim - k_packed.shape[-1])))
 
-    # Insert this step's K rows into the KV cache.
-    tok = jnp.arange(k_packed.shape[0], dtype=jnp.int32)
-    seq_id = jnp.searchsorted(cu_q_lens[1:], tok, side="right").astype(jnp.int32)
-    q_len = cu_q_lens[seq_id + 1] - cu_q_lens[seq_id]
-    pos = seq_lens[seq_id] - q_len + (tok - cu_q_lens[seq_id])
-    page = jnp.where(
-        tok < cu_q_lens[-1],
-        page_indices.reshape(seq_lens.shape[0], -1)[seq_id, pos // block_size],
-        jnp.int32(2**30),
-    )
+    # Insert this step's K rows into the KV cache, placing each row by the
+    # rule every KV writer shares.
+    _, seq_id, pos, valid = _row_positions(k_packed.shape[0], seq_lens, cu_q_lens)
+    page_table = page_indices.reshape(seq_lens.shape[0], -1)
+    # A padded row's `pos` is meaningless; clip so the gather stays in bounds,
+    # and `valid` sends the row to the page the scatter drops.
+    virtual_page = jnp.clip(pos // block_size, 0, page_table.shape[1] - 1)
+    page = jnp.where(valid, page_table[seq_id, virtual_page], jnp.int32(OOB_PAGE))
     slot = pos % block_size
     return cache_kv.at[page, slot // kv_packing, slot % kv_packing].set(k_packed)
 
