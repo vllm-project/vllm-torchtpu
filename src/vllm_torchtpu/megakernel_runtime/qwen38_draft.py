@@ -40,6 +40,7 @@ import torch
 from jax.sharding import PartitionSpec as P
 from torch import nn
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel import kernel
 from vllm_torchtpu.megakernel.exec_spec import DebugOptions, ExecSpec, Tiles
@@ -72,8 +73,6 @@ def draft_kv_dcp() -> int:
     main KV only with VLLM_TPU_QSA_MTP_KV_DCP; otherwise it keeps whole pages even
     under VLLM_TPU_QSA_MAIN_KV_DCP=2). The draft kernel and its KV writes must use
     this, not the target's ``main_kv_dcp()``."""
-    from vllm_torchtpu import envs
-
     return main_kv_dcp() if envs.VLLM_TPU_QSA_MTP_KV_DCP else 1
 
 
@@ -313,7 +312,8 @@ class MkDraft(nn.Module):
         spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=V)
         ex = ExecSpec(R=R, B=4, T=LOOP_T, ctx=128, tiles=wholestep_tiles(4, max_groups))
         ops = pack_wholestep_operands(
-            draft, g, spec, ex, [0], tail=(mtp_model.hyper_connection_mixer, lm, V)
+            draft, g, spec, ex, [0], tail=(mtp_model.hyper_connection_mixer, lm, V),
+            flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
         )
         self.n_w = len(ops)
         # Largest traced row count per T the kernel is built for (set by the driver from
