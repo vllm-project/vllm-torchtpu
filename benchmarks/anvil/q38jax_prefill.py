@@ -7,7 +7,7 @@ table lives on the host as in serving, so its looked-up rows are an input. forwa
 reference_forward = q38jax.reference. Sweep with --checkout <wt> --roots src.
 Knobs (--env, read at trace time): Q38JAX_LAYERS, Q38JAX_HC_KERNEL (0: XLA HC path),
 Q38JAX_CACHE_INIT=zero (zero prior QSA caches, like the baseline's dummy pool: selections
-concentrate on few pages).
+concentrate on few pages), Q38JAX_WEIGHT_INIT (WEIGHT_INITS: sets MoE routing balance).
 """
 from __future__ import annotations
 
@@ -46,6 +46,50 @@ def _layers() -> int:
     return int(os.environ.get("Q38JAX_LAYERS", "48"))
 
 
+# anvil: N(0, 0.02) everywhere (routing collapses onto few experts from layer ~4).
+# vllm_dummy: the baseline's vLLM v0.32 dummy load on torch_tpu (OOT platform): every float tensor
+#   U(-1e-3, 1e-3) reseeded per tensor (same shape, same values: one slice for all layers), fp8 via
+#   fp16 (mostly 0); ids = context + i as VllmPrefillCase feeds them, past the vocab clamped.
+# balanced: anvil, with the per-layer output projections scaled by OUT_DAMP so the residual stays
+#   token-specific (the embedding) and routing near uniform, a proxy for trained routing.
+WEIGHT_INITS = ("anvil", "vllm_dummy", "balanced")
+OUT_DAMP = 0.01
+_OUT_PROJ = {("qsa", "wo"), ("gdn", "wout"), ("moe", "w2_s"), ("moe", "sw2")}
+_STACKED = {"hc": 2, "qsa": 1, "gdn": 1, "moe": 1}  # leading stack dims (layer [, HC site])
+
+
+def _winit() -> str:
+    init = os.environ.get("Q38JAX_WEIGHT_INIT", "anvil")
+    if init not in WEIGHT_INITS:
+        raise ValueError(f"Q38JAX_WEIGHT_INIT={init!r}: one of {WEIGHT_INITS}")
+    return init
+
+
+def dummy_leaf(path: tuple[str, ...], shape: tuple[int, ...], dtype: Any) -> jax.Array:
+    """vllm_dummy value of one weight leaf (see WEIGHT_INITS)."""
+    lead = _STACKED.get(path[0], 0)
+    sl = tuple(shape[lead:])
+    salt = int(hashlib.sha1(str(sl).encode()).hexdigest()[:7], 16)
+    key = jax.random.fold_in(jax.random.key(1234), salt)
+    u = jax.random.uniform(key, sl, jnp.float32, -1e-3, 1e-3)
+    if jnp.dtype(dtype).itemsize == 1:
+        u = u.astype(jnp.float16)
+    return jnp.broadcast_to(u.astype(dtype), shape)
+
+
+def init_ids(t: int, context: jax.Array) -> jax.Array:
+    if _winit() == "vllm_dummy":
+        return jnp.minimum(context + jax.lax.iota(jnp.int32, t), C.VOCAB - 1)
+    return (jax.lax.iota(jnp.int32, t) * 7919) % C.VOCAB
+
+
+def init_ple(t: int) -> jax.Array:
+    if _winit() == "vllm_dummy":  # PLE table rows of the dummy table, distinct per token
+        u = jax.random.uniform(jax.random.key(7), (t, C.H), jnp.float32, -1e-3, 1e-3)
+        return u.astype(C.BF16)
+    return _pattern((t, C.H), C.BF16, 99, 0.02)
+
+
 @dataclass(frozen=True, order=True)
 class ChunkBucket(Bucket):
     tokens: int = bucket_param("prefill chunk tokens (one request)")
@@ -65,8 +109,10 @@ class Q38JaxPrefill(JaxBenchCase):
     def MODEL(self) -> str:  # noqa: N802
         """Runners cache weights by MODEL: key it on the weight layout so layouts never mix."""
         specs = layout.weight_specs(None, _layers())
-        return "q38jax-prefill-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
-    WEIGHT_ENV = ("Q38JAX_LAYERS",)
+        init = _winit()
+        return ("q38jax-prefill-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
+                + ("" if init == "anvil" else f"-{init}"))
+    WEIGHT_ENV = ("Q38JAX_LAYERS", "Q38JAX_WEIGHT_INIT")
     DONATE_INPUTS: ClassVar[bool] = True
     GRID: ClassVar[dict[str, list[Any]]] = {
         "tokens": [8192], "context": [0, 4096, 65536, 131072, 253952],
@@ -88,12 +134,21 @@ class Q38JaxPrefill(JaxBenchCase):
         return layout.weight_specs(mesh, _layers())
 
     def load_weights(self, mesh: Mesh) -> Any:
-        w = super().load_weights(mesh)
+        init = _winit()
         specs = self.weight_specs(mesh)
+        if init == "vllm_dummy":  # leaf by leaf: one f32 slice at a time
+            return jax.tree_util.tree_map_with_path(
+                lambda p, s: jax.jit(lambda: dummy_leaf(tuple(k.key for k in p), s.shape, s.dtype),
+                                     out_shardings=s.sharding)(), specs)
+        w = super().load_weights(mesh)
         for k in layout.SCALE_KEYS:  # fp8 per-channel scales
             s = specs["moe"][k]
             w["moe"][k] = jax.jit(lambda: jnp.full(s.shape, 0.02 / 16, s.dtype),
                                   out_shardings=s.sharding)()
+        if init == "balanced":
+            for grp, k in _OUT_PROJ:
+                w[grp][k] = jax.jit(lambda a: (a.astype(jnp.float32) * OUT_DAMP).astype(a.dtype),
+                                    donate_argnums=0)(w[grp][k])
         return w
 
     def input_specs(self, mesh: Mesh, bucket: ChunkBucket) -> Any:
@@ -115,8 +170,7 @@ class Q38JaxPrefill(JaxBenchCase):
             st["kv"] = [jnp.zeros_like(a) for a in st["kv"]]
             st["kc"] = [jnp.zeros_like(a) for a in st["kc"]]
         t = bucket.tokens
-        ids = (jax.lax.iota(jnp.int32, t) * 7919) % C.VOCAB
-        return {"state": st, "ids": ids, "ple_e": _pattern((t, C.H), C.BF16, 99, 0.02),
+        return {"state": st, "ids": init_ids(t, run_params["context"]), "ple_e": init_ple(t),
                 "c0": run_params["context"]}
 
     def forward(self, weights: Any, inputs: Any, bucket: ChunkBucket) -> Any:
