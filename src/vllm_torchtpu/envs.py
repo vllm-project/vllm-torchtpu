@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR: int = 0
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3: bool = False
     TPU_MINIMAX_M3_DCP_LOCAL_KV: bool = False
+    TPU_MINIMAX_M3_EXPERT_PLACEMENT: str = ""
     TPU_MINIMAX_M3_SP_E4M3_QKV: bool = False
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
@@ -821,6 +822,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_DCP_LOCAL_KV": env_bool(
         "TPU_MINIMAX_M3_DCP_LOCAL_KV", default=False
     ),
+    # A routed-expert placement (models/minimax_m3/expert_placement.py): per
+    # MoE layer, the slot each checkpoint expert loads into. The name of a
+    # shipped placement (expert_placements.py) or a JSON path; "" keeps the
+    # checkpoint order.
+    "TPU_MINIMAX_M3_EXPERT_PLACEMENT": env_str("TPU_MINIMAX_M3_EXPERT_PLACEMENT", ""),
     # "full" SP with the e4m3 gathers: qkv_proj, a dense layer's MLP gate_up
     # and a model-side shared expert (TPU_MOE_SHARED_MODEL_SIDE_MIN_TOKENS)
     # contract the gathered e4m3 rows against their e4m3 weight (e4m3 x e4m3,

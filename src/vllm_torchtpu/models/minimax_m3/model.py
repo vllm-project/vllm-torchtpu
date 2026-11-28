@@ -48,7 +48,7 @@ from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.quantization.fp8_lm_head import Fp8LMHeadMethod
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3 import residual_ar, sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import expert_placement, residual_ar, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.attention import (
     MiniMaxM3SparseAttention,
     StepHalves,
@@ -472,6 +472,14 @@ _PIECE_ROW_TILE = 32
 _FP8_MAX = 448.0
 
 
+# Per-expert rows of a MoE layer's router that an expert placement permutes.
+_ROUTER_ROWS = (".block_sparse_moe.gate.weight", ".e_score_correction_bias")
+
+
+def _layer_index(name: str) -> int:
+    return int(name.split("layers.", 1)[1].split(".", 1)[0])
+
+
 def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
     """Reduce-scatter step rows ``x`` over TP: rank r gets rows block r.
 
@@ -533,6 +541,25 @@ class MiniMaxM3Model(nn.Module):
             MiniMaxM3DecoderLayer(vllm_config, idx, prefix=f"{prefix}.layers.{idx}")
             for idx in range(config.num_hidden_layers)
         )
+        self.expert_placement = expert_placement.load(
+            envs.TPU_MINIMAX_M3_EXPERT_PLACEMENT, config.num_local_experts
+        )
+        if self.expert_placement:
+            logger.info(
+                "MiniMax-M3 expert placement %s on %d layers",
+                envs.TPU_MINIMAX_M3_EXPERT_PLACEMENT,
+                len(self.expert_placement),
+            )
+            parallel = vllm_config.parallel_config
+            if parallel.enable_ep_weight_filter:
+                # The loader's EP filter keeps one set of checkpoint experts
+                # for every layer; a placement needs a different set per layer.
+                # load_weights reads the flag after the model is built.
+                logger.warning(
+                    "TPU_MINIMAX_M3_EXPERT_PLACEMENT turns off "
+                    "--enable-ep-weight-filter: every rank reads every expert"
+                )
+                parallel.enable_ep_weight_filter = False
         self.norm = GemmaRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.tp_size = get_tensor_model_parallel_world_size()
         self.sp_mode = _sp_mode() if self.tp_size > 1 else "off"
@@ -673,12 +700,17 @@ class MiniMaxM3Model(nn.Module):
                         continue
                     name = name.replace(weight_name, param_name)
                     param = params_dict[name]
+                    slots = (
+                        self.expert_placement.get(_layer_index(name))
+                        if self.expert_placement
+                        else None
+                    )
                     param.weight_loader(
                         param,
                         loaded_weight,
                         name,
                         shard_id=shard_id,
-                        expert_id=expert_id,
+                        expert_id=expert_id if slots is None else slots[expert_id],
                     )
                     break
                 else:
@@ -697,6 +729,10 @@ class MiniMaxM3Model(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+                    if self.expert_placement and name.endswith(_ROUTER_ROWS):
+                        slots = self.expert_placement.get(_layer_index(name))
+                        if slots is not None:
+                            expert_placement.permute_rows(param, slots)
             loaded_params.add(name)
         bound = max(layer.self_attn.score_bound() for layer in self.layers)
         on = msa_attention_lse.configure_max_free(bound)
