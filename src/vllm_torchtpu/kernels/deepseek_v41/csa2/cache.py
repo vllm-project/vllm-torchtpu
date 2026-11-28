@@ -242,6 +242,9 @@ def _gather_sc_banked_deep(words, scales, records):
     core, stream and lane): reads that all hit one row queue behind each other.
     Copies of one slot and stream share a semaphore; with one semaphore per
     source, kind and slot, three- and four-slot versions hung on v7x.
+    Four streams with either bank count: two streams on a split pool took
+    41.3 us against 33.5 us for 128 prefill rows (65,536 ids) on v7x; eight
+    streams with four slots hung.
     """
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -251,7 +254,7 @@ def _gather_sc_banked_deep(words, scales, records):
     assert info is not None
     lanes = info.num_lanes
     cores = info.num_cores * info.num_subcores
-    streams, slots = (4 if len(words) == 1 else 2), 3
+    streams, slots = 4, 3
     count = records.size
     subchunks = _subchunks(count, cores, lanes, streams, min_steps=2)
     block = cores * lanes * subchunks
