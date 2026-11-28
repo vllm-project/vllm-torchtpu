@@ -49,6 +49,13 @@ B_ISSUE = (5, 6, 7)
 WEIGHT_PRIORITY = 1
 # All of v7's VMEM. A 320-token tile fits; 384 exceeds it by 224 KiB.
 VMEM_LIMIT_BYTES = 64 * 1024**2
+# A single tile of up to DECODE_TILE rows (decode, or a short prefill
+# remainder) needs ~40 MiB (wo_b weight windows and wo_a groups dominate).
+# Claiming all of VMEM there leaves XLA no room to keep the layer's small
+# live values (mHC gates, router weights) in VMEM across the call, so it
+# evicts them before it and fetches them back, exposed, after it.
+DECODE_TILE = 64
+DECODE_VMEM_LIMIT_BYTES = 48 * 1024**2
 MAX_TILE = 320
 # Just past MAX_TILE, two tiles each read the full weights, so the two-kernel
 # chain is faster until the chain's own cost catches up. v7, 50 calls each,
@@ -511,7 +518,9 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
         input_output_aliases={} if out is None else {5: 0},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=VMEM_LIMIT_BYTES,
+            vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES
+            if count == 1 and tokens <= DECODE_TILE
+            else VMEM_LIMIT_BYTES,
         ),
         name="fused_output_projection",
     )(*inputs)
