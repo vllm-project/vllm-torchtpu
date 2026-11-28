@@ -71,21 +71,20 @@ def pallas_interpret() -> bool:
 HALO = 16  # one bf16 sublane tile
 
 
-def _conv_body(xp_scr, w_ref, o_ref, l2: bool):
-    """Causal conv + silu of xp_scr rows [HALO, HALO + r), then l2norm per DK head when l2.
-    xp_scr [D / 128, HALO + r, 128]: one lane tile wide, so the shifted row windows are
+def _conv_rows(xp_scr, w_ref, o_ref, l2: bool, r0: int, n: int):
+    """Causal conv + silu of xp_scr rows [HALO + r0, HALO + r0 + n), then l2norm per DK head when
+    l2. xp_scr [D / 128, HALO + r, 128]: one lane tile wide, so the shifted row windows are
     contiguous."""
-    r = o_ref.shape[0]
-    off = HALO - (C.CONV_K - 1)
+    off = HALO - (C.CONV_K - 1) + r0
     for h in range(xp_scr.shape[0]):
         cols = pl.ds(h * 128, 128)
-        acc = sum(w_ref[pl.ds(j, 1), cols].astype(F32) * xp_scr[h, pl.ds(off + j, r), :]
+        acc = sum(w_ref[pl.ds(j, 1), cols].astype(F32) * xp_scr[h, pl.ds(off + j, n), :]
                   for j in range(C.CONV_K))
         y = jax.nn.silu(acc).astype(BF16)
         if l2:
             yh = y.astype(F32)
             y = _bf(yh * jax.lax.rsqrt(jnp.sum(yh * yh, -1, keepdims=True) + 1e-6))
-        o_ref[:, cols] = y
+        o_ref[pl.ds(r0, n), cols] = y
 
 
 def _fill_slabs(xp_scr, rows, x):
@@ -96,15 +95,20 @@ def _fill_slabs(xp_scr, rows, x):
 
 def _proj_conv_kernel(me_ref, a_ref, ah_ref, w_ref, cw_ref, st_ref, o_ref, tail_ref, xp_scr, *,
                       l2: bool):
-    """Projection column block (bf16-rounded like _bf(mm)) then _conv_body. ah: the previous
-    device's last HALO a_in rows, projected here for the halo; device 0 takes the conv state."""
+    """Projection column block (bf16-rounded like _bf(mm)) then _conv_rows, by row blocks: one
+    block's conv only needs the rows before it, so it overlaps the next block's dot. ah: the
+    previous device's last HALO a_in rows, projected here for the halo; device 0 takes the conv
+    state."""
     r = a_ref.shape[0]
-    x = jnp.dot(a_ref[...], w_ref[...], preferred_element_type=F32).astype(BF16)
-    xh = jnp.dot(ah_ref[...], w_ref[...], preferred_element_type=F32).astype(BF16)
-    tail_ref[...] = x[r - HALO :]
-    _fill_slabs(xp_scr, pl.ds(0, HALO), jnp.where(me_ref[0] == 0, st_ref[...], xh))
-    _fill_slabs(xp_scr, pl.ds(HALO, r), x)
-    _conv_body(xp_scr, cw_ref, o_ref, l2)
+    rb = r // math.gcd(8, r // 16)
+    dot = lambda rows: jnp.dot(rows, w_ref[...], preferred_element_type=F32).astype(BF16)
+    _fill_slabs(xp_scr, pl.ds(0, HALO), jnp.where(me_ref[0] == 0, st_ref[...], dot(ah_ref[...])))
+    for r0 in range(0, r, rb):
+        x = dot(a_ref[pl.ds(r0, rb)])
+        if r0 + rb == r:
+            tail_ref[...] = x[rb - HALO :]
+        _fill_slabs(xp_scr, pl.ds(HALO + r0, rb), x)
+        _conv_rows(xp_scr, cw_ref, o_ref, l2, r0, rb)
 
 
 def proj_conv(a_in, a_halo, w, cw, st16, l2: bool, tn: int = 512):
