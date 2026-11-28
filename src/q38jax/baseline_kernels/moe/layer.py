@@ -238,6 +238,27 @@ def balanced_slots(pairs, counts, *, e_total, ep, replicas):
     return slots.reshape(pairs.shape), slot_counts
 
 
+def _probe_route(mode, me, t_local, topk, e_total, ep):
+    """[t_local, topk] expert ids of a timing probe (Q38JAX_MOE_PROBE_ROUTE):
+    conc: every token picks the same topk experts (devices k % ep);
+    conc_bal: devices balanced, but each device's rows on 2 experts;
+    dev0 / chip0: half of each token's picks on device 0's (chip 0's) experts, spread over them;
+    rest spread over the other experts."""
+    g = e_total // ep
+    t = (me * t_local + jnp.arange(t_local, dtype=jnp.int32))[:, None]
+    k = jnp.arange(topk, dtype=jnp.int32)[None, :]
+    if mode == "conc":
+        return jnp.broadcast_to((k % ep) * g + k // ep, (t_local, topk))
+    if mode == "conc_bal":
+        return ((k + t) % ep) * g + k // ep
+    if mode in ("dev0", "chip0"):
+        hot = g if mode == "dev0" else 2 * g
+        half = topk // 2
+        i = t * half + k
+        return jnp.where(k < half, i % hot, hot + i % (e_total - hot))
+    raise ValueError(f"Q38JAX_MOE_PROBE_ROUTE={mode}: conc, conc_bal, dev0 or chip0")
+
+
 # Local tokens at or above which the activation all-gather is enqueued ahead
 # of the slab scatters. Measured, not chosen: +2.80% at t_local 2048 and
 # -0.01 / -7.81 / -1.92 / -1.94% at 1024 / 256 / 64 / 32, because the scatters
@@ -314,6 +335,9 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     while t_local % select_rows:
         select_rows //= 2
     topk_weights, topk_idx = pallas_select(scores, topk=topk, block_rows=select_rows)
+    probe = os.environ.get("Q38JAX_MOE_PROBE_ROUTE", "")
+    if probe:  # timing probe only (wrong output): a fixed routing shape replaces the router's
+        topk_idx = _probe_route(probe, me, t_local, topk, e_total, ep).astype(topk_idx.dtype)
     # A row of scores carrying no real value routes nowhere (see the baseline).
     row_routes = jnp.any(jnp.isfinite(scores), axis=-1, keepdims=True)
     if renormalize:
