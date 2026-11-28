@@ -31,7 +31,7 @@ DCP = 2
 DCP_PAGE = 512
 KV_SLOTS = 4  # fp8 slots of a cache row: K, V, then 2 zero slots (the baseline pairs 2 layers there)
 KC_PAGE = 32  # compressed keys per indexer page ([16, 2, KC_LANES] bf16)
-KC_LANES = 256  # DIDX zero-padded, the baseline indexer's bf16 key width
+KC_LANES = 128  # = DIDX: unpadded bf16 keys
 
 # GDN
 HK, HV, DK, DV = 16, 48, 128, 128
