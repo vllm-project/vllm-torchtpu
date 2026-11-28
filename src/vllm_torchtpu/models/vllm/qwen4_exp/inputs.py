@@ -49,7 +49,14 @@ def ngram_context_from_store(
 
 
 def ngram_window_from_host(
-    token_ids, num_computed, row_start, num_requests, rows, width, eos_token_id
+    token_ids,
+    num_computed,
+    row_start,
+    num_requests,
+    rows,
+    width,
+    eos_token_id,
+    dtype=None,
 ):
     """Host side of the windowed n-gram context: per live row the last ``width``
     host-store tokens
@@ -57,11 +64,11 @@ def ngram_window_from_host(
     advances the host
     context optimistically; the device context is at most ``width - ngram_size + 1``
     tokens shorter),
-    as one ``[rows, width + 1]`` int64 array whose last column is the window's first
-    position."""
+    as one ``[rows, width + 1]`` int64 (or ``dtype``) array whose last column is the
+    window's first position."""
     import numpy as np
 
-    out = np.zeros((rows, width + 1), dtype=np.int64)
+    out = np.zeros((rows, width + 1), dtype=dtype or np.int64)
     if num_requests:
         ctx = np.asarray(
             num_computed[row_start : row_start + num_requests], dtype=np.int64
@@ -81,7 +88,7 @@ def ngram_context_from_window(window, context_lens, eos_token_id, ngram_size):
     """``ngram_context_from_store`` over ``ngram_window_from_host``'s device copy."""
     width = window.shape[1] - 1
     columns = context_lens[:, None] + torch.arange(
-        1 - ngram_size, 0, dtype=torch.int64, device=window.device
+        1 - ngram_size, 0, dtype=context_lens.dtype, device=window.device
     )
     index = (columns - window[:, width:]).clamp(0, width - 1)
     gathered = torch.gather(window[:, :width], 1, index)
@@ -109,7 +116,7 @@ def merge_recent_ngram_context(
     rows = previous_rows.clamp(min=0)
     tokens = recent_tokens[rows]
     base = recent_context[rows]
-    columns = torch.arange(width, device=history.device, dtype=torch.int64)
+    columns = torch.arange(width, device=history.device, dtype=context.dtype)
     positions = context[:, None] - width + columns[None]
     index = positions - base[:, None] + width
     usable = (
@@ -148,7 +155,10 @@ def fused_step_inputs(
     ``store`` is the device token store, or with ``window`` the uploaded
     ``ngram_window_from_host`` array. ``current``'s three record tensors are
     updated in place exactly like ``_speculative_ngram_context``. Returns
-    (context, history, slots, valid_tokens). With ``functional``
+    (context, history, slots, valid_tokens), context and history as int64.
+    The bookkeeping runs in ``scalars``' dtype: int32 from the adapter, with
+    the window and the records int32 too (token ids, positions and row
+    numbers; int64 compiles to paired 32-bit ops on the TPU). With ``functional``
     (VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL) ``current`` is left alone and its
     updated record is returned as a fifth item instead: input mutations cost a
     per-tensor eager copy-back after the program.
@@ -168,17 +178,20 @@ def fused_step_inputs(
             source, ids.shape[0], ids.dtype, logits_indices, target_indices
         )
     rows = starts.shape[0] - 1
+    index_dtype = scalars.dtype
     row_start = scalars[0]
     num_requests = scalars[1]
-    lengths_now = starts[1:] - starts[:-1]
-    context = (seq_lens - lengths_now).to(torch.int64)
-    row_range = torch.arange(rows, device=starts.device)
+    lengths_now = (starts[1:] - starts[:-1]).to(index_dtype)
+    context = seq_lens.to(index_dtype) - lengths_now
+    row_range = torch.arange(rows, dtype=index_dtype, device=starts.device)
     valid_rows = row_range < num_requests
     if pooled:
         state_indices = row_range.to(torch.int32)
     slots = torch.where(valid_rows, state_indices, -1).to(torch.int32)
     if window:
-        history = ngram_context_from_window(store, context, eos_token_id, ngram_size)
+        history = ngram_context_from_window(
+            store, context.to(store.dtype), eos_token_id, ngram_size
+        )
     else:
         row_ids = (row_range.to(torch.int64) + row_start).clamp(max=store.shape[0] - 1)
         history = ngram_context_from_store(
@@ -195,26 +208,28 @@ def fused_step_inputs(
             context,
         )
         tokens, recent_context, recent_lengths = current
-        ids64 = ids.to(torch.int64)
-        offsets = torch.arange(spec_window, device=ids.device)
-        chunk = ids64[
-            (starts[:-1, None].to(torch.int64) + offsets).clamp(0, ids.shape[0] - 1)
+        offsets = torch.arange(spec_window, dtype=index_dtype, device=ids.device)
+        chunk = ids[
+            (starts[:-1, None].to(index_dtype) + offsets).clamp(0, ids.shape[0] - 1)
         ]
         target = torch.where(valid_rows, row_range + row_start, tokens.shape[0] - 1)
-        new_tokens = torch.cat([history, chunk], dim=1)
-        new_lengths = lengths_now.to(torch.int64).clamp(max=spec_window)
+        # index_put, not index_copy: index_copy takes int64 indices only.
+        updates = (
+            (tokens, torch.cat([history, chunk.to(history.dtype)], dim=1)),
+            (recent_context, context),
+            (recent_lengths, lengths_now.clamp(max=spec_window)),
+        )
         if functional:
-            record = (
-                tokens.index_copy(0, target, new_tokens),
-                recent_context.index_copy(0, target, context),
-                recent_lengths.index_copy(0, target, new_lengths),
+            record = tuple(
+                rec.index_put((target,), new.to(rec.dtype)) for rec, new in updates
             )
         else:
-            tokens.index_copy_(0, target, new_tokens)
-            recent_context.index_copy_(0, target, context)
-            recent_lengths.index_copy_(0, target, new_lengths)
-    valid_tokens = torch.arange(ids.shape[0], device=ids.device) < starts[-1]
-    out = (context, history, slots, valid_tokens)
+            for rec, new in updates:
+                rec.index_put_((target,), new.to(rec.dtype))
+    valid_tokens = (
+        torch.arange(ids.shape[0], dtype=starts.dtype, device=ids.device) < starts[-1]
+    )
+    out = (context.to(torch.int64), history.to(torch.int64), slots, valid_tokens)
     if functional:
         out += (record if spec_window else None,)
     if substitution is not None:
@@ -346,14 +361,15 @@ class Qwen4ExpAdapter:
     def _recent_buffers(self, device):
         """(previous step's record, this step's record)."""
         if not self._recent:
-            # One spare row absorbs the writes of padded batch rows.
+            # One spare row absorbs the writes of padded batch rows. Token ids
+            # and positions fit int32 (see fused_step_inputs).
             rows = self.runner.max_num_reqs + 1
             width = self.config.ngram_size - 1 + self.spec_window
             self._recent = [
                 (
-                    torch.zeros((rows, width), dtype=torch.int64, device=device),
-                    torch.zeros(rows, dtype=torch.int64, device=device),
-                    torch.zeros(rows, dtype=torch.int64, device=device),
+                    torch.zeros((rows, width), dtype=torch.int32, device=device),
+                    torch.zeros(rows, dtype=torch.int32, device=device),
+                    torch.zeros(rows, dtype=torch.int32, device=device),
                 )
                 for _ in range(2)
             ]
@@ -395,9 +411,13 @@ class Qwen4ExpAdapter:
             tokens.shape[0] - 1,
         )
         lengths_now = (starts[1:] - starts[:-1]).to(torch.int64)
-        tokens.index_copy_(0, target, torch.cat([history, chunk], dim=1))
-        recent_context.index_copy_(0, target, context)
-        lengths.index_copy_(0, target, lengths_now.clamp(max=self.spec_window))
+        tokens.index_copy_(
+            0, target, torch.cat([history, chunk], dim=1).to(tokens.dtype)
+        )
+        recent_context.index_copy_(0, target, context.to(recent_context.dtype))
+        lengths.index_copy_(
+            0, target, lengths_now.clamp(max=self.spec_window).to(lengths.dtype)
+        )
         return history
 
     def prepare_inputs(self, snapshot):
@@ -526,7 +546,7 @@ class Qwen4ExpAdapter:
         ctx = runner._attn_metadata_builder_ctx
         starts = ctx.query_start_loc
         rows = starts.shape[0] - 1
-        scalars = np.full(2 + (rows if self.spec_window else 0), -1, dtype=np.int64)
+        scalars = np.full(2 + (rows if self.spec_window else 0), -1, dtype=np.int32)
         scalars[0] = snapshot.row_start
         scalars[1] = snapshot.num_requests
         if self.spec_window:
@@ -552,6 +572,7 @@ class Qwen4ExpAdapter:
                         rows,
                         width,
                         self.config.eos_token_id,
+                        dtype=np.int32,
                     )
                 )
             self._window_prev = store
@@ -716,7 +737,7 @@ class Qwen4ExpAdapter:
                 if window:
                     width = max(self.spec_window - 1, 0) + self.config.ngram_size - 1
                     store = torch.zeros(
-                        (rows, width + 1), dtype=torch.int64, device=device
+                        (rows, width + 1), dtype=torch.int32, device=device
                     )
                 else:
                     store = torch.zeros(
@@ -725,7 +746,7 @@ class Qwen4ExpAdapter:
                         device=device,
                     )
                 scalars = torch.full(
-                    (2 + (rows if self.spec_window else 0),), -1, dtype=torch.int64
+                    (2 + (rows if self.spec_window else 0),), -1, dtype=torch.int32
                 ).to(device)
                 scalars[:2] = 0
                 if self.spec_window:

@@ -446,9 +446,11 @@ def test_fused_prepare_inputs_matches_eager(
             continue
         assert eager.keys() == fused.keys()
         for key in eager:
+            assert eager[key].dtype == fused[key].dtype, (step, key)
             assert torch.equal(eager[key], fused[key]), (step, key)
         if spec:
             for got, ref in zip(a_fused._recent[1], a_eager._recent[1]):
+                assert got.dtype == ref.dtype == torch.int32, step
                 assert torch.equal(got, ref), step
     if check:
         # check: the live comparison agrees; fault (context - 1): it catches it.
