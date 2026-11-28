@@ -6,6 +6,8 @@ all-gathered tokens (2 qk / 6 v heads per device). MoE: experts split 64 per dev
 """
 from __future__ import annotations
 
+import os
+
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
@@ -13,11 +15,22 @@ from jax.sharding import PartitionSpec as P
 from q38jax import config as C
 from q38jax import reference as R
 from q38jax.config import BF16, F32, FP8
-from q38jax import layout
+from q38jax import hc_kernel, layout
 from q38jax.layout import AX
 
 _bf = R._bf
 mm = R.mm
+HC_KERNEL = os.environ.get("Q38JAX_HC_KERNEL", "1") == "1"
+
+
+def _combine_mix(x, out, inj, p):
+    """Residual combine (skipped when out is None) then the HC mix of module p."""
+    if HC_KERNEL:
+        return hc_kernel.combine_mix(x, out, inj, p, interpret=jax.default_backend() == "cpu")
+    if out is not None:
+        x = R.hc_combine(x, out, inj)
+    b, i = R.hc_mix(x, p, inject="wi" in p)
+    return x, b, i
 
 
 # ---------------------------------------------------------------------------------------------
@@ -241,13 +254,15 @@ def _body(weights, state, e_l, ple_e_l, c0):
     qi = gi = 0
     for l in range(n_layers):
         hc = jax.tree.map(lambda a: a[l], weights["hc"])
-        if pend is not None:
-            x = R.hc_combine(x, *pend)
+        hc_a, hc_m = (jax.tree.map(lambda a: a[i], hc) for i in (0, 1))
         if l == C.PLE_LAYER:
+            if pend is not None:
+                x = R.hc_combine(x, *pend)
             with jax.named_scope("ple"):
                 x, st["ple_conv"] = ple_local(x, ple_e_l, weights["ple"], st["ple_conv"])
+            pend = None
         with jax.named_scope("hc"):
-            a_in, inj_a = R.hc_mix(x, jax.tree.map(lambda a: a[0], hc))
+            x, a_in, inj_a = _combine_mix(x, *(pend or (None, None)), hc_a)
         if C.is_qsa(l):
             w = jax.tree.map(lambda a: a[qi], weights["qsa"])
             with jax.named_scope("qsa"):
@@ -270,12 +285,11 @@ def _body(weights, state, e_l, ple_e_l, c0):
                 st[name] = st[name].at[gi].set(val)
             gi += 1
         with jax.named_scope("hc"):
-            x = R.hc_combine(x, out, inj_a)
-            m_in, inj_m = R.hc_mix(x, jax.tree.map(lambda a: a[1], hc))
+            x, m_in, inj_m = _combine_mix(x, out, inj_a, hc_m)
         with jax.named_scope("moe"):
             pend = (moe_local(m_in, jax.tree.map(lambda a: a[l], weights["moe"])), inj_m)
-    x = R.hc_combine(x, *pend)
-    h, _ = R.hc_mix(x, weights["final"], inject=False)
+    with jax.named_scope("hc"):
+        _, h, _ = _combine_mix(x, *pend, weights["final"])
     return h, st
 
 
