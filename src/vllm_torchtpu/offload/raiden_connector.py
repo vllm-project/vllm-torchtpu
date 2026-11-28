@@ -525,22 +525,17 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         """Probe ``self._lookup(req_status)`` starting from ``base_tokens``
         without emitting duplicate lookup events."""
         req_status.num_locally_computed_tokens = base_tokens
-        tracker = getattr(self, "_events_tracker", None)
-        orig_record = getattr(tracker, "record_lookup", None) if tracker else None
-        orig_partial = (
-            getattr(tracker, "record_partial_lookup", None) if tracker else None
-        )
+        # vLLM's OffloadingConnectorScheduler.__init__ builds the tracker.
+        tracker = self._events_tracker
+        orig_record = tracker.record_lookup
+        orig_partial = tracker.record_partial_lookup
+        tracker.record_lookup = lambda *a, **kw: None
+        tracker.record_partial_lookup = lambda *a, **kw: None
         try:
-            if tracker is not None:
-                tracker.record_lookup = lambda *a, **kw: None
-                tracker.record_partial_lookup = lambda *a, **kw: None
             return self._lookup(req_status)
         finally:
-            if tracker is not None:
-                if orig_record is not None:
-                    tracker.record_lookup = orig_record
-                if orig_partial is not None:
-                    tracker.record_partial_lookup = orig_partial
+            tracker.record_lookup = orig_record
+            tracker.record_partial_lookup = orig_partial
 
 
 class TPURaidenOffloadingConnector(OffloadingConnector):
