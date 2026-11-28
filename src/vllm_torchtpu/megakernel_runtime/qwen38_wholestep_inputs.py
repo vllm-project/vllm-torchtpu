@@ -206,16 +206,14 @@ def qsa_step_inputs(
 
     if manager_pages:
         cktab = manager_page_table(cktab, manager_pages, lp, carrier_pages_per_block(pool))
-    # Gather the rows, then widen: converting the whole [max_model_len, 128] table every
-    # step cost
-    # 64 us (xprof j-1e002dca, convert f32[262144,128]); same values.
-    def trig32(rows):
-        return trig[rows].astype(jnp.float32)
-
     pos = _fit(positions.astype(jnp.int32), M)
     # First position of the group a verify window of T = 4 completes (stock: the group's
     # first member's position, from the step or from the ring tags).
     j0 = ctx + (GROUP - 1 - ctx % GROUP) % GROUP - (GROUP - 1)
+    # Both rope row sets in one gather, then widen: converting the whole
+    # [max_model_len, 128] table every step cost 64 us (xprof j-1e002dca, convert
+    # f32[262144,128]); same values.
+    rope = trig[jnp.concatenate([pos, jnp.maximum(j0, 0)])].astype(jnp.float32)
     return {
         "qsa_pool": pool,
         "qsa_ck": pool.reshape(-1, 128 // GROUP // 2, pool.shape[-2], pool.shape[-1]),
@@ -225,9 +223,9 @@ def qsa_step_inputs(
         "qsa_mtab": mtab,
         "qsa_off": jnp.asarray([max(m, 0) for m, _ in slots], jnp.int32),
         "qsa_scales": jnp.asarray([k_scale, v_scale], jnp.float32),
-        "qsa_rope": trig32(pos),
+        "qsa_rope": rope[:M],
         "qsa_ctx": ctx,
         "qsa_ring": ring,
-        "qsa_rope_ck": trig32(jnp.maximum(j0, 0))[:, None, :],
+        "qsa_rope_ck": rope[M:, None, :],
         "ring_raw": ring_raw,
     }
