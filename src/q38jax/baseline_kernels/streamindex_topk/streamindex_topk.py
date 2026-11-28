@@ -1198,6 +1198,8 @@ def _effective_row_lengths(
         "skip_empty_seqs",
         "rowlen_onehot",
         "scheduling_group_slot",
+        "score_group_id",
+        "select_group_id",
     ),
 )
 def streamindex_topk(
@@ -1235,8 +1237,13 @@ def streamindex_topk(
     skip_empty_seqs: bool = False,
     rowlen_onehot: bool = False,
     scheduling_group_slot: int | None = None,
+    score_group_id: int | None = None,
+    select_group_id: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """StreamIndex Top-K retrieval.
+
+    q38jax ``score_group_id`` / ``select_group_id``: scheduling groups of a single-chunk call's
+    scoring and top-k, for pipelines across calls.
 
     ``scheduling_group_slot`` (from the main tree's streamindex_topk): a per-call-site slot owning a
     fixed block of scheduling group ids, so jit-cached calls of later layers do not reuse the first
@@ -1776,6 +1783,9 @@ def streamindex_topk(
         elif num_chunks > 1 and topk_backend.overlaps_scoring:
             group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
+        if num_chunks > 1 and (score_group_id is not None or select_group_id is not None):
+            raise ValueError("score_group_id / select_group_id need a single-chunk call")
+
         topk_idxs = []
         topk_scores_list = []
         for m in range(num_chunks):
@@ -1790,6 +1800,8 @@ def streamindex_topk(
                 if m < num_chunks - 1 and topk_backend.overlaps_scoring
                 else None
             )
+            if num_chunks == 1:
+                tc_group, sc_group = score_group_id, select_group_id
 
             start = m * chunk_len
             scores = _scores_for_chunk(
