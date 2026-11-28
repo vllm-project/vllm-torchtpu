@@ -2,9 +2,8 @@
 
 Residual stream (HC, 4 x 2560) is sequence-parallel (T/8 tokens per device). QSA runs the q38mm
 baseline's kernels and layout (3 q heads per device, DCP-paired KV; see qsa_local). GDN is
-context-parallel: each device runs all heads over its own tokens and only the recurrent state
-crosses devices (a scan over per-device affine state maps, sharded by head). MoE: experts split
-64 per device.
+context-parallel: each device runs all heads over its own tokens; the recurrent state of each head
+group passes device to device in a wavefront (gdn_cp_wave). MoE: experts split 64 per device.
 """
 from __future__ import annotations
 
@@ -343,10 +342,10 @@ def _gdn_map_kernel(k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, m_ref, st_s
         m_ref[...] = st_scr[...]
 
 
-def _gdn_prep(g, beta, chunk: int):
+def _gdn_prep(g, beta, chunk: int, hg: int = HG):
     """Chunk-local cumsum of g and the per-head-group layouts the kernels block on."""
     t, hv = g.shape
-    n, hg = t // chunk, math.gcd(hv, HG)
+    n, hg = t // chunk, math.gcd(hv, hg)
     tri = jnp.tril(jnp.ones((chunk, chunk), F32))
     # XLA's cumsum on this layout ran 23 us/layer; an f32 matmul by tril(1) is ~1.
     gc = jnp.einsum("ij,njh->nih", tri, g.reshape(n, chunk, hv),
@@ -389,9 +388,9 @@ def gdn_outputs(q, k, v, z, g, beta, norm_w, s0, chunk: int = 128, block: int = 
           norm_w.astype(F32).reshape(1, dv), s0)
 
 
-def gdn_prep_all(k, g, beta, chunk: int = 128):
-    """(gc, gcol, bcol, tinv): cumsum layouts and the WY inverse, shared by both kernels."""
-    gc, gcol, bcol = _gdn_prep(g, beta, chunk)
+def gdn_prep_all(k, g, beta, chunk: int = 128, hg: int = HG):
+    """(gc, gcol, bcol, tinv): cumsum layouts (hg-head groups) and the WY inverse."""
+    gc, gcol, bcol = _gdn_prep(g, beta, chunk, hg)
     with jax.named_scope("inv"):
         tinv = _wy_inverse(k.reshape(g.shape[0], -1, C.DK), gc, beta)
     return gc, gcol, bcol, tinv
@@ -422,27 +421,23 @@ def gdn_state_map(k, v, prep, chunk: int = 128, block: int = 8) -> jax.Array:
 
 
 GDN_COLLECTIVE_ID = 3  # barrier semaphore id (the reused MoE kernels take 0)
+WG = 3  # v heads per wavefront step (one qk head)
 
 
-def _gdn_cp_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref,
-                   x0_ref, y_ref, maps_hbm, sin_hbm, xo_ref,
-                   mst, ost, xin, mbuf, send_m, recv_m, send_s, recv_s, loc):
-    """Grid (2 nd,): steps [0, nd) build the head groups' [B | M] maps, steps [nd, 2 nd) the
-    outputs. Device me maps group (me + 1 + s) % nd at step s and pushes it to that group's owner
-    (device g owns group g) while the next group computes; own group last, so only its local copy
-    is exposed. The owner scans the nd maps and pushes each device its entering state, one push
-    per step to me + 1, me + 2, ...; outputs run group me first, then me - 1, ...: arrival order."""
+def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref,
+                     x0_ref, y_ref, xo_ref, land, fin, send, recv, recv_fin):
+    """Device me runs head group g = s - me at step s from its entering state in land[g] (device 0:
+    x0 from the group's owner, else pushed by device me - 1) and pushes the state it leaves to
+    device me + 1 (the last device: to the owner), which needs it a step later."""
     s = pl.program_id(0)
-    nd = pl.num_programs(0) // 2
+    ng = land.shape[0]
+    nd = pl.num_programs(0) - ng + 1
+    go = fin.shape[0]  # groups per owner
+    wg = land.shape[1]
     me = me_ref[0]
-    hg, dk, w = mst.shape[1:]
-    dv = C.DV
-    dot = lambda a, b: jnp.dot(a, b, preferred_element_type=F32)
+    g = s - me
     dev = lambda d: dict(device_id=(d,), device_id_type=pl.DeviceIdType.MESH)
-    map_push = lambda p, d: pltpu.make_async_remote_copy(
-        mst.at[p], maps_hbm.at[me], send_m, recv_m, **dev(d))
-    sin_push = lambda e: pltpu.make_async_remote_copy(
-        xin.at[e], sin_hbm.at[me], send_s, recv_s.at[me], **dev(e))
+    push = lambda src, dst, sem, d: pltpu.make_async_remote_copy(src, dst, send, sem, **dev(d))
 
     @pl.when(s == 0)
     def _():
@@ -450,115 +445,88 @@ def _gdn_cp_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, 
         for i in range(nd):
             pl.semaphore_signal(barrier, inc=1, **dev(jnp.int32(i)))
         pl.semaphore_wait(barrier, nd)
+        for j in range(go):
+            gid = me * go + j
+            x0 = x0_ref.at[pl.ds(j * wg, wg)]
 
-    @pl.when(s < nd)
+            @pl.when(me == 0)
+            def _():
+                pltpu.make_async_copy(x0, land.at[gid], recv.at[gid]).start()
+
+            @pl.when(me != 0)
+            def _():
+                push(x0, land.at[gid], recv.at[gid], 0).start()
+
+    @pl.when(jnp.logical_and(g >= 0, g < ng))
     def _():
-        # One map buffer per step: pushes never wait for a buffer (reusing 2 or 3 cost 25 / 10 us).
-        _map_init(mst.at[s])
-        _map_body(k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, mst.at[s])
+        push(land.at[g], land.at[g], recv.at[g], me).wait_recv()
+        _out_body(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref,
+                  land.at[g], y_ref)
+        owner = g // go
 
-        @pl.when(s < nd - 1)
+        @pl.when(me < nd - 1)
         def _():
-            map_push(s, jax.lax.rem(me + 1 + s, nd)).start()
+            push(land.at[g], land.at[g], recv.at[g], me + 1).start()
 
-    @pl.when(s == nd - 1)
+        @pl.when(jnp.logical_and(me == nd - 1, owner != me))
+        def _():
+            push(land.at[g], fin.at[g % go], recv_fin.at[g % go], owner).start()
+
+        @pl.when(jnp.logical_and(me == nd - 1, owner == me))
+        def _():
+            pltpu.make_async_copy(land.at[g], fin.at[g % go], recv_fin.at[g % go]).start()
+
+    @pl.when(s == pl.num_programs(0) - 1)
     def _():
-        own = pltpu.make_async_copy(mst.at[nd - 1], maps_hbm.at[me], recv_m)
-        own.start()
-        for _ in range(nd - 1):
-            map_push(0, 0).wait_send()  # send_m counts bytes: nd - 1 equal pushes
-        for _ in range(nd):
-            own.wait()  # recv_m counts bytes: nd equal slots
-        x = x0_ref[...]
-        fetch = lambda e: pltpu.make_async_copy(maps_hbm.at[e], mbuf.at[e % 2], loc.at[e % 2])
-        fetch(0).start()
-        for e in range(nd):
-            xin[e] = x
-            if e + 1 < nd:
-                fetch(e + 1).start()
-            fetch(e).wait()
-            mb = mbuf.at[e % 2]
-            x = jnp.stack([dot(mb[h, :, dv:], x[h]) + mb[h, :, :dv] for h in range(hg)])
-        xo_ref[...] = x
-        sin_push(jax.lax.rem(me + 1, nd)).start()
+        sends = jnp.where(me < nd - 1, ng, ng - go) + jnp.where(me != 0, go, 0)
+        for i in range(ng + go):  # send counts bytes; every push is one group's state
 
-    @pl.when(s >= nd)
-    def _():
-        i = s - nd
-        g = jax.lax.rem(me + nd - i, nd)
+            @pl.when(i < sends)
+            def _():
+                push(land.at[0], land.at[0], recv.at[0], me).wait_send()
 
-        # One push per step: concurrent pushes would share the links and all land late; device
-        # me + i + 1 needs this one a step from now.
-        @pl.when(jnp.logical_and(i > 0, i < nd - 1))
-        def _():
-            sin_push(jax.lax.rem(me + i + 1, nd)).start()
-
-        @pl.when(i == 0)
-        def _():
-            ost[...] = xin[me]
-
-        @pl.when(i > 0)
-        def _():
-            pltpu.make_async_remote_copy(xin.at[0], sin_hbm.at[g], send_s, recv_s.at[g],
-                                         **dev(g)).wait_recv()
-            cp = pltpu.make_async_copy(sin_hbm.at[g], ost, loc.at[0])
-            cp.start()
-            cp.wait()
-
-        _out_body(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref, ost,
-                  y_ref)
-
-    @pl.when(s == 2 * nd - 1)
-    def _():
-        for _ in range(1, nd):
-            sin_push(0).wait_send()
+        for j in range(go):
+            push(fin.at[j], fin.at[j], recv_fin.at[j], me).wait_recv()
+            xo_ref[pl.ds(j * wg, wg)] = fin[j]
 
 
-def gdn_cp_fused(q, k, v, z, norm_w, x0, prep, chunk: int = 128):
+def gdn_cp_wave(q, k, v, z, norm_w, x0, prep, chunk: int = 128):
     """gdn_cp in one kernel (inside the shard_map): x0 this device's Hv/nd heads S^T
     [Hv/nd, DK, DV]. Returns (y, new S^T of those heads)."""
     nd = jax.lax.axis_size(AX)
     _, gcol, bcol, tinv = prep
-    n, ng, _, hg = gcol.shape
+    n, ng, _, wg = gcol.shape
     t = n * chunk
     dk, dv = C.DK, C.DV
-    if ng != nd or x0.shape[0] != hg:
-        raise ValueError(f"fused CP GDN needs one {hg}-head group per device, got {ng} on {nd}")
+    go = x0.shape[0] // wg
+    if go * nd != ng:
+        raise ValueError(f"wavefront GDN: {ng} groups of {wg} heads over {nd} devices holding "
+                         f"{x0.shape[0]} heads each")
     me = jax.lax.axis_index(AX).astype(jnp.int32).reshape(1)
-
-    def grp(s, m):  # head group at step s
-        m = m[0]
-        return jnp.where(s < nd, jax.lax.rem(m + 1 + s, nd), jax.lax.rem(m + 2 * nd - s, nd))
-
-    qz = lambda s, m: jnp.where(s < nd, m[0], grp(s, m))
-    col = lambda a, f: pl.BlockSpec((t, a.shape[1] // ng), lambda s, m: (0, f(s, m)))
-    hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    grp = lambda s, m: jnp.clip(s - m[0], 0, ng - 1)
+    col = lambda a: pl.BlockSpec((t, a.shape[1] // ng), lambda s, m: (0, grp(s, m)))
     full = lambda *sh: pl.BlockSpec(sh, lambda s, m: (0,) * len(sh))
     with jax.named_scope("cpk"):
-        y, _, _, xo = pl.pallas_call(
-            _gdn_cp_kernel,
+        y, xo = pl.pallas_call(
+            _gdn_wave_kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=1, grid=(2 * nd,),
-                in_specs=[col(q, qz), col(k, grp), col(v, grp), col(z, qz),
-                          pl.BlockSpec((n, hg, chunk, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
-                          pl.BlockSpec((n, None, hg, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
-                          pl.BlockSpec((n, None, chunk, hg), lambda s, m: (0, grp(s, m), 0, 0)),
-                          pl.BlockSpec((n, None, chunk, hg), lambda s, m: (0, grp(s, m), 0, 0)),
-                          full(1, dv), full(hg, dk, dv)],
-                out_specs=[col(v, qz), hbm, hbm, full(hg, dk, dv)],
+                num_scalar_prefetch=1, grid=(nd + ng - 1,),
+                in_specs=[col(q), col(k), col(v), col(z),
+                          pl.BlockSpec((n, wg, chunk, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
+                          pl.BlockSpec((n, None, wg, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
+                          pl.BlockSpec((n, None, chunk, wg), lambda s, m: (0, grp(s, m), 0, 0)),
+                          pl.BlockSpec((n, None, chunk, wg), lambda s, m: (0, grp(s, m), 0, 0)),
+                          full(1, dv), full(go * wg, dk, dv)],
+                out_specs=[col(v), full(go * wg, dk, dv)],
                 scratch_shapes=[
-                    pltpu.VMEM((nd, hg, dk, dv + dk), F32), pltpu.VMEM((hg, dk, dv), F32),
-                    pltpu.VMEM((nd, hg, dk, dv), F32), pltpu.VMEM((2, hg, dk, dv + dk), F32),
-                    pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.DMA,
-                    pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.DMA((nd,)),
-                    pltpu.SemaphoreType.DMA((2,))]),
+                    pltpu.VMEM((ng, wg, dk, dv), F32), pltpu.VMEM((go, wg, dk, dv), F32),
+                    pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.DMA((ng,)),
+                    pltpu.SemaphoreType.DMA((go,))]),
             out_shape=[jax.ShapeDtypeStruct(v.shape, BF16),
-                       jax.ShapeDtypeStruct((nd, hg, dk, dv + dk), F32),
-                       jax.ShapeDtypeStruct((nd, hg, dk, dv), F32),
-                       jax.ShapeDtypeStruct((hg, dk, dv), F32)],
+                       jax.ShapeDtypeStruct((go * wg, dk, dv), F32)],
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("arbitrary",), collective_id=GDN_COLLECTIVE_ID,
-                vmem_limit_bytes=56 * 2**20),
+                vmem_limit_bytes=48 * 2**20),
             interpret=pltpu.InterpretParams() if pallas_interpret() else False,
         )(me, q, k, v, z, tinv, jnp.swapaxes(gcol, 2, 3), gcol, bcol,
           norm_w.astype(F32).reshape(1, dv), x0)
@@ -577,9 +545,9 @@ def gdn_chunked(q, k, v, z, g, beta, norm_w, s0, chunk: int = 128, block: int = 
 
 def gdn_cp(q, k, v, z, g, beta, norm_w, ssm, chunk: int = 128):
     """gdn_outputs over the token axis split across devices (inside the shard_map), see
-    gdn_cp_fused. ssm: this device's Hv/nd heads [Hv/nd, DV, DK]; returns y and them updated."""
-    prep = gdn_prep_all(k, g, beta, chunk)
-    y, xo = gdn_cp_fused(q, k, v, z, norm_w, jnp.swapaxes(ssm, -1, -2), prep, chunk)
+    gdn_cp_wave. ssm: this device's Hv/nd heads [Hv/nd, DV, DK]; returns y and them updated."""
+    prep = gdn_prep_all(k, g, beta, chunk, WG)
+    y, xo = gdn_cp_wave(q, k, v, z, norm_w, jnp.swapaxes(ssm, -1, -2), prep, chunk)
     return y, jnp.swapaxes(xo, -1, -2)
 
 
