@@ -135,7 +135,7 @@ def _swa_window_compact(
 
 
 def _csa2_kernel_impl(
-    # Scalar prefetch
+    # Scalars (SMEM copies, see _load_scalars)
     plan_ref,  # [B+1], request boundaries
     positions_ref,
     lengths_ref,
@@ -175,6 +175,7 @@ def _csa2_kernel_impl(
     (
         q_buf,  # [4, bq, H, 512], BF16
         kv_buf,
+        input_sems,
         scales_buf,
         rope_buf,
         rope_saved,
@@ -187,7 +188,6 @@ def _csa2_kernel_impl(
         swa_p,
         inverses,
         pv_raw,
-        input_sems,
         swa_sems,
         output_sems,
         kv_sem,
@@ -282,6 +282,7 @@ def _csa2_kernel_impl(
         return pl.ds(offset + start, bq)
 
     def input_copies(tile, bank):
+        # _load_scalars starts tile 0's first two of these by hand.
         sources = ((q_hbm, q_buf, query_offset),)
         if has_main:
             sources += ((kv_hbm, kv_buf, 0),)
@@ -755,13 +756,22 @@ def _csa2_kernel_impl(
         if not first_tile:
             output_copy(tile - 1, 1 - bank).start()
 
-    # Queue copies in the order they are waited for: tile 0's query, SWA
-    # pages and streamed metadata, its KV, then tile 1's SWA pages
-    # (compute(0) prepares them) ahead of tile 1's query and KV. A decode
-    # call has one or two tiles.
-    early = early_copies(0, 0)
-    late = input_copies(0, 0)[1:2] if defer_kv else ()
-    for copy in (early[0], *swa_copies(0, 0), *early[1:], *late):
+    # Queue copies in the order they are waited for: tile 0's query and KV
+    # (already in flight), its SWA pages and streamed metadata, then tile 1's
+    # SWA pages (compute(0) prepares them) ahead of tile 1's query and KV. A
+    # decode call has one or two tiles.
+    first = input_copies(0, 0)
+    started = 2 if has_main else 1
+    tile_start = rows(0).start
+    if not isinstance(tile_start, int):
+        # _load_scalars started tile 0's query and KV at row 0.
+        @pl.when(tile_start != 0)
+        def _():
+            for copy in first[:started]:
+                copy.wait()
+                copy.start()
+
+    for copy in (*swa_copies(0, 0), *first[started:]):
         copy.start()
 
     @pl.when(count > 1)
@@ -872,6 +882,41 @@ def _csa2_kernel_impl(
     wait_padding()
 
 
+def _scratch_start(owners):
+    # Scratch follows the aliased owners and the outputs.
+    return 4 if owners == "aliased" else 2 if owners == "new" else 1
+
+
+def _load_scalars(scalars_hbm, refs, q_hbm, kv_hbm, *, query_offset, owners):
+    """Copy the scalar operands to SMEM and return (other refs, SMEM refs).
+
+    Tile 0's query and KV rows are started for rows [0, bq) first, so the
+    largest copies overlap the scalar copy; the prologue restarts them in the
+    rare call whose tile 0 starts elsewhere.
+    """
+    *refs, sems = refs
+    smem, refs = refs[-len(scalars_hbm) :], refs[: -len(scalars_hbm)]
+    copies = [
+        pltpu.make_async_copy(source, target, sems.at[i])
+        for i, (source, target) in enumerate(zip(scalars_hbm, smem))
+    ]
+    for copy in copies:
+        copy.start()
+    first = _scratch_start(owners)
+    q_buf, kv_buf, input_sems = refs[first : first + 3]
+    bq = q_buf.shape[1]
+    pltpu.make_async_copy(
+        q_hbm.at[pl.ds(query_offset, bq)], q_buf.at[0], input_sems.at[0, 0]
+    ).start()
+    if kv_hbm is not None:
+        pltpu.make_async_copy(
+            kv_hbm.at[pl.ds(0, bq)], kv_buf.at[0], input_sems.at[0, 1]
+        ).start()
+    for copy in copies:
+        copy.wait()
+    return refs, smem
+
+
 def _csa2_kernel(
     plan_ref,
     positions_ref,
@@ -891,7 +936,16 @@ def _csa2_kernel(
     owners: str,
 ) -> None:
     """Use the uniform tile pipeline only after checking every request boundary."""
-    q_buf = refs[4 if owners == "aliased" else 2 if owners == "new" else 1]
+    refs, scalars = _load_scalars(
+        (plan_ref, positions_ref, lengths_ref, pages_ref, bounds_ref),
+        refs,
+        q_hbm,
+        kv_hbm,
+        query_offset=query_offset,
+        owners=owners,
+    )
+    plan_ref, positions_ref, lengths_ref, pages_ref, bounds_ref = scalars
+    q_buf = refs[_scratch_start(owners)]
     bq, heads = q_buf.shape[1], q_hbm.shape[1]
     batch, tokens = pages_ref.shape[1], positions_ref.shape[0]
     mxu_heads = pl.cdiv(heads, 16) * 16
@@ -1138,7 +1192,7 @@ def csa2(
     if destinations:
         spaces += (pltpu.HBM, pltpu.HBM)
         inputs += (out, kv_out)
-        # Operand indices count the five scalar-prefetch operands.
+        # Operand indices count the five scalar operands.
         first = len(scalars) + len(jax.tree.leaves(inputs)) - 2
         aliases = {first: 0, first + 1: 1}
     # BlockSpec alone does not prevent an upstream whole-owner memory-space copy.
@@ -1155,15 +1209,20 @@ def csa2(
         out_shape=out_shape,
         input_output_aliases=aliases,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=5,
+            num_scalar_prefetch=0,
             grid=(),
-            in_specs=jax.tree.map(
-                lambda space: pl.BlockSpec(memory_space=space), spaces
-            ),
+            # The kernel copies the scalars to SMEM itself, beside tile 0's
+            # first copies, instead of before it starts (scalar prefetch).
+            # The HBM spec does not place them; unlike the inputs they get no
+            # memory-space constraint, so XLA keeps these small arrays in
+            # VMEM, which copies to SMEM faster than HBM.
+            in_specs=(pl.BlockSpec(memory_space=pltpu.HBM),) * len(scalars)
+            + jax.tree.map(lambda space: pl.BlockSpec(memory_space=space), spaces),
             out_specs=out_specs,
             scratch_shapes=(
                 pltpu.VMEM((4, bq, heads, 512), jnp.bfloat16),
                 pltpu.VMEM((4, bq, 512, 128), jnp.int32) if has_main else None,
+                pltpu.SemaphoreType.DMA((4, 2 if resident_metadata else 4)),
                 None
                 if resident_metadata or not has_main
                 else pltpu.VMEM((4, bq, 1, 512), jnp.float32),
@@ -1187,13 +1246,14 @@ def csa2(
                 pltpu.VMEM((bq, heads, 256), jnp.bfloat16),
                 pltpu.VMEM((2, bq, heads, 1 if has_main else 128), jnp.float32),
                 pltpu.VMEM((bq, heads, 512), jnp.float32),
-                pltpu.SemaphoreType.DMA((4, 2 if resident_metadata else 4)),
                 pltpu.SemaphoreType.DMA((4, num_pages)),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((4,)),
                 pltpu.SMEM((tile_capacity * 3,), jnp.int32),
                 None if fixed_tiles else pltpu.VMEM((bq, heads, 512), jnp.bfloat16),
                 pltpu.SemaphoreType.DMA((1,)),
+                *(pltpu.SMEM(scalar.shape, jnp.int32) for scalar in scalars),
+                pltpu.SemaphoreType.DMA((len(scalars),)),
             ),
         ),
         compiler_params=pltpu.CompilerParams(
