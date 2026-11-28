@@ -93,11 +93,19 @@ def synchronized_all_gather(
 
 def isolated_all_gather(input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """`tensor_model_parallel_all_gather` through `synchronized_all_gather`,
-    from a copy of `input_` in a buffer of its own shape."""
-    from vllm.distributed import get_tp_group
+    from a copy of `input_` in a buffer of its own shape.
+
+    While compiling it is the plain all-gather: the compiler sequences the whole
+    traced program, and `synchronize_tensors` is fatal under `fullgraph=True`.
+    InternVL and Step3-VL reach vLLM's `run_dp_sharded_vision_model` from the
+    `encoder_cudagraph_forward` that `MMEncoderManager` compiles.
+    """
+    from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 
     from vllm_torchtpu.utils import fresh_buffer
 
+    if torch.compiler.is_compiling():
+        return tensor_model_parallel_all_gather(input_, dim=dim)
     return synchronized_all_gather(fresh_buffer(input_), get_tp_group(), dim=dim)
 
 
