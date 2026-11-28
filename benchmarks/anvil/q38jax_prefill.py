@@ -1,7 +1,7 @@
 """Qwen3.8-Flash-Next 8k prefill chunk, from-scratch JAX (src/q38jax) on one tpu7x 2x2x1 host.
 
 One request: a chunk of `tokens` new tokens after `context` cached ones, all 48 layers, synthetic
-weights at the served geometry (routed experts fp8 block-128, rest bf16), KV / indexer caches as
+weights at the served geometry (routed experts fp8 per-channel as the q38mm baseline serves them, rest bf16), KV / indexer caches as
 wide as the 256k model (context is a runtime input: one program serves every context). The PLE
 table lives on the host as in serving, so its looked-up rows are an input. forward = q38jax.fast,
 reference_forward = q38jax.reference. Sweep with --checkout <wt> --roots src.
@@ -88,7 +88,7 @@ class Q38JaxPrefill(JaxBenchCase):
     def load_weights(self, mesh: Mesh) -> Any:
         w = super().load_weights(mesh)
         specs = self.weight_specs(mesh)
-        for k in layout.SCALE_KEYS:  # fp8 block scales near what a real checkpoint holds
+        for k in layout.SCALE_KEYS:  # fp8 per-channel scales
             s = specs["moe"][k]
             w["moe"][k] = jax.jit(lambda: jnp.full(s.shape, 0.02 / 16, s.dtype),
                                   out_shardings=s.sharding)()

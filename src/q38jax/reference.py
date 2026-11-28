@@ -180,30 +180,27 @@ def gdn_layer(a_in, w, conv_state, ssm_state):
 
 
 # ---------------------------------------------------------------------------------------------
-# MoE (routed experts fp8 block-128 weights, dynamic per-token-group fp8 activations)
+# MoE (routed experts as the q38mm baseline serves them: fp8 weights with per-output-channel
+# scales; dynamic per-row fp8 activations, intermediates and expert outputs)
 
 
-def quant_act(x: jax.Array):
-    """x [N, K] -> (fp8 [N, K], scale [N, K/128]) per token per 128 columns."""
-    n, k = x.shape
-    xg = x.astype(F32).reshape(n, k // C.QBLOCK, C.QBLOCK)
-    s = jnp.maximum(jnp.max(jnp.abs(xg), -1), 1e-12) / C.FP8_MAX
-    q = (xg / s[..., None]).astype(FP8)
-    return q.reshape(n, k), s
+def rowquant(x: jax.Array):
+    """bf16 [N, K] -> (fp8 [N, K], f32 scale [N, 1]); bf16 multiply by the bf16 inverse scale,
+    zero row where the scale is unusable (the baseline kernel's rowquant_fp8)."""
+    x = x.astype(BF16)
+    s = jnp.max(jnp.abs(x), -1, keepdims=True).astype(F32) / C.FP8_MAX
+    ok = jnp.isfinite(s) & (s > 0)
+    s = jnp.where(ok, s, 0.0)
+    sinv = jnp.where(ok, 1.0 / jnp.where(ok, s, 1.0), 0.0).astype(BF16)
+    return jnp.where(ok, x * sinv, jnp.zeros_like(x)).astype(FP8), s
 
 
-def dequant_w(wq: jax.Array, ws: jax.Array) -> jax.Array:
-    """wq [..., K, N] fp8, ws [..., K/128, N/128] -> f32."""
-    k, n = wq.shape[-2:]
-    s = jnp.repeat(jnp.repeat(ws, C.QBLOCK, -2), C.QBLOCK, -1)[..., :k, :n]
-    return wq.astype(F32) * s
-
-
-def fp8_linear_grouped(x, wq, ws, group_sizes):
-    """Rows of x sorted by expert; ragged fp8 GEMM with dequant (reference precision)."""
-    xq, xs = quant_act(x)
-    xd = (xq.astype(F32).reshape(x.shape[0], -1, C.QBLOCK) * xs[..., None]).reshape(x.shape)
-    return jax.lax.ragged_dot(xd, dequant_w(wq, ws), group_sizes, preferred_element_type=F32)
+def fp8_linear_grouped(x, wq, ws, group_sizes, row_expert):
+    """Rows of x sorted by expert; per-row fp8 activations x per-channel fp8 weights, f32 out."""
+    xq, xs = rowquant(x)
+    acc = jax.lax.ragged_dot(xq.astype(F32), wq.astype(F32), group_sizes,
+                             preferred_element_type=F32)
+    return acc * xs * ws[row_expert]
 
 
 def moe_layer(x, w):
@@ -216,16 +213,17 @@ def moe_layer(x, w):
     order = jnp.argsort(flat_e)
     rows = (jnp.arange(t * C.TOPK) // C.TOPK)[order]
     gs = jnp.bincount(flat_e, length=w["w13"].shape[0]).astype(jnp.int32)
-    xs = x[rows]
-    gu = fp8_linear_grouped(xs, w["w13"], w["w13_s"], gs)
+    ex = flat_e[order]
+    gu = fp8_linear_grouped(x[rows], w["w13"], w["w13_s"], gs, ex)
     h = _bf(jax.nn.silu(gu[:, : C.FF]) * gu[:, C.FF :])
-    y = fp8_linear_grouped(h, w["w2"], w["w2_s"], gs)  # [T*K, H]
-    y = y * tw.reshape(-1)[order][:, None]
-    routed = jnp.zeros((t, C.H), F32).at[rows].add(y)
+    y = _bf(fp8_linear_grouped(h, w["w2"], w["w2_s"], gs, ex))  # [T*K, H]
+    yq, ys = rowquant(y)  # expert outputs cross the EP wire as per-row fp8
+    y = yq.astype(F32) * (ys * tw.reshape(-1)[order][:, None])
+    routed = _bf(jnp.zeros((t, C.H), F32).at[rows].add(y))
     sgu = mm(x, w["sw13"])
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     shared = mm(sh, w["sw2"]) * jax.nn.sigmoid(mm(x, w["sgate"]))
-    return _bf(routed + shared)
+    return _bf(routed.astype(F32) + shared)
 
 
 # ---------------------------------------------------------------------------------------------

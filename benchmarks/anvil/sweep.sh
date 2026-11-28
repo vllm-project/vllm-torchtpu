@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: sweep.sh <worktree> [extra anvil sweep create args...]
+# Usage: [Q38JAX_RECIPE=q38jax_moe.py] sweep.sh <worktree> [extra anvil sweep create args...]
 # Runners cache recipe case objects by recipe source sha: stamp the recipe with the checkout's
 # state so two worktrees never share a cached case (and its bound q38jax modules).
 set -euo pipefail
@@ -7,8 +7,9 @@ wt=$(cd "$1" && pwd); shift
 state=$( { git -C "$wt" rev-parse HEAD; git -C "$wt" diff HEAD; \
            git -C "$wt" ls-files --others --exclude-standard | sort | xargs -r -I{} sha1sum "$wt/{}"; } \
          | sha1sum | cut -c1-16)
-recipe=$(mktemp /tmp/q38jax_prefill.XXXXXX.py)
-cp "$wt/benchmarks/anvil/q38jax_prefill.py" "$recipe"
+src=${Q38JAX_RECIPE:-q38jax_prefill.py}
+recipe=$(mktemp /tmp/${src%.py}.XXXXXX.py)
+cp "$wt/benchmarks/anvil/$src" "$recipe"
 printf '\n# checkout %s state %s\n' "$wt" "$state" >> "$recipe"
 cd /home/junyanxu_google_com/nfs/code/tpu-perf-forge
 python3 -m anvil --controller 172.27.0.4:50060 sweep create --script "$recipe" \
