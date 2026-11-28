@@ -193,7 +193,9 @@ def short_conv(
     for tap in range(weight.shape[-1]):
         distance = state_len - tap * dilation
         position = relative - distance
-        current = x[jnp.clip(t - distance, 0, token_count - 1)]
+        # x[t - distance]: a static shift. Rows t < distance (zero here) have
+        # position < 0 and take history or zero below.
+        current = jnp.pad(x, ((distance, 0), (0, 0)))[:token_count]
         if fast_history and distance == 0:
             # Packed positions are nonnegative, so distance 0 reads no history.
             value = current

@@ -41,6 +41,76 @@ def test_fast_history_is_bit_identical(monkeypatch, lengths, dilation):
     np.testing.assert_array_equal(fast_upd, base_upd)
 
 
+def _reference_conv(x, weight, history, starts, slots, initial, dilation, owned):
+    """Per-request dense windows ``[history or 0, chunk rows]``, taps in order,
+    and the history after each request's chunk."""
+    x, history = np.asarray(x), np.asarray(history)
+    weight = np.asarray(weight).astype(np.float32)
+    state_len = history.shape[1]
+    pre = np.zeros(x.shape, np.float32)
+    valid = np.zeros(x.shape[0], bool)
+    updated = np.zeros((len(slots),) + history.shape[1:], history.dtype)
+    after = history.copy()
+    for r, slot in enumerate(slots):
+        first, end = starts[r], starts[r + 1]
+        safe = min(max(slot, 0), history.shape[0] - 1)
+        past = history[safe] if initial[r] else np.zeros_like(history[safe])
+        window = np.concatenate([past, x[first:end]])
+        updated[r] = window[len(window) - state_len :]
+        if slot < 0 or end <= first:
+            continue
+        after[slot] = updated[r]
+        window = window.astype(np.float32)
+        for t in range(end - first):
+            acc = np.zeros(x.shape[1], np.float32)
+            for tap in range(weight.shape[-1]):
+                acc = acc + window[t + tap * dilation] * weight[:, tap]
+            pre[first + t] = acc
+        valid[first:end] = True
+    pre = jnp.asarray(pre).astype(jnp.bfloat16).astype(jnp.float32)
+    out = np.asarray(jax.nn.silu(pre).astype(jnp.bfloat16))
+    return np.where(valid[:, None], out, 0), updated if owned else after
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("fast", ["0", "1"])
+@pytest.mark.parametrize("owned", [False, True])
+def test_short_conv_matches_dense_reference(monkeypatch, seed, fast, owned):
+    """Covers every tap row source: in-step shift, history, zero (no initial
+    state), decode and verify rows, chunks shorter than a tap, padding."""
+    monkeypatch.setenv("VLLM_TPU_PLE_CONV_HISTORY_FAST", fast)
+    rng = np.random.default_rng(seed)
+    dilation, kernel, channels = 1 + seed % 3, 4, 16
+    requests = int(rng.integers(1, 6))
+    lengths = rng.integers(0, 12 if seed % 2 else 5, requests)
+    tokens = int(lengths.sum() + rng.integers(1, 5))
+    starts = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32)
+    x = jnp.asarray(rng.normal(size=(tokens, channels)), jnp.bfloat16)
+    weight = jnp.asarray(rng.normal(size=(channels, kernel)), jnp.bfloat16)
+    history = jnp.asarray(
+        rng.normal(size=(requests, (kernel - 1) * dilation, channels)), jnp.bfloat16
+    )
+    slots = np.where(rng.random(requests) < 0.8, np.arange(requests), -1)
+    initial = rng.random(requests) < 0.7
+    out, history_out = ple.short_conv(
+        x,
+        weight,
+        history,
+        jnp.asarray(starts),
+        jnp.asarray(slots, jnp.int32),
+        jnp.asarray(initial),
+        dilation=dilation,
+        request_owned_history=owned,
+    )
+    expected = _reference_conv(
+        x, weight, history, starts, slots, initial, dilation, owned
+    )
+    for actual, want in zip((out, history_out), expected, strict=True):
+        np.testing.assert_array_equal(
+            np.asarray(actual).view(np.uint16), want.view(np.uint16)
+        )
+
+
 def test_fp8_decode_matches_rounded_widening():
     rng = np.random.default_rng(0)
     raw = jnp.asarray(rng.integers(0, 255, size=(8, 64)), jnp.uint8)
