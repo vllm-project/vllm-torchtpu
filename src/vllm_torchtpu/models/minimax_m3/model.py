@@ -457,8 +457,7 @@ def _rows_slice(
 def _ffn_pieces(shard_rows: int, tp_size: int) -> int:
     """Row pieces of an SP layer's gathers (TPU_MINIMAX_M3_SP_FFN_PIECES on
     steps of at least TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS tokens); 1
-    unless every piece keeps whole 32-row e4m3 tiles (a piece that does not
-    fill whole sp_norm blocks takes the unfused norm, as such a shard does)."""
+    unless every piece keeps whole 32-row e4m3 tiles (which sp_norm tiles)."""
     pieces = envs.TPU_MINIMAX_M3_SP_FFN_PIECES
     if (
         pieces <= 1
@@ -487,8 +486,7 @@ def _all_gather_rows(x: torch.Tensor, fp8: bool) -> torch.Tensor:
 
 def _fits_sp_norm(shard: torch.Tensor) -> bool:
     """Whether `sp_norm.add_norm_quant` tiles this shard's rows."""
-    rows = shard.shape[0]
-    return rows <= sp_norm.BLOCK_ROWS or rows % sp_norm.BLOCK_ROWS == 0
+    return sp_norm.step_rows(shard.shape[0]) is not None
 
 
 def _quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

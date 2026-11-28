@@ -35,6 +35,20 @@ from jax.experimental.pallas import tpu as pltpu
 FP8 = jnp.float8_e4m3fn
 FP8_MAX = 448.0
 BLOCK_ROWS = 128
+# Rows of one e4m3 output tile: a block shorter than the shard keeps whole ones.
+_ROW_TILE = 32
+
+
+def step_rows(rows: int, max_rows: int = BLOCK_ROWS) -> int | None:
+    """Rows of one grid step over a ``rows``-row shard: all of them up to
+    ``max_rows``, else the largest divisor of ``rows`` up to ``max_rows`` in
+    whole e4m3 tiles (a 480-row SP piece: 96); None when none divides."""
+    if rows <= max_rows:
+        return rows
+    for tm in range(max_rows - max_rows % _ROW_TILE, 0, -_ROW_TILE):
+        if rows % tm == 0:
+            return tm
+    return None
 
 
 def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
@@ -63,8 +77,8 @@ def add_norm_quant(
     """(shard + update, e4m3 rows of rms_norm(shard + update) * weight, their
     f32 scales [S, 1]). ``weight`` is the f32 Gemma weight (1 + w), ``[H]``."""
     rows, hidden = shard.shape
-    tm = min(block_rows, rows)
-    assert rows % tm == 0, (rows, tm)
+    tm = step_rows(rows, block_rows)
+    assert tm is not None, (rows, block_rows)
     row = pl.BlockSpec((tm, hidden), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))

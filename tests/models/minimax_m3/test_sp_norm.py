@@ -34,7 +34,9 @@ def _reference(shard, update, weight):
     return r, q, scale
 
 
-@pytest.mark.parametrize("rows,hidden,block", [(256, 512, 128), (64, 384, 128)])
+@pytest.mark.parametrize(
+    "rows,hidden,block", [(256, 512, 128), (64, 384, 128), (480, 256, 128)]
+)
 def test_matches_reference(rows, hidden, block):
     rng = np.random.default_rng(rows + hidden)
     shard = jnp.asarray(rng.normal(0, 3, (rows, hidden)), jnp.bfloat16)
@@ -52,3 +54,12 @@ def test_matches_reference(rows, hidden, block):
     # x * (1 / s) may round one e4m3 step away from x / s on a rare element.
     assert np.mean(gq != wq) < 1e-3
     np.testing.assert_allclose(gq, wq, rtol=0.13)
+
+
+def test_step_rows():
+    # Whole shards up to the block, else a divisor in whole 32-row e4m3 tiles.
+    assert sp_norm.step_rows(48) == 48
+    assert sp_norm.step_rows(1024) == 128
+    assert sp_norm.step_rows(480) == 96
+    assert sp_norm.step_rows(192) == 96
+    assert sp_norm.step_rows(200) is None
