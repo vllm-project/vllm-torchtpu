@@ -4,6 +4,7 @@ PATTERN=1 fills caches like the anvil recipe (sin of the flat index) instead of 
 """
 import os, sys
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+os.environ["Q38JAX_PALLAS_INTERPRET"] = "1"
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 _HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(_HERE, "../../src")); sys.path.insert(0, _HERE)
 import jax, jax.numpy as jnp, numpy as np
@@ -25,7 +26,7 @@ def pattern(shape, dtype, salt, scale=0.05):
     return (jnp.sin(i * 0.61803 + salt) * scale).astype(dtype)
 
 
-shapes = {"kv_k": ((1, ML, C.NKV, C.HD), C.FP8), "kv_v": ((1, ML, C.NKV, C.HD), C.FP8),
+shapes = {"kv_k": ((1, ML // 4, C.KV_ROW), C.FP8), "kv_v": ((1, ML // 4, C.KV_ROW), C.FP8),
           "kc": ((1, ML // 4, C.DIDX), C.BF16)}
 if PATTERN:
     st = {k: pattern(s, d, i) for i, (k, (s, d)) in enumerate(shapes.items())}
@@ -51,7 +52,9 @@ def fast_fn(a_in, kv_k, kv_v, kc, c0):
 
 def ref_fn(a_in, kv_k, kv_v, kc, c0):
     pos = c0 + jnp.arange(T, dtype=jnp.int32)
-    return R.qsa_layer(a_in, w, kv_k[0], kv_v[0], kc[0], c0, pos)
+    tok = (-1, C.NKV, C.HD)
+    o, k, v, c = R.qsa_layer(a_in, w, kv_k[0].reshape(tok), kv_v[0].reshape(tok), kc[0], c0, pos)
+    return o, k.reshape(-1, C.KV_ROW), v.reshape(-1, C.KV_ROW), c
 
 
 # Selection exactness: select_groups vs lax.top_k on identical scores (ties -> lowest index).

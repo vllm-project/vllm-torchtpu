@@ -1,5 +1,6 @@
 import os, sys, time
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+os.environ["Q38JAX_PALLAS_INTERPRET"] = "1"
 _HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(_HERE, "../../src")); sys.path.insert(0, _HERE)
 import jax, jax.numpy as jnp, numpy as np
 from jax.sharding import Mesh

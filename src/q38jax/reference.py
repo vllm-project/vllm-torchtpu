@@ -274,9 +274,11 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
         a_in, inj_a = hc_mix(x, jax.tree.map(lambda a: a[0], hc))
         if C.is_qsa(l):
             w = jax.tree.map(lambda a: a[qi], weights["qsa"])
-            out, k_, v_, kc_ = qsa_layer(a_in, w, st["kv_k"][qi], st["kv_v"][qi], st["kc"][qi], c0, pos)
-            st["kv_k"] = st["kv_k"].at[qi].set(k_)
-            st["kv_v"] = st["kv_v"].at[qi].set(v_)
+            tok = (-1, C.NKV, C.HD)  # cache rows are 4-token groups
+            out, k_, v_, kc_ = qsa_layer(a_in, w, st["kv_k"][qi].reshape(tok), st["kv_v"][qi].reshape(tok),
+                                         st["kc"][qi], c0, pos)
+            st["kv_k"] = st["kv_k"].at[qi].set(k_.reshape(-1, C.KV_ROW))
+            st["kv_v"] = st["kv_v"].at[qi].set(v_.reshape(-1, C.KV_ROW))
             st["kc"] = st["kc"].at[qi].set(kc_)
             qi += 1
         else:
