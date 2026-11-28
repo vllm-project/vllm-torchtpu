@@ -55,19 +55,14 @@ from vllm_torchtpu.layers.core.quant_methods import (
 
 
 def _int8_weight(strategy=QuantizationStrategy.CHANNEL, **kwargs):
-    args = {"symmetric": True, "dynamic": False, **kwargs}
-    return QuantizationArgs(
-        num_bits=8, type=QuantizationType.INT, strategy=strategy, **args
-    )
+    args = {"num_bits": 8, "symmetric": True, "dynamic": False, **kwargs}
+    return QuantizationArgs(type=QuantizationType.INT, strategy=strategy, **args)
 
 
 def _int8_token(**kwargs):
-    args = {"symmetric": True, "dynamic": True, **kwargs}
+    args = {"num_bits": 8, "symmetric": True, "dynamic": True, **kwargs}
     return QuantizationArgs(
-        num_bits=8,
-        type=QuantizationType.INT,
-        strategy=QuantizationStrategy.TOKEN,
-        **args,
+        type=QuantizationType.INT, strategy=QuantizationStrategy.TOKEN, **args
     )
 
 
@@ -232,6 +227,11 @@ class TestCompressedTensorsHelpers:
             _int8_weight(QuantizationStrategy.TENSOR), _int8_token()
         )
         assert not _is_w8a8_int8_channel(_int8_weight(symmetric=False), _int8_token())
+        assert not _is_w8a8_int8_channel(_int8_weight(num_bits=4), _int8_token())
+        assert not _is_w8a8_int8_channel(_int8_weight(), _int8_token(num_bits=4))
+        # model_copy skips validation, which may reject dynamic channel weights.
+        dynamic_weight = _int8_weight().model_copy(update={"dynamic": True})
+        assert not _is_w8a8_int8_channel(dynamic_weight, _int8_token())
         # Static activations (compressed-tensors rejects static TOKEN, so use TENSOR).
         static_tensor = QuantizationArgs(
             num_bits=8,
@@ -254,6 +254,7 @@ class TestCompressedTensorsHelpers:
         method = _build_fp8_linear_method(linear_layer, weight_quant, None)
 
         assert isinstance(method, VllmFp8LinearMethodTPU)
+        assert not isinstance(method, VllmInt8LinearMethodTPU)
         assert isinstance(method.quant_config, VllmFp8Config)
         assert method.quant_config.activation_scheme == "dynamic"
 
@@ -478,6 +479,7 @@ class TestCompressedTensorsQuantMethod:
         )
         method = cfg.get_quant_method(linear_layer, "proj")
         assert isinstance(method, VllmFp8LinearMethodTPU)
+        assert not isinstance(method, VllmInt8LinearMethodTPU)
 
     def test_get_quant_method_linear_w8a8_int8(self, linear_layer):
         cfg = VllmCompressedTensorsConfig(

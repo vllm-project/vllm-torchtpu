@@ -136,6 +136,28 @@ class TestTpuCompilerCache:
         assert base != different_batch
         assert base != different_kv
 
+    def test_tpu_hash_covers_requant_dtype_explicitness(self, monkeypatch):
+        """Unset and explicitly default requant dtypes must not share a key.
+
+        Both getters report "float8_e4m3fn" either way, but with the vars unset
+        a channel-wise INT8 checkpoint runs as int8.
+        """
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        monkeypatch.delenv("REQUANTIZE_WEIGHT_DTYPE", raising=False)
+        monkeypatch.delenv("MOE_REQUANTIZE_WEIGHT_DTYPE", raising=False)
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            unset = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn")
+            moe_set = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setenv("REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn")
+            both_set = compute_tpu_compilation_hash(self._config())
+
+        assert len({unset, moe_set, both_set}) == 3
+
     def test_tpu_hash_covers_gdn_prefill_checkpoint_gate_only(self):
         """The hash follows prefill_checkpoint_enabled, not its raw inputs."""
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash

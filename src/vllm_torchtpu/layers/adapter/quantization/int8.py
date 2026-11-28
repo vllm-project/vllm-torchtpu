@@ -24,19 +24,26 @@ runtime format when set.
 from __future__ import annotations
 
 import torch
+from vllm.model_executor.layers.linear import (
+    register_weight_loader_v2_supported_method,
+)
 
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8LinearMethodTPU,
     VllmFp8MoEMethodTPU,
 )
 
 
-def _alloc_int8(param: torch.nn.Parameter | None) -> None:
+def _alloc_int8(param: torch.nn.Parameter) -> None:
     """Re-allocate a checkpoint weight as int8, keeping its loader attributes."""
-    if param is not None:
-        param.data = torch.empty_like(param.data, dtype=torch.int8)
+    param.data = torch.empty_like(param.data, dtype=torch.int8)
 
 
+# vLLM picks weight_loader_v2 by exact class name, so the parent's registration
+# does not cover this subclass. Register it so fused layers load per-shard
+# channel scales the same way as FP8 channel-wise checkpoints.
+@register_weight_loader_v2_supported_method
 class VllmInt8LinearMethodTPU(VllmFp8LinearMethodTPU):
     """Dense linear method for channel-wise INT8 checkpoint weights."""
 
@@ -44,7 +51,15 @@ class VllmInt8LinearMethodTPU(VllmFp8LinearMethodTPU):
 
     def create_weights(self, layer, *args, **kwargs):
         super().create_weights(layer, *args, **kwargs)
-        _alloc_int8(getattr(layer, "weight", None))
+        _alloc_int8(layer.weight)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Reload paths re-enter this hook. Once the weight is in the runtime
+        # layout its scale is 1-D and no longer the checkpoint's [out, 1], so
+        # return before the INT8 path checks that shape.
+        if getattr(layer, WEIGHT_FLIPPED_ATTR, False):
+            return
+        super().process_weights_after_loading(layer)
 
 
 class VllmInt8MoEMethodTPU(VllmFp8MoEMethodTPU):
@@ -54,5 +69,5 @@ class VllmInt8MoEMethodTPU(VllmFp8MoEMethodTPU):
 
     def create_weights(self, layer, *args, **kwargs):
         super().create_weights(layer, *args, **kwargs)
-        _alloc_int8(getattr(layer, "w13_weight", None))
-        _alloc_int8(getattr(layer, "w2_weight", None))
+        _alloc_int8(layer.w13_weight)
+        _alloc_int8(layer.w2_weight)

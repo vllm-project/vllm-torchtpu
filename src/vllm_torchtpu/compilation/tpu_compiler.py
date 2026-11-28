@@ -451,6 +451,14 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
         "jaxlib": importlib_metadata.version("jaxlib"),
         "libtpu": get_libtpu_cache_key(),
         "env": _tpu_compile_env_factors(),
+        # An unset requant dtype lets a channel-wise INT8 checkpoint run as
+        # int8, while the getter reports the same "float8_e4m3fn" default as an
+        # explicit setting that runs it as FP8. Hash whether each was set so
+        # the two programs do not share a cache entry.
+        "requant_dtype_explicit": {
+            "dense": envs.is_requantize_weight_dtype_explicit(),
+            "moe": envs.is_moe_requantize_weight_dtype_explicit(),
+        },
         "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
         "parallel": {
             "effective_data_parallel_size": utils.get_dp_size(
