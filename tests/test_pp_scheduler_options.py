@@ -968,16 +968,38 @@ def test_a_decode_leg_keeps_a_divergent_hit_for_its_transfer_connector(
         assert got == ("blocks", 8192, 0, True)
 
 
-def test_the_ext_room_reads_vllms_reservation_not_the_prefetch_counter():
-    """_free_blocks_for_ext runs on every sort and promotion. It reads vLLM's
-    own _inflight_prefill_reserved_blocks (a sum of block counts taken with
-    the admission cap, which writes no state), not PrefixAwareScheduler's
-    override, which counts a call at the prefetch cap as a refused load."""
-    assert PrefixAwareScheduler not in TpuPipelineChunkScheduler.__mro__
+def test_a_decode_leg_is_not_warned_about_the_resolver(caplog):
+    """A decode leg never asks the resolver, so a connector without one is
+    not named for it; the hooks it would use still are."""
+    with caplog.at_level("WARNING"):
+        _built(
+            {"tpu_pp_scheduler": {"prefix_aware": True}},
+            kv_role="kv_consumer",
+            connector=object(),
+        )
     assert (
-        TpuPipelineChunkScheduler._inflight_prefill_reserved_blocks
-        is Scheduler._inflight_prefill_reserved_blocks
+        "has no estimate_external_hit_tokens or poll_and_complete_transfers;"
+        in caplog.text
     )
+
+
+def test_the_ext_room_reads_the_reservation_and_changes_nothing():
+    """_free_blocks_for_ext runs on every sort and promotion. It takes vLLM's
+    reservation for the in-flight async loads (_inflight_prefill_reserved_blocks,
+    the blocks each still needs) from the free blocks. Two calls give the same
+    room and write nothing: PrefixAwareScheduler's override, which counts a
+    call at the prefetch cap as a refused load, is not used here."""
+    s = _sched(
+        kv_cache_manager=SimpleNamespace(
+            block_pool=SimpleNamespace(get_num_free_blocks=lambda: 100)
+        ),
+        _inflight_prefills={"a", "b"},
+    )
+    s._request_remaining_blocks = {"a": 30, "b": 12}.get
+    before = dict(vars(s))
+    assert s._free_blocks_for_ext() == 58
+    assert s._free_blocks_for_ext() == 58
+    assert vars(s) == before
 
 
 def test_prefix_aware_answers_the_admission_lookup_from_the_memo():

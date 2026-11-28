@@ -260,15 +260,13 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
             else None
         )
         if self._prefix_aware and self.connector is not None:
-            missing = [
-                name
-                for name, hook in (
-                    ("estimate_external_hit_tokens", self._hit_estimator),
-                    ("poll_and_complete_transfers", self._transfer_poller),
-                    ("resolve_divergent_local_hit_tokens", self._hit_resolver),
-                )
-                if hook is None
+            hooks: list[tuple[str, object]] = [
+                ("estimate_external_hit_tokens", self._hit_estimator),
+                ("poll_and_complete_transfers", self._transfer_poller),
             ]
+            if not self._is_kv_consumer:
+                hooks.append(("resolve_divergent_local_hit_tokens", self._hit_resolver))
+            missing = [name for name, hook in hooks if hook is None]
             if missing:
                 logger.warning(
                     "Pipeline chunk scheduler: the KV connector %s has no %s; "
