@@ -6,10 +6,10 @@
 
 ## Running Tests Locally
 
-Install the `test` dependency group before running `pytest`:
+Install the `test` dependency group and the `multimodal` extra before running `pytest`:
 
 ```bash
-uv pip install --prerelease=allow -e . --group vllm --group test
+uv pip install --prerelease=allow -e '.[multimodal]' --group vllm --group test
 ```
 
 The commands below match the exact marker expressions and file filters executed in `.buildkite/pipeline_cpu.yml` (CPU) and `.buildkite/pipeline_tests.yml` (TPU):

@@ -130,7 +130,7 @@ To install in editable mode with test and development dependencies:
 uv venv --python 3.12 --seed
 source .venv/bin/activate
 export UV_TORCH_BACKEND=cpu
-VLLM_TARGET_DEVICE=empty uv pip install -e . --group vllm --group test
+VLLM_TARGET_DEVICE=empty uv pip install -e '.[multimodal]' --group vllm --group test
 ```
 
 ### Using `pip`
