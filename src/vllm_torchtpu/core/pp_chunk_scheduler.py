@@ -244,8 +244,14 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         self._transfer_poller: TransferPoller | None = (
             self.connector if isinstance(self.connector, TransferPoller) else None
         )
+        # A decode leg (kv_consumer) keeps vLLM's handling of a diverged hit:
+        # its transfer connector loads the suffix (Stage-3), which the
+        # resolver, a host-tier decision, knows nothing of.
         self._hit_resolver: DivergentHitResolver | None = (
-            self.connector if isinstance(self.connector, DivergentHitResolver) else None
+            self.connector
+            if not self._is_kv_consumer
+            and isinstance(self.connector, DivergentHitResolver)
+            else None
         )
         self._retention: HybridStateRetention | None = None
         # The platform's check refuses the option off a KV producer.
@@ -567,10 +573,7 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         if hit is not None:
             request._tpu_local_hit_tokens = hit[1]
             return hit
-        # A KV consumer keeps vLLM's handling of a diverged hit: its transfer
-        # connector loads the suffix (Stage-3), which the resolver, a host-tier
-        # decision, does not know about.
-        resolver = None if self._is_kv_consumer else self._hit_resolver
+        resolver = self._hit_resolver
         blocks, num_local, shared_prefix_boundary, hit_diverged = (
             super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
         )
