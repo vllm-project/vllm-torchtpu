@@ -51,6 +51,7 @@ from q38jax.baseline_kernels.moe.host import (
 from q38jax.baseline_kernels.moe.kernel import (
     build_combine_kernel,
     build_fused_ep_moe_kernel,
+    COMBINE_MIN_TOKENS,
     combine_step_tokens,
     rowquant_fp8,
 )
@@ -74,8 +75,8 @@ def _combine_arrivals(
     and the weighted sum are one Mosaic call: XLA answers `arrivals[rows]`
     with a SparseCore gather whose output is in HBM at any size, so the rows
     are written out and read straight back before the sum sees them.
-    Everywhere else the gather is not offloaded and there is no round trip to
-    remove, so the fused XLA epilogue below stays.
+    Below COMBINE_MIN_TOKENS local tokens (small test chunks) the fused XLA epilogue
+    below is the deliberate path; any other shape the kernel cannot step raises.
 
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
@@ -93,7 +94,10 @@ def _combine_arrivals(
     scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
     row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (tile_m - 1)]
     coef = row_scales * topk_weights.astype(jnp.float32)
-    if combine_step_tokens(t_local):
+    use_kernel = combine_step_tokens(t_local) > 0
+    if not use_kernel and t_local >= COMBINE_MIN_TOKENS:
+        raise ValueError(f"t_local {t_local}: the combine kernel needs a multiple of 256")
+    if use_kernel:
         combine = build_combine_kernel(
             t_local=t_local,
             topk=topk,
@@ -169,6 +173,72 @@ def _unpack_routing_exchange(exchange, layout, t_local, topk, e_total):
     return pairs, scale_bits, counts
 
 
+def _exclusive_cumsum(m):
+    """Exclusive prefix sum down axis 0 of 0/1 i32 m [N, S]: a strict-lower-triangle matmul per
+    128 rows (f32-exact below 2**24) plus a short cumsum of the block totals."""
+    n, s = m.shape
+    pad = -n % 128
+    b = jnp.pad(m, ((0, pad), (0, 0))).reshape(-1, 128, s).astype(jnp.bfloat16)
+    i = jnp.arange(128)
+    tri = (i[:, None] > i[None, :]).astype(jnp.bfloat16)
+    within = jnp.einsum("ik,bks->bis", tri, b, preferred_element_type=jnp.float32)
+    tot = b.astype(jnp.float32).sum(axis=1)
+    blk = jnp.cumsum(tot, axis=0) - tot
+    return (within + blk[:, None, :]).astype(jnp.int32).reshape(-1, s)[:n]
+
+
+def balanced_slots(pairs, counts, *, e_total, ep, replicas, expert_cost=0):
+    """Exact per-device balance inside each replica group of `replicas` devices.
+
+    Group g (devices g*R .. g*R+R-1) holds experts [g*span, (g+1)*span) on every device
+    (span = R * e_total / ep). Its rows, ordered by (expert, gathered pair position), with
+    expert_cost rows of weight-load cost ahead of each nonempty expert, are cut into R
+    contiguous ranges of equal cost; range j computes on device g*R + j, in slot e - g*span.
+    So at most R - 1 experts per group are split, and each device keeps a contiguous run of
+    experts. pairs [ep, n] real expert ids (gathered, device-major), counts
+    [ep, e_total] per-source rows. Returns slot ids [ep, n] in [0, ep*span) and the per-source
+    slot counts [ep, ep*span].
+    """
+    r = replicas
+    span = e_total // ep * r
+    ng = ep // r
+    c = counts.sum(axis=0)
+    cg = c.reshape(ng, span)
+    w = cg + expert_cost * (cg > 0).astype(cg.dtype)  # cost of each expert
+    start = (jnp.cumsum(w, axis=1) - cg).reshape(e_total)  # cost position of e's first row
+    n_g = w.sum(axis=1)
+    cut = (jnp.arange(r + 1)[None, :] * n_g[:, None] + r - 1) // r  # [ng, R+1]: range j = [cut_j, cut_j+1)
+    grp = jnp.arange(e_total) // span
+    # Range j of expert e in within-expert ranks; source d holds ranks [lo_d, lo_d + counts[d, e]).
+    a = jnp.clip(cut[grp] - start[:, None], 0, c[:, None])  # [E, R+1]
+    lo = jnp.cumsum(counts, axis=0) - counts
+    hi = lo + counts
+    per = jnp.maximum(
+        0, jnp.minimum(hi[..., None], a[None, :, 1:]) - jnp.maximum(lo[..., None], a[None, :, :-1])
+    )  # [ep, E, R]
+    slot_counts = per.reshape(ep, ng, span, r).transpose(0, 1, 3, 2).reshape(ep, ep * span)
+
+    # Per (group, inner cut b): the expert s_b holding group rank cut_b and the within-expert
+    # rank tau_b where range b starts. A pair (e, rank) is in range sum_b [e > s_b or
+    # (e == s_b and rank >= tau_b)]: elementwise over the [N, ng*(R-1)] cut grid, no gathers.
+    inner = cut[:, 1:r]  # [ng, R-1]
+    st = start.reshape(ng, span)
+    has = (st[:, None, :] <= inner[..., None]) & (cg[:, None, :] > 0)
+    ids = jnp.arange(e_total).reshape(ng, 1, span)
+    split = jnp.where(has, ids, -1).max(axis=-1)  # [ng, R-1]; -1: empty group (no pairs)
+    s_start = jnp.where(has, st[:, None, :], 0).max(axis=-1)
+    split, tau = split.reshape(-1), (inner - s_start).reshape(-1)
+    flat = pairs.reshape(-1)
+    m = (flat[:, None] == split[None, :]).astype(jnp.int32)  # [N, S]
+    rank = (m * _exclusive_cumsum(m)).max(axis=1, keepdims=True)  # within-expert rank on a cut
+    g = jnp.right_shift(flat, pow2_shift(span, "experts per replica group"))
+    in_group = g[:, None] == (jnp.arange(ng * (r - 1)) // (r - 1))[None, :]
+    past = (flat[:, None] > split[None, :]) | ((m > 0) & (rank >= tau[None, :]))
+    j = (in_group & past).sum(axis=1).astype(jnp.int32)
+    slots = flat + (g * (r - 1) + j) * span
+    return slots.reshape(pairs.shape), slot_counts
+
+
 # Local tokens at or above which the activation all-gather is enqueued ahead
 # of the slab scatters. Measured, not chosen: +2.80% at t_local 2048 and
 # -0.01 / -7.81 / -1.92 / -1.94% at 1024 / 256 / 64 / 32, because the scatters
@@ -191,19 +261,23 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     w2 [G, inter, hidden], w1_scale [G, 2 * inter], w2_scale [G, hidden]; with layer given,
     each carries a leading layer axis and layer selects it inside the kernel.
     me: this shard's index (i32 scalar). Returns [t_local, hidden] in x_l.dtype.
+    With G = R * E / ep slots (layout.mirror_experts), each group of R devices holds the same
+    experts and balanced_slots splits the group's rows evenly between them.
     """
     stacked = layer is not None
     wi = 1 if stacked else 0
     t_local, hidden = x_l.shape
-    g_local = w1.shape[wi]
-    e_total = g_local * ep
+    g_local = w1.shape[wi]  # local weight slots
+    e_total = gate_l.shape[1]
+    e_slots = g_local * ep
+    replicas = e_slots // e_total
+    if e_slots % e_total or ep % replicas or gate_l.shape[0] != t_local:
+        raise ValueError(f"gating {gate_l.shape}, {g_local} slots x {ep} shards")
     inter = w1.shape[wi + 2] // 2
-    if gate_l.shape != (t_local, e_total):
-        raise ValueError(f"gating {gate_l.shape} != {(t_local, e_total)}")
     if t_local % 8:
         raise ValueError(f"t_local {t_local} must be a multiple of 8")
     T = ep * t_local
-    ragged_stride = ragged_stride_bound(T, topk, e_total, capacity)
+    ragged_stride = ragged_stride_bound(T, topk, e_slots, capacity)
     block = routing_block(t_local, topk)
     kfn = build_fused_ep_moe_kernel(
         g_local=g_local,
@@ -218,6 +292,7 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         has_w1_bias=False,
         has_w2_bias=False,
         stacked_layers=stacked,
+        expert_replicas=replicas,
     )
     ax = axis_name
     rank_l = jnp.asarray(me, jnp.int32).reshape(1, 1)
@@ -246,7 +321,7 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         denom = topk_weights.sum(axis=-1, keepdims=True)
         topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
     topk_weights = jnp.where(row_routes, topk_weights, 0.0)
-    if _env_on("Q38MM_MOE_SPREAD_PAD_ROWS", "1"):
+    if _env_on("Q38MM_MOE_SPREAD_PAD_ROWS", "0"):  # prefill chunks carry no zero pad rows
         # A zero row's output is zero for any routing; spread such rows over all experts with
         # weight 0 so padded rows do not pile onto one rank.
         zero_row = ~jnp.any(x_l != 0, axis=-1, keepdims=True)
@@ -269,6 +344,21 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
         exchange, layout, t_local, topk, e_total
     )
+    if replicas > 1 and not _env_on("Q38JAX_MOE_BALANCE", "1"):
+        # Diagnostic control: mirrored slots, but every expert computes on its home device.
+        span = e_total // ep * replicas
+        home = (pairs_g % span) // (e_total // ep)
+        pairs_g = pairs_g + ((pairs_g // span) * (replicas - 1) + home) * span
+        rows_by_dest = jax.vmap(lambda p: jnp.zeros((e_slots,), jnp.int32).at[p].add(1))(pairs_g)
+        local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
+        block_hist = pair_block_hist(local_blocks, e_slots)
+    elif replicas > 1:
+        pairs_g, rows_by_dest = balanced_slots(
+            pairs_g, rows_by_dest, e_total=e_total, ep=ep, replicas=replicas,
+            expert_cost=int(os.environ.get("Q38JAX_MOE_EXPERT_COST", "160")),
+        )
+        local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
+        block_hist = pair_block_hist(local_blocks, e_slots)
     gathered = GatheredPairs(
         expert_blocks=pairs_g.reshape(T * topk // block, block),
         local_blocks=local_blocks,
@@ -278,11 +368,11 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         topk=topk,
     )
     routing = build_routing_tables_sharded(
-        None, me, gathered=gathered, e_total=e_total, ep=ep, t_local=t_local,
+        None, me, gathered=gathered, e_total=e_slots, ep=ep, t_local=t_local,
         block=block, tile_m=capacity, shard_stride=ragged_stride,
     )
-    block_tables = shard_transport_tables_in_blocks(routing, me, e_total=e_total, ep=ep)
-    row_tables = shard_push_tables_in_rows(routing, me, e_total=e_total, ep=ep)
+    block_tables = shard_transport_tables_in_blocks(routing, me, e_total=e_slots, ep=ep)
+    row_tables = shard_push_tables_in_rows(routing, me, e_total=e_slots, ep=ep)
     slab_row = local_slab_rows(routing, me, shard_stride=ragged_stride)
     if t_local >= AGQ_MIN_LOCAL_TOKENS:
         slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
@@ -296,10 +386,10 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         .add(scale_bits, mode="drop"),
         jnp.float32,
     ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
-    expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_total, ep=ep)
-    recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
+    expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_slots, ep=ep)
+    recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_slots, ROWBLK)
     visit, _ = expert_visit_list(expert_rows, g_local)
-    counts = shard_count_vector(routing, expert_rows, me, e_total=e_total, ep=ep)
+    counts = shard_count_vector(routing, expert_rows, me, e_total=e_slots, ep=ep)
     kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
     arrivals, arrival_scales = kfn(
         kernel_tables,

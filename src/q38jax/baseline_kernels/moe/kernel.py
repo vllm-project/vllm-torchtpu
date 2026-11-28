@@ -536,12 +536,15 @@ def _build_fused_ep_moe_kernel(
     has_w1_bias=False,
     has_w2_bias=False,
     stacked_layers=False,
+    expert_replicas=1,
     interpret=False,
 ):
     """Build the pallas_call and the function that invokes it.
 
     q38jax: stacked_layers takes layer-stacked weights/scales [L, G, ...] plus a scalar layer
     index, so one program serves every layer with no per-layer weight slice copy.
+    expert_replicas: the G slots hold G / expert_replicas experts' worth of rows (mirrored
+    weights, layer.balanced_slots); the mode heuristics below size on that, not on G.
     """
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
@@ -665,7 +668,8 @@ def _build_fused_ep_moe_kernel(
     # kernel converts between them with a shift.
     tile_block_shift = host.pow2_shift(tile_blocks, "tile_m // ROWBLK")
     tile_shift = host.pow2_shift(tile_m, "tile_m")
-    height_rungs = tile_height_rungs(tile_m, ragged_rows_alloc, g_local, ep)
+    g_rows = g_local // expert_replicas
+    height_rungs = tile_height_rungs(tile_m, ragged_rows_alloc, g_rows, ep)
     # The contribution slab exists for one reason: to give the push an HBM
     # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
     # read straight back out of it by the push that ships it -- two local
@@ -681,7 +685,7 @@ def _build_fused_ep_moe_kernel(
     #
     # This subsumes the deferred commit drain the same bound used to select:
     # deferring a wait one visit is worth nothing once the wait is gone.
-    push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m
+    push_from_vmem = ragged_rows_alloc <= ep * g_rows * tile_m
     ls_window_rows = host.act_scale_window_rows(tile_m)
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m

@@ -31,6 +31,16 @@ def qsa_sp() -> bool:
     return mode == "sp"
 
 
+# Each routed expert is held by moe_replicas() consecutive devices (a chip's two TensorCores at 2), so
+# the MoE kernel can split a replica group's rows evenly between them (baseline_kernels/moe/layer.py).
+def moe_replicas() -> int:
+    """Q38JAX_MOE_REPLICAS (default 2), read per call: anvil applies env after import."""
+    return int(os.environ.get("Q38JAX_MOE_REPLICAS", "2"))
+
+
+MOE_KEYS = ("w13", "w13_s", "w2", "w2_s")
+
+
 def _s(mesh: Mesh | None, shape, dtype, spec: P):
     """A sharded ShapeDtypeStruct, or just the PartitionSpec when mesh is None."""
     if mesh is None:
@@ -43,8 +53,11 @@ def n_types(layers: int) -> tuple[int, int]:
     return nq, layers - nq
 
 
-def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E) -> dict:
+def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E,
+                 replicas: int | None = None) -> dict:
+    """replicas: expert copies (default moe_replicas()); 1 gives the canonical [layers, experts, ...]."""
     nq, ng = n_types(layers)
+    slots = experts * (moe_replicas() if replicas is None else replicas)
     R = P()
     hc = {
         "norm": _s(mesh, (layers, 2, C.HS), BF16, R),
@@ -89,10 +102,10 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E) 
     ex, exs = P(None, AX, None, None), P(None, AX, None)
     moe = {
         "router": _s(mesh, (layers, C.H, experts), BF16, R),
-        "w13": _s(mesh, (layers, experts, C.H, 2 * C.FF), FP8, ex),
-        "w13_s": _s(mesh, (layers, experts, 2 * C.FF), F32, exs),
-        "w2": _s(mesh, (layers, experts, C.FF, C.H), FP8, ex),
-        "w2_s": _s(mesh, (layers, experts, C.H), F32, exs),
+        "w13": _s(mesh, (layers, slots, C.H, 2 * C.FF), FP8, ex),
+        "w13_s": _s(mesh, (layers, slots, 2 * C.FF), F32, exs),
+        "w2": _s(mesh, (layers, slots, C.FF, C.H), FP8, ex),
+        "w2_s": _s(mesh, (layers, slots, C.H), F32, exs),
         "sw13": _s(mesh, (layers, C.H, 2 * C.SHARED_FF), BF16, R),
         "sw2": _s(mesh, (layers, C.SHARED_FF, C.H), BF16, R),
         "sgate": _s(mesh, (layers, C.H, 1), BF16, R),
@@ -107,6 +120,38 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E) 
     }
     return {"embed": _s(mesh, (C.VOCAB, C.H), BF16, P(AX, None)), "hc": hc, "final": final,
             "qsa": qsa, "gdn": gdn, "moe": moe, "ple": ple}
+
+
+def mirror_experts(a: jax.Array, replicas: int) -> jax.Array:
+    """Canonical [L, E, ...] -> slots [L, R * E, ...]: device d's E / NDEV * R slots hold the experts
+    of its replica group d // R, i.e. canonical devices [d // R * R, d // R * R + R)."""
+    ng = C.NDEV // replicas
+    x = a.reshape(a.shape[0], ng, 1, -1, *a.shape[2:])
+    x = jnp.broadcast_to(x, (x.shape[0], ng, replicas) + x.shape[3:])
+    return x.reshape(a.shape[0], -1, *a.shape[2:])
+
+
+def canonical_experts(a: jax.Array, experts: int) -> jax.Array:
+    """Inverse of mirror_experts on one layer: slots [R * E, ...] -> [E, ...]."""
+    replicas = a.shape[0] // experts
+    if replicas == 1:
+        return a
+    return a.reshape(C.NDEV // replicas, replicas, -1, *a.shape[1:])[:, 0].reshape(experts, *a.shape[1:])
+
+
+def mirror_moe(moe: dict, replicas: int) -> dict:
+    """mirror_experts over a canonical moe weight dict's expert arrays."""
+    return {k: mirror_experts(v, replicas) if k in MOE_KEYS else v for k, v in moe.items()}
+
+
+def place_moe(moe: dict, specs: dict) -> dict:
+    """Mirror a loaded canonical moe dict onto weight_specs(mesh)["moe"], one array at a time
+    (each canonical array is donated, so the peak is one canonical plus the mirrored set)."""
+    out = dict(moe)
+    for k in MOE_KEYS:
+        out[k] = jax.jit(lambda a, k=k: mirror_experts(a, specs[k].shape[1] // a.shape[1]),
+                         out_shardings=specs[k].sharding, donate_argnums=0)(out.pop(k))
+    return out
 
 
 def state_specs(mesh: Mesh | None, max_len: int, layers: int = C.LAYERS) -> dict:

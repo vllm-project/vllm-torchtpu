@@ -709,6 +709,9 @@ def _rank_within_window(expert_blocks, window):
     )
 
 
+WINDOW_HIST_BINS = 64
+
+
 def _window_hist(expert_blocks, bins, window):
     """Pairs per (routing block, sub-block, expert bin).
 
@@ -718,6 +721,11 @@ def _window_hist(expert_blocks, bins, window):
     n_blocks, block = expert_blocks.shape
     if window == block:
         return _block_hist(expert_blocks, bins)[:, None, :]
+    if bins.shape[0] > WINDOW_HIST_BINS:
+        # q38jax: 128 bins (mirrored slots) got a lane-major layout at 8x the 64-bin time.
+        return jnp.concatenate(
+            [_window_hist(expert_blocks, bins[i : i + WINDOW_HIST_BINS], window)
+             for i in range(0, bins.shape[0], WINDOW_HIST_BINS)], axis=-1)
     eb = expert_blocks.reshape(n_blocks, block // window, window)
     return jnp.sum(
         (eb[:, :, :, None] == bins[None, None, None, :]).astype(jnp.int32), axis=2
