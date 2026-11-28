@@ -208,7 +208,7 @@ def _gdn_kernel(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, n
     """One grid step = nb chunks of c tokens, all heads; S^T [DK, DV] per v head stays in VMEM.
 
     Per chunk and v head (WY form, T from _wy_inverse): w = T (beta e^g k), u = T (beta v),
-    vn = u - w S^T, o = (q e^g) S^T + (qk * decay) vn, S^T <- e^g_last S^T + k^T (e^(g_last-g) vn);
+    vn = u - w S^T, o = (q e^g) S^T + (qk * decay) vn, S^T <- e^g_last S^T + (k^T e^(g_last-g)) vn;
     y = rmsnorm(bf16(o)) * w_norm * sigmoid(z).
     """
     nb, hv, c = gr_ref.shape
@@ -230,25 +230,27 @@ def _gdn_kernel(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, n
             kq = k_ref[rows, pl.ds(hk * dk, dk)].astype(F32)
             qq = q_ref[rows, pl.ds(hk * dk, dk)].astype(F32) * dk ** -0.5
             qk = jax.lax.dot_general(qq, kq, (((1,), (1,)), ((), ())), preferred_element_type=F32)
-            kqt = kq.T  # shared by the rep v heads: their decay goes on vn instead
+            kqt = kq.T  # [DK, c], shared by the rep v heads (their decay scales its columns)
             for r in range(rep):
                 h = hk * rep + r
                 gr = gr_ref[ci, pl.ds(h, 1), :]  # [1, c] chunk-local cumsum of g
                 gcl = gcol_ref[ci, :, pl.ds(h, 1)]  # [c, 1] same values
                 bc = bcol_ref[ci, :, pl.ds(h, 1)]
                 decay = jnp.where(low, jnp.exp(jnp.where(low, gcl - gr, 0.0)), 0.0)
-                t = t_ref[ci, h]
                 eg = jnp.exp(gcl)
-                w = dot(t, (bc * eg) * kq)
-                u = dot(t, bc * v_ref[rows, pl.ds(h * dk, dk)].astype(F32))
+                # Matmuls sharing an operand are stacked: 3 MXU ops per head instead of 6.
+                wu = dot(t_ref[ci, h], jnp.concatenate(
+                    [(bc * eg) * kq, bc * v_ref[rows, pl.ds(h * dk, dk)].astype(F32)], 1))
                 g_last = gr[:, c - 1 :]
                 st = st_scr[h]
-                vn = u - dot(w, st)
-                o = (dot(qq * eg, st) + dot(qk * decay, vn)).astype(BF16).astype(F32)
+                ws = dot(jnp.concatenate([wu[:, :dk], qq * eg], 0), st)
+                vn = wu[:, dk:] - ws[:c]
+                od = dot(jnp.concatenate([qk * decay, kqt * jnp.exp(g_last - gr)], 0), vn)
+                o = (ws[c:] + od[:c]).astype(BF16).astype(F32)
                 y = o * jax.lax.rsqrt(jnp.mean(o * o, -1, keepdims=True) + C.EPS) * nw_ref[...]
                 zh = z_ref[rows, pl.ds(h * dk, dk)].astype(F32)
                 y_ref[rows, pl.ds(h * dk, dk)] = (y * jax.nn.sigmoid(zh)).astype(y_ref.dtype)
-                st_scr[h] = jnp.exp(g_last) * st + dot(kqt, jnp.exp(g_last - gcl) * vn)
+                st_scr[h] = jnp.exp(g_last) * st + od[c:]
 
     @pl.when(i == pl.num_programs(0) - 1)
     def _():
