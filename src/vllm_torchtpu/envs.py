@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_ATTN_PIECES: bool = False
     TPU_MINIMAX_M3_FFN_AG_PIECES: int = 1
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
+    TPU_MINIMAX_M3_SP_SHARED_PIECES: bool = False
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
     TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
@@ -1146,6 +1147,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS", 8192
+    ),
+    # With TPU_MINIMAX_M3_SP_FFN_PIECES and the e4m3 SP gather: a MoE layer's
+    # shared expert gate_up (+ activation) runs on each gathered e4m3 piece as
+    # it lands instead of once on the joined rows, so it overlaps the next
+    # piece's all-gather. Row-local math only: same bits.
+    "TPU_MINIMAX_M3_SP_SHARED_PIECES": env_bool(
+        "TPU_MINIMAX_M3_SP_SHARED_PIECES", default=False
     ),
     # "full" SP: instead of reduce-scattering o_proj's per-rank partial sums
     # (bf16 [T, hidden]), all-to-all the attention output (bf16 [T, heads/TP x
