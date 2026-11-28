@@ -16,6 +16,7 @@ from jax.experimental.pallas import tpu as pltpu
 from q38jax import config as C
 from q38jax.config import BF16, F32
 
+_VMEM_LIMIT = 60 * 1024 * 1024
 _NT = (((1,), (1,)), ((), ()))  # a @ b.T: wd / wi arrive transposed (see combine_mix)
 
 
@@ -157,6 +158,12 @@ def combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None,
     shapes = (([(t, C.HS)] if emit else []) + [(t, C.H)] + ([(t, C.S)] if inject else []))
     out_specs = ([hbm] if emit else []) + [full(s) for s in shapes[int(emit):]]
     rank = p["wu"].shape[-2]
+    # Phase 1 keeps the whole chunk's xn resident: Tl > ~1024 rows overflows VMEM.
+    vmem = 2 * (t * C.HS + 2 * rows * C.HS * (1 + emit) + 2 * rows * C.H * combine
+                + (2 * rank + 16) * C.HS + t * C.H + t * 128 * (inject + combine))
+    if vmem > _VMEM_LIMIT:
+        raise ValueError(f"combine_mix: {t} rows need ~{vmem >> 20} MiB VMEM, over "
+                         f"{_VMEM_LIMIT >> 20} MiB (tile the rows before raising Tl)")
     dummy = (1, 8, 128)  # unused buffers
     scratch = [pltpu.VMEM((t, C.HS), BF16), pltpu.VMEM((2, rows, C.HS), BF16),
                pltpu.VMEM((2, rows, C.H) if combine else dummy, BF16),
@@ -173,7 +180,7 @@ def combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None,
         out_specs=out_specs,
         out_shape=[jax.ShapeDtypeStruct(s, BF16) for s in shapes],
         scratch_shapes=scratch,
-        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=60 * 1024 * 1024),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT),
         interpret=interpret,
     )(*ins))
     xo = res.pop(0) if emit else (x if emit_x else None)
