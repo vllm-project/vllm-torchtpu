@@ -142,6 +142,21 @@ def test_serving_verify_ignores_stale_swa_rows(
     np.testing.assert_allclose(actual, expected, atol=3e-3, rtol=3e-2)
 
 
+def test_decode_first_request_after_row_zero(benchmark):
+    """Rows before starts[0] belong to no request: tile 0 starts at starts[0]."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Async MXU operations require TPU")
+    host = benchmark.make_inputs(4, 6, 64, varied_counts=True)
+    expected = benchmark.reference(host, range(24))
+    lead = 3
+    shifted = dict(host, starts=host["starts"] + lead)
+    rows = ("q", "main_kv", "main_kv_scale", "positions", "rope_cache", "main_lengths")
+    for name in rows:
+        shifted[name] = np.concatenate((host[name][:lead], host[name]))
+    actual = np.asarray(csa2(**jax.device_put(shifted), bq=6), np.float32)
+    np.testing.assert_allclose(actual[lead:], expected, atol=3e-3, rtol=3e-2)
+
+
 @pytest.mark.parametrize("batch", [8, 48])
 def test_swa_only_matches_reference(benchmark, batch):
     """main_kv=None is attention over the SWA window alone (compress ratio 0)."""
