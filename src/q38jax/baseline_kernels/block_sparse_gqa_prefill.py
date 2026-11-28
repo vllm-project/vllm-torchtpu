@@ -190,10 +190,11 @@ def _bitset_kernel(first_ref, end_ref, *refs, ranged=False):
 
 
 def _bitset_direct_kernel(first_ref, end_ref, lo_ref, hi_ref, sel_ref, tw_ref, tb_ref, out_ref,
-                          word_v, bit_v):
+                          word_v, bit_v, *, runs: int = 1):
     """q38jax: _bitset_kernel (ranged) reading the [width, k] rank-local selection rows directly:
     the word / bit layout is built in VMEM by one transpose, and the open tail group is one extra
-    8-row chunk (tw_ref / tb_ref, rows 1..7 empty) every word group visits."""
+    8-row chunk (tw_ref / tb_ref, rows 1..7 empty) every word group visits. runs: the rows are
+    that many ascending runs, each with its own chunk ranges."""
     block = pl.program_id(0)
     sel = sel_ref[...].T  # [k, width]
     ok = sel >= 0
@@ -216,8 +217,9 @@ def _bitset_direct_kernel(first_ref, end_ref, lo_ref, hi_ref, sel_ref, tw_ref, t
             return tuple(acc + jnp.where(word == base + k, bit, 0) for k, acc in enumerate(accs))
 
         accs = tuple(jnp.where(tw == base + k, tb, 0) for k in range(8))
-        accs = lax.fori_loop(lo_ref[block * ngroups + index], hi_ref[block * ngroups + index],
-                             accumulate, accs)
+        for r in range(runs):
+            at = (block * ngroups + index) * runs + r
+            accs = lax.fori_loop(lo_ref[at], hi_ref[at], accumulate, accs)
         slab = jnp.zeros((8, width), jnp.int32)
         for k, acc in enumerate(accs):
             for shift in (4, 2, 1):
@@ -229,14 +231,16 @@ def _bitset_direct_kernel(first_ref, end_ref, lo_ref, hi_ref, sel_ref, tw_ref, t
     lax.fori_loop(first_ref[block], end_ref[block], group, None)
 
 
-def _selection_bitset_direct(blocks, tail_word, tail_bit, *, words, query_block, interpret=False):
+def _selection_bitset_direct(blocks, tail_word, tail_bit, *, words, query_block, interpret=False,
+                             runs: int = 1):
     """q38jax: int32[blocks, words, query_block] bitset of rank-local selections blocks [T, k]
     (-1 empty) plus one tail word / bit per row (-1 / 0 none); equals _selection_bitset's
-    local_blocks result. Chunk ranges come from one reduction over blocks, no relayout."""
+    local_blocks result. Chunk ranges come from one reduction over blocks, no relayout. runs: each
+    row is that many equal-width runs, ascending within a run (ranges per run; exact either way)."""
     tokens, k = blocks.shape
     nblocks = tokens // query_block
-    if k % 8 or query_block % 128:
-        raise ValueError("direct bitset needs 8-aligned lists and 128-aligned query blocks")
+    if k % (8 * runs) or query_block % 128:
+        raise ValueError("direct bitset needs 8-aligned runs and 128-aligned query blocks")
     w4 = jnp.where(blocks >= 0, blocks >> 5, -1).reshape(nblocks, query_block, k // 8, 8)
     cmax = jnp.max(w4, axis=(1, 3))
     cmin = jnp.min(jnp.where(w4 >= 0, w4, words), axis=(1, 3))
@@ -245,16 +249,22 @@ def _selection_bitset_direct(blocks, tail_word, tail_bit, *, words, query_block,
     bmin = jnp.minimum(jnp.min(cmin, axis=1), jnp.min(jnp.where(tw >= 0, tw, words), axis=1))
     first = jnp.minimum(bmin, words) // 8
     end = jnp.where(bmax >= 0, bmax // 8 + 1, 0)
-    lo_env = lax.cummin(cmin, axis=1, reverse=True)
-    hi_env = lax.cummax(cmax, axis=1)
+    per = k // 8 // runs  # chunks per run
+    cmin_r = cmin.reshape(nblocks, runs, per)
+    cmax_r = cmax.reshape(nblocks, runs, per)
+    lo_env = lax.cummin(cmin_r, axis=2, reverse=True)
+    hi_env = lax.cummax(cmax_r, axis=2)
     base = 8 * jnp.arange(words // 8, dtype=jnp.int32)
-    lo = jnp.sum(hi_env[:, None, :] < base[None, :, None], axis=2, dtype=jnp.int32)
-    hi = jnp.maximum(jnp.sum(lo_env[:, None, :] < base[None, :, None] + 8, axis=2, dtype=jnp.int32), lo)
+    off = per * jnp.arange(runs, dtype=jnp.int32)[None, None, :]
+    lo = jnp.sum(hi_env[:, None, :, :] < base[None, :, None, None], axis=3, dtype=jnp.int32)
+    hi = jnp.maximum(jnp.sum(lo_env[:, None, :, :] < base[None, :, None, None] + 8, axis=3,
+                             dtype=jnp.int32), lo)
+    lo, hi = lo + off, hi + off  # [nblocks, groups, runs]
     pad = lambda x, fill: jnp.concatenate(
         (x.reshape(nblocks, 1, query_block),
          jnp.full((nblocks, 7, query_block), fill, jnp.int32)), axis=1)
     return pl.pallas_call(
-        _bitset_direct_kernel,
+        functools.partial(_bitset_direct_kernel, runs=runs),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(nblocks,),
@@ -311,6 +321,7 @@ def _selection_bitset(
     interpret=False,
     owned=None,
     local_blocks=False,
+    runs: int = 1,
 ):
     """int32[blocks, words, width] selection bitset without a scatter.
 
@@ -333,7 +344,9 @@ def _selection_bitset(
     if owned is None and direct:
         return _selection_bitset_direct(jnp.where((blocks >= 0) & (blocks < groups), blocks, -1),
                                         word[:, -1], bit[:, -1], words=words,
-                                        query_block=query_block, interpret=interpret)
+                                        query_block=query_block, interpret=interpret, runs=runs)
+    if runs != 1:
+        raise ValueError("selection_runs needs the direct bitset kernel (no DCP, width == block)")
     if local_blocks:
         rank, world, per_tile, live_words = owned
         tw = word[:, -1:]
@@ -885,6 +898,7 @@ def _kernel(
         "return_lse",
         "dcp_world",
         "local_blocks",
+        "selection_runs",
     ),
 )
 def block_sparse_gqa_prefill(
@@ -907,8 +921,11 @@ def block_sparse_gqa_prefill(
     dcp_rank=None,
     dcp_world: int = 1,
     local_blocks: bool = False,
+    selection_runs: int = 1,
 ):
     """Run exact selected-group attention with query-block KV reuse.
+
+    q38jax selection_runs: each blocks row is that many equal-width ascending runs (-1 holes).
 
     q38jax ``local_blocks``: under DCP, blocks hold this rank's selected groups as rank-local ids
     (fused_dcp_blocks.dcp_own_selection), -1 elsewhere.
@@ -1014,6 +1031,8 @@ def block_sparse_gqa_prefill(
     owned_kernel = dcp and envs.VLLM_TPU_QSA_PREFILL_BITSET_OWNED
     if local_blocks and not (owned_kernel and envs.VLLM_TPU_QSA_PREFILL_BITSET_KERNEL):
         raise ValueError("local_blocks needs DCP with the owned bitset kernel")
+    if selection_runs != 1 and not envs.VLLM_TPU_QSA_PREFILL_BITSET_KERNEL:
+        raise ValueError("selection_runs needs the bitset kernel")
     if envs.VLLM_TPU_QSA_PREFILL_BITSET_KERNEL:
         block_bits_native = _selection_bitset(
             blocks,
@@ -1023,6 +1042,7 @@ def block_sparse_gqa_prefill(
             words=global_words if dcp and not owned_kernel else words,
             query_block=query_block // parts,
             width=part_width,
+            runs=selection_runs,
             **(
                 {"owned": (rank, dcp_world, words_per_tile, num_kv_tiles * words_per_tile),
                  "local_blocks": local_blocks}
