@@ -83,8 +83,9 @@ def _emulate_planned(pool, plan, group, shift, values, page_size, capacity):
     rows = np.asarray(plan.rows).reshape(-1, 3, slots)[group]
     masks = np.asarray(plan.masks).reshape(-1, slots, 128)[group]
     bits = np.asarray(paged_swa._value_rows(values))
-    # The writer skips a block of 16 slots (lanes) on its first value row.
-    skipped = np.repeat(rows[1, ::16] < 0, 16)
+    # The writer skips a block of `lanes` slots on its first value row.
+    lanes = paged_swa.pltpu.get_tpu_info().sparse_core.num_lanes
+    skipped = np.repeat(rows[1, ::lanes] < 0, lanes)
     assert ((rows[1:] < 0) == skipped).all()
     for (row, low, high), mask, skip in zip(rows.T, masks, skipped):
         for segment in range(4):
@@ -136,7 +137,8 @@ def test_publish_plan_matches_shifted_native(monkeypatch, case, shift):
 @pytest.mark.parametrize("banked", [False, True])
 @pytest.mark.parametrize("shift", [0, 128])
 @pytest.mark.parametrize("every_pattern", [False, True])
-def test_planned_publish_matches_word_pool(banked, shift, every_pattern):
+@pytest.mark.parametrize("words", [False, True])
+def test_planned_publish_matches_word_pool(banked, shift, every_pattern, words):
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore publication requires TPU")
     from vllm_torchtpu.kernels.mla.paged_swa import (
@@ -166,6 +168,8 @@ def test_planned_publish_matches_word_pool(banked, shift, every_pattern):
     # Group 1 of a two-group plan, as attention plans a stage's SWA groups.
     other = np.where(records >= 0, rows // 2 - 1 - records, records)
     plan = jax.jit(swa_publish_plan)(jnp.asarray(np.stack((other, records))))
+    if words:  # qa_rope's kv_words form of the same device values
+        values = jax.lax.bitcast_convert_type(values, jnp.uint16).astype(jnp.int32)
     actual = write_swa_word_pool_planned(
         pool(), shifted, values, plan, group=1, shift=shift, page_size=page_size
     )

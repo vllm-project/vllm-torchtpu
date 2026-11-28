@@ -54,11 +54,17 @@ def write_swa_word_pool(
 def _publish_swa_sc(raw, records, values, page_size, planned=None):
     """Publish each token pair once, preserving any unmodified BF16 half.
 
+    ``values`` are BF16, or INT32 words holding each value's bits in the low
+    half (`qa_rope`'s ``kv_words``), which the planned writer reads as is.
     ``planned`` (plan, group, shift) packs ``records`` from a
     `swa_publish_plan` of the unshifted records instead of sorting them again.
     """
-    if values.ndim != 2 or values.shape[1] != 512 or values.dtype != jnp.bfloat16:
-        raise ValueError("SWA values must be BF16 [N,512]")
+    if (
+        values.ndim != 2
+        or values.shape[1] != 512
+        or values.dtype not in (jnp.bfloat16, jnp.int32)
+    ):
+        raise ValueError("SWA values must be BF16 [N,512] or their INT32 words")
     if records.shape != values.shape[:1] or records.dtype != jnp.int32:
         raise ValueError("SWA records must be INT32 [N]")
     if not records.size:
@@ -78,17 +84,24 @@ def _publish_swa_sc(raw, records, values, page_size, planned=None):
     ):
         padded = -(-records.size // (lanes * cores)) * (lanes * cores)
         ids, words, masks = prep.swa_word_pool_pack(
-            records, values, capacity=capacity, padded=padded
+            records, _bf16(values), capacity=capacity, padded=padded
         )
     elif planned is not None:
         return _publish_planned(banks, values, *planned, page_size, capacity, info, raw)
     else:
-        ids, words, masks = _pack_native(records, values, capacity, page_size)
+        ids, words, masks = _pack_native(records, _bf16(values), capacity, page_size)
         padding = -ids.size % (lanes * cores)
         ids = jnp.pad(ids, (0, padding), constant_values=-1)
         words = jnp.pad(words, ((0, padding), (0, 0)))
         masks = jnp.pad(masks, ((0, padding), (0, 0)))
     return _publish_packed(banks, ids, words, masks, info, raw)
+
+
+def _bf16(values):
+    """BF16 values from `_publish_swa_sc`'s values or INT32 words."""
+    if values.dtype == jnp.bfloat16:
+        return values
+    return jax.lax.bitcast_convert_type(values.astype(jnp.uint16), jnp.bfloat16)
 
 
 def _pack_native(records, values, capacity, page_size):
@@ -217,11 +230,13 @@ def _value_row(token, segment):
 
 
 def _value_rows(values):
-    """Values widened to 32-bit words, [4T', 128] in [T, 512]'s own tiled
-    order (8-token blocks, segment-major), so no relayout feeds the writer."""
+    """Values as 32-bit words, [4T', 128] in [T, 512]'s own tiled order
+    (8-token blocks, segment-major), so no relayout feeds the writer."""
     tokens = -(-values.shape[0] // 8) * 8
-    # Integer widening keeps every BF16 bit pattern (NaN payloads, denormals).
-    bits = jax.lax.bitcast_convert_type(values, jnp.uint16).astype(jnp.int32)
+    bits = values
+    if values.dtype == jnp.bfloat16:
+        # Integer widening keeps every BF16 bit pattern (NaN payloads, denormals).
+        bits = jax.lax.bitcast_convert_type(values, jnp.uint16).astype(jnp.int32)
     bits = jnp.pad(bits, ((0, tokens - values.shape[0]), (0, 0)))
     return bits.reshape(tokens // 8, 8, 4, 128).transpose(0, 2, 1, 3).reshape(-1, 128)
 

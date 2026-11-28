@@ -699,7 +699,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             # One kernel projects, normalizes and rotates qr/kv; the
             # compressor projects inside its own kernel.
             assert not self._sp_sharded_input  # TP1; SP needs TP > 1
-            qr, kv = self._qa_kv_norm_rope(hidden_states, positions)
+            # CSA2 publishes take KV as the SparseCore writer's 32-bit words.
+            qr, kv = self._qa_kv_norm_rope(
+                hidden_states, positions, kv_words=self._csa2
+            )
             qr_scale = kv_score = None
             indexer_weights = (
                 _value(self.indexer.weights_proj(hidden_states))
@@ -783,13 +786,17 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             self.kv_norm(qr_kv[:, self.q_lora_rank :]),
         )
 
-    def _qa_kv_norm_rope(self, hidden_states, positions, *, emit_qr=True):
+    def _qa_kv_norm_rope(
+        self, hidden_states, positions, *, emit_qr=True, kv_words=False
+    ):
         """Fused ``_fused_wqa_wkv_gemm`` -> ``_split_qkv_and_norm`` -> SWA ``_rotate``.
 
-        Returns ``(qr, kv)``, or the rotated ``kv`` alone without ``emit_qr``.
+        Returns ``(qr, kv)``, or the rotated ``kv`` alone without ``emit_qr``;
+        ``kv_words`` as in `preprocess_ops.qa_rope`.
         """
         layer = self.fused_wqa_wkv
-        return preprocess_ops.qa_rope(emit_qr, self.kv_norm.variance_epsilon)(
+        eps = self.kv_norm.variance_epsilon
+        return preprocess_ops.qa_rope(emit_qr, eps, kv_words)(
             hidden_states,
             layer.weight,
             layer.weight_scale,
@@ -2051,7 +2058,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             preprocess_ops.rope_rows()
             preprocess_ops.rope_paired_rows()
             preprocess_ops.rope_paired_rows_sc()
-            preprocess_ops.qa_rope(True, eps)
+            preprocess_ops.qa_rope(True, eps, kv_words=self._csa2)
             preprocess_ops.qa_rope(False, eps)  # DSpark context KV
             preprocess_ops.qb_rope()
             if self.compressor is not None:

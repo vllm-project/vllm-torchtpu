@@ -116,19 +116,27 @@ def rope_paired_rows_sc() -> Any:
     )
 
 
-def _qa(x, weight, scale, gamma_qr, gamma_kv, rows, *, eps, emit_qr):
+def _qa(x, weight, scale, gamma_qr, gamma_kv, rows, *, eps, emit_qr, kv_words):
     if not x.shape[0]:  # empty dummy batches
         return (
             jnp.zeros((0, gamma_qr.shape[0]), jnp.bfloat16),
-            jnp.zeros((0, gamma_kv.shape[0]), jnp.bfloat16),
+            jnp.zeros((0, gamma_kv.shape[0]), jnp.int32 if kv_words else jnp.bfloat16),
         )
     return qa_kernel.fused_qa_kv_norm_rope(
-        x, weight, scale, gamma_qr, gamma_kv, rows, eps=eps, emit_qr=emit_qr
+        x,
+        weight,
+        scale,
+        gamma_qr,
+        gamma_kv,
+        rows,
+        eps=eps,
+        emit_qr=emit_qr,
+        kv_words=kv_words,
     )
 
 
-def _qa_bridge(emit_qr: bool, eps: float):
-    run = functools.partial(_qa, eps=eps, emit_qr=emit_qr)
+def _qa_bridge(emit_qr: bool, eps: float, kv_words: bool):
+    run = functools.partial(_qa, eps=eps, emit_qr=emit_qr, kv_words=kv_words)
     if emit_qr:
 
         def qa_kv_norm_rope(
@@ -156,22 +164,28 @@ def _qa_bridge(emit_qr: bool, eps: float):
     return kv_norm_rope
 
 
-def _qa_fake(emit_qr):
+def _qa_fake(emit_qr, kv_words):
     def fake(x, weight, weight_scale, gamma_qr, gamma_kv, rope_rows):
-        kv = x.new_empty((x.shape[0], gamma_kv.shape[0]))
+        kv = x.new_empty(
+            (x.shape[0], gamma_kv.shape[0]),
+            dtype=torch.int32 if kv_words else x.dtype,
+        )
         return (x.new_empty((x.shape[0], gamma_qr.shape[0])), kv) if emit_qr else kv
 
     return fake
 
 
-def qa_rope(emit_qr: bool, eps: float) -> Any:
+def qa_rope(emit_qr: bool, eps: float, kv_words: bool = False) -> Any:
     """``(x, w, scale, gamma_qr, gamma_kv, rope_rows) -> (qr, kv)`` or ``kv``.
 
     KV leaves rotated; ``emit_qr=False`` projects only the KV columns.
+    ``kv_words`` returns KV as INT32 words of its BF16 bits, the form the
+    planned SWA publisher reads without widening it again.
     """
     return _get(
-        f"qa_kv_norm_rope{'' if emit_qr else '_kv'}_e{_tag(eps)}",
-        lambda: (_qa_bridge(emit_qr, eps), _qa_fake(emit_qr)),
+        f"qa_kv_norm_rope{'' if emit_qr else '_kv'}{'_words' if kv_words else ''}"
+        f"_e{_tag(eps)}",
+        lambda: (_qa_bridge(emit_qr, eps, kv_words), _qa_fake(emit_qr, kv_words)),
     )
 
 
