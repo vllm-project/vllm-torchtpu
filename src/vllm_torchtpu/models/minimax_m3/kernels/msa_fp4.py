@@ -79,7 +79,8 @@ def rotate_keys(x: jax.Array) -> jax.Array:
 
 
 def rotate_queries(x: jax.Array) -> jax.Array:
-    """``x @ H / n``: pairs with `rotate_keys` to leave dot products unchanged."""
+    """``x @ H / n``: pairs with `rotate_keys` to leave dot products unchanged.
+    `msa_dcp.fold_rotated_queries` repeats this arithmetic in a kernel."""
     n = x.shape[-1]
     return (rotate_keys(x) * (1.0 / n)).astype(x.dtype)
 

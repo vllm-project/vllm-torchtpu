@@ -728,6 +728,68 @@ def merge_pair_candidates(candidates: jax.Array, topk: int) -> jax.Array:
     return jnp.stack(picks, axis=1)
 
 
+# Tokens per grid step of `fold_rotated_queries`.
+_FOLD_BLOCK_TOKENS = 2048
+
+
+def fold_rotated_queries(
+    index_q: jax.Array, pad: int, *, interpret: bool = False
+) -> jax.Array:
+    """`msa_fp4.rotate_queries` of ``index_q [T, G, D]`` as the indexer's f32
+    query rows ``[T * G + pad, D]`` (`msa_indexer.class_plan`'s
+    `fold_queries`): row ``t * G + h`` holds head ``h`` of token ``t``, the
+    `pad` rows after them zeros. Reads the queries head-major, as the group
+    gather leaves them (`ops.msa.gather_group_kv`): as XLA ops the rotation's
+    head-major bf16 output took a copy to (token, head) rows, 27 us per layer
+    at 8K tokens (c64 mixed twin j-b723c516)."""
+    num_tokens, num_heads, head_dim = index_q.shape
+    if index_q.dtype != jnp.bfloat16:
+        rows = msa_fp4.rotate_queries(index_q).reshape(num_tokens * num_heads, head_dim)
+        return jnp.pad(rows.astype(jnp.float32), ((0, pad), (0, 0)))
+    block_t = min(_FOLD_BLOCK_TOKENS, -(-num_tokens // 8) * 8)
+    in_steps = pl.cdiv(num_tokens, block_t)
+
+    def kernel(x_ref, h_ref, o_ref):
+        step = pl.program_id(0)
+
+        def store(masked):
+            token = step * block_t + jax.lax.broadcasted_iota(
+                jnp.int32, (block_t, head_dim), 0
+            )
+            for h in range(num_heads):
+                y = jnp.dot(x_ref[h], h_ref[...], preferred_element_type=jnp.float32)
+                y = (y * (1.0 / head_dim)).astype(jnp.bfloat16).astype(jnp.float32)
+                if masked:
+                    y = jnp.where(token < num_tokens, y, 0.0)
+                o_ref[pl.ds(h, block_t, stride=num_heads), :] = y
+
+        # Only the steps past the last whole block of tokens hold pad rows.
+        whole = num_tokens // block_t
+        pl.when(step < whole)(lambda: store(False))
+        pl.when(step >= whole)(lambda: store(True))
+
+    rows = num_tokens * num_heads + pad
+    return pl.pallas_call(
+        kernel,
+        grid=(pl.cdiv(rows, num_heads * block_t),),
+        in_specs=[
+            pl.BlockSpec(
+                (num_heads, block_t, head_dim),
+                lambda i: (0, jnp.minimum(i, in_steps - 1), 0),
+            ),
+            pl.BlockSpec((head_dim, head_dim), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((num_heads * block_t, head_dim), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((rows, head_dim), jnp.float32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_fold_queries",
+    )(
+        index_q.transpose(1, 0, 2),
+        jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16),
+    )
+
+
 def _class_candidates(
     index_q: jax.Array,
     index_cache: jax.Array,
@@ -742,6 +804,7 @@ def _class_candidates(
     interpret: bool,
     scale_cache: jax.Array | None,
     scale_row: int | None,
+    rotate: bool,
 ) -> jax.Array:
     """Packed candidates ``[T, G * 2 * topk]`` (`pack_candidates` per head,
     head-major) of a prefill-sized step: each `msa_indexer` tile class picks
@@ -754,7 +817,8 @@ def _class_candidates(
     query rows in (token, head) order, as laid out: the block scores are
     blind to the row order within a request, and a (head, token) order took
     a row gather of the queries (~45 us per layer at c64's 8K-token mixed
-    steps, twin j-a202588d).
+    steps, twin j-a202588d). `rotate`: ``index_q`` is still to be rotated
+    (`fold_rotated_queries`).
     """
     num_tokens, num_heads, head_dim = index_q.shape
     rows = jnp.arange(num_tokens * num_heads, dtype=jnp.int32)
@@ -776,6 +840,11 @@ def _class_candidates(
         ),
         scale_cache=scale_cache,
         scale_row=scale_row,
+        fold_queries=functools.partial(
+            fold_rotated_queries, index_q, interpret=interpret
+        )
+        if rotate
+        else None,
         interpret=interpret,
     )
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
@@ -880,6 +949,7 @@ def msa_write_and_candidates_dcp(
         dcp=dcp,
     )
     fp4 = scale_cache is not None
+    rotate_index_q = fp4 and not index_q_rotated
     scale_row = msa_fp4.index_scale_row(num_heads) if fp4 else None
     if fp4:
         kv_cache, index_cache, scale_cache = msa.write_fp4(
@@ -894,8 +964,6 @@ def msa_write_and_candidates_dcp(
             max_num_seqs=max_num_seqs,
             interpret=interpret,
         )
-        if not index_q_rotated:
-            index_q = msa_fp4.rotate_queries(index_q)
     else:
         kv_rows = jnp.concatenate([k, v], axis=-1).reshape(num_tokens, -1)
         kv_cache, index_cache = msa.write_caches(
@@ -930,10 +998,13 @@ def msa_write_and_candidates_dcp(
             interpret=interpret,
             scale_cache=scale_cache,
             scale_row=scale_row,
+            rotate=rotate_index_q,
         )
         if fp4:
             return kv_cache, index_cache, scale_cache, packed
         return kv_cache, index_cache, packed
+    if rotate_index_q:
+        index_q = msa_fp4.rotate_queries(index_q)
     if num_heads == 1:
         scores = msa._block_scores(
             index_q,

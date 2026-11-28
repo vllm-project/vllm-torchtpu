@@ -817,6 +817,7 @@ def _class_scores(
     scale_cache=None,
     scale_row=None,
     q_pad=None,
+    q_rows=None,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
@@ -824,7 +825,8 @@ def _class_scores(
     and `tile_major` (kernel v3) as ``[tiles, P, block_q]``, so a tile's
     scores are contiguous.
     The query rows are padded by ``q_pad >= block_q`` rows (default
-    `block_q`): classes sharing it share one padded copy."""
+    `block_q`): classes sharing it share one padded copy. `q_rows`, if
+    given, are those f32 rows (`class_plan`'s `fold_queries`)."""
     num_tokens, _, head_dim = index_q.shape
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
@@ -849,7 +851,12 @@ def _class_scores(
             f"at most {_SEQ_MASK + 1} requests, got {max_num_seqs}"
         )
     q_pad = block_q if q_pad is None else q_pad
-    q_rows = jnp.pad(index_q[:, 0].astype(jnp.float32), ((0, q_pad), (0, 0)))
+    if q_rows is None:
+        q_rows = jnp.pad(index_q[:, 0].astype(jnp.float32), ((0, q_pad), (0, 0)))
+    elif q_rows.shape != (num_tokens + q_pad, head_dim):
+        raise ValueError(
+            f"expected {num_tokens + q_pad} query rows, got {q_rows.shape}"
+        )
     tile_info = (
         jnp.clip(tile_row0, 0, num_tokens // _ROW_ALIGN * _ROW_ALIGN) << _ROW_SHIFT
     ) | tile_seq
@@ -1119,9 +1126,14 @@ def class_plan(
     scale_cache: jax.Array | None = None,
     scale_row: int | None = None,
     transposed_tile_q: int = _SMALL_TILE_Q_TRANSPOSED,
+    fold_queries: Callable[[int], jax.Array] | None = None,
     interpret: bool = False,
 ) -> _ClassPlan:
-    """`block_scores`' tile classes, unscored (arguments as `block_scores`)."""
+    """`block_scores`' tile classes, unscored (arguments as `block_scores`).
+
+    `fold_queries(pad)`, if given, returns the f32 query rows the kernels
+    read, `index_q`'s rows followed by `pad` zero rows, for a caller that
+    lays them out itself (`index_q` then only gives their shape)."""
     num_tokens, num_heads, _ = index_q.shape
     if num_heads != 1:
         raise NotImplementedError(
@@ -1142,6 +1154,7 @@ def class_plan(
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     active = seq_ids < num_seqs
     is_large = active & (q_lens > block_q)
+    q_pad = max(block_q, large_block_q)
     score = functools.partial(
         _class_scores,
         index_q,
@@ -1154,7 +1167,8 @@ def class_plan(
         scale_row=scale_row,
         # One padded f32 copy of the queries for both classes (~32 us per
         # layer each at DCP 8, c64 twin j-0a66fa2e).
-        q_pad=max(block_q, large_block_q),
+        q_pad=q_pad,
+        q_rows=None if fold_queries is None else fold_queries(q_pad),
     )
     # Large requests have more than block_q tokens each.
     max_large = min(max_num_seqs, num_tokens // (block_q + 1))

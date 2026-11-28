@@ -110,3 +110,22 @@ def test_class_candidates_match_token_order(
     monkeypatch.setattr(msa_indexer, "is_prefill_step", lambda *_: False)
     want = np.asarray(run())
     np.testing.assert_array_equal(got[:num_real], want[:num_real])
+
+
+@pytest.mark.parametrize("num_tokens,heads", [(1000, 2), (7680, 2), (40, 4), (37, 2)])
+def test_fold_rotated_queries_match_xla(num_tokens, heads):
+    rng = np.random.default_rng(num_tokens)
+    q = jnp.asarray(
+        3 * rng.standard_normal((num_tokens, heads, HEAD_DIM)), jnp.bfloat16
+    )
+    pad = 512
+    want = jnp.pad(
+        msa_fp4.rotate_queries(q)
+        .reshape(num_tokens * heads, HEAD_DIM)
+        .astype(jnp.float32),
+        ((0, pad), (0, 0)),
+    )
+    got = msa_dcp.fold_rotated_queries(q, pad, interpret=True)
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint32), np.asarray(want).view(np.uint32)
+    )
