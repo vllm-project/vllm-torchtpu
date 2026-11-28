@@ -1344,9 +1344,15 @@ def attend_and_merge(
 
     def scatter(out):
         # The decode rows go back to their places (the others are dropped):
-        # a scatter of `rows` rows.
-        dest = jnp.where(p < num_decode, src_row, num_tokens)
-        return out.at[dest].set(dcp_out, mode="drop")
+        # a scatter of `rows` rows. The places ascend with cu_q_lens and the
+        # dropped rows take distinct ones past the end: sorted unique indices
+        # need no sort, which keeps this branch small (a cond with a
+        # code-heavy branch idled the decode-prefix path ~7 us per layer at
+        # c8k, twin j-b723c516).
+        dest = jnp.where(p < num_decode, src_row, num_tokens + p)
+        return out.at[dest].set(
+            dcp_out, mode="drop", indices_are_sorted=True, unique_indices=True
+        )
 
     prefix = jnp.all((p >= num_decode) | (src_row == p))
     # The barrier keeps the consumer's ops out of the branches: XLA sank the
