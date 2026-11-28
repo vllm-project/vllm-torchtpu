@@ -458,6 +458,7 @@ def test_the_connector_hooks_are_read_through_named_interfaces():
     s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=connector)
     assert s._transfer_poller is connector
     assert s._hit_resolver is connector
+    assert s._hit_estimator is connector
     # A connector without the hooks gets none of them.
     s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
     assert s._transfer_poller is None
