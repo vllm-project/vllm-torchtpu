@@ -154,6 +154,26 @@ def test_all_to_all_path_gives_each_rank_its_rows(monkeypatch, ranks, mode, e4m3
         assert _rel(got, ref[r * rows : (r + 1) * rows]) < tol
 
 
+def test_row_scales_are_exact_powers_of_two():
+    """The least power of two >= amax / 448, also where amax / 448 is one."""
+    gen = torch.Generator().manual_seed(2)
+    x = torch.randn(256, K, generator=gen)
+    x = x * torch.exp2(torch.randint(-90, 90, (256, 1), generator=gen))
+    x[:64, 0] = 448 * torch.exp2(torch.ceil(torch.log2(x[:64].abs().amax(-1))))
+    x = x.bfloat16()
+    q, scale = sp_o_proj._quantize_rows_pow2(_jax(x))
+    amax = x.float().abs().amax(-1, keepdim=True).double().numpy()
+    want = np.exp2(np.ceil(np.log2(amax / 448)))
+    assert np.array_equal(np.asarray(scale, np.float64), want)
+    want_q = (x.double().numpy() / want).astype(np.float32)
+    assert np.array_equal(
+        np.asarray(q.astype(jnp.float32)),
+        np.asarray(
+            _jax(torch.from_numpy(want_q).to(torch.float8_e4m3fn)).astype(jnp.float32)
+        ),
+    )
+
+
 def test_armed_rank_is_decided_for_the_whole_group(monkeypatch):
     """A mesh in device-id order (local ranks on devices 0,1,4,5,6,7,2,3):
     ranks whose own index matches must not take the path alone."""
