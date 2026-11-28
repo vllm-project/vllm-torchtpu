@@ -17,13 +17,13 @@ if __name__ == "__main__":
         return float(jnp.max(jnp.abs(a - b)) / (jnp.max(jnp.abs(b)) + 1e-30))
 
     for combine in (False, True):
-        for idx in ((1, 0), (0, 1)):
+        for idx, tile in (((1, 0), {"tm": 128}), ((0, 1), {"tm": 32, "mr": 128})):
             args = (out, inj) if combine else (None, None)
-            xo, b, i = hc_kernel.combine_mix(x, *args, p, idx, tm=128, interpret=True)
+            xo, b, i = hc_kernel.combine_mix(x, *args, p, idx, interpret=True, **tile)
             xr = R.hc_combine(x, out, inj) if combine else x
             br, ir = R.hc_mix(xr, jax.tree.map(lambda a: a[idx], p))
-            print(f"combine={combine} idx={idx} x {rel(xo, xr):.2e} block_in {rel(b, br):.2e} "
-                  f"inj {rel(i, ir):.2e}")
+            print(f"combine={combine} idx={idx} {tile} x {rel(xo, xr):.2e} "
+                  f"block_in {rel(b, br):.2e} inj {rel(i, ir):.2e}")
     _, b, i = hc_kernel.combine_mix(x, out, inj, {k: v[0, 0] for k, v in p.items() if k != "wi"},
                                     emit_x=False, tm=128, interpret=True)
     br, _ = R.hc_mix(R.hc_combine(x, out, inj), {k: v[0, 0] for k, v in p.items()}, inject=False)

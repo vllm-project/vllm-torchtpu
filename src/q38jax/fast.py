@@ -48,8 +48,8 @@ mm = R.mm
 def _combine_mix(x, out, inj, p, idx: tuple[int, ...] = (), emit_x: bool = True):
     """Residual combine (skipped when out is None) then the HC mix of module p[idx]."""
     if env_bool("Q38JAX_HC_KERNEL", True):  # read per trace: --env lands after import
-        tile = {k: int(os.environ[e]) for k, e in (("tm", "Q38JAX_HC_TM"), ("lc", "Q38JAX_HC_LC"))
-                if e in os.environ}  # tuning knobs, read at trace time
+        knobs = (("tm", "Q38JAX_HC_TM"), ("lc", "Q38JAX_HC_LC"), ("mr", "Q38JAX_HC_MR"))
+        tile = {k: int(os.environ[e]) for k, e in knobs if e in os.environ}  # read at trace time
         return hc_kernel.combine_mix(x, out, inj, p, idx, emit_x, interpret=pallas_interpret(),
                                      **tile)
     if out is not None:
