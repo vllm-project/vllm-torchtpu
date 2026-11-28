@@ -382,18 +382,15 @@ def _process_fp8_linear_weights(
     return weight.contiguous(), weight_scale, desired_quant_dtype, requant_block_size
 
 
-def _quantize_and_format_single_moe_weight(
-    w: torch.Tensor,
-    *,
-    name: str,
-    quant_dtype: torch.dtype,
-    block_size: int | None,
-    activation: str = "",
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a float32 MoE weight tensor to FP8 and format for the GMM kernel.
+def _pad_moe_weight_layout(
+    w: torch.Tensor, *, name: str, activation: str = ""
+) -> torch.Tensor:
+    """Lay out a `[E, out, in]` MoE weight (or its `[E, out, 1]` scale) for GMM.
 
-    Handles swigluoai deinterleaving (for w13), 128-alignment padding,
-    block alignment validation, quantization, transpose, and scale reshaping.
+    Deinterleaves swigluoai w13 and zero-pads the intermediate dimension to a
+    multiple of 128 (w13 rows, w2 columns). Both are along whole rows or
+    columns, so they commute with per-row quantization and apply to float and
+    already-quantized tensors alike.
     """
     if activation == "swigluoai" and name == "w13":
         w1 = w[:, ::2, :]
@@ -414,6 +411,38 @@ def _quantize_and_format_single_moe_weight(
         if aligned_inter != inter:
             pad_w = w.new_zeros(w.shape[0], w.shape[1], aligned_inter - inter)
             w = torch.cat([w, pad_w], dim=2).contiguous()
+    return w
+
+
+def _format_moe_weight_for_gmm(
+    w: torch.Tensor, w_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transpose a quantized `[E, out, in]` weight and reshape its scale for GMM."""
+    w = w.transpose(1, 2).contiguous()
+
+    # Reshape scales for GMM kernel.
+    # The `unsqueeze(2)` view is backed by the 3-D scale buffer, which
+    # torch_tpu would re-materialize as a per-step `tt_jit_as_strided`
+    # program at the GMM `pallas.jax_op` boundary. `fresh_buffer` gives the
+    # persistent parameter a plain 4-D buffer of its own.
+    s = w_scale.transpose(1, 2).contiguous().to(torch.float32)
+    return w, fresh_buffer(s.unsqueeze(2))
+
+
+def _quantize_and_format_single_moe_weight(
+    w: torch.Tensor,
+    *,
+    name: str,
+    quant_dtype: torch.dtype,
+    block_size: int | None,
+    activation: str = "",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a float32 MoE weight tensor to FP8 and format for the GMM kernel.
+
+    Handles swigluoai deinterleaving (for w13), 128-alignment padding,
+    block alignment validation, quantization, transpose, and scale reshaping.
+    """
+    w = _pad_moe_weight_layout(w, name=name, activation=activation)
 
     if block_size is not None and w.shape[-1] % block_size != 0:
         raise ValueError(
@@ -425,19 +454,7 @@ def _quantize_and_format_single_moe_weight(
     w, w_scale = quantize_tensor(
         w, quant_dtype=quant_dtype, axis=-1, block_size=block_size
     )
-
-    w = w.transpose(1, 2).contiguous()
-
-    # Reshape scales for GMM kernel.
-    # The `unsqueeze(2)` view is backed by the 3-D scale buffer, which
-    # torch_tpu would re-materialize as a per-step `tt_jit_as_strided`
-    # program at the GMM `pallas.jax_op` boundary. `fresh_buffer` gives the
-    # persistent parameter a plain 4-D buffer of its own.
-    if w_scale is not None:
-        s = w_scale.transpose(1, 2).contiguous().to(torch.float32)
-        w_scale = fresh_buffer(s.unsqueeze(2))
-
-    return w, w_scale
+    return _format_moe_weight_for_gmm(w, w_scale)
 
 
 def _requantize_expert_chunks(
