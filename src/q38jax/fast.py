@@ -585,6 +585,22 @@ def _select_sp_pair(qi: jax.Array, kc: jax.Array, c0, d, layer: int) -> jax.Arra
     return jnp.concatenate([half(g, r), _partner(half(g, 1 - r))], 1)
 
 
+def _indexer_proj(a_in, w, pos_l, fused: tuple | None) -> tuple[jax.Array, jax.Array]:
+    """Indexer qi [Tl, NIDX, DIDX] and k_raw [Tl, DIDX]. XLA by default: the top-k flips on the
+    last bit of qi, and the projection kernel's rounding is not the reference's (thousands of
+    rows' selections differ); Q38JAX_QSA_IDX_KERNEL=1 uses it anyway (A/B)."""
+    tl = a_in.shape[0]
+    if fused is not None and os.environ.get("Q38JAX_QSA_IDX_KERNEL", "0") == "1":
+        ws, li, cos, sin = fused
+        qi, k_raw = qsa_proj.proj_norm_rope(a_in, ws["widx"], li, w["iq_norm"], C.DIDX,
+                                            C.NIDX * C.DIDX, C.DIDX, cos, sin)
+        return qi.reshape(tl, C.NIDX, C.DIDX), k_raw
+    idx = mm(a_in, w["widx"])
+    qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
+                                    w["iq_norm"])), pos_l))
+    return qi, _bf(idx[:, C.NIDX * C.DIDX :])
+
+
 def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: int = 0,
                  wstk: dict | None = None):
     """Sequence-parallel QSA (layout.qsa_sp): this device's tokens a_in [Tl, H] with all 24 q heads
@@ -601,14 +617,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     if fused:  # projection + norm + rope kernels on the stacked weights (no per-layer slice copy)
         ws, li = (wstk, layer) if wstk is not None else (jax.tree.map(lambda a: a[None], w), 0)
         cos, sin = qsa_proj.rope_tables(pos_l)
-        qi, k_raw = qsa_proj.proj_norm_rope(a_in, ws["widx"], li, w["iq_norm"], C.DIDX,
-                                            C.NIDX * C.DIDX, C.DIDX, cos, sin)
-        qi = qi.reshape(tl, C.NIDX, C.DIDX)
-    else:
-        idx = mm(a_in, w["widx"])
-        qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
-                                        w["iq_norm"])), pos_l))
-        k_raw = _bf(idx[:, C.NIDX * C.DIDX :])
+    qi, k_raw = _indexer_proj(a_in, w, pos_l, (ws, li, cos, sin) if fused else None)
     pooled = _bf(jnp.mean(k_raw.astype(F32).reshape(tl // C.COMPRESS, C.COMPRESS, C.DIDX), 1))
     kc_l = _bf(R.rope(_bf(R.gemma_rms(pooled, w["ik_norm"])), pos_l[:: C.COMPRESS]))
     kc_new = layout.kc_chunk_sp(jax.lax.all_gather(kc_l, AX, tiled=True))[None]
@@ -720,14 +729,7 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
     if fused:  # projection + norm + rope kernels on the stacked weights (no per-layer slice copy)
         ws, li = (wstk, layer) if wstk is not None else (jax.tree.map(lambda a: a[None], w), 0)
         cos, sin = qsa_proj.rope_tables(pos_l)
-        qi, k_raw = qsa_proj.proj_norm_rope(a_in, ws["widx"], li, w["iq_norm"], C.DIDX,
-                                            C.NIDX * C.DIDX, C.DIDX, cos, sin)
-        qi = qi.reshape(tl, C.NIDX, C.DIDX)
-    else:
-        idx = mm(a_in, w["widx"])
-        qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
-                                        w["iq_norm"])), pos_l))
-        k_raw = _bf(idx[:, C.NIDX * C.DIDX :])
+    qi, k_raw = _indexer_proj(a_in, w, pos_l, (ws, li, cos, sin) if fused else None)
     pooled = _bf(jnp.mean(k_raw.astype(F32).reshape(tl // C.COMPRESS, C.COMPRESS, C.DIDX), 1))
     kc_l = _bf(R.rope(_bf(R.gemma_rms(pooled, w["ik_norm"])), pos_l[:: C.COMPRESS]))
     kc_new = layout.kc_chunk(jax.lax.all_gather(kc_l, AX, tiled=True))  # [DCP, T/256, 16, 2, lanes]
