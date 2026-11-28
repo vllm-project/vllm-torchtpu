@@ -134,11 +134,20 @@ def _topk_body(
         m = jnp.bitwise_and(jnp.right_shift(bits, 31), jnp.int32(MONO_MASK))
         return jnp.bitwise_xor(bits, m)
 
+    # p == 1: key 0 (score +0.0, common under relu scoring) is its own L0 bucket, so a k-th
+    # score of exactly 0 is found without the three refinement walks. Windows of prefix 0 above
+    # shift 0 then hold only positive keys.
+    zero_split = p == 1
+    l0_chunks = (NUM_BUCKETS + LANES) // LANES if zero_split else NUM_BUCKETS // LANES
+
     def key_window(prefix, shift):
         """Scalar bounds of the key range ``key >> shift == prefix``."""
         lo = jnp.left_shift(prefix, shift)
         hi = jnp.bitwise_or(lo, jnp.left_shift(jnp.int32(1), shift) - 1)
-        return jnp.maximum(lo, neg_inf_key + 1) - 1, jnp.maximum(hi, neg_inf_key)
+        lo_excl = jnp.maximum(lo, neg_inf_key + 1) - 1
+        if zero_split:
+            lo_excl = jnp.where((prefix == 0) & (shift > 0), 0, lo_excl)
+        return lo_excl, jnp.maximum(hi, neg_inf_key)
 
     def zero_hist(bound):
         def body(i):
@@ -238,7 +247,7 @@ def _topk_body(
             i_hi = jnp.clip(row_eff_len - col_base, 0, slice_len)
         walk_chunks = _cdiv_dyn(i_hi)
 
-        zero_hist(NUM_BUCKETS // LANES)
+        zero_hist(l0_chunks)
 
         @pl.when(i_hi > 0)
         def _():
@@ -253,16 +262,18 @@ def _topk_body(
                 key = monotone_key(scores_vmem[pl.ds(i * LANES, LANES)])
                 scores_vmem[pl.ds(i * LANES, LANES)] = key
                 bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
+                if zero_split:
+                    bucket = bucket + jnp.where(key > 0, 1, 0)
                 hist_add(bucket, key > neg_inf_key)
 
             plsc.parallel_loop(0, walk_chunks, unroll=SCAN_UNROLL)(hist0_body)
 
         sync_and_reduce_hist(0, active)
 
-        total = scan_glob(NUM_BUCKETS // LANES)
+        total = scan_glob(l0_chunks)
         keep_all = total <= k
 
-        b_star = find_bucket(NUM_BUCKETS // LANES, total - k)
+        b_star = find_bucket(l0_chunks, total - k)
         cum_at = vec_at(glob_vmem, b_star)
         cum_lo = jnp.where(b_star > 0, vec_at(glob_vmem, jnp.maximum(b_star - 1, 0)), 0)
         c_hi = total - cum_at
@@ -272,6 +283,11 @@ def _topk_body(
         prefix = b_star - jnp.int32(NUM_BUCKETS // 2)
         shift = jnp.int32(L0_SHIFT)
         done = keep_all | (quota == cnt)
+        if zero_split:
+            is_zero = b_star == NUM_BUCKETS // 2
+            prefix = jnp.where(b_star > NUM_BUCKETS // 2, prefix - 1, prefix)
+            shift = jnp.where(is_zero, 0, shift)
+            done = done | is_zero
 
         for lvl_idx, (lvl_shift, lvl_mask) in enumerate(REFINEMENT_LEVELS, start=1):
             hist_bound = jnp.where(done, 0, NUM_BUCKETS // LANES)
