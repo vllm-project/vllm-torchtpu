@@ -58,14 +58,39 @@ from vllm_torchtpu.kernels.megablox.exchange_plan import (
     exchange_plan,
     exchange_plan_supported,
 )
-from vllm_torchtpu.kernels.megablox.gmm_v2 import owner_token_sum
-from vllm_torchtpu.kernels.megablox.row_copy import copy_send_rows
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    DEFAULT_SCATTER_STAGE_SLOTS,
+    owner_token_sum,
+)
+from vllm_torchtpu.kernels.megablox.route_plan import (
+    OwnerPlan,
+    local_route_plan,
+    local_route_plan_supported,
+)
+from vllm_torchtpu.kernels.megablox.row_copy import (
+    copy_send_rows,
+    copy_send_rows_fp8,
+    fp8_rows_supported,
+    fp8_source_rows,
+)
+from vllm_torchtpu.kernels.megablox.sc_dispatch import (
+    after_drain,
+    sc_dispatch,
+    sc_drain,
+    sc_local_send_plan,
+    sc_local_send_plan_supported,
+    sender_region_rows,
+)
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     fused_moe_scatter,
     fused_moe_scatter_planned,
+    scatter_mlp_buckets,
     scatter_moe_supported,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 DP_AXIS = "dp"
 TP_AXIS = "tp"
@@ -75,6 +100,9 @@ _ROUTE_TILE = 128
 # Largest factor used where the full-size exchange stays on the one-hot path:
 # its rerun is cheap there, so larger buffers cost more than they save.
 _ONEHOT_FALLBACK_FACTOR = 2.0
+# The SC dispatch's barrier semaphore: the expert kernels take 1 and 2,
+# `dma_all_gather` 6.
+_SC_DISPATCH_COLLECTIVE_ID = 8
 
 
 def _member_index(
@@ -130,11 +158,33 @@ def _tile_rows(a: jax.Array) -> jax.Array:
     return a.reshape(rows, 1, hidden)
 
 
+def _fp8_scales(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """The float32 scale of each row of ``x`` [S, H] for fp8 e4m3 (amax / 448;
+    1 where that is not a normal float32: an all-zero row, or one so small
+    that its fp8 values round to zero) and its inverse: the row's fp8 values
+    are ``x * inverse``. Non-finite values count as zeros, as the bf16
+    exchange's row copies treat them."""
+    xf = x.astype(jnp.float32)
+    amax = jnp.max(jnp.where(jnp.isfinite(xf), jnp.abs(xf), 0.0), axis=1)
+    scale = amax / 448.0
+    scale = jnp.where(scale >= jnp.finfo(jnp.float32).tiny, scale, 1.0)
+    return scale, 1.0 / scale
+
+
 # A packed route with expert id -1 and weight +0.0: what an empty slot reads.
 _EMPTY_ROUTE = -1 << 16
 
 
-def _gather_routing(topk_ids: jax.Array, topk_weights: jax.Array, *, dma_members=0):
+def _pack_routes(topk_ids: jax.Array, topk_weights: jax.Array) -> jax.Array:
+    """[S, K] routes as int32 words: the expert id in the high 16 bits, the
+    bf16 weight's bits in the low 16."""
+    bits = jax.lax.bitcast_convert_type(topk_weights, jnp.uint16).astype(jnp.int32)
+    return jnp.left_shift(topk_ids, 16) | bits
+
+
+def _gather_routing(
+    topk_ids: jax.Array, topk_weights: jax.Array, *, dma_members=0, extra=None
+):
     """All-gather the DP group's routing in one collective when it packs:
     a bf16 weight and an expert id below 2**15 share one int32. With
     ``dma_members`` (the DP group's size) the packed routing travels by
@@ -142,8 +192,9 @@ def _gather_routing(topk_ids: jax.Array, topk_weights: jax.Array, *, dma_members
 
     Returns the gathered ids [D, S, K], a function that reads the routes of
     the given flat (member, token) rows (an out-of-range row reads expert id
-    -1 with weight 0), and the packed routes [D * S, K] and [D, K, S] (None
-    unpacked).
+    -1 with weight 0), the packed routes [D * S, K] and [D, K, S] (None
+    unpacked), and ``extra`` [S] int32 (one more word per token, packed
+    routing only) gathered as [D, S] (None without it).
     """
     if topk_weights.dtype != jnp.bfloat16:
         ids = jax.lax.all_gather(topk_ids, DP_AXIS)
@@ -157,15 +208,27 @@ def _gather_routing(topk_ids: jax.Array, topk_weights: jax.Array, *, dma_members
                 flat_weights.at[rows].get(mode="fill", fill_value=0),
             )
 
-        return ids, read, None, None
-    bits = jax.lax.bitcast_convert_type(topk_weights, jnp.uint16).astype(jnp.int32)
-    routes = jnp.left_shift(topk_ids, 16) | bits
+        assert extra is None
+        return ids, read, None, None, None
+    routes = _pack_routes(topk_ids, topk_weights)
+    topk = routes.shape[1]
+    gathered_extra = None
     if dma_members:
         # One [K, S] block per member: the tokens fill the lanes.
-        words = dma_all_gather(routes.T, axis=DP_AXIS, num_members=dma_members)
+        block = routes.T if extra is None else jnp.concatenate([routes.T, extra[None]])
+        words = dma_all_gather(block, axis=DP_AXIS, num_members=dma_members)
+        if extra is not None:
+            gathered_extra = words[:, topk]
+            words = words[:, :topk]
         packed = jnp.swapaxes(words, 1, 2)
     else:
-        packed = jax.lax.all_gather(routes, DP_AXIS)
+        block = (
+            routes if extra is None else jnp.concatenate([routes, extra[:, None]], 1)
+        )
+        packed = jax.lax.all_gather(block, DP_AXIS)
+        if extra is not None:
+            gathered_extra = packed[:, :, topk]
+            packed = packed[:, :, :topk]
         words = jnp.swapaxes(packed, 1, 2)
 
     def read(rows):
@@ -177,6 +240,7 @@ def _gather_routing(topk_ids: jax.Array, topk_weights: jax.Array, *, dma_members
         read,
         packed.reshape(-1, packed.shape[-1]),
         words,
+        gathered_extra,
     )
 
 
@@ -266,21 +330,44 @@ def _exclusive_cumsum(a: jax.Array, axis: int) -> jax.Array:
     return jnp.cumsum(a, axis=axis, dtype=jnp.int32) - a
 
 
-def route_order(ids: jax.Array, in_group: jax.Array) -> jax.Array:
+def _tie_order(
+    shape: tuple[int, ...], axis: int, computed: jax.Array | None = None
+) -> jax.Array:
+    """Order of a token's routes naming one expert, of ``shape`` with the
+    routes along ``axis``: computed routes first (``computed`` of ``shape``,
+    see `route_order`; None: all), each by k."""
+    topk = shape[axis]
+    k = jax.lax.broadcasted_iota(jnp.int32, shape, axis % len(shape))
+    return k if computed is None else jnp.where(computed, k, topk + k)
+
+
+def _positions(key: jax.Array, tie: jax.Array, axis: int) -> jax.Array:
+    """Each entry's position along ``axis`` in (key, tie) order: the entries
+    there with a smaller key, or an equal key and a smaller tie (a permutation
+    where the pairs are distinct)."""
+    other = axis - 1 if axis < 0 else axis + 1
+    key_o, key_e = jnp.expand_dims(key, other), jnp.expand_dims(key, axis)
+    tie_o, tie_e = jnp.expand_dims(tie, other), jnp.expand_dims(tie, axis)
+    before = (key_o < key_e) | ((key_o == key_e) & (tie_o < tie_e))
+    return before.sum(axis=axis, dtype=jnp.int32)
+
+
+def route_order(
+    ids: jax.Array, in_group: jax.Array, computed: jax.Array | None = None
+) -> jax.Array:
     """Position of each route among its token's routes: the routes to experts of
     this TP rank's DP group first, by expert id (so grouped by member in DP
     order, each member's routes in its expert order), then the others.
 
     ``ids``/``in_group`` [N, K]; returns int32 [N, K], a permutation of 0..K-1
     per row. Expert and sending ranks compute it from the same routing.
+    Routes naming one expert go by k, those the expert computes first
+    (``computed`` [N, K], where padded routes are skipped; None: all).
     """
     topk = ids.shape[-1]
     k = jnp.arange(topk, dtype=jnp.int32)
     key = jnp.where(in_group, ids, (1 << 20) + k)
-    before = (key[..., None, :] < key[..., :, None]) | (
-        (key[..., None, :] == key[..., :, None]) & (k[None, :] < k[:, None])
-    )
-    return before.sum(axis=-1, dtype=jnp.int32)
+    return _positions(key, _tie_order(key.shape, -1, computed), -1)
 
 
 def route_plan(
@@ -301,10 +388,10 @@ def route_plan(
     ``gathered_ids`` [D, S, K]: the group's expert ids by DP position;
     ``in_row`` [D, S]: the receive row of token ``t`` of member ``s`` when it
     reaches this rank (rows hold the sources in DP order, each in its token
-    order); ``dests(ids)`` with ``ids`` [K, D, S] -> (member [D, S], row
-    [K, D, S], number of members, receive rows): where each route's output
-    goes. ``gathered_weights`` [D, S, K] (skipping padded tokens): a route
-    with weight 0 is not computed.
+    order); ``dests(ids, computed)`` with ``ids`` and the routes this rank
+    computes [K, D, S] -> (member [D, S], row [K, D, S], number of members,
+    receive rows): where each route's output goes. ``gathered_weights``
+    [D, S, K] (skipping padded tokens): a route with weight 0 is not computed.
 
     Returns (token_sorted, group_sizes, dest_member, dest_row) over the first
     ``routes`` routes in (local expert, source, token, k) order. A receive row
@@ -323,7 +410,7 @@ def route_plan(
         weights = jnp.moveaxis(gathered_weights, -1, 0)
         weights = jnp.where(jnp.isfinite(weights), weights, 0)
         valid = valid & (weights != 0)
-    member, row, total_members, recv_rows = dests(ids)
+    member, row, total_members, recv_rows = dests(ids, valid)
     expert = jnp.where(valid, local, local_num_experts)
     member = jnp.broadcast_to(member[None], ids.shape)
     experts = jnp.arange(local_num_experts, dtype=jnp.int32)[:, None, None, None]
@@ -386,34 +473,36 @@ def route_plan(
     return token_sorted, group_sizes, dest_member, dest_row
 
 
-def _rank_along_k(key):
-    """[K, ...] distinct keys per route column -> each key's rank among its
-    column (the number of smaller keys), the reduction running over the major
-    axis."""
-    return (key[:, None] < key[None, :]).sum(axis=0, dtype=jnp.int32)
+def _rank_along_k(key, computed=None):
+    """[K, ...] keys per route column -> each route's position in its column:
+    the routes before it by key, equal keys in `_tie_order` (``computed``
+    [K, ...] or None), the reduction running over the major axis: a
+    permutation of 0..K-1 per column."""
+    return _positions(key, _tie_order(key.shape, 0, computed), 0)
 
 
-def streamed_dests(ids, *, member_index, dp_size):
-    """`route_plan` destinations of `_streamed_combine` (``ids`` [K, D, S]):
-    token ``t`` of member ``s`` gets its routes back at rows ``route_order *
-    S + t`` of ``s``."""
+def streamed_dests(ids, computed=None, *, member_index, dp_size):
+    """`route_plan` destinations of `_streamed_combine` (``ids`` [K, D, S],
+    ``computed`` the routes computed or None): token ``t`` of member ``s``
+    gets its routes back at rows ``route_order * S + t`` of ``s``."""
     topk, _, num_tokens = ids.shape
     t = jnp.arange(num_tokens, dtype=jnp.int32)
     member = jnp.broadcast_to(
         jnp.arange(dp_size, dtype=jnp.int32)[:, None], ids.shape[1:]
     )
     # route_order, k-major: routes of this TP rank's group first by expert id,
-    # then the others by k (keys distinct per token).
+    # then the others by k.
     k = jnp.arange(topk, dtype=jnp.int32)[:, None, None]
     key = jnp.where(member_index(ids) < dp_size, ids, (1 << 20) + k)
-    row = _rank_along_k(key) * num_tokens + t
+    row = _rank_along_k(key, computed) * num_tokens + t
     return member, row, dp_size, num_tokens * topk
 
 
-def owner_dests(ids, *, dp_size, tp_size, local_num_experts):
-    """`route_plan` destinations of `_owner_combine` (``ids`` [K, D, S]):
-    token ``t`` of member ``s`` is owned by TP rank ``t // blk`` of engine
-    ``s``, which gets its routes at rows ``owner_order * blk + t % blk``."""
+def owner_dests(ids, computed=None, *, dp_size, tp_size, local_num_experts):
+    """`route_plan` destinations of `_owner_combine` (``ids`` [K, D, S],
+    ``computed`` the routes computed or None): token ``t`` of member ``s`` is
+    owned by TP rank ``t // blk`` of engine ``s``, which gets its routes at
+    rows ``owner_order * blk + t % blk``."""
     topk, _, num_tokens = ids.shape
     blk = -(-num_tokens // tp_size)
     s = jnp.arange(dp_size, dtype=jnp.int32)[:, None]
@@ -424,7 +513,7 @@ def owner_dests(ids, *, dp_size, tp_size, local_num_experts):
         ids, dp_size=dp_size, tp_size=tp_size, local_num_experts=local_num_experts
     )
     k = jnp.arange(topk, dtype=jnp.int32)[:, None, None]
-    order = _rank_along_k(jnp.where(valid, key, (1 << 24) + k))
+    order = _rank_along_k(jnp.where(valid, key, (1 << 24) + k), computed)
     row = order * blk + t % blk
     return member, row, dp_size * tp_size, blk * topk
 
@@ -442,7 +531,7 @@ def _sender_routes(
     valid = member < dp_size
     if skip_padded_tokens:
         valid = valid & (weights != 0)
-    order = route_order(topk_ids, member < dp_size)
+    order = route_order(topk_ids, member < dp_size, valid)
     pick = order[:, :, None] == jnp.arange(topk, dtype=jnp.int32)  # [S, k, j]
     member_s = jnp.where(pick, member[:, :, None], 0).sum(axis=1).T
     valid_s = (pick & valid[:, :, None]).any(axis=1).T
@@ -784,6 +873,8 @@ def _capacity_exchange(
     row_scatter=False,
     send_index_rows_minor=False,
     planned=None,
+    fp8=None,
+    route_kernel=None,
 ):
     """Send and receive buffers of ``rows`` rows, filled without gaps.
 
@@ -805,6 +896,15 @@ def _capacity_exchange(
     ``send_index_rows_minor``). ``planned`` (an `ExchangePlan`, with
     ``streamed`` and ``plan``): the sizes, offsets, send index and receive
     rows come from the plan kernel instead (same integers).
+    ``fp8`` = (inverse scales [S], scales gathered [D, S]) (with ``planned``,
+    ``row_scatter`` and ``row_gather``): the send kernel quantizes the token
+    rows to fp8 and the exchange moves them as uint32 words (`fp8_row_words`:
+    a 32-bit transport type keeps the all-to-all offloaded); the row gather
+    dequantizes each with its token's scale.
+    ``route_kernel`` (with ``planned``): `local_route_plan` bound to the
+    gathered routing, which computes the routes `route_plan` gives (and the
+    fp8 receive rows' scales, and the owner combine's `owner_plan`) in one
+    kernel.
     """
     num_tokens, hidden = x.shape
     local_num_experts = w1.shape[0]
@@ -854,19 +954,49 @@ def _capacity_exchange(
             send_start, send_sizes = planned.send_start, planned.send_sizes
             send_landing, recv_sizes = planned.send_landing, planned.recv_sizes
             send_index, in_row = planned.send_index, planned.in_row
-        dests, gathered_weights = plan
-        routes_plan = route_plan(
-            gathered_ids,
-            in_row,
-            fits,
-            experts_start,
-            dests,
-            local_num_experts=local_num_experts,
-            routes=routes,
-            rows=rows,
-            gathered_weights=gathered_weights,
+        fp8_rows = (
+            fp8 is not None and row_scatter and row_gather and planned is not None
         )
-        if row_scatter and planned is not None:
+        row_scale = None
+        extra = {}
+        if route_kernel is not None:
+            local_plan = route_kernel(
+                fits=fits.astype(jnp.int32)[None],
+                scale=fp8[1] if fp8_rows else None,
+            )
+            routes_plan = local_plan[:4]
+            row_scale = local_plan.row_scale
+            if local_plan.owner is not None:
+                extra["owner_arrays"] = local_plan.owner
+        else:
+            dests, gathered_weights = plan
+            routes_plan = route_plan(
+                gathered_ids,
+                in_row,
+                fits,
+                experts_start,
+                dests,
+                local_num_experts=local_num_experts,
+                routes=routes,
+                rows=rows,
+                gathered_weights=gathered_weights,
+            )
+        if fp8_rows:
+            inv_scale, gathered_scale = fp8
+            sent = copy_send_rows_fp8(x, inv_scale, send_index, planned.count, rows)
+            if row_scale is None:
+                # Each receive row's token scale: the tokens that reach this
+                # rank land at their planned rows (the others write past the
+                # end).
+                reach = (
+                    (gathered_ids >= 0) & (gathered_ids // local_num_experts == ep_rank)
+                ).any(axis=2)
+                row_scale = (
+                    jnp.ones((rows + 1,), jnp.float32)
+                    .at[jnp.where(reach, in_row, rows)]
+                    .set(gathered_scale)[:rows]
+                )
+        elif row_scatter and planned is not None:
             sent = copy_send_rows(x, send_index, planned.count, rows)
         elif row_scatter:
             # Written before the overflow flag is known: a step that does not
@@ -899,6 +1029,8 @@ def _capacity_exchange(
         src_rows = jnp.sum(recv_sizes, dtype=jnp.int32)[None]
         if planned is not None:
             src_rows = planned.src_rows
+        if row_scale is not None:
+            extra["row_scale"] = row_scale
         return streamed(
             received,
             None,
@@ -909,6 +1041,7 @@ def _capacity_exchange(
             fits,
             plan=routes_plan,
             src_rows=src_rows,
+            **extra,
         )
 
     out_row = send_start[None, :] + jnp.cumsum(need_out, axis=0, dtype=jnp.int32) - 1
@@ -971,6 +1104,163 @@ def _capacity_exchange(
     return partials.astype(jnp.float32).sum(axis=0).astype(x.dtype)
 
 
+def _sc_dispatch_blocker(
+    *,
+    options: dict[str, bool],
+    skip_padded_tokens: bool,
+    x_dtype,
+    weights_dtype,
+    num_tokens: int,
+    hidden: int,
+    topk: int,
+    dp_size: int,
+    tp_size: int,
+    local_num_experts: int,
+) -> str | None:
+    """Why `ragged_a2a_moe_local` cannot take the SC dispatch, or None: the
+    first of its requirements these exchange options (the keyword name to
+    on/off), dtypes and shapes miss, the support checks of the plan, route
+    plan and send plan kernels it runs included. The expert kernel's
+    (`scatter_moe_supported`) is the caller's."""
+    off = [name for name, on in options.items() if not on]
+    if off:
+        return f"needs the {', '.join(off)} exchange option(s), off here"
+    if skip_padded_tokens:
+        return "skip_padded_tokens is on: only the capacity exchange skips them"
+    if x_dtype != jnp.bfloat16 or weights_dtype != jnp.bfloat16:
+        return (
+            "needs bf16 activations and routing weights, got "
+            f"{jnp.dtype(x_dtype).name} and {jnp.dtype(weights_dtype).name}"
+        )
+    slots = dp_size * num_tokens
+    group = dict(num_members=dp_size, num_tokens=num_tokens, topk=topk)
+    checks = (
+        (
+            exchange_plan_supported,
+            dict(group, tp_size=tp_size, slots_per_rank=local_num_experts),
+        ),
+        (fp8_rows_supported, dict(hidden=hidden)),
+        (
+            local_route_plan_supported,
+            dict(
+                group,
+                local_num_experts=local_num_experts,
+                tp_size=tp_size,
+                rows=slots,
+                owner=True,
+            ),
+        ),
+        (
+            sc_local_send_plan_supported,
+            dict(group, local_num_experts=local_num_experts, tp_size=tp_size),
+        ),
+    )
+    for check, kwargs in checks:
+        if not check(**kwargs):
+            args = ", ".join(f"{k}={v}" for k, v in kwargs.items())
+            return f"{check.__name__}({args}) is False"
+    if (slots * topk) % 16:
+        return f"the DP group's {slots * topk} routes are not whole 16-row groups"
+    return None
+
+
+def _sc_exchange(
+    x,
+    dp_pos,
+    *,
+    fp8,
+    route_kernel,
+    sc_send,
+    sc_stages,
+    streamed,
+    dp_size,
+    local_num_experts,
+    topk,
+):
+    """`ragged_a2a_moe_local`'s SC dispatch, with whole-group sizes (``D * S``
+    rows, ``D * S * K`` routes), which no step overflows.
+
+    ``fp8`` = (inverse scales [S], gathered scales [D, S]): the tokens' fp8
+    scales. ``route_kernel``: `local_route_plan` bound to the gathered
+    routing. ``sc_send``: `sc_local_send_plan` bound to this member's
+    routing. ``streamed``: the owner combine.
+
+    A SparseCore kernel (`sc_dispatch`) sends each route's fp8 row straight
+    to this member's region of the receiver's buffer, and the expert kernel
+    computes on each local expert's rows as they land, instead of the send
+    copy, the all-to-all and the row gather (NOT bitwise: the rows carry fp8
+    rounding where those move bf16 rows; the expert kernel scales their
+    exact fp8 values after the matmul, see `gmm_v2_mlp_scatter`'s
+    ``wave_lhs``). The dispatch's receive buffer is the expert kernel's lhs:
+    its rows land in sender regions, which `local_route_plan` maps to the
+    route order, route ``j`` scaled by the route plan's ``route_scale[j]``.
+    The dispatch needs no gathered routing, so it starts before the routing
+    all-gather ends. The dispatch kernel exits once its copies are issued;
+    `sc_drain` waits for them on the SparseCore while the TensorCore runs
+    the experts."""
+    inv_scale, gathered_scale = fp8
+    # Whole-group sizes: every step fits.
+    fits = jnp.bool_(True)
+    fits_word = fits.astype(jnp.int32)[None]
+    num_tokens = x.shape[0]
+    table = sc_send()
+    recv_rows = dp_size * sender_region_rows(num_tokens, topk)
+    # A ref, read for the drain after the dispatch: XLA cannot recompute its
+    # rows, so the drain holds the buffer the copies read.
+    src = jax.new_ref(fp8_source_rows(x, inv_scale))
+    recv, wave_sems, send_sem = sc_dispatch(
+        src,
+        table,
+        axis=DP_AXIS,
+        num_members=dp_size,
+        num_waves=local_num_experts,
+        recv_rows=recv_rows,
+        collective_id=_SC_DISPATCH_COLLECTIVE_ID,
+        stages=sc_stages,
+    )
+    local_plan = route_kernel(
+        fits=fits_word,
+        scale=gathered_scale,
+        route_scale=True,
+        sender_regions=True,
+    )
+    # Takes the route plan unread: XLA issues the drain (and so waits for the
+    # dispatch, whose send semaphore it takes) only after the route plan.
+    drained = sc_drain(
+        send_sem,
+        src[...],
+        table,
+        axis=DP_AXIS,
+        after=local_plan.group_sizes,
+    )
+    extra = {}
+    if local_plan.owner is not None:
+        extra["owner_arrays"] = local_plan.owner
+    out = streamed(
+        recv,
+        None,
+        None,
+        None,
+        None,
+        dp_pos,
+        fits,
+        plan=local_plan[:4],
+        wave_lhs=(
+            recv,
+            local_plan.route_scale,
+            wave_sems,
+            local_plan.sentinels,
+            local_plan.runs,
+        ),
+        **extra,
+    )
+    # Read right after the expert kernel: XLA keeps the drain (an optimization
+    # barrier's unused operand it drops), runs it beside the expert kernel,
+    # which does not wait for this member's sends, and the next layer's
+    # dispatch, which reads this result, starts after it.
+    return after_drain(out, drained)
+
+
 def _streamed_combine(
     received,
     recv_weights,
@@ -999,6 +1289,7 @@ def _streamed_combine(
     plan=None,
     row_gather=False,
     src_rows=None,
+    row_scale=None,
 ):
     """The expert kernel sends each output row to the rank that sent its token.
 
@@ -1032,6 +1323,7 @@ def _streamed_combine(
             activation=activation,
             rhs_quant_dtype=rhs_quant_dtype,
             src_rows=src_rows,
+            row_scale=row_scale,
             num_recv_rows=num_tokens * topk,
             axis=DP_AXIS,
             num_members=dp_size,
@@ -1040,7 +1332,11 @@ def _streamed_combine(
         )
     else:
         in_group = member_index(recv_ids) < dp_size
-        row_dest = route_order(recv_ids, in_group) * num_tokens + sender_token[:, None]
+        computed = _computed_routes(in_group, recv_weights, skip_padded_tokens)
+        row_dest = (
+            route_order(recv_ids, in_group, computed) * num_tokens
+            + sender_token[:, None]
+        )
         recv = fused_moe_scatter(
             received,
             w1,
@@ -1088,14 +1384,24 @@ def owner_route_key(ids, *, dp_size, tp_size, local_num_experts):
     return valid, key, tp, dp
 
 
-def owner_order(ids, **mesh):
+def owner_order(ids, computed=None, **mesh):
     """Position of each route among its token's routes in owner-key order
-    (invalid ids last, by k): a permutation of 0..K-1 per row."""
+    (invalid ids last, by k; equal keys in `_tie_order` of ``computed``): a
+    permutation of 0..K-1 per row."""
     topk = ids.shape[-1]
     valid, key, _, _ = owner_route_key(ids, **mesh)
     k = jnp.arange(topk, dtype=jnp.int32)
     key = jnp.where(valid, key, (1 << 24) + k)
-    return (key[..., None, :] < key[..., :, None]).sum(axis=-1, dtype=jnp.int32)
+    return _positions(key, _tie_order(key.shape, -1, computed), -1)
+
+
+def _computed_routes(valid, weights, skip_padded_tokens):
+    """The routes an expert computes: valid ones, without zero or non-finite
+    weights when padded routes are skipped (None: every valid route)."""
+    if not skip_padded_tokens:
+        return None
+    weights = jnp.where(jnp.isfinite(weights), weights, 0)
+    return valid & (weights != 0)
 
 
 def _owner_routes(topk_ids, topk_weights, *, skip_padded_tokens, dtype, **mesh):
@@ -1108,7 +1414,7 @@ def _owner_routes(topk_ids, topk_weights, *, skip_padded_tokens, dtype, **mesh):
     weights = topk_weights.astype(dtype)
     weights = jnp.where(jnp.isfinite(weights), weights, 0)
     sent = valid & (weights != 0) if skip_padded_tokens else valid
-    order = owner_order(topk_ids, **mesh)
+    order = owner_order(topk_ids, sent, **mesh)
     pick = order[:, :, None] == jnp.arange(topk, dtype=jnp.int32)  # [N, k, j]
 
     def at(v):
@@ -1119,6 +1425,63 @@ def _owner_routes(topk_ids, topk_weights, *, skip_padded_tokens, dtype, **mesh):
     sent_s = (pick & sent[:, :, None]).any(axis=1).T
     weight_s = jnp.where(pick, weights[:, :, None].astype(jnp.float32), 0).sum(axis=1).T
     return tp_s, dp_s, sent_s, weight_s
+
+
+def owner_plan(
+    topk_ids,
+    topk_weights,
+    fits,
+    ep_rank,
+    *,
+    skip_padded_tokens,
+    dtype,
+    dp_size,
+    tp_size,
+    local_num_experts,
+) -> OwnerPlan:
+    """The owner combine's arrays of EP rank ``ep_rank`` from its engine's
+    routing [S, K]: per owner-order position of its owned tokens (TP rank
+    ``ep_rank % tp`` owns tokens ``[my_tp * blk, (my_tp + 1) * blk)``, padded
+    with empty routes) their `_owner_routes`, the rows other ranks send here,
+    and where its shared-expert partials go (`_owner_combine`)."""
+    num_tokens = topk_ids.shape[0]
+    mesh = dict(dp_size=dp_size, tp_size=tp_size, local_num_experts=local_num_experts)
+    blk = -(-num_tokens // tp_size)
+    my_tp = ep_rank % tp_size
+    dp_pos = ep_rank // tp_size
+    pad = blk * tp_size - num_tokens
+    ids = jnp.pad(topk_ids, ((0, pad), (0, 0)), constant_values=-1)
+    weights = jnp.pad(topk_weights, ((0, pad), (0, 0)))
+    owned_ids = jax.lax.dynamic_slice_in_dim(ids, my_tp * blk, blk)
+    owned_weights = jax.lax.dynamic_slice_in_dim(weights, my_tp * blk, blk)
+    valid, _, _, _ = owner_route_key(owned_ids, **mesh)
+    w = owned_weights.astype(dtype)
+    w = jnp.where(jnp.isfinite(w), w, 0)
+    if skip_padded_tokens:
+        valid = valid & (w != 0)
+    remote = valid & (owned_ids // local_num_experts != ep_rank)
+    tp_s, dp_s, sent_s, weight_s = _owner_routes(
+        owned_ids,
+        owned_weights,
+        skip_padded_tokens=skip_padded_tokens,
+        dtype=dtype,
+        **mesh,
+    )
+    t = jnp.arange(blk * tp_size, dtype=jnp.int32)
+    return OwnerPlan(
+        tp_rank=tp_s,
+        dp_pos=dp_s,
+        sent=sent_s.astype(jnp.int32),
+        weight=weight_s,
+        expected=jnp.where(fits, remote.sum(dtype=jnp.int32), 0)[None],
+        shared_member=dp_pos * tp_size + t // blk,
+        shared_row=my_tp * blk + t % blk,
+        # An overflowing step sends and expects nothing (the caller runs the
+        # full-size exchange).
+        shared_counts=jnp.where(
+            fits, jnp.array([(tp_size - 1) * blk, blk * tp_size]), 0
+        ).astype(jnp.int32),
+    )
 
 
 def _owner_sum_ref(
@@ -1305,11 +1668,16 @@ def _owner_combine(
     skip_padded_tokens,
     max_local_routes,
     collective_id,
+    stage_slots,
     shared=None,
     plan=None,
     row_gather=False,
     src_rows=None,
     owner_tail=False,
+    row_scale=None,
+    owner_arrays=None,
+    wave_lhs=None,
+    fp8_combine=False,
 ):
     """The expert kernel sends each output row to its token's OWNER rank: TP rank
     ``t // ceil(S / tp)`` of the token's engine owns token ``t``. The owner sums
@@ -1320,8 +1688,15 @@ def _owner_combine(
     it, all below ``src_rows`` [1]. ``owner_tail``: the expert kernel also sums
     the owned tokens and copies them to the engine's TP ranks in its tail (see
     `gmm_v2_mlp_scatter`), instead of `owner_sum_kernel` and the all-gather:
-    same sums, same rows."""
+    same sums, same rows. ``owner_arrays``: this rank's `owner_plan`, when
+    the route plan kernel computed it. ``wave_lhs`` (with ``plan``): the
+    routes' rows land in sender regions while the expert kernel runs (see
+    `fused_moe_scatter_planned`); ``received`` is not read. ``fp8_combine``
+    (with ``plan`` and ``owner_tail``, where fp8 rows fit the width): the
+    output rows travel as fp8 with a float32 scale each and the tail
+    dequantizes them."""
     num_tokens = x.shape[0]
+    fp8_combine = fp8_combine and owner_tail and fp8_rows_supported(x.shape[1])
     local = w1.shape[0]
     mesh = dict(dp_size=dp_size, tp_size=tp_size, local_num_experts=local)
     blk = -(-num_tokens // tp_size)
@@ -1329,48 +1704,35 @@ def _owner_combine(
     my_tp = ep_rank % tp_size
     me = dp_pos * tp_size + my_tp
     pad = blk * tp_size - num_tokens
-    ids = jnp.pad(topk_ids, ((0, pad), (0, 0)), constant_values=-1)
-    weights = jnp.pad(topk_weights, ((0, pad), (0, 0)))
-    owned_ids = jax.lax.dynamic_slice_in_dim(ids, my_tp * blk, blk)
-    owned_weights = jax.lax.dynamic_slice_in_dim(weights, my_tp * blk, blk)
-    valid, _, _, _ = owner_route_key(owned_ids, **mesh)
-    w = owned_weights.astype(x.dtype)
-    w = jnp.where(jnp.isfinite(w), w, 0)
-    if skip_padded_tokens:
-        valid = valid & (w != 0)
-    remote = valid & (owned_ids // local != ep_rank)
-    expected = jnp.where(fits, remote.sum(dtype=jnp.int32), 0)
-    extra = None
-    if shared is not None:
-        # This rank's shared-expert partial of every engine token goes to the
-        # token's owner (row my_tp * blk + t % blk there), during the experts.
-        t = jnp.arange(blk * tp_size, dtype=jnp.int32)
-        rows = jnp.pad(shared, ((0, pad), (0, 0)))
-        rows = rows.reshape(blk * tp_size, 16, -1)
-        extra = (
-            rows,
-            dp_pos * tp_size + t // blk,
-            my_tp * blk + t % blk,
-            # An overflowing step sends and expects nothing (the caller runs
-            # the full-size exchange).
-            jnp.where(fits, jnp.array([(tp_size - 1) * blk, blk * tp_size]), 0).astype(
-                jnp.int32
-            ),
-        )
-    tail = None
-    if owner_tail:
-        tp_s, dp_s, sent_s, weight_s = _owner_routes(
-            owned_ids,
-            owned_weights,
+    if owner_arrays is None:
+        owner_arrays = owner_plan(
+            topk_ids,
+            topk_weights,
+            fits,
+            ep_rank,
             skip_padded_tokens=skip_padded_tokens,
             dtype=x.dtype,
             **mesh,
         )
+    extra = None
+    if shared is not None:
+        # This rank's shared-expert partial of every engine token goes to the
+        # token's owner, during the experts.
+        rows = jnp.pad(shared, ((0, pad), (0, 0)))
+        rows = rows.reshape(blk * tp_size, 16, -1)
+        extra = (
+            rows,
+            owner_arrays.shared_member,
+            owner_arrays.shared_row,
+            owner_arrays.shared_counts,
+        )
+    tail = None
+    if owner_tail:
         tail = (
-            tp_s,
-            dp_s,
-            sent_s.astype(jnp.int32),
-            weight_s,
+            owner_arrays.tp_rank,
+            owner_arrays.dp_pos,
+            owner_arrays.sent,
+            owner_arrays.weight,
             jnp.asarray(fits, jnp.int32)[None],
         )
     if plan is not None:
@@ -1382,10 +1744,12 @@ def _owner_combine(
             w2_scale,
             *plan,
             jnp.asarray(me, jnp.int32)[None],
-            expected[None],
+            owner_arrays.expected,
             extra,
             src_rows=src_rows,
             tail=tail,
+            row_scale=row_scale,
+            wave_lhs=wave_lhs,
             activation=activation,
             rhs_quant_dtype=rhs_quant_dtype,
             num_recv_rows=blk * topk,
@@ -1394,10 +1758,21 @@ def _owner_combine(
             num_members=(dp_size, tp_size),
             collective_id=collective_id,
             row_gather=row_gather,
+            fp8_combine=fp8_combine,
+            stage_slots=stage_slots,
+            # The DP group's routes spread over its experts on every TP rank.
+            buckets=scatter_mlp_buckets(
+                dp_size * num_tokens * topk / (dp_size * tp_size * w1.shape[0])
+            ),
         )
     else:
         dest = sender_member * tp_size + sender_token // blk
-        row_dest = owner_order(recv_ids, **mesh) * blk + (sender_token % blk)[:, None]
+        valid, _, _, _ = owner_route_key(recv_ids, **mesh)
+        computed = _computed_routes(valid, recv_weights, skip_padded_tokens)
+        row_dest = (
+            owner_order(recv_ids, computed, **mesh) * blk
+            + (sender_token % blk)[:, None]
+        )
         recv = fused_moe_scatter(
             received,
             w1,
@@ -1410,7 +1785,7 @@ def _owner_combine(
             dest.astype(jnp.int32),
             row_dest.astype(jnp.int32),
             jnp.asarray(me, jnp.int32)[None],
-            expected[None],
+            owner_arrays.expected,
             extra,
             tail,
             topk=topk,
@@ -1429,10 +1804,12 @@ def _owner_combine(
     shared_recv = None
     if shared is not None:
         recv, shared_recv = recv
+    ids = jnp.pad(topk_ids, ((0, pad), (0, 0)), constant_values=-1)
+    weights = jnp.pad(topk_weights, ((0, pad), (0, 0)))
     owned = owner_sum_kernel(
         recv,
-        owned_ids,
-        owned_weights,
+        jax.lax.dynamic_slice_in_dim(ids, my_tp * blk, blk),
+        jax.lax.dynamic_slice_in_dim(weights, my_tp * blk, blk),
         skip_padded_tokens=skip_padded_tokens,
         dtype=x.dtype,
         shared=shared_recv,
@@ -1471,6 +1848,12 @@ def ragged_a2a_moe_local(
     routing_dma: bool = False,
     send_index_rows_minor: bool = False,
     plan_kernel: bool = False,
+    fp8_dispatch: bool = False,
+    route_plan_kernel: bool = False,
+    sc_dispatch: bool = False,
+    sc_dispatch_stages: tuple[tuple[int, int], ...] = (),
+    fp8_combine: bool = False,
+    scatter_stage_slots: int = DEFAULT_SCATTER_STAGE_SLOTS,
     shared: jax.Array | None = None,
 ) -> jax.Array:
     """Per-rank body (inside shard_map over the (dp, tp) mesh).
@@ -1526,6 +1909,49 @@ def ragged_a2a_moe_local(
     fused kernel and `exchange_plan_supported` holds, one kernel computes the
     fit check, sizes, offsets, send index and receive rows from the gathered
     routing (`exchange_plan`) instead of XLA's ops (same integers).
+    ``fp8_dispatch`` (with ``plan_kernel``, ``row_scatter`` and
+    ``row_gather``): where the SC dispatch is not taken, the capacity exchange
+    sends fp8 rows with one float32 scale per token, the scales riding along
+    with the routing all-gather, and the row gather dequantizes them to bf16
+    (NOT bitwise: the expert inputs carry fp8 rounding). The full-size
+    fallback stays bf16. The SC dispatch sends fp8 rows either way.
+    ``route_plan_kernel`` (with ``plan_kernel``): where the plan kernel runs,
+    padded routes are not skipped and `local_route_plan_supported` holds,
+    one kernel computes the local routes `route_plan` gives (and the fp8
+    rows' receive-row scales and the owner combine's `owner_plan`) from the
+    gathered routing with a counting sort, instead of XLA's sort over the
+    group's every route and its scatters (same arrays). The SC dispatch
+    takes this kernel either way.
+    ``sc_dispatch`` (with ``owner_combine``, ``sorted_plan``, ``plan_kernel``,
+    ``row_gather`` and ``row_scatter``; whatever ``fp8_dispatch`` and
+    ``route_plan_kernel`` say, it sends fp8 rows and plans its routes with
+    the route plan kernel): where those run and
+    `sc_local_send_plan_supported` holds, a SparseCore kernel sends each
+    route's fp8 row into its sender's own region of the receiver's buffer,
+    planned from the sender's own routing (`sc_local_send_plan`), so the
+    dispatch starts right after top-k, overlapping the routing all-gather.
+    The route plan maps the route order to the regions, and the expert
+    kernel computes on each local expert's rows as they land, instead of the
+    send copy, the all-to-all and the row gather (NOT bitwise: the rows
+    carry fp8 rounding, and the expert kernel multiplies their exact fp8
+    values and scales the f32 sums). It takes whole-group sizes (``D * S``
+    rows, ``D * S * K`` routes) whatever ``capacity_factor`` says, so it has
+    no full-size fallback or conditional. Its remote copies need libtpu's
+    ``--xla_mosaic_unsafe_allow_multicore_remote_dma=true``. Not with
+    ``skip_padded_tokens``, which keeps the capacity exchange (production
+    passes False: padded tokens arrive unrouted).
+    ``sc_dispatch_stages`` (with ``sc_dispatch``): `sc_dispatch`'s
+    ``stages``, pauses before later waves so the first ones land first (same
+    result).
+    ``fp8_combine`` (with ``sc_dispatch`` and ``owner_tail``): where the SC
+    dispatch runs, the expert outputs travel to their owners as fp8 rows with
+    one float32 scale each and the fused kernel's tail dequantizes them
+    before its f32 sums (NOT bitwise: the route outputs carry fp8 rounding;
+    the shared partials and the summed rows stay bf16). Wherever the SC
+    dispatch is not taken, the combine stays bf16.
+    ``scatter_stage_slots``: the planned owner combine's expert kernel row
+    stage slots (with ``owner_combine`` and ``sorted_plan``; see
+    `gmm_v2_mlp_scatter`'s ``stage_slots``; same result).
     """
     assert shared is None or owner_combine
     assert not owner_tail or owner_combine
@@ -1533,9 +1959,6 @@ def ragged_a2a_moe_local(
     num_tokens = x.shape[0]
     local_num_experts = w1.shape[0]
     slots = dp_size * num_tokens
-    gathered_ids, read_routes, packed_routes, gathered_words = _gather_routing(
-        topk_ids, topk_weights, dma_members=dp_size if routing_dma else 0
-    )
     ep_rank = experts_start[0] // local_num_experts
     member_index = functools.partial(
         _member_index,
@@ -1545,8 +1968,13 @@ def ragged_a2a_moe_local(
         local_num_experts=local_num_experts,
     )
 
-    def streamed(recv_rows, max_local_routes, collective_id):
-        """None when the exchange's local MoE does not take the fused kernel."""
+    def streamed(
+        recv_rows, max_local_routes, collective_id, gathered=False, fp8_combine=False
+    ):
+        """None when the exchange's local MoE does not take the fused kernel
+        (``gathered``: the expert kernel computes only the routes a step has,
+        so the one-hot bounds do not apply). ``fp8_combine``: the owner
+        combine's fp8 combine rows, which only the SC dispatch asks for."""
         if not (streamed_combine or owner_combine) or not scatter_moe_supported(
             jax.ShapeDtypeStruct((recv_rows, x.shape[1]), x.dtype),
             w1,
@@ -1559,6 +1987,7 @@ def ragged_a2a_moe_local(
             use_sparse_core=use_sparse_core,
             onehot_moe_permute_threshold=onehot_moe_permute_threshold,
             rhs_quant_dtype=rhs_quant_dtype,
+            row_gather=gathered,
         ):
             return None
         if owner_combine:
@@ -1584,6 +2013,8 @@ def ragged_a2a_moe_local(
                 shared=shared,
                 row_gather=row_gather,
                 owner_tail=owner_tail,
+                fp8_combine=fp8_combine,
+                stage_slots=scatter_stage_slots,
             )
         return functools.partial(
             _streamed_combine,
@@ -1604,6 +2035,126 @@ def ragged_a2a_moe_local(
             max_local_routes=max_local_routes,
             collective_id=collective_id,
             row_gather=row_gather,
+        )
+
+    # Whether the SC dispatch runs: known before the routing all-gather, which
+    # carries the scales of its fp8 rows. It brings its own fp8 rows and route
+    # plan kernel, whatever fp8_dispatch and route_plan_kernel say. It takes
+    # whole-group sizes (the DP group's every token and route: D * S rows,
+    # D * S * K routes) whatever capacity_factor says. No step overflows
+    # them, so there is no full-size fallback or conditional.
+    sc_streamed = blocker = None
+    if sc_dispatch:
+        blocker = _sc_dispatch_blocker(
+            options=dict(
+                plan_kernel=plan_kernel,
+                row_gather=row_gather,
+                row_scatter=row_scatter,
+                sorted_plan=sorted_plan,
+                owner_combine=owner_combine,
+            ),
+            skip_padded_tokens=skip_padded_tokens,
+            x_dtype=x.dtype,
+            weights_dtype=topk_weights.dtype,
+            num_tokens=num_tokens,
+            hidden=x.shape[1],
+            topk=topk,
+            dp_size=dp_size,
+            tp_size=tp_size,
+            local_num_experts=local_num_experts,
+        )
+    if sc_dispatch and blocker is None:
+        sc_streamed = streamed(
+            slots, slots * topk, 2, gathered=True, fp8_combine=fp8_combine
+        )
+        if sc_streamed is None:
+            blocker = (
+                "the fused expert kernel does not take these experts "
+                f"(scatter_moe_supported, layers/core/fused_moe_gmm.py: w1 "
+                f"{w1.dtype}{tuple(w1.shape)}, scales "
+                f"{'present' if w1_scale is not None else 'missing'}, "
+                f"use_sparse_core {use_sparse_core})"
+            )
+    if blocker is not None:
+        # Per traced shape, so each step size that falls back says why.
+        logger.warning_once(
+            "Ragged A2A MoE: the SC dispatch was asked for "
+            "(TPU_MOE_A2A_SC_DISPATCH), but %d tokens per DP rank (DP %d x TP "
+            "%d, top-%d, %d local experts, hidden %d) take the capacity "
+            "exchange instead: %s. See the SC dispatch guard in "
+            "layers/core/ragged_a2a_moe.py.",
+            num_tokens,
+            dp_size,
+            tp_size,
+            topk,
+            local_num_experts,
+            x.shape[1],
+            blocker,
+        )
+    sc = sc_streamed is not None
+    scale_word = x_inv = None
+    # fp8 rows: the SC dispatch's, or the capacity exchange's (fp8_dispatch).
+    if sc or (
+        fp8_dispatch
+        and plan_kernel
+        and row_scatter
+        and row_gather
+        and topk_weights.dtype == jnp.bfloat16
+        and fp8_rows_supported(x.shape[1])
+    ):
+        x_scale, x_inv = _fp8_scales(x)
+        scale_word = jax.lax.bitcast_convert_type(x_scale, jnp.int32)
+    gathered_ids, read_routes, packed_routes, gathered_words, gathered_scale = (
+        _gather_routing(
+            topk_ids,
+            topk_weights,
+            dma_members=dp_size if routing_dma else 0,
+            extra=scale_word,
+        )
+    )
+    fp8 = None
+    if x_inv is not None:
+        fp8 = (x_inv, jax.lax.bitcast_convert_type(gathered_scale, jnp.float32))
+    if sc:
+        route_kernel = functools.partial(
+            local_route_plan,
+            gathered_words,
+            ep_rank=(experts_start // local_num_experts).astype(jnp.int32),
+            local_num_experts=local_num_experts,
+            tp_size=tp_size,
+            owner=True,
+            rows=slots,
+            routes=slots * topk,
+            owner_plan=local_route_plan_supported(
+                num_members=dp_size,
+                num_tokens=num_tokens,
+                topk=topk,
+                local_num_experts=local_num_experts,
+                tp_size=tp_size,
+                rows=slots,
+                owner=True,
+                owner_plan=True,
+            ),
+        )
+        sc_send = functools.partial(
+            sc_local_send_plan,
+            _pack_routes(topk_ids, topk_weights).T,
+            (experts_start // local_num_experts).astype(jnp.int32),
+            num_members=dp_size,
+            local_num_experts=local_num_experts,
+            tp_size=tp_size,
+        )
+        return _sc_exchange(
+            x,
+            experts_start[0] // local_num_experts // tp_size,
+            fp8=fp8,
+            route_kernel=route_kernel,
+            sc_send=sc_send,
+            sc_stages=sc_dispatch_stages,
+            streamed=sc_streamed,
+            dp_size=dp_size,
+            local_num_experts=local_num_experts,
+            topk=topk,
         )
 
     def moe(max_local_routes):
@@ -1700,7 +2251,7 @@ def ragged_a2a_moe_local(
     # The capacity exchange runs outside the conditional, so the schedule
     # around it (weight prefetches for the following layers) is unchanged.
     capacity_streamed = streamed(rows, routes, 2)
-    planned = None
+    planned = route_kernel = None
     if (
         plan_kernel
         and capacity_streamed is not None
@@ -1722,6 +2273,29 @@ def ragged_a2a_moe_local(
             routes=routes,
         )
         overflow = planned.overflow
+        supported = functools.partial(
+            local_route_plan_supported,
+            num_members=dp_size,
+            num_tokens=num_tokens,
+            topk=topk,
+            local_num_experts=local_num_experts,
+            tp_size=tp_size,
+            rows=rows,
+            owner=owner_combine,
+        )
+        # The kernel does not skip padded routes; the XLA route plan does.
+        if route_plan_kernel and not skip_padded_tokens and supported():
+            route_kernel = functools.partial(
+                local_route_plan,
+                gathered_words,
+                ep_rank=(experts_start // local_num_experts).astype(jnp.int32),
+                local_num_experts=local_num_experts,
+                tp_size=tp_size,
+                owner=owner_combine,
+                rows=rows,
+                routes=routes,
+                owner_plan=x.dtype == jnp.bfloat16 and supported(owner_plan=True),
+            )
     else:
         overflow = _capacity_overflow(
             gathered_ids,
@@ -1750,6 +2324,8 @@ def ragged_a2a_moe_local(
         row_scatter=row_scatter,
         send_index_rows_minor=send_index_rows_minor,
         planned=planned,
+        fp8=fp8 if planned is not None else None,
+        route_kernel=route_kernel,
     )
     out = finish(out, capacity_streamed is not None)
     return jax.lax.cond(overflow, full, lambda: out)
@@ -1784,6 +2360,12 @@ def ragged_a2a_moe(
     routing_dma: bool = False,
     send_index_rows_minor: bool = False,
     plan_kernel: bool = False,
+    fp8_dispatch: bool = False,
+    route_plan_kernel: bool = False,
+    sc_dispatch: bool = False,
+    sc_dispatch_stages: tuple[tuple[int, int], ...] = (),
+    fp8_combine: bool = False,
+    scatter_stage_slots: int = DEFAULT_SCATTER_STAGE_SLOTS,
     shared: jax.Array | None = None,
 ) -> jax.Array:
     """Global-view entry: every operand is the ranks' local arrays stacked on
@@ -1813,6 +2395,12 @@ def ragged_a2a_moe(
         routing_dma=routing_dma,
         send_index_rows_minor=send_index_rows_minor,
         plan_kernel=plan_kernel,
+        fp8_dispatch=fp8_dispatch,
+        route_plan_kernel=route_plan_kernel,
+        sc_dispatch=sc_dispatch,
+        sc_dispatch_stages=sc_dispatch_stages,
+        fp8_combine=fp8_combine,
+        scatter_stage_slots=scatter_stage_slots,
     )
 
     scaled = w1_scale is not None

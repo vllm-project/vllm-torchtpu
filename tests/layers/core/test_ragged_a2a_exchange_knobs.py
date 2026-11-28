@@ -35,6 +35,7 @@ from vllm_torchtpu.layers.core.ragged_a2a_moe import (
     exchange_capacity,
     owner_dests,
     owner_order,
+    owner_plan,
     ragged_a2a_moe,
     route_order,
     route_plan,
@@ -271,8 +272,8 @@ def test_route_plan_wide_destinations_match_one_key(recv_rows):
     # Distinct receive rows per (source, token), as the exchange assigns them.
     in_row = jnp.asarray(np.arange(8 * 96).reshape(8, 96), jnp.int32)
 
-    def wide(gathered_ids):
-        member, row, members, _ = owner_dests(gathered_ids, **mesh)
+    def wide(gathered_ids, computed):
+        member, row, members, _ = owner_dests(gathered_ids, computed, **mesh)
         return member, row, members, recv_rows
 
     args = (jnp.asarray(ids), in_row, jnp.bool_(True), jnp.asarray([16], jnp.int32))
@@ -281,6 +282,87 @@ def test_route_plan_wide_destinations_match_one_key(recv_rows):
     got = route_plan(*args, wide, **kw)
     for a, b in zip(one_key, got):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("skip", [False, True])
+def test_repeated_experts_get_their_own_positions(skip):
+    """Tokens naming their first expert three times, one of those routes with
+    weight 0 for half of them: `owner_order` and `route_order` give every
+    route of a token its own position, a repeated expert's routes in a row,
+    the computed ones first (with ``skip``, padded routes skipped) and each
+    by k (`route_order`: experts of the DP group; it orders the others by k);
+    `owner_dests` and `streamed_dests` give every route its own destination
+    row; and `owner_plan` expects one landing row per position another rank
+    sends."""
+    dp_size, tp_size, num_tokens, local, topk = 4, 2, 24, 8, 10
+    mesh = dict(dp_size=dp_size, tp_size=tp_size, local_num_experts=local)
+    rng = np.random.default_rng(12)
+    num_experts = dp_size * tp_size * local
+    ids, weights = _routing(rng, dp_size, num_tokens, num_experts, topk, False)
+    again = rng.random(ids.shape[:2]) < 0.4
+    drop = again & (rng.random(again.shape) < 0.5)
+    for k in (2, 5):
+        ids[..., k] = np.where(again, ids[..., 0], ids[..., k])
+    weights[..., 2] = np.where(drop, 0, weights[..., 2])
+    w = jnp.asarray(weights, jnp.bfloat16)
+    computed = w != 0 if skip else None
+    # A repeated expert's routes in order: 0, 5, 2 when route 2 is skipped,
+    # else 0, 2, 5.
+    late = drop if skip else np.zeros_like(drop)
+    want_order = np.where(late[..., None], [0, 5, 2], [0, 2, 5])
+    flat = (-1, topk)
+
+    def check_order(order, tokens):
+        order = np.asarray(order).reshape(ids.shape)
+        assert (np.sort(order, axis=-1) == np.arange(topk)).all(), "not a permutation"
+        repeated = np.take_along_axis(order, want_order, axis=-1)[tokens]
+        assert (np.diff(repeated, axis=-1) == 1).all(), "repeated routes out of order"
+
+    def check_dests(member, row, name):
+        dest = np.broadcast_to(np.asarray(member), row.shape) * (1 << 20)
+        dest = dest + np.asarray(row)
+        assert len(np.unique(dest)) == dest.size, f"{name} destinations repeat"
+
+    gathered = jnp.asarray(ids)
+    flat_computed = None if computed is None else computed.reshape(flat)
+    check_order(owner_order(gathered.reshape(flat), flat_computed, **mesh), again)
+    k_major = jnp.moveaxis(gathered, -1, 0)
+    k_computed = None if computed is None else jnp.moveaxis(computed, -1, 0)
+    member, row, _, _ = owner_dests(k_major, k_computed, **mesh)
+    check_dests(member, row, "owner")
+    for ep_rank in range(dp_size * tp_size):
+        member_index = functools.partial(
+            _member_index,
+            ep_rank=jnp.int32(ep_rank),
+            dp_size=dp_size,
+            tp_size=tp_size,
+            local_num_experts=local,
+        )
+        in_group = member_index(gathered) < dp_size
+        check_order(
+            route_order(gathered.reshape(flat), in_group.reshape(flat), flat_computed),
+            again & np.asarray(in_group[..., 0]),
+        )
+        member, row, _, _ = streamed_dests(
+            k_major, k_computed, member_index=member_index, dp_size=dp_size
+        )
+        check_dests(member, row, "streamed")
+        dp_pos = ep_rank // tp_size
+        plan = owner_plan(
+            gathered[dp_pos],
+            w[dp_pos],
+            jnp.bool_(True),
+            ep_rank,
+            skip_padded_tokens=skip,
+            dtype=jnp.bfloat16,
+            **mesh,
+        )
+        here = (np.asarray(plan.tp_rank) == ep_rank % tp_size) & (
+            np.asarray(plan.dp_pos) == dp_pos
+        )
+        landing = ((np.asarray(plan.sent) != 0) & ~here).sum()
+        assert landing == int(plan.expected[0]), (ep_rank, landing, plan.expected)
 
 
 def _require_eight_tpu_devices():

@@ -24,6 +24,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     dense_expert_moe,
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    DEFAULT_SCATTER_STAGE_SLOTS,
     get_packing_factor,
     gmm_v2,
     gmm_v2_mlp,
@@ -234,6 +235,25 @@ def gmm_wrapper(
 # Largest routed-row count (static GMM rows) that runs gate/up and down as one
 # kernel: decode and verify steps. Prefill chunks keep the two kernels.
 _MLP_KERNEL_MAX_ROWS = 4096
+# Row buckets of the planned owner combine's scattering expert kernel below
+# its 64-row tile (see scatter_mlp_buckets; the other callers keep gmm_v2's
+# default): decode steps route ~10 rows to an expert, so a 16-row body covers
+# most tiles.
+_SCATTER_MLP_BUCKETS = (16, 32)
+
+
+def scatter_mlp_buckets(rows_per_expert: float) -> tuple[int, ...]:
+    """Row buckets of the scattering expert kernel for experts that get
+    ``rows_per_expert`` routes on average: the buckets below that are left
+    out. Each bucket compiles a gate/up and a down body; at 128 tokens per
+    member (~27 rows per expert) the 16-row bodies ran rarely and made the
+    tile loop's code an instruction overlay reloaded at every call (~16 us,
+    j-1ce9d762)."""
+    return tuple(
+        b
+        for i, b in enumerate(_SCATTER_MLP_BUCKETS)
+        if b >= rows_per_expert or i + 1 == len(_SCATTER_MLP_BUCKETS)
+    )
 
 
 def expert_mlp(
@@ -729,9 +749,13 @@ def scatter_moe_supported(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int,
     rhs_quant_dtype=None,
+    row_gather: bool = False,
 ) -> bool:
     """Whether `fused_moe_scatter` takes these static shapes: the EP step runs
-    the local-routes one-hot path of `fused_moe_func` with `gmm_v2_mlp`."""
+    the local-routes one-hot path of `fused_moe_func` with `gmm_v2_mlp`.
+    ``row_gather``: the routes' rows come from `gather_rows`, not the one-hot
+    permute, so neither its bound nor the decode-size row bound applies (the
+    expert kernel computes only the routes a step has)."""
     if w1_scale is None or w2_scale is None:
         return False
     if w1_scale.ndim == 3:
@@ -746,10 +770,10 @@ def scatter_moe_supported(
     local_routes = min(max_local_routes or num_routes, num_routes)
     if not (
         use_sparse_core
-        and local_routes <= onehot_moe_permute_threshold
+        and (row_gather or local_routes <= onehot_moe_permute_threshold)
         and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
         and not (0 < num_tokens <= _DENSE_EXPERT_THRESHOLD)
-        and local_routes <= _MLP_KERNEL_MAX_ROWS
+        and (row_gather or local_routes <= _MLP_KERNEL_MAX_ROWS)
         and w1.dtype == w2.dtype
         and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
         and w1.shape[1] == hidden_size
@@ -925,6 +949,9 @@ def onehot_permute(hidden_states: jax.Array, token_sorted: jax.Array) -> jax.Arr
         "num_members",
         "collective_id",
         "row_gather",
+        "fp8_combine",
+        "buckets",
+        "stage_slots",
     ),
 )
 def fused_moe_scatter_planned(
@@ -942,6 +969,8 @@ def fused_moe_scatter_planned(
     extra=None,
     src_rows=None,
     tail=None,
+    row_scale=None,
+    wave_lhs=None,
     *,
     activation: str,
     rhs_quant_dtype=None,
@@ -951,6 +980,9 @@ def fused_moe_scatter_planned(
     num_members,
     collective_id: int,
     row_gather: bool = False,
+    fp8_combine: bool = False,
+    buckets: tuple[int, ...] | None = None,
+    stage_slots: int = DEFAULT_SCATTER_STAGE_SLOTS,
 ):
     """`fused_moe_scatter` from its route plan (see `scatter_route_plan`):
     sorted route ``j`` computes row ``token_sorted[j]`` of ``hidden_states``
@@ -961,12 +993,28 @@ def fused_moe_scatter_planned(
     ``row_gather``: ``hidden_states`` holds whole-tile rows [R, 16, H / 16]
     and `gather_rows` copies out the computed routes' rows, the same rows
     the one-hot permute gives; ``src_rows`` [1] (default R) bounds the rows
-    they come from."""
+    they come from. ``row_scale`` [R] (with ``row_gather``): ``hidden_states``
+    holds fp8 row words [R, 8, H / 32] and row ``r`` stands for bf16
+    ``hidden_states[r] * row_scale[r]`` (see `gather_rows`).
+
+    ``wave_lhs`` = (recv, row_scale_sorted, wave_sems, sentinels, runs): the
+    routes' rows instead land while the expert kernel runs (see
+    `gmm_v2_mlp_scatter`), fp8 row words in runs, sorted route ``j``'s
+    where ``runs`` (`local_route_plan`'s sender regions) puts it, with token
+    scale ``row_scale_sorted[j]``, and ``sentinels[0]`` more rows on the
+    last semaphore; ``hidden_states`` and ``token_sorted`` are not read. The
+    routes are a multiple of 16.
+
+    ``fp8_combine`` (with ``tail``): the output rows travel as fp8 with a
+    float32 scale each (see `gmm_v2_mlp_scatter`). ``stage_slots``: see
+    `gmm_v2_mlp_scatter`."""
     if w1_scale.ndim == 3:
         w1_scale = jnp.expand_dims(w1_scale, 2)
     if w2_scale.ndim == 3:
         w2_scale = jnp.expand_dims(w2_scale, 2)
-    if row_gather:
+    if wave_lhs is not None:
+        x = None
+    elif row_gather:
         # The expert kernel takes rows in whole 16-row tiles; it pads the
         # same way when the routes are not.
         pad = -token_sorted.shape[0] % 16
@@ -976,7 +1024,7 @@ def fused_moe_scatter_planned(
             )
         if src_rows is None:
             src_rows = jnp.full((1,), hidden_states.shape[0], jnp.int32)
-        x = gather_rows(hidden_states, token_sorted, group_sizes, src_rows)
+        x = gather_rows(hidden_states, token_sorted, group_sizes, src_rows, row_scale)
     else:
         x = onehot_permute(hidden_states, token_sorted)
     return gmm_v2_mlp_scatter(
@@ -993,14 +1041,18 @@ def fused_moe_scatter_planned(
         expected,
         extra,
         tail,
+        wave_lhs,
         num_recv_rows=num_recv_rows,
         num_extra_recv_rows=num_extra_recv_rows,
         axis=axis,
         num_members=num_members,
         collective_id=collective_id,
         fuse_act=activation,
+        buckets=buckets,
         maybe_quantize_lhs=not _is_fp4_weight(w1),
         rhs_quant_dtype=rhs_quant_dtype,
+        fp8_combine=fp8_combine,
+        stage_slots=stage_slots,
     )
 
 

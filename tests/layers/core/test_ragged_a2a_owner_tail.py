@@ -47,6 +47,11 @@ BF16 = ml_dtypes.bfloat16
 TAIL_KERNEL = re.compile(r"gmm_v2_mlp_scatter-[A-Za-z0-9_\-]*-t\b")
 
 
+def _slots_kernel(stage_slots):
+    """A fused expert kernel with ``stage_slots`` row stage slots."""
+    return re.compile(rf"gmm_v2_mlp_scatter-[A-Za-z0-9_\-]*-s{stage_slots}-c\d")
+
+
 def _require_eight_tpu_devices():
     devices = jax.devices()
     if devices[0].platform != "tpu" or len(devices) < 8:
@@ -167,6 +172,27 @@ def test_owner_tail_keeps_every_output_bit(layout):
     and full-size kernels, a step that overflows, 9 experts per rank, with
     and without the sorted plan and the row copies."""
     _check_tail(*_setup(layout))
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("stage_slots", [2, 4])
+@pytest.mark.parametrize("layout", [0, 5, 12])
+def test_stage_slots_keep_every_output_bit(layout, stage_slots):
+    """The owner tail's result with 2 or 4 row stage slots bitwise the
+    default 3's: TP 4 and 1, up to 6 chunks per core."""
+    common, stacked, kwargs = _setup(layout)
+    run = jax.jit(
+        functools.partial(
+            ragged_a2a_moe, owner_tail=True, scatter_stage_slots=stage_slots, **common
+        )
+    )
+    assert _slots_kernel(stage_slots).search(run.lower(*stacked, **kwargs).as_text())
+    base_run = jax.jit(functools.partial(ragged_a2a_moe, owner_tail=True, **common))
+    assert _slots_kernel(3).search(base_run.lower(*stacked, **kwargs).as_text())
+    base = np.asarray(base_run(*stacked, **kwargs))
+    got = np.asarray(run(*stacked, **kwargs))
+    assert np.abs(base.astype(np.float32)).max() > 0
+    np.testing.assert_array_equal(got.view(np.uint16), base.view(np.uint16))
 
 
 @pytest.mark.multichip
@@ -419,7 +445,8 @@ def test_owner_tail_survives_late_members(
 
 
 @pytest.mark.multichip
-def test_owner_tail_survives_a_late_tp_peer():
+@pytest.mark.parametrize("stage_slots", [2, 3])
+def test_owner_tail_survives_a_late_tp_peer(stage_slots):
     """1000 expert kernels with the owner tail back to back, collective ids
     alternating. In each call one TP rank of every engine runs 16 expert
     tiles to the others' one, all kept on that core, so it reaches its tail
@@ -427,7 +454,8 @@ def test_owner_tail_survives_a_late_tp_peer():
     sums (a different rank each call). Every fifth call sends nothing, and
     one core enters each call 50 us late. Every row of every call that sends
     is checked (shared-expert partials only, a different set each call, so a
-    row left from an earlier call shows)."""
+    row left from an earlier call shows). With 2 and 3 row stage slots, each
+    reused many times per call."""
     devices = _require_eight_tpu_devices()
     dp_size, tp_size, topk, groups, blk = 2, 4, 10, 16, 26
     members, calls, late_ns = dp_size * tp_size, 1000, 50_000
@@ -523,6 +551,7 @@ def test_owner_tail_survives_a_late_tp_peer():
                 collective_id=collective_id,
                 fuse_act="silu",
                 maybe_quantize_lhs=False,
+                stage_slots=stage_slots,
             )
             bits = lax.bitcast_convert_type(
                 out.reshape(tp_size * blk, HIDDEN), jnp.uint16

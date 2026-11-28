@@ -278,10 +278,12 @@ def test_streamed_combine_runs_both_capacity_branches():
 
 
 @pytest.mark.multichip
+@pytest.mark.parametrize("stage_slots", [2, 3])
 @pytest.mark.parametrize("rows_per_expert", [3, 40, 70])
-def test_mlp_scatter_rows_match_gmm_v2_mlp(rows_per_expert):
+def test_mlp_scatter_rows_match_gmm_v2_mlp(rows_per_expert, stage_slots):
     """Every routed row lands bitwise at its destination row, local rows
-    included; each member's buffer holds what the others sent it."""
+    included; each member's buffer holds what the others sent it. With 2
+    and 3 row stage slots."""
     devices = _require_eight_tpu_devices()
     n = 8
     mesh = Mesh(np.asarray(devices).reshape(n, 1), (DP_AXIS, TP_AXIS))
@@ -331,6 +333,7 @@ def test_mlp_scatter_rows_match_gmm_v2_mlp(rows_per_expert):
             collective_id=0,
             fuse_act="silu",
             maybe_quantize_lhs=False,
+            stage_slots=stage_slots,
         )
         ref = gmm_v2_mlp(
             lhs[0, 0],

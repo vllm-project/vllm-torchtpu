@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Op wiring of the owner tail (the path a2a_owner_tail)."""
+"""Op wiring of the owner tail (the path a2a_owner_tail) and its fp8 rows,
+and the expert kernel's row stage slots."""
 
 from types import SimpleNamespace
 
@@ -77,3 +78,26 @@ def test_owner_tail_follows_the_layer_owner_combine(monkeypatch):
     seen = _build_op(monkeypatch, env, owner_combine=False)
     assert seen["owner_combine"] is False
     assert seen["owner_tail"] is False
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("fp8_combine", [False, True])
+def test_fp8_combine_follows_its_env(monkeypatch, fp8_combine):
+    env = {
+        "TPU_MOE_RAGGED_A2A": "1",
+        "TPU_MOE_A2A_FP8_COMBINE": "1" if fp8_combine else "0",
+    }
+    seen = _build_op(monkeypatch, env, owner_combine=True)
+    assert seen["fp8_combine"] is fp8_combine
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("value, want", [(None, 3), ("2", 2), ("4", 4)])
+def test_scatter_stage_slots_follow_their_env(monkeypatch, value, want):
+    env = {"TPU_MOE_RAGGED_A2A": "1"}
+    if value is None:
+        monkeypatch.delenv("TPU_MOE_SCATTER_STAGE_SLOTS", raising=False)
+    else:
+        env["TPU_MOE_SCATTER_STAGE_SLOTS"] = value
+    seen = _build_op(monkeypatch, env, owner_combine=True)
+    assert seen["scatter_stage_slots"] == want
