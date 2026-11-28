@@ -81,11 +81,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Media decoding and waveform resampling for multimodal inputs.
+# vLLM v0.33.0's `audio` extra (update with the vllm pin) plus TorchAudio.
 multimodal = [
     "av",
     "scipy",
     "soundfile",
+    "soxr",
+    "mistral_common[audio]",
     # The PyPI torchaudio is a CUDA build that fails to load libcudart, and
     # transformers imports torchaudio whenever it is installed, so every vLLM
     # import would fail. Take the CPU build instead (see [tool.uv.sources]).
