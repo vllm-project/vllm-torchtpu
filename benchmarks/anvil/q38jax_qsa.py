@@ -3,6 +3,7 @@
 Outputs checked against the reference: out [T, H]; blocks [T, 512] (ascending, -1 padded); and
 1 + the count of rows whose selection differs from the reference top-k on the reference's own
 scores, so that part's ref_err is the mismatch count. Sweep with --checkout <wt> --roots src.
+Q38JAX_CACHE_INIT=zero: zero prior caches (prior scores all exactly 0, the tie-heavy case).
 """
 from __future__ import annotations
 
@@ -87,9 +88,12 @@ class Q38JaxQsa(JaxBenchCase):
                     run_params: Mapping[str, jax.Array]) -> Any:
         s = self.input_specs(mesh, bucket)
         a = jax.random.normal(jax.random.key(7), (bucket.tokens, C.H)).astype(C.BF16)
-        return {"kv": layout.kv_replicate(_pattern(s["kv"].shape, C.FP8, 1)),
-                "kc": layout.kc_replicate(_pattern(s["kc"].shape, C.BF16, 2, 1.0)),
-                "a_in": a, "c0": run_params["context"]}
+        if os.environ.get("Q38JAX_CACHE_INIT", "pattern") == "zero":  # all-tied prior scores
+            kv, kc = jnp.zeros(s["kv"].shape, C.FP8), jnp.zeros(s["kc"].shape, C.BF16)
+        else:
+            kv = layout.kv_replicate(_pattern(s["kv"].shape, C.FP8, 1))
+            kc = layout.kc_replicate(_pattern(s["kc"].shape, C.BF16, 2, 1.0))
+        return {"kv": kv, "kc": kc, "a_in": a, "c0": run_params["context"]}
 
     def _w(self, weights):
         return jax.tree.map(lambda a: a[0], weights)
