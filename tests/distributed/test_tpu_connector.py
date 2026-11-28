@@ -9166,6 +9166,11 @@ class TestStage3ConnectorOptions:
         )
         assert producer._async_complete
         assert not producer._async_register
+        consumer = _make_raiden_worker(
+            is_producer=False, extra_config={"late_poll": True}
+        )
+        assert consumer.late_poll_enabled
+        assert not consumer._async_complete
 
     @pytest.mark.parametrize("option", ["async_complete", "async_register"])
     def test_a_producer_option_is_refused_on_a_consumer(self, option):
