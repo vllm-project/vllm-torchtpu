@@ -116,7 +116,7 @@ def test_matches_f64_of_quantized_operands(k, n, config, m, real):
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("config", [("n", 512, 2), ("k", 256, 3)])
 @pytest.mark.parametrize("edge", ["none", "zero_row", "outlier", "tiny"])
-def test_quantize_bit_identical_to_quantize_block(config, edge):
+def test_quantize_bit_identical_to_quantize_tensor(config, edge):
     """Through W = I the output is bf16(x_q * x_scale): the in-kernel quantize must
     equal util.quantize_tensor bit for bit."""
     k = 1024
@@ -219,6 +219,18 @@ BAD_INPUTS = [
 def test_unsupported_inputs_raise(x, w, s, match):
     with pytest.raises(ValueError, match=match):
         jax.eval_shape(fp8_skinny.fp8_skinny_matmul, x, w, s)
+
+
+@pytest.mark.parametrize("n_logical", [0, 6145])
+def test_n_logical_out_of_range_raises(n_logical):
+    wq, ws = _w(1024, 6144)
+    with pytest.raises(ValueError, match="n_logical must be 1 to"):
+        jax.eval_shape(
+            functools.partial(fp8_skinny.fp8_skinny_matmul, n_logical=n_logical),
+            S((4, 1024), BF16),
+            wq,
+            ws,
+        )
 
 
 @pytest.mark.parametrize("split", ["N", "x"])
