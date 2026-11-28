@@ -226,6 +226,12 @@ def _get_op(
         capacity_factor=capacity_factor,
         route_factor=route_factor,
         capacity_row_tile=CAPACITY_ROW_TILE,
+        fp8_dispatch=envs.TPU_MOE_A2A_FP8_DISPATCH,
+        route_plan_kernel=envs.TPU_MOE_ROUTE_PLAN_KERNEL,
+        sc_dispatch=envs.TPU_MOE_A2A_SC_DISPATCH,
+        sc_dispatch_stages=envs.TPU_MOE_SC_DISPATCH_STAGE,
+        fp8_combine=envs.TPU_MOE_A2A_FP8_COMBINE,
+        scatter_stage_slots=envs.TPU_MOE_SCATTER_STAGE_SLOTS,
         **keywords,
     )
 
@@ -318,7 +324,9 @@ def _get_op(
         "Ragged A2A MoE armed | topk=%d activation=%s dp=%d tp=%d | one-hot "
         "permute threshold %d routed rows (full decode step: %d routed rows) | "
         "streamed combine %s, owner combine %s, row gather %s, row scatter %s, "
-        "owner tail %s, routing dma %s, send index rows minor %s, plan kernel %s",
+        "owner tail %s, routing dma %s, send index rows minor %s, plan kernel %s, "
+        "fp8 dispatch %s, route plan kernel %s, sc dispatch %s, fp8 combine %s, "
+        "scatter stage slots %d",
         topk,
         activation,
         mesh.shape[DP_AXIS],
@@ -333,6 +341,11 @@ def _get_op(
         "on" if keywords["routing_dma"] else "off",
         "on" if keywords["send_index_rows_minor"] else "off",
         "on" if keywords["plan_kernel"] else "off",
+        "on" if envs.TPU_MOE_A2A_FP8_DISPATCH else "off",
+        "on" if envs.TPU_MOE_ROUTE_PLAN_KERNEL else "off",
+        "on" if envs.TPU_MOE_A2A_SC_DISPATCH else "off",
+        "on" if envs.TPU_MOE_A2A_FP8_COMBINE else "off",
+        envs.TPU_MOE_SCATTER_STAGE_SLOTS,
     )
     _log_capacity(
         mesh, topk, onehot_threshold, step_routed_rows, capacity_factor, route_factor
