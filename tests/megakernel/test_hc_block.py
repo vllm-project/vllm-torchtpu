@@ -211,8 +211,8 @@ def _run_hc_moe(
     if split:
         zero = split == "zero_copies"  # positive control: copies with zero scales
         weights.update(
-            e13x=w_l["e13"][:, :, n_own:],
-            e2x=w_l["e2"][:, :, n_own:],
+            e13x=tuple(w_l["e13"][:, ln, n_own:] for ln in range(gi.L)),
+            e2x=tuple(w_l["e2"][:, ln, n_own:] for ln in range(gi.L)),
             esx=es[:, :, n_own:] * (0.0 if zero else 1.0),
         )
     smalls = {

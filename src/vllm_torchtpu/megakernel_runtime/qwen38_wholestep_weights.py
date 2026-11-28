@@ -157,10 +157,12 @@ def expert_copy_operands(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """This rank's `copies` copy slots per layer, placed as `default_eplb_cores` places
     them: slot `k` of rank `r` in layer `j` holds expert `(j + k) % ER` of rank
-    `(r + 1 + k % (R - 1)) % R`. Returns `e13x` `[L * copies, H, 2 IR]`, `e2x`
-    `[L * copies, IR, H]`, `esx` `[L * copies, 1, 2 IR + H]` (fresh concatenations, the
-    3-D operand form) and the `ecopy` rows `[L, E]`. Every rank sends its experts
-    `(j + k) % ER`, `k < copies`, in one all-gather per layer and keeps its slots'."""
+    `(r + 1 + k % (R - 1)) % R`. Returns `e13x` (one `[copies, H, 2 IR]` per layer),
+    `e2x` (one `[copies, IR, H]` per layer), `esx` `[L * copies, 1, 2 IR + H]` (the 3-D
+    operand form) and the `ecopy` rows `[L, E]`. Every rank sends its experts
+    `(j + k) % ER`, `k < copies`, in one all-gather per layer and keeps its slots'.
+    The big copies stay per layer: one stacked tensor would hold them twice while
+    it is built."""
     import dataclasses
 
     from vllm.distributed.parallel_state import get_tp_group
@@ -179,7 +181,7 @@ def expert_copy_operands(
             out.append(_gather_ranks(w.data[send])[keep])
     gl = dataclasses.replace(gi, L=len(mlps), e_slots=ER + copies)
     ecopy = torch.tensor(np.asarray(encode_eplb_ecopy(gl, R)))
-    return torch.cat(e13x), torch.cat(e2x), torch.cat(esx), ecopy
+    return tuple(e13x), tuple(e2x), torch.cat(esx), ecopy
 
 
 def pack_wholestep_operands(
@@ -322,13 +324,13 @@ def pack_wholestep_operands(
             out.append(smalls)
         elif name == "final_norm":
             out.append(torch.zeros((1, g.NHC * g.H), dtype=torch.float32, device=dev))
-        elif name in ("e13", "e2"):
+        elif name in ("e13", "e2", "e13x", "e2x"):
             out.extend(w[name])
         elif (
             name == "es"
         ):  # [L, EW, 1, X] -> 3-D [L*EW, 1, X]; the call reshapes it back
             out.append(w[name].reshape(-1, *w[name].shape[2:]))
-        elif name in ("e13x", "e2x", "esx"):  # already 3-D [L * copies, K, N]
+        elif name == "esx":  # already 3-D [L * copies, 1, X]
             out.append(w[name])
         else:
             nt, tk = p.nt[name], p.tk[name]

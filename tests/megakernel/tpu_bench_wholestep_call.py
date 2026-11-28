@@ -78,7 +78,7 @@ def _install_ledger() -> None:
 
 def _with_ecopy(smalls, off, g, R, tp):
     """`smalls` [R * L, 1, S] with each layer's `ecopy` table (`default_eplb_cores`, the
-    served placement); the copy weights stay random (timing only)."""
+    served placement); the copy operands are zeros unless --true-copies fills them."""
     import dataclasses
 
     from vllm_torchtpu.megakernel.models import qwen35
@@ -105,8 +105,8 @@ def _true_copies(ws, at, g, R, L, mesh):
             return t.reshape(ER, -1, t.shape[-1])[sel[lyr]]
 
         return (
-            jnp.stack([pick(e13s[lyr], lyr) for lyr in range(L)]),
-            jnp.stack([pick(e2s[lyr], lyr) for lyr in range(L)]),
+            tuple(pick(e13s[lyr], lyr) for lyr in range(L)),
+            tuple(pick(e2s[lyr], lyr) for lyr in range(L)),
             jnp.stack([es[lyr][sel[lyr]] for lyr in range(L)]),
         )
 
@@ -119,15 +119,16 @@ def _true_copies(ws, at, g, R, L, mesh):
             local,
             mesh=mesh,
             in_specs=((tp,) * L, (tp,) * L, tp),
-            out_specs=(tp, tp, tp),
+            out_specs=((tp,) * L, (tp,) * L, tp),
             check_vma=False,
         )
     )
     x13, x2, xs = f(e13s, e2s, es)
     out = list(ws)
-    for name, val in (("e13x", x13), ("e2x", x2), ("esx", xs)):
-        tgt = out[at[name]]
-        out[at[name]] = val.reshape(tgt.shape).astype(tgt.dtype)
+    for name, vals in (("e13x", x13), ("e2x", x2), ("esx", (xs,))):
+        for i, val in enumerate(vals):
+            tgt = out[at[name] + i]
+            out[at[name] + i] = val.reshape(tgt.shape).astype(tgt.dtype)
     return out
 
 
@@ -347,23 +348,23 @@ def main():
             for n in p.w_names:
                 first_idx.setdefault(n, len(ws))
                 s = wsh[n]
-                if kernel.is_tupled_weight(s):
-                    ws += [rnd((R * x.shape[0],) + tuple(x.shape[1:]), x.dtype) for x in s]
-                else:
-                    real = not (a.trace_only or a.aot)
-                    shape = (R * s[0][0],) + tuple(s[0][1:])
-                    if n in ("e13x", "e2x", "esx") and real:
-                        # Zeros outside the random stream (--true-copies fills them), so
-                        # every other weight and the input equal a run without copies.
+                real = not (a.trace_only or a.aot)
+                # Copy operands: zeros outside the random stream (--true-copies fills
+                # them), so every other weight and the input equal a run without copies.
+                copy_w = n in ("e13x", "e2x", "esx") and real
+                tupled = kernel.is_tupled_weight(s)
+                for shp, dt in [(x.shape, x.dtype) for x in s] if tupled else [s]:
+                    shape = (R * shp[0],) + tuple(shp[1:])
+                    if copy_w:
                         zeros = jax.jit(
-                            lambda sh=shape, dt=s[1]: jnp.zeros(sh, dt), out_shardings=tp
+                            lambda sh=shape, dt=dt: jnp.zeros(sh, dt), out_shardings=tp
                         )
                         ws.append(zeros())
                     else:
-                        ws.append(rnd(shape, s[1]))
-                    if n == "smalls" and "ecopy" in p.smalls_layout and real:
-                        off = p.smalls_layout["ecopy"][0]
-                        ws[-1] = _with_ecopy(ws[-1], off, g, R, tp)
+                        ws.append(rnd(shape, dt))
+                if n == "smalls" and "ecopy" in p.smalls_layout and real:
+                    off = p.smalls_layout["ecopy"][0]
+                    ws[-1] = _with_ecopy(ws[-1], off, g, R, tp)
         if a.true_copies and "e13x" in first_idx and not (a.trace_only or a.aot):
             ws = _true_copies(ws, first_idx, g, R, L, mesh)
         rng = np.random.default_rng(0)

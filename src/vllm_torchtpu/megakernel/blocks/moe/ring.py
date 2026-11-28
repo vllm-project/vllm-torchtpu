@@ -30,10 +30,12 @@ from ...ops import bswitch
 from .context import MoEEmit
 
 
-def _unit_start(m: MoEEmit, kind: str, ref, l_idx, w, t, bank):
+def _unit_start(m: MoEEmit, kind: str, ref, l_idx, w, t, bank, j=None):
     """Start unit `t` of slot `w` into `bank`: from `ref` (the layer's expert operand
     `[ER or EW, T, tk, N]`) or, with split copies (`MoEParams.SPLIT`), slots `w >= ER`
-    from the copy operand `W[kind + "x"]` `[L, EW - ER, K, N]`."""
+    from the layer's copy operand `[EW - ER, K, N]`: `W[kind + "x"][j]` (per-layer
+    operands, `j` = the static layer index of the `bswitch` branch) or
+    `W[kind + "x"].at[l_idx]` (stacked)."""
     mp, stream = m.mp, m.stream
     if not mp.SPLIT:
         stream.ecopy(kind, ref.at[w, t], bank).start()
@@ -47,7 +49,9 @@ def _unit_start(m: MoEEmit, kind: str, ref, l_idx, w, t, bank):
     @pl.when(w >= ER)
     def _():
         rows = pl.ds(pl.multiple_of(t * tk, tk), tk)
-        stream.ecopy(kind, m.W[kind + "x"].at[l_idx, w - ER, rows], bank).start()
+        xs = m.W[kind + "x"]
+        xref = xs[j] if j is not None else xs.at[l_idx]
+        stream.ecopy(kind, xref.at[w - ER, rows], bank).start()
 
 
 def _scale_start(m: MoEEmit, l_idx, w, s):
@@ -88,8 +92,8 @@ def fetch_e(m: MoEEmit, u, l_idx, t=None):
             bswitch(
                 l_idx,
                 [
-                    lambda r=r: _unit_start(m, kind, r, l_idx, w, tt, bank)
-                    for r in W[kind]
+                    lambda r=r, j=j: _unit_start(m, kind, r, l_idx, w, tt, bank, j)
+                    for j, r in enumerate(W[kind])
                 ],
             )
 
@@ -170,7 +174,7 @@ def _es_start(m: MoEEmit, i, w, l_idx):
     _scale_start(m, l_idx, w, s)
 
 
-def _arm_issue(m: MoEEmit, r13, r2, w, bank, t, td, gate, l_idx):
+def _arm_issue(m: MoEEmit, r13, r2, w, bank, t, td, gate, l_idx, j=None):
     T13 = m.mp.T13
 
     def g(p):
@@ -180,9 +184,9 @@ def _arm_issue(m: MoEEmit, r13, r2, w, bank, t, td, gate, l_idx):
 
         def go():
             if t < T13:
-                _unit_start(m, "e13", r13, l_idx, w, t, bank)
+                _unit_start(m, "e13", r13, l_idx, w, t, bank, j)
             else:
-                _unit_start(m, "e2", r2, l_idx, w, t - T13, bank)
+                _unit_start(m, "e2", r2, l_idx, w, t - T13, bank, j)
 
         if gate is None:
             go()
@@ -192,11 +196,11 @@ def _arm_issue(m: MoEEmit, r13, r2, w, bank, t, td, gate, l_idx):
 
     @pl.when(g(td < T13))
     def _():
-        _unit_start(m, "e13", r13, l_idx, w, td, bank)
+        _unit_start(m, "e13", r13, l_idx, w, td, bank, j)
 
     @pl.when(g(td >= T13))
     def _():
-        _unit_start(m, "e2", r2, l_idx, w, td - T13, bank)
+        _unit_start(m, "e2", r2, l_idx, w, td - T13, bank, j)
 
 
 def egive_group(m: MoEEmit, items, l_idx):
@@ -213,13 +217,16 @@ def egive_group(m: MoEEmit, items, l_idx):
         nt_ = None if t is None else (t + NBE) % TE
         metas.append(_unit_meta(m, nu, nt_) + (nu < st,))
 
-    def arm(r13, r2):
+    def arm(r13, r2, j):
         for _, w, bank, t, td, gate in metas:
-            _arm_issue(m, r13, r2, w, bank, t, td, gate, l_idx)
+            _arm_issue(m, r13, r2, w, bank, t, td, gate, l_idx, j)
 
     bswitch(
         l_idx,
-        [lambda a=a, b=b: arm(a, b) for a, b in zip(W["e13"], W["e2"])],
+        [
+            lambda a=a, b=b, j=j: arm(a, b, j)
+            for j, (a, b) in enumerate(zip(W["e13"], W["e2"]))
+        ],
     )
     for i, w, _, t, td, gate in metas:
         if t is not None:
@@ -234,10 +241,10 @@ def egive_group(m: MoEEmit, items, l_idx):
 def fetch_loop(m: MoEEmit, nf, l_idx):
     W = m.W
 
-    def arm(r13, r2):
+    def arm(r13, r2, j):
         def body(k, carry):
             i, w, _, t, td = _unit_meta(m, k, None)
-            _arm_issue(m, r13, r2, w, k, t, td, None, l_idx)
+            _arm_issue(m, r13, r2, w, k, t, td, None, l_idx, j)
             pl.when(td == 0)(lambda: _es_start(m, i, w, l_idx))
             return carry
 
@@ -245,7 +252,10 @@ def fetch_loop(m: MoEEmit, nf, l_idx):
 
     bswitch(
         l_idx,
-        [lambda a=a, b=b: arm(a, b) for a, b in zip(W["e13"], W["e2"])],
+        [
+            lambda a=a, b=b, j=j: arm(a, b, j)
+            for j, (a, b) in enumerate(zip(W["e13"], W["e2"]))
+        ],
     )
 
 

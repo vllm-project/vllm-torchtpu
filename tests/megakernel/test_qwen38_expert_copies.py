@@ -93,13 +93,14 @@ def test_expert_copy_operands_hold_the_placed_experts(monkeypatch):
     for r in range(R):
         tp.rank_in_group, me["r"] = r, r
         e13x, e2x, esx, ecopy = ww.expert_copy_operands(mlps(r), gi, ex, copies, es(r))
-        assert e13x.shape == (L * copies, gi.H, 2 * gi.I)
-        assert e2x.shape == (L * copies, gi.I, gi.H) and esx.shape[0] == L * copies
+        assert len(e13x) == len(e2x) == L and esx.shape[0] == L * copies
+        assert e13x[0].shape == (copies, gi.H, 2 * gi.I)
+        assert e2x[0].shape == (copies, gi.I, gi.H)
         for j in range(L):
             for kk in range(copies):
                 want = cores[j][r][ER + kk] * 1000 + j
-                for t in (e13x, e2x, esx):
-                    assert float(t[j * copies + kk].flatten()[0]) == want, (r, j, kk)
+                for t in (e13x[j][kk], e2x[j][kk], esx[j * copies + kk]):
+                    assert float(t.flatten()[0]) == want, (r, j, kk)
         np.testing.assert_array_equal(
             ecopy.numpy(),
             np.asarray(

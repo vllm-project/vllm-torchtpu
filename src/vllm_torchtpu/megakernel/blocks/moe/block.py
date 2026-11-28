@@ -174,16 +174,25 @@ class MoEBlock(Block):
         if self.split_copies and not moe_tp and ew > er:
             x = ew - er
             copies = [
+                # Laid out as the own experts (one operand per layer unless stack_e):
+                # the runtime builds each layer's copies apart, no stacked transient.
                 WeightDecl(
                     "e13x",
                     K=g.H,
                     N=2 * ir,
                     dtype=FP8,
                     stream_ring="hbm",
+                    layout=layout_e,
                     lead_dims=(x,),
                 ),
                 WeightDecl(
-                    "e2x", K=ir, N=g.H, dtype=FP8, stream_ring="hbm", lead_dims=(x,)
+                    "e2x",
+                    K=ir,
+                    N=g.H,
+                    dtype=FP8,
+                    stream_ring="hbm",
+                    layout=layout_e,
+                    lead_dims=(x,),
                 ),
                 WeightDecl(
                     "esx",
