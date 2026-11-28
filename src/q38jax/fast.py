@@ -350,12 +350,9 @@ def _pair_gather(x: jax.Array) -> jax.Array:
 
 
 def _sc_backend() -> SparseCoreTopK:
-    """Q38JAX_SC_OVERLAP=1: chunk i's SC top-k overlaps chunk i + 1's scoring (the baseline turns
-    it off under DCP); Q38JAX_SC_BOUNDED=1: copy only each row's live score prefix. Read per trace."""
-    bounded = os.environ.get("Q38JAX_SC_BOUNDED", "0") == "1"
-    if os.environ.get("Q38JAX_SC_OVERLAP", "0") == "1":
-        return SparseCoreTopK(bounded_copy=bounded)
-    return _SequentialSparseCoreTopK(bounded_copy=bounded)
+    """Q38JAX_SC_BOUNDED=1: copy only each row's live score prefix (no gain measured). The scoring
+    overlap (SparseCoreTopK()) fails to compile here as in the baseline ("annotation groups with gaps")."""
+    return _SequentialSparseCoreTopK(bounded_copy=os.environ.get("Q38JAX_SC_BOUNDED", "0") == "1")
 
 
 class _SequentialSparseCoreTopK(SparseCoreTopK):
