@@ -29,6 +29,7 @@ import torch
 from jax.sharding import PartitionSpec
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.core.candidate_sampling import candidate_verify
 from vllm_torchtpu.logger import init_logger
 
@@ -86,6 +87,7 @@ def candidate_verify_op(vocab_size: int, synthetic: bool):
     ([1, ...]); returns its six outputs with that axis kept. Callable inside a
     compiled region."""
     mesh = get_tp_mesh()
+    oneshot = envs.VLLM_TPU_CANDIDATE_ONESHOT_GATHER
     run = functools.partial(
         candidate_verify,
         mesh=mesh,
@@ -93,6 +95,7 @@ def candidate_verify_op(vocab_size: int, synthetic: bool):
         kc=CANDIDATES_PER_SHARD,
         vocab_size=vocab_size,
         synthetic=synthetic,
+        oneshot_gather=oneshot,
     )
 
     # torch_tpu infers static argnums from annotations: every operand is jax.Array.
@@ -135,7 +138,8 @@ def candidate_verify_op(vocab_size: int, synthetic: bool):
 
     spec = PartitionSpec(TP_AXIS)
     op = pallas.jax_op(
-        f"pallas::candidate_verify_v{vocab_size}_tp{mesh.size}_s{int(synthetic)}",
+        f"pallas::candidate_verify_v{vocab_size}_tp{mesh.size}_s{int(synthetic)}"
+        f"_o{int(oneshot)}",
         fn,
         mesh=mesh,
         input_partition_specs=(spec,) * NUM_OPERANDS,
@@ -143,12 +147,13 @@ def candidate_verify_op(vocab_size: int, synthetic: bool):
     )
     logger.info(
         "Candidate sampling armed | vocab=%d tp=%d candidates per shard=%d "
-        "max top_k=%d synthetic=%s",
+        "max top_k=%d synthetic=%s one-shot gather=%s",
         vocab_size,
         mesh.size,
         CANDIDATES_PER_SHARD,
         MAX_TOP_K,
         synthetic,
+        oneshot,
     )
     return op
 

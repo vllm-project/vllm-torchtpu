@@ -469,6 +469,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_V3_SINGLE_LAUNCH: bool = False
     VLLM_TPU_GDN_STEP_KERNEL_METADATA: bool = False
     VLLM_TPU_CANDIDATE_SAMPLING: bool = False
+    VLLM_TPU_CANDIDATE_ONESHOT_GATHER: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
@@ -2983,6 +2984,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_SAMPLER_TOPK_CANDIDATES on the steps it serves; logprob, grammar
     # and all-greedy steps keep their paths.
     "VLLM_TPU_CANDIDATE_SAMPLING": env_bool("VLLM_TPU_CANDIDATE_SAMPLING"),
+    # With VLLM_TPU_CANDIDATE_SAMPLING: the TP ranks exchange their candidate
+    # records with a one-shot remote-DMA all-gather (one round after a
+    # barrier; kernels/collectives/oneshot_all_gather.py) instead of XLA's
+    # all-gather, whose few-KiB payload costs its latency. Same values.
+    "VLLM_TPU_CANDIDATE_ONESHOT_GATHER": env_bool(
+        "VLLM_TPU_CANDIDATE_ONESHOT_GATHER"
+    ),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).

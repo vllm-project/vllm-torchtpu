@@ -114,7 +114,7 @@ def _top_k(x, pad):
     return jnp.asarray(top_k)
 
 
-def _run_candidates(x, *, force_full):
+def _run_candidates(x, *, force_full, oneshot_gather=False):
     """Two calls: the first finds the candidate ids, the second gives each
     candidate the uniform the full-vocabulary path draws for its token."""
     mesh = Mesh(np.asarray(_devices()), ("tp",))
@@ -133,6 +133,7 @@ def _run_candidates(x, *, force_full):
         vocab_size=VOCAB,
         synthetic=False,
         force_full=force_full,
+        oneshot_gather=oneshot_gather,
         full_uniforms=(x["u_b"], x["u_r"]),
     )
     spec = P("tp")
@@ -204,6 +205,18 @@ def test_candidates_match_full_path_on_tpu(kind, temp, top_k, top_p, greedy_frac
     full = _run_candidates(x, force_full=True)
     assert cand[3] == 1 and full[3] == 0
     for a, b in zip(cand[:3], full[:3]):
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("kind,temp,top_k,top_p,greedy_frac", CASES[:1])
+def test_oneshot_gather_matches_xla_all_gather(kind, temp, top_k, top_p, greedy_frac):
+    """VLLM_TPU_CANDIDATE_ONESHOT_GATHER: the one-shot remote-DMA exchange
+    gives every output of the XLA all-gather, bit for bit."""
+    x = _inputs(0, kind, temp, top_k, top_p, greedy_frac)
+    xla = _run_candidates(x, force_full=False)
+    oneshot = _run_candidates(x, force_full=False, oneshot_gather=True)
+    for a, b in zip(xla, oneshot):
         np.testing.assert_array_equal(a, b)
 
 

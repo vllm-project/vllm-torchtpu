@@ -44,6 +44,8 @@ import jax.numpy as jnp
 from jax import lax
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu.kernels.collectives.oneshot_all_gather import oneshot_all_gather
+
 MASKED_LOGIT_VALUE = -1e12
 TEMPERATURE_EPS = 1e-9
 SAMPLING_EPS = 1e-5
@@ -430,6 +432,7 @@ def verify_local(
     synthetic: bool,
     force_full: bool = False,
     full_uniforms=None,
+    oneshot_gather: bool = False,
 ):
     """Per-rank body. In: this rank's shard of the logits rows [N, Vl] and
     the rows of the bonus [B] and verified [T] positions among them. Out
@@ -444,6 +447,8 @@ def verify_local(
     bonus_u [B, C] / recover_u [T, C] are the draws for the candidate columns
     (C = kc x tp, shard-major); the full-vocabulary path draws its own from
     ``seed``, or uses ``full_uniforms`` = (bonus [B, V], recover [T, V]).
+    ``oneshot_gather``: exchange the candidate records with
+    ``oneshot_all_gather`` instead of ``lax.all_gather`` (same values).
     """
     num_bonus = bonus_rows.shape[0]
     row_index = jnp.concatenate([bonus_rows, target_rows], axis=0)
@@ -453,7 +458,7 @@ def verify_local(
         return lax.all_gather(a, axis, axis=1, tiled=True)
 
     c_vals, c_ids, c_bound, c_top, c_first = _gather_candidates(
-        vals, ids, boundary, top, first, axis, row_index
+        vals, ids, boundary, top, first, axis, row_index, oneshot_gather
     )
     # First shard holding the row maximum: its first id is the global argmax.
     shard_ids = lax.broadcasted_iota(jnp.int32, c_top.shape, 1)
@@ -536,12 +541,13 @@ def _bits_bf16(x: jax.Array) -> jax.Array:
     return lax.bitcast_convert_type(x.astype(jnp.int16), jnp.bfloat16)
 
 
-def _gather_candidates(vals, ids, boundary, top, first, axis, row_index):
+def _gather_candidates(vals, ids, boundary, top, first, axis, row_index, oneshot=False):
     """Every rank's candidates (vals / ids [N, kc] -> [R, kc x tp], shard-
     major) and per-row scalars (boundary / top / first [N] -> [R, tp]) at
-    logits rows ``row_index`` [R], exchanged as their int32 bits in one all-gather.
-    The payloads are a few KiB, so each collective costs its latency: one
-    gather instead of five."""
+    logits rows ``row_index`` [R], exchanged as their int32 bits in one
+    exchange (XLA all-gather, or ``oneshot_all_gather``). The payloads are a
+    few KiB, so each collective costs its latency: one exchange instead of
+    five."""
     assert ids.dtype == first.dtype == jnp.int32, (ids.dtype, first.dtype)
     kc = vals.shape[1]
     packed = jnp.concatenate(
@@ -554,7 +560,10 @@ def _gather_candidates(vals, ids, boundary, top, first, axis, row_index):
         ],
         axis=1,
     )
-    g = lax.all_gather(packed, axis, axis=1)  # [N, tp, 2 kc + 3]
+    if oneshot:
+        g = oneshot_all_gather(packed, axis, lax.axis_size(axis)).transpose(1, 0, 2)
+    else:
+        g = lax.all_gather(packed, axis, axis=1)  # [N, tp, 2 kc + 3]
     g = jnp.take(g, row_index, axis=0, mode="clip")
     rows = g.shape[0]
     return (
@@ -575,12 +584,19 @@ def full_vocab_uniforms(seed, num_bonus, num_targets, vocab_size, bonus_dtype):
     return u_b, u_r
 
 
-def candidate_verify(*operands, mesh, axis, kc, vocab_size, synthetic):
+def candidate_verify(
+    *operands, mesh, axis, kc, vocab_size, synthetic, oneshot_gather=False
+):
     """Global-view entry: every operand is the ranks' local arrays stacked on
     one leading axis [tp, ...], and so are the six results."""
     spec = P(axis)
     local = functools.partial(
-        verify_local, axis=axis, kc=kc, vocab_size=vocab_size, synthetic=synthetic
+        verify_local,
+        axis=axis,
+        kc=kc,
+        vocab_size=vocab_size,
+        synthetic=synthetic,
+        oneshot_gather=oneshot_gather,
     )
 
     def body(*args):
