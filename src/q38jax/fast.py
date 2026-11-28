@@ -37,7 +37,7 @@ from q38jax.baseline_kernels.streamindex_topk.metadata import cp_local_to_global
 from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streamindex_topk
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
-from q38jax import qsa_proj
+from q38jax import ple_kernel, qsa_proj
 from q38jax.env import env_bool, env_choice
 from q38jax.layout import AX, CHUNK_ALIGN, any_bad, check_chunk, check_ids, poison
 
@@ -1033,29 +1033,33 @@ def moe_local(m_in, w, layer: int):
 # PLE, sequence-parallel (dilated conv takes a 9-row halo from the previous device)
 
 
-def ple_local(x, ple_e, w, conv_state):
-    tl = x.shape[0]
-    d = jax.lax.axis_index(AX)
-    n = jax.lax.psum(1, AX)
-    key = _bf(mm(ple_e, w["wkey"])).reshape(tl, C.S, C.H)
-    value = _bf(mm(ple_e, w["wval"]))
+def _ple_cin(x: jax.Array, ple_e: jax.Array, value: jax.Array, w: dict) -> jax.Array:
+    """Conv input rows [n, HS] of the PLE layer (the reference's math), for the halo."""
+    n = x.shape[0]
+    key = _bf(mm(ple_e, w["wkey"])).reshape(n, C.S, C.H)
     kn = _bf(R.gemma_rms(key, w["norm_key"].reshape(C.S, C.H)))
-    qn = _bf(R.gemma_rms(x.reshape(tl, C.S, C.H), w["norm_query"].reshape(C.S, C.H)))
+    qn = _bf(R.gemma_rms(x.reshape(n, C.S, C.H), w["norm_query"].reshape(C.S, C.H)))
     dd = _bf(_bf(jnp.sum(_bf(kn.astype(F32) * qn.astype(F32)).astype(F32), -1)).astype(F32)
              / C.H ** 0.5).astype(F32)
     gs = _bf(jax.nn.sigmoid(jnp.sign(dd) * _bf(jnp.sqrt(jnp.maximum(jnp.abs(dd), 1e-6))).astype(F32)))
     gated = _bf(gs.astype(F32)[:, :, None] * value.astype(F32)[:, None, :])
-    cin = _bf(R.gemma_rms(gated, w["norm_conv"].reshape(C.S, C.H))).reshape(tl, C.HS)
-    tail = cin[-C.PLE_STATE :]
+    return _bf(R.gemma_rms(gated, w["norm_conv"].reshape(C.S, C.H))).reshape(n, C.HS)
+
+
+def ple_local(x, pend: tuple[jax.Array, jax.Array] | None, ple_e, w, conv_state):
+    """pend: the pending (block output, inject) residual combine folded into the kernel, or None."""
+    d = jax.lax.axis_index(AX)
     nd = jax.lax.axis_size(AX)
+    value = _bf(mm(ple_e, w["wval"]))
+    k = C.PLE_STATE
+    xt = x[-k:] if pend is None else R.hc_combine(x[-k:], pend[0][-k:], pend[1][-k:])
+    tail = _ple_cin(xt, ple_e[-k:], value[-k:], w)
     prev = jax.lax.ppermute(tail, AX, [(i, (i + 1) % nd) for i in range(nd)])
     halo = jnp.where(d == 0, conv_state, prev)
-    cp = jnp.concatenate([halo, cin], 0)
-    cw = w["conv"].astype(F32)
-    acc = sum(cw[k] * cp[k * C.PLE_DIL : k * C.PLE_DIL + tl].astype(F32) for k in range(C.PLE_CONV_K))
-    conv = jax.nn.silu(_bf(acc).astype(F32))
-    out = _bf(_bf(gated.reshape(tl, C.HS).astype(F32) + conv).astype(F32) + x.astype(F32))
-    new_state = jax.lax.psum(jnp.where(d == n - 1, tail, jnp.zeros_like(tail)), AX)
+    halo = jnp.concatenate([jnp.zeros((ple_kernel.HALO - k, C.HS), BF16), halo], 0)
+    out = ple_kernel.ple(x, *(pend or (None, None)), ple_e, value, halo, w,
+                         interpret=pallas_interpret())
+    new_state = jax.lax.psum(jnp.where(d == nd - 1, tail, jnp.zeros_like(tail)), AX)
     return out, new_state
 
 
@@ -1098,10 +1102,8 @@ def _body(weights, state, ids, ple_e_l, c0, bad):
     conv_tails = []
     for l in range(n_layers):
         if l == C.PLE_LAYER:
-            if pend is not None:
-                x = R.hc_combine(x, *pend)
             with jax.named_scope("ple"):
-                x, st["ple_conv"] = ple_local(x, ple_e_l, weights["ple"], st["ple_conv"])
+                x, st["ple_conv"] = ple_local(x, pend, ple_e_l, weights["ple"], st["ple_conv"])
             pend = None
         with jax.named_scope("hc"):
             x, a_in, inj_a = _combine_mix(x, *(pend or (None, None)), weights["hc"], (l, 0))
