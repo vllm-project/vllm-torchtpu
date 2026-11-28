@@ -156,12 +156,23 @@ def test_hc_reference_matches_torch_definition():
 
 
 def _run_hc_moe(
-    T: int, hc_cls: type = HCSublayer, e_slots: int = 0, split: bool | str = False
+    T: int,
+    hc_cls: type = HCSublayer,
+    e_slots: int = 0,
+    split: bool | str = False,
+    tiles: Tiles = _TILES,
+    R: int = 2,
 ) -> tuple[np.ndarray, np.ndarray]:
-    R, B = 2, 2 * T
-    ex = ExecSpec(R=R, B=B, T=T, ctx=128, interpret=True, tiles=_TILES)
+    B = 2 * T
+    ex = ExecSpec(R=R, B=B, T=T, ctx=128, interpret=True, tiles=tiles)
     gi = dataclasses.replace(
-        qwen35.TINY, L=1, att_every=1, H=H_SUB, IS=256, moe_tp=False, e_slots=e_slots
+        qwen35.TINY,
+        L=1,
+        att_every=1,
+        H=H_SUB,
+        IS=max(256, 128 * R),  # a 128-lane shared-expert slice per rank
+        moe_tp=False,
+        e_slots=e_slots,
     )
     g = _ResidualGeometry()
     pos, _, w_l, _ = qwen35.random_logical_inputs(jax.random.PRNGKey(30), gi, ex)
@@ -238,7 +249,6 @@ def test_hc_moe_fault_is_caught():
     assert float(np.max(np.abs(res[0] - ref))) > 2e-2
 
 
-
 @pytest.mark.parametrize("R,hier", [(2, 0), (8, 1), (8, 2)])
 def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
     """B = 4 valid rows under MR = 8 payload rows (`hc_fold`): the ring sends the valid
@@ -256,8 +266,14 @@ def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
     devs = jax.devices("cpu")
     assert len(devs) >= R, f"Expected >= {R} CPU devices, found {len(devs)}"
     h = 512  # h / 2 / 2 = 128 lanes: the pair halves of hier = 2 stay lane-aligned
-    ex = ExecSpec(R=R, B=4, T=1, ctx=128, interpret=True,
-                  tiles=dataclasses.replace(_TILES, hier=hier))
+    ex = ExecSpec(
+        R=R,
+        B=4,
+        T=1,
+        ctx=128,
+        interpret=True,
+        tiles=dataclasses.replace(_TILES, hier=hier),
+    )
     assert hc_comm.hc_fold(ex, h) == 2
 
     def run(ex_p):
@@ -272,8 +288,12 @@ def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
             if R > 1:
                 bar = pltpu.get_barrier_semaphore()
                 for off in range(1, R):
-                    pl.semaphore_signal(bar, 1, device_id=(me ^ off,),
-                                        device_id_type=pl.DeviceIdType.MESH)
+                    pl.semaphore_signal(
+                        bar,
+                        1,
+                        device_id=(me ^ off,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
                 pl.semaphore_wait(bar, R - 1)
             ring = AllReduceRing(cp, scr, me)
             for i, slot in enumerate((0, 1, 0)):
@@ -318,3 +338,16 @@ def test_hc_moe_split_copy_operands_bit_identical(T: int):
     assert not np.array_equal(zeroed, full)
     for r in range(full.shape[0]):
         np.testing.assert_allclose(full[r], ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("T,R,e_slots", [(1, 2, 72), (2, 2, 72), (2, 8, 30)])
+def test_hc_moe_copy_rounds_matches_reference(T: int, R: int, e_slots: int):
+    """`copy_rounds` places the redundant copies in vector code: the residual matches the
+    reference, and the placement does stream copies (zeroed copy scales change it)."""
+    tiles = _TILES.with_blocks({"moe": {"copy_rounds": True}})
+    kw = dict(e_slots=e_slots, tiles=tiles, R=R)
+    out, ref = _run_hc_moe(T, split=True, **kw)
+    for r in range(out.shape[0]):
+        np.testing.assert_allclose(out[r], ref, atol=2e-2, rtol=2e-2)
+    zeroed, _ = _run_hc_moe(T, split="zero_copies", **kw)
+    assert not np.array_equal(zeroed, out)

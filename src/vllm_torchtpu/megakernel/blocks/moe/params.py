@@ -60,6 +60,8 @@ class MoEParams:
     # Resolved vectorized routing flag (`MoETunables.route_vec` gated by static
     # preconditions in `MoEBlock.plan_params`).
     route_vec: bool
+    # Resolved `MoETunables.copy_rounds`: redundant copies placed by vector rounds.
+    copy_rounds: bool
     r2_direct_store: bool
     unroll: bool
     # Paired expert-ring releases + unrolled refill loop (unrolled / PIPE_EP
@@ -93,6 +95,11 @@ class MoETunables:
     # supersedes `ecopy_opt` whenever its static gate in `MoEBlock.plan_params`
     # holds; resolved into `MoEParams.route_vec`)
     route_vec: bool = False
+    # Redundant copies (`ECOPY`) placed in vector code: one MXU count of the hit experts
+    # per (owner, copy-rank shift), R - 1 rounds of pairwise load balancing, and the
+    # picks marked with their slot for the scalar hit-list walk (no Po2C scalar passes;
+    # supersedes `route_vec` and `ecopy_opt`).
+    copy_rounds: bool = False
     topk_lanes: bool = False  # Batcher odd-even top-k on lanes for E >= 128
     moe_unroll: bool = False  # Unrolled expert tile loops + grouped expert refills
     # PIPE_EP experts: gather each expert's routed rows (one-hot MXU gather) into a
@@ -113,6 +120,7 @@ class MoETunables:
         "pipe_ep": "approx",  # EP expert software pipeline
         "r2_direct_store": "approx",  # `=` instead of zero-fill + `+=` (signed zero)
         "route_vec": "approx",  # vectorized routing policy
+        "copy_rounds": "approx",  # vector copy placement (another policy)
         "topk_lanes": "approx",  # Batcher odd-even lane top-k
         "moe_unroll": "approx",  # unrolled expert tiles (not exact on TPU, bisect)
         "row_bucket": "approx",  # routed-row blocks (bitwise up to signed zeros)
@@ -181,6 +189,15 @@ def derive_moe_params(
         and ex.R * extra + ex.R + 1 <= 128  # NCP + R + 1 <= 128 VREG lanes
         and nb_picks >= er  # elist/wlist capacity covers ER local slots
     )
+    copy_rounds = bool(
+        tt.copy_rounds
+        and ecopy
+        and ex.R > 1
+        and 8 % ex.R == 0  # one owner per sublane of an [8, 128] array
+        and ew <= 128  # a pick's slot packs into 7 bits
+        and g.E <= 512  # and its expert id into 9
+    )
+    route_vec = route_vec and not copy_rounds
     rb_lanes = 128
     rb = bool(
         tt.row_bucket
@@ -215,6 +232,7 @@ def derive_moe_params(
         topk_packed=tt.topk,
         topk_lanes=tt.topk_lanes,
         route_vec=route_vec,
+        copy_rounds=copy_rounds,
         r2_direct_store=tt.r2_direct_store,
         unroll=bool(tt.moe_unroll or pipe_ep),
         group_rel=tt.moe_group_rows >= ex.B,

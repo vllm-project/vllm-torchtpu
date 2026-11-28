@@ -1374,9 +1374,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_AR_HIER_SMALL": env_bool("VLLM_TPU_MK_AR_HIER_SMALL"),
     # Whole-step megakernel MoE: each rank also holds copies of N experts of the other
     # ranks per layer (owner (r + 1 + k % 7) % 8, `default_eplb_cores`), and every layer
-    # routes an expert that has a copy to the less loaded of its two ranks (power of two
-    # choices), so the busiest rank streams fewer expert weights. N x 4.9 MB per layer
-    # and rank, allocated after the KV pool. 0: no copies.
+    # moves hit experts that have a copy from loaded to less loaded ranks (R - 1 rounds
+    # of pairwise balancing, `MoETunables.copy_rounds`), so the busiest rank streams
+    # fewer expert weights. N x 4.9 MB per layer and rank, allocated after the KV pool.
+    # 0: no copies.
     "VLLM_TPU_MK_EXPERT_COPIES": env_int("VLLM_TPU_MK_EXPERT_COPIES", 0),
     # Whole-step megakernel QSA (sharded selection + union attention, not compressed-key
     # DCP): the selection exchange and the union exchange of each QSA layer go out as one

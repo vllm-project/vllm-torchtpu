@@ -23,7 +23,7 @@ from jax import lax
 
 from ...ops import I32
 from .context import MoEEmit
-from .topk import FIRST_BIT
+from .topk import FIRST_BIT, SLOT_BIT
 
 
 def dedup_vec(m: MoEEmit, NCP: int, MROW: int, nb_picks: int) -> tuple[Any, Any, Any]:
@@ -241,17 +241,25 @@ def po2c(m: MoEEmit, slot_ec: Any, n_tot: Any, n_hit: Any, n_cp: Any) -> Any:
     return n_hit
 
 
-def dedup_local(m: MoEEmit, stamp: Any, marked: bool = False) -> Any:
+def dedup_local(
+    m: MoEEmit, stamp: Any, marked: bool = False, slots: bool = False
+) -> Any:
     """Hit list without redundant copies (TP: all experts; EP: this rank's). `marked`: the
     picks carry `mark_first`'s flag, so each is stored and counted without `seen` stamps
-    (the same `elist` stores and count)."""
+    (the same `elist` stores and count). `slots`: the picks are `place_copies`' (expert,
+    slot, flag), and the walk also fills `wlist`."""
     ctx, ex, mp, scr, sc, me = m.ctx, m.ex, m.mp, m.scr, m.sc, m.me
     B, WIDE = ex.B, ex.WIDE
     ER, TOPK = mp.ER, mp.TOPK
 
     def pick_marked(b, k, n):
         v = scr["hits"][b, k]
-        scr["elist"][n] = lax.bitwise_and(v, (1 << FIRST_BIT) - 1)
+        if slots:
+            scr["elist"][n] = lax.bitwise_and(v, (1 << SLOT_BIT) - 1)
+            w = lax.shift_right_logical(v, SLOT_BIT)
+            scr["wlist"][n] = lax.bitwise_and(w, (1 << (FIRST_BIT - SLOT_BIT)) - 1)
+        else:
+            scr["elist"][n] = lax.bitwise_and(v, (1 << FIRST_BIT) - 1)
         return n + lax.shift_right_logical(v, FIRST_BIT)
 
     def pick(b, k, n):

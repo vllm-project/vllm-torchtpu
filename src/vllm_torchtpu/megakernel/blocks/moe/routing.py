@@ -67,6 +67,7 @@ def route(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
     # Without redundant copies the first appearances are marked in vector code
     # (`mark_first`), so the scalar hit-list walk needs no `seen` stamps.
     first = not (VEC or ECOPY or m.dbg.row_mask)
+    rounds = mp.copy_rounds  # copies placed in vector code: marked picks, with slots
     with sc("route_topk", 2):
         route_topk(m, choice, p8, VEC, slot_ec, NCP, MROW, first=first)
         if mp.RB:
@@ -86,7 +87,9 @@ def route(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
     n_cp: Any = jnp.int32(0)
     if VEC:
         n_tot, n_hit, n_cp = dedup_vec(m, NCP, MROW, nb_picks)
-    if ECOPY:
+    if rounds:
+        n_hit = dedup_local(m, stamp, marked=True, slots=True)
+    elif ECOPY:
         n_hit = dedup_ecopy(m, VEC, slot_ec, stamp, n_tot, n_hit, n_cp)
     else:
         n_hit = dedup_local(m, stamp, marked=first)

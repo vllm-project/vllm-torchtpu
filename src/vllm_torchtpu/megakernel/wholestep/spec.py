@@ -64,7 +64,7 @@ def wholestep_spec(
     `gdn_prefetch` (`pool_gdn`): `Qwen38PoolGDN(state_prefetch=True)`.
     `expert_slots`: routed-expert slots per rank (`MoEBlock` `e_slots`); above the
     rank's own `E / R` experts the extra slots hold copies of other ranks' experts,
-    placed per step by power-of-two choices (0: none).
+    in their own operands (`split_copies`), placed per step by the MoE block (0: none).
 
     `indexed`: `QSAFullIndexedBlock` options (`max_groups`, `pages_per_seq`) — the
     indexer,

@@ -256,10 +256,10 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     hier = os.environ.get("VLLM_TPU_MK_HIER", "")
     if hier:
         t = dataclasses.replace(t, hier=int(hier))
-    # VLLM_TPU_MK_EXPERT_COPIES: the copies' placement tables come from the vector route
-    # (`MoETunables.route_vec`), not from a scalar walk of every pick.
+    # VLLM_TPU_MK_EXPERT_COPIES: the copies are placed in vector code
+    # (`MoETunables.copy_rounds`), not by scalar passes over the hit experts.
     if envs.VLLM_TPU_MK_EXPERT_COPIES:
-        t = t.with_blocks({"moe": {"route_vec": True}})
+        t = t.with_blocks({"moe": {"copy_rounds": True}})
     # VLLM_TPU_MK_ROW_BUCKET: each expert's e13 / e2 on its gathered routed rows (PIPE_EP;
     # bitwise vs the dense loop, tests/megakernel/test_moe_rowbucket.py). No-op up to 16 rows.
     if envs.VLLM_TPU_MK_ROW_BUCKET:
