@@ -296,6 +296,16 @@ def _csa2_kernel_impl(
             for i, (source, target, offset) in enumerate(sources)
         )
 
+    # Without a KV owner to write, tile 0's main KV is waited only before its
+    # unpack, so its SWA work runs while the KV lands. Later tiles wait for
+    # all inputs up front: a wait inside a steady tile body stops the
+    # scheduler from overlapping the work around it.
+    defer_kv = has_main and kv_out_hbm is None
+
+    def early_copies(tile, bank):
+        copies = input_copies(tile, bank)
+        return copies[:1] + copies[2:] if defer_kv else copies
+
     def kv_copy(tile, bank):
         # Clamped tiles may rewrite rows of a neighbour with identical values.
         assert kv_out_hbm is not None
@@ -491,6 +501,10 @@ def _csa2_kernel_impl(
 
                 @pl.when(tile + 1 < count)
                 def _():
+                    if first_tile:
+                        # Later tiles wait for their successor's pages in step().
+                        for copy in swa_copies(1, 1):
+                            copy.wait()
                     prepare(tile + 1, (sb + 1) & 3, 1 - bank)
 
         def preload_next(mxu):
@@ -726,6 +740,8 @@ def _csa2_kernel_impl(
             finish(tile - 1, 1 - bank)
         swa_qk_compute(0, bq)
         prepare_next()
+        if defer_kv and first_tile:
+            input_copies(tile, sb)[1].wait()
         main_unpack(indices)
         swa_qk_pop(0, bq)
         main_qk_compute(indices)
@@ -739,7 +755,21 @@ def _csa2_kernel_impl(
         if not first_tile:
             output_copy(tile - 1, 1 - bank).start()
 
-    for i in range(4):
+    # Queue copies in the order they are waited for: tile 0's query, SWA
+    # pages and streamed metadata, its KV, then tile 1's SWA pages
+    # (compute(0) prepares them) ahead of tile 1's query and KV. A decode
+    # call has one or two tiles.
+    early = early_copies(0, 0)
+    late = input_copies(0, 0)[1:2] if defer_kv else ()
+    for copy in (early[0], *swa_copies(0, 0), *early[1:], *late):
+        copy.start()
+
+    @pl.when(count > 1)
+    def _():
+        for copy in (*swa_copies(1, 1), *input_copies(1, 1)):
+            copy.start()
+
+    for i in range(2, 4):
 
         @pl.when(i < count)
         def _(*, i=i):
@@ -747,15 +777,9 @@ def _csa2_kernel_impl(
 
     start_padding()
 
-    for copy in (*input_copies(0, 0), *swa_copies(0, 0)):
+    for copy in (*early_copies(0, 0), *swa_copies(0, 0)):
         copy.wait()
     prepare(0, 0, 0)
-
-    # compute(0) prepares and stages tile 1 before the next iteration.
-    @pl.when(count > 1)
-    def _():
-        for copy in swa_copies(1, 1):
-            copy.wait()
 
     if kv_out_hbm is not None:
         kv_copy(0, 0).start()
