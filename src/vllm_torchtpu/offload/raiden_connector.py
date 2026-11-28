@@ -826,7 +826,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         within that time keeps its last answer. Otherwise a request the
         connector does not track, or one with a transfer in flight, answers 0.
         """
-        if getattr(request, "skip_reading_prefix_cache", False):
+        if request.skip_reading_prefix_cache:
             return 0
         if not self.config.kv_group_configs:
             return 0
