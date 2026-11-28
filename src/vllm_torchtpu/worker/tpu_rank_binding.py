@@ -91,6 +91,9 @@ class TpuWorkerBinding:
     dp_rank: int = 0
     dp_size: int = 1
     local_rank_offset: int = 0
+    # The worker is one rank of a single-host slice wider than its engine's
+    # world, so `rank`/`world_size` address that slice, not the engine.
+    host_slice: bool = False
 
     def as_env(self) -> dict[str, str]:
         return {
@@ -209,6 +212,80 @@ def _slice_binding_from_env(
     )
 
 
+def get_host_slice_size(num_workers: int, env: Mapping[str, str]) -> int:
+    """Number of devices in the single-host TorchTPU slice the workers join.
+
+    A server's own workers are the slice, unless a launcher runs several
+    servers on one slice. Such a launcher gives every server the slice's full
+    TORCH_TPU_SLICEBUILDER_ADDRESSES list, the same MASTER_ADDR and
+    MASTER_PORT, and the server's first rank as TPU_LOCAL_RANK_OFFSET.
+    """
+    addresses = env.get("TORCH_TPU_SLICEBUILDER_ADDRESSES", "")
+    num_addresses = len(addresses.split(",")) if addresses else 0
+    local_rank_offset = _get_int_env(env, "TPU_LOCAL_RANK_OFFSET", 0)
+    if num_addresses > num_workers and num_addresses >= local_rank_offset + num_workers:
+        return num_addresses
+    return num_workers
+
+
+def uses_host_slice(parallel_config, env: Mapping[str, str]) -> bool:
+    """Whether each engine bootstraps one device of a wider single-host slice.
+
+    Applies to engines that run no collective: one device each, not coupled by
+    expert parallelism. They join a wider slice in two cases:
+
+      * A launcher runs several servers on one slice (`get_host_slice_size`).
+      * TorchTPU has no standalone topology for one device, as on dual-core
+        TPU v7x, so the DP replicas of one server bootstrap its DP-wide slice.
+    """
+    dp_size = (
+        _get_int_env(env, "TORCH_TPU_DP_SIZE", 0) or parallel_config.data_parallel_size
+    )
+    if parallel_config.world_size != 1 or (
+        dp_size > 1 and parallel_config.enable_expert_parallel
+    ):
+        return False
+    if get_host_slice_size(dp_size, env) > dp_size:
+        return True
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    return dp_size > 1 and not TpuPlatform.has_tpu_topology(1)
+
+
+def _host_slice_binding(
+    env: Mapping[str, str],
+    *,
+    rank: int,
+    local_rank: int,
+    dp_rank: int,
+    dp_size: int,
+    local_rank_offset: int,
+) -> TpuWorkerBinding:
+    slice_size = get_host_slice_size(dp_size, env)
+    slice_rank = local_rank_offset + dp_rank
+    if slice_rank >= slice_size:
+        raise ValueError(
+            f"TPU_LOCAL_RANK_OFFSET={local_rank_offset} puts DP rank {dp_rank} "
+            f"at rank {slice_rank} of a {slice_size}-device slice. Give every "
+            "server that shares the slice its full "
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES list."
+        )
+    return TpuWorkerBinding(
+        rank=slice_rank,
+        local_rank=slice_rank,
+        world_size=slice_size,
+        local_world_size=slice_size,
+        init_rank=rank,
+        init_world_size=1,
+        init_local_rank=local_rank,
+        native_local_rank=slice_rank,
+        dp_rank=dp_rank,
+        dp_size=dp_size,
+        local_rank_offset=local_rank_offset,
+        host_slice=True,
+    )
+
+
 def get_tpu_worker_binding(
     parallel_config,
     rank: int,
@@ -226,6 +303,15 @@ def get_tpu_worker_binding(
 
     rank = int(rank)
     local_rank = int(local_rank)
+    if uses_host_slice(parallel_config, env):
+        return _host_slice_binding(
+            env,
+            rank=rank,
+            local_rank=local_rank,
+            dp_rank=parallel_config.data_parallel_index or 0,
+            dp_size=dp_size,
+            local_rank_offset=local_rank_offset,
+        )
     if dp_size > 1 and parallel_config.enable_expert_parallel:
         dp_rank = parallel_config.data_parallel_index
         assert dp_rank is not None, (

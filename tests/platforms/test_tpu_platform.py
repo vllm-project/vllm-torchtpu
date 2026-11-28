@@ -33,6 +33,7 @@ from vllm.config import (
 )
 from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.compilation import DynamicShapesType
+from vllm.config.ec_transfer import ECTransferConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCoreProc
@@ -202,6 +203,89 @@ def test_prepare_singlehost_tpu_env_keeps_inherited_slice_bootstrap(monkeypatch)
     assert os.environ["TORCH_TPU_TOPOLOGY"] == "2,2,1,2"
 
 
+def _slice_addresses(num_devices):
+    return ",".join(f"localhost:{29800 + i}" for i in range(num_devices))
+
+
+@pytest.mark.parametrize(
+    ("world_size", "offset"),
+    [
+        (7, "0"),  # 7 replicas of a server that leaves the last device free
+        (1, "7"),  # one engine on that last device
+    ],
+)
+def test_prepare_singlehost_tpu_env_joins_a_slice_shared_with_other_servers(
+    world_size, offset
+):
+    """A server on a shared slice bootstraps the whole slice, not its share.
+
+    It keeps the launcher's address list and rendezvous endpoint, which every
+    server of the slice must agree on, and takes the topology of the slice:
+    TorchTPU has none for 7 or 1 devices of a dual-core TPU.
+    """
+    env = {
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES": _slice_addresses(8),
+        "TPU_LOCAL_RANK_OFFSET": offset,
+        "MASTER_ADDR": "127.0.0.1",
+        "MASTER_PORT": "29808",
+        "WORLD_SIZE": "8",
+    }
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(
+            TpuPlatform, "_get_tpu_topology", side_effect={8: "2,2,1,2"}.__getitem__
+        ),
+    ):
+        TpuPlatform._prepare_singlehost_tpu_env(world_size)
+        env_after = dict(os.environ)
+
+    assert env_after["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == _slice_addresses(8)
+    assert env_after["TORCH_TPU_TOPOLOGY"] == "2,2,1,2"
+    assert (env_after["MASTER_ADDR"], env_after["MASTER_PORT"]) == (
+        "127.0.0.1",
+        "29808",
+    )
+    assert env_after["WORLD_SIZE"] == "8"
+
+
+def test_prepare_singlehost_tpu_env_needs_the_endpoint_of_a_shared_slice():
+    """Servers that picked their own endpoint would never meet."""
+    env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": _slice_addresses(8)}
+    with (
+        patch.dict(os.environ, env, clear=True),
+        pytest.raises(ValueError, match="MASTER_PORT"),
+    ):
+        TpuPlatform._prepare_singlehost_tpu_env(7)
+
+
+@pytest.mark.parametrize("topology", ["1,1,1", None])
+def test_has_tpu_topology_for_a_supported_size_or_without_tpu(monkeypatch, topology):
+    monkeypatch.setattr(
+        tpu_platform.hardware, "get_tpu_topology", lambda world_size: topology
+    )
+
+    assert TpuPlatform.has_tpu_topology(1)
+
+
+def test_has_tpu_topology_is_false_for_a_size_torch_tpu_does_not_know(monkeypatch):
+    def no_topology(world_size):
+        raise RuntimeError(f"No TPU topology found for count: {world_size}")
+
+    monkeypatch.setattr(tpu_platform.hardware, "get_tpu_topology", no_topology)
+
+    assert not TpuPlatform.has_tpu_topology(1)
+
+
+def test_has_tpu_topology_propagates_other_failures(monkeypatch):
+    def broken_scan(world_size):
+        raise RuntimeError("PCI scan failed")
+
+    monkeypatch.setattr(tpu_platform.hardware, "get_tpu_topology", broken_scan)
+
+    with pytest.raises(RuntimeError, match="PCI scan failed"):
+        TpuPlatform.has_tpu_topology(1)
+
+
 @pytest.mark.parametrize("inherited_endpoint", [False, True])
 def test_singlehost_workers_share_native_endpoint_with_filestore(
     monkeypatch, tmp_path, inherited_endpoint
@@ -329,6 +413,7 @@ class TestTpuPlatform:
         vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
         vllm_config.parallel_config.decode_context_parallel_size = 1
         vllm_config.kv_transfer_config = None
+        vllm_config.ec_transfer_config = None
         vllm_config.additional_config = {}
         return vllm_config
 
@@ -680,6 +765,57 @@ class TestTpuPlatform:
         vllm_config.cache_config.block_size = 16
 
         TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        ("connector", "ec_role", "parallel_field", "error", "message"),
+        [
+            # The stock file connector asks safetensors for the "tpu" device.
+            (
+                "ECExampleConnector",
+                "ec_consumer",
+                None,
+                ValueError,
+                "TPUECExampleConnector",
+            ),
+            # Combinations whose EC connector output the runner would drop.
+            (
+                "TPUECExampleConnector",
+                "ec_consumer",
+                "enable_expert_parallel",
+                NotImplementedError,
+                "Encoder-cache transfer",
+            ),
+            ("TPUECExampleConnector", "ec_consumer", None, None, None),
+            ("ECExampleConnector", "ec_producer", None, None, None),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_validates_ec_transfer(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        connector,
+        ec_role,
+        parallel_field,
+        error,
+        message,
+    ):
+        vllm_config.ec_transfer_config = ECTransferConfig(
+            ec_connector=connector, ec_role=ec_role
+        )
+        vllm_config.cache_config.block_size = 16
+        if parallel_field is not None:
+            setattr(vllm_config.parallel_config, parallel_field, True)
+
+        if error is None:
+            TpuPlatform.check_and_update_config(vllm_config)
+        else:
+            with pytest.raises(error, match=message):
+                TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
         ("compile_sizes", "shapes_type", "expected_type"),

@@ -89,6 +89,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
             top_tokens=False,
             kv_save_nan_check=None,
             prompt_logprobs_chunks=[],
+            ec_connector_output=None,
         ),
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
