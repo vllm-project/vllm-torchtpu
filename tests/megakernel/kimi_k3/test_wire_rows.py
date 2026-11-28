@@ -52,3 +52,35 @@ def test_store_wire_rows_writes_the_reshapes_bits(rows):
     np.testing.assert_array_equal(
         np.asarray(stored).view(np.uint16), np.asarray(reshaped).view(np.uint16)
     )
+
+
+@pytest.mark.parametrize(
+    ("rows", "first", "count"), [(4, 0, 2), (8, 0, 4), (16, 4, 4), (12, 4, 2)]
+)
+def test_store_wire_pieces_writes_the_reshapes_bits(rows, first, count):
+    tiles = HIDDEN // 128
+    rng = np.random.default_rng(rows + first)
+    values = jnp.asarray(rng.standard_normal((rows, HIDDEN), dtype=np.float32)).astype(
+        jnp.bfloat16
+    )
+
+    def kernel(rows_ref, reshaped_ref, stored_ref):
+        pieces = pl.ds(2 * first * tiles, 2 * count * tiles)
+        reshaped_ref[...] = jnp.zeros(reshaped_ref.shape, reshaped_ref.dtype)
+        stored_ref[...] = jnp.zeros(stored_ref.shape, stored_ref.dtype)
+        reshaped_ref[pieces] = rows_ref[2 * first : 2 * (first + count)].reshape(
+            2 * count * tiles, 128
+        )
+        decode_megakernel._store_wire_pieces(
+            rows_ref.bitcast(jnp.uint32),
+            first,
+            count,
+            stored_ref.bitcast(jnp.uint32).at[pl.ds(first * tiles, count * tiles)],
+        )
+
+    out = jax.ShapeDtypeStruct((rows * tiles, 128), jnp.bfloat16)
+    call = pl.pallas_call(kernel, out_shape=(out, out), interpret=True)
+    reshaped, stored = call(values)
+    np.testing.assert_array_equal(
+        np.asarray(stored).view(np.uint16), np.asarray(reshaped).view(np.uint16)
+    )

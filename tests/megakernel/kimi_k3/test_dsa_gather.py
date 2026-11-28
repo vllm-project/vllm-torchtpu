@@ -207,6 +207,132 @@ def test_compact_lists_each_rows_selected_sublane_rows(
     )
 
 
+@pytest.mark.parametrize("resolved", [False, True])
+def test_count_lists_and_compact_groups_match_compact(resolved):
+    """The deferred lists (dsa_gather.deferred): count_lists' counts from the mask
+    words and compact_groups' lists, group by group, are compact's by pages, with
+    stale bytes in the words past each block's plane bound."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+    sequence_rows, trip_pages = 4, 16
+    bounds = np.array((96, 45, 68, 0), np.int32)
+    vrows, planes, capacity = 8 * len(bounds), 96, dsa_gather.capacity(sequence_rows)
+    rng = np.random.default_rng(1)
+    mask = np.zeros((vrows, planes * 128), np.uint8)
+    for v in range(vrows):
+        count = [0, 1, 40, 300, 128, 900, 5, 2048][
+            v % 8
+        ]  # 900 and 2048: past the capacity
+        mask[v, rng.choice(planes * 128, count, replace=False)] = 1
+    for b, bound in enumerate(bounds):
+        mask[8 * b : 8 * b + 8, 128 * bound :] = 0
+    planes_major = mask.reshape(vrows, planes // 4, 4, 128).astype(np.uint32)
+    packed = (
+        planes_major << (8 * np.arange(4, dtype=np.uint32))[None, None, :, None]
+    ).sum(axis=2, dtype=np.uint32)
+    packed = packed.transpose(1, 0, 2).view(np.int32).copy()
+    for b, bound in enumerate(
+        bounds
+    ):  # the select leaves words past a block's bound stale
+        stale = (
+            rng.integers(0, 2, size=(planes // 4, 8, 128), dtype=np.int32) * 0x01010101
+        )
+        keep = (np.arange(planes)[:, None] < bound).reshape(planes // 4, 4)
+        bytes_kept = (keep * (0xFF << (8 * np.arange(4)))).sum(axis=1).astype(np.int64)
+        held = packed[:, 8 * b : 8 * b + 8, :].astype(np.int64)
+        packed[:, 8 * b : 8 * b + 8, :] = (
+            ((held & bytes_kept[:, None, None]) | (stale & ~bytes_kept[:, None, None]))
+            .astype(np.uint32)
+            .view(np.int32)
+        )
+    pages = planes // 4
+    table = rng.permutation(1 << 17)[: vrows * pages].reshape(vrows, pages)
+    field = dsa_gather.ROW_BITS if resolved else dsa_gather.CODE_BITS
+
+    class Selection(_Selection):
+        def __init__(self, mask_ref, bounds_ref):
+            super().__init__(mask_ref, bounds_ref, vrows, False)
+            self.words = planes // 4  # TopkSelect.words: the mask's words a row
+
+    def kernel(
+        bounds_ref, table_ref, mask_ref, words_out, counts_out, smem_out, *scratch
+    ):
+        lists = dsa_gather.GatherScratch.of(scratch)
+        blocks = (
+            dsa_gather.PoolBlocks(
+                table_ref,
+                lambda row: row * pages,
+                lambda page: jnp.minimum(page, pages - 1),
+            )
+            if resolved
+            else None
+        )
+        selection = Selection(mask_ref, bounds_ref)
+        dsa_gather.count_lists(selection, lists, 0, sequence_rows)
+        groups = vrows // dsa_gather.list_group_rows(selection)
+        for g in range(groups):
+            dsa_gather.compact_groups(
+                selection,
+                lists,
+                0,
+                sequence_rows,
+                blocks,
+                trip_pages,
+                jnp.int32(g),
+                jnp.int32(g + 1),
+            )
+        words_out[...] = lists.codes[...]
+        counts_out[...] = lists.counts[...]
+        for v in range(vrows):
+            smem_out[v] = lists.smem_counts[v, 0] * 65536 + (
+                lists.smem_codes[v, 1] & 0xFFFF
+            )
+
+    vmem, smem = (
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+    )
+    scratch = list(dsa_gather.scoped_scratch(vrows, sequence_rows))
+    words, counts, check = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((vrows, capacity), jnp.int32),
+            jax.ShapeDtypeStruct((vrows, 128), jnp.int32),
+            jax.ShapeDtypeStruct((vrows,), jnp.int32),
+        ),
+        in_specs=[smem, smem, vmem],
+        out_specs=(vmem, vmem, smem),
+        scratch_shapes=scratch,
+        interpret=pltpu.InterpretParams(),
+    )(
+        jnp.asarray(bounds),
+        jnp.asarray(table.reshape(-1), jnp.int32),
+        jnp.asarray(packed),
+    )
+    want_codes, want_bits, want_counts = _reference(
+        mask, bounds, capacity, sequence_rows, table if resolved else None
+    )
+    words = np.asarray(words)
+    codes, bits = words & (2**field - 1), words >> field
+    np.testing.assert_array_equal(np.asarray(counts)[:, 0], want_counts)
+    held = np.minimum(want_counts, capacity)
+    for v in range(vrows):
+        np.testing.assert_array_equal(
+            codes[v, : held[v]], want_codes[v, : held[v]], err_msg=str(v)
+        )
+        np.testing.assert_array_equal(
+            bits[v, : held[v]], want_bits[v, : held[v]], err_msg=str(v)
+        )
+    np.testing.assert_array_equal(
+        np.asarray(check), want_counts * 65536 + (want_codes[:, 1] & 0xFFFF)
+    )
+
+
 def test_token_lanes_spread_each_rows_bits():
     import jax
     import jax.numpy as jnp

@@ -267,6 +267,10 @@ class MlaDsparkDraft:
 
     imports_ring = False  # the context is in the draft pools, not a KDA-row ring
 
+    def takes_states(self, requests: int, rows_per: int) -> bool:
+        """The verify commits its KDA states itself (``DsparkDraft.takes_states``)."""
+        return False
+
     def __init__(
         self,
         max_position: int,
@@ -799,6 +803,10 @@ class MlaDsparkDraft:
             *packets,
         )
 
+    def batch_vectors(self, states, rows_per: int) -> None:
+        """As ``DsparkDraft.batch_vectors``: the MLA draft keeps no stacked vectors."""
+        return None
+
     def step_batched(
         self,
         states,
@@ -810,7 +818,10 @@ class MlaDsparkDraft:
         control,
         rows_per,
         sampled=False,
+        accepted=None,
     ):
+        if accepted is not None:
+            raise ValueError("the MLA draft does not commit a verify's KDA states")
         verified, layers = len(states), self.config.layers
         new: list[Any] = [None] * verified
         emitted, order = [], []
@@ -856,7 +867,9 @@ class MlaDsparkDraft:
             ).to("tpu")
         return self._ops[key]
 
-    def compilation_calls(self, control: Any, spec_alone: bool, spec_shapes) -> list:
+    def compilation_calls(
+        self, control: Any, spec_alone: bool, spec_shapes, state_bank=None
+    ) -> list:
         from vllm_torchtpu.megakernel.compilation import CompileCall
 
         c = self.config

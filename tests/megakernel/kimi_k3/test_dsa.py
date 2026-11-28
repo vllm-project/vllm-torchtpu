@@ -1345,7 +1345,7 @@ def test_plain_step_commits_index_keys_where_the_latents_go(monkeypatch):
     24 unified pools, the index cache, the control), the norms split back for
     the decoder, and the kernel's encoded keys (new-value rows 0 and 1)
     committed into the donated index cache at the tokens the latent rows take,
-    a padding row's at null block 0, slot 0; Kimi-K3's op unchanged."""
+    a padding row's nowhere; Kimi-K3's op unchanged."""
     import torch
     from jax.sharding import Mesh
 
@@ -1455,7 +1455,8 @@ def test_plain_step_commits_index_keys_where_the_latents_go(monkeypatch):
     committed = np.asarray(outputs[-1]).copy()
     for m in range(layers):
         latent = np.asarray(outputs[4 + m])
-        for r, block, token in [(0, 1, 5), (1, 2, 7), (3, 0, 0)]:
+        assert not latent[0].any()  # padding row 3 commits nothing
+        for r, block, token in [(0, 1, 5), (1, 2, 7)]:
             np.testing.assert_array_equal(
                 latent[block, token // 2, token % 2], latents[r, m]
             )
@@ -1463,7 +1464,7 @@ def test_plain_step_commits_index_keys_where_the_latents_go(monkeypatch):
             scale = (block, m, page + token // 128, token % 128)
             assert committed[scale] == e[r, m]
             committed[block, m, token] = committed[scale] = 0
-    assert not committed.any()  # row 2 dropped, nothing else written
+    assert not committed.any()  # rows 2 and 3 dropped, nothing else written
 
     # Kimi-K3: its 37 families and no index cache: the same step, no index
     # output, and an export key (its persistent cache entry) without one. Built
@@ -2427,6 +2428,7 @@ def _dp2_plain_forms(batches, sequence_rows=1, moe_forms=MOE_FORMS, **config):
         "mla_dcp_shards",
         "_gather_local_pair_rows",
         "_gather_sp8_local_rows",
+        "_gather_sp8_rows_in_place",
     )
     originals = {name: getattr(stack, name) for name in wrapped}
     forms = {}
@@ -2441,7 +2443,11 @@ def _dp2_plain_forms(batches, sequence_rows=1, moe_forms=MOE_FORMS, **config):
                     taken.add("early_fields")
                 if kwargs.get("live_ref") is not None:
                     taken.add("live_rows")
-            elif kwargs.get("packed_relay") or kwargs.get("relay"):
+            elif (
+                name == "_gather_sp8_rows_in_place"
+                or kwargs.get("packed_relay")
+                or kwargs.get("relay")
+            ):
                 taken.add("gather_relay")
             return originals[name](*args, **kwargs)
 
@@ -3089,6 +3095,30 @@ def test_local_length_is_each_ranks_count_of_the_first_position_plus_one(page_to
         assert (
             int(traced(jnp.int32(position), jnp.int32(5), page_tokens, 32)) == want[5]
         )
+
+
+@pytest.mark.parametrize("page_tokens, group", [(256, 16), (512, 16), (512, 32)])
+def test_traced_local_counts_are_the_floor_divisions(page_tokens, group):
+    """Traced local_length and local_pages (shifts and masks) equal the Python
+    floor-division formulas at every owner, negative positions included."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode
+
+    positions = np.arange(-3, 4 * group * page_tokens, 29, dtype=np.int32)
+    for owner in range(group):
+        tokens = positions.astype(np.int64) + 1
+        full = tokens // page_tokens
+        length = (full + group - 1 - owner) // group * page_tokens + np.where(
+            full % group == owner, tokens - full * page_tokens, 0
+        )
+        pages = ((tokens + page_tokens - 1) // page_tokens + group - 1 - owner) // group
+        got = dsa_decode.local_length(
+            jnp.asarray(positions), jnp.int32(owner), page_tokens, group
+        )
+        assert np.array_equal(np.asarray(got), length), owner
+        got = dsa_decode.local_pages(
+            jnp.asarray(positions + 1), jnp.int32(owner), page_tokens, group
+        )
+        assert np.array_equal(np.asarray(got), pages), owner
 
 
 def test_masked_tokens_are_the_contracts_minus_inf_tail():

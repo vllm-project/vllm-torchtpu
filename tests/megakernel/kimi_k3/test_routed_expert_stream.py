@@ -230,6 +230,33 @@ def test_group_order_sorts_groups_by_their_last_expert(m):
         assert table.rows[2, : m // 4].tolist() == last[order].tolist()
 
 
+@pytest.mark.parametrize("rows,width", [(8, 128), (16, 128), (8, 256), (16, 256)])
+def test_masked_blocks_hold_each_block_on_its_own_rows(rows, width):
+    """_masked_blocks' row group b is the FP8 rows with every lane outside block b
+    (32 lanes) zeroed, the same bytes the dot reads block by block."""
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
+
+    fp8 = jnp.float8_e4m3fn
+    rng = np.random.default_rng(rows + width)
+    values = (rng.standard_normal((rows, 512)) * 60).clip(-448, 448)
+    values[0, :2] = [0.0, -0.0]
+    a = jnp.asarray(values, jnp.float32).astype(fp8)
+    off = 128
+    blocks = jax.jit(stream._masked_blocks, static_argnums=(1, 2, 3))(
+        a, off, width, fp8
+    )
+    got = np.asarray(blocks).view(np.uint8)
+    source = np.asarray(a).view(np.uint8)[:, off : off + width]
+    expected = np.zeros((width // 32 * rows, width), np.uint8)
+    for b in range(width // 32):
+        lanes = slice(32 * b, 32 * (b + 1))
+        expected[b * rows : (b + 1) * rows, lanes] = source[:, lanes]
+    np.testing.assert_array_equal(got, expected)
+
+
 @pytest.mark.parametrize("precopy_max", [128, 8])
 def test_final_groups_hand_over_the_final_rows(monkeypatch, precopy_max):
     """Each 4-token group is handed over once its rows are final, on both row

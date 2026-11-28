@@ -162,18 +162,20 @@ def quantize_index_queries(queries):
 
 
 def commit_index_rows(index_cache, key_bytes, exponents, block_tables, positions, *, member, group: int,
-                      global_pages: bool):
+                      global_pages: bool, live=None):
     """Write each row's encoded index keys (``key_bytes [rows, M, 128]`` and
     ``exponents [rows, M]``, MLA layer ``m``'s into page ``[block, m]`` of
     ``index_cache [blocks, M, tokens + 32, 128]``) on the DCP member
     ``member`` of ``group`` that owns the row's position, into the token slot
     its latent row takes (``paged.commit_latent_rows``). Rows of other members
-    are dropped."""
+    are dropped, and with ``live`` padding rows (False) too."""
     rows, layers = key_bytes.shape[:2]
     tokens = index_cache.shape[2] - SCALE_ROWS
     position = positions[:rows]
     pages = position // tokens
     owned = pages % group == member
+    if live is not None:
+        owned &= live[:rows]
     blocks = block_tables[jnp.arange(rows), pages if global_pages else pages // group]
     target = jnp.where(owned, blocks, index_cache.shape[0])[:, None]
     layer = jnp.arange(layers)[None, :]

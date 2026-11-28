@@ -192,6 +192,135 @@ def test_sublane_broadcasts_are_bit_exact():
     )
 
 
+def rolled_verify_kda_call(projected, history, state, chunk, by_head):
+    """The DP2 verify's rolled, streamed KDA recurrence (4-row sequences) on one
+    held shard."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as kernel
+
+    batch, sequence_rows = projected.shape[0], 4
+    rng = np.random.default_rng(5)
+    gate = jnp.asarray(rng.normal(size=(batch, 128)), jnp.bfloat16)
+    feature = jnp.asarray(rng.normal(size=(128, 384)) * 0.1, jnp.bfloat16)
+
+    def body(
+        phase_ref,
+        slots_ref,
+        projected_ref,
+        gate_ref,
+        feature_ref,
+        history_hbm,
+        state_hbm,
+        next_history,
+        next_state,
+        output,
+        history_chunks,
+        state_chunks,
+        reads,
+        writes,
+    ):
+        no_copy = SimpleNamespace(wait=lambda: None)
+        weights = SimpleNamespace(
+            gate_projection=jnp.zeros((128, 128), jnp.bfloat16),
+            input_projection=jnp.zeros((128, 1664), jnp.bfloat16),
+            feature_gate_projection_vmem=feature_ref,
+            exp_log_decay_rate=jnp.full((3, 1), 0.1, jnp.float32),
+            time_step_bias=jnp.full((3, 128), -1.0, jnp.float32),
+            convolution_filter=jnp.full((4, 3, 3, 128), 0.25, jnp.bfloat16),
+            output_normalization=jnp.ones((128,), jnp.bfloat16),
+            make_projection_copies=lambda: SimpleNamespace(
+                gate=no_copy, feature_gate=no_copy
+            ),
+        )
+        stream = kernel.KdaStateStream(
+            history_hbm,
+            state_hbm,
+            next_history,
+            next_state,
+            history_chunks,
+            state_chunks,
+            reads,
+            writes,
+            chunk=chunk,
+            chunks=batch // chunk,
+            slots=slots_ref,
+            sequence_rows=sequence_rows,
+        )
+        stream.prime()
+        kernel.kda(
+            jnp.zeros((batch, 128), jnp.bfloat16),
+            jnp.zeros((batch, 128), jnp.bfloat16),
+            next_history,
+            next_state,
+            weights=weights,
+            convolution_history_ref=history_hbm,
+            recurrent_state_ref=state_hbm,
+            communication_workspace=SimpleNamespace(reduction_phase=phase_ref),
+            synchronize_devices=False,
+            weights_are_prefetched=True,
+            sequence_rows=sequence_rows,
+            shard_index=0,
+            first_call=False,
+            attended_out=output,
+            gate_features_vmem=gate_ref,
+            projected_rows=projected_ref[...],
+            stage_projections=True,
+            rolled_chunk_rows=(batch,),
+            state_stream=stream,
+            chunk_by_head=by_head,
+        )
+        stream.finish_rolled()
+
+    hbm = pl.BlockSpec(memory_space=pl.ANY)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    return pl.pallas_call(
+        body,
+        in_specs=[smem, smem, vmem, vmem, vmem, hbm, hbm],
+        out_specs=(hbm, hbm, vmem),
+        out_shape=(
+            jax.ShapeDtypeStruct(history.shape, history.dtype),
+            jax.ShapeDtypeStruct(state.shape, state.dtype),
+            jax.ShapeDtypeStruct((batch, 384), jnp.bfloat16),
+        ),
+        scratch_shapes=[
+            pltpu.VMEM((3, chunk, *history.shape[1:]), history.dtype),
+            pltpu.VMEM((3, chunk, *state.shape[1:]), state.dtype),
+            pltpu.SemaphoreType.DMA((3, 2)),
+            pltpu.SemaphoreType.DMA((3, 2)),
+        ],
+        interpret=True,
+    )(
+        jnp.zeros((1,), jnp.int32),
+        jnp.arange(batch, dtype=jnp.int32),
+        projected,
+        gate,
+        feature,
+        history,
+        state,
+    )
+
+
+@pytest.mark.parametrize("chunk", [8, 16])
+def test_verify_recurrence_by_head_matches_by_sequence(chunk):
+    """The DP2 verify's KDA chunks by head (chunk_by_head) equal the whole-sequence
+    form bit for bit."""
+    rng = np.random.default_rng(7)
+    batch = 32
+    projected = jnp.asarray(rng.normal(size=(batch, 1664)), jnp.bfloat16)
+    history = jnp.asarray(rng.normal(size=(batch, 3, 3, 4, 128)), jnp.bfloat16)
+    state = jnp.asarray(rng.normal(size=(batch, 3, 128, 128)) * 0.3, jnp.float32)
+    by_sequence = rolled_verify_kda_call(
+        projected, history, state, chunk, by_head=False
+    )
+    by_head = rolled_verify_kda_call(projected, history, state, chunk, by_head=True)
+    # Only the three real conv heads are written (the fourth is padding).
+    np.testing.assert_array_equal(by_head[0][:, :, :, :3], by_sequence[0][:, :, :, :3])
+    np.testing.assert_array_equal(by_head[1], by_sequence[1])
+    np.testing.assert_array_equal(by_head[2], by_sequence[2])
+
+
 def test_prefill_rejects_bf16_instead_of_ignoring_the_flag():
     config = MegakernelEngineConfig(
         role="prefill",

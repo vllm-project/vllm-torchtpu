@@ -44,7 +44,7 @@ import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu
 
-from vllm_torchtpu.megakernel.common import collectives32
+from vllm_torchtpu.megakernel.common import collectives32, pool_alias
 from vllm_torchtpu.megakernel.kimi_k3.config import active as _config
 
 from .decode_megakernel import _attention_scores, _dot, _phase, _phase_end, _phase_start
@@ -96,6 +96,18 @@ VMEM_NAMES = (
 HBM_NAMES = ("q", "kv", "o", "gate", "up", "down", "fc", "lm_head", "w2t", "w1", "embed", "rope")
 WEIGHT_NAMES = VMEM_NAMES + HBM_NAMES
 SMALL_NAMES = ("positions", "previous") + VMEM_NAMES
+
+
+def _pack_row_pairs(value_bf16):
+    """BF16 ``[rows, width]`` (even rows) -> FP32 ``[rows / 2, width]`` words, each holding a row pair's BF16
+    values: the native BF16 tiling reinterpreted, so no relayout (:func:`dspark.pack` reshapes rows into
+    128-lane rows first)."""
+    return jax.lax.bitcast_convert_type(tpu.bitcast(value_bf16, jnp.uint32), jnp.float32)
+
+
+def _unpack_row_pairs(words):
+    """Inverse of :func:`_pack_row_pairs`, returned as FP32 ``[2 * rows, width]``."""
+    return _f32(tpu.bitcast(jax.lax.bitcast_convert_type(words, jnp.uint32), jnp.bfloat16))
 
 
 # --------------------------------------------------------------------------
@@ -176,10 +188,166 @@ def ring_to_dp2(cache, axis_name: str = "tp"):
 # --------------------------------------------------------------------------
 # The kernel
 
+STATE_COMMIT_SPAN = 3  # KDA layers in one piece of an accepted row's recurrent state (_StateCommit; 69 = 3 x 23)
 
-def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs: bool = False):
+
+class _StateCommit:
+    """(inside the draft kernel) A batched verify's accepted rows' recurrent KDA states copied into their bank
+    slots in place (``paged._commit_selected_rows_pipelined``'s bytes), staged in VMEM ``views`` ``[slots,
+    *piece]``: row ``i`` takes ``states[sources[i]]`` to ``bank[targets[i]]``, ``STATE_COMMIT_SPAN`` layers a
+    piece. Rows whose target is a null slot (``target % null_period == 0``) are skipped: ``start`` lists the
+    live rows, and the pieces of the listed rows go through the slots in turn (one DMA descriptor and semaphore
+    pair indexed by the slot, so the code does not grow with the slot count). ``pump`` moves the ring on by
+    whatever copies have landed and never waits; ``pump_until`` pumps while the kernel waits for a DMA;
+    ``drain`` waits for the rest. Live targets are distinct (each request's own group-local slot,
+    ``DecodeOps._finish_verify``), so writes need no order. Counters (SMEM, :data:`COUNTERS` words then the
+    live rows): pieces read, written and retired, whether the pool was handed back (``release``/``finish``),
+    the pieces to move, then each stage's (listed row, piece of the row, slot) cursor, advanced a piece at a
+    time so the scalar unit never divides. ``start`` writes them all, so it runs before any other method."""
+
+    READ, WRITE, RETIRE, RELEASED, TOTAL = range(5)
+    CURSORS = 5  # stage k's (listed row, piece of the row, slot) at CURSORS + 3 k (read, write, retire)
+    COUNTERS = CURSORS + 3 * 3
+
+    def __init__(self, scalars, offset, rows, bank, states, views, semaphores, counters, null_period):
+        self.scalars, self.offset, self.rows = scalars, offset, rows
+        self.bank, self.states, self.views = bank, states, views
+        self.semaphores, self.counters, self.null_period = semaphores, counters, null_period
+        self.span = STATE_COMMIT_SPAN
+        self.pieces = bank.shape[1] // self.span
+        self.slots = views.shape[0]
+        self.units = math.prod(views.shape[1:]) * bank.dtype.itemsize // 32  # DMA counters: 32-byte units
+
+    @staticmethod
+    def piece_bytes(bank):
+        return STATE_COMMIT_SPAN * math.prod(bank.shape[2:]) * bank.dtype.itemsize
+
+    @staticmethod
+    def counter_words(rows):
+        return _StateCommit.COUNTERS + rows
+
+    @staticmethod
+    def pool_views(pool, bank):
+        """``pool`` (raw VMEM ``[bytes / 128, 128]`` uint8) as the ``[slots, *piece]`` of ``bank``'s pieces."""
+        size = _StateCommit.piece_bytes(bank)
+        slots = pool.shape[0] * 128 // size
+        return pool_alias.view(pool.at[pl.ds(0, slots * size // 128)], (slots, 1, STATE_COMMIT_SPAN, *bank.shape[2:]),
+                               bank.dtype)
+
+    def start(self):
+        counters = self.counters
+        for index in range(self.COUNTERS):
+            counters[index] = 0
+
+        def list_row(row, listed):
+            counters[self.COUNTERS + listed] = row
+            if self.null_period is None:
+                return listed + 1
+            return listed + (self.scalars[self.offset + row] % self.null_period != 0).astype(jnp.int32)
+
+        counters[self.TOTAL] = jax.lax.fori_loop(0, self.rows, list_row, 0) * self.pieces
+
+    def release(self, reuse):
+        """Once every piece is retired, ``reuse()`` (start the copy that takes the pool back), once."""
+        @pl.when((self.counters[self.RETIRE] == self.counters[self.TOTAL]) & (self.counters[self.RELEASED] == 0))
+        def released():
+            reuse()
+            self.counters[self.RELEASED] = 1
+
+    def finish(self, reuse):
+        """``drain``, then ``release``."""
+        self.drain()
+        self.release(reuse)
+
+    def _slot(self, stage):
+        return self.counters[self.CURSORS + 3 * stage + 2]
+
+    def _copy(self, stage, reading):
+        """The copy of the piece at ``stage``'s cursor: its read (state to slot) or its write (slot to bank)."""
+        cursor = self.CURSORS + 3 * stage
+        row = self.counters[self.COUNTERS + self.counters[cursor]]
+        layers = pl.ds(self.counters[cursor + 1] * self.span, self.span)
+        slot = self.counters[cursor + 2]
+        if reading:
+            source = self.scalars[self.offset + self.rows + row]
+            return tpu.make_async_copy(self.states.at[pl.ds(source, 1), layers], self.views.at[slot],
+                                       self.semaphores.at[0, slot])
+        target = self.scalars[self.offset + row]
+        return tpu.make_async_copy(self.views.at[slot], self.bank.at[pl.ds(target, 1), layers],
+                                   self.semaphores.at[1, slot])
+
+    def _advance(self, stage):
+        counters, cursor = self.counters, self.CURSORS + 3 * stage
+        piece = counters[cursor + 1] + 1
+        wrap = piece == self.pieces
+        counters[cursor] = counters[cursor] + wrap.astype(jnp.int32)
+        counters[cursor + 1] = jnp.where(wrap, 0, piece)
+        slot = counters[cursor + 2] + 1
+        counters[cursor + 2] = jnp.where(slot == self.slots, 0, slot)
+        counters[stage] = counters[stage] + 1
+
+    def _landed(self, stage, kind):
+        return pl.semaphore_read(self.semaphores.at[kind, self._slot(stage)]) >= self.units
+
+    def _read(self):
+        self._copy(self.READ, True).start()
+        self._advance(self.READ)
+
+    def _write(self):
+        self._copy(self.WRITE, True).wait()
+        self._copy(self.WRITE, False).start()
+        self._advance(self.WRITE)
+
+    def _retire(self):
+        self._copy(self.RETIRE, False).wait()
+        self._advance(self.RETIRE)
+
+    def _while(self, ready, step):
+        jax.lax.while_loop(lambda _: ready(), lambda spins: (step(), spins + 1)[1], 0)
+
+    def pump(self):
+        """Retire every landed write, write every landed read, then read into every free slot."""
+        counters = self.counters
+        self._while(lambda: (counters[self.RETIRE] < counters[self.WRITE]) & self._landed(self.RETIRE, 1),
+                    self._retire)
+        self._while(lambda: (counters[self.WRITE] < counters[self.READ]) & self._landed(self.WRITE, 0), self._write)
+        self._while(lambda: (counters[self.READ] < counters[self.TOTAL])
+                    & (counters[self.READ] - counters[self.RETIRE] < self.slots), self._read)
+
+    def pump_until(self, semaphore, units):
+        """Pump until ``semaphore`` counts ``units`` (a DMA the kernel is about to wait for has landed) or the
+        commit is done; the caller still waits on the DMA."""
+        jax.lax.while_loop(
+            lambda _: ((self.counters[self.RETIRE] < self.counters[self.TOTAL])
+                       & (pl.semaphore_read(semaphore) < units)),
+            lambda spins: (self.pump(), spins + 1)[1], 0)
+
+    def drain(self):
+        def step(_):
+            counters = self.counters
+            read, written, retired = counters[self.READ], counters[self.WRITE], counters[self.RETIRE]
+            free = (read < counters[self.TOTAL]) & (read - retired < self.slots)
+            pl.when(free)(self._read)
+            pl.when(~free & (written < read))(self._write)
+            pl.when(~free & (written == read) & (retired < written))(self._retire)
+            return counters[self.RETIRE]
+
+        jax.lax.while_loop(lambda retired: retired < self.counters[self.TOTAL], step, self.counters[self.RETIRE])
+
+
+def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs: bool = False,
+               whole_projections: bool = False, eager_mlp_refills: bool = False, double_fc: bool = False,
+               commit_rows: int = 0, null_period: int | None = None, row_pair_wires: bool = False):
     """``slab_outputs``: the third output is the group's new-row slabs ``[R, layers, 2, 128, 2 head_dim]``
-    (:func:`_commit_slabs` writes them), not the ring cache."""
+    (:func:`_commit_slabs` writes them), not the ring cache. ``whole_projections``: ``o_buf`` and ``down_buf``
+    hold a layer's whole weight, fetched a layer ahead, not its first 896-column chunk. ``eager_mlp_refills``:
+    each MLP gate quarter's buffer is refilled right after its matmul, not after the up quarter's. ``double_fc``:
+    ``a_buf`` and ``aux_ref`` hold two fc pieces, each piece's copies started before the previous piece's matmul.
+    ``commit_rows``: the kernel also commits that many accepted rows' recurrent KDA states (:class:`_StateCommit`,
+    operands after the ring cache, rows after the scalars) through ``w2t_buf``'s VMEM, which takes the Markov
+    ``w2t`` only after the last layer (the slot-0 bias moves from layer 0 to the Markov sampling).
+    ``row_pair_wires``: the reductions' BF16 partials travel as FP32 words pairing rows (:func:`_pack_row_pairs`,
+    ``[T / 2, 896]``), not lanes (:func:`dspark.pack`, ``[T * 896 / 256, 128]``)."""
     layers, window, hidden = c.layers, c.window, c.hidden
     RT = total
     R = total // 2  # requests per group
@@ -190,9 +358,9 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
     q_width = HEADS * c.head_dim  # 384
     scale = c.head_dim ** -0.5
 
-    # DMA semaphores: 0 logits, 1 fc, 2..7 layer weights, 8 w2t, 9 own RS chunk, 10 aux,
+    # DMA semaphores: 0 logits, 1 fc, 2..7 layer weights, 8 w2t, 9 own RS chunk, 10 the second fc buffer (double_fc),
     # 11 + j embed, 11 + R + j / 11 + 2R + j RoPE (anchor / new), 11 + 4R/5R + j w1, 11 + 6R .. +3 ring.
-    SEM_FC, SEM_W2T, SEM_OWN = 1, 8, 9
+    SEM_FC, SEM_W2T, SEM_OWN, SEM_FC2 = 1, 8, 9, 10
     SEM_EMBED = 11
     SEM_RING = 11 + 6 * R
     DMA_SEMS = SEM_RING + 4
@@ -203,15 +371,36 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         refs = refs[4:]
         weights = dict(zip(WEIGHT_NAMES, refs[: len(WEIGHT_NAMES)], strict=True))
         cache_in = refs[len(WEIGHT_NAMES)]
+        commit_inputs = 2 if commit_rows else 0
+        state_bank, accepted_states = refs[len(WEIGHT_NAMES) + 1: len(WEIGHT_NAMES) + 1 + commit_inputs] or (None,) * 2
+        refs = refs[commit_inputs:]
         tokens_out, positions_out, cache_out = refs[len(WEIGHT_NAMES) + 1: len(WEIGHT_NAMES) + 4]
         scratch = refs[len(WEIGHT_NAMES) + 4:]
         small = dict(zip(SMALL_NAMES, scratch[: len(SMALL_NAMES)], strict=True))
+        if commit_rows:
+            *scratch, commit_sems, commit_counters = scratch
         (
             aux_ref, a_buf, q_buf, kv_buf, o_buf, gate_buf, up_buf, down_buf, w2t_buf, w1_blk, embed_blk, bcast_buf,
             rope_blk, ring_vmem, logits_vmem, fc_part, tokens_v, stage, local_recv, host_packed, gather_recv,
             tiny_recv, argmax_send, argmax_recv, newkv_buf, x_ref, ctx_ref, h_ref, q_ref, blk_ref, att_ref, allowed_ref,
             slab_buf, dma_sems, small_sems, sends, recvs,
         ) = scratch[len(SMALL_NAMES):]
+        commit = None
+        if commit_rows:  # w2t_buf is the raw VMEM of the w2t weight, staging the states until the last layer
+            commit = _StateCommit(scalars, 3 * RT, commit_rows, state_bank, accepted_states,
+                                  _StateCommit.pool_views(w2t_buf, state_bank), commit_sems, commit_counters,
+                                  null_period)
+            w2t_buf = pool_alias.view(w2t_buf, (c.markov_rank, VOCAB), jnp.bfloat16)
+
+        def pump():
+            if commit is not None:
+                commit.pump()
+
+        def wait_remote(item, sem_index, dst):
+            """``item.wait()``; with the state commit, pumping it until the incoming copy has landed."""
+            if commit is not None:
+                commit.pump_until(recvs.at[sem_index], math.prod(dst.shape) * dst.dtype.itemsize // 32)
+            item.wait()
 
         rank = jax.lax.axis_index("tp")
         lane = rank % 8
@@ -246,25 +435,33 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             ]
             for item in copies:
                 item.start()
-            for item in copies:
-                item.wait()
+            for offset, item in zip(offsets, copies, strict=True):
+                wait_remote(item, slot * SEMS_PER_SLOT + base + offset, dst_of(offset))
 
         # ---------------- group collectives ----------------
+        def wire_pack(value_bf16):
+            return _pack_row_pairs(value_bf16) if row_pair_wires else pack(value_bf16)
+
+        def wire_unpack(words):
+            return _unpack_row_pairs(words) if row_pair_wires else unpack(words, T, CHUNK)
+
         def host_reduce_gather(chunk32, slot, dest, residual):
             """FP32 [T, 896] chunk partial of this host lane -> the group's [T, 7168] sum (BF16-rounded), into
             ``dest`` (added to it with ``residual``) one 896-column chunk at a time: no full-row FP32 value."""
             with _phase("ar_host"):
-                host_packed[slot, local_host] = pack(_bf16(chunk32))
+                host_packed[slot, local_host] = wire_pack(_bf16(chunk32))
+                pump()
                 exchange(lambda o: host_packed.at[slot, local_host], lambda o: host_packed.at[slot, local_host], (8,),
                          SEM_HOST, slot)
-                reduced = unpack(host_packed[slot, 0], T, CHUNK) + unpack(host_packed[slot, 1], T, CHUNK)
+                reduced = wire_unpack(host_packed[slot, 0]) + wire_unpack(host_packed[slot, 1])
             with _phase("ar_gather"):
-                gather_recv[slot, lane] = pack(_bf16(reduced))
+                gather_recv[slot, lane] = wire_pack(_bf16(reduced))
+                pump()
                 exchange(lambda o: gather_recv.at[slot, lane], lambda o: gather_recv.at[slot, lane], range(1, 8),
                          SEM_GATHER, slot)
                 for j in range(8):
                     columns = pl.ds(j * CHUNK, CHUNK)
-                    part = unpack(gather_recv[slot, j], T, CHUNK)
+                    part = wire_unpack(gather_recv[slot, j])
                     dest[:, columns] = _bf16(_f32(dest[:, columns]) + part if residual else part)
 
         def norm_rows(src, weight, dst):
@@ -277,18 +474,21 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             """Project through a chunk-permuted ``[K, 7168]`` weight streamed one 896-column chunk at a time
             (double-buffered with a view of ``a_buf``); chunk k goes to peer ``rank ^ k`` after its matmul."""
             copies, own = [], None
-            spare = a_buf.at[pl.ds(0, weight_ref.shape[0]), pl.ds(0, CHUNK)]
+            spare = a_buf.at[(0,) * double_fc + (pl.ds(0, weight_ref.shape[0]), pl.ds(0, CHUNK))]
             pending_refill = None
             for k in range(8):
-                current = weight_ref if k % 2 == 0 else spare
-                if pending_refill is not None:
-                    pending_refill.wait()
-                if k < 7:
-                    destination = spare if k % 2 == 0 else weight_ref
-                    pending_refill = copy(refill.at[:, pl.ds((k + 1) * CHUNK, CHUNK)], destination, refill_sem)
-                    pending_refill.start()
+                if whole_projections:  # the whole weight is in ``weight_ref``: no refills
+                    current = weight_ref.at[:, pl.ds(k * CHUNK, CHUNK)]
+                else:
+                    current = weight_ref if k % 2 == 0 else spare
+                    if pending_refill is not None:
+                        pending_refill.wait()
+                    if k < 7:
+                        destination = spare if k % 2 == 0 else weight_ref
+                        pending_refill = copy(refill.at[:, pl.ds((k + 1) * CHUNK, CHUNK)], destination, refill_sem)
+                        pending_refill.start()
                 partial = _dot(lhs_bf16, current[...])  # [T, 896] FP32
-                stage[slot, k] = pack(_bf16(partial))
+                stage[slot, k] = wire_pack(_bf16(partial))
                 if k == 0:
                     own = copy(stage.at[slot, 0], local_recv.at[slot, lane], SEM_OWN)
                     own.start()
@@ -301,11 +501,12 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
 
         def all_reduce_finish(handles, slot, dest):
             own, copies = handles
+            pump()
             with _phase("ar_rs"):
-                for item in copies:
-                    item.wait()
+                for k, item in enumerate(copies, start=1):
+                    wait_remote(item, slot * SEMS_PER_SLOT + SEM_RS + k, local_recv.at[slot, lane])
                 own.wait()
-                chunk = sum(unpack(local_recv[slot, k], T, CHUNK) for k in range(8))
+                chunk = sum(wire_unpack(local_recv[slot, k]) for k in range(8))
             host_reduce_gather(chunk, slot, dest, True)
 
         def group_exchange(row_i32, slot):
@@ -345,12 +546,16 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         ring_in(0, 0, 0).start()
         if R > 1:
             ring_in(1, 0, 1).start()
+        if commit is not None:
+            commit.start()
+            commit.pump()
 
         # ---------------- verify argmax (all 32 ranks), acceptance, anchor ----------------
         phase("g_accept")
         for item in small_copies:
             item.wait()
         logits_copy.wait()
+        pump()
         # Every request's local argmax / runner-up over this rank's shard, 32 rows at a time.
         step = math.gcd(T, 32)  # blocks within one group's rows
         vocab_iota = jax.lax.broadcasted_iota(jnp.int32, (step, SHARD_VOCAB), 1)
@@ -374,8 +579,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         ]
         for item in accept_copies:
             item.start()
-        for item in accept_copies:
-            item.wait()
+        for offset, item in enumerate(accept_copies, start=1):
+            wait_remote(item, SEMS_PER_SLOT + SEM_TINY + offset, argmax_recv.at[rank])
         # Running reduction over the 32 source ranks in rank order ([T, 1] state; a [32, R, rows, 1] value pads
         # every row group to a whole tile): the lowest rank wins ties, the runner-up is the larger of every rank's
         # second and the best of the ranks that did not win.
@@ -458,7 +663,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         layer_sems = {"q": 2, "kv": 3, "o": 4, "gate": 5, "up": 6, "down": 7}
 
         def layer_copy(name, layer, half=0):
-            if name in ("down", "o"):  # the first 896-column chunk; the rest streams in all_reduce_start
+            # Unless whole: the first 896-column chunk; the rest streams in all_reduce_start.
+            if name in ("down", "o") and not whole_projections:
                 return copy(weights[name].at[layer, :, pl.ds(0, CHUNK)], layer_buffers[name], layer_sems[name])
             if name in ("gate", "up"):  # one 256-channel quarter
                 return copy(weights[name].at[layer, :, pl.ds(half * MLP_QUARTER, MLP_QUARTER)], layer_buffers[name],
@@ -491,6 +697,9 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             for j in range(R):
                 @pl.when(grank != owner[j])
                 def receive_anchor_row(j=j):
+                    if commit is not None:
+                        commit.pump_until(recvs.at[SEM_BCAST + j],
+                                          math.prod(bcast_buf.shape[1:]) * bcast_buf.dtype.itemsize // 32)
                     remote(bcast_buf.at[j], bcast_buf.at[j], SEM_BCAST + j, rank).wait_recv()
 
         def w1_drain(slot):
@@ -499,32 +708,62 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         # ---------------- fc ----------------
         phase("g_fc")
         pending = {name: layer_copy(name, 0) for name in layer_buffers}
-        for name in ("kv", "q", "o", "gate", "up", "down"):
+        # A whole down weight waits for the fc stream to finish: layer 0 needs it last.
+        for name in ("kv", "q", "o", "gate", "up") + (() if whole_projections else ("down",)):
             pending[name].start()
         w2t_copy = copy(weights["w2t"], w2t_buf, SEM_W2T)
-        w2t_copy.start()
+        if commit is None:
+            w2t_copy.start()
 
         pieces = FC_IN // FC_PIECE
-        for k in range(2):  # TP32 quarter 2 lh + k of the 35840 context features
-            for piece in range(pieces):
-                item = copy(weights["fc"].at[k, pl.ds(piece * FC_PIECE, FC_PIECE)], a_buf, SEM_FC)
+        fc_order = [(k, piece) for k in range(2) for piece in range(pieces)]  # k: TP32 quarter 2 lh + k
+
+        def fc_buffers(i):  # piece i's (fc rows, aux columns) buffers and DMA semaphores
+            if not double_fc:
+                return a_buf, aux_ref, dma_sems.at[SEM_FC], small_sems.at[0]
+            return a_buf.at[i % 2], aux_ref.at[i % 2], dma_sems.at[(SEM_FC, SEM_FC2)[i % 2]], small_sems.at[i % 2]
+
+        def fc_copy(i):
+            k, piece = fc_order[i]
+            fc_buf, _, fc_sem, _ = fc_buffers(i)
+            return tpu.make_async_copy(weights["fc"].at[k, pl.ds(piece * FC_PIECE, FC_PIECE)], fc_buf, fc_sem)
+
+        def aux_copy(i, lh):
+            k, piece = fc_order[i]
+            start = (2 * lh + k) * FC_IN + piece * FC_PIECE
+            layer_index, lo = start // hidden, start % hidden  # one aux layer per piece
+            _, aux_buf, _, aux_sem = fc_buffers(i)
+            return tpu.make_async_copy(aux_hbm.at[layer_index, group, :, pl.ds(lo, FC_PIECE)], aux_buf, aux_sem)
+
+        if double_fc:  # piece i starts piece i + 1's copies before its own matmul
+            fc_copy(0).start()
+            for lh in range(2):
+                pl.when(local_host == lh)(lambda lh=lh: aux_copy(0, lh).start())
+        for i in range(len(fc_order)):
+            item = fc_copy(i)
+            if not double_fc:
                 item.start()
-                for lh in range(2):
-                    @pl.when(local_host == lh)
-                    def fc_branch(lh=lh, k=k, piece=piece, item=item):
-                        start = (2 * lh + k) * FC_IN + piece * FC_PIECE
-                        layer_index, lo = start // hidden, start % hidden  # one aux layer per piece
-                        aux_item = tpu.make_async_copy(
-                            aux_hbm.at[layer_index, group, :, pl.ds(lo, FC_PIECE)], aux_ref,
-                            small_sems.at[0])
+            elif i + 1 < len(fc_order):
+                fc_copy(i + 1).start()
+            for lh in range(2):
+                @pl.when(local_host == lh)
+                def fc_branch(lh=lh, i=i, item=item):
+                    aux_item = aux_copy(i, lh)
+                    if not double_fc:
                         aux_item.start()
-                        aux_item.wait()
-                        item.wait()
-                        total = _dot(aux_ref[...], a_buf[...])  # [T, 896]
-                        if k == 0 and piece == 0:
-                            fc_part[...] = total
-                        else:
-                            fc_part[...] = fc_part[...] + total
+                    elif i + 1 < len(fc_order):
+                        aux_copy(i + 1, lh).start()
+                    aux_item.wait()
+                    item.wait()
+                    fc_buf, aux_buf, _, _ = fc_buffers(i)
+                    total = _dot(aux_buf[...], fc_buf[...])  # [T, 896]
+                    if i == 0:
+                        fc_part[...] = total
+                    else:
+                        fc_part[...] = fc_part[...] + total
+            pump()
+        if whole_projections:
+            pending["down"].start()
         host_reduce_gather(fc_part[...], 0, ctx_ref, False)
         norm_rows(ctx_ref, small["hidden_norm"][...], ctx_ref)  # [T, 7168] context features
 
@@ -574,6 +813,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         def visit(j, b, layer, jp, q_rows, new_rows):
             """Request ``j`` (traced) of ``layer`` on ring buffer ``b``: new rows in, attention, slabs out, the
             slice two visits on in."""
+            pump()
             ring_in(j, layer, b).wait()
 
             def wait_slabs():
@@ -688,7 +928,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             if layer + 1 < layers:
                 pending["o"] = layer_copy("o", layer + 1)
                 pending["o"].start()
-            if layer == 0:
+            if layer == 0 and commit is None:
                 compute_slot0_bias()
             all_reduce_finish(handles, 0, x_ref)
 
@@ -696,18 +936,24 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             norm_rows(x_ref, small["ln2"][layer], h_ref)
             activations = []
             for half in range(4):
+                next_quarter = half < 3 or layer + 1 < layers
+                nxt_layer, nxt_half = (layer, half + 1) if half < 3 else (layer + 1, 0)
                 pending["gate"].wait()
                 gate = _bf16(_dot(h_ref[...], gate_buf[...]))  # [T, 256] (zero padding channels)
-                pending["up"].wait()
-                up = _bf16(_dot(h_ref[...], up_buf[...]))
-                if half < 3 or layer + 1 < layers:
-                    nxt_layer, nxt_half = (layer, half + 1) if half < 3 else (layer + 1, 0)
+                if next_quarter and eager_mlp_refills:  # streams under the up quarter's wait
                     pending["gate"] = layer_copy("gate", nxt_layer, nxt_half)
                     pending["gate"].start()
+                pending["up"].wait()
+                up = _bf16(_dot(h_ref[...], up_buf[...]))
+                if next_quarter:
+                    if not eager_mlp_refills:
+                        pending["gate"] = layer_copy("gate", nxt_layer, nxt_half)
+                        pending["gate"].start()
                     pending["up"] = layer_copy("up", nxt_layer, nxt_half)
                     pending["up"].start()
                 gate32 = _f32(gate)
                 activations.append(_bf16(_f32(_bf16(gate32 * jax.nn.sigmoid(gate32))) * _f32(up)))
+                pump()
             activation = jnp.concatenate(activations, axis=1)  # [T, 1024]
             phase("g_down")
             pending["down"].wait()
@@ -735,6 +981,9 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             item.start()
         per_half = SHARD_VOCAB // LM_CHUNK
         for chunk in range(LM_CHUNKS):
+            if commit is not None:  # w2t_buf's VMEM goes back to the w2t weight once the commit is done
+                commit.pump()
+                commit.release(w2t_copy.start)
             chunk_copies[chunk % 2].wait()
             logits = _f32(_bf16(_dot(h_ref[...], chunk_buffers[chunk % 2][...])))
             if chunk + 2 < LM_CHUNKS:
@@ -751,6 +1000,9 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
         # Local row l is TP32 shard grank + 16 (l // 5120): global ids increase with l.
         global_of = (grank + GROUP * (vocab_lane // SHARD_VOCAB)) * SHARD_VOCAB + vocab_lane % SHARD_VOCAB
         previous = anchor_token
+        if commit is not None:
+            commit.finish(w2t_copy.start)
+            compute_slot0_bias()
         for slot in range(block):
             if slot == 0:
                 bias = slot0_bias[0]
@@ -851,46 +1103,138 @@ def _commit_slabs(scalars, slabs, cache, block: int):
     )(scalars, slabs, cache)
 
 
-def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps: float | None = None):
+def make_control_update(control, mesh, requests: int, block: int):
+    """``draft._batched_fn``'s control updates after the DP2 draft (greedy, one call for all ``requests``, ``block``
+    verify rows each) as one scalar kernel instead of a chain of small XLA ops: ``(vectors [RT, 128], ids, state)
+    -> (emitted [RT, ROWS], state)``. Request ``j`` emits its accepted drafts' verify tokens, its bonus token, then
+    -1; slot banks take each request's bonus token, next position and accepted entry (the last request of a slot
+    wins, as padding requests share slot 0); live requests' reset flags clear. The same values."""
+    from jax.sharding import PartitionSpec as P
+
+    R, k, total = requests, block, requests * block
+    slots, plan_start, fields = control.slots, control.plan_start, control.FIELDS
+    missing = np.iinfo(np.int32).min  # jnp.take_along_axis's fill for an out-of-range entry
+
+    def body(vectors, ids, state_in, emitted, state_out, state, semaphore):
+        copy_in = tpu.make_async_copy(state_in, state, semaphore.at[0])
+        copy_in.start()
+        copy_in.wait()
+
+        @pl.loop(0, R)
+        def request(j):
+            accepted, bonus = vectors[j, OUT_COUNT], vectors[j, OUT_BONUS]
+            for row in range(ROWS):
+                token = ids[j * k + min(row + 1, k - 1)]
+                emitted[row, j] = jnp.where(row < accepted, token, jnp.where(row == accepted, bonus, -1))
+            entry = jnp.where(accepted < 0, accepted + k, accepted)
+            entry_id = ids[3 * total + j * k + jnp.clip(entry, 0, k - 1)]
+            plan = plan_start + j * fields
+            slot = state[plan + control.SLOT]
+
+            @pl.when((slot >= 0) & (slot < slots))
+            def bank():
+                state[slot] = bonus
+                state[slots + slot] = ids[total + j * k] + accepted + 1
+                state[2 * slots + slot] = jnp.where((entry >= 0) & (entry < k), entry_id, missing)
+
+            @pl.when(slot != 0)
+            def consumed():
+                state[plan + control.RESET] = 0
+
+        copy_out = tpu.make_async_copy(state, state_out, semaphore.at[0])
+        copy_out.start()
+        copy_out.wait()
+
+    smem, hbm = pl.BlockSpec(memory_space=tpu.SMEM), pl.BlockSpec(memory_space=tpu.HBM)
+    update = pl.pallas_call(
+        body,
+        name="dspark_dp2_control_update",
+        # Emitted rows major: the op returns them transposed, the request axis minor.
+        out_shape=(jax.ShapeDtypeStruct((ROWS, R), jnp.int32), jax.ShapeDtypeStruct((control.size,), jnp.int32)),
+        in_specs=[smem, smem, hbm],
+        out_specs=[smem, hbm],
+        scratch_shapes=(tpu.SMEM((control.size,), jnp.int32), tpu.SemaphoreType.DMA((1,))),
+    )
+
+    def control_update(vectors, ids, state):
+        emitted, state = update(vectors, ids, state)
+        return emitted.T, state
+
+    return jax.shard_map(control_update, mesh=mesh, in_specs=(P(), P(), P()), out_specs=(P(), P()),
+                         check_vma=False)
+
+
+def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps: float | None = None,
+                         commit_states: bool = False, null_period: int | None = None):
     """As :func:`dspark.make_fused_draft` (greedy) for ``requests`` over both data groups: ``(weights, cache
     [32, RT, layers, window, 128], positions [1, RT, window], aux, logits [32, RT, 8, 5120], previous [1, RT,
-    128], position, forced_count, forced_anchor) -> (vectors [RT, 128], cache, positions [1, RT, window])``."""
+    128], position, forced_count, forced_anchor) -> (vectors [RT, 128], cache, positions [1, RT, window])``.
+    ``commit_states``: the call also takes ``(bank, states, rows)`` (``bank`` the recurrent KDA slots ``[32, S,
+    ...]``, ``states`` a verify's post-states ``[32, N, ...]``, ``rows [32, 2 RT]`` each rank's targets, then
+    sources), writes ``states[sources[i]]`` into ``bank[targets[i]]`` in place (skipping targets ``% null_period
+    == 0``) and returns ``bank`` last. At ``draft_row_logits_shapes`` the logits come as the verify rows, ``[32, RT
+    block, 5120]``, not padded to 8 rows a request."""
     from jax.sharding import PartitionSpec as P
 
     if mesh.size != RANKS:
         raise ValueError("the DP2 draft needs the 32-rank mesh")
     if requests % 2 or not 2 <= block <= ROWS or (block > 4 and requests > 16):
         raise ValueError("the DP2 draft takes an even request count, a block of 2..8 (above 4: up to 16 requests)")
+    if (requests, block) in _config().draft_row_logits_shapes and block not in (4, ROWS):
+        raise ValueError("the DP2 draft takes row logits only for blocks of 4 or 8 rows (its own row count)")
     eps = c.eps if eps is None else eps
     # A kernel that communicates has its outputs copied out and an aliased operand copied in (the ring cache, every
     # request's window); at these shapes it returns only the new-row slabs and a local kernel writes them.
     slab_outputs = (requests, block) in _config().draft_slab_commit_shapes
-    body, (R, rows, T, TT, dma_sems) = _make_body(c, block, eps, requests, slab_outputs)
+    whole_projections = (requests, block) in _config().draft_whole_projection_shapes
+    eager_mlp_refills = (requests, block) in _config().draft_eager_mlp_refill_shapes
+    double_fc = (requests, block) in _config().draft_double_fc_shapes
+    row_pair_wires = (requests, block) in _config().draft_row_pair_wire_shapes
+    row_logits = (requests, block) in _config().draft_row_logits_shapes
+    unchecked = (requests, block) in _config().draft_unchecked_shapes and not _config().bounds_checks
+    body, (R, rows, T, TT, dma_sems) = _make_body(c, block, eps, requests, slab_outputs, whole_projections,
+                                                  eager_mlp_refills, double_fc, requests if commit_states else 0,
+                                                  null_period, row_pair_wires)
+    fc_slots = (2,) if double_fc else ()
+    projection_columns = c.hidden if whole_projections else CHUNK
     RT, window, hidden = requests, c.window, c.hidden
-    packed = T * CHUNK // 256
+    wire = (T // 2, CHUNK) if row_pair_wires else (T * CHUNK // 256, 128)  # one reduction partial's FP32 words
     n_aux = len(c.aux_layers)
 
-    def local(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor):
+    def local(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor, *commit):
         weights = {name: weights[name][0] for name in WEIGHT_NAMES}
         cache = cache[0]
         positions = positions[0].reshape(2, R, window)  # group-major: the group on an untiled axis
-        logits = logits[0][:, :rows].astype(jnp.float32).reshape(TT, SHARD_VOCAB)
+        logits = (logits[0] if row_logits else logits[0][:, :rows]).astype(jnp.float32).reshape(TT, SHARD_VOCAB)
         previous = previous[0].reshape(2, R, 128)
         aux = aux.reshape(n_aux, RT, ROWS, hidden)[:, :, :rows].reshape(n_aux, 2, T, hidden)
         scalars = jnp.stack((position, forced_count, forced_anchor)).reshape(3 * RT).astype(jnp.int32)
+        commit_inputs, commit_scratch = (), ()
+        if commit_states:  # the w2t buffer's VMEM stages the states (_StateCommit)
+            bank, states, commit_rows = commit[0][0], commit[1][0], commit[2][0]
+            scalars = jnp.concatenate((scalars, commit_rows.astype(jnp.int32)))
+            commit_inputs = (bank, states)
+            piece_bytes = _StateCommit.piece_bytes(bank)
+            w2t_bytes = c.markov_rank * VOCAB * 2
+            if bank.shape[1] % STATE_COMMIT_SPAN or w2t_bytes < piece_bytes:
+                raise ValueError(f"the draft commits {STATE_COMMIT_SPAN}-layer state pieces in the w2t buffer")
+            commit_scratch = (tpu.SemaphoreType.DMA((2, w2t_bytes // piece_bytes)),
+                              tpu.SMEM((_StateCommit.counter_words(RT),), jnp.int32))
         smalls = [tpu.VMEM((R, window), jnp.int32), tpu.VMEM((R, 128), jnp.int32)]
         smalls += [tpu.VMEM(*_small_shape(c, name)) for name in VMEM_NAMES]
         scratch = (
             *smalls,
-            tpu.VMEM((T, FC_PIECE), jnp.bfloat16),  # aux_ref: the group's aux columns of one fc piece
-            tpu.VMEM((FC_PIECE, CHUNK), jnp.bfloat16),  # a_buf: fc pieces, then the streamed o/down chunk spare
+            tpu.VMEM((*fc_slots, T, FC_PIECE), jnp.bfloat16),  # aux_ref: the group's aux columns of one (two) fc pieces
+            tpu.VMEM((*fc_slots, FC_PIECE, CHUNK), jnp.bfloat16),  # a_buf: one (two) fc pieces, then the chunk spare
             tpu.VMEM((hidden, HEADS * c.head_dim), jnp.bfloat16),  # q_buf
             tpu.VMEM((hidden, 2 * c.head_dim), jnp.bfloat16),  # kv_buf
-            tpu.VMEM((HEADS * c.head_dim, CHUNK), jnp.bfloat16),  # o_buf
+            tpu.VMEM((HEADS * c.head_dim, projection_columns), jnp.bfloat16),  # o_buf
             tpu.VMEM((hidden, MLP_QUARTER), jnp.bfloat16),  # gate_buf (an MLP quarter, or an LM chunk)
             tpu.VMEM((hidden, MLP_QUARTER), jnp.bfloat16),  # up_buf
-            tpu.VMEM((2 * MLP_PADDED, CHUNK), jnp.bfloat16),  # down_buf
-            tpu.VMEM((c.markov_rank, VOCAB), jnp.bfloat16),  # w2t_buf
+            tpu.VMEM((2 * MLP_PADDED, projection_columns), jnp.bfloat16),  # down_buf
+            # w2t_buf (raw with commit_states)
+            tpu.VMEM((c.markov_rank * VOCAB * 2 // 128, 128), jnp.uint8) if commit_states
+            else tpu.VMEM((c.markov_rank, VOCAB), jnp.bfloat16),
             tpu.VMEM((2, R, 16, c.markov_rank), jnp.bfloat16),  # w1_blk
             tpu.VMEM((16, hidden), jnp.bfloat16),  # embed_blk
             tpu.VMEM((R, ROW_PACKED, 128), jnp.float32),  # bcast_buf
@@ -899,10 +1243,10 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
             tpu.VMEM((TT, SHARD_VOCAB), jnp.float32),  # logits_vmem: verify logits, then LM logits (rows half T + r)
             tpu.VMEM((T, CHUNK), jnp.float32),  # fc_part
             tpu.VMEM((R, 128), jnp.int32),  # tokens_v
-            tpu.VMEM((1, 8, packed, 128), jnp.float32),  # stage (one slot: a reduction's gather needs every
-            tpu.VMEM((1, 8, packed, 128), jnp.float32),  # local_recv   peer past the previous one)
-            tpu.VMEM((1, 2, packed, 128), jnp.float32),  # host_packed
-            tpu.VMEM((1, 8, packed, 128), jnp.float32),  # gather_recv
+            tpu.VMEM((1, 8, *wire), jnp.float32),  # stage (one slot: a reduction's gather needs every
+            tpu.VMEM((1, 8, *wire), jnp.float32),  # local_recv   peer past the previous one)
+            tpu.VMEM((1, 2, *wire), jnp.float32),  # host_packed
+            tpu.VMEM((1, 8, *wire), jnp.float32),  # gather_recv
             tpu.VMEM((2, GROUP, R, 128), jnp.int32),  # tiny_recv
             tpu.VMEM((2, T, 128), jnp.int32),  # argmax_send (group-major)
             tpu.VMEM((RANKS, T, 128), jnp.int32),  # argmax_recv
@@ -919,6 +1263,7 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
             tpu.SemaphoreType.DMA((len(SMALL_NAMES),)),
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
+            *commit_scratch,
         )
         cache_index = 1 + 4 + len(WEIGHT_NAMES)
         slabs_shape = (R, c.layers, 2, 128, 2 * c.head_dim)
@@ -932,31 +1277,37 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
             ),
             grid_spec=tpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
-                in_specs=[pl.BlockSpec(memory_space=tpu.HBM) for _ in range(4 + len(WEIGHT_NAMES) + 1)],
+                in_specs=[pl.BlockSpec(memory_space=tpu.HBM)
+                          for _ in range(4 + len(WEIGHT_NAMES) + 1 + len(commit_inputs))],
                 out_specs=[pl.BlockSpec(memory_space=tpu.HBM) for _ in range(3)],
                 scratch_shapes=scratch,
             ),
             input_output_aliases={} if slab_outputs else {cache_index: 2},
-            compiler_params=tpu.CompilerParams(collective_id=25, vmem_limit_bytes=64 * 1024**2),
-        )(scalars, aux, positions, logits, previous, *[weights[name] for name in WEIGHT_NAMES], cache)
+            compiler_params=tpu.CompilerParams(collective_id=25, vmem_limit_bytes=64 * 1024**2,
+                                               disable_bounds_checks=unchecked),
+        )(scalars, aux, positions, logits, previous, *[weights[name] for name in WEIGHT_NAMES], cache, *commit_inputs)
         if slab_outputs:
             cache_out = _commit_slabs(scalars, cache_out, cache, block)
-        return tokens.reshape(RT, 128), cache_out[None], positions_out.reshape(1, RT, window)
+        # The kernel wrote the bank in place (as the decoder's in-place KDA writes): it is returned as it came in.
+        banks = (commit[0],) if commit_states else ()
+        return tokens.reshape(RT, 128), cache_out[None], positions_out.reshape(1, RT, window), *banks
 
     program = jax.jit(
         jax.shard_map(
             local,
             mesh=mesh,
-            in_specs=(P("tp"), P("tp"), P(), P(), P("tp"), P(), P(), P(), P()),
-            out_specs=(P(), P("tp"), P()),
+            in_specs=(P("tp"), P("tp"), P(), P(), P("tp"), P(), P(), P(), P()) + (P("tp"),) * (3 * commit_states),
+            out_specs=(P(), P("tp"), P()) + (P("tp"),) * commit_states,
             check_vma=False,
         ),
-        donate_argnums=(1,),
+        donate_argnums=(1, 9) if commit_states else (1,),
     )
 
-    def fused_draft(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor=None):
+    def fused_draft(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor=None,
+                    commit=()):
         if forced_anchor is None:
             forced_anchor = jnp.full_like(position, -1)
-        return program(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor)
+        return program(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor,
+                       *commit)
 
     return fused_draft

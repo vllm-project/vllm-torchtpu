@@ -114,5 +114,5 @@ def attention_residual(prefix, blocks, folded_weight, eps=1e-5):
 
 
 def tp_sum(value, axis_name="tp"):
-    """Keep the reference collective in FP32 before any BF16 output cast."""
+    """The TP sum in ``value``'s dtype: FP32 keeps the reference collective in FP32 before any BF16 output cast."""
     return jax.lax.optimization_barrier(jax.lax.psum(value, axis_name))

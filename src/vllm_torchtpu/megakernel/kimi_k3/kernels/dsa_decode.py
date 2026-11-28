@@ -108,6 +108,12 @@ BLOCK_STEPS_AHEAD_ROWS = 128
 # MXU result latency once, so wider steps pay it over more items. Verify calls (sequence_rows > 1) keep 16-item steps.
 WIDE_BLOCK_UNITS = 24
 VERIFY_WIDE_BLOCK_UNITS = 16
+# Block-major calls' 8-row new-token groups a loop trip scores, at most (IndexScorer._score_new_tokens): one group's
+# dot, head sums and stores are a dependent chain, so a trip's groups overlap.
+NEW_TOKEN_GROUPS = 4
+# Rows a trip of the block-major call's local-length loop (IndexScorer._score_items): each row's SMEM reads and
+# arithmetic are a dependent chain, so a trip's rows overlap.
+LENGTH_ROWS = 8
 # Rows with pages a carried block-major step's fetches find in closed form from the cursor's (IndexScorer._fetch_step);
 # the step's fetches past them take the walk's loop. Verify calls keep two, matching their 16-item steps.
 FETCH_ROWS = 3
@@ -149,7 +155,7 @@ def local_pages(tokens, owner, page_tokens: int, group: int):
     """This rank's pages among a row's first ``tokens`` tokens: the global
     pages ``g < ceil(tokens / page_tokens)`` with ``g % group == owner``
     (``tokens >= 0``, ``0 <= owner < group``; Python or traced integers)."""
-    return ((tokens + page_tokens - 1) // page_tokens + group - 1 - owner) // group
+    return mla_dcp.div_mod(mla_dcp.div_mod(tokens + page_tokens - 1, page_tokens)[0] + group - 1 - owner, group)[0]
 
 
 def local_length(position, owner, page_tokens: int, group: int):
@@ -158,10 +164,9 @@ def local_length(position, owner, page_tokens: int, group: int):
     the full global pages ``g < (position + 1) // page_tokens`` with ``g %
     group == owner`` plus the partial page's tokens on its owner (Python or
     traced integers)."""
-    tokens = position + 1
-    full = tokens // page_tokens
-    whole = (full + group - 1 - owner) // group
-    return whole * page_tokens + jnp.where(full % group == owner, tokens - full * page_tokens, 0)
+    full, partial = mla_dcp.div_mod(position + 1, page_tokens)
+    whole = mla_dcp.div_mod(full + group - 1 - owner, group)[0]
+    return whole * page_tokens + jnp.where(mla_dcp.div_mod(full, group)[1] == owner, partial, 0)
 
 
 def compile_size(rows: int, sequence_rows: int) -> int:
@@ -665,14 +670,6 @@ def _on_sublanes(values, sublanes):
     return out
 
 
-def _div_mod(x, d: int):
-    """``(x // d, x % d)`` of a traced int32 ``x``: a shift and a mask when ``d`` is a power of two (the
-    same floor and remainder for every ``x``), else the division."""
-    if d & (d - 1):
-        return x // d, x % d
-    return jax.lax.shift_right_arithmetic(x, d.bit_length() - 1), x & (d - 1)
-
-
 def _scale(exponents):
     """``2^(e - 127)`` FP32 of UE8M0 exponent bytes (int32)."""
     return pltpu.bitcast(exponents << 23, jnp.float32)
@@ -778,6 +775,8 @@ class IndexScorer:
                              f"{batch * heads} rows")
         self.selection: Any = None  # one TopkSelect per pass of select_rows rows (a list when there are several)
         self.after_select: Any = None  # runs once the last pass's select is done, whether or not the step scores
+        # Set by the attention before score_and_select when it builds the gather lists itself (compact_lists).
+        self.defer_lists = False
         # The scores view holds one pass's rows (select_rows): all of them, a half or a quarter.
         self.select_rows = batch if scratch.scores is None else min(batch, scratch.scores.shape[1])
         self.parts = virtual_rows(batch)[1]
@@ -1271,11 +1270,33 @@ class IndexScorer:
             if self.s.gather is not None:
                 from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
 
-                with self.scope("index_gather_lists"):
-                    pl.when(self.runs)(lambda selection=selection, g=g: dsa_gather.compact(
-                        selection, self.s.gather, g * self.select_rows, self.sequence_rows, *self._list_form()))
+                if self.defer_lists:
+                    if len(selections) > 1 or not dsa_gather.deferred(self.batch, self.sequence_rows):
+                        raise ValueError("deferred gather lists take one select pass at their shapes")
+                    with self.scope("index_list_counts"):
+                        pl.when(self.runs)(lambda selection=selection: dsa_gather.count_lists(
+                            selection, self.s.gather, 0, self.sequence_rows))
+                else:
+                    with self.scope("index_gather_lists"):
+                        pl.when(self.runs)(lambda selection=selection, g=g: dsa_gather.compact(
+                            selection, self.s.gather, g * self.select_rows, self.sequence_rows, *self._list_form()))
         if self.after_select is not None:
             self.after_select()
+
+    def list_group_rows(self) -> int:
+        """The rows of one group of the deferred gather lists (:meth:`compact_lists`)."""
+        from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+        return dsa_gather.list_group_rows(self._selections()[0])
+
+    def compact_lists(self, lo, hi):
+        """With ``defer_lists``: the gather lists of row groups ``lo .. hi`` (traced, :meth:`list_group_rows` rows
+        each), whose counts score_and_select left (when the step scores)."""
+        from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+        with self.scope("index_gather_lists"):
+            pl.when(self.runs)(lambda: dsa_gather.compact_groups(
+                self._selections()[0], self.s.gather, 0, self.sequence_rows, *self._list_form(), lo, hi))
 
     def _list_block(self, row, page):
         """Row ``row``'s pool block of its local page ``page`` (resolved gather lists: rows by slot)."""
@@ -1422,9 +1443,11 @@ class IndexScorer:
                         self._score_new_tokens(first)
                         return
 
-                    @pl.loop(0, rows // 8)
+                    trip = max(n for n in range(1, NEW_TOKEN_GROUPS + 1) if rows // 8 % n == 0)
+
+                    @pl.loop(0, rows // (8 * trip))
                     def new_tokens(g):
-                        self._score_new_tokens(pl.multiple_of(first + 8 * g, 8))
+                        self._score_new_tokens(*(pl.multiple_of(first + 8 * (trip * g + i), 8) for i in range(trip)))
                     return
 
                 @pl.loop(0, rows // step)  # one row body: unrolled rows grow the program into instruction-memory overlays
@@ -1464,9 +1487,9 @@ class IndexScorer:
         if not self.carry:
             s.cursor[2], s.cursor[3] = s.following[first], 0  # the walk: the scoring position and page of the next item
 
-        @pl.loop(first, last)  # each row's local length (the scores' bound), once a call
-        def length(at):
-            row = self._row_at(at)
+        @pl.loop(0, rows, unroll=LENGTH_ROWS)  # each row's local length (the scores' bound), once a call
+        def length(j):
+            row = self._row_at(first + j)
             s.cursor[4 + row] = local_length(self.position_ref[row], self.owner, tokens, self.group)
 
         # The carried fetch: the step's first ring slot in the loop carry (one remainder a call, then increments).
@@ -1566,42 +1589,64 @@ class IndexScorer:
         return (self.group_new_tokens and rows % self.new_group == 0 and 8 % self.sequence_rows == 0
                 and self.select_rows % self.new_group == 0)
 
-    def _score_new_tokens(self, at):
-        """The new tokens of the 8 rows the scoring order takes ``at ..``, as
-        :meth:`_score_earlier` and :meth:`_score_row` score and store them:
-        one dot of the 8 rows' stacked queries against their 8 new keys (key
-        row ``r`` is the ``r % 8``-th row's), each row's head sums over all of
-        them with lane ``l`` scaled by token ``l % 8``'s exponent (every
-        element the arithmetic of the row's dot against that token's broadcast
-        key), then the new-token scores (one tile store when the rows are a
-        tile's, else one masked store each) and each row's own and earlier
-        rows' tokens stored on their pages' owners in position order."""
+    def _score_new_tokens(self, *ats):
+        """The new tokens of the 8 rows the scoring order takes ``at ..``, for
+        each ``at`` of ``ats``, as :meth:`_score_earlier` and :meth:`_score_row`
+        score and store them: one dot of the 8 rows' stacked queries against
+        their 8 new keys (key row ``r`` is the ``r % 8``-th row's), each row's
+        head sums over all of them with lane ``l`` scaled by token ``l % 8``'s
+        exponent (every element the arithmetic of the row's dot against that
+        token's broadcast key), then the new-token scores (one tile store when
+        the rows are a tile's, else one masked store each) and each row's own
+        and earlier rows' tokens stored on their pages' owners in position
+        order. Every group's reads go before any group's stores, so one group's
+        dot and sums overlap another's."""
+        s, W, rows = self.s, self.sequence_rows, range(self.new_group)
+        dots = "index_dots" not in self.skip
+        lane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+        groups = []
+        for at in ats:
+            if self.order is None:
+                batch_rows = [at + r for r in rows]
+            else:  # whole sequences, each at a slot that is a multiple of W, its rows in order
+                batch_rows = [self._row_at(at + W * (r // W)) + r % W for r in rows]
+            reads = None
+            if dots:
+                keys = jnp.concatenate([self.new_value_ref[b, 0:1, :] for b in batch_rows], axis=0)
+                queries = jnp.concatenate([s.queries[b] for b in batch_rows], axis=0)
+                weights = [s.weights[b] for b in batch_rows]
+                exponents = [self.new_value_ref[b, 1:2, :].astype(jnp.float32).astype(jnp.int32) for b in batch_rows]
+                reads = keys, queries, weights, exponents
+            groups.append((at, batch_rows, reads))
+        scored = []
+        for at, batch_rows, reads in groups:
+            if dots:
+                keys, queries, weights, exponents = reads
+                logits = jax.lax.dot_general(queries, jnp.concatenate([keys] * (128 // self.new_group), axis=0),
+                                             (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+                partials = _head_partials(logits, weights)
+                exponent = functools.reduce(
+                    lambda out, r: jnp.where(lane[0:1] % self.new_group == r, exponents[r], out), rows[:-1],
+                    exponents[-1])
+                values = []
+                for j in rows:
+                    total = partials[j]
+                    for shift in (4, 2, 1):
+                        total = total + pltpu.roll(total, shift, 0)
+                    total = total * _scale(exponent)
+                    values.append([jnp.broadcast_to(total[0:1, t:t + 1], (8, 128)) for t in rows])
+            else:
+                values = [[jnp.full((8, 128), -jnp.inf, jnp.float32)] * self.new_group for _ in rows]
+            scored.append((at, batch_rows, values))
+        for at, batch_rows, values in scored:
+            self._store_new_tokens(at, batch_rows, values)
+
+    def _store_new_tokens(self, at, batch_rows, values):
+        """:meth:`_score_new_tokens`' stores of one group: its new-token scores, then its tokens on their owners."""
         s, tokens, W, rows = self.s, self.page_tokens, self.sequence_rows, range(self.new_group)
-        dots, store = "index_dots" not in self.skip, "index_store" not in self.skip
-        if self.order is None:
-            batch_rows = [at + r for r in rows]
-        else:  # whole sequences, each at a slot that is a multiple of W, its rows in order
-            batch_rows = [self._row_at(at + W * (r // W)) + r % W for r in rows]
+        store = "index_store" not in self.skip
         sublane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0)
         lane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
-        if dots:
-            keys = jnp.concatenate([self.new_value_ref[b, 0:1, :] for b in batch_rows], axis=0)
-            logits = jax.lax.dot_general(jnp.concatenate([s.queries[b] for b in batch_rows], axis=0),
-                                         jnp.concatenate([keys] * (128 // self.new_group), axis=0),
-                                         (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
-            partials = _head_partials(logits, [s.weights[b] for b in batch_rows])
-            exponents = [self.new_value_ref[b, 1:2, :].astype(jnp.float32).astype(jnp.int32) for b in batch_rows]
-            exponent = functools.reduce(lambda out, r: jnp.where(lane[0:1] % self.new_group == r, exponents[r], out),
-                                        rows[:-1], exponents[-1])
-            values = []
-            for j in rows:
-                total = partials[j]
-                for shift in (4, 2, 1):
-                    total = total + pltpu.roll(total, shift, 0)
-                total = total * _scale(exponent)
-                values.append([jnp.broadcast_to(total[0:1, t:t + 1], (8, 128)) for t in rows])
-        else:
-            values = [[jnp.full((8, 128), -jnp.inf, jnp.float32)] * self.new_group for _ in rows]
         if store and s.new_scores is not None:
             if self.order is None:
                 s.new_scores[pl.ds(at, 8), :] = functools.reduce(
@@ -1612,15 +1657,16 @@ class IndexScorer:
                                 mask=sublane == b % 8)
         owner_scope = self._region("score_owner")
         owner_scope.__enter__()
-        # One owner test a token, then its stores into its row and its sequence's later rows (each row's stores
-        # still in position order). Every address is formed before the tests, not inside each branch.
+        # Each token's stores into its row and its sequence's later rows (each row's stores still in position
+        # order), masked to no lane on a rank that does not own it: straight-line code, no branch a token. The
+        # addresses must stay rank-independent (the owner's), so a store that writes no lane is still in bounds.
         slots = [self._slot(b) for b in batch_rows]
         tests = []
         for t in rows:
             position = self.position_ref[batch_rows[t]]
-            global_page, offset = _div_mod(position, tokens)
-            local_page, member = _div_mod(global_page, self.group)
-            plane, token_lane = _div_mod(local_page * tokens + offset, 128)
+            global_page, offset = mla_dcp.div_mod(position, tokens)
+            local_page, member = mla_dcp.div_mod(global_page, self.group)
+            plane, token_lane = mla_dcp.div_mod(local_page * tokens + offset, 128)
             later = range(t, t - t % W + W)
             if self.parts == 1:  # every local token in the one part: its plane, the row's slot
                 targets = [(plane, self._score_vrow(batch_rows[j], 0, slots[j])[1]) for j in later]
@@ -1628,12 +1674,11 @@ class IndexScorer:
                 targets = [self._score_vrow(batch_rows[j], plane * 128, slots[j]) for j in later]
             tests.append((member == self.owner, token_lane, later, targets))
         for t, (owns, token_lane, later, targets) in enumerate(tests):
-            @pl.when(owns)
-            def owned(t=t, token_lane=token_lane, later=later, targets=targets):
-                for j, (plane, vrow) in zip(later, targets, strict=True):
-                    if store:
-                        self._store_at(plane, vrow, jnp.where(lane == token_lane, values[j][t], -jnp.inf),
-                                       lane >= token_lane)
+            first_lane = jnp.where(owns, token_lane, 128)  # past the last lane: an unowned token stores none
+            for j, (plane, vrow) in zip(later, targets, strict=True):
+                if store:
+                    self._store_at(plane, vrow, jnp.where(lane == token_lane, values[j][t], -jnp.inf),
+                                   lane >= first_lane)
         owner_scope.__exit__(None, None, None)
 
     def _score_row(self, row, new_tokens: bool = True):
@@ -1828,7 +1873,7 @@ class IndexScorer:
 
     def _store_at(self, plane, vrow, value, lanes=None):
         """:meth:`_store` at the ``(plane, virtual row)`` of :meth:`_score_vrow`."""
-        tile, sublane = _div_mod(vrow, 8)
+        tile, sublane = mla_dcp.div_mod(vrow, 8)
         base = pl.multiple_of(tile * 8, 8)
         keep = jax.lax.broadcasted_iota(jnp.int32, value.shape, 0) == sublane
         if lanes is not None:

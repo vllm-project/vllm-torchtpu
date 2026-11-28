@@ -47,6 +47,9 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels.decode_megakernel import (
     kda_inplace_writes,
 )
 
+# Sequences whose tiles are in flight at once in the sequence-pass cache commit.
+SEQUENCE_PASS_SLOTS = 4
+
 
 def latent_rows_from_handoff(new_keys):
     """``[batch, M, 640]`` latent rows from a DCP decoder's handoff (packed in
@@ -55,7 +58,7 @@ def latent_rows_from_handoff(new_keys):
 
 
 def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, index_keys=None, tile_passes=False,
-                              tile_rows=False):
+                              tile_rows=False, sequence_rows=None):
     """Alias all unified pools in one non-communicating cache commit.
 
     Overlap the layers' native-tile reads. Retire all writes before
@@ -68,6 +71,8 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
     their index keys, in one read and one write of each latent, key and scale tile.
     The rows still apply in batch order and tiles are disjoint, so the bytes are the
     row loop's.
+    ``sequence_rows`` (with ``index_keys``): rows come in sequences of that
+    many consecutive tokens (1: plain decode); see ``commit_sequences``.
     """
     batch, layers, _ = rows.shape
     packing, dtype = pools[0].shape[-2], pools[0].dtype
@@ -98,8 +103,26 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                   & owned[None, :] & (order[None, :] < order[:, None]))
         lead = owned & ~jnp.any(shared, axis=1)
         metadata = jnp.concatenate((metadata, lead[None].astype(jnp.int32)))
+    sequenced = sequence_rows is not None
+    if sequenced:
+        if index_keys is None or tile_passes or tile_rows or batch % sequence_rows:
+            raise ValueError("sequence passes commit whole sequences with their index keys")
+        # Row 3 + layers: whether every sequence holding an owned row has consecutive positions and
+        # no two sequences' owned rows share a block, so sequences touch disjoint tiles.
+        size = min(min(pool.shape[0] for pool in pools), index_cache.shape[0])
+        sequence = jnp.arange(batch) // sequence_rows
+        steps = positions[:batch].reshape(-1, sequence_rows)
+        by_sequence = owned.reshape(-1, sequence_rows).any(axis=1)
+        consecutive = jnp.all(~by_sequence[:, None] | (steps[:, 1:] == steps[:, :-1] + 1))
+        valid = jnp.all(~owned | (blocks >= 0) & (blocks < size))
+        clash = jnp.any(owned[:, None] & owned[None, :] & (sequence[:, None] != sequence[None, :])
+                        & (blocks[:, None] == blocks[None, :]))
+        fast = consecutive & valid & ~clash
+        metadata = jnp.concatenate((metadata, jnp.broadcast_to(fast.astype(jnp.int32), (1, batch))))
 
     def kernel(meta, values, *refs):
+        if sequenced:
+            sequence_scratch, refs = refs[-4:], refs[:-4]
         if index_keys is not None:
             keys, refs = refs[0], refs[1:]
             outputs, cache = refs[count + 1:2 * count + 1], refs[2 * count + 1]
@@ -351,7 +374,129 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                 pl.when(meta[3 + layers, row] != 0)(lambda: commit_tile_rows(row))
             return
 
+        def commit_sequences():
+            """Each sequence's rows in at most two pieces a kind (latent tile, key tile, scale tile),
+            anchored at its first and last rows (one piece for one-row sequences), pipelined
+            ``SEQUENCE_PASS_SLOTS`` sequences deep.
+            Consecutive tokens lie in their first or last row's tile, and sequences touch disjoint
+            tiles (metadata row 3 + layers), so this writes the row loop's bytes."""
+            latent_buffers, key_buffers, scale_buffers, ring_semaphores = sequence_scratch
+            sequences, slots = batch // sequence_rows, latent_buffers.shape[0]
+
+            def pieces(s):
+                """Per piece: (anchor row, (latent, key, scale) predicates)."""
+                first, last = s * sequence_rows, s * sequence_rows + sequence_rows - 1
+                owns_first, owns_last = meta[2, first] != 0, meta[2, last] != 0
+                fresh = ~owns_first | (meta[1, last] != meta[1, first])
+
+                def apart(width):
+                    return meta[0, last] // width != meta[0, first] // width
+
+                if sequence_rows == 1:
+                    return ((first, (owns_first,) * 3),)
+                return ((first, (owns_first,) * 3),
+                        (last, (owns_last & (fresh | apart(tile_tokens)),
+                                owns_last & (fresh | apart(scale_rows)),
+                                owns_last & fresh)))
+
+            def copies(s, reading):
+                slot = s % slots
+                # One semaphore for a slot's reads (writes): each copy waits for its own byte count.
+                semaphore = ring_semaphores.at[slot, 0 if reading else 1]
+                groups = []
+                for piece, (anchor, active) in enumerate(pieces(s)):
+                    position, block = meta[0, anchor], meta[1, anchor]
+                    latent_first = pl.multiple_of(position % page_tokens // tile_tokens * 8, 8)
+                    key_first = pl.multiple_of(position % page_tokens // scale_rows * scale_rows, scale_rows)
+                    places = (
+                        # The row loop's tile, retiled by the DMA to a token a row.
+                        [(outputs[index].at[block, pl.ds(latent_first, 8)].reshape(tile_tokens, 640),
+                          latent_buffers.at[slot, piece, layer]) for layer, index in enumerate(pool_map)],
+                        [(cache.at[block, layer, pl.ds(key_first, scale_rows)], key_buffers.at[slot, piece, layer])
+                         for layer in range(layers)],
+                        [(cache.at[block, layer, pl.ds(page_tokens, scale_rows)], scale_buffers.at[slot, piece, layer])
+                         for layer in range(layers)],
+                    )
+                    for predicate, pairs in zip(active, places, strict=True):
+                        groups.append((predicate, [tpu.make_async_copy(*((hbm, vmem) if reading else (vmem, hbm)),
+                                                                       semaphore) for hbm, vmem in pairs]))
+                return groups
+
+            def each(s, reading, action):
+                for predicate, group in copies(s, reading):
+                    @pl.when(predicate)
+                    def issue(group=group):
+                        for copy in group:
+                            action(copy)
+
+            def start(s, reading):
+                each(s, reading, lambda copy: copy.start())
+
+            def wait(s, reading):
+                each(s, reading, lambda copy: copy.wait())
+
+            def merge(s):
+                slot = s % slots
+                token = jax.lax.broadcasted_iota(jnp.int32, (tile_tokens, 640), 0)
+                tile_row = jax.lax.broadcasted_iota(jnp.int32, (scale_rows, 128), 0)
+                lane = jax.lax.broadcasted_iota(jnp.int32, (scale_rows, 128), 1)
+                rows_ = [s * sequence_rows + r for r in range(sequence_rows)]
+                for piece, (anchor, (latent, key, scale)) in enumerate(pieces(s)):
+                    position, block = meta[0, anchor], meta[1, anchor]
+
+                    def taken(row, width=None, block=block, position=position):
+                        same = (meta[2, row] != 0) & (meta[1, row] == block)
+                        return same if width is None else same & (meta[0, row] // width == position // width)
+
+                    @pl.when(latent)
+                    def update_latent(piece=piece, taken=taken):
+                        masks = [(token == meta[0, row] % tile_tokens) & taken(row, tile_tokens) for row in rows_]
+                        for layer in range(layers):
+                            tile = latent_buffers[slot, piece, layer]
+                            for row, mask in zip(rows_, masks, strict=True):
+                                tile = jnp.where(mask, values[row, layer][None, :], tile)
+                            latent_buffers[slot, piece, layer] = tile
+
+                    @pl.when(key)
+                    def update_key(piece=piece, taken=taken):
+                        masks = [(tile_row == meta[0, row] % scale_rows) & taken(row, scale_rows) for row in rows_]
+                        for layer in range(layers):
+                            value = key_buffers[slot, piece, layer]
+                            for row, mask in zip(rows_, masks, strict=True):
+                                value = jnp.where(mask, keys[pl.ds(row, 1), layer, :].astype(jnp.uint8), value)
+                            key_buffers[slot, piece, layer] = value
+
+                    @pl.when(scale)
+                    def update_scale(piece=piece, taken=taken):
+                        at = [meta[0, row] % page_tokens for row in rows_]
+                        masks = [(tile_row == a // 128) & (lane == a % 128) & taken(row)
+                                 for row, a in zip(rows_, at, strict=True)]
+                        for layer in range(layers):
+                            value = scale_buffers[slot, piece, layer]
+                            for row, mask in zip(rows_, masks, strict=True):
+                                value = jnp.where(mask, meta[3 + layer, row].astype(jnp.uint8), value)
+                            scale_buffers[slot, piece, layer] = value
+
+            for s in range(min(slots, sequences)):
+                start(s, True)
+
+            @pl.loop(0, sequences)
+            def sequence_pass(s):
+                wait(s, True)
+                merge(s)
+                start(s, False)
+
+                @pl.when(s > 0)
+                def recycle():
+                    wait(s - 1, False)
+                    pl.when(s - 1 + slots < sequences)(lambda: start(s - 1 + slots, True))
+
+            wait(sequences - 1, False)
+
         consecutive = jnp.bool_(True)
+        if sequenced:
+            consecutive = meta[3 + layers, 0] != 0
+            pl.when(consecutive)(commit_sequences)
         if tile_passes:
             # Eight consecutive tokens: at most two tiles of latents and two pieces of the index cache.
             last = batch - 1
@@ -393,7 +538,7 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
                                                            | (meta[0, last] // scale_rows != meta[0, 0] // scale_rows))
                     pl.when(second_index)(lambda: commit_index_pass(last))
 
-        @pl.loop(0, jnp.where(consecutive, 0, batch) if tile_passes else batch)
+        @pl.loop(0, jnp.where(consecutive, 0, batch) if tile_passes or sequenced else batch)
         def commit_row(row):
             @pl.when(meta[2, row] != 0)
             def owned_row():
@@ -456,6 +601,14 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
     index_scratch = (tpu.VMEM((layers, scale_rows, 128), jnp.uint8),
                      tpu.VMEM((layers, scale_rows, 128), jnp.uint8),
                      tpu.SemaphoreType.DMA((2, layers)))
+    if sequenced:
+        # Per ring slot and piece: every layer's latent tile, key tile and scale tile.
+        slots = min(SEQUENCE_PASS_SLOTS, batch // sequence_rows)
+        pieces = 1 if sequence_rows == 1 else 2
+        scratch += (tpu.VMEM((slots, pieces, layers, tile_tokens, 640), dtype),
+                    tpu.VMEM((slots, pieces, layers, scale_rows, 128), jnp.uint8),
+                    tpu.VMEM((slots, pieces, layers, scale_rows, 128), jnp.uint8),
+                    tpu.SemaphoreType.DMA((slots, 2)))
     outputs = pl.pallas_call(
         kernel, out_shape=tuple(jax.ShapeDtypeStruct(p.shape, p.dtype) for p in (*pools, index_cache)),
         grid_spec=tpu.PrefetchScalarGridSpec(
@@ -473,7 +626,8 @@ def _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, i
 
 
 def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=mla_dcp.GROUP,
-                       owner_table=None, global_pages=None, index_keys=None, tile_passes=False, tile_rows=False):
+                       owner_table=None, global_pages=None, index_keys=None, tile_passes=False, tile_rows=False,
+                       sequence_rows=None, live=None):
     """Write each row's new latent into vLLM's unified pools on the rank that
     owns its position (XLA level, inside ``shard_map`` over ``tp``): MLA layer
     ``m``'s row at position ``p`` lands in ``pools[pool_map[m]]`` at token
@@ -484,7 +638,9 @@ def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=
     ``index_keys``: also commit Kimi-K3.1's ``(index_cache, key_bytes,
     exponents)`` (:func:`dsa_cache.commit_index_rows`) and return ``(pools,
     index_cache)``. ``tile_rows``: the fused commit's tile form
-    (:func:`_commit_latent_rows_fused`)."""
+    (:func:`_commit_latent_rows_fused`). ``sequence_rows``: commit the fused form's rows a sequence
+    at a time (:func:`_commit_latent_rows_fused`). ``live``: whether each row is
+    a request's; padding rows (the null slot's) commit nothing."""
     if global_pages is None:
         global_pages = mla_dcp.GLOBAL_PAGES
     member = mla_dcp.owner_index(owner_table) % group
@@ -493,6 +649,8 @@ def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=
     page_tokens = pools[0].shape[-3] * packing
     pages = positions[:rows.shape[0]] // page_tokens
     owned = pages % group == member
+    if live is not None:
+        owned &= live[:rows.shape[0]]
     # Local tables hold one entry per ``group`` global pages.
     blocks = block_tables[jnp.arange(rows.shape[0]), pages if global_pages else pages // group]
     # One fused commit for all MLA layers; the generic scatter below handles
@@ -506,7 +664,7 @@ def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=
             and all(pool.shape[0] > 0 and pool.shape[1:] == (128, packing, 640)
                     and pool.dtype == pools[0].dtype for pool in pools)):
         return _commit_latent_rows_fused(pools, rows, positions, blocks, owned, pool_map, index_keys, tile_passes,
-                                         tile_rows)
+                                         tile_rows, sequence_rows)
     pairs = positions[:rows.shape[0]] % page_tokens // packing
     halves = positions[:rows.shape[0]] % packing
     # One scatter per pool for all rows; rows this rank does not own point
@@ -519,7 +677,7 @@ def commit_latent_rows(pools, rows, block_tables, positions, pool_map, *, group=
         index_cache, key_bytes, exponents = index_keys
         return tuple(pools), dsa_cache.commit_index_rows(index_cache, key_bytes, exponents, block_tables,
                                                           positions, member=member, group=group,
-                                                          global_pages=global_pages)
+                                                          global_pages=global_pages, live=live)
     return tuple(pools)
 
 
@@ -586,6 +744,12 @@ def _commit_kda_states(conv_slots, recurrent_slots, conv, recurrent, slots, sour
             ),
         )(slots, source_rows, conv_slots, recurrent_slots, tpu.with_memory_space_constraint(conv, tpu.HBM), recurrent)
 
+    rows_per = conv.shape[0] // batch
+    if (selected and _config().attention_dp == 2 and (batch, rows_per) in _config().kda_commit_pipelined_shapes
+            and layers % KDA_COMMIT_PIECES == 0):
+        return _commit_selected_rows_pipelined(conv_slots, recurrent_slots, conv, recurrent, slots, source_rows,
+                                               null_period)
+
     def body(indices, *args):
         sources, args = (args[0], args[1:]) if selected else (None, args)
         (old_conv, old_state, new_conv, new_state, out_conv, out_state,
@@ -635,6 +799,139 @@ def _commit_kda_states(conv_slots, recurrent_slots, conv, recurrent, slots, sour
         ),
     )(slots, *((source_rows,) if selected else ()), conv_slots, recurrent_slots, conv, recurrent)
 
+
+KDA_COMMIT_PIECES = 23  # layer pieces of a row's recurrent state in _commit_selected_rows_pipelined (69 layers)
+
+
+def _commit_selected_rows_pipelined(conv_slots, recurrent_slots, conv, recurrent, slots, source_rows,
+                                    null_period):
+    """:func:`_commit_kda_states` of selected rows, the same bytes, as a pipeline over the rows: a row's
+    recurrent state moves in ``KDA_COMMIT_PIECES`` layer pieces, each written back as soon as it is read, and
+    the next row's read of a piece starts once this row's write of it is done, so one row's writes overlap the
+    next row's reads instead of each row reading, then writing. A piece's writes stay in row order."""
+    batch, layers = slots.shape[0], recurrent.shape[1]
+    pieces = KDA_COMMIT_PIECES
+    span = layers // pieces
+
+    def body(indices, sources, old_conv, old_state, new_conv, new_state, out_conv, out_state, conv_buffer,
+             state_buffer, semaphores, writing):
+        def conv_copy(row, reading):
+            if reading:
+                return tpu.make_async_copy(new_conv.at[pl.ds(sources[row], 1)], conv_buffer, semaphores.at[0])
+            return tpu.make_async_copy(conv_buffer, out_conv.at[pl.ds(indices[row], 1)], semaphores.at[1])
+
+        def state_copy(row, p, reading):
+            piece = pl.ds(p * span, span)
+            if reading:
+                return tpu.make_async_copy(new_state.at[pl.ds(sources[row], 1), piece], state_buffer.at[:, piece],
+                                           semaphores.at[2 + p])
+            return tpu.make_async_copy(state_buffer.at[:, piece], out_state.at[pl.ds(indices[row], 1), piece],
+                                       semaphores.at[2 + pieces + p])
+
+        writing[0] = -1  # the row whose writes are in flight
+
+        def copy_row(row):
+            previous = writing[0]
+
+            def free(release):  # wait for the previous row's write of a buffer before reusing it
+                pl.when(previous >= 0)(lambda: release(jnp.maximum(previous, 0)).wait())
+
+            free(lambda r: conv_copy(r, False))
+            conv_copy(row, True).start()
+            for p in range(pieces):
+                free(lambda r, p=p: state_copy(r, p, False))
+                state_copy(row, p, True).start()
+            conv_copy(row, True).wait()
+            conv_copy(row, False).start()
+            for p in range(pieces):
+                state_copy(row, p, True).wait()
+                state_copy(row, p, False).start()
+            writing[0] = row
+
+        @pl.loop(0, batch)
+        def row(i):
+            if null_period is None:
+                copy_row(i)
+            else:
+                pl.when(indices[i] % null_period != 0)(lambda: copy_row(i))
+
+        last = writing[0]
+
+        @pl.when(last >= 0)
+        def drain():
+            conv_copy(last, False).wait()
+            for p in range(pieces):
+                state_copy(last, p, False).wait()
+
+    return pl.pallas_call(
+        body,
+        name="kda_selected_state_commit",
+        out_shape=(jax.ShapeDtypeStruct(conv_slots.shape, conv_slots.dtype),
+                   jax.ShapeDtypeStruct(recurrent_slots.shape, recurrent_slots.dtype)),
+        input_output_aliases={2: 0, 3: 1},
+        grid_spec=tpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * 4,
+            out_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * 2,
+            scratch_shapes=(
+                tpu.VMEM((1, *conv.shape[1:]), conv.dtype),
+                tpu.VMEM((1, *recurrent.shape[1:]), recurrent.dtype),
+                tpu.SemaphoreType.DMA((2 + 2 * pieces,)),
+                tpu.SMEM((1,), jnp.int32),
+            ),
+        ),
+    )(slots, source_rows, conv_slots, recurrent_slots, conv, recurrent)
+
+
+def commit_selected_conv_rows(conv_slots, conv, slots, source_rows, null_period):
+    """The convolution half of :func:`_commit_kda_states` with ``source_rows`` and ``null_period`` (the same
+    bytes): ``conv_slots[slots[i]] = conv[source_rows[i]]`` for the rows whose slot is not a null slot, one row's
+    read under the previous row's write (the recurrent half: ``dspark_dp2``'s ``commit_states``)."""
+    batch = slots.shape[0]
+
+    def body(indices, sources, old_conv, new_conv, out_conv, buffers, semaphores):
+        def live(row):
+            return indices[row] % null_period != 0
+
+        def read(row):
+            return tpu.make_async_copy(new_conv.at[pl.ds(sources[row], 1)], buffers.at[row % 2],
+                                       semaphores.at[0, row % 2])
+
+        def write(row):
+            return tpu.make_async_copy(buffers.at[row % 2], out_conv.at[pl.ds(indices[row], 1)],
+                                       semaphores.at[1, row % 2])
+
+        pl.when(live(0))(read(0).start)
+
+        @pl.loop(0, batch)
+        def row(i):
+            @pl.when(i + 1 < batch)
+            def next_read():  # into the buffer of row i - 1, once its write is done
+                pl.when((i > 0) & live(jnp.maximum(i - 1, 0)))(lambda: write(jnp.maximum(i - 1, 0)).wait())
+                pl.when(live(i + 1))(read(i + 1).start)
+
+            @pl.when(live(i))
+            def move():
+                read(i).wait()
+                write(i).start()
+
+        for last in range(max(batch - 2, 0), batch):
+            pl.when(live(last))(write(last).wait)
+
+    return pl.pallas_call(
+        body,
+        name="kda_selected_conv_commit",
+        out_shape=jax.ShapeDtypeStruct(conv_slots.shape, conv_slots.dtype),
+        input_output_aliases={2: 0},
+        grid_spec=tpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * 2,
+            out_specs=pl.BlockSpec(memory_space=tpu.HBM),
+            scratch_shapes=(tpu.VMEM((2, 1, *conv.shape[1:]), conv.dtype), tpu.SemaphoreType.DMA((2, 2))),
+        ),
+    )(slots, source_rows, conv_slots, tpu.with_memory_space_constraint(conv, tpu.HBM))
+
+
 def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, block_tables,
                  slots, *, batch_size, dcp_pool_map, dcp_owner_table=None, state_row=None,
                  defer_kda_commit=False, index_cache=None, **decode_options):
@@ -654,7 +951,10 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     continues from. Every row's post-state and latent are committed; rejected
     drafts lie past the next step's pool limit. ``defer_kda_commit``
     (verifiers): return per-row post-states (under attention DP this group's
-    rows, shard-major); the caller commits accepted rows.
+    rows, shard-major); the caller commits accepted rows. With it,
+    ``recurrent_post_states`` (a ``decode_options`` entry, see
+    ``decode_megakernel.stack``) is the buffer the recurrent post-states are
+    written into and returned as.
 
     ``index_cache``: Kimi-K3.1's index-key cache ``[blocks, 24, tokens + 32,
     128]`` uint8 (``dsa_cache``); the rows' new index keys are committed into
@@ -668,6 +968,8 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     """
     if tokens.shape != (batch_size,) or positions.shape != (batch_size,) or slots.shape != (batch_size,):
         raise ValueError("tokens, positions and slots must have one entry per row")
+    if decode_options.get("recurrent_post_states") is not None and not defer_kda_commit:
+        raise ValueError("recurrent_post_states holds a verify's deferred post-states")
     dp = decode_options.get("attention_dp", 1)
     if index_cache is not None and (batch_size % dp or (
             batch_size // dp not in dsa_decode.BATCH_CLASSES
@@ -737,28 +1039,33 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
         conv_slots = conv_slots.at[state_index].set(conv)
         recurrent_slots = recurrent_slots.at[state_index].set(recurrent)
     latents = latent_rows_from_handoff(new_keys)
+    # Padding rows (the null slot) commit nothing: no live row reads the null block they would write.
+    live = slots != 0
     if group_rows is not None:
         # The handoff holds the group's rows first; only their owners commit.
-        latents, block_tables, positions = (
-            latents[: group_rows.shape[0]], block_tables[group_rows], positions[group_rows])
+        latents, block_tables, positions, live = (
+            latents[: group_rows.shape[0]], block_tables[group_rows], positions[group_rows], live[group_rows])
     if index_cache is not None and _config().fused_index_commit:
         # The MLA layers hand their encoded index keys out in new-value rows 0 and 1.
         key_bytes, exponents = dsa_cache.index_key_bytes(new_values[:, :, 0], new_values[:, :, 1])
         if group_rows is not None:  # the group's rows, as the latents above
             key_bytes, exponents = key_bytes[: group_rows.shape[0]], exponents[: group_rows.shape[0]]
         sequence_rows = decode_options.get("sequence_rows", 1)
-        tile_rows = dp == 2 and (batch_size // sequence_rows, sequence_rows) in _config().commit_tile_rows_shapes
+        by_sequence = dp == 2 and (batch_size // sequence_rows, sequence_rows) in _config().cache_commit_sequence_shapes
+        tile_rows = (dp == 2 and (batch_size // sequence_rows, sequence_rows) in _config().commit_tile_rows_shapes
+                     and not by_sequence)
         pool, index_cache = commit_latent_rows(pools, latents, block_tables, positions, dcp_pool_map,
                                                owner_table=dcp_owner_table,
                                                index_keys=(index_cache, key_bytes, exponents),
                                                tile_passes=mla_dcp.one_sequence_of_eight(batch_size, decode_options.get("sequence_rows", 1)),
-                                               tile_rows=tile_rows)
+                                               tile_rows=tile_rows, sequence_rows=sequence_rows if by_sequence else None,
+                                               live=live)
         if seeds is not None:
             index_cache = dsa_cache.store_select_seeds(index_cache, states[-1])
         tail = (pool, index_cache, *index_debug)
     else:
         pool = commit_latent_rows(pools, latents, block_tables, positions,
-                                  dcp_pool_map, owner_table=dcp_owner_table)
+                                  dcp_pool_map, owner_table=dcp_owner_table, live=live)
         tail = (pool,)
     if index_cache is not None and not _config().fused_index_commit:
         # The MLA layers hand their encoded index keys out in new-value rows 0 and 1.
@@ -766,7 +1073,7 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
         if group_rows is not None:  # the group's rows, as the latents above
             key_bytes, exponents = key_bytes[: group_rows.shape[0]], exponents[: group_rows.shape[0]]
         index_cache = commit_index_keys(index_cache, key_bytes, exponents, block_tables, positions,
-                                        owner_table=dcp_owner_table)
+                                        owner_table=dcp_owner_table, live=live)
         if seeds is not None:
             index_cache = dsa_cache.store_select_seeds(index_cache, states[-1])
         tail += (index_cache, *index_debug)
@@ -775,7 +1082,7 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     return logits[0], conv_slots, recurrent_slots, *tail
 
 
-def commit_index_keys(index_cache, key_bytes, exponents, block_tables, positions, *, owner_table=None):
+def commit_index_keys(index_cache, key_bytes, exponents, block_tables, positions, *, owner_table=None, live=None):
     """Write each row's encoded index keys (``key_bytes [batch, 24, 128]``,
     ``exponents [batch, 24]`` uint8) into Kimi-K3.1's index-key cache on the
     rank that owns its position, at the token its latent row takes
@@ -783,4 +1090,4 @@ def commit_index_keys(index_cache, key_bytes, exponents, block_tables, positions
     return dsa_cache.commit_index_rows(
         index_cache, key_bytes, exponents, block_tables, positions,
         member=mla_dcp.owner_index(owner_table) % mla_dcp.GROUP, group=mla_dcp.GROUP,
-        global_pages=mla_dcp.GLOBAL_PAGES)
+        global_pages=mla_dcp.GLOBAL_PAGES, live=live)

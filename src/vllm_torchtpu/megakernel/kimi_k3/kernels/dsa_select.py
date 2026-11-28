@@ -134,6 +134,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import math
 from typing import Any
 
 import jax
@@ -188,6 +189,14 @@ WINDOW_LOW = 120 << 23
 COMPACT_SLOTS = 16  # the planes of SelectForm.compact in the forms select_form gives
 CANDIDATE_PLANES_SLOT = 12  # the select scalars' entry of the largest candidate count a lane (SelectForm.compact)
 GATHER_BITS = 16  # SelectForm.gather: the unresolved bits of a gathered bin (a key's offset in it, half a lane)
+# 8-row blocks a trip of the gathered keys' packet build (TopkSelect._send_gather; with the call's blocks' greatest
+# common divisor): each block's MXU and row-sum latencies fill the others'.
+SEND_GATHER_BLOCKS = 2
+# Mask words a loop trip of the marking without a tie round (TopkSelect._mark) writes (a power of two):
+# independent words, whose loads, compares and stores fill each other's latencies.
+MARK_TRIP_WORDS = 8
+if MARK_TRIP_WORDS & (MARK_TRIP_WORDS - 1):
+    raise ValueError(f"select: {MARK_TRIP_WORDS} mask words a marking trip, not a power of two")
 TAKE_DIGIT_BITS = 3  # the gathered keys' threshold bits resolved a step (TopkSelect._take_gather)
 GATHER_SLOT = 11  # SelectForm.seeded: the select scalars' entry of the flag that the gathered keys go after round 0
 GATHERED_ALONE = 2  # GATHER_SLOT once those keys decided every row: round 1's counts never went
@@ -1466,8 +1475,7 @@ class TopkSelect:
         full = self.s.smem[COMPACT_SLOT] != 0
         rows = self._state(STATE_PLANES + self.form.compact)
 
-        def per_block(b, _):
-            block = pl.ds(pl.multiple_of(SUBLANES * b, SUBLANES), SUBLANES)
+        def block_packet(block):
             base = self._state(BASE)[block, :] ^ INT32_MIN
             left = self._state(OFFSET)[block, :]
             open_rows = self._gather_open(left, self._early(self._state(EARLY)[block, :]))
@@ -1493,9 +1501,19 @@ class TopkSelect:
                 # A row's word holds one offset (below 2^gather_bits, exact in FP32), or with pairs two halves.
                 total = _row_sum(word) if pairs else _row_sum(word.astype(jnp.float32)).astype(jnp.int32)
                 out = jnp.where(lane == i, total, out)
-            rows[block, :] = out
+            return out
 
-        jax.lax.fori_loop(0, self.blocks, per_block, None)
+        trip_blocks = math.gcd(SEND_GATHER_BLOCKS, self.blocks)
+
+        def per_trip(t, _):
+            # Every block's packet rows before any store: their dot and row-sum chains interleave.
+            blocks = [pl.ds(pl.multiple_of(SUBLANES * (trip_blocks * t + j), SUBLANES), SUBLANES)
+                      for j in range(trip_blocks)]
+            outs = [block_packet(block) for block in blocks]
+            for block, out in zip(blocks, outs):
+                rows[block, :] = out
+
+        jax.lax.fori_loop(0, self.blocks // trip_blocks, per_trip, None)
         inbox, sems = self.gather_wires
         inbox[0, self.member] = self._pack(rows[...], self.form.gather_width, self.gather_packet)
         for offset in range(1, self.group):
@@ -1646,7 +1664,7 @@ class TopkSelect:
                         ((keys[s, block, :] == tau) & (s * LANES + lane < bound)).astype(jnp.int32)), before)
                 before = _group_exclusive(row_ties, self.parts)
 
-            def word(w, before):
+            def word_bits(w, before):
                 out = jnp.zeros(shape, jnp.int32)
                 for i in range(4):
                     s = 4 * w + i
@@ -1664,10 +1682,27 @@ class TopkSelect:
                     else:
                         chosen = x >= tau
                     out = out | ((chosen & valid).astype(jnp.int32) << (8 * i))
+                return out, before
+
+            def word(w, before):
+                out, before = word_bits(w, before)
                 self.s.mask[w, block, :] = out
                 return before
 
-            jax.lax.fori_loop(0, (planes + 3) // 4, word, before)
+            words = jax.lax.shift_right_logical(planes + 3, 2)  # a plane bound is never negative: no sign fixups
+            if with_ties:  # each word's tie ranks follow the words before it
+                jax.lax.fori_loop(0, words, word, before)
+                return
+            trips = jax.lax.shift_right_logical(words, MARK_TRIP_WORDS.bit_length() - 1)
+
+            def trip(i, _):
+                first = MARK_TRIP_WORDS * i
+                outs = [word_bits(first + u, before)[0] for u in range(MARK_TRIP_WORDS)]
+                for u, out in enumerate(outs):  # after every load: the mask may share the keys' buffer
+                    self.s.mask[first + u, block, :] = out
+
+            jax.lax.fori_loop(0, trips, trip, None)
+            jax.lax.fori_loop(MARK_TRIP_WORDS * trips, words, word, before)
 
         jax.lax.fori_loop(0, self.blocks, per_block, None)
 

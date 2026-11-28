@@ -25,6 +25,7 @@ runs, and the requests' state between steps, are :class:`KimiDecoder`'s
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -109,6 +110,18 @@ def dp_group_rows(batch_size: int, attention_dp: int) -> np.ndarray:
             for group in range(attention_dp)
         ]
     ).astype(np.int32)
+
+
+def from_dp_group_rows(value, attention_dp: int, axis: int = 0):
+    """``value``'s batch rows (``axis``) in DP group row order, as indexing
+    with :func:`dp_group_rows` gives them, by one swap of the owner and group
+    axes (``[O, dp, r]`` -> ``[dp, O, r]``) instead of a row gather."""
+    rows = value.shape[axis]
+    owners = dp_row_owners(rows)
+    assert rows % (owners * attention_dp) == 0, (rows, owners, attention_dp)
+    split = (owners, attention_dp, rows // attention_dp // owners)
+    shape = value.shape[:axis] + split + value.shape[axis + 1 :]
+    return jnp.swapaxes(value.reshape(shape), axis, axis + 1).reshape(value.shape)
 
 
 # Whether this process decodes Kimi-K3.1 (DecodeOps with an indexer).
@@ -248,6 +261,10 @@ class DecodeOps:
         self.weights: dict[str, torch.Tensor] = {}
         self.names: tuple[str, ...] = ()
         self.slots: list[torch.Tensor] = []
+        # A deferred-states verify's recurrent post-states (post_state_buffer) and
+        # its stacked norm families (_deferred_operands).
+        self.post_states: torch.Tensor | None = None
+        self._stacked_norms: torch.Tensor | None = None
         self.unified_pools: list[torch.Tensor] = []  # bound by use_unified_pools
         self.pool_map: tuple[int, ...] | None = None  # MLA layer -> unified pool index
         self.index_cache: torch.Tensor | None = None  # bound by use_index_cache
@@ -371,11 +388,56 @@ class DecodeOps:
         self.index_cache = cache
 
     def _operands(self) -> tuple[torch.Tensor, ...]:
+        if any(bank is None for bank in self.slots):
+            raise RuntimeError(
+                "a verify's deferred KDA states were not committed (AcceptedStates)"
+            )
         return (
             *(self.weights[n] for n in self.names),
             *self.slots,
             *self.unified_pools,
             *(() if self.index_cache is None else (self.index_cache,)),
+        )
+
+    def post_state_buffer(self) -> torch.Tensor:
+        """The recurrent post-states buffer of the verifies that defer their
+        KDA states (``KernelConfig.draft_state_commit_shapes``), rows enough
+        for the largest; the verify op writes it in place and returns it."""
+        if self.post_states is None:
+            shapes = kernel_config.active().draft_state_commit_shapes
+            rows = max(r * k for r, k in shapes)
+            self.post_states = torch.zeros(
+                (1, rows, KDA_LAYERS, 3, 128, 128), dtype=self.recurrent_dtype
+            ).to("tpu")
+        return self.post_states
+
+    def _deferred_names(self) -> tuple[str, ...]:
+        return tuple(n for n in self.names if n not in STACKED_NORMS)
+
+    def _deferred_operands(self) -> tuple[torch.Tensor, ...]:
+        """A deferred-states verify's operands: :meth:`_operands` with the
+        :data:`STACKED_NORMS` families as one operand after the other weights
+        and the post-state buffer after the banks."""
+        if self._stacked_norms is None:
+            norms = [self.weights[n] for n in STACKED_NORMS]
+            if len({(tuple(norm.shape), norm.dtype) for norm in norms}) != 1:
+                raise ValueError(f"{STACKED_NORMS}: one shape and dtype to stack")
+            stack = register_op(
+                "pallas::k3_decode_stack_norms",
+                self.mesh,
+                lambda *norms: (jnp.stack([norm[0] for norm in norms])[None],),
+                (P(AXIS),) * len(STACKED_NORMS),
+                (P(AXIS),),
+            )
+            (self._stacked_norms,) = stack(*norms)
+        operands = self._operands()
+        count = len(self.names)
+        return (
+            *(self.weights[n] for n in self._deferred_names()),
+            self._stacked_norms,
+            *operands[count : count + 2],
+            self.post_state_buffer(),
+            *operands[count + 2 :],
         )
 
     def _adopt(self, conv, recurrent, pools) -> None:
@@ -534,23 +596,28 @@ class DecodeOps:
         synthetic_rates=None,
         masked_ops: bool = False,
         block: bool = False,
+        deferred_states: tuple[tuple[int, int], ...] = (),
     ) -> list:
         """The configured primary decoder graphs, using shape-only operands.
         ``synthetic_rates``: the rates, or ``drafts -> rates`` (per draft
         width), the verify ops are built with. ``masked_ops``: also compile
         the grammar-masked plain steps (structured outputs; with DSpark, the
         steps where a structured request decodes). ``block``: also compile
-        the block verify ops."""
+        the block verify ops. ``deferred_states``: the batched verify shapes
+        whose (non-block) op defers its recurrent KDA states to the draft."""
         from vllm_torchtpu.megakernel.compilation import CompileCall
 
         operands = self._operands()
         calls = []
 
-        def add(op, rows, size, sampled=False):
+        def add(op, rows, size, sampled=False, deferred=False):
             calls.append(
                 CompileCall(
                     op,
-                    (*operands, torch.empty(size, dtype=torch.int32)),
+                    (
+                        *(self._deferred_operands() if deferred else operands),
+                        torch.empty(size, dtype=torch.int32),
+                    ),
                     self._compiler_options(rows),
                     priority=2 * rows + sampled,
                 )
@@ -607,16 +674,23 @@ class DecodeOps:
                 else synthetic_rates
             )
             size = ids_size + requests * (control.FIELDS + 1)
+            deferred = (requests, rows_per) in deferred_states
             for sampled in (False, True)[: 1 + block]:
                 op = (
                     self._build_verify(aux_layers, control, rates, sampled)
                     if single
                     else self._build_verify_batched(
-                        aux_layers, requests, rows_per, control, rates, sampled
+                        aux_layers,
+                        requests,
+                        rows_per,
+                        control,
+                        rates,
+                        sampled,
+                        not sampled and deferred,
                     )
                 )
                 if not sampled:
-                    add(op, rows, size)
+                    add(op, rows, size, deferred=deferred)
                     continue
                 bank = (1, control.slots, self.VERIFY_ROWS - 1, VOCAB // TP_SIZE)
                 calls.append(
@@ -880,6 +954,7 @@ class DecodeOps:
         control,
         synthetic_rates=None,
         block=False,
+        defer_states=False,
     ) -> Any:
         """A speculative verify of ``requests`` sequences of ``rows_per``
         tokens each (kernel ``sequence_rows``): each group starts from its
@@ -892,9 +967,16 @@ class DecodeOps:
         and so on: the op moves each group's rows onto the batch rows the
         group attends (``dp_group_rows``) and the logits and aux rows back.
         Kimi-K3.1's index cache follows the pools in and out, as in
-        :meth:`_build_verify`."""
+        :meth:`_build_verify`. ``defer_states``: the accepted rows' recurrent
+        KDA states are left out of the bank and returned last, the rows'
+        post-states and each rank's ``[targets | sources]``
+        (:meth:`_finish_verify`), for the draft op to commit. Its operands are
+        :meth:`_deferred_operands`: the stack writes the post-states into the
+        donated :meth:`post_state_buffer` in place and the op returns it (a
+        stack output returned by the op would be copied whole)."""
         key = ("verify", aux_layers, requests, rows_per, control.key(), synthetic_rates)
         key += ("block",) if block else ()
+        key += ("defer_states",) if defer_states else ()
         if key in self._ops:
             return self._ops[key]
         rows, paged, names = requests * rows_per, self.paged, self.names
@@ -914,11 +996,24 @@ class DecodeOps:
         if self.attention_dp > 1:
             placed = dp_group_rows(rows, self.attention_dp)
             order = np.argsort(placed)
+        transpose_aux = (
+            self.attention_dp == 2
+            and (requests, rows_per)
+            in kernel_config.active().verify_aux_transpose_shapes
+        )
+
+        if defer_states:  # _deferred_operands
+            names = self._deferred_names()
+            count = len(names) + 1
 
         def body(*args):
-            weights = unpack_mla_norms(
-                {name: args[i][0] for i, name in enumerate(names)}
-            )
+            weights = {name: args[i][0] for i, name in enumerate(names)}
+            post_states = {}
+            if defer_states:  # the post-state buffer follows the banks
+                weights.update(zip(STACKED_NORMS, args[count - 1][0], strict=True))
+                post_states = {"recurrent_post_states": args[count + 2][0]}
+                args = args[: count + 2] + args[count + 3 :]
+            weights = unpack_mla_norms(weights)
             conv, recurrent = args[count][0], args[count + 1][0]
             pool = args[count + 2 : count + 2 + pools]
             index_cache = args[count + 2 + pools] if index else None
@@ -947,10 +1042,16 @@ class DecodeOps:
                 dcp_owner_table=owner_table,
                 index_cache=index_cache,
                 **options,
+                **post_states,
             )
             if placed is not None:
-                logits, aux = logits[placed], aux[:, placed]
-            decisions, conv, recurrent = self._finish_verify(
+                logits = logits[placed]
+                aux = (
+                    from_dp_group_rows(aux, self.attention_dp, axis=1)
+                    if transpose_aux
+                    else aux[:, placed]
+                )
+            decisions, conv, recurrent, *deferred = self._finish_verify(
                 control,
                 old_conv,
                 old_recurrent,
@@ -965,6 +1066,7 @@ class DecodeOps:
                 synthetic_rates,
                 False,
                 drafts,
+                defer_states,
             )
             return (
                 logits[None],
@@ -974,12 +1076,14 @@ class DecodeOps:
                 recurrent[None],
                 *pool,
                 *committed,
+                *(value[None] for value in deferred),
             )
 
-        in_specs = (P(AXIS),) * (count + 2 + pools + index) + (
-            P(AXIS) if block else P(),
+        held = count + 2 + defer_states + pools + index  # sharded operands
+        in_specs = (P(AXIS),) * held + (P(AXIS) if block else P(),)
+        out_specs = (P(AXIS), P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * (
+            pools + index + 2 * defer_states
         )
-        out_specs = (P(AXIS), P(), P(), P(AXIS), P(AXIS)) + (P(AXIS),) * (pools + index)
         export_key = repr(
             (
                 "verify_batched",
@@ -995,14 +1099,16 @@ class DecodeOps:
             )
             + (("index_cache",) if index else ())
             + (("block",) if block else ())
+            + (("defer_states",) if defer_states else ())
         )
         self._ops[key] = register_op(
-            f"pallas::k3_decode_verify{requests}x{rows_per}{'_block' if block else ''}",
+            f"pallas::k3_decode_verify{requests}x{rows_per}{'_block' if block else ''}"
+            + ("_states" if defer_states else ""),
             self.mesh,
             body,
             in_specs,
             out_specs,
-            donate_argnums=tuple(range(count, count + 2 + pools + index)),
+            donate_argnums=tuple(range(count, held)),
             export_key=export_key,
         )
         return self._ops[key]
@@ -1018,20 +1124,40 @@ class DecodeOps:
         modes,
         synthetic_rates=None,
         bank=None,
+        defer_states=False,
     ):
-        """Batched verify/accept/commit with only persistent state live out."""
+        """Batched verify/accept/commit with only persistent state live out:
+        ``(logits, aux, decisions, accepted)``. ``defer_states`` (attention
+        DP2): ``accepted`` is an :class:`AcceptedStates` whose recurrent KDA
+        states the next op commits (the DP2 draft), else None."""
         block = bank is not None
         (packet,) = self._build_verify_metadata(
             control, requests, rows_per if block else 0
         )(ids, state, modes, *((bank,) if block else ()))
         op = self._build_verify_batched(
-            tuple(aux_layers), requests, rows_per, control, synthetic_rates, block
+            tuple(aux_layers),
+            requests,
+            rows_per,
+            control,
+            synthetic_rates,
+            block,
+            defer_states,
         )
+        operands = self._deferred_operands() if defer_states else self._operands()
         sharded, aux, decisions, conv, recurrent, *pools = self._run(
-            op, requests * rows_per, *self._operands(), packet
+            op, requests * rows_per, *operands, packet
         )
+        accepted = None
+        if defer_states:
+            *pools, states, rows = pools
+            self.post_states = states  # the donated buffer, written in place
+            accepted = AcceptedStates(recurrent, states, rows, self._adopt_recurrent)
+            recurrent = None  # the bank is the commit's until it is adopted back
         self._adopt(conv, recurrent, pools)
-        return sharded, aux, decisions
+        return sharded, aux, decisions, accepted
+
+    def _adopt_recurrent(self, recurrent) -> None:
+        self.slots[1] = recurrent
 
     def _build_verify_metadata(self, control, requests, rows_per=0):
         """Keep the verifier within Torch's 64-operand limit. With ``rows_per``,
@@ -1099,12 +1225,22 @@ class DecodeOps:
         synthetic_rates,
         single,
         drafts=None,
+        defer_states=False,
     ):
+        """Acceptance and the accepted rows' KDA commit: ``(decisions, conv,
+        recurrent)``. ``defer_states`` (attention DP2, null commits skipped):
+        only the convolution states are committed; the recurrent bank comes
+        back as it was, followed by ``new_recurrent`` and the rows' ``[targets
+        | sources]`` for :class:`AcceptedStates`."""
         from vllm_torchtpu.megakernel.kimi_k3 import sampling
 
         requests = modes.shape[0]
         rows_per = tokens.shape[0] // requests
         one_sequence = self._one_sequence(single, tokens.shape[0], rows_per)
+        flat_gather = one_sequence or (
+            self.attention_dp == 2
+            and (requests, rows_per) in kernel_config.active().verify_flat_gather_shapes
+        )
         if drafts is not None:
             decisions = sampling.block_verify(
                 logits,
@@ -1124,7 +1260,7 @@ class DecodeOps:
                 control.sampling(plan),
                 synthetic_rates=synthetic_rates,
                 single=single,
-                flat_gather=one_sequence,
+                flat_gather=flat_gather,
             )
         targets = slots.reshape(requests, rows_per)[:, 0]
         # The native custom call finishes before this consumer can write the
@@ -1152,6 +1288,17 @@ class DecodeOps:
             group_rows = share * rows_per
             sources = jnp.concatenate([rows + k * group_rows for k in range(dp)])
             targets = jnp.concatenate([local + k * bank for k in range(dp)])
+        if defer_states:
+            null_period = conv.shape[0] // dp
+            if dp != 2 or not kernel_config.active().kda_skip_null_commits:
+                raise ValueError(
+                    "deferred KDA states: attention DP2, null commits skipped"
+                )
+            conv = self.paged.commit_selected_conv_rows(
+                conv, new_conv, targets, sources, null_period
+            )
+            rows = jnp.concatenate((targets, sources)).astype(jnp.int32)
+            return decisions, conv, recurrent, new_recurrent, rows
         conv, recurrent = self.paged._commit_kda_states(
             conv,
             recurrent,
@@ -1165,6 +1312,26 @@ class DecodeOps:
             **({"pieces": 23} if one_sequence else {}),
         )
         return decisions, conv, recurrent
+
+
+# Weight families a deferred-states verify takes as one operand (stacked), so its
+# recurrent post-state buffer fits Torch's 64-operand limit.
+STACKED_NORMS = ("attn_norm", "ffn_norm")
+
+
+@dataclasses.dataclass
+class AcceptedStates:
+    """A batched verify's accepted rows' recurrent KDA states, not yet in the
+    bank (:meth:`DecodeOps.verify_batched` with ``defer_states``): ``bank``
+    (the recurrent slots, donated to the committing op), ``states`` (the
+    rows' post-states, :meth:`DecodeOps.post_state_buffer`, read but not
+    donated by the committing op) and ``rows`` (each rank's ``[targets | sources]``);
+    the committing op's returned bank goes to ``adopt``."""
+
+    bank: torch.Tensor
+    states: torch.Tensor
+    rows: torch.Tensor
+    adopt: Callable[[torch.Tensor], None]
 
 
 # Sampling parameters of a greedy plan entry: temperature, top_p, top_k, seed.

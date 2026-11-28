@@ -41,8 +41,9 @@ def _expert(e):
     return rel.repack_gate_up(gu, gus)[0, 0], rel.repack_down(dn, dns)[0, 0]
 
 
-def _route(hidden, weight, bias, live, replicas):
-    """Per rank: the router's scores as moe() leaves them and its four route arrays."""
+def _route(hidden, weight, bias, live, replicas, lane_order=False):
+    """Per rank: the router's scores as moe() leaves them and its four route arrays
+    (``lane_order``: the picks of ``_pick_routes_by_lane_order``)."""
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -61,6 +62,7 @@ def _route(hidden, weight, bias, live, replicas):
             selected_expert_count=16, local_expert_count=HOME, expert_tensor_parallel=1,
             on_local_selection=lambda *args: None, after_selection=lambda s: None,
             live_rows=alive, lane_picks=m <= dm.LANE_PICK_MAX_ROWS, replicas=replicas,
+            lane_order_picks=lane_order,
         )  # fmt: skip
         for ref, value in zip(routes, (selected, probabilities, counts, totals)):
             ref[...] = value.reshape(ref.shape)
@@ -156,17 +158,8 @@ def _reduce(routes, latent, replicas):
     return out, 2.0**-8 * (np.abs(wire).sum(0) + np.abs(out))
 
 
-@pytest.mark.parametrize("m", [64, 128], ids=["b16x4", "b32x4"])
-def test_routed_moe_with_expert_replicas(monkeypatch, m):
-    from jax.experimental import pallas as pl
-
-    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
-
-    def ds(start, size=None, stride=None):  # the interpreter has no stride-0 loads
-        return pl.ds(start, 1) if stride == 0 else pl.ds(start, size, stride)
-
-    monkeypatch.setattr(stream, "pl", SimpleNamespace(**{**vars(pl), "ds": ds}))
-    monkeypatch.setattr(stream, "REPACKED", True)  # the conftest installs Kimi's loop
+def _inputs(m):
+    """Hidden rows, router weight and bias, live rows and latent of these tests."""
     rng = np.random.default_rng(11)
     hidden = rng.standard_normal((m, 512))
     weight = np.pad(rng.standard_normal((512, 896)) / 8, ((0, 0), (0, 128)))
@@ -181,6 +174,34 @@ def test_routed_moe_with_expert_replicas(monkeypatch, m):
     live[12:16] = 0  # a padded request
     latent = np.zeros((m, 4096), ml_dtypes.bfloat16)
     latent[:, :3584] = rng.standard_normal((m, 3584)) * 3
+    return hidden, weight, bias, live, latent
+
+
+def test_lane_order_picks_give_the_same_hot_routes():
+    """The B32x4 verify's lane-order picks leave the scores unmasked; its hot routes
+    and route arrays are the argmax path's."""
+    hidden, weight, bias, live, _ = _inputs(128)
+    argmax = _route(hidden, weight, bias, live, 16)
+    lane_order = _route(hidden, weight, bias, live, 16, lane_order=True)
+    for a, b in zip(argmax, lane_order, strict=True):
+        np.testing.assert_array_equal(a[0][:, 896:], b[0][:, 896:])
+        for x, y in zip(a[1:], b[1:], strict=True):
+            np.testing.assert_array_equal(x, y)
+    assert (np.stack([route[0][:, 896:] for route in argmax]) >= 0).any()
+
+
+@pytest.mark.parametrize("m", [64, 128], ids=["b16x4", "b32x4"])
+def test_routed_moe_with_expert_replicas(monkeypatch, m):
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
+
+    def ds(start, size=None, stride=None):  # the interpreter has no stride-0 loads
+        return pl.ds(start, 1) if stride == 0 else pl.ds(start, size, stride)
+
+    monkeypatch.setattr(stream, "pl", SimpleNamespace(**{**vars(pl), "ds": ds}))
+    monkeypatch.setattr(stream, "REPACKED", True)  # the conftest installs Kimi's loop
+    hidden, weight, bias, live, latent = _inputs(m)
 
     off, off_bound = _reduce(_route(hidden, weight, bias, live, 0), latent, 0)
     routes = _route(hidden, weight, bias, live, 16)

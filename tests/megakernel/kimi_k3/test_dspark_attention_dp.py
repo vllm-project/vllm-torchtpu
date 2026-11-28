@@ -17,9 +17,12 @@ each layout accepts."""
 
 import types
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh
 
 from vllm_torchtpu.megakernel.config import MegakernelEngineConfig
 from vllm_torchtpu.megakernel.kimi_k3.decode import KimiDecoder
@@ -29,11 +32,12 @@ from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
     decode_batch_sizes,
     dp_batch_sizes,
     dp_group_rows,
+    from_dp_group_rows,
 )
 from vllm_torchtpu.megakernel.kimi_k3.draft import DsparkDraft, _batched_fn
 from vllm_torchtpu.megakernel.kimi_k3.draft_mla import MlaDsparkDraft
 from vllm_torchtpu.megakernel.kimi_k3.draft_mla import _batched_fn as _mla_batched_fn
-from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark
+from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark, dspark_dp2
 from vllm_torchtpu.megakernel.kimi_k3.program import spec_tokens_per_batch
 
 pytestmark = pytest.mark.cpu_test
@@ -106,6 +110,60 @@ def test_drafting_in_parts_matches_one_call(verified):
     )
     np.testing.assert_array_equal(np.concatenate([p[3] for p in parts]), whole[3])
     np.testing.assert_array_equal(part_state, whole[4])
+
+
+@pytest.mark.parametrize("requests,rows_per", [(2, 8), (4, 4), (24, 4)])
+def test_dp2_control_update_kernel_matches_the_xla_updates(requests, rows_per):
+    """dspark_dp2.make_control_update (Pallas TPU interpret mode) against the
+    op's XLA updates, with slots shared (last request wins), null, negative
+    and out of range, and accepted counts outside 0..rows_per - 1."""
+    rng = np.random.default_rng(requests * 10 + rows_per)
+    R, pages = requests, 3
+    control = Control(slots=65, rows=64, pages=pages)
+    slots = rng.integers(-2, 68, R)
+    slots[: max(1, R // 4)] = slots[-1]
+    slots[R // 2] = -1
+    slots[1] = 0
+    entries = [
+        (
+            int(s),
+            i % 3 == 0,
+            int(rng.integers(5, 999)),
+            int(rng.integers(9, 9000)),
+            (0.0, 1.0, 0, 0),
+        )
+        for i, s in enumerate(slots)
+    ]
+    plan = control.plan(entries, [np.arange(pages, dtype=np.int32)] * R)
+    state = np.concatenate([rng.integers(0, 50, 3 * control.slots), plan]).astype(
+        np.int32
+    )
+    total = R * rows_per
+    operands = (
+        jnp.zeros((1, R, 2, 4, 8), jnp.bfloat16),
+        jnp.zeros((1, R, 4), jnp.int32),
+        jnp.zeros((1, R, 128), jnp.int32),
+        jnp.asarray(rng.integers(0, 99, (5, total, 16)), jnp.bfloat16),
+        jnp.asarray(rng.integers(0, 99, (32, total, 32)), jnp.float32),
+        jnp.asarray(rng.integers(0, 1000, 4 * total + R * pages), jnp.int32),
+        jnp.asarray(state),
+        jnp.asarray(
+            np.stack(
+                [rng.integers(-rows_per - 2, rows_per + 3, R), rng.integers(0, 999, R)],
+                1,
+            ),
+            jnp.int32,
+        ),
+    )
+    expected = _batched_fn(dspark, _stub_fused, control, (), R, rows_per)(*operands)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("tp",))
+    with pltpu.force_tpu_interpret_mode():
+        update = dspark_dp2.make_control_update(control, mesh, R, rows_per)
+        got = _batched_fn(
+            dspark, _stub_fused, control, (), R, rows_per, control_update=update
+        )(*operands)
+    for want, have in zip(expected, got, strict=True):
+        np.testing.assert_array_equal(np.asarray(have), np.asarray(want))
 
 
 def _stub_mla_fused(
@@ -349,6 +407,17 @@ def test_attention_dp2_plain_steps_pad_to_the_fuller_group(dsa, compiled, picks)
         assert rows == order[:first] + order[batch // 2 : batch // 2 + second]
 
 
+@pytest.mark.parametrize("rows", [4, 8, 16, 32, 48, 64, 96, 128, 256])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_from_dp_group_rows_matches_the_row_gather(rows, axis):
+    value = np.arange(5 * rows * 3, dtype=np.float32).reshape(5, rows, 3)
+    value = np.moveaxis(value, 1, axis)
+    expected = np.take(value, dp_group_rows(rows, 2), axis=axis)
+    np.testing.assert_array_equal(
+        np.asarray(from_dp_group_rows(jnp.asarray(value), 2, axis=axis)), expected
+    )
+
+
 def test_attention_dp2_speculates_up_to_32_requests():
     schedule = ((1, 2, 7), (3, 32, 3))
     dense = spec_tokens_per_batch(_config(2, schedule))
@@ -359,7 +428,9 @@ def test_attention_dp2_speculates_up_to_32_requests():
         spec_tokens_per_batch(_config(2, ((1, 16, 7),)))
 
 
-@pytest.mark.parametrize("requests, rows_per", [(2, 8), (16, 4), (24, 4), (32, 4)])
+@pytest.mark.parametrize(
+    "requests, rows_per", [(2, 8), (16, 4), (24, 4), (32, 4), (64, 4)]
+)
 def test_enter_one_pass_ids_match_the_request_loop(monkeypatch, requests, rows_per):
     """KernelConfig.dspark_enter_one_pass_shapes builds the batched verify's ids
     with one op per field; they are the per-request loop's."""
@@ -387,6 +458,7 @@ def test_enter_one_pass_ids_match_the_request_loop(monkeypatch, requests, rows_p
         layout=layout,
         ops=types.SimpleNamespace(mesh=None, cached_op=lambda key, build: build()),
     )
+    owner._pack_vectors = lambda count: KimiDecoder._pack_vectors(owner, count)
     ids = []
     for shapes in (((requests, rows_per),), ()):
         settings = kernel_config.active().replace(
@@ -395,7 +467,12 @@ def test_enter_one_pass_ids_match_the_request_loop(monkeypatch, requests, rows_p
         monkeypatch.setattr(kernel_config, "active", lambda s=settings: s)
         fn = KimiDecoder._enter_batched(owner, requests, rows_per)
         ids.append(np.asarray(fn(jnp.asarray(control), *vectors, modes)[0]))
-    np.testing.assert_array_equal(ids[0], ids[1])
+        # The last DP2 draft call's vectors as one operand (DsparkDraft.batch_vectors).
+        fn = KimiDecoder._enter_batched(owner, requests, rows_per, stacked=True)
+        stacked = jnp.stack(vectors, axis=1)
+        ids.append(np.asarray(fn(jnp.asarray(control), stacked, modes)[0]))
+    for other in ids[1:]:
+        np.testing.assert_array_equal(other, ids[0])
 
 
 def _stub_dp2_draft(monkeypatch, shapes, calls):
@@ -410,7 +487,7 @@ def _stub_dp2_draft(monkeypatch, shapes, calls):
         "torch_tpu._internal.sync.synchronize", lambda *a, **k: None, raising=False
     )
 
-    def op(kind, requests, control=None, rows_per=0):
+    def op(kind, requests, control=None, rows_per=0, null_period=None):
         def run(*args):
             calls.append(kind)
             if kind.startswith("stack_"):
@@ -424,12 +501,12 @@ def _stub_dp2_draft(monkeypatch, shapes, calls):
         return run
 
     draft = object.__new__(DsparkDraft)
-    draft.weights, draft.names = {}, ()
+    draft.weights, draft.names, draft.dp2 = {}, (), object()
     draft._dp2_op = op
     return draft
 
 
-@pytest.mark.parametrize("requests, rows_per", [(2, 8), (32, 4)])
+@pytest.mark.parametrize("requests, rows_per", [(2, 8), (32, 4), (64, 4)])
 def test_dp2_draft_stacked_rings_match_per_request_states(
     monkeypatch, requests, rows_per
 ):
@@ -459,6 +536,9 @@ def test_dp2_draft_stacked_rings_match_per_request_states(
         for step in range(1, 5):
             if step == 4:  # a request joins
                 states[0] = initial()[0]
+            # The verify operand takes the stacked vectors exactly when the draft does.
+            stacked = draft.batch_vectors(states, rows_per)
+            assert (stacked is not None) == (bool(shapes) and step in (2, 3))
             states, _, _ = draft._step_dp2(
                 states, step, None, None, None, None, None, rows_per, False
             )
@@ -471,7 +551,46 @@ def test_dp2_draft_stacked_rings_match_per_request_states(
     assert counts[1]["stack_cache"] == counts[1]["unstack_cache"] == 4
     # Steps 1 and 4 stack (cold states; a new one), step 4 and the end split.
     assert counts[0]["stack_cache"] == counts[0]["unstack_cache"] == 2
-    assert counts[0]["draft"] == counts[0]["unstack_vector"] == 4
+    assert counts[0]["stack_vector"] == counts[0]["unstack_vector"] == 2
+    assert counts[0]["draft"] == 4
+
+
+def test_padding_states_keep_the_dp2_stacked_rings_in_order(monkeypatch):
+    """KimiDecoder._pad_states: padding groups take back the states of the rows
+    they padded, so consecutive DP2 drafts of a verify with padding rows pass
+    the stacked rings on (stacked once, never split)."""
+    import dataclasses
+
+    import torch
+
+    from vllm_torchtpu.megakernel.kimi_k3.draft import DraftState
+
+    requests, live = 8, (0, 1, 4, 5)
+    calls = []
+    draft = _stub_dp2_draft(monkeypatch, ((requests, 4),), calls)
+    draft.new_state = lambda anchor: DraftState(
+        torch.zeros(1, 2, 3),
+        torch.zeros(1, 4, dtype=torch.int32),
+        torch.zeros(1, 128, dtype=torch.int32),
+    )
+    owner = types.SimpleNamespace(draft=draft, _pads=[], _zero=None)
+    held = {row: draft.new_state(None) for row in live}
+    for step in range(1, 5):
+        states = [held.get(row) for row in range(requests)]
+        padding = [row for row in range(requests) if row not in held]
+        for row, state in zip(
+            padding, KimiDecoder._pad_states(owner, len(padding)), strict=True
+        ):
+            states[row] = state
+        states, _, _ = draft._step_dp2(
+            states, step, None, None, None, None, None, 4, False
+        )
+        held = {row: states[row] for row in live}
+        owner._pads.extend(
+            dataclasses.replace(states[row], layout=None) for row in padding
+        )
+    assert calls.count("draft") == 4 and calls.count("stack_cache") == 1
+    assert "unstack_cache" not in calls
 
 
 def test_dp2_draft_state_of_a_taken_stack_is_refused(monkeypatch):

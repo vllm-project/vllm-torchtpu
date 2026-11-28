@@ -147,18 +147,23 @@ def _byte_to_f32_bits(word, j):
 
 def _masked_blocks(a, off, width, adt):
     """Block-major masked activation rows ``[blocks * rows, width]``: block ``b`` keeps its 32 lanes inside one 128-lane tile and every
-    other tile is zero, so a plain dot against the packed weights yields each block's partial product on its own rows."""
-    rows = a.shape[0]
+    other tile is zero, so a plain dot against the packed weights yields each block's partial product on its own rows.
+
+    Built on 32-bit words of four 1-byte rows (:func:`pltpu.bitcast`), the same bits: a block's rows are a copy of the word rows, and
+    one u32 select zeroes the other lanes (a select on the packed 1-byte rows unpacks and repacks them)."""
+    assert jnp.dtype(adt).itemsize == 1 and a.shape[0] % 4 == 0, (adt, a.shape)
+    words = pltpu.bitcast(a[:, off : off + width].astype(adt), jnp.uint32)  # word row s: rows 4s .. 4s + 3
+    word_rows = words.shape[0]
     ntile, per, nblocks = width // 128, 128 // BLOCK, width // BLOCK
-    tiles = [a[:, off + 128 * t : off + 128 * (t + 1)] for t in range(ntile)]
-    lane = lax.broadcasted_iota(I32, (rows, 128), 1) // BLOCK
-    zero = jnp.zeros((rows, 128), adt)
-    out = []
-    for block in range(nblocks):
-        t, b = divmod(block, per)
-        masked = jnp.where(lane == b, tiles[t], zero)
-        out.append(jnp.concatenate([masked if tt == t else zero for tt in range(ntile)], axis=1))
-    return jnp.concatenate(out, axis=0)
+    tiles = [words[:, 128 * t : 128 * (t + 1)] for t in range(ntile)]
+    zero = jnp.zeros((word_rows, 128), jnp.uint32)
+    out = jnp.concatenate(
+        [jnp.concatenate([tiles[block // per] if tt == block // per else zero for tt in range(ntile)], axis=1) for block in range(nblocks)],
+        axis=0,
+    )
+    block = lax.broadcasted_iota(I32, out.shape, 0) // word_rows
+    lane = lax.broadcasted_iota(I32, out.shape, 1) % 128 // BLOCK
+    return pltpu.bitcast(jnp.where(lane == block % per, out, jnp.uint32(0)), adt)
 
 
 def _block_dot(act, packed, scales, k, n, *, dot_tile, adt, first_block=0):
@@ -469,7 +474,7 @@ def _stream(
     latent_vmem, selected_experts, selected_probabilities, local_route_counts, probability_totals,
     gate_up_ring, down_ring, expert_output, copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None,
     before_latent=None, advance_latent=None, under_latent=None, after_latent=None, router_scores=None, sixteen_rows=False, early_setup=False,
-    final_groups=None, hot_routes=0,
+    final_groups=None, hot_routes=0, before_visit=None, advance_latent_ready=None,
 ):
     """One layer of the routed-expert stream; see the module docstring. ``compact`` (a trace-time constant of ``m``) picks between the
     two row paths at the four places they differ: the compact row buffers, a pass's row fetch, the accumulator and
@@ -479,7 +484,8 @@ def _stream(
     of ``latent_vmem``. Everything ahead of it depends only on the routing (the tables, the visit order, the first ring loads), so it runs
     under the gather: about 18 us of the layer's front end at B128 DP2, against about 6 us of this work. ``advance_latent`` (the staged
     gather's last forwarding stage) runs after the visit order, before the ring loads past the lead ones are queued, so its remote copies do not wait behind
-    them. ``under_latent`` (work that reads no latent: the shared-expert reduction's encode) runs after the ring loads, before the wait;
+    them; with ``advance_latent_ready`` (a predicate: its receives have landed) it runs at the first setup checkpoint where that holds, and
+    there only if none did. ``under_latent`` (work that reads no latent: the shared-expert reduction's encode) runs after the ring loads, before the wait;
     the gathered path zeroes ``expert_output`` only after it, because until then that buffer still holds the shared activation.
     ``after_latent`` runs once the gather has landed (the shared-expert reduction's sends start there, off the gather's links).
 
@@ -489,6 +495,9 @@ def _stream(
     ``sixteen_rows``: an expert of more than ``TILE`` rows runs its passes in pairs, ``PAIR`` rows a pass (one dot per weight tile
     for both halves, so the weights are converted and pushed once for both), and an odd last pass alone. A row's products, scales
     and sums are those of its ``TILE``-row pass, so the outputs are the same.
+
+    ``before_visit(j, expert)`` (gathered path) runs at the top of visit ``j`` of ``expert``, after ``progress``: every expert below
+    ``expert`` has been accumulated into ``expert_output``, so a row none of whose routes reaches ``expert`` holds its final sum.
 
     ``early_setup``: the setup before the first visit is shortened. The ring's first ``LEAD_LOADS`` loads start as soon as the count row
     exists, before the expert tables are built, their experts (the touched ones in ascending id, which the visit list repeats) picked from
@@ -516,6 +525,8 @@ def _stream(
         assert compact or (DIRECT_TOKENS and _token_rows(m) >= m + 3), "gathered: final_groups' order rides in the token table"
     # final_groups' order (two rows): the compact tables' spare rows, or the gathered token table's rows after its count row
     order_row = COMPACT_ORDER_ROW if compact else m + 1
+    assert before_visit is None or not compact, "the compact path writes expert_output after its last visit"
+    assert before_visit is None or not hot_routes, "before_visit's final rows count no hot routes"
     pad = _np_pad(m)
     # the table of routed rows covers every row a batch can route (``m`` tokens x all slots); the compact path's row buffer holds only the
     # first ``pad`` of them (the typical batch, see ``_np_pad``), and a pass that reaches past it reads its rows from the per-token buffer
@@ -560,6 +571,9 @@ def _stream(
     specs |= {"table_smem": pltpu.SMEM((8, table_width), I32)}
     if not compact:
         specs |= {"tokens_smem": pltpu.SMEM((_token_rows(m), 128), I32)}
+    poll_advance = advance_latent is not None and advance_latent_ready is not None
+    if poll_advance:
+        specs |= {"advanced": pltpu.SMEM((1,), I32)}  # 1 once advance_latent has run
     specs |= {"sem": pltpu.SemaphoreType.DMA((1,))}
     names = list(specs)
 
@@ -614,6 +628,20 @@ def _stream(
                     for cp in _ring_copies(copy_expert(experts[u], u)):
                         cp.start()
 
+        def try_advance():
+            """A checkpoint of ``advance_latent_ready``: run ``advance_latent`` if its receives have landed and it has not run."""
+            if not poll_advance:
+                return
+
+            @pl.when((b.advanced[0] == 0) & advance_latent_ready())
+            def _():
+                with _phase("expert_stream_latent_advance"):
+                    advance_latent()
+                b.advanced[0] = 1
+
+        if poll_advance:
+            b.advanced[0] = 0
+            try_advance()
         with _phase("expert_stream_routes"):
             masks, counts_row = (_compact_counts if compact else _expert_counts)(
                 m, selected_experts, selected_probabilities, local_route_counts, probability_totals, b.weights_ref, hot)
@@ -621,6 +649,7 @@ def _stream(
         if lead:
             with _phase("expert_stream_prime"):
                 start_lead_loads(counts_row, lead)
+        try_advance()
         with _phase("expert_stream_tables"):
             if compact:
                 _compact_tables(masks, counts_row, b.table_vmem)
@@ -631,6 +660,7 @@ def _stream(
                              order_row, hot)
             tokens_copies = token_copies()
             run_copies(tokens_copies, "start")
+        try_advance()
         with _phase("expert_stream_tablewait"):
             run_copies(tokens_copies, "wait")
 
@@ -652,7 +682,10 @@ def _stream(
 
         if advance_latent is not None:
             with _phase("expert_stream_latent_advance"):
-                advance_latent()
+                if poll_advance:
+                    pl.when(b.advanced[0] == 0)(advance_latent)
+                else:
+                    advance_latent()
 
         if lead < SLOTS:
             with _phase("expert_stream_prime"):
@@ -815,6 +848,8 @@ def _stream(
             if progress is not None:  # Kimi's hook: advances the shared-expert reduction while the experts stream
                 progress(j)
             expert_id = b.table_smem[3, j]
+            if before_visit is not None:
+                before_visit(j, expert_id)
             if direct:
                 first, count = 0, b.tokens_smem[m, expert_id]
             else:
@@ -1203,13 +1238,13 @@ def run_routed_expert_stream(
     gate_up_accumulator, down_accumulator, processed_routes_vmem, first_compact_source_vmem, second_compact_source_vmem,
     copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None, before_latent=None, advance_latent=None,
     under_latent=None, after_latent=None, router_scores=None, sixteen_row_passes=False, early_setup=False, final_groups=None, hot_routes=0,
-    **unused,
+    before_visit=None, advance_latent_ready=None, **unused,
 ):
     """``decode_megakernel._run_routed_expert_stream``'s signature; the scale rings, accumulators and compact sources are Kimi's loop's and
     unused here (the repacked arrays carry the scales; ``unused`` absorbs Kimi's scheduling options). ``before_latent``: the wait for the
     latent all-gather, which only the gathered and compact paths overlap with their routing-only work; the one-row and dense feeds wait
     first, as the caller used to (after ``under_latent``, see ``_stream``). ``sixteen_row_passes``: the gathered and compact paths' paired passes (``_stream``'s ``sixteen_rows``);
-    ``early_setup``, ``final_groups``, ``hot_routes``: ``_stream``'s."""
+    ``early_setup``, ``final_groups``, ``hot_routes``, ``before_visit``, ``advance_latent_ready``: ``_stream``'s."""
     m = selected_experts.shape[0]
     gate_up_ring, down_ring = _native_rings(gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring)
     args = (
@@ -1221,6 +1256,7 @@ def run_routed_expert_stream(
         assert final_groups is None, "final_groups needs the gathered or compact stream"
         assert advance_latent is None, "the staged latent gather needs the gathered or compact stream's progress point"
         assert not hot_routes, "expert replicas need the gathered or compact stream"
+        assert before_visit is None, "before_visit needs the gathered stream"
         if under_latent is not None:
             under_latent()
         if before_latent is not None:
@@ -1231,4 +1267,4 @@ def run_routed_expert_stream(
     else:
         _stream(*args, **sizes, before_latent=before_latent, advance_latent=advance_latent, under_latent=under_latent, after_latent=after_latent,
                 router_scores=router_scores, sixteen_rows=sixteen_row_passes, early_setup=early_setup, final_groups=final_groups,
-                hot_routes=hot_routes)
+                hot_routes=hot_routes, before_visit=before_visit, advance_latent_ready=advance_latent_ready)

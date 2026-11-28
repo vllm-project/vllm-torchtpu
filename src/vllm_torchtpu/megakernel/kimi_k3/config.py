@@ -31,8 +31,8 @@ ROUTED_EXPERT_FIELDS = ("routed_expert_slots", "routed_expert_fp8_activations", 
 # Listed rows a trip of a gathered step's DMA issue at attention DP2's plain shapes
 # (dsa_gather_issue_unroll_shapes).
 PLAIN_GATHER_ISSUE_UNROLL = 16
-# The same at the B4 x 4, B8 x 4, B16 x 4, B32 x 4, B48 x 4 and B64 x 4
-# verifies ((4, 4), (8, 4), (16, 4), (32, 4), (48, 4) and (64, 4)).
+# The same at the B4 x 4 to B64 x 4 verifies ((4, 4), (8, 4), (16, 4), (24, 4), (32, 4),
+# (48, 4) and (64, 4)).
 VERIFY_GATHER_ISSUE_UNROLL = 16
 # DCP peers a merge loop trip at the B8 x 4 and B16 x 4 verifies
 # (dcp_merge_unroll_verify_shapes).
@@ -150,7 +150,7 @@ class KernelConfig:
     # loads next. The same values; more code.
     layer_peeled_groups_shapes: tuple[tuple[int, int], ...] = (
         (32, 1), (64, 1), (96, 1), (128, 1),
-        (4, 4), (2, 8), (8, 4), (16, 4), (24, 4), (32, 4),
+        (4, 4), (2, 8), (8, 4), (16, 4), (24, 4), (32, 4), (64, 4),
         (4, 8))
     # At DCP32, at these compile sizes: layer_kind_loops_batches and
     # layer_kda_copies_batches together. The same values; more code.
@@ -170,7 +170,8 @@ class KernelConfig:
     # At these attention-DP2 verify shapes (requests, rows per sequence), whose rank
     # pair's two cores hold the same rows: each core mixes and normalizes only the
     # half of the rows it sends and gets the other half from the other core. The same
-    # values. (32, 4) and (24, 4) send rows as ready, their pieces split over the pair;
+    # values. (32, 4) and (24, 4) send rows as ready, their pieces split over the pair
+    # at the second eight-row mix tile (B24x4: eight rows and four);
     # (64, 4), under the B256 VMEM profile, sends both mixtures' halves whole through
     # the HBM wires; (4, 8), whose rows are not sent as ready, only holds the semaphore.
     dp_rows_mixed_by_core_shapes: tuple[tuple[int, int], ...] = (
@@ -234,7 +235,7 @@ class KernelConfig:
     # attention DP1 or DP2: the step's verify operand is built with one op per field
     # for all requests, not a few small ops per request. The same values.
     dspark_enter_one_pass_shapes: tuple[tuple[int, int], ...] = (
-        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4), (48, 4))
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4), (48, 4), (64, 4))
     # Routed experts (MXFP4, the pre-shard format).
     mxfp4_block: int = 2048
     mxfp4_pair_tile: int = 512
@@ -260,6 +261,32 @@ class KernelConfig:
     # read and one write of each tile, not a row at a time. The same bytes.
     commit_tile_rows_shapes: tuple[tuple[int, int], ...] = (
         (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4), (48, 4))
+    # Attention DP2 at these shapes (requests, rows per sequence): the fused commit
+    # writes a sequence's rows together, one read and write of each tile they share,
+    # with several sequences' tiles in flight, instead of a row at a time. The same
+    # bytes. Plain decode's rows are one-row sequences. Takes precedence over
+    # commit_tile_rows_shapes.
+    cache_commit_sequence_shapes: tuple[tuple[int, int], ...] = (
+        (32, 4),
+        (64, 4),
+        (96, 1),
+        (128, 1),
+    )
+    # Attention DP2 verifies at these shapes (requests, rows per sequence): the
+    # embedding rows' TP sum runs in BF16, not FP32 (half the bytes). Every row is
+    # nonzero on its owner rank only, so the sum is exact and the bits are the same.
+    embedding_bf16_sum_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
+    # Attention DP2 verifies at these shapes: the greedy acceptance gathers each
+    # rank's [maxima | ids] packet with the direct 32-peer copy kernel the single
+    # verify uses (sampling._flat_gather32), not an XLA all-gather. The same values.
+    verify_flat_gather_shapes: tuple[tuple[int, int], ...] = (
+        (8, 4), (16, 4), (24, 4), (32, 4))
+    # Attention DP2 verifies at these shapes: the aux hidden rows return to request
+    # order by one transpose (decode_ops.from_dp_group_rows), not a row gather that
+    # XLA lowers to two relayout copies around it. The same values.
+    verify_aux_transpose_shapes: tuple[tuple[int, int], ...] = (
+        (16, 4), (24, 4), (32, 4))
     decode_no_hlo_calls: bool = True  # no deduplicated HLO calls at B8..B128, DP B2/B4
     shard_routing: bool = False
     kda_staged: bool = False
@@ -268,6 +295,12 @@ class KernelConfig:
     kda_inplace_writes: bool = True
     # The KDA state commits skip rows whose target is a null slot (padding).
     kda_skip_null_commits: bool = True
+    # Attention DP2 verifies at these shapes (requests, rows per sequence): the commit
+    # of the accepted rows' KDA states pipelines the rows in layer pieces, one row's
+    # writes under the next row's reads (paged._commit_selected_rows_pipelined). The
+    # same bytes.
+    kda_commit_pipelined_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
     weight_streams: tuple[tuple[str, tuple], ...] = ()  # (weight, (axis, streams))
     # VMEM and compiler settings.
     vmem_limit_mb: int = 64
@@ -287,13 +320,59 @@ class KernelConfig:
     # kernel returns each request's new ring rows as slabs, and a separate kernel
     # without collectives writes them into the ring cache in place. The same values.
     draft_slab_commit_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4), (64, 4))
+    # The same draft at these shapes: the o and down projections' VMEM buffers hold a
+    # layer's whole weight, fetched while the previous layer runs, not one 896-column
+    # chunk refilled from HBM between the chunks' matmuls. The same values.
+    draft_whole_projection_shapes: tuple[tuple[int, int], ...] = (
         (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
+    # The same draft at these shapes: each MLP gate quarter's buffer takes the next
+    # quarter as soon as its matmul is done, so the copy streams under the up quarter's
+    # wait and matmul instead of starting with the next up quarter. The same values.
+    draft_eager_mlp_refill_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
+    # The same draft at these shapes: the fc stream holds two pieces of weight rows and
+    # their aux columns, each piece's copies started before the previous piece's
+    # matmul, not one piece copied only after the last one's. The same values. Not at
+    # (24, 4)/(32, 4): with the whole projections the second piece exceeds VMEM there.
+    draft_double_fc_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4))
+    # The same draft at these shapes: each reduction's BF16 partials travel as FP32
+    # words pairing rows, the BF16 tiling reinterpreted, not rows reshaped into 128-lane
+    # rows (a relayout before every send and after every receive). The same values.
+    draft_row_pair_wire_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
+    # The same draft at these shapes compiles without the runtime bounds checks on its
+    # DMAs and ref indices, as the decoder stack does unless bounds_checks is set: every
+    # DMA start drops a scalar compare-and-halt sequence. The same values.
+    draft_unchecked_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
+    # The same draft at these shapes: the op's control updates after the kernel (emitted
+    # tokens, slot banks, reset flags) run as one scalar kernel, not ~30 small XLA ops
+    # of about a microsecond each (dspark_dp2.make_control_update). The same values.
+    draft_control_kernel_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
+    # The same draft at these shapes takes the verify logits as rows, not padded to 8
+    # rows a request and sliced back in the kernel's shard: at 4 rows a request that
+    # round trip is four relayouts of every logit (the TP32 shard of each row's
+    # vocabulary, 20 KiB a row). The same values.
+    draft_row_logits_shapes: tuple[tuple[int, int], ...] = (
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4))
+    # The same draft after a batched verify at these shapes, greedy: the draft kernel
+    # copies the accepted rows' recurrent KDA states into their slots as its DMAs find
+    # time (staged in its w2t buffer before the Markov sampling needs it), not a commit
+    # kernel between the verify and the draft; the verify commits the convolution
+    # states. The same bytes. Not at (2, 8)/(4, 4): their commit is too short to
+    # pay for the w2t load moving under the LM head.
+    draft_state_commit_shapes: tuple[tuple[int, int], ...] = (
+        (8, 4), (16, 4), (24, 4), (32, 4))
     # The same draft at these shapes: a step whose requests hold the last draft call's
-    # rings in the same rows passes its stacked rings and positions to the next call
-    # as they are, not split per request and stacked again (DsparkDraft._step_dp2).
+    # rings in the same rows passes its stacked rings, positions and vectors to the
+    # next call (the vectors to the verify operand too, DsparkDraft.batch_vectors) as
+    # they are, not split per request and stacked again (DsparkDraft._step_dp2).
     # The same values.
     draft_stacked_ring_shapes: tuple[tuple[int, int], ...] = (
-        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4), (48, 4))
+        (2, 8), (4, 4), (8, 4), (16, 4), (24, 4), (32, 4), (48, 4), (64, 4))
     # The MLA DSpark draft's DCP attention over an FP8 cache: "fp8" quantizes
     # the queries per head row and the probabilities as the target's verify
     # does; "bf16" keeps both BF16 against the FP8 pages (converted exactly).
@@ -436,7 +515,7 @@ class KernelConfig:
         (128, 1, PLAIN_GATHER_ISSUE_UNROLL),
         (8, 4, VERIFY_GATHER_ISSUE_UNROLL), (16, 4, VERIFY_GATHER_ISSUE_UNROLL),
         (4, 4, VERIFY_GATHER_ISSUE_UNROLL),
-        (24, 4, 4),
+        (24, 4, VERIFY_GATHER_ISSUE_UNROLL),
         (32, 4, VERIFY_GATHER_ISSUE_UNROLL),
         (48, 4, VERIFY_GATHER_ISSUE_UNROLL),
         (64, 4, VERIFY_GATHER_ISSUE_UNROLL),
@@ -525,10 +604,23 @@ class KernelConfig:
         (80, 1),
         (96, 1),
         (128, 1),
+        (32, 4),
         (64, 4),
         (16, 4),
         (24, 4),
     )
+    # At these attention DP2 verify shapes (requests, rows per sequence; resolved lists
+    # built by pages), the gather lists' row counts are taken from the selection's mask
+    # words right after the select, so the attention plans its steps then, and each
+    # group of lists is built inside the DCP chunk loop just before its first step is
+    # issued, where it runs while earlier chunks' partials cross the group. The same
+    # lists and steps.
+    dsa_gather_deferred_shapes: tuple[tuple[int, int], ...] = ((32, 4), (64, 4))
+    # Of dsa_gather_deferred_shapes, those whose chunk 0 lists and first steps start
+    # before the DCP chunk loop rather than in its first trip, so the loop body fits one
+    # instruction overlay. Not B32x4: its loop body stays past one overlay either way,
+    # and it read slower with the hoist. The same lists and steps.
+    dcp_first_lists_before_loop_shapes: tuple[tuple[int, int], ...] = ((64, 4),)
     # At these shapes, a staged row's partial last step takes one of two branches by
     # whether the row folds its list: a listed row's tail computes its list's token
     # mask beside its QK and no page mask. The same values.
@@ -564,8 +656,9 @@ class KernelConfig:
     )
     # At these shapes (requests, rows per sequence), a cached verify's gathered step
     # reads each virtual page's list words of its sequence's four rows as one tile and
-    # spreads every row's and page's token bits to lanes with lane gathers, instead of
-    # a tile read and an MXU spread a row and page. The same masks.
+    # spreads every row's and page's token bits to lanes with lane gathers, instead of a
+    # tile read and an MXU spread a row and page. The same masks. A sequence's rows must
+    # fill the tile with their step's pages: (24, 4) needs dcp_two_page_verify_shapes.
     dsa_gather_verify_lane_spread_shapes: tuple[tuple[int, int], ...] = (
         (4, 4),
         (8, 4), (16, 4), (32, 4), (64, 4), (24, 4))
@@ -613,6 +706,7 @@ class KernelConfig:
         (32, 1),
         (80, 1),
         (96, 1),
+        (128, 1),
         (32, 4),
         (64, 4),
         (4, 8),
@@ -621,7 +715,8 @@ class KernelConfig:
     # Attention DP2 at these shapes (requests, rows per sequence): a chunked call merges
     # in its chunk loop only the chunks whose ring slots a later query of the call
     # reuses; the last ring-slots chunks merge after the loop, under the last chunk's
-    # partials' transport. The same values.
+    # partials' transport (not at dcp_queries_ahead_shapes, which merge in the loop).
+    # The same values.
     dcp_tail_merge_shapes: tuple[tuple[int, int], ...] = (
         (48, 1),
         (64, 1),
@@ -631,6 +726,13 @@ class KernelConfig:
         (8, 4), (16, 4), (24, 4),
         (4, 8),
     )
+    # Attention DP2 at these shapes (requests, rows per sequence; FP8 query packets, not
+    # dcp_query_wire_shapes): a chunked call's query ring holds one slot a chunk and
+    # every chunk's query packets leave before the score, so the chunk loop's transport
+    # carries only the partials and the relay's forwards. The partials take
+    # mla_dcp.QUERIES_AHEAD_COMBINE_SLOTS ring slots, each chunk merged half that many
+    # chunks later in the loop (not dcp_tail_merge_shapes' schedule). The same values.
+    dcp_queries_ahead_shapes: tuple[tuple[int, int], ...] = ((8, 4), (16, 4), (24, 4))
     # Kimi-K3.1 attention DP2 at these shapes (requests, rows per sequence), whose FP8
     # query packets relay: a chunked call sends every chunk's query packets before the
     # indexer scores, into per-chunk slots of an HBM wire, so the query all-gather
@@ -656,14 +758,14 @@ class KernelConfig:
     # (the farthest first, every member to a different peer at each offset), not every
     # member to peer 0, then 1, ... The same packets.
     dcp_combine_far_first_shapes: tuple[tuple[int, int], ...] = (
-        (32, 4), (64, 4), (4, 8), (16, 4), (24, 4),
+        (32, 4), (64, 4), (4, 8), (16, 4), (24, 4), (96, 1),
     )
     # Attention DP2 at these shapes (requests, rows per sequence): a chunked call packs
     # its partials into two send buffers in turn, so a chunk packs and sends while the
     # chunk before it still leaves the other one, waiting only for the sends of two
     # chunks back. The same packets.
     dcp_double_send_shapes: tuple[tuple[int, int], ...] = (
-        (32, 4), (64, 4), (4, 8), (16, 4), (24, 4),
+        (32, 4), (64, 4), (4, 8), (16, 4), (24, 4), (96, 1),
     )
     # Attention DP2 at these shapes (requests, rows per sequence): a chunked call runs the
     # caller's independent work (DcpAttention.attend's ``between``: the output gates) once
@@ -672,6 +774,7 @@ class KernelConfig:
     # same values.
     dcp_between_under_last_combine_shapes: tuple[tuple[int, int], ...] = (
         (32, 1),
+        (96, 1),
         (32, 4),
         (64, 4),
         (4, 8),
@@ -702,7 +805,15 @@ class KernelConfig:
         (64, 1),
         (96, 1),
         (128, 1),
+        (8, 4), (16, 4), (24, 4), (32, 4),
     )
+    # Attention DP2 at these shapes (requests, rows per sequence;
+    # dcp_queries_ahead_shapes or dcp_query_wire_shapes, and
+    # dcp_forward_after_score_shapes): the relay forwards every later chunk's query
+    # packets once the select is done, not each a chunk ahead in the chunk loop, so a
+    # chunk's packets never wait on the chip's other rank's loop. The same values.
+    dcp_forward_all_after_select_shapes: tuple[tuple[int, int], ...] = (
+        (8, 4), (16, 4), (24, 4), (32, 4))
     # Attention DP2 verifies at these shapes (requests, rows per sequence): a sequence's
     # rows share one QK and one PV dot a page step, each row keeping its own softmax and
     # FP8 conversion (mla_dcp._grouped_spec). The same values.
@@ -715,6 +826,12 @@ class KernelConfig:
     dcp_native_verify_shapes: tuple[tuple[int, int], ...] = (
         (4, 4),
         (8, 4), (16, 4), (24, 4), (32, 4), (64, 4))
+    # Attention DP2's gathered FP8 verifies at these shapes (requests, rows per
+    # sequence), whose page steps would otherwise hold one 512-token page: a step
+    # stages two pages, as B16x4 and B32x4 stage them, and folds each page into its
+    # rows' softmax on its own, as two one-page steps fold them
+    # (mla_dcp.two_page_verify). The same values in half the steps.
+    dcp_two_page_verify_shapes: tuple[tuple[int, int], ...] = ((24, 4),)
     # Kimi-K3.1's indexer at calls of eight rows, at these compile sizes (requests:
     # rows / rows per sequence; B1x8, B2x4 at DCP32, B4x4 at attention DP2): the index fields on
     # their own all-gather (as chunked calls), not on the query packets, so the score

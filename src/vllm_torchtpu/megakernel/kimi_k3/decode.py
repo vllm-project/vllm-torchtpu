@@ -523,16 +523,19 @@ class KimiDecoder:
 
         return self.ops.cached_op(key, build)
 
-    def _enter_batched(self, requests: int, rows_per: int) -> Any:
+    def _enter_batched(
+        self, requests: int, rows_per: int, stacked: bool = False
+    ) -> Any:
         """``(control, vector_0.., modes) -> ids``: the batched verify operand
         (``DecodeOps.verify_batched``) of plan rows 0..requests-1: per
         request its next token, then the first drafts of its draft vector
         (``modes`` 1) or placeholders (0), at its next positions; every row
         its request's slot (``indices``: each row's logical entry); one table
-        per request."""
+        per request. ``stacked``: the vectors come as one ``[1, requests,
+        128]`` operand (``DsparkDraft.batch_vectors``)."""
         layout, k = self.layout, rows_per
         assert layout is not None
-        key = ("enter_batched", layout.key(), requests, k)
+        key = ("enter_batched", layout.key(), requests, k, stacked)
 
         def build():
             import jax.numpy as jnp
@@ -542,12 +545,14 @@ class KimiDecoder:
 
             # Torch's custom-op schema holds 64 arguments: from ``ENTER_PACK`` + 1 requests the vectors arrive packed, ``ENTER_PACK`` to a
             # tensor ([ENTER_PACK, 1, 128], see ``_pack_vectors``), and ``vectors[j]`` is the same [1, 128] vector either way.
-            packs = -(-R // ENTER_PACK) if R > ENTER_PACK else 0
+            packs = -(-R // ENTER_PACK) if R > ENTER_PACK and not stacked else 0
             settings = kernel_config.active()
             one_pass = (R, k) in settings.dspark_enter_one_pass_shapes
 
             def fn(control, *rest):
-                if packs:
+                if stacked:  # [R, 1, 128]: vectors[j] as below, one array
+                    vectors, modes = rest[0][0][:, None], rest[1]
+                elif packs:
                     vectors = [rest[j // ENTER_PACK][j % ENTER_PACK] for j in range(R)]
                     modes = rest[packs]
                 else:
@@ -600,16 +605,17 @@ class KimiDecoder:
                 return (ids.astype(jnp.int32),)
 
             return register_global_op(
-                f"pallas::k3_decode_dspark_enter{requests}x{k}",
+                f"pallas::k3_decode_dspark_enter{requests}x{k}"
+                + ("_stacked" if stacked else ""),
                 self.ops.mesh,
                 fn,
-                (P(),) * ((packs if packs else R) + 2),
+                (P(),) * ((1 if stacked else packs if packs else R) + 2),
                 (P(),),
                 export_key=repr(key),
             )
 
         enter = self.ops.cached_op(key, build)
-        if requests <= ENTER_PACK:
+        if stacked or requests <= ENTER_PACK:
             return enter
 
         def packed(control, *rest):
@@ -626,6 +632,23 @@ class KimiDecoder:
             )
 
         return packed
+
+    def _enter_states(
+        self, compiled: int, rows_per: int, states, modes
+    ) -> torch.Tensor:
+        """``_enter_batched``'s ids for ``states``' vectors: the last DP2 draft
+        call's stacked vectors as they are when ``states`` are its requests in
+        its rows, else each state's vector."""
+        assert self.draft is not None
+        stacked = self.draft.batch_vectors(states, rows_per)
+        vectors = (stacked,) if stacked is not None else (s.vector for s in states)
+        (ids,) = call_with_effort(
+            self._enter_batched(compiled, rows_per, stacked is not None),
+            self.control,
+            *vectors,
+            modes,
+        )
+        return ids
 
     def _pack_vectors(self, count: int) -> Any:
         """``count`` draft vectors ([1, 128] each) -> one [count, 1, 128] tensor (as a 1-tuple): keeps ``_enter_batched``'s operand count
@@ -681,6 +704,17 @@ class KimiDecoder:
         if offered is not None:
             return self.draft.from_ring(*offered, self._zero)
         return self.draft.new_state(self._zero)
+
+    def _pad_states(self, count: int) -> list[Any]:
+        """Draft states for ``count`` padding groups (null slot): the newest
+        pads, in the rows they last padded (a DP2 draft call's stacked rings
+        then stay in order, ``DsparkDraft._step_dp2``), then cold ones."""
+        assert self.draft is not None
+        keep = max(len(self._pads) - count, 0)
+        reused, self._pads = self._pads[keep:], self._pads[:keep]
+        return reused + [
+            self.draft.new_state(self._zero) for _ in range(count - len(reused))
+        ]
 
     def _park_single(self) -> None:
         """The single-request speculation's state back with its request."""
@@ -1033,19 +1067,12 @@ class KimiDecoder:
             states[row] = self._take_state(r.req_id)
             modes[row] = int(self._fresh.get(r.req_id, 0) >= k and r.scheduled >= k)
         padding = [row for row in range(compiled) if states[row] is None]
-        for row in padding:  # padding groups (null slot): reused states
-            states[row] = (
-                self._pads.pop() if self._pads else self.draft.new_state(self._zero)
-            )
+        for row, state in zip(padding, self._pad_states(len(padding)), strict=True):
+            states[row] = state
         modes_t = self._modes_for(tuple(modes))
-        (ids,) = call_with_effort(
-            self._enter_batched(compiled, k),
-            self.control,
-            *(s.vector for s in states),
-            modes_t,
-        )
+        ids = self._enter_states(compiled, k, states, modes_t)
         block = self.block and sampled
-        sharded, aux, decisions = self.ops.verify_batched(
+        sharded, aux, decisions, accepted = self.ops.verify_batched(
             ids,
             self.draft.aux_layers,
             compiled,
@@ -1055,6 +1082,7 @@ class KimiDecoder:
             modes_t,
             self.draft._synthetic_rates(k - 1),
             bank=self.draft.draft_bank(self.layout) if block else None,
+            defer_states=not block and self.draft.takes_states(compiled, k),
         )
         states, emitted, self.control = self.draft.step_batched(
             states,
@@ -1066,6 +1094,7 @@ class KimiDecoder:
             self.layout,
             k,
             sampled=block,
+            accepted=accepted,
         )
         for row, (_, request) in zip(rows, decoding, strict=True):
             self._drafts[request.req_id] = states[row]
@@ -1124,6 +1153,11 @@ class KimiDecoder:
                 [first, self.control, *self.ops.slots, *self.ops.unified_pools],
                 wait=False,
             )
+            deferred = tuple(
+                shape
+                for shape in self.spec_shapes
+                if self.draft is not None and self.draft.takes_states(*shape)
+            )
             calls = self.ops.compilation_calls(
                 self.layout,
                 self.sub_base,
@@ -1133,11 +1167,16 @@ class KimiDecoder:
                 self.draft._synthetic_rates if self.draft is not None else None,
                 masked_ops=True,
                 block=self.block,
+                deferred_states=deferred,
             )
             if self.draft is not None:
                 calls.extend(
                     self.draft.compilation_calls(
-                        self.layout, self.spec_alone, self.spec_shapes
+                        self.layout,
+                        self.spec_alone,
+                        self.spec_shapes,
+                        state_bank=self.ops.slots[1],
+                        post_states=self.ops.post_state_buffer() if deferred else None,
                     )
                 )
             calls.sort(key=lambda call: call.priority, reverse=True)
@@ -1229,11 +1268,9 @@ class KimiDecoder:
                     [(0, step == 0, 0, 0, params)] * requests, [null] * requests
                 )
                 modes = self._modes_for((min(step, 1),) * requests)
-                (ids,) = self._enter_batched(requests, rows_per)(
-                    self.control, *(s.vector for s in states), modes
-                )
+                ids = self._enter_states(requests, rows_per, states, modes)
                 block = self.block and sampled
-                sharded, aux, decisions = self.ops.verify_batched(
+                sharded, aux, decisions, accepted = self.ops.verify_batched(
                     ids,
                     self.draft.aux_layers,
                     requests,
@@ -1243,6 +1280,8 @@ class KimiDecoder:
                     modes,
                     self.draft._synthetic_rates(rows_per - 1),
                     bank=self.draft.draft_bank(self.layout) if block else None,
+                    defer_states=not block
+                    and self.draft.takes_states(requests, rows_per),
                 )
                 states, emitted, self.control = self.draft.step_batched(
                     states,
@@ -1254,6 +1293,7 @@ class KimiDecoder:
                     self.layout,
                     rows_per,
                     sampled=block,
+                    accepted=accepted,
                 )
             materialize(emitted)
             materialize(self._row_map(emitted, []))

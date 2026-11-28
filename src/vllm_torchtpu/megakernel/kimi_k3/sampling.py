@@ -100,7 +100,8 @@ def _flat_gather32(packet: jax.Array) -> jax.Array:
 
 def greedy(local_logits: jax.Array, flat_gather: bool = False) -> jax.Array:
     """``[rows]`` int32 argmax over the full vocabulary. ``flat_gather``:
-    gather the packets with :func:`_flat_gather32` (K3.1's single verify)."""
+    gather the packets with :func:`_flat_gather32` (K3.1's single verify and
+    ``KernelConfig.verify_flat_gather_shapes``)."""
     rows, width = local_logits.shape
     rank = jax.lax.axis_index(AXIS)
     local_id = jnp.argmax(local_logits, axis=1).astype(jnp.int32)
@@ -116,7 +117,7 @@ def greedy(local_logits: jax.Array, flat_gather: bool = False) -> jax.Array:
         packet = jnp.concatenate(
             (local_max.astype(jnp.float32), global_id.astype(jnp.float32))
         )
-        if flat_gather and 2 * rows <= 128 and TP_SIZE == 32:
+        if flat_gather and TP_SIZE == 32:
             gathered = _flat_gather32(packet).reshape(-1, 2, rows)
         else:
             gathered = jax.lax.all_gather(packet, AXIS, axis=0, tiled=True).reshape(
