@@ -818,7 +818,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         The pipeline chunk scheduler's local-hit lookup
         (``TpuPipelineChunkScheduler._get_local_prefix_cache_hit``) asks this
         when the connector reports divergent local hybrid hits."""
-        if getattr(request, "skip_reading_prefix_cache", False):
+        if request.skip_reading_prefix_cache:
             return None
         req_status = self._req_status.get(request.request_id)
         if req_status is None:
