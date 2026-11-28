@@ -244,28 +244,36 @@ def _body(weights, state, e_l, ple_e_l, c0):
         if pend is not None:
             x = R.hc_combine(x, *pend)
         if l == C.PLE_LAYER:
-            x, st["ple_conv"] = ple_local(x, ple_e_l, weights["ple"], st["ple_conv"])
-        a_in, inj_a = R.hc_mix(x, jax.tree.map(lambda a: a[0], hc))
+            with jax.named_scope("ple"):
+                x, st["ple_conv"] = ple_local(x, ple_e_l, weights["ple"], st["ple_conv"])
+        with jax.named_scope("hc"):
+            a_in, inj_a = R.hc_mix(x, jax.tree.map(lambda a: a[0], hc))
         if C.is_qsa(l):
             w = jax.tree.map(lambda a: a[qi], weights["qsa"])
-            out, k_, v_, kc_ = qsa_local(a_in, w, st["kv_k"][qi], st["kv_v"][qi], st["kc"][qi],
-                                         c0, pos_l)
+            with jax.named_scope("qsa"):
+                out, k_, v_, kc_ = qsa_local(a_in, w, st["kv_k"][qi], st["kv_v"][qi],
+                                             st["kc"][qi], c0, pos_l)
             st["kv_k"] = st["kv_k"].at[qi].set(k_)
             st["kv_v"] = st["kv_v"].at[qi].set(v_)
             st["kc"] = st["kc"].at[qi].set(kc_)
             qi += 1
         else:
             w = jax.tree.map(lambda a: a[gi], weights["gdn"])
-            a_full = jax.lax.all_gather(a_in, AX, tiled=True)
-            part, cq, ck, cv, ss = gdn_local(a_full, w, st["conv_q"][gi], st["conv_k"][gi],
-                                             st["conv_v"][gi], st["gdn_ssm"][gi])
-            out = _bf(jax.lax.psum_scatter(part, AX, scatter_dimension=0, tiled=True))
+            with jax.named_scope("gdn_ag"):
+                a_full = jax.lax.all_gather(a_in, AX, tiled=True)
+            with jax.named_scope("gdn"):
+                part, cq, ck, cv, ss = gdn_local(a_full, w, st["conv_q"][gi], st["conv_k"][gi],
+                                                 st["conv_v"][gi], st["gdn_ssm"][gi])
+            with jax.named_scope("gdn_rs"):
+                out = _bf(jax.lax.psum_scatter(part, AX, scatter_dimension=0, tiled=True))
             for name, val in zip(("conv_q", "conv_k", "conv_v", "gdn_ssm"), (cq, ck, cv, ss)):
                 st[name] = st[name].at[gi].set(val)
             gi += 1
-        x = R.hc_combine(x, out, inj_a)
-        m_in, inj_m = R.hc_mix(x, jax.tree.map(lambda a: a[1], hc))
-        pend = (moe_local(m_in, jax.tree.map(lambda a: a[l], weights["moe"])), inj_m)
+        with jax.named_scope("hc"):
+            x = R.hc_combine(x, out, inj_a)
+            m_in, inj_m = R.hc_mix(x, jax.tree.map(lambda a: a[1], hc))
+        with jax.named_scope("moe"):
+            pend = (moe_local(m_in, jax.tree.map(lambda a: a[l], weights["moe"])), inj_m)
     x = R.hc_combine(x, *pend)
     h, _ = R.hc_mix(x, weights["final"], inject=False)
     return h, st

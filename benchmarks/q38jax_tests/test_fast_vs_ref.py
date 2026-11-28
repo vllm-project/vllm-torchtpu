@@ -1,0 +1,22 @@
+import os, sys, time
+os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+_HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(_HERE, "../../src")); sys.path.insert(0, _HERE)
+import jax, jax.numpy as jnp, numpy as np
+from jax.sharding import Mesh
+from q38jax import layout, reference as R, fast as Fz, config as C
+from synth import synth
+mesh = Mesh(np.array(jax.devices()), ("x",))
+L, E, T, ML = int(os.environ.get("L", 4)), 16, 512, 2048
+w = synth(layout.weight_specs(mesh, L, E), jax.random.key(0))
+for k in ("w13_s", "w2_s"): w["moe"][k] = jnp.full(w["moe"][k].shape, 0.02/16, jnp.float32)
+st = jax.tree.map(lambda s: jax.device_put((jax.random.normal(jax.random.key(3), s.shape)*0.05).astype(s.dtype), s.sharding), layout.state_specs(mesh, ML, L))
+ids = (jnp.arange(T, dtype=jnp.int32) * 7919) % C.VOCAB
+ple_e = (jax.random.normal(jax.random.key(1), (T, C.H)) * 0.02).astype(C.BF16)
+def rel(a, b):
+    a, b = jnp.asarray(a, jnp.float32), jnp.asarray(b, jnp.float32)
+    return float(jnp.max(jnp.abs(a - b)) / (jnp.max(jnp.abs(b)) + 1e-30))
+with jax.set_mesh(mesh):
+    fr = jax.jit(R.prefill); ff = jax.jit(Fz.prefill)
+    for c0 in (0, 1024):
+        hr, sr = fr(w, st, ids, ple_e, jnp.int32(c0)); hf, sf = ff(w, st, ids, ple_e, jnp.int32(c0))
+        print(f"c0={c0} h rel={rel(hf, hr):.3e}", {k: f"{rel(sf[k], sr[k]):.2e}" for k in sr})
