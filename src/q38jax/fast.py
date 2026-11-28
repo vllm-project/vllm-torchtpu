@@ -655,10 +655,12 @@ def _proj_groups(layer: int, rows: int):
     return grp
 
 
-def _idx_bq() -> tuple[int, int, int]:
-    """Q38JAX_IDX_BQ: queries per indexer scoring block (decode, prefill, mixed passes); each block
-    streams the whole kc once."""
-    bq = int(env_choice("Q38JAX_IDX_BQ", "128", ("128", "256")))
+def _idx_bq(rows: int) -> tuple[int, int, int]:
+    """Q38JAX_IDX_BQ (default 512): queries per indexer scoring block (prefill / mixed passes);
+    each block streams the whole kc once, so larger blocks cut kc re-reads."""
+    bq = int(env_choice("Q38JAX_IDX_BQ", "512", ("128", "256", "512")))
+    if rows % bq:
+        raise ValueError(f"Q38JAX_IDX_BQ={bq}: does not split {rows} rows per scoring chunk")
     return (1, bq, bq)
 
 
@@ -682,7 +684,7 @@ def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: j
         jnp.array([0, rows], jnp.int32), jnp.array([0, 0, 1], jnp.int32),
         k=C.TOPK_BLOCKS, compression_ratio=C.COMPRESS,
         num_kv_pages_per_block=(256 // C.KC_PAGE, 1024 // C.KC_PAGE, 1024 // C.KC_PAGE),
-        num_queries_per_block=_idx_bq(), decode_req_batch_size=8,
+        num_queries_per_block=_idx_bq(chunk if rows % chunk == 0 else rows), decode_req_batch_size=8,
         chunk_tokens=chunk if rows % chunk == 0 else None, cp_size=C.DCP, cp_rank=rank,
         interleave_size=C.DCP_PAGE, return_scores=True,
         components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
@@ -708,7 +710,7 @@ def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int) -> 
         jnp.array([0, rows], jnp.int32), jnp.array([0, 0, 1], jnp.int32),
         k=C.TOPK_BLOCKS, compression_ratio=C.COMPRESS,
         num_kv_pages_per_block=(256 // C.KC_PAGE, 1024 // C.KC_PAGE, 1024 // C.KC_PAGE),
-        num_queries_per_block=_idx_bq(), decode_req_batch_size=8,
+        num_queries_per_block=_idx_bq(chunk if rows % chunk == 0 else rows), decode_req_batch_size=8,
         chunk_tokens=chunk if rows % chunk == 0 else None,
         components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
         skip_empty_seqs=True, rowlen_onehot=True, hoist_step_metadata=True,
