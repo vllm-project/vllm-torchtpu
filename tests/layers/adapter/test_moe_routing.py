@@ -130,6 +130,14 @@ def test_router_topk_env_defaults_to_rowmax():
     assert envs.environment_variables["TPU_MOE_ROUTER_TOPK"]() == "rowmax"
 
 
+def test_router_softmax_topk_env_defaults_off(monkeypatch):
+    """The logit top-k changes routing where softmax scores tie: opt-in."""
+    import vllm_torchtpu.envs as envs
+
+    monkeypatch.delenv("TPU_MOE_ROUTER_SOFTMAX_TOPK", raising=False)
+    assert envs.environment_variables["TPU_MOE_ROUTER_SOFTMAX_TOPK"]() is False
+
+
 def test_router_topk_env_rejects_unknown_value(monkeypatch):
     import vllm_torchtpu.envs as envs
 
@@ -174,13 +182,74 @@ def test_router_topk_op_is_registered_at_import():
     from vllm_torchtpu.layers.adapter import router_topk
 
     assert router_topk._op is not None
+    assert router_topk._softmax_op is not None
     assert hasattr(torch.ops.pallas, "moe_router_topk")
+    assert hasattr(torch.ops.pallas, "moe_router_softmax_topk")
+
+
+@pytest.mark.parametrize(
+    "change,fused",
+    [
+        ({}, True),
+        ({"_ROUTER_SOFTMAX_TOPK": False}, False),
+        ({"_ROUTER_TOPK": "sort"}, False),
+        ({"scoring_fn": "sigmoid"}, False),
+        ({"renormalize": False}, False),
+        ({"e_score_correction_bias": True}, False),
+        ({"routed_scaling_factor": 2.5}, True),
+    ],
+)
+def test_select_experts_selects_on_logits_only_where_exact(monkeypatch, change, fused):
+    """The logit top-k (asked for with TPU_MOE_ROUTER_SOFTMAX_TOPK) names the
+    softmax's experts and gives their renormalized weights only with softmax
+    scoring, renormalization and no selection bias; a routed scaling factor
+    still applies after it."""
+    torch = pytest.importorskip("torch")
+    calls = []
+    real = moe_routing.softmax_rowmax_select
+
+    def spy(logits, topk):
+        calls.append(topk)
+        return real(logits, topk)
+
+    monkeypatch.setattr(moe_routing, "softmax_rowmax_select", spy)
+    monkeypatch.setattr(
+        moe_routing, "_ROUTER_TOPK", change.get("_ROUTER_TOPK", "rowmax")
+    )
+    monkeypatch.setattr(
+        moe_routing,
+        "_ROUTER_SOFTMAX_TOPK",
+        change.get("_ROUTER_SOFTMAX_TOPK", True),
+    )
+    layer = _routing_layer(topk=4)
+    if change.get("e_score_correction_bias"):
+        layer.e_score_correction_bias = torch.zeros(16)
+    layer.routed_scaling_factor = change.get("routed_scaling_factor", 1.0)
+    logits = torch.randn(8, 16)
+    weights, ids = moe_routing.select_experts(
+        hidden_states=torch.ones(8, 4),
+        router_logits=logits,
+        topk=4,
+        renormalize=change.get("renormalize", True),
+        scoring_fn=change.get("scoring_fn", "softmax"),
+        layer=layer,
+    )
+    assert calls == ([4] if fused else [])
+    assert ids.dtype == torch.int32 and ids.shape == (8, 4)
+    if fused:
+        ref_w, ref_i = torch.topk(logits.softmax(dim=-1), 4, dim=-1)
+        ref_w = ref_w / ref_w.sum(dim=-1, keepdim=True)
+        assert torch.equal(ids, ref_i.to(torch.int32))
+        torch.testing.assert_close(weights, ref_w * layer.routed_scaling_factor)
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("impl", ["sort", "rowmax"])
-def test_routing_path_compiles_fullgraph(monkeypatch, impl):
-    """No graph break, no Dynamo error, on the path vLLM compiles.
+@pytest.mark.parametrize(
+    "impl, softmax_topk", [("sort", False), ("rowmax", False), ("rowmax", True)]
+)
+def test_routing_path_compiles_fullgraph(monkeypatch, impl, softmax_topk):
+    """No graph break, no Dynamo error, on the path vLLM compiles (with
+    ``softmax_topk``, the logit top-k kernel's).
 
     The tensors have to be on device: torch_tpu owns the default compile
     backend, so CPU inputs abort the compile before the router is reached.
@@ -188,6 +257,7 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl):
     torch = pytest.importorskip("torch")
     torch._dynamo.reset()
     monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", impl)
+    monkeypatch.setattr(moe_routing, "_ROUTER_SOFTMAX_TOPK", softmax_topk)
     layer = _routing_layer()
     hidden = torch.randn(16, 8, dtype=torch.bfloat16).to("tpu")
     logits = torch.randn(16, 512).to("tpu")

@@ -14,6 +14,7 @@
 """gmm_v2_mlp_scatter: the fused expert kernel whose output rows go to their
 owners as they are computed, against gmm_v2_mlp's rows."""
 
+import re
 from types import SimpleNamespace
 
 import jax
@@ -44,10 +45,12 @@ def _require_eight_tpu_devices():
 
 @pytest.mark.timeout(900, method="thread")
 @pytest.mark.multichip
+@pytest.mark.parametrize("stage_slots", [2, 3])
 @pytest.mark.parametrize("rows_per_expert", [3, 40, 70])
-def test_mlp_scatter_rows_match_gmm_v2_mlp(rows_per_expert):
+def test_mlp_scatter_rows_match_gmm_v2_mlp(rows_per_expert, stage_slots):
     """Every routed row lands bitwise at its destination row, local rows
-    included; each member's buffer holds what the others sent it."""
+    included; each member's buffer holds what the others sent it. With 2
+    and 3 row stage slots."""
     devices = _require_eight_tpu_devices()
     n = 8
     mesh = Mesh(np.asarray(devices).reshape(n, 1), (DP_AXIS, TP_AXIS))
@@ -97,6 +100,7 @@ def test_mlp_scatter_rows_match_gmm_v2_mlp(rows_per_expert):
             collective_id=0,
             fuse_act="silu",
             maybe_quantize_lhs=False,
+            stage_slots=stage_slots,
         )
         ref = gmm_v2_mlp(
             lhs[0, 0],
@@ -298,6 +302,25 @@ def test_mlp_scatter_raises_with_the_reason(monkeypatch, change, reason):
     _validation_tpu_info(monkeypatch)
     with pytest.raises(ValueError, match=reason):
         gmm_v2_mlp_scatter(**(_scatter_args() | change))
+
+
+def test_mlp_scatter_refuses_stage_slots_past_vmem(monkeypatch):
+    """The kernel counts every row stage slot it allocates (a tile of 2048-wide
+    bf16 rows each): what it holds grows by one tile per slot, and at a VMEM
+    limit that fits 3 slots it refuses 4 before anything compiles."""
+    _validation_tpu_info(monkeypatch)
+    args = _scatter_args(size_n=2048)
+
+    def held(slots, limit=1):
+        with pytest.raises(ValueError, match="bytes in VMEM") as err:
+            gmm_v2_mlp_scatter(**args, stage_slots=slots, vmem_limit_bytes=limit)
+        return int(re.search(r"holds (\d+) bytes", str(err.value)).group(1))
+
+    two, three, four = held(2), held(3), held(4)
+    tile = three - two
+    assert tile > 0 and tile % (16 * 2048 * 2) == 0
+    assert four - three == tile
+    assert held(4, limit=three) == four
 
 
 @pytest.mark.parametrize("quantize", [None, True])

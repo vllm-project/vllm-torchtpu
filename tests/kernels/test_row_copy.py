@@ -344,14 +344,16 @@ def test_send_index_rows_minor_matches_the_default_on_tpu(
 def test_fit_checks_match_where_the_kernels_build(monkeypatch, vmem_mib, buffer_rows):
     """`send_rows_fit` and `gather_rows_fit` admit exactly the shapes the
     kernels build and refuse those they reject, so the exchange turns a row
-    copy off (and XLA copies the rows) instead of failing to trace."""
+    copy off (and XLA copies the rows) instead of failing to trace. The fp8
+    row gather holds one byte per value: it builds wherever the bf16 check
+    the exchange admits it with holds."""
     monkeypatch.setattr(
         row_copy.pltpu,
         "get_tpu_info",
         lambda: types.SimpleNamespace(vmem_capacity_bytes=vmem_mib << 20),
     )
     num_tokens, hidden, num_routes = 104, 8192, 1024
-    bf16 = jnp.bfloat16
+    bf16, fp8 = jnp.bfloat16, jnp.float8_e4m3fn
 
     def send():
         jax.make_jaxpr(
@@ -370,18 +372,112 @@ def test_fit_checks_match_where_the_kernels_build(monkeypatch, vmem_mib, buffer_
             jax.ShapeDtypeStruct((1,), jnp.int32),
         )
 
+    def gather_fp8():
+        jax.make_jaxpr(gather_rows)(
+            jax.ShapeDtypeStruct((buffer_rows, 8, hidden // 32), jnp.uint32),
+            jax.ShapeDtypeStruct((num_routes,), jnp.int32),
+            jax.ShapeDtypeStruct((8,), jnp.int32),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+            jax.ShapeDtypeStruct((buffer_rows,), jnp.float32),
+        )
+
     # The kernels are jitted on their static sizes: drop traces that earlier
     # tests made under the real VMEM capacity, and this test's afterwards.
+    fp8_fits = row_copy.gather_rows_fit(buffer_rows, num_routes, hidden, fp8)
     jax.clear_caches()
     try:
         for fits, build in (
             (row_copy.send_rows_fit(num_tokens, buffer_rows, hidden, bf16), send),
             (row_copy.gather_rows_fit(buffer_rows, num_routes, hidden, bf16), gather),
+            (fp8_fits, gather_fp8),
         ):
             if fits:
                 build()
             else:
                 with pytest.raises(ValueError, match="do not fit VMEM"):
                     build()
+        if row_copy.gather_rows_fit(buffer_rows, num_routes, hidden, bf16):
+            gather_fp8()
     finally:
         jax.clear_caches()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_routes", [640, 1840])
+@pytest.mark.parametrize("count", [0, 1, 65, -1])
+@pytest.mark.parametrize("hidden", [8192, 4096])
+def test_gather_rows_dequantizes_fp8_rows(num_routes, count, hidden):
+    """fp8 rows with a scale per receive row: every computed route's row is
+    bf16 ``row * scale`` of its receive row, rows past them to the end of
+    their 16-row block are zeros."""
+    _require_tpu()
+    count = num_routes if count < 0 else count
+    rng = np.random.default_rng(num_routes * 7 + count)
+    num_src = 184 if num_routes == 1840 else 480
+    x = jnp.asarray(rng.standard_normal((num_src, hidden)), jnp.float32)
+    q = x.astype(jnp.float8_e4m3fn)
+    scale = jnp.asarray(rng.uniform(0.01, 4.0, size=num_src), jnp.float32)
+    index = rng.integers(0, num_src, size=num_routes).astype(np.int32)
+    index[count:] = num_src
+    sizes = _group_sizes(rng, count)
+    filled = int(index[:count].max()) + 1 if count else 0
+    got = gather_rows(
+        row_copy.fp8_row_words(q),
+        jnp.asarray(index),
+        jnp.asarray(sizes),
+        jnp.asarray([filled], jnp.int32),
+        scale,
+    )
+    assert got.dtype == jnp.bfloat16
+    rows = np.asarray(q.astype(jnp.float32) * scale[:, None])
+    want = np.zeros((num_routes, hidden), np.float32)
+    want[:count] = rows[index[:count]]
+    want = np.asarray(jnp.asarray(want, jnp.bfloat16).astype(jnp.float32))
+    written = min(num_routes, -(-count // 16) * 16)
+    np.testing.assert_array_equal(
+        np.asarray(got.astype(jnp.float32))[:written], want[:written]
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens", [12, 13, 48, 92])
+@pytest.mark.parametrize("hidden", [8192, 4096])
+def test_copy_send_rows_fp8_writes_the_fp8_words(num_tokens, hidden):
+    """Each written send row is bitwise the words of its token's row times its
+    inverse scale as fp8 (non-finite values as zeros)."""
+    _require_tpu()
+    rng = np.random.default_rng(num_tokens * 3 + hidden)
+    x = _rows(rng, num_tokens, hidden)
+    inv = jnp.asarray(rng.uniform(0.5, 300.0, size=num_tokens), jnp.float32)
+    rows = 480
+    index = rng.integers(0, num_tokens, size=rows).astype(np.int32)
+    count = min(rows, 7 * num_tokens)
+    got = row_copy.copy_send_rows_fp8(
+        x, inv, jnp.asarray(index), jnp.asarray([count], jnp.int32), rows
+    )
+    xf = x.astype(jnp.float32)
+    xf = jnp.where(jnp.isfinite(xf), xf, 0.0)
+    want = row_copy.fp8_row_words((xf * inv[:, None]).astype(jnp.float8_e4m3fn))
+    want = np.asarray(want)[index[:count]]
+    np.testing.assert_array_equal(np.asarray(got)[:count], want)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens", [12, 13, 48, 92])
+@pytest.mark.parametrize("hidden", [8192, 4096])
+def test_fp8_source_rows_are_the_send_rows(num_tokens, hidden):
+    """Row t of `fp8_source_rows` is bitwise `copy_send_rows_fp8`'s send row
+    of token t."""
+    _require_tpu()
+    rng = np.random.default_rng(num_tokens * 5 + hidden)
+    x = _rows(rng, num_tokens, hidden)
+    inv = jnp.asarray(rng.uniform(0.5, 300.0, size=num_tokens), jnp.float32)
+    want = row_copy.copy_send_rows_fp8(
+        x,
+        inv,
+        jnp.arange(num_tokens, dtype=jnp.int32),
+        jnp.asarray([num_tokens], jnp.int32),
+        num_tokens,
+    )
+    got = row_copy.fp8_source_rows(x, inv)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))

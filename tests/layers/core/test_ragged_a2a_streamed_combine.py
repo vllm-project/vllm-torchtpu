@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
+from vllm_torchtpu.kernels.megablox.gmm_v2 import ScatterStage
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     quantize_to_native_fp4_kmajor,
@@ -123,6 +124,29 @@ def test_scatter_admission_refuses_steps_fused_moe_func_runs_elsewhere(
         # The step's token count.
         monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 96)
     assert not _scatter_moe_supported()
+
+
+def test_scatter_admission_counts_the_expert_kernel_row_stages(monkeypatch):
+    """The expert kernel's row stage slots count against its VMEM: its default
+    3 slots fit, 1024 do not, and the admission refuses them instead of
+    leaving the kernel to fail at compile."""
+    monkeypatch.setattr(
+        "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
+        lambda: SimpleNamespace(
+            mxu_column_size=256,
+            num_lanes=128,
+            vmem_capacity_bytes=64 * 1024 * 1024,
+            fp8_ops_per_second=0,
+            int8_ops_per_second=0,
+            get_sublane_tiling=lambda dtype: 8
+            * (32 // jax.dtypes.itemsize_bits(dtype)),
+        ),
+    )
+    monkeypatch.delenv("TPU_MOE_OWNER_OUTPUT_MODE", raising=False)
+    monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 0)
+    assert _scatter_moe_supported()
+    assert _scatter_moe_supported(stage=ScatterStage(3))
+    assert not _scatter_moe_supported(stage=ScatterStage(1024))
 
 
 def _scatter_moe_supported(**overrides):

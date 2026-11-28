@@ -33,6 +33,7 @@ from vllm.model_executor.layers.activation import SwigluStepAndMul
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     Dimensions,
     InputConfigs,
+    ScatterStage,
     TileSizes,
     apply_act_fn,
     calculate_tiling,
@@ -1550,6 +1551,67 @@ def test_gmm_v2_mlp_row_tile_and_vmem_fit_both_projections(monkeypatch):
     assert configs(vmem_limit_bytes=need - 1) == refusal
     reason = mlp_unsupported_reason(
         lhs, w1, s1, w2, s2, sizes, **tiling, vmem_limit_bytes=need - 1
+    )
+    assert reason == refusal
+
+
+def test_gmm_v2_mlp_scatter_vmem_counts_its_row_stages(monkeypatch):
+    """gmm_v2_mlp_scatter holds `stage_slots` slots of output rows in place of
+    gmm_v2_mlp's two output tiles (with the owner tail, slots of whole tokens'
+    rows; with fp8 combine, fp8 route rows plus two slots of shared partials
+    and sums), and with landing rows a tile of fp8 words, its bf16 rows and
+    their scales in place of the two lhs tiles. A VMEM limit that fits 3
+    slots refuses 4."""
+    _validation_tpu_info(monkeypatch)
+    size_k, inter, size_n = 4096, 512, 4096
+    w1, s1, w2, s2 = _mlp_shapes(size_k=size_k, size_inter=inter, size_n=size_n)
+    lhs = jax.ShapeDtypeStruct((256, size_k), jnp.bfloat16)
+    sizes = jax.ShapeDtypeStruct((8,), jnp.int32)
+    tiling = dict(fuse_act="silu", num_parts=2, down_parts=1, tile_rows=64)
+
+    def configs(**kwargs):
+        offset = jax.ShapeDtypeStruct((1,), jnp.int32)
+        return make_mlp_configs(lhs, w1, s1, w2, s2, sizes, offset, **tiling, **kwargs)
+
+    cfgs = configs()
+    assert not isinstance(cfgs, str), cfgs
+    assert cfgs.tile_m == 64
+    plain, row = mlp_vmem_bytes(cfgs), size_n * 2
+    out_tiles, lhs_tiles = 2 * 64 * row, 2 * 64 * size_k * 2
+    assert mlp_vmem_bytes(cfgs, ScatterStage(2)) == plain
+    assert mlp_vmem_bytes(cfgs, ScatterStage(5)) == plain + 3 * 64 * row
+    # Top-10 owner tail with 4 shared rows per token: 15 rows per token, in
+    # chunks of 4 tokens; past a tile, a slot holds one token's rows.
+    tail = ScatterStage(3, (10, 4))
+    assert tail.rows(64) == (4, 64, 20)
+    assert ScatterStage(2, (40, 30)).rows(64) == (1, 71, 31)
+    assert mlp_vmem_bytes(cfgs, tail) == plain - out_tiles + 3 * 64 * row
+    fp8 = ScatterStage(3, (10, 4), fp8_combine=True)
+    # With fp8 combine a slot holds only the route rows.
+    assert ScatterStage(2, (40, 30), fp8_combine=True).rows(64) == (1, 64, 31)
+    fp8_rows = 3 * 64 * 9 * size_n // 8 + 2 * 20 * row
+    assert mlp_vmem_bytes(cfgs, fp8) == plain - out_tiles + fp8_rows
+    wave = ScatterStage(3, wave=True)
+    landing = 64 * size_k + 64 * size_k * 2 + 64 * 128 * 4
+    assert mlp_vmem_bytes(cfgs, wave) == (
+        plain - out_tiles + 3 * 64 * row - lhs_tiles + landing
+    )
+    need = mlp_vmem_bytes(cfgs, ScatterStage(3))
+    refusal = (
+        f"the kernel holds {need + 64 * row} bytes in VMEM, over the limit of {need}"
+    )
+    assert not isinstance(configs(vmem_limit_bytes=need, stage=ScatterStage(3)), str)
+    assert configs(vmem_limit_bytes=need, stage=ScatterStage(4)) == refusal
+    reason = mlp_unsupported_reason(
+        lhs,
+        w1,
+        s1,
+        w2,
+        s2,
+        sizes,
+        **tiling,
+        vmem_limit_bytes=need,
+        stage=ScatterStage(4),
     )
     assert reason == refusal
 
