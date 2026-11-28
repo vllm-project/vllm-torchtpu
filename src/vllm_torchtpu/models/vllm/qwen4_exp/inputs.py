@@ -95,27 +95,38 @@ def ngram_context_from_window(window, context_lens, eos_token_id, ngram_size):
     return torch.where(columns >= 0, gathered, eos_token_id)
 
 
-def merge_recent_ngram_context(
-    history, recent_tokens, recent_context, recent_lengths, previous_rows, context
-):
+def pack_recent_record(tokens, context, lengths):
+    """One record row per batch row: ``tokens`` [rows, ngram - 1 + spec window]
+    (the chunk's n-gram context, then its first tokens), its context length
+    and its chunk length, as one [rows, tokens + 2] tensor in ``tokens``'
+    dtype (one gather or scatter moves a whole row)."""
+    return torch.cat(
+        [tokens, context[:, None].to(tokens.dtype), lengths[:, None].to(tokens.dtype)],
+        dim=1,
+    )
+
+
+def merge_recent_ngram_context(history, recent, previous_rows, context):
     """Replace host-store context tokens the previous step saw on device only.
 
     With async scheduling and speculative decoding, the drafts a step accepts
     reach the host token store only after the following step has prepared its
     inputs, so the store holds placeholders at positions ``(c, c + accepted]``
-    of the previous chunk ``c``. ``recent_tokens[r]`` is that previous chunk's
-    n-gram context followed by its first chunk tokens (as verified on
-    device), ``recent_context[r]`` its context length and ``recent_lengths[r]``
-    how many chunk tokens it holds. Context positions inside that span read
-    it; all others keep the host value.
+    of the previous chunk ``c``. ``recent[r]`` (``pack_recent_record``) holds
+    that previous chunk's n-gram context followed by its first chunk tokens
+    (as verified on device), its context length and how many chunk tokens it
+    holds. Context positions inside that span read it; all others keep the
+    host value.
 
     ``previous_rows[i]`` is current row ``i``'s row in the previous step's
     record, or -1 when the request did not run in the previous step.
     """
     width = history.shape[1]
-    rows = previous_rows.clamp(min=0)
-    tokens = recent_tokens[rows]
-    base = recent_context[rows]
+    record = recent[previous_rows.clamp(min=0)]
+    num_tokens = record.shape[1] - 2
+    tokens = record[:, :num_tokens]
+    base = record[:, num_tokens].to(context.dtype)
+    lengths = record[:, num_tokens + 1].to(context.dtype)
     columns = torch.arange(width, device=history.device, dtype=context.dtype)
     positions = context[:, None] - width + columns[None]
     index = positions - base[:, None] + width
@@ -123,9 +134,9 @@ def merge_recent_ngram_context(
         (previous_rows >= 0)[:, None]
         & (positions >= 0)
         & (index >= 0)
-        & (index < width + recent_lengths[rows][:, None])
+        & (index < width + lengths[:, None])
     )
-    gathered = torch.gather(tokens, 1, index.clamp(0, tokens.shape[1] - 1))
+    gathered = torch.gather(tokens, 1, index.clamp(0, num_tokens - 1))
     return torch.where(usable, gathered, history)
 
 
@@ -153,8 +164,9 @@ def fused_step_inputs(
 
     ``scalars`` = [row_start, num_requests, previous_rows...] (one upload);
     ``store`` is the device token store, or with ``window`` the uploaded
-    ``ngram_window_from_host`` array. ``current``'s three record tensors are
-    updated in place exactly like ``_speculative_ngram_context``. Returns
+    ``ngram_window_from_host`` array. ``previous`` / ``current`` are the
+    packed records (``pack_recent_record``); ``current`` is updated in place
+    exactly like ``_speculative_ngram_context``. Returns
     (context, history, slots, valid_tokens), context and history as int64.
     The bookkeeping runs in ``scalars``' dtype: int32 from the adapter, with
     the window and the records int32 too (token ids, positions and row
@@ -198,34 +210,24 @@ def fused_step_inputs(
             store, row_ids, context, eos_token_id, ngram_size
         )
     if spec_window:
-        prev_tokens, prev_context, prev_lengths = previous
         history = merge_recent_ngram_context(
-            history,
-            prev_tokens,
-            prev_context,
-            prev_lengths,
-            scalars[2 : 2 + rows],
-            context,
+            history, previous, scalars[2 : 2 + rows], context
         )
-        tokens, recent_context, recent_lengths = current
         offsets = torch.arange(spec_window, dtype=index_dtype, device=ids.device)
         chunk = ids[
             (starts[:-1, None].to(index_dtype) + offsets).clamp(0, ids.shape[0] - 1)
         ]
-        target = torch.where(valid_rows, row_range + row_start, tokens.shape[0] - 1)
-        # index_put, not index_copy: index_copy takes int64 indices only.
-        updates = (
-            (tokens, torch.cat([history, chunk.to(history.dtype)], dim=1)),
-            (recent_context, context),
-            (recent_lengths, lengths_now.clamp(max=spec_window)),
+        target = torch.where(valid_rows, row_range + row_start, current.shape[0] - 1)
+        new = pack_recent_record(
+            torch.cat([history, chunk.to(history.dtype)], dim=1).to(current.dtype),
+            context,
+            lengths_now.clamp(max=spec_window),
         )
+        # index_put, not index_copy: index_copy takes int64 indices only.
         if functional:
-            record = tuple(
-                rec.index_put((target,), new.to(rec.dtype)) for rec, new in updates
-            )
+            record = current.index_put((target,), new)
         else:
-            for rec, new in updates:
-                rec.index_put_((target,), new.to(rec.dtype))
+            current.index_put_((target,), new)
     valid_tokens = (
         torch.arange(ids.shape[0], dtype=starts.dtype, device=ids.device) < starts[-1]
     )
@@ -260,9 +262,10 @@ class Qwen4ExpAdapter:
         # merge_recent_ngram_context). Rows are batch rows of that step.
         spec = num_speculative_tokens(getattr(runner, "vllm_config", None))
         self.spec_window = spec + 1 if spec else 0
-        # Two records: the previous step's (read) and this step's (written),
-        # so a later chunk of this step never reads this step's rows.
-        self._recent: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        # Two records (pack_recent_record): the previous step's (read) and
+        # this step's (written), so a later chunk of this step never reads
+        # this step's rows.
+        self._recent: list[torch.Tensor] = []
         self._previous_rows: dict[str, int] = {}
         self._current_rows: dict[str, int] = {}
         # The previous fused call's device n-gram window (see `_steady_window`).
@@ -364,13 +367,9 @@ class Qwen4ExpAdapter:
             # One spare row absorbs the writes of padded batch rows. Token ids
             # and positions fit int32 (see fused_step_inputs).
             rows = self.runner.max_num_reqs + 1
-            width = self.config.ngram_size - 1 + self.spec_window
+            width = self.config.ngram_size - 1 + self.spec_window + 2
             self._recent = [
-                (
-                    torch.zeros((rows, width), dtype=torch.int32, device=device),
-                    torch.zeros(rows, dtype=torch.int32, device=device),
-                    torch.zeros(rows, dtype=torch.int32, device=device),
-                )
+                torch.zeros((rows, width), dtype=torch.int32, device=device)
                 for _ in range(2)
             ]
         return self._recent[0], self._recent[1]
@@ -392,11 +391,10 @@ class Qwen4ExpAdapter:
             current = current_override
         history = merge_recent_ngram_context(
             history,
-            *previous,
+            previous,
             stage_h2d_upload(runner, previous_np),
             context,
         )
-        tokens, recent_context, lengths = current
         # Record this chunk for the next step: corrected context, then its
         # first spec_window tokens (all a verify window can accept).
         ids = snapshot.input_ids.to(torch.int64)
@@ -408,15 +406,17 @@ class Qwen4ExpAdapter:
         target = torch.where(
             live,
             torch.arange(rows, device=ids.device) + snapshot.row_start,
-            tokens.shape[0] - 1,
+            current.shape[0] - 1,
         )
         lengths_now = (starts[1:] - starts[:-1]).to(torch.int64)
-        tokens.index_copy_(
-            0, target, torch.cat([history, chunk], dim=1).to(tokens.dtype)
-        )
-        recent_context.index_copy_(0, target, context.to(recent_context.dtype))
-        lengths.index_copy_(
-            0, target, lengths_now.clamp(max=self.spec_window).to(lengths.dtype)
+        current.index_copy_(
+            0,
+            target,
+            pack_recent_record(
+                torch.cat([history, chunk], dim=1).to(current.dtype),
+                context,
+                lengths_now.clamp(max=self.spec_window),
+            ),
         )
         return history
 
@@ -584,7 +584,7 @@ class Qwen4ExpAdapter:
         if check and snapshot.num_requests:
             # Reference first, on copies of this step's record: the eager path
             # as it would run without the flag.
-            clones = tuple(t.clone() for t in current) if current is not None else None
+            clones = current.clone() if current is not None else None
             reference = (self._prepare_inputs_eager(snapshot, clones), clones)
         seq_lens = ctx.seq_lens - 1 if check == "fault" else ctx.seq_lens
         functional = envs.VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL
@@ -685,8 +685,7 @@ class Qwen4ExpAdapter:
         bad = bad + (slots[:n] != ref["state_slots"][:n]).sum()
         bad = bad + (valid_tokens != ref["valid_tokens"]).sum()
         if current is not None:
-            for got, want in zip(current, ref_current):
-                bad = bad + (got != want).reshape(got.shape[0], -1).any(dim=1).sum()
+            bad = bad + (current != ref_current).any(dim=1).sum()
         if getattr(self, "_fused_check_bad", None) is None:
             self._fused_check_bad = torch.zeros(
                 (), dtype=torch.int64, device=bad.device
