@@ -2704,6 +2704,16 @@ class TPURaidenConnectorWorker:
         options = read_options(RaidenTransferOptions, _get_extra_config(vllm_config))
         self._async_complete = options.async_complete
         self._async_register = options.async_register
+        for name, on in (
+            ("async_complete", self._async_complete),
+            ("async_register", self._async_register),
+        ):
+            if on and not self.is_producer:
+                # Both act on a producer's sends; a consumer would ignore them.
+                raise ValueError(
+                    f"kv_connector_extra_config[{name!r}] applies to a KV "
+                    f"producer, not to kv_role {self.config.kv_role!r}"
+                )
         # async_complete: complete_request_blocks RPCs in flight on a
         # background thread, keyed by req_id -> (future, uuid).
         self._stage3_complete_futures: dict[str, tuple[Any, int]] = {}

@@ -197,5 +197,5 @@ These opt-in options go in a connector's own `kv_connector_extra_config` in `--k
 
 | Option | Connector | Default | Role | Effect | Limits |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `async_complete` | `TPURaidenConnector` | `false` | KV producer | Issues the post-transfer `complete_request_blocks` RPC on a background thread instead of inside the engine step. | A failed call is retried on that thread, up to 5 attempts 0.1 s apart; the next poll raises a call that failed every attempt. |
-| `async_register` | `TPURaidenConnector` | `false` | KV producer | Registers a step's request blocks on a side thread that starts once the forward is dispatched (or after 10 ms). | Only the default admission path; DSv4, GLM and Kimi-K3 admission register synchronously. |
+| `async_complete` | `TPURaidenConnector` | `false` | KV producer | Issues the post-transfer `complete_request_blocks` RPC on a background thread instead of inside the engine step. | Refused at start-up on a `kv_consumer` engine. A failed call is retried on that thread, up to 5 attempts 0.1 s apart; the next poll raises a call that failed every attempt. |
+| `async_register` | `TPURaidenConnector` | `false` | KV producer | Registers a step's request blocks on a side thread that starts once the forward is dispatched (or after 10 ms). | Refused at start-up on a `kv_consumer` engine. Only the default admission path; DSv4, GLM and Kimi-K3 admission register synchronously. |
