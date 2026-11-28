@@ -430,7 +430,7 @@ def test_transpose_wkv_wgate_allocates_fresh_buffer():
     assert compressor.fused_wkv_wgate.weight is w
 
 
-@pytest.mark.parametrize("compress_ratio", [1, 4, 16])
+@pytest.mark.parametrize("compress_ratio", [1, 4, 16, 128])
 def test_compressor_forward_passes_compressed_per_token_cos_sin(
     monkeypatch, compress_ratio: int
 ):
@@ -460,14 +460,15 @@ def test_compressor_forward_passes_compressed_per_token_cos_sin(
 
     num_tokens = 20
     rotary_dim = 8
-    positions = torch.arange(num_tokens, dtype=torch.int32)
+    num_rows = max(64, 3 * compress_ratio)
+    positions = torch.arange(num_tokens, dtype=torch.int32) + max(0, compress_ratio - 4)
     inv_freq = tuple(
         float(x)
         for x in 1.0 / (10000.0 ** (torch.arange(0, rotary_dim, 2) / rotary_dim))
     )
-    seg = rope_in_graph.CosSinSegment(0, 64, inv_freq, 1.0)
+    seg = rope_in_graph.CosSinSegment(0, num_rows, inv_freq, 1.0)
     in_graph_cache = rope_in_graph.InGraphCosSinCache(
-        (seg,), torch.float32, 64, rotary_dim, cache_dtype=torch.float32
+        (seg,), torch.float32, num_rows, rotary_dim, cache_dtype=torch.float32
     )
     tensor_cache = in_graph_cache[:]
 

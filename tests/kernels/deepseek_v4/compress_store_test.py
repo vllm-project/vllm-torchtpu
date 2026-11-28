@@ -308,7 +308,7 @@ class CompressStoreTest(jtu.JaxTestCase):
         max_pos = int(jnp.max(positions)) + 1 if len(positions) > 0 else 0
         cos_sin_cache_len = max(max_pos, num_tokens, 1)
         cos_sin_cache = jax.random.normal(k5, (cos_sin_cache_len, rope_head_dim))
-        compressed_pos = jnp.maximum((positions // compress_ratio) * compress_ratio, 0)
+        compressed_pos = (positions // compress_ratio) * compress_ratio
         cos_sin = cos_sin_cache[compressed_pos]
 
         if cfgs.dims.has_rope_cache:
@@ -852,7 +852,7 @@ class CompressStoreTest(jtu.JaxTestCase):
             k5, (max(int(positions_np.max()) + 1, num_tokens), rope_head_dim)
         )
         boundary_cos_sin = cos_sin_cache[
-            jnp.maximum((boundary_positions // compress_ratio) * compress_ratio, 0)
+            (boundary_positions // compress_ratio) * compress_ratio
         ]
 
         def run(cache, seq_along_lane):
@@ -931,7 +931,7 @@ class CompressStoreTest(jtu.JaxTestCase):
         # Token 1: non-boundary decode -> dropped.
         # Tokens 2, 3: prefill same tile (kv 0, 1) -> dest 4, 5.
         # Token 4: prefill next tile (kv 4) -> dest 8 (pads 6..7).
-        # Token 5: prefill tile 3 (kv 12) -> dest 12 (pads 9..11, 13..).
+        # Token 5: prefill kv row 3 (kv 12) -> dest 12 (pads 9..11, 13..).
         positions = jnp.array([3, 1, 7, 3, 7, 11], dtype=jnp.int32)
         token_to_req = jnp.array([0, 1, 2, 2, 2, 2], dtype=jnp.int32)
         kv_slot_mapping = jnp.array([8, -1, 0, 1, 4, 12], dtype=jnp.int32)
@@ -960,6 +960,33 @@ class CompressStoreTest(jtu.JaxTestCase):
             else:
                 self.assertArraysEqual(
                     boundary_cos_sin[row_idx], jnp.zeros((8,), dtype=jnp.float32)
+                )
+
+    def test_compress_norm_rope_store_rejects_bad_cos_sin(self):
+        cache = jnp.zeros((2, 16, 4, 128), dtype=jnp.uint8)
+        positions = jnp.arange(4, dtype=jnp.int32)
+        block_table = jnp.zeros((2,), dtype=jnp.int32)
+        token_to_req = jnp.zeros((4,), dtype=jnp.int32)
+        kv_slots = jnp.full((4,), -1, dtype=jnp.int32)
+        rms_weight = jnp.ones((128,), dtype=jnp.float32)
+
+        for bad_cos_sin in (
+            jnp.zeros((4, 64), dtype=jnp.bfloat16),
+            jnp.zeros((3, 64), dtype=jnp.float32),
+        ):
+            with self.assertRaisesRegex(AssertionError, "cos_sin must have shape"):
+                compress_store.compress_norm_rope_store(
+                    cache,
+                    positions,
+                    block_table,
+                    token_to_req,
+                    kv_slots,
+                    rms_weight,
+                    block_table_stride=2,
+                    state_block_size=4,
+                    cos_sin=bad_cos_sin,
+                    compress_ratio=4,
+                    overlap=True,
                 )
 
 
