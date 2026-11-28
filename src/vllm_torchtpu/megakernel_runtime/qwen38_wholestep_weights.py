@@ -37,6 +37,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -47,7 +48,7 @@ from vllm_torchtpu.megakernel.models.qwen38 import Qwen38Geometry
 from vllm_torchtpu.megakernel.spec import ModelSpec
 
 from .qwen38_weights import _hc_mix_operands, _lin_in, _shared, kn
-from .weight_collector import pack_expert_views_layer
+from .weight_collector import get_routed_experts, pack_expert_views_layer
 
 
 def own_operand(t: torch.Tensor) -> torch.Tensor:
@@ -140,6 +141,45 @@ def pack_tail_operands(
             scales.append(s)
         w[name] = blk[None]
     return w, hc.hc_norm.weight.data, torch.cat(scales) if fp8 else None
+
+
+def _gather_ranks(t: torch.Tensor) -> torch.Tensor:
+    """`[R * n, ...]`: every TP rank's `t` `[n, ...]`, in rank order (FP8 as bytes)."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    if t.dtype == torch.float8_e4m3fn:
+        return _gather_ranks(t.view(torch.uint8)).view(torch.float8_e4m3fn)
+    return tensor_model_parallel_all_gather(t.contiguous(), dim=0)
+
+
+def expert_copy_operands(
+    mlps: list[Any], gi: Any, ex: ExecSpec, copies: int, es_own: list[torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """This rank's `copies` copy slots per layer, placed as `default_eplb_cores` places
+    them: slot `k` of rank `r` in layer `j` holds expert `(j + k) % ER` of rank
+    `(r + 1 + k % (R - 1)) % R`. Returns `e13x` `[L * copies, H, 2 IR]`, `e2x`
+    `[L * copies, IR, H]`, `esx` `[L * copies, 1, 2 IR + H]` (fresh concatenations, the
+    3-D operand form) and the `ecopy` rows `[L, E]`. Every rank sends its experts
+    `(j + k) % ER`, `k < copies`, in one all-gather per layer and keeps its slots'."""
+    import dataclasses
+
+    from vllm.distributed.parallel_state import get_tp_group
+
+    from vllm_torchtpu.megakernel.models.qwen35 import encode_eplb_ecopy
+
+    R, ER = ex.R, gi.E // ex.R
+    me = get_tp_group().rank_in_group
+    k = torch.arange(copies)
+    keep = [((me + 1 + i % (R - 1)) % R) * copies + i for i in range(copies)]
+    e13x, e2x, esx = [], [], []
+    for j, (mlp, es) in enumerate(zip(mlps, es_own, strict=True)):
+        experts = get_routed_experts(mlp)
+        send = ((j + k) % ER).to(es.device)
+        for out, w in ((e13x, experts.w13_weight), (e2x, experts.w2_weight), (esx, es)):
+            out.append(_gather_ranks(w.data[send])[keep])
+    gl = dataclasses.replace(gi, L=len(mlps), e_slots=ER + copies)
+    ecopy = torch.tensor(np.asarray(encode_eplb_ecopy(gl, R)))
+    return torch.cat(e13x), torch.cat(e2x), torch.cat(esx), ecopy
 
 
 def pack_wholestep_operands(
@@ -243,6 +283,13 @@ def pack_wholestep_operands(
         e2.append(b_)
         es.append(c)
     w["e13"], w["e2"], w["es"] = tuple(e13), tuple(e2), torch.stack(es)
+    if "e13x" in p.weight_decls:  # spec expert_slots: copies of other ranks' experts
+        copies = p.weight_decls["e13x"].lead_dims[0]
+        w["e13x"], w["e2x"], w["esx"], ecopy = expert_copy_operands(
+            [layer.mlp for layer in layers], gi, ex, copies, es
+        )
+        for j in range(L):
+            row("ecopy", j, ecopy[j].to(dev))
     for j, layer in enumerate(layers):
         row("moe_hcn", j, layer.mlp_hyper_connection.hc_norm.weight.data)
         row("sh_gate", j, layer.mlp.shared_expert_gate.weight.data)
@@ -281,6 +328,8 @@ def pack_wholestep_operands(
             name == "es"
         ):  # [L, EW, 1, X] -> 3-D [L*EW, 1, X]; the call reshapes it back
             out.append(w[name].reshape(-1, *w[name].shape[2:]))
+        elif name in ("e13x", "e2x", "esx"):  # already 3-D [L * copies, K, N]
+            out.append(w[name])
         else:
             nt, tk = p.nt[name], p.tk[name]
             t = w[name]

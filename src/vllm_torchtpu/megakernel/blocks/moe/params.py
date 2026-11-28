@@ -50,6 +50,9 @@ class MoEParams:
     LAZY_MOE: bool
     N_MOE: int
     ECOPY: bool
+    # Copy slots (`EW - ER`) in their own operands (`e13x` / `e2x` / `esx`), so the
+    # rank's own experts stay views of the model's expert weights.
+    SPLIT: bool
     moe_tp: bool
     stack_e: bool
     topk_packed: bool
@@ -141,6 +144,7 @@ def derive_moe_params(
     *,
     moe_tp: bool,
     e_slots: int,
+    split_copies: bool = False,
 ) -> MoEParams:
     """Resolve `MoEParams` from model geometry, `ExecSpec`, and `StreamPlan`."""
     tiles = ex.resolve_tiles(g)
@@ -205,6 +209,7 @@ def derive_moe_params(
         LAZY_MOE=lazy_moe,
         N_MOE=n_moe,
         ECOPY=ecopy,
+        SPLIT=ecopy and split_copies,
         moe_tp=moe_tp,
         stack_e=ex.stack_e,
         topk_packed=tt.topk,

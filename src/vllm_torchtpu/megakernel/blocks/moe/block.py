@@ -75,8 +75,13 @@ class MoEBlock(Block):
         shared_gate: bool = True,
         moe_tp: bool | None = None,
         e_slots: int | None = None,
+        split_copies: bool = False,
     ) -> None:
+        """`split_copies`: the `e_slots - E / R` copy slots of other ranks' experts
+        are separate operands (`e13x`, `e2x`, `esx`); the rank's own experts keep
+        `[E / R, ...]` operands, so they can stay views of the model's weights."""
         self.geometry = geometry
+        self.split_copies = bool(split_copies)
         self.prefix = prefix
         self.shared_gate = bool(shared_gate)
         self._explicit_moe_tp = None if moe_tp is None else bool(moe_tp)
@@ -165,6 +170,31 @@ class MoEBlock(Block):
         ir = g.I // ex.R if moe_tp else g.I
         ew = e_slots if e_slots > 0 else (g.E if moe_tp else er)
         layout_e = "stacked" if ex.stack_e else "per_layer"
+        copies: list[WeightDecl] = []
+        if self.split_copies and not moe_tp and ew > er:
+            x = ew - er
+            copies = [
+                WeightDecl(
+                    "e13x",
+                    K=g.H,
+                    N=2 * ir,
+                    dtype=FP8,
+                    stream_ring="hbm",
+                    lead_dims=(x,),
+                ),
+                WeightDecl(
+                    "e2x", K=ir, N=g.H, dtype=FP8, stream_ring="hbm", lead_dims=(x,)
+                ),
+                WeightDecl(
+                    "esx",
+                    K=1,
+                    N=2 * ir + g.H,
+                    dtype=F32,
+                    stream_ring="hbm",
+                    lead_dims=(x,),
+                ),
+            ]
+            ew = er
         return [
             WeightDecl("router", K=g.H, N=g.E, dtype=BF16, stream_ring="static"),
             WeightDecl("sh13", K=g.H, N=2 * isr, dtype=FP8, stream_ring="static"),
@@ -195,7 +225,7 @@ class MoEBlock(Block):
                 stream_ring="hbm",
                 lead_dims=(ew,),
             ),
-        ]
+        ] + copies
 
     def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
         moe_tp, e_slots = self._check_option_consistency(g)
@@ -227,6 +257,7 @@ class MoEBlock(Block):
             self.debug_flags(ex),
             moe_tp=moe_tp,
             e_slots=e_slots,
+            split_copies=self.split_copies,
         )
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> dict[str, Any]:

@@ -165,6 +165,13 @@ def main_call_options() -> dict:
 XREQ_STREAM_DCP_MAX_ROWS = 48
 
 
+def expert_slots(g: Any, R: int) -> int:
+    """Routed-expert slots per rank: the rank's own `E / R` plus
+    VLLM_TPU_MK_EXPERT_COPIES copies of other ranks' experts (0: no copies)."""
+    copies = envs.VLLM_TPU_MK_EXPERT_COPIES
+    return g.E // R + copies if copies else 0
+
+
 def xreq_prefetch_for(B: int) -> int:
     """VLLM_TPU_MK_QSA_XREQ_PREFETCH of the main `B`-row call: with the request-loop loads
     (bit 1) on, the union tile stream across requests (bit 0) from
@@ -249,6 +256,10 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     hier = os.environ.get("VLLM_TPU_MK_HIER", "")
     if hier:
         t = dataclasses.replace(t, hier=int(hier))
+    # VLLM_TPU_MK_EXPERT_COPIES: the copies' placement tables come from the vector route
+    # (`MoETunables.route_vec`), not from a scalar walk of every pick.
+    if envs.VLLM_TPU_MK_EXPERT_COPIES:
+        t = t.with_blocks({"moe": {"route_vec": True}})
     # VLLM_TPU_MK_ROW_BUCKET: each expert's e13 / e2 on its gathered routed rows (PIPE_EP;
     # bitwise vs the dense loop, tests/megakernel/test_moe_rowbucket.py). No-op up to 16 rows.
     if envs.VLLM_TPU_MK_ROW_BUCKET:
@@ -406,6 +417,8 @@ def build_wholestep_call(
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
             gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
+            # the main kernel only (a one-layer tail kernel keeps E / R slots)
+            expert_slots=expert_slots(g, R) if layers > 1 else 0,
         )
 
     spec = spec_for(L, n_att)

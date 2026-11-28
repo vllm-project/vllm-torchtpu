@@ -76,6 +76,21 @@ def _install_ledger() -> None:
     _k.build_scratch = wrapped
 
 
+def _with_ecopy(smalls, off, g, R, tp):
+    """`smalls` [R * L, 1, S] with each layer's `ecopy` table (`default_eplb_cores`, the
+    served placement); the copy weights stay random (timing only)."""
+    import dataclasses
+
+    from vllm_torchtpu.megakernel.models import qwen35
+
+    L = smalls.shape[0] // R
+    gi = dataclasses.replace(g.inner(R, L), e_slots=wsc.expert_slots(g, R))
+    tab = np.asarray(qwen35.encode_eplb_ecopy(gi, R), np.float32)
+    host = np.asarray(jax.device_get(smalls)).copy()
+    host[:, 0, off : off + g.E] = np.tile(tab, (R, 1))
+    return jax.device_put(jnp.asarray(host), tp)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--buckets", default="4,8,16")
@@ -248,6 +263,7 @@ def main():
                 **indexed_options(B),
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+            expert_slots=wsc.expert_slots(g, R),
         )
         ex = ExecSpec(R=R, B=B, T=4, ctx=128, tiles=segment_tiles(B))
         specs = [spec]
@@ -288,6 +304,10 @@ def main():
                     ws += [rnd((R * x.shape[0],) + tuple(x.shape[1:]), x.dtype) for x in s]
                 else:
                     ws.append(rnd((R * s[0][0],) + tuple(s[0][1:]), s[1]))
+                    real = not (a.trace_only or a.aot)
+                    if n == "smalls" and "ecopy" in p.smalls_layout and real:
+                        off = p.smalls_layout["ecopy"][0]
+                        ws[-1] = _with_ecopy(ws[-1], off, g, R, tp)
         rng = np.random.default_rng(0)
         # GDN ids are manager blocks (4 kernel blocks each), QSA ids are kernel blocks
         # (128 tokens): draw them from disjoint ranges of the kernel-granularity pool.

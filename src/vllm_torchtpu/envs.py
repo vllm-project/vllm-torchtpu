@@ -192,6 +192,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS: int = 16
     VLLM_TPU_MK_QSA_SELECT_NVIS: int = 0
     VLLM_TPU_MK_AR_HIER_SMALL: bool = False
+    VLLM_TPU_MK_EXPERT_COPIES: int = 0
     VLLM_TPU_MK_QSA_XMERGE: bool = False
     VLLM_TPU_MK_WHOLE_SKIP_IDLE: bool = False
     VLLM_TPU_MK_QSA_UNION_SPLIT: int = 0
@@ -1371,6 +1372,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (tests/megakernel/test_stream_comm.py). exos c16 env ctx 20K: b4 -29, b8 -43 us per
     # call, same output hash; b16 +44, b32 +241 (kept on hier=2).
     "VLLM_TPU_MK_AR_HIER_SMALL": env_bool("VLLM_TPU_MK_AR_HIER_SMALL"),
+    # Whole-step megakernel MoE: each rank also holds copies of N experts of the other
+    # ranks per layer (owner (r + 1 + k % 7) % 8, `default_eplb_cores`), and every layer
+    # routes an expert that has a copy to the less loaded of its two ranks (power of two
+    # choices), so the busiest rank streams fewer expert weights. N x 4.9 MB per layer
+    # and rank, allocated after the KV pool. 0: no copies.
+    "VLLM_TPU_MK_EXPERT_COPIES": env_int("VLLM_TPU_MK_EXPERT_COPIES", 0),
     # Whole-step megakernel QSA (sharded selection + union attention, not compressed-key
     # DCP): the selection exchange and the union exchange of each QSA layer go out as one
     # all-gather (`QSAFullIndexedBlock.xmerge`). Exact: same int32 payloads, one transfer.

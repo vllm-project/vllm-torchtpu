@@ -155,11 +155,13 @@ def test_hc_reference_matches_torch_definition():
     assert float(np.mean(np.asarray(mixed) == mixed_t.float().numpy())) > 0.98
 
 
-def _run_hc_moe(T: int, hc_cls: type = HCSublayer) -> tuple[np.ndarray, np.ndarray]:
+def _run_hc_moe(
+    T: int, hc_cls: type = HCSublayer, e_slots: int = 0, split: bool | str = False
+) -> tuple[np.ndarray, np.ndarray]:
     R, B = 2, 2 * T
     ex = ExecSpec(R=R, B=B, T=T, ctx=128, interpret=True, tiles=_TILES)
     gi = dataclasses.replace(
-        qwen35.TINY, L=1, att_every=1, H=H_SUB, IS=256, moe_tp=False
+        qwen35.TINY, L=1, att_every=1, H=H_SUB, IS=256, moe_tp=False, e_slots=e_slots
     )
     g = _ResidualGeometry()
     pos, _, w_l, _ = qwen35.random_logical_inputs(jax.random.PRNGKey(30), gi, ex)
@@ -169,7 +171,7 @@ def _run_hc_moe(T: int, hc_cls: type = HCSublayer) -> tuple[np.ndarray, np.ndarr
     hc = _hc_params(jax.random.PRNGKey(31), 1)
     x = jax.random.normal(jax.random.PRNGKey(32), (B, g.H), F32).astype(BF16)
 
-    moe = MoEBlock(geometry=gi, moe_tp=False)
+    moe = MoEBlock(geometry=gi, moe_tp=False, split_copies=bool(split))
     hc_l0 = {k: v[0] for k, v in hc.items()}
     mixed, xn = hc_mix(x, hc_l0, nhc=NHC, eps=g.eps)
     delta, _ = moe.reference(w_l, mixed, None, g=gi, ex=ex, layer_idx=0)
@@ -183,15 +185,25 @@ def _run_hc_moe(T: int, hc_cls: type = HCSublayer) -> tuple[np.ndarray, np.ndarr
     spec = ModelSpec(
         name="hc_moe", config=g, layer_type=LayerType("hc_moe", slots=(blk,))
     )
+    es = jnp.concatenate([w_l["e13_s"], w_l["e2_s"]], axis=-1)[:, :, :, None, :]
+    # split: the copy slots in their own operands
+    n_own = gi.ER(R) if split else es.shape[2]
     weights = {
         "router": jnp.broadcast_to(w_l["router"][None], (R, *w_l["router"].shape)),
         "sh13": w_l["sh13"],
         "sh2": w_l["sh2"],
-        "e13": tuple(w_l["e13"][:, ln] for ln in range(gi.L)),
-        "e2": tuple(w_l["e2"][:, ln] for ln in range(gi.L)),
-        "es": jnp.concatenate([w_l["e13_s"], w_l["e2_s"]], axis=-1)[:, :, :, None, :],
+        "e13": tuple(w_l["e13"][:, ln, :n_own] for ln in range(gi.L)),
+        "e2": tuple(w_l["e2"][:, ln, :n_own] for ln in range(gi.L)),
+        "es": es[:, :, :n_own],
         **_hc_weight_arrays(blk.name, hc, R),
     }
+    if split:
+        zero = split == "zero_copies"  # positive control: copies with zero scales
+        weights.update(
+            e13x=w_l["e13"][:, :, n_own:],
+            e2x=w_l["e2"][:, :, n_own:],
+            esx=es[:, :, n_own:] * (0.0 if zero else 1.0),
+        )
     smalls = {
         k: w_l[k]
         for k in ("post_norm", "sh_gate", "sh13_s", "sh2_s", "ecopy")
@@ -292,3 +304,17 @@ def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
     ex8 = dataclasses.replace(ex, B=8)  # same MR, all rows valid: the unfolded payload
     assert hc_comm.hc_fold(ex8, h) == 1
     np.testing.assert_array_equal(run(ex), run(ex8))
+
+
+@pytest.mark.parametrize("T", [1, 2])
+def test_hc_moe_split_copy_operands_bit_identical(T: int):
+    """Redundant expert copies (`e_slots` > E / R) read from their own operands
+    (`split_copies`) give the same residual as one `[EW, ...]` operand per layer."""
+    full, ref = _run_hc_moe(T, e_slots=72)
+    split, _ = _run_hc_moe(T, e_slots=72, split=True)
+    np.testing.assert_array_equal(split, full)
+    # Positive control: the placement picks copies (zeroed copy scales change the sum).
+    zeroed, _ = _run_hc_moe(T, e_slots=72, split="zero_copies")
+    assert not np.array_equal(zeroed, full)
+    for r in range(full.shape[0]):
+        np.testing.assert_allclose(full[r], ref, atol=2e-2, rtol=2e-2)
