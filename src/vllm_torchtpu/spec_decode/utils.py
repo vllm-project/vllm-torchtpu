@@ -65,6 +65,21 @@ def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:
     return F.pad(t, pad, value=value)
 
 
+@dataclass(frozen=True)
+class DraftColumns:
+    """One chunk's device drafts as their K per-position token columns
+    (``[rows]`` each, ``rows >= num_reqs``), for a consumer that stacks them
+    inside its own compiled program (the async spec tail)."""
+
+    columns: tuple[torch.Tensor, ...]
+    num_reqs: int
+
+    def stacked(self) -> torch.Tensor:
+        """The ``[num_reqs, K]`` tensor `Eagle3Proposer.propose` returns
+        with ``return_device`` (same ops)."""
+        return torch.cat([torch.stack(self.columns, dim=1)[: self.num_reqs]], dim=0)
+
+
 @dataclass
 class DraftChunkInputs:
     # Full padded request-major token ids for this draft chunk, captured before a

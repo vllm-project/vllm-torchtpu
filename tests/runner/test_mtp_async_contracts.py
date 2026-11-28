@@ -390,6 +390,56 @@ def test_proposed_drafts_reach_next_inputs(device, k, mode):
     )
 
 
+@pytest.mark.parametrize("warmed", [False, True])
+def test_spec_tail_columns_match_stacked_drafts(monkeypatch, warmed):
+    """The one-chunk spec tail given the drafter's unstacked token columns
+    (`DraftColumns`, ``[capacity]`` each) returns what it returns for the
+    stacked ``[num_reqs, K]`` drafts; columns of an unwarmed length are
+    stacked first."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.runner import tpu_runner as runner_mod
+    from vllm_torchtpu.spec_decode.utils import DraftColumns
+
+    k, num_reqs, capacity, max_reqs = 3, 3, 6, 8
+    runner = object.__new__(TPUModelRunner)
+    runner.device = "cpu"
+    runner.max_num_reqs = max_reqs
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=k)
+    runner.drafter = SimpleNamespace(bucketed_drafts=False)
+    runner._spec_tail_column_rows = frozenset({capacity} if warmed else {capacity + 1})
+    next_tokens = torch.tensor(
+        [[11, 12, -1, -1], [21, -1, -1, -1], [31, 32, 33, 34], [-1, -1, -1, -1]],
+        dtype=torch.int32,
+    )
+    columns = tuple(
+        torch.arange(100 + 10 * j, 100 + 10 * j + capacity, dtype=torch.int32)
+        for j in range(k)
+    )
+    state = SimpleNamespace(
+        num_reqs_list=[num_reqs],
+        spec_decode_metadata_list=[
+            SimpleNamespace(
+                draft_lengths=torch.tensor([3, 3, 3, 0], dtype=torch.int32),
+                draft_lengths_cpu=np.array([3, 3, 3, 0]),
+            )
+        ],
+    )
+    monkeypatch.setattr(envs, "VLLM_TPU_SPEC_TAIL_COMPILED", True, raising=False)
+    monkeypatch.setattr(runner_mod, "_spec_tail_compiled", runner_mod._spec_tail)
+    monkeypatch.setattr(
+        runner_mod, "_spec_tail_columns_compiled", runner_mod._spec_tail_columns
+    )
+    stacked = torch.cat([torch.stack(columns, dim=1)[:num_reqs]], dim=0)
+    assert torch.equal(DraftColumns(columns, num_reqs).stacked(), stacked)
+    ref = runner._assemble_async_spec_substitution(stacked, [next_tokens], state)
+    got = runner._assemble_async_spec_substitution(
+        DraftColumns(columns, num_reqs), [next_tokens], state
+    )
+    assert torch.equal(got[0][0], ref[0][0])
+    assert torch.equal(got[2], ref[2])
+    assert got[1] == ref[1] and got[3] == ref[3]
+
+
 @pytest.mark.parametrize("bucketed", [False, True])
 def test_spec_tail_matches_per_chunk_assembly(monkeypatch, bucketed):
     """VLLM_TPU_SPEC_TAIL_COMPILED: the one-chunk fused tail returns the same
