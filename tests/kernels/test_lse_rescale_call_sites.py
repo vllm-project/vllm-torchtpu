@@ -13,9 +13,11 @@
 # limitations under the License.
 """TPU_LSE_RESCALE_RIGHT_SIZE and TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS are read at
 the two call sites of the `lse_rescale_head_major` op (`dcp_comm._sized`) and
-reach the kernel as its `sized` argument, only for a listed token count; the
-kernel module reads no settings. Covers the op's schema and fake, what each call
-site passes, the setting's parsing, and that no other call site exists."""
+reach the kernel as its `sized` argument (the whole list, flag on); the kernel
+module reads no settings and sizes a call only if its static token count is
+listed. Covers the op's schema and fake, what each call site passes, that both
+call sites trace fullgraph with a dynamic token dim (as the backbone precompile
+traces them), the setting's parsing, and that no other call site exists."""
 
 import pathlib
 import re
@@ -132,16 +134,16 @@ def _lse(tokens):
         (None, None, 64, ()),
         ("0", "64", 64, ()),
         ("0", "abc", 64, ()),
-        ("1", None, 64, ("64",)),
-        ("1", None, 80, ("80",)),
-        ("1", None, 48, ()),
+        ("1", None, 64, ("64,80",)),
+        ("1", None, 80, ("64,80",)),
+        ("1", None, 48, ("64,80",)),
         ("1", "64", 64, ("64",)),
-        ("1", "64", 80, ()),
-        ("1", "80,64,64", 80, ("80",)),
-        ("1", "48,64", 48, ("48",)),
+        ("1", "64", 80, ("64",)),
+        ("1", "80,64,64", 80, ("64,80",)),
+        ("1", "48,64", 48, ("48,64",)),
     ],
 )
-def test_sized_reads_the_settings_per_call(monkeypatch, flag, tokens, rows, want):
+def test_sized_reads_the_settings_not_the_shape(monkeypatch, flag, tokens, rows, want):
     _settings(monkeypatch, flag, tokens)
     assert dcp_comm._sized(_lse(rows)) == want
 
@@ -154,7 +156,7 @@ def test_sized_bad_tokens_with_the_flag_on_raises(monkeypatch):
 
 @pytest.mark.parametrize(
     "flag,tokens,rows,want",
-    [(None, None, 64, ()), ("1", "64", 64, ("64",)), ("1", "64", 80, ())],
+    [(None, None, 64, ()), ("1", "64", 64, ("64",)), ("1", "64", 80, ("64",))],
 )
 def test_cp_lse_ag_out_rs_tpu_branch(monkeypatch, flag, tokens, rows, want):
     _settings(monkeypatch, flag, tokens)
@@ -169,7 +171,7 @@ def test_cp_lse_ag_out_rs_tpu_branch(monkeypatch, flag, tokens, rows, want):
 
 @pytest.mark.parametrize(
     "flag,tokens,rows,want",
-    [(None, None, 64, ()), ("1", "64", 64, ("64",)), ("1", "64", 80, ())],
+    [(None, None, 64, ()), ("1", "64", 64, ("64",)), ("1", "64", 80, ("64",))],
 )
 def test_cp_mla_heads_major_tpu_branch(monkeypatch, flag, tokens, rows, want):
     _settings(monkeypatch, flag, tokens)
@@ -199,3 +201,90 @@ def test_the_op_is_called_at_the_two_call_sites_with_sized():
     assert all(re.search(r"\*_sized\(lse(_f32)?\)\)$", line) for _, line in calls), (
         calls
     )
+
+
+# The backbone precompile traces the forward with torch.compile(fullgraph=True)
+# and the token dim dynamic. A token-dependent branch or str() in a call site
+# cannot trace there (jobSRV c24 crashed at startup on exactly that), so each
+# call site's own line is compiled that way here, with a stand-in op that
+# records the `sized` value it receives.
+_SEEN: list[str] = []
+
+
+@torch.library.custom_op("dp104_test::lse_rescale_record", mutates_args=())
+def _record_op(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    merged_lse: torch.Tensor,
+    out_dtype: str,
+    sized: str = "",
+) -> torch.Tensor:
+    _SEEN.append(sized)
+    return output.transpose(0, 1).to(getattr(torch, out_dtype)).contiguous()
+
+
+@_record_op.register_fake
+def _(output, lse, merged_lse, out_dtype, sized=""):
+    tokens, heads, dim = output.shape
+    return output.new_empty((heads, tokens, dim), dtype=getattr(torch, out_dtype))
+
+
+def _call_site_line(relpath):
+    lines = [
+        line.strip()
+        for line in (SRC / relpath).read_text().splitlines()
+        if re.search(r"(?<![\w.])_lse_rescale_head_major\(", line)
+    ]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def _sized_dynamo(lse):
+    return lse * 2, dcp_comm._sized(lse)
+
+
+@pytest.mark.parametrize("flag,tokens,want", [("0", "64", ()), ("1", "64", ("64",))])
+def test_sized_traces_fullgraph_with_a_dynamic_token_dim(
+    monkeypatch, flag, tokens, want
+):
+    _settings(monkeypatch, flag, tokens)
+    torch._dynamo.reset()
+    lse = _lse(64)
+    torch._dynamo.mark_dynamic(lse, 0)
+    _, got = torch.compile(_sized_dynamo, fullgraph=True, backend="eager")(lse)
+    assert got == want
+
+
+@pytest.mark.parametrize(
+    "site,args",
+    [
+        ("distributed/dcp_comm.py", ("output", "lse", "merged_lse", "wire")),
+        (
+            "layers/adapter/cp_mla_attention.py",
+            ("output", "lse_f32", "merged_lse", "name"),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "flag,tokens,want",
+    [("0", "64", ""), ("1", "64", "64"), ("1", "64,80", "64,80")],
+)
+def test_call_site_traces_fullgraph_with_a_dynamic_token_dim(
+    monkeypatch, site, args, flag, tokens, want
+):
+    _settings(monkeypatch, flag, tokens)
+    target, expr = _call_site_line(site).split(" = ", 1)
+    src = f"def site({', '.join(args)}):\n    {target} = {expr}\n    return {target}\n"
+    scope = {"_lse_rescale_head_major": _record_op, "_sized": dcp_comm._sized}
+    exec(src, scope)  # the call site's own line, verbatim
+    torch._dynamo.reset()
+    compiled = torch.compile(scope["site"], fullgraph=True, backend="eager")
+    _SEEN.clear()
+    for rows in (64, 80):
+        output = torch.zeros((rows, 8, 16), dtype=torch.bfloat16)
+        lse = _lse(rows)
+        torch._dynamo.mark_dynamic(output, 0)
+        torch._dynamo.mark_dynamic(lse, 0)
+        got = compiled(output, lse, lse, "bfloat16")
+        assert tuple(got.shape) == (8, rows, 16)
+    assert [want, want] == _SEEN
