@@ -6183,7 +6183,11 @@ class TPUModelRunner(GPUModelRunner):
             dtype=self._hidden_states_dtype,
         ).to(self.device)
 
+    @torch.no_grad()
     def _precompile_compute_selected_logits(self) -> None:
+        # The target heads only run under no_grad (execute_model, _dummy_run)
+        # and dynamo guards on grad mode: a head compiled with grad enabled
+        # is traced and loaded again on its first serving call, every rank.
         hsize = self.model_config.get_hidden_size()
         with self._precompile_timed("compute_selected_logits"):
             for num_tokens in self.num_tokens_paddings:
@@ -6203,6 +6207,7 @@ class TPUModelRunner(GPUModelRunner):
         if self._vocab_parallel_model is not None:
             self._precompile_compute_logits_vocab_parallel()
 
+    @torch.no_grad()
     def _precompile_compute_logits_vocab_parallel(self) -> None:
         """Every (hidden bucket, local rows, DP-wide rows) the vocab-parallel
         head can see. Each call runs the head's collectives, so every rank
@@ -6284,6 +6289,7 @@ class TPUModelRunner(GPUModelRunner):
         )
         return tokens
 
+    @torch.no_grad()
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
         with self._precompile_timed("compute_logits_from_hidden_states"):
