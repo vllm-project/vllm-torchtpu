@@ -10,6 +10,7 @@ nor normalizes, nor matches the reference's rope rounding.
 from __future__ import annotations
 
 import functools
+import math
 import os
 
 import jax
@@ -76,8 +77,8 @@ def proj_norm_rope(x: jax.Array, w: jax.Array, li: int, norm: jax.Array, hd: int
     in [T, N nr / (nn + nr)] (None when nr = 0)."""
     t, h = x.shape
     bn, nb = nn + nr, w.shape[-1] // (nn + nr)
-    tm = min(tm, t)
-    if t % tm or nn % hd or hd % _L or w.shape[-1] % bn:
+    tm = math.gcd(t, tm)  # T = 1536 (12k chunk under SP) takes 512-row tiles
+    if tm % 16 or nn % hd or hd % _L or w.shape[-1] % bn:
         raise ValueError(f"proj_norm_rope: T {t} / tm {tm}, N {w.shape[-1]} / {nn} + {nr}, hd {hd}")
     rows = lambda c: pl.BlockSpec((tm, c), lambda i, j: (i, 0))
     cols = lambda c: pl.BlockSpec((tm, c), lambda i, j: (i, j))

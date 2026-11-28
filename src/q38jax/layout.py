@@ -303,10 +303,15 @@ def kc_write(kc: jax.Array, g: jax.Array, c0) -> jax.Array:
 # flag that poisons the chunk (anvil executables cannot carry host callbacks).
 
 
+def token_align() -> int:
+    """T granularity: whole DCP page pairs; SP QSA also SP_PAGE rows per device."""
+    return C.NDEV * SP_PAGE if qsa_sp() else CHUNK_ALIGN
+
+
 def check_chunk(c0: jax.Array | int, tokens: int, max_len: int) -> jax.Array | None:
-    """c0 and T multiples of CHUNK_ALIGN, 0 <= c0 and c0 + T <= max_len."""
-    if tokens % CHUNK_ALIGN or tokens > max_len:
-        raise ValueError(f"chunk of {tokens} tokens: not a multiple of {CHUNK_ALIGN} or past {max_len}")
+    """T a multiple of token_align(), c0 of CHUNK_ALIGN, 0 <= c0 and c0 + T <= max_len."""
+    if tokens % token_align() or tokens > max_len:
+        raise ValueError(f"chunk of {tokens} tokens: not a multiple of {token_align()} or past {max_len}")
     if not isinstance(c0, jax.core.Tracer):
         c = int(c0)
         if c % CHUNK_ALIGN or c < 0 or c + tokens > max_len:

@@ -140,8 +140,8 @@ class Q38JaxPrefill(JaxBenchCase):
         return self._mesh
 
     def bucket(self, s: ChunkBucket) -> ChunkBucket:
-        if s.tokens % 1024:
-            raise Unsupported(f"{s.label()}: tokens must be a multiple of 1024")
+        if s.tokens % layout.token_align():
+            raise Unsupported(f"{s.label()}: tokens must be a multiple of {layout.token_align()}")
         if s.context % 1024 or s.context + s.tokens > MAX_LEN:  # QSA writes whole DCP page pairs
             raise Unsupported(f"{s.label()}: context % 1024 != 0 or past {MAX_LEN}")
         return ChunkBucket(s.tokens, 0)
