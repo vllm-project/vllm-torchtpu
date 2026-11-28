@@ -57,25 +57,7 @@ def ref_fn(a_in, kv_k, kv_v, kc, c0):
     return o, k.reshape(-1, C.KV_ROW), v.reshape(-1, C.KV_ROW), c
 
 
-# Selection exactness: select_groups vs lax.top_k on identical scores (ties -> lowest index).
-@jax.jit
-def sel_check(qib, kc, vis):
-    g, ok = Fz.select_groups(qib, kc, vis)
-    sc = jnp.sum(jax.nn.relu(jnp.einsum("bhd,gd->bhg", qib, kc, preferred_element_type=jnp.float32)), 1)
-    sc = jnp.where(jnp.arange(kc.shape[0])[None] < vis[:, None], sc, -jnp.inf)
-    ts, tg = jax.lax.top_k(sc, C.TOPK_BLOCKS)
-    m_ref = jnp.zeros(sc.shape, bool).at[jnp.arange(sc.shape[0])[:, None], tg].set(ts > -jnp.inf)
-    m_new = jnp.zeros(sc.shape, bool).at[jnp.arange(sc.shape[0])[:, None], jnp.where(ok, g, 0)].max(ok)
-    return jnp.sum(m_ref != m_new), jnp.sum(ok) - jnp.sum(m_new)
-
-
-kq = jax.random.normal(jax.random.key(11), (64, C.NIDX, C.DIDX)).astype(C.BF16)
-kcs = st["kc"][0]
-vis = jnp.array([0, 1, 3, 511, 512, 513, 700] + [kcs.shape[0]] * 57, jnp.int32)
-print("select vs top_k: mismatched groups, duplicate picks =", [int(x) for x in sel_check(kq, kcs, vis)])
-kc_tie = jnp.where(jnp.arange(kcs.shape[0])[:, None] % 3 == 0, kcs, -jnp.abs(kcs) * 0)  # many zero scores
-print("select vs top_k (ties):", [int(x) for x in sel_check(jnp.abs(kq), kc_tie, vis)])
-
+# Selection exactness: test_qsa_select.py.
 with jax.set_mesh(mesh):
     ff, fr = jax.jit(fast_fn), jax.jit(ref_fn)
     for c0 in (0, 1024, ML - T):

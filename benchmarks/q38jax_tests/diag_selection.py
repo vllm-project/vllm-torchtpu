@@ -3,7 +3,7 @@
 Shares one set of projections and caches, swaps only the group selection:
   ref  : lax.top_k on reference-order f32 scores
   rev  : lax.top_k on the same scores with the 4 indexer heads summed in reverse (rounding-level change)
-  fast : fast.select_groups
+  fast : qsa_select.select_groups
 Prints selection mismatch, boundary-tie statistics and the output error each causes.
 """
 import os, sys
@@ -11,7 +11,7 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 _HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(_HERE, "../../src")); sys.path.insert(0, _HERE)
 import jax, jax.numpy as jnp, numpy as np
 from functools import partial
-from q38jax import layout, reference as R, fast as Fz, config as C
+from q38jax import layout, reference as R, fast as Fz, config as C, qsa_select as S
 from q38jax.config import F32, FP8, BF16
 from synth import synth
 
@@ -62,7 +62,7 @@ def scores(qi, kc, vis, rev):
 def select(qi, kc, pos, mode: int):
     vis = (pos + 1) // 4
     if mode == 2:
-        return Fz.select_groups(qi, kc, vis)
+        return S.select_groups(qi, pos, kc, kc.shape[0])[:2]
     ts, tg = jax.lax.top_k(scores(qi, kc, vis, mode == 1), C.TOPK_BLOCKS)
     return tg, ts > -jnp.inf
 
