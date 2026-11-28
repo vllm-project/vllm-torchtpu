@@ -118,7 +118,7 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E,
         "norm_conv": _s(mesh, (C.HS,), BF16, R),
         "conv": _s(mesh, (C.PLE_CONV_K, C.HS), BF16, R),
     }
-    return {"embed": _s(mesh, (C.VOCAB, C.H), BF16, P(AX, None)), "hc": hc, "final": final,
+    return {"embed": _s(mesh, (C.VOCAB, C.H), BF16, P(None, AX)), "hc": hc, "final": final,
             "qsa": qsa, "gdn": gdn, "moe": moe, "ple": ple}
 
 

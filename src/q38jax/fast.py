@@ -1075,7 +1075,15 @@ def _check_geometry(layers: int, experts: int, tokens: int) -> None:
                          f"and >= {max(HALO, C.PLE_STATE)} rows (conv / PLE halos)")
 
 
-def _body(weights, state, e_l, ple_e_l, c0):
+def embed_local(table: jax.Array, ids: jax.Array) -> jax.Array:
+    """table [VOCAB, H/n] (this device's columns), ids [T] -> rows [T/n, H] of this device's tokens."""
+    with jax.named_scope("embed"):
+        return jax.lax.all_to_all(table[ids], AX, 0, 1, tiled=True)
+
+
+def _body(weights, state, ids, ple_e_l, c0, bad):
+    # A bad chunk poisons its embeddings: every output and state write of the chunk is NaN.
+    e_l = poison(embed_local(weights["embed"], ids), bad)
     tl = e_l.shape[0]
     if jax.lax.axis_size(AX) != C.NDEV:
         raise ValueError(f"mesh axis {AX!r} has {jax.lax.axis_size(AX)} devices, the layouts {C.NDEV}")
@@ -1136,12 +1144,8 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
     max_len = layout.max_len_of(state["kv"][0])
     wspec = layout.weight_specs(None, layers, experts)
     sspec = layout.state_specs(None, max_len, layers)
-    # A bad chunk poisons its embeddings: every output and state write of the chunk is NaN.
     bad = any_bad(check_chunk(c0, ids.shape[0], max_len), check_ids(ids))
-    e = poison(weights["embed"][ids], bad)
-    body_w = {k: v for k, v in weights.items() if k != "embed"}
-    body_ws = {k: v for k, v in wspec.items() if k != "embed"}
-    f = jax.shard_map(_body, in_specs=(body_ws, sspec, P(AX), P(AX), P()),
+    f = jax.shard_map(_body, in_specs=(wspec, sspec, P(), P(AX), P(), P()),
                       out_specs=(P(AX), sspec), check_vma=False)
-    h, st = f(body_w, state, e, ple_e, c0)
+    h, st = f(weights, state, ids, ple_e, c0, bad)
     return poison(h, bad), st
