@@ -75,7 +75,7 @@ def _sort(x):
     return x
 
 
-def _kernel(vals_ref, pos_ref, out_ref, *, k, own_local=None):
+def _kernel(vals_ref, pos_ref, out_ref, *, k, own_local=None, keep_only=False):
     d, tr, w = vals_ref.shape
     parts_b, parts_p = [], []
     for r in range(d):
@@ -133,6 +133,10 @@ def _kernel(vals_ref, pos_ref, out_ref, *, k, own_local=None):
         local = (p0 // (il * world)) * il + p0 % il
         out_ref[...] = jnp.where(own, local, -1).T
         return
+    if keep_only:
+        # q38jax: the winners of every list in list order (-1 elsewhere), [tr, d * w]; no sort.
+        out_ref[...] = jnp.where(keep, pos, -1).reshape(d * w, tr).T
+        return
     masked = jnp.where(keep, pos, EMPTY)
     srt = _sort(masked)
     first = srt.reshape(d * w, tr)[:k]  # (k, tr)
@@ -180,6 +184,28 @@ def dcp_own_selection(vals_pair, pos_pair, block_topk, *, interleave, world, tr=
         ],
         out_specs=pl.BlockSpec((tr, w), lambda i: (i, 0)),
         out_shape=jax.ShapeDtypeStruct((t, w), jnp.int32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=pltpu.InterpretParams() if interpret else False,
+    )(vals_pair, pos_pair)
+
+
+@functools.partial(jax.jit, static_argnames=("block_topk", "tr", "interpret"))
+def dcp_keep_lists(vals_pair, pos_pair, block_topk, *, tr=128, interpret=False):
+    """q38jax: fused_dcp_blocks' selection without the sort: [t, d * w], list r's winners at
+    columns [r * w, (r + 1) * w) in its list order, -1 elsewhere. Ascending lists stay ascending
+    runs (block_sparse_gqa_prefill selection_runs=d)."""
+    d, t, w = vals_pair.shape
+    if t % tr:
+        raise ValueError(f"rows {t} must be a multiple of {tr}")
+    return pl.pallas_call(
+        functools.partial(_kernel, k=block_topk, keep_only=True),
+        grid=(t // tr,),
+        in_specs=[
+            pl.BlockSpec((d, tr, w), lambda i: (0, i, 0)),
+            pl.BlockSpec((d, tr, w), lambda i: (0, i, 0)),
+        ],
+        out_specs=pl.BlockSpec((tr, d * w), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((t, d * w), jnp.int32),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=pltpu.InterpretParams() if interpret else False,
     )(vals_pair, pos_pair)
