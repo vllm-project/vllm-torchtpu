@@ -42,3 +42,23 @@ def test_matches_dequantize_and_concatenate(rows, hidden):
     np.testing.assert_array_equal(
         np.asarray(got, np.float32), np.asarray(want, np.float32)
     )
+
+
+@pytest.mark.parametrize("rows,hidden", [(512, 256), (384, 384)])
+def test_two_halves_match_join_pieces(rows, hidden):
+    rng = np.random.default_rng(rows + hidden)
+    pieces = tuple(
+        (
+            jnp.asarray(rng.normal(0, 100, (rows, hidden)), jnp.float8_e4m3fn),
+            jnp.asarray(rng.uniform(1e-3, 1, (rows, 1)), jnp.float32),
+        )
+        for _ in range(2)
+    )
+    tpu7x = AbstractDevice("TPU7x", 1, "tpu")
+    with use_abstract_mesh(AbstractMesh((), (), (), abstract_device=tpu7x)):
+        want = rows_join.join_pieces(pieces, interpret=True)
+        first = rows_join.join_first_of_two(*pieces[0], interpret=True)
+        got = rows_join.join_second_of_two(first, *pieces[1], interpret=True)
+    np.testing.assert_array_equal(
+        np.asarray(got, np.float32), np.asarray(want, np.float32)
+    )

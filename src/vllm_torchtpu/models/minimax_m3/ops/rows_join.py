@@ -66,6 +66,30 @@ for _pieces, _fn in ((2, _join2), (3, _join3), (4, _join4)):
     _JOIN_OPS[_pieces] = _op
 
 
+def _first_fake(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    return q.new_empty((2 * q.shape[0], q.shape[1]), dtype=torch.bfloat16)
+
+
+def _second_fake(joined: torch.Tensor, q: torch.Tensor, s: torch.Tensor):
+    return torch.empty_like(joined)
+
+
+def _first(q: jax.Array, s: jax.Array) -> jax.Array:
+    return rows_join.join_first_of_two(q, s)
+
+
+def _second(joined: jax.Array, q: jax.Array, s: jax.Array) -> jax.Array:
+    return rows_join.join_second_of_two(joined, q, s)
+
+
+join_first_of_two_op = pallas.jax_op("pallas::minimax_m3_rows_join_first", _first)
+join_first_of_two_op.register_fake(_first_fake)
+join_second_of_two_op = pallas.jax_op(
+    "pallas::minimax_m3_rows_join_second", _second, donate_argnums=(0,)
+)
+join_second_of_two_op.register_fake(_second_fake)
+
+
 def join_rows_op(pieces: int) -> Callable[..., torch.Tensor] | None:
     """The op joining ``pieces`` e4m3 pieces given as ``q0, s0, q1, s1, ...``,
     or None for an unsupported count."""

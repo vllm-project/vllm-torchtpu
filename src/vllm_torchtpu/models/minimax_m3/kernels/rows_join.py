@@ -41,20 +41,32 @@ def _dequant_block(q_ref, s_ref, out_ref):
     out_ref[...] = (q_ref[...].astype(jnp.float32) * s_ref[...]).astype(out_ref.dtype)
 
 
+def _dequant_into(q_ref, s_ref, out_ref, offset: int):
+    n, h = q_ref.shape
+    rows = _block_rows(n)
+    block = lambda i: (i, 0)  # noqa: E731
+    pltpu.emit_pipeline(
+        _dequant_block,
+        grid=(n // rows,),
+        in_specs=[pl.BlockSpec((rows, h), block), pl.BlockSpec((rows, 1), block)],
+        out_specs=[pl.BlockSpec((rows, h), block)],
+    )(q_ref, s_ref, out_ref.at[pl.ds(offset, n)])
+
+
 def _kernel(*refs):
     *pieces, out_ref = refs
     offset = 0
     for q_ref, s_ref in zip(pieces[::2], pieces[1::2]):
-        n, h = q_ref.shape
-        rows = _block_rows(n)
-        block = lambda i: (i, 0)  # noqa: E731
-        pltpu.emit_pipeline(
-            _dequant_block,
-            grid=(n // rows,),
-            in_specs=[pl.BlockSpec((rows, h), block), pl.BlockSpec((rows, 1), block)],
-            out_specs=[pl.BlockSpec((rows, h), block)],
-        )(q_ref, s_ref, out_ref.at[pl.ds(offset, n)])
-        offset += n
+        _dequant_into(q_ref, s_ref, out_ref, offset)
+        offset += q_ref.shape[0]
+
+
+def _first_half_kernel(q_ref, s_ref, out_ref):
+    _dequant_into(q_ref, s_ref, out_ref, 0)
+
+
+def _second_half_kernel(_, q_ref, s_ref, out_ref):
+    _dequant_into(q_ref, s_ref, out_ref, out_ref.shape[0] - q_ref.shape[0])
 
 
 @functools.partial(jax.jit, static_argnames=("interpret",))
@@ -81,3 +93,41 @@ def join_pieces(
         name="minimax_m3_rows_join",
         interpret=interpret,
     )(*operands)
+
+
+@functools.partial(jax.jit, static_argnames=("interpret",))
+def join_first_of_two(
+    q: jax.Array, scale: jax.Array, interpret: bool = False
+) -> jax.Array:
+    """`join_pieces` of two equal pieces, first piece only: ``[2 n, H]`` with
+    rows ``[0, n)`` written, so it can run before the second piece lands;
+    `join_second_of_two` writes the rest in place."""
+    assert scale.shape == (q.shape[0], 1), (q.shape, scale.shape)
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    return pl.pallas_call(
+        _first_half_kernel,
+        in_specs=[any_spec] * 2,
+        out_specs=any_spec,
+        out_shape=jax.ShapeDtypeStruct((2 * q.shape[0], q.shape[1]), jnp.bfloat16),
+        name="minimax_m3_rows_join_first",
+        interpret=interpret,
+    )(q, scale.astype(jnp.float32))
+
+
+@functools.partial(jax.jit, static_argnames=("interpret",), donate_argnums=0)
+def join_second_of_two(
+    joined: jax.Array, q: jax.Array, scale: jax.Array, interpret: bool = False
+) -> jax.Array:
+    """`join_first_of_two`'s block with the second piece's rows written."""
+    assert joined.shape == (2 * q.shape[0], q.shape[1]), (joined.shape, q.shape)
+    assert scale.shape == (q.shape[0], 1), (q.shape, scale.shape)
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    return pl.pallas_call(
+        _second_half_kernel,
+        in_specs=[any_spec] * 3,
+        out_specs=any_spec,
+        out_shape=jax.ShapeDtypeStruct(joined.shape, jnp.bfloat16),
+        input_output_aliases={0: 0},
+        name="minimax_m3_rows_join_second",
+        interpret=interpret,
+    )(joined, q, scale.astype(jnp.float32))

@@ -34,7 +34,11 @@ from vllm_torchtpu.layers.adapter.dense_fp4_shared import (
     shared_operands,
     shared_rows_enabled,
 )
-from vllm_torchtpu.models.minimax_m3.ops.rows_join import join_rows_op
+from vllm_torchtpu.models.minimax_m3.ops.rows_join import (
+    join_first_of_two_op,
+    join_rows_op,
+    join_second_of_two_op,
+)
 from vllm_torchtpu.models.minimax_m3.quant import (
     _KERNEL_SWIGLU,
     MiniMaxM3Mxfp8LinearMethod,
@@ -213,10 +217,16 @@ class MiniMaxM3MoE(nn.Module):
 
     def _join_pieces(self, pieces: list[Rows]) -> torch.Tensor:
         """The gathered pieces' bf16 rows in one block: e4m3 pieces in one
-        dequantizing pass (`kernels.rows_join`)."""
-        join = join_rows_op(len(pieces))
-        if join is not None and all(isinstance(p, tuple) for p in pieces):
-            return join(*(t for p in pieces for t in p))
+        dequantizing pass (`kernels.rows_join`), two equal ones per piece."""
+        if all(isinstance(p, tuple) for p in pieces):
+            if len(pieces) == 2 and pieces[0][0].shape == pieces[1][0].shape:
+                # Per piece, so the first piece's rows dequantize while the
+                # second is still being gathered.
+                joined = join_first_of_two_op(*pieces[0])
+                return join_second_of_two_op(joined, *pieces[1])
+            join = join_rows_op(len(pieces))
+            if join is not None:
+                return join(*(t for p in pieces for t in p))
         return torch.cat([_dequant(p) for p in pieces])
 
     @staticmethod
