@@ -38,6 +38,7 @@ from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streaminde
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
 from q38jax import qsa_proj
+from q38jax.env import env_bool, env_choice
 from q38jax.layout import AX, CHUNK_ALIGN, any_bad, check_chunk, check_ids, poison
 
 _bf = R._bf
@@ -46,7 +47,7 @@ mm = R.mm
 
 def _combine_mix(x, out, inj, p, idx: tuple[int, ...] = (), emit_x: bool = True):
     """Residual combine (skipped when out is None) then the HC mix of module p[idx]."""
-    if os.environ.get("Q38JAX_HC_KERNEL", "1") == "1":  # read per trace: --env lands after import
+    if env_bool("Q38JAX_HC_KERNEL", True):  # read per trace: --env lands after import
         tile = {k: int(os.environ[e]) for k, e in (("tm", "Q38JAX_HC_TM"), ("lc", "Q38JAX_HC_LC"))
                 if e in os.environ}  # tuning knobs, read at trace time
         return hc_kernel.combine_mix(x, out, inj, p, idx, emit_x, interpret=pallas_interpret(),
@@ -65,7 +66,7 @@ def _combine_mix(x, out, inj, p, idx: tuple[int, ...] = (), emit_x: bool = True)
 # CPU tests set this; anvil compiles for TPU on CPU hosts, so the backend can't decide it.
 def pallas_interpret() -> bool:
     """Set only by CPU tests; anvil compilers are CPU hosts compiling real TPU kernels."""
-    return os.environ.get("Q38JAX_PALLAS_INTERPRET", "0") == "1"
+    return env_bool("Q38JAX_PALLAS_INTERPRET", False)
 
 
 HALO = 16  # one bf16 sublane tile
@@ -462,8 +463,8 @@ def _pair_gather(x: jax.Array) -> jax.Array:
 def _sc_backend() -> SparseCoreTopK:
     """Q38JAX_SC_OVERLAP=1 (default): SparseCore top-k of chunk g overlaps the scoring of chunk g + 1
     (per-layer scheduling group slots). Q38JAX_SC_BOUNDED=1: copy only each row's live score prefix."""
-    bounded = os.environ.get("Q38JAX_SC_BOUNDED", "0") == "1"
-    if os.environ.get("Q38JAX_SC_OVERLAP", "1") == "1":
+    bounded = env_bool("Q38JAX_SC_BOUNDED", False)
+    if env_bool("Q38JAX_SC_OVERLAP", True):
         return SparseCoreTopK(bounded_copy=bounded)
     return _SequentialSparseCoreTopK(bounded_copy=bounded)
 
@@ -479,8 +480,7 @@ def _proj_groups(layer: int, rows: int):
     scheduling groups (section i -> group i), so they run while the SparseCore selects."""
     chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
     n = rows // chunk if rows % chunk == 0 else 1
-    on = (os.environ.get("Q38JAX_QPROJ_GROUPS", "1") == "1" and n > 1
-          and os.environ.get("Q38JAX_SC_OVERLAP", "1") == "1")
+    on = env_bool("Q38JAX_QPROJ_GROUPS", True) and n > 1 and env_bool("Q38JAX_SC_OVERLAP", True)
     base = slot_scheduling_group_ids(layer, n - 1) if on else 0
 
     def grp(i: int):
@@ -604,7 +604,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     kc_new = layout.kc_chunk_sp(jax.lax.all_gather(kc_l, AX, tiled=True))[None]
     kc = jax.lax.dynamic_update_slice(kc, kc_new, (0, c0 // (C.COMPRESS * C.KC_PAGE), 0, 0, 0))
 
-    sel_mode = os.environ.get("Q38JAX_SP_SEL", "split")
+    sel_mode = env_choice("Q38JAX_SP_SEL", "split", ("split", "pair", "single"))
     # The SparseCore call whose scheduling groups the projections join: split mode's first half
     # (slot 2 * layer, Tl rows), pair mode's pair call (slot layer, 2 * Tl rows).
     grp = (_proj_groups(layer * C.DCP, tl) if sel_mode == "split"
@@ -612,7 +612,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     # Q38JAX_SP_BALANCE=1: attention rows round-robin over devices in 128-row blocks (device d
     # gets block d of every device's rows), so a dense early-token range does not land on one
     # device; a_in / selection all-to-all in, the o_proj output all-to-all back.
-    balance = os.environ.get("Q38JAX_SP_BALANCE", "0") == "1"
+    balance = env_bool("Q38JAX_SP_BALANCE", False)
     g_rows = tl // nd
     a2a = lambda x: jax.lax.all_to_all(x, AX, 0, 0, tiled=True)
     if balance:
@@ -752,7 +752,7 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
     seq_len = c0 + (d // C.DCP + 1) * 2 * tl
     vals, gid = _select_shard(qi_pair, kc[0], seq_len, r, layer)
     half = lambda x, i: jax.lax.dynamic_slice_in_dim(x, i * tl, tl, 0)
-    local_sel = os.environ.get("Q38JAX_QSA_LOCAL_SEL", "1") == "1"
+    local_sel = env_bool("Q38JAX_QSA_LOCAL_SEL", True)
     if local_sel:
         # Each rank keeps its own winners of the pair merge as rank-local ids (no sort, no global
         # ids), then gathers them over the ranks owning the same pages: [T, 512], -1 elsewhere.

@@ -37,6 +37,7 @@ for _m in [m for m in sys.modules if m == "q38jax" or m.startswith("q38jax.")]:
 # Bind now: the checkout roots are on sys.path while the recipe imports, not at setup / run.
 from q38jax import config as C  # noqa: E402
 from q38jax import fast, layout, reference  # noqa: E402
+from q38jax.env import env_choice  # noqa: E402
 
 MAX_LEN = 262144  # max_model_len: cache rows
 
@@ -74,10 +75,7 @@ _STACKED = {"hc": 2, "qsa": 1, "gdn": 1, "moe": 1}  # leading stack dims (layer 
 
 
 def _winit() -> str:
-    init = os.environ.get("Q38JAX_WEIGHT_INIT", "anvil")
-    if init not in WEIGHT_INITS:
-        raise ValueError(f"Q38JAX_WEIGHT_INIT={init!r}: one of {WEIGHT_INITS}")
-    return init
+    return env_choice("Q38JAX_WEIGHT_INIT", "anvil", WEIGHT_INITS)
 
 
 def dummy_leaf(path: tuple[str, ...], shape: tuple[int, ...], dtype: Any) -> jax.Array:
@@ -185,7 +183,7 @@ class Q38JaxPrefill(JaxBenchCase):
         st["gdn_ssm"] = st["gdn_ssm"] * 0.1
         st["kv"] = [layout.kv_replicate(a) for a in st["kv"]]  # devices sharing a cache shard agree
         st["kc"] = [layout.kc_replicate(a) for a in st["kc"]]
-        if os.environ.get("Q38JAX_CACHE_INIT", "pattern") == "zero":  # prior QSA context all zeros
+        if env_choice("Q38JAX_CACHE_INIT", "pattern", ("pattern", "zero")) == "zero":  # prior QSA context all zeros
             st["kv"] = [jnp.zeros_like(a) for a in st["kv"]]
             st["kc"] = [jnp.zeros_like(a) for a in st["kc"]]
         t = bucket.tokens

@@ -16,6 +16,7 @@ from jax.sharding import PartitionSpec as P
 
 from q38jax import config as C
 from q38jax.config import BF16, F32, FP8
+from q38jax.env import env_choice
 
 AX = "x"
 SP_PAGE = 512  # sequence-parallel QSA: KV page rows (tokens), one table entry each
@@ -26,10 +27,7 @@ def qsa_sp() -> bool:
     """Q38JAX_QSA_LAYOUT=sp: sequence-parallel QSA (each device its own tokens with all 24 heads,
     full replicated KV / indexer caches, rows hold both kv heads: K0, V0, K1, V1); dcp: the q38mm
     baseline's head-parallel DCP-pair layout. Read per call (anvil applies --env after import)."""
-    mode = os.environ.get("Q38JAX_QSA_LAYOUT", "sp")
-    if mode not in ("sp", "dcp"):
-        raise ValueError(f"Q38JAX_QSA_LAYOUT={mode}: sp or dcp")
-    return mode == "sp"
+    return env_choice("Q38JAX_QSA_LAYOUT", "sp", ("sp", "dcp")) == "sp"
 
 
 # Each routed expert is held by moe_replicas() consecutive devices (a chip's two TensorCores at 2), so
