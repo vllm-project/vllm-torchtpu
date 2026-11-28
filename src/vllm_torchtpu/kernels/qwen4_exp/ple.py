@@ -152,6 +152,36 @@ def resident_lookup(
     )
 
 
+# Per-token reads of per-request tables are one-hot selects up to this many
+# [tokens, requests] pairs (decode and verify steps) and gathers above it.
+SELECT_MAX_PAIRS = 4096
+
+
+def request_rows(table, req, column=None):
+    """``table[req]`` (``table[req, column]`` with ``column``) for in-range
+    per-token indices ``req``.
+
+    At decode sizes, compare-selects over the requests (and columns), which
+    XLA fuses into their consumers, where a gather from a small table is an op
+    of its own. Exactly one entry is picked either way, so values are equal.
+    """
+    requests = table.shape[0]
+    if req.size * requests > SELECT_MAX_PAIRS:
+        return table[req] if column is None else table[req, column]
+    hit = req[:, None] == jnp.arange(requests, dtype=req.dtype)
+    rows = _pick(hit.reshape(hit.shape + (1,) * (table.ndim - 1)), table[None])
+    if column is None:
+        return rows
+    return _pick(column[:, None] == jnp.arange(rows.shape[1], dtype=column.dtype), rows)
+
+
+def _pick(hit, values):
+    """The one entry of ``values`` per row that ``hit`` marks along axis 1."""
+    if values.dtype == jnp.bool_:
+        return (hit & values).any(axis=1)
+    return jnp.where(hit, values, 0).sum(axis=1, dtype=values.dtype)
+
+
 def short_conv(
     x,
     weight,
@@ -182,8 +212,9 @@ def short_conv(
     slots = state_indices.astype(jnp.int32)
     t = jnp.arange(token_count, dtype=jnp.int32)
     req = jnp.minimum(jnp.sum(t[:, None] >= starts[None, 1:], axis=1), requests - 1)
-    relative = t - starts[req]
-    valid = (t < starts[-1]) & (slots[req] >= 0)
+    first = request_rows(starts[:-1], req)
+    relative = t - first
+    valid = (t < starts[-1]) & (request_rows(slots, req) >= 0)
     safe_slots = jnp.clip(slots, 0, history.shape[0] - 1)
     state_len = history.shape[1]
     # VLLM_TPU_PLE_CONV_HISTORY_FAST: request-owned history starts at packed
@@ -223,12 +254,13 @@ def short_conv(
             # A one-tap convolution has no historical state and only distance 0.
             past = (
                 history[
-                    safe_slots[req], jnp.clip(position + state_len, 0, state_len - 1)
+                    request_rows(safe_slots, req),
+                    jnp.clip(position + state_len, 0, state_len - 1),
                 ]
                 if state_len
                 else jnp.zeros_like(x)
             )
-            past = jnp.where(has_initial_states[req, None], past, 0)
+            past = jnp.where(request_rows(has_initial_states, req)[:, None], past, 0)
             value = jnp.where((position >= 0)[:, None], current, past)
         accum = accum + value.astype(jnp.float32) * weight[:, tap].astype(jnp.float32)
     pre = _bf16(accum)

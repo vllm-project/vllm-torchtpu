@@ -75,10 +75,14 @@ def _reference_conv(x, weight, history, starts, slots, initial, dilation, owned)
 @pytest.mark.parametrize("seed", range(6))
 @pytest.mark.parametrize("fast", ["0", "1"])
 @pytest.mark.parametrize("owned", [False, True])
-def test_short_conv_matches_dense_reference(monkeypatch, seed, fast, owned):
+@pytest.mark.parametrize("select", [True, False])
+def test_short_conv_matches_dense_reference(monkeypatch, seed, fast, owned, select):
     """Covers every tap row source: in-step shift, history, zero (no initial
-    state), decode and verify rows, chunks shorter than a tap, padding."""
+    state), decode and verify rows, chunks shorter than a tap, padding; with
+    per-request reads as selects and as gathers (``request_rows``)."""
     monkeypatch.setenv("VLLM_TPU_PLE_CONV_HISTORY_FAST", fast)
+    if not select:
+        monkeypatch.setattr(ple, "SELECT_MAX_PAIRS", 0)
     rng = np.random.default_rng(seed)
     dilation, kernel, channels = 1 + seed % 3, 4, 16
     requests = int(rng.integers(1, 6))
@@ -109,6 +113,24 @@ def test_short_conv_matches_dense_reference(monkeypatch, seed, fast, owned):
         np.testing.assert_array_equal(
             np.asarray(actual).view(np.uint16), want.view(np.uint16)
         )
+
+
+@pytest.mark.parametrize("tokens,requests", [(16, 16), (5, 3), (300, 16)])
+def test_request_rows_select_matches_gather(tokens, requests):
+    rng = np.random.default_rng(tokens + requests)
+    req = jnp.asarray(rng.integers(0, requests, tokens), jnp.int32)
+    column = jnp.asarray(rng.integers(0, 4, tokens), jnp.int32)
+    tables = [
+        jnp.asarray(rng.integers(-(2**31), 2**31 - 1, requests), jnp.int32),
+        jnp.asarray(rng.random(requests) < 0.5),
+        jnp.asarray(rng.integers(-(2**31), 2**31 - 1, (requests, 4)), jnp.int32),
+    ]
+    for table in tables:
+        np.testing.assert_array_equal(ple.request_rows(table, req), table[req])
+    table = tables[-1]
+    np.testing.assert_array_equal(
+        ple.request_rows(table, req, column), table[req, column]
+    )
 
 
 def test_fp8_decode_matches_rounded_widening():
