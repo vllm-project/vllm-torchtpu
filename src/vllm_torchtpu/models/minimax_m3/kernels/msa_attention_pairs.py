@@ -124,13 +124,30 @@ def _kernel(
     k_row: int,
     v_row: int,
     sm_scale: float,
+    last_rows: int,
 ):
     window, _, head_dim = q_ref.shape
     first_token = pl.multiple_of(pl.program_id(0) * window, window)
-    q_copy = pltpu.make_async_copy(
-        q_hbm_ref.at[pl.ds(first_token, window)], q_ref, io_sem.at[0]
-    )
-    q_copy.start()
+    last = pl.program_id(0) == pl.num_programs(0) - 1
+
+    def q_copy(rows):
+        return pltpu.make_async_copy(
+            q_hbm_ref.at[pl.ds(first_token, rows)],
+            q_ref.at[pl.ds(0, rows)],
+            io_sem.at[0],
+        )
+
+    def q_copies(op):
+        """The window's query rows; the last window's may stop short. Its
+        rows past them are stale and only padding pair words read them,
+        whose terms go to spare accumulator rows (`attend`)."""
+        if last_rows == window:
+            op(q_copy(window))
+            return
+        pl.when(~last)(lambda: op(q_copy(window)))
+        pl.when(last)(lambda: op(q_copy(last_rows)))
+
+    q_copies(lambda copy: copy.start())
     row_width = kv_buf.shape[-1]
     page_size = kv_buf.shape[2] * 8
     num_pairs = num_pairs_ref[pl.program_id(0)]
@@ -309,7 +326,7 @@ def _kernel(
         for b in range(_UNIT):
             issue(b, b)
 
-    q_copy.wait()
+    q_copies(lambda copy: copy.wait())
     jax.lax.fori_loop(0, -(-num_blocks // _UNIT), body, 0)
 
     # Head-major output: each head's rows are every (H + 8)-th sums row.
@@ -342,9 +359,14 @@ def _kernel(
         out_copy(c).start()
         return carry
 
-    jax.lax.fori_loop(0, chunks, finish, 0)
-    for c in range(max(chunks - 2, 0), chunks):
-        out_copy(c).wait()
+    num_chunks = jnp.where(last, last_rows // tokens, chunks)
+    jax.lax.fori_loop(0, num_chunks, finish, 0)
+
+    @pl.when(num_chunks >= 2)
+    def _drain():
+        out_copy(num_chunks - 2).wait()
+
+    out_copy(num_chunks - 1).wait()
 
 
 def _width(n):
@@ -695,14 +717,19 @@ def msa_sparse_attention_pairs(
             f"{num_heads} heads, D {head_dim}, {page_size}-slot pages, "
             f"{num_keys} page keys, window {window}"
         )
-    q, selected, local_page, local_limit = msa_attention_lse._pad_tokens(
-        q, selected, local_page, local_limit, window
+    tokens = math.gcd(window, 256)  # an output chunk
+    # The queries and output take whole chunks, not windows: the last window
+    # reads and writes its chunks only (c64 7,680-token mixed steps: a pad of
+    # q to 4,096 rows and a slice of the output back, 25.3 us per layer,
+    # twin j-b723c516).
+    q = jnp.pad(q, ((0, -num_tokens % tokens), (0, 0), (0, 0)))
+    _, selected, local_page, local_limit = msa_attention_lse._pad_tokens(
+        (), selected, local_page, local_limit, window
     )
     blocks, words, num_pairs, width_blocks = _work(
         selected, local_page, local_limit, window, page_size, interpret
     )
-    windows = q.shape[0] // window
-    tokens = math.gcd(window, 256)  # an output chunk
+    windows = selected.shape[0] // window
     # One buffer: with two of a 2,048-token window's blocks, a call of two
     # windows ran 155 ms instead of 0.67 ms (op bench j-ffe043b7, j-eef1a888).
     smem = pl.BlockSpec(
@@ -720,6 +747,7 @@ def msa_sparse_attention_pairs(
             k_row=k_scale_row,
             v_row=v_scale_row,
             sm_scale=sm_scale,
+            last_rows=q.shape[0] - (windows - 1) * window,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
@@ -752,9 +780,7 @@ def msa_sparse_attention_pairs(
                 pltpu.SemaphoreType.DMA((4,)),
             ],
         ),
-        out_shape=jax.ShapeDtypeStruct(
-            (num_heads, windows * window, head_dim), q.dtype
-        ),
+        out_shape=jax.ShapeDtypeStruct((num_heads, q.shape[0], head_dim), q.dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=msa_attention._VMEM_LIMIT_BYTES,

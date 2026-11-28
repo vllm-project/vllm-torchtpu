@@ -59,7 +59,11 @@ def _inputs(rng, num_tokens, num_real, crowd):
     return q, table, keys, local_key, local_limit
 
 
-@pytest.mark.parametrize("num_tokens,num_real,window", [(70, 67, 32), (40, 40, 1024)])
+# (80, 77, 48): 16-token output chunks, the last window's 32 rows short of
+# the window.
+@pytest.mark.parametrize(
+    "num_tokens,num_real,window", [(70, 67, 32), (40, 40, 1024), (80, 77, 48)]
+)
 @pytest.mark.parametrize("crowd", [False, True])
 def test_pairs_match_reference_and_tiles(num_tokens, num_real, window, crowd):
     rng = np.random.default_rng(num_tokens + crowd)
