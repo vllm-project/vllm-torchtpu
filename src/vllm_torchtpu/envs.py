@@ -337,6 +337,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MAMBA_DECODE_CHECKPOINT: bool = True
     VLLM_TPU_KV_COORD_TAIL_SCAN: bool = False
     VLLM_TPU_KV_COORD_GROUP_REPLAY: bool = False
+    VLLM_TPU_GIL_SWITCH_INTERVAL_US: int = 0
     VLLM_TPU_MAMBA_TAIL_FOLD: bool = False
     VLLM_TPU_MAMBA_TAIL_FOLD_UNIT: int = 0
     VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP: bool = False
@@ -2348,6 +2349,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # identical (core/kv_coord_replay.py). Exact. Host-only.
     "VLLM_TPU_KV_COORD_GROUP_REPLAY": env_bool(
         "VLLM_TPU_KV_COORD_GROUP_REPLAY", default=False
+    ),
+    # Every vLLM process: the interpreter's GIL switch interval in us (0 keeps
+    # Python's 5 ms). A thread that wakes up (a worker's async-output copy, an
+    # engine-core I/O thread) waits up to this long for the GIL while the step
+    # loop runs Python. Host-only.
+    "VLLM_TPU_GIL_SWITCH_INTERVAL_US": env_nonnegative_int(
+        "VLLM_TPU_GIL_SWITCH_INTERVAL_US", 0
     ),
     # Qwen4Exp unified pool: finish a prefill in one chunk instead of
     # splitting off the tokens past its last Mamba block boundary, and write
