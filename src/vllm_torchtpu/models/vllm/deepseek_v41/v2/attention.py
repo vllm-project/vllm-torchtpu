@@ -1743,6 +1743,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                             swa_valid,
                             query_start_loc=keys_meta.query_start_loc,
                         )
+                        if self._fused_preprocess:
+                            # Q-B then runs while the TensorCore waits for the
+                            # SparseCore selection, not beside the KV gather
+                            # the selection feeds, which slows its weight stream.
+                            selected = preprocess_ops.after()(selected, q)
                     if stage_cache is None or not tiled:
                         # Keep the persistent buffer's physical shape across compile
                         # buckets when not sharing stage-scoped main_records directly.
@@ -2211,6 +2216,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             preprocess_ops.qa_rope(True, eps, kv_words=self._csa2)
             preprocess_ops.qa_rope(False, eps)  # DSpark context KV
             preprocess_ops.qb_rope()
+            preprocess_ops.after()
             if self.compressor is not None:
                 ratio = self.compress_ratio
                 if ratio == 2:

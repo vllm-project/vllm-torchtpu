@@ -426,6 +426,10 @@ def _source_attention(
     )
     if not source_attention_supported(tokens, score_width, layout_args, topk):
         records = main_records(0, select_fp8_indexer_jax(*selection)[0])
+        # Q-B then runs while the TensorCore waits for the selection's
+        # SparseCore top-k, not beside the KV gather, which slows its stream
+        # (an ordering edge only, harmless when q is not from the Q-B kernel).
+        records, q = jax.lax.optimization_barrier((records, q))
         output, words, gathered_scales, counts = _gather_attend(
             q,
             raw,
