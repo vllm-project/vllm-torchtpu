@@ -34,8 +34,9 @@ def qsa_sp() -> bool:
 # Each routed expert is held by moe_replicas() consecutive devices (a chip's two TensorCores at 2), so
 # the MoE kernel can split a replica group's rows evenly between them (baseline_kernels/moe/layer.py).
 def moe_replicas() -> int:
-    """Q38JAX_MOE_REPLICAS (default 2), read per call: anvil applies env after import."""
-    return int(os.environ.get("Q38JAX_MOE_REPLICAS", "2"))
+    """Q38JAX_MOE_REPLICAS (default 1: no gain on the whole chunk under either synthetic init, and
+    2 costs +15 GB / TC), read per call: anvil applies env after import."""
+    return int(os.environ.get("Q38JAX_MOE_REPLICAS", "1"))
 
 
 MOE_KEYS = ("w13", "w13_s", "w2", "w2_s")

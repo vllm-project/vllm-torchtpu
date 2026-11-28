@@ -26,8 +26,8 @@ Weight format: fp8 e4m3 with per-output-channel f32 scales (the baseline requant
 block-128 checkpoint this way at load); activations, intermediates and the EP wire are
 per-row dynamic fp8.
 
-q38jax load balancing (layer.balanced_slots): with layout.mirror_experts weights, each group of
-R devices (a chip's 2 TensorCores at the default R=2) holds the group's R * 64 experts. The group's
+q38jax load balancing (layer.balanced_slots), opt-in with Q38JAX_MOE_REPLICAS=2: with
+layout.mirror_experts weights, each group of R devices (a chip's 2 TensorCores at R=2) holds the group's R * 64 experts. The group's
 rows are cut into R equal
 contiguous ranges (at most R - 1 experts split by row); range j's pairs are renamed to slot ids of
 device g*R + j and the unchanged plan / expert / combine kernels run on R * 512 slots.
