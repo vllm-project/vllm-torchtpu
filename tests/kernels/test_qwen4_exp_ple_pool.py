@@ -73,6 +73,47 @@ def test_qsa_ring_tag_dma_preserves_exact_bytes_and_inactive_owners(fp8, batch):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("count,group", [(45, 32), (13, 4), (6, 1)])
+def test_write_region_groups_write_exact_rows(monkeypatch, fp8, count, group):
+    """Grouped row DMAs, a partial last group included: each positive id's
+    region reads back its row and every other pool byte is unchanged."""
+    from vllm_torchtpu.kernels.qwen4_exp import pool as pool_module
+
+    monkeypatch.setattr(pool_module, "WRITE_GROUP_ROWS", group)
+    rng = np.random.default_rng(count)
+    carrier, packing = (jnp.float8_e4m3fn, 4) if fp8 else (jnp.bfloat16, 2)
+    shape = (count + 4, 16, 1, packing, 256)
+    host = rng.integers(0, 256, size=np.prod(shape) * (4 // packing), dtype=np.uint8)
+    host = host.view(np.dtype(carrier)).reshape(shape)
+    elements, tok0, ntok = 9 * 128 + 5, 3, 3  # the last token partly padding
+    values = jnp.asarray(rng.normal(size=(count, elements)), jnp.bfloat16)
+    ids = rng.permutation(np.arange(1, count + 4))[:count].astype(np.int32)
+    ids[rng.random(count) < 0.3] = 0
+    ids[rng.random(count) < 0.2] = -1
+    written = ids > 0
+    pool = jax.jit(write_region, static_argnames=("tok0",))(
+        jnp.asarray(host), values, jnp.asarray(ids), tok0=tok0
+    )
+    restored = jax.jit(read_region, static_argnames=("elements", "dtype", "tok0"))(
+        pool,
+        jnp.asarray(ids[written]),
+        elements=elements,
+        dtype=jnp.bfloat16,
+        tok0=tok0,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(restored).view(np.uint16),
+        np.asarray(values)[written].view(np.uint16),
+    )
+    touched = np.zeros(shape[:2], bool)
+    touched[ids[written], tok0 : tok0 + ntok] = True
+    after = np.asarray(pool).view(np.uint8).reshape(shape[:2] + (-1,))
+    before = host.view(np.uint8).reshape(after.shape)
+    np.testing.assert_array_equal(after[~touched], before[~touched])
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("dtype", ["bfloat16", "float8_e4m3fn"])
 @pytest.mark.parametrize("channels", [128, 10240])
 def test_pooled_ple_matches_private_state_and_preserves_other_pages(dtype, channels):
