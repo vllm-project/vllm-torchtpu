@@ -88,7 +88,7 @@ def _swa_publish_plan(records: jax.Array) -> tuple[jax.Array, ...]:
 def _fake_swa_publish_plan(records):
     groups, slots = records.shape[0], swa_plan_slots(records.shape[1])
     return (
-        records.new_empty((groups * 3 * 4 * slots,)),
+        records.new_empty((groups * 3 * slots,)),
         records.new_empty((groups * slots, 128)),
     )
 
