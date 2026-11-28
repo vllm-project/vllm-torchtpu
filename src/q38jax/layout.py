@@ -71,13 +71,14 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E) 
         "norm": _s(mesh, (ng, C.DV), BF16, R),
         "wout": _s(mesh, (ng, C.VAL_DIM, C.H), BF16, R),  # out_proj runs token-parallel
     }
-    ex = P(None, AX, None, None)
+    # Routed experts as the q38mm baseline serves them: fp8 with per-output-channel scales.
+    ex, exs = P(None, AX, None, None), P(None, AX, None)
     moe = {
         "router": _s(mesh, (layers, C.H, experts), BF16, R),
         "w13": _s(mesh, (layers, experts, C.H, 2 * C.FF), FP8, ex),
-        "w13_s": _s(mesh, (layers, experts, C.H // C.QBLOCK, 2 * C.FF // C.QBLOCK), F32, ex),
+        "w13_s": _s(mesh, (layers, experts, 2 * C.FF), F32, exs),
         "w2": _s(mesh, (layers, experts, C.FF, C.H), FP8, ex),
-        "w2_s": _s(mesh, (layers, experts, C.FF // C.QBLOCK, C.H // C.QBLOCK), F32, ex),
+        "w2_s": _s(mesh, (layers, experts, C.H), F32, exs),
         "sw13": _s(mesh, (layers, C.H, 2 * C.SHARED_FF), BF16, R),
         "sw2": _s(mesh, (layers, C.SHARED_FF, C.H), BF16, R),
         "sgate": _s(mesh, (layers, C.H, 1), BF16, R),

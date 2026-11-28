@@ -14,7 +14,6 @@ from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
@@ -22,7 +21,8 @@ from jax.sharding import PartitionSpec as P
 from q38jax import config as C
 from q38jax import reference as R
 from q38jax.config import BF16, F32, FP8
-from q38jax import hc_kernel, layout, moe
+from q38jax import hc_kernel, layout
+from q38jax.baseline_kernels.moe import layer as moe_fused
 from q38jax.baseline_kernels import dcp_select
 from q38jax.baseline_kernels.block_sparse_gqa_prefill import block_sparse_gqa_prefill
 from q38jax.baseline_kernels.fused_dcp_blocks import fused_dcp_blocks
@@ -477,38 +477,13 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False):
 
 
 def moe_local(m_in, w, layer: int):
-    """w: layer-stacked MoE weights; the Pallas BlockSpecs index the layer (no weight copy)."""
-    d = jax.lax.axis_index(AX)
-    e_loc = w["w13"].shape[1]
-    tw, ti = moe.route(_bf(mm(m_in, w["router"][layer])).astype(F32))
-    xq, xs = R.quant_act(m_in)  # per token, so quantizing before the gather matches the reference
-    ti_all = jax.lax.all_gather(ti, AX, tiled=True)
-    tw_all = jax.lax.all_gather(tw, AX, tiled=True)
-    t = ti_all.shape[0]
-    plan = moe.plan(ti_all, tw_all, d * e_loc, e_loc)
-    rows = moe.invert(plan)
-    if moe.fp8_mxu():
-        xp = jax.lax.all_gather(moe.pack_fp8_rows(xq, xs), AX, tiled=True)
-        y = moe.expert_ffn8(xp, plan, rows, w["w13"], w["w13_s"], w["w2"], w["w2_s"], layer)
-    else:
-        xq_all = jax.lax.all_gather(xq, AX, tiled=True)
-        xs_all = jax.lax.all_gather(xs, AX, tiled=True)
-        xd = _bf((xq_all.astype(F32).reshape(t, -1, C.QBLOCK) * xs_all[..., None]).reshape(t, C.H))
-        y = moe.expert_ffn(moe.pack_rows(xd), plan, rows, w["w13"], w["w13_s"], w["w2"],
-                           w["w2_s"], layer)
-    # Part q combines the q-th slice of every device's tokens, so its reduce-scatter can run
-    # while part q + 1 combines.
-    tl = m_in.shape[0]
-    per_dev = tl // moe.TT
-    ns = moe.nsplit() if tl % moe.TT == 0 and per_dev >= moe.nsplit() else 1
-    parts = []
-    for q in range(ns):
-        sl = range(q * per_dev // ns, (q + 1) * per_dev // ns)
-        tiles = (np.arange(t // moe.TT) if ns == 1 else
-                 np.array([dv * per_dev + j for dv in range(t // tl) for j in sl]))
-        parts.append(jax.lax.psum_scatter(moe.combine(y, plan, t, tiles), AX,
-                                          scatter_dimension=0, tiled=True))
-    routed = jnp.concatenate(parts, 0)  # [Tl, H]
+    """Routed experts: the q38mm baseline's fused EP kernel (fp8 rows all-gathered, each
+    expert's rows pushed back to their token's shard, then combined); w is layer-stacked and
+    the kernel indexes the layer (no weight copy)."""
+    routed = moe_fused.fused_moe_local(
+        m_in, _bf(mm(m_in, w["router"][layer])).astype(F32), w["w13"], w["w2"], w["w13_s"],
+        w["w2_s"], me=jax.lax.axis_index(AX), axis_name=AX, ep=jax.lax.axis_size(AX),
+        topk=C.TOPK, layer=layer)
     sgu = mm(m_in, w["sw13"][layer])
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     shared = mm(sh, w["sw2"][layer]) * jax.nn.sigmoid(mm(m_in, w["sgate"][layer]))
