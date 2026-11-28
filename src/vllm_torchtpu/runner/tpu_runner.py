@@ -301,7 +301,8 @@ def _update_read_offsets_impl(
     Each of `groups` is a [width] slot tensor; `next_tokens` the rejection
     sampler output ([>= num_reqs, K+1], INVALID_TOKEN_ID-padded); `num_reqs`
     a 0-d tensor, so it enters as a value, not a shape. Rows past it take
-    offset 0 (their slots are the null block)."""
+    offset 0 (their slots are the null block). Counts, offsets and the slot
+    indices stay int32: int64 compiles to paired 32-bit ops on the TPU."""
     width = groups[0].shape[-1]
     rows = next_tokens.shape[0]
     if rows >= width:
@@ -310,18 +311,20 @@ def _update_read_offsets_impl(
         next_tokens = torch.nn.functional.pad(
             next_tokens, (0, 0, 0, width - rows), value=INVALID_TOKEN_ID
         )
-    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1)
-    valid = torch.arange(width, device=read_offsets.device) < num_reqs
+    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32)
+    valid = (
+        torch.arange(width, dtype=torch.int32, device=read_offsets.device) < num_reqs
+    )
     offsets = torch.where(valid, (num_valid - 1).clamp(min=0), 0).to(read_offsets.dtype)
     if any(g.ndim == 2 for g in groups):
         # VLLM_TPU_STAGED_WALK_STACKED: [G, width] stacks; row-major flattening
         # is the per-group concatenation order.
-        indices = torch.cat([g.reshape(-1) for g in groups], dim=0).long()
+        indices = torch.cat([g.reshape(-1) for g in groups], dim=0)
         read_offsets.index_put_(
             (indices,), offsets.repeat(sum(g.numel() // width for g in groups))
         )
         return
-    indices = torch.cat(groups, dim=0).long() if len(groups) > 1 else groups[0].long()
+    indices = torch.cat(groups, dim=0) if len(groups) > 1 else groups[0]
     read_offsets.index_put_((indices,), offsets.repeat(len(groups)))
 
 
@@ -504,8 +507,11 @@ def _verify_fused_impl(
         return next_tokens
     # Per-row read offsets (`_update_read_offsets_impl` before its group
     # pad/scatter): rows past num_reqs take 0.
-    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1)
-    valid = torch.arange(next_tokens.shape[0], device=next_tokens.device) < num_reqs
+    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32)
+    valid = (
+        torch.arange(next_tokens.shape[0], dtype=torch.int32, device=next_tokens.device)
+        < num_reqs
+    )
     row_offsets = torch.where(valid, (num_valid - 1).clamp(min=0), 0)
     return next_tokens, row_offsets
 
@@ -6319,7 +6325,7 @@ class TPUModelRunner(GPUModelRunner):
             self.mamba_slot_read_offsets.index_put_((all_indices,), all_offsets)
 
     def _num_reqs_tensor(self, num_reqs: int) -> torch.Tensor:
-        """A cached 0-d int64 device tensor holding `num_reqs` (read-only), so
+        """A cached 0-d int32 device tensor holding `num_reqs` (read-only), so
         the per-step read-offset update does not upload a fresh scalar."""
         cache = getattr(self, "_num_reqs_device", None)
         if cache is None:
@@ -6327,7 +6333,7 @@ class TPUModelRunner(GPUModelRunner):
             self._num_reqs_device = cache
         t = cache.get(num_reqs)
         if t is None:
-            t = torch.tensor(num_reqs, dtype=torch.int64, device=self.device)
+            t = torch.tensor(num_reqs, dtype=torch.int32, device=self.device)
             cache[num_reqs] = t
         return t
 
