@@ -655,6 +655,13 @@ def _proj_groups(layer: int, rows: int):
     return grp
 
 
+def _idx_bq() -> tuple[int, int, int]:
+    """Q38JAX_IDX_BQ: queries per indexer scoring block (decode, prefill, mixed passes); each block
+    streams the whole kc once."""
+    bq = int(env_choice("Q38JAX_IDX_BQ", "128", ("128", "256")))
+    return (1, bq, bq)
+
+
 def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: jax.Array, layer: int,
                   page_indices: jax.Array | None = None,
                   groups: tuple[int | None, int | None] | None = None):
@@ -675,7 +682,7 @@ def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: j
         jnp.array([0, rows], jnp.int32), jnp.array([0, 0, 1], jnp.int32),
         k=C.TOPK_BLOCKS, compression_ratio=C.COMPRESS,
         num_kv_pages_per_block=(256 // C.KC_PAGE, 1024 // C.KC_PAGE, 1024 // C.KC_PAGE),
-        num_queries_per_block=(1, 128, 128), decode_req_batch_size=8,
+        num_queries_per_block=_idx_bq(), decode_req_batch_size=8,
         chunk_tokens=chunk if rows % chunk == 0 else None, cp_size=C.DCP, cp_rank=rank,
         interleave_size=C.DCP_PAGE, return_scores=True,
         components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
@@ -701,7 +708,7 @@ def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int) -> 
         jnp.array([0, rows], jnp.int32), jnp.array([0, 0, 1], jnp.int32),
         k=C.TOPK_BLOCKS, compression_ratio=C.COMPRESS,
         num_kv_pages_per_block=(256 // C.KC_PAGE, 1024 // C.KC_PAGE, 1024 // C.KC_PAGE),
-        num_queries_per_block=(1, 128, 128), decode_req_batch_size=8,
+        num_queries_per_block=_idx_bq(), decode_req_batch_size=8,
         chunk_tokens=chunk if rows % chunk == 0 else None,
         components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
         skip_empty_seqs=True, rowlen_onehot=True, hoist_step_metadata=True,
