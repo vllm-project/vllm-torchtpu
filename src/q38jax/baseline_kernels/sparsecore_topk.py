@@ -937,6 +937,8 @@ def sparsecore_topk(
     # of each row is never read. It needs a full wave of rows (b >= 32) and a
     # row that fits single-buffered; otherwise the partitioned path runs.
     bounded = bounded_copy and b >= 32 and _align_to(n, LANES) <= BOUNDED_MAX_WORDS
+    if bounded_copy and not bounded:
+        raise ValueError(f"bounded_copy needs b >= 32 rows of <= {BOUNDED_MAX_WORDS} words: {b=}, {n=}")
     p = 1 if bounded else _pick_partition(b, n, k)
     return _sc_topk_direct(
         scores,

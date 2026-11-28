@@ -2,7 +2,6 @@
 """QSA block-sparse prefill with query-block reuse across paged KV tiles."""
 
 import functools
-import os
 
 import jax
 import jax.numpy as jnp
@@ -11,6 +10,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 import logging
+
+from q38jax.env import env_opt_bool
 
 from . import envs
 from . import rpa_utils as utils
@@ -289,6 +290,15 @@ def bitset_chunk_ranges(word_layout, words):
     return lo, jnp.maximum(hi, lo)
 
 
+def _bitset_direct(usable: bool) -> bool:
+    """Q38JAX_BITSET_DIRECT: on where usable unless 0; an explicit 1 raises where it is not."""
+    req = env_opt_bool("Q38JAX_BITSET_DIRECT")
+    if req and not usable:
+        raise ValueError("Q38JAX_BITSET_DIRECT=1 needs width == query_block and no owned-word "
+                         "remap (or local_blocks)")
+    return usable and req is not False
+
+
 def _selection_bitset(
     blocks,
     lengths,
@@ -319,7 +329,8 @@ def _selection_bitset(
     tokens = blocks.shape[0]
     nblocks = tokens // query_block
     word, bit = _selection_words(blocks, lengths, ratio=ratio, groups=groups)
-    if owned is None and os.environ.get("Q38JAX_BITSET_DIRECT", "1") == "1" and width == query_block:
+    direct = _bitset_direct(width == query_block and (owned is None or local_blocks))
+    if owned is None and direct:
         return _selection_bitset_direct(jnp.where((blocks >= 0) & (blocks < groups), blocks, -1),
                                         word[:, -1], bit[:, -1], words=words,
                                         query_block=query_block, interpret=interpret)
@@ -329,7 +340,7 @@ def _selection_bitset(
         local = (tw // (per_tile * world)) * per_tile + tw % per_tile
         keep = (tw >= 0) & ((tw // per_tile) % world == rank) & (local < live_words)
         ok = blocks >= 0
-        if os.environ.get("Q38JAX_BITSET_DIRECT", "1") == "1" and width == query_block:
+        if direct:
             return _selection_bitset_direct(blocks, jnp.where(keep, local, -1)[:, 0],
                                             jnp.where(keep, bit[:, -1:], 0)[:, 0], words=words,
                                             query_block=query_block, interpret=interpret)

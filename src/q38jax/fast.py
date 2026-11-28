@@ -475,10 +475,20 @@ class _SequentialSparseCoreTopK(SparseCoreTopK):
     overlaps_scoring: ClassVar[bool] = False
 
 
+def _sc_chunk(rows: int) -> int:
+    """Q38JAX_SC_CHUNK selection rows per SparseCore top-k chunk; raises where the requested
+    overlap (Q38JAX_SC_OVERLAP) cannot split rows into chunks."""
+    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    if rows > chunk and rows % chunk and env_bool("Q38JAX_SC_OVERLAP", True):
+        raise ValueError(f"Q38JAX_SC_OVERLAP: {rows} selection rows are not a multiple of "
+                         f"Q38JAX_SC_CHUNK={chunk}")
+    return chunk
+
+
 def _proj_groups(layer: int, rows: int):
     """Q38JAX_QPROJ_GROUPS=1: put the selection-independent projections into the SparseCore top-k
     scheduling groups (section i -> group i), so they run while the SparseCore selects."""
-    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    chunk = _sc_chunk(rows)
     n = rows // chunk if rows % chunk == 0 else 1
     on = env_bool("Q38JAX_QPROJ_GROUPS", True) and n > 1 and env_bool("Q38JAX_SC_OVERLAP", True)
     base = slot_scheduling_group_ids(layer, n - 1) if on else 0
@@ -498,7 +508,7 @@ def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: j
     Returns (f32 scores, global group ids; EMPTY unfilled) [rows, 512].
     """
     rows = qi_pair.shape[0]
-    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    chunk = _sc_chunk(rows)
     q = jnp.pad(qi_pair, ((0, 0), (0, 0), (0, C.KC_LANES - C.DIDX)))
     idx, bits = streamindex_topk(
         q, jnp.ones((rows, C.NIDX), F32),  # unit weights: score = sum_h relu(q_h . k) as the reference
@@ -525,7 +535,7 @@ def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int) -> 
     """Top-512 global group ids [rows, 512] (-1 unfilled, any order) of this device's rows qi
     [rows, NIDX, DIDX], the request's last rows up to seq_len, over the full indexer cache."""
     rows = qi.shape[0]
-    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    chunk = _sc_chunk(rows)
     q = jnp.pad(qi, ((0, 0), (0, 0), (0, C.KC_LANES - C.DIDX)))
     return streamindex_topk(
         q, jnp.ones((rows, C.NIDX), F32), kc, seq_len.reshape(1), jnp.arange(kc.shape[0], dtype=jnp.int32),
