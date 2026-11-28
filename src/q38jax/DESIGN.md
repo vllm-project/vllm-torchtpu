@@ -8,7 +8,9 @@ residual (HC 4 streams x 2560)  SP: tokens/8 per device, all HC math local
         v
   mixer, head-parallel (TP8):
     GDN  : 6 v-heads / 2 k-heads per device, chunked delta rule (Pallas)
-    QSA  : 3 q-heads per device, kv (2 heads) replicated; indexer top-k when ctx > 2048
+    QSA  : q38mm baseline kernels (baseline_kernels/): 3 q-heads per device; KV and indexer keys
+           split over DCP pairs; pair token shard -> SC top-512 -> pair merge -> all-gather;
+           block-sparse attention (pair's 6 heads, owned pages) -> pair LSE merge -> gate
         |  reduce-scatter back to SP
   HC inject
         |
