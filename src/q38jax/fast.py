@@ -11,6 +11,7 @@ import contextlib
 import math
 import os
 import functools
+from collections.abc import Callable
 from typing import ClassVar
 
 import jax
@@ -655,14 +656,17 @@ def _proj_groups(layer: int, rows: int):
 
 
 def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: jax.Array, layer: int,
-                  page_indices: jax.Array | None = None):
+                  page_indices: jax.Array | None = None,
+                  groups: tuple[int | None, int | None] | None = None):
     """Local top-512 of this DCP rank's owned groups for its pair's token shard (the baseline's _dcp_topk).
 
     qi_pair [rows, NIDX, DIDX]: queries of the shard, the request's last rows up to seq_len.
+    groups: (scoring, top-k) scheduling group ids of a single-chunk call (the caller pipelines).
     Returns (f32 scores, global group ids; EMPTY unfilled) [rows, 512].
     """
     rows = qi_pair.shape[0]
-    chunk = _sc_chunk(rows)
+    chunk = rows if groups is not None else _sc_chunk(rows)
+    score_group, select_group = groups if groups is not None else (None, None)
     q = jnp.pad(qi_pair, ((0, 0), (0, 0), (0, C.KC_LANES - C.DIDX)))
     idx, bits = streamindex_topk(
         q, jnp.ones((rows, C.NIDX), F32),  # unit weights: score = sum_h relu(q_h . k) as the reference
@@ -676,7 +680,8 @@ def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: j
         interleave_size=C.DCP_PAGE, return_scores=True,
         components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
         skip_empty_seqs=True, rowlen_onehot=True, hoist_step_metadata=True,
-        scheduling_group_slot=layer if rows > chunk else None)
+        scheduling_group_slot=layer if rows > chunk else None,
+        score_group_id=score_group, select_group_id=select_group)
     filled = idx >= 0
     gid = jnp.where(filled, cp_local_to_global(idx, rank, C.DCP, C.DCP_PAGE // C.COMPRESS), dcp_select.EMPTY)
     if bits.dtype != jnp.int32:
@@ -786,6 +791,12 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     kc = jax.lax.dynamic_update_slice(kc, kc_new, (0, c0 // (C.COMPRESS * C.KC_PAGE), 0, 0, 0))
 
     sel_mode = env_choice("Q38JAX_SP_SEL", "split", ("split", "pair", "single"))
+    bal_mode = env_choice("Q38JAX_SP_BALANCE", "0", ("0", "1", "zig"))
+    split = int(os.environ.get("Q38JAX_SP_HEADSPLIT", "1"))
+    nb = _sp_pipe()
+    if nb > 1 and (sel_mode != "split" or not _split_runs() or bal_mode != "0" or split != 1):
+        raise ValueError("Q38JAX_SP_PIPE > 1 needs Q38JAX_SP_SEL=split, Q38JAX_SP_MERGE=runs, "
+                         "Q38JAX_SP_BALANCE=0 and Q38JAX_SP_HEADSPLIT=1 (or Q38JAX_SP_PIPE=1)")
     # The SparseCore call whose scheduling groups the projections join: split mode's first half
     # (slot 2 * layer, Tl rows), pair mode's pair call (slot layer, 2 * Tl rows).
     grp = (_proj_groups(layer * C.DCP, tl) if sel_mode == "split"
@@ -794,7 +805,6 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     # gets block d of every device's rows), so a dense early-token range does not land on one
     # device; a_in / selection all-to-all in, the o_proj output all-to-all back. zig: devices d
     # and nd - 1 - d swap their second halves (one ppermute each for a_in, selection, output).
-    bal_mode = env_choice("Q38JAX_SP_BALANCE", "0", ("0", "1", "zig"))
     balance = bal_mode != "0"
     g_rows, hl = tl // nd, tl // 2
     if bal_mode == "1" and tl % nd:
@@ -813,7 +823,8 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         pos_q = jnp.concatenate([pos_l[:hl], pos_l[hl:] + (nd - 1 - 2 * d) * tl])
     else:
         a_q, pos_q = a_in, pos_l
-    with grp(0):
+
+    def q_proj() -> tuple[jax.Array, jax.Array]:
         if fused:  # wq blocks: one head's [q | gate]; balanced rows need their own rope tables
             cq, sq = qsa_proj.rope_tables(pos_q) if balance else (cos, sin)
             q, gate = qsa_proj.proj_norm_rope(a_q, ws["wq"], li, w["q_norm"], C.HD, C.HD, C.HD,
@@ -823,61 +834,141 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
             q_all = mm(a_q, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
             q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_q)
             gate = _bf(q_all[:, :, 1])
-        q8 = R.to_fp8(q).astype(BF16)
-    with grp(1):
+        return R.to_fp8(q).astype(BF16), gate
+
+    def kv_rows() -> jax.Array:
         if fused:
             k = qsa_proj.proj_norm_rope(a_in, ws["wk"], li, w["k_norm"], C.HD, C.NKV * C.HD, 0,
                                         cos, sin)[0].reshape(tl, C.NKV, C.HD)
         else:
             k = R.rope(_bf(R.gemma_rms(_bf(mm(a_in, w["wk"]).reshape(tl, C.NKV, C.HD)), w["k_norm"])), pos_l)
         v = _bf(mm(a_in, w["wv"]).reshape(tl, C.NKV, C.HD))
-        rows = layout.kv_rows_sp(R.to_fp8(k), R.to_fp8(v))  # [Tl, 1, 4, HD]
-    rows = jax.lax.all_gather(rows, AX, tiled=True).reshape(1, t // layout.SP_PAGE, layout.SP_PAGE, 1, C.KV_SLOTS, C.HD)
-    kv = jax.lax.dynamic_update_slice(kv, rows, (0, c0 // layout.SP_PAGE, 0, 0, 0, 0))
+        return layout.kv_rows_sp(R.to_fp8(k), R.to_fp8(v))  # [Tl, 1, 4, HD]
 
-    mode = sel_mode
-    if mode == "split":
-        sel = _select_sp_split(qi, kc[0], c0 + (d + 1) * tl, layer)
-    elif mode == "pair":
-        sel = _select_sp_pair(qi, kc[0], c0, d, layer)
-    elif mode == "single":
-        sel = _select_sp(qi, kc[0], c0 + (d + 1) * tl, layer)
-        sel = jnp.where(sel >= 0, sel, -1)
-    else:
-        raise ValueError(f"Q38JAX_SP_SEL={mode}: split, pair or single")
-    sel_q = a2a(sel) if balance else sel
-    runs = 2 if mode == "split" and _split_runs() else 1
+    def kv_update(rows: jax.Array) -> jax.Array:
+        rows = jax.lax.all_gather(rows, AX, tiled=True).reshape(
+            1, t // layout.SP_PAGE, layout.SP_PAGE, 1, C.KV_SLOTS, C.HD)
+        return jax.lax.dynamic_update_slice(kv, rows, (0, c0 // layout.SP_PAGE, 0, 0, 0, 0))
+
     pages = kv.shape[1]
-    table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (tl, pages))
     kvt = int(os.environ.get("Q38JAX_SP_KVT", str(layout.SP_PAGE)))
-    split = int(os.environ.get("Q38JAX_SP_HEADSPLIT", "1"))
-    if split == 1:
-        qb = int(os.environ.get("Q38JAX_SP_QB", "256"))
+    qb = int(os.environ.get("Q38JAX_SP_QB", "256"))
+    qt = int(os.environ.get("Q38JAX_SP_QT", "128"))
+
+    def attend(kv_c, q8, gate, sel, pos, runs: int) -> jax.Array:
+        rows = q8.shape[0]
+        table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (rows, pages))
         o = block_sparse_gqa_prefill(
-            q8, sel_q, pos_q + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=C.NKV, query_block=qb,
-            kv_tile=kvt, bf16_io=True, query_tile=int(os.environ.get("Q38JAX_SP_QT", "128")),
-            selection_runs=runs)
+            q8, sel, pos + 1, table, kv_c[0], ratio=C.COMPRESS, kv_heads=C.NKV, query_block=qb,
+            kv_tile=kvt, bf16_io=True, query_tile=qt, selection_runs=runs)
+        y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(rows, C.NQ * C.HD)
+        return _bf(mm(y, w["wo"]))
+
+    if nb > 1:
+        out, kv_new, sel = _sp_pipelined(qi, kc[0], c0 + d * tl, layer, nb, q_proj,
+                                         lambda: kv_update(kv_rows()), attend, pos_l)
+        kv = kv_new
     else:
-        # Head groups of one kv head each, so the whole Tl-row block shares every decoded KV tile
-        # (query_block * heads stays within the kernel's state footprint).
-        per = C.NQ // split if 0 < split <= C.NQ else 0
-        if per == 0 or C.NQ % split or split % C.NKV or (C.NQ // C.NKV) % per:
-            raise ValueError(f"Q38JAX_SP_HEADSPLIT={split} must split each kv head's q heads")
-        o = jnp.concatenate([block_sparse_gqa_prefill(
-            q8[:, g * per:(g + 1) * per], sel_q, pos_q + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1,
-            kv_head_offset=(g * per) // (C.NQ // C.NKV), query_block=tl, kv_tile=kvt, bf16_io=True,
-            query_tile=int(os.environ.get("Q38JAX_SP_QT", "256")), selection_runs=runs)
-            for g in range(split)], 1)
-    y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(tl, C.NQ * C.HD)
-    out = _bf(mm(y, w["wo"]))
-    if balance:
-        out = a2a(out)
+        with grp(0):
+            q8, gate = q_proj()
+        with grp(1):
+            rows = kv_rows()
+        kv_new = kv_update(rows)
+        kv = kv_new
+        mode = sel_mode
+        if mode == "split":
+            sel = _select_sp_split(qi, kc[0], c0 + (d + 1) * tl, layer)
+        elif mode == "pair":
+            sel = _select_sp_pair(qi, kc[0], c0, d, layer)
+        else:
+            sel = _select_sp(qi, kc[0], c0 + (d + 1) * tl, layer)
+            sel = jnp.where(sel >= 0, sel, -1)
+        sel_q = a2a(sel) if balance else sel
+        runs = 2 if mode == "split" and _split_runs() else 1
+        if split == 1:
+            out = attend(kv, q8, gate, sel_q, pos_q, runs)
+        else:
+            # Head groups of one kv head each, so the whole Tl-row block shares every decoded KV tile
+            # (query_block * heads stays within the kernel's state footprint).
+            per = C.NQ // split if 0 < split <= C.NQ else 0
+            if per == 0 or C.NQ % split or split % C.NKV or (C.NQ // C.NKV) % per:
+                raise ValueError(f"Q38JAX_SP_HEADSPLIT={split} must split each kv head's q heads")
+            table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (tl, pages))
+            o = jnp.concatenate([block_sparse_gqa_prefill(
+                q8[:, g * per:(g + 1) * per], sel_q, pos_q + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1,
+                kv_head_offset=(g * per) // (C.NQ // C.NKV), query_block=tl, kv_tile=kvt, bf16_io=True,
+                query_tile=int(os.environ.get("Q38JAX_SP_QT", "256")), selection_runs=runs)
+                for g in range(split)], 1)
+            y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(tl, C.NQ * C.HD)
+            out = _bf(mm(y, w["wo"]))
+        if balance:
+            out = a2a(out)
     if not return_blocks:
         return out, kv, kc
     big = jnp.iinfo(jnp.int32).max
     srt = jnp.sort(jnp.where(sel >= 0, sel, big), axis=1)[:, : C.TOPK_BLOCKS]
     blocks = jax.lax.all_gather(jnp.where(srt == big, -1, srt), AX, tiled=True)
     return out, kv, kc, blocks
+
+
+def _sp_pipe() -> int:
+    """Q38JAX_SP_PIPE row batches (default 2): the SparseCore top-k of each batch's two group
+    halves runs while the TensorCore scores the next call and attends the finished batches."""
+    return int(env_choice("Q38JAX_SP_PIPE", "2", ("1", "2", "4")))
+
+
+def _sp_pipelined(qi: jax.Array, kc: jax.Array, row0: jax.Array, layer: int, nb: int,
+                  q_proj: Callable[[], tuple[jax.Array, jax.Array]],
+                  kv_update: Callable[[], jax.Array],
+                  attend: Callable[..., jax.Array],
+                  pos_l: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Split-mode selection and attention over nb row batches of this device's Tl rows (row0:
+    the position of row 0). SparseCore calls j = 2 * batch + half run in order; group j holds
+    call j's top-k with the scoring of call j + 1; batch b's merge rides call 2b + 2, its
+    attention call 2b + 3. Returns (out [Tl, H], updated kv, selection [Tl, 1024])."""
+    tl = qi.shape[0]
+    rb = tl // nb
+    if tl % nb or rb % 256:
+        raise ValueError(f"Q38JAX_SP_PIPE={nb}: {tl} rows do not split into 256-row multiples")
+    ncall = 2 * nb
+    base = slot_scheduling_group_ids(layer * C.DCP, ncall)
+
+    def group(j: int):
+        return xla_metadata.set_xla_metadata(_scheduling_group_id=base + j)
+
+    per = C.DCP_PAGE // (C.COMPRESS * C.KC_PAGE)
+    jp = jnp.arange(kc.shape[0] // C.DCP, dtype=jnp.int32)
+    pages = [(jp // per) * (per * C.DCP) + h * per + jp % per for h in range(C.DCP)]
+    kv_new = kv_update()
+    with group(0):
+        q8, gate = q_proj()
+    shard: list[tuple[jax.Array, jax.Array]] = []
+    sels: list[jax.Array] = []
+    outs: list[jax.Array] = []
+    for j in range(ncall):
+        b, h = divmod(j, C.DCP)
+        rows = slice(b * rb, (b + 1) * rb)
+        score_grp = j - 1 if j > 0 else None
+        shard.append(_select_shard(
+            qi[rows], kc, row0 + (b + 1) * rb, jnp.int32(h), layer * C.DCP + h, page_indices=pages[h],
+            groups=(None if score_grp is None else base + score_grp, base + j)))
+        prev = b - 1  # the batch whose selection finished before call j started
+        if h == 0 and prev >= 0:
+            with group(j):
+                sels.append(_merge_halves(shard[2 * prev:2 * prev + 2]))
+        if h == 1 and prev >= 0:  # not grouped: XLA rejects the attention's retry cond in a group
+            r = slice(prev * rb, (prev + 1) * rb)
+            outs.append(attend(kv_new, q8[r], gate[r], sels[prev], pos_l[r], 2))
+    last = slice((nb - 1) * rb, tl)
+    sels.append(_merge_halves(shard[-2:]))
+    outs.append(attend(kv_new, q8[last], gate[last], sels[-1], pos_l[last], 2))
+    return jnp.concatenate(outs, 0), kv_new, jnp.concatenate(sels, 0)
+
+
+def _merge_halves(halves: list[tuple[jax.Array, jax.Array]]) -> jax.Array:
+    """dcp_keep_lists of one batch's two halves: [rows, 1024], each half's winners in place."""
+    return dcp_keep_lists(jnp.stack([v for v, _ in halves]), jnp.stack([g for _, g in halves]),
+                          C.TOPK_BLOCKS, interpret=pallas_interpret())
 
 
 def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: int = 0,
