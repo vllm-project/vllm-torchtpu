@@ -895,8 +895,10 @@ def moe_gmm(
                     topk=topk,
                     shared_down=piece_shared if fuse else None,
                     # The routes are sorted stably by expert (above), so
-                    # each expert's rows are in token order.
-                    fallback=pieces == 1,
+                    # each expert's rows are in token order and the gather
+                    # fallback is never taken; without its conditional XLA
+                    # can schedule the combine plan ahead of the GMM.
+                    fallback=False,
                 ).astype(x.dtype)
                 # Per piece, so a piece's consumer need not wait for the rest.
                 out.append(_add_shared_down(routed, None if fuse else piece_shared))
