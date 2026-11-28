@@ -192,6 +192,7 @@ def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     ring, tags = read_ring_and_tags(pool, ids, ring_rows * raw.shape[-1], ring_rows * 2)
     ring = ring.reshape(L, nreq, ring_rows, -1)
     tags = tags.reshape(L, nreq, ring_rows, 2)
+    # Ring row r is request r's (`slots` is r or -1), so the ring updates are selects.
     update = jax.vmap(
         lambda raw, ring, tags, nik: _indexer_updates(
             raw,
@@ -206,6 +207,7 @@ def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
             compress_ratio,
             norm_eps,
             rotary_dim,
+            rows_are_slots=True,
         )
     )
     completed, complete, _, _, ring, tags = update(
@@ -303,10 +305,11 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     ring, tags = read_ring_and_tags(pool, ids, ring_rows * raw.shape[-1], ring_rows * 2)
     ring = ring.reshape(L, nreq, ring_rows, -1)
     tags = tags.reshape(L, nreq, ring_rows, 2)
+    # Ring row r is request r's (`slots` is r or -1), so the ring updates are selects.
     update = jax.vmap(
         lambda raw, ring, tags, nik: _indexer_updates(
             raw, positions, ring, tags, nik, trig, starts, context, slots,
-            compress_ratio, norm_eps, rotary_dim,
+            compress_ratio, norm_eps, rotary_dim, rows_are_slots=True,
         )
     )
     completed, complete, _, _, ring, tags = update(
