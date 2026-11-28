@@ -225,7 +225,7 @@ def _get_moe_quant_config(
     `default_dtype` replaces the env default when MOE_REQUANTIZE_WEIGHT_DTYPE is
     not set.
     """
-    if default_dtype is not None and not envs.is_set("MOE_REQUANTIZE_WEIGHT_DTYPE"):
+    if default_dtype is not None and not envs.is_moe_requantize_weight_dtype_explicit():
         desired_quant_dtype = default_dtype
     elif desired_quant_dtype_from_env := envs.MOE_REQUANTIZE_WEIGHT_DTYPE:
         desired_quant_dtype = desired_quant_dtype_from_env
@@ -281,7 +281,7 @@ def _get_linear_quant_config(
         if linear_config is not None
         else envs.REQUANTIZE_WEIGHT_DTYPE
     )
-    if default_dtype is not None and not envs.is_set("REQUANTIZE_WEIGHT_DTYPE"):
+    if default_dtype is not None and not envs.is_requantize_weight_dtype_explicit():
         desired_quant_dtype = default_dtype
 
     if enable_quantized_matmul_kernel and not requant_block_size:
@@ -510,7 +510,7 @@ def _format_int8_expert_weights(
     dequantize: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
     zero_padding: Callable[[torch.Tensor], None] | None,
     *,
-    name: str,
+    name: Literal["w13", "w2"],
     activation: str = "",
     **_requant_kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -621,8 +621,15 @@ def _process_fp8_moe_weights(
     Returns (w13_weight, w13_scale, w2_weight, w2_scale,
              requant_dtype_name, requant_block_size).
     """
+    # An INT8 checkpoint that runs as per-channel int8 keeps its weights, so do
+    # not log it as a requantization.
+    log_prefix = (
+        "[MoE requantization]: INT8 checkpoint MoE runtime weights set"
+        if layer.w13_weight.dtype == torch.int8
+        else "[MoE requantization]: re-quantizing MoE weights"
+    )
     desired_quant_dtype, requant_dtype, requant_block_size = _get_moe_quant_config(
-        "[MoE requantization]: re-quantizing MoE weights", default_dtype
+        log_prefix, default_dtype
     )
     convert = (
         _format_int8_expert_weights
