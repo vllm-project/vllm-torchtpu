@@ -190,6 +190,8 @@ def qsa_local(a_in, w, kv_k, kv_v, kc, li: int, c0, pos_l, q_block: int = 128):
     widths = tuple(b for b in _SPARSE_BUCKETS if b < n_groups) + (n_groups,)
     bounds = jnp.array((C.TOPK_BLOCKS,) + widths[:-1], jnp.int32)
     kc_li = kc[li]
+    gshape = (kv_k.shape[0], n_groups, C.COMPRESS, C.NKV, C.HD)
+    kv_kg, kv_vg = kv_k.reshape(gshape), kv_v.reshape(gshape)
     branches = [lambda qib, vis: _dense_groups(vis)] + [
         (lambda wd: lambda qib, vis: select_groups(qib, kc_li[:wd], vis))(wd) for wd in widths]
     q8 = q.astype(FP8).astype(BF16)  # exact: e4m3 fits bf16
@@ -201,15 +203,13 @@ def qsa_local(a_in, w, kv_k, kv_v, kc, li: int, c0, pos_l, q_block: int = 128):
         # Branch 0 is the exact dense regime (vis <= 512); others bound the indexer to cover vis.
         sel, ok = jax.lax.switch(jnp.sum((jnp.max(vis) > bounds).astype(jnp.int32)), branches,
                                  qib, vis)
-        toks = (sel[:, :, None] * C.COMPRESS + jnp.arange(C.COMPRESS, dtype=jnp.int32))
-        toks = toks.reshape(qb.shape[0], C.BUDGET)
-        tok_ok = jnp.repeat(ok, C.COMPRESS, axis=1)
-        tail = vis[:, None] * C.COMPRESS + jnp.arange(C.COMPRESS - 1, dtype=jnp.int32)
-        toks = jnp.concatenate([toks, tail], 1)
-        valid = jnp.concatenate([tok_ok, tail <= pb[:, None]], 1)
-        toks = jnp.where(valid, toks, 0)
-        kk = kv_k[li, toks].astype(BF16)  # [Bq, SEL, NKV, HD]
-        vv = kv_v[li, toks].astype(BF16)
+        # Gather whole 4-token groups (2 KB rows); the open group is a 513th, token-masked group.
+        gsel = jnp.concatenate([jnp.where(ok, sel, 0), jnp.minimum(vis, n_groups - 1)[:, None]], 1)
+        o4 = jnp.arange(C.COMPRESS, dtype=jnp.int32)
+        valid = jnp.concatenate([jnp.repeat(ok, C.COMPRESS, axis=1),
+                                 vis[:, None] * C.COMPRESS + o4 <= pb[:, None]], 1)
+        kk = kv_kg[li, gsel].reshape(qb.shape[0], -1, C.NKV, C.HD).astype(BF16)
+        vv = kv_vg[li, gsel].reshape(qb.shape[0], -1, C.NKV, C.HD).astype(BF16)
         qg = qb.reshape(-1, C.NKV, C.NQ // C.NKV, C.HD)
         s = jnp.einsum("bjhd,bsjd->bjhs", qg, kk, preferred_element_type=F32) * scale
         s = jnp.where(valid[:, None, None, :], s, -jnp.inf)
