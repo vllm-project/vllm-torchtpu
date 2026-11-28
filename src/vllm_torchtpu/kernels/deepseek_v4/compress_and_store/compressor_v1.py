@@ -175,8 +175,7 @@ def prepare_boundary_batch(
     Returns:
       Tuple ``(positions, req_indices, kv_slot_mapping, boundary_cos_sin)``.
       ``boundary_cos_sin`` is ``None`` when ``cos_sin`` is ``None``; otherwise
-      its pad rows are zero (``cos = sin = 0``), unlike the legacy table reader
-      which read row 0 for zero-padded positions.
+      its pad rows are zero.
     """
     num_tokens = positions.shape[0]
     max_prefill_boundary = num_tokens // compress_ratio + 1 + num_reqs
@@ -227,7 +226,7 @@ def prepare_boundary_batch(
         )
 
     if cos_sin is not None:
-        packed_cos_sin = jnp.where(valid[:, None], cos_sin[safe], 0.0)
+        packed_cos_sin = _pack_array(cos_sin, safe, valid[:, None], 0.0)
         boundary_cos_sin = (
             jnp.zeros((output_size, cos_sin.shape[1]), dtype=cos_sin.dtype)
             .at[dest]

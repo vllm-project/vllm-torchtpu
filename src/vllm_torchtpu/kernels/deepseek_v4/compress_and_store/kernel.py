@@ -408,7 +408,14 @@ def compress_norm_rope_store(
     num_tokens = positions.shape[0]
     head_dim = rms_weight.shape[0]
     if cos_sin is not None:
-        assert cos_sin.ndim == 2 and cos_sin.shape[0] == num_tokens
+        assert (
+            cos_sin.ndim == 2
+            and cos_sin.shape[0] == num_tokens
+            and cos_sin.dtype == jnp.float32
+        ), (
+            f"cos_sin must have shape ({num_tokens}, rope_head_dim) and dtype "
+            f"float32, got shape={cos_sin.shape}, dtype={cos_sin.dtype}"
+        )
         rope_head_dim = cos_sin.shape[1]
     else:
         rope_head_dim = 0
