@@ -72,38 +72,67 @@ def pallas_interpret() -> bool:
 HALO = 16  # one bf16 sublane tile
 
 
-def _conv_kernel(x_ref, h_ref, w_ref, o_ref, xp_scr, *, l2: bool):
-    """Causal conv + silu over one column block, then l2norm per DK head when l2.
-    h: the projected rows before this device's first token (last CONV_K - 1 used)."""
-    r = x_ref.shape[0]
-    xp_scr[pl.ds(0, HALO), :] = h_ref[...].astype(F32)
-    xp_scr[pl.ds(HALO, r), :] = x_ref[...].astype(F32)
+def _conv_body(xp_scr, w_ref, o_ref, l2: bool):
+    """Causal conv + silu of xp_scr rows [HALO, HALO + r), then l2norm per DK head when l2.
+    xp_scr [D / 128, HALO + r, 128]: one lane tile wide, so the shifted row windows are
+    contiguous."""
+    r = o_ref.shape[0]
     off = HALO - (C.CONV_K - 1)
-    acc = sum(w_ref[pl.ds(j, 1), :].astype(F32) * xp_scr[pl.ds(off + j, r), :]
-              for j in range(C.CONV_K))
-    y = _bf(jax.nn.silu(acc))
-    if not l2:
-        o_ref[...] = y
-        return
-    for h in range(o_ref.shape[1] // C.DK):
-        yh = y[:, h * C.DK : (h + 1) * C.DK].astype(F32)
-        o_ref[:, pl.ds(h * C.DK, C.DK)] = _bf(
-            yh * jax.lax.rsqrt(jnp.sum(yh * yh, -1, keepdims=True) + 1e-6))
+    for h in range(xp_scr.shape[0]):
+        cols = pl.ds(h * 128, 128)
+        acc = sum(w_ref[pl.ds(j, 1), cols].astype(F32) * xp_scr[h, pl.ds(off + j, r), :]
+                  for j in range(C.CONV_K))
+        y = jax.nn.silu(acc).astype(BF16)
+        if l2:
+            yh = y.astype(F32)
+            y = _bf(yh * jax.lax.rsqrt(jnp.sum(yh * yh, -1, keepdims=True) + 1e-6))
+        o_ref[:, cols] = y
 
 
-def conv_l2n(x: jax.Array, halo: jax.Array, w: jax.Array, l2: bool, cb: int = 256) -> jax.Array:
-    """x [Tl, D] projected bf16, halo [HALO, D] the projected rows before x, w [CONV_K, D]."""
-    t, d = x.shape
-    cb = math.gcd(d, cb)
-    col = lambda r: pl.BlockSpec((r, cb), lambda j: (0, j))
+def _fill_slabs(xp_scr, rows, x):
+    """xp_scr[:, rows] = x [n, D] as D / 128 lane-tile slabs."""
+    for h in range(xp_scr.shape[0]):
+        xp_scr[h, rows, :] = x[:, h * 128 : (h + 1) * 128].astype(F32)
+
+
+def _proj_conv_kernel(me_ref, a_ref, ah_ref, w_ref, cw_ref, st_ref, o_ref, tail_ref, xp_scr, *,
+                      l2: bool):
+    """Projection column block (bf16-rounded like _bf(mm)) then _conv_body. ah: the previous
+    device's last HALO a_in rows, projected here for the halo; device 0 takes the conv state."""
+    r = a_ref.shape[0]
+    x = jnp.dot(a_ref[...], w_ref[...], preferred_element_type=F32).astype(BF16)
+    xh = jnp.dot(ah_ref[...], w_ref[...], preferred_element_type=F32).astype(BF16)
+    tail_ref[...] = x[r - HALO :]
+    _fill_slabs(xp_scr, pl.ds(0, HALO), jnp.where(me_ref[0] == 0, st_ref[...], xh))
+    _fill_slabs(xp_scr, pl.ds(HALO, r), x)
+    _conv_body(xp_scr, cw_ref, o_ref, l2)
+
+
+def proj_conv(a_in, a_halo, w, cw, st16, l2: bool, tn: int = 512):
+    """Causal conv (+ l2norm) of _bf(a_in @ w) in one kernel. a_in [Tl, H], a_halo [HALO, H] the previous
+    device's last rows, w (ws, gi) layer gi of stacked [L, H, D], cw (cws, gi) [L, CONV_K, D],
+    st16 [HALO, D] the conv state front-padded. Returns (y [Tl, D], last HALO projected rows)."""
+    (ws, gi), (cws, _) = w, cw
+    t, h = a_in.shape
+    d = ws.shape[-1]
+    tn = math.gcd(d, tn)
+    me = jax.lax.axis_index(AX).astype(jnp.int32).reshape(1)
+    col = lambda rows: pl.BlockSpec((rows, tn), lambda j, m: (0, j))
+    full = lambda rows: pl.BlockSpec((rows, h), lambda j, m: (0, 0))
     return pl.pallas_call(
-        functools.partial(_conv_kernel, l2=l2), grid=(d // cb,),
-        in_specs=[col(t), col(HALO), col(C.CONV_K)], out_specs=col(t),
-        out_shape=jax.ShapeDtypeStruct(x.shape, BF16),
-        scratch_shapes=[pltpu.VMEM((t + HALO, cb), F32)],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        functools.partial(_proj_conv_kernel, l2=l2),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1, grid=(d // tn,),
+            in_specs=[full(t), full(HALO),
+                      pl.BlockSpec((None, h, tn), lambda j, m: (gi, 0, j)),
+                      pl.BlockSpec((None, C.CONV_K, tn), lambda j, m: (gi, 0, j)), col(HALO)],
+            out_specs=[col(t), col(HALO)],
+            scratch_shapes=[pltpu.VMEM((tn // 128, t + HALO, 128), F32)]),
+        out_shape=[jax.ShapeDtypeStruct((t, d), BF16), jax.ShapeDtypeStruct((HALO, d), BF16)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",),
+                                             vmem_limit_bytes=48 * 2**20),
         interpret=pallas_interpret(),
-    )(x, halo, w)
+    )(me, a_in, a_halo, ws, cws, st16)
 
 
 def _fs_kernel(kk_ref, g_ref, b_ref, t_ref):
@@ -130,22 +159,30 @@ def _fs_kernel(kk_ref, g_ref, b_ref, t_ref):
                 t_ref[r, i, pl.ds(nz, b - nz), :] = jnp.zeros((b - nz, lanes), F32)
 
 
-def _dot3(a: jax.Array, b: jax.Array) -> jax.Array:
-    """f32 matmul as three bf16 passes (XLA's Precision.HIGH)."""
-    a1, b1 = a.astype(BF16), b.astype(BF16)
-    a2, b2 = (a - a1.astype(F32)).astype(BF16), (b - b1.astype(F32)).astype(BF16)
-    d = lambda x, y: jnp.dot(x, y, preferred_element_type=F32)
-    return d(a1, b1) + (d(a1, b2) + d(a2, b1))
+def _fs_nat_kernel(kk_ref, g_ref, b_ref, t_ref, kkl_scr, tl_scr):
+    """_fs_kernel on natural-layout blocks: kk [L, b, 2b] (rows of diagonal block m = program id)
+    in, T [L, rep, b, b] out; rows move to and from the lanes by in-kernel transposes (XLA's lane
+    relayout copies of these arrays cost ~39 us)."""
+    rep, b, _ = g_ref.shape
+    hi = pl.program_id(0) == 1  # this block's columns are the upper half
+    for i in range(b):
+        row = kk_ref[:, i, :].T  # [2b, L]
+        kkl_scr[i] = jnp.where(hi, row[b:], row[:b])
+    _fs_kernel(kkl_scr, g_ref, b_ref, tl_scr)
+    for r in range(rep):
+        for i in range(b):
+            t_ref[:, r, i, :] = tl_scr[r, i].T
 
 
 def _couple_kernel(td_ref, e_ref, t_ref):
     """Full T from its diagonal blocks: T21 = -T22 E21 T11; refs [nb, Hv, ...]."""
     nb, hv, _, h, _ = td_ref.shape
     zero = jnp.zeros((h, h), F32)
+    dot = lambda a, b: jnp.dot(a, b, preferred_element_type=F32)  # Mosaic's f32 contraction
     for ci in range(nb):
         for v in range(hv):
             t11, t22 = td_ref[ci, v, 0], td_ref[ci, v, 1]
-            t21 = -_dot3(t22, _dot3(e_ref[ci, v], t11))
+            t21 = -dot(t22, dot(e_ref[ci, v], t11))
             t_ref[ci, v] = jnp.concatenate([jnp.concatenate([t11, zero], 1),
                                             jnp.concatenate([t21, t22], 1)], 0)
 
@@ -154,7 +191,7 @@ def _wy_inverse(k: jax.Array, gc: jax.Array, beta: jax.Array) -> jax.Array:
     """T = (I + A)^-1 per chunk and v head, A = strict_lower(beta_i k_i.k_j exp(g_i - g_j)).
 
     k [T, Hk, DK] bf16, gc [n, c, Hv] chunk-local cumsum of g, beta [T, Hv]. Returns [n, Hv, c, c].
-    Diagonal (c/2)-blocks by forward substitution, then T21 = -T22 E21 T11 (bf16x3 HIGH, ~f32).
+    Diagonal (c/2)-blocks by forward substitution, then T21 = -T22 E21 T11 (f32 matmuls).
     """
     n, c, hv = gc.shape
     hk = k.shape[1]
@@ -163,22 +200,20 @@ def _wy_inverse(k: jax.Array, gc: jax.Array, beta: jax.Array) -> jax.Array:
     kk = jnp.einsum("nhid,nhjd->nhij", kc, kc, preferred_element_type=F32)  # exact: bf16 inputs
     g = gc.reshape(n, c, hk, rep).transpose(0, 2, 3, 1)  # [n, Hk, rep, c]
     bt = beta.reshape(n, c, hk, rep).transpose(0, 2, 3, 1)
-    # Lanes = (chunk, qk head, diagonal block), padded to the lane tile.
-    lanes, lt = n * hk * m, 128
-    pad = lambda x: jnp.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, -lanes % lt)])
     with jax.named_scope("fs"):
-        kk_l = jnp.stack([kk[:, :, i * fs:(i + 1) * fs, i * fs:(i + 1) * fs] for i in range(m)], 2)
-        kk_l = pad(kk_l.reshape(lanes, fs, fs).transpose(1, 2, 0))
-        to_l = lambda x: pad(x.reshape(n, hk, rep, m, fs).transpose(2, 4, 0, 1, 3)
-                             .reshape(rep, fs, lanes))
-        vec = lambda *s: pl.BlockSpec(s + (lt,), lambda i: (0,) * len(s) + (i,))
-        t_l = pl.pallas_call(
-            _fs_kernel, grid=(kk_l.shape[-1] // lt,),
-            in_specs=[vec(fs, fs), vec(rep, fs), vec(rep, fs)], out_specs=vec(rep, fs, fs),
-            out_shape=jax.ShapeDtypeStruct((rep, fs, fs, kk_l.shape[-1]), F32),
-            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-            interpret=pallas_interpret())(kk_l, to_l(g), to_l(bt))
-        t = t_l[..., :lanes].reshape(rep, fs, fs, n, hk, m).transpose(3, 4, 0, 5, 1, 2)
+        nh = n * hk  # FS lanes: (chunk, qk head), one grid step per diagonal block
+        to_l = lambda x: x.reshape(n, hk, rep, m, fs).transpose(3, 2, 4, 0, 1).reshape(
+            m, rep, fs, nh)
+        vec = pl.BlockSpec((None, rep, fs, nh), lambda i: (i, 0, 0, 0))
+        t = pl.pallas_call(
+            _fs_nat_kernel, grid=(m,),
+            in_specs=[pl.BlockSpec((nh, fs, c), lambda i: (0, i, 0)), vec, vec],
+            out_specs=pl.BlockSpec((nh, rep, None, fs, fs), lambda i: (0, 0, i, 0, 0)),
+            out_shape=jax.ShapeDtypeStruct((nh, rep, m, fs, fs), F32),
+            scratch_shapes=[pltpu.VMEM((fs, fs, nh), F32), pltpu.VMEM((rep, fs, fs, nh), F32)],
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",),
+                                                 vmem_limit_bytes=48 * 2**20),
+            interpret=pallas_interpret())(kk.reshape(nh, c, c), to_l(g), to_l(bt))
     with jax.named_scope("lvl"):
         lo, hi_ = slice(0, fs), slice(fs, c)
         dec = jnp.exp(g[..., hi_, None] - g[..., None, lo])
@@ -198,10 +233,8 @@ def _wy_inverse(k: jax.Array, gc: jax.Array, beta: jax.Array) -> jax.Array:
 HG = 6  # v heads per recurrence grid step (2 qk heads)
 
 
-def _gdn_kernel(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref, s0_ref,
-                y_ref, st_scr):
-    """Grid (head group, chunk block): nb chunks of c tokens, HG v heads; S^T [DK, DV] per v head
-    stays in VMEM across the chunk axis.
+def _out_body(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref, st_scr, y_ref):
+    """nb chunks of c tokens, HG v heads, from S^T in st_scr [HG, DK, DV] (updated in place).
 
     Per chunk and v head (WY form, T from _wy_inverse): w = T (beta e^g k), u = T (beta v),
     vn = u - w S^T, o = (q e^g) S^T + (qk * decay) vn, S^T <- e^g_last S^T + (k^T e^(g_last-g)) vn;
@@ -210,11 +243,6 @@ def _gdn_kernel(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, n
     nb, hv, c = gr_ref.shape
     dk = C.DK
     rep = hv // (k_ref.shape[1] // dk)
-
-    @pl.when(pl.program_id(1) == 0)
-    def _():
-        st_scr[...] = s0_ref[...]
-
     row = jax.lax.broadcasted_iota(jnp.int32, (c, c), 0)
     col = jax.lax.broadcasted_iota(jnp.int32, (c, c), 1)
     low = row >= col
@@ -233,36 +261,46 @@ def _gdn_kernel(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, n
                 bc = bcol_ref[ci, :, pl.ds(h, 1)]
                 decay = jnp.where(low, jnp.exp(jnp.where(low, gcl - gr, 0.0)), 0.0)
                 eg = jnp.exp(gcl)
-                # Matmuls sharing an operand are stacked: 3 MXU ops per head instead of 6.
-                wu = dot(t_ref[ci, h], jnp.concatenate(
-                    [(bc * eg) * kq, bc * v_ref[rows, pl.ds(h * dk, dk)].astype(F32)], 1))
                 g_last = gr[:, c - 1 :]
                 st = st_scr[h]
+                vb = v_ref[rows, pl.ds(h * dk, dk)]
+                # Matmuls sharing an operand are stacked: 3 MXU ops per head instead of 6.
+                wu = dot(t_ref[ci, h], jnp.concatenate([(bc * eg) * kq, bc * vb.astype(F32)], 1))
                 ws = dot(jnp.concatenate([wu[:, :dk], qq * eg], 0), st)
                 vn = wu[:, dk:] - ws[:c]
                 od = dot(jnp.concatenate([qk * decay, kqt * jnp.exp(g_last - gr)], 0), vn)
                 o = (ws[c:] + od[:c]).astype(BF16).astype(F32)
+                upd = od[c:]
                 y = o * jax.lax.rsqrt(jnp.mean(o * o, -1, keepdims=True) + C.EPS) * nw_ref[...]
                 zh = z_ref[rows, pl.ds(h * dk, dk)].astype(F32)
                 y_ref[rows, pl.ds(h * dk, dk)] = (y * jax.nn.sigmoid(zh)).astype(y_ref.dtype)
-                st_scr[h] = jnp.exp(g_last) * st + od[c:]
+                st_scr[h] = jnp.exp(g_last) * st + upd
 
 
-def _gdn_map_kernel(k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, m_ref, st_scr):
-    """The token range's affine state map S^T -> M S^T + B, per v head: the recurrence of
-    _gdn_kernel on [S^T | P] from [0 | I] with no input for P (u = 0), so the final [S^T | P] is
-    [B | M]. Same grid; no outputs, so no q / z work."""
+def _gdn_kernel(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref, s0_ref,
+                y_ref, st_scr):
+    """Grid (head group, chunk block); S^T per v head stays in VMEM across the chunk axis."""
+    @pl.when(pl.program_id(1) == 0)
+    def _():
+        st_scr[...] = s0_ref[...]
+
+    _out_body(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref, st_scr, y_ref)
+
+
+def _map_init(st_scr):
+    dk, dv = C.DK, C.DV
+    eye = (jax.lax.broadcasted_iota(jnp.int32, (dk, dk), 0)
+           == jax.lax.broadcasted_iota(jnp.int32, (dk, dk), 1)).astype(F32)
+    st_scr[...] = jnp.broadcast_to(jnp.concatenate([jnp.zeros((dk, dv), F32), eye], 1),
+                                   st_scr.shape)
+
+
+def _map_body(k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, st_scr):
+    """The recurrence of _out_body on [S^T | P] from [0 | I] with no input for P (u = 0); the
+    final [S^T | P] is [B | M] of the token range's map S^T -> M S^T + B. No q / z work."""
     nb, hv, c = gr_ref.shape
     dk, dv = C.DK, C.DV
     rep = hv // (k_ref.shape[1] // dk)
-
-    @pl.when(pl.program_id(1) == 0)
-    def _():
-        eye = (jax.lax.broadcasted_iota(jnp.int32, (dk, dk), 0)
-               == jax.lax.broadcasted_iota(jnp.int32, (dk, dk), 1)).astype(F32)
-        st_scr[...] = jnp.broadcast_to(jnp.concatenate([jnp.zeros((dk, dv), F32), eye], 1),
-                                       st_scr.shape)
-
     dot = lambda a, b: jnp.dot(a, b, preferred_element_type=F32)
     for ci in range(nb):
         rows = pl.ds(ci * c, c)
@@ -274,14 +312,24 @@ def _gdn_map_kernel(k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, m_ref, st_s
                 gr = gr_ref[ci, pl.ds(h, 1), :]
                 gcl = gcol_ref[ci, :, pl.ds(h, 1)]
                 bc = bcol_ref[ci, :, pl.ds(h, 1)]
-                wu = dot(t_ref[ci, h], jnp.concatenate(
-                    [(bc * jnp.exp(gcl)) * kq, bc * v_ref[rows, pl.ds(h * dk, dk)].astype(F32)],
-                    1))
                 g_last = gr[:, c - 1 :]
                 st = st_scr[h]
+                vb = v_ref[rows, pl.ds(h * dk, dk)]
+                wu = dot(t_ref[ci, h], jnp.concatenate(
+                    [(bc * jnp.exp(gcl)) * kq, bc * vb.astype(F32)], 1))
                 ws = dot(wu[:, :dk], st)
                 vn = jnp.concatenate([wu[:, dk:] - ws[:, :dv], -ws[:, dv:]], 1)
-                st_scr[h] = jnp.exp(g_last) * st + dot(kqt * jnp.exp(g_last - gr), vn)
+                upd = dot(kqt * jnp.exp(g_last - gr), vn)
+                st_scr[h] = jnp.exp(g_last) * st + upd
+
+
+def _gdn_map_kernel(k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, m_ref, st_scr):
+    """Per v head [B | M] of the token range; same grid as _gdn_kernel."""
+    @pl.when(pl.program_id(1) == 0)
+    def _():
+        _map_init(st_scr)
+
+    _map_body(k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, st_scr)
 
     @pl.when(pl.program_id(1) == pl.num_programs(1) - 1)
     def _():
@@ -366,6 +414,150 @@ def gdn_state_map(k, v, prep, chunk: int = 128, block: int = 8) -> jax.Array:
         )(k, v, tinv, jnp.swapaxes(gcol, 2, 3), gcol, bcol)
 
 
+GDN_COLLECTIVE_ID = 3  # barrier semaphore id (the reused MoE kernels take 0)
+
+
+def _gdn_cp_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref,
+                   x0_ref, y_ref, maps_hbm, sin_hbm, xo_ref,
+                   mst, ost, xin, mbuf, send_m, recv_m, send_s, recv_s, loc):
+    """Grid (2 nd,): steps [0, nd) build the head groups' [B | M] maps, steps [nd, 2 nd) the
+    outputs. Device me maps group (me + 1 + s) % nd at step s and pushes it to that group's owner
+    (device g owns group g) while the next group computes; own group last, so only its local copy
+    is exposed. The owner scans the nd maps and pushes each device its entering state, one push
+    per step to me + 1, me + 2, ...; outputs run group me first, then me - 1, ...: arrival order."""
+    s = pl.program_id(0)
+    nd = pl.num_programs(0) // 2
+    me = me_ref[0]
+    hg, dk, w = mst.shape[1:]
+    dv = C.DV
+    dot = lambda a, b: jnp.dot(a, b, preferred_element_type=F32)
+    dev = lambda d: dict(device_id=(d,), device_id_type=pl.DeviceIdType.MESH)
+    map_push = lambda p, d: pltpu.make_async_remote_copy(
+        mst.at[p], maps_hbm.at[me], send_m, recv_m, **dev(d))
+    sin_push = lambda e: pltpu.make_async_remote_copy(
+        xin.at[e], sin_hbm.at[me], send_s, recv_s.at[me], **dev(e))
+
+    @pl.when(s == 0)
+    def _():
+        barrier = pltpu.get_barrier_semaphore()
+        for i in range(nd):
+            pl.semaphore_signal(barrier, inc=1, **dev(jnp.int32(i)))
+        pl.semaphore_wait(barrier, nd)
+
+    @pl.when(s < nd)
+    def _():
+        # One map buffer per step: pushes never wait for a buffer (reusing 2 or 3 cost 25 / 10 us).
+        _map_init(mst.at[s])
+        _map_body(k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, mst.at[s])
+
+        @pl.when(s < nd - 1)
+        def _():
+            map_push(s, jax.lax.rem(me + 1 + s, nd)).start()
+
+    @pl.when(s == nd - 1)
+    def _():
+        own = pltpu.make_async_copy(mst.at[nd - 1], maps_hbm.at[me], recv_m)
+        own.start()
+        for _ in range(nd - 1):
+            map_push(0, 0).wait_send()  # send_m counts bytes: nd - 1 equal pushes
+        for _ in range(nd):
+            own.wait()  # recv_m counts bytes: nd equal slots
+        x = x0_ref[...]
+        fetch = lambda e: pltpu.make_async_copy(maps_hbm.at[e], mbuf.at[e % 2], loc.at[e % 2])
+        fetch(0).start()
+        for e in range(nd):
+            xin[e] = x
+            if e + 1 < nd:
+                fetch(e + 1).start()
+            fetch(e).wait()
+            mb = mbuf.at[e % 2]
+            x = jnp.stack([dot(mb[h, :, dv:], x[h]) + mb[h, :, :dv] for h in range(hg)])
+        xo_ref[...] = x
+        sin_push(jax.lax.rem(me + 1, nd)).start()
+
+    @pl.when(s >= nd)
+    def _():
+        i = s - nd
+        g = jax.lax.rem(me + nd - i, nd)
+
+        # One push per step: concurrent pushes would share the links and all land late; device
+        # me + i + 1 needs this one a step from now.
+        @pl.when(jnp.logical_and(i > 0, i < nd - 1))
+        def _():
+            sin_push(jax.lax.rem(me + i + 1, nd)).start()
+
+        @pl.when(i == 0)
+        def _():
+            ost[...] = xin[me]
+
+        @pl.when(i > 0)
+        def _():
+            pltpu.make_async_remote_copy(xin.at[0], sin_hbm.at[g], send_s, recv_s.at[g],
+                                         **dev(g)).wait_recv()
+            cp = pltpu.make_async_copy(sin_hbm.at[g], ost, loc.at[0])
+            cp.start()
+            cp.wait()
+
+        _out_body(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref, ost,
+                  y_ref)
+
+    @pl.when(s == 2 * nd - 1)
+    def _():
+        for _ in range(1, nd):
+            sin_push(0).wait_send()
+
+
+def gdn_cp_fused(q, k, v, z, norm_w, x0, prep, chunk: int = 128):
+    """gdn_cp in one kernel (inside the shard_map): x0 this device's Hv/nd heads S^T
+    [Hv/nd, DK, DV]. Returns (y, new S^T of those heads)."""
+    nd = jax.lax.axis_size(AX)
+    _, gcol, bcol, tinv = prep
+    n, ng, _, hg = gcol.shape
+    t = n * chunk
+    dk, dv = C.DK, C.DV
+    if ng != nd or x0.shape[0] != hg:
+        raise ValueError(f"fused CP GDN needs one {hg}-head group per device, got {ng} on {nd}")
+    me = jax.lax.axis_index(AX).astype(jnp.int32).reshape(1)
+
+    def grp(s, m):  # head group at step s
+        m = m[0]
+        return jnp.where(s < nd, jax.lax.rem(m + 1 + s, nd), jax.lax.rem(m + 2 * nd - s, nd))
+
+    qz = lambda s, m: jnp.where(s < nd, m[0], grp(s, m))
+    col = lambda a, f: pl.BlockSpec((t, a.shape[1] // ng), lambda s, m: (0, f(s, m)))
+    hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    full = lambda *sh: pl.BlockSpec(sh, lambda s, m: (0,) * len(sh))
+    with jax.named_scope("cpk"):
+        y, _, _, xo = pl.pallas_call(
+            _gdn_cp_kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1, grid=(2 * nd,),
+                in_specs=[col(q, qz), col(k, grp), col(v, grp), col(z, qz),
+                          pl.BlockSpec((n, hg, chunk, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
+                          pl.BlockSpec((n, None, hg, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
+                          pl.BlockSpec((n, None, chunk, hg), lambda s, m: (0, grp(s, m), 0, 0)),
+                          pl.BlockSpec((n, None, chunk, hg), lambda s, m: (0, grp(s, m), 0, 0)),
+                          full(1, dv), full(hg, dk, dv)],
+                out_specs=[col(v, qz), hbm, hbm, full(hg, dk, dv)],
+                scratch_shapes=[
+                    pltpu.VMEM((nd, hg, dk, dv + dk), F32), pltpu.VMEM((hg, dk, dv), F32),
+                    pltpu.VMEM((nd, hg, dk, dv), F32), pltpu.VMEM((2, hg, dk, dv + dk), F32),
+                    pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.DMA,
+                    pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.DMA((nd,)),
+                    pltpu.SemaphoreType.DMA((2,))]),
+            out_shape=[jax.ShapeDtypeStruct(v.shape, BF16),
+                       jax.ShapeDtypeStruct((nd, hg, dk, dv + dk), F32),
+                       jax.ShapeDtypeStruct((nd, hg, dk, dv), F32),
+                       jax.ShapeDtypeStruct((hg, dk, dv), F32)],
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",), collective_id=GDN_COLLECTIVE_ID,
+                vmem_limit_bytes=56 * 2**20),
+            interpret=pltpu.InterpretParams() if pallas_interpret() else False,
+        )(me, q, k, v, z, tinv, jnp.swapaxes(gcol, 2, 3), gcol, bcol,
+          norm_w.astype(F32).reshape(1, dv), x0)
+    return y, xo
+
+
 def gdn_chunked(q, k, v, z, g, beta, norm_w, s0, chunk: int = 128, block: int = 8):
     """Single token range: s0 [Hv, DV, DK] f32 -> (gated y [T, Hv*DV] bf16, new state)."""
     prep = gdn_prep_all(k, g, beta, chunk)
@@ -376,32 +568,12 @@ def gdn_chunked(q, k, v, z, g, beta, norm_w, s0, chunk: int = 128, block: int = 
     return y, jnp.swapaxes(st, -1, -2)
 
 
-def _state_scan(bm: jax.Array, s0: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """bm [nd, Hg, DK, DV + DK]: each device's [B | M] for this device's Hg heads; s0 [Hg, DV, DK].
-    Returns the state entering each device [nd, Hg, DK, DV] (S^T) and the final state (S)."""
-    x = jnp.swapaxes(s0, -1, -2)
-    xs = []
-    for e in range(bm.shape[0]):
-        xs.append(x)
-        x = jnp.einsum("hij,hjv->hiv", bm[e, ..., C.DV :], x,
-                       precision=jax.lax.Precision.HIGHEST) + bm[e, ..., : C.DV]
-    return jnp.stack(xs), jnp.swapaxes(x, -1, -2)
-
-
 def gdn_cp(q, k, v, z, g, beta, norm_w, ssm, chunk: int = 128):
-    """gdn_outputs over the token axis split across devices (inside the shard_map): local
-    [B | M] maps, a scan over devices by each head group's state owner, then the outputs from
-    the true entering state. ssm: this device's Hv/nd heads [Hv/nd, DV, DK]; returns y and them
-    updated."""
-    nd = jax.lax.axis_size(AX)
+    """gdn_outputs over the token axis split across devices (inside the shard_map), see
+    gdn_cp_fused. ssm: this device's Hv/nd heads [Hv/nd, DV, DK]; returns y and them updated."""
     prep = gdn_prep_all(k, g, beta, chunk)
-    bm = gdn_state_map(k, v, prep, chunk)  # [Hv, DK, DV + DK]
-    hv = bm.shape[0]
-    with jax.named_scope("scan"):
-        bm_j = jax.lax.all_to_all(bm.reshape(nd, hv // nd, *bm.shape[1:]), AX, 0, 0, tiled=True)
-        x_in, ssm = _state_scan(bm_j, ssm)
-        s_in = jax.lax.all_to_all(x_in, AX, 0, 0, tiled=True).reshape(hv, C.DK, C.DV)
-    return gdn_outputs(q, k, v, z, g, beta, norm_w, s_in, chunk, prep=prep), ssm
+    y, xo = gdn_cp_fused(q, k, v, z, norm_w, jnp.swapaxes(ssm, -1, -2), prep, chunk)
+    return y, jnp.swapaxes(xo, -1, -2)
 
 
 def gdn_local(a_in: jax.Array, w: dict, gi: int, conv: tuple[jax.Array, ...], ssm: jax.Array):
@@ -410,22 +582,23 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int, conv: tuple[jax.Array, ...], ss
     heads of the state [Hv/nd, DV, DK]. Returns gated y [Tl, Hv*DV] bf16, this device's last
     projected rows (the new conv state if this is the last device) and the new ssm state."""
     nd = jax.lax.axis_size(AX)
-    me = jax.lax.axis_index(AX)
     ring = [(i, (i + 1) % nd) for i in range(nd)]
+    with jax.named_scope("pconv"):
+        # Halo: the previous device's last a_in rows, projected in-kernel; device 0 takes the
+        # carried conv state.
+        a_halo = jax.lax.ppermute(a_in[-HALO:], AX, ring)
+        outs, tails = [], []
+        for n, st, cname, l2 in zip(("wq", "wk", "wv"), conv, ("conv_q", "conv_k", "conv_v"),
+                                    (True, True, False)):
+            st16 = jnp.pad(st, ((HALO - st.shape[0], 0), (0, 0)))
+            y_, tail = proj_conv(a_in, a_halo, (w[n], gi), (w[cname], gi), st16, l2)
+            outs.append(y_)
+            tails.append(tail[-st.shape[0] :])
+        q, k, v = outs
     with jax.named_scope("proj"):
-        xs = [_bf(mm(a_in, w[n][gi])) for n in ("wq", "wk", "wv")]
         z = _bf(mm(a_in, w["wz"][gi]))
         b = _bf(mm(a_in, w["wb"][gi])).astype(F32)
         a = _bf(mm(a_in, w["wa"][gi])).astype(F32)
-    with jax.named_scope("conv"):
-        outs, tails = [], []
-        for x, st, cname, l2 in zip(xs, conv, ("conv_q", "conv_k", "conv_v"), (True, True, False)):
-            # Halo: the previous device's last projected rows; device 0 takes the carried state.
-            prev = jax.lax.ppermute(x[-HALO:], AX, ring)
-            st16 = jnp.pad(st, ((HALO - st.shape[0], 0), (0, 0)))
-            outs.append(conv_l2n(x, jnp.where(me == 0, st16, prev), w[cname][gi], l2))
-            tails.append(x[-st.shape[0] :])
-        q, k, v = outs
     g = -jnp.exp(w["A_log"][gi].astype(F32)) * jax.nn.softplus(a + w["dt_bias"][gi].astype(F32))
     beta = jax.nn.sigmoid(b)
     y, ssm = gdn_cp(q, k, v, z, g, beta, w["norm"][gi], ssm, chunk=min(128, a_in.shape[0]))
