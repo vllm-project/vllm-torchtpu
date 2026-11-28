@@ -287,7 +287,10 @@ def _gdn_prep(g, beta, chunk: int):
     """Chunk-local cumsum of g and the per-head-group layouts the kernels block on."""
     t, hv = g.shape
     n, hg = t // chunk, math.gcd(hv, HG)
-    gc = jnp.cumsum(g.reshape(n, chunk, hv), 1)  # [n, c, Hv]
+    tri = jnp.tril(jnp.ones((chunk, chunk), F32))
+    # XLA's cumsum on this layout ran 23 us/layer; an f32 matmul by tril(1) is ~1.
+    gc = jnp.einsum("ij,njh->nih", tri, g.reshape(n, chunk, hv),
+                    precision=jax.lax.Precision.HIGHEST)  # [n, c, Hv]
     grp = lambda x: x.reshape(n, chunk, hv // hg, hg).transpose(0, 2, 1, 3)  # [n, G, c, HG]
     return gc, grp(gc), grp(beta.reshape(n, chunk, hv))
 
@@ -399,7 +402,8 @@ def gdn_cp(q, k, v, z, g, beta, norm_w, ssm, chunk: int = 128):
 def gdn_local(a_in: jax.Array, w: dict, gi: int, conv: tuple[jax.Array, ...], ssm: jax.Array):
     """Context-parallel GDN on this device's Tl tokens, all heads. w: layer-stacked weights
     (replicated), layer gi; conv: replicated (q, k, v) conv states [3, D]; ssm: this device's Hv/nd
-    heads of the state [Hv/nd, DV, DK]. Returns gated y [Tl, Hv*DV] bf16 and the new states."""
+    heads of the state [Hv/nd, DV, DK]. Returns gated y [Tl, Hv*DV] bf16, this device's last
+    projected rows (the new conv state if this is the last device) and the new ssm state."""
     nd = jax.lax.axis_size(AX)
     me = jax.lax.axis_index(AX)
     ring = [(i, (i + 1) % nd) for i in range(nd)]
@@ -409,19 +413,18 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int, conv: tuple[jax.Array, ...], ss
         b = _bf(mm(a_in, w["wb"][gi])).astype(F32)
         a = _bf(mm(a_in, w["wa"][gi])).astype(F32)
     with jax.named_scope("conv"):
-        outs, new_conv = [], []
+        outs, tails = [], []
         for x, st, cname, l2 in zip(xs, conv, ("conv_q", "conv_k", "conv_v"), (True, True, False)):
             # Halo: the previous device's last projected rows; device 0 takes the carried state.
             prev = jax.lax.ppermute(x[-HALO:], AX, ring)
             st16 = jnp.pad(st, ((HALO - st.shape[0], 0), (0, 0)))
             outs.append(conv_l2n(x, jnp.where(me == 0, st16, prev), w[cname][gi], l2))
-            tail = x[-st.shape[0] :]
-            new_conv.append(jax.lax.psum(jnp.where(me == nd - 1, tail, jnp.zeros_like(tail)), AX))
+            tails.append(x[-st.shape[0] :])
         q, k, v = outs
     g = -jnp.exp(w["A_log"][gi].astype(F32)) * jax.nn.softplus(a + w["dt_bias"][gi].astype(F32))
     beta = jax.nn.sigmoid(b)
     y, ssm = gdn_cp(q, k, v, z, g, beta, w["norm"][gi], ssm, chunk=min(128, a_in.shape[0]))
-    return y, (*new_conv, ssm)
+    return y, tails, ssm
 
 
 # ---------------------------------------------------------------------------------------------
@@ -798,6 +801,8 @@ def _body(weights, state, e_l, ple_e_l, c0):
     st = dict(state)
     pend = None
     qi = gi = 0
+    cnames = ("conv_q", "conv_k", "conv_v")
+    conv_tails = []
     for l in range(n_layers):
         if l == C.PLE_LAYER:
             if pend is not None:
@@ -815,14 +820,13 @@ def _body(weights, state, e_l, ple_e_l, c0):
                     a_in, w, st["kv"][qi], st["kc"][qi], c0, pos_l, layer=qi)
             qi += 1
         else:
-            names = ("conv_q", "conv_k", "conv_v", "gdn_ssm")
             with jax.named_scope("gdn"):
-                y, new = gdn_local(a_in, weights["gdn"], gi, tuple(st[n][gi] for n in names[:3]),
-                                   st["gdn_ssm"][gi])
+                y, tails, ss = gdn_local(a_in, weights["gdn"], gi,
+                                         tuple(st[n][gi] for n in cnames), st["gdn_ssm"][gi])
                 with jax.named_scope("out"):
                     out = _bf(mm(y, weights["gdn"]["wout"][gi]))
-            for name, val in zip(names, new):
-                st[name] = st[name].at[gi].set(val)
+            st["gdn_ssm"] = st["gdn_ssm"].at[gi].set(ss)
+            conv_tails.append(tails)
             gi += 1
         with jax.named_scope("hc"):
             x, m_in, inj_m = _combine_mix(x, out, inj_a, weights["hc"], (l, 1))
@@ -830,6 +834,12 @@ def _body(weights, state, e_l, ple_e_l, c0):
             pend = (moe_local(m_in, weights["moe"], l), inj_m)
     with jax.named_scope("hc"):
         _, h, _ = _combine_mix(x, *pend, weights["final"], emit_x=False)
+    # New conv states = the last device's tails; one small all-reduce for all layers (a 60 KB
+    # one per layer cost ~25 us of exposed latency each).
+    for i, name in enumerate(cnames):
+        last = jnp.stack([t[i] for t in conv_tails])
+        last = jnp.where(d == jax.lax.axis_size(AX) - 1, last, jnp.zeros_like(last))
+        st[name] = jax.lax.psum(last, AX)
     return h, st
 
 
