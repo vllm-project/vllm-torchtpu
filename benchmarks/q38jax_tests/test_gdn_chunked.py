@@ -11,7 +11,7 @@ Fz.PALLAS_INTERPRET = True
 
 T, HK, HV, D = int(os.environ.get("T", 8192)), 2, 6, 128
 ks = jax.random.split(jax.random.key(0), 8)
-q = R._l2n(jax.random.normal(ks[0], (T, HK, D))).astype(jnp.float32) * D ** -0.5
+q = R._l2n(jax.random.normal(ks[0], (T, HK, D)))
 k = R._l2n(jax.random.normal(ks[1], (T, HK, D)))
 v = jax.random.normal(ks[2], (T, HV, D)).astype(jnp.bfloat16)
 A = jax.random.uniform(ks[3], (HV,), minval=1.0, maxval=16.0)
@@ -23,7 +23,8 @@ s0 = jax.random.normal(ks[7], (HV, D, D)) * 0.05
 
 
 def scan_ref(q, k, v, g, beta, s0):
-    qv, kv = jnp.repeat(q, 3, 1), jnp.repeat(k, 3, 1).astype(jnp.float32)
+    qv = jnp.repeat(q, 3, 1).astype(jnp.float32) * D ** -0.5
+    kv = jnp.repeat(k, 3, 1).astype(jnp.float32)
     def step(st, x):
         qt, kt, vt, gt, bt = x
         st = st * jnp.exp(gt)[:, None, None]
@@ -40,6 +41,8 @@ def rel(a, b):
 
 o_r, s_r = jax.jit(scan_ref)(q, k, v, g, beta, s0)
 for chunk in (64, 128):
-    o_f, s_f = jax.jit(lambda *a: Fz.gdn_chunked(*a, chunk=chunk))(q, k, v, g, beta, s0)
+    flat = lambda x: x.reshape(T, -1)
+    o_f, s_f = jax.jit(lambda *a: Fz.gdn_chunked(*a, chunk=chunk))(flat(q), flat(k), flat(v), g, beta, s0)
+    o_f = o_f.reshape(T, HV, D)
     print(f"T={T} chunk={chunk} mean g={float(g.mean()):.3f} o rel={rel(o_f, o_r):.2e} "
           f"state rel={rel(s_f, s_r):.2e}")

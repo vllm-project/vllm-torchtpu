@@ -6,7 +6,7 @@ all-gathered tokens (2 qk / 6 v heads per device). MoE: experts split 64 per dev
 """
 from __future__ import annotations
 
-import os
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -36,73 +36,90 @@ def _conv(x, state, w):
     return _bf(jax.nn.silu(acc)), xp[t:]
 
 
-_HI = jax.lax.Precision.HIGHEST
 # CPU tests set this; anvil compiles for TPU on CPU hosts, so the backend can't decide it.
 PALLAS_INTERPRET = False
 
 
 def _tri_inv(a: jax.Array) -> jax.Array:
-    """(I + a)^-1 for strictly lower a [..., c, c]: recursive block inversion, matmuls only.
+    """(I + a)^-1 for strictly lower a [..., c, c]: recursive block inversion, batched matmuls.
 
     With T = D^-1 over b-blocks and E the coupling inside each 2b-block, (D + E)^-1 = T - T E T.
+    bf16x3 (HIGH) is ~f32 here; one bf16 pass measurably raised the model's ref_err.
     """
     c = a.shape[-1]
     i = jnp.arange(c)
-    t = jnp.broadcast_to(jnp.eye(c, dtype=F32), a.shape)
-    b = 1
+    r, cl = i[:, None], i[None, :]
+    coupling = lambda b: (r // (2 * b) == cl // (2 * b)) & (r // b != cl // b)
+    t = jnp.eye(c, dtype=F32) - jnp.where(coupling(1), a, 0.0)  # level 1: T = I, so T - E
+    b = 2
     while b < c:
-        m = (i[:, None] // (2 * b) == i[None, :] // (2 * b)) & (i[:, None] // b != i[None, :] // b)
-        e = jnp.where(m, a, 0.0)
-        t = t - jnp.matmul(t, jnp.matmul(e, t, precision=_HI), precision=_HI)
+        e = jnp.where(coupling(b), a, 0.0)
+        hi = jax.lax.Precision.HIGH
+        t = t - jnp.matmul(t, jnp.matmul(e, t, precision=hi), precision=hi)
         b *= 2
     return t
 
 
-def _gdn_prep(q, k, v, g, beta, chunk: int):
-    """Chunk-parallel WY terms. q, k [T, Hk, DK] (scaled q), v [T, Hv, DV], g/beta [T, Hv] f32.
+def _wy_inverse(k, gc, beta):
+    """T = (I + A)^-1 per chunk and v head, A = strict_lower(beta_i k_i.k_j exp(g_i - g_j)).
 
-    Returns w, qg [n, Hv, c, DK], u [n, Hv, c, DV], kdt [n, Hv, DK, c], qk [n, Hv, c, c] (all f32),
-    glast [n * Hv] f32. v heads are grouped [Hk, rep] so q / k are never repeated.
+    k [T, Hk, DK] bf16, gc [n, c, Hv] chunk-local cumsum of g, beta [T, Hv]. Returns [n, Hv, c, c].
     """
-    t, hk, dk = k.shape
-    hv = v.shape[1]
-    rep, n = hv // hk, t // chunk
-    rs = lambda a: a.reshape(n, chunk, *a.shape[1:]).swapaxes(1, 2)  # [n, H, c, ...]
-    q, k = rs(q.astype(F32)), rs(k.astype(F32))  # [n, Hk, c, DK]
-    v = rs(v.astype(F32)).reshape(n, hk, rep, chunk, -1)
-    g, beta = rs(g).reshape(n, hk, rep, chunk), rs(beta).reshape(n, hk, rep, chunk)
-    gc = jnp.cumsum(g, -1)
-    low = jnp.tril(jnp.ones((chunk, chunk), bool))
-    decay = jnp.exp(jnp.where(low, gc[..., :, None] - gc[..., None, :], -jnp.inf))
-    kk = jnp.einsum("nhid,nhjd->nhij", k, k)[:, :, None]
-    strict = jnp.tril(jnp.ones((chunk, chunk), bool), -1)
-    tinv = _tri_inv(jnp.where(strict, beta[..., :, None] * kk * decay, 0.0))
-    eg = jnp.exp(gc)
-    w = jnp.einsum("nhrij,nhrjd->nhrid", tinv, (beta * eg)[..., None] * k[:, :, None])
-    u = jnp.einsum("nhrij,nhrjd->nhrid", tinv, beta[..., None] * v)
-    qk = jnp.einsum("nhid,nhjd->nhij", q, k)[:, :, None] * decay
-    qg = q[:, :, None] * eg[..., None]
-    kdt = jnp.swapaxes(k[:, :, None] * jnp.exp(gc[..., -1:] - gc)[..., None], -1, -2)
-    hvs = lambda a: a.reshape(n, hv, *a.shape[3:])
-    return hvs(w), hvs(qg), hvs(u), hvs(kdt), hvs(qk), eg[..., -1].reshape(n * hv)
+    n, c, hv = gc.shape
+    hk = k.shape[1]
+    kc = k.reshape(n, c, hk, -1).swapaxes(1, 2)  # [n, Hk, c, DK]
+    kk = jnp.einsum("nhid,nhjd->nhij", kc, kc, preferred_element_type=F32)  # exact: bf16 inputs
+    g = gc.swapaxes(1, 2).reshape(n, hk, hv // hk, c)
+    bt = beta.reshape(n, c, hv).swapaxes(1, 2).reshape(n, hk, hv // hk, c)
+    strict = jnp.tril(jnp.ones((c, c), bool), -1)
+    decay = jnp.exp(jnp.where(strict, g[..., :, None] - g[..., None, :], -jnp.inf))
+    a = jnp.where(strict, bt[..., :, None] * kk[:, :, None] * decay, 0.0)
+    return _tri_inv(a).reshape(n, hv, c, c)
 
 
-def _gdn_scan_kernel(gl_ref, w_ref, qg_ref, u_ref, kdt_ref, qk_ref, s0_ref, o_ref, s_ref, st_scr):
+def _gdn_kernel(q_ref, k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, s0_ref, o_ref, s_ref,
+                st_scr):
+    """One grid step = nb chunks of c tokens, all heads; S^T [DK, DV] per v head stays in VMEM.
+
+    Per chunk and v head (WY form, T from _wy_inverse): w = T (beta e^g k), u = T (beta v),
+    vn = u - w S^T, o = (q e^g) S^T + (qk * decay) vn, S^T <- e^g_last S^T + (k e^(g_last-g))^T vn.
+    """
+    nb, hv, c = gr_ref.shape
+    dk = C.DK
+    rep = hv // (k_ref.shape[1] // dk)
     i = pl.program_id(0)
-    nb, hv = w_ref.shape[:2]
 
     @pl.when(i == 0)
     def _():
         st_scr[...] = s0_ref[...]
 
-    mx = w_ref.dtype  # MXU operand dtype; state and accumulation stay f32
-    dot = lambda a, b: jnp.dot(a.astype(mx), b.astype(mx), preferred_element_type=F32)
-    for c in range(nb):
-        for h in range(hv):  # unrolled: the 6 independent head chains interleave
-            st = st_scr[h]  # S^T [DK, DV]
-            vn = u_ref[c, h] - dot(w_ref[c, h], st)
-            o_ref[c, h] = (dot(qg_ref[c, h], st) + dot(qk_ref[c, h], vn)).astype(o_ref.dtype)
-            st_scr[h] = gl_ref[(i * nb + c) * hv + h] * st + dot(kdt_ref[c, h], vn)
+    row = jax.lax.broadcasted_iota(jnp.int32, (c, c), 0)
+    col = jax.lax.broadcasted_iota(jnp.int32, (c, c), 1)
+    low = row >= col
+    dot = lambda a, b: jnp.dot(a, b, preferred_element_type=F32)
+    for ci in range(nb):
+        rows = pl.ds(ci * c, c)
+        for hk in range(hv // rep):
+            kq = k_ref[rows, pl.ds(hk * dk, dk)].astype(F32)
+            qq = q_ref[rows, pl.ds(hk * dk, dk)].astype(F32) * dk ** -0.5
+            qk = jax.lax.dot_general(qq, kq, (((1,), (1,)), ((), ())), preferred_element_type=F32)
+            for r in range(rep):
+                h = hk * rep + r
+                gr = gr_ref[ci, pl.ds(h, 1), :]  # [1, c] chunk-local cumsum of g
+                gcl = gcol_ref[ci, :, pl.ds(h, 1)]  # [c, 1] same values
+                bc = bcol_ref[ci, :, pl.ds(h, 1)]
+                decay = jnp.where(low, jnp.exp(jnp.where(low, gcl - gr, 0.0)), 0.0)
+                t = t_ref[ci, h]
+                eg = jnp.exp(gcl)
+                w = dot(t, (bc * eg) * kq)
+                u = dot(t, bc * v_ref[rows, pl.ds(h * dk, dk)].astype(F32))
+                g_last = gr[:, c - 1 :]
+                kd = kq * jnp.exp(g_last - gcl)
+                st = st_scr[h]
+                vn = u - dot(w, st)
+                o_ref[rows, pl.ds(h * dk, dk)] = (dot(qq * eg, st) + dot(qk * decay, vn)).astype(
+                    o_ref.dtype)
+                st_scr[h] = jnp.exp(g_last) * st + dot(kd.T, vn)
 
     @pl.when(i == pl.num_programs(0) - 1)
     def _():
@@ -110,52 +127,57 @@ def _gdn_scan_kernel(gl_ref, w_ref, qg_ref, u_ref, kdt_ref, qk_ref, s0_ref, o_re
 
 
 def gdn_chunked(q, k, v, g, beta, s0, chunk: int = 64, block: int = 4):
-    """q, k [T, Hk, DK] (scaled q), v [T, Hv, DV], g/beta [T, Hv] f32, s0 [Hv, DV, DK] f32.
+    """q, k [T, Hk*DK] bf16 (l2-normed, q unscaled), v [T, Hv*DV] bf16, g/beta [T, Hv] f32,
+    s0 [Hv, DV, DK] f32. Returns o [T, Hv*DV] bf16 and the new state.
 
-    Returns o [T, Hv, DV] bf16 and the new state. The serial chunk recurrence runs in one Pallas
-    kernel with S^T resident in VMEM; block chunks per grid step amortize step overhead.
+    The WY inverse is batched over all chunks in XLA (64x64 matmuls underfill the MXU in-kernel);
+    the rest runs in one Pallas kernel, block chunks per serial grid step; v head j uses qk head
+    j // (Hv / Hk).
     """
-    t, hv, dv = v.shape
-    dk = k.shape[-1]
+    t, hv = g.shape
+    dk, dv = C.DK, C.DV
     n = t // chunk
-    w, qg, u, kdt, qk, gl = _gdn_prep(q, k, v, g, beta, chunk)
-    if os.environ.get("Q38JAX_GDN_BF16", "0") == "1":  # EXPERIMENT knob, remove
-        w, qg, kdt, qk = (a.astype(BF16) for a in (w, qg, kdt, qk))
-    blk = lambda *s: pl.BlockSpec((block, hv, *s), lambda i: (i, 0, 0, 0))
+    gc = jnp.cumsum(g.reshape(n, chunk, hv), 1)  # [n, c, Hv]
+    bcol = beta.reshape(n, chunk, hv)
+    tinv = _wy_inverse(k.reshape(t, -1, dk), gc, beta)
+    tok = lambda w: pl.BlockSpec((block * chunk, w), lambda i: (i, 0))
+    per = lambda a, b: pl.BlockSpec((block, a, b), lambda i: (i, 0, 0))
     full = pl.BlockSpec((hv, dk, dv), lambda i: (0, 0, 0))
     o, st = pl.pallas_call(
-        _gdn_scan_kernel,
+        _gdn_kernel,
         grid=(n // block,),
-        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), blk(chunk, dk), blk(chunk, dk),
-                  blk(chunk, dv), blk(dk, chunk), blk(chunk, chunk), full],
-        out_specs=[blk(chunk, dv), full],
-        out_shape=[jax.ShapeDtypeStruct((n, hv, chunk, dv), BF16),
-                   jax.ShapeDtypeStruct((hv, dk, dv), F32)],
+        in_specs=[tok(q.shape[1]), tok(k.shape[1]), tok(v.shape[1]),
+                  pl.BlockSpec((block, hv, chunk, chunk), lambda i: (i, 0, 0, 0)),
+                  per(hv, chunk), per(chunk, hv), per(chunk, hv), full],
+        out_specs=[tok(v.shape[1]), full],
+        out_shape=[jax.ShapeDtypeStruct(v.shape, BF16), jax.ShapeDtypeStruct((hv, dk, dv), F32)],
         scratch_shapes=[pltpu.VMEM((hv, dk, dv), F32)],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
-                                             vmem_limit_bytes=48 * 1024 * 1024),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
         interpret=PALLAS_INTERPRET,
-    )(gl, w, qg, u, kdt, qk, jnp.swapaxes(s0, -1, -2))
-    return o.swapaxes(1, 2).reshape(t, hv, dv), jnp.swapaxes(st, -1, -2)
+    )(q, k, v, tinv, jnp.swapaxes(gc, 1, 2), gc, bcol, jnp.swapaxes(s0, -1, -2))
+    return o, jnp.swapaxes(st, -1, -2)
 
 
 def gdn_local(a_full, w, cq, ck, cv, ssm):
     """a_full [T, H]; local heads: 2 qk, 6 v. Returns gated y [T, 6 * DV] bf16 and new states."""
     t = a_full.shape[0]
     hk, hv = cq.shape[-1] // C.DK, cv.shape[-1] // C.DV
-    xq, cq = _conv(_bf(mm(a_full, w["wq"])), cq, w["conv_q"])
-    xk, ck = _conv(_bf(mm(a_full, w["wk"])), ck, w["conv_k"])
-    xv, cv = _conv(_bf(mm(a_full, w["wv"])), cv, w["conv_v"])
-    z = _bf(mm(a_full, w["wz"])).reshape(t, hv, C.DV)
-    b = _bf(mm(a_full, w["wb"])).astype(F32)
-    a = _bf(mm(a_full, w["wa"])).astype(F32)
-    q = R._l2n(xq.reshape(t, hk, C.DK))
-    k = R._l2n(xk.reshape(t, hk, C.DK))
-    v = xv.reshape(t, hv, C.DV)
+    names = ("wq", "wk", "wv", "wz", "wb", "wa")
+    # One pass over a_full (42 MB) instead of six; the weight concat is ~10 MB.
+    proj = _bf(mm(a_full, jnp.concatenate([w[n] for n in names], 1)))
+    cuts = list(itertools.accumulate(w[n].shape[1] for n in names))[:-1]
+    xq, xk, xv, z, b, a = jnp.split(proj, cuts, 1)
+    xq, cq = _conv(xq, cq, w["conv_q"])
+    xk, ck = _conv(xk, ck, w["conv_k"])
+    xv, cv = _conv(xv, cv, w["conv_v"])
+    z = z.reshape(t, hv, C.DV)
+    b, a = b.astype(F32), a.astype(F32)
+    q = R._l2n(xq.reshape(t, hk, C.DK)).reshape(t, hk * C.DK)
+    k = R._l2n(xk.reshape(t, hk, C.DK)).reshape(t, hk * C.DK)
     g = -jnp.exp(w["A_log"].astype(F32)) * jax.nn.softplus(a + w["dt_bias"].astype(F32))
     beta = jax.nn.sigmoid(b)
-    o, ssm = gdn_chunked(q.astype(F32) * C.DK ** -0.5, k, v, g, beta, ssm)
-    of = o.astype(F32)
+    o, ssm = gdn_chunked(q, k, xv, g, beta, ssm)
+    of = o.astype(F32).reshape(t, hv, C.DV)
     y = of * jax.lax.rsqrt(jnp.mean(of * of, -1, keepdims=True) + C.EPS) * w["norm"].astype(F32)
     y = _bf(y * jax.nn.sigmoid(z.astype(F32))).reshape(t, hv * C.DV)
     return y, cq, ck, cv, ssm
