@@ -473,7 +473,7 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False):
 
 
 # ---------------------------------------------------------------------------------------------
-# MoE: all-gather fp8 tokens, local experts in Pallas (q38jax.moe), bf16 reduce-scatter
+# MoE: reused q38mm-baseline fused EP kernels (fp8 row all-gather, push to token owners, combine)
 
 
 def moe_local(m_in, w, layer: int):
