@@ -3754,8 +3754,11 @@ class TPUModelRunner(GPUModelRunner):
                 self.mrope_positions.cpu[
                     :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
                 ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
+            # Slicing columns of (3, max_num_tokens + 1) is non-contiguous;
+            # make it contiguous on host and stage it so TPU does not compile a
+            # strided copy program per token bucket.
+            self.position_ids = stage_h2d_upload(
+                self, self.mrope_positions.cpu[:, local_token_slice].contiguous()
             )
         else:
             self.position_ids = self.positions_cpu[local_token_slice].to(
@@ -4199,21 +4202,27 @@ class TPUModelRunner(GPUModelRunner):
             self._wait_input_staging_fence()
             is_mm = torch.zeros(num_tokens, dtype=torch.bool)
             is_mm[: len(sources)] = True
-            ids = torch.zeros(num_tokens, dtype=torch.int32, device=self.device)
+            # Upload from CPU so ids is a materialized device buffer, matching
+            # serving's staged input_ids rather than folding Broadcast(0).
+            ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
             parts = [EncoderRows(source, one) for source in sources]
             _, embeds = self._get_model_inputs(ids, ([EncoderEmbeds(parts)], is_mm))
             assert embeds is not None
-            synchronize_tensors([embeds])
-            self._record_input_staging_fence()
             if finish is not None:
-                finish(num_tokens)
+                finish(num_tokens, embeds)
+            else:
+                synchronize_tensors([embeds])
+            self._record_input_staging_fence()
 
         def outputs(rows: int, count: int) -> list[torch.Tensor]:
-            # Shaped as the budget graph's output, which row handles index.
-            return [
+            # Shaped as the budget graph's output, materialized so warm-up
+            # compiles against real device buffers rather than folding zeros.
+            tensors = [
                 torch.zeros(rows, hidden, dtype=dtype, device=self.device)
                 for _ in range(count)
             ]
+            synchronize_tensors(tensors, wait=True)
+            return tensors
 
         output_rows = sorted(set(manager.output_rows.values()))
         if not output_rows:
@@ -4225,6 +4234,37 @@ class TPUModelRunner(GPUModelRunner):
             merge(outputs(rows, 2), self.num_tokens_paddings[0])
         for num_tokens in self.num_tokens_paddings[1:]:
             merge(outputs(output_rows[0], 2), num_tokens)
+
+    @torch.no_grad()
+    def _precompile_deepstack_slices(self) -> None:
+        """Materialize persistent deepstack buffers and warm their per-bucket
+        view slices (`tt_jit_execute_as_strided`) before backbone warm-up.
+
+        `synchronize_tensors` on slice views does not invoke TorchTPU's
+        view-materialization path; passing the tuple of slices into a compiled
+        callable does, precompiling the exact 3-output slice graph that
+        `Qwen3LLMModel.forward` triggers on first use of each token bucket.
+        """
+        deepstack_buffers = getattr(self.model, "deepstack_input_embeds", None)
+        if not deepstack_buffers:
+            return
+        synchronize_tensors(list(deepstack_buffers), wait=True)
+        get_deepstack = getattr(self.model, "_get_deepstack_input_embeds", None)
+        if not callable(get_deepstack):
+            return
+
+        @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+        def _warm_views(*tensors: torch.Tensor) -> torch.Tensor:
+            out = tensors[0]
+            for t in tensors[1:]:
+                out = out + t
+            return out
+
+        for num_tokens in self.num_tokens_paddings:
+            staged = get_deepstack(num_tokens)
+            if staged is not None and staged.tensors:
+                out = _warm_views(*staged.tensors.values())
+                synchronize_tensors([out], wait=True)
 
     def _get_model_inputs(
         self,
@@ -8038,6 +8078,7 @@ class TPUModelRunner(GPUModelRunner):
             with self._precompile_timed("LoRA adapter activation"):
                 lora_manager.precompile_activation()
         with self.maybe_setup_dummy_loras(self.lora_config):
+            self._precompile_deepstack_slices()
             with self._precompile_timed("model backbone"):
                 self._precompile_backbone()
 
