@@ -162,12 +162,7 @@ def write_fp4(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Rotate, quantize and write one step's K/V (``[T, G, D]``) and index keys
     (``[T, D]``) into 4-bit caches and their scale page (`msa_fp4`), in one
-    `write_caches` call.
-
-    Scale-page rows ``2h`` / ``2h + 1`` hold the K / V scales of head ``h``;
-    the index-key scales are folded into the index pages' last word row
-    (`msa_fp4.scales_in_page`).
-    """
+    `write_caches` call (`write_fp4_rows`)."""
     num_tokens, num_heads, _ = k.shape
     if (
         num_heads > 1
@@ -180,6 +175,40 @@ def write_fp4(
         v_nib, v_scale = msa_fp4.quantize(msa_fp4.rotate_keys(v))
         kv_rows = jnp.concatenate([k_nib, v_nib], axis=-1).reshape(num_tokens, -1)
         scales = jnp.stack([k_scale, v_scale], axis=-1).reshape(num_tokens, -1)
+    return write_fp4_rows(
+        kv_cache,
+        index_cache,
+        scale_cache,
+        kv_rows,
+        scales,
+        index_k,
+        pages,
+        pos,
+        max_num_seqs=max_num_seqs,
+        interpret=interpret,
+    )
+
+
+def write_fp4_rows(
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    scale_cache: jax.Array,
+    kv_rows: jax.Array,
+    scales: jax.Array,
+    index_k: jax.Array,
+    pages: jax.Array,
+    pos: jax.Array,
+    *,
+    max_num_seqs: int | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`write_fp4` of K/V already quantized: nibble rows ``[T, 2 * G * D]``
+    ``[K_0 | V_0 | ... | K_G-1 | V_G-1]`` and their scales ``[T, 2 * G]``.
+
+    Scale-page rows ``2h`` / ``2h + 1`` hold the K / V scales of head ``h``;
+    the index-key scales are folded into the index pages' last word row
+    (`msa_fp4.scales_in_page`).
+    """
     i_nib, i_scale = msa_fp4.quantize(msa_fp4.rotate_keys(index_k))
     kv_cache, index_cache, scale_cache = write_caches(
         [

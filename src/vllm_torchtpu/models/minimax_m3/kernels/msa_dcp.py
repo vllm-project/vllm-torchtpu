@@ -1094,8 +1094,8 @@ def _class_candidates(
 
 
 def msa_write_and_candidates_dcp(
-    k: jax.Array,
-    v: jax.Array,
+    k: jax.Array | None,
+    v: jax.Array | None,
     index_q: jax.Array,
     index_k: jax.Array,
     kv_cache: jax.Array,
@@ -1112,6 +1112,7 @@ def msa_write_and_candidates_dcp(
     dcp: int,
     scale_cache: jax.Array | None = None,
     index_q_rotated: bool = False,
+    kv_rows: tuple[jax.Array, jax.Array] | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
     """First half of the DCP forward: write this rank's tokens, score its
@@ -1128,8 +1129,11 @@ def msa_write_and_candidates_dcp(
     DCP blocks of ``dcp * block_size`` tokens. Returns ``(kv_cache,
     index_cache, candidates [T, G * 2 * topk] f32)``: `pack_candidates` per
     head, head-major.
+
+    With 4-bit caches, `kv_rows` may give K/V already quantized (the nibble
+    rows and scales of `msa.write_fp4_rows`) in place of ``k`` and ``v``.
     """
-    num_tokens, num_heads, _ = k.shape
+    num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     block_size = msa.page_size(kv_cache)
     max_num_seqs = seq_lens.shape[0]
@@ -1148,12 +1152,16 @@ def msa_write_and_candidates_dcp(
     rotate_index_q = fp4 and not index_q_rotated
     scale_row = msa_fp4.index_scale_row(num_heads) if fp4 else None
     if fp4:
-        kv_cache, index_cache, scale_cache = msa.write_fp4(
+        write, kv = (
+            (msa.write_fp4, (k, v))
+            if kv_rows is None
+            else (msa.write_fp4_rows, kv_rows)
+        )
+        kv_cache, index_cache, scale_cache = write(
             kv_cache,
             index_cache,
             scale_cache,
-            k,
-            v,
+            *kv,
             index_k,
             pages,
             pos,
@@ -1161,9 +1169,9 @@ def msa_write_and_candidates_dcp(
             interpret=interpret,
         )
     else:
-        kv_rows = jnp.concatenate([k, v], axis=-1).reshape(num_tokens, -1)
+        rows = jnp.concatenate([k, v], axis=-1).reshape(num_tokens, -1)
         kv_cache, index_cache = msa.write_caches(
-            [msa_write.Rows(kv_cache, kv_rows), msa_write.Rows(index_cache, index_k)],
+            [msa_write.Rows(kv_cache, rows), msa_write.Rows(index_cache, index_k)],
             pages,
             pos,
             max_num_seqs=max_num_seqs,

@@ -30,6 +30,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_dcp_heads,
     msa_fp4,
     msa_indexer,
+    msa_quantize,
 )
 
 _KV_CACHE_ARG = 5
@@ -500,6 +501,50 @@ def gather_group_kv(
     )
 
 
+def _pack_kv_rows_jax(rows: jax.Array) -> jax.Array:
+    return msa_quantize.pack_kv_rows(rows)
+
+
+# Built at import: torch_tpu cannot create a jax_op inside a traced forward.
+_pack_kv_rows = pallas.jax_op("pallas::minimax_m3_msa_pack_kv_rows", _pack_kv_rows_jax)
+_pack_kv_rows.register_fake(
+    lambda rows: rows.new_empty((rows.shape[0], rows.shape[1] // 3), dtype=torch.int32)
+)
+
+
+def packs_group_kv(num_tokens: int, kv_head_replicas: int) -> bool:
+    """Whether a 4-bit cache's group gather sends K/V quantized
+    (`gather_packed_group_kv`): the steps `gather_group_kv` sends as
+    lane-dense rows."""
+    return (
+        num_tokens % kv_head_replicas == 0
+        and num_tokens >= msa_dcp_heads.HEAD_PARALLEL_MIN_TOKENS
+    )
+
+
+def gather_packed_group_kv(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_q: torch.Tensor,
+    group: Any,
+    dcp: int,
+    kv_head_replicas: int,
+    dcp_rank: torch.Tensor,
+) -> torch.Tensor:
+    """`gather_group_kv`'s replica-split gather for 4-bit caches, which only
+    keep K/V rotated and quantized per row: each rank quantizes its part
+    before the gather (`msa_quantize.pack_kv_rows`), so the group's int32
+    words ``[dcp, T / kv_head_replicas, D]`` (`msa_quantize.unpack_group_rows`)
+    move 2 / 3 of the bytes of the bf16 ``k | v | index_q`` rows."""
+    num_tokens, _, head_dim = k.shape
+    part = num_tokens // kv_head_replicas
+    rows = torch.cat([k, v, index_q], dim=-1).reshape(num_tokens, 3 * head_dim)
+    mine = torch.index_select(
+        rows.view(kv_head_replicas, part, -1), 0, dcp_rank % kv_head_replicas
+    )
+    return group.all_gather(_pack_kv_rows(mine.view(part, -1)).unsqueeze(0), dim=0)
+
+
 @functools.cache
 def get_msa_dcp_op(
     sm_scale: float,
@@ -727,20 +772,21 @@ def _get_msa_dcp_fp4_op(
     q_rotated = fp4_dcp_rotates_queries(dcp, kv_head_replicas)
     from vllm_torchtpu.distributed.dcp import get_dcp_group
 
-    def _write_and_score(
-        k: jax.Array,
-        v: jax.Array,
-        index_q: jax.Array,
-        index_k: jax.Array,
-        kv_cache: jax.Array,
-        index_cache: jax.Array,
-        scale_cache: jax.Array,
-        seq_lens: jax.Array,
-        block_tables: jax.Array,
-        query_start_loc: jax.Array,
-        request_distribution: jax.Array,
-        dcp_rank: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    def _write_and_score_rows(
+        k,
+        v,
+        index_q,
+        index_k,
+        kv_cache,
+        index_cache,
+        scale_cache,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        dcp_rank,
+        kv_rows,
+    ):
         return msa_dcp.msa_write_and_candidates_dcp(
             k,
             v,
@@ -759,7 +805,94 @@ def _get_msa_dcp_fp4_op(
             dcp=dcp,
             scale_cache=scale_cache,
             index_q_rotated=q_rotated,
+            kv_rows=kv_rows,
         )
+
+    def _write_and_score(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return _write_and_score_rows(
+            k,
+            v,
+            index_q,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            dcp_rank,
+            None,
+        )
+
+    def _write_and_score_packed(
+        packed: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        # `gather_packed_group_kv`'s words.
+        index_q, *kv_rows = msa_quantize.unpack_group_rows(packed, kv_head_replicas)
+        return _write_and_score_rows(
+            None,
+            None,
+            index_q,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            dcp_rank,
+            tuple(kv_rows),
+        )
+
+    def _score_and_rotate_packed(
+        packed: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        return *_write_and_score_packed(
+            packed,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            dcp_rank,
+        ), msa_fp4.rotate_queries(q)
 
     def _score_and_rotate(
         k: jax.Array,
@@ -801,28 +934,35 @@ def _get_msa_dcp_fp4_op(
         f"t{topk}_i{init_blocks}_l{local_blocks}_s{sm_scale:.8f}_dcp{dcp}_g{kv_heads}"
     ).replace(".", "p")
 
-    def score_op_of(fn: Callable[..., Any], tag: str, rotates: bool) -> Any:
+    def score_op_of(
+        fn: Callable[..., Any], tag: str, rotates: bool, packed: bool = False
+    ) -> Any:
         """The score op running `fn`; with `rotates` it takes q last and
-        also returns it rotated."""
+        also returns it rotated. With `packed` it takes the
+        `gather_packed_group_kv` words in place of ``k, v, index_q``."""
+        shift = 2 if packed else 0
         op = pallas.jax_op(
             f"pallas::minimax_m3_msa_dcp_fp4_score_{tag}{suffix}",
             fn,
             donate_argnums=(
-                _SHARD_KV_CACHE_ARG,
-                _SHARD_INDEX_CACHE_ARG,
-                _DCP_SCALE_CACHE_ARG,
+                _SHARD_KV_CACHE_ARG - shift,
+                _SHARD_INDEX_CACHE_ARG - shift,
+                _DCP_SCALE_CACHE_ARG - shift,
             ),
         )
 
-        def fake(k, v, index_q, index_k, kv_cache, index_cache, scale_cache, *args):
+        def fake(*args):
+            kv_cache, index_cache, scale_cache = args[4 - shift : 7 - shift]
+            first = args[0]
+            num_tokens = first.shape[1] * kv_head_replicas if packed else first.shape[0]
             return (
                 torch.empty_like(kv_cache),
                 torch.empty_like(index_cache),
                 torch.empty_like(scale_cache),
                 torch.empty(
-                    (k.shape[0], k.shape[1] * 2 * topk),
+                    (num_tokens, kv_heads * 2 * topk),
                     dtype=torch.float32,
-                    device=k.device,
+                    device=first.device,
                 ),
                 *((torch.empty_like(args[-1]),) if rotates else ()),
             )
@@ -837,6 +977,14 @@ def _get_msa_dcp_fp4_op(
     # left the score op head-major and took transposes to every consumer.
     late_score_op = (
         score_op_of(_write_and_score, "late_", False) if kv_heads > 1 else None
+    )
+    packed_score_op, packed_late_score_op = (
+        (
+            score_op_of(_score_and_rotate_packed, "packed_", True, True),
+            score_op_of(_write_and_score_packed, "packed_late_", False, True),
+        )
+        if kv_heads > 1
+        else (None, None)
     )
     attend_merge_op = (
         _get_msa_dcp_attend_merge_op(sm_scale, topk, dcp, True, suffix)
@@ -870,21 +1018,27 @@ def _get_msa_dcp_fp4_op(
     ) -> torch.Tensor:
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
-        if kv_heads > 1 and k.shape[1] != kv_heads:
-            # Else the caller projected the group's K/V heads (dcp_local_kv).
-            k, v, index_q = gather_group_kv(
-                k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
-            )
         # The heads op's own test, at its (default) head-parallel size.
         late = late_heads_op is not None and msa_dcp_heads.head_parallel(
             q.shape[0], metadata.seq_lens.shape[0], decode_rows
         )
-        new_kv_cache, new_index_cache, new_scale_cache, candidates, *rotated = (
-            late_score_op if late else score_op
-        )(
-            k,
-            v,
-            index_q,
+        ops, kv = (late_score_op, score_op), (k, v, index_q)
+        if kv_heads > 1 and k.shape[1] != kv_heads:
+            # Else the caller projected the group's K/V heads (dcp_local_kv).
+            if packs_group_kv(k.shape[0], kv_head_replicas):
+                ops = (packed_late_score_op, packed_score_op)
+                kv = (
+                    gather_packed_group_kv(
+                        k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
+                    ),
+                )
+            else:
+                kv = gather_group_kv(
+                    k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
+                )
+        score = ops[0] if late else ops[1]
+        new_kv_cache, new_index_cache, new_scale_cache, candidates, *rotated = score(
+            *kv,
             index_k,
             kv_cache,
             index_cache,

@@ -337,3 +337,37 @@ def test_quantize_kv_rows_matches_xla(num_tokens, heads):
     want_scales = jnp.stack([k_scale, v_scale], -1).reshape(num_tokens, -1)
     np.testing.assert_array_equal(np.asarray(rows), np.asarray(want_rows))
     np.testing.assert_array_equal(np.asarray(scales), np.asarray(want_scales))
+
+
+@pytest.mark.parametrize(
+    "num_tokens,dcp,replicas", [(2048, 4, 2), (1300, 4, 2), (520, 8, 4)]
+)
+def test_pack_kv_rows_round_trip(num_tokens, dcp, replicas):
+    """Each rank's `msa_quantize.pack_kv_rows`, stacked in rank order as the
+    group all-gather leaves them, unpacks (`unpack_group_rows`) to the
+    group's index queries and the `quantize_kv_rows` rows and scales of its
+    K/V, bit for bit (interpret mode)."""
+    heads, part = dcp // replicas, num_tokens // replicas
+    rng = np.random.default_rng(num_tokens)
+    k, v, index_q = (
+        jnp.asarray(3 * rng.standard_normal((num_tokens, heads, 128)), jnp.bfloat16)
+        for _ in range(3)
+    )
+    k = k.at[3, 1].set(0)
+    parts = []
+    for rank in range(dcp):
+        h, j = divmod(rank, replicas)
+        rows = jnp.concatenate(
+            [x[j * part : (j + 1) * part, h] for x in (k, v, index_q)], -1
+        )
+        parts.append(msa_quantize.pack_kv_rows(rows, interpret=True))
+    got_q, got_rows, got_scales = msa_quantize.unpack_group_rows(
+        jnp.stack(parts), replicas
+    )
+    rows, scales = msa_quantize.quantize_kv_rows(k, v, interpret=True)
+    bits = functools.partial(jax.lax.bitcast_convert_type, new_dtype=jnp.uint16)
+    np.testing.assert_array_equal(np.asarray(bits(got_q)), np.asarray(bits(index_q)))
+    np.testing.assert_array_equal(np.asarray(got_rows), np.asarray(rows))
+    np.testing.assert_array_equal(
+        np.asarray(got_scales).view(np.uint32), np.asarray(scales).view(np.uint32)
+    )
