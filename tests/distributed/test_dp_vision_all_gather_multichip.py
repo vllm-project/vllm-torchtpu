@@ -11,13 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""vLLM's data-parallel vision path on TPU workers when ranks have no image.
+"""vLLM's data-parallel vision path on TPU workers when ranks do different work.
 
 run_dp_sharded_mrope_vision_model all-gathers each rank's encoder output right
-after rank-local work: the rank holding the image runs the vision model, the
-others only pad. Under torch_tpu's DEFER_AND_FUSE eager mode a plain all-gather
-is fused into a different device program on each rank, so the ranks do not
-pair and this launch times out.
+after rank-local work. With two images of different sizes on 8 ranks, rank 0
+encodes the large image and does not pad, rank 1 encodes the small image and
+pads it to the large one's length, and ranks 2 to 7 only pad. Under torch_tpu's
+DEFER_AND_FUSE eager mode a plain all-gather is fused into a different device
+program on each rank, so the ranks do not pair and this launch times out.
 
 Run on one host (8 ranks, like the other multichip launches, since the
 launch environment of the first launch in a pytest process is reused).
@@ -37,7 +38,7 @@ pytestmark = [pytest.mark.multichip, pytest.mark.spawns_tpu_workers]
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 WORLD_SIZE = 8
-GRID = [1, 32, 32]
+GRIDS = [[1, 32, 32], [1, 16, 16]]
 HIDDEN = 1024
 LAUNCH_TIMEOUT_SECONDS = 300
 
@@ -62,7 +63,7 @@ class _VisionModel(nn.Module):
         return x
 
 
-def _check(rank: int) -> dict:
+def _check(rank: int) -> dict[str, list[dict[str, object]]]:
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed.parallel_state import initialize_model_parallel
     from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
@@ -74,23 +75,29 @@ def _check(rank: int) -> dict:
     with set_current_vllm_config(VllmConfig()):
         initialize_model_parallel(tensor_model_parallel_size=WORLD_SIZE)
     model = _VisionModel()
-    pixels = torch.randn(
-        math.prod(GRID), HIDDEN // 4, generator=torch.Generator().manual_seed(1)
-    )
+    gen = torch.Generator().manual_seed(1)
+    pixels = [
+        torch.randn(math.prod(grid), HIDDEN // 4, generator=gen) for grid in GRIDS
+    ]
     with torch.no_grad():
-        want = model(pixels, [GRID])
-        (got,) = run_dp_sharded_mrope_vision_model(
-            model.to("tpu"), pixels.to("tpu"), [GRID], rope_type="rope_3d"
+        want = [model(p, [grid]) for p, grid in zip(pixels, GRIDS, strict=True)]
+        got = run_dp_sharded_mrope_vision_model(
+            model.to("tpu"), torch.cat(pixels).to("tpu"), GRIDS, rope_type="rope_3d"
         )
-        got = got.cpu()
+        got = [g.cpu() for g in got]
     return {
-        "shape": list(got.shape),
-        "max_abs_err": float((got - want).abs().max()),
-        "max_abs": float(want.abs().max()),
+        "images": [
+            {
+                "shape": list(g.shape),
+                "max_abs_err": float((g - w).abs().max()),
+                "max_abs": float(w.abs().max()),
+            }
+            for g, w in zip(got, want, strict=True)
+        ]
     }
 
 
-def test_dp_vision_all_gather_pairs_ranks_without_an_image(tmp_path):
+def test_dp_vision_all_gather_pairs_ranks_that_encode_and_pad(tmp_path):
     from tests.distributed.tpu_test_utils import (
         launch_torchrun_workers,
         read_worker_results,
@@ -106,11 +113,13 @@ def test_dp_vision_all_gather_pairs_ranks_without_an_image(tmp_path):
         timeout=LAUNCH_TIMEOUT_SECONDS,
     )
     for r in read_worker_results(tmp_path, WORLD_SIZE, completed):
-        check = r["check"]
-        assert check["shape"] == [math.prod(GRID) // 4, HIDDEN], (r["rank"], check)
-        # Default TPU matmul precision against an f32 CPU reference; rows from
-        # a mispaired collective are off by the activations themselves.
-        assert check["max_abs_err"] <= 0.05 * check["max_abs"], (r["rank"], check)
+        images = r["check"]["images"]
+        assert len(images) == len(GRIDS), r
+        for grid, check in zip(GRIDS, images, strict=True):
+            assert check["shape"] == [math.prod(grid) // 4, HIDDEN], (r["rank"], check)
+            # Default TPU matmul precision against an f32 CPU reference; rows
+            # from a mispaired collective are off by the activations themselves.
+            assert check["max_abs_err"] <= 0.05 * check["max_abs"], (r["rank"], check)
 
 
 if __name__ == "__main__":
