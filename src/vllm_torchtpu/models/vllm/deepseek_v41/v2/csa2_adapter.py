@@ -86,10 +86,10 @@ def _swa_publish_plan(records: jax.Array) -> tuple[jax.Array, ...]:
 
 
 def _fake_swa_publish_plan(records):
-    groups, rows = records.shape[0], 4 * swa_plan_slots(records.shape[1])
+    groups, slots = records.shape[0], swa_plan_slots(records.shape[1])
     return (
-        records.new_empty((groups, 4, rows // 4)),
-        records.new_empty((groups, 1, rows)),
+        records.new_empty((groups * 3 * 4 * slots,)),
+        records.new_empty((groups * slots, 128)),
     )
 
 
@@ -97,8 +97,8 @@ def _publish_swa_planned(
     raw: jax.Array,
     records: jax.Array,
     values: jax.Array,
-    slots: jax.Array,
-    lead: jax.Array,
+    rows: jax.Array,
+    masks: jax.Array,
     group: int,
     shift: int,
     page_size: int,
@@ -107,7 +107,7 @@ def _publish_swa_planned(
         raw,
         records,
         values,
-        SwaPublishPlan(slots, lead),
+        SwaPublishPlan(rows, masks),
         group=group,
         shift=shift,
         page_size=page_size,
@@ -119,8 +119,8 @@ def _publish_swa_planned_banked(
     high: jax.Array,
     records: jax.Array,
     values: jax.Array,
-    slots: jax.Array,
-    lead: jax.Array,
+    rows: jax.Array,
+    masks: jax.Array,
     group: int,
     shift: int,
     page_size: int,
@@ -129,7 +129,7 @@ def _publish_swa_planned_banked(
         (raw, high),
         records,
         values,
-        SwaPublishPlan(slots, lead),
+        SwaPublishPlan(rows, masks),
         group=group,
         shift=shift,
         page_size=page_size,

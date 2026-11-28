@@ -74,6 +74,25 @@ def _emulate_publish(pool, ids, words, masks):
     return pool
 
 
+def _emulate_planned(pool, plan, group, shift, values, page_size, capacity, lanes):
+    """What the SparseCore planned writer does with ``plan``, row by row."""
+    from vllm_torchtpu.kernels.mla import paged_swa
+
+    pool = pool.copy()
+    slots = paged_swa.swa_plan_slots(values.shape[0])
+    rows = np.asarray(plan.rows).reshape(-1, 3, 4 * slots)[group]
+    masks = np.asarray(plan.masks).reshape(-1, slots, 128)[group]
+    bits = np.asarray(paged_swa._value_rows(values))
+    for r, (row, low, high) in enumerate(rows.T):
+        moved = row + 2 * shift
+        if row < 0 or not 2 * page_size <= moved < 2 * capacity:
+            continue
+        mask = masks[r // (4 * lanes) * lanes + r % lanes]
+        word = bits[low] | (bits[high] << 16)
+        pool[moved] = (pool[moved] & ~mask) | (word & mask)
+    return pool
+
+
 @pytest.mark.parametrize(
     "case", ["decode", "null_page", "bounds", "duplicates", "random"]
 )
@@ -104,12 +123,10 @@ def test_publish_plan_matches_shifted_native(monkeypatch, case, shift):
     # every SWA group of a stage into one plan.
     other = np.where(records >= 0, (records + 640) % capacity, records)
     plan = paged_swa.swa_publish_plan(jnp.asarray(np.stack((other, records))))
-    assert plan.lead.shape[-1] % 512 == 0
-    ids, words, masks = paged_swa._pack_planned(
-        values, plan, 1, shift, page_size, capacity, interpret=True
-    )
+    assert plan.rows.size % (2 * 3 * 512) == 0
     np.testing.assert_array_equal(
-        _emulate_publish(pool, ids, words, masks), _emulate_publish(pool, *native)
+        _emulate_planned(pool, plan, 1, shift, values, page_size, capacity, 16),
+        _emulate_publish(pool, *native),
     )
 
 
