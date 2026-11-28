@@ -232,7 +232,7 @@ def _run_qwen35_fa_raw_token_range_identity_tpu():
         assert pool.live_bytes_per_block == case.block_stride_bytes
 
         fingerprint, payload = rlf.measured_fa_layout_fingerprint(
-            manifest, rope_in_graph=True
+            manifest, rope_in_graph=False
         )
         fingerprints.add(fingerprint)
         fingerprint_payload = payload

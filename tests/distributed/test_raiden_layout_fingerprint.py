@@ -20,18 +20,14 @@ from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
 
 from .raiden_test_utils import (
+    SOL_LAYOUT,
+    SOL_PRODUCER_SHAPE,
     FakeTensor,
     dsv4_materialization,
     glm_named_kv_caches,
     kimi_pool_manifest,
-)
-from .test_seq_on_lane import (
-    PRODUCER_SHAPE,
-    SOL_LAYOUT,
-    TP8_GDN,
-)
-from .test_seq_on_lane import (
-    _manifest as _sol_manifest,
+    seq_on_lane_manifest,
+    sol_tp8_gdn,
 )
 
 
@@ -203,9 +199,9 @@ def test_fingerprint_diverges_across_rope_in_graph(monkeypatch, kind):
                 layout_getter=lambda tensor: ([3, 2, 1, 0], [[4, 128], [4, 1]], 0),
                 package_version=_glm_versions,
             )
-        sol_manifest = _sol_manifest(
-            PRODUCER_SHAPE,
-            TP8_GDN,
+        sol_manifest = seq_on_lane_manifest(
+            SOL_PRODUCER_SHAPE,
+            sol_tp8_gdn(),
             num_kv_heads=2,
             builder=sol.build_qwen35_pool_manifest_sol,
         )
