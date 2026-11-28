@@ -421,7 +421,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         Keys touched later end nearer the MRU end, so the order below decides
         what an active conversation loses first under host pressure.
         """
-        local_tokens = int(getattr(req_status, "num_locally_computed_tokens", 0) or 0)
+        local_tokens = req_status.num_locally_computed_tokens
         shared_boundary = int(getattr(req_status.req, "shared_prefix_boundary", 0) or 0)
         # 1. Touch ALL FullAttention chunks in reverse order (tail -> chunk_0)
         #    so the entire active conversation stays ahead of inactive
