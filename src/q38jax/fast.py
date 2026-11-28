@@ -1019,13 +1019,20 @@ def moe_local(m_in, w, layer: int):
     """Routed experts: the q38mm baseline's fused EP kernel (fp8 rows all-gathered, each
     expert's rows pushed back to their token's shard, then combined); w is layer-stacked and
     the kernel indexes the layer (no weight copy)."""
-    routed = moe_fused.fused_moe_local(
-        m_in, _bf(mm(m_in, w["router"][layer])).astype(F32), w["w13"], w["w2"], w["w13_s"],
-        w["w2_s"], me=jax.lax.axis_index(AX), axis_name=AX, ep=jax.lax.axis_size(AX),
-        topk=C.TOPK, layer=layer)
-    sgu = mm(m_in, w["sw13"][layer])
+    ep = jax.lax.axis_size(AX)
+    wire, x = None, m_in
+    if moe_fused.dense_wire():
+        # Quantize first and hold the router and shared expert behind it: the wire all-gather is
+        # enqueued as early as the routing exchange allows and they run under it.
+        (q_rows, row_scale), x = jax.lax.optimization_barrier((moe_fused.quant_dense_rows(m_in), m_in))
+        wire = (moe_fused.gather_wire(q_rows, AX, ep), row_scale)
+    gate = _bf(mm(x, w["router"][layer])).astype(F32)
+    sgu = mm(x, w["sw13"][layer])
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
-    shared = mm(sh, w["sw2"][layer]) * jax.nn.sigmoid(mm(m_in, w["sgate"][layer]))
+    shared = mm(sh, w["sw2"][layer]) * jax.nn.sigmoid(mm(x, w["sgate"][layer]))
+    routed = moe_fused.fused_moe_local(
+        m_in, gate, w["w13"], w["w2"], w["w13_s"], w["w2_s"], me=jax.lax.axis_index(AX),
+        axis_name=AX, ep=ep, topk=C.TOPK, layer=layer, wire=wire)
     return _bf(routed.astype(F32) + shared)
 
 
