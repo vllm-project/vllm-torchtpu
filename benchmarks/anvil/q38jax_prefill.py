@@ -41,6 +41,21 @@ from q38jax import fast, layout, reference  # noqa: E402
 MAX_LEN = 262144  # max_model_len: cache rows
 
 
+def _synthetic(specs: Any) -> Any:
+    """JaxBenchCase.load_weights' N(0, 0.02) weights for specs (same key, same values)."""
+    leaves, tree = jax.tree.flatten(specs)
+    if not leaves:
+        return specs
+
+    def make(key):
+        keys = jax.random.split(key, len(leaves))
+        return [(jax.random.normal(k, s.shape, jnp.float32) * 0.02).astype(s.dtype)
+                for k, s in zip(keys, leaves)]
+
+    return jax.tree.unflatten(tree, jax.jit(make, out_shardings=[s.sharding for s in leaves])(
+        jax.random.key(0)))
+
+
 def _layers() -> int:
     """Read per call: the env may be applied after this module is imported."""
     return int(os.environ.get("Q38JAX_LAYERS", "48"))
@@ -112,7 +127,7 @@ class Q38JaxPrefill(JaxBenchCase):
         init = _winit()
         return ("q38jax-prefill-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
                 + ("" if init == "anvil" else f"-{init}"))
-    WEIGHT_ENV = ("Q38JAX_LAYERS", "Q38JAX_WEIGHT_INIT")
+    WEIGHT_ENV = ("Q38JAX_LAYERS", "Q38JAX_WEIGHT_INIT", "Q38JAX_MOE_REPLICAS")
     DONATE_INPUTS: ClassVar[bool] = True
     GRID: ClassVar[dict[str, list[Any]]] = {
         "tokens": [8192], "context": [0, 4096, 65536, 131072, 253952],
@@ -120,6 +135,7 @@ class Q38JaxPrefill(JaxBenchCase):
         "xprof": ["tokens8192-context4096", "tokens8192-context131072"]}
 
     def mesh(self, devices: Sequence[jax.Device]) -> Mesh:
+        layout.check_replica_groups(list(devices))
         self._mesh = fast.dcp_mesh(devices)
         return self._mesh
 
@@ -135,20 +151,23 @@ class Q38JaxPrefill(JaxBenchCase):
 
     def load_weights(self, mesh: Mesh) -> Any:
         init = _winit()
-        specs = self.weight_specs(mesh)
+        canon = layout.weight_specs(mesh, _layers(), replicas=1)
         if init == "vllm_dummy":  # leaf by leaf: one f32 slice at a time
-            return jax.tree_util.tree_map_with_path(
+            w = jax.tree_util.tree_map_with_path(
                 lambda p, s: jax.jit(lambda: dummy_leaf(tuple(k.key for k in p), s.shape, s.dtype),
-                                     out_shardings=s.sharding)(), specs)
-        w = super().load_weights(mesh)
+                                     out_shardings=s.sharding)(), canon)
+            w["moe"] = layout.place_moe(w["moe"], self.weight_specs(mesh)["moe"])
+            return w
+        w = _synthetic(canon)
         for k in layout.SCALE_KEYS:  # fp8 per-channel scales
-            s = specs["moe"][k]
-            w["moe"][k] = jax.jit(lambda: jnp.full(s.shape, 0.02 / 16, s.dtype),
+            s = w["moe"][k]
+            w["moe"][k] = jax.jit(lambda s=s: jnp.full(s.shape, 0.02 / 16, s.dtype),
                                   out_shardings=s.sharding)()
         if init == "balanced":
             for grp, k in _OUT_PROJ:
                 w[grp][k] = jax.jit(lambda a: (a.astype(jnp.float32) * OUT_DAMP).astype(a.dtype),
                                     donate_argnums=0)(w[grp][k])
+        w["moe"] = layout.place_moe(w["moe"], self.weight_specs(mesh)["moe"])
         return w
 
     def input_specs(self, mesh: Mesh, bucket: ChunkBucket) -> Any:

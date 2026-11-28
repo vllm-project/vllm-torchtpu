@@ -213,6 +213,8 @@ def fp8_linear_grouped(x, wq, ws, group_sizes, row_expert):
 
 
 def moe_layer(x, w):
+    e = w["router"].shape[-1]
+    w = {k: layout.canonical_experts(v, e) if k in layout.MOE_KEYS else v for k, v in w.items()}
     t = x.shape[0]
     r = _bf(mm(x, w["router"])).astype(F32)
     p = jax.nn.softmax(r, -1)

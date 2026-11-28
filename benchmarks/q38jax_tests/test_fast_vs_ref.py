@@ -9,8 +9,10 @@ from q38jax import layout, reference as R, fast as Fz, config as C
 from synth import synth
 mesh = Mesh(np.array(jax.devices()), ("x",))
 L, E, T, ML = int(os.environ.get("L", 4)), 16, 1024, 2048  # QSA: T, c0 multiples of 1024
-w = synth(layout.weight_specs(mesh, L, E), jax.random.key(0))
+w = synth(layout.weight_specs(mesh, L, E, replicas=1), jax.random.key(0))
 for k in ("w13_s", "w2_s"): w["moe"][k] = jnp.full(w["moe"][k].shape, 0.02/16, jnp.float32)
+w["moe"] = jax.jit(lambda m: layout.mirror_moe(m, layout.moe_replicas()), out_shardings=jax.tree.map(
+    lambda s: s.sharding, layout.weight_specs(mesh, L, E)["moe"]))(w["moe"])  # mirrored experts
 st = jax.tree.map(lambda s: jax.device_put((jax.random.normal(jax.random.key(3), s.shape)*0.05).astype(s.dtype), s.sharding), layout.state_specs(mesh, ML, L))
 ids = (jnp.arange(T, dtype=jnp.int32) * 7919) % C.VOCAB
 ple_e = (jax.random.normal(jax.random.key(1), (T, C.H)) * 0.02).astype(C.BF16)

@@ -17,8 +17,10 @@ spec = importlib.util.spec_from_file_location("reference_old", os.environ["OLD_R
 OLD = importlib.util.module_from_spec(spec); spec.loader.exec_module(OLD)
 mesh = Mesh(np.array(jax.devices()), ("x",))
 L, E, T, ML = 8, 16, 1024, 4096  # two QSA layers
-w = synth(layout.weight_specs(mesh, L, E), jax.random.key(0))
+w = synth(layout.weight_specs(mesh, L, E, replicas=1), jax.random.key(0))
 for k in ("w13_s", "w2_s"): w["moe"][k] = jnp.full(w["moe"][k].shape, 0.02 / 16, jnp.float32)
+w["moe"] = jax.jit(lambda m: layout.mirror_moe(m, layout.moe_replicas()), out_shardings=jax.tree.map(
+    lambda s: s.sharding, layout.weight_specs(mesh, L, E)["moe"]))(w["moe"])  # mirrored experts
 nq, _ = layout.n_types(L)
 rnd = lambda i, s, d: (jax.random.normal(jax.random.key(i), s) * 0.05).astype(d)
 toks = [(rnd(10 + q, (ML, C.NKV, C.HD), C.FP8), rnd(20 + q, (ML, C.NKV, C.HD), C.FP8)) for q in range(nq)]
