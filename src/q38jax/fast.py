@@ -108,7 +108,7 @@ def _proj_conv_kernel(me_ref, a_ref, ah_ref, w_ref, cw_ref, st_ref, o_ref, tail_
     _conv_body(xp_scr, cw_ref, o_ref, l2)
 
 
-def proj_conv(a_in, a_halo, w, cw, st16, l2: bool, tn: int = 256):
+def proj_conv(a_in, a_halo, w, cw, st16, l2: bool, tn: int = 512):
     """Causal conv (+ l2norm) of _bf(a_in @ w) in one kernel. a_in [Tl, H], a_halo [HALO, H] the previous
     device's last rows, w (ws, gi) layer gi of stacked [L, H, D], cw (cws, gi) [L, CONV_K, D],
     st16 [HALO, D] the conv state front-padded. Returns (y [Tl, D], last HALO projected rows)."""
