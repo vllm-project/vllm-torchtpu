@@ -1,9 +1,9 @@
 """Weight / state shapes and shardings on a 1-D mesh axis "x" (8 devices).
 
-GDN is head-parallel (2 qk + 6 v heads per device), experts are split 64 per device, everything
-stream-wise (HC, PLE, router, shared expert) is replicated. QSA follows the q38mm baseline: q heads
-split 3 per device, KV and indexer caches split over DCP pairs (config.DCP_PAGE), paged as its kernels
-read them (q38jax.baseline_kernels).
+GDN is context-parallel (weights replicated, the recurrent state sharded by head: 6 v heads per
+device), experts are split 64 per device, everything stream-wise (HC, PLE, router, shared expert)
+is replicated. QSA follows the q38mm baseline: q heads split 3 per device, KV and indexer caches
+split over DCP pairs (config.DCP_PAGE), paged as its kernels read them (q38jax.baseline_kernels).
 """
 from __future__ import annotations
 
@@ -71,19 +71,19 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E) 
         "wo": _s(mesh, (nq, C.NQ * C.HD, C.H), BF16, R),
     }
     gdn = {
-        "wq": _s(mesh, (ng, C.H, C.KEY_DIM), BF16, col),
-        "wk": _s(mesh, (ng, C.H, C.KEY_DIM), BF16, col),
-        "wv": _s(mesh, (ng, C.H, C.VAL_DIM), BF16, col),
-        "wz": _s(mesh, (ng, C.H, C.VAL_DIM), BF16, col),
-        "wb": _s(mesh, (ng, C.H, C.HV), BF16, col),
-        "wa": _s(mesh, (ng, C.H, C.HV), BF16, col),
-        "conv_q": _s(mesh, (ng, C.CONV_K, C.KEY_DIM), BF16, col),
-        "conv_k": _s(mesh, (ng, C.CONV_K, C.KEY_DIM), BF16, col),
-        "conv_v": _s(mesh, (ng, C.CONV_K, C.VAL_DIM), BF16, col),
-        "A_log": _s(mesh, (ng, C.HV), F32, P(None, AX)),
-        "dt_bias": _s(mesh, (ng, C.HV), BF16, P(None, AX)),
+        "wq": _s(mesh, (ng, C.H, C.KEY_DIM), BF16, R),
+        "wk": _s(mesh, (ng, C.H, C.KEY_DIM), BF16, R),
+        "wv": _s(mesh, (ng, C.H, C.VAL_DIM), BF16, R),
+        "wz": _s(mesh, (ng, C.H, C.VAL_DIM), BF16, R),
+        "wb": _s(mesh, (ng, C.H, C.HV), BF16, R),
+        "wa": _s(mesh, (ng, C.H, C.HV), BF16, R),
+        "conv_q": _s(mesh, (ng, C.CONV_K, C.KEY_DIM), BF16, R),
+        "conv_k": _s(mesh, (ng, C.CONV_K, C.KEY_DIM), BF16, R),
+        "conv_v": _s(mesh, (ng, C.CONV_K, C.VAL_DIM), BF16, R),
+        "A_log": _s(mesh, (ng, C.HV), F32, R),
+        "dt_bias": _s(mesh, (ng, C.HV), BF16, R),
         "norm": _s(mesh, (ng, C.DV), BF16, R),
-        "wout": _s(mesh, (ng, C.VAL_DIM, C.H), BF16, R),  # out_proj runs token-parallel
+        "wout": _s(mesh, (ng, C.VAL_DIM, C.H), BF16, R),
     }
     # Routed experts as the q38mm baseline serves them: fp8 with per-output-channel scales.
     ex, exs = P(None, AX, None, None), P(None, AX, None)
@@ -127,9 +127,9 @@ def state_specs(mesh: Mesh | None, max_len: int, layers: int = C.LAYERS) -> dict
                for _ in range(nq)],
         "kc": [_s(mesh, (C.NDEV, kpages, C.KC_PAGE // 2, 2, C.KC_LANES), BF16, dev)
                for _ in range(nq)],
-        "conv_q": _s(mesh, (ng, C.CONV_K - 1, C.KEY_DIM), BF16, P(None, None, AX)),
-        "conv_k": _s(mesh, (ng, C.CONV_K - 1, C.KEY_DIM), BF16, P(None, None, AX)),
-        "conv_v": _s(mesh, (ng, C.CONV_K - 1, C.VAL_DIM), BF16, P(None, None, AX)),
+        "conv_q": _s(mesh, (ng, C.CONV_K - 1, C.KEY_DIM), BF16, R),
+        "conv_k": _s(mesh, (ng, C.CONV_K - 1, C.KEY_DIM), BF16, R),
+        "conv_v": _s(mesh, (ng, C.CONV_K - 1, C.VAL_DIM), BF16, R),
         "gdn_ssm": _s(mesh, (ng, C.HV, C.DV, C.DK), F32, P(None, AX, None, None)),
         "ple_conv": _s(mesh, (C.PLE_STATE, C.HS), BF16, R),
     }
