@@ -144,6 +144,11 @@ def _apply_act(gate, up, act_fn):
     )
 
 
+# q38jax early push: experts of at least this many tiles push each (expert, dest) run as soon
+# as its last tile is committed.
+EARLY_PUSH_MIN_TILES = 8
+
+
 def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
     """The ascending static tile heights a build emits, ending at tile_m.
 
@@ -537,6 +542,8 @@ def _build_fused_ep_moe_kernel(
     has_w2_bias=False,
     stacked_layers=False,
     expert_replicas=1,
+    push_mode="auto",
+    early_push=True,
     interpret=False,
 ):
     """Build the pallas_call and the function that invokes it.
@@ -686,6 +693,8 @@ def _build_fused_ep_moe_kernel(
     # This subsumes the deferred commit drain the same bound used to select:
     # deferring a wait one visit is worth nothing once the wait is gone.
     push_from_vmem = ragged_rows_alloc <= ep * g_rows * tile_m
+    if push_mode in ("vmem", "slab"):  # q38jax: explicit override (Q38JAX_MOE_PUSH)
+        push_from_vmem = push_mode == "vmem"
     ls_window_rows = host.act_scale_window_rows(tile_m)
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m
@@ -1335,6 +1344,22 @@ def _build_fused_ep_moe_kernel(
                     def _():
                         wait_commits(parity, pending)
 
+                    if early_push:
+                        # q38jax: tiles <= t - 2 are committed now (this
+                        # parity's guard, and the other's one tile earlier);
+                        # push the runs whose last block landed in tile t - 2
+                        # instead of after the whole expert, so a hot
+                        # expert's wire time overlaps its remaining tiles.
+                        # Only long experts: a predicate per dest in every tile
+                        # body cost the short ones more than the overlap gave.
+                        @pl.when((t >= 2) & (n_tiles >= EARLY_PUSH_MIN_TILES))
+                        def _():
+                            for d in range(ep):
+                                end = commit_start_sm[e, d] + commit_len_sm[e, d]
+                                pl.when((end > (t - 2) * tile_blocks)
+                                        & (end <= (t - 1) * tile_blocks))(
+                                    functools.partial(push_run, e, d))
+
                 # Wait this tile's stream, then issue tile t+1's into the other
                 # slot before compute, so the fetch runs under the MXU window.
                 lhs_ready_tile(live_rows, parity)
@@ -1604,67 +1629,79 @@ def _build_fused_ep_moe_kernel(
             prime_expert(visit_sm[0], jnp.int32(0), jnp.int32(0), jnp.bool_(False))
 
         def push_expert(e):
-            """Push expert e's remote regions and hop its own-dest region."""
+            """Push expert e's runs not already pushed from inside its tile loop."""
+            if not early_push:
+                for d in range(ep):
+                    push_run(e, d)
+                return
+            n_tiles = -(-expert_rows_sm[e] // tile_m)
+            pushed_below = jnp.where(
+                n_tiles >= EARLY_PUSH_MIN_TILES, (n_tiles - 2) * tile_blocks, 0)
+            for d in range(ep):
+                end = commit_start_sm[e, d] + commit_len_sm[e, d]
+                pl.when(end > pushed_below)(functools.partial(push_run, e, d))
+
+        def push_run(e, d):
+            """Push run (e, d) remotely, or hop it locally when d is me."""
             # Remote pushes go per (expert, dest) at true length; run starts
             # stay aligned, so recv positions are unchanged. Each is predicated
             # on its own length: a zero-length REMOTE DMA must never issue.
-            for d in range(ep):
-                region_blocks = commit_len_sm[e, d]
-                src_block = contrib_off_sm[e, d]
-                dst_block = push_dst_sm[e, d]
-                is_me = jnp.int32(d) == me
+            region_blocks = commit_len_sm[e, d]
+            src_block = contrib_off_sm[e, d]
+            dst_block = push_dst_sm[e, d]
+            is_me = jnp.int32(d) == me
 
-                @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
-                def _():
-                    # One expert per push, so the region IS expert e's run.
-                    true_rows = true_rows_sm[e, d]
+            @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
+            def _():
+                # One expert per push, so the region IS expert e's run.
+                true_rows = true_rows_sm[e, d]
 
-                    def push_run():
-                        """The rows themselves, at their true length."""
-                        pltpu.make_async_remote_copy(
-                            src_ref=contrib_hbm.at[
-                                pl.ds(contrib_off_sm[e, d] * ROWBLK, true_rows)
-                            ],
-                            dst_ref=recv_hbm.at[
-                                pl.ds(push_dst_sm[e, d] * ROWBLK, true_rows)
-                            ],
-                            send_sem=send_sem,
-                            recv_sem=recv_sem,
-                            device_id=(jnp.int32(d),),
-                            device_id_type=pl.DeviceIdType.MESH,
-                        ).start()
-
-                    # A nonempty region can hold an empty (e, d) run.
-                    pl.when(true_rows > 0)(push_run)
-                    # Scale mirror: the source tiles this run's rows
-                    # fall in, landing at the base the destination's own
-                    # plan gave the run.
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                def rows_copy():
+                    """The rows themselves, at their true length."""
                     pltpu.make_async_remote_copy(
-                        src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        send_sem=send_scl_sem,
-                        recv_sem=recv_scl_sem,
+                        src_ref=contrib_hbm.at[
+                            pl.ds(contrib_off_sm[e, d] * ROWBLK, true_rows)
+                        ],
+                        dst_ref=recv_hbm.at[
+                            pl.ds(push_dst_sm[e, d] * ROWBLK, true_rows)
+                        ],
+                        send_sem=send_sem,
+                        recv_sem=recv_sem,
                         device_id=(jnp.int32(d),),
                         device_id_type=pl.DeviceIdType.MESH,
                     ).start()
 
-                # Safe to defer: recv is read only after the drain.
-                @pl.when(_and_nonempty(is_me, region_blocks))
-                def _():
-                    pltpu.make_async_copy(
-                        contrib_hbm.at[
-                            pl.ds(src_block * ROWBLK, region_blocks * ROWBLK)
-                        ],
-                        recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
-                        mehop_sem,
-                    ).start()
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
-                    pltpu.make_async_copy(
-                        cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        mehop_scl_sem,
-                    ).start()
+                # A nonempty region can hold an empty (e, d) run.
+                pl.when(true_rows > 0)(rows_copy)
+                # Scale mirror: the source tiles this run's rows
+                # fall in, landing at the base the destination's own
+                # plan gave the run.
+                src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                pltpu.make_async_remote_copy(
+                    src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                    dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                    send_sem=send_scl_sem,
+                    recv_sem=recv_scl_sem,
+                    device_id=(jnp.int32(d),),
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).start()
+
+            # Safe to defer: recv is read only after the drain.
+            @pl.when(_and_nonempty(is_me, region_blocks))
+            def _():
+                pltpu.make_async_copy(
+                    contrib_hbm.at[
+                        pl.ds(src_block * ROWBLK, region_blocks * ROWBLK)
+                    ],
+                    recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
+                    mehop_sem,
+                ).start()
+                src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                pltpu.make_async_copy(
+                    cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                    rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                    mehop_scl_sem,
+                ).start()
 
         def visit_step(visit_i, carry):
             """One step of the visit list: compute, then drain and push."""

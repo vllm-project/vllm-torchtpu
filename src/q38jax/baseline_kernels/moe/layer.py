@@ -313,6 +313,8 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         has_w2_bias=False,
         stacked_layers=stacked,
         expert_replicas=replicas,
+        push_mode=os.environ.get("Q38JAX_MOE_PUSH", "auto"),
+        early_push=_env_on("Q38JAX_MOE_EARLY_PUSH", "1"),
     )
     ax = axis_name
     rank_l = jnp.asarray(me, jnp.int32).reshape(1, 1)
