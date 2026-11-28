@@ -1769,6 +1769,7 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
             # compare the function with itself.
             for name in (
                 "get_num_new_matched_tokens",
+                "_lookup_partial_tail",
                 "update_state_after_alloc",
                 "_build_store_jobs",
             ):
