@@ -1010,7 +1010,7 @@ def _head_parallel_attend(
         )
         return csum, in_round, base, total, nxt
 
-    def attend_round(plan, acc, merge):
+    def attend_round(plan, acc, merge, more=None):
         csum, in_round, base, total, _ = plan
         num_pages = part * replicas
         # Buffer page b holds logical block l = b % part * replicas + b //
@@ -1063,7 +1063,7 @@ def _head_parallel_attend(
         if not merge:
             # One call over every row: rows outside the round see no page
             # and come back zero (cheap empty tiles, or no pairs).
-            return attend(q, kv, keys, local, limit, page_table)
+            return attend(q, kv, keys, local, limit, page_table, more=more)
 
         def window_body(i, acc):
             start = jnp.minimum(lo + i * window, rows - window)
@@ -1080,19 +1080,23 @@ def _head_parallel_attend(
 
     first = jnp.min(jnp.where(hp_req, seq_idx, max_num_seqs))
     plan = plan_round(first)
-    acc = attend_round(plan, None, merge=False)
-    first = plan[4]
 
-    # Further rounds sit under a cond: a while loop that reads the cache
-    # makes XLA copy the whole cache ahead of it (0.45 ms per layer at c64).
-    def more_rounds(state):
+    # Further rounds sit under a conditional: a while loop that reads the
+    # cache makes XLA copy the whole cache ahead of it (0.45 ms per layer at
+    # c64). It shares the first round's kernel pick (`_attend_head`): a cond
+    # of its own idled the core 5-15 us per layer in mixed steps even when
+    # no round followed (twin j-b723c516).
+    def more_rounds(acc):
         def body(s):
             plan = plan_round(s[0])
             return plan[4], attend_round(plan, s[1], merge=True)
 
-        return jax.lax.while_loop(lambda s: s[0] < max_num_seqs, body, state)
+        state = (plan[4], acc)
+        return jax.lax.while_loop(lambda s: s[0] < max_num_seqs, body, state)[1]
 
-    _, acc = jax.lax.cond(first < max_num_seqs, more_rounds, lambda s: s, (first, acc))
+    acc = attend_round(
+        plan, None, merge=False, more=(plan[4] < max_num_seqs, more_rounds)
+    )
     if split:
         return _replica_heads(acc, rank, axis=axis, dcp=dcp, interpret=interpret)
     return unrotate_to_rows(acc, interpret=interpret)
@@ -1110,10 +1114,12 @@ def _attend_head(
     pages_per_step,
     scale_cache,
     interpret,
+    more=None,
 ):
     """Head-major ``[H, T, D]`` attention of ``q [T, H, D]`` over one KV
     head's 4-bit pages: in tiles, or page-major (`PAGE_MAJOR`) where the
-    page-major kernel takes the shape and the scores are max-free."""
+    page-major kernel takes the shape and the scores are max-free. With
+    ``more = (pred, then)``, ``then(attention)`` where ``pred``."""
 
     def tiles(operands):
         q, keys, local, limit = operands
@@ -1159,13 +1165,37 @@ def _attend_head(
         page_table.shape[0],
         num_pages=scale_cache.shape[0],
     )
+    page_major = None  # the step's pick, where it has one
     if PAGE_MAJOR == "off" or not (fits and msa_attention_lse.MAX_FREE):
-        return tiles(operands)
-    if PAGE_MAJOR == "on":
-        return pairs(operands)
-    tiled = jnp.pad(keys, ((0, -num_tokens % _BLOCK_Q), (0, 0)), constant_values=-1)
-    ratio = msa_attention_lse._union_ratio(tiled[:, None], _BLOCK_Q)
-    return jax.lax.cond(ratio > _PAGE_MAJOR_MIN_RATIO, pairs, tiles, operands)
+        attend = tiles
+    elif PAGE_MAJOR == "on":
+        attend = pairs
+    else:
+        tiled = jnp.pad(keys, ((0, -num_tokens % _BLOCK_Q), (0, 0)), constant_values=-1)
+        ratio = msa_attention_lse._union_ratio(tiled[:, None], _BLOCK_Q)
+        page_major = ratio > _PAGE_MAJOR_MIN_RATIO
+
+        def attend(operands):
+            return jax.lax.cond(page_major, pairs, tiles, operands)
+
+    if more is None:
+        return attend(operands)
+    pred, then = more
+
+    def attend_more(operands):
+        return then(attend(operands))
+
+    if page_major is None:
+        return jax.lax.cond(pred, attend_more, attend, operands)
+    # One conditional on the path served mixed steps take (page-major, one
+    # round), page-major its last branch: code laid out after it follows
+    # without a jump over the other branches.
+    return jax.lax.cond(
+        page_major & ~pred,
+        pairs,
+        lambda x: jax.lax.cond(pred, attend_more, tiles, x),
+        operands,
+    )
 
 
 def _replica_rows(q, rank, *, axis, dcp, rotate, interpret):
