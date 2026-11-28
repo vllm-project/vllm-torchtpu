@@ -160,6 +160,7 @@ def _kernel(
     kernel_limits: bool = False,
     packed_stores: bool = False,
     unit_groups: int = 1,
+    unit_waits: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -192,7 +193,10 @@ def _kernel(
 
     With ``unit_groups > 1`` (`DECODE_UNIT_GROUPS`; `attend` with `MAX_FREE`),
     a step runs its groups that many at a time: their page copies, waits,
-    scores and p @ v side by side, then each group's state update in order."""
+    scores and p @ v side by side, then each group's state update in order.
+    With `unit_waits` (one grid step a call), the groups of a whole unit
+    signal one semaphore of the unit's parity and the unit waits for their
+    pages at once."""
     fp4 = fp4_rows is not None
     spreads = limited or kernel_limits
     units = unit_groups > 1
@@ -218,10 +222,11 @@ def _kernel(
         row_width = buf_ref.shape[-1]
         ring_page_size = buf_ref.shape[3] * buf_ref.shape[4]
 
-    def page_copies(half, g, page, n=1):
+    def page_copies(half, g, page, n=1, sem=None):
         """Copies of ``n`` pages from `page` on into slots ``g ..``: every
-        copy of a ring slot signals its one semaphore, so a wait sized to
-        ``n`` pages waits for any ``n`` of them."""
+        copy of a ring slot signals its one semaphore (or semaphore `sem`),
+        so a wait sized to ``n`` pages waits for any ``n`` of them."""
+        sem = half if sem is None else sem
         if fp4:
             # The cache's words as [pages, S / 8, row blocks, D]: the KV head's
             # K and V blocks of every row land as rows 2r, 2r + 1 of the slot
@@ -237,23 +242,26 @@ def _kernel(
                 pl.ds(page, n), :, :, pl.ds(head_ref[0] * row_width, row_width)
             ]
             dst = buf_ref.at[half, pl.ds(g, n), 0]
-        copies = [pltpu.make_async_copy(src, dst, sem_ref.at[half, 0])]
+        copies = [pltpu.make_async_copy(src, dst, sem_ref.at[sem, 0])]
         if fp4:
             copies.append(
                 pltpu.make_async_copy(
                     scale_hbm_ref.at[pl.ds(page, n)],
                     scale_buf_ref.at[half, pl.ds(g, n), 0],
-                    scale_sem_ref.at[half, 0],
+                    scale_sem_ref.at[sem, 0],
                 )
             )
         return copies
 
     def start_group(group, half):
         base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
+        sem = None
+        if unit_waits:  # the groups of whole units: their unit's semaphore
+            sem = jnp.where(group < unit_waited, ring + group // unit_groups % 2, half)
 
         def start(g, queue=0):
             page = _table_page(page_table_ref, work_page_ref[base + g])
-            for copy in page_copies(half, g, page):
+            for copy in page_copies(half, g, page, sem=sem):
                 copy.start(priority=queue)
 
         # Four page copies per iteration: their address chains (two
@@ -676,8 +684,8 @@ def _kernel(
                     seen = jnp.max(limit)
                 if fp4:
                     # Stale or unwritten slots hold finite int4 values and
-                    # scales that `_fp4_page` reads as 0 when non-finite, so
-                    # their p = 0 contributes nothing.
+                    # scales that `msa_attention._fp4_scales` reads as 0 when
+                    # non-finite, so their p = 0 contributes nothing.
                     if fp4_rows == "head":
                         k_row = 2 * head_ref[0]
                         v_row = k_row + 1
@@ -833,6 +841,22 @@ def _kernel(
             o_ref[:, rows, :] = out.astype(o_ref.dtype)
             lse_ref[:, pl.ds(tile, 2)] = lse[:, i : i + 2]
 
+    def unit_wait(w0, total):
+        """Waits for the `total` pages of the whole unit at group `w0` on its
+        semaphore (`_unit_wait_parts`)."""
+        sem, half = ring + w0 // unit_groups % 2, w0 % ring
+        full, parts = _unit_wait_parts(total, pages_per_step)
+        for n, wait in parts:
+            for copy in page_copies(half, 0, 0, n, sem=sem):
+                pl.when(wait)(copy.wait)
+
+        def wait_full(i, carry):
+            for copy in page_copies(half, 0, 0, pages_per_step, sem=sem):
+                copy.wait()
+            return carry
+
+        jax.lax.fori_loop(0, full, wait_full, 0)
+
     def run_unit(w0, size):
         """Groups ``w0 .. w0 + size - 1`` side by side, after issuing the page
         copies of every group up to ``w0 + ring - 1``: their ring slots held
@@ -846,7 +870,10 @@ def _kernel(
 
         jax.lax.fori_loop(lo, hi, issue, 0)
         issued_ref[0] = jnp.maximum(lo, hi)
-        groups = [group(w0 + i, unit=True) for i in range(size)]
+        whole = unit_waits and size == unit_groups
+        groups = [group(w0 + i, unit=True, waited=whole) for i in range(size)]
+        if whole:
+            unit_wait(w0, sum(g.count for g in groups[1:]) + groups[0].count)
         if size == 1:
             groups[0].alone()
             return
@@ -913,6 +940,10 @@ def _kernel(
     # 0.977x with bodies per remainder size, j-4592aecb).
     full = (real_end - start + unit_groups - 1) // unit_groups
     full = jnp.minimum(full, (end - start) // unit_groups)
+    # The groups of whole units (`start_group`, read when they are issued):
+    # with `unit_waits` a step starts at group 0, its units at multiples of
+    # `unit_groups`.
+    unit_waited = start + full * unit_groups
 
     def full_unit(u, carry):
         run_unit(start + u * unit_groups, unit_groups)
@@ -924,6 +955,18 @@ def _kernel(
 
     jax.lax.fori_loop(0, full, full_unit, 0)
     jax.lax.fori_loop(start + full * unit_groups, end, one, 0)
+
+
+def _unit_wait_parts(total, pages_per_step):
+    """A wait for `total` pages as waits of at most `pages_per_step` pages:
+    ``(full, [(n, wait), ...])``, `full` waits of `pages_per_step` pages, then
+    one of ``n`` pages (a power of two below `pages_per_step`) where `wait`."""
+    full, rest = total // pages_per_step, total % pages_per_step
+    parts, n = [], 1
+    while n < pages_per_step:
+        parts.append((n, (rest & n) != 0))
+        n *= 2
+    return full, parts
 
 
 def _fp4_slot_page(kv_ref, scale_ref, k_row, v_row):
@@ -1128,6 +1171,11 @@ def _attention_call(
     spread = (
         _spread_scratch(pages_per_step, page_size) if limited or kernel_limits else []
     )
+    unit_groups = _unit_groups(transposed, tiles, inline_issue)
+    # One wait per unit instead of per group (kernel bench, served decode
+    # layer at 384 tokens: -1%); its unit semaphores need every grid step to
+    # be a call of its own, starting at group 0.
+    unit_waits = num_steps == 1 and unit_groups > 1
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=4,
         grid=(calls * num_steps,),
@@ -1164,7 +1212,8 @@ def _attention_call(
             kv_cache,
             scale_cache if fp4 else None,
             transposed,
-            _unit_groups(transposed, tiles, inline_issue),
+            unit_groups,
+            unit_waits,
         )
         + spread,
     )
@@ -1181,7 +1230,8 @@ def _attention_call(
             limited=limited,
             kernel_limits=kernel_limits,
             packed_stores=packed_stores,
-            unit_groups=_unit_groups(transposed, tiles, inline_issue),
+            unit_groups=unit_groups,
+            unit_waits=unit_waits,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -1289,12 +1339,20 @@ def token_multiple(
 
 
 def _kernel_scratch(
-    rows, head_dim, pages_per_step, kv_cache, scale_cache, transposed, unit_groups=1
+    rows,
+    head_dim,
+    pages_per_step,
+    kv_cache,
+    scale_cache,
+    transposed,
+    unit_groups=1,
+    unit_waits=False,
 ):
     """`_kernel`'s scratch: m, l, acc (rows on sublanes for `attend`, lanes
     for `attend_t`), the page ring and its semaphores, and a 4-bit cache's
     scale-page ring. Units of groups (`unit_groups`) run with the next unit's
-    pages in flight."""
+    pages in flight, and with `unit_waits` take two semaphores more (a
+    unit's parity)."""
     _, rows_per_page, packing, _ = kv_cache.shape
     if unit_groups > 1:
         ring = (1 + UNIT_PREFETCH) * unit_groups
@@ -1319,12 +1377,12 @@ def _kernel_scratch(
             (ring, pages_per_step, 1, *page_shape),
             jnp.uint32 if scale_cache is not None else kv_cache.dtype,
         ),
-        pltpu.SemaphoreType.DMA((ring, 1)),
+        pltpu.SemaphoreType.DMA((ring + 2 * unit_waits, 1)),
     ]
     if scale_cache is not None:
         scratch += [
             pltpu.VMEM((ring, pages_per_step, 1) + scale_cache.shape[1:], jnp.float32),
-            pltpu.SemaphoreType.DMA((ring, 1)),
+            pltpu.SemaphoreType.DMA((ring + 2 * unit_waits, 1)),
         ]
     if unit_groups > 1:  # the groups issued
         scratch.append(pltpu.SMEM((1,), jnp.int32))

@@ -702,3 +702,14 @@ def test_work_kernel_matches_xla_work_list(num_tokens, width_order, monkeypatch)
     want, want_tiles = msa_attention_lse._packed_work(*args, **kw)
     assert got_tiles == want_tiles
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.parametrize("pages_per_step", [4, 5, 16, 24, 32])
+def test_unit_wait_parts_sum_to_the_unit_pages(pages_per_step):
+    # A unit's one wait set (`unit_waits`) must cover exactly its pages, for
+    # any pages_per_step.
+    for total in range(4 * pages_per_step + 1):
+        full, parts = msa_attention_lse._unit_wait_parts(total, pages_per_step)
+        assert all(n < pages_per_step for n, _ in parts)
+        waited = full * pages_per_step + sum(n for n, wait in parts if wait)
+        assert waited == total, (total, full, parts)
