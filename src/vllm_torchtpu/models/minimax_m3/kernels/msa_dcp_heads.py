@@ -613,10 +613,11 @@ def replica_rows_out(
     interpret: bool = False,
 ) -> jax.Array:
     """Inverse of `replica_rows` for the head-major attention output ``out
-    [2 Hl, T / 2, D]`` of replica ``j``'s rows and ``theirs [Hl, T / 2, D]``
-    (this rank's heads over the partner's rows): this rank's heads over every
-    row, unrotated as `unrotate_to_rows`, written token-major ``[T, Hl * D]``
-    in step order. Reads ``out``'s first ``Hl`` heads in place."""
+    [Hl or 2 Hl, T / 2, D]`` of replica ``j``'s rows and ``theirs [Hl, T /
+    2, D]`` (this rank's heads over the partner's rows): this rank's heads
+    over every row, unrotated as `unrotate_to_rows`, written token-major
+    ``[T, Hl * D]`` in step order. Reads ``out``'s first ``Hl`` heads in
+    place."""
     if out.dtype != jnp.bfloat16:
         raise ValueError(f"unrotates a bf16 output (one MXU pass), got {out.dtype}")
     _, rows, head_dim = out.shape
@@ -1059,6 +1060,7 @@ def _head_parallel_attend(
             sm_scale=sm_scale,
             pages_per_step=_SPLIT_PAGES_PER_STEP if split else _PAGES_PER_STEP,
             scale_cache=sc,
+            split_heads=num_q_heads if split else 0,
             interpret=interpret,
         )
         if not merge:
@@ -1073,9 +1075,13 @@ def _head_parallel_attend(
                 return jax.lax.dynamic_slice_in_dim(x, start, window, 0)
 
             out = attend(sl(q), kv, sl(keys), sl(local), sl(limit), page_table)
-            old = jax.lax.dynamic_slice_in_dim(acc, start, window, 1)
-            out = jnp.where(sl(mine)[None, :, None], out, old)  # earlier rounds
-            return jax.lax.dynamic_update_slice_in_dim(acc, out, start, 1)
+
+            def update(acc, out):
+                old = jax.lax.dynamic_slice_in_dim(acc, start, window, 1)
+                out = jnp.where(sl(mine)[None, :, None], out, old)  # earlier rounds
+                return jax.lax.dynamic_update_slice_in_dim(acc, out, start, 1)
+
+            return jax.tree.map(update, acc, out)
 
         return jax.lax.fori_loop(0, -(-(hi - lo) // window), window_body, acc)
 
@@ -1099,7 +1105,7 @@ def _head_parallel_attend(
         plan, None, merge=False, more=(plan[4] < max_num_seqs, more_rounds)
     )
     if split:
-        return _replica_heads(acc, rank, axis=axis, dcp=dcp, interpret=interpret)
+        return _replica_heads(*acc, rank, axis=axis, dcp=dcp, interpret=interpret)
     return unrotate_to_rows(acc, interpret=interpret)
 
 
@@ -1114,13 +1120,16 @@ def _attend_head(
     sm_scale,
     pages_per_step,
     scale_cache,
+    split_heads,
     interpret,
     more=None,
 ):
     """Head-major ``[H, T, D]`` attention of ``q [T, H, D]`` over one KV
     head's 4-bit pages: in tiles, or page-major (`PAGE_MAJOR`) where the
     page-major kernel takes the shape and the scores are max-free. With
-    ``more = (pred, then)``, ``then(attention)`` where ``pred``."""
+    `split_heads`, the first `split_heads` heads and the others, as two
+    arrays (`msa_attention_pairs.msa_sparse_attention_pairs`). With ``more =
+    (pred, then)``, ``then(attention)`` where ``pred``."""
 
     def tiles(operands):
         q, keys, local, limit = operands
@@ -1141,7 +1150,7 @@ def _attend_head(
             head_major=True,
             interpret=interpret,
         )
-        return out
+        return (out[:split_heads], out[split_heads:]) if split_heads else out
 
     def pairs(operands):
         q, keys, local, limit = operands
@@ -1154,6 +1163,7 @@ def _attend_head(
             page_table,
             sm_scale=sm_scale,
             scale_cache=scale_cache,
+            split_heads=split_heads,
             interpret=interpret,
         )
 
@@ -1217,13 +1227,13 @@ def _replica_rows(q, rank, *, axis, dcp, rotate, interpret):
     return replica_rows(q, theirs, j, block=block, rotate=rotate, interpret=interpret)
 
 
-def _replica_heads(out, rank, *, axis, dcp, interpret):
-    """`replica_rows_out` of this replica's head-major output ``[2 Hl, T / 2,
-    D]``: the partner's rows of this rank's heads come from the partner."""
-    heads = out.shape[0] // 2
-    theirs = jax.lax.ppermute(out[heads:], axis, [(r, r ^ 1) for r in range(dcp)])
+def _replica_heads(mine, partner, rank, *, axis, dcp, interpret):
+    """`replica_rows_out` of this replica's head-major output, this rank's
+    heads ``mine`` and the partner's ``partner`` (each ``[Hl, T / 2, D]``):
+    the partner's rows of this rank's heads come from the partner."""
+    theirs = jax.lax.ppermute(partner, axis, [(r, r ^ 1) for r in range(dcp)])
     return replica_rows_out(
-        out, theirs, rank % 2, block=_INTERLEAVE_TOKENS, interpret=interpret
+        mine, theirs, rank % 2, block=_INTERLEAVE_TOKENS, interpret=interpret
     )
 
 

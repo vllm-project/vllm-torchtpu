@@ -104,7 +104,7 @@ def _kernel(
     kv_hbm_ref,  # [pages, S / 8, 4, G * 2D] uint8, in HBM
     scale_hbm_ref,  # [pages, R, S] f32, in HBM
     # Out
-    o_hbm_ref,  # [H, T, D] head-major, in HBM
+    o_hbm_refs,  # head-major [H, T, D] in HBM, as consecutive head groups
     # Scratch
     sums_ref,  # [W + widest, H + 8, D] f32 per token: its heads' acc rows, then
     #   head h's l in row h % 8, lane h; the spare tokens of a block's empty
@@ -335,19 +335,33 @@ def _kernel(
     stride = sums_ref.shape[1]
     rows = sums_ref.reshape(-1, head_dim)
 
-    def out_copy(c):
-        return pltpu.make_async_copy(
-            o_buf.at[c % 2],
-            o_hbm_ref.at[
-                :, pl.ds(pl.multiple_of(first_token + c * tokens, tokens), tokens)
-            ],
-            io_sem.at[1 + c % 2],
-        )
+    def out_copies(c):
+        at = pl.ds(pl.multiple_of(first_token + c * tokens, tokens), tokens)
+        copies, head0 = [], 0
+        for ref in o_hbm_refs:
+            heads = ref.shape[0]
+            copies.append(
+                pltpu.make_async_copy(
+                    o_buf.at[c % 2, pl.ds(head0, heads)],
+                    ref.at[:, at],
+                    io_sem.at[1 + c % 2],
+                )
+            )
+            head0 += heads
+        return copies
+
+    def out_start(c):
+        for copy in out_copies(c):
+            copy.start()
+
+    def out_wait(c):
+        for copy in out_copies(c):
+            copy.wait()
 
     def finish(c, carry):
         @pl.when(c >= 2)
         def _free():
-            out_copy(c - 2).wait()
+            out_wait(c - 2)
 
         for h in range(num_heads):
             at = pl.ds(c * tokens * stride + h, tokens, stride=stride)
@@ -356,7 +370,7 @@ def _kernel(
                 rows[l_at][:, h : h + 1], msa_attention_lse._denom_floor()
             )
             o_buf[c % 2, h] = (rows[at] * (1.0 / denom)).astype(o_buf.dtype)
-        out_copy(c).start()
+        out_start(c)
         return carry
 
     num_chunks = jnp.where(last, last_rows // tokens, chunks)
@@ -364,9 +378,9 @@ def _kernel(
 
     @pl.when(num_chunks >= 2)
     def _drain():
-        out_copy(num_chunks - 2).wait()
+        out_wait(num_chunks - 2)
 
-    out_copy(num_chunks - 1).wait()
+    out_wait(num_chunks - 1)
 
 
 def _width(n):
@@ -678,6 +692,7 @@ def supports(
         "k_scale_row",
         "v_scale_row",
         "window",
+        "split_heads",
         "interpret",
     ),
 )
@@ -695,12 +710,16 @@ def msa_sparse_attention_pairs(
     k_scale_row: int = 0,
     v_scale_row: int = 1,
     window: int = WINDOW,
+    split_heads: int = 0,
     interpret: bool = False,
-) -> jax.Array:
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """`msa_attention_lse.msa_sparse_attention_lse`'s head-major output
     ``[H, T, D]`` for a 4-bit cache (``q [T, H, D]``, ``selected [T, K]``
     page keys, -1 none; a token with no page gets zeros), page-major. Needs
-    `msa_attention_lse.MAX_FREE`; returns no log-sum-exp."""
+    `msa_attention_lse.MAX_FREE`; returns no log-sum-exp. With `split_heads`,
+    the first `split_heads` heads and the others come back as two arrays
+    (their own buffers: a slice of one output is a copy where XLA needs a
+    whole buffer, as a collective's operand)."""
     if not msa_attention_lse.MAX_FREE:
         raise ValueError("page-major attention needs max-free scores")
     msa_attention.check_cache(kv_cache, scale_cache)
@@ -739,9 +758,18 @@ def msa_sparse_attention_pairs(
         pipeline_mode=pl.Buffered(1),
     )
     _, rows_per_page, packing, _ = kv_cache.shape
+    if split_heads and not 0 < split_heads < num_heads:
+        raise ValueError(f"cannot split {num_heads} heads at {split_heads}")
+    groups = (split_heads, num_heads - split_heads) if split_heads else (num_heads,)
+    num_in = 9  # scalar prefetch and inputs
+
+    def kernel(*refs, **kwargs):
+        outs = refs[num_in : num_in + len(groups)]
+        _kernel(*refs[:num_in], outs, *refs[num_in + len(groups) :], **kwargs)
+
     out = pl.pallas_call(
         functools.partial(
-            _kernel,
+            kernel,
             num_heads=num_heads,
             head=head,
             k_row=k_scale_row,
@@ -763,7 +791,7 @@ def msa_sparse_attention_pairs(
                 pl.BlockSpec(memory_space=pl.ANY),
                 pl.BlockSpec(memory_space=pl.ANY),
             ],
-            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+            out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * len(groups),
             scratch_shapes=[
                 pltpu.VMEM(
                     (window + _WIDTHS[-1], num_heads + 8, head_dim), jnp.float32
@@ -780,7 +808,10 @@ def msa_sparse_attention_pairs(
                 pltpu.SemaphoreType.DMA((4,)),
             ],
         ),
-        out_shape=jax.ShapeDtypeStruct((num_heads, q.shape[0], head_dim), q.dtype),
+        out_shape=[
+            jax.ShapeDtypeStruct((heads, q.shape[0], head_dim), q.dtype)
+            for heads in groups
+        ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=msa_attention._VMEM_LIMIT_BYTES,
@@ -799,4 +830,5 @@ def msa_sparse_attention_pairs(
         kv_cache,
         scale_cache,
     )
-    return out[:, :num_tokens]
+    out = tuple(x[:, :num_tokens] for x in out)
+    return out if split_heads else out[0]

@@ -109,6 +109,29 @@ def test_pairs_match_reference_and_tiles(num_tokens, num_real, window, crowd):
     np.testing.assert_allclose(got, np.asarray(tiles.astype(jnp.float32)), atol=1e-2)
 
 
+def test_pairs_split_heads_match_one_output():
+    # 16-token output chunks over windows of 48 rows, the last one short.
+    rng = np.random.default_rng(1)
+    q, table, keys, local_key, local_limit = _inputs(rng, 80, 77, False)
+    kv, scales, _ = _fp4_cache(rng, 1)
+    args = (
+        q,
+        kv,
+        jnp.asarray(keys),
+        jnp.asarray(local_key),
+        jnp.asarray(local_limit),
+        jnp.asarray(table),
+    )
+    kwargs = dict(sm_scale=SCALE, scale_cache=jnp.asarray(scales), window=48)
+    whole = msa_sparse_attention_pairs(*args, **kwargs, interpret=True)
+    split = Q_PER_KV // 2
+    mine, theirs = msa_sparse_attention_pairs(
+        *args, **kwargs, split_heads=split, interpret=True
+    )
+    np.testing.assert_array_equal(np.asarray(mine), np.asarray(whole[:split]))
+    np.testing.assert_array_equal(np.asarray(theirs), np.asarray(whole[split:]))
+
+
 def test_window_fits_vmem_and_sort_key():
     """More query heads, or page keys, take a smaller token window; none
     fitting -> no support."""
