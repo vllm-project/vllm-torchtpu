@@ -44,7 +44,14 @@ def _pattern(shape, dtype, salt: int, scale: float = 0.05):
 class Q38JaxPrefill(JaxBenchCase):
     BUCKET = ChunkBucket
     RUNTIME: ClassVar[str] = "vllm"
-    MODEL = "q38jax-prefill"
+    @property
+    def MODEL(self) -> str:  # noqa: N802
+        """Runners cache weights by MODEL: key it on the weight layout so layouts never mix."""
+        import hashlib
+
+        from q38jax import layout
+        specs = layout.weight_specs(None, LAYERS)
+        return "q38jax-prefill-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
     WEIGHT_ENV = ("Q38JAX_LAYERS",)
     DONATE_INPUTS: ClassVar[bool] = True
     GRID: ClassVar[dict[str, list[Any]]] = {
