@@ -28,7 +28,7 @@ for _m in [m for m in sys.modules if m == "q38jax" or m.startswith("q38jax.")]:
     del sys.modules[_m]
 from q38jax import config as C  # noqa: E402
 from q38jax import fast, layout, reference  # noqa: E402
-from q38jax.env import env_bool  # noqa: E402
+from q38jax.env import env_bool, env_choice  # noqa: E402
 
 MAX_LEN = 262144
 LAYERS = 4  # one QSA layer (layer 3)
@@ -88,7 +88,7 @@ class Q38JaxQsa(JaxBenchCase):
                     run_params: Mapping[str, jax.Array]) -> Any:
         s = self.input_specs(mesh, bucket)
         a = jax.random.normal(jax.random.key(7), (bucket.tokens, C.H)).astype(C.BF16)
-        if os.environ.get("Q38JAX_CACHE_INIT", "pattern") == "zero":  # all-tied prior scores
+        if env_choice("Q38JAX_CACHE_INIT", "pattern", ("pattern", "zero")) == "zero":  # all-tied prior scores
             kv, kc = jnp.zeros(s["kv"].shape, C.FP8), jnp.zeros(s["kc"].shape, C.BF16)
         else:
             kv = layout.kv_replicate(_pattern(s["kv"].shape, C.FP8, 1))

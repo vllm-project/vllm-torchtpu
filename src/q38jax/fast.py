@@ -552,10 +552,7 @@ def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int) -> 
 def _split_runs() -> bool:
     """Q38JAX_SP_MERGE=runs (default): the split merge keeps each half's winners in place (two
     ascending runs, [Tl, 1024] with -1 holes) instead of sorting them into one list (sort)."""
-    mode = os.environ.get("Q38JAX_SP_MERGE", "runs")
-    if mode not in ("runs", "sort"):
-        raise ValueError(f"Q38JAX_SP_MERGE={mode}: runs or sort")
-    return mode == "runs"
+    return env_choice("Q38JAX_SP_MERGE", "runs", ("runs", "sort")) == "runs"
 
 
 def _select_sp_split(qi: jax.Array, kc: jax.Array, seq_len, layer: int) -> jax.Array:
@@ -601,7 +598,7 @@ def _indexer_proj(a_in, w, pos_l, fused: tuple | None) -> tuple[jax.Array, jax.A
     last bit of qi, and the projection kernel's rounding is not the reference's (thousands of
     rows' selections differ); Q38JAX_QSA_IDX_KERNEL=1 uses it anyway (A/B)."""
     tl = a_in.shape[0]
-    if fused is not None and os.environ.get("Q38JAX_QSA_IDX_KERNEL", "0") == "1":
+    if fused is not None and env_bool("Q38JAX_QSA_IDX_KERNEL", False):
         ws, li, cos, sin = fused
         qi, k_raw = qsa_proj.proj_norm_rope(a_in, ws["widx"], li, w["iq_norm"], C.DIDX,
                                             C.NIDX * C.DIDX, C.DIDX, cos, sin)
