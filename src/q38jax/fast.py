@@ -77,12 +77,13 @@ def _wy_inverse(k, gc, beta):
     return _tri_inv(a).reshape(n, hv, c, c)
 
 
-def _gdn_kernel(q_ref, k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, s0_ref, o_ref, s_ref,
-                st_scr):
+def _gdn_kernel(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, gcol_ref, bcol_ref, nw_ref, s0_ref,
+                y_ref, s_ref, st_scr):
     """One grid step = nb chunks of c tokens, all heads; S^T [DK, DV] per v head stays in VMEM.
 
     Per chunk and v head (WY form, T from _wy_inverse): w = T (beta e^g k), u = T (beta v),
-    vn = u - w S^T, o = (q e^g) S^T + (qk * decay) vn, S^T <- e^g_last S^T + (k e^(g_last-g))^T vn.
+    vn = u - w S^T, o = (q e^g) S^T + (qk * decay) vn, S^T <- e^g_last S^T + (k e^(g_last-g))^T vn;
+    y = rmsnorm(bf16(o)) * w_norm * sigmoid(z).
     """
     nb, hv, c = gr_ref.shape
     dk = C.DK
@@ -117,8 +118,10 @@ def _gdn_kernel(q_ref, k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, s0_ref, 
                 kd = kq * jnp.exp(g_last - gcl)
                 st = st_scr[h]
                 vn = u - dot(w, st)
-                o_ref[rows, pl.ds(h * dk, dk)] = (dot(qq * eg, st) + dot(qk * decay, vn)).astype(
-                    o_ref.dtype)
+                o = (dot(qq * eg, st) + dot(qk * decay, vn)).astype(BF16).astype(F32)
+                y = o * jax.lax.rsqrt(jnp.mean(o * o, -1, keepdims=True) + C.EPS) * nw_ref[...]
+                zh = z_ref[rows, pl.ds(h * dk, dk)].astype(F32)
+                y_ref[rows, pl.ds(h * dk, dk)] = (y * jax.nn.sigmoid(zh)).astype(y_ref.dtype)
                 st_scr[h] = jnp.exp(g_last) * st + dot(kd.T, vn)
 
     @pl.when(i == pl.num_programs(0) - 1)
@@ -126,9 +129,9 @@ def _gdn_kernel(q_ref, k_ref, v_ref, t_ref, gr_ref, gcol_ref, bcol_ref, s0_ref, 
         s_ref[...] = st_scr[...]
 
 
-def gdn_chunked(q, k, v, g, beta, s0, chunk: int = 64, block: int = 4):
-    """q, k [T, Hk*DK] bf16 (l2-normed, q unscaled), v [T, Hv*DV] bf16, g/beta [T, Hv] f32,
-    s0 [Hv, DV, DK] f32. Returns o [T, Hv*DV] bf16 and the new state.
+def gdn_chunked(q, k, v, z, g, beta, norm_w, s0, chunk: int = 128, block: int = 4):
+    """q, k [T, Hk*DK] bf16 (l2-normed, q unscaled), v, z [T, Hv*DV] bf16, g/beta [T, Hv] f32,
+    norm_w [DV], s0 [Hv, DV, DK] f32. Returns gated y [T, Hv*DV] bf16 and the new state.
 
     The WY inverse is batched over all chunks in XLA (64x64 matmuls underfill the MXU in-kernel);
     the rest runs in one Pallas kernel, block chunks per serial grid step; v head j uses qk head
@@ -146,15 +149,17 @@ def gdn_chunked(q, k, v, g, beta, s0, chunk: int = 64, block: int = 4):
     o, st = pl.pallas_call(
         _gdn_kernel,
         grid=(n // block,),
-        in_specs=[tok(q.shape[1]), tok(k.shape[1]), tok(v.shape[1]),
+        in_specs=[tok(q.shape[1]), tok(k.shape[1]), tok(v.shape[1]), tok(z.shape[1]),
                   pl.BlockSpec((block, hv, chunk, chunk), lambda i: (i, 0, 0, 0)),
-                  per(hv, chunk), per(chunk, hv), per(chunk, hv), full],
+                  per(hv, chunk), per(chunk, hv), per(chunk, hv),
+                  pl.BlockSpec((1, dv), lambda i: (0, 0)), full],
         out_specs=[tok(v.shape[1]), full],
         out_shape=[jax.ShapeDtypeStruct(v.shape, BF16), jax.ShapeDtypeStruct((hv, dk, dv), F32)],
         scratch_shapes=[pltpu.VMEM((hv, dk, dv), F32)],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
         interpret=PALLAS_INTERPRET,
-    )(q, k, v, tinv, jnp.swapaxes(gc, 1, 2), gc, bcol, jnp.swapaxes(s0, -1, -2))
+    )(q, k, v, z, tinv, jnp.swapaxes(gc, 1, 2), gc, bcol, norm_w.astype(F32).reshape(1, dv),
+      jnp.swapaxes(s0, -1, -2))
     return o, jnp.swapaxes(st, -1, -2)
 
 
@@ -170,16 +175,12 @@ def gdn_local(a_full, w, cq, ck, cv, ssm):
     xq, cq = _conv(xq, cq, w["conv_q"])
     xk, ck = _conv(xk, ck, w["conv_k"])
     xv, cv = _conv(xv, cv, w["conv_v"])
-    z = z.reshape(t, hv, C.DV)
     b, a = b.astype(F32), a.astype(F32)
     q = R._l2n(xq.reshape(t, hk, C.DK)).reshape(t, hk * C.DK)
     k = R._l2n(xk.reshape(t, hk, C.DK)).reshape(t, hk * C.DK)
     g = -jnp.exp(w["A_log"].astype(F32)) * jax.nn.softplus(a + w["dt_bias"].astype(F32))
     beta = jax.nn.sigmoid(b)
-    o, ssm = gdn_chunked(q, k, xv, g, beta, ssm)
-    of = o.astype(F32).reshape(t, hv, C.DV)
-    y = of * jax.lax.rsqrt(jnp.mean(of * of, -1, keepdims=True) + C.EPS) * w["norm"].astype(F32)
-    y = _bf(y * jax.nn.sigmoid(z.astype(F32))).reshape(t, hv * C.DV)
+    y, ssm = gdn_chunked(q, k, xv, z, g, beta, w["norm"], ssm)
     return y, cq, ck, cv, ssm
 
 

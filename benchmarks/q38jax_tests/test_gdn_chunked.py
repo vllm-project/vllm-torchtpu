@@ -20,6 +20,14 @@ dt_bias = dt + jnp.log(-jnp.expm1(-dt))  # softplus^-1
 g = -A * jax.nn.softplus(jax.random.normal(ks[5], (T, HV)) * 0.5 + dt_bias)
 beta = jax.nn.sigmoid(jax.random.normal(ks[6], (T, HV)))
 s0 = jax.random.normal(ks[7], (HV, D, D)) * 0.05
+z = jax.random.normal(jax.random.key(1), (T, HV, D)).astype(jnp.bfloat16)
+norm_w = (1.0 + 0.1 * jax.random.normal(jax.random.key(2), (D,))).astype(jnp.bfloat16)
+
+
+def gate(o):
+    of = o.astype(jnp.bfloat16).astype(jnp.float32)
+    y = of * jax.lax.rsqrt(jnp.mean(of * of, -1, keepdims=True) + 1e-6) * norm_w.astype(jnp.float32)
+    return (y * jax.nn.sigmoid(z.astype(jnp.float32))).astype(jnp.bfloat16)
 
 
 def scan_ref(q, k, v, g, beta, s0):
@@ -42,7 +50,7 @@ def rel(a, b):
 o_r, s_r = jax.jit(scan_ref)(q, k, v, g, beta, s0)
 for chunk in (64, 128):
     flat = lambda x: x.reshape(T, -1)
-    o_f, s_f = jax.jit(lambda *a: Fz.gdn_chunked(*a, chunk=chunk))(flat(q), flat(k), flat(v), g, beta, s0)
-    o_f = o_f.reshape(T, HV, D)
-    print(f"T={T} chunk={chunk} mean g={float(g.mean()):.3f} o rel={rel(o_f, o_r):.2e} "
+    y_f, s_f = jax.jit(lambda *a: Fz.gdn_chunked(*a, chunk=chunk))(
+        flat(q), flat(k), flat(v), flat(z), g, beta, norm_w, s0)
+    print(f"T={T} chunk={chunk} mean g={float(g.mean()):.3f} y rel={rel(y_f.reshape(T, HV, D), gate(o_r)):.2e} "
           f"state rel={rel(s_f, s_r):.2e}")
