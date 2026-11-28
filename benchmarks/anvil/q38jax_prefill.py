@@ -5,7 +5,9 @@ weights at the served geometry (routed experts fp8 block-128, rest bf16), KV / i
 wide as the 256k model (context is a runtime input: one program serves every context). The PLE
 table lives on the host as in serving, so its looked-up rows are an input. forward = q38jax.fast,
 reference_forward = q38jax.reference. Sweep with --checkout <wt> --roots src.
-Knobs (--env, read at trace time): Q38JAX_LAYERS, Q38JAX_HC_KERNEL (0: XLA HC path).
+Knobs (--env, read at trace time): Q38JAX_LAYERS, Q38JAX_HC_KERNEL (0: XLA HC path),
+Q38JAX_CACHE_INIT=zero (zero prior QSA caches, like the baseline's dummy pool: selections
+concentrate on few pages).
 """
 from __future__ import annotations
 
@@ -78,8 +80,8 @@ class Q38JaxPrefill(JaxBenchCase):
     def bucket(self, s: ChunkBucket) -> ChunkBucket:
         if s.tokens % 1024:
             raise Unsupported(f"{s.label()}: tokens must be a multiple of 1024")
-        if s.context % 4 or s.context + s.tokens > MAX_LEN:
-            raise Unsupported(f"{s.label()}: context % 4 != 0 or past {MAX_LEN}")
+        if s.context % 1024 or s.context + s.tokens > MAX_LEN:  # QSA writes whole DCP page pairs
+            raise Unsupported(f"{s.label()}: context % 1024 != 0 or past {MAX_LEN}")
         return ChunkBucket(s.tokens, 0)
 
     def weight_specs(self, mesh: Mesh) -> Any:
@@ -104,8 +106,14 @@ class Q38JaxPrefill(JaxBenchCase):
     def init_inputs(self, mesh: Mesh, bucket: ChunkBucket,
                     run_params: Mapping[str, jax.Array]) -> Any:
         specs = self.input_specs(mesh, bucket)
-        st = {k: _pattern(s.shape, s.dtype, i) for i, (k, s) in enumerate(specs["state"].items())}
+        leaves, tree = jax.tree.flatten(specs["state"])
+        st = jax.tree.unflatten(tree, [_pattern(s.shape, s.dtype, i) for i, s in enumerate(leaves)])
         st["gdn_ssm"] = st["gdn_ssm"] * 0.1
+        st["kv"] = [layout.kv_replicate(a) for a in st["kv"]]  # devices sharing a cache shard agree
+        st["kc"] = [layout.kc_replicate(a) for a in st["kc"]]
+        if os.environ.get("Q38JAX_CACHE_INIT", "pattern") == "zero":  # prior QSA context all zeros
+            st["kv"] = [jnp.zeros_like(a) for a in st["kv"]]
+            st["kc"] = [jnp.zeros_like(a) for a in st["kc"]]
         t = bucket.tokens
         ids = (jax.lax.iota(jnp.int32, t) * 7919) % C.VOCAB
         return {"state": st, "ids": ids, "ple_e": _pattern((t, C.H), C.BF16, 99, 0.02),

@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 
 from q38jax import config as C
+from q38jax import layout
 from q38jax.config import BF16, F32, FP8
 
 
@@ -74,6 +75,19 @@ def rope(x: jax.Array, pos: jax.Array) -> jax.Array:
 # QSA
 
 
+def qsa_select(qib: jax.Array, kc: jax.Array, pb: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Top-min(512, G) groups per query (ties: lowest index): qib [Bq, NIDX, DIDX], kc [G, DIDX],
+    pb [Bq] positions. Returns (groups, ok) [Bq, min(512, G)]."""
+    n_groups = kc.shape[0]
+    vis = (pb + 1) // C.COMPRESS
+    sc = jnp.einsum("bhd,gd->bhg", qib.astype(F32), kc.astype(F32))
+    sc = jnp.sum(jax.nn.relu(sc), 1)  # [Bq, G]
+    gid = jnp.arange(n_groups, dtype=jnp.int32)
+    sc = jnp.where(gid[None, :] < vis[:, None], sc, -jnp.inf)
+    top_s, top_g = jax.lax.top_k(sc, min(C.TOPK_BLOCKS, n_groups))
+    return top_g, top_s > -jnp.inf
+
+
 def qsa_layer(a_in, w, kv_k, kv_v, kc, c0, pos, q_block: int = 256):
     """a_in [T, H] bf16; kv_k / kv_v [L, NKV, HD] fp8; kc [L/4, DIDX] bf16; returns out, caches."""
     t = a_in.shape[0]
@@ -104,12 +118,7 @@ def qsa_layer(a_in, w, kv_k, kv_v, kc, c0, pos, q_block: int = 256):
     def one_block(args):
         qb, qib, gb, pb = args  # [Bq, NQ, HD], [Bq, NIDX, DIDX], [Bq, NQ, HD], [Bq]
         vis = (pb + 1) // C.COMPRESS  # [Bq]
-        sc = jnp.einsum("bhd,gd->bhg", qib.astype(F32), kc.astype(F32))
-        sc = jnp.sum(jax.nn.relu(sc), 1)  # [Bq, G]
-        gid = jnp.arange(n_groups, dtype=jnp.int32)
-        sc = jnp.where(gid[None, :] < vis[:, None], sc, -jnp.inf)
-        top_s, top_g = jax.lax.top_k(sc, kb)  # [Bq, kb]
-        ok = top_s > -jnp.inf
+        top_g, ok = qsa_select(qib, kc, pb)
         toks = top_g[:, :, None] * C.COMPRESS + jnp.arange(C.COMPRESS, dtype=jnp.int32)
         toks = toks.reshape(qb.shape[0], kb * C.COMPRESS)
         tok_ok = jnp.repeat(ok, C.COMPRESS, axis=1)
@@ -257,7 +266,8 @@ def ple_layer(x, ple_e, w, conv_state):
 
 
 def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: jax.Array):
-    """One chunk of T tokens after c0 cached ones (c0 % 4 == 0). Returns (h [T, H], new state)."""
+    """One chunk of T tokens after c0 cached ones (c0, T multiples of 1024: QSA caches are written in
+    whole DCP page pairs). Returns (h [T, H], new state)."""
     t = ids.shape[0]
     n_layers = weights["hc"]["norm"].shape[0]
     pos = c0 + jnp.arange(t, dtype=jnp.int32)
@@ -274,12 +284,15 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
         a_in, inj_a = hc_mix(x, jax.tree.map(lambda a: a[0], hc))
         if C.is_qsa(l):
             w = jax.tree.map(lambda a: a[qi], weights["qsa"])
-            tok = (-1, C.NKV, C.HD)  # cache rows are 4-token groups
-            out, k_, v_, kc_ = qsa_layer(a_in, w, st["kv_k"][qi].reshape(tok), st["kv_v"][qi].reshape(tok),
-                                         st["kc"][qi], c0, pos)
-            st["kv_k"] = st["kv_k"].at[qi].set(k_.reshape(-1, C.KV_ROW))
-            st["kv_v"] = st["kv_v"].at[qi].set(v_.reshape(-1, C.KV_ROW))
-            st["kc"] = st["kc"].at[qi].set(kc_)
+            kv, kc = st["kv"][qi], st["kc"][qi]
+            k0, v0 = layout.kv_tokens(kv)
+            out, k_, v_, kc_ = qsa_layer(a_in, w, k0, v0, layout.kc_groups(kc), c0, pos)
+            st["kv"] = list(st["kv"])
+            st["kv"][qi] = layout.kv_write(kv, jax.lax.dynamic_slice_in_dim(k_, c0, t),
+                                           jax.lax.dynamic_slice_in_dim(v_, c0, t), c0)
+            st["kc"] = list(st["kc"])
+            st["kc"][qi] = layout.kc_write(
+                kc, jax.lax.dynamic_slice_in_dim(kc_, c0 // C.COMPRESS, t // C.COMPRESS), c0)
             qi += 1
         else:
             w = jax.tree.map(lambda a: a[gi], weights["gdn"])
