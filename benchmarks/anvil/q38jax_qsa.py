@@ -7,7 +7,6 @@ scores, so that part's ref_err is the mismatch count. Sweep with --checkout <wt>
 from __future__ import annotations
 
 import hashlib
-import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -28,6 +27,7 @@ for _m in [m for m in sys.modules if m == "q38jax" or m.startswith("q38jax.")]:
     del sys.modules[_m]
 from q38jax import config as C  # noqa: E402
 from q38jax import fast, layout, reference  # noqa: E402
+from q38jax.env import env_bool  # noqa: E402
 
 MAX_LEN = 262144
 LAYERS = 4  # one QSA layer (layer 3)
@@ -58,6 +58,7 @@ class Q38JaxQsa(JaxBenchCase):
     def MODEL(self) -> str:  # noqa: N802
         specs = layout.weight_specs(None, LAYERS)["qsa"]
         return "q38jax-qsa-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
+    WEIGHT_ENV = ("Q38JAX_QSA_LAYOUT",)  # wq sharding
     DONATE_INPUTS: ClassVar[bool] = True
     GRID: ClassVar[dict[str, list[Any]]] = {
         "tokens": [8192], "context": [0, 4096, 131072, 253952], "xprof": ["tokens8192-context131072"]}
@@ -112,7 +113,7 @@ class Q38JaxQsa(JaxBenchCase):
         wspec = jax.tree.map(lambda s: P(*s[1:]), layout.weight_specs(None, LAYERS)["qsa"])
         sspec = layout.state_specs(None, MAX_LEN, LAYERS)
 
-        bad_chunk = fast.check_chunk(inputs["c0"], bucket.tokens)
+        bad_chunk = fast.check_chunk(inputs["c0"], bucket.tokens, MAX_LEN)
 
         def body(w, kv, kc, a, c0):
             tl = a.shape[0]
@@ -124,7 +125,7 @@ class Q38JaxQsa(JaxBenchCase):
             out_specs=(P("x"), sspec["kv"][0], sspec["kc"][0], P()), check_vma=False)(
                 w, inputs["kv"], inputs["kc"], inputs["a_in"], inputs["c0"])
         bad = jnp.zeros((), jnp.float32)
-        if os.environ.get("Q38JAX_QSA_CHECK", "1") == "1":  # 0: time the layer alone (out2 then fails)
+        if env_bool("Q38JAX_QSA_CHECK", True):  # 0: time the layer alone (out2 then fails)
             ref_blocks = self._ref_select(w, inputs["a_in"], layout.kc_groups(kc), inputs["c0"])
             bad = jnp.sum(jnp.any(ref_blocks != blocks, axis=1)).astype(jnp.float32)
         new = dict(inputs, kv=kv, kc=kc)

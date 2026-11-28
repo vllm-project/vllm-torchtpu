@@ -25,7 +25,7 @@ from jax.sharding import PartitionSpec as P
 
 from q38jax import config as C
 from q38jax import reference as R
-from q38jax.config import BF16, F32, FP8
+from q38jax.config import BF16, F32
 from q38jax import hc_kernel, layout
 from q38jax.baseline_kernels.moe import layer as moe_fused
 from q38jax.baseline_kernels import dcp_select
@@ -38,7 +38,8 @@ from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streaminde
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
 from q38jax import qsa_proj
-from q38jax.layout import AX
+from q38jax.env import env_bool, env_choice
+from q38jax.layout import AX, CHUNK_ALIGN, any_bad, check_chunk, check_ids, poison
 
 _bf = R._bf
 mm = R.mm
@@ -46,7 +47,7 @@ mm = R.mm
 
 def _combine_mix(x, out, inj, p, idx: tuple[int, ...] = (), emit_x: bool = True):
     """Residual combine (skipped when out is None) then the HC mix of module p[idx]."""
-    if os.environ.get("Q38JAX_HC_KERNEL", "1") == "1":  # read per trace: --env lands after import
+    if env_bool("Q38JAX_HC_KERNEL", True):  # read per trace: --env lands after import
         tile = {k: int(os.environ[e]) for k, e in (("tm", "Q38JAX_HC_TM"), ("lc", "Q38JAX_HC_LC"))
                 if e in os.environ}  # tuning knobs, read at trace time
         return hc_kernel.combine_mix(x, out, inj, p, idx, emit_x, interpret=pallas_interpret(),
@@ -65,7 +66,7 @@ def _combine_mix(x, out, inj, p, idx: tuple[int, ...] = (), emit_x: bool = True)
 # CPU tests set this; anvil compiles for TPU on CPU hosts, so the backend can't decide it.
 def pallas_interpret() -> bool:
     """Set only by CPU tests; anvil compilers are CPU hosts compiling real TPU kernels."""
-    return os.environ.get("Q38JAX_PALLAS_INTERPRET", "0") == "1"
+    return env_bool("Q38JAX_PALLAS_INTERPRET", False)
 
 
 HALO = 16  # one bf16 sublane tile
@@ -435,9 +436,6 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int, conv: tuple[jax.Array, ...], ss
 # QSA, sequence-parallel
 
 
-CHUNK_ALIGN = C.DCP * C.DCP_PAGE  # c0 and T: whole DCP page pairs (one dynamic_update_slice per device)
-
-
 def dcp_mesh(devices) -> Mesh:
     """1-D mesh for fast.prefill; raises unless devices 2i, 2i + 1 (a DCP pair) share a chip."""
     devs = list(np.array(devices).reshape(-1))
@@ -448,25 +446,6 @@ def dcp_mesh(devices) -> Mesh:
         if tuple(getattr(a, "coords", ())) != tuple(getattr(b, "coords", ())):
             raise ValueError(f"DCP pair {a} / {b} spans chips: _partner assumes chip-grouped order")
     return Mesh(np.array(devs), (AX,))
-
-
-def check_chunk(c0, tokens: int):
-    """T and c0 must be multiples of CHUNK_ALIGN (the QSA cache writes cover whole DCP page pairs).
-    T and a concrete c0 raise at trace time; a traced c0 returns a flag that poisons the outputs
-    with NaN (anvil executables cannot carry host callbacks, and a silent misaligned write must not
-    pass)."""
-    if tokens % CHUNK_ALIGN:
-        raise ValueError(f"chunk of {tokens} tokens is not a multiple of {CHUNK_ALIGN}")
-    if not isinstance(c0, jax.core.Tracer):
-        if int(c0) % CHUNK_ALIGN:
-            raise ValueError(f"chunk start c0={int(c0)} is not a multiple of {CHUNK_ALIGN}")
-        return None
-    return c0 % CHUNK_ALIGN != 0
-
-
-def poison(x: jax.Array, bad) -> jax.Array:
-    """x, or NaN everywhere when check_chunk's runtime flag is set."""
-    return x if bad is None else jnp.where(bad, jnp.nan, x).astype(x.dtype)
 
 
 def _partner(x: jax.Array) -> jax.Array:
@@ -484,8 +463,8 @@ def _pair_gather(x: jax.Array) -> jax.Array:
 def _sc_backend() -> SparseCoreTopK:
     """Q38JAX_SC_OVERLAP=1 (default): SparseCore top-k of chunk g overlaps the scoring of chunk g + 1
     (per-layer scheduling group slots). Q38JAX_SC_BOUNDED=1: copy only each row's live score prefix."""
-    bounded = os.environ.get("Q38JAX_SC_BOUNDED", "0") == "1"
-    if os.environ.get("Q38JAX_SC_OVERLAP", "1") == "1":
+    bounded = env_bool("Q38JAX_SC_BOUNDED", False)
+    if env_bool("Q38JAX_SC_OVERLAP", True):
         return SparseCoreTopK(bounded_copy=bounded)
     return _SequentialSparseCoreTopK(bounded_copy=bounded)
 
@@ -496,13 +475,22 @@ class _SequentialSparseCoreTopK(SparseCoreTopK):
     overlaps_scoring: ClassVar[bool] = False
 
 
+def _sc_chunk(rows: int) -> int:
+    """Q38JAX_SC_CHUNK selection rows per SparseCore top-k chunk; raises where the requested
+    overlap (Q38JAX_SC_OVERLAP) cannot split rows into chunks."""
+    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    if rows > chunk and rows % chunk and env_bool("Q38JAX_SC_OVERLAP", True):
+        raise ValueError(f"Q38JAX_SC_OVERLAP: {rows} selection rows are not a multiple of "
+                         f"Q38JAX_SC_CHUNK={chunk}")
+    return chunk
+
+
 def _proj_groups(layer: int, rows: int):
     """Q38JAX_QPROJ_GROUPS=1: put the selection-independent projections into the SparseCore top-k
     scheduling groups (section i -> group i), so they run while the SparseCore selects."""
-    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    chunk = _sc_chunk(rows)
     n = rows // chunk if rows % chunk == 0 else 1
-    on = (os.environ.get("Q38JAX_QPROJ_GROUPS", "1") == "1" and n > 1
-          and os.environ.get("Q38JAX_SC_OVERLAP", "1") == "1")
+    on = env_bool("Q38JAX_QPROJ_GROUPS", True) and n > 1 and env_bool("Q38JAX_SC_OVERLAP", True)
     base = slot_scheduling_group_ids(layer, n - 1) if on else 0
 
     def grp(i: int):
@@ -520,7 +508,7 @@ def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: j
     Returns (f32 scores, global group ids; EMPTY unfilled) [rows, 512].
     """
     rows = qi_pair.shape[0]
-    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    chunk = _sc_chunk(rows)
     q = jnp.pad(qi_pair, ((0, 0), (0, 0), (0, C.KC_LANES - C.DIDX)))
     idx, bits = streamindex_topk(
         q, jnp.ones((rows, C.NIDX), F32),  # unit weights: score = sum_h relu(q_h . k) as the reference
@@ -547,7 +535,7 @@ def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int) -> 
     """Top-512 global group ids [rows, 512] (-1 unfilled, any order) of this device's rows qi
     [rows, NIDX, DIDX], the request's last rows up to seq_len, over the full indexer cache."""
     rows = qi.shape[0]
-    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    chunk = _sc_chunk(rows)
     q = jnp.pad(qi, ((0, 0), (0, 0), (0, C.KC_LANES - C.DIDX)))
     return streamindex_topk(
         q, jnp.ones((rows, C.NIDX), F32), kc, seq_len.reshape(1), jnp.arange(kc.shape[0], dtype=jnp.int32),
@@ -626,7 +614,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     kc_new = layout.kc_chunk_sp(jax.lax.all_gather(kc_l, AX, tiled=True))[None]
     kc = jax.lax.dynamic_update_slice(kc, kc_new, (0, c0 // (C.COMPRESS * C.KC_PAGE), 0, 0, 0))
 
-    sel_mode = os.environ.get("Q38JAX_SP_SEL", "split")
+    sel_mode = env_choice("Q38JAX_SP_SEL", "split", ("split", "pair", "single"))
     # The SparseCore call whose scheduling groups the projections join: split mode's first half
     # (slot 2 * layer, Tl rows), pair mode's pair call (slot layer, 2 * Tl rows).
     grp = (_proj_groups(layer * C.DCP, tl) if sel_mode == "split"
@@ -634,9 +622,11 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     # Q38JAX_SP_BALANCE=1: attention rows round-robin over devices in 128-row blocks (device d
     # gets block d of every device's rows), so a dense early-token range does not land on one
     # device; a_in / selection all-to-all in, the o_proj output all-to-all back.
-    balance = os.environ.get("Q38JAX_SP_BALANCE", "0") == "1"
+    balance = env_bool("Q38JAX_SP_BALANCE", False)
     g_rows = tl // nd
     a2a = lambda x: jax.lax.all_to_all(x, AX, 0, 0, tiled=True)
+    if balance and tl % nd:
+        raise ValueError(f"Q38JAX_SP_BALANCE: {tl} rows per device do not split over {nd} devices")
     if balance:
         a_q = a2a(a_in)
         pos_q = (c0 + (jnp.arange(nd, dtype=jnp.int32)[:, None] * tl + d * g_rows
@@ -653,7 +643,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
             q_all = mm(a_q, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
             q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_q)
             gate = _bf(q_all[:, :, 1])
-        q8 = q.astype(FP8).astype(BF16)
+        q8 = R.to_fp8(q).astype(BF16)
     with grp(1):
         if fused:
             k = qsa_proj.proj_norm_rope(a_in, ws["wk"], li, w["k_norm"], C.HD, C.NKV * C.HD, 0,
@@ -661,7 +651,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         else:
             k = R.rope(_bf(R.gemma_rms(_bf(mm(a_in, w["wk"]).reshape(tl, C.NKV, C.HD)), w["k_norm"])), pos_l)
         v = _bf(mm(a_in, w["wv"]).reshape(tl, C.NKV, C.HD))
-        rows = layout.kv_rows_sp(k.astype(FP8), v.astype(FP8))  # [Tl, 1, 4, HD]
+        rows = layout.kv_rows_sp(R.to_fp8(k), R.to_fp8(v))  # [Tl, 1, 4, HD]
     rows = jax.lax.all_gather(rows, AX, tiled=True).reshape(1, t // layout.SP_PAGE, layout.SP_PAGE, 1, C.KV_SLOTS, C.HD)
     kv = jax.lax.dynamic_update_slice(kv, rows, (0, c0 // layout.SP_PAGE, 0, 0, 0, 0))
 
@@ -688,8 +678,8 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     else:
         # Head groups of one kv head each, so the whole Tl-row block shares every decoded KV tile
         # (query_block * heads stays within the kernel's state footprint).
-        per = C.NQ // split
-        if split % C.NKV or (C.NQ // C.NKV) % per:
+        per = C.NQ // split if 0 < split <= C.NQ else 0
+        if per == 0 or C.NQ % split or split % C.NKV or (C.NQ // C.NKV) % per:
             raise ValueError(f"Q38JAX_SP_HEADSPLIT={split} must split each kv head's q heads")
         o = jnp.concatenate([block_sparse_gqa_prefill(
             q8[:, g * per:(g + 1) * per], sel_q, pos_q + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1,
@@ -763,9 +753,9 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
         k = R.rope(_bf(R.gemma_rms(_bf(mm(a_own, wk)), w["k_norm"])), pos_own)
         v = _bf(mm(a_own, wv))
     with grp(2):
-        kv_new = layout.kv_rows(k.astype(FP8), v.astype(FP8)).reshape(1, t // entry, C.DCP_PAGE, 1, C.KV_SLOTS, C.HD)
+        kv_new = layout.kv_rows(R.to_fp8(k), R.to_fp8(v)).reshape(1, t // entry, C.DCP_PAGE, 1, C.KV_SLOTS, C.HD)
         kv = jax.lax.dynamic_update_slice(kv, kv_new, (0, c0 // entry, 0, 0, 0, 0))
-        q8 = q.astype(FP8).astype(BF16)
+        q8 = R.to_fp8(q).astype(BF16)
 
     # Selection: local top-512 per pair rank over the pair's token shard; rank r merges shard rows
     # [r * Tl, (r + 1) * Tl) (its own tokens) from both ranks' lists, and an all-gather restores
@@ -774,7 +764,7 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
     seq_len = c0 + (d // C.DCP + 1) * 2 * tl
     vals, gid = _select_shard(qi_pair, kc[0], seq_len, r, layer)
     half = lambda x, i: jax.lax.dynamic_slice_in_dim(x, i * tl, tl, 0)
-    local_sel = os.environ.get("Q38JAX_QSA_LOCAL_SEL", "1") == "1"
+    local_sel = env_bool("Q38JAX_QSA_LOCAL_SEL", True)
     if local_sel:
         # Each rank keeps its own winners of the pair merge as rank-local ids (no sort, no global
         # ids), then gathers them over the ranks owning the same pages: [T, 512], -1 elsewhere.
@@ -862,7 +852,8 @@ def ple_local(x, ple_e, w, conv_state):
     gated = _bf(gs.astype(F32)[:, :, None] * value.astype(F32)[:, None, :])
     cin = _bf(R.gemma_rms(gated, w["norm_conv"].reshape(C.S, C.H))).reshape(tl, C.HS)
     tail = cin[-C.PLE_STATE :]
-    prev = jax.lax.ppermute(tail, AX, [(i, (i + 1) % 8) for i in range(8)])
+    nd = jax.lax.axis_size(AX)
+    prev = jax.lax.ppermute(tail, AX, [(i, (i + 1) % nd) for i in range(nd)])
     halo = jnp.where(d == 0, conv_state, prev)
     cp = jnp.concatenate([halo, cin], 0)
     cw = w["conv"].astype(F32)
@@ -876,8 +867,23 @@ def ple_local(x, ple_e, w, conv_state):
 # ---------------------------------------------------------------------------------------------
 
 
+def _check_geometry(layers: int, experts: int, tokens: int) -> None:
+    """Static shape invariants _body and its kernels assume; raise before tracing them."""
+    if layers < C.QSA_EVERY:
+        raise ValueError(f"{layers} layers: needs >= {C.QSA_EVERY} (a QSA and a GDN layer)")
+    if experts % C.NDEV:
+        raise ValueError(f"{experts} experts do not split over {C.NDEV} devices")
+    tl = tokens // C.NDEV
+    chunk = min(128, tl)  # gdn_local's WY chunk
+    if tl % chunk or chunk % 16 or tl < max(HALO, C.PLE_STATE):
+        raise ValueError(f"{tl} tokens per device: GDN needs multiples of a 16-aligned chunk "
+                         f"and >= {max(HALO, C.PLE_STATE)} rows (conv / PLE halos)")
+
+
 def _body(weights, state, e_l, ple_e_l, c0):
     tl = e_l.shape[0]
+    if jax.lax.axis_size(AX) != C.NDEV:
+        raise ValueError(f"mesh axis {AX!r} has {jax.lax.axis_size(AX)} devices, the layouts {C.NDEV}")
     d = jax.lax.axis_index(AX)
     pos_l = c0 + d * tl + jnp.arange(tl, dtype=jnp.int32)
     n_layers = weights["hc"]["norm"].shape[0]
@@ -931,11 +937,13 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
     """Under the caller's mesh context (anvil sets it; tests use jax.set_mesh)."""
     layers = weights["hc"]["norm"].shape[0]
     experts = weights["moe"]["w13"].shape[1]
+    _check_geometry(layers, experts, ids.shape[0])
     max_len = layout.max_len_of(state["kv"][0])
     wspec = layout.weight_specs(None, layers, experts)
     sspec = layout.state_specs(None, max_len, layers)
-    bad = check_chunk(c0, ids.shape[0])
-    e = weights["embed"][ids]
+    # A bad chunk poisons its embeddings: every output and state write of the chunk is NaN.
+    bad = any_bad(check_chunk(c0, ids.shape[0], max_len), check_ids(ids))
+    e = poison(weights["embed"][ids], bad)
     body_w = {k: v for k, v in weights.items() if k != "embed"}
     body_ws = {k: v for k, v in wspec.items() if k != "embed"}
     f = jax.shard_map(_body, in_specs=(body_ws, sspec, P(AX), P(AX), P()),

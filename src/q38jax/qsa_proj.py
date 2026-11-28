@@ -10,7 +10,7 @@ nor normalizes, nor matches the reference's rope rounding.
 from __future__ import annotations
 
 import functools
-import os
+import math
 
 import jax
 import jax.numpy as jnp
@@ -21,13 +21,14 @@ from jax.experimental.pallas import tpu as pltpu
 from q38jax import config as C
 from q38jax import reference as R
 from q38jax.config import BF16, F32
+from q38jax.env import env_bool
 
 _L = 128  # lanes holding the rotary dims
 
 
 def enabled() -> bool:
     """Q38JAX_QSA_PROJ_KERNEL=0: the reference's XLA ops (A/B). Read at trace time."""
-    return os.environ.get("Q38JAX_QSA_PROJ_KERNEL", "1") == "1"
+    return env_bool("Q38JAX_QSA_PROJ_KERNEL", True)
 
 
 def rope_tables(pos: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -76,8 +77,8 @@ def proj_norm_rope(x: jax.Array, w: jax.Array, li: int, norm: jax.Array, hd: int
     in [T, N nr / (nn + nr)] (None when nr = 0)."""
     t, h = x.shape
     bn, nb = nn + nr, w.shape[-1] // (nn + nr)
-    tm = min(tm, t)
-    if t % tm or nn % hd or hd % _L or w.shape[-1] % bn:
+    tm = math.gcd(t, tm)  # T = 1536 (12k chunk under SP) takes 512-row tiles
+    if tm % 16 or nn % hd or hd % _L or w.shape[-1] % bn:
         raise ValueError(f"proj_norm_rope: T {t} / tm {tm}, N {w.shape[-1]} / {nn} + {nr}, hd {hd}")
     rows = lambda c: pl.BlockSpec((tm, c), lambda i, j: (i, 0))
     cols = lambda c: pl.BlockSpec((tm, c), lambda i, j: (i, j))
@@ -93,7 +94,7 @@ def proj_norm_rope(x: jax.Array, w: jax.Array, li: int, norm: jax.Array, hd: int
         out_shape=outs,
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel"),
                                              vmem_limit_bytes=48 * 1024 * 1024),
-        interpret=os.environ.get("Q38JAX_PALLAS_INTERPRET", "0") == "1",
+        interpret=env_bool("Q38JAX_PALLAS_INTERPRET", False),
     )(x, w, (1.0 + norm.astype(F32)).reshape(1, hd), cos, sin, jnp.asarray(_rotate_half(), BF16))
     return res[0], (res[1] if nr else None)
 

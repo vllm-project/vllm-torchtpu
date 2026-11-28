@@ -16,19 +16,18 @@ from jax.sharding import PartitionSpec as P
 
 from q38jax import config as C
 from q38jax.config import BF16, F32, FP8
+from q38jax.env import env_choice
 
 AX = "x"
 SP_PAGE = 512  # sequence-parallel QSA: KV page rows (tokens), one table entry each
+CHUNK_ALIGN = C.DCP * C.DCP_PAGE  # c0 and T: whole DCP page pairs (one dynamic_update_slice per device)
 
 
 def qsa_sp() -> bool:
     """Q38JAX_QSA_LAYOUT=sp: sequence-parallel QSA (each device its own tokens with all 24 heads,
     full replicated KV / indexer caches, rows hold both kv heads: K0, V0, K1, V1); dcp: the q38mm
     baseline's head-parallel DCP-pair layout. Read per call (anvil applies --env after import)."""
-    mode = os.environ.get("Q38JAX_QSA_LAYOUT", "sp")
-    if mode not in ("sp", "dcp"):
-        raise ValueError(f"Q38JAX_QSA_LAYOUT={mode}: sp or dcp")
-    return mode == "sp"
+    return env_choice("Q38JAX_QSA_LAYOUT", "sp", ("sp", "dcp")) == "sp"
 
 
 # Each routed expert is held by moe_replicas() consecutive devices (a chip's two TensorCores at 2), so
@@ -294,3 +293,52 @@ def kc_write(kc: jax.Array, g: jax.Array, c0) -> jax.Array:
         return jax.lax.dynamic_update_slice(kc, x, (0, c0 // (C.COMPRESS * C.KC_PAGE), 0, 0, 0))
     x = jnp.tile(kc_chunk(g), (C.NDEV // C.DCP, 1, 1, 1, 1))
     return jax.lax.dynamic_update_slice(kc, x, (0, c0 // (C.DCP * C.COMPRESS * C.KC_PAGE), 0, 0, 0))
+
+
+# ---------------------------------------------------------------------------------------------
+# Chunk bounds: dynamic_update_slice clamps an out-of-range start and embed[ids] clamps bad ids,
+# so both would silently overwrite live cache rows. Static values raise; traced ones return a
+# flag that poisons the chunk (anvil executables cannot carry host callbacks).
+
+
+def token_align() -> int:
+    """T granularity: whole DCP page pairs; SP QSA also SP_PAGE rows per device."""
+    return C.NDEV * SP_PAGE if qsa_sp() else CHUNK_ALIGN
+
+
+def check_chunk(c0: jax.Array | int, tokens: int, max_len: int) -> jax.Array | None:
+    """T a multiple of token_align(), c0 of CHUNK_ALIGN, 0 <= c0 and c0 + T <= max_len."""
+    if tokens % token_align() or tokens > max_len:
+        raise ValueError(f"chunk of {tokens} tokens: not a multiple of {token_align()} or past {max_len}")
+    if not isinstance(c0, jax.core.Tracer):
+        c = int(c0)
+        if c % CHUNK_ALIGN or c < 0 or c + tokens > max_len:
+            raise ValueError(f"chunk start c0={c} of {tokens} tokens: not a multiple of "
+                             f"{CHUNK_ALIGN} or outside [0, {max_len}]")
+        return None
+    return (c0 % CHUNK_ALIGN != 0) | (c0 < 0) | (c0 + tokens > max_len)
+
+
+def check_ids(ids: jax.Array) -> jax.Array | None:
+    """Token ids inside [0, VOCAB)."""
+    if not isinstance(ids, jax.core.Tracer):
+        lo, hi = int(jnp.min(ids)), int(jnp.max(ids))
+        if lo < 0 or hi >= C.VOCAB:
+            raise ValueError(f"token ids span [{lo}, {hi}], outside [0, {C.VOCAB})")
+        return None
+    return jnp.any((ids < 0) | (ids >= C.VOCAB))
+
+
+def any_bad(*flags: jax.Array | None) -> jax.Array | None:
+    live = [f for f in flags if f is not None]
+    if not live:
+        return None
+    out = live[0]
+    for f in live[1:]:
+        out = out | f
+    return out
+
+
+def poison(x: jax.Array, bad: jax.Array | None) -> jax.Array:
+    """x, or NaN everywhere when a runtime check flag is set."""
+    return x if bad is None else jnp.where(bad, jnp.nan, x).astype(x.dtype)
