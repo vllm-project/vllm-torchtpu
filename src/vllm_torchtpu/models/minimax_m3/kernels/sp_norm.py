@@ -52,14 +52,18 @@ def step_rows(rows: int, max_rows: int = BLOCK_ROWS) -> int | None:
 
 
 def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
-    r = shard_ref[...].astype(jnp.float32) + upd_ref[...].astype(jnp.float32)
-    r = r.astype(jnp.bfloat16)
+    # bf16(f32 sum) rounds twice, which equals one rounding when the wider
+    # format has at least 2 * 8 + 2 significand bits (f32: 24): a bf16 add.
+    r = shard_ref[...] + upd_ref[...]
     res_ref[...] = r
     rf = r.astype(jnp.float32)
     var = jnp.mean(rf * rf, axis=-1, keepdims=True)
-    normed = (rf * jax.lax.rsqrt(var + eps) * w_ref[...]).astype(jnp.bfloat16)
-    nf = normed.astype(jnp.float32)
-    scale = jnp.maximum(jnp.max(jnp.abs(nf), axis=-1, keepdims=True), 1e-12) / FP8_MAX
+    normed = rf * jax.lax.rsqrt(var + eps) * w_ref[...]
+    nf = normed.astype(jnp.bfloat16).astype(jnp.float32)
+    # Rounding is monotonic: the bf16 of the f32 amax is the amax of the bf16 rows.
+    amax = jnp.max(jnp.abs(normed), axis=-1, keepdims=True)
+    amax = amax.astype(jnp.bfloat16).astype(jnp.float32)
+    scale = jnp.maximum(amax, 1e-12) / FP8_MAX
     normed_ref[...] = (nf * (1.0 / scale)).astype(FP8)
     scale_ref[...] = scale
 
