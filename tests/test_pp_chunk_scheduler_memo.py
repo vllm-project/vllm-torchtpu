@@ -352,6 +352,71 @@ def test_ranking_an_async_load_leaves_its_mamba_checkpoint_alone(engine_block_po
     assert all(m._checkpoints.get("head") is None for m in mamba)
 
 
+def test_ranking_a_failed_async_load_counts_no_prefix_hit(engine_block_pool):
+    """An async KV load that fails under kv_load_failure_policy="recompute":
+    vLLM's _handle_failed_recving resets the request's computed tokens to 0,
+    and the request keeps the blocks allocated for the load until vLLM
+    handles the load's completion. Its prompt extends a cached prefix, so a
+    lookup finds a hit, and vLLM's block count asserts on a hit for a
+    request that holds blocks. The promotion ranks kv_holding_waiting before
+    vLLM's waiting loop runs (schedule() turns the promotion off when it
+    raises): it counts the request with no hit, as vLLM's waiting loop
+    admits a request that holds blocks."""
+    kvm = _manager()
+    scheduler = _scheduler(kvm, {"prefix_aware": True}, retention=False)
+    scheduler.policy = SchedulingPolicy.FCFS
+    scheduler.kv_holding_waiting = FCFSRequestQueue()
+    prompt = _cached_prompt(kvm)
+    loads = []
+    for request_id, token_ids in (
+        ("failed", prompt + list(range(200, 220))),
+        ("other", list(range(2000, 2040))),
+    ):
+        request = _request(request_id, token_ids)
+        blocks, num_hit, _ = kvm.get_computed_blocks(request)
+        # vLLM's waiting loop admits a host-tier load of 8 tokens past the
+        # local hit.
+        assert (
+            kvm.allocate_slots(
+                request,
+                0,
+                num_hit,
+                blocks,
+                num_external_computed_tokens=8,
+                delay_cache_blocks=True,
+            )
+            is not None
+        )
+        request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        request.num_computed_tokens = num_hit + 8
+        scheduler.kv_holding_waiting.add_request(request)
+        loads.append(request)
+    failed = loads[0]
+    scheduler.requests = {request.request_id: request for request in loads}
+    scheduler.recompute_kv_load_failures = True
+    scheduler.failed_recving_kv_req_ids = set()
+    Scheduler._handle_failed_recving(scheduler, {"failed"})
+    assert failed.num_computed_tokens == 0
+    assert scheduler._holds_kv_blocks(failed) and kvm.get_block_ids("failed")[0]
+    assert scheduler._prefix_warmth(failed) > 0
+    seen = []
+    real = kvm.coordinator.get_num_blocks_to_allocate
+
+    def recording(**kwargs):
+        seen.append(kwargs)
+        return real(**kwargs)
+
+    with patch.object(kvm.coordinator, "get_num_blocks_to_allocate", recording):
+        scheduler._step_wall_time = time.time()
+        scheduler._select_waiting_queue_for_scheduling()
+        scheduler._step_wall_time = None
+    counted = [kw for kw in seen if kw["request_id"] == "failed"]
+    assert counted
+    for kw in counted:
+        assert all(len(group) == 0 for group in kw["new_computed_blocks"])
+        assert kw["total_computed_tokens"] == kw["num_local_computed_tokens"] == 0
+
+
 def test_a_prefix_cache_reset_clears_the_memo_with_retention_on(engine_block_pool):
     kvm = _manager()
     scheduler = _scheduler(kvm, {"prefix_aware": True})

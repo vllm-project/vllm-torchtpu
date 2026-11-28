@@ -492,9 +492,19 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         caps as vLLM's whole-sequence check does.
         vLLM keeps the watermark free for a waiting request only once another
         request is scheduled in the step, and it schedules ``running`` first,
-        so it is added when a request is running."""
+        so it is added when a request is running.
+
+        A request that holds KV blocks (vLLM's ``_holds_kv_blocks``) is
+        counted with no prefix hit, as vLLM's waiting loop admits it: the
+        coordinator asserts on a hit for a request it already holds blocks
+        for. Such a request can have no computed tokens: a failed async KV
+        load under ``kv_load_failure_policy="recompute"`` resets them to 0
+        while the request keeps the blocks allocated for the load."""
         kvm = self.kv_cache_manager
-        warmth, hit_blocks = self._prefix_hit(request)
+        if self._holds_kv_blocks(request):
+            warmth, hit_blocks = request.num_computed_tokens, None
+        else:
+            warmth, hit_blocks = self._prefix_hit(request)
         if hit_blocks is None:
             hit_blocks = kvm.empty_kv_cache_blocks.blocks
         num_tokens = min(request.num_tokens, self.max_model_len)

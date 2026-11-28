@@ -27,6 +27,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core.pp_chunk_scheduler import (
     TpuPipelineChunkScheduler,
@@ -58,6 +59,7 @@ def _req(
         num_computed_tokens=num_computed_tokens,
         skip_reading_prefix_cache=False,
         block_hashes=[object()],
+        status=RequestStatus.WAITING,
     )
 
 
