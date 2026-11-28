@@ -441,18 +441,24 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 store_reserve=tpu_envs.TPU_RAIDEN_STAGING_STORE_RESERVE,
                 rescue_split=self._staged_rescue
                 and bool(tpu_envs.TPU_RAIDEN_STAGED_RESCUE_SPLIT),
+                store_priority=(
+                    tpu_envs.TPU_RAIDEN_STAGED_STORE_PRIORITY
+                    if self._staged_rescue
+                    else 0
+                ),
             )
             logger.info(
                 "TPURaidenOffloadingConnector: staged offload on (scheduler): "
                 "%d staging rows of ~%d bytes per rank, parts of <= %d blocks; "
                 "transfer stats every 60 s; %d rows reserved for stores, "
-                "staged rescue %s (split %s)",
+                "staged rescue %s (split %s), store priority %d blocks",
                 staging_blocks,
                 row_bytes,
                 self._staged.max_part_rows,
                 self._staged.store_reserve,
                 self._staged_rescue,
                 self._staged.rescue_split,
+                self._staged.store_priority,
             )
 
     def attach_block_pool(self, block_pool) -> None:
@@ -773,6 +779,21 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 if not blocks:
                     emptied.add(req_id)
         return emptied
+
+    def _free_queue_head(self, n: int) -> dict[int, int] | None:
+        """Block id -> position of the next ``n`` blocks the free queue hands
+        out (TPU_RAIDEN_STAGED_STORE_PRIORITY); None when off."""
+        if n <= 0 or self._block_pool is None:
+            return None
+        queue = self._block_pool.free_block_queue
+        head: dict[int, int] = {}
+        block = queue.fake_free_list_head.next_free_block
+        for pos in range(n):
+            if block is None or block is queue.fake_free_list_tail:
+                break
+            head[block.block_id] = pos
+            block = block.next_free_block
+        return head
 
     def _wb_window_blocks(self) -> dict[str, set[int]]:
         """Held blocks among the next ``window_blocks`` the free queue hands
@@ -1297,7 +1318,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 pinned=src_spec.pinned,
             )
         staged.flush(set(meta.jobs_to_flush or ()), out, reallocated=reallocated)
-        staged.step(out)
+        staged.step(out, imminent=self._free_queue_head(staged.store_priority))
         return RaidenOffloadingConnectorMetadata(
             load_jobs={},  # pyrefly: ignore[unexpected-keyword]
             store_jobs={},  # pyrefly: ignore[unexpected-keyword]

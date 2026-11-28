@@ -807,6 +807,99 @@ class TestStagedStores(unittest.TestCase):
         self.assertEqual(out.finished_store_job_ids, [5])
         self.assertEqual(staged.rows.num_free, 8)
 
+    def _priority(self, rows=8, priority=4):
+        store = FakeKVCacheStore()
+        manager = make_manager(store, device_block_size_factor=1, num_blocks=64)
+        staged = rs.StagedTransferScheduler(
+            manager, rows, 2, rescue_split=True, store_priority=priority
+        )
+        return store, manager, staged
+
+    def test_store_priority_packs_imminent_blocks_ahead_of_loads(self):
+        """TPU_RAIDEN_STAGED_STORE_PRIORITY: a queued store block near the
+        free-queue head takes a row before a waiting load; the rest of its
+        part stays queued behind the loads."""
+        store, manager, staged = self._priority(rows=8)
+        lkeys = [_key(10 + i) for i in range(8)]
+        for k in lkeys:
+            seed_host_entries(store, k, 1)
+        manager.prepare_load(lkeys, SimpleNamespace(req_id="r"))
+        staged.add_load_job(6, lkeys, list(range(50, 58)), "r")  # 2 parts of 4
+        skeys = [_key(i) for i in range(4)]
+        manager.prepare_store(skeys, SimpleNamespace(req_id="w"))
+        staged.add_store_job(5, skeys, [40, 41, 42, 43])
+        out = rs.StagedStepOutput()
+        staged.step(out, imminent={42: 0, 99: 1})
+        ((pid, (blocks, rows)),) = out.packs.items()
+        self.assertEqual(blocks, [42])
+        self.assertEqual(len(rows), 1)
+        # One load part fits the 7 rows left; the second waits.
+        self.assertEqual(len(store.calls_named("load")), 1)
+        self.assertEqual(staged.rows.num_free, 3)
+        self.assertEqual(staged.stats["store_priority_blocks"], 1)
+        self.assertEqual(staged.stats["store_priority_parts"], 1)
+        # A later flush that reallocates 42 keeps the packed part.
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated={42})
+        self.assertEqual(staged.stats["store_rescued_packed_parts"], 1)
+        self.assertEqual(staged.stats["store_cancelled_queued_blocks"], 0)
+        for k in skeys:
+            self.assertIn(k, manager._inflight_store_keys)
+
+    def test_store_priority_off_keeps_loads_first(self):
+        store, manager, staged = self._priority(rows=4, priority=0)
+        lkeys = [_key(10 + i) for i in range(4)]
+        for k in lkeys:
+            seed_host_entries(store, k, 1)
+        manager.prepare_load(lkeys, SimpleNamespace(req_id="r"))
+        staged.add_load_job(6, lkeys, [50, 51, 52, 53], "r")
+        manager.prepare_store([_key(1)], SimpleNamespace(req_id="w"))
+        staged.add_store_job(5, [_key(1)], [40])
+        staged.rows.take(1)
+        out = rs.StagedStepOutput()
+        staged.step(out, imminent=None)
+        self.assertEqual(out.packs, {})
+        self.assertEqual(len(store.calls_named("load")), 1)
+
+    def test_store_priority_nearest_head_first_and_whole_parts(self):
+        """With fewer free rows than imminent blocks, the blocks nearest the
+        head go first; a part whose blocks are all imminent packs as is."""
+        store, manager, staged = self._priority(rows=8)
+        a = [_key(i) for i in range(2)]
+        b = [_key(10 + i) for i in range(2)]
+        manager.prepare_store(a + b, SimpleNamespace(req_id="w"))
+        taken = staged.rows.take(5)
+        staged.add_store_job(5, a, [40, 41])
+        staged.add_store_job(7, b, [60, 61])
+        out = rs.StagedStepOutput()
+        staged.step(out, imminent={61: 0, 60: 1, 41: 2, 40: 3})
+        packs = sorted(blocks for blocks, _ in out.packs.values())
+        self.assertEqual(packs, [[41], [60, 61]])
+        self.assertEqual(staged.rows.num_free, 0)
+        # The rest of job 5 packs once rows return; both jobs then finish.
+        staged.rows.give(taken)
+        out2 = _step(staged)
+        ((_, (blocks, _)),) = out2.packs.items()
+        self.assertEqual(blocks, [40])
+        staged.on_fenced({pid: 2 for pid in list(out.packs) + list(out2.packs)})
+        for save in store.calls_named("save"):
+            store.complete_save(save.args[0])
+        out = _step(staged)
+        self.assertEqual(sorted(out.finished_store_job_ids), [5, 7])
+        self.assertEqual(staged.rows.num_free, 8)
+        self.assertFalse(staged.has_pending_work())
+
+    def test_store_priority_without_free_rows_waits(self):
+        store, manager, staged = self._priority(rows=4)
+        manager.prepare_store([_key(1)], SimpleNamespace(req_id="w"))
+        staged.rows.take(4)
+        staged.add_store_job(5, [_key(1)], [40])
+        out = rs.StagedStepOutput()
+        staged.step(out, imminent={40: 0})
+        self.assertEqual(out.packs, {})
+        self.assertEqual(staged.stats["store_priority_blocks"], 0)
+        self.assertIn(_key(1), manager._inflight_store_keys)
+
     def test_flush_without_rescue_still_cancels_whole_job(self):
         store, manager, staged = _staged(rows=4)
         keys = [_key(i) for i in range(4)]

@@ -380,6 +380,21 @@ def test_staged_rescue_split_packs_only_the_reallocated_block():
     mgr.on_store_job_cancelled.assert_called_once_with([keys[1], keys[2]])
 
 
+def test_free_queue_head_positions():
+    """TPU_RAIDEN_STAGED_STORE_PRIORITY: block id -> free-queue position of
+    the next n blocks the pool hands out; None when off."""
+    s, pool = _scheduler(window_blocks=2, num_blocks=8)
+    queue = pool.free_block_queue
+    order = []
+    block = queue.fake_free_list_head.next_free_block
+    while block is not None and block is not queue.fake_free_list_tail:
+        order.append(block.block_id)
+        block = block.next_free_block
+    assert s._free_queue_head(3) == {b: i for i, b in enumerate(order[:3])}
+    assert s._free_queue_head(100) == {b: i for i, b in enumerate(order)}
+    assert s._free_queue_head(0) is None
+
+
 def test_staged_rescue_installs_the_fresh_watch():
     s, pool = _scheduler(window_blocks=1)
     s._fresh_block_ids = None

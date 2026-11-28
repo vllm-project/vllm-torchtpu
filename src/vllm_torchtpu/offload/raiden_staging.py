@@ -629,6 +629,7 @@ class StagedTransferScheduler:
         clock: Callable[[], float] = time.monotonic,
         store_reserve: int = 0,
         rescue_split: bool = False,
+        store_priority: int = 0,
     ):
         self._manager = manager
         # Bytes of one row on one rank (stats only; 0 leaves bytes out).
@@ -651,6 +652,11 @@ class StagedTransferScheduler:
         # reallocated blocks of a queued part (the rest stays queued), and with
         # fewer free rows than that packs what fits and cancels only the rest.
         self.rescue_split = rescue_split
+        # TPU_RAIDEN_STAGED_STORE_PRIORITY: queued store blocks among the next
+        # `store_priority` blocks the free queue hands out take rows before
+        # loads (the caller passes their free-queue positions to `step`).
+        self.store_priority = max(0, store_priority)
+        self._imminent: Mapping[int, int] | None = None
         self._next_part_id = _PART_ID_BASE
         self._parts: dict[int, _Part] = {}
         self._jobs: dict[int, _BaseJob] = {}
@@ -895,8 +901,15 @@ class StagedTransferScheduler:
 
     # -- per step ------------------------------------------------------------
 
-    def step(self, out: StagedStepOutput) -> None:
-        """Launch what fits, then collect what finished."""
+    def step(
+        self, out: StagedStepOutput, imminent: Mapping[int, int] | None = None
+    ) -> None:
+        """Launch what fits, then collect what finished.
+
+        `imminent` (TPU_RAIDEN_STAGED_STORE_PRIORITY): block id -> position in
+        the free queue for the next blocks the pool hands out. Queued store
+        blocks among them take rows first (`_promote`)."""
+        self._imminent = imminent
         self._pump(out)
         for finished in self._manager.poll_finished_jobs():
             self._on_part_finished(finished, out)
@@ -948,6 +961,7 @@ class StagedTransferScheduler:
                     "store_rescued",
                     "store_kept",
                     "store_cancelled_queued",
+                    "store_priority",
                 )
             )
             for k in c
@@ -957,7 +971,8 @@ class StagedTransferScheduler:
                 "urgent without rows %d jobs; rescue: %d queued parts kept "
                 "(no reallocated block), %d parts (%d blocks) packed before the "
                 "forward, %d packed parts kept, %d queued parts (%d blocks) "
-                "cancelled (no rows), %d queued parts split",
+                "cancelled (no rows), %d queued parts split; priority: %d "
+                "blocks (%d parts) packed ahead of loads",
                 elapsed,
                 c["store_urgent_parts"],
                 c["store_urgent_no_rows"],
@@ -968,11 +983,74 @@ class StagedTransferScheduler:
                 c["store_cancelled_queued_parts"],
                 c["store_cancelled_queued_blocks"],
                 c["store_split_queued_parts"],
+                c["store_priority_blocks"],
+                c["store_priority_parts"],
             )
         c.clear()
         return True
 
+    def _promote(self, out: StagedStepOutput) -> None:
+        """TPU_RAIDEN_STAGED_STORE_PRIORITY: pack queued store blocks that
+        are about to be reallocated before any load takes rows.
+
+        Loads go first in `_pump`, and stores leave in queue order as whole
+        parts, so in a load burst a store part can wait until its blocks reach
+        the free-queue head. The flush rescue then needs rows in that very
+        step, and without them the blocks are lost. Here the blocks among the
+        next `store_priority` the free queue hands out (`self._imminent`),
+        nearest the head first, take the free rows now as regular packs
+        (after this step's forward, before any later step reallocates them;
+        a later flush keeps a packed part). The rest of their parts stays
+        queued. Without free rows they stay queued and retry next pump."""
+        imminent = self._imminent
+        if not imminent or not self._store_queue or not self.rows.num_free:
+            return
+        cands: list[tuple[int, int, int]] = []
+        for part_id in self._store_queue:
+            part = self._parts[part_id]
+            for i, b in enumerate(part.device_block_ids):
+                pos = imminent.get(b)
+                if pos is not None:
+                    cands.append((pos, part_id, i))
+        if not cands:
+            return
+        cands.sort()
+        by_part: dict[int, list[int]] = {}
+        for _, part_id, i in cands[: self.rows.num_free]:
+            by_part.setdefault(part_id, []).append(i)
+        for part_id, idx in by_part.items():
+            part = self._parts[part_id]
+            rows = self.rows.take(len(idx))
+            assert rows is not None
+            if len(idx) == len(part.keys):
+                self._store_queue.remove(part_id)
+                promoted = part
+            else:
+                job = self._jobs[part.base_job_id]
+                idx.sort()
+                moved = set(idx)
+                promoted = _Part(
+                    part_id=self._next_part_id,
+                    base_job_id=part.base_job_id,
+                    is_store=True,
+                    keys=[part.keys[i] for i in idx],
+                    device_block_ids=[part.device_block_ids[i] for i in idx],
+                )
+                self._next_part_id += 1
+                self._parts[promoted.part_id] = promoted
+                job.outstanding.add(promoted.part_id)
+                part.keys = [k for i, k in enumerate(part.keys) if i not in moved]
+                part.device_block_ids = [
+                    b for i, b in enumerate(part.device_block_ids) if i not in moved
+                ]
+            promoted.rows = rows
+            promoted.state = "fencing"
+            out.packs[promoted.part_id] = (list(promoted.device_block_ids), list(rows))
+            self.stats["store_priority_parts"] += 1
+            self.stats["store_priority_blocks"] += len(rows)
+
     def _pump(self, out: StagedStepOutput) -> None:
+        self._promote(out)
         while self._load_queue:
             part = self._parts[self._load_queue[0]]
             rows = (

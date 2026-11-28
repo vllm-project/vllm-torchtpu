@@ -287,6 +287,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGED_RESCUE: bool = False
     TPU_RAIDEN_STAGING_STORE_RESERVE: int = 0
     TPU_RAIDEN_STAGED_RESCUE_SPLIT: bool = False
+    TPU_RAIDEN_STAGED_STORE_PRIORITY: int = 0
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
@@ -1986,6 +1987,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_STAGED_RESCUE_SPLIT": env_bool(
         "TPU_RAIDEN_STAGED_RESCUE_SPLIT", default=False
     ),
+    # With TPU_RAIDEN_STAGED_RESCUE: queued write-back store blocks among the
+    # next N blocks the free queue hands out take staging rows before loads,
+    # so they pack before they are reallocated instead of needing a rescue
+    # (which loses them when a load burst holds every row). 0 = off (loads
+    # first, stores in queue order). Scheduler-side.
+    "TPU_RAIDEN_STAGED_STORE_PRIORITY": env_int("TPU_RAIDEN_STAGED_STORE_PRIORITY", 0),
     # Scheduler: keep the trailing prefix-cache block that EAGLE/MTP normally
     # drops (controls vLLM's disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
