@@ -30,6 +30,7 @@ from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_ten
     VllmCompressedTensorsW4ANMxfp4MoEMethod,
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+from vllm_torchtpu.layers.adapter.quantization.int8 import VllmInt8MoEMethodTPU
 
 
 class FakeQuantArgs:
@@ -168,8 +169,26 @@ class TestCompressedTensorsConfigRouting:
             config, layer, "model.layers.0.block"
         )
         assert isinstance(method_fp8, VllmFp8MoEMethodTPU)
+        assert not isinstance(method_fp8, VllmInt8MoEMethodTPU)
 
-        # 5. Test unsupported strategy routing fallback
+        # 5. Test channel-wise W8A8 INT8 routing
+        weight_quant_int8 = FakeQuantArgs(
+            num_bits=8, strategy="channel", quant_type="int", format="int8"
+        )
+        input_quant_int8 = FakeQuantArgs(
+            num_bits=8, strategy="token", dynamic=True, format="int8"
+        )
+        config.get_scheme_dict.return_value = {
+            "weights": weight_quant_int8,
+            "input_activations": input_quant_int8,
+        }
+
+        method_int8 = VllmCompressedTensorsMoEMethod.get_moe_method(
+            config, layer, "model.layers.0.block"
+        )
+        assert isinstance(method_int8, VllmInt8MoEMethodTPU)
+
+        # 6. Test unsupported strategy routing fallback
         weight_quant_unsupported = FakeQuantArgs(num_bits=16, format="unknown")
         scheme_dict_unsupported = {
             "weights": weight_quant_unsupported,

@@ -1412,6 +1412,11 @@ def use_raiden_glm_admission() -> bool:
     return bool(mod.TPU_USE_RAIDEN_KV_CACHE_MANAGER and mod.TPU_RAIDEN_GLM_ADMISSION)
 
 
+def is_set(env_name: str) -> bool:
+    """True when `env_name` is in the environment, so its default is not in use."""
+    return env_name in os.environ
+
+
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ

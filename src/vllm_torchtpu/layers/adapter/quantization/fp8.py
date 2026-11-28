@@ -218,9 +218,16 @@ def _dequantize_fp8_linear(
 
 def _get_moe_quant_config(
     log_prefix: str,
+    default_dtype: str | None = None,
 ) -> tuple[str, torch.dtype, int | None]:
-    """Parse MoE quantization env vars and return (dtype_name, dtype, block_size)."""
-    if desired_quant_dtype_from_env := envs.MOE_REQUANTIZE_WEIGHT_DTYPE:
+    """Parse MoE quantization env vars and return (dtype_name, dtype, block_size).
+
+    `default_dtype` replaces the env default when MOE_REQUANTIZE_WEIGHT_DTYPE is
+    not set.
+    """
+    if default_dtype is not None and not envs.is_set("MOE_REQUANTIZE_WEIGHT_DTYPE"):
+        desired_quant_dtype = default_dtype
+    elif desired_quant_dtype_from_env := envs.MOE_REQUANTIZE_WEIGHT_DTYPE:
         desired_quant_dtype = desired_quant_dtype_from_env
     else:
         desired_quant_dtype = "float8_e4m3fn"
@@ -249,12 +256,15 @@ def _get_moe_quant_config(
 
 def _get_linear_quant_config(
     linear_config: VllmQuantLinearConfig | None,
+    default_dtype: str | None = None,
 ) -> LinearQuantConfig:
     """Parse dense-linear quantization settings from env-gated overrides.
 
     Reads ENABLE_QUANTIZED_MATMUL_KERNEL, REQUANTIZE_BLOCK_SIZE, and
     REQUANTIZE_WEIGHT_DTYPE (either from `linear_config` or `envs`) and
     validates that the kernel-gate / block-size combination is coherent.
+    `default_dtype` replaces the env default when REQUANTIZE_WEIGHT_DTYPE is
+    not set.
     """
     enable_quantized_matmul_kernel = (
         linear_config.enable_quantized_matmul_kernel
@@ -271,6 +281,8 @@ def _get_linear_quant_config(
         if linear_config is not None
         else envs.REQUANTIZE_WEIGHT_DTYPE
     )
+    if default_dtype is not None and not envs.is_set("REQUANTIZE_WEIGHT_DTYPE"):
+        desired_quant_dtype = default_dtype
 
     if enable_quantized_matmul_kernel and not requant_block_size:
         raise ValueError(
@@ -328,6 +340,23 @@ def _format_linear_scale_for_runtime(
     return weight_scale
 
 
+def _is_runtime_int8_channel(
+    checkpoint_dtype: torch.dtype,
+    runtime_dtype: torch.dtype,
+    runtime_block_size: int | None,
+) -> bool:
+    """True when an INT8 checkpoint weight is already in the runtime format.
+
+    INT8 checkpoint weights are only dispatched with one scale per output
+    channel, so a per-channel INT8 runtime format needs no requantization.
+    """
+    return (
+        checkpoint_dtype == torch.int8
+        and runtime_dtype == torch.int8
+        and runtime_block_size is None
+    )
+
+
 def _process_fp8_linear_weights(
     layer: TpuLinear,
     *,
@@ -353,6 +382,15 @@ def _process_fp8_linear_weights(
     weight_scale_inv = (
         layer.weight_scale_inv.data if hasattr(layer, "weight_scale_inv") else None
     )
+    if _is_runtime_int8_channel(layer.weight.dtype, requant_dtype, requant_block_size):
+        # A channel-wise INT8 checkpoint is already in the runtime format: keep
+        # its values and scales instead of a float32 round trip.
+        assert weight_scale is not None
+        assert weight_scale.shape == (layer.weight.shape[0], 1)
+        weight_scale = _format_linear_scale_for_runtime(
+            weight_scale, blockwise_kernel=False
+        )
+        return layer.weight.data.contiguous(), weight_scale, desired_quant_dtype, None
 
     weight_f = _dequantize_fp8_linear(
         layer.weight.data,
@@ -466,6 +504,38 @@ def _quantize_and_format_single_moe_weight(
     return _format_moe_weight_for_gmm(w, w_scale)
 
 
+def _format_int8_expert_weights(
+    weight: torch.Tensor,
+    scale: torch.Tensor | None,
+    dequantize: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
+    zero_padding: Callable[[torch.Tensor], None] | None,
+    *,
+    name: str,
+    activation: str = "",
+    **_requant_kwargs,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Lay out channel-wise INT8 expert weights for GMM without requantizing.
+
+    Takes the arguments of `_requantize_expert_chunks` and returns the same
+    layout, keeping the checkpoint values and scales as they are.
+    """
+    del dequantize
+    assert scale is not None and scale.shape == (*weight.shape[:2], 1)
+    scale = scale.to(torch.float32)
+    if zero_padding is not None:
+        weight = weight.clone()
+        zero_padding(weight)
+        if name == "w13":
+            # Padded rows get scale 0, as the requantized layout gives them.
+            scale = scale.clone()
+            zero_padding(scale)
+    weight = _pad_moe_weight_layout(weight, name=name, activation=activation)
+    if name == "w13":
+        # w2 pads its input dimension, which has no per-channel scale.
+        scale = _pad_moe_weight_layout(scale, name=name, activation=activation)
+    return _format_moe_weight_for_gmm(weight, scale)
+
+
 def _requantize_expert_chunks(
     weight: torch.Tensor,
     scale: torch.Tensor | None,
@@ -541,14 +611,25 @@ def _process_fp8_moe_weights(
     *,
     weight_block_size: tuple[int, int] | None = None,
     activation: str,
+    default_dtype: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str, int | None]:
     """Dequantize and requantize FP8 MoE weights for the TPU GMM kernel.
+
+    A channel-wise INT8 checkpoint with a per-channel INT8 runtime format is
+    only laid out for GMM, without the float32 round trip.
 
     Returns (w13_weight, w13_scale, w2_weight, w2_scale,
              requant_dtype_name, requant_block_size).
     """
     desired_quant_dtype, requant_dtype, requant_block_size = _get_moe_quant_config(
-        "[MoE requantization]: re-quantizing MoE weights"
+        "[MoE requantization]: re-quantizing MoE weights", default_dtype
+    )
+    convert = (
+        _format_int8_expert_weights
+        if _is_runtime_int8_channel(
+            layer.w13_weight.dtype, requant_dtype, requant_block_size
+        )
+        else _requantize_expert_chunks
     )
 
     # Dequantize from checkpoint FP8 to float32
@@ -638,7 +719,7 @@ def _process_fp8_moe_weights(
                 s2 = s2.view(-1, 1, 1)
             return w_q * s2
 
-    w13, w13_scale = _requantize_expert_chunks(
+    w13, w13_scale = convert(
         layer.w13_weight.data,
         w13_scale_param.data,
         dequantize_w13,
@@ -655,7 +736,7 @@ def _process_fp8_moe_weights(
         synchronize_tensors([w13] if w13_scale is None else [w13, w13_scale])
         layer.w13_weight.data = w13
         w13_scale_param.data = w13_scale
-    w2, w2_scale = _requantize_expert_chunks(
+    w2, w2_scale = convert(
         layer.w2_weight.data,
         w2_scale_param.data,
         dequantize_w2,
@@ -834,6 +915,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
+    # Runtime weight dtype when MOE_REQUANTIZE_WEIGHT_DTYPE is not set; None
+    # keeps the env default.
+    default_runtime_dtype: str | None = None
 
     def __init__(
         self,
@@ -1087,6 +1171,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                     layer,
                     weight_block_size=weight_block_size,
                     activation=activation_str,
+                    default_dtype=self.default_runtime_dtype,
                 )
             )
         else:
@@ -1455,6 +1540,10 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     sets attributes needed by create_weights().
     """
 
+    # Runtime weight dtype when REQUANTIZE_WEIGHT_DTYPE is not set; None keeps
+    # the env default.
+    default_runtime_dtype: str | None = None
+
     def __init__(
         self,
         quant_config: Fp8Config,
@@ -1493,7 +1582,9 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         )
 
         if quant_config.is_checkpoint_fp8_serialized:
-            self._linear_quant_config = _get_linear_quant_config(self.linear_config)
+            self._linear_quant_config = _get_linear_quant_config(
+                self.linear_config, self.default_runtime_dtype
+            )
         else:
             # Load-time quantization has its own fixed per-channel contract.
             self._linear_quant_config = (
