@@ -25,12 +25,15 @@ _bf = R._bf
 mm = R.mm
 
 
-def _combine_mix(x, out, inj, p):
-    """Residual combine (skipped when out is None) then the HC mix of module p."""
+def _combine_mix(x, out, inj, p, idx: tuple[int, ...] = (), emit_x: bool = True):
+    """Residual combine (skipped when out is None) then the HC mix of module p[idx]."""
     if os.environ.get("Q38JAX_HC_KERNEL", "1") == "1":  # read per trace: --env lands after import
-        return hc_kernel.combine_mix(x, out, inj, p, interpret=jax.default_backend() == "cpu")
+        tm = int(os.environ.get("Q38JAX_HC_TM", "128"))
+        return hc_kernel.combine_mix(x, out, inj, p, idx, emit_x, tm=tm,
+                                     interpret=PALLAS_INTERPRET)
     if out is not None:
         x = R.hc_combine(x, out, inj)
+    p = jax.tree.map(lambda a: a[idx], p)
     b, i = R.hc_mix(x, p, inject="wi" in p)
     return x, b, i
 
@@ -344,8 +347,6 @@ def _body(weights, state, e_l, ple_e_l, c0):
     pend = None
     qi = gi = 0
     for l in range(n_layers):
-        hc = jax.tree.map(lambda a: a[l], weights["hc"])
-        hc_a, hc_m = (jax.tree.map(lambda a: a[i], hc) for i in (0, 1))
         if l == C.PLE_LAYER:
             if pend is not None:
                 x = R.hc_combine(x, *pend)
@@ -353,7 +354,7 @@ def _body(weights, state, e_l, ple_e_l, c0):
                 x, st["ple_conv"] = ple_local(x, ple_e_l, weights["ple"], st["ple_conv"])
             pend = None
         with jax.named_scope("hc"):
-            x, a_in, inj_a = _combine_mix(x, *(pend or (None, None)), hc_a)
+            x, a_in, inj_a = _combine_mix(x, *(pend or (None, None)), weights["hc"], (l, 0))
         if C.is_qsa(l):
             w = jax.tree.map(lambda a: a[qi], weights["qsa"])
             with jax.named_scope("qsa"):
@@ -379,11 +380,11 @@ def _body(weights, state, e_l, ple_e_l, c0):
                 st[name] = st[name].at[gi].set(val)
             gi += 1
         with jax.named_scope("hc"):
-            x, m_in, inj_m = _combine_mix(x, out, inj_a, hc_m)
+            x, m_in, inj_m = _combine_mix(x, out, inj_a, weights["hc"], (l, 1))
         with jax.named_scope("moe"):
             pend = (moe_local(m_in, jax.tree.map(lambda a: a[l], weights["moe"])), inj_m)
     with jax.named_scope("hc"):
-        _, h, _ = _combine_mix(x, *pend, weights["final"])
+        _, h, _ = _combine_mix(x, *pend, weights["final"], emit_x=False)
     return h, st
 
 
