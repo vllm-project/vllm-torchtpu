@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR: int = 0
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV: bool = False
+    TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD: bool = False
     TPU_MINIMAX_M3_SP_E4M3_QKV: bool = False
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
@@ -824,6 +825,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/collectives/residual_ar.py `ar_add_norm_matmul`).
     "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV": env_bool(
         "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV", default=False
+    ),
+    # With it (and bf16 rows), that qkv_proj contracts each all-gathered
+    # column block as it lands, the norm's row scale applied at the end: the
+    # contraction runs under the all-gather; qkv rounds differently (the
+    # normed rows are not rounded to bf16 first), the residual is unchanged.
+    "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD": env_bool(
+        "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD", default=False
     ),
     # "full" SP with the e4m3 gathers: qkv_proj, a dense layer's MLP gate_up
     # and a model-side shared expert (TPU_MOE_SHARED_MODEL_SIDE_MIN_TOKENS)

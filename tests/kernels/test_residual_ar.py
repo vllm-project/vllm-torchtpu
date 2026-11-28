@@ -107,11 +107,14 @@ def _worker():
         yq, ryq = k.ar_add_norm_matmul(
             x, res, nw, wq, sq, rank, N_RANKS, EPS, quant=True
         )
+        yf, ryf = k.ar_add_norm_matmul(
+            x, res, nw, wq, sq, rank, N_RANKS, EPS, fold=True
+        )
         y0 = k.reference_matmul(n0, wq, sq)
         yq0 = k.e4m3_rows_matmul(q0, qs0, wq, sq)
         f32 = jnp.float32
         return [v.astype(f32) for v in (n_, n0, r_, r0, q, q0, qs, qs0, rq, r0)] + [
-            v.astype(f32) for v in (o, o0, r2, r20, y, y0, ry, yq, yq0, ryq)
+            v.astype(f32) for v in (o, o0, r2, r20, y, y0, ry, yq, yq0, ryq, yf, ryf)
         ]
 
     spec = P("d")
@@ -147,7 +150,7 @@ def _worker():
         n_, n0, r_, r0, q, q0, qs, qs0, rq, _, o, o0, r2, r20 = map(
             np.asarray, outs[:14]
         )
-        y, y0, ry, yq, yq0, ryq = map(np.asarray, outs[14:])
+        y, y0, ry, yq, yq0, ryq, yf, ryf = map(np.asarray, outs[14:])
         result[str(m)] = dict(
             normed=bool(np.array_equal(n_, n0)),
             residual=bool(np.array_equal(r_, r0) and np.array_equal(rq, r0)),
@@ -159,6 +162,9 @@ def _worker():
             qkv=float(np.abs(y - y0).max() / np.abs(y0).max()),
             qkv_e4m3=float(np.abs(yq - yq0).max() / np.abs(yq0).max()),
             qkv_residual=bool(np.array_equal(ry, r0) and np.array_equal(ryq, r0)),
+            # The folded contraction: the same residual bits, y by roundings.
+            qkv_fold=float(np.abs(yf - y0).max() / np.abs(y0).max()),
+            qkv_fold_residual=bool(np.array_equal(ryf, r0)),
             races=bool(interpret_pallas_call.races.races_found),
         )
     print("RESULT " + json.dumps(result))
@@ -187,6 +193,7 @@ def test_kernels_on_8_devices(on_8_devices, m):
     assert case["o_proj"] < 2**-6 and case["o_proj_residual"] < 2**-6, case
     assert case["qkv"] < 2**-6 and case["qkv_e4m3"] < 2**-6, case
     assert case["qkv_residual"], case
+    assert case["qkv_fold"] < 2**-6 and case["qkv_fold_residual"], case
     assert not case["races"], case
 
 

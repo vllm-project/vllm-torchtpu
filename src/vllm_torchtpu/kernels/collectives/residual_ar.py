@@ -160,6 +160,12 @@ class _Ring:
             self.sem.at[slot],
         )
 
+    def wait_all(self):
+        """Wait for every chunk; needs slots >= chunks."""
+        assert self.slots >= len(self.chunks)
+        for j in range(len(self.chunks)):
+            self._copy(j).wait()
+
     def contract(self, lhs, acc_ref):
         """acc_ref = lhs @ w, each chunk contracted as it lands."""
         acc_ref[...] = jnp.zeros(acc_ref.shape, F32)
@@ -444,6 +450,125 @@ def _ar_add_norm_matmul_kernel(
     r_out.wait()
 
 
+def _ar_add_norm_matmul_fold_kernel(
+    meta_ref,
+    x_hbm,
+    res_hbm,
+    nw_hbm,
+    s_hbm,
+    w_hbm,
+    y_ref,
+    r_hbm,
+    x_v,
+    res_v,
+    nw_v,
+    s_v,
+    r_v,
+    w_v,
+    acc,
+    red,
+    gathered,
+    res_c,
+    nw_c,
+    r_c,
+    io_sem,
+    w_sem,
+    *scr,
+    spec,
+    chunks,
+    eps,
+):
+    """`_ar_add_norm_matmul_kernel` on bf16 rows with qkv_proj folded into
+    the all-gather: each gathered column block is added to the residual and
+    contracted as it lands, and the norm's per-row scale, which commutes with
+    the contraction, is applied once at the end. The new residual is the
+    same bits; y differs by roundings (the normed rows are not rounded to
+    bf16 before the contraction, and the sum of squares adds in block order).
+    Block t of every rank's exchange view is gathered into `gathered[t]`;
+    weight chunk (half j, block t) is ring chunk j * n + t."""
+    m, h = x_v.shape
+    n, xm, cw = spec.n, spec.m, spec.chunk
+    halves = xm // m
+    me = meta_ref[0, 0]
+    s = dict(zip(ar._scratch_names(spec), scr, strict=True))
+    ar.prologue(spec)
+    x_in, *rest = _load(
+        [(x_hbm, x_v), (res_hbm, res_v), (nw_hbm, nw_v), (s_hbm, s_v)], io_sem
+    )
+    ring = _Ring(w_hbm, w_v, w_sem, chunks)
+    x_in.wait()
+    # The epilogue's full path: the partial rounded to bf16, then the
+    # reduce-scatter of its column blocks and the rank-order f32 sum.
+    red[...] = _to_exchange(x_v[...].astype(F32), h).astype(BF16)
+
+    def block(t):
+        return ar._cols(red, t, cw)
+
+    def slot(q):
+        return s["recv"].at[q]
+
+    own = pltpu.make_async_copy(block(me), slot(me), s["loc"].at[0])
+    own.start()
+    pl.semaphore_wait(pltpu.get_barrier_semaphore(), n)
+    rs = ar._send_all(spec, me, block, slot, s["rs_send"], s["rs_recv"])
+    for copy in rest:
+        copy.wait()
+    # The residual and (1 + w) in exchange view, one block per rank, while
+    # the reduce-scatter flies.
+    xh = spec.h
+    res_x = _to_exchange(res_v[...], h)
+    gw = _gemma(_row(nw_v))
+    nw_x = jnp.concatenate(
+        [jnp.broadcast_to(gw[:, j * xh : (j + 1) * xh], (m, xh)) for j in range(halves)],
+        0,
+    )
+    for t in range(n):
+        res_c[t] = res_x[:, t * cw : (t + 1) * cw]
+        nw_c[t] = nw_x[:, t * cw : (t + 1) * cw]
+    own.wait()
+    ar._recv_all(spec, me, slot, s["rs_recv"])
+    s["red"][...] = ar._sum_slots(lambda q: s["recv"][q], n).astype(BF16)
+    own_ag = pltpu.make_async_copy(s["red"], gathered.at[me], s["loc"].at[1])
+    own_ag.start()
+    ag = ar._send_all(
+        spec,
+        me,
+        lambda t: s["red"],
+        lambda q: gathered.at[q],
+        s["ag_send"],
+        s["ag_recv"],
+    )
+    ring.wait_all()
+    acc[...] = jnp.zeros(acc.shape, F32)
+    sumsq = jnp.zeros((xm, 1), F32)
+    for step in range(n):
+        q = lax.rem(me + n - step, n)
+        if step == 0:
+            own_ag.wait()
+        else:
+            pltpu.make_async_copy(
+                gathered.at[q], gathered.at[q], s["ag_recv"].at[q]
+            ).wait_recv()
+        r = (gathered[q].astype(F32) + res_c[q].astype(F32)).astype(BF16)
+        r_c[q] = r
+        rf = r.astype(F32)
+        sumsq = sumsq + jnp.sum(rf * rf, axis=1, keepdims=True)
+        u = rf * nw_c[q]
+        for j in range(halves):
+            lhs = _pad_rows(u[j * m : (j + 1) * m].astype(BF16), acc.shape[0])
+            acc[...] += jnp.dot(lhs, w_v[j * n + q], preferred_element_type=F32)
+    r_v[...] = _from_exchange(jnp.concatenate([r_c[t] for t in range(n)], 1), m)
+    r_out = pltpu.make_async_copy(r_v, r_hbm, io_sem.at[0])
+    r_out.start()
+    ss = sumsq[:m] if halves == 1 else sumsq[:m] + sumsq[m:]
+    rs_row = lax.rsqrt(ss / h + eps)
+    y = (acc[pl.ds(0, m), :] * rs_row).astype(BF16).astype(F32)
+    y_ref[...] = (y * _row(s_v)).astype(BF16)
+    for copy in (*rs, *ag):
+        copy.wait_send()
+    r_out.wait()
+
+
 def _ring_shape(
     k: int, nout: int, itemsize: int, slots: int = _SLOTS, chunk_bytes=_CHUNK_BYTES
 ) -> tuple[list, tuple[int, int, int]]:
@@ -707,15 +832,90 @@ def qkv_supported(m: int, h: int, n: int, max_rows: int, weight) -> bool:
     )
 
 
+def _fold_call(x, residual, norm_w, w, s, rank, n, eps, interpret):
+    """`ar_add_norm_matmul` (bf16 rows) by `_ar_add_norm_matmul_fold_kernel`:
+    the weight lands whole in exchange-block chunks during the all-reduce."""
+    m, h = x.shape
+    k, nout = w.shape
+    info = pltpu.get_tpu_info()
+    spec = ar.make_spec(n, *_exchange_shape(m, h))
+    cw = spec.chunk
+    chunks = [(c * cw, cw) for c in range(k // cw)]
+    block = (n, spec.m, cw)
+    rows = _padded(m)
+    t = functools.partial(ar.tiled_bytes, info=info)
+    limit = (
+        _vmem_bytes(m, h, spec, info, (k, nout), len(chunks), _ROW_ALIGN, cw * nout)
+        + t(block, BF16) * 3
+        + t(block, F32)
+        + _VMEM_HEADROOM
+    )
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        functools.partial(
+            _ar_add_norm_matmul_fold_kernel, spec=spec, chunks=chunks, eps=eps
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((m, nout), BF16),
+            _residual_result((m, h), interpret),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY), *[hbm] * 4],
+            out_specs=[vmem, hbm],
+            scratch_shapes=[
+                pltpu.VMEM(x.shape, x.dtype),
+                pltpu.VMEM(residual.shape, residual.dtype),
+                pltpu.VMEM(norm_w.shape, norm_w.dtype),
+                pltpu.VMEM(s.shape, s.dtype),
+                pltpu.VMEM((m, h), BF16),
+                pltpu.VMEM((len(chunks), cw, nout), w.dtype),
+                pltpu.VMEM((rows, nout), F32),
+                pltpu.VMEM((spec.m, spec.h), BF16),
+                pltpu.VMEM(block, BF16),  # the gathered blocks
+                pltpu.VMEM(block, BF16),  # the residual's blocks
+                pltpu.VMEM(block, F32),  # (1 + w)'s blocks
+                pltpu.VMEM(block, BF16),  # the new residual's blocks
+                pltpu.SemaphoreType.DMA((4,)),
+                pltpu.SemaphoreType.DMA((len(chunks),)),
+                *ar.scratch_shapes(spec),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=limit, collective_id=ar.COLLECTIVE_ID
+        ),
+        name=f"ar_add_norm_matmul_fold-m_{m}-k_{k}-n_{nout}-ar_{n}",
+        interpret=interpret,
+    )(
+        rank.reshape(1, 1).astype(jnp.int32),
+        x,
+        *(_in_hbm(v) for v in (residual, norm_w, s, w)),
+    )
+
+
 def ar_add_norm_matmul(
-    x, residual, norm_w, w, s, rank, n: int, eps: float, quant=False, interpret=False
+    x,
+    residual,
+    norm_w,
+    w,
+    s,
+    rank,
+    n: int,
+    eps: float,
+    quant=False,
+    fold=False,
+    interpret=False,
 ):
     """`ar_add_norm` followed by the projection of its normalized rows on
     e4m3 w [h, nout] with channel scale s [nout], in one call: the weight
     streams into VMEM during the all-reduce. Returns (y, r) with y =
     ``reference_matmul(norm(r), w, s)``, or with `quant` ``e4m3_rows_matmul``
     of the e4m3 rows and their scales; only the dot's f32 summation order
-    over K can differ from XLA's."""
+    over K can differ from XLA's. `fold` (bf16 rows only) contracts each
+    all-gathered block as it lands (`_ar_add_norm_matmul_fold_kernel`)."""
+    if fold and not quant:
+        return _fold_call(x, residual, norm_w, w, s, rank, n, eps, interpret)
     m, h = x.shape
     k, nout = w.shape
     info = pltpu.get_tpu_info()
