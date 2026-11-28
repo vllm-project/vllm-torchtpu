@@ -115,16 +115,16 @@ SLOT_BIT = 9
 
 
 def place_copies(m: MoEEmit, ids: Any, sel: Any, cpi: Any) -> Any:
-    """`ids` `[MR, 128]` marked like `mark_first`, for the experts this rank streams once
-    the redundant copies are placed, each pick also carrying its slot (`SLOT_BIT`).
+    """`ids` `[MR, 128]` marked like `mark_first`, for the experts this rank streams
+    once the redundant copies are placed, each pick also carrying its slot (`SLOT_BIT`).
 
-    `cpi` `[1, E]`: the `ecopy` codes (`1 + r1 * EXTRA + k` for an expert with a copy in
-    slot `ER + k` of rank `r1`, else 0). A hit expert with a copy can move from its owner
-    `r0` to `r1` in round `s = (r1 - r0) % R`, `s = 1 .. R - 1`: each round moves, per
-    owner, `floor((load - load of rank owner + s) / 2)` of its hit copies of that round,
-    with the loads the previous rounds left. Per-owner values sit on sublanes (row `i`:
-    owner `i % R`), so a sublane roll pairs each owner with its round's partner. Every
-    rank computes the same placement."""
+    `cpi` `[1, E]`: the `ecopy` codes (`1 + r1 * EXTRA + k` for an expert with a copy
+    in slot `ER + k` of rank `r1`, else 0). A hit expert with a copy can move from its
+    owner `r0` to `r1` in round `s = (r1 - r0) % R`, `s = 1 .. R - 1`: each round moves,
+    per owner, `floor((load - load of rank owner + s) / 2)` of its hit copies of that
+    round, with the loads the previous rounds left. Per-owner values sit on sublanes
+    (row `i`: owner `i % R`), so a sublane roll pairs each owner with its round's
+    partner. Every rank computes the same placement."""
     ex, mp = m.ex, m.mp
     B, R = ex.B, ex.R
     E, ER, EXTRA = mp.E, mp.ER, mp.EXTRA
@@ -172,8 +172,8 @@ def place_copies(m: MoEEmit, ids: Any, sel: Any, cpi: Any) -> Any:
     at_s = row8 == shift
     mv_e = jnp.sum(jnp.where(at_s, mv_o, 0.0), axis=0, keepdims=True).astype(I32)
     n_e = jnp.sum(jnp.where(at_s, n_o, 0.0), axis=0, keepdims=True).astype(I32)
-    # A round's copies are the owner's experts in its copy slots of one rank, `k // (R-1)`
-    # their order; with fewer than all of them hit, the hit ones move first.
+    # A round's copies are the owner's experts in one rank's copy slots, in the order
+    # `k // (R - 1)`; with fewer than all of them hit, the hit ones move first.
     per_pair = -(-EXTRA // (R - 1))
     rank_est = jnp.maximum(kk // (R - 1) - (per_pair - n_e), 0)
     move = cand * jnp.where(rank_est < mv_e, 1, 0)

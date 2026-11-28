@@ -342,8 +342,9 @@ def test_hc_moe_split_copy_operands_bit_identical(T: int):
 
 @pytest.mark.parametrize("T,R,e_slots", [(1, 2, 72), (2, 2, 72), (2, 8, 30)])
 def test_hc_moe_copy_rounds_matches_reference(T: int, R: int, e_slots: int):
-    """`copy_rounds` places the redundant copies in vector code: the residual matches the
-    reference, and the placement does stream copies (zeroed copy scales change it)."""
+    """`copy_rounds` places the redundant copies in vector code: the residual matches
+    the reference, and the placement does stream copies (zeroed copy scales change
+    it)."""
     tiles = _TILES.with_blocks({"moe": {"copy_rounds": True}})
     kw = dict(e_slots=e_slots, tiles=tiles, R=R)
     out, ref = _run_hc_moe(T, split=True, **kw)

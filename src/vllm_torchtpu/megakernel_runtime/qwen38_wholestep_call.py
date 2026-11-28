@@ -169,6 +169,10 @@ def expert_slots(g: Any, R: int) -> int:
     """Routed-expert slots per rank: the rank's own `E / R` plus
     VLLM_TPU_MK_EXPERT_COPIES copies of other ranks' experts (0: no copies)."""
     copies = envs.VLLM_TPU_MK_EXPERT_COPIES
+    # default_eplb_cores: copy slot k holds its owner's expert (layer + k) % (E / R),
+    # distinct only below E / R copies.
+    er = g.E // R
+    assert 0 <= copies < er, f"VLLM_TPU_MK_EXPERT_COPIES={copies}, E / R = {er}"
     return g.E // R + copies if copies else 0
 
 

@@ -56,8 +56,8 @@ def hc_fold(ex: ExecSpec, h: int) -> int:
 
 
 def hc_comm_params(ex: ExecSpec, h: int) -> CommParams:
-    """`CommParams` of the `[MR, h]` all-reduce over `ex.R` ranks, folded to `[MR, h / f]`
-    when the bucket has fewer valid rows than payload rows (`hc_fold`)."""
+    """`CommParams` of the `[MR, h]` all-reduce over `ex.R` ranks, folded to
+    `[MR, h / f]` when the bucket has fewer valid rows than payload rows (`hc_fold`)."""
     R = ex.R
     tiles = ex.resolved_tiles
     fold = hc_fold(ex, h)

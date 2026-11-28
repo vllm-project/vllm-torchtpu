@@ -220,7 +220,8 @@ class AllReduceRing:
             ).astype(F32)
 
     def unfold(self, tot):
-        """`allreduce`'s result as `[B, H]` rows (a folded payload's chunks side by side)."""
+        """`allreduce`'s result as `[B, H]` rows (a folded payload's chunks side by
+        side)."""
         cp = self.cp
         if cp.WAR:
             return tot
