@@ -1393,11 +1393,14 @@ def sparse_mla_pcp_write_split(
     """
     from vllm_torchtpu.layers.core import pcp_workspace as ws
 
+    # The same cache layout and DCP write step as `sparse_mla_attention_dcp`,
+    # which writes rows into these caches in the same step.
+    cache_spec = sparse_mla_cache_partition_spec(dcp_size, dcp_axis_name)
     sharded = P(dcp_axis_name)
     replicated = P()
     in_specs = (
-        sharded,  # kv_cache_nope
-        sharded,  # kv_cache_rope
+        cache_spec,  # kv_cache_nope
+        cache_spec,  # kv_cache_rope
         sharded,  # kv_c_normed
         sharded,  # k_pe
         replicated,  # restore_idx
@@ -1405,7 +1408,7 @@ def sparse_mla_pcp_write_split(
         replicated,  # split_block_tables
         replicated,  # split_query_start_loc
     )
-    out_specs = (sharded, sharded)
+    out_specs = (cache_spec, cache_spec)
 
     def _local(
         kv_cache_nope,
@@ -1420,7 +1423,7 @@ def sparse_mla_pcp_write_split(
         gather = functools.partial(
             ws.pcp_gather_rows, dcp_axis_name=dcp_axis_name, pcp_size=pcp_size
         )
-        return update_sparse_mla_kv_cache_dcp(
+        return sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,
             gather(kv_c_normed, restore_idx_),
@@ -1428,11 +1431,11 @@ def sparse_mla_pcp_write_split(
             split_seq_lens_,
             split_block_tables_,
             split_qsl_,
-            streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size),
             nope_spec=nope_spec,
             rope_spec=rope_spec,
             dcp_size=dcp_size,
             interleave_size=interleave_size,
+            dcp_axis_name=dcp_axis_name,
         )
 
     return jax.jit(
