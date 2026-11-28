@@ -83,12 +83,14 @@ def _emulate_planned(pool, plan, group, shift, values, page_size, capacity):
     rows = np.asarray(plan.rows).reshape(-1, 3, slots)[group]
     masks = np.asarray(plan.masks).reshape(-1, slots, 128)[group]
     bits = np.asarray(paged_swa._value_rows(values))
-    for (row, low, high), mask in zip(rows.T, masks):
+    # The writer skips a block of 16 slots (lanes) on its first value row.
+    skipped = np.repeat(rows[1, ::16] < 0, 16)
+    assert ((rows[1:] < 0) == skipped).all()
+    for (row, low, high), mask, skip in zip(rows.T, masks, skipped):
         for segment in range(4):
             moved = row + segment + 2 * shift
-            if row < 0 or not 2 * page_size <= moved < 2 * capacity:
+            if skip or row < 0 or not 2 * page_size <= moved < 2 * capacity:
                 continue
-            assert low >= 0 and high >= 0  # a written pair's block is never skipped
             word = bits[low + 8 * segment] | (bits[high + 8 * segment] << 16)
             pool[moved] = (pool[moved] & ~mask) | (word & mask)
     return pool

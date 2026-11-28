@@ -140,7 +140,8 @@ class SwaPublishPlan(NamedTuple):
 
 
 def swa_plan_slots(records: int) -> int:
-    """Slots P of a plan: 4P rows fill whole SparseCore writer blocks."""
+    """Slots P of a plan: its 4P / L writer blocks (L lanes) split evenly
+    over the SparseCore workers."""
     info = pltpu.get_tpu_info().sparse_core
     assert info is not None
     block = info.num_lanes * info.num_cores * info.num_subcores
