@@ -33,6 +33,7 @@ import jax.numpy as jnp
 import torch
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 from .exported_bridge import make_typed_step_wrapper, sharded_jax_callable
@@ -152,7 +153,7 @@ class MtpTailKind:
             )
             full, in_specs, outs, donate = build_tail_call(
                 self.mesh, self.g, B, self.layout, self.chunk, self.write,
-                tail=self.tail,
+                tail=self.tail, flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
             )
             typed = make_typed_step_wrapper(
                 f"qwen38_mk_{self.tag}_b{B}", full, len(in_specs), len(outs)

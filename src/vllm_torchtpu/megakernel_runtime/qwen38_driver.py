@@ -679,10 +679,12 @@ class MtpTail(nn.Module):
         ex = ExecSpec(
             R=R, B=buckets[0], T=T_VERIFY, ctx=128, tiles=segment_tiles(buckets[0])
         )
+        boundary = bool(envs.VLLM_TPU_MK_OWN_OPERANDS)  # MtpTailKind passes flat_smalls
         ops = pack_segment_operands(
-            draft, g, -1, qwen38.segment_spec(g, R, L=1), ex, layer_ids=[0]
+            draft, g, -1, qwen38.segment_spec(g, R, L=1), ex, layer_ids=[0],
+            boundary=boundary,
         )
-        ops = Qwen38Segments._own(ops, "MTP tail")  # MTP tail keeps the plain layout
+        ops = Qwen38Segments._own(ops, "MTP tail")
         self.n_w = len(ops)
         for i, t in enumerate(ops):
             self.register_buffer(f"w_{i}", t, persistent=False)
@@ -692,6 +694,7 @@ class MtpTail(nn.Module):
             gops = pack_segment_operands(
                 draft, g, -1, qwen38.segment_spec(g, R, L=1, tail=greedy_kind.tail), ex,
                 layer_ids=[0],
+                boundary=boundary,
                 tail=(draft.model.hyper_connection_mixer, draft.lm_head,
                       greedy_kind.tail["vocab_shard"]),
             )

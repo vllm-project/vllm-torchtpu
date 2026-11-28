@@ -248,3 +248,25 @@ def test_chunked_greedy_tail_matches_its_residual(monkeypatch):
     res, tokens = _run_greedy(chunked[0], chunked[1], greedy_args)
     assert float(np.abs(res - want_res).max()) < 1e-2 * float(np.abs(want_res).mean())
     _assert_reference_picks(tokens, res, B, hc, ref_lm)
+
+
+def test_chunked_greedy_tail_takes_flat_smalls(monkeypatch):
+    """`flat_smalls` (VLLM_TPU_MK_OWN_OPERANDS, what `MtpTail` packs): 'smalls' as
+    `[L * S / 128, 128]` gives the `[L, 1, S]` call's residual and tokens."""
+    B = 12
+    tail, mesh, _, greedy_args, _, _ = _greedy_tail_case(False, B, monkeypatch)
+    gspec = qwen38.segment_spec(G, R, L=1, tail=tail)
+    ex = ExecSpec(R=R, B=B, T=T_VERIFY, ctx=128, interpret=True, tiles=TILES)
+    # L = 1: the per-layer expert tuples hold one array each
+    at = 2 + list(kernel.build(gspec, ex)[1]["plan"].w_names).index("smalls")
+    flat_args = list(greedy_args)
+    assert greedy_args[at].ndim == 3
+    flat_args[at] = greedy_args[at].reshape(-1, 128)
+    kw = dict(interpret=True, tiles=TILES, tail=tail)
+    want = build_tail_call(mesh, G, B, None, CHUNK, **kw)
+    got = build_tail_call(mesh, G, B, None, CHUNK, flat_smalls=True, **kw)
+    assert got[1:] == want[1:]
+    want_res, want_tok = _run_greedy(want[0], want[1], greedy_args)
+    res, tokens = _run_greedy(got[0], got[1], flat_args)
+    np.testing.assert_array_equal(res, want_res)
+    np.testing.assert_array_equal(np.asarray(tokens), np.asarray(want_tok))
