@@ -11,14 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Collectives over a vLLM group that its GroupCoordinator does not provide."""
+"""Collectives over vLLM groups that their GroupCoordinator does not provide.
+
+Also the TPU all-gather for eager callers whose ranks do different work before
+it, and the patch that installs it for vLLM's data-parallel vision models.
+"""
 
 from typing import TYPE_CHECKING
 
 import torch
 
+from vllm_torchtpu.logger import init_logger
+
 if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
+
+logger = init_logger(__name__)
 
 
 def all_to_all(x: torch.Tensor, group: "GroupCoordinator") -> torch.Tensor:
@@ -80,3 +88,22 @@ def isolated_all_gather(input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
     gathered = tensor_model_parallel_all_gather(materialized, dim=dim)
     synchronize_tensors(gathered)
     return gathered
+
+
+def _patch_vllm_dp_vision_all_gather() -> None:
+    """Gather data-parallel vision encoder outputs in a program of their own.
+
+    vLLM's run_dp_sharded_mrope_vision_model all-gathers each rank's encoder
+    output right after rank-local work: ranks with images run the vision
+    tower, ranks without only pad. Eagerly on TPU that collective would be
+    fused into a different program on each rank and hang the engine (see
+    `isolated_all_gather`). run_dp_sharded_vision_model gathers through the
+    same module attribute, so it gets the isolated all-gather too.
+    """
+    import vllm.model_executor.models.vision as vision
+
+    if vision.tensor_model_parallel_all_gather is not isolated_all_gather:
+        vision.tensor_model_parallel_all_gather = isolated_all_gather
+        logger.info(
+            "Applied TPU patch: isolated all-gather for data-parallel vision encoders"
+        )

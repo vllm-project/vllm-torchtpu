@@ -148,7 +148,16 @@ PATCHES = (
         refresh="vllm_torchtpu:_patch_vllm_merge_multimodal_embeddings",
     ),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
-    Patch("vllm_torchtpu:_patch_vllm_dp_vision_all_gather", _ACTIVE),
+    # TODO(upstream): Remove this patch once the pinned torch_tpu keeps an eager
+    # collective out of the DEFER_AND_FUSE program of the ops that produced its
+    # input. vLLM's other data-parallel vision gathers bind the all-gather
+    # themselves and keep the plain one: run_dp_sharded_vision_tower in
+    # vllm/models/deepseek_v4/common/vision.py and _run_dp_sharded_navit in
+    # vllm/models/muse_spark/common/omni.py.
+    Patch(
+        "vllm_torchtpu.distributed.collectives:_patch_vllm_dp_vision_all_gather",
+        _ACTIVE,
+    ),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.
     Patch("vllm_torchtpu.layers.adapter.rotary_embedding", _ACTIVE),
