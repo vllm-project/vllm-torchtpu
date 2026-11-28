@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from q38jax import config as C
 from q38jax import reference as R
 from q38jax.config import BF16, F32, FP8
-from q38jax import layout
+from q38jax import layout, moe
 from q38jax.layout import AX
 
 _bf = R._bf
@@ -156,46 +157,46 @@ def qsa_local(a_in, w, kv_k, kv_v, kc, c0, pos_l, q_block: int = 128):
 
 
 # ---------------------------------------------------------------------------------------------
-# MoE: all-gather tokens, local experts, reduce-scatter (v1)
+# MoE: all-gather fp8 tokens, local experts in Pallas (q38jax.moe), bf16 reduce-scatter
 
 
-def moe_local(m_in, w):
-    tl = m_in.shape[0]
+def moe_local(m_in, w, l: int):
+    """w: layer-stacked MoE weights; the Pallas BlockSpecs index layer l (no weight copy)."""
     d = jax.lax.axis_index(AX)
-    e_loc = w["w13"].shape[0]
-    r = _bf(mm(m_in, w["router"])).astype(F32)
-    p = jax.nn.softmax(r, -1)
-    tw, ti = jax.lax.top_k(p, C.TOPK)
-    tw = tw / jnp.sum(tw, -1, keepdims=True)
-    x_all = jax.lax.all_gather(m_in, AX, tiled=True)  # [T, H]
+    e_loc = w["w13"].shape[1]
+    tw, ti = moe.route(_bf(mm(m_in, w["router"][l])).astype(F32))
+    xq, xs = R.quant_act(m_in)  # per token, so quantizing before the gather matches the reference
     ti_all = jax.lax.all_gather(ti, AX, tiled=True)
     tw_all = jax.lax.all_gather(tw, AX, tiled=True)
-    t = x_all.shape[0]
-    le = ti_all.reshape(-1) - d * e_loc
-    mine = (le >= 0) & (le < e_loc)
-    key = jnp.where(mine, le, e_loc)
-    order = jnp.argsort(key)
-    rows = (jnp.arange(t * C.TOPK) // C.TOPK)[order]
-    gs = jnp.bincount(key, length=e_loc + 1).astype(jnp.int32)
-    xs = x_all[rows]
-    w13 = jnp.concatenate([R.dequant_w(w["w13"], w["w13_s"]).astype(BF16),
-                           jnp.zeros((1,) + w["w13"].shape[1:], BF16)], 0)
-    w2 = jnp.concatenate([R.dequant_w(w["w2"], w["w2_s"]).astype(BF16),
-                          jnp.zeros((1,) + w["w2"].shape[1:], BF16)], 0)
-    xq, xs_s = R.quant_act(xs)
-    xd = _bf((xq.astype(F32).reshape(xs.shape[0], -1, C.QBLOCK) * xs_s[..., None]).reshape(xs.shape))
-    gu = jax.lax.ragged_dot(xd, w13, gs, preferred_element_type=F32)
-    h = _bf(jax.nn.silu(gu[:, : C.FF]) * gu[:, C.FF :])
-    hq, hs = R.quant_act(h)
-    hd = _bf((hq.astype(F32).reshape(h.shape[0], -1, C.QBLOCK) * hs[..., None]).reshape(h.shape))
-    y = jax.lax.ragged_dot(hd, w2, gs, preferred_element_type=F32)
-    y = y * jnp.where(mine[order], tw_all.reshape(-1)[order], 0.0)[:, None]
-    routed = jnp.zeros((t, C.H), F32).at[rows].add(y)
-    routed = jax.lax.psum_scatter(routed, AX, scatter_dimension=0, tiled=True)  # [Tl, H]
-    sgu = mm(m_in, w["sw13"])
+    t = ti_all.shape[0]
+    plan = moe.plan(ti_all, tw_all, d * e_loc, e_loc)
+    rows = moe.invert(plan)
+    if moe.fp8_mxu():
+        xp = jax.lax.all_gather(moe.pack_fp8_rows(xq, xs), AX, tiled=True)
+        y = moe.expert_ffn8(xp, plan, rows, w["w13"], w["w13_s"], w["w2"], w["w2_s"], l)
+    else:
+        xq_all = jax.lax.all_gather(xq, AX, tiled=True)
+        xs_all = jax.lax.all_gather(xs, AX, tiled=True)
+        xd = _bf((xq_all.astype(F32).reshape(t, -1, C.QBLOCK) * xs_all[..., None]).reshape(t, C.H))
+        y = moe.expert_ffn(moe.pack_rows(xd), plan, rows, w["w13"], w["w13_s"], w["w2"],
+                           w["w2_s"], l)
+    # Part q combines the q-th slice of every device's tokens, so its reduce-scatter can run
+    # while part q + 1 combines.
+    tl = m_in.shape[0]
+    per_dev = tl // moe.TT
+    ns = moe.nsplit() if tl % moe.TT == 0 and per_dev >= moe.nsplit() else 1
+    parts = []
+    for q in range(ns):
+        sl = range(q * per_dev // ns, (q + 1) * per_dev // ns)
+        tiles = (np.arange(t // moe.TT) if ns == 1 else
+                 np.array([dv * per_dev + j for dv in range(t // tl) for j in sl]))
+        parts.append(jax.lax.psum_scatter(moe.combine(y, plan, t, tiles), AX,
+                                          scatter_dimension=0, tiled=True))
+    routed = jnp.concatenate(parts, 0)  # [Tl, H]
+    sgu = mm(m_in, w["sw13"][l])
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
-    shared = mm(sh, w["sw2"]) * jax.nn.sigmoid(mm(m_in, w["sgate"]))
-    return _bf(routed + shared)
+    shared = mm(sh, w["sw2"][l]) * jax.nn.sigmoid(mm(m_in, w["sgate"][l]))
+    return _bf(routed.astype(F32) + shared)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -273,7 +274,7 @@ def _body(weights, state, e_l, ple_e_l, c0):
             x = R.hc_combine(x, out, inj_a)
             m_in, inj_m = R.hc_mix(x, jax.tree.map(lambda a: a[1], hc))
         with jax.named_scope("moe"):
-            pend = (moe_local(m_in, jax.tree.map(lambda a: a[l], weights["moe"])), inj_m)
+            pend = (moe_local(m_in, weights["moe"], l), inj_m)
     x = R.hc_combine(x, *pend)
     h, _ = R.hc_mix(x, weights["final"], inject=False)
     return h, st
