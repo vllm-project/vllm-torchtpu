@@ -37,6 +37,7 @@ from q38jax.baseline_kernels.streamindex_topk.metadata import cp_local_to_global
 from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streamindex_topk
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
+from q38jax import qsa_proj
 from q38jax.layout import AX
 
 _bf = R._bf
@@ -46,7 +47,10 @@ mm = R.mm
 def _combine_mix(x, out, inj, p, idx: tuple[int, ...] = (), emit_x: bool = True):
     """Residual combine (skipped when out is None) then the HC mix of module p[idx]."""
     if os.environ.get("Q38JAX_HC_KERNEL", "1") == "1":  # read per trace: --env lands after import
-        return hc_kernel.combine_mix(x, out, inj, p, idx, emit_x, interpret=pallas_interpret())
+        tile = {k: int(os.environ[e]) for k, e in (("tm", "Q38JAX_HC_TM"), ("lc", "Q38JAX_HC_LC"))
+                if e in os.environ}  # tuning knobs, read at trace time
+        return hc_kernel.combine_mix(x, out, inj, p, idx, emit_x, interpret=pallas_interpret(),
+                                     **tile)
     if out is not None:
         x = R.hc_combine(x, out, inj)
     p = jax.tree.map(lambda a: a[idx], p)
@@ -577,7 +581,8 @@ def _select_sp_pair(qi: jax.Array, kc: jax.Array, c0, d, layer: int) -> jax.Arra
     return jnp.concatenate([half(g, r), _partner(half(g, 1 - r))], 1)
 
 
-def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: int = 0):
+def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: int = 0,
+                 wstk: dict | None = None):
     """Sequence-parallel QSA (layout.qsa_sp): this device's tokens a_in [Tl, H] with all 24 q heads
     against full replicated caches kv [1, max_len / SP_PAGE, SP_PAGE, 1, 4, HD] (rows K0, V0, K1,
     V1) and kc [1, max_len / 128, 16, 2, KC_LANES]. Only the chunk's new K / V / indexer keys are
@@ -588,10 +593,18 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     t = tl * nd
     if t % CHUNK_ALIGN or tl % layout.SP_PAGE:
         raise ValueError(f"chunk of {t} tokens: needs multiples of {CHUNK_ALIGN} and {layout.SP_PAGE} per device")
-    idx = mm(a_in, w["widx"])
-    qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
-                                    w["iq_norm"])), pos_l))
-    k_raw = _bf(idx[:, C.NIDX * C.DIDX :])
+    fused = qsa_proj.enabled()
+    if fused:  # projection + norm + rope kernels on the stacked weights (no per-layer slice copy)
+        ws, li = (wstk, layer) if wstk is not None else (jax.tree.map(lambda a: a[None], w), 0)
+        cos, sin = qsa_proj.rope_tables(pos_l)
+        qi, k_raw = qsa_proj.proj_norm_rope(a_in, ws["widx"], li, w["iq_norm"], C.DIDX,
+                                            C.NIDX * C.DIDX, C.DIDX, cos, sin)
+        qi = qi.reshape(tl, C.NIDX, C.DIDX)
+    else:
+        idx = mm(a_in, w["widx"])
+        qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
+                                        w["iq_norm"])), pos_l))
+        k_raw = _bf(idx[:, C.NIDX * C.DIDX :])
     pooled = _bf(jnp.mean(k_raw.astype(F32).reshape(tl // C.COMPRESS, C.COMPRESS, C.DIDX), 1))
     kc_l = _bf(R.rope(_bf(R.gemma_rms(pooled, w["ik_norm"])), pos_l[:: C.COMPRESS]))
     kc_new = layout.kc_chunk_sp(jax.lax.all_gather(kc_l, AX, tiled=True))[None]
@@ -599,12 +612,21 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
 
     grp = _proj_groups(layer, tl)
     with grp(0):
-        q_all = mm(a_in, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
-        q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_l)
-        gate = _bf(q_all[:, :, 1])
+        if fused:  # wq blocks: one head's [q | gate]
+            q, gate = qsa_proj.proj_norm_rope(a_in, ws["wq"], li, w["q_norm"], C.HD, C.HD, C.HD,
+                                              cos, sin)
+            q, gate = q.reshape(tl, C.NQ, C.HD), gate.reshape(tl, C.NQ, C.HD)
+        else:
+            q_all = mm(a_in, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
+            q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_l)
+            gate = _bf(q_all[:, :, 1])
         q8 = q.astype(FP8).astype(BF16)
     with grp(1):
-        k = R.rope(_bf(R.gemma_rms(_bf(mm(a_in, w["wk"]).reshape(tl, C.NKV, C.HD)), w["k_norm"])), pos_l)
+        if fused:
+            k = qsa_proj.proj_norm_rope(a_in, ws["wk"], li, w["k_norm"], C.HD, C.NKV * C.HD, 0,
+                                        cos, sin)[0].reshape(tl, C.NKV, C.HD)
+        else:
+            k = R.rope(_bf(R.gemma_rms(_bf(mm(a_in, w["wk"]).reshape(tl, C.NKV, C.HD)), w["k_norm"])), pos_l)
         v = _bf(mm(a_in, w["wv"]).reshape(tl, C.NKV, C.HD))
         rows = layout.kv_rows_sp(k.astype(FP8), v.astype(FP8))  # [Tl, 1, 4, HD]
     rows = jax.lax.all_gather(rows, AX, tiled=True).reshape(1, t // layout.SP_PAGE, layout.SP_PAGE, 1, C.KV_SLOTS, C.HD)
@@ -632,7 +654,8 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     return out, kv, kc, blocks
 
 
-def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: int = 0):
+def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: int = 0,
+              wstk: dict | None = None):
     """The q38mm baseline's QSA layout (token_shard_compressed_dcp, shard merge) on SP tokens a_in [Tl, H].
 
     kv [1, pages, DCP_PAGE, 1, 4, HD] fp8: this device's cache of this layer; kc [1, kpages,
@@ -640,7 +663,7 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
     Returns (out [Tl, H], kv, kc), plus the selection [T, 512] with return_blocks (checks).
     """
     if layout.qsa_sp():
-        return qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks, layer)
+        return qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks, layer, wstk)
     tl = a_in.shape[0]
     nd = jax.lax.axis_size(AX)
     d = jax.lax.axis_index(AX)
@@ -650,10 +673,18 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
     if t % entry:
         raise ValueError(f"chunk of {t} tokens is not a multiple of {entry} (callers run check_chunk on c0)")
     # Indexer projections on the local tokens; the pair's token shard is its two ranks' rows.
-    idx = mm(a_in, w["widx"])
-    qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
-                                    w["iq_norm"])), pos_l))
-    k_raw = _bf(idx[:, C.NIDX * C.DIDX :])
+    fused = qsa_proj.enabled()
+    if fused:  # projection + norm + rope kernels on the stacked weights (no per-layer slice copy)
+        ws, li = (wstk, layer) if wstk is not None else (jax.tree.map(lambda a: a[None], w), 0)
+        cos, sin = qsa_proj.rope_tables(pos_l)
+        qi, k_raw = qsa_proj.proj_norm_rope(a_in, ws["widx"], li, w["iq_norm"], C.DIDX,
+                                            C.NIDX * C.DIDX, C.DIDX, cos, sin)
+        qi = qi.reshape(tl, C.NIDX, C.DIDX)
+    else:
+        idx = mm(a_in, w["widx"])
+        qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
+                                        w["iq_norm"])), pos_l))
+        k_raw = _bf(idx[:, C.NIDX * C.DIDX :])
     pooled = _bf(jnp.mean(k_raw.astype(F32).reshape(tl // C.COMPRESS, C.COMPRESS, C.DIDX), 1))
     kc_l = _bf(R.rope(_bf(R.gemma_rms(pooled, w["ik_norm"])), pos_l[:: C.COMPRESS]))
     kc_new = layout.kc_chunk(jax.lax.all_gather(kc_l, AX, tiled=True))  # [DCP, T/256, 16, 2, lanes]
@@ -817,7 +848,7 @@ def _body(weights, state, e_l, ple_e_l, c0):
             with jax.named_scope("qsa"):
                 st["kv"], st["kc"] = list(st["kv"]), list(st["kc"])
                 out, st["kv"][qi], st["kc"][qi] = qsa_local(
-                    a_in, w, st["kv"][qi], st["kc"][qi], c0, pos_l, layer=qi)
+                    a_in, w, st["kv"][qi], st["kc"][qi], c0, pos_l, layer=qi, wstk=weights["qsa"])
             qi += 1
         else:
             with jax.named_scope("gdn"):
