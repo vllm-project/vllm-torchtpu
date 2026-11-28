@@ -21,8 +21,6 @@ exactly that 64 KiB. The FA lowering is checked by reassembling every
 destination shard's request-global byte space from per-rank producer pages.
 """
 
-import types
-
 import pytest
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
@@ -33,62 +31,22 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import RegionSpec
 
-from .raiden_test_utils import FakeTensor
+from .raiden_test_utils import (
+    SOL_LAYOUT,
+    SOL_PRODUCER_SHAPE,
+    seq_on_lane_manifest,
+    sol_tp8_gdn,
+)
 
-# Qwen3.5-397B FA: 2 KV heads, head_dim 256, fp8.
-PRODUCER_SHAPE = (2048, 4, 64, 4, 128)  # 262,144 tokens = 32 blocks of 8192
+PRODUCER_SHAPE = SOL_PRODUCER_SHAPE
 TP2_SHAPE = (4096, 2, 64, 4, 128)  # 524,288 tokens = 64 blocks of 8192
 TOKEN_MAJOR_SHAPE = (1024, 256, 1, 4, 256)
 
-SOL_LAYOUT = ((4, 3, 2, 1, 0), ((4, 128), (4, 1)), 8)
-
-
-def _fa_group(layer_names, *, block_size, num_kv_heads, head_size):
-    return types.SimpleNamespace(
-        layer_names=tuple(layer_names),
-        kv_cache_spec=types.SimpleNamespace(
-            block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_size
-        ),
-    )
-
-
-def _gdn_group(layer_names):
-    return types.SimpleNamespace(
-        layer_names=tuple(layer_names), kv_cache_spec=types.SimpleNamespace()
-    )
-
-
-TP8_GDN = rpm.GdnHeadGeometry(
-    local_key_heads=2, local_value_heads=8, key_head_dim=128, value_head_dim=128
-)
+TP8_GDN = sol_tp8_gdn()
 TP2_GDN = rpm.GdnHeadGeometry(
     local_key_heads=8, local_value_heads=32, key_head_dim=128, value_head_dim=128
 )
-
-
-def _manifest(fa_shape, gdn_geometry, *, num_kv_heads, builder):
-    fa_name = "model.layers.3.self_attn.attn"
-    gdn_name = "model.layers.0.linear_attn"
-    tokens = fa_shape[0] * fa_shape[4]
-    blocks = tokens // 8192
-    conv = FakeTensor((blocks, 3, gdn_geometry.conv_dim), 2, dtype="torch.bfloat16")
-    ssm = FakeTensor(
-        (blocks, gdn_geometry.local_value_heads, 128, 128), 4, dtype="torch.float32"
-    )
-    named = {
-        fa_name: FakeTensor(fa_shape, 1, dtype="torch.float8_e4m3fn"),
-        gdn_name: (conv, ssm),
-    }
-    groups = (
-        _fa_group([fa_name], block_size=8192, num_kv_heads=num_kv_heads, head_size=256),
-        _gdn_group([gdn_name]),
-    )
-    return builder(
-        named_kv_caches=named,
-        kv_cache_groups=groups,
-        raw_tensors=(),
-        gdn_geometry=gdn_geometry,
-    )
+_manifest = seq_on_lane_manifest
 
 
 # --------------------------------------------------------------------------

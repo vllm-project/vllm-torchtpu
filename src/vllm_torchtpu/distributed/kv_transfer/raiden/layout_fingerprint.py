@@ -337,7 +337,9 @@ def measured_dsv4_layout_fingerprint(
     """Fingerprint of the admitted DeepSeek-V4 cache layout.
 
     No ``page_tokens``: each DSv4 role pages at its own size, so the page shape
-    is recorded per tag rather than checked against one number.
+    is recorded per tag rather than checked against one number. Records
+    ``rope_in_graph`` uniformly with the other Stage-3 builders so peers using
+    different rotary modes fail closed as DSv4 adopts in-graph RoPE.
     """
     layouts = _measure_packed_row_layouts(
         manifest, page_tokens=None, layout_getter=layout_getter, include_page_shape=True

@@ -513,6 +513,7 @@ class TestConstructionGuards(unittest.TestCase):
         vllm_config = MagicMock()
         vllm_config.kv_events_config.enable_kv_cache_events = True
         vllm_config.model_config.is_hybrid = False
+        vllm_config.additional_config = {}
         kv_cache_config = MagicMock()
         kv_cache_config.kv_cache_groups = []
         config = MagicMock()
@@ -2798,6 +2799,13 @@ class TestNamespace(unittest.TestCase):
         self.assertNotEqual(
             pcp_ns, derive_offload_namespace(cfg(), **kwargs, cp_geometry=(8, 1, 16))
         )
+        # In-graph RoPE salts the namespace; the table mode keeps its keys.
+        self.assertEqual(
+            ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=False)
+        )
+        self.assertNotEqual(
+            ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=True)
+        )
 
     def test_namespace_is_salted_only_when_a_group_is_not_offloaded(self):
         from vllm_torchtpu.offload.raiden_store import derive_offload_namespace
@@ -3332,7 +3340,12 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         )
 
     def _spec(
-        self, kv_cache_config, recorded_configs, world_size=4, speculative_config=None
+        self,
+        kv_cache_config,
+        recorded_configs,
+        world_size=4,
+        speculative_config=None,
+        additional_config=None,
     ):
         from vllm_torchtpu.offload import raiden_store as rs
 
@@ -3351,6 +3364,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 tokens_per_block=self.BLOCK_SIZE,
                 patch_geometry=False,
                 speculative_config=speculative_config,
+                additional_config=additional_config,
             )
 
     def test_vllm_planned_tensors_hold_every_leaf_page(self):
@@ -3598,6 +3612,23 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         self.assertNotEqual(
             base, self._spec(scheduler_config, [worker_config] * 4).key_namespace
         )
+
+    def test_rope_in_graph_reaches_the_namespace(self):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        worker_config = self._worker_config()
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+
+        def namespace(additional_config):
+            return self._spec(
+                scheduler_config,
+                [worker_config] * 4,
+                additional_config=additional_config,
+            ).key_namespace
+
+        table = namespace({})
+        self.assertEqual(table, namespace({"tpu_rope_in_graph": False}))
+        self.assertNotEqual(table, namespace({"tpu_rope_in_graph": True}))
 
 
 class TestRaidenStoreWorkerStub(unittest.TestCase):
@@ -3862,6 +3893,7 @@ def _build_spec(
     tokens_per_block=64,
     patch_geometry=True,
     speculative_config=None,
+    additional_config=None,
 ):
     """A real TPURaidenStoreOffloadingSpec over stub configs. With
     `patch_geometry`, kernel geometry, the block-major contract, and the
@@ -3901,6 +3933,7 @@ def _build_spec(
     vllm_config.model_config.quantization = None
     vllm_config.cache_config.prefix_caching_hash_algo = "sha256"
     vllm_config.speculative_config = speculative_config
+    vllm_config.additional_config = additional_config or {}
     vllm_config.parallel_config.data_parallel_rank = (
         (0 if dp_rank_local is None else dp_rank_local) if dp_rank is None else dp_rank
     )

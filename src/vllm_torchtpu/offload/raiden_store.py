@@ -117,7 +117,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
@@ -1601,6 +1601,7 @@ def derive_offload_namespace(
     offloaded_group_ids: tuple[int, ...] | None = None,
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
+    rope_in_graph: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1619,6 +1620,8 @@ def derive_offload_namespace(
       geometry (`multi_shapes_kv_leaf_counts`), when there are any.
     - Speculative decoding: the drafter model and revision, whose K/V layers
       are stored with the target's.
+    - Rotary mode: whether `tpu_rope_in_graph` is on, which changes the
+      cos/sin values that rotate K before it is stored.
 
     Returns:
         A 16-byte SHA-256 digest unique to this engine and layout configuration.
@@ -1677,6 +1680,10 @@ def derive_offload_namespace(
     if drafter_model is not None:
         # Two drafters of one geometry store different K/V.
         material_fields += ("tpu-raiden-offload-ns5-drafter", drafter_model)
+    if rope_in_graph:
+        # In-graph cos/sin are not bit-identical to the table, so K rotated in
+        # one mode must not be loaded by an engine running the other.
+        material_fields += ("tpu-raiden-offload-ns6-rope-in-graph",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -2887,6 +2894,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if speculative_config is None
                 else (speculative_config.model, speculative_config.revision)
             ),
+            rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
