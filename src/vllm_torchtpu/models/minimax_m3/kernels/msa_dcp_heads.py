@@ -831,7 +831,10 @@ def _exchange_pages(
     interpret,
 ):
     """Every rank's ``pages [L]`` of the KV head each rank owns:
-    ``(kv [L * dcp, S / 8, 4, 2 * D], scales [L * dcp, SCALE_ROWS, 128])``,
+    ``(kv [L * dcp, S / 8, 4, 2 * D], scales [L * dcp, 2, 128])`` (the K
+    and V rows only: padded to the cache's 8-row scale pages, the scales
+    took a 4x-sized pad, 4.7 us per layer at c64's 8K-token mixed steps,
+    twin j-2e1e609c),
     rank ``src``'s page ``pages[j * L / replicas + i]`` at slot ``(j * dcp +
     src) * L / replicas + i``; only the pages `exchange_head_pages` calls
     live (`live` logical blocks) are set.
@@ -873,9 +876,7 @@ def _exchange_pages(
             recv_sc, axis, axis_index_groups=groups, tiled=True
         )
     recv = recv.reshape(num_pages * dcp, rows, packing, head_width)
-    recv_sc = recv_sc.reshape(num_pages * dcp, 2, recv_sc.shape[-1])
-    recv_sc = jnp.pad(recv_sc, ((0, 0), (0, msa_fp4.SCALE_ROWS - 2), (0, 0)))
-    return recv, recv_sc
+    return recv, recv_sc.reshape(num_pages * dcp, 2, recv_sc.shape[-1])
 
 
 def _own_selection(
