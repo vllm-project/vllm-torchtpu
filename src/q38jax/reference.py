@@ -276,6 +276,8 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
     whole DCP page pairs). Returns (h [T, H], new state)."""
     t = ids.shape[0]
     n_layers = weights["hc"]["norm"].shape[0]
+    if n_layers < C.QSA_EVERY:
+        raise ValueError(f"{n_layers} layers: needs >= {C.QSA_EVERY} (a QSA and a GDN layer)")
     pos = c0 + jnp.arange(t, dtype=jnp.int32)
     bad = layout.any_bad(layout.check_chunk(c0, t, layout.max_len_of(state["kv"][0])),
                          layout.check_ids(ids))

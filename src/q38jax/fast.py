@@ -625,6 +625,8 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     balance = env_bool("Q38JAX_SP_BALANCE", False)
     g_rows = tl // nd
     a2a = lambda x: jax.lax.all_to_all(x, AX, 0, 0, tiled=True)
+    if balance and tl % nd:
+        raise ValueError(f"Q38JAX_SP_BALANCE: {tl} rows per device do not split over {nd} devices")
     if balance:
         a_q = a2a(a_in)
         pos_q = (c0 + (jnp.arange(nd, dtype=jnp.int32)[:, None] * tl + d * g_rows
@@ -676,8 +678,8 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     else:
         # Head groups of one kv head each, so the whole Tl-row block shares every decoded KV tile
         # (query_block * heads stays within the kernel's state footprint).
-        per = C.NQ // split
-        if split % C.NKV or (C.NQ // C.NKV) % per:
+        per = C.NQ // split if 0 < split <= C.NQ else 0
+        if per == 0 or C.NQ % split or split % C.NKV or (C.NQ // C.NKV) % per:
             raise ValueError(f"Q38JAX_SP_HEADSPLIT={split} must split each kv head's q heads")
         o = jnp.concatenate([block_sparse_gqa_prefill(
             q8[:, g * per:(g + 1) * per], sel_q, pos_q + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1,
@@ -850,7 +852,8 @@ def ple_local(x, ple_e, w, conv_state):
     gated = _bf(gs.astype(F32)[:, :, None] * value.astype(F32)[:, None, :])
     cin = _bf(R.gemma_rms(gated, w["norm_conv"].reshape(C.S, C.H))).reshape(tl, C.HS)
     tail = cin[-C.PLE_STATE :]
-    prev = jax.lax.ppermute(tail, AX, [(i, (i + 1) % 8) for i in range(8)])
+    nd = jax.lax.axis_size(AX)
+    prev = jax.lax.ppermute(tail, AX, [(i, (i + 1) % nd) for i in range(nd)])
     halo = jnp.where(d == 0, conv_state, prev)
     cp = jnp.concatenate([halo, cin], 0)
     cw = w["conv"].astype(F32)
@@ -864,8 +867,23 @@ def ple_local(x, ple_e, w, conv_state):
 # ---------------------------------------------------------------------------------------------
 
 
+def _check_geometry(layers: int, experts: int, tokens: int) -> None:
+    """Static shape invariants _body and its kernels assume; raise before tracing them."""
+    if layers < C.QSA_EVERY:
+        raise ValueError(f"{layers} layers: needs >= {C.QSA_EVERY} (a QSA and a GDN layer)")
+    if experts % C.NDEV:
+        raise ValueError(f"{experts} experts do not split over {C.NDEV} devices")
+    tl = tokens // C.NDEV
+    chunk = min(128, tl)  # gdn_local's WY chunk
+    if tl % chunk or chunk % 16 or tl < max(HALO, C.PLE_STATE):
+        raise ValueError(f"{tl} tokens per device: GDN needs multiples of a 16-aligned chunk "
+                         f"and >= {max(HALO, C.PLE_STATE)} rows (conv / PLE halos)")
+
+
 def _body(weights, state, e_l, ple_e_l, c0):
     tl = e_l.shape[0]
+    if jax.lax.axis_size(AX) != C.NDEV:
+        raise ValueError(f"mesh axis {AX!r} has {jax.lax.axis_size(AX)} devices, the layouts {C.NDEV}")
     d = jax.lax.axis_index(AX)
     pos_l = c0 + d * tl + jnp.arange(tl, dtype=jnp.int32)
     n_layers = weights["hc"]["norm"].shape[0]
@@ -919,6 +937,7 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
     """Under the caller's mesh context (anvil sets it; tests use jax.set_mesh)."""
     layers = weights["hc"]["norm"].shape[0]
     experts = weights["moe"]["w13"].shape[1]
+    _check_geometry(layers, experts, ids.shape[0])
     max_len = layout.max_len_of(state["kv"][0])
     wspec = layout.weight_specs(None, layers, experts)
     sspec = layout.state_specs(None, max_len, layers)
