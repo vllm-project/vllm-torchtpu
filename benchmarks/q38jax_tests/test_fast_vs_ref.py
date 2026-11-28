@@ -1,6 +1,7 @@
 import os, sys, time
-os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
-os.environ["Q38JAX_PALLAS_INTERPRET"] = "1"
+os.environ["XLA_FLAGS"] = ("--xla_force_host_platform_device_count=8 --xla_cpu_collective_timeout_seconds=3600"
+                           " --xla_cpu_collective_call_terminate_timeout_seconds=3600")  # interpreted kernels are slow
+os.environ.setdefault("Q38JAX_PALLAS_INTERPRET", "1")
 _HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(_HERE, "../../src")); sys.path.insert(0, _HERE)
 import jax, jax.numpy as jnp, numpy as np
 from jax.sharding import Mesh
