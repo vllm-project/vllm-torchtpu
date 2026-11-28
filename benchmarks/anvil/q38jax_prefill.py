@@ -8,6 +8,7 @@ reference_forward = q38jax.reference. Sweep with --checkout <wt> --roots src.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 from collections.abc import Mapping, Sequence
@@ -29,6 +30,9 @@ TOPOLOGY = "2x2x1"
 # Runner processes outlive sweeps: drop a q38jax imported from an earlier sweep's checkout.
 for _m in [m for m in sys.modules if m == "q38jax" or m.startswith("q38jax.")]:
     del sys.modules[_m]
+# Bind now: the checkout roots are on sys.path while the recipe imports, not at setup / run.
+from q38jax import config as C  # noqa: E402
+from q38jax import fast, layout, reference  # noqa: E402
 
 MAX_LEN = 262144  # max_model_len: cache rows
 
@@ -56,9 +60,6 @@ class Q38JaxPrefill(JaxBenchCase):
     @property
     def MODEL(self) -> str:  # noqa: N802
         """Runners cache weights by MODEL: key it on the weight layout so layouts never mix."""
-        import hashlib
-
-        from q38jax import layout
         specs = layout.weight_specs(None, _layers())
         return "q38jax-prefill-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
     WEIGHT_ENV = ("Q38JAX_LAYERS",)
@@ -80,11 +81,9 @@ class Q38JaxPrefill(JaxBenchCase):
         return ChunkBucket(s.tokens, 0)
 
     def weight_specs(self, mesh: Mesh) -> Any:
-        from q38jax import layout
         return layout.weight_specs(mesh, _layers())
 
     def load_weights(self, mesh: Mesh) -> Any:
-        from q38jax import layout
         w = super().load_weights(mesh)
         specs = self.weight_specs(mesh)
         for k in layout.SCALE_KEYS:  # fp8 block scales near what a real checkpoint holds
@@ -94,8 +93,6 @@ class Q38JaxPrefill(JaxBenchCase):
         return w
 
     def input_specs(self, mesh: Mesh, bucket: ChunkBucket) -> Any:
-        from q38jax import config as C
-        from q38jax import layout
         rep = NamedSharding(mesh, P())
         return {"state": layout.state_specs(mesh, MAX_LEN, _layers()),
                 "ids": jax.ShapeDtypeStruct((bucket.tokens,), jnp.int32, sharding=rep),
@@ -104,7 +101,6 @@ class Q38JaxPrefill(JaxBenchCase):
 
     def init_inputs(self, mesh: Mesh, bucket: ChunkBucket,
                     run_params: Mapping[str, jax.Array]) -> Any:
-        from q38jax import config as C
         specs = self.input_specs(mesh, bucket)
         st = {k: _pattern(s.shape, s.dtype, i) for i, (k, s) in enumerate(specs["state"].items())}
         st["gdn_ssm"] = st["gdn_ssm"] * 0.1
@@ -114,7 +110,6 @@ class Q38JaxPrefill(JaxBenchCase):
                 "c0": run_params["context"]}
 
     def forward(self, weights: Any, inputs: Any, bucket: ChunkBucket) -> Any:
-        from q38jax import fast
         h, st = fast.prefill(weights, inputs["state"], inputs["ids"], inputs["ple_e"],
                              inputs["c0"])
         specs = self.input_specs(self._mesh, bucket)["state"]  # donated: next step's input
@@ -122,7 +117,6 @@ class Q38JaxPrefill(JaxBenchCase):
         return h, dict(inputs, state=st)
 
     def reference_forward(self, weights: Any, inputs: Any, bucket: ChunkBucket) -> Any:
-        from q38jax import reference
         h, _ = reference.prefill(weights, inputs["state"], inputs["ids"], inputs["ple_e"],
                                  inputs["c0"])
         return h
