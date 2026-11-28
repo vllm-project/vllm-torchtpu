@@ -25,7 +25,7 @@ from jax.sharding import PartitionSpec as P
 
 from q38jax import config as C
 from q38jax import reference as R
-from q38jax.config import BF16, F32, FP8
+from q38jax.config import BF16, F32
 from q38jax import hc_kernel, layout
 from q38jax.baseline_kernels.moe import layer as moe_fused
 from q38jax.baseline_kernels import dcp_select
@@ -631,7 +631,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
             q_all = mm(a_q, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
             q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_q)
             gate = _bf(q_all[:, :, 1])
-        q8 = q.astype(FP8).astype(BF16)
+        q8 = R.to_fp8(q).astype(BF16)
     with grp(1):
         if fused:
             k = qsa_proj.proj_norm_rope(a_in, ws["wk"], li, w["k_norm"], C.HD, C.NKV * C.HD, 0,
@@ -639,7 +639,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         else:
             k = R.rope(_bf(R.gemma_rms(_bf(mm(a_in, w["wk"]).reshape(tl, C.NKV, C.HD)), w["k_norm"])), pos_l)
         v = _bf(mm(a_in, w["wv"]).reshape(tl, C.NKV, C.HD))
-        rows = layout.kv_rows_sp(k.astype(FP8), v.astype(FP8))  # [Tl, 1, 4, HD]
+        rows = layout.kv_rows_sp(R.to_fp8(k), R.to_fp8(v))  # [Tl, 1, 4, HD]
     rows = jax.lax.all_gather(rows, AX, tiled=True).reshape(1, t // layout.SP_PAGE, layout.SP_PAGE, 1, C.KV_SLOTS, C.HD)
     kv = jax.lax.dynamic_update_slice(kv, rows, (0, c0 // layout.SP_PAGE, 0, 0, 0, 0))
 
@@ -741,9 +741,9 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
         k = R.rope(_bf(R.gemma_rms(_bf(mm(a_own, wk)), w["k_norm"])), pos_own)
         v = _bf(mm(a_own, wv))
     with grp(2):
-        kv_new = layout.kv_rows(k.astype(FP8), v.astype(FP8)).reshape(1, t // entry, C.DCP_PAGE, 1, C.KV_SLOTS, C.HD)
+        kv_new = layout.kv_rows(R.to_fp8(k), R.to_fp8(v)).reshape(1, t // entry, C.DCP_PAGE, 1, C.KV_SLOTS, C.HD)
         kv = jax.lax.dynamic_update_slice(kv, kv_new, (0, c0 // entry, 0, 0, 0, 0))
-        q8 = q.astype(FP8).astype(BF16)
+        q8 = R.to_fp8(q).astype(BF16)
 
     # Selection: local top-512 per pair rank over the pair's token shard; rank r merges shard rows
     # [r * Tl, (r + 1) * Tl) (its own tokens) from both ranks' lists, and an all-gather restores

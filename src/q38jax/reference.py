@@ -17,6 +17,12 @@ def _bf(x: jax.Array) -> jax.Array:
     return x.astype(BF16)
 
 
+def to_fp8(x: jax.Array) -> jax.Array:
+    """e4m3 with unit scale, saturating: a plain cast turns |x| > FP8_MAX into NaN. Calibrated
+    k_scale / v_scale (real FP8 KV checkpoints) are not plumbed yet."""
+    return jnp.clip(x, -C.FP8_MAX, C.FP8_MAX).astype(FP8)
+
+
 def gemma_rms(x: jax.Array, w: jax.Array) -> jax.Array:
     """y = x * rsqrt(mean x^2 + eps) * (1 + w), fp32, over the last dim."""
     xf = x.astype(F32)
@@ -96,8 +102,8 @@ def qsa_layer(a_in, w, kv_k, kv_v, kc, c0, pos, q_block: int = 256):
     gate = _bf(q_all[:, :, 1])
     k = rope(_bf(gemma_rms(_bf(mm(a_in, w["wk"]).reshape(t, C.NKV, C.HD)), w["k_norm"])), pos)
     v = _bf(mm(a_in, w["wv"]).reshape(t, C.NKV, C.HD))
-    kv_k = jax.lax.dynamic_update_slice(kv_k, k.astype(FP8), (c0, 0, 0))
-    kv_v = jax.lax.dynamic_update_slice(kv_v, v.astype(FP8), (c0, 0, 0))
+    kv_k = jax.lax.dynamic_update_slice(kv_k, to_fp8(k), (c0, 0, 0))
+    kv_v = jax.lax.dynamic_update_slice(kv_v, to_fp8(v), (c0, 0, 0))
 
     idx = mm(a_in, w["widx"])
     qi = _bf(rope(_bf(gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(t, C.NIDX, C.DIDX)),
@@ -111,7 +117,7 @@ def qsa_layer(a_in, w, kv_k, kv_v, kc, c0, pos, q_block: int = 256):
     kc = jax.lax.dynamic_update_slice(kc, kc_new, (c0 // C.COMPRESS, 0))
 
     n_groups = kc.shape[0]
-    q8 = q.astype(FP8).astype(F32)  # Q cast to e4m3 with unit scale against an fp8 KV cache
+    q8 = to_fp8(q).astype(F32)  # Q cast to e4m3 with unit scale against an fp8 KV cache
     scale = C.HD ** -0.5
     kb = min(C.TOPK_BLOCKS, n_groups)
 
