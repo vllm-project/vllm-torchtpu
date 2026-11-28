@@ -746,3 +746,85 @@ def test_execute_local_splits_batch_into_compiled_budgets(coordinated_manager):
     manager.model.encoder_eager_forward.assert_called_once_with(
         {"tokens": [9]}, path="default"
     )
+
+
+def test_execute_local_chunks_a_split_video_with_a_list_grid(compile_mock):
+    """A batch split into groups reaches the chunker through
+    `select_encoder_cudagraph_items`, which upstream Qwen-VL answers with a
+    list grid; the video above the largest budget is chunked from it."""
+    # 4 patches per output token (e.g. spatial_merge_size = 2)
+    mgr = _make_manager(
+        lambda budget: {"pixel_values": torch.zeros(budget * 4, 2)},
+        budgets=(4, 8),
+    )
+    model = mgr.model
+    replay_grids = []
+
+    def grid_rows(mm_kwargs):
+        grid = mm_kwargs["video_grid_thw"]
+        return grid.tolist() if hasattr(grid, "tolist") else list(grid)
+
+    def get_item_specs(mm_kwargs):
+        return [
+            EncoderItemSpec(input_size=t * h * w, output_tokens=t * (h // 2) * (w // 2))
+            for t, h, w in grid_rows(mm_kwargs)
+        ]
+
+    def select_items(mm_kwargs, indices):
+        # As upstream Qwen-VL: slice the pixels by cumulative patch counts and
+        # return the selected grid rows as a list.
+        rows = grid_rows(mm_kwargs)
+        starts = [0]
+        for t, h, w in rows:
+            starts.append(starts[-1] + t * h * w)
+        pixels = mm_kwargs["pixel_values_videos"]
+        return {
+            "pixel_values_videos": torch.cat(
+                [pixels[starts[i] : starts[i + 1]] for i in indices]
+            ),
+            "video_grid_thw": [rows[i] for i in indices],
+        }
+
+    def prepare_replay(mm_kwargs, *args, path):
+        replay_grids.append(mm_kwargs["video_grid_thw"])
+        return SimpleNamespace(
+            values={"pixel_values": mm_kwargs["pixel_values_videos"]}
+        )
+
+    def postprocess(
+        outputs, indices, per_item_out_tokens, dest, clone, batch_mm_kwargs
+    ):
+        offset = 0
+        for idx in indices:
+            n = per_item_out_tokens[idx]
+            dest[idx] = outputs["default"][offset : offset + n].clone()
+            offset += n
+
+    model.get_encoder_cudagraph_item_specs.side_effect = get_item_specs
+    model.select_encoder_cudagraph_items.side_effect = select_items
+    model.prepare_encoder_cudagraph_replay_buffers.side_effect = prepare_replay
+    model.postprocess_encoder_output.side_effect = postprocess
+    # Forward projects every group of 4 patch rows to 1 output token by summing
+    mgr._compiled_budget_forward.side_effect = lambda values, *, path: (
+        values["pixel_values"].reshape(-1, 4, 2).sum(dim=1)
+    )
+
+    # Video 0 (t=5, h=w=4) has 20 output tokens, above the largest budget (8),
+    # so it gets a group of its own; video 1 (t=1) has 4.
+    pixels = torch.arange(192, dtype=torch.float32).reshape(96, 2)
+    outputs = mgr._execute_local(
+        {
+            "pixel_values_videos": pixels,
+            "video_grid_thw": torch.tensor([[5, 4, 4], [1, 4, 4]], dtype=torch.int64),
+        }
+    )
+
+    expected = pixels.reshape(24, 4, 2).sum(dim=1)
+    assert len(outputs) == 2
+    torch.testing.assert_close(outputs[0], expected[:20])
+    torch.testing.assert_close(outputs[1], expected[20:])
+    # Video 1 replays once; video 0 in chunks of 2, 2 and 1 temporal patches.
+    assert replay_grids == [[[1, 4, 4]], [[2, 4, 4]], [[2, 4, 4]], [[1, 4, 4]]]
+    assert mgr.graph_hits == 4
+    assert mgr.graph_misses == 0
+    model.encoder_eager_forward.assert_not_called()
