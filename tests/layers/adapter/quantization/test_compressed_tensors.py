@@ -36,6 +36,7 @@ from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_ten
     _build_fp8_config,
     _build_fp8_linear_method,
     _is_int4_w4aN,
+    _is_w8a8_int8_channel,
     _is_weight_fp8,
     _raise_not_implemented,
 )
@@ -43,6 +44,7 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8Config,
     VllmFp8LinearMethodTPU,
 )
+from vllm_torchtpu.layers.adapter.quantization.int8 import VllmInt8LinearMethodTPU
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedLinearMethod,
 )
@@ -50,6 +52,23 @@ from vllm_torchtpu.layers.core.quant_methods import (
     COMPRESSED_TENSORS,
     get_tpu_quant_method,
 )
+
+
+def _int8_weight(strategy=QuantizationStrategy.CHANNEL, **kwargs):
+    args = {"symmetric": True, "dynamic": False, **kwargs}
+    return QuantizationArgs(
+        num_bits=8, type=QuantizationType.INT, strategy=strategy, **args
+    )
+
+
+def _int8_token(**kwargs):
+    args = {"symmetric": True, "dynamic": True, **kwargs}
+    return QuantizationArgs(
+        num_bits=8,
+        type=QuantizationType.INT,
+        strategy=QuantizationStrategy.TOKEN,
+        **args,
+    )
 
 
 @pytest.fixture
@@ -204,6 +223,32 @@ class TestCompressedTensorsHelpers:
         assert cfg_channel.weight_block_size is None
         assert cfg_channel.is_channel_quant is True
 
+    def test_is_w8a8_int8_channel(self):
+        assert _is_w8a8_int8_channel(_int8_weight(), _int8_token())
+        # Only per-channel static symmetric weights with dynamic INT8 tokens.
+        assert not _is_w8a8_int8_channel(_int8_weight(), None)
+        assert not _is_w8a8_int8_channel(None, _int8_token())
+        assert not _is_w8a8_int8_channel(
+            _int8_weight(QuantizationStrategy.TENSOR), _int8_token()
+        )
+        assert not _is_w8a8_int8_channel(_int8_weight(symmetric=False), _int8_token())
+        # Static activations (compressed-tensors rejects static TOKEN, so use TENSOR).
+        static_tensor = QuantizationArgs(
+            num_bits=8,
+            type=QuantizationType.INT,
+            strategy=QuantizationStrategy.TENSOR,
+            symmetric=True,
+            dynamic=False,
+        )
+        assert not _is_w8a8_int8_channel(_int8_weight(), static_tensor)
+        assert not _is_w8a8_int8_channel(_int8_weight(), _int8_token(symmetric=False))
+        fp8_weight = QuantizationArgs(
+            num_bits=8,
+            type=QuantizationType.FLOAT,
+            strategy=QuantizationStrategy.CHANNEL,
+        )
+        assert not _is_w8a8_int8_channel(fp8_weight, _int8_token())
+
     def test_build_fp8_linear_method(self, linear_layer):
         weight_quant = QuantizationArgs(num_bits=8, type=QuantizationType.FLOAT)
         method = _build_fp8_linear_method(linear_layer, weight_quant, None)
@@ -352,10 +397,12 @@ class TestCompressedTensorsConfig:
             cfg.get_scheme(linear_layer, "proj")
 
     def test_get_scheme_unsupported_dynamic_token_w8a8_int8_raises(self, linear_layer):
+        # Per-channel W8A8 INT8 is dispatched before get_scheme (see
+        # test_get_quant_method_linear_w8a8_int8); per-tensor weights are not.
         weight_quant = QuantizationArgs(
             num_bits=8,
             type=QuantizationType.INT,
-            strategy=QuantizationStrategy.CHANNEL,
+            strategy=QuantizationStrategy.TENSOR,
             symmetric=True,
             dynamic=False,
         )
@@ -431,6 +478,18 @@ class TestCompressedTensorsQuantMethod:
         )
         method = cfg.get_quant_method(linear_layer, "proj")
         assert isinstance(method, VllmFp8LinearMethodTPU)
+
+    def test_get_quant_method_linear_w8a8_int8(self, linear_layer):
+        cfg = VllmCompressedTensorsConfig(
+            target_scheme_map={
+                "proj": {"weights": _int8_weight(), "input_activations": _int8_token()}
+            },
+            ignore=[],
+            quant_format="int-quantized",
+        )
+        method = cfg.get_quant_method(linear_layer, "proj")
+        assert isinstance(method, VllmInt8LinearMethodTPU)
+        assert method.quant_config.is_channel_quant is True
 
     def test_get_quant_method_linear_scheme_none_fallback(
         self, linear_layer, monkeypatch
