@@ -140,7 +140,7 @@ def _run_candidates(x, *, force_full):
         jax.shard_map(
             lambda *a: tuple(o[None] for o in local(*(t[0] for t in a))),
             mesh=mesh,
-            in_specs=(spec,) * 15,
+            in_specs=(spec,) * 16,
             out_specs=(spec,) * 6,
             check_vma=False,
         )
@@ -161,11 +161,16 @@ def _run_candidates(x, *, force_full):
             x["accept_u"],
             jnp.zeros((2,), jnp.int32),
         ]
+
+        def rep(a):
+            return jnp.broadcast_to(a[None], (TP, *a.shape))
+
         operands = [
-            shards(x["logits"][x["bonus_idx"]]),
-            shards(x["logits"][x["target_idx"]]),
+            shards(x["logits"]),
+            rep(jnp.asarray(x["bonus_idx"], jnp.int32)),
+            rep(jnp.asarray(x["target_idx"], jnp.int32)),
             bounds,
-        ] + [jnp.broadcast_to(a[None], (TP, *a.shape)) for a in replicated]
+        ] + [rep(a) for a in replicated]
         return [np.asarray(o) for o in fn(*operands)]
 
     *_, ids_b, ids_t = call(

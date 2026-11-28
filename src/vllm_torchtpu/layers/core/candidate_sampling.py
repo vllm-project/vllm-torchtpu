@@ -407,8 +407,9 @@ def shard_candidates(logits, bounds, kc):
 
 
 def verify_local(
-    bonus_logits,
-    target_logits,
+    logits,
+    bonus_rows,
+    target_rows,
     bounds,
     draft,
     temps_b,
@@ -430,24 +431,29 @@ def verify_local(
     force_full: bool = False,
     full_uniforms=None,
 ):
-    """Per-rank body. In: this rank's shard of the bonus rows [B, Vl] and of
-    the verified rows [T, Vl]. Out (replicated over the TP group): bonus ids
-    [B], accept flags [T] (int32), recovered ids [T], whether the candidates
-    were exact (int32 scalar), and the candidate ids [B, C] / [T, C].
+    """Per-rank body. In: this rank's shard of the logits rows [N, Vl] and
+    the rows of the bonus [B] and verified [T] positions among them. Out
+    (replicated over the TP group): bonus ids [B], accept flags [T] (int32),
+    recovered ids [T], whether the candidates were exact (int32 scalar), and
+    the candidate ids [B, C] / [T, C].
+
+    The candidates are a function of each row alone, so they are selected
+    once per logits row and then picked for the B + T positions, which may
+    be any rows of the N (in a verify window they share them).
 
     bonus_u [B, C] / recover_u [T, C] are the draws for the candidate columns
     (C = kc x tp, shard-major); the full-vocabulary path draws its own from
     ``seed``, or uses ``full_uniforms`` = (bonus [B, V], recover [T, V]).
     """
-    num_bonus = bonus_logits.shape[0]
-    rows = jnp.concatenate([bonus_logits, target_logits], axis=0)
-    x, vals, ids, boundary, top, first = shard_candidates(rows, bounds, kc)
+    num_bonus = bonus_rows.shape[0]
+    row_index = jnp.concatenate([bonus_rows, target_rows], axis=0)
+    x, vals, ids, boundary, top, first = shard_candidates(logits, bounds, kc)
 
     def gather(a):
         return lax.all_gather(a, axis, axis=1, tiled=True)
 
     c_vals, c_ids, c_bound, c_top, c_first = _gather_candidates(
-        vals, ids, boundary, top, first, axis
+        vals, ids, boundary, top, first, axis, row_index
     )
     # First shard holding the row maximum: its first id is the global argmax.
     shard_ids = lax.broadcasted_iota(jnp.int32, c_top.shape, 1)
@@ -491,7 +497,7 @@ def verify_local(
         return bonus, accepted.astype(jnp.int32), recovered
 
     def full():
-        full_rows = gather(x)[:, :vocab_size]
+        full_rows = jnp.take(gather(x)[:, :vocab_size], row_index, axis=0, mode="clip")
         rows_b, rows_t = split(full_rows)
         full_ids = lax.broadcasted_iota(jnp.int32, (1, vocab_size), 1)
         if full_uniforms is not None:
@@ -530,11 +536,12 @@ def _bits_bf16(x: jax.Array) -> jax.Array:
     return lax.bitcast_convert_type(x.astype(jnp.int16), jnp.bfloat16)
 
 
-def _gather_candidates(vals, ids, boundary, top, first, axis):
-    """Every rank's candidates (vals / ids [R, kc] -> [R, kc x tp], shard-
-    major) and per-row scalars (boundary / top / first [R] -> [R, tp]),
-    exchanged as their int32 bits in one all-gather. The payloads are a few
-    KiB, so each collective costs its latency: one gather instead of five."""
+def _gather_candidates(vals, ids, boundary, top, first, axis, row_index):
+    """Every rank's candidates (vals / ids [N, kc] -> [R, kc x tp], shard-
+    major) and per-row scalars (boundary / top / first [N] -> [R, tp]) at
+    logits rows ``row_index`` [R], exchanged as their int32 bits in one all-gather.
+    The payloads are a few KiB, so each collective costs its latency: one
+    gather instead of five."""
     assert ids.dtype == first.dtype == jnp.int32, (ids.dtype, first.dtype)
     kc = vals.shape[1]
     packed = jnp.concatenate(
@@ -547,7 +554,8 @@ def _gather_candidates(vals, ids, boundary, top, first, axis):
         ],
         axis=1,
     )
-    g = lax.all_gather(packed, axis, axis=1)  # [R, tp, 2 kc + 3]
+    g = lax.all_gather(packed, axis, axis=1)  # [N, tp, 2 kc + 3]
+    g = jnp.take(g, row_index, axis=0, mode="clip")
     rows = g.shape[0]
     return (
         _bits_bf16(g[:, :, :kc]).reshape(rows, -1),

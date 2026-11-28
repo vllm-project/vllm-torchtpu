@@ -662,8 +662,9 @@ def _candidate_verify_operands(
         else synthetic_conditional_rates[group_indices.to(torch.int64)]
     )
     operands = (
-        torch.index_select(local_logits, 0, bonus_logits_indices),
-        torch.index_select(local_logits, 0, target_logits_indices),
+        local_logits,
+        bonus_logits_indices.to(torch.int32),
+        target_logits_indices.to(torch.int32),
         bounds,
         draft_token_ids,
         temperatures,

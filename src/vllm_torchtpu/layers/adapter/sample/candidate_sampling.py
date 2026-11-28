@@ -40,7 +40,7 @@ CANDIDATES_PER_SHARD = 64
 # Rows whose top_k leaves at least 16 candidates of slack per shard; exactness
 # is checked per step regardless (ties at the cutoff fall back in-program).
 MAX_TOP_K = 48
-NUM_OPERANDS = 15
+NUM_OPERANDS = 16
 
 
 class VocabShardLogits(NamedTuple):
@@ -97,8 +97,9 @@ def candidate_verify_op(vocab_size: int, synthetic: bool):
 
     # torch_tpu infers static argnums from annotations: every operand is jax.Array.
     def fn(
-        bonus_logits: jax.Array,
-        target_logits: jax.Array,
+        logits: jax.Array,
+        bonus_rows: jax.Array,
+        target_rows: jax.Array,
         bounds: jax.Array,
         draft: jax.Array,
         temps_b: jax.Array,
@@ -114,8 +115,9 @@ def candidate_verify_op(vocab_size: int, synthetic: bool):
         seed: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         return run(
-            bonus_logits,
-            target_logits,
+            logits,
+            bonus_rows,
+            target_rows,
             bounds,
             draft,
             temps_b,
@@ -156,8 +158,9 @@ def candidate_width(tp_size: int) -> int:
 
 
 def candidate_verify_decisions(
-    bonus_logits: torch.Tensor,
-    target_logits: torch.Tensor,
+    logits: torch.Tensor,
+    bonus_rows: torch.Tensor,
+    target_rows: torch.Tensor,
     vocab_bounds: torch.Tensor,
     draft_token_ids: torch.Tensor,
     temps_b: torch.Tensor,
@@ -177,11 +180,13 @@ def candidate_verify_decisions(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Bonus ids [B], accepted [T] (int32), recovered ids [T] and the
     candidates-exact flag [] for one verify chunk, from this rank's shard of
-    the bonus rows [B, Vl] and verified rows [T, Vl]."""
+    the logits rows [N, Vl] and the rows of its bonus [B] and verified [T]
+    positions."""
     op = candidate_verify_op(vocab_size, synthetic)
     operands = (
-        bonus_logits,
-        target_logits,
+        logits,
+        bonus_rows,
+        target_rows,
         vocab_bounds,
         draft_token_ids,
         temps_b,

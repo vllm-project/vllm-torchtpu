@@ -161,10 +161,12 @@ def _case(
             rates_t,
             torch.zeros(2, dtype=torch.int32),
         ]
-        operands = [shards(logits[bonus_idx]), shards(logits[target_idx]), bounds]
-        operands += [
-            jnp.broadcast_to(_to_jax(t)[None], (tp, *t.shape)) for t in replicated
-        ]
+
+        def rep(t):
+            return jnp.broadcast_to(_to_jax(t)[None], (tp, *t.shape))
+
+        operands = [shards(logits), rep(bonus_idx), rep(target_idx), bounds]
+        operands += [rep(t) for t in replicated]
         return run(*operands)
 
     # The candidate ids come first; then every candidate gets the uniform the
@@ -299,10 +301,12 @@ def test_gather_candidates_matches_one_gather_per_array():
     boundary = jnp.asarray(rng.normal(size=(tp, rows)), jnp.bfloat16)
     top = jnp.asarray(rng.normal(size=(tp, rows)), jnp.bfloat16)
     first = jnp.asarray(rng.integers(0, 1 << 20, (tp, rows)), jnp.int32)
+    # Each picked logits row, some twice and one not at all.
+    row_index = jnp.asarray([4, 0, 0, 2, 1, 4], jnp.int32)
 
     def separate(v, i, b, t, f):
         def gather(a):
-            return jax.lax.all_gather(a, "tp", axis=1, tiled=True)
+            return jax.lax.all_gather(a, "tp", axis=1, tiled=True)[row_index]
 
         return (
             gather(v),
@@ -313,7 +317,7 @@ def test_gather_candidates_matches_one_gather_per_array():
         )
 
     def packed(v, i, b, t, f):
-        return cs._gather_candidates(v, i, b, t, f, "tp")
+        return cs._gather_candidates(v, i, b, t, f, "tp", row_index)
 
     args = (vals, ids, boundary, top, first)
     want = jax.vmap(separate, axis_name="tp")(*args)
@@ -427,8 +431,9 @@ def test_runner_operands_and_output_match_separate_ops(synthetic):
     nr = na + target_idx.numel() * width
     accept_u = u[nb:na]
     expected = (
-        logits[bonus_idx],
-        logits[target_idx],
+        logits,
+        bonus_idx.to(torch.int32),
+        target_idx.to(torch.int32),
         bounds,
         draft,
         temps,
