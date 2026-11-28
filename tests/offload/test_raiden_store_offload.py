@@ -1483,6 +1483,7 @@ class TestLoadBlockAlignment(unittest.TestCase):
         sched = object.__new__(TPURaidenOffloadingScheduler)
         sched.config = SimpleNamespace(kv_group_configs=[SimpleNamespace(group_idx=0)])
         sched._req_status = {"r1": SimpleNamespace(transfer_jobs={7})}
+        sched._raiden_manager = self.manager = MagicMock()
         keys = [_key(i) for i in range(len(dst))]
         dst_spec = GPULoadStoreSpec(
             list(dst), group_sizes=[len(dst)], block_indices=[1]
@@ -1511,6 +1512,15 @@ class TestLoadBlockAlignment(unittest.TestCase):
     def test_sub_hashes_order_by_their_key_first_host_block(self):
         group_blocks, _ = self._setup([8, 9, 0, 1, 4, 5])
         self.assertEqual([b.block_id for b in group_blocks], [5, 30, 10, 20])
+
+    def test_host_runs_land_whole_in_device_runs(self):
+        # Sorted, host run 0-2 would straddle device runs 10-11 and 20-22.
+        group_blocks, dst_spec = self._setup(
+            [0, 1, 2, 10, 11], dst=(10, 11, 20, 21, 22)
+        )
+        self.assertEqual([b.block_id for b in group_blocks], [5, 20, 21, 22, 10, 11])
+        self.assertEqual(dst_spec.block_ids.tolist(), [20, 21, 22, 10, 11])
+        self.manager.note_load_packing.assert_called_once_with(3, 2)
 
     def test_peer_or_storage_bytes_leave_blocks_alone(self):
         group_blocks, dst_spec = self._setup([7, -1, 5])
@@ -4693,6 +4703,61 @@ class TestRunStarts(unittest.TestCase):
         self.assertEqual(_prefix_within_runs(starts, 5, 2), 4)
         self.assertEqual(_prefix_within_runs(starts, 3, 9), 3)
         self.assertEqual(_prefix_within_runs([True, True], 2, 0), 1)
+
+
+class TestPackHostRuns(unittest.TestCase):
+    def test_counts_copies_per_key(self):
+        from vllm_torchtpu.offload.raiden_store import load_copies
+
+        self.assertEqual(load_copies([0, 1, 2, 10, 11], [10, 11, 20, 21, 22]), 3)
+        self.assertEqual(load_copies([4, 0, 2], [7, 5, 6], host_step=2), 1)
+        self.assertEqual(load_copies([], []), 0)
+
+    def test_host_run_takes_the_shortest_device_run_that_holds_it(self):
+        from vllm_torchtpu.offload.raiden_store import pack_host_runs
+
+        self.assertEqual(
+            pack_host_runs([5, 6, 0, 9, 1], [40, 30, 31, 32, 50]), [50, 32, 30, 40, 31]
+        )
+
+    def test_a_host_run_longer_than_any_device_run_spreads(self):
+        from vllm_torchtpu.offload.raiden_store import load_copies, pack_host_runs
+
+        packed = pack_host_runs([0, 1, 2, 3], [7, 8, 20, 21])
+        self.assertEqual(sorted(packed), [7, 8, 20, 21])
+        self.assertEqual(load_copies([0, 1, 2, 3], packed), 2)
+
+    def test_scattered_loads_need_about_the_host_runs_alone(self):
+        import random
+
+        from vllm_torchtpu.offload.raiden_store import load_copies, pack_host_runs
+
+        rng = random.Random(0)
+
+        def scattered(n, mean_run):
+            ids, x = [], 0
+            while len(ids) < n:
+                run = min(n - len(ids), 1 + int(rng.expovariate(1 / mean_run)))
+                ids += range(x, x + run)
+                x += run + 1 + rng.randrange(40)
+            return ids
+
+        total_packed = total_sorted = total_host_runs = 0
+        for _ in range(200):
+            host = scattered(60, 1.2)
+            rng.shuffle(host)
+            fresh = scattered(60, 2.2)
+            packed = pack_host_runs(host, fresh)
+            self.assertEqual(sorted(packed), sorted(fresh))
+            order = sorted(range(60), key=host.__getitem__)
+            in_order = [0] * 60
+            for pos, block_id in zip(order, sorted(fresh)):
+                in_order[pos] = block_id
+            total_packed += load_copies(host, packed)
+            total_sorted += load_copies(host, in_order)
+            total_host_runs += load_copies(host, list(range(60)))
+        self.assertLess(total_packed, 0.85 * total_sorted)
+        self.assertLess(total_packed, 1.05 * total_host_runs)
 
 
 class TestStorePacing(unittest.TestCase):

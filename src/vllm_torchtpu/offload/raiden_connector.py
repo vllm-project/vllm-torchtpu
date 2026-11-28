@@ -105,6 +105,8 @@ from vllm_torchtpu.offload.raiden_store import (
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
     draft_kv_layer_names,
+    load_copies,
+    pack_host_runs,
 )
 
 if TYPE_CHECKING:
@@ -560,11 +562,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         A load moves fastest into device blocks that ascend with the host
         blocks it reads (`raiden_store._dma_order`). The blocks the scheduler
         just allocated for the load hold nothing yet, so which key lands in
-        which of them is free: sort them, and hand the lowest one to the key
-        with the lowest host block. The request's block list is permuted in
-        place, so its block table and later prefix caching follow: `blocks`
-        must wrap the KV cache manager's own lists, as the scheduler's
-        `get_blocks()` does on the async-load path this connector takes.
+        which of them is free: each run of consecutive host blocks takes a run
+        of consecutive fresh blocks where one holds it (`pack_host_runs`), else
+        the fresh blocks go out in sorted order along the host order, whichever
+        makes fewer copies. The request's block list is permuted in place, so
+        its block table and later prefix caching follow: `blocks` must wrap the
+        KV cache manager's own lists, as the scheduler's `get_blocks()` does on
+        the async-load path this connector takes.
         """
         req_status = self._req_status.get(request.request_id)
         if req_status is None or len(req_status.transfer_jobs) != 1:
@@ -585,7 +589,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # Every key expands to the same number of sub-hashes, which travel
         # together: order keys by their first one. Any assignment of the fresh
         # blocks is correct; the order only decides how well the copy coalesces.
-        key_host_ids = host_ids[:: len(host_ids) // num_blocks]
+        step = len(host_ids) // num_blocks
+        key_host_ids = [int(h) for h in host_ids[::step]]
         start = dst_spec.block_indices[0]
         group_blocks = blocks.blocks[self.config.kv_group_configs[0].group_idx]
         fresh = group_blocks[start : start + num_blocks]
@@ -593,9 +598,21 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             b.block_hash is not None or b.ref_cnt != 1 for b in fresh
         ):
             return
+        fresh_ids = [b.block_id for b in fresh]
+        sorted_ids = [0] * num_blocks
         by_host = sorted(range(num_blocks), key=key_host_ids.__getitem__)
-        block_at = dict(zip(by_host, sorted(fresh, key=lambda b: b.block_id)))
-        aligned = [block_at[pos] for pos in range(num_blocks)]
+        for pos, block_id in zip(by_host, sorted(fresh_ids)):
+            sorted_ids[pos] = block_id
+        packed_ids = pack_host_runs(key_host_ids, fresh_ids, step)
+        sorted_copies = load_copies(key_host_ids, sorted_ids, step)
+        packed_copies = load_copies(key_host_ids, packed_ids, step)
+        # The packing is greedy, so it is not always the better of the two.
+        chosen = packed_ids if packed_copies <= sorted_copies else sorted_ids
+        self._raiden_manager.note_load_packing(
+            sorted_copies, min(packed_copies, sorted_copies)
+        )
+        block_of = {b.block_id: b for b in fresh}
+        aligned = [block_of[block_id] for block_id in chosen]
         group_blocks[start : start + num_blocks] = aligned
         dst_spec.block_ids = np.array(
             [b.block_id for b in aligned], dtype=dst_spec.block_ids.dtype
