@@ -641,16 +641,25 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
            else _proj_groups(layer, 2 * tl if sel_mode == "pair" else tl))
     # Q38JAX_SP_BALANCE=1: attention rows round-robin over devices in 128-row blocks (device d
     # gets block d of every device's rows), so a dense early-token range does not land on one
-    # device; a_in / selection all-to-all in, the o_proj output all-to-all back.
-    balance = env_bool("Q38JAX_SP_BALANCE", False)
-    g_rows = tl // nd
-    a2a = lambda x: jax.lax.all_to_all(x, AX, 0, 0, tiled=True)
-    if balance and tl % nd:
+    # device; a_in / selection all-to-all in, the o_proj output all-to-all back. zig: devices d
+    # and nd - 1 - d swap their second halves (one ppermute each for a_in, selection, output).
+    bal_mode = env_choice("Q38JAX_SP_BALANCE", "0", ("0", "1", "zig"))
+    balance = bal_mode != "0"
+    g_rows, hl = tl // nd, tl // 2
+    if bal_mode == "1" and tl % nd:
         raise ValueError(f"Q38JAX_SP_BALANCE: {tl} rows per device do not split over {nd} devices")
-    if balance:
+    if bal_mode == "zig":
+        mirror = lambda x: jax.lax.ppermute(x, AX, [(i, nd - 1 - i) for i in range(nd)])
+        a2a = lambda x: jnp.concatenate([x[:hl], mirror(x[hl:])], 0)
+    else:
+        a2a = lambda x: jax.lax.all_to_all(x, AX, 0, 0, tiled=True)
+    if bal_mode == "1":
         a_q = a2a(a_in)
         pos_q = (c0 + (jnp.arange(nd, dtype=jnp.int32)[:, None] * tl + d * g_rows
                        + jnp.arange(g_rows, dtype=jnp.int32)[None])).reshape(tl)
+    elif bal_mode == "zig":
+        a_q = a2a(a_in)
+        pos_q = jnp.concatenate([pos_l[:hl], pos_l[hl:] + (nd - 1 - 2 * d) * tl])
     else:
         a_q, pos_q = a_in, pos_l
     with grp(0):
