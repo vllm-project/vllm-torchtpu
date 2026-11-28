@@ -482,8 +482,9 @@ def _ar_add_norm_matmul_fold_kernel(
     the all-gather: each gathered column block is added to the residual and
     contracted as it lands, and the norm's per-row scale, which commutes with
     the contraction, is applied once at the end. The new residual is the
-    same bits; y differs by roundings (the normed rows are not rounded to
-    bf16 before the contraction, and the sum of squares adds in block order).
+    same bits; y differs by roundings: the rows enter the contraction as
+    bf16(r * (1 + w)) and the scale multiplies its f32 result (not
+    bf16(r * scale * (1 + w))), and the sum of squares adds in block order.
     Block t of every rank's exchange view is gathered into `gathered[t]`;
     weight chunk (half j, block t) is ring chunk j * n + t."""
     m, h = x_v.shape
@@ -519,7 +520,10 @@ def _ar_add_norm_matmul_fold_kernel(
     res_x = _to_exchange(res_v[...], h)
     gw = _gemma(_row(nw_v))
     nw_x = jnp.concatenate(
-        [jnp.broadcast_to(gw[:, j * xh : (j + 1) * xh], (m, xh)) for j in range(halves)],
+        [
+            jnp.broadcast_to(gw[:, j * xh : (j + 1) * xh], (m, xh))
+            for j in range(halves)
+        ],
         0,
     )
     for t in range(n):
@@ -832,6 +836,34 @@ def qkv_supported(m: int, h: int, n: int, max_rows: int, weight) -> bool:
     )
 
 
+def _fold_vmem_bytes(m: int, h: int, spec, info, weight) -> int:
+    """An upper bound of the folded call's VMEM: `_vmem_bytes` with the whole
+    weight in exchange-block chunks, plus its four [n, rows, cw] blocks."""
+    k, nout = weight
+    cw = spec.chunk
+    block = (spec.n, spec.m, cw)
+    t = functools.partial(ar.tiled_bytes, info=info)
+    return (
+        _vmem_bytes(m, h, spec, info, weight, k // cw, _ROW_ALIGN, cw * nout)
+        + 3 * t(block, BF16)
+        + t(block, F32)
+    )
+
+
+def fold_supported(m: int, h: int, n: int, max_rows: int, weight) -> bool:
+    """Whether `ar_add_norm_matmul(..., fold=True)` of [m, h] rows on the e4m3
+    weight [k, nout] = `weight` fits one call: `supported`, the weight's rows
+    a whole number of exchange blocks, and the whole weight held in VMEM."""
+    if not supported(m, h, n, max_rows, weight):
+        return False
+    info = pltpu.get_tpu_info()
+    spec = ar.make_spec(n, *_exchange_shape(m, h))
+    if weight[0] % spec.chunk:
+        return False
+    need = _fold_vmem_bytes(m, h, spec, info, weight) + _VMEM_HEADROOM
+    return need <= info.vmem_capacity_bytes * ar.VMEM_FRACTION
+
+
 def _fold_call(x, residual, norm_w, w, s, rank, n, eps, interpret):
     """`ar_add_norm_matmul` (bf16 rows) by `_ar_add_norm_matmul_fold_kernel`:
     the weight lands whole in exchange-block chunks during the all-reduce."""
@@ -843,13 +875,7 @@ def _fold_call(x, residual, norm_w, w, s, rank, n, eps, interpret):
     chunks = [(c * cw, cw) for c in range(k // cw)]
     block = (n, spec.m, cw)
     rows = _padded(m)
-    t = functools.partial(ar.tiled_bytes, info=info)
-    limit = (
-        _vmem_bytes(m, h, spec, info, (k, nout), len(chunks), _ROW_ALIGN, cw * nout)
-        + t(block, BF16) * 3
-        + t(block, F32)
-        + _VMEM_HEADROOM
-    )
+    limit = _fold_vmem_bytes(m, h, spec, info, (k, nout)) + _VMEM_HEADROOM
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(

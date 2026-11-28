@@ -83,9 +83,14 @@ def _op_bodies(
                 reduce(x, rank), residual, norm_w, eps
             )
             return proj(normed, w, s), r
-        if qkv and kernel.qkv_supported(m, h, n, max_rows, w.shape):
+        if qkv and fold and not e4m3:
+            if kernel.fold_supported(m, h, n, max_rows, w.shape):
+                return kernel.ar_add_norm_matmul(
+                    x, residual, norm_w, w, s, rank, n, eps, fold=True
+                )
+        elif qkv and kernel.qkv_supported(m, h, n, max_rows, w.shape):
             return kernel.ar_add_norm_matmul(
-                x, residual, norm_w, w, s, rank, n, eps, quant=e4m3, fold=fold
+                x, residual, norm_w, w, s, rank, n, eps, quant=e4m3
             )
         if e4m3:
             q, scale, r = kernel.ar_add_norm(
@@ -387,7 +392,7 @@ def arm(model: torch.nn.Module, max_rows: int) -> int:
     models[0].residual_ar_armed = True
     logger.info(
         "MiniMax-M3: %d decoder layers fuse their TP all-reduces with o_proj "
-        "and the residual add + norm up to %d rows%s%s.",
+        "and the residual add + norm up to %d rows%s%s%s.",
         len(layers),
         max_rows,
         "; qkv_proj runs in the FFN-exit kernel"
@@ -395,6 +400,11 @@ def arm(model: torch.nn.Module, max_rows: int) -> int:
         else "",
         "; qkv_proj contracts e4m3 rows"
         if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3
+        else "",
+        "; qkv_proj folded into the all-gather"
+        if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD
+        and envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV
+        and not envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3
         else "",
     )
     return len(layers)

@@ -827,9 +827,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV", default=False
     ),
     # With it (and bf16 rows), that qkv_proj contracts each all-gathered
-    # column block as it lands, the norm's row scale applied at the end: the
-    # contraction runs under the all-gather; qkv rounds differently (the
-    # normed rows are not rounded to bf16 first), the residual is unchanged.
+    # column block as it lands, the norm's row scale applied to its result:
+    # the contraction runs under the all-gather; qkv rounds differently (the
+    # rows are rounded before the row scale, not after); the residual is the
+    # same bits.
     "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD": env_bool(
         "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD", default=False
     ),
