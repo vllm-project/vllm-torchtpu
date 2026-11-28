@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 from functools import partial
 from types import SimpleNamespace
@@ -3078,15 +3079,30 @@ def _run_vision_tower_eagerly(height: int, width: int) -> None:
         )
         for param in tower.parameters():
             param.data.normal_(0.0, 0.02, generator=gen)
-        tower = tower.to(device="tpu", dtype=torch.bfloat16)
-        pixels = torch.randn(height * width, 3, 14, 14, generator=gen)
+        # Well above the projection's scale, so a wrong or missing position
+        # table fails the comparison with the CPU reference.
+        tower.patch_embed.pos_emb.weight.data.normal_(0.0, 1.0, generator=gen)
+        tower = tower.to(dtype=torch.bfloat16)
+        reference = copy.deepcopy(tower.patch_embed).float()
+        tower = tower.to(device="tpu")
+        patch_embeds = []
+        tower.patch_embed.register_forward_hook(
+            lambda module, args, output: patch_embeds.append(output)
+        )
+        pixels = torch.randn(height * width, 3, 14, 14, generator=gen).to(
+            torch.bfloat16
+        )
+        grid = torch.tensor([[1, height, width]])
         with torch.inference_mode():
-            (merged,) = tower(
-                pixels.to(torch.bfloat16).to("tpu"), torch.tensor([[1, height, width]])
-            )
+            (merged,) = tower(pixels.to("tpu"), grid)
             got = merged.float().cpu()
+            got_patch_embed = patch_embeds[0].float().cpu()
+            expected_patch_embed = reference(pixels.float(), grid.tolist())
     assert got.shape == (height * width // 4, 4, 1024)
     assert torch.isfinite(got).all()
+    torch.testing.assert_close(
+        got_patch_embed, expected_patch_embed, atol=5e-2, rtol=2e-2
+    )
 
 
 @pytest.mark.tpu_test
@@ -3099,4 +3115,6 @@ def test_vision_tower_runs_eagerly_on_grids_that_aborted_the_compiler(
     fused with the patch projection made the TPU compiler abort ("split of a
     padded window dim is not supported") on these grids; the tower now gives
     the table a device program of its own."""
-    run_in_isolated_process(partial(_run_vision_tower_eagerly, height, width))
+    run_in_isolated_process(
+        partial(_run_vision_tower_eagerly, height, width), timeout=300
+    )
