@@ -58,6 +58,7 @@ class Q38JaxQsa(JaxBenchCase):
     def MODEL(self) -> str:  # noqa: N802
         specs = layout.weight_specs(None, LAYERS)["qsa"]
         return "q38jax-qsa-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
+    WEIGHT_ENV = ("Q38JAX_QSA_LAYOUT",)  # wq sharding
     DONATE_INPUTS: ClassVar[bool] = True
     GRID: ClassVar[dict[str, list[Any]]] = {
         "tokens": [8192], "context": [0, 4096, 131072, 253952], "xprof": ["tokens8192-context131072"]}

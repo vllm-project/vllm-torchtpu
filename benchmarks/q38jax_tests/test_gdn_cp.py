@@ -12,33 +12,32 @@ from jax.sharding import Mesh, PartitionSpec as P
 from q38jax import fast as Fz, reference as R
 from test_gdn_chunked import scan_ref, rel
 
-ND, TL, HK, HV, D = 8, int(os.environ.get("TL", 256)), 16, 48, 128
-T = ND * TL
-ks = jax.random.split(jax.random.key(0), 8)
-q = R._l2n(jax.random.normal(ks[0], (T, HK, D)))
-k = R._l2n(jax.random.normal(ks[1], (T, HK, D)))
-v = jax.random.normal(ks[2], (T, HV, D)).astype(jnp.bfloat16)
-A = jax.random.uniform(ks[3], (HV,), minval=1.0, maxval=16.0)
-dt = jax.random.uniform(ks[4], (HV,), minval=1e-3, maxval=0.1)
-dt_bias = dt + jnp.log(-jnp.expm1(-dt))
-g = -A * jax.nn.softplus(jax.random.normal(ks[5], (T, HV)) * 0.5 + dt_bias)
-beta = jax.nn.sigmoid(jax.random.normal(ks[6], (T, HV)))
-s0 = jax.random.normal(ks[7], (HV, D, D)) * 0.05
-z = jax.random.normal(jax.random.key(1), (T, HV, D)).astype(jnp.bfloat16)
-norm_w = (1.0 + 0.1 * jax.random.normal(jax.random.key(2), (D,))).astype(jnp.bfloat16)
+if __name__ == "__main__":
+    ND, TL, HK, HV, D = 8, int(os.environ.get("TL", 256)), 16, 48, 128
+    T = ND * TL
+    ks = jax.random.split(jax.random.key(0), 8)
+    q = R._l2n(jax.random.normal(ks[0], (T, HK, D)))
+    k = R._l2n(jax.random.normal(ks[1], (T, HK, D)))
+    v = jax.random.normal(ks[2], (T, HV, D)).astype(jnp.bfloat16)
+    A = jax.random.uniform(ks[3], (HV,), minval=1.0, maxval=16.0)
+    dt = jax.random.uniform(ks[4], (HV,), minval=1e-3, maxval=0.1)
+    dt_bias = dt + jnp.log(-jnp.expm1(-dt))
+    g = -A * jax.nn.softplus(jax.random.normal(ks[5], (T, HV)) * 0.5 + dt_bias)
+    beta = jax.nn.sigmoid(jax.random.normal(ks[6], (T, HV)))
+    s0 = jax.random.normal(ks[7], (HV, D, D)) * 0.05
+    z = jax.random.normal(jax.random.key(1), (T, HV, D)).astype(jnp.bfloat16)
+    norm_w = (1.0 + 0.1 * jax.random.normal(jax.random.key(2), (D,))).astype(jnp.bfloat16)
 
+    def gate(o):
+        of = o.astype(jnp.bfloat16).astype(jnp.float32)
+        y = of * jax.lax.rsqrt(jnp.mean(of * of, -1, keepdims=True) + 1e-6) * norm_w.astype(jnp.float32)
+        return (y * jax.nn.sigmoid(z.astype(jnp.float32))).astype(jnp.bfloat16)
 
-def gate(o):
-    of = o.astype(jnp.bfloat16).astype(jnp.float32)
-    y = of * jax.lax.rsqrt(jnp.mean(of * of, -1, keepdims=True) + 1e-6) * norm_w.astype(jnp.float32)
-    return (y * jax.nn.sigmoid(z.astype(jnp.float32))).astype(jnp.bfloat16)
-
-
-o_r, s_r = jax.jit(lambda *a: scan_ref(*a, rep=HV // HK))(q, k, v, g, beta, s0)
-mesh = Mesh(np.array(jax.devices()), ("x",))
-flat = lambda x: x.reshape(T, -1)
-f = jax.shard_map(lambda q, k, v, z, g, b, s: Fz.gdn_cp(q, k, v, z, g, b, norm_w, s, chunk=min(128, TL)),
-                  in_specs=P("x"), out_specs=P("x"), check_vma=False)
-with jax.set_mesh(mesh):
-    y_f, s_f = jax.jit(f)(flat(q), flat(k), flat(v), flat(z), g, beta, s0)
-print(f"TL={TL} y rel={rel(y_f.reshape(T, HV, D), gate(o_r)):.2e} state rel={rel(s_f, s_r):.2e}")
+    o_r, s_r = jax.jit(lambda *a: scan_ref(*a, rep=HV // HK))(q, k, v, g, beta, s0)
+    mesh = Mesh(np.array(jax.devices()), ("x",))
+    flat = lambda x: x.reshape(T, -1)
+    f = jax.shard_map(lambda q, k, v, z, g, b, s: Fz.gdn_cp(q, k, v, z, g, b, norm_w, s, chunk=min(128, TL)),
+                      in_specs=P("x"), out_specs=P("x"), check_vma=False)
+    with jax.set_mesh(mesh):
+        y_f, s_f = jax.jit(f)(flat(q), flat(k), flat(v), flat(z), g, beta, s0)
+    print(f"TL={TL} y rel={rel(y_f.reshape(T, HV, D), gate(o_r)):.2e} state rel={rel(s_f, s_r):.2e}")

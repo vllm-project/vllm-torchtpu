@@ -10,24 +10,6 @@ import jax, jax.numpy as jnp, numpy as np
 from q38jax import fast as Fz, reference as R
 
 T, HK, HV, D = int(os.environ.get("T", 8192)), 2, 6, 128
-ks = jax.random.split(jax.random.key(0), 8)
-q = R._l2n(jax.random.normal(ks[0], (T, HK, D)))
-k = R._l2n(jax.random.normal(ks[1], (T, HK, D)))
-v = jax.random.normal(ks[2], (T, HV, D)).astype(jnp.bfloat16)
-A = jax.random.uniform(ks[3], (HV,), minval=1.0, maxval=16.0)
-dt = jax.random.uniform(ks[4], (HV,), minval=1e-3, maxval=0.1)
-dt_bias = dt + jnp.log(-jnp.expm1(-dt))  # softplus^-1
-g = -A * jax.nn.softplus(jax.random.normal(ks[5], (T, HV)) * 0.5 + dt_bias)
-beta = jax.nn.sigmoid(jax.random.normal(ks[6], (T, HV)))
-s0 = jax.random.normal(ks[7], (HV, D, D)) * 0.05
-z = jax.random.normal(jax.random.key(1), (T, HV, D)).astype(jnp.bfloat16)
-norm_w = (1.0 + 0.1 * jax.random.normal(jax.random.key(2), (D,))).astype(jnp.bfloat16)
-
-
-def gate(o):
-    of = o.astype(jnp.bfloat16).astype(jnp.float32)
-    y = of * jax.lax.rsqrt(jnp.mean(of * of, -1, keepdims=True) + 1e-6) * norm_w.astype(jnp.float32)
-    return (y * jax.nn.sigmoid(z.astype(jnp.float32))).astype(jnp.bfloat16)
 
 
 def scan_ref(q, k, v, g, beta, s0, rep=HV // HK):
@@ -48,6 +30,24 @@ def rel(a, b):
 
 
 if __name__ == "__main__":
+    ks = jax.random.split(jax.random.key(0), 8)
+    q = R._l2n(jax.random.normal(ks[0], (T, HK, D)))
+    k = R._l2n(jax.random.normal(ks[1], (T, HK, D)))
+    v = jax.random.normal(ks[2], (T, HV, D)).astype(jnp.bfloat16)
+    A = jax.random.uniform(ks[3], (HV,), minval=1.0, maxval=16.0)
+    dt = jax.random.uniform(ks[4], (HV,), minval=1e-3, maxval=0.1)
+    dt_bias = dt + jnp.log(-jnp.expm1(-dt))  # softplus^-1
+    g = -A * jax.nn.softplus(jax.random.normal(ks[5], (T, HV)) * 0.5 + dt_bias)
+    beta = jax.nn.sigmoid(jax.random.normal(ks[6], (T, HV)))
+    s0 = jax.random.normal(ks[7], (HV, D, D)) * 0.05
+    z = jax.random.normal(jax.random.key(1), (T, HV, D)).astype(jnp.bfloat16)
+    norm_w = (1.0 + 0.1 * jax.random.normal(jax.random.key(2), (D,))).astype(jnp.bfloat16)
+
+    def gate(o):
+        of = o.astype(jnp.bfloat16).astype(jnp.float32)
+        y = of * jax.lax.rsqrt(jnp.mean(of * of, -1, keepdims=True) + 1e-6) * norm_w.astype(jnp.float32)
+        return (y * jax.nn.sigmoid(z.astype(jnp.float32))).astype(jnp.bfloat16)
+
     o_r, s_r = jax.jit(scan_ref)(q, k, v, g, beta, s0)
     for chunk in (64, 128):
         flat = lambda x: x.reshape(T, -1)
