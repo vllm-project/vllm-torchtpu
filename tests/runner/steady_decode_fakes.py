@@ -215,7 +215,7 @@ def run_prepare(
     finally:
         del runner._build_attention_metadata
         del runner._prepare_async_token_substitution_indices
-    captured["input_ids"] = runner.input_ids
+    captured["input_ids"] = runner._step_input_ids_cpu
     captured["position_ids"] = runner.position_ids
     captured["qsl_np"] = runner.query_start_loc_np.copy()
     captured["seq_lens_np"] = runner.seq_lens_np.copy()

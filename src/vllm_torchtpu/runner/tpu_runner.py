@@ -2128,6 +2128,11 @@ class TPUModelRunner(GPUModelRunner):
         # VLLM_TPU_SUBST_IN_STEP_INPUTS: this chunk's substitution, handed to
         # the model adapter's input program.
         self._pending_substitution: tuple | None = None
+        # This step's host input ids; `_apply_async_token_substitution`
+        # uploads them unless the adapter's input program substitutes them.
+        self._step_input_ids_cpu: torch.Tensor | None = None
+        # (length, dtype) -> device ids that only size a substituted step.
+        self._sizing_input_ids: dict[tuple[int, torch.dtype], torch.Tensor] = {}
         self._partial_requests: tuple | None = None
         # Drafting and verification happen where sampling happens, on the
         # last pipeline stage; the other stages keep the config for the KV
@@ -3577,19 +3582,19 @@ class TPUModelRunner(GPUModelRunner):
 
     def _apply_async_token_substitution(
         self,
-        input_ids: torch.Tensor,
+        input_ids_cpu: torch.Tensor,
         token_in_tpu_cur_input_indices: np.ndarray,
         token_in_tpu_pre_next_tokens_indices: np.ndarray,
     ) -> torch.Tensor:
-        """Apply async token substitution if needed."""
-        if len(token_in_tpu_cur_input_indices) == 0:
-            return input_ids
-
-        if (
+        """The step's device input ids from its host ids `input_ids_cpu`, with
+        async token substitution applied if needed."""
+        if len(token_in_tpu_cur_input_indices) == 0 or (
             self._pre_async_results is None
             or self._pre_async_results.next_tokens_tpu is None
         ):
-            return input_ids
+            return input_ids_cpu.to(self.device, non_blocking=True)
+        # Sizes the paths below; the ones that keep host values upload them.
+        input_ids = input_ids_cpu
 
         if getattr(self, "_fast_token_substitution", False):
             # Fast path 1: Direct device token slicing for 1:1 steady-state decode
@@ -3625,13 +3630,16 @@ class TPUModelRunner(GPUModelRunner):
                         ):
                             if self._substitution_in_step_inputs():
                                 # The adapter's input program substitutes;
-                                # `input_ids` only sizes the step until then.
+                                # `input_ids` only sizes the step until then,
+                                # so the host ids are not uploaded.
                                 self._pending_substitution = (next_src, *req)
                                 logger.info_once(
                                     "SUBST_IN_STEP_INPUTS: input ids and verified "
                                     "drafts from the model adapter's input program"
                                 )
-                                return input_ids
+                                return self._sizing_input_ids_for(
+                                    len(input_ids), input_ids.dtype
+                                )
                             ids, drafts = _subst_prefix_extract_compiled(
                                 next_src, len(input_ids), input_ids.dtype, *req
                             )
@@ -3721,13 +3729,24 @@ class TPUModelRunner(GPUModelRunner):
             else _substitute_placeholder_token
         )
         return substitute(
-            input_ids,
+            input_ids_cpu.to(self.device, non_blocking=True),
             cur_input_indices,
             pre_next_tokens_indices,
             self._warmed_next_tokens(self._pre_async_results.next_tokens_tpu)
             if envs.VLLM_TPU_WARMED_SUBSTITUTE_SOURCE
             else self._pre_async_results.next_tokens_tpu,
         )
+
+    def _sizing_input_ids_for(self, length: int, dtype: torch.dtype) -> torch.Tensor:
+        """A device tensor of `length` ids that only sizes a step whose input
+        program substitutes every id (its values are never read)."""
+        key = (length, dtype)
+        ids = self._sizing_input_ids.get(key)
+        if ids is None:
+            ids = self._sizing_input_ids[key] = torch.zeros(
+                length, dtype=dtype, device=self.device
+            )
+        return ids
 
     def _substitution_in_step_inputs(self) -> bool:
         """VLLM_TPU_SUBST_IN_STEP_INPUTS: the steady-decode substitution runs
@@ -4585,9 +4604,7 @@ class TPUModelRunner(GPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
-        )
+        self._step_input_ids_cpu = self.input_ids_cpu[local_token_slice]
         if self.uses_mrope:
             if layout_plan.kind is SequenceLayoutKind.ALL:
                 self.mrope_positions.cpu[
@@ -5641,9 +5658,11 @@ class TPUModelRunner(GPUModelRunner):
                     spec_decode_metadata.target_logits_indices,
                 )
             pending_extract = None
+            assert self._step_input_ids_cpu is not None
             input_ids = self._apply_async_token_substitution(
-                self.input_ids, cur_input_indices, pre_next_tokens_indices
+                self._step_input_ids_cpu, cur_input_indices, pre_next_tokens_indices
             )
+            self._step_input_ids_cpu = None
             self.__dict__.pop("_subst_extract_req", None)
             host_phases.mark("seed_reset_subst")
             # Async spec: the drafts the target verifies live in the substituted
