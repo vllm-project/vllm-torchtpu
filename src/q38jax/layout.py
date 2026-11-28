@@ -97,8 +97,9 @@ def state_specs(mesh: Mesh | None, max_len: int, layers: int = C.LAYERS) -> dict
     nq, ng = n_types(layers)
     R = P()
     return {
-        "kv_k": _s(mesh, (nq, max_len, C.NKV, C.HD), FP8, R),
-        "kv_v": _s(mesh, (nq, max_len, C.NKV, C.HD), FP8, R),
+        # Group-major (4 tokens x 2 heads x 256 per row): QSA gathers whole groups.
+        "kv_k": _s(mesh, (nq, max_len // C.COMPRESS, C.KV_ROW), FP8, R),
+        "kv_v": _s(mesh, (nq, max_len // C.COMPRESS, C.KV_ROW), FP8, R),
         "kc": _s(mesh, (nq, max_len // C.COMPRESS, C.DIDX), BF16, R),
         "conv_q": _s(mesh, (ng, C.CONV_K - 1, C.KEY_DIM), BF16, P(None, None, AX)),
         "conv_k": _s(mesh, (ng, C.CONV_K - 1, C.KEY_DIM), BF16, P(None, None, AX)),

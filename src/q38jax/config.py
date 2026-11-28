@@ -21,6 +21,7 @@ COMPRESS = 4
 BUDGET = 2048
 TOPK_BLOCKS = BUDGET // COMPRESS  # 512
 SEL = BUDGET + COMPRESS - 1  # 2048 selected + up to 3 open-group tokens
+KV_ROW = COMPRESS * NKV * HD  # one KV cache row: a group of 4 tokens
 
 # GDN
 HK, HV, DK, DV = 16, 48, 128, 128

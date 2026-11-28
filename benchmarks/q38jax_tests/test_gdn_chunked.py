@@ -4,10 +4,10 @@ Decay drawn like the Qwen3-Next init (A in [1, 16], dt in [1e-3, 0.1]) so the st
 across the whole sequence; T env (default 8192).
 """
 import os, sys
+os.environ["Q38JAX_PALLAS_INTERPRET"] = "1"
 _HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(_HERE, "../../src"))
 import jax, jax.numpy as jnp, numpy as np
 from q38jax import fast as Fz, reference as R
-Fz.PALLAS_INTERPRET = True
 
 T, HK, HV, D = int(os.environ.get("T", 8192)), 2, 6, 128
 ks = jax.random.split(jax.random.key(0), 8)
