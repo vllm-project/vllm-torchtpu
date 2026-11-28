@@ -9,6 +9,7 @@ reference_forward = q38jax.reference. Sweep with --checkout <wt> --roots src.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -24,6 +25,10 @@ from anvil.agent_sdk.lib import Bucket, JaxBenchCase, Unsupported, bucket_param,
 SOURCE = {"repo": "vllm", "branch": "main",
           "commit": "aa710ea68a0d9a8f03ac1b65d4ea6ade63d3a1b4"}
 TOPOLOGY = "2x2x1"
+
+# Runner processes outlive sweeps: drop a q38jax imported from an earlier sweep's checkout.
+for _m in [m for m in sys.modules if m == "q38jax" or m.startswith("q38jax.")]:
+    del sys.modules[_m]
 
 MAX_LEN = 262144  # max_model_len: cache rows
 LAYERS = int(os.environ.get("Q38JAX_LAYERS", "48"))
