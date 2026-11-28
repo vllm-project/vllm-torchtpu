@@ -27,6 +27,7 @@ from anvil.agent_sdk.lib import Bucket, JaxBenchCase, Unsupported, bucket_param,
 SOURCE = {"repo": "vllm", "branch": "main",
           "commit": "aa710ea68a0d9a8f03ac1b65d4ea6ade63d3a1b4"}
 TOPOLOGY = "2x2x1"
+# Runners cache recipe objects (and the q38jax they imported) by recipe text: keep it unique.
 
 # Runner processes outlive sweeps: drop a q38jax imported from an earlier sweep's checkout.
 for _m in [m for m in sys.modules if m == "q38jax" or m.startswith("q38jax.")]:
