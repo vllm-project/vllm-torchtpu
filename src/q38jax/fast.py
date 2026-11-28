@@ -618,9 +618,21 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     # (slot 2 * layer, Tl rows), pair mode's pair call (slot layer, 2 * Tl rows).
     grp = (_proj_groups(layer * C.DCP, tl) if sel_mode == "split"
            else _proj_groups(layer, 2 * tl if sel_mode == "pair" else tl))
+    # Q38JAX_SP_BALANCE=1: attention rows round-robin over devices in 128-row blocks (device d
+    # gets block d of every device's rows), so a dense early-token range does not land on one
+    # device; a_in / selection all-to-all in, the o_proj output all-to-all back.
+    balance = os.environ.get("Q38JAX_SP_BALANCE", "0") == "1"
+    g_rows = tl // nd
+    a2a = lambda x: jax.lax.all_to_all(x, AX, 0, 0, tiled=True)
+    if balance:
+        a_q = a2a(a_in)
+        pos_q = (c0 + (jnp.arange(nd, dtype=jnp.int32)[:, None] * tl + d * g_rows
+                       + jnp.arange(g_rows, dtype=jnp.int32)[None])).reshape(tl)
+    else:
+        a_q, pos_q = a_in, pos_l
     with grp(0):
-        q_all = mm(a_in, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
-        q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_l)
+        q_all = mm(a_q, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
+        q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_q)
         gate = _bf(q_all[:, :, 1])
         q8 = q.astype(FP8).astype(BF16)
     with grp(1):
@@ -640,6 +652,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         sel = jnp.where(sel >= 0, sel, -1)
     else:
         raise ValueError(f"Q38JAX_SP_SEL={mode}: split, pair or single")
+    sel_q = a2a(sel) if balance else sel
     pages = kv.shape[1]
     table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (tl, pages))
     kvt = int(os.environ.get("Q38JAX_SP_KVT", str(layout.SP_PAGE)))
@@ -647,7 +660,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     if split == 1:
         qb = int(os.environ.get("Q38JAX_SP_QB", "256"))
         o = block_sparse_gqa_prefill(
-            q8, sel, pos_l + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=C.NKV, query_block=qb,
+            q8, sel_q, pos_q + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=C.NKV, query_block=qb,
             kv_tile=kvt, bf16_io=True, query_tile=int(os.environ.get("Q38JAX_SP_QT", "128")))
     else:
         # Head groups of one kv head each, so the whole Tl-row block shares every decoded KV tile
@@ -656,11 +669,13 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         if split % C.NKV or (C.NQ // C.NKV) % per:
             raise ValueError(f"Q38JAX_SP_HEADSPLIT={split} must split each kv head's q heads")
         o = jnp.concatenate([block_sparse_gqa_prefill(
-            q8[:, g * per:(g + 1) * per], sel, pos_l + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1,
+            q8[:, g * per:(g + 1) * per], sel_q, pos_q + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1,
             kv_head_offset=(g * per) // (C.NQ // C.NKV), query_block=tl, kv_tile=kvt, bf16_io=True,
             query_tile=int(os.environ.get("Q38JAX_SP_QT", "256"))) for g in range(split)], 1)
     y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(tl, C.NQ * C.HD)
     out = _bf(mm(y, w["wo"]))
+    if balance:
+        out = a2a(out)
     if not return_blocks:
         return out, kv, kc
     big = jnp.iinfo(jnp.int32).max
