@@ -2127,7 +2127,9 @@ class Qwen38SegmentDriver:
         logger.info(
             "Qwen3.8 MK draft attached: draft layer + mixer + lm_head + greedy pick per "
             "step (draft weights at checkpoint precision: FP8 routed experts with their "
-            "scales, BF16 attention / HC / shared expert / router / lm_head; %d operands)",
+            "scales, BF16 attention / HC / shared expert / router; %s lm_head; %d "
+            "operands)",
+            "FP8" if envs.VLLM_TPU_DRAFT_LM_HEAD_FP8 else "BF16",
             mk.n_w,
         )
 

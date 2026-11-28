@@ -16,3 +16,25 @@ def test_draft_kv_dcp_follows_the_draft_layer(monkeypatch, main_dcp, mtp_dcp, ex
     monkeypatch.setattr(envs, "VLLM_TPU_QSA_MAIN_KV_DCP", main_dcp)
     monkeypatch.setattr(envs, "VLLM_TPU_QSA_MTP_KV_DCP", mtp_dcp)
     assert qwen38_draft.draft_kv_dcp() == expected
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_draft_head_follows_draft_lm_head_fp8(monkeypatch, fp8):
+    # The MK draft's lm_head is FP8 exactly when the stock draft head and the MTP
+    # greedy tail are (VLLM_TPU_DRAFT_LM_HEAD_FP8); its smalls stay 128-lane rows.
+    from vllm_torchtpu.megakernel import planner
+    from vllm_torchtpu.megakernel.exec_spec import ExecSpec
+    from vllm_torchtpu.megakernel.models import qwen38
+    from vllm_torchtpu.megakernel.wholestep.tail import LM_SCALE
+    from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_call import wholestep_tiles
+
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_LM_HEAD_FP8", fp8)
+    R, V = 8, 31040
+    spec = qwen38_draft.draft_spec(
+        qwen38.FULL, R, budget=2048, max_groups=1024, vocab_shard=V
+    )
+    ex = ExecSpec(R=R, B=4, T=1, ctx=128, tiles=wholestep_tiles(4, 1024))
+    plan = planner.plan(spec, ex)
+    assert (LM_SCALE in plan.smalls_layout) == fp8
+    # MkDraft packs 'smalls' flat as [S / 128, 128] (VLLM_TPU_MK_OWN_OPERANDS).
+    assert plan.smalls_width % 128 == 0, plan.smalls_width
