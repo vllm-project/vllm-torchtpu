@@ -2265,9 +2265,8 @@ def combine_step_tokens(t_local):
 
 
 def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype,
-                          interpret=False, dense_words=0, residual=False):
-    """out[i] = sum_k coef[i, k] * arrivals[pos[i * topk + k]] (+ residual[i], f32, after the
-    sum is rounded to out_dtype).
+                          interpret=False, dense_words=0):
+    """out[i] = sum_k coef[i, k] * arrivals[pos[i * topk + k]].
 
     `pos` is a scalar-prefetch table of arrival rows, already clamped into the
     buffer; `coef` is the arrival row's scale folded with the router weight and
@@ -2288,12 +2287,9 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     groups = tb // gt
     lanes = HIDDEN_LANE_BLOCK
 
-    def kernel(pos_sm, coef_sm, arr_hbm, *refs):
-        if residual:
-            res_hbm, out_hbm, rows_vm, tile_vm, out_vm, res_vm, row_sems, out_sems, res_sems = refs
-        else:
-            out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems = refs
-
+    def kernel(
+        pos_sm, coef_sm, arr_hbm, out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems
+    ):
         def start_row(base, parity, i, k):
             if dense_words:  # dense wire: the row is dense_words u32 rows
                 pltpu.make_async_copy(
@@ -2339,11 +2335,6 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
             nxt = jnp.minimum(step + COMBINE_LEAD, steps - 1) * tb
             base = step * tb
             npar = (parity + COMBINE_LEAD) % COMBINE_PARITIES
-            if residual:
-                res_copy = pltpu.make_async_copy(
-                    res_hbm.at[pl.ds(base, tb)], res_vm.at[parity], res_sems.at[parity]
-                )
-                res_copy.start()
             rows_wait(parity)
 
             @pl.when(step >= COMBINE_PARITIES)
@@ -2361,15 +2352,10 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 return carry
 
             lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
-            if residual:
-                res_copy.wait()
             for g in range(groups):
-                blk = tile_vm[pl.ds(g * gt, gt)].reshape(gt, hidden)
-                if residual:
-                    blk = (blk.astype(jnp.float32) + res_vm[parity, pl.ds(g * gt, gt)]).astype(
-                        out_dtype
-                    )
-                out_vm[parity, pl.ds(g * gt, gt)] = blk
+                out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(
+                    gt, hidden
+                )
             pltpu.make_async_copy(
                 out_vm.at[parity], out_hbm.at[pl.ds(step * tb, tb)], out_sems.at[parity]
             ).start()
@@ -2396,7 +2382,7 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[hbm, hbm] if residual else [hbm],
+            in_specs=[hbm],
             out_specs=hbm,
             scratch_shapes=(
                 pltpu.VMEM(
@@ -2408,10 +2394,8 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 ),
                 pltpu.VMEM((tb, lane_blocks, lanes), out_dtype),
                 pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
-                *([pltpu.VMEM((COMBINE_PARITIES, tb, hidden), jnp.float32)] if residual else []),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
-                *([pltpu.SemaphoreType.DMA((COMBINE_PARITIES,))] if residual else []),
             ),
             grid=(),
         ),
@@ -2419,11 +2403,11 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
         ),
-        name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}{'_res' if residual else ''}",
+        name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}",
         interpret=host.interpret_params() if interpret else None,
     )
 
-    def fn(arrivals, coef, pos, res=None):
+    def fn(arrivals, coef, pos):
         # Both tables flatten TOKEN-major, so a token's topk entries are one
         # contiguous SMEM run and its 2 * topk scalar reads share a single
         # address computation. That is also the order the plan builds them in,
@@ -2434,11 +2418,7 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 f"[{t_local}, {topk}] tables, got pos "
                 f"{pos.shape} and coef {coef.shape}"
             )
-        if (res is not None) != residual or (res is not None and (
-                res.shape != (t_local, hidden) or res.dtype != jnp.float32)):
-            raise ValueError(f"residual={residual}: res must be f32 [{t_local}, {hidden}]")
-        extra = () if res is None else (res,)
-        return call(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals, *extra)
+        return call(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
 
     return fn
 

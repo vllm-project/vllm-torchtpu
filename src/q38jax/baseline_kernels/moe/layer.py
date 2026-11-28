@@ -67,8 +67,7 @@ from q38jax.baseline_kernels.moe.router_ops import pallas_select
 
 
 def _combine_arrivals(
-    arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype, hidden=None,
-    residual: jax.Array | None = None,
+    arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype, hidden=None
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
 
@@ -121,9 +120,8 @@ def _combine_arrivals(
             wire_dtype=jnp.float8_e4m3fn if dense_words else arrivals.dtype,
             out_dtype=out_dtype,
             dense_words=dense_words,
-            residual=residual is not None,
         )
-        return combine(arrivals, coef, rows, residual)
+        return combine(arrivals, coef, rows)
     if dense_words:
         arrivals = (
             lax.bitcast_convert_type(
@@ -141,8 +139,7 @@ def _combine_arrivals(
         )
         slot_coef = lax.slice(coef_k, (k * t_local,), ((k + 1) * t_local,))
         terms.append(slot_rows.astype(jnp.float32) * slot_coef[:, None, None])
-    out = cast(jax.Array, sum(terms)).astype(out_dtype).reshape(t_local, hidden)
-    return out if residual is None else (out.astype(jnp.float32) + residual).astype(out_dtype)
+    return cast(jax.Array, sum(terms)).astype(out_dtype).reshape(t_local, hidden)
 
 
 QUANT_ROWS = 256
@@ -356,8 +353,7 @@ def dense_wire() -> bool:
 
 def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, ep, topk,
                     renormalize=True, capacity=128, layer=None,
-                    wire: tuple[jax.Array, jax.Array] | None = None,
-                    residual: jax.Array | None = None):
+                    wire: tuple[jax.Array, jax.Array] | None = None):
     """One shard's routed MoE: route, dispatch, fused expert kernel, combine.
 
     Called inside a shard_map over axis_name. x_l [t_local, hidden] bf16, gate_l [t_local, E]
@@ -365,8 +361,7 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     w2 [G, inter, hidden], w1_scale [G, 2 * inter], w2_scale [G, hidden]; with layer given,
     each carries a leading layer axis and layer selects it inside the kernel.
     me: this shard's index (i32 scalar). wire: (gather_wire of quant_dense_rows(x_l)'s rows,
-    its row scales), when the caller ran them early (dense wire only). residual: f32
-    [t_local, hidden] added in the combine to the routed sum rounded to x_l.dtype.
+    its row scales), when the caller ran them early (dense wire only).
     Returns [t_local, hidden] in x_l.dtype.
     With G = R * E / ep slots (layout.mirror_experts), each group of R devices holds the same
     experts and balanced_slots splits the group's rows evenly between them.
@@ -527,5 +522,5 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     )
     return _combine_arrivals(
         arrivals, arrival_scales, routing.pos, routing.mirror_pos, topk_weights, x_l.dtype,
-        hidden=hidden, residual=residual,
+        hidden=hidden,
     )
