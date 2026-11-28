@@ -9,9 +9,8 @@ the runner pads the target's logits rows to a DP-wide count
 (`TPUModelRunner._dp_logits_rows`), and DSpark's draft rows are DP-wide already.
 """
 
-from functools import partial
-
 import jax
+import jax.numpy as jnp
 import torch
 from jax.sharding import PartitionSpec as P
 from torch_tpu._internal.pallas import jax_op
@@ -28,20 +27,98 @@ _ROWS = P(vph.AXIS, None)
 _HEADS: "VocabParallelHeads | None" = None
 
 
-def _target_logits_op(mesh, world: int, vocab_size: int):
-    # torch_tpu's jax_op needs every argument annotated.
-    def logits(hidden: jax.Array, weight_shard: jax.Array) -> jax.Array:
+def _weight(weights: tuple[jax.Array, ...]) -> tuple[jax.Array, jax.Array | None]:
+    """The LM head slice as the kernels take it: BF16, or FP8 and its [1, S]
+    scales. Held in its own dtype: a bitcast in the op copies the slice."""
+    if len(weights) == 1:
+        return weights[0], None
+    assert weights[0].dtype == vph.FP8
+    return weights[0], weights[1]
+
+
+# torch_tpu's jax_op needs every argument annotated: one function per arity,
+# the BF16 slice or the FP8 slice and its scales last.
+def _target_logits_op(mesh, world: int, vocab_size: int, fp8: bool):
+    def local(hidden, *weights):
+        weight_shard, weight_scale = _weight(weights)
         # Two chunks: the first chunk's exchange overlaps the second's matmul.
-        local = partial(vph.target_logits, world=world, vocab_size=vocab_size, chunks=2)
-        return jax.shard_map(
-            local, mesh=mesh, in_specs=(_ROWS,) * 2, out_specs=_ROWS, check_vma=False
-        )(hidden, weight_shard)
+        return vph.target_logits(
+            hidden,
+            weight_shard,
+            world=world,
+            vocab_size=vocab_size,
+            chunks=2,
+            weight_scale=weight_scale,
+        )
 
-    return logits
+    run = jax.shard_map(
+        local,
+        mesh=mesh,
+        in_specs=(_ROWS,) * (3 if fp8 else 2),
+        out_specs=_ROWS,
+        check_vma=False,
+    )
+
+    def logits(hidden: jax.Array, weight_shard: jax.Array) -> jax.Array:
+        return run(hidden, weight_shard)
+
+    def logits_fp8(
+        hidden: jax.Array, weight_shard: jax.Array, weight_scale: jax.Array
+    ) -> jax.Array:
+        return run(hidden, weight_shard, weight_scale)
+
+    return logits_fp8 if fp8 else logits
 
 
-def _dspark_samples_op(mesh, world: int, vocab_size: int):
-    def local(hidden, anchors, markov_embed, markov_shard, weight_shard, rank):
+def _target_samples_op(mesh, world: int, vocab_size: int, fp8: bool):
+    def local(hidden, params, state, rank, *weights):
+        weight_shard, weight_scale = _weight(weights)
+        tokens, state = vph.target_samples(
+            hidden,
+            weight_shard,
+            jax.lax.bitcast_convert_type(params[:, 0], jnp.float32),
+            params[:, 1],
+            state,
+            rank,
+            world=world,
+            vocab_size=vocab_size,
+            weight_scale=weight_scale,
+        )
+        return tokens[:, None], state
+
+    run = jax.shard_map(
+        local,
+        mesh=mesh,
+        in_specs=(_ROWS,) * (6 if fp8 else 5),
+        out_specs=(_ROWS,) * 2,
+        check_vma=False,
+    )
+
+    def samples(
+        hidden: jax.Array,
+        params: jax.Array,
+        state: jax.Array,
+        rank: jax.Array,
+        weight_shard: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return run(hidden, params, state, rank, weight_shard)
+
+    def samples_fp8(
+        hidden: jax.Array,
+        params: jax.Array,
+        state: jax.Array,
+        rank: jax.Array,
+        weight_shard: jax.Array,
+        weight_scale: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return run(hidden, params, state, rank, weight_shard, weight_scale)
+
+    return samples_fp8 if fp8 else samples
+
+
+def _dspark_samples_op(mesh, world: int, vocab_size: int, fp8: bool):
+    def local(hidden, anchors, markov_embed, markov_shard, rank, *weights):
+        weight_shard, weight_scale = _weight(weights)
         return vph.dspark_samples(
             hidden,
             anchors[:, 0],
@@ -51,21 +128,47 @@ def _dspark_samples_op(mesh, world: int, vocab_size: int):
             rank,
             world=world,
             vocab_size=vocab_size,
+            weight_scale=weight_scale,
         )
+
+    run = jax.shard_map(
+        local,
+        mesh=mesh,
+        in_specs=(_ROWS,) * (7 if fp8 else 6),
+        out_specs=_ROWS,
+        check_vma=False,
+    )
 
     def samples(
         hidden: jax.Array,
         anchors: jax.Array,
         markov_embed: jax.Array,
         markov_shard: jax.Array,
-        weight_shard: jax.Array,
         rank: jax.Array,
+        weight_shard: jax.Array,
     ) -> jax.Array:
-        return jax.shard_map(
-            local, mesh=mesh, in_specs=(_ROWS,) * 6, out_specs=_ROWS, check_vma=False
-        )(hidden, anchors, markov_embed, markov_shard, weight_shard, rank)
+        return run(hidden, anchors, markov_embed, markov_shard, rank, weight_shard)
 
-    return samples
+    def samples_fp8(
+        hidden: jax.Array,
+        anchors: jax.Array,
+        markov_embed: jax.Array,
+        markov_shard: jax.Array,
+        rank: jax.Array,
+        weight_shard: jax.Array,
+        weight_scale: jax.Array,
+    ) -> jax.Array:
+        return run(
+            hidden,
+            anchors,
+            markov_embed,
+            markov_shard,
+            rank,
+            weight_shard,
+            weight_scale,
+        )
+
+    return samples_fp8 if fp8 else samples
 
 
 class VocabParallelHeads:
@@ -88,36 +191,70 @@ class VocabParallelHeads:
         self.vocab_size, self.width = lm_weight.shape
         self.shard = vph.shard_rows(self.vocab_size, self.world)
         self._mesh = mesh
-        self.lm_slice = self._slice(lm_weight, self.shard)
+        self.fp8 = envs.TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8
+        # The LM head slice the ops take last: (BF16,) or (FP8,
+        # [1, S] float32 scales).
+        self.lm_weights = self._head_weights(lm_weight)
         self._rank_index = torch.tensor(
             [[rank]], dtype=torch.int32, device=lm_weight.device
         )
+        fp8 = "_fp8" if self.fp8 else ""
+        specs = (_ROWS,) * len(self.lm_weights)
         self._target_op = jax_op(
-            "pallas::dsv41_vocab_parallel_logits",
-            _target_logits_op(mesh, self.world, self.vocab_size),
+            f"pallas::dsv41_vocab_parallel_logits{fp8}",
+            _target_logits_op(mesh, self.world, self.vocab_size, self.fp8),
             mesh=mesh,
-            input_partition_specs=(_ROWS,) * 2,
+            input_partition_specs=(_ROWS, *specs),
             output_partition_specs=_ROWS,
         )
         vocab = self.vocab_size
         self._target_op.register_fake(
-            lambda hidden, weight: hidden.new_empty((hidden.shape[0], vocab))
+            lambda hidden, *_: hidden.new_empty((hidden.shape[0], vocab))
+        )
+        self._target_samples_op = jax_op(
+            f"pallas::dsv41_vocab_parallel_target_samples{fp8}",
+            _target_samples_op(mesh, self.world, self.vocab_size, self.fp8),
+            mesh=mesh,
+            input_partition_specs=(_ROWS,) * 4 + specs,
+            output_partition_specs=(_ROWS,) * 2,
+        )
+        self._target_samples_op.register_fake(
+            lambda hidden, params, state, rank, *_: (
+                params.new_empty((hidden.shape[0], 1)),
+                torch.empty_like(state),
+            )
         )
         self.markov_slice: torch.Tensor | None = None
         self._samples_op = None
         logger.info(
             "[DSV41] Vocab-parallel LM head: %d ranks, rank %d holds vocab rows "
-            "[%d, %d) of %d",
+            "[%d, %d) of %d (%s)",
             self.world,
             rank,
             rank * self.shard,
             min((rank + 1) * self.shard, self.vocab_size),
             self.vocab_size,
+            "FP8 slice and rows" if self.fp8 else "BF16",
         )
 
     def reload(self, lm_weight: torch.Tensor) -> None:
         """Refresh the LM head slice after the target's weights reload."""
-        self.lm_slice.copy_(self._slice(lm_weight, self.shard))
+        for held, new in zip(self.lm_weights, self._head_weights(lm_weight)):
+            held.copy_(new)
+
+    def _head_weights(self, lm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """This rank's LM head slice: BF16, or FP8 (e4m3) with one
+        float32 scale per vocabulary row (row max |w| over the FP8 maximum)."""
+        weight = self._slice(lm_weight, self.shard)
+        if not self.fp8:
+            return (weight,)
+        rows = weight.cpu().float()  # quantized once, on the host
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+        scale = rows.abs().amax(dim=1, keepdim=True) / fp8_max
+        scale = torch.where(scale == 0.0, torch.ones_like(scale), scale)
+        quantized = (rows / scale).to(torch.float8_e4m3fn)
+        device = lm_weight.device
+        return quantized.to(device), scale.reshape(1, -1).to(device)
 
     def _slice(self, weight: torch.Tensor, rows_out: int) -> torch.Tensor:
         """This rank's ``shard`` rows of a [vocab, width] head, zero-padded to
@@ -135,7 +272,20 @@ class VocabParallelHeads:
 
     def target_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         """[R, hidden] -> [R, vocab], R equal on every rank."""
-        return self._target_op(hidden, self.lm_slice)
+        return self._target_op(hidden, *self.lm_weights)
+
+    def target_samples(
+        self, hidden: torch.Tensor, params: torch.Tensor, state: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """[R, hidden] rows -> each row's token over the full vocabulary,
+        [R, 1] int32, and the next draw state.
+
+        params: [R, 2] int32 per row: its temperature's float32 bits (0 takes
+        the argmax) and a token it may not sample (-1 for none); R equal on
+        every rank. state: [1, 2] int32, this rank's draw (key, counter)."""
+        return self._target_samples_op(
+            hidden, params, state, self._rank_index, *self.lm_weights
+        )
 
     def enable_dspark(self, markov_head: torch.Tensor) -> None:
         """Slice the DSpark Markov head and build the draft sampler op; on a
@@ -152,11 +302,12 @@ class VocabParallelHeads:
             return
         self.markov_slice = markov_slice
 
+        fp8 = "_fp8" if self.fp8 else ""
         self._samples_op = jax_op(
-            "pallas::dsv41_vocab_parallel_dspark_samples",
-            _dspark_samples_op(self._mesh, self.world, self.vocab_size),
+            f"pallas::dsv41_vocab_parallel_dspark_samples{fp8}",
+            _dspark_samples_op(self._mesh, self.world, self.vocab_size, self.fp8),
             mesh=self._mesh,
-            input_partition_specs=(_ROWS,) * 6,
+            input_partition_specs=(_ROWS,) * (5 + len(self.lm_weights)),
             output_partition_specs=_ROWS,
         )
         self._samples_op.register_fake(
@@ -189,8 +340,8 @@ class VocabParallelHeads:
             anchors.to(torch.int32).reshape(-1, 1),
             markov_embed,
             self.markov_slice,
-            self.lm_slice,
             self._rank_index,
+            *self.lm_weights,
         )
 
 

@@ -23,6 +23,7 @@ import torch._dynamo
 from vllm_torchtpu.layers.adapter.sample import uniform_draws
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     PLACEHOLDER_TOKEN_ID,
+    SAMPLING_EPS,
     RejectionSampler,
     _sample_one_row_per_request,
     gumbel_sample,
@@ -1066,3 +1067,90 @@ def test_one_row_per_request_samples_the_target_distribution(device, synthetic):
     assert chi_square(out[accepted, 1], p) < 24.3
     if not synthetic:
         assert chi_square(out[:, 0], p) < 24.3
+
+
+def _row_tokens(chunk, sample_u):
+    """Each logits row's token as the vocab-parallel head samples it: a
+    greedy request's argmax, else the Gumbel-max of the row at its request's
+    temperature with the row's draft token excluded (noise of its request)."""
+    logits = chunk["logits"].cpu().float()
+    temps = chunk["temperatures"].cpu()[:, 0]
+    request = torch.zeros(logits.shape[0], dtype=torch.int64)
+    excluded = torch.full((logits.shape[0],), -1, dtype=torch.int64)
+    num_drafts = chunk["num_draft_tokens"].cpu()
+    for t, (row, seg, group) in enumerate(
+        zip(
+            chunk["target_indices"].cpu(),
+            chunk["segment_ids"].cpu(),
+            chunk["group_indices"].cpu(),
+            strict=True,
+        )
+    ):
+        if seg < num_drafts.shape[0] and group < num_drafts[seg]:
+            request[row] = seg
+            excluded[row] = chunk["draft_token_ids"][t]
+    for i, row in enumerate(chunk["bonus_indices"].cpu()):
+        request[row] = i
+    tokens = []
+    for row in range(logits.shape[0]):
+        t = float(temps[request[row]])
+        if t <= SAMPLING_EPS:
+            tokens.append(int(torch.argmax(logits[row])))
+            continue
+        noise = -torch.log(-torch.log(sample_u.cpu()[request[row]]))
+        scores = logits[row] / t + noise
+        if excluded[row] >= 0:
+            scores[excluded[row]] = -float("inf")
+        tokens.append(int(torch.argmax(scores)))
+    return torch.tensor(tokens, dtype=torch.int32, device=chunk["logits"].device)
+
+
+def test_synthetic_head_ids_select_like_one_row_per_request(device):
+    """Per-row tokens (each row's own draw, noise shared by a request's rows)
+    verified as head IDs emit what the one-sample-per-request verify emits
+    with the same draws: synthetic acceptance reads no probabilities."""
+    sampler, chunk = _verify_chunk(device, synthetic=True, filtered=False)
+    gen = torch.Generator().manual_seed(5)
+    sample_u = torch.rand((4, chunk["logits"].shape[-1]), generator=gen).to(device)
+    accept_u = torch.rand((7,), generator=gen).to(device)
+    expected = _sample_one_row_per_request(
+        **chunk,
+        max_draft_tokens=3,
+        sample_u=sample_u,
+        accept_u=accept_u,
+        synthetic_conditional_rates=sampler.synthetic_conditional_rates,
+        synthetic_mode=True,
+    )
+    actual = sampler.greedy_from_head_ids(
+        draft_token_ids=chunk["draft_token_ids"],
+        num_draft_tokens=chunk["num_draft_tokens"],
+        head_token_ids=_row_tokens(chunk, sample_u),
+        bonus_indices=chunk["bonus_indices"],
+        target_indices=chunk["target_indices"],
+        segment_ids=chunk["segment_ids"],
+        group_indices=chunk["group_indices"],
+        max_draft_tokens=3,
+        accept_u=accept_u,
+    )
+    assert torch.equal(actual.cpu(), expected.cpu())
+
+
+def test_synthetic_head_ids_draw_in_program(device):
+    sampler, chunk = _verify_chunk(device, synthetic=True, filtered=False)
+    head_ids = torch.arange(12, dtype=torch.int32, device=device) * 5
+    state = torch.from_numpy(uniform_draws.initial_state(4)).to(device)
+    _, accept_u, next_state = uniform_draws.uniform_draws(state, 0, 0, 7)
+    args = dict(
+        draft_token_ids=chunk["draft_token_ids"],
+        num_draft_tokens=chunk["num_draft_tokens"],
+        head_token_ids=head_ids,
+        bonus_indices=chunk["bonus_indices"],
+        target_indices=chunk["target_indices"],
+        segment_ids=chunk["segment_ids"],
+        group_indices=chunk["group_indices"],
+        max_draft_tokens=3,
+    )
+    expected = sampler.greedy_from_head_ids(**args, accept_u=accept_u)
+    actual, actual_state = sampler.synthetic_from_head_ids(**args, rng_state=state)
+    assert torch.equal(actual.cpu(), expected.cpu())
+    assert torch.equal(actual_state.cpu(), next_state.cpu())

@@ -259,6 +259,36 @@ class RejectionSampler:
             self.synthetic_mode,
         )
 
+    def synthetic_from_head_ids(
+        self,
+        draft_token_ids: torch.Tensor,
+        num_draft_tokens: torch.Tensor,
+        head_token_ids: torch.Tensor,
+        bonus_indices: torch.Tensor,
+        target_indices: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        max_draft_tokens: int,
+        rng_state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``greedy_from_head_ids`` under synthetic acceptance, as one program
+        that draws its accept uniforms from ``rng_state`` (``uniform_draws``).
+        Returns the selected tokens and the generator state for the next call.
+        """
+        assert self.synthetic_mode
+        return _draw_and_verify_head_ids(
+            draft_token_ids,
+            head_token_ids,
+            bonus_indices,
+            target_indices,
+            num_draft_tokens,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            rng_state,
+            self.synthetic_conditional_rates,
+        )
+
     def sample_and_verify(
         self,
         logits: torch.Tensor,
@@ -883,5 +913,35 @@ def _draw_and_verify(
         accept_u,
         synthetic_conditional_rates,
         synthetic_mode,
+    )
+    return selected_tokens, rng_state
+
+
+@direct_compile(backend="tpu")
+def _draw_and_verify_head_ids(
+    draft_token_ids: torch.Tensor,
+    head_token_ids: torch.Tensor,
+    bonus_indices: torch.Tensor,
+    target_indices: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    rng_state: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _, accept_u, rng_state = uniform_draws(rng_state, 0, 0, draft_token_ids.shape[0])
+    selected_tokens = _greedy_rejection_sample_from_head_ids(
+        draft_token_ids,
+        head_token_ids,
+        bonus_indices,
+        target_indices,
+        num_draft_tokens,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        accept_u,
+        synthetic_conditional_rates,
+        True,
     )
     return selected_tokens, rng_state

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS: bool = False
+    TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8: bool = False
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
     TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER: bool = True
@@ -596,6 +597,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # _DSPARK_PALLAS_LOGITS); costs one 1/8 head slice of HBM per rank.
     "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS": env_bool(
         "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS", default=False
+    ),
+    # With the vocab-parallel heads, hold each rank's LM head slice in FP8
+    # (e4m3, one scale per vocabulary row) and exchange and multiply the head
+    # rows in FP8 (one scale per row): half the slice and row bytes. Steps
+    # that qualify then sample the target's rows on the slices
+    # (`TPUModelRunner._shard_samples_eligible`). Changes the target's logits,
+    # sampled draws and the DSpark drafts (not bit-exact).
+    "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8": env_bool(
+        "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8", default=False
     ),
     # Gather RoPE table rows (attention preprocessing, CSA2 inverse RoPE) as
     # 256-row gathers when a step has 257..1024 rows

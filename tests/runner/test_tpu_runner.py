@@ -139,9 +139,9 @@ def test_dp_draft_decision_includes_ready_peers_and_idle_ranks(peer_needs_draft)
     runner._dp_step_max = lambda t, g: TPUModelRunner._dp_step_max(runner, t, g)
 
     def reduce(tensor, **kwargs):
-        assert tensor.tolist() == [0] * 10
+        assert tensor.tolist() == [0] * 10 + [-1]
         tensor.copy_(
-            torch.tensor([2048, 2, 1, 0, int(peer_needs_draft), 0, 0, 0, 0, 0])
+            torch.tensor([2048, 2, 1, 0, int(peer_needs_draft), 0, 0, 0, 0, 0, -1])
         )
 
     with (
@@ -178,8 +178,8 @@ def test_dp_step_carries_the_relayout_fields_and_calls_the_controller():
     runner._dp_step_max = lambda t, g: TPUModelRunner._dp_step_max(runner, t, g)
 
     def reduce(tensor, **kwargs):
-        assert tensor.tolist()[5:] == [0x5A5A, -0x5A5A, -3, 0, 0]
-        tensor.copy_(torch.tensor([128, 1, 1, 0, 1, 0x5A5A, -0x5A5A, -2, -128, -1]))
+        assert tensor.tolist()[5:] == [0x5A5A, -0x5A5A, -3, 0, 0, -1]
+        tensor.copy_(torch.tensor([128, 1, 1, 0, 1, 0x5A5A, -0x5A5A, -2, -128, -1, -1]))
 
     with (
         patch("vllm.distributed.parallel_state.get_dp_group") as group,
@@ -189,6 +189,103 @@ def test_dp_step_carries_the_relayout_fields_and_calls_the_controller():
         TPUModelRunner._dp_coordinated_step(runner, 0, 0)
     assert runner._dp_step_index == 42
     assert seen == [(42, (0x5A5A, -0x5A5A, -2), "decode")]
+
+
+@pytest.mark.parametrize("peer_eligible", [False, True])
+def test_dp_step_samples_on_the_slices_only_when_every_rank_can(peer_eligible):
+    runner = SimpleNamespace(
+        _dp_lockstep_enabled=lambda: True,
+        num_tokens_paddings=[16, 2048],
+        _expert_relayout=None,
+        _dp_step_index=0,
+        _dp_step_reduce=False,
+    )
+    runner._dp_step_max = lambda t, g: TPUModelRunner._dp_step_max(runner, t, g)
+
+    def reduce(tensor, **kwargs):
+        assert tensor.tolist()[10] == -1  # this rank can
+        tensor[10] = -1 if peer_eligible else 0
+
+    with (
+        patch("vllm.distributed.parallel_state.get_dp_group") as group,
+        patch.object(torch.distributed, "all_reduce", side_effect=reduce),
+    ):
+        group.return_value.cpu_group = "cpu-group"
+        TPUModelRunner._dp_coordinated_step(runner, 12, 1, shard_samples=True)
+    assert runner._dp_step_shard_samples is peer_eligible
+
+
+def _shard_samples_runner(**batch):
+    fields = dict(
+        num_reqs=2,
+        max_num_logprobs=None,
+        all_greedy=False,
+        top_k_cpu_tensor=torch.tensor([0, 129280, 7], dtype=torch.int32),
+        top_p_cpu_tensor=torch.tensor([1.0, 1.0, 0.5]),
+    )
+    fields.update(batch)
+    runner = SimpleNamespace(
+        _vocab_parallel_model=SimpleNamespace(
+            vocab_parallel_heads=SimpleNamespace(fp8=True)
+        ),
+        rejection_sampler=SimpleNamespace(synthetic_mode=True),
+        vocab_size=129280,
+        input_batch=SimpleNamespace(**fields),
+    )
+    runner._samples_on_slices = lambda: TPUModelRunner._samples_on_slices(runner)
+    return runner
+
+
+def _spec_output(drafts=((1, 2),), structured=False):
+    return SimpleNamespace(
+        has_structured_output_requests=structured,
+        scheduled_spec_decode_tokens=dict(enumerate(drafts)),
+    )
+
+
+def test_shard_samples_need_a_verify_chunk_without_full_row_consumers():
+    """Rows sample on the (FP8) vocabulary slices only when nothing reads a
+    full logits row: no grammar, logprobs or top-k/top-p (row 2's filters are
+    outside the 2 active requests), and synthetic or greedy acceptance."""
+    eligible = TPUModelRunner._shard_samples_eligible
+    assert eligible(_shard_samples_runner(), _spec_output(), 1)
+    assert not eligible(_shard_samples_runner(), _spec_output(), 2)
+    assert not eligible(_shard_samples_runner(), _spec_output(drafts=((),)), 1)
+    assert not eligible(_shard_samples_runner(), _spec_output(structured=True), 1)
+    assert not eligible(_shard_samples_runner(max_num_logprobs=0), _spec_output(), 1)
+    assert not eligible(_shard_samples_runner(num_reqs=3), _spec_output(), 1)
+    runner = _shard_samples_runner()
+    runner.rejection_sampler.synthetic_mode = False
+    assert not eligible(runner, _spec_output(), 1)
+    runner.input_batch.all_greedy = True
+    assert eligible(runner, _spec_output(), 1)
+    runner._vocab_parallel_model.vocab_parallel_heads.fp8 = False
+    assert not eligible(runner, _spec_output(), 1)
+    runner._vocab_parallel_model = None
+    assert not eligible(runner, _spec_output(), 1)
+
+
+def test_target_row_params_follow_the_verify_rows():
+    """Each request's draft rows, then its bonus row: the request's BF16
+    temperature (0 for greedy) and the draft slot a row's draw skips (-1 for
+    a bonus row). Padding rows are greedy."""
+    runner = SimpleNamespace(
+        _target_row_params=None,
+        device="cpu",
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor([9.0, 1.0, 0.0, 0.7])
+        ),
+    )
+    metadata = SimpleNamespace(draft_lengths_cpu=np.array([2, 0, 3], np.int32))
+    params = TPUModelRunner._target_row_params_for(runner, metadata, 1, 3, 8)
+    temperature = params[0].view(torch.float32)
+    bf16_07 = torch.tensor(0.7).to(torch.bfloat16).float().item()
+    assert temperature.tolist() == [1.0, 1.0, 1.0, 0.0] + [bf16_07] * 4
+    assert params[1].tolist() == [0, 1, -1, -1, 2, 3, 4, -1]
+    padded = TPUModelRunner._target_row_params_for(runner, metadata, 1, 3, 16)
+    assert padded[1, 8:].tolist() == [-1] * 8
+    assert padded[0, 8:].tolist() == [0] * 8
+    assert TPUModelRunner._target_row_params_for(runner, metadata, 1, 3, 16) is padded
 
 
 @pytest.mark.parametrize("one_host", [True, False])
