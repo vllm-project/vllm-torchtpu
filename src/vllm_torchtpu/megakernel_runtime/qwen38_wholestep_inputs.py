@@ -99,10 +99,10 @@ def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per
         [_fit(tab[0].reshape(n_req, -1)[:, 0].astype(jnp.int32), nreq) for tab in tables]
     )
     ids = jnp.where(live[None], ids, 0).reshape(-1)
-    ring, _ = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
-    ring = ring.reshape(len(tables), nreq, RING_ROWS, IDX_DIM)
+    raw = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
+    ring = raw[0].reshape(len(tables), nreq, RING_ROWS, IDX_DIM)
     ring = jnp.where((ctx > 0)[None, :, None, None], ring, 0).astype(jnp.bfloat16)
-    return mtab, cktab, ring.reshape(-1, RING_ROWS, IDX_DIM)
+    return mtab, cktab, ring.reshape(-1, RING_ROWS, IDX_DIM), raw
 
 
 def qsa_step_inputs(
@@ -134,6 +134,9 @@ def qsa_step_inputs(
     (the indexer's `hbm_tables` form) instead of `[layers * requests, cols]`.
     `manager_pages` = N > 0: `qsa_cktab` holds one entry per run of N consecutive kernel pages,
     `first page // N` (`QSAFullIndexedBlock.manager_pages`); N divides a block column's pages.
+    `ring_raw` (not a kernel input): the `(ring, tags)` rows read for `qsa_ring`, as
+    `read_ring_and_tags` returns them, `[layers * nreq, ...]`; idle requests read the
+    null page.
     """
     n_req = len(context)
     nreq = M // T
@@ -153,14 +156,14 @@ def qsa_step_inputs(
     # mapping.
     lp = pool.shape[1] // 128
     if envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS:
-        mtab, cktab, ring = _layer_batched_tables(
+        mtab, cktab, ring, ring_raw = _layer_batched_tables(
             pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp
         )
         if not layer_major_tables:
             mtab = mtab.reshape(-1, mtab.shape[-1])
             cktab = cktab.reshape(-1, cktab.shape[-1])
     else:
-        mtab, cktab, rings = [], [], []
+        mtab, cktab, rings, raws = [], [], [], []
         for (ring_ids, main, comp), (_, cslot) in zip(tables, slots, strict=True):
             main = _fit(main.reshape(n_req, -1).astype(jnp.int32), nreq)
             comp = _fit(comp.reshape(n_req, -1).astype(jnp.int32), nreq)
@@ -181,11 +184,14 @@ def qsa_step_inputs(
                 nreq, cols * lp
             )
             cktab.append(pages[:, :n_ck].astype(jnp.int32))
-            ring, _ = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
-            ring = ring.reshape(nreq, RING_ROWS, IDX_DIM)
+            raws.append(
+                read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
+            )
+            ring = raws[-1][0].reshape(nreq, RING_ROWS, IDX_DIM)
             rings.append(jnp.where((ctx > 0)[:, None, None], ring, 0).astype(jnp.bfloat16))
         stack = jnp.stack if layer_major_tables else jnp.concatenate
         mtab, cktab, ring = stack(mtab), stack(cktab), jnp.concatenate(rings)
+        ring_raw = tuple(jnp.concatenate(x) for x in zip(*raws, strict=True))
 
     if manager_pages:
         cktab = manager_page_table(cktab, manager_pages, lp, carrier_pages_per_block(pool))
@@ -212,4 +218,5 @@ def qsa_step_inputs(
         "qsa_ctx": ctx,
         "qsa_ring": ring,
         "qsa_rope_ck": trig32(jnp.maximum(j0, 0))[:, None, :],
+        "ring_raw": ring_raw,
     }

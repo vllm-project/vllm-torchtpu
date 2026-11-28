@@ -23,6 +23,7 @@ page per column, which only selects correctly while a row selects all its groups
 to 4 * budget tokens): w07ar real AL 2.59 vs ~3.3 at AgentX contexts.
 """
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -49,7 +50,9 @@ def test_compressed_pages_match_stock_expand(block_tokens, slot, monkeypatch):
     monkeypatch.setattr(
         wsi,
         "read_ring_and_tags",
-        lambda pool, ids, n, m: (jnp.zeros((len(ids), n), jnp.bfloat16), None),
+        lambda pool, ids, n, m: (
+            jnp.zeros((len(ids), n), jnp.bfloat16), jnp.zeros((len(ids), m), jnp.int32)
+        ),
     )
     pool = jnp.zeros((64, block_tokens, 1, 4, 256), jnp.float8_e4m3fn)
     nreq, T, max_groups = 2, 4, 1024
@@ -95,7 +98,9 @@ def test_long_request_tables_match_stock_selection_addressing(monkeypatch):
     monkeypatch.setattr(
         wsi,
         "read_ring_and_tags",
-        lambda pool, ids, n, m: (jnp.zeros((len(ids), n), jnp.bfloat16), None),
+        lambda pool, ids, n, m: (
+            jnp.zeros((len(ids), n), jnp.bfloat16), jnp.zeros((len(ids), m), jnp.int32)
+        ),
     )
     pool = jnp.zeros((4096, 512, 1, 4, 256), jnp.float8_e4m3fn)
     nreq, T, max_groups, slot = 2, 4, 32768, 1
@@ -162,7 +167,7 @@ def test_layer_batched_inputs_match_the_per_layer_loop(layer_major, monkeypatch)
 
     def fake_read(pool, ids, n, m):  # ring rows that name the page they were read from
         rows = ids.astype(jnp.float32)[:, None] + jnp.arange(n, dtype=jnp.float32)[None] / n
-        return rows.astype(jnp.bfloat16), None
+        return rows.astype(jnp.bfloat16), jnp.tile(ids[:, None], (1, m))
 
     monkeypatch.setattr(wsi, "read_ring_and_tags", fake_read)
     pool = jnp.zeros((256, 512, 1, 4, 256), jnp.float8_e4m3fn)
@@ -195,9 +200,10 @@ def test_layer_batched_inputs_match_the_per_layer_loop(layer_major, monkeypatch)
     got = qsa_step_inputs(*args, **kw)
     assert want.keys() == got.keys()
     for k in want:
-        a, b = np.asarray(want[k]), np.asarray(got[k])
-        assert a.shape == b.shape and a.dtype == b.dtype, k
-        np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8), err_msg=k)
+        for a, b in zip(jax.tree.leaves(want[k]), jax.tree.leaves(got[k]), strict=True):
+            a, b = np.asarray(a), np.asarray(b)
+            assert a.shape == b.shape and a.dtype == b.dtype, k
+            np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8), err_msg=k)
 
 
 @pytest.mark.parametrize("n_blocks", [None, 50])
@@ -240,7 +246,9 @@ def test_manager_page_table_expands_to_the_per_page_table(mp, batched, monkeypat
 
     monkeypatch.setattr(
         wsi, "read_ring_and_tags",
-        lambda pool, ids, n, m: (jnp.zeros((len(ids), n), jnp.bfloat16), None),
+        lambda pool, ids, n, m: (
+            jnp.zeros((len(ids), n), jnp.bfloat16), jnp.zeros((len(ids), m), jnp.int32)
+        ),
     )
     monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", batched, raising=False)
     pool = jnp.zeros((4096, 512, 1, 4, 256), jnp.float8_e4m3fn)
