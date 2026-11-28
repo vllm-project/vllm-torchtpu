@@ -2607,6 +2607,58 @@ def test_kimi_vision_qkv_materialization_is_skipped_while_compiling(
     assert kimi_vit._materialize_vision_qkv(None, (), (qkv, None)) is None
 
 
+def test_kimi_vision_pos_embeds_hook_matches_upstream_and_leaves_replay_alone(
+    monkeypatch,
+) -> None:
+    """The tower's pre-hook passes the patch embedding its position table as
+    `pos_embeds`: eagerly the result is upstream's, the table added is the one
+    `_materialized` returns, and encoder replay's own `pos_embeds` pass through
+    untouched, also under the fullgraph compile replay uses."""
+    from vllm.model_executor.models.kimi_k25_vit import MoonVision3dPatchEmbed
+
+    from vllm_torchtpu.models.vllm.kimi_k3 import kimi_vit
+
+    # CPU CI has no TPU device registered with PyTorch, and this test has no
+    # model_config for the platform's normalization.
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    monkeypatch.setattr(current_platform, "check_and_update_config", lambda _: None)
+    with set_current_vllm_config(VllmConfig()):
+        # A 4x4 grid on a 4x4 table: get_pos_embeds returns the table itself.
+        patch_embed = MoonVision3dPatchEmbed(
+            out_dim=8, patch_size=2, pos_emb_height=4, pos_emb_width=4, pos_emb_time=1
+        )
+    gen = torch.Generator().manual_seed(0)
+    for param in patch_embed.parameters():
+        param.data.normal_(generator=gen)
+    pixels = torch.randn(16, 3, 2, 2, generator=gen)
+    grid = [[1, 4, 4]]
+    expected = patch_embed(pixels, grid)
+    table = patch_embed.pos_emb.get_pos_embeds(grid)
+    expected_shifted = patch_embed(pixels, None, pos_embeds=table + 1)
+    patch_embed.register_forward_pre_hook(
+        kimi_vit._materialize_pos_embeds, with_kwargs=True
+    )
+
+    torch.testing.assert_close(patch_embed(pixels, grid), expected, rtol=0, atol=0)
+    monkeypatch.setattr(kimi_vit, "_materialized", lambda tensor: tensor + 1)
+    torch.testing.assert_close(
+        patch_embed(pixels, grid), expected_shifted, rtol=0, atol=0
+    )
+
+    def fail(*args, **kwargs):
+        raise AssertionError("encoder replay rebuilt the position table")
+
+    monkeypatch.setattr(kimi_vit, "_materialized", fail)
+    monkeypatch.setattr(patch_embed.pos_emb, "get_pos_embeds", fail)
+    replay = torch.compile(
+        lambda x, pos_embeds: patch_embed(x, None, pos_embeds=pos_embeds),
+        backend="eager",
+        fullgraph=True,
+    )
+    torch.testing.assert_close(replay(pixels, table), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     ("budget", "items", "grid"),
     [
