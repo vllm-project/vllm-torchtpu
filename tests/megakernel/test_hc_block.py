@@ -224,3 +224,71 @@ class _SwappedInjection(HCSublayer):
 def test_hc_moe_fault_is_caught():
     res, ref = _run_hc_moe(1, _SwappedInjection)
     assert float(np.max(np.abs(res[0] - ref))) > 2e-2
+
+
+
+@pytest.mark.parametrize("R,hier", [(2, 0), (8, 1), (8, 2)])
+def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
+    """B = 4 valid rows under MR = 8 payload rows (`hc_fold`): the ring sends the valid
+    rows folded into MR rows of h / 2 lanes, and the unfolded sum equals the `[MR, h]`
+    payload's."""
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.megakernel.blocks.hc import comm as hc_comm
+    from vllm_torchtpu.megakernel.comm import AllReduceRing
+    from vllm_torchtpu.megakernel.ops import I32
+
+    devs = jax.devices("cpu")
+    assert len(devs) >= R, f"Expected >= {R} CPU devices, found {len(devs)}"
+    h = 512  # h / 2 / 2 = 128 lanes: the pair halves of hier = 2 stay lane-aligned
+    ex = ExecSpec(R=R, B=4, T=1, ctx=128, interpret=True,
+                  tiles=dataclasses.replace(_TILES, hier=hier))
+    assert hc_comm.hc_fold(ex, h) == 2
+
+    def run(ex_p):
+        """All-reduce of 4 valid rows with the ring (and buffers) planned for `ex_p`."""
+        cp = dataclasses.replace(hc_comm.hc_comm_params(ex_p, h), B=4)
+        reqs = {q.name: q.spec for q in hc_comm.hc_comm_scratch(ex_p, h)}
+        names = list(reqs)
+
+        def body(x_ref, out_ref, *scr_refs):
+            scr = {n[3:]: r for n, r in zip(names, scr_refs)}
+            me = lax.axis_index("tp").astype(I32)
+            if R > 1:
+                bar = pltpu.get_barrier_semaphore()
+                for off in range(1, R):
+                    pl.semaphore_signal(bar, 1, device_id=(me ^ off,),
+                                        device_id_type=pl.DeviceIdType.MESH)
+                pl.semaphore_wait(bar, R - 1)
+            ring = AllReduceRing(cp, scr, me)
+            for i, slot in enumerate((0, 1, 0)):
+                out_ref[...] = ring.unfold(ring.allreduce(slot, x_ref[...], i < 2))[0:4]
+            ring.drain_sends()
+
+        call = pl.pallas_call(
+            body,
+            out_shape=jax.ShapeDtypeStruct((4, h), F32),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+            scratch_shapes=[reqs[n] for n in names],
+            compiler_params=pltpu.CompilerParams(collective_id=0),
+            interpret=pltpu.InterpretParams(),
+        )
+        step = jax.jit(
+            jax.shard_map(
+                lambda x: call(x[0])[None],
+                mesh=Mesh(devs[:R], ("tp",)),
+                in_specs=(P("tp"),),
+                out_specs=P("tp"),
+                check_vma=False,
+            )
+        )
+        x = jax.random.normal(jax.random.PRNGKey(7), (R, ex.MB, h), F32)
+        return np.asarray(step(x))
+
+    ex8 = dataclasses.replace(ex, B=8)  # same MR, all rows valid: the unfolded payload
+    assert hc_comm.hc_fold(ex8, h) == 1
+    np.testing.assert_array_equal(run(ex), run(ex8))

@@ -260,7 +260,8 @@ class HCSublayer(Block):
         if part is None:
             return None
         if self.allreduce:
-            block = hc_ring(ctx, self.h).allreduce(self.ar_slot, part, l == 0)
+            ring = hc_ring(ctx, self.h)
+            block = ring.unfold(ring.allreduce(self.ar_slot, part, l == 0))
         else:
             block = part
         self._combine(ctx, block)

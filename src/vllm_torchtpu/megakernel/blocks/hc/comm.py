@@ -16,7 +16,8 @@
 The core ring reduces `[MB, g.H]`, the full residual width. A hyper-connection
 sublayer produces an `h = g.H / NHC` wide partial, so its blocks share one
 `AllReduceRing` instance built over `h` with its own `hc_`-prefixed buffers.
-The payload is always unfolded (`[MR, h]`).
+The payload is `[MR, h]`, or the valid rows folded into `MR` rows of `h / f` lanes
+when the bucket has fewer valid rows than payload rows (`hc_fold`).
 """
 
 from __future__ import annotations
@@ -45,14 +46,26 @@ _BUF_NAMES = (
 )
 
 
+def hc_fold(ex: ExecSpec, h: int) -> int:
+    """Column chunks the `[B, h]` payload folds into when `B < MR` (`MR = B x fold`
+    rows of `h / fold` lanes): only the valid rows travel; 1 = unfolded `[MR, h]`."""
+    B, MR = ex.B, ex.MR
+    if B >= MR or MR % B or h % (MR // B) or (h // (MR // B)) % 128:
+        return 1
+    return MR // B
+
+
 def hc_comm_params(ex: ExecSpec, h: int) -> CommParams:
-    """`CommParams` of an unfolded `[MR, h]` all-reduce over `ex.R` ranks."""
+    """`CommParams` of the `[MR, h]` all-reduce over `ex.R` ranks, folded to `[MR, h / f]`
+    when the bucket has fewer valid rows than payload rows (`hc_fold`)."""
     R = ex.R
     tiles = ex.resolved_tiles
+    fold = hc_fold(ex, h)
+    pc = h // fold
     hier = tiles.hier if R > 1 else 0
     if hier in (1, 2) and R != 8:
         hier = 0
-    if hier == 2 and (h // 2) % 128 != 0:
+    if hier == 2 and (pc // 2) % 128 != 0:
         hier = 1
     n_hier3 = max(1, R.bit_length() - 1)
     rounds = (
@@ -69,15 +82,15 @@ def hc_comm_params(ex: ExecSpec, h: int) -> CommParams:
         MB=ex.MB,
         H=h,
         PR=ex.MR,
-        PC=h,
-        HPC=1,
+        PC=pc,
+        HPC=fold,
         HIER=hier,
         RSAG=False,
-        WAR=True,
+        WAR=fold == 1,
         AR_R=ex.MR,
-        AR_C=h,
-        CW=h // R,
-        HC2=h // 2,
+        AR_C=pc,
+        CW=pc // R,
+        HC2=pc // 2,
         AR_ROUNDS=rounds,
         AR_PEERS=peers,
         N_HIER3=n_hier3,
