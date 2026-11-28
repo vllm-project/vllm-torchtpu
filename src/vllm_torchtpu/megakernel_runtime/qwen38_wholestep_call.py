@@ -776,20 +776,24 @@ def build_wholestep_call(
             layer_major_tables=LONG_CONTEXT["hbm_tables"],
             manager_pages=KEY_MP,
         )
-        return tuple(d[n] for n in names)
+        return tuple(d[n] for n in names) + (d["ring_raw"] if reuse else ())
 
+    # VLLM_TPU_GLUE_CUTS=ringreuse: kernel extras, then the raw ring rows and tags the
+    # cache writer reuses instead of reading them again.
+    reuse = glue_cut("ringreuse")
+    raw_specs = (tp, tp) if reuse else ()
     inputs = jax.shard_map(
         per_rank_inputs,
         mesh=mesh,
         in_specs=(tp, rep, rep, rep, rep, rep),
-        out_specs=out_specs_in,
+        out_specs=out_specs_in + raw_specs,
         check_vma=False,
     )
     inputs_t = jax.shard_map(
         lambda *a: per_rank_inputs(*a, lo=n_att, hi=n_qsa),
         mesh=mesh,
         in_specs=(tp, rep, rep, rep, rep, rep),
-        out_specs=out_specs_in,
+        out_specs=out_specs_in + raw_specs,
         check_vma=False,
     )
 
@@ -815,12 +819,20 @@ def build_wholestep_call(
 
     def per_rank_writes(pool, conv_ck, rec_ck, wb, kv, kr, ir, tables_flat, positions, starts,
                         context, trig, norms_flat, *rest):
+        ring_tags = None
+        if reuse:
+            ring, tags, *rest = rest
         if tail:  # the tail kernel's rows: layer n_att of this call's QSA layers
-            kv_t, kr_t, ir_t, *rank = rest
+            kv_t, kr_t, ir_t, *rest = rest
             kv, kr, ir = (jnp.concatenate([a, b[:1]]) for a, b in
                           ((kv, kv_t), (kr, kr_t), (ir, ir_t)))
-        else:
-            rank = rest
+            if reuse:
+                ring_t, tags_t, *rest = rest
+                ring = jnp.concatenate([ring, ring_t])
+                tags = jnp.concatenate([tags, tags_t])
+        if reuse:
+            ring_tags = (ring, tags)
+        rank = rest
         pool = scatter_gdn_ckpts_fast(
             pool, conv_ck, rec_ck, wb, layout=layout, interpret=interpret,
             hist=io_lean("conv", rows=B),
@@ -841,13 +853,14 @@ def build_wholestep_call(
             pool, rows, norms, tables, qsa_layers, positions, trig, starts, context,
             compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim, max_query_len=T,
             num_requests=M // T, dcp=dcp, compressed_dcp=dcp if compressed_dcp() else None,
+            ring_tags=ring_tags,
         )
 
     writes = jax.shard_map(
         per_rank_writes,
         mesh=mesh,
-        in_specs=(tp, tp, tp, rep, tp, tp, tp, rep, rep, rep, rep, rep, rep)
-        + ((tp, tp, tp) if tail else ())
+        in_specs=(tp, tp, tp, rep, tp, tp, tp, rep, rep, rep, rep, rep, rep) + raw_specs
+        + ((tp, tp, tp) + raw_specs if tail else ())
         + ((tp,) if dcp_size > 1 else ()),
         out_specs=tp,
         check_vma=False,
@@ -878,20 +891,23 @@ def build_wholestep_call(
         rank = args[i + 4 + 2 * n_qsa :]  # main-KV DCP: the pair rank, int32 [1] per rank
         x = pad(hidden)
         rb, wb, hi = gdn_blocks(meta, NS, write)
-        xs = dict(zip(names, inputs(pool, tables, positions, starts, context, trig)))
+        xin = inputs(pool, tables, positions, starts, context, trig)
+        raw = tuple(xin[len(names):])
+        xs = dict(zip(names, xin[: len(names)], strict=True))
         xs.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
         outs = fn(pos0, x, *(xs[k] for k in fn.extra_names), *w)
         res, conv_ck, rec_ck, kv, kr, ir = outs[:6]
         sel_ids = outs[6 + int(stats)] if export_main else None
         extra: tuple = ()
         if tail:  # the pool is read-only in both kernels; every write follows them
-            xt = dict(zip(names, inputs_t(pool, tables, positions, starts, context, trig)))
+            xin_t = inputs_t(pool, tables, positions, starts, context, trig)
+            xt = dict(zip(names, xin_t[: len(names)], strict=True))
             outs_t = fn_t(pos0, res, *(xt[k] for k in fn_t.extra_names), *w_t)
-            res, extra = outs_t[0], tuple(outs_t[1:4])
+            res, extra = outs_t[0], tuple(outs_t[1:4]) + tuple(xin_t[len(names):])
             if export:  # no GDN checkpoints in the tail kernel: (res, kv, kr, ir, ids)
                 sel_ids = outs_t[4]
         pool = writes(pool, conv_ck, rec_ck, wb, kv, kr, ir, tables, positions, starts, context,
-                      trig, norms, *extra, *rank)
+                      trig, norms, *raw, *extra, *rank)
         ret = (unpad(res), pool) + ((outs[6],) if stats else ())
         return ret + ((export_rows(sel_ids, context, starts),) if export else ())
 

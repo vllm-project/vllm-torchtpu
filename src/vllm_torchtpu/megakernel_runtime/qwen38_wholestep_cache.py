@@ -88,6 +88,7 @@ def wholestep_qsa_writes(
     batched: bool = True,
     dcp: tuple[Any, int] | None = None,
     compressed_dcp: tuple[Any, int] | None = None,
+    ring_tags: tuple[Any, Any] | None = None,
 ) -> Any:
     """Write every QSA layer's step tokens, in layer order; returns the pool.
 
@@ -107,9 +108,22 @@ def wholestep_qsa_writes(
       their owner rank (`qsa_cache_writes`' rule); compressed keys and rings stay replicated
       unless `compressed_dcp` (VLLM_TPU_QSA_COMPRESSED_DCP, the same pair): then each rank writes
       only its owned groups' compressed keys.
+    ring_tags: the layers' ring rows and tags `[L * num_requests, ...]` as
+      `read_ring_and_tags` returned them before the kernel (`qsa_step_inputs`), read
+      again otherwise: nothing writes a ring page in between, and idle requests' rows
+      (null page there) are neither read nor written by the updates. Batched / stacked
+      writers only.
     """
     n = len(context)
     nreq = n if num_requests is None else min(n, num_requests)
+    if ring_tags is not None:
+        assert num_requests is not None, "ring_tags rows are per kernel request"
+        ring_tags = tuple(
+            x.reshape(len(layers), num_requests, -1)[:, :nreq].reshape(
+                len(layers) * nreq, -1
+            )
+            for x in ring_tags
+        )
     context, starts = context[:nreq], starts[: nreq + 1]
     tables = [
         (r.reshape(n, -1)[:nreq, 0], m.reshape(n, -1)[:nreq], c.reshape(n, -1)[:nreq])
@@ -120,12 +134,12 @@ def wholestep_qsa_writes(
             return _stacked_writes(
                 pool, rows, norms, tables, layers, positions, trig, starts, context,
                 compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim,
-                dcp=dcp, compressed_dcp=compressed_dcp,
+                dcp=dcp, compressed_dcp=compressed_dcp, ring_tags=ring_tags,
             )
         return _batched_writes(
             pool, rows, norms, tables, layers, positions, trig, starts, context,
             compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim, dcp=dcp,
-            compressed_dcp=compressed_dcp,
+            compressed_dcp=compressed_dcp, ring_tags=ring_tags,
         )
     for (key, value, index_k), (nk, nik), (ring, main, comp), lay in zip(
         rows, norms, tables, layers, strict=True
@@ -159,7 +173,8 @@ def wholestep_qsa_writes(
 
 
 def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, context, *,
-                    compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None):
+                    compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None,
+                    ring_tags=None):
     """`qsa_cache_writes`' unfused sequence for all layers at once.
 
     Each layer's main K/V and compressed keys still go through their own writer (paired
@@ -192,7 +207,9 @@ def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     raw = jnp.stack([r[2] for r in rows])
     ring_rows = math.ceil(compress_ratio / 8) * 8
     ids = _ring_ids(tables)
-    ring, tags = read_ring_and_tags(pool, ids, ring_rows * raw.shape[-1], ring_rows * 2)
+    ring, tags = ring_tags if ring_tags is not None else read_ring_and_tags(
+        pool, ids, ring_rows * raw.shape[-1], ring_rows * 2
+    )
     ring = ring.reshape(L, nreq, ring_rows, -1)
     tags = tags.reshape(L, nreq, ring_rows, 2)
     # VLLM_TPU_GLUE_CUTS=ringsel: ring row r is request r's (`slots` is r or -1), so the
@@ -253,7 +270,8 @@ def _stacked_ok(pool, layers, count: int) -> bool:
 
 
 def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, context, *,
-                    compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None):
+                    compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None,
+                    ring_tags=None):
     """`_batched_writes` with every per-layer writer stacked over the layer axis.
 
     For decode-sized steps (not a multiple of 128 tokens) the stock main K/V writer is
@@ -325,7 +343,9 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     raw = jnp.stack([r[2] for r in rows])
     ring_rows = math.ceil(compress_ratio / 8) * 8
     ids = _ring_ids(tables)
-    ring, tags = read_ring_and_tags(pool, ids, ring_rows * raw.shape[-1], ring_rows * 2)
+    ring, tags = ring_tags if ring_tags is not None else read_ring_and_tags(
+        pool, ids, ring_rows * raw.shape[-1], ring_rows * 2
+    )
     ring = ring.reshape(L, nreq, ring_rows, -1)
     tags = tags.reshape(L, nreq, ring_rows, 2)
     # VLLM_TPU_GLUE_CUTS=ringsel: ring row r is request r's (`slots` is r or -1), so the

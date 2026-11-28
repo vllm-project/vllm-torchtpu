@@ -59,6 +59,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.qwen4_exp import pooled_qsa
+from vllm_torchtpu.kernels.qwen4_exp.qsa_state import read_ring_and_tags
 from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_cache import (
     QSALayerCache,
     wholestep_qsa_writes,
@@ -206,6 +207,7 @@ def whole(
     num_requests=None,
     batched=True,
     lean_ring=False,
+    reuse_ring=False,
 ):
     from vllm_torchtpu.megakernel_runtime.qwen38_io_lean import ring_columns
 
@@ -223,7 +225,8 @@ def whole(
         positions,
         trig,
         starts,
-        context: wholestep_qsa_writes(
+        context,
+        ring_tags: wholestep_qsa_writes(
             pool,
             rows,
             norms,
@@ -239,6 +242,7 @@ def whole(
             max_query_len=T,
             num_requests=num_requests,
             batched=batched,
+            ring_tags=ring_tags,
         )
     )
     rows = [(p["key"], p["value"], p["index_qk"][:, -INDEX_DIM:]) for p in per_layer]
@@ -251,7 +255,12 @@ def whole(
         )
         for ring in rings
     ]
-    return fn(pool, rows, norms, tabs, positions, trig, starts, context)
+    ring_tags = None
+    if reuse_ring:  # read before the writes, as the whole-step kernel inputs do
+        live = np.diff(np.asarray(starts))[:num_requests] > 0
+        ids = jnp.asarray(np.concatenate([np.where(live, r[:num_requests, 0], 0) for r in rings]))
+        ring_tags = read_ring_and_tags(pool, ids, 8 * INDEX_DIM, 8 * 2)
+    return fn(pool, rows, norms, tabs, positions, trig, starts, context, ring_tags)
 
 
 # Contexts on every ring / compression-group phase and a page crossing; two idle rows.
@@ -266,8 +275,9 @@ ACCEPTED = [1, 4, 2, 0, 3, 1, 0, 4]
 )  # the fused writer keeps the per-layer sequence (batched is ignored there)
 @pytest.mark.parametrize("pad", [0, 4])
 @pytest.mark.parametrize("unique", [False, True])
+@pytest.mark.parametrize("reuse_ring", [False, True])
 def test_wholestep_qsa_writes_match_stock_over_two_steps(
-    interpret, monkeypatch, fused, batched, stacked, pad, unique
+    interpret, monkeypatch, fused, batched, stacked, pad, unique, reuse_ring
 ):
     """`pad` idle requests past the kernel's request count (the runner's max_num_seqs
     rows):
@@ -277,6 +287,8 @@ def test_wholestep_qsa_writes_match_stock_over_two_steps(
     monkeypatch.setattr(envs, "VLLM_TPU_QSA_FUSED_KV_WRITE", fused)
     if unique and not stacked:
         pytest.skip("the unique compressed writer runs under the stacked writes only")
+    if reuse_ring and (fused or not batched):
+        pytest.skip("only the batched / stacked writers take the kernel inputs' ring read")
     monkeypatch.setattr(envs, "VLLM_TPU_MK_STACKED_QSA_WRITES", stacked)
     monkeypatch.setattr(envs, "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE", unique)
     if stacked:
@@ -313,8 +325,9 @@ def test_wholestep_qsa_writes_match_stock_over_two_steps(
             main,
             comp,
             rings,
-            num_requests=len(CONTEXTS) if pad else None,
+            num_requests=len(CONTEXTS) if pad or reuse_ring else None,
             batched=batched,
+            reuse_ring=reuse_ring,
         )
         assert not np.array_equal(raw(p_stock), raw(pool0)), "nothing written"
         np.testing.assert_array_equal(raw(p_whole), raw(p_stock))
