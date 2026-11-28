@@ -69,6 +69,15 @@ _INLINE_ISSUE_PAGES = 16
 # decode 117.9 -> 101.0 us per call (rho .85), 100.7 -> 82.4 (rho .97);
 # planned fp8 5 requests 13.3 -> 12.3. Which calls run units: `_unit_groups`.
 DECODE_UNIT_GROUPS = 4
+# ... and in 4-bit calls of at least `WIDE_UNIT_MIN_TILES` tiles. Six chains
+# fill more of each other's gaps (kernel bench, served decode layer, lse us
+# per layer at 384 tokens: 49.2 -> 47.0; both-heads mixed-step call of 46
+# requests at 512 tokens: 55.8 -> 54.5) at 25.1K bundles of code, still
+# clear of the code-heavy-neighbour cost `UNIT_MAX_PAGES` describes at those
+# sizes; smaller calls keep 4 (their 48-256-token calls do pay it at 6).
+# 8-bit calls were not measured at 6 and keep 4.
+DECODE_UNIT_GROUPS_WIDE = 6
+WIDE_UNIT_MIN_TILES = 48
 # Units hold groups of at most this many pages; wider groups run one at a
 # time. 8-bit unit bodies of 32-page groups spill (twin c16, j-7ca00ad7, 3-5
 # requests +0.26-0.42 ms/step). 4-bit units once took any width (capping
@@ -1177,7 +1186,7 @@ def _attention_call(
     spread = (
         _spread_scratch(pages_per_step, page_size) if limited or kernel_limits else []
     )
-    unit_groups = _unit_groups(transposed, tiles, inline_issue)
+    unit_groups = _unit_groups(transposed, tiles, inline_issue, fp4)
     # One wait per unit instead of per group (kernel bench, served decode
     # layer at 384 tokens: -1%); its unit semaphores need every grid step to
     # be a call of its own, starting at group 0.
@@ -1301,16 +1310,21 @@ def _spread_scratch(pages_per_step, page_size):
     return [pltpu.VMEM((pages_per_step, pages_per_step * page_size), jnp.bfloat16)]
 
 
-def _unit_groups(transposed: bool, num_tiles: int, inline_issue: bool) -> int:
+def _unit_groups(
+    transposed: bool, num_tiles: int, inline_issue: bool, fp4: bool = False
+) -> int:
     """`_kernel`'s ``unit_groups`` for a call of `num_tiles` tiles
-    (`DECODE_UNIT_GROUPS`). None for one tile (twin c16 1-request decode
-    7.6 -> 14.5 us per layer with units, j-6852856d), nor for calls that
-    issue a wide group's next copies inside its body (`inline_issue`, one
-    KV head: c48), whose groups are wide and throughput-bound as served
+    (`DECODE_UNIT_GROUPS`, `DECODE_UNIT_GROUPS_WIDE`). None for one tile
+    (twin c16 1-request decode 7.6 -> 14.5 us per layer with units,
+    j-6852856d), nor for calls that issue a wide group's next copies inside
+    its body (`inline_issue`, one KV head: c48), whose groups are wide and
+    throughput-bound as served
     (bucket-padded c48 decode at rho .9, kernel bench: +3-8 % as units,
     b8 / b9 / b10; c48 twin b34 +0.54 ms/step, j-fa0ca313)."""
     if transposed or not MAX_FREE or num_tiles == 1 or inline_issue:
         return 1
+    if fp4 and num_tiles >= WIDE_UNIT_MIN_TILES:
+        return DECODE_UNIT_GROUPS_WIDE
     return DECODE_UNIT_GROUPS
 
 

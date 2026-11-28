@@ -446,12 +446,14 @@ def test_decode_units_match_reference(
 ):
     """8-token tiles of calls over several KV heads run in units of
     `DECODE_UNIT_GROUPS` groups (`ordered`: their tile pairs in width order,
-    `_width_order`): group counts per step that are not multiples of it,
+    `_width_order`, and 4-bit units of `DECODE_UNIT_GROUPS_WIDE` groups):
+    group counts per step that are not multiples of it,
     steps shorter than a unit and its remainder, units holding padding tiles
     and tiles of several groups, paired and unpaired finishes, and page
     copies issued across steps and calls (`run_unit`'s count)."""
     if ordered:
         monkeypatch.setattr(msa_attention_lse, "WIDTH_ORDER_MIN_TILES", 2)
+        monkeypatch.setattr(msa_attention_lse, "WIDE_UNIT_MIN_TILES", 2)
     monkeypatch.setitem(globals(), "PAGES", 96)
     monkeypatch.setitem(globals(), "TOPK", 16)
     monkeypatch.setattr(msa_attention_lse, "UNIT_TILES_PER_STEP", most_tiles)
