@@ -219,15 +219,21 @@ class AllReduceRing:
                 [ag_recv[slot, j] for j in range(R)], axis=-1
             ).astype(F32)
 
+    def unfold(self, tot):
+        """`allreduce`'s result as `[B, H]` rows (a folded payload's chunks side by side)."""
+        cp = self.cp
+        if cp.WAR:
+            return tot
+        return jnp.concatenate(
+            [tot[j * cp.B : (j + 1) * cp.B] for j in range(cp.HPC)], axis=-1
+        )
+
     def add_residual(self, tot):
         """Unfold `tot` if folded and add to `scr['res']` with BF16 rounding."""
         cp, scr, sc = self.cp, self.scr, self.sc
         res = scr["res"]
         with sc("ar_res"):
-            if not cp.WAR:
-                tot = jnp.concatenate(
-                    [tot[j * cp.B : (j + 1) * cp.B] for j in range(cp.HPC)], axis=-1
-                )
+            tot = self.unfold(tot)
             res[0 : cp.B, :] = rnd(res[0 : cp.B, :] + tot[0 : cp.B])
 
     def group_copies(self, src, dst, ssem, rsem, G: int):
