@@ -1270,12 +1270,14 @@ def _kernel(
                     kv_ref, scale_ref = None, scale_buf_ref.at[slot]
                 else:
                     page, kv_ref, scale_ref = group_page(g)
-                is_selected = jnp.max(
-                    (selected == page).astype(jnp.int32), axis=1, keepdims=True
+                # 0/1 and slot-count maxima in f32: an int32 cross-lane max
+                # lowers to two serial f32 passes (high and low 16 bits).
+                hit = jnp.max(
+                    (selected == page).astype(jnp.float32), axis=1, keepdims=True
                 )
                 limit = jnp.where(local_page == page, local_limit, page_size)
-                limit = jnp.where(page >= 0, limit * is_selected, 0)  # [Bq, 1]
-                seen = jnp.max(limit)
+                limit = jnp.where((page >= 0) & (hit > 0), limit, 0)  # [Bq, 1]
+                seen = jnp.max(limit.astype(jnp.float32)).astype(jnp.int32)
                 if fp4:
                     # Stale or unwritten slots hold finite int4 values and
                     # scales that `_fp4_page` reads as 0 when non-finite, so
