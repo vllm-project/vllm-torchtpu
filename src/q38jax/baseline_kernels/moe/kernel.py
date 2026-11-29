@@ -555,6 +555,17 @@ def _slot_copy(src, vm, sems, slot):
     return pltpu.make_async_copy(src, vm.at[slot], sems.at[slot])
 
 
+class _PairTable:
+    """A flat [G * ep] SMEM table read as [e, d]."""
+
+    def __init__(self, ref: jax.Ref, ep: int):
+        self.ref, self.ep = ref, ep
+
+    def __getitem__(self, idx: tuple[jax.Array | int, jax.Array | int]) -> jax.Array:
+        e, d = idx
+        return self.ref[e * self.ep + d]
+
+
 def _rows_wait(sem, ref, rows):
     """Block until `rows` rows' worth of DMAs on `sem` have landed."""
     pltpu.make_async_copy(ref.at[pl.ds(0, rows)], ref.at[pl.ds(0, rows)], sem).wait()
@@ -801,10 +812,10 @@ def _build_fused_ep_moe_kernel(
         #     track true lengths.
         # q38jax: contrib takes the slab layout, so the d-major contrib offsets go unread.
         (commit_start_sm, commit_len_sm, _contrib_off_sm, push_dst_sm) = (
-            next(it) for _ in range(N_TRANSPORT_TABLES)
+            _PairTable(next(it), ep) for _ in range(N_TRANSPORT_TABLES)
         )
         # Row-unit push tables, from shard_push_tables_in_rows.
-        (true_rows_sm,) = (next(it) for _ in range(N_PUSH_TABLES))
+        (true_rows_sm,) = (_PairTable(next(it), ep) for _ in range(N_PUSH_TABLES))
         # (rows, base) i32 [G] row-unit tables from shard_expert_slabs.
         (expert_rows_sm, expert_base_sm) = (next(it) for _ in range(N_SLAB_TABLES))
         # visit_sm[visit_i] is the real expert at compacted step visit_i.
@@ -2224,7 +2235,9 @@ def _build_fused_ep_moe_kernel(
         biases = tuple(b.astype(jnp.float32) for b in (w1b, w2b) if b is not None)
         call = make_call(recv_rows)
         res = call(
-            *tables,
+            # Flat: a [G, ep] SMEM table pads each row to 128 lanes (5 x 64 KiB at G = 128 spills
+            # the kernel's scalars to HBM).
+            *(t.reshape(-1) for t in tables),
             expert_rows.astype(jnp.int32),
             expert_base.astype(jnp.int32),
             visit.astype(jnp.int32),
