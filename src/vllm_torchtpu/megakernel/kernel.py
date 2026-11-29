@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import warnings
 from dataclasses import dataclass
@@ -502,12 +503,17 @@ def unpack_local_weight(
     tile dims merged (`[..., nt * tk, N]`) and is reshaped here, a free XLA
     bitcast: torch_tpu passes rank-3 operands as they are but re-lays out
     rank-4 bf16 operands in an `execute_as_strided` program on every call.
+    Its leading dims may also arrive merged (`[L * EW, 1, X]`, the expert
+    scales), also a bitcast.
     """
     if x.shape == (1, *target_sh):
         return x[0]
     if x.shape == target_sh:
         return x
     if allow_expert_reshape and len(target_sh) >= 4:
+        lead_sh = (math.prod(target_sh[:-2]), *target_sh[-2:])
+        if x.shape == lead_sh:  # leading dims merged: a bitcast
+            return x.reshape(target_sh)
         unpacked_sh = (*target_sh[:-3], target_sh[-3] * target_sh[-2], target_sh[-1])
         if x.shape == (1, *unpacked_sh):
             return x[0].reshape(target_sh)

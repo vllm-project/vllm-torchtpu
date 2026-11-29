@@ -269,10 +269,12 @@ def pack_segment_operands(
         elif name in ("e13", "e2"):
             out.extend(w[name])
         elif name == "es":
-            # [L, EW, 1, X] -> [L, EW, X]: no rank-4 operand at the torch boundary
-            # (see below); unpack_local_weight restores the singleton under jit.
+            # [L, EW, 1, X] -> [L * EW, 1, X]: no rank-4 operand at the torch boundary
+            # (see below). The singleton stays second-minor, so unpack_local_weight
+            # restores [L, EW, 1, X] under jit as a bitcast, as the whole-step packer's
+            # operand; a [L, EW, X] form needed a relayout in every call.
             t = w[name]
-            out.append(t.reshape(*t.shape[:-3], t.shape[-3] * t.shape[-2], t.shape[-1]))
+            out.append(t.reshape(-1, *t.shape[-2:]))
         else:
             nt, tk = p.nt[name], p.tk[name]
             t = w[name]

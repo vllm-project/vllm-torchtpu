@@ -151,7 +151,8 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
         flat.extend(v if isinstance(v, tuple) else (v,))
     flat = [kernel.fold(x) for x in flat]
     if flat_smalls:
-        # The packer's `boundary` layout: "smalls" as [L * S / 128, 128] per rank.
+        # The packer's `boundary` layout: "smalls" as [L * S / 128, 128] per rank and
+        # the expert scales as [L * EW, 1, X].
         names = [
             n
             for n in kernel.build(spec, ex)[1]["plan"].w_names
@@ -159,6 +160,8 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
         ]
         k = names.index("smalls")
         flat[k] = flat[k].reshape(-1, 128)
+        k = names.index("es")
+        flat[k] = flat[k].reshape(-1, *flat[k].shape[-2:])
     flat = [jax.device_put(x, tp) for x in flat]
     hidden = jax.device_put(jnp.tile(inp.x, (R, 1)), tp)
     attn = jax.device_put(inp.attn.reshape(R * B, -1), tp)
