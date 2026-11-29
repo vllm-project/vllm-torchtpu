@@ -984,11 +984,16 @@ class Qwen4ExpBackbone(nn.Module):
         part = part.masked_fill(mask.unsqueeze(-1), 0)
         return sp.reduce(part, True)
 
-    def _merged_head_embed(self, input_ids, ids64, query_start_loc, ngram_context, groups):
+    def _merged_head_embed(
+        self, input_ids, ids64, query_start_loc, ngram_context, groups, reduce=None
+    ):
         """VLLM_TPU_MK_PLE_TRIM: the token embedding and the resident PLE raw rows of
         the head groups ``groups`` (lists of layer ids) reduced by ONE all-reduce
         (``merged_embed_all_reduce``); ``(embedding, {layer: combined raw})``, or
         None where the layout does not allow it (the separate collectives then run).
+        ``reduce`` (the whole-step program's ``HeadEmbedReduce``): one op that picks
+        the merged or the separate collectives per compiled bucket, so the traced
+        graph does not branch on the token count.
         """
         emb = self.embed_tokens
         if (
@@ -1003,7 +1008,7 @@ class Qwen4ExpBackbone(nn.Module):
             or emb.weight.dtype != torch.bfloat16
             # Measured (v7x, 8 ranks): one merged all-reduce wins at 4 rows
             # (19 -> 11 us) and loses from 16 rows on (36 -> 45 us).
-            or input_ids.shape[0] > 8
+            or (reduce is None and input_ids.shape[0] > 8)
         ):
             return None
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
@@ -1013,9 +1018,13 @@ class Qwen4ExpBackbone(nn.Module):
             for group in groups
             if layers[group[0]].ple is not None
         ]
-        if not ples or any(
-            p.cpu_offload or p.parallel.across_dp or p.parallel.group is not tp
-            for _, p in ples
+        if (
+            not ples
+            or (reduce is not None and len(ples) != 1)
+            or any(
+                p.cpu_offload or p.parallel.across_dp or p.parallel.group is not tp
+                for _, p in ples
+            )
         ):
             return None
         masked, mask = get_masked_input_and_mask(
@@ -1030,9 +1039,13 @@ class Qwen4ExpBackbone(nn.Module):
         part = part.masked_fill(mask.unsqueeze(-1), 0)
         inputs = PLEInputs(ids64, query_start_loc, ngram_context)
         raws = [p.lookup_partial(inputs, query_start_loc[-1:]) for _, p in ples]
-        embedding, combined = merged_embed_all_reduce(
-            part, raws, tensor_model_parallel_all_reduce
-        )
+        if reduce is not None:
+            embedding, raw = reduce(part, raws[0])
+            combined = [raw]
+        else:
+            embedding, combined = merged_embed_all_reduce(
+                part, raws, tensor_model_parallel_all_reduce
+            )
         return embedding, {i: raw for (i, _), raw in zip(ples, combined, strict=True)}
 
     def forward_segments(
@@ -1068,6 +1081,7 @@ class Qwen4ExpBackbone(nn.Module):
             self._merged_head_embed(
                 input_ids, ids64, query_start_loc, ngram_context,
                 [g for h, g in enumerate(head_groups) if head_set is None or h in head_set],
+                reduce=getattr(segment_call, "head_embed_reduce", None),
             )
             if head_groups
             else None
@@ -1201,7 +1215,8 @@ class Qwen4ExpBackbone(nn.Module):
         ids64 = input_ids.to(torch.int64)
         positions64 = positions.to(torch.int64)
         merged = self._merged_head_embed(
-            input_ids, ids64, query_start_loc, ngram_context, segment_call.head_groups
+            input_ids, ids64, query_start_loc, ngram_context, segment_call.head_groups,
+            reduce=getattr(segment_call, "head_embed_reduce", None),
         )
         combined = {} if merged is None else merged[1]
         embedding = self.embed_tokens(input_ids) if merged is None else merged[0]

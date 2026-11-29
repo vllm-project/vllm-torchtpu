@@ -518,6 +518,12 @@ class Qwen38Segments(nn.Module):
             self.pool = self.layout = None
             return
         object.__setattr__(self, "_shared", None)
+        # VLLM_TPU_MK_PLE_TRIM: the head embedding's merged all-reduce, chosen per bucket.
+        self.head_embed_reduce = None
+        if envs.VLLM_TPU_MK_PLE_TRIM and self.head_groups:
+            from .qwen38_head_embed import HeadEmbedReduce
+
+            self.head_embed_reduce = HeadEmbedReduce(mesh)
         R = mesh.size
         self.n_w: list[int] = []
         for s in range(self.n_seg):
