@@ -508,7 +508,7 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
         num_reqs = torch.tensor(2)
         args = (None,) * 13 + (2, 3)
         program = tr._candidate_verify_fused_program(100, False)
-        no_seed = (None,) * 6
+        no_seed = (None,) * 7
         out = program(got, groups, num_reqs, head, hidden, indices, *no_seed, *args)
         assert out is next_tokens
         assert torch.equal(seen[-1], hidden[indices.long()] @ weight.T)
@@ -531,6 +531,7 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
             4,
             0,
             None,
+            None,
         )
         verify_args = (local, *args[1:5], draft_lengths, *args[6:])
         out = program(*none3, *none3, *seed, *verify_args)
@@ -538,6 +539,16 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
         assert out[0] is next_tokens and len(out) == 1 + len(want_seed)
         for a, b in zip(out[1:], want_seed):
             assert torch.equal(a, b)
+        # VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS: with the extras and the chunk's
+        # seq_lens the seed also returns the draft loop's seq_lens.
+        seq_lens = torch.tensor([7, 9, 0], dtype=torch.int32)
+        seed = (*seed[:4], 3, None, seq_lens)
+        out = program(*none3, *none3, *seed, *verify_args)
+        want_seed = _async_seed_inputs_impl(next_tokens, draft_lengths, *seed)
+        assert len(want_seed) == 6 and len(out) == 7
+        for a, b in zip(out[1:], want_seed):
+            assert torch.equal(a, b)
+        assert torch.equal(out[6], seq_lens + 1 - out[5])
     finally:
         tr._candidate_verify_fn.cache_clear()
         tr._candidate_verify_fused_program.cache_clear()

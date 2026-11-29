@@ -204,13 +204,16 @@ def _async_seed_inputs_impl(
     p: int,
     num_rows: int = 0,
     seed_override: torch.Tensor | None = None,
+    seq_lens: torch.Tensor | None = None,
 ):
     """`_async_draft_seed_impl`, the eagle3 input shift + seed scatter
     (`Eagle3Proposer._draft_seed_input_ids`) and the loop-bucket pad of the
     gather index as one program (VLLM_TPU_DRAFT_SEED_FUSED). Returns
     `(draft_input_ids, gather_indices [p], num_rejected)`; with `num_rows`
     (the chunk's request capacity) also step 0's `draft_rows` and the
-    loop's padded rejected counts, so neither is padded eagerly."""
+    loop's padded rejected counts, so neither is padded eagerly; with
+    `seq_lens` (the chunk's [num_rows] seq_lens) also the draft loop's
+    seq_lens, `seq_lens + 1 - rejected` (`_loop_step_attn_inputs`)."""
     last_token_indices, next_token_ids, num_rejected = _async_draft_seed_i32(
         next_tokens, num_draft, query_start_loc, num_reqs, seed_override
     )
@@ -228,7 +231,10 @@ def _async_seed_inputs_impl(
     if rows.shape[0] < num_rows:
         rows = torch.nn.functional.pad(rows, (0, num_rows - rows.shape[0]), value=-1)
     rejected = _maybe_pad_dim0(num_rejected[:num_rows], num_rows)
-    return draft_input_ids, gather_indices, num_rejected, rows, rejected
+    if seq_lens is None:
+        return draft_input_ids, gather_indices, num_rejected, rows, rejected
+    loop_seq_lens = seq_lens + 1 - rejected
+    return draft_input_ids, gather_indices, num_rejected, rows, rejected, loop_seq_lens
 
 
 # The chunk's input_ids carry the draft forward's dynamic-dim marks; see
@@ -428,7 +434,8 @@ class Eagle3Proposer:
         # recomputing it or paying the full upstream builder walk.
         self._draft_md_cache: dict[int, tuple[dict, torch.Tensor, int]] = {}
         self._seed_checks_done = 0
-        self._seed_extras: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        # id(chunk) -> (draft_rows, padded rejected counts[, loop seq_lens]).
+        self._seed_extras: dict[int, tuple[torch.Tensor, ...]] = {}
         # VLLM_TPU_CANDIDATE_VERIFY_SEED: id(chunk) -> (chunk, verify output,
         # seed outputs) the verify program computed this step.
         self._verify_seeds: dict[int, tuple] = {}
@@ -2609,7 +2616,7 @@ class Eagle3Proposer:
                     seed_out = _async_seed_inputs(nt, *seed_args)
                 draft_input_ids, gather_indices, num_rejected_out = seed_out[:3]
                 if extras:
-                    self._seed_extras[id(chunk)] = (seed_out[3], seed_out[4])
+                    self._seed_extras[id(chunk)] = tuple(seed_out[3:])
                 if self._seed_checks_done < envs.VLLM_TPU_VERIFY_FUSED_CHECK:
                     self._check_seed_fused(
                         nt,
@@ -2854,7 +2861,14 @@ class Eagle3Proposer:
             self._loop_bucket(num_reqs),
             self._draft_rows_len(chunk) if extras else 0,
             seed_override,
+            chunk.attn_ctx.seq_lens if extras and self._seed_loop_seq_lens else None,
         )
+
+    @property
+    def _seed_loop_seq_lens(self) -> bool:
+        """VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS: the fused seed (with its
+        extras) also returns the draft loop's seq_lens."""
+        return bool(envs.VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS)
 
     def verify_seed_args(
         self,
@@ -2922,6 +2936,9 @@ class Eagle3Proposer:
                     torch.full((width,), -1, dtype=torch.int32).to(runner.device)
                     if envs.VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL
                     else None,
+                    torch.zeros(num_rows, dtype=torch.int32).to(runner.device)
+                    if num_rows and self._seed_loop_seq_lens
+                    else None,
                 )
             )
         return out
@@ -2984,7 +3001,7 @@ class Eagle3Proposer:
         draft_input_ids: torch.Tensor,
         gather_indices: torch.Tensor,
         num_rejected: torch.Tensor,
-        extras: tuple[torch.Tensor, torch.Tensor] | None = None,
+        extras: tuple[torch.Tensor, ...] | None = None,
         seed_override: torch.Tensor | None = None,
     ) -> None:
         """VLLM_TPU_VERIFY_FUSED_CHECK for the fused draft seed: rerun the
@@ -3017,6 +3034,9 @@ class Eagle3Proposer:
             mism = mism + (
                 (extras[0] != ref_rows).sum() + (extras[1] != ref_rej).sum()
             ).to(torch.int64)
+            if len(extras) > 2:
+                ref_loop = chunk.attn_ctx.seq_lens + 1 - ref_rej
+                mism = mism + (extras[2] != ref_loop).sum().to(torch.int64)
         delta = torch.stack(
             [
                 mism * (0 if faulted else 1),
@@ -3188,6 +3208,47 @@ class Eagle3Proposer:
             qsl_np = np.arange(kernel_num_reqs + 1, dtype=np.int32)
             qsl_np = np.minimum(qsl_np, num_reqs)
             query_start_loc = torch.from_numpy(qsl_np).to(runner.device)
+        extras = self._seed_extras.get(id(chunk))
+        if (
+            seq_lens_delta == 1
+            and extras is not None
+            and len(extras) > 2
+            and num_rejected_dev is extras[1]
+        ):
+            # VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS: the seed program computed
+            # this; taken once, since the draft loop bumps it in place.
+            self._seed_extras[id(chunk)] = extras[:2]
+            seq_lens = extras[2]
+        else:
+            seq_lens = self._loop_seq_lens_eager(
+                chunk,
+                seq_lens_delta,
+                num_rejected_np,
+                num_rejected_dev,
+                kernel_num_reqs,
+            )
+        # Pure decode distribution; matches precompile loop-step shape.
+        if loop_request_distribution is not None:
+            request_distribution = loop_request_distribution
+        else:
+            request_distribution = torch.tensor(
+                [num_reqs, num_reqs, num_reqs],
+                dtype=torch.int32,
+                device=runner.device,
+            )
+        return seq_lens, query_start_loc, request_distribution
+
+    def _loop_seq_lens_eager(
+        self,
+        chunk: DraftChunkInputs,
+        seq_lens_delta: int,
+        num_rejected_np: np.ndarray | None,
+        num_rejected_dev: torch.Tensor | None,
+        kernel_num_reqs: int,
+    ) -> torch.Tensor:
+        """A loop step's padded seq_lens, `chunk seq_lens + delta - rejected`."""
+        runner = self.runner
+        num_reqs = chunk.num_reqs
         # Full-length ops on the padded [kernel_num_reqs] seq_lens: the tail
         # [num_reqs:] gets the same delta / a zero subtraction but is ignored
         # by the kernel (query_start_loc caps queries at num_reqs), so this
@@ -3213,17 +3274,7 @@ class Eagle3Proposer:
             if num_rejected_np is not None:
                 padded_rej[:num_reqs] = num_rejected_np
             num_rejected_dev = torch.from_numpy(padded_rej).to(runner.device)
-        seq_lens = seq_lens - num_rejected_dev
-        # Pure decode distribution; matches precompile loop-step shape.
-        if loop_request_distribution is not None:
-            request_distribution = loop_request_distribution
-        else:
-            request_distribution = torch.tensor(
-                [num_reqs, num_reqs, num_reqs],
-                dtype=torch.int32,
-                device=runner.device,
-            )
-        return seq_lens, query_start_loc, request_distribution
+        return seq_lens - num_rejected_dev
 
     def _build_draft_attn_metadata(
         self,

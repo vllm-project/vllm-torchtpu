@@ -805,6 +805,7 @@ def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
         seed_p,
         seed_num_rows,
         seed_override,
+        seed_seq_lens,
         *args,
     ):
         if head is not None:
@@ -825,6 +826,7 @@ def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
             seed_p,
             seed_num_rows,
             seed_override,
+            seed_seq_lens,
         )
         return out, *seed
 
@@ -11168,7 +11170,7 @@ class TPUModelRunner(GPUModelRunner):
             # program does not see it twice).
             assert seed_args[0] is md.draft_lengths
         return _candidate_verify_fused_program(head.org_vocab_size, synthetic)(
-            *ro_args, *logits_args, *(seed_args or (None,) * 7)[1:], *args
+            *ro_args, *logits_args, *(seed_args or (None,) * 8)[1:], *args
         )
 
     def _candidate_seed_args(

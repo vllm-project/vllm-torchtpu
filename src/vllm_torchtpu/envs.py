@@ -425,6 +425,7 @@ if TYPE_CHECKING:
     VLLM_TPU_CANDIDATE_VERIFY_SEED: bool = False
     VLLM_TPU_SUBST_IN_STEP_INPUTS: bool = False
     VLLM_TPU_DRAFT_SEED_EXTRAS: bool = False
+    VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS: bool = False
     VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD: bool = False
     VLLM_TPU_CPU_PIN_RESERVE: int = 2
     VLLM_TPU_CPU_PROBE_S: float = 0.0
@@ -2730,6 +2731,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With VLLM_TPU_DRAFT_SEED_FUSED: the fused seed also emits step 0's
     # draft_rows and the loop's padded rejected counts (no eager pads).
     "VLLM_TPU_DRAFT_SEED_EXTRAS": env_bool("VLLM_TPU_DRAFT_SEED_EXTRAS"),
+    # With VLLM_TPU_DRAFT_SEED_EXTRAS: the fused seed also emits the draft
+    # loop's seq_lens (seq_lens + 1 - rejected), not two eager ops per step.
+    "VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS": env_bool("VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS"),
     # Prefill-bootstrap draft seed scatter at the loop bucket width (a
     # precompiled key) instead of the real request count (mid-serve compiles).
     "VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD": env_bool("VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD"),

@@ -1511,6 +1511,37 @@ def test_build_draft_attn_metadata_loop_cache(device):
     assert dc.is_dataclass(md2["draft.attn.0"])
 
 
+def test_loop_seq_lens_from_seed_taken_once():
+    """VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS: a loop step takes the seed
+    program's loop seq_lens (same value as the eager seq_lens + 1 -
+    rejected) once; later calls, another delta or another rejected tensor
+    build it eagerly."""
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        num_reqs_max_model_len=4, num_reqs_most_model_len=4, device="cpu"
+    )
+    seq_lens = torch.tensor([5, 9, 0, 0], dtype=torch.int32)
+    chunk = SimpleNamespace(
+        num_reqs=2, attn_ctx=SimpleNamespace(use_max_model_len=True, seq_lens=seq_lens)
+    )
+    rejected = torch.tensor([1, 0, 0, 0], dtype=torch.int32)
+    loop = seq_lens + 1 - rejected
+    rows = torch.tensor([0, 1, -1, -1])
+    proposer._seed_extras[id(chunk)] = (rows, rejected, loop)
+    qsl = torch.arange(5, dtype=torch.int32)
+    rd = torch.tensor([2, 2, 2], dtype=torch.int32)
+
+    def call(delta, rej):
+        return proposer._loop_step_attn_inputs(chunk, delta, None, rej, qsl, rd)[0]
+
+    assert call(2, rejected).tolist() == [6, 11, 2, 2]
+    assert call(1, rejected.clone()).tolist() == loop.tolist()
+    assert call(1, rejected) is loop
+    assert len(proposer._seed_extras[id(chunk)]) == 2
+    again = call(1, rejected)
+    assert again is not loop and torch.equal(again, loop)
+
+
 @pytest.mark.tpu_test
 def test_build_draft_attn_metadata_propagates_chunk_layout_descriptor(device):
     """Rebuilding draft metadata must preserve the target chunk's PCP
