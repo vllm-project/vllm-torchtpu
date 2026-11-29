@@ -42,15 +42,15 @@ def _kernel(*refs, topk: int, lane_blocks: int, hidden: int, steps: int, shared:
             in_dmas: int):
     tile_rows = -(-lane_blocks // 8) * 8
     it = iter(refs)
-    pos_sm = next(it)
     layer_sm = next(it) if shared else None
-    arr_hbm, scl_hbm, w_hbm = next(it), next(it), next(it)
+    pos_hbm, arr_hbm, scl_hbm, w_hbm = next(it), next(it), next(it), next(it)
     h_hbm, w2_hbm, g_hbm = (next(it), next(it), next(it)) if shared else (None,) * 3
-    out_hbm, arr_vm, tile_vm, out_vm, coef_sm, scl_vm, w_vm, in_sems, out_sems, cf_sems = (
-        next(it) for _ in range(10))
+    (out_hbm, arr_vm, tile_vm, out_vm, pos_sm, coef_sm, scl_vm, w_vm, in_sems, out_sems,
+     cf_sems) = (next(it) for _ in range(11))
     h_vm, w2_vm, g_vm, sh_vm, sh_sems = it if shared else (None,) * 5
-    cf = [pltpu.make_async_copy(src, dst, cf_sems.at[q])
-          for q, (src, dst) in enumerate(((scl_hbm, scl_vm), (w_hbm, w_vm)))]
+    # The row table is DMA'd here, not scalar-prefetched: the arrival copy starts at once.
+    cf = [pltpu.make_async_copy(src, dst, cf_sems.at[q]) for q, (src, dst) in
+          enumerate(((scl_hbm, scl_vm), (w_hbm, w_vm), (pos_hbm, pos_sm)))]
     for c in cf:
         c.start()
     if shared:
@@ -70,7 +70,7 @@ def _kernel(*refs, topk: int, lane_blocks: int, hidden: int, steps: int, shared:
     for c in copies:
         c.start()
     # coef = row scale * router weight, made here (under the arrival copy) and moved to SMEM.
-    for c in cf:
+    for c in cf[:2]:
         c.wait()
     scl_vm[...] = scl_vm[...] * w_vm[...]
     to_smem = pltpu.make_async_copy(scl_vm, coef_sm, cf_sems.at[0])
@@ -85,6 +85,7 @@ def _kernel(*refs, topk: int, lane_blocks: int, hidden: int, steps: int, shared:
             sh_vm[rs, :] = jnp.dot(h_vm[rs, :], w2_vm[...],
                                    preferred_element_type=jnp.float32) * gate_t[:, m:m + 1]
     to_smem.wait()
+    cf[2].wait()
     for c in copies:
         c.wait()
 
@@ -158,12 +159,13 @@ def _build(t_local: int, topk: int, hidden: int, n_words: int, out_dtype: jnp.dt
         pltpu.VMEM((n_words + 8, LANES), jnp.uint32),
         pltpu.VMEM((TB * tile_rows, LANES), jnp.float32),
         pltpu.VMEM((PARITIES, TB, hidden), out_dtype),
+        pltpu.SMEM((pairs,), jnp.int32),
         pltpu.SMEM((pairs,), jnp.float32),
         pltpu.VMEM((pairs,), jnp.float32),
         pltpu.VMEM((pairs,), jnp.float32),
         pltpu.SemaphoreType.DMA((in_dmas,)),
         pltpu.SemaphoreType.DMA((PARITIES,)),
-        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((3,)),
     ]
     vmem = (n_words + 8) * LANES * 4 + TB * tile_rows * LANES * 4 + PARITIES * TB * hidden * 2
     if shared:
@@ -181,8 +183,8 @@ def _build(t_local: int, topk: int, hidden: int, n_words: int, out_dtype: jnp.dt
     return pl.pallas_call(
         kern,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2 if shared else 1,
-            in_specs=[hbm] * (6 if shared else 3),
+            num_scalar_prefetch=1 if shared else 0,
+            in_specs=[hbm] * (7 if shared else 4),
             out_specs=hbm,
             scratch_shapes=tuple(scratch),
             grid=(),
@@ -205,11 +207,12 @@ def vmem_combine(arrivals: jax.Array, scales: jax.Array, weights: jax.Array, row
     call = _build(t_local, topk, hidden, arrivals.shape[0], jnp.dtype(out_dtype),
                   0 if shared is None else shared.h.shape[1], host.interpret_params() is not None,
                   IN_DMAS)
-    tables = (arrivals, scales.astype(jnp.float32), weights.astype(jnp.float32))
+    tables = (rows.astype(jnp.int32), arrivals, scales.astype(jnp.float32),
+              weights.astype(jnp.float32))
     if shared is None:
-        return call(rows.astype(jnp.int32), *tables)
+        return call(*tables)
     if shared.gate.shape != (t_local,) or shared.h.shape[0] != t_local:
         raise ValueError(f"shared tail h {shared.h.shape} / gate {shared.gate.shape}, t {t_local}")
     gate = jnp.pad(shared.gate.astype(jnp.float32), (0, _gate_rows(t_local) * LANES - t_local))
-    return call(rows.astype(jnp.int32), jnp.full((1,), shared.layer, jnp.int32), *tables,
+    return call(jnp.full((1,), shared.layer, jnp.int32), *tables,
                 shared.h.astype(jnp.bfloat16), shared.w2, gate.reshape(-1, LANES))
