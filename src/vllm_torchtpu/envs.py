@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE: bool = False
     TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT: bool = False
+    TPU_MINIMAX_M3_DSPARK_CTXKV_IN_FORWARD: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
@@ -895,6 +896,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # concatenated at load (instead of one matmul per layer). Same products.
     "TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT": env_bool(
         "TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT", default=False
+    ),
+    # Write the DSpark draft's context K/V at the end of the target forward
+    # program (`MiniMaxM3Model.forward`) instead of in its own program before
+    # the draft forward (`DFlashProposer._tpu_precompute_and_update_kv_cache`):
+    # one launch less per chunk. Same inputs and ops. DP 1, no PP only.
+    "TPU_MINIMAX_M3_DSPARK_CTXKV_IN_FORWARD": env_bool(
+        "TPU_MINIMAX_M3_DSPARK_CTXKV_IN_FORWARD", default=False
     ),
     # A DCP-sharded draft attention layer whose KV head spans two ranks
     # merges the two partials in one Pallas exchange

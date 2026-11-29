@@ -484,6 +484,10 @@ class MiniMaxM3Model(nn.Module):
         # residual added, before the next norm) are also returned; set by
         # the DSpark drafter before the first trace.
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        # TPU_MINIMAX_M3_DSPARK_CTXKV_IN_FORWARD: called with the aux hidden
+        # states and positions at the end of the forward to write the draft's
+        # context K/V in this program (`DFlashProposer` installs it at load).
+        self.context_kv_writer = None
         # MSA index reuse (`index_reuse`): the layers share one dict per step;
         # only when some layer's op runs it (else the calls are unchanged).
         self.index_reuse = any(
@@ -539,6 +543,9 @@ class MiniMaxM3Model(nn.Module):
                 if idx + 1 in self.aux_hidden_state_layers:
                     aux_hidden_states.append(hidden_states + residual)
             hidden_states, _ = self.norm(hidden_states, residual)
+        writer = getattr(self, "context_kv_writer", None)
+        if writer is not None and aux_hidden_states:
+            writer(aux_hidden_states, positions)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states

@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
-from vllm.forward_context import set_forward_context
+from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
@@ -57,6 +57,41 @@ logger = init_logger(__name__)
 
 # Draft buckets of TPU_DRAFT_BUCKET_STEP start above this many tokens.
 _FINE_DRAFT_BUCKETS_FROM = 64
+
+
+class _ContextKVInForward:
+    """The draft context K/V write, called by the target backbone at the end
+    of its forward (TPU_MINIMAX_M3_DSPARK_CTXKV_IN_FORWARD).
+
+    The same inputs and ops as `DFlashProposer._update_draft_kv_cache_from_target`
+    + `_tpu_precompute_and_update_kv_cache`: the aux hidden states
+    concatenated, the forward's positions, and the draft layers' entries of
+    the step's attention metadata (the dict the forward runs under, which
+    `DraftChunkInputs.attn_metadata` also holds)."""
+
+    def __init__(self, proposer: DFlashProposer) -> None:
+        self.proposer = proposer
+
+    def __call__(self, aux_hidden_states, positions: torch.Tensor) -> None:
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict):
+            return  # memory profiling: no metadata, like the target layers
+        draft_model = self.proposer.draft_model
+        assert draft_model is not None
+        for layer in draft_model.model.layers:
+            cache = layer.self_attn.attn.kv_cache
+            if not isinstance(cache, torch.Tensor) or cache.numel() == 0:
+                return  # memory profiling: the caches are not bound yet
+        md = self.proposer._build_draft_layer_metadata(metadata)
+        target_hidden = (
+            aux_hidden_states[0]
+            if len(aux_hidden_states) == 1
+            else torch.cat(aux_hidden_states, dim=-1)
+        )
+        if positions.dim() > 1:
+            positions = positions[0]
+        positions = positions[: target_hidden.shape[0]]
+        draft_model.tpu_precompute_and_store_context_kv(target_hidden, positions, md)
 
 
 @contextlib.contextmanager
@@ -183,6 +218,10 @@ class DFlashProposer:
         # Keyed by the chunk's padded request count; the all-zero
         # `draft_lengths` a chunk without spec metadata routes on.
         self._zero_draft_lengths_cache: dict[int, torch.Tensor] = {}
+        # TPU_MINIMAX_M3_DSPARK_CTXKV_IN_FORWARD armed (`_fold_context_kv`):
+        # the target forward writes the context K/V, `_update_context_kv`
+        # does not.
+        self._context_kv_in_forward = False
 
     @property
     def block_size(self) -> int:
@@ -332,6 +371,46 @@ class DFlashProposer:
             )
             if dcp > 1 and callable(prepare_kv_write):
                 prepare_kv_write()
+        self._fold_context_kv(target_model)
+
+    def _fold_context_kv(self, target_model) -> None:
+        """TPU_MINIMAX_M3_DSPARK_CTXKV_IN_FORWARD: hand the target backbone a
+        writer that runs this proposer's context K/V write at the end of its
+        forward, so the write joins the target forward's program.
+
+        Only for drafts with the model-owned TPU write
+        (`tpu_precompute_and_store_context_kv`) and a target backbone that
+        calls `context_kv_writer`. DP lockstep pads the context phase with
+        paired dummy writes and PP hands the aux states to another stage, so
+        both keep the separate program."""
+        if not envs.TPU_MINIMAX_M3_DSPARK_CTXKV_IN_FORWARD:
+            return
+        backbone = getattr(target_model, "model", None)
+        parallel = self.vllm_config.parallel_config
+        blocker = None
+        if not callable(
+            getattr(self.draft_model, "tpu_precompute_and_store_context_kv", None)
+        ):
+            blocker = "the draft has no model-owned TPU context K/V write"
+        elif backbone is None or not hasattr(backbone, "context_kv_writer"):
+            blocker = "the target backbone takes no context K/V writer"
+        elif parallel.data_parallel_size > 1:
+            blocker = "data parallelism pairs the context writes across ranks"
+        elif parallel.pipeline_parallel_size > 1:
+            blocker = "pipeline parallelism"
+        if blocker is not None:
+            logger.info(
+                "DSpark: TPU_MINIMAX_M3_DSPARK_CTXKV_IN_FORWARD set but %s; "
+                "the context K/V keeps its own program.",
+                blocker,
+            )
+            return
+        backbone.context_kv_writer = _ContextKVInForward(self)
+        self._context_kv_in_forward = True
+        logger.info(
+            "DSpark: the draft context K/V is written inside the target "
+            "forward program (TPU_MINIMAX_M3_DSPARK_CTXKV_IN_FORWARD)."
+        )
 
     def _shards_draft_kv_over_dcp(self, attn_impl: PallasAttentionBackendImpl) -> bool:
         """Whether this draft layer keeps its KV DCP-sharded like the target's
@@ -691,6 +770,9 @@ class DFlashProposer:
         """Update all context chunks before any draft forward (DP lockstep)."""
         for chunk in chunks:
             self._require_aux_hidden_states(chunk)
+        if self._context_kv_in_forward:
+            # Each chunk's target forward already wrote it (DP 1: no padding).
+            return 0
         extra_chunks = 0
         if self._dp_lockstep_sharded():
             extra_chunks = max(0, self.runner._dp_step_num_chunks - len(chunks))
@@ -841,8 +923,9 @@ class DFlashProposer:
             for num_tokens in self._draft_token_paddings():
                 # Precompile KV Cache Update Graph (used in both prefill and
                 # decode). It runs at the target's bucket, so the draft-only
-                # buckets past the largest target bucket skip it.
-                if num_tokens in target_buckets:
+                # buckets past the largest target bucket skip it, and so
+                # does a context K/V written in the target forward.
+                if num_tokens in target_buckets and not self._context_kv_in_forward:
                     self._dummy_precompute_and_update_kv_cache(
                         num_tokens=num_tokens,
                         num_reqs=runner.num_reqs_max_model_len,
