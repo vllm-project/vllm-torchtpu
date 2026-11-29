@@ -283,36 +283,54 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
                          layout.check_ids(ids))
     x = jnp.tile(layout.poison(weights["embed"][ids], bad), (1, C.S))
     st = dict(state)
-    pend = None
-    qi = gi = 0
-    for l in range(n_layers):
+
+    def layer(x, pend, st: dict, l, j: int):
+        """Layer l = QSA_EVERY * p + j (l may be traced; j, its place in the period, is static)."""
+        p = l // C.QSA_EVERY
         hc = jax.tree.map(lambda a: a[l], weights["hc"])
+        st = dict(st)
         if pend is not None:
             x = hc_combine(x, *pend)
-        if l == C.PLE_LAYER:
+        if isinstance(l, int) and l == C.PLE_LAYER:
             x, st["ple_conv"] = ple_layer(x, ple_e, weights["ple"], st["ple_conv"])
         a_in, inj_a = hc_mix(x, jax.tree.map(lambda a: a[0], hc))
-        if C.is_qsa(l):
-            w = jax.tree.map(lambda a: a[qi], weights["qsa"])
-            kv, kc = st["kv"][qi], st["kc"][qi]
+        if C.is_qsa(j):
+            w = jax.tree.map(lambda a: a[p], weights["qsa"])
+            kv, kc = st["kv"][p], st["kc"][p]
             k0, v0 = layout.kv_tokens(kv)
             out, k_, v_, kc_ = qsa_layer(a_in, w, k0, v0, layout.kc_groups(kc), c0, pos)
             k_, v_ = (jax.lax.dynamic_slice_in_dim(a, c0, t) for a in (k_, v_))
-            st["kv"] = st["kv"].at[qi].set(layout.kv_write(kv, k_, v_, c0))
-            st["kc"] = st["kc"].at[qi].set(layout.kc_write(
+            st["kv"] = st["kv"].at[p].set(layout.kv_write(kv, k_, v_, c0))
+            st["kc"] = st["kc"].at[p].set(layout.kc_write(
                 kc, jax.lax.dynamic_slice_in_dim(kc_, c0 // C.COMPRESS, t // C.COMPRESS), c0))
-            qi += 1
         else:
+            gi = (C.QSA_EVERY - 1) * p + j
             w = jax.tree.map(lambda a: a[gi], weights["gdn"])
             cs = (st["conv_q"][gi], st["conv_k"][gi], st["conv_v"][gi])
             out, cv_, ss_ = gdn_layer(a_in, w, cs, st["gdn_ssm"][gi])
             for name, val in zip(("conv_q", "conv_k", "conv_v"), cv_):
                 st[name] = st[name].at[gi].set(val)
             st["gdn_ssm"] = st["gdn_ssm"].at[gi].set(ss_)
-            gi += 1
         x = hc_combine(x, out, inj_a)
         m_in, inj_m = hc_mix(x, jax.tree.map(lambda a: a[1], hc))
-        pend = (moe_layer(m_in, jax.tree.map(lambda a: a[l], weights["moe"])), inj_m)
+        return x, (moe_layer(m_in, jax.tree.map(lambda a: a[l], weights["moe"])), inj_m), st
+
+    # Period 0 unrolled (no pending combine at layer 0, PLE before layer 1's mix), then one loop
+    # over the remaining periods: the same layer math, compiled once.
+    per = C.QSA_EVERY
+    pend = None
+    for l in range(per):
+        x, pend, st = layer(x, pend, st, l, l)
+
+    def period(p, carry):
+        x, pend, st = carry
+        for j in range(per):
+            x, pend, st = layer(x, pend, st, per * p + j, j)
+        return x, pend, st
+
+    x, pend, st = jax.lax.fori_loop(1, n_layers // per, period, (x, pend, st))
+    for l in range(n_layers // per * per, n_layers):
+        x, pend, st = layer(x, pend, st, l, l % per)
     x = hc_combine(x, *pend)
     h, _ = hc_mix(x, weights["final"], inject=False)
     return layout.poison(h, bad), st

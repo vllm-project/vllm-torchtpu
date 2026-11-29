@@ -5,8 +5,7 @@ weights at the served geometry (routed experts fp8 per-channel as the q38mm base
 wide as the 256k model (context is a runtime input: one program serves every context). The PLE
 table lives on the host as in serving, so its looked-up rows are an input. forward = q38jax.fast,
 reference_forward = q38jax.reference. Sweep with --checkout <wt> --roots src.
-Knobs (--env, read at trace time): Q38JAX_LAYERS, Q38JAX_LAYER_SCAN=1 (rolled layer loop: fast
-compile), Q38JAX_HC_KERNEL (0: XLA HC path),
+Knobs (--env, read at trace time): Q38JAX_LAYERS, Q38JAX_HC_KERNEL (0: XLA HC path),
 Q38JAX_CACHE_INIT=zero (zero prior QSA caches, like the baseline's dummy pool: selections
 concentrate on few pages), Q38JAX_WEIGHT_INIT (WEIGHT_INITS: sets MoE routing balance).
 """
