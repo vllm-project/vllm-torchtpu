@@ -20,7 +20,7 @@ from q38jax.baseline_kernels.moe import host
 
 LANES = 128
 TB = 64  # tokens per output step
-GROUP = 16  # tokens per relayout group (bf16 sublane tile)
+GROUP = 16  # tokens per output store (bf16 sublane tile)
 CHUNK = 16  # tokens per unrolled reduction body
 PARITIES = 2
 IN_DMAS = 2  # bulk arrival copies; 2 beat 1 / 8 / 32 by 0.4 / 3 / 4 us
@@ -40,6 +40,7 @@ class SharedTail:
 
 def _kernel(*refs, topk: int, words: int, lane_blocks: int, hidden: int, steps: int,
             shared: bool, in_dmas: int):
+    tile_rows = -(-lane_blocks // 8) * 8
     it = iter(refs)
     pos_sm, coef_sm = next(it), next(it)
     layer_sm = next(it) if shared else None
@@ -82,7 +83,9 @@ def _kernel(*refs, topk: int, words: int, lane_blocks: int, hidden: int, steps: 
             row = pltpu.bitcast(row, jnp.float8_e4m3fn)[:lane_blocks]
             term = row.astype(jnp.float32) * coef_sm[j]
             acc = term if acc is None else acc + term
-        tile_vm[i] = acc.astype(out_vm.dtype)
+        # f32 rows at a stride of whole tiles: the epilogue reads them back token-major by
+        # strided loads, with no relayout.
+        tile_vm[pl.ds(pl.multiple_of(i * tile_rows, 8), lane_blocks), :] = acc
 
     def one_step(step, parity):
         base = step * TB
@@ -98,11 +101,14 @@ def _kernel(*refs, topk: int, words: int, lane_blocks: int, hidden: int, steps: 
 
         lax.fori_loop(0, TB // CHUNK, chunk, jnp.int32(0))
         for g in range(TB // GROUP):
-            routed = tile_vm[pl.ds(g * GROUP, GROUP)].reshape(GROUP, hidden)
-            if shared:
-                rows = pl.ds(pl.multiple_of(base + g * GROUP, GROUP), GROUP)
-                routed = (routed.astype(jnp.float32) + sh_vm[rows, :]).astype(out_vm.dtype)
-            out_vm[parity, pl.ds(g * GROUP, GROUP)] = routed
+            rows = pl.ds(pl.multiple_of(base + g * GROUP, GROUP), GROUP)
+            for b in range(lane_blocks):
+                lanes = pl.ds(b * LANES, LANES)
+                routed = tile_vm[pl.ds(g * GROUP * tile_rows + b, GROUP, stride=tile_rows), :]
+                routed = routed.astype(out_vm.dtype)
+                if shared:
+                    routed = (routed.astype(jnp.float32) + sh_vm[rows, lanes]).astype(out_vm.dtype)
+                out_vm[parity, pl.ds(g * GROUP, GROUP), lanes] = routed
         pltpu.make_async_copy(out_vm.at[parity], out_hbm.at[pl.ds(base, TB)],
                               out_sems.at[parity]).start()
 
@@ -130,7 +136,7 @@ def _build(t_local: int, topk: int, hidden: int, n_words: int, out_dtype: jnp.dt
                              hidden=hidden, steps=steps, shared=shared, in_dmas=in_dmas)
     scratch = [
         pltpu.VMEM((n_words + 8, LANES), jnp.uint32),
-        pltpu.VMEM((TB, lane_blocks, LANES), out_dtype),
+        pltpu.VMEM((TB * (-(-lane_blocks // 8) * 8), LANES), jnp.float32),
         pltpu.VMEM((PARITIES, TB, hidden), out_dtype),
         pltpu.SemaphoreType.DMA((in_dmas,)),
         pltpu.SemaphoreType.DMA((PARITIES,)),
