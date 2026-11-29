@@ -418,13 +418,13 @@ K16_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K16"
 #     (`msa_dcp_heads.hp_prefill_kernel_kwargs`): calls whose distinct pages
 #     overflow 1024 slots stream every group's pages (bench mb4: +1.0-1.4 ms
 #     per 4096-row call at 186K / 336K deep layers); 2048 slots (40 MB VMEM)
-#     keep most of them cached. Same values.
+#     keep most of them cached, 2560 (~51 MB, VMEM limit 63 MB) more (mb6). Same values.
 #   r<N>: prefetch N groups ahead (default `_FP4_PREFETCH`) when streaming.
 #   nopd: as nop and no streaming copies either (probe).
 #   t<N>: split width bodies run their last N pages as their own chunk.
 #   pp (with pw): software-pipelined page loop (chunk i + 1's scores beside
 #     chunk i's p @ v).
-_K16_DEFAULT = "rls+one+k2048"
+_K16_DEFAULT = "rls+one+k2560"
 K16_HP_WIDTHS = tuple(range(4, 64, 4))
 
 

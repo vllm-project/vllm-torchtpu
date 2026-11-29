@@ -57,7 +57,7 @@ def test_levers_parse(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     assert msa_attention_lse.k16_levers() == frozenset()
     assert msa_attention_lse.k16_levers("0") == frozenset()
-    assert msa_attention_lse.k16_levers("1") == {"k16", "k16:rls", "k16:one", "k16:k2048"}
+    assert msa_attention_lse.k16_levers("1") == {"k16", "k16:rls", "k16:one", "k16:k2560"}
     assert msa_attention_lse.k16_levers("pw+c4+u2") == {"k16", "k16:pw", "k16:c4", "k16:u2"}
     with pytest.raises(ValueError):
         msa_attention_lse.k16_levers("pw+bogus")
@@ -100,7 +100,7 @@ def test_hp_widths(monkeypatch):
     assert msa_dcp_heads.hp_prefill_kernel_kwargs()["step_widths"] == msa_attention_lse.K1_HP_WIDTHS
     assert msa_dcp_heads.hp_prefill_kernel_kwargs()["page_cache_slots"] == 1024
     monkeypatch.setenv(ENV, "1")
-    assert msa_dcp_heads.hp_prefill_kernel_kwargs()["page_cache_slots"] == 2048
+    assert msa_dcp_heads.hp_prefill_kernel_kwargs()["page_cache_slots"] == 2560
 
 
 def _close(new, base, ora):
