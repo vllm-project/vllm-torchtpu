@@ -26,7 +26,8 @@ over the on-package link, so each chip puts half of those bytes on ICI:
 2. ICI reduce-scatter: the 4 cores with core index c (one per chip) split half
    c in 4 quarters; chip p owns quarter p. Each sends 3 quarters, one per
    peer, and sums the 4 pair sums of its quarter in chip order (f32, one
-   rounding to bf16).
+   rounding to bf16). Step 1 goes quarter by quarter in the order step 2
+   sends them, so each quarter's pair sum leaves as soon as it is formed.
 3. ICI all-gather: the owned chunk goes to the 3 peers and to the sibling.
 4. d2d all-gather: each core forwards the 3 chunks it received in step 3 to
    its sibling, which then holds all 8.
@@ -118,6 +119,7 @@ def _parts(w: int) -> int:
 @functools.cache
 def _call(m: int, h: int, full: bool):
     w = h // _N  # one owned chunk
+    # Mode full sends whole chunks: its all-gather was no faster in parts.
     parts = 1 if full else _parts(w)
     wp = w // parts
 
@@ -175,40 +177,43 @@ def _call(m: int, h: int, full: bool):
             sends.append(c)
 
         if full:
-            h2 = h // 2
-            own_off = pl.multiple_of(core * h2, h2)
-            # 1. d2d reduce-scatter of the column halves.
-            c = pltpu.make_async_remote_copy(
-                x_ref.at[:, pl.ds(pl.multiple_of((1 - core) * h2, h2), h2)],
-                sib_in,
-                d2d_send.at[0],
-                d2d_recv.at[0],
-                device_id=(sib,),
-                device_id_type=_MESH,
-            )
-            c.start()
-            sends.append(c)
-            c.wait_recv()
-            # Pair sum of half `core`, kept in out_ref's own half. A peer's
-            # step-3 chunk lands on the quarter this core sent to that peer,
-            # which the peer has received before it sends.
-            out_ref[:, pl.ds(own_off, h2)] = (
-                x_ref[:, pl.ds(own_off, h2)].astype(F32) + sib_in[...].astype(F32)
-            ).astype(BF16)
-            # 2. ICI reduce-scatter of the quarters among the same-index cores.
-            for step in range(1, _CHIPS):
+            other = 1 - core
+            # 1. d2d reduce-scatter of the column halves, quarter by quarter in
+            # the order step 2 sends them (the sibling has the same chip
+            # position, so the same order).
+            order = (*range(1, _CHIPS), 0)
+            for i, step in enumerate(order):
                 t = lax.rem(pos + step, _CHIPS)
                 c = pltpu.make_async_remote_copy(
-                    col(out_ref, core * _CHIPS + t),
-                    rs_in.at[pos],
-                    rs_send.at[0, step],
-                    rs_recv.at[0, pos],
-                    device_id=(peer(step),),
-                    device_id_type=_MESH,
+                    col(x_ref, other * _CHIPS + t), sib_in.at[t], d2d_send.at[i],
+                    d2d_recv.at[t], device_id=(sib,), device_id_type=_MESH,
                 )
                 c.start()
                 sends.append(c)
-            rs_in[pos] = out_ref[:, pl.ds(pl.multiple_of((core * _CHIPS + pos) * w, w), w)]
+            # 2. ICI reduce-scatter among the same-index cores: each quarter's
+            # pair sum (f32, rounded to bf16) goes to its owner as soon as the
+            # sibling's quarter lands. It is staged in out_ref: a peer's
+            # step-3 chunk lands on the quarter this core sent to that peer,
+            # which the peer has received before it sends.
+            for step in order:
+                t = lax.rem(pos + step, _CHIPS)
+                got = sib_in.at[t]
+                pltpu.make_async_copy(got, got, d2d_recv.at[t]).wait_recv()
+                k = core * _CHIPS + t
+                pair = (
+                    x_ref[:, pl.ds(pl.multiple_of(k * w, w), w)].astype(F32)
+                    + sib_in[t].astype(F32)
+                ).astype(BF16)
+                if step == 0:
+                    rs_in[pos] = pair
+                    continue
+                col(out_ref, k)[...] = pair
+                c = pltpu.make_async_remote_copy(
+                    col(out_ref, k), rs_in.at[pos], rs_send.at[0, step],
+                    rs_recv.at[0, pos], device_id=(peer(step),), device_id_type=_MESH,
+                )
+                c.start()
+                sends.append(c)
             for step in range(1, _CHIPS):
                 s = lax.rem(pos + _CHIPS - step, _CHIPS)
                 got = rs_in.at[s]
@@ -280,11 +285,11 @@ def _call(m: int, h: int, full: bool):
             in_specs=[vmem],
             out_specs=vmem,
             scratch_shapes=[
-                pltpu.VMEM((m, h // 2) if full else (8, _LANES), BF16),
+                pltpu.VMEM((_CHIPS, m, w) if full else (8, _LANES), BF16),
                 pltpu.VMEM((slots, m, w), BF16),
                 pltpu.VMEM((m, w), BF16),
-                pltpu.SemaphoreType.DMA((1,)),
-                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SemaphoreType.DMA((_CHIPS,)),
+                pltpu.SemaphoreType.DMA((_CHIPS,)),
                 pltpu.SemaphoreType.DMA((parts, _N)),
                 pltpu.SemaphoreType.DMA((parts, _N)),
                 *[pltpu.SemaphoreType.DMA((parts, _CHIPS)) for _ in range(4)],

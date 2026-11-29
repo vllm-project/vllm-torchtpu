@@ -153,6 +153,25 @@ def test_full_mode_agrees_and_rounds_like_a_tree(interpret):
     assert rel < 2.5 * rel1, (rel, rel1)
 
 
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows,direct_rows", [(48, 0), (32, 8)])
+def test_full_mode_bits(interpret, order, rows, direct_rows):
+    """Mode "full" bit for bit: each chip's pair sum rounded to bf16, then the
+    4 pair sums added in chip order in f32 and rounded once."""
+    parts = _random_parts(rows, 2048, seed=rows + 1)
+    got = _run(parts, order, direct_rows, "full")
+    devs = _devices(order)
+    chips = sorted({d.coords for d in devs})
+    acc = np.zeros(parts.shape[1:], np.float32)
+    for chip in chips:
+        a, b = (i for i, d in enumerate(devs) if d.coords == chip)
+        pair = jnp.asarray(parts[a] + parts[b], jnp.bfloat16).astype(jnp.float32)
+        acc = acc + np.asarray(pair)
+    want = np.asarray(jnp.asarray(acc, jnp.bfloat16).astype(jnp.float32))
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+
+
 def test_parts():
     assert hier._parts(2304) == 2  # 48 rows of 6144 on the [16, w] view
     assert hier._parts(768) == 2  # [rows, 6144] direct
