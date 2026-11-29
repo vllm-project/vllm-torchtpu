@@ -5390,6 +5390,7 @@ class TPUModelRunner(GPUModelRunner):
         self._init_fused_greedy_head()
         self._init_vocab_parallel_logits()
         self._init_engram_column_parallel()
+        self._init_output_projection_pairs()
         if self._is_deepseek_v41:
             depth = getattr(model, "token_lookback_depth", 0)
             self.lookback_token_ids = (
@@ -8070,8 +8071,20 @@ class TPUModelRunner(GPUModelRunner):
         self._fused_greedy_head = None
 
     def _init_engram_column_parallel(self) -> None:
-        if not envs.TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL:
-            return
+        if envs.TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL:
+            self._lockstep_deepseek_v41(
+                "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL"
+            ).shard_engram_projections()
+
+    def _init_output_projection_pairs(self) -> None:
+        if envs.TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT:
+            self._lockstep_deepseek_v41(
+                "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT"
+            ).pair_output_projections()
+
+    def _lockstep_deepseek_v41(self, flag: str):
+        """The DeepSeek-V4.1 model, for a flag whose collectives every EP
+        rank must run."""
         from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import (
             DeepseekV41ForCausalLM,
         )
@@ -8082,16 +8095,13 @@ class TPUModelRunner(GPUModelRunner):
             else self.model
         )
         if not isinstance(model, DeepseekV41ForCausalLM):
-            raise ValueError(
-                "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL=1 applies to DeepSeek-V4.1"
-            )
+            raise ValueError(f"{flag}=1 applies to DeepSeek-V4.1")
         if not self._dp_lockstep_enabled():
             raise ValueError(
-                "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL=1 needs EP-DP lockstep "
-                "(DP > 1 with expert parallelism): every rank must run the "
-                "projection's collectives"
+                f"{flag}=1 needs EP-DP lockstep (DP > 1 with expert "
+                "parallelism): every rank must run the projection's collectives"
             )
-        model.shard_engram_projections()
+        return model
 
     def _dp_logits_rows(self, local_rows: int) -> int | None:
         """Rows every lockstep rank's vocab-parallel target head runs this

@@ -39,12 +39,15 @@ from vllm_torchtpu.kernels.mla.paged_swa import (
     write_swa_word_pool,
     write_swa_word_pool_planned,
 )
+from vllm_torchtpu.logger import init_logger
 
 from .indexer_fp8 import (
     prefill_selection_tile_rows,
     select_fp8_indexer_driven,
     select_fp8_indexer_jax,
 )
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from .cache import PagedCacheRows
@@ -694,6 +697,25 @@ def _project_out(
     return _quantized_matmul_jax(wo_a_projection(output, wa, sa, None), wb, sb)
 
 
+def _project_out_pairs(
+    output: jax.Array,
+    wa: jax.Array,
+    sa: jax.Array,
+    wb: jax.Array,
+    sb: jax.Array,
+    ids: jax.Array,
+) -> jax.Array:
+    # One EP rank's ``_project_out``; in decode-sized steps the work is split
+    # with the chip-mate ``ids`` names. Every rank runs the same token bucket
+    # under DP+EP lockstep, so both cores of a pair take the same branch.
+    sa, sb = sa.reshape(-1), sb.reshape(-1)
+    if output_projection.is_pair_supported(output, wa, sa, wb, sb):
+        return output_projection.fused_output_projection_pair(
+            output, wa, sa, wb, sb, ids.reshape(-1)
+        )
+    return _project_out(output, wa, sa, wb, sb)
+
+
 def _manual_bridge(function, mesh, tensor_args, out_specs):
     from jax.sharding import PartitionSpec as P
 
@@ -1127,6 +1149,72 @@ def project_out(
     """``wo_b(wo_a(output))``; ``wb`` is the canonical ``[k, n]`` FP8 weight
     with a per-channel ``[n]`` scale."""
     return _ops["project_out"](output, wa, sa, wb, sb)
+
+
+def chip_pair_ids() -> tuple[int, int]:
+    """(the chip-mate's EP mesh index, this rank's half) for
+    ``build_project_out_pairs``."""
+    from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
+
+    from ..common.engram_columns import ep_mesh_and_chip_groups
+
+    _, groups = ep_mesh_and_chip_groups()
+    rank = ep_mesh_index()
+    group = next(group for group in groups if rank in group)
+    if len(group) != 2:
+        raise ValueError(f"the paired output projection needs chip pairs: {groups}")
+    half = group.index(rank)
+    return group[1 - half], half
+
+
+# One op for every layer and token bucket; never evicted, or a rebuilt op
+# would re-register the same op name while serving.
+@functools.cache
+def build_project_out_pairs():
+    """Torch op ``(output, wa, sa [1, n], wb, sb [1, n], ids [1, 2]) ->
+    project_out(output, wa, sa, wb, sb)``, with each chip's two ranks
+    splitting the work in decode steps (TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT).
+    ``ids`` is the rank's ``chip_pair_ids``. Every EP rank calls it in the
+    same order. Build it outside a trace: it builds the EP mesh."""
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal.pallas import jax_op
+
+    from ..common.engram_columns import ep_mesh_and_chip_groups
+
+    mesh, groups = ep_mesh_and_chip_groups()
+    axis = mesh.axis_names[0]
+    rows, rows3 = P(axis, None), P(axis, None, None)
+    specs = (rows3,) + (rows,) * 5
+
+    # jax_op reads the annotations.
+    def project(
+        output: jax.Array,
+        wa: jax.Array,
+        sa: jax.Array,
+        wb: jax.Array,
+        sb: jax.Array,
+        ids: jax.Array,
+    ) -> jax.Array:
+        return jax.shard_map(
+            _project_out_pairs,
+            mesh=mesh,
+            in_specs=specs,
+            out_specs=rows,
+            check_vma=False,
+        )(output, wa, sa, wb, sb, ids)
+
+    op = jax_op(
+        "pallas::dsv41v2_csa2_project_out_pairs",
+        project,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=rows,
+    )
+    op.register_fake(
+        lambda x, wa, sa, wb, sb, ids: x.new_empty((x.shape[0], wb.shape[1]))
+    )
+    logger.info("[DSV41] Output projection split over chip pairs %s", groups)
+    return op
 
 
 def prepare_swa(

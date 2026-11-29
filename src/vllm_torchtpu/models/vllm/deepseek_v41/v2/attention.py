@@ -635,6 +635,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 f"local heads divisible by 8, got {self.n_local_heads}"
             )
         self._fused_wo_b = False
+        # TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT (``pair_output_projection``).
+        self._oproj_pairs_op = None
         # The fused Q-A/KV, Q-B and compressor kernels are TP1, 64-head kernels;
         # other TP sizes write the same CSA2 records through the unfused path.
         self._fused_preprocess = (
@@ -2263,6 +2265,23 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             and wo_b_scale.shape == (self.hidden_size,)
         )
 
+    def pair_output_projection(self) -> None:
+        """Split decode steps' fused output projection with the chip-mate
+        (``csa2_adapter.build_project_out_pairs``); the runner calls this once
+        the weights are processed."""
+        if not self._fused_wo_b:
+            raise ValueError(
+                f"{self.prefix}: TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT=1 needs the "
+                "fused TP1 FP8 output projection (CSA2 FP8 KV)"
+            )
+        ids = torch.tensor(
+            [csa2_adapter.chip_pair_ids()],
+            dtype=torch.int32,
+            device=self.wo_a.weight.device,
+        )
+        self.register_buffer("_oproj_pair_ids", ids, persistent=False)
+        self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
+
     def _flip_compressor_weight(self):
         """Store the compressor projection as (k, n) for the fused kernel.
 
@@ -2337,6 +2356,15 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         assert output.dtype == torch.bfloat16
         assert output.shape[1:] == (self.n_local_heads, self.head_dim)
         if self._csa2:
+            if self._oproj_pairs_op is not None:
+                return self._oproj_pairs_op(
+                    output,
+                    self.wo_a.weight,
+                    self.wo_a.weight_scale.reshape(1, -1),
+                    self.wo_b.weight,
+                    self.wo_b.weight_scale.reshape(1, -1),
+                    self._oproj_pair_ids,
+                )
             if self._fused_wo_b:
                 return csa2_adapter.project_out(
                     output,

@@ -55,7 +55,8 @@ def chip_groups(devices) -> Groups:
     groups = tuple(tuple(group) for _, group in sorted(chips.items()))
     if len({len(group) for group in groups}) != 1 or len(groups[0]) < 2:
         raise ValueError(
-            f"Engram column split needs >= 2 devices on every chip, got {groups}"
+            "A split over each chip's cores needs >= 2 devices on every chip, "
+            f"got {groups}"
         )
     return groups
 
@@ -134,12 +135,13 @@ def make_projection(mesh, groups: Groups):
 
 
 @cache
-def _ep_mesh_and_groups():
+def ep_mesh_and_chip_groups():
+    """The EP mesh and ``chip_groups`` of its devices."""
     from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh
 
     mesh = build_ep_mesh(axis_name=_AXIS)
     if mesh is None:
-        raise RuntimeError("Engram column-parallel projection needs an EP mesh")
+        raise RuntimeError("A split over each chip's cores needs an EP mesh")
     devices = list(mesh.devices.flat)
     # TorchTPU bridge devices do not expose coordinates; resolve their ids
     # against the runtime's physical devices, as moe_preprocessing does.
@@ -153,7 +155,7 @@ def _ep_mesh_and_groups():
 
 def column_slice(rank: int) -> tuple[int, int]:
     """(slice index, slice count) of the rank at EP mesh index ``rank``."""
-    _, groups = _ep_mesh_and_groups()
+    _, groups = ep_mesh_and_chip_groups()
     group = next(group for group in groups if rank in group)
     return group.index(rank), len(group)
 
@@ -165,7 +167,7 @@ def build_projection_op(out_features: int):
     """Torch op for ``make_projection`` over the EP mesh's chip groups."""
     from torch_tpu._internal.pallas import jax_op
 
-    mesh, groups = _ep_mesh_and_groups()
+    mesh, groups = ep_mesh_and_chip_groups()
     op = jax_op(
         f"pallas::dsv41_engram_column_parallel_wkv_{out_features}",
         make_projection(mesh, groups),
