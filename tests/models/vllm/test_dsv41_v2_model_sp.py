@@ -204,23 +204,32 @@ def test_stage_base_and_wrappers():
 
 
 def test_has_cpu_offloaded_engram():
-    model = SimpleNamespace(
-        start_layer=0,
-        end_layer=3,
-        layers=[
-            SimpleNamespace(engram=None),
-            SimpleNamespace(
-                engram=SimpleNamespace(embed_tokens=SimpleNamespace(host_offload=False))
-            ),
-            SimpleNamespace(
-                engram=SimpleNamespace(embed_tokens=SimpleNamespace(host_offload=True))
-            ),
-        ],
-    )
-    assert v2_model.DeepseekV41Model._has_cpu_offloaded_engram(model) is True
+    def model(last_offloaded: bool):
+        return SimpleNamespace(
+            start_layer=0,
+            end_layer=3,
+            _cpu_offloaded_engram_cached=None,
+            layers=[
+                SimpleNamespace(engram=None),
+                SimpleNamespace(
+                    engram=SimpleNamespace(
+                        embed_tokens=SimpleNamespace(host_offload=False)
+                    )
+                ),
+                SimpleNamespace(
+                    engram=SimpleNamespace(
+                        embed_tokens=SimpleNamespace(host_offload=last_offloaded)
+                    )
+                ),
+            ],
+        )
 
-    model.layers[2].engram.embed_tokens.host_offload = False
-    assert v2_model.DeepseekV41Model._has_cpu_offloaded_engram(model) is False
+    offloaded = model(True)
+    assert v2_model.DeepseekV41Model._has_cpu_offloaded_engram(offloaded) is True
+    assert v2_model.DeepseekV41Model._has_cpu_offloaded_engram(model(False)) is False
+    # Placement is fixed at construction: the answer is computed once.
+    offloaded.layers = []
+    assert v2_model.DeepseekV41Model._has_cpu_offloaded_engram(offloaded) is True
 
 
 def test_prepare_engram_early_exits(monkeypatch: pytest.MonkeyPatch):
