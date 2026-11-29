@@ -670,8 +670,10 @@ def _per_token(seq_id: jax.Array, table: jax.Array) -> jax.Array:
     return jnp.sum(jnp.where(onehot, table[None, :].astype(jnp.int32), 0), axis=1)
 
 
-# Pages whose head copies to every rank an exchange keeps in flight.
-_EXCHANGE_PAGES_IN_FLIGHT = 8
+# Pages per chunk of an exchange: sends are issued, received and forwarded
+# to the head's other replicas a chunk at a time, so the forward of one chunk
+# runs while later chunks still cross the chips.
+_EXCHANGE_CHUNK_PAGES = 16
 # The exchange's barrier semaphore.
 _EXCHANGE_COLLECTIVE_ID = 0
 
@@ -705,13 +707,17 @@ def exchange_head_pages(
     cache into rank ``h * replicas + j``'s output by remote DMA (one copy
     per page and destination, all destinations in flight at once), and
     every rank forwards what it received to the other replicas of its head
-    (one chip's cores at c64). A static XLA gather, all-to-all and
-    all-gather moved the whole buffer whatever the context, relaid the pages
-    out around each collective and ran the all-to-all at one link's
-    bandwidth."""
+    (one chip's cores at c64) chunk by chunk as the chunks arrive, so the
+    forwards ride under the cross-chip copies that bind the exchange (both
+    DCP groups of a 2x2x1, 257 live blocks per rank: 137 us forwarding after
+    the last receive, 112 us chunk by chunk, the sends alone 110 us). A
+    static XLA gather, all-to-all and all-gather moved the whole buffer
+    whatever the context, relaid the pages out around each collective and
+    ran the all-to-all at one link's bandwidth."""
     _, rows, packing, _ = kv_cache.shape
     num_pages = pages.shape[0]
     part = num_pages // replicas
+    chunk = min(_EXCHANGE_CHUNK_PAGES, part)
     # Slots past the live pages stay unset: harmless while no key reaches
     # them and while any byte pattern of the 4-bit cache dequantizes finite.
     if kv_cache.dtype != jnp.uint8:
@@ -728,7 +734,15 @@ def exchange_head_pages(
         )
 
     def kernel(
-        pages_ref, live_ref, rank_ref, kv_ref, out_ref, send_sem, recv_sem, fwd_sem
+        pages_ref,
+        live_ref,
+        rank_ref,
+        kv_ref,
+        out_ref,
+        send_sem,
+        recv_sems,
+        fwd_send_sem,
+        fwd_sem,
     ):
         me = rank_ref[0]
         replica = me % replicas
@@ -744,36 +758,44 @@ def exchange_head_pages(
         # Every rank has entered the call: its output buffer is live.
         pl.semaphore_wait(barrier, dcp)
 
-        def sends(i, op):
-            for d in range(dcp):
-                head, j = divmod(d, replicas)
+        def count_of(r):
+            count = counts[-1]
+            for j in range(replicas - 1):
+                count = jnp.where(r == j, counts[j], count)
+            return count
 
-                def send(d=d, head=head, j=j):
-                    columns = pl.ds(head * head_width, head_width)
-                    src = kv_ref.at[pages_ref[j * part + i], :, :, columns]
-                    op(remote(src, out_ref.at[j, me, i], send_sem, recv_sem, d))
+        def chunks(n):
+            return (n + chunk - 1) // chunk
 
-                pl.when(i < counts[j])(send)
+        mine = count_of(replica)
+        send_chunks, recv_chunks = chunks(counts[0]), chunks(mine)
+        peers = [me - replica + (replica + k) % replicas for k in range(1, replicas)]
 
-        def pipelined(n, copies):
-            """Start ``copies(i, op)`` for ``i < n``, a bounded number in
-            flight (equal-sized copies on one semaphore: any wait retires
-            one)."""
-            ahead = _EXCHANGE_PAGES_IN_FLIGHT
+        def sends(c, op):
+            """Chunk ``c`` of every part to its destination; the receiver
+            counts each source's chunk on its own semaphore."""
+            for t in range(chunk):
+                i = c * chunk + t
+                for d in range(dcp):
+                    head, j = divmod(d, replicas)
 
-            def step(i, carry):
-                copies(i, lambda c: c.start())
-                pl.when(i >= ahead)(lambda: copies(i - ahead, lambda c: c.wait_send()))
-                return carry
+                    def send(d=d, head=head, j=j, i=i):
+                        columns = pl.ds(head * head_width, head_width)
+                        src = kv_ref.at[pages_ref[j * part + i], :, :, columns]
+                        dst = out_ref.at[j, me, i]
+                        op(remote(src, dst, send_sem, recv_sems.at[me, c], d))
 
-            def drain(i, carry):
-                copies(i, lambda c: c.wait_send())
-                return carry
+                    pl.when(i < counts[j])(send)
 
-            jax.lax.fori_loop(0, n, step, 0)
-            jax.lax.fori_loop(jnp.maximum(n - ahead, 0), n, drain, 0)
-
-        pipelined(counts[0], sends)
+        def forwards(c, op):
+            # Whole chunks: the pages past the live ones are unset slots, and
+            # a last chunk past the part ends at it, again over pages already
+            # forwarded.
+            start = jnp.minimum(c * chunk, part - chunk)
+            for peer in peers:
+                for src in range(dcp):
+                    page = out_ref.at[replica, src, pl.ds(start, chunk)]
+                    op(remote(page, page, fwd_send_sem, fwd_sem, peer))
 
         def page_wait(sem):
             def wait(i, carry):
@@ -783,22 +805,54 @@ def exchange_head_pages(
 
             return wait
 
-        mine = jnp.where(replica == 0, counts[0], counts[-1])
-        for j in range(1, replicas - 1):
-            mine = jnp.where(replica == j, counts[j], mine)
-        jax.lax.fori_loop(0, mine * dcp, page_wait(recv_sem), 0)
+        def receive_and_forward(c):
+            pages_in = jnp.minimum(mine - c * chunk, chunk)
+            for src in range(dcp):
+                jax.lax.fori_loop(0, pages_in, page_wait(recv_sems.at[src, c]), 0)
+            forwards(c, lambda copy: copy.start())
+            # Two chunks of forwards in flight; equal sizes on one semaphore.
+            pl.when(c >= 2)(lambda: forwards(c - 2, lambda copy: copy.wait_send()))
 
-        # Forward the received pages to the head's other replicas.
-        def forwards(i, op):
-            for k in range(1, replicas):
-                peer = me - replica + (replica + k) % replicas
-                for src in range(dcp):
-                    page = out_ref.at[replica, src, i]
-                    op(remote(page, page, send_sem, fwd_sem, peer))
+        def step(c, carry):
+            sends(c, lambda copy: copy.start())
+            pl.when(c >= 1)(lambda: sends(c - 1, lambda copy: copy.wait_send()))
+            # Every rank starts its chunk c - 1 copies before it waits on any
+            # chunk c - 1 receive, and a started copy lands without its
+            # receiver's help, so no rank waits on one never started. (`live`
+            # is the same on every rank.)
+            arrived = c - 1
+            pl.when((arrived >= 0) & (arrived < recv_chunks))(
+                lambda: receive_and_forward(arrived)
+            )
+            return carry
 
-        pipelined(mine, forwards)
-        theirs = sum(counts) - mine
-        jax.lax.fori_loop(0, theirs * dcp, page_wait(fwd_sem), 0)
+        jax.lax.fori_loop(0, send_chunks, step, 0)
+
+        def rest(c, carry):
+            receive_and_forward(c)
+            return carry
+
+        forwarded = jnp.clip(send_chunks - 1, 0, recv_chunks)
+        jax.lax.fori_loop(forwarded, recv_chunks, rest, 0)
+        pl.when(send_chunks > 0)(
+            lambda: sends(send_chunks - 1, lambda copy: copy.wait_send())
+        )
+
+        def drain(c, carry):
+            forwards(c, lambda copy: copy.wait_send())
+            return carry
+
+        jax.lax.fori_loop(jnp.maximum(recv_chunks - 2, 0), recv_chunks, drain, 0)
+        theirs = sum(
+            chunks(count_of((replica + k) % replicas)) for k in range(1, replicas)
+        )
+
+        def chunk_wait(i, carry):
+            page = out_ref.at[0, 0, pl.ds(0, chunk)]
+            pltpu.make_async_copy(page, page, fwd_sem).wait()
+            return carry
+
+        jax.lax.fori_loop(0, theirs * dcp, chunk_wait, 0)
 
     return pl.pallas_call(
         kernel,
@@ -807,7 +861,12 @@ def exchange_head_pages(
             grid=(1,),
             in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
             out_specs=pl.BlockSpec(memory_space=pl.ANY),
-            scratch_shapes=[pltpu.SemaphoreType.DMA(())] * 3,
+            scratch_shapes=[
+                pltpu.SemaphoreType.DMA(()),
+                pltpu.SemaphoreType.DMA((dcp, -(-part // chunk))),
+                pltpu.SemaphoreType.DMA(()),
+                pltpu.SemaphoreType.DMA(()),
+            ],
         ),
         out_shape=jax.ShapeDtypeStruct(
             (replicas, dcp, part, rows, packing, head_width), kv_cache.dtype

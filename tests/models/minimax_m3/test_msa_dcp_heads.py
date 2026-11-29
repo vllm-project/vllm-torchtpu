@@ -260,15 +260,19 @@ def test_replica_rows_round_trip():
         )
 
 
-@pytest.mark.parametrize("live,lanes", [(0, 1), (5, 1), (11, 1), (12, 1), (5, 0)])
-def test_exchange_head_pages(live, lanes):
-    """`lanes = 0`: the served (lane, dcp) mesh, with a lane axis of size 1."""
+@pytest.mark.parametrize(
+    "live,lanes,buffer",
+    [(0, 1, 12), (5, 1, 12), (11, 1, 12), (12, 1, 12), (5, 0, 12), (37, 1, 38)],
+)
+def test_exchange_head_pages(live, lanes, buffer):
+    """`lanes = 0`: the served (lane, dcp) mesh, with a lane axis of size 1.
+    A 38-page buffer: two chunks per part, the second ragged."""
     if len(jax.devices()) < DCP:
         pytest.skip(
             "needs 8 devices (XLA_FLAGS=--xla_force_host_platform_device_count=8)"
         )
     rng = np.random.default_rng(live)
-    num_pages, buffer, width = 20, 12, 256
+    num_pages, width = 40, 256
     caches = rng.integers(0, 256, (DCP, num_pages, 2, 4, HEADS * width), np.uint8)
     pages = rng.integers(0, num_pages, (DCP, buffer)).astype(np.int32)
     devices = np.asarray(jax.devices()[:DCP])
