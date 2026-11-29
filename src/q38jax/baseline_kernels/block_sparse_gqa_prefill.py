@@ -532,7 +532,7 @@ def _kernel(
     query_ref, bitset_ref, lengths_ref, cache_ref = refs[:4]
     gate_ref = refs[4] if gated else None
     output_ref = refs[5 if gated else 4]
-    flag_ref = refs[6] if gated else None  # q38jax: nonzero where the block's output is not finite
+    flag_ref = refs[6] if gated else None  # q38jax: nonzero where a row of the block lost its mass
     refs = refs[7 if gated else 5:]
     lse_ref = refs[0] if return_lse else None
     kv0_ref, kv1_ref, sem0_ref, sem1_ref, max_ref, mass_ref, accumulator_ref = refs[
@@ -540,13 +540,75 @@ def _kernel(
     ]
     p_ref = refs[-1] if pipe else None
     block = pl.program_id(0)
+    positions = lengths_ref[:, 0] - 1
+    row = jnp.arange(kv_tile, dtype=jnp.int32)
+    count = active_counts_ref[block]
+
+    def active_tile(slot, blk=block):
+        slot = jnp.minimum(slot, num_kv_tiles - 1)
+        return active_tiles_ref[blk * num_kv_tiles + slot]
+
+    def copy_tiles(tile, kv_ref, sem_ref, blk=block):
+        copies = []
+        # One mask word covers ratio * 32 tokens. Split there because a
+        # shared pool page may contain an odd number of these segments.
+        copy_rows = min(kv_tile, physical_page_size, ratio * 32)
+        for offset in range(0, kv_tile, copy_rows):
+            # Local rows: under DCP the tiles walk this rank's own pages.
+            logical = tile * kv_tile + offset
+            page = logical // physical_page_size
+            in_page = logical % physical_page_size
+            # An odd final logical page has no second half. Its selection
+            # word is zero; repeat a valid DMA address without exposing it.
+            address = blk * pages_per_query + jnp.minimum(page, pages_per_query - 1)
+            physical = table_ref[address]
+            destination = (
+                kv_ref if copy_rows == kv_tile else kv_ref.at[pl.ds(offset, copy_rows)]
+            )
+            copies.append(
+                pltpu.make_async_copy(
+                    cache_ref.at[
+                        pl.ds(physical * physical_page_size + in_page, copy_rows)
+                    ],
+                    destination,
+                    sem_ref,
+                )
+            )
+        return copies
+
+    def start_tile(tile, kv_ref, sem_ref, blk=block):
+        for copy in copy_tiles(tile, kv_ref, sem_ref, blk):
+            copy.start()
+
+    def prefetch(blk):
+        """The first two active tiles of block blk into kv0 / kv1."""
+        n = active_counts_ref[blk]
+
+        @pl.when(n > 0)
+        def first():
+            start_tile(active_tile(0, blk), kv0_ref, sem0_ref, blk)
+
+        @pl.when(n > 1)
+        def second():
+            start_tile(active_tile(1, blk), kv1_ref, sem1_ref, blk)
+
+    def wait_tile(tile, kv_ref, sem_ref):
+        for copy in copy_tiles(tile, kv_ref, sem_ref):
+            copy.wait()
+
+    # q38jax: block 0 fetches its own first tiles before the query setup; every later block's
+    # were started by the block before it, ahead of that block's epilogue.
+    pl.when(block == 0)(lambda: prefetch(block))
+
     # The model produces BF16 queries.  A BF16 call boundary can avoid a large
     # FP32 input window while preserving the existing FP32 QK accumulation.
     if gated:  # q38jax: [query_block, heads * head_dim] rows, one lane slice per head
         q = jnp.stack(
             [query_ref[:, pl.ds(h * head_dim, head_dim)]
              for h in range(kv_heads * q_heads_per_kv)], 0,
-        ).astype(jnp.float32).reshape(kv_heads, q_heads_per_kv, query_block, head_dim)
+        ).reshape(kv_heads, q_heads_per_kv, query_block, head_dim)
+        if not fp8_qk:  # fp8_qk only reads q8, cast from the bf16 rows
+            q = q.astype(jnp.float32)
     else:
         q = (
             query_ref[...]
@@ -575,49 +637,6 @@ def _kernel(
         # against the cache's FP8 keys as MXU weights, BF16 values; the
         # served FP32 dot rounds its LHS to BF16 in its one pass anyway.
         q16 = q.astype(jnp.bfloat16)
-    positions = lengths_ref[:, 0] - 1
-    row = jnp.arange(kv_tile, dtype=jnp.int32)
-    count = active_counts_ref[block]
-
-    def active_tile(slot):
-        slot = jnp.minimum(slot, num_kv_tiles - 1)
-        return active_tiles_ref[block * num_kv_tiles + slot]
-
-    def copy_tiles(tile, kv_ref, sem_ref):
-        copies = []
-        # One mask word covers ratio * 32 tokens. Split there because a
-        # shared pool page may contain an odd number of these segments.
-        copy_rows = min(kv_tile, physical_page_size, ratio * 32)
-        for offset in range(0, kv_tile, copy_rows):
-            # Local rows: under DCP the tiles walk this rank's own pages.
-            logical = tile * kv_tile + offset
-            page = logical // physical_page_size
-            in_page = logical % physical_page_size
-            # An odd final logical page has no second half. Its selection
-            # word is zero; repeat a valid DMA address without exposing it.
-            address = block * pages_per_query + jnp.minimum(page, pages_per_query - 1)
-            physical = table_ref[address]
-            destination = (
-                kv_ref if copy_rows == kv_tile else kv_ref.at[pl.ds(offset, copy_rows)]
-            )
-            copies.append(
-                pltpu.make_async_copy(
-                    cache_ref.at[
-                        pl.ds(physical * physical_page_size + in_page, copy_rows)
-                    ],
-                    destination,
-                    sem_ref,
-                )
-            )
-        return copies
-
-    def start_tile(tile, kv_ref, sem_ref):
-        for copy in copy_tiles(tile, kv_ref, sem_ref):
-            copy.start()
-
-    def wait_tile(tile, kv_ref, sem_ref):
-        for copy in copy_tiles(tile, kv_ref, sem_ref):
-            copy.wait()
 
     def split_kv(kv_ref, scrub=False):
         cache_words = kv_ref.bitcast(jnp.uint32).reshape(-1, head_dim)
@@ -937,14 +956,6 @@ def _kernel(
                     acc * alpha[:, None] + weighted
                 )
 
-    @pl.when(count > 0)
-    def prefetch_first():
-        start_tile(active_tile(0), kv0_ref, sem0_ref)
-
-    @pl.when(count > 1)
-    def prefetch_second():
-        start_tile(active_tile(1), kv1_ref, sem1_ref)
-
     def pair_step(pair, _):
         slot = pair * 2
         tile = active_tile(slot)
@@ -973,23 +984,26 @@ def _kernel(
         wait_tile(tile, kv0_ref, sem0_ref)
         compute_tile(tile, kv0_ref)
 
+    pl.when(block + 1 < pl.num_programs(0))(lambda: prefetch(block + 1))
+
     output_tiles = []
-    nonfinite = jnp.zeros((query_tile, head_dim), jnp.int32)
+    # q38jax: FOS V2 broke on a row iff its mass overflowed (inf / NaN) or fully underflowed (0;
+    # every row has a visible key), so the flag checks the mass rows, not every output element.
+    bad_mass = jnp.zeros((query_tile * q_heads_per_kv,), jnp.bool_)
     for query_tile_index in range(num_query_tiles if gated else 0):
         rows = pl.ds(query_tile_index * query_tile, query_tile)
         for head in range(kv_heads):
             mass = mass_ref[query_tile_index, head, :]
+            bad_mass = bad_mass | jnp.logical_not(jnp.isfinite(mass)) | (mass == 0)
             o = accumulator_ref[query_tile_index, head, :, :] * (
                 v_scale / jnp.where(mass == 0, 1, mass))[:, None]
             for i in range(q_heads_per_kv):
                 cols = pl.ds((head * q_heads_per_kv + i) * head_dim, head_dim)
                 oi = o[i * query_tile:(i + 1) * query_tile].astype(jnp.bfloat16).astype(jnp.float32)
                 gi = jax.nn.sigmoid(gate_ref[rows, cols].astype(jnp.float32))
-                y = oi * gi
-                nonfinite = nonfinite | jnp.logical_not(jnp.isfinite(y)).astype(jnp.int32)
-                output_ref[rows, cols] = y.astype(output_ref.dtype)
+                output_ref[rows, cols] = (oi * gi).astype(output_ref.dtype)
     if gated:
-        flag_ref[...] = jnp.broadcast_to(jnp.max(nonfinite), flag_ref.shape)
+        flag_ref[...] = jnp.broadcast_to(jnp.max(bad_mass.astype(jnp.int32)), flag_ref.shape)
     for query_tile_index in range(0 if gated else num_query_tiles):
         heads = []
         for head in range(kv_heads):
@@ -1474,7 +1488,7 @@ def block_sparse_gqa_prefill(
             v, out_weight, preferred_element_type=jnp.float32).astype(jnp.bfloat16))
         if fos != 2:
             return fin(y)
-        # The FOS V2 guard on the kernel's per-block non-finite flags.
+        # The FOS V2 guard on the kernel's per-block mass flags.
         return lax.cond(jnp.any(flags != 0), lambda _: fin(call_kernel(0)[0]), lambda _: fin(y), None)
     if fos == 2:
         # HUNT-ATTN L-A V2 guard: a static offset of 0 is exact while every visible logit lies inside the exp
