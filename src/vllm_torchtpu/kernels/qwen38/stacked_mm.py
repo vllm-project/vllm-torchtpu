@@ -92,7 +92,7 @@ def _hbm_kernel(li_ref, x_ref, w_ref, o_hbm, buf, sems):
 def stacked_mm(
     x: jax.Array,
     w: jax.Array,
-    li: jax.Array,
+    li: int | jax.Array,
     out_dtype=F32,
     tn: int = 512,
     hbm_out: bool = False,
@@ -155,7 +155,7 @@ def _many_kernel(li_ref, x_ref, *refs):
 
 
 def stacked_mm_many(
-    x: jax.Array, ws: tuple[jax.Array, ...], li: jax.Array, out_dtype=F32
+    x: jax.Array, ws: tuple[jax.Array, ...], li: int | jax.Array, out_dtype=F32
 ) -> tuple[jax.Array, ...]:
     """x @ w[li].T for several small weights [L, N_i, K] in one kernel (one read of x).
     Lane-dense: [L, K, N_i] stacks got a K-minor parameter layout and a relayout copy
@@ -213,7 +213,7 @@ def _mv_kernel(li_ref, x_ref, w_hbm, o_ref, w_ref, sem):
     ]
 
 
-def stacked_mv(x: jax.Array, w: jax.Array, li: jax.Array) -> jax.Array:
+def stacked_mv(x: jax.Array, w: jax.Array, li: int | jax.Array) -> jax.Array:
     """x [T, K] @ w[li] as f32 [T]; w [L, 1, K] (lane-dense), or [L, K, 1], reshaped
     here (a relayout: inside a loop, pass it pre-shaped)."""
     t, k = x.shape

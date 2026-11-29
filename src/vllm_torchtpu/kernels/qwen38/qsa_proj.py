@@ -298,7 +298,7 @@ def _proj_call(
             if push
             else ("parallel", "parallel"),
             vmem_limit_bytes=48 * 1024 * 1024,
-            **({"collective_id": KV_PUSH_COLLECTIVE_ID} if push else {}),
+            collective_id=KV_PUSH_COLLECTIVE_ID if push else None,
         ),
     )(
         sc,

@@ -111,15 +111,22 @@ def shared_trace[R](fn: Callable[..., R]) -> Callable[..., R]:
     return call
 
 
-def _combine_mix(x, out, inj, p, idx: tuple[int, ...] = (), emit_x: bool = True):
+def _combine_mix(
+    x, out, inj, p, idx: tuple[int | jax.Array, ...] = (), emit_x: bool = True
+):
     """Residual combine (skipped when out is None) then the HC mix of module p[idx]."""
     return hc_kernel.combine_mix(x, out, inj, p, idx, emit_x)
 
 
-def _combine_mix_moe(x, out, inj, p, idx: tuple[int, ...]):
+def _combine_mix_moe(
+    x, out, inj, p, idx: tuple[int | jax.Array, ...]
+) -> tuple[jax.Array, jax.Array, jax.Array, tuple[jax.Array, jax.Array]]:
     """_combine_mix before a MoE block, also returning the block input's dense wire rows
-    (moe layer.quant_dense_rows) from the HC kernel's epilogue."""
-    return hc_kernel.combine_mix_wire(x, out, inj, p, idx)
+    (moe layer.quant_dense_tile layout) from the HC kernel's epilogue."""
+    xo, block_in, inj_m, wire = hc_kernel.combine_mix_wire(x, out, inj, p, idx)
+    if xo is None or inj_m is None:
+        raise ValueError("pre-MoE HC mix: needs the residual stream and an inject")
+    return xo, block_in, inj_m, wire
 
 
 # --------------------------------------------------------------------------------------
@@ -478,7 +485,7 @@ def _out_body(
     def prep(ci: int) -> list[tuple[jax.Array, ...]]:
         """State-independent operands of chunk ci, per v head."""
         rows = pl.ds(ci * c, c)
-        out = []
+        out: list[tuple[jax.Array, ...]] = []
         for hk in range(hv // rep):
             kq = k_ref[rows, pl.ds(hk * dk, dk)].astype(F32)
             qq = q_ref[rows, pl.ds(hk * dk, dk)].astype(F32) * dk**-0.5
