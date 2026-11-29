@@ -86,6 +86,12 @@ def _compact_active(active):
     """
     size = active.shape[-1]
     lanes = jnp.arange(size, dtype=jnp.int32)
+    if active.ndim == 2 and envs.Q38JAX_COMPACT_COUNT:
+        # q38jax: slot j holds the number of entries whose running count is <= j (one compare-sum
+        # fusion; XLA's scatter costs ~8 us per call).
+        cs = jnp.cumsum(active, axis=-1, dtype=jnp.int32)
+        idx = jnp.sum(cs[:, None, :] <= lanes[None, :, None], axis=-1, dtype=jnp.int32)
+        return jnp.where(lanes[None] < cs[:, -1:], idx, 0)
     slots = jnp.cumsum(active, axis=-1, dtype=jnp.int32) - 1
     slots = jnp.where(active, slots, size + lanes)
     compact = jnp.zeros((*active.shape[:-1], size + size), jnp.int32)
@@ -458,13 +464,17 @@ def _kernel(
     fos: int = 0,
     lean_tile: int = 0,
     mxu_rowsum: bool = False,
+    gated: bool = False,
 ):
     # DCP: a fourth scalar operand holds this rank; its KV tiles are its owned
     # page-sized blocks only (local tile t is global block t * dcp_world + rank).
     rank_ref = refs[0] if dcp_world > 1 else None
     refs = refs[1:] if dcp_world > 1 else refs
-    query_ref, bitset_ref, lengths_ref, cache_ref, output_ref = refs[:5]
-    refs = refs[5:]
+    query_ref, bitset_ref, lengths_ref, cache_ref = refs[:4]
+    gate_ref = refs[4] if gated else None
+    output_ref = refs[5 if gated else 4]
+    flag_ref = refs[6] if gated else None  # q38jax: nonzero where the block's output is not finite
+    refs = refs[7 if gated else 5:]
     lse_ref = refs[0] if return_lse else None
     kv0_ref, kv1_ref, sem0_ref, sem1_ref, max_ref, mass_ref, accumulator_ref = refs[
         1 if return_lse else 0 :
@@ -472,12 +482,18 @@ def _kernel(
     block = pl.program_id(0)
     # The model produces BF16 queries.  A BF16 call boundary can avoid a large
     # FP32 input window while preserving the existing FP32 QK accumulation.
-    q = (
-        query_ref[...]
-        .astype(jnp.float32)
-        .reshape(query_block, kv_heads, q_heads_per_kv, head_dim)
-        .transpose(1, 2, 0, 3)
-    )
+    if gated:  # q38jax: [query_block, heads * head_dim] rows, one lane slice per head
+        q = jnp.stack(
+            [query_ref[:, pl.ds(h * head_dim, head_dim)]
+             for h in range(kv_heads * q_heads_per_kv)], 0,
+        ).astype(jnp.float32).reshape(kv_heads, q_heads_per_kv, query_block, head_dim)
+    else:
+        q = (
+            query_ref[...]
+            .astype(jnp.float32)
+            .reshape(query_block, kv_heads, q_heads_per_kv, head_dim)
+            .transpose(1, 2, 0, 3)
+        )
     # BF16 queries and BF16/FP8 KV values are exact in BF16, so one BF16 MXU
     # pass with FP32 accumulation forms the same QK products as an FP32 dot,
     # which Mosaic runs as a multi-pass FP32 matmul.
@@ -853,7 +869,23 @@ def _kernel(
         compute_tile(tile, kv0_ref)
 
     output_tiles = []
-    for query_tile_index in range(num_query_tiles):
+    nonfinite = jnp.zeros((query_tile, head_dim), jnp.int32)
+    for query_tile_index in range(num_query_tiles if gated else 0):
+        rows = pl.ds(query_tile_index * query_tile, query_tile)
+        for head in range(kv_heads):
+            mass = mass_ref[query_tile_index, head, :]
+            o = accumulator_ref[query_tile_index, head, :, :] * (
+                v_scale / jnp.where(mass == 0, 1, mass))[:, None]
+            for i in range(q_heads_per_kv):
+                cols = pl.ds((head * q_heads_per_kv + i) * head_dim, head_dim)
+                oi = o[i * query_tile:(i + 1) * query_tile].astype(jnp.bfloat16).astype(jnp.float32)
+                gi = jax.nn.sigmoid(gate_ref[rows, cols].astype(jnp.float32))
+                y = oi * gi
+                nonfinite = nonfinite | jnp.logical_not(jnp.isfinite(y)).astype(jnp.int32)
+                output_ref[rows, cols] = y.astype(output_ref.dtype)
+    if gated:
+        flag_ref[...] = jnp.broadcast_to(jnp.max(nonfinite), flag_ref.shape)
+    for query_tile_index in range(0 if gated else num_query_tiles):
         heads = []
         for head in range(kv_heads):
             mass = mass_ref[query_tile_index, head, :]
@@ -865,7 +897,8 @@ def _kernel(
                 .transpose(1, 0, 2)
             )
         output_tiles.append(jnp.concatenate(heads, axis=1))
-    output_ref[...] = jnp.concatenate(output_tiles, axis=0).astype(output_ref.dtype)
+    if not gated:
+        output_ref[...] = jnp.concatenate(output_tiles, axis=0).astype(output_ref.dtype)
     if return_lse:
         # Natural-log sum of the scaled scores; -inf for a row with no key.
         lse_tiles = []
@@ -922,10 +955,17 @@ def block_sparse_gqa_prefill(
     dcp_world: int = 1,
     local_blocks: bool = False,
     selection_runs: int = 1,
+    gate: jax.Array | None = None,
+    out_weight: jax.Array | None = None,
 ):
     """Run exact selected-group attention with query-block KV reuse.
 
     q38jax selection_runs: each blocks row is that many equal-width ascending runs (-1 holes).
+
+    q38jax gate [tokens, heads * head_dim] bf16: returns bf16(bf16(o) * sigmoid(gate)) as
+    [tokens, heads * head_dim] (lane-dense rows, no relayout of q, gate or output); with
+    out_weight [heads * head_dim, N], bf16(that @ out_weight) inside the FOS guard's branches (no
+    copy of the attention output).
 
     q38jax ``local_blocks``: under DCP, blocks hold this rank's selected groups as rank-local ids
     (fused_dcp_blocks.dcp_own_selection), -1 elsewhere.
@@ -975,8 +1015,16 @@ def block_sparse_gqa_prefill(
         kv_head_offset < 0 or (kv_head_offset + kv_heads) * 2 > head_axis * packing
     ):
         raise ValueError("KV head offset exceeds the cache row's head slots")
+    gated = gate is not None
+    if out_weight is not None and not gated:
+        raise ValueError("out_weight needs gate")
+    if gated and (head_dim != cache_dim or not bf16_io or return_lse
+                  or gate.shape != (tokens, query_heads * head_dim)):
+        raise ValueError(f"gate {None if gate is None else gate.shape} needs bf16_io, no lse and "
+                         f"head_dim == cache_dim: {head_dim=}, {cache_dim=}")
     original_head_dim = head_dim
-    query = jnp.pad(query, ((0, 0), (0, 0), (0, cache_dim - head_dim)))
+    if not gated:
+        query = jnp.pad(query, ((0, 0), (0, 0), (0, cache_dim - head_dim)))
     head_dim = cache_dim
     if packing != (2 if cache.dtype == jnp.bfloat16 else 4):
         raise ValueError("Cache packing does not match its dtype")
@@ -1170,9 +1218,10 @@ def block_sparse_gqa_prefill(
         kv_heads,
         query_tile * (query_heads // kv_heads),
     )
-    out_spec = pl.BlockSpec(
-        (query_block, query_heads, head_dim),
-        lambda b, *_: (b, 0, 0),
+    out_spec = (
+        pl.BlockSpec((query_block, query_heads * head_dim), lambda b, *_: (b, 0))
+        if gated
+        else pl.BlockSpec((query_block, query_heads, head_dim), lambda b, *_: (b, 0, 0))
     )
     def call_kernel(fos_value):
         return pl.pallas_call(
@@ -1203,12 +1252,13 @@ def block_sparse_gqa_prefill(
                 **({"fos": fos_value} if fos_value else {}),
                 **({"lean_tile": lean_tile} if lean_tile else {}),
                 **({"mxu_rowsum": True} if mxu_rowsum else {}),
+                **({"gated": True} if gated else {}),
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4 if dcp else 3,
                 grid=(nblocks,),
                 in_specs=[
-                    pl.BlockSpec(
+                    out_spec if gated else pl.BlockSpec(
                         (query_block, query_heads, head_dim),
                         lambda b, *_: (b, 0, 0),
                     ),
@@ -1218,10 +1268,13 @@ def block_sparse_gqa_prefill(
                     ),
                     pl.BlockSpec((query_block, 1), lambda b, *_: (b, 0)),
                     pl.BlockSpec(memory_space=pltpu.HBM),
+                    *([out_spec] if gated else []),
                 ],
                 out_specs=(
                     [out_spec, pl.BlockSpec((query_block, query_heads), lambda b, *_: (b, 0))]
                     if return_lse
+                    else [out_spec, pl.BlockSpec((8, 128), lambda b, *_: (b, 0))]
+                    if gated
                     else out_spec
                 ),
                 scratch_shapes=[
@@ -1262,6 +1315,11 @@ def block_sparse_gqa_prefill(
                     jax.ShapeDtypeStruct((tokens, query_heads), jnp.float32),
                 ]
                 if return_lse
+                else [
+                    jax.ShapeDtypeStruct((tokens, query_heads * head_dim), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((nblocks * 8, 128), jnp.int32),
+                ]
+                if gated
                 else jax.ShapeDtypeStruct(
                     query.shape, jnp.bfloat16 if bf16_io else jnp.float32
                 )
@@ -1276,13 +1334,23 @@ def block_sparse_gqa_prefill(
             active_tiles.reshape(-1),
             active_counts,
             *([jnp.asarray(dcp_rank, jnp.int32).reshape(1)] if dcp else []),
-            query.astype(jnp.bfloat16 if bf16_io else jnp.float32),
+            (query.reshape(tokens, query_heads * head_dim) if gated else query).astype(
+                jnp.bfloat16 if bf16_io else jnp.float32),
             block_bits_native,
             lengths[:, None],
             cache.reshape(pages * physical_page_size, head_axis, packing, head_dim),
+            *([gate.astype(jnp.bfloat16)] if gated else []),
         )
 
     output = call_kernel(fos)
+    if gated:
+        y, flags = output
+        fin = (lambda v: v) if out_weight is None else (lambda v: jnp.dot(
+            v, out_weight, preferred_element_type=jnp.float32).astype(jnp.bfloat16))
+        if fos != 2:
+            return fin(y)
+        # The FOS V2 guard on the kernel's per-block non-finite flags.
+        return lax.cond(jnp.any(flags != 0), lambda _: fin(call_kernel(0)[0]), lambda _: fin(y), None)
     if fos == 2:
         # HUNT-ATTN L-A V2 guard: a static offset of 0 is exact while every visible logit lies inside the exp
         # range. A row that overflowed (inf / NaN) or underflowed (no mass although it owns a visible key) makes

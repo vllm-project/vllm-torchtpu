@@ -51,7 +51,9 @@ def _rotate_half() -> np.ndarray:
     return p
 
 
-def _kernel(x_ref, w_ref, nw_ref, cos_ref, sin_ref, p_ref, n_ref, *r_ref, hd: int, nn: int):
+def _kernel(x_ref, w_ref, nw_ref, cos_ref, sin_ref, p_ref, n_ref, *r_ref, hd: int, nn: int,
+            fp8: bool):
+    out = (lambda v: R.to_fp8(v).astype(BF16)) if fp8 else (lambda v: v)
     acc = jnp.dot(x_ref[...], w_ref[...], preferred_element_type=F32)
     y = acc[:, :nn].astype(BF16).astype(F32)
     for h in range(nn // hd):
@@ -60,21 +62,21 @@ def _kernel(x_ref, w_ref, nw_ref, cos_ref, sin_ref, p_ref, n_ref, *r_ref, hd: in
              * nw_ref[...]).astype(BF16)
         z0 = z[:, :_L]
         rot = jnp.dot(z0, p_ref[...], preferred_element_type=F32)
-        n_ref[:, pl.ds(h * hd, _L)] = (z0.astype(F32) * cos_ref[...]
-                                       + rot * sin_ref[...]).astype(BF16)
+        n_ref[:, pl.ds(h * hd, _L)] = out((z0.astype(F32) * cos_ref[...]
+                                           + rot * sin_ref[...]).astype(BF16))
         if hd > _L:
-            n_ref[:, pl.ds(h * hd + _L, hd - _L)] = z[:, _L:]
+            n_ref[:, pl.ds(h * hd + _L, hd - _L)] = out(z[:, _L:])
     if r_ref:
         r_ref[0][...] = acc[:, nn:].astype(BF16)
 
 
 def proj_norm_rope(x: jax.Array, w: jax.Array, li: int, norm: jax.Array, hd: int, nn: int,
                    nr: int, cos: jax.Array, sin: jax.Array,
-                   tm: int = 1024) -> tuple[jax.Array, jax.Array | None]:
+                   tm: int = 1024, fp8: bool = False) -> tuple[jax.Array, jax.Array | None]:
     """y = x [T, H] @ w[li] (w [L, H, N] stacked: the BlockSpec reads layer li, no copy), N in
     blocks of nn + nr columns. Per block the first nn are hd-wide heads, returned as
-    bf16(rope(bf16(gemma_rms(bf16(y), norm)))) in [T, N nn / (nn + nr)]; the rest as bf16(y)
-    in [T, N nr / (nn + nr)] (None when nr = 0)."""
+    bf16(rope(bf16(gemma_rms(bf16(y), norm)))) in [T, N nn / (nn + nr)] (fp8: rounded through
+    R.to_fp8); the rest as bf16(y) in [T, N nr / (nn + nr)] (None when nr = 0)."""
     t, h = x.shape
     bn, nb = nn + nr, w.shape[-1] // (nn + nr)
     tm = math.gcd(t, tm)  # T = 1536 (12k chunk under SP) takes 512-row tiles
@@ -85,7 +87,7 @@ def proj_norm_rope(x: jax.Array, w: jax.Array, li: int, norm: jax.Array, hd: int
     outs = [jax.ShapeDtypeStruct((t, nb * nn), BF16)] + (
         [jax.ShapeDtypeStruct((t, nb * nr), BF16)] if nr else [])
     res = pl.pallas_call(
-        functools.partial(_kernel, hd=hd, nn=nn),
+        functools.partial(_kernel, hd=hd, nn=nn, fp8=fp8),
         grid=(t // tm, nb),
         in_specs=[rows(h), pl.BlockSpec((None, h, bn), lambda i, j: (li, 0, j)),
                   pl.BlockSpec((1, hd), lambda i, j: (0, 0)), rows(_L), rows(_L),
