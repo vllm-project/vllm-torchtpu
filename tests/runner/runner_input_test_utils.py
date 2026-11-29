@@ -86,6 +86,7 @@ def _make_runner(
     runner._pp_is_last = True
     runner._pp_handoff = None
     runner._adaptive_verification = None
+    runner._routed_experts = None
     runner.scheduler_config = SimpleNamespace(async_scheduling=False)
     runner.parallel_config = SimpleNamespace(
         prefill_context_parallel_size=pcp_size,
@@ -363,7 +364,9 @@ def _make_sample_runner(
             async_scheduling=async_scheduling,
             speculative_decoding=spec_k is not None,
         ),
+        _routed_experts=None,
         _greedy_head_owner=object() if top_tokens else None,
+        _distributed_sampling_owner=None,
         speculative_config=spec_cfg,
         rejection_sampler=(
             None
@@ -406,6 +409,7 @@ def _make_sample_runner(
         TPUModelRunner._settle_draft_placeholders_for_min_tokens,
         TPUModelRunner._num_output_tokens,
         TPUModelRunner._greedy_top_tokens_this_step,
+        TPUModelRunner._distributed_sampling_step_eligible,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
         TPUModelRunner._modify_prev_results,
