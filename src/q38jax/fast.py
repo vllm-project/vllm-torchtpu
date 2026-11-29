@@ -616,12 +616,19 @@ def _pair_gather(x: jax.Array) -> jax.Array:
 def _sc_backend() -> SparseCoreTopK:
     """Q38JAX_SC_OVERLAP=1 (default): SparseCore top-k of chunk g overlaps the scoring of chunk g + 1
     (per-layer scheduling group slots). Q38JAX_SC_BOUNDED=1: copy only each row's live score prefix.
-    Q38JAX_SC_PREFILTER=1 (default): compact each long row to its possible winners first."""
+    Q38JAX_SC_PREFILTER=1 (default): compact each long row to its possible winners first, with
+    Q38JAX_SC_FLOORS=1 (default) its floor from the scoring kernel (Q38JAX_SC_FLOOR_REFINE
+    bisection steps tighten it)."""
     bounded = env_bool("Q38JAX_SC_BOUNDED", False)
     prefilter = env_bool("Q38JAX_SC_PREFILTER", True)
-    if env_bool("Q38JAX_SC_OVERLAP", True):
-        return SparseCoreTopK(bounded_copy=bounded, prefilter=prefilter)
-    return _SequentialSparseCoreTopK(bounded_copy=bounded, prefilter=prefilter)
+    floors = env_bool("Q38JAX_SC_FLOORS", prefilter)
+    refine = int(os.environ.get("Q38JAX_SC_FLOOR_REFINE", "0"))
+    if (floors and not prefilter) or (refine and not floors):
+        raise ValueError("Q38JAX_SC_FLOORS needs Q38JAX_SC_PREFILTER=1, "
+                         "Q38JAX_SC_FLOOR_REFINE Q38JAX_SC_FLOORS=1")
+    cls = SparseCoreTopK if env_bool("Q38JAX_SC_OVERLAP", True) else _SequentialSparseCoreTopK
+    return cls(bounded_copy=bounded, prefilter=prefilter, floors=floors,
+               refine=refine)
 
 
 class _SequentialSparseCoreTopK(SparseCoreTopK):

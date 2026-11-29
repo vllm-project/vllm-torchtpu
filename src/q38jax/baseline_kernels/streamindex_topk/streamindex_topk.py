@@ -30,6 +30,7 @@ from jax.sharding import PartitionSpec as P
 
 from ..sparsecore_topk import (
     BITS_NEG_INF,
+    PREFILTER_MIN_CHUNKS,
     sparsecore_topk,
     sparsecore_topk_dcp_merge,
 )
@@ -55,6 +56,8 @@ DEFAULT_BUFFER_COUNT = config.DEFAULT_BUFFER_COUNT
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 DCP_AXIS_NAME = "dcp"
 _DEFAULT_TOPK_BACKEND = SparseCoreTopK()
+# q38jax prefilter floors: column classes (the SparseCore top-k's k).
+FLOOR_CLASSES = 512
 
 cp_local_to_global = metadata.cp_local_to_global
 cp_local_length = metadata.cp_local_length
@@ -220,9 +223,20 @@ def kernel(
     interleave_c: int = 1,
     chunk_idx: int = 0,
     components: indexing.StreamIndexComponents | None = None,
+    floors: bool = False,
+    floor_refine: int = 0,
 ):
-    """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K."""
-    scores_hbm_ref = score_refs[-1]
+    """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K.
+
+    q38jax floors: score_refs end with (scores, floors [chunk_tokens, 128] i32) outputs; the
+    blocked prefill path writes each long row's prefilter floor (lane 0) and tie hint (lane 1)
+    from the class maxima (column % FLOOR_CLASSES) below its q block's first row length.
+    floor_refine > 0: maxima of 2 * FLOOR_CLASSES classes, and that many bisection steps from the
+    FLOOR_CLASSES-class floor toward the FLOOR_CLASSES-th largest maximum (a tighter floor).
+    """
+    floors_hbm_ref = score_refs[-1] if floors else None
+    scores_hbm_ref = score_refs[-2] if floors else score_refs[-1]
+    num_classes = FLOOR_CLASSES * (2 if floor_refine else 1)
     buffer_cnt = buffer_count
     # One-token blocks already use the decode expression.
     per_token_scores = (
@@ -671,7 +685,7 @@ def kernel(
         scores_vmem[...] = pltpu.bitcast(scores, jnp.int32)
 
     def blocked_prefill_step(
-        q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, wb_ref
+        q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, wb_ref, floor_refs=None
     ):
         """Scores one (q block, kv block) step of the multi-token path.
 
@@ -814,44 +828,154 @@ def kernel(
             if prefill_cfg.strided_score_store
             else None
         )
-        chunk_scores = []
-        for c in range(num_lane_chunks):
-            keys, scales = load_chunk(c)
-            # Reload the cached rows for every chunk instead of keeping the whole q
-            # block live in registers across chunks. Each head group is its own
-            # matmul so that the groups can run on different MXUs.
-            sts = [
-                qk(q_hm_ref[pl.ds(g * rows_per_group, rows_per_group)], keys)
-                for g in range(num_head_groups)
-            ]
-            tb_scores = []
-            for tb in range(num_tok_blks):
-                acc = reduce_token_block(sts, tb) * scales
+
+        def score_step(cm_ref=None):
+            chunk_scores = []
+            for c in range(num_lane_chunks):
+                keys, scales = load_chunk(c)
+                # Reload the cached rows for every chunk instead of keeping the whole q
+                # block live in registers across chunks. Each head group is its own
+                # matmul so that the groups can run on different MXUs.
+                sts = [
+                    qk(q_hm_ref[pl.ds(g * rows_per_group, rows_per_group)], keys)
+                    for g in range(num_head_groups)
+                ]
+                tb_scores = []
+                for tb in range(num_tok_blks):
+                    acc = reduce_token_block(sts, tb) * scales
+                    if cm_ref is not None:
+                        cls = pl.ds(c * lane_chunk % num_classes, lane_chunk)
+                        rows = pl.ds(tb * tok_blk, tok_blk)
+                        cm_ref[rows, cls] = jnp.maximum(cm_ref[rows, cls],
+                                                        pltpu.bitcast(acc, jnp.int32))
+                    if scores_rows is None:
+                        tb_scores.append(acc)
+                        continue
+                    for jj in range(tiles_per_chunk):
+                        lane_tile = c * tiles_per_chunk + jj
+                        scores_rows[
+                            pl.ds(
+                                tb * tok_blk * score_pitch + lane_tile,
+                                tok_blk,
+                                stride=score_pitch,
+                            )
+                        ] = pltpu.bitcast(acc[:, jj * 128 : (jj + 1) * 128], jnp.int32)
                 if scores_rows is None:
-                    tb_scores.append(acc)
-                    continue
-                for jj in range(tiles_per_chunk):
-                    lane_tile = c * tiles_per_chunk + jj
-                    scores_rows[
-                        pl.ds(
-                            tb * tok_blk * score_pitch + lane_tile,
-                            tok_blk,
-                            stride=score_pitch,
-                        )
-                    ] = pltpu.bitcast(acc[:, jj * 128 : (jj + 1) * 128], jnp.int32)
+                    chunk_scores.append(jnp.concatenate(tb_scores, axis=0))
+
             if scores_rows is None:
-                chunk_scores.append(jnp.concatenate(tb_scores, axis=0))
+                s_summed = jnp.concatenate(chunk_scores, axis=1)
+                scores_vmem[...] = pltpu.bitcast(
+                    s_summed.reshape(bq_sz, num_sublanes_bkv, 128), jnp.int32
+                )
 
-        if scores_rows is None:
-            s_summed = jnp.concatenate(chunk_scores, axis=1)
-            scores_vmem[...] = pltpu.bitcast(
-                s_summed.reshape(bq_sz, num_sublanes_bkv, 128), jnp.int32
+        if floor_refs is None:
+            score_step()
+        else:
+            fold = floor_state(*floor_refs)
+
+            @pl.when(fold)
+            def _():
+                score_step(floor_refs[0])
+
+            @pl.when(jnp.logical_not(fold))
+            def _():
+                score_step()
+
+            write_floors(*floor_refs)
+
+    def floor_scalars():
+        """(q block's first row length in local columns, its first token, the sequence's end)."""
+        p_id = pl.program_id(0)
+        seq = seq_tile(p_id)
+        chunk_start = start_end_seq_idx_ref[2]
+        q_s = cu_q_lens_ref[seq]
+        q_e = cu_q_lens_ref[seq + 1]
+        s_l = seq_lens_ref[seq]
+        token_start = jnp.maximum(q_s, chunk_start) + bq_block(p_id) * bq_sz
+        pos = s_l - (q_e - q_s) + token_start - q_s
+        if components is not None:
+            pos = components.schedule.positions(pos)
+        vis = jnp.maximum(jnp.minimum(s_l >> shift_comp, (pos >> shift_comp) + 1), 0)
+        return cp_local_length(vis, cp_rank_ref[0], cp_size, interleave_c), token_start, q_e
+
+    def floor_on(length):
+        return length + bq_sz >= PREFILTER_MIN_CHUNKS * 16  # rows the SparseCore prefilters
+
+    def floor_state(cm_ref, fl_ref, fl_sem):
+        """Whether this step folds its scores into the q block's class maxima (column %
+        FLOOR_CLASSES): only kv blocks wholly below the block's first row length, a subset of
+        every row's visible columns (row lengths grow within a block)."""
+        del fl_ref, fl_sem
+        length, _, _ = floor_scalars()
+        bkv_idx = bkv_block(pl.program_id(0))
+
+        @pl.when(floor_on(length) & (bkv_idx == 0))
+        def _():
+            cm_ref[...] = jnp.full(cm_ref.shape, jnp.iinfo(jnp.int32).min, jnp.int32)
+
+        return floor_on(length) & ((bkv_idx + 1) * bkv_sz <= length)
+
+    def write_floors(cm_ref, fl_ref, fl_sem):
+        """The q block's last step writes its rows' floor (lane 0) and tie hint (lane 1)."""
+        p_id = pl.program_id(0)
+        length, token_start, q_e = floor_scalars()
+        chunk_start = start_end_seq_idx_ref[2]
+        nxt = jnp.minimum(p_id + 1, metadata_ref.num_steps[chunk_idx] - 1)
+        last = (
+            (p_id + 1 >= metadata_ref.num_steps[chunk_idx])
+            | (bq_block(nxt) != bq_block(p_id))
+            | (seq_tile(nxt) != seq_tile(p_id))
+        )
+        int_min = jnp.int32(jnp.iinfo(jnp.int32).min)
+        rb = min(bq_sz, 32)
+
+        @pl.when(floor_on(length) & last)
+        def _():
+            lane = lax.broadcasted_iota(jnp.int32, (rb, 128), 1)
+            for r in range(bq_sz // rb):
+                rows = pl.ds(r * rb, rb)
+                tiles = [cm_ref[rows, pl.ds(j * 128, 128)] for j in range(num_classes // 128)]
+                half = FLOOR_CLASSES // 128
+                folded = tiles if not floor_refine else [
+                    jnp.maximum(tiles[j], tiles[j + half]) for j in range(half)]
+                m = folded[0]
+                for t in folded[1:]:
+                    m = jnp.minimum(m, t)
+                lo = jnp.min(m, axis=1, keepdims=True)
+                if floor_refine:
+                    # Bisect toward the largest t with >= FLOOR_CLASSES maxima >= t (lo stays
+                    # valid).
+                    top = tiles[0]
+                    for t in tiles[1:]:
+                        top = jnp.maximum(top, t)
+                    hi = jnp.max(top, axis=1, keepdims=True)
+                    for _ in range(floor_refine):
+                        mid = lo + (hi - lo + 1) // 2
+                        cnt = jnp.sum(sum(jnp.where(t >= mid, 1, 0) for t in tiles), axis=1,
+                                      keepdims=True)
+                        ok = cnt >= FLOOR_CLASSES
+                        lo, hi = jnp.where(ok, mid, lo), jnp.where(ok, hi, mid - 1)
+                lim = jnp.where(lo >= 0, lo, int_min)
+                eq = sum(jnp.where(t == lim, 1, 0) for t in tiles)
+                ties = jnp.sum(eq, axis=1, keepdims=True) > 1
+                fl_ref[rows, :] = jnp.where(
+                    lane == 0, lim, jnp.where(lane == 1, ties.astype(jnp.int32), 0))
+            end = jnp.minimum(q_e, chunk_start + floors_hbm_ref.shape[0])
+            total = jnp.maximum(0, jnp.minimum(bq_sz, end - token_start))
+            copy = pltpu.make_async_copy(
+                fl_ref.at[pl.ds(0, total)],
+                floors_hbm_ref.at[pl.ds(token_start - chunk_start, total)],
+                fl_sem,
             )
+            copy.start()
+            copy.wait()
 
-    def _run_all(q_hm_ref=None, wb_ref=None):
+    def _run_all(q_hm_ref=None, wb_ref=None, *floor_refs):
         if prefill_cfg.enabled:
             body = functools.partial(
-                blocked_prefill_step, q_hm_ref=q_hm_ref, wb_ref=wb_ref
+                blocked_prefill_step, q_hm_ref=q_hm_ref, wb_ref=wb_ref,
+                floor_refs=floor_refs or None,
             )
         else:
             body = functools.partial(step_body, q_hm_ref=q_hm_ref)
@@ -878,6 +1002,8 @@ def kernel(
 
     # Only the multi-token path reorders q, and only a single sequence per tile
     # keeps the cached block unambiguous.
+    if floors and not (prefill_cfg.enabled and bkv_sz % num_classes == 0):
+        raise ValueError(f"floors need the blocked prefill path and {num_classes}-column kv blocks")
     if prefill_cfg.enabled:
         pl.run_scoped(
             _run_all,
@@ -891,6 +1017,9 @@ def kernel(
                 ),
                 prefill_cfg.wb_dtype,
             ),
+            *((pltpu.VMEM((bq_sz, num_classes), jnp.int32),
+               pltpu.VMEM((bq_sz, 128), jnp.int32),
+               pltpu.SemaphoreType.DMA) if floors else ()),
         )
     elif seq_batch_size == 1 and bq_sz > 1 and not per_token_scores:
         pl.run_scoped(
@@ -1491,6 +1620,8 @@ def streamindex_topk(
         chunk_tokens=None,
         scheduling_group_id=None,
         chunk_idx=0,
+        floors_init=None,
+        floor_refine=0,
     ):
         max_num_tokens, num_q_heads, head_dim = q.shape
         # Only support batching for decode sequences.
@@ -1518,7 +1649,10 @@ def streamindex_topk(
         ]
         if aliased:
             in_specs.append(hbm_spec)  # scores_init, aliased to out
-        out_specs = hbm_spec
+        floors = floors_init is not None
+        if floors:
+            in_specs.append(hbm_spec)  # floors_init, aliased to out 1
+        out_specs = (hbm_spec, hbm_spec) if floors else (hbm_spec,)
 
         scratch_shapes = []
 
@@ -1536,6 +1670,8 @@ def streamindex_topk(
         num_flat_prefetches = len(jax.tree_util.tree_leaves(scalar_prefetches))
         # The aliased `scores_init` is the 4th operand after the flat prefetches.
         input_output_aliases = {num_flat_prefetches + 3: 0} if aliased else {}
+        if floors:
+            input_output_aliases[num_flat_prefetches + 3 + int(aliased)] = 1
 
         layout_tag = "" if kv_layout == KVLayout.HEAD_ALONG_SUBLANE else "-sal"
         scope_name = f"StreamIdxTC-{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}{layout_tag}"
@@ -1559,6 +1695,8 @@ def streamindex_topk(
                     interleave_c=interleave_c,
                     chunk_idx=chunk_idx,
                     components=components,
+                    floors=floors,
+                    floor_refine=floor_refine,
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
                     num_scalar_prefetch=num_scalar_prefetch,
@@ -1572,26 +1710,32 @@ def streamindex_topk(
                     vmem_limit_bytes=vmem_limit_bytes,
                     disable_bounds_checks=True,
                 ),
-                out_shape=jax.ShapeDtypeStruct(
-                    shape=(chunk_tokens, num_sublanes_total, 128),
-                    dtype=out_dtype,
+                out_shape=(
+                    jax.ShapeDtypeStruct(
+                        shape=(chunk_tokens, num_sublanes_total, 128), dtype=out_dtype
+                    ),
+                    *((jax.ShapeDtypeStruct(floors_init.shape, floors_init.dtype),)
+                      if floors else ()),
                 ),
                 input_output_aliases=input_output_aliases,
                 name=scope_name,
             )
         )
-        scores = pallas_kernel(
+        outs = pallas_kernel(
             *scalar_prefetches,
             q,
             prepared_indexer_weights,
             cache_kv,
             *((scores_init,) if aliased else ()),
+            *((floors_init,) if floors else ()),
         )
         if scheduling_group_id is not None:
-            scores = xla_metadata.set_xla_metadata(
-                scores, _scheduling_group_id=scheduling_group_id
+            outs = xla_metadata.set_xla_metadata(
+                outs, _scheduling_group_id=scheduling_group_id
             )
-        return scores
+        if floors:
+            return outs[0], outs[1]
+        return outs[0], None
 
     def _pass_specs(decode_batch_end):
         """`run_scores_kernel` kwargs for the passes over the batch."""
@@ -1682,14 +1826,20 @@ def streamindex_topk(
         chunk_tokens,
         out_dtype,
         scheduling_group_id,
+        floors: bool = False,
+        floor_refine: int = 0,
     ):
-        """Scores for one window of the flat token axis, in a private buffer."""
+        """Scores for one window of the flat token axis, in a private buffer, and with floors
+        the mixed passes' prefilter floors [chunk_tokens, 2] (rows they leave: int32 min, no
+        filter)."""
         # `scores=None`: no -inf pre-fill. It would write all of HBM scores, and
         # XLA would common the identical per-chunk fills into one buffer then clone
         # it back out (~370us on 1GB of scores). `row_lengths` bounds the reads.
         scores = None
+        fl = jnp.full((chunk_tokens, 128), jnp.iinfo(jnp.int32).min, jnp.int32) if floors else None
         for spec, pass_meta in passes:
-            scores = run_scores_kernel(
+            mixed = spec["case"] == MlaCase.MIXED
+            scores, fl_out = run_scores_kernel(
                 q,
                 prepared_indexer_weights,
                 cache_kv,
@@ -1707,10 +1857,14 @@ def streamindex_topk(
                 chunk_tokens=chunk_tokens,
                 out_dtype=out_dtype,
                 scheduling_group_id=scheduling_group_id,
+                floors_init=fl if mixed else None,
+                floor_refine=floor_refine,
                 **spec,
             )
+            if mixed and fl_out is not None:
+                fl = fl_out
         assert scores is not None
-        return scores
+        return scores, None if fl is None else fl[:, :2]
 
     # Raw f32 bits, not f32. The SparseCore top-k compares bits, and this is
     # the dtype it wants to read, so nothing has to reformat HBM scores.
@@ -1804,13 +1958,15 @@ def streamindex_topk(
                 tc_group, sc_group = score_group_id, select_group_id
 
             start = m * chunk_len
-            scores = _scores_for_chunk(
+            scores, floors = _scores_for_chunk(
                 passes,
                 m,
                 chunk_starts[m],
                 chunk_len,
                 out_dtype,
                 tc_group,
+                floors=topk_backend.kernel_floors,
+                floor_refine=topk_backend.floor_refine,
             )
             scores = scores.reshape(chunk_len, -1)
             if scores.shape[1] < k:
@@ -1826,6 +1982,7 @@ def streamindex_topk(
                 row_lengths=eff_row_lengths[start : start + chunk_len],
                 scheduling_group_id=sc_group,
                 return_scores=return_scores,
+                **({"row_floors": floors} if floors is not None else {}),
             )
             if return_scores:
                 assert isinstance(selected, tuple)

@@ -22,6 +22,16 @@ class TopKBackend(Protocol):
 
     overlaps_scoring: ClassVar[bool]
 
+    @property
+    def kernel_floors(self) -> bool:
+        """Whether select wants row_floors from the scoring kernel."""
+        ...
+
+    @property
+    def floor_refine(self) -> int:
+        """Bisection steps of the kernel floors (0: the plain class floor)."""
+        ...
+
     def select(
         self,
         score_bits: jax.Array,
@@ -30,6 +40,7 @@ class TopKBackend(Protocol):
         *,
         scheduling_group_id: int | None,
         return_scores: bool,
+        row_floors: jax.Array | None = None,
     ) -> jax.Array | tuple[jax.Array, jax.Array]: ...
 
 
@@ -39,12 +50,24 @@ class SparseCoreTopK:
 
     ``bounded_copy`` copies only each row's live prefix of the score buffer
     (see ``sparsecore_topk``); same winners. q38jax ``prefilter``: compact each row to its
-    possible winners first (see ``sparsecore_topk``); same winners.
+    possible winners first (see ``sparsecore_topk``); same winners. q38jax floors: the
+    prefilter floors come from the scoring kernel (row_floors) instead of the SparseCore's
+    class-max pass; refine: its bisection steps toward a tighter floor.
     """
 
     overlaps_scoring: ClassVar[bool] = True
     bounded_copy: bool = False
     prefilter: bool = False
+    floors: bool = False
+    refine: int = 0
+
+    @property
+    def kernel_floors(self) -> bool:
+        return self.floors
+
+    @property
+    def floor_refine(self) -> int:
+        return self.refine
 
     def select(
         self,
@@ -54,7 +77,10 @@ class SparseCoreTopK:
         *,
         scheduling_group_id: int | None,
         return_scores: bool,
+        row_floors: jax.Array | None = None,
     ) -> jax.Array | tuple[jax.Array, jax.Array]:
+        if (row_floors is not None) != self.kernel_floors:
+            raise ValueError(f"row_floors given: {row_floors is not None}, floors={self.floors}")
         return sparsecore_topk(
             score_bits,
             k,
@@ -64,4 +90,5 @@ class SparseCoreTopK:
             return_scores=return_scores,
             bounded_copy=self.bounded_copy,
             prefilter=self.prefilter,
+            row_floors=row_floors,
         )
