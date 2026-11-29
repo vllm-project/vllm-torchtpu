@@ -517,6 +517,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             prefix=table_prefix,
         )
 
+    @property
+    def hash_constants(self) -> tuple[list[int], list[int], list[int]]:
+        """(multipliers, head vocab sizes, head offsets) as Python ints."""
+        return self._hash_constants
+
     def forward(
         self,
         input_ids: torch.Tensor,

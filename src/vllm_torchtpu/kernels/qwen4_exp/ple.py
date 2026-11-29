@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compact embedding lookup and request-owned dilated convolution."""
 
+import bisect
 import math
 
 import jax
@@ -44,6 +45,24 @@ def _bf16(x):
     return jax.lax.optimization_barrier(x.astype(jnp.bfloat16))
 
 
+def owned_head_span(head_rows, local_rows: int) -> int:
+    """Most heads one shard of ``local_rows`` consecutive table rows can own
+    ids of, wherever the shard starts. ``head_rows[h]`` is head h's row range
+    ``(first, end)``; the ranges must be ascending and disjoint."""
+    firsts = [first for first, _ in head_rows]
+    ends = [end for _, end in head_rows]
+    if any(f >= e for f, e in head_rows) or any(
+        e > f for e, f in zip(ends, firsts[1:])
+    ):
+        raise ValueError(f"head row ranges must ascend without overlap: {head_rows}")
+    span = 1
+    for head, end in enumerate(ends):
+        # Of the shards whose first owned head is `head`, the one starting on
+        # its last row reaches furthest.
+        span = max(span, bisect.bisect_left(firsts, end - 1 + local_rows) - head)
+    return span
+
+
 def resident_lookup_raw(
     table,
     ids,
@@ -53,6 +72,7 @@ def resident_lookup_raw(
     head_dim: int,
     chunk_tokens: int = 8,
     owned_pct: int = 0,
+    head_rows=None,
 ):
     """Owner-masked integer bits [T,heads*head_dim]: INT8/FP8 or INT16/BF16.
 
@@ -72,6 +92,15 @@ def resident_lookup_raw(
     The vocab split gives each of the TP shards about 1/TP of the ids, and the
     SparseCore gather costs per index, so the masked gather spends most of its
     time fetching row 0 for ids another shard owns. Bit-identical either way.
+
+    ``head_rows`` (see ``owned_head_span``): column h of ``ids`` holds only
+    rows of head h's range, or -1, as the n-gram hash produces them. A shard
+    then owns ids of at most ``owned_head_span`` consecutive columns, starting
+    at the first head that ends past ``vocab_start``: only those columns are
+    gathered (masked), and the rest of the row stays zero. A chunk then takes
+    as many more tokens as keep one gather's index count within an unwindowed
+    chunk's. It takes precedence over ``owned_pct`` when that span is narrower
+    than the row. Bit-identical to the masked gather.
     """
     token_count, heads = ids.shape
     embedding_dim = heads * head_dim
@@ -79,6 +108,9 @@ def resident_lookup_raw(
     if token_count == 0:
         return jnp.zeros((0, embedding_dim), carrier)
     assert chunk_tokens % 8 == 0, chunk_tokens
+    span = heads if head_rows is None else owned_head_span(head_rows, local_rows)
+    if span < heads:
+        chunk_tokens = max(chunk_tokens, chunk_tokens * heads // span // 8 * 8)
     chunk = min(chunk_tokens, -(-token_count // 8) * 8)
     padded = jnp.pad(
         ids.astype(jnp.int32), ((0, (-token_count) % chunk), (0, 0)), constant_values=-1
@@ -123,6 +155,16 @@ def resident_lookup_raw(
         return jax.lax.bitcast_convert_type(bits, carrier)
 
     body = gather_owned if owned_pct else gather
+    if span < heads:
+        assert len(head_rows) == heads, (len(head_rows), heads)
+        ends = jnp.asarray([end for _, end in head_rows], jnp.int32)
+        first = jnp.minimum(jnp.sum(ends <= start, dtype=jnp.int32), heads - span)
+
+        def body(chunk):
+            window = jax.lax.dynamic_slice_in_dim(chunk, first, span, axis=1)
+            bits = jnp.zeros(chunk.shape + (head_dim,), carrier)
+            return jax.lax.dynamic_update_slice_in_dim(bits, gather(window), first, 1)
+
     result = jax.lax.map(body, padded.reshape(-1, chunk, heads))
     return result.reshape(-1, embedding_dim)[:token_count]
 

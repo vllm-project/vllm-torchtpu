@@ -2,6 +2,7 @@
 """Torch boundaries for encoded PLE embedding lookup."""
 
 import functools
+import zlib
 
 import jax
 import torch
@@ -23,12 +24,17 @@ from vllm_torchtpu.kernels.qwen4_exp.pool import (
 
 @functools.cache
 def build_raw_lookup_op(
-    local_rows: int, head_dim: int, chunk_tokens: int = 8, owned_pct: int = 0
+    local_rows: int,
+    head_dim: int,
+    chunk_tokens: int = 8,
+    owned_pct: int = 0,
+    head_rows: tuple[tuple[int, int], ...] | None = None,
 ):
     """The shard's first row is the int32[1] operand ``vocab_start``, not part
     of the op: a rank-specific op name or constant would make every TP rank
     trace a different graph (TPU_PRECOMPILE_PEER_REPLAY could not share it).
     ``chunk_tokens``: tokens per gather (VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS).
+    ``head_rows``: each id column's row range (see ``resident_lookup_raw``).
     """
 
     def fn(table: jax.Array, ids: jax.Array, vocab_start: jax.Array) -> jax.Array:
@@ -40,11 +46,14 @@ def build_raw_lookup_op(
             head_dim=head_dim,
             chunk_tokens=chunk_tokens,
             owned_pct=owned_pct,
+            head_rows=head_rows,
         )
 
     suffix = "" if chunk_tokens == 8 else f"_c{chunk_tokens}"
     if owned_pct:
         suffix += f"_own{owned_pct}"
+    if head_rows is not None:
+        suffix += f"_heads{zlib.crc32(repr(head_rows).encode()):08x}"
     op = pallas.jax_op(f"qwen4_exp::ple_raw_lookup_{local_rows}_{head_dim}{suffix}", fn)
 
     @op.register_fake

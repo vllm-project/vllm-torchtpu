@@ -71,6 +71,7 @@ class ResidentPLETable(Qwen4ExpPLETable):
         self._raw_lookup: (
             Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None
         ) = None
+        self._head_rows: tuple[tuple[int, int], ...] | None = None
 
     def allocate_embedding_weight(
         self, num_embeddings: int, embedding_dim: int, dtype: torch.dtype
@@ -129,9 +130,14 @@ class ResidentPLETable(Qwen4ExpPLETable):
     def _copy_checkpoint(self, param, loaded_weight, checkpoint_start):
         super().weight_loader(param, loaded_weight, checkpoint_start)
 
-    def finalize_weights(self) -> None:
+    def finalize_weights(
+        self, head_rows: tuple[tuple[int, int], ...] | None = None
+    ) -> None:
+        """``head_rows``: the row range each lookup id column hashes into (see
+        ``resident_lookup_raw``), which lets a shard gather only its columns."""
         if self._finalized:
             return
+        self._head_rows = head_rows
         end = 0
         for start, stop in sorted(self._owned_ranges):
             if start > end:
@@ -162,6 +168,7 @@ class ResidentPLETable(Qwen4ExpPLETable):
             self.embedding_dim,
             envs.VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS,
             envs.VLLM_TPU_PLE_OWNED_GATHER_PCT,
+            self._head_rows,
         )
 
     def lookup_raw(self, ids: torch.Tensor) -> torch.Tensor:

@@ -100,7 +100,12 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         missing = required - self._loaded
         if missing:
             raise ValueError(f"Missing PLE checkpoint tensors: {sorted(missing)}")
-        self.storage.finalize_weights()
+        _, sizes, offsets = self.ple_embedding.hash_constants
+        head_rows = tuple((o, o + s) for o, s in zip(offsets, sizes, strict=True))
+        # The head-window lookup needs ascending, disjoint head ranges, which
+        # the cumulative offsets of upstream's layout are.
+        ascending = all(e <= f for (_, e), (f, _) in zip(head_rows, head_rows[1:]))
+        self.storage.finalize_weights(head_rows if ascending else None)
         self._finalized = True
 
     def lookup_partial(

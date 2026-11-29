@@ -1586,6 +1586,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen4-exp resident PLE table: gather only the ids this vocab shard owns,
     # compacted into a buffer of this percent of each chunk's ids (0 = off;
     # chunks owning more fall back to the full masked gather). Bit-identical.
+    # Unused where the lookup gathers its shard's head window instead
+    # (kernels/qwen4_exp/ple.py resident_lookup_raw, head_rows).
     "VLLM_TPU_PLE_OWNED_GATHER_PCT": env_nonnegative_int(
         "VLLM_TPU_PLE_OWNED_GATHER_PCT", 0
     ),
