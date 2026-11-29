@@ -295,7 +295,8 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
            skip_idle: bool = False, xmerge: bool = False, key_mp: int = 0, key_slots: int = 2,
            req_async: int = 0, nvis_balance: bool = False, uattn_lite: bool = False,
            key_lanes: int = 0, export: bool = False, select_nvis: int = 0,
-           nvis_rows: tuple | None = None, phys_mxu: int = 0):
+           nvis_rows: tuple | None = None, phys_mxu: int = 0, union_split: int = 0,
+           R: int = 2, geom=None):
     from vllm_torchtpu.megakernel.wholestep.qsa_full_b import DBG_IDS, DBG_IQ
     from vllm_torchtpu.megakernel.wholestep.qsa_full_c import (
         CK_NEW,
@@ -304,29 +305,29 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
         RING_NEW,
     )
 
+    g_ = G if geom is None else geom  # geometry (`geom`: e.g. more heads for R = 4)
     CTX = CTX_C if ctx is None else ctx
     MG = MAX_GROUPS if max_groups is None else max_groups
-    R = 2
     ex = ExecSpec(R=R, B=2 * T if B is None else B, T=T, ctx=128, interpret=True, tiles=_TILES)
     d = wi.random_wholestep_inputs(
-        key, G, ex, L, budget=BUDGET, n_pages=PAGES, identical_experts=True
+        key, g_, ex, L, budget=BUDGET, n_pages=PAGES, identical_experts=True
     )
-    d = wi.add_indexer_inputs(key, G, ex, d, L, max_groups=MG, ctx=CTX)
+    d = wi.add_indexer_inputs(key, g_, ex, d, L, max_groups=MG, ctx=CTX)
     if ck_fn is not None:  # test-chosen compressed keys (e.g. tie-heavy scores)
         d["ck"] = ck_fn(d["ck"])
-    d = wi.add_step_inputs(key, G, ex, d, L, ctx=CTX)
+    d = wi.add_step_inputs(key, g_, ex, d, L, ctx=CTX)
     if (
         long
     ):  # served long-context mode: HBM page tables, one request's scores at a time
         d = wi.add_carrier(key, d, mp=key_mp)
         d["hbm_tables"] = True
     if shared_kv:  # the ranks share one KV head (a DCP pair): same K/V columns, same pool
-        kv = 2 * G.HD  # `[q0|g0|..|k|v]`: K and V are the last two 256-wide column blocks
+        kv = 2 * g_.HD  # `[q0|g0|..|k|v]`: K and V are the last two 256-wide column blocks
         d["qkvg"] = d["qkvg"].at[1:, ..., -kv:].set(
             jnp.broadcast_to(d["qkvg"][:1, ..., -kv:], d["qkvg"][1:, ..., -kv:].shape)
         )
         d["pool"] = jnp.broadcast_to(d["pool"][:1], d["pool"].shape)
-    ref, _ = wi.wholestep_reference(G, ex, d, L)
+    ref, _ = wi.wholestep_reference(g_, ex, d, L)
     steps = d.pop("_step_out")
     pps = d["mtab"].shape[1]
     if dcp > 1 and dcp_pool:
@@ -345,9 +346,10 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
                    **(dict(select_nvis=select_nvis) if select_nvis else {}),
                    **(dict(nvis_rows=nvis_rows) if nvis_rows else {}),
                    **(dict(union_phys_mxu=pps) if phys_mxu else {}),
-                   **(dict(union_phys_one=True) if phys_mxu == 2 else {}))
+                   **(dict(union_phys_one=True) if phys_mxu == 2 else {}),
+                   **(dict(union_split=union_split) if union_split else {}))
     spec = wholestep_spec(
-        G,
+        g_,
         R,
         L=L,
         qsa=dict(budget=BUDGET),
@@ -357,7 +359,7 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
             **(long_kw if long else {}), **(dict(export_ids=True) if export else {})
         ),
     )
-    w_mk, states = wi.pack_wholestep(spec, G, ex, d, L)
+    w_mk, states = wi.pack_wholestep(spec, g_, ex, d, L)
     mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
     pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(
         mesh, ex, d["inp"].pos, d["inp"].x, w_mk, states
@@ -368,7 +370,7 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
     assert [x.name for x in kernel.extra_inputs(spec, ex)] == names
     step, _ = kernel.make_step(mesh, spec, ex)
     _, outs = step(pos_mk, hid_mk, w_mk, st_mk, *wi.extras_c(d, mesh, R))
-    B, n_att, nreq = ex.B, L // G.att_every, ex.M // T
+    B, n_att, nreq = ex.B, L // g_.att_every, ex.M // T
     res = np.asarray(outs[RESIDUAL_OUT].reshape(R, ex.M, -1)[:, :B], np.float32)
     ck = np.asarray(outs[CK_NEW], np.float32).reshape(R, n_att, nreq, -1)[0]
     ring = np.asarray(outs[RING_NEW], np.float32).reshape(R, n_att, nreq, 8, -1)[0]
@@ -386,6 +388,12 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
         from vllm_torchtpu.megakernel.wholestep.qsa_full_b import SEL_IDS
 
         d["_sel_ids"] = np.asarray(outs[SEL_IDS]).reshape(R, ex.M, -1)[:, :B]
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_c as _qc
+
+    if _qc.DEBUG_ATTN:  # every QSA layer's F32 attention rows, per rank
+        d["_att"] = np.asarray(outs[_qc.DBG_ATT], np.float32).reshape(R, n_att, ex.M, -1)[
+            :, :, :B
+        ]
     if stats:
         from vllm_torchtpu.megakernel.wholestep.qsa_full_c import (
             UNION_STATS,
@@ -1958,3 +1966,138 @@ def test_lane_major_select_and_dense_read_bit_identical(monkeypatch, dcp, nvis, 
     assert np.isfinite(on[0]).all()
     for i in (0, 3, 4, 7):  # residual, compressed keys, ring, selection ids
         np.testing.assert_array_equal(on[i], off[i])
+
+
+def test_union_split_tiles_cover_the_union():
+    """`split_tiles`: the group ranks' runs are disjoint, consecutive, even-aligned and cover
+    every union tile once; `split_chunks` covers every id slot a rank's tiles read."""
+    from vllm_torchtpu.megakernel.wholestep import union_attn as ua
+
+    for ways in (2, 4):
+        for n in [0, 1, 63, 64, 65, 128, 129, 843, 1000, 1268, 2048, 4095]:
+            nt = int(ua.union_tiles(n))
+            seen, nxt = [], 0
+            for r in range(ways):
+                t0, k = (int(x) for x in ua.split_tiles(jnp.int32(n), jnp.int32(r), ways))
+                assert k >= 0 and (k == 0 or t0 == nxt), (ways, n, r, t0, k)
+                assert t0 % 2 == 0, (ways, n, r, t0)
+                seen += list(range(t0, t0 + k))
+                nxt = t0 + k if k else nxt
+                lo, hi = (int(x) for x in ua.split_chunks(jnp.int32(n), jnp.int32(r), ways))
+                ids = range(t0 * ua.GROUPS_PER_TILE, (t0 + k) * ua.GROUPS_PER_TILE)
+                assert all(lo * 128 <= i < hi * 128 for i in ids if i < -(-n // 128) * 128)
+                assert hi <= -(-n // 128)
+            assert seen == list(range(nt)), (ways, n, seen)
+
+
+def test_union_split_options(monkeypatch):
+    """VLLM_TPU_MK_QSA_UNION_SPLIT(_BUCKETS): off by default, per bucket when listed, never
+    under main-KV DCP or without union attention."""
+    from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_call as wc
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
+
+    monkeypatch.setattr(wc, "UNION_ATTN", True)
+    monkeypatch.delenv(pool_layout.MAIN_KV_DCP_ENV, raising=False)
+    monkeypatch.delenv("VLLM_TPU_MK_QSA_UNION_SPLIT", raising=False)
+    monkeypatch.delenv("VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS", raising=False)
+    assert "union_split" not in wc.main_call_options(16)
+    monkeypatch.setenv("VLLM_TPU_MK_QSA_UNION_SPLIT", "4")
+    assert wc.main_call_options(16)["union_split"] == 4
+    assert wc.main_call_options(None)["union_split"] == 4
+    monkeypatch.setenv("VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS", "4;8;16")
+    assert [wc.union_split_for(b) for b in (4, 8, 16, 24, 64, None)] == [4, 4, 4, 0, 0, 0]
+    monkeypatch.setenv("VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS", "16,24")
+    assert [wc.union_split_for(b) for b in (8, 16, 24)] == [0, 4, 4]
+    monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, "2")
+    assert wc.union_split_for(16) == 0
+    monkeypatch.delenv(pool_layout.MAIN_KV_DCP_ENV)
+    monkeypatch.setattr(wc, "UNION_ATTN", False)
+    assert wc.union_split_for(16) == 0
+    assert ("union_split", "union_split") in wc._MK_BLOCK_FIELDS
+
+
+def _split_errors(base: tuple, run: tuple) -> dict:
+    """Max abs / rel error of the union-split run against the unsplit one, next to the
+    unsplit kernel's own error against the F32 reference: the residual, every QSA layer's
+    F32 attention rows (`DBG_ATT`) and proxy logits (the residual through a fixed random
+    projection) with their argmax agreement."""
+    res, res0, ref = run[0][0], base[0][0], base[1]
+    att, att0 = run[8]["_att"], base[8]["_att"]
+    rng = np.random.default_rng(0)
+    W = rng.standard_normal((res.shape[-1], 4096)).astype(np.float32) / np.sqrt(res.shape[-1])
+    lg, lg0, lgr = res @ W, res0 @ W, ref @ W
+
+    def err(a, b):
+        d = np.abs(a - b)
+        return float(d.max()), float(d.max() / max(np.abs(b).max(), 1e-30))
+
+    out = {
+        "res_split": err(res, res0), "res_unsplit_vs_ref": err(res0, ref),
+        "att_split": err(att, att0), "logit_split": err(lg, lg0),
+        "logit_unsplit_vs_ref": err(lg0, lgr),
+        "argmax_agree": float((lg.argmax(-1) == lg0.argmax(-1)).mean()),
+    }
+    print("UNION_SPLIT_ERR", out, flush=True)
+    return out
+
+
+def _assert_split_close(base: tuple, run: tuple) -> None:
+    """The union-split kernel against the unsplit one: residual to f32 combine rounding (the
+    main-KV DCP test's bound), same selection."""
+    dd = np.abs(run[0] - base[0])
+    assert np.isfinite(run[0]).all()
+    assert dd.max() < 1e-2 * float(np.abs(base[1]).mean()), dd.max()
+    np.testing.assert_array_equal(run[7], base[7])
+
+
+UNION_SPLIT_CASES = [
+    (2, dict()),
+    # The served main-call form: request loop, selection-load prefetch, the async request
+    # loop, physical ids (`wholephysmxu=2`), merged exchange, lite tiles, idle request slots
+    # skipped; ragged unions (empty, one tile, full). R = 4 at max_groups 4096 peaks near
+    # 9 GB RSS on CPU for both arms in one process.
+    (4, dict(loop=True, B=16, ctx=[3001, 100, 3, 2000], async_dma=True, xreq=2,
+             req_async=1, phys_mxu=2, max_groups=4096, xmerge=True, uattn_lite=True,
+             skip_idle=True)),
+    # The cross-request tile stream (`xreq_prefetch` bit 0) with the visible-chunk ids.
+    (4, dict(loop=True, B=16, ctx=[3001, 100, 3, 2000], async_dma=True, xreq=3,
+             phys_mxu=1, max_groups=4096, xmerge=True, skip_idle=True)),
+]
+
+
+@pytest.mark.parametrize("ways,kw", UNION_SPLIT_CASES)
+def test_union_split_attention_matches_unsplit(monkeypatch, ways, kw):
+    """VLLM_TPU_MK_QSA_UNION_SPLIT (R = `ways` ranks sharing one KV head, unsplit pool): each
+    rank attends every rank's heads over its run of every request's union tiles and the
+    group combines by LSE. Matches the unsplit union kernel to f32 combine rounding, the
+    attention rows and residual included; same selection."""
+    import gc
+
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_c
+
+    monkeypatch.setattr(qsa_full_c, "DEBUG_ATTN", True)
+    monkeypatch.setenv("VLLM_TPU_MK_QSA_LANE_MAJOR_SELECT", "1")
+    monkeypatch.setenv("VLLM_TPU_MK_FP8_DENSE_READ", "1")
+    # One KV head shared by all `ways` ranks, as served (R = 4 needs heads divisible by 4)
+    geom = dataclasses.replace(G, NH=8 if ways == 4 else G.NH, NKV=1)
+    base_kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, R=ways,
+                   geom=geom, **kw)
+    base = _run_c(**base_kw)
+    jax.clear_caches()
+    gc.collect()
+    run = _run_c(**base_kw, union_split=ways)
+    _assert_split_close(base, run)
+    e = _split_errors(base, run)
+    # The split's deviation is f32 combine rounding: far below the kernel's own (bf16)
+    # deviation from the F32 reference.
+    assert e["att_split"][1] < 1e-4, e
+    assert e["res_split"][0] < 0.1 * e["res_unsplit_vs_ref"][0] + 1e-6, e
+
+
+def test_union_split_unshared_kv_is_caught(monkeypatch):
+    """Grouping ranks that do not share a KV head (each attends the others' heads with its
+    own K / V) must fail the comparison."""
+    geom = dataclasses.replace(G, NKV=1)
+    kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=False, R=2, geom=geom)
+    with pytest.raises(AssertionError):
+        _assert_split_close(_run_c(**kw), _run_c(**kw, union_split=2))
