@@ -570,25 +570,40 @@ def balanced_slots(pairs, counts, *, e_total, ep, replicas):
     return slots.reshape(pairs.shape), slot_counts
 
 
-def nearest_slots(pairs, *, e_total, ep, diag):
-    """Diag copies (layout.moe_diag()): a pick of one of the first `diag` experts of a device goes
-    to its copy on the source's chip, else (both copies one hop away) to the copy its expert's
-    parity names; other picks compute at home.
-
-    pairs [ep, n] real expert ids (gathered, device-major). Returns slot ids [ep, n] in
-    [0, e_total + ep * diag) (layout.mirror_experts' diag slots) and per-source slot counts.
-    """
-    g = e_total // ep
-    src = jnp.arange(ep, dtype=pairs.dtype)[:, None]
-    home = pairs // g
+def _diag_dev(src, e, g, diag):
+    """Device that computes expert e's picks from source device src under diag copies: the copy on
+    src's chip, else (both one hop away) the one e's parity names; experts past diag stay home."""
+    home = e // g
     mate = jnp.bitwise_xor(home, DIAG_XOR)
     chip = lambda d: jnp.right_shift(d, 1)  # noqa: E731
     near = jnp.where(chip(src) == chip(home), home,
-                     jnp.where((chip(src) == chip(mate)) | (pairs % 2 == 1), mate, home))
-    dev = jnp.where(pairs % g < diag, near, home)
-    slots = dev * (g + diag) + jnp.where(dev == home, 0, g) + pairs % g
-    counts = jax.vmap(lambda p: jnp.zeros((ep * (g + diag),), jnp.int32).at[p].add(1))(slots)
-    return slots, counts
+                     jnp.where((chip(src) == chip(mate)) | (e % 2 == 1), mate, home))
+    return jnp.where(e % g < diag, near, home)
+
+
+def _diag_columns(x, src, ep, diag):
+    """Per-expert columns x [..., E] -> per-slot columns [..., E + ep * diag] (layout.mirror_experts'
+    diag slots): each count lands on the slot that computes it. src broadcasts against
+    [..., ep, E / ep]."""
+    e_total = x.shape[-1]
+    g = e_total // ep
+    e = jnp.arange(e_total, dtype=jnp.int32).reshape(ep, g)
+    xr = x.reshape(*x.shape[:-1], ep, g)
+    d = jnp.arange(ep, dtype=jnp.int32)[:, None]
+    own = jnp.where(_diag_dev(src, e, g, diag) == d, xr, 0)
+    perm = [k ^ DIAG_XOR for k in range(ep)]
+    em = e[perm, :diag]
+    mate = jnp.where(_diag_dev(src, em, g, diag) == d, xr[..., perm, :diag], 0)
+    return jnp.concatenate([own, mate], -1).reshape(*x.shape[:-1], ep * (g + diag))
+
+
+def nearest_slots(pairs, *, e_total, ep, diag):
+    """Slot ids [ep, n] of gathered picks pairs [ep, n] (device-major) under diag copies
+    (layout.moe_diag()), in [0, e_total + ep * diag)."""
+    g = e_total // ep
+    src = jnp.arange(ep, dtype=pairs.dtype)[:, None]
+    dev = _diag_dev(src, pairs, g, diag)
+    return dev * (g + diag) + jnp.where(dev == pairs // g, 0, g) + pairs % g
 
 
 def _probe_route(mode, me, t_local, topk, e_total, ep):
@@ -757,10 +772,12 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     pairs_g, packed_g, rows_by_dest = _unpack_routing_exchange(
         exchange, layout, t_local, topk, e_total
     )
-    if diag:
-        pairs_g, rows_by_dest = nearest_slots(pairs_g, e_total=e_total, ep=ep, diag=diag)
+    if diag:  # elementwise remaps: no new scatter on the SparseCore ahead of the wire gather
+        pairs_g = nearest_slots(pairs_g, e_total=e_total, ep=ep, diag=diag)
+        src = jnp.arange(ep, dtype=jnp.int32)[:, None, None]
+        rows_by_dest = _diag_columns(rows_by_dest, src, ep, diag)
         local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
-        block_hist = pair_block_hist(local_blocks, e_slots)
+        block_hist = _diag_columns(block_hist, me, ep, diag)
     elif replicas > 1 and not _env_on("Q38JAX_MOE_BALANCE", "1"):
         # Diagnostic control: mirrored slots, but every expert computes on its home device.
         span = e_total // ep * replicas
