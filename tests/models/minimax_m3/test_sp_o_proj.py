@@ -226,6 +226,7 @@ def test_armed_rank_is_decided_for_the_whole_group(monkeypatch):
             armed = par._Armed(
                 ranks=tuple(range(TP)),
                 op=None,
+                gather_op=None,
                 rank=torch.tensor([[r]], dtype=torch.int32),
                 rank_ordered=all(s["mesh_index"] == i for i, s in enumerate(permuted)),
             )
