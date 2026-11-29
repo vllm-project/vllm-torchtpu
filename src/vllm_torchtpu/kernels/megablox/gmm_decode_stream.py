@@ -139,19 +139,19 @@ def _kernel(
     s2_hbm,  # [G, F / 128, 1, N] f32
     # Out (HBM)
     out_hbm,  # [Mp, N] out dtype
-    # Scratch
-    x_ref,  # VMEM [3, K1 / chunk, MCAP, chunk] bf16: lhs rows of 2 entries, h
-    a_ref,  # VMEM [2, MCAP, N] f32: gate_up acc, down acc
-    o_ref,  # VMEM [2, MCAP + 16, N] out dtype: output rows of 2 entries
-    cs_ref,  # VMEM [16, N] out dtype: the open 16-row output slab
-    w_ref,  # VMEM [slots, chunk, N] fp4
-    s_ref,  # VMEM [slots, chunk / 128, N] f32
-    ent_ref,  # SMEM [3, max entries] int32: group, first row, rows
-    cnt_ref,  # SMEM [3] int32: entries, out DMA rows of entry slot 0 / 1
-    wsem,  # DMA [slots, 2]
-    xsem,  # DMA [2]
-    osem,  # DMA [2]
-    *,
+    # Scratch (shared rings; see _split_scratch for chunk1 is not None)
+    *scratch,
+    # x_ref,  # VMEM [3, K1 / chunk, MCAP, chunk] bf16: lhs rows of 2 entries, h
+    # a_ref,  # VMEM [2, MCAP, N] f32: gate_up acc, down acc
+    # o_ref,  # VMEM [2, MCAP + 16, N] out dtype: output rows of 2 entries
+    # cs_ref,  # VMEM [16, N] out dtype: the open 16-row output slab
+    # w_ref,  # VMEM [slots, chunk, N] fp4
+    # s_ref,  # VMEM [slots, chunk / 128, N] f32
+    # ent_ref,  # SMEM [3, max entries] int32: group, first row, rows
+    # cnt_ref,  # SMEM [3] int32: entries, out DMA rows of entry slot 0 / 1
+    # wsem,  # DMA [slots, 2]
+    # xsem,  # DMA [2]
+    # osem,  # DMA [2]
     num_groups: int,
     chunk: int,
     slots: int,
@@ -159,12 +159,26 @@ def _kernel(
     bf16_from: int | None,
     fuse_act: str,
     w_load: str = "tile",
+    chunk1: int | None = None,
 ):
+    # chunk1 (split mode): gate_up chunks of chunk1 rows x 2F and down chunks
+    # of chunk rows x N in separate VMEM rings (2F != N, e.g. a TP slice of
+    # the intermediate dim: w13 [G, K1, 2F/tp], w2 [G, F/tp, N]).
+    split = chunk1 is not None
+    if split:
+        (x_ref, hx_ref, a1_ref, a2_ref, o_ref, cs_ref, w1_ref, s1_ref, w2_ref,
+         s2_ref, ent_ref, cnt_ref, wsem, xsem, osem) = scratch
+        chunk_1 = chunk1
+    else:
+        (x_ref, a_ref, o_ref, cs_ref, w_ref, s_ref, ent_ref, cnt_ref, wsem, xsem,
+         osem) = scratch
+        chunk_1 = chunk
     k1 = lhs_hbm.shape[1]
-    n = w1_hbm.shape[2]
+    n = out_hbm.shape[1]
+    n1 = w1_hbm.shape[2]
     f = w2_hbm.shape[1]
     mcap = buckets[-1]
-    c1 = k1 // chunk
+    c1 = k1 // chunk_1
     ce = c1 + f // chunk
     kbc = chunk // _QB
     act_cols = math.gcd(chunk, _ACT_COLS)
@@ -218,7 +232,7 @@ def _kernel(
         slot = j % 2
         return [
             pltpu.make_async_copy(
-                lhs_hbm.at[pl.ds(a, lr), pl.ds(i * chunk, chunk)],
+                lhs_hbm.at[pl.ds(a, lr), pl.ds(i * chunk_1, chunk_1)],
                 x_ref.at[slot, i, pl.ds(0, lr)],
                 xsem.at[slot],
             )
@@ -232,16 +246,19 @@ def _kernel(
         e = ent_ref[0, t // ce]
         if w1_side:
             w_hbm, s_hbm, r = w1_hbm, s1_hbm, jnp.where(c < c1, c, 0)
+            rows, wd, sd = chunk_1, *((w1_ref, s1_ref) if split else (w_ref, s_ref))
         else:
             w_hbm, s_hbm, r = w2_hbm, s2_hbm, jnp.where(c < c1, 0, c - c1)
+            rows, wd, sd = chunk, *((w2_ref, s2_ref) if split else (w_ref, s_ref))
+        kb = rows // _QB
         return (
             pltpu.make_async_copy(
-                w_hbm.at[e, pl.ds(pl.multiple_of(r * chunk, chunk), chunk)],
-                w_ref.at[slot],
+                w_hbm.at[e, pl.ds(pl.multiple_of(r * rows, rows), rows)],
+                wd.at[slot],
                 wsem.at[slot, 0],
             ),
             pltpu.make_async_copy(
-                s_hbm.at[e, pl.ds(r * kbc, kbc), 0], s_ref.at[slot], wsem.at[slot, 1]
+                s_hbm.at[e, pl.ds(r * kb, kb), 0], sd.at[slot], wsem.at[slot, 1]
             ),
         )
 
@@ -259,9 +276,22 @@ def _kernel(
                 cp.start()
 
     def wait_chunk(t):
-        # Same byte counts from either side.
-        for cp in chunk_copies(t, True):
-            cp.wait()
+        if not split:
+            # Same byte counts from either side.
+            for cp in chunk_copies(t, True):
+                cp.wait()
+            return
+        is_w1 = t % ce < c1
+
+        @pl.when(is_w1)
+        def _():
+            for cp in chunk_copies(t, True):
+                cp.wait()
+
+        @pl.when(jnp.logical_not(is_w1))
+        def _():
+            for cp in chunk_copies(t, False):
+                cp.wait()
 
     def out_copy(slot, a, size):
         return pltpu.make_async_copy(
@@ -276,7 +306,97 @@ def _kernel(
             out_copy(slot, 0, size).wait()
             cnt_ref[1 + slot] = 0
 
+    def matmul_acc(x, w_slot, s_slot, acc_ref, ncols, rows_, bf16):
+        # acc_ref[0:mb] += x @ dequant(w_slot); one k-slice of rows_ rows.
+        kb_n = rows_ // _QB
+        mb_ = x.shape[0]
+        for c0 in range(0, ncols, _NCOL):
+            acc = acc_ref[0:mb_, c0 : c0 + _NCOL]
+            if bf16:
+                w = w_slot[:, pl.ds(c0, _NCOL)].astype(x.dtype)
+                sc = s_slot[:, pl.ds(c0, _NCOL)].astype(x.dtype)
+                w = (w.reshape(kb_n, _QB, _NCOL) * sc[:, None, :]).reshape(rows_, _NCOL)
+                acc = acc + jnp.matmul(x, w, preferred_element_type=jnp.float32)
+            else:
+                for kb in range(kb_n):
+                    w = w_slot[pl.ds(kb * _QB, _QB), pl.ds(c0, _NCOL)]
+                    blk = jnp.matmul(
+                        x[:, kb * _QB : (kb + 1) * _QB],
+                        w.astype(jnp.float8_e4m3fn),
+                        preferred_element_type=jnp.float32,
+                    )
+                    acc = acc + blk * s_slot[kb : kb + 1, pl.ds(c0, _NCOL)]
+            acc_ref[0:mb_, c0 : c0 + _NCOL] = acc
+
+    def compute_split(t, mb):
+        slot = t % slots
+        j = t // ce
+        c = t % ce
+        _, m_off, rows, a = ent(j)
+        bf16 = bf16_from is not None and mb >= bf16_from
+
+        @pl.when(c < c1)
+        def _():
+            @pl.when(c == 0)
+            def _():
+                a1_ref[0:mb, :] = jnp.zeros((mb, n1), jnp.float32)
+
+            matmul_acc(x_ref[j % 2, c, 0:mb, :], w1_ref.at[slot], s1_ref.at[slot],
+                       a1_ref, n1, chunk_1, bf16)
+
+        @pl.when(c >= c1)
+        def _():
+            @pl.when(c == c1)
+            def _():
+                a2_ref[0:mb, :] = jnp.zeros((mb, n), jnp.float32)
+
+            matmul_acc(hx_ref[c - c1, 0:mb, :], w2_ref.at[slot], s2_ref.at[slot],
+                       a2_ref, n, chunk, bf16)
+
+        @pl.when(c == c1 - 1)
+        def _():
+            for c0 in range(0, f, act_cols):
+                gate = a1_ref[0:mb, c0 : c0 + act_cols]
+                up = a1_ref[0:mb, f + c0 : f + c0 + act_cols]
+                lo = c0 % chunk
+                hx_ref[c0 // chunk, 0:mb, lo : lo + act_cols] = (
+                    _gmm.gate_up_act(gate, up, fuse_act).astype(hx_ref.dtype)
+                )
+
+        @pl.when(c == ce - 1)
+        def _():
+            write_out(j, m_off, rows, a, mb, a2_ref)
+
+    def write_out(j, m_off, rows, a, mb, acc_ref):
+        os = j % 2
+        wait_out(os)  # entry j - 2's rows have left this slot
+        i = lax.broadcasted_iota(jnp.int32, (mb, _ACT_COLS), 0)
+        lo = m_off - a
+        hi = lo + rows
+        for c0 in range(0, n, _ACT_COLS):
+            y = acc_ref[0:mb, c0 : c0 + _ACT_COLS].astype(o_ref.dtype)
+            y = jnp.where(i < hi, y, jnp.zeros_like(y))
+            carry = cs_ref[:, c0 : c0 + _ACT_COLS]
+            o_ref[os, 0:_SUB, c0 : c0 + _ACT_COLS] = jnp.where(
+                i[:_SUB] < lo, carry, y[:_SUB]
+            )
+            if mb > _SUB:
+                o_ref[os, _SUB:mb, c0 : c0 + _ACT_COLS] = y[_SUB:]
+        end = m_off + rows
+        is_last = j == num_ent - 1
+        final = jnp.where(is_last, pl.cdiv(end, _SUB), end // _SUB) * _SUB
+        size = pl.multiple_of(final - a, _SUB)
+
+        @pl.when(size > 0)
+        def _():
+            out_copy(os, a, size).start()
+            cnt_ref[1 + os] = size
+
+        cs_ref[...] = o_ref[os, pl.ds(size, _SUB), :]
+
     def compute(t, mb):
+        if split:
+            return compute_split(t, mb)
         slot = t % slots
         j = t // ce
         c = t % ce
@@ -415,6 +535,15 @@ def vmem_bytes(k1, f, n, chunk, slots, mcap, out_itemsize=2) -> int:
     return x + acc + o + w + s
 
 
+def vmem_bytes_split(k1, f, n1, n, chunk1, chunk, slots, mcap, out_itemsize=2) -> int:
+    x = 2 * mcap * k1 * 2 + mcap * f * 2
+    acc = mcap * (n1 + n) * 4
+    o = (2 * (mcap + _SUB) + _SUB) * n * out_itemsize
+    w = slots * (chunk1 * n1 + chunk * n)
+    s = slots * (_gmm.align_to(chunk1 // _QB, 8) * n1 + _gmm.align_to(chunk // _QB, 8) * n) * 4
+    return x + acc + o + w + s
+
+
 def gmm_decode_stream_mlp(
     lhs: jax.Array,  # [Mp, K1] bf16, Mp % 16 == 0
     rhs1: jax.Array,  # [G, K1, 2F] fp4
@@ -431,15 +560,29 @@ def gmm_decode_stream_mlp(
     max_group_size: int | None = None,
     interpret: bool = False,
     w_load: str = "tile",
+    chunk1_rows: int | None = None,
 ) -> jax.Array:
+    """chunk1_rows: gate_up chunk rows if they differ from chunk_rows (split
+    rings). Split rings are also used when rhs2's N != rhs1's 2F (a TP slice
+    of the intermediate dim); eligible() never admits that (bench-only)."""
     size_m, k1 = lhs.shape
-    g, _, n = rhs1.shape
-    f = rhs2.shape[1]
+    g, _, n1 = rhs1.shape
+    f, n = rhs2.shape[1], rhs2.shape[2]
+    chunk1 = chunk1_rows or chunk_rows
+    split = chunk1 != chunk_rows or n != n1
+    if split:
+        assert k1 % chunk1 == 0 and f % chunk_rows == 0 and n1 == 2 * f, (k1, f, n1)
+        assert n1 % _NCOL == 0 and n % _ACT_COLS == 0 and chunk1 % _QB == 0
+        assert f % math.gcd(chunk_rows, _ACT_COLS) == 0
     buckets, bf16_from = plan(size_m, max_group_size)
     mcap = buckets[-1]
     max_ent = g + pl.cdiv(size_m, _SUB)
     out_dtype = jnp.dtype(out_dtype or lhs.dtype)
-    need = vmem_bytes(k1, f, n, chunk_rows, slots, mcap, out_dtype.itemsize)
+    if split:
+        need = vmem_bytes_split(k1, f, n1, n, chunk1, chunk_rows, slots, mcap,
+                                out_dtype.itemsize)
+    else:
+        need = vmem_bytes(k1, f, n, chunk_rows, slots, mcap, out_dtype.itemsize)
     capacity = 64 << 20 if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
     vmem_limit = min(
         int(capacity * 0.9),
@@ -455,8 +598,31 @@ def gmm_decode_stream_mlp(
         bf16_from=bf16_from,
         fuse_act=fuse_act,
         w_load=w_load,
+        chunk1=chunk1 if split else None,
     )
-    w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // _QB * n * 4
+    w_bytes = g * (k1 * n1 + f * n) // 2 + g * (k1 // _QB * n1 + f // _QB * n) * 4
+    if split:
+        scratch = [
+            pltpu.VMEM((2, k1 // chunk1, mcap, chunk1), lhs.dtype),
+            pltpu.VMEM((f // chunk_rows, mcap, chunk_rows), lhs.dtype),
+            pltpu.VMEM((mcap, n1), jnp.float32),
+            pltpu.VMEM((mcap, n), jnp.float32),
+            pltpu.VMEM((2, mcap + _SUB, n), out_dtype),
+            pltpu.VMEM((_SUB, n), out_dtype),
+            pltpu.VMEM((slots, chunk1, n1), rhs1.dtype),
+            pltpu.VMEM((slots, chunk1 // _QB, n1), jnp.float32),
+            pltpu.VMEM((slots, chunk_rows, n), rhs2.dtype),
+            pltpu.VMEM((slots, chunk_rows // _QB, n), jnp.float32),
+        ]
+    else:
+        scratch = [
+            pltpu.VMEM((3, k1 // chunk_rows, mcap, chunk_rows), lhs.dtype),
+            pltpu.VMEM((2, mcap, n), jnp.float32),
+            pltpu.VMEM((2, mcap + _SUB, n), out_dtype),
+            pltpu.VMEM((_SUB, n), out_dtype),
+            pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),
+            pltpu.VMEM((slots, chunk_rows // _QB, n), jnp.float32),
+        ]
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return call(
@@ -468,12 +634,7 @@ def gmm_decode_stream_mlp(
             in_specs=[hbm, hbm, hbm, hbm, hbm],
             out_specs=hbm,
             scratch_shapes=[
-                pltpu.VMEM((3, k1 // chunk_rows, mcap, chunk_rows), lhs.dtype),
-                pltpu.VMEM((2, mcap, n), jnp.float32),
-                pltpu.VMEM((2, mcap + _SUB, n), out_dtype),
-                pltpu.VMEM((_SUB, n), out_dtype),
-                pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),
-                pltpu.VMEM((slots, chunk_rows // _QB, n), jnp.float32),
+                *scratch,
                 pltpu.SMEM((3, max_ent), jnp.int32),
                 pltpu.SMEM((3,), jnp.int32),
                 pltpu.SemaphoreType.DMA((slots, 2)),
@@ -485,10 +646,11 @@ def gmm_decode_stream_mlp(
             vmem_limit_bytes=vmem_limit,
             disable_bounds_checks=True,
         ),
-        name=f"gmm_decode_stream-g_{g}-m_{size_m}-k_{k1}-f_{f}-c_{chunk_rows}x{slots}-{w_load}"
+        name=f"gmm_decode_stream-g_{g}-m_{size_m}-k_{k1}-f_{f}"
+        f"-c_{f'{chunk1}_' if split else ''}{chunk_rows}x{slots}-{w_load}"
         f"-b_{'_'.join(map(str, buckets))}",
         cost_estimate=pl.CostEstimate(
-            flops=2 * size_m * (k1 * n + f * n),
+            flops=2 * size_m * (k1 * n1 + f * n),
             bytes_accessed=w_bytes + size_m * (k1 + n) * 2,
             transcendentals=0,
         ),
