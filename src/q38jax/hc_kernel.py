@@ -24,9 +24,11 @@ _NT = (((1,), (1,)), ((), ()))  # a @ b.T: wd / wi arrive transposed (see combin
 _QROWS = 128  # rows per quantize staging tile (two in VMEM)
 
 
-def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, idx: tuple[int, ...],
+def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx: int,
             rows: int, lc: int, mr: int):
     it = iter(refs)
+    idx_sm = next(it)
+    idx = tuple(idx_sm[k] for k in range(nidx))
     x_hbm = next(it)
     out_hbm, injp_ref = (next(it), next(it)) if combine else (None, None)
     norm_ref, wdt_hbm, wu_hbm = next(it), next(it), next(it)
@@ -175,32 +177,40 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, idx: 
 
 
 def combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None, p: dict,
-                idx: tuple[int, ...] = (), emit_x: bool = True, tm: int = 128, lc: int = 1280,
-                mr: int = 256, interpret: bool = False) -> tuple[jax.Array | None, jax.Array, jax.Array | None]:
+                idx: tuple[int | jax.Array, ...] = (), emit_x: bool = True, tm: int = 128,
+                lc: int = 1280, mr: int = 256, interpret: bool = False
+                ) -> tuple[jax.Array | None, jax.Array, jax.Array | None]:
     """x [Tl, HS]; out [Tl, H] / inj_prev [Tl, S] or None (no combine); p: norm, wd, wu, wi?
-    stacked over leading dims that idx selects (no per-layer weight copy). tm / lc: phase-1 row
-    chunk / phase-2 lane chunk; mr: d-matmul row tile, run one tile behind phase 1.
+    stacked over leading dims that idx selects in-kernel (scalar prefetch: idx may be traced).
+    tm / lc: phase-1 row chunk / phase-2 lane chunk; mr: d-matmul row tile, run one tile behind phase 1.
 
     Returns (x_new or x, or None without emit_x; block_in [Tl, H]; inj [Tl, S] or None).
     """
-    xo, bi, inj, _ = _combine_mix(x, out, inj_prev, p, idx, emit_x, False, tm, lc, mr, interpret)
+    xo, bi, inj, _ = _combine_mix(x, out, inj_prev, p, _idx(idx), emit_x, False, tm, lc, mr,
+                                  interpret)
     return xo, bi, inj
 
 
 def combine_mix_wire(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None, p: dict,
-                     idx: tuple[int, ...] = (), emit_x: bool = True, tm: int = 128, lc: int = 1280,
-                     mr: int = 256, interpret: bool = False
+                     idx: tuple[int | jax.Array, ...] = (), emit_x: bool = True, tm: int = 128,
+                     lc: int = 1280, mr: int = 256, interpret: bool = False
                      ) -> tuple[jax.Array | None, jax.Array, jax.Array | None, tuple[jax.Array, jax.Array]]:
     """combine_mix plus moe layer.quant_dense_rows(block_in) from the same kernel."""
-    xo, bi, inj, wire = _combine_mix(x, out, inj_prev, p, idx, emit_x, True, tm, lc, mr, interpret)
+    xo, bi, inj, wire = _combine_mix(x, out, inj_prev, p, _idx(idx), emit_x, True, tm, lc, mr,
+                                     interpret)
     if wire is None:
         raise ValueError("combine_mix_wire: kernel returned no wire rows")
     return xo, bi, inj, wire
 
 
-@functools.partial(jax.jit, static_argnums=(4, 5, 6, 7, 8, 9, 10))
+def _idx(idx: tuple[int | jax.Array, ...]) -> jax.Array:
+    """idx as int32 [len(idx)] ([1] dummy when empty: scalar prefetch needs an operand)."""
+    return jnp.stack([jnp.asarray(i, jnp.int32) for i in idx] or [jnp.int32(0)])
+
+
+@functools.partial(jax.jit, static_argnums=(5, 6, 7, 8, 9, 10))
 def _combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None, p: dict,
-                 idx: tuple[int, ...], emit_x: bool, quant: bool, tm: int, lc: int, mr: int,
+                 idx: jax.Array, emit_x: bool, quant: bool, tm: int, lc: int, mr: int,
                  interpret: bool) -> tuple[jax.Array | None, jax.Array, jax.Array | None,
                                            tuple[jax.Array, jax.Array] | None]:
     t = x.shape[0]
@@ -218,15 +228,19 @@ def _combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None
         raise ValueError(f"combine_mix: {mr // rows} phase-1 steps per tile must split {C.HS} "
                          "into 128-lane chunks")
     hbm = pl.BlockSpec(memory_space=pl.ANY)
-    full = lambda shape: pl.BlockSpec(shape, lambda i: (0,) * len(shape),
+    full = lambda shape: pl.BlockSpec(shape, lambda i, s: (0,) * len(shape),
                                       pipeline_mode=pl.Buffered(1))
     norm = p["norm"].reshape(p["norm"].shape[:-1] + (1, C.HS))
+    nidx = norm.ndim - 2
+    if idx.shape != (max(nidx, 1),):
+        raise ValueError(f"combine_mix: idx {idx.shape} for {nidx} stacked dims")
     # TPU stores [.., 10240, 320] / [.., 10240, 4] with 10240 minor: the transposes are bitcasts,
     # while row-major operands cost a full relayout of the stacked weights every call.
     wdt = jnp.swapaxes(p["wd"], -1, -2)
     ins = [x] + ([out, inj_prev] if combine else []) + [norm, wdt, p["wu"]]
     in_specs = ([hbm] + ([hbm, full(inj_prev.shape)] if combine else [])
-                + [pl.BlockSpec((None,) * len(idx) + (1, C.HS), lambda i: idx + (0, 0)), hbm, hbm])
+                + [pl.BlockSpec((None,) * nidx + (1, C.HS),
+                                lambda i, s: tuple(s[k] for k in range(nidx)) + (0, 0)), hbm, hbm])
     if inject:
         ins.append(jnp.swapaxes(p["wi"], -1, -2))
         in_specs.append(hbm)
@@ -262,17 +276,16 @@ def _combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None
                     pltpu.VMEM((2, _QROWS, 1), jnp.int32), pltpu.SemaphoreType.DMA((2, 2))]
     res = list(pl.pallas_call(
         functools.partial(_kernel, combine=combine, emit_x=emit, inject=inject, quant=quant,
-                          idx=idx, rows=rows, lc=lc, mr=mr),
-        grid=(1,),
-        in_specs=in_specs,
-        out_specs=out_specs,
+                          nidx=nidx, rows=rows, lc=lc, mr=mr),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1, grid=(1,), in_specs=in_specs, out_specs=out_specs,
+            scratch_shapes=scratch),
         out_shape=[jax.ShapeDtypeStruct(s, BF16) for s in shapes]
         + [jax.ShapeDtypeStruct(s, d) for s, d in zip(qshapes, (jnp.uint32, jnp.int32))],
-        scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT),
         name="combine_mix",
         interpret=interpret,
-    )(*ins))
+    )(idx, *ins))
     xo = res.pop(0) if emit else (x if emit_x else None)
     bi = res.pop(0)
     inj = res.pop(0) if inject else None

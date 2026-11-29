@@ -77,9 +77,9 @@ class Q38JaxQsa(JaxBenchCase):
         return layout.weight_specs(mesh, LAYERS)["qsa"]
 
     def input_specs(self, mesh: Mesh, bucket: ChunkBucket) -> Any:
-        st = layout.state_specs(mesh, MAX_LEN, LAYERS)
+        st = layout.cache_specs(mesh, MAX_LEN)
         rep = NamedSharding(mesh, P())
-        return {"kv": st["kv"][0], "kc": st["kc"][0],
+        return {"kv": st["kv"], "kc": st["kc"],
                 "a_in": jax.ShapeDtypeStruct((bucket.tokens, C.H), C.BF16,
                                              sharding=NamedSharding(mesh, P("x"))),
                 "c0": jax.ShapeDtypeStruct((), jnp.int32, sharding=rep)}
@@ -115,7 +115,7 @@ class Q38JaxQsa(JaxBenchCase):
     def forward(self, weights: Any, inputs: Any, bucket: ChunkBucket) -> Any:
         w = self._w(weights)
         wspec = jax.tree.map(lambda s: P(*s[1:]), layout.weight_specs(None, LAYERS)["qsa"])
-        sspec = layout.state_specs(None, MAX_LEN, LAYERS)
+        sspec = layout.cache_specs(None, MAX_LEN)
 
         bad_chunk = fast.check_chunk(inputs["c0"], bucket.tokens, MAX_LEN)
 
@@ -125,8 +125,8 @@ class Q38JaxQsa(JaxBenchCase):
             return fast.qsa_local(a, w, kv, kc, c0, pos, return_blocks=True)
 
         out, kv, kc, blocks = jax.shard_map(
-            body, in_specs=(wspec, sspec["kv"][0], sspec["kc"][0], P("x"), P()),
-            out_specs=(P("x"), sspec["kv"][0], sspec["kc"][0], P()), check_vma=False)(
+            body, in_specs=(wspec, sspec["kv"], sspec["kc"], P("x"), P()),
+            out_specs=(P("x"), sspec["kv"], sspec["kc"], P()), check_vma=False)(
                 w, inputs["kv"], inputs["kc"], inputs["a_in"], inputs["c0"])
         bad = jnp.zeros((), jnp.float32)
         if env_bool("Q38JAX_QSA_CHECK", True):  # 0: time the layer alone (out2 then fails)

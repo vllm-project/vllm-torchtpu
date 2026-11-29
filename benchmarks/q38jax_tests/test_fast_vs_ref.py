@@ -28,8 +28,8 @@ if __name__ == "__main__":
     w["moe"] = jax.jit(lambda m: layout.mirror_moe(m, layout.moe_replicas()), out_shardings=jax.tree.map(
         lambda s: s.sharding, layout.weight_specs(mesh, L, E)["moe"]))(w["moe"])  # mirrored experts
     st = jax.tree.map(lambda s: jax.device_put((jax.random.normal(jax.random.key(3), s.shape)*0.05).astype(s.dtype), s.sharding), layout.state_specs(mesh, ML, L))
-    st["kv"] = [layout.kv_replicate(a) for a in st["kv"]]  # devices sharing a cache shard agree
-    st["kc"] = [layout.kc_replicate(a) for a in st["kc"]]
+    st["kv"] = jax.vmap(layout.kv_replicate)(st["kv"])  # devices sharing a cache shard agree
+    st["kc"] = jax.vmap(layout.kc_replicate)(st["kc"])
     ids = (jnp.arange(T, dtype=jnp.int32) * 7919) % C.VOCAB
     ple_e = (jax.random.normal(jax.random.key(1), (T, C.H)) * 0.02).astype(C.BF16)
     with jax.set_mesh(mesh):

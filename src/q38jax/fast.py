@@ -8,11 +8,12 @@ group passes device to device in a wavefront (gdn_cp_wave). MoE: experts split 6
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import math
 import os
 import functools
 from collections.abc import Callable
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -38,6 +39,7 @@ from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streaminde
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
 from q38jax import ple_kernel, qsa_proj
+from q38jax.stacked_mm import wmm
 from q38jax.moe_combine import SharedTail
 from q38jax.env import env_bool, env_choice
 from q38jax.layout import AX, CHUNK_ALIGN, any_bad, check_chunk, check_ids, poison
@@ -128,13 +130,14 @@ def _proj_conv_kernel(me_ref, a_ref, ah_ref, w_ref, cw_ref, st_ref, o_ref, tail_
 
 def proj_conv(a_in, a_halo, w, cw, st16, l2: bool, tn: int = 512):
     """Causal conv (+ l2norm) of _bf(a_in @ w) in one kernel. a_in [Tl, H], a_halo [HALO, H] the previous
-    device's last rows, w (ws, gi) layer gi of stacked [L, H, D], cw (cws, gi) [L, CONV_K, D],
-    st16 [HALO, D] the conv state front-padded. Returns (y [Tl, D], last HALO projected rows)."""
+    device's last rows, w (ws, gi) layer gi (int or traced) of stacked [L, H, D], cw (cws, gi)
+    [L, CONV_K, D], st16 [HALO, D] the conv state front-padded. Returns (y [Tl, D], last HALO
+    projected rows)."""
     (ws, gi), (cws, _) = w, cw
     t, h = a_in.shape
     d = ws.shape[-1]
     tn = math.gcd(d, tn)
-    me = jax.lax.axis_index(AX).astype(jnp.int32).reshape(1)
+    me = jnp.stack([jax.lax.axis_index(AX), jnp.asarray(gi)]).astype(jnp.int32)  # device, layer
     col = lambda rows: pl.BlockSpec((rows, tn), lambda j, m: (0, j))
     full = lambda rows: pl.BlockSpec((rows, h), lambda j, m: (0, 0))
     return pl.pallas_call(
@@ -142,8 +145,8 @@ def proj_conv(a_in, a_halo, w, cw, st16, l2: bool, tn: int = 512):
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1, grid=(d // tn,),
             in_specs=[full(t), full(HALO),
-                      pl.BlockSpec((None, h, tn), lambda j, m: (gi, 0, j)),
-                      pl.BlockSpec((None, C.CONV_K, tn), lambda j, m: (gi, 0, j)), col(HALO)],
+                      pl.BlockSpec((None, h, tn), lambda j, m: (m[1], 0, j)),
+                      pl.BlockSpec((None, C.CONV_K, tn), lambda j, m: (m[1], 0, j)), col(HALO)],
             out_specs=[col(t), col(HALO)],
             scratch_shapes=[pltpu.VMEM((tn // 128, t + HALO, 128), F32)]),
         out_shape=[jax.ShapeDtypeStruct((t, d), BF16), jax.ShapeDtypeStruct((HALO, d), BF16)],
@@ -627,7 +630,8 @@ def gdn_cp(q, k, v, z, g, beta, norm_w, ssm, chunk: int = 128):
     return y, jnp.swapaxes(xo, -1, -2)
 
 
-def gdn_local(a_in: jax.Array, w: dict, gi: int, conv: tuple[jax.Array, ...], ssm: jax.Array):
+def gdn_local(a_in: jax.Array, w: dict, gi: int | jax.Array, conv: tuple[jax.Array, ...],
+              ssm: jax.Array):
     """Context-parallel GDN on this device's Tl tokens, all heads. w: layer-stacked weights
     (replicated), layer gi; conv: replicated (q, k, v) conv states [3, D]; ssm: this device's Hv/nd
     heads of the state [Hv/nd, DV, DK]. Returns gated y [Tl, Hv*DV] bf16, this device's last
@@ -647,7 +651,7 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int, conv: tuple[jax.Array, ...], ss
             tails.append(tail[-st.shape[0] :])
         q, k, v = outs
     with jax.named_scope("proj"):
-        z = _bf(mm(a_in, w["wz"][gi]))
+        z = wmm(a_in, w["wz"], gi, BF16)
         b = _bf(mm(a_in, w["wb"][gi])).astype(F32)
         a = _bf(mm(a_in, w["wa"][gi])).astype(F32)
     g = -jnp.exp(w["A_log"][gi].astype(F32)) * jax.nn.softplus(a + w["dt_bias"][gi].astype(F32))
@@ -658,6 +662,28 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int, conv: tuple[jax.Array, ...], ss
 
 # ---------------------------------------------------------------------------------------------
 # QSA, sequence-parallel
+
+
+@dataclasses.dataclass(frozen=True)
+class CacheWin:
+    """QSA layer li's pages of layer-stacked caches [1, layers * pages, ...] (axis 1); li may be
+    traced (the layer loop): kernels reach the layer through page ids, never a sliced copy."""
+    li: int | jax.Array = 0
+    layers: int = 1
+
+    def span(self, cache: jax.Array) -> int:
+        if cache.shape[1] % self.layers:
+            raise ValueError(f"cache {cache.shape} does not stack {self.layers} layers on axis 1")
+        return cache.shape[1] // self.layers
+
+    def off(self, cache: jax.Array) -> int | jax.Array:
+        return self.li * self.span(cache)
+
+    def ids(self, cache: jax.Array) -> jax.Array:
+        return self.off(cache) + jnp.arange(self.span(cache), dtype=jnp.int32)
+
+
+_WIN0 = CacheWin()
 
 
 def dcp_mesh(devices) -> Mesh:
@@ -778,14 +804,16 @@ def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: j
     return jax.lax.bitcast_convert_type(bits, F32), gid.astype(jnp.int32)
 
 
-def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int) -> jax.Array:
+def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int,
+               kpages: jax.Array) -> jax.Array:
     """Top-512 global group ids [rows, 512] (-1 unfilled, any order) of this device's rows qi
-    [rows, NIDX, DIDX], the request's last rows up to seq_len, over the full indexer cache."""
+    [rows, NIDX, DIDX], the request's last rows up to seq_len, over the indexer cache pages kpages
+    of kc."""
     rows = qi.shape[0]
     chunk = _sc_chunk(rows)
     q = jnp.pad(qi, ((0, 0), (0, 0), (0, C.KC_LANES - C.DIDX)))
     return streamindex_topk(
-        q, jnp.ones((rows, C.NIDX), F32), kc, seq_len.reshape(1), jnp.arange(kc.shape[0], dtype=jnp.int32),
+        q, jnp.ones((rows, C.NIDX), F32), kc, seq_len.reshape(1), kpages,
         jnp.array([0, rows], jnp.int32), jnp.array([0, 0, 1], jnp.int32),
         k=C.TOPK_BLOCKS, compression_ratio=C.COMPRESS,
         num_kv_pages_per_block=(256 // C.KC_PAGE, 1024 // C.KC_PAGE, 1024 // C.KC_PAGE),
@@ -802,17 +830,18 @@ def _split_runs() -> bool:
     return env_choice("Q38JAX_SP_MERGE", "runs", ("runs", "sort")) == "runs"
 
 
-def _select_sp_split(qi: jax.Array, kc: jax.Array, seq_len, layer: int) -> jax.Array:
+def _select_sp_split(qi: jax.Array, kc: jax.Array, seq_len, layer: int,
+                     kpages: jax.Array) -> jax.Array:
     """_select_sp as the baseline's two DCP halves on one device: SparseCore rows over each half
     of the groups (owned kc pages of DCP rank h via page_indices: half-length rows, no
     cooperative subcores), then the fused_dcp_blocks keep rule merges the two lists. Returns
     global group ids [Tl, 512] ascending, -1 padded, or with _split_runs [Tl, 1024]: each half's
     winners ascending in its own 512 columns, -1 holes."""
     per = C.DCP_PAGE // (C.COMPRESS * C.KC_PAGE)
-    j = jnp.arange(kc.shape[0] // C.DCP, dtype=jnp.int32)
+    j = jnp.arange(kpages.shape[0] // C.DCP, dtype=jnp.int32)
     vals, gids = [], []
     for h in range(C.DCP):
-        pages = (j // per) * (per * C.DCP) + h * per + j % per
+        pages = kpages[0] + (j // per) * (per * C.DCP) + h * per + j % per  # kpages: an iota
         v, g = _select_shard(qi, kc, seq_len, jnp.int32(h), layer * C.DCP + h, page_indices=pages)
         vals.append(v)
         gids.append(g)
@@ -820,7 +849,8 @@ def _select_sp_split(qi: jax.Array, kc: jax.Array, seq_len, layer: int) -> jax.A
     return merge(jnp.stack(vals), jnp.stack(gids), C.TOPK_BLOCKS, interpret=pallas_interpret())
 
 
-def _select_sp_pair(qi: jax.Array, kc: jax.Array, c0, d, layer: int) -> jax.Array:
+def _select_sp_pair(qi: jax.Array, kc: jax.Array, c0, d, layer: int,
+                    kpages: jax.Array) -> jax.Array:
     """_select_sp split over the DCP pair the way the baseline selects: each rank scores both
     ranks' rows over its half of the groups (owned kc pages through page_indices, SparseCore rows
     of half the length), keeps its winners of the pair merge, and the ranks swap the winners of
@@ -828,8 +858,8 @@ def _select_sp_pair(qi: jax.Array, kc: jax.Array, c0, d, layer: int) -> jax.Arra
     tl = qi.shape[0]
     r = d % C.DCP
     per = C.DCP_PAGE // (C.COMPRESS * C.KC_PAGE)  # kc pages per owned DCP page
-    j = jnp.arange(kc.shape[0] // C.DCP, dtype=jnp.int32)
-    pages = (j // per) * (per * C.DCP) + r * per + j % per
+    j = jnp.arange(kpages.shape[0] // C.DCP, dtype=jnp.int32)
+    pages = kpages[0] + (j // per) * (per * C.DCP) + r * per + j % per
     vals, gid = _select_shard(_pair_gather(qi).reshape(2 * tl, C.NIDX, C.DIDX), kc,
                               c0 + (d // C.DCP + 1) * 2 * tl, r, layer, page_indices=pages)
     own = dcp_own_selection(jnp.stack([vals, _partner(vals)]), jnp.stack([gid, _partner(gid)]),
@@ -850,14 +880,14 @@ def _indexer_proj(a_in, w, pos_l, fused: tuple | None) -> tuple[jax.Array, jax.A
         qi, k_raw = qsa_proj.proj_norm_rope(a_in, ws["widx"], li, w["iq_norm"], C.DIDX,
                                             C.NIDX * C.DIDX, C.DIDX, cos, sin)
         return qi.reshape(tl, C.NIDX, C.DIDX), k_raw
-    idx = mm(a_in, w["widx"])
+    idx = mm(a_in, w["widx"]) if fused is None else wmm(a_in, fused[0]["widx"], fused[1], BF16)
     qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
                                     w["iq_norm"])), pos_l))
     return qi, _bf(idx[:, C.NIDX * C.DIDX :])
 
 
 def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: int = 0,
-                 wstk: dict | None = None):
+                 wstk: dict | None = None, win: CacheWin = _WIN0):
     """Sequence-parallel QSA (layout.qsa_sp): this device's tokens a_in [Tl, H] with all 24 q heads
     against full replicated caches kv [1, max_len / SP_PAGE, SP_PAGE, 1, 4, HD] (rows K0, V0, K1,
     V1) and kc [1, max_len / 128, 16, 2, KC_LANES]. Only the chunk's new K / V / indexer keys are
@@ -870,13 +900,15 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         raise ValueError(f"chunk of {t} tokens: needs multiples of {CHUNK_ALIGN} and {layout.SP_PAGE} per device")
     fused = qsa_proj.enabled()
     if fused:  # projection + norm + rope kernels on the stacked weights (no per-layer slice copy)
-        ws, li = (wstk, layer) if wstk is not None else (jax.tree.map(lambda a: a[None], w), 0)
+        ws, li = (wstk, win.li) if wstk is not None else (jax.tree.map(lambda a: a[None], w), 0)
         cos, sin = qsa_proj.rope_tables(pos_l)
     qi, k_raw = _indexer_proj(a_in, w, pos_l, (ws, li, cos, sin) if fused else None)
     pooled = _bf(jnp.mean(k_raw.astype(F32).reshape(tl // C.COMPRESS, C.COMPRESS, C.DIDX), 1))
     kc_l = _bf(R.rope(_bf(R.gemma_rms(pooled, w["ik_norm"])), pos_l[:: C.COMPRESS]))
     kc_new = layout.kc_chunk_sp(jax.lax.all_gather(kc_l, AX, tiled=True))[None]
-    kc = jax.lax.dynamic_update_slice(kc, kc_new, (0, c0 // (C.COMPRESS * C.KC_PAGE), 0, 0, 0))
+    kc = jax.lax.dynamic_update_slice(
+        kc, kc_new, (0, c0 // (C.COMPRESS * C.KC_PAGE) + win.off(kc), 0, 0, 0))
+    kpages = win.ids(kc)
 
     sel_mode = env_choice("Q38JAX_SP_SEL", "split", ("split", "pair", "single"))
     bal_mode = env_choice("Q38JAX_SP_BALANCE", "0", ("0", "1", "zig", "own"))
@@ -969,39 +1001,42 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
                     rows, AX, [(i, (i + sh) % nd) for i in range(nd)])
                 src = (d - sh) % nd
                 out = jax.lax.dynamic_update_slice(
-                    out, blk(part), (0, c0 // layout.SP_PAGE + src * pg, 0, 0, 0, 0))
+                    out, blk(part), (0, c0 // layout.SP_PAGE + src * pg + win.off(kv), 0, 0, 0, 0))
             return out
         rows = jax.lax.all_gather(rows, AX, tiled=True).reshape(
             1, t // layout.SP_PAGE, layout.SP_PAGE, 1, C.KV_SLOTS, C.HD)
-        return jax.lax.dynamic_update_slice(kv, rows, (0, c0 // layout.SP_PAGE, 0, 0, 0, 0))
+        return jax.lax.dynamic_update_slice(
+            kv, rows, (0, c0 // layout.SP_PAGE + win.off(kv), 0, 0, 0, 0))
 
-    pages = kv.shape[1]
+    pages = win.span(kv)
+    vpages = win.ids(kv)
+    dyn_wo = wstk is not None and not isinstance(win.li, int)  # see stacked_mm
     kvt = int(os.environ.get("Q38JAX_SP_KVT", str(layout.SP_PAGE)))
     qb = int(os.environ.get("Q38JAX_SP_QB", "256"))
     qt = int(os.environ.get("Q38JAX_SP_QT", "128"))
 
     def attend(kv_c, q8, gate, sel, pos, runs: int) -> jax.Array:
         rows = q8.shape[0]
-        table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (rows, pages))
+        table = jnp.broadcast_to(vpages, (rows, pages))
         o = block_sparse_gqa_prefill(
             q8.reshape(rows, C.NQ, C.HD), sel, pos + 1, table, kv_c[0], ratio=C.COMPRESS,
             kv_heads=C.NKV, query_block=qb, kv_tile=kvt, bf16_io=True, query_tile=qt,
             selection_runs=runs, gate=gate if gated else None,
-            out_weight=w["wo"] if gated else None)
+            out_weight=w["wo"] if gated and not dyn_wo else None)
         if gated:
-            return o
+            return wmm(o, wstk["wo"], win.li, BF16) if dyn_wo else o
         y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(rows, C.NQ * C.HD)
         return _bf(mm(y, w["wo"]))
 
     if own:
-        out, kv, sel = _sp_batches(qi_q, kc[0], seq_ends, layer, q_proj,
+        out, kv, sel = _sp_batches(qi_q, kc[0], kpages, seq_ends, layer, q_proj,
                                    lambda: kv_update(kv_rows()), attend, pos_q)
         out = jnp.concatenate([out[hl:], swap(out[:hl])])
         sel = jnp.concatenate([sel[hl:], swap(sel[:hl])])
     elif nb > 1:
         rb = tl // nb
-        out, kv, sel = _sp_batches(qi, kc[0], [c0 + d * tl + (b + 1) * rb for b in range(nb)],
-                                   layer, q_proj, lambda: kv_update(kv_rows()), attend, pos_l)
+        out, kv, sel = _sp_batches(qi, kc[0], kpages,
+                                   [c0 + d * tl + (b + 1) * rb for b in range(nb)], layer, q_proj, lambda: kv_update(kv_rows()), attend, pos_l)
     else:
         if env_bool("Q38JAX_QPROJ_SPLIT", False):
             if not (fused and gated and sel_mode == "split" and env_bool("Q38JAX_QPROJ_GROUPS", False)):
@@ -1026,11 +1061,11 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         kv = kv_new
         mode = sel_mode
         if mode == "split":
-            sel = _select_sp_split(qi, kc[0], c0 + (d + 1) * tl, layer)
+            sel = _select_sp_split(qi, kc[0], c0 + (d + 1) * tl, layer, kpages)
         elif mode == "pair":
-            sel = _select_sp_pair(qi, kc[0], c0, d, layer)
+            sel = _select_sp_pair(qi, kc[0], c0, d, layer, kpages)
         else:
-            sel = _select_sp(qi, kc[0], c0 + (d + 1) * tl, layer)
+            sel = _select_sp(qi, kc[0], c0 + (d + 1) * tl, layer, kpages)
             sel = jnp.where(sel >= 0, sel, -1)
         sel_q = a2a(sel) if balance else sel
         runs = 2 if mode == "split" and _split_runs() else 1
@@ -1042,7 +1077,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
             per = C.NQ // split if 0 < split <= C.NQ else 0
             if per == 0 or C.NQ % split or split % C.NKV or (C.NQ // C.NKV) % per:
                 raise ValueError(f"Q38JAX_SP_HEADSPLIT={split} must split each kv head's q heads")
-            table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (tl, pages))
+            table = jnp.broadcast_to(vpages, (tl, pages))
             o = jnp.concatenate([block_sparse_gqa_prefill(
                 q8[:, g * per:(g + 1) * per], sel_q, pos_q + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1,
                 kv_head_offset=(g * per) // (C.NQ // C.NKV), query_block=tl, kv_tile=kvt, bf16_io=True,
@@ -1080,7 +1115,7 @@ def _sp_partner(d: jax.Array, nd: int) -> tuple[jax.Array, Callable[[jax.Array],
     return (d ^ (nd // 2) if far else nd - 1 - d), lambda x: jax.lax.ppermute(x, AX, perm)
 
 
-def _sp_batches(qi: jax.Array, kc: jax.Array, seq_ends: list, layer: int,
+def _sp_batches(qi: jax.Array, kc: jax.Array, kpages: jax.Array, seq_ends: list, layer: int,
                 q_proj: Callable[[slice], tuple[jax.Array, jax.Array]],
                 kv_update: Callable[[], jax.Array],
                 attend: Callable[..., jax.Array],
@@ -1110,8 +1145,8 @@ def _sp_batches(qi: jax.Array, kc: jax.Array, seq_ends: list, layer: int,
         return xla_metadata.set_xla_metadata(_scheduling_group_id=base + j)
 
     per = C.DCP_PAGE // (C.COMPRESS * C.KC_PAGE)
-    jp = jnp.arange(kc.shape[0] // C.DCP, dtype=jnp.int32)
-    pages = [(jp // per) * (per * C.DCP) + h * per + jp % per for h in range(C.DCP)]
+    jp = jnp.arange(kpages.shape[0] // C.DCP, dtype=jnp.int32)
+    pages = [kpages[0] + (jp // per) * (per * C.DCP) + h * per + jp % per for h in range(C.DCP)]
     kv_new = kv_update()
     rows = [slice(b * rb, (b + 1) * rb) for b in range(nb)]
     qs: list[tuple[jax.Array, jax.Array]] = []
@@ -1147,15 +1182,16 @@ def _merge_halves(halves: list[tuple[jax.Array, jax.Array]]) -> jax.Array:
 
 
 def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: int = 0,
-              wstk: dict | None = None):
+              wstk: dict | None = None, win: CacheWin = _WIN0):
     """The q38mm baseline's QSA layout (token_shard_compressed_dcp, shard merge) on SP tokens a_in [Tl, H].
 
     kv [1, pages, DCP_PAGE, 1, 4, HD] fp8: this device's cache of this layer; kc [1, kpages,
     16, 2, KC_LANES] bf16: its owned compressed keys. c0 and T multiples of 1024.
-    Returns (out [Tl, H], kv, kc), plus the selection [T, 512] with return_blocks (checks).
+    layer: the static scheduling-group slot; win: the cache pages (and stacked weight index) of
+    this layer. Returns (out [Tl, H], kv, kc), plus the selection [T, 512] with return_blocks.
     """
     if layout.qsa_sp():
-        return qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks, layer, wstk)
+        return qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks, layer, wstk, win)
     tl = a_in.shape[0]
     nd = jax.lax.axis_size(AX)
     d = jax.lax.axis_index(AX)
@@ -1167,14 +1203,15 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
     # Indexer projections on the local tokens; the pair's token shard is its two ranks' rows.
     fused = qsa_proj.enabled()
     if fused:  # projection + norm + rope kernels on the stacked weights (no per-layer slice copy)
-        ws, li = (wstk, layer) if wstk is not None else (jax.tree.map(lambda a: a[None], w), 0)
+        ws, li = (wstk, win.li) if wstk is not None else (jax.tree.map(lambda a: a[None], w), 0)
         cos, sin = qsa_proj.rope_tables(pos_l)
     qi, k_raw = _indexer_proj(a_in, w, pos_l, (ws, li, cos, sin) if fused else None)
     pooled = _bf(jnp.mean(k_raw.astype(F32).reshape(tl // C.COMPRESS, C.COMPRESS, C.DIDX), 1))
     kc_l = _bf(R.rope(_bf(R.gemma_rms(pooled, w["ik_norm"])), pos_l[:: C.COMPRESS]))
     kc_new = layout.kc_chunk(jax.lax.all_gather(kc_l, AX, tiled=True))  # [DCP, T/256, 16, 2, lanes]
     kc = jax.lax.dynamic_update_slice(kc, jax.lax.dynamic_index_in_dim(kc_new, r, 0),
-                                      (0, c0 // (C.DCP * C.COMPRESS * C.KC_PAGE), 0, 0, 0))
+                                      (0, c0 // (C.DCP * C.COMPRESS * C.KC_PAGE) + win.off(kc),
+                                       0, 0, 0))
 
     # Head-parallel projections on all tokens: 3 q heads, and K/V of kv head d // 4 for owned rows.
     a_full = jax.lax.all_gather(a_in, AX, tiled=True)
@@ -1196,7 +1233,7 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
         v = _bf(mm(a_own, wv))
     with grp(2):
         kv_new = layout.kv_rows(R.to_fp8(k), R.to_fp8(v)).reshape(1, t // entry, C.DCP_PAGE, 1, C.KV_SLOTS, C.HD)
-        kv = jax.lax.dynamic_update_slice(kv, kv_new, (0, c0 // entry, 0, 0, 0, 0))
+        kv = jax.lax.dynamic_update_slice(kv, kv_new, (0, c0 // entry + win.off(kv), 0, 0, 0, 0))
         q8 = R.to_fp8(q).astype(BF16)
 
     # Selection: local top-512 per pair rank over the pair's token shard; rank r merges shard rows
@@ -1204,7 +1241,7 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
     # token order. The merge is order-free in its candidates, so no rank ordering is needed.
     qi_pair = _pair_gather(qi).reshape(2 * tl, C.NIDX, C.DIDX)
     seq_len = c0 + (d // C.DCP + 1) * 2 * tl
-    vals, gid = _select_shard(qi_pair, kc[0], seq_len, r, layer)
+    vals, gid = _select_shard(qi_pair, kc[0], seq_len, r, layer, page_indices=win.ids(kc))
     half = lambda x, i: jax.lax.dynamic_slice_in_dim(x, i * tl, tl, 0)
     local_sel = env_bool("Q38JAX_QSA_LOCAL_SEL", True)
     if local_sel:
@@ -1231,8 +1268,8 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
     # Attention over this rank's owned pages with the pair's 6 heads (own heads first: the kernel
     # treats heads alike); Q is e4m3-rounded as in the reference.
     q_pair = jnp.concatenate([q8, _partner(q8)], 1)
-    pages = kv.shape[1]
-    table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (t, pages))
+    pages = win.span(kv)
+    table = jnp.broadcast_to(win.ids(kv), (t, pages))
     out, lse = block_sparse_gqa_prefill(
         q_pair, sel, pos + 1, table, kv[0], ratio=C.COMPRESS, kv_heads=1, query_block=1024,
         kv_tile=C.DCP_PAGE, bf16_io=True, query_tile=256, return_lse=True,
@@ -1262,7 +1299,7 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
 # MoE: reused q38mm-baseline fused EP kernels (fp8 row all-gather, push to token owners, combine)
 
 
-def moe_local(m_in, w, layer: int, rows: tuple[jax.Array, jax.Array] | None = None):
+def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array] | None = None):
     """Routed experts: the q38mm baseline's fused EP kernel (fp8 rows all-gathered, each
     expert's rows pushed back to their token's shard, then combined); w is layer-stacked and
     the kernel indexes the layer (no weight copy). rows: quant_dense_rows(m_in), if done."""
@@ -1274,8 +1311,8 @@ def moe_local(m_in, w, layer: int, rows: tuple[jax.Array, jax.Array] | None = No
         rows, x = jax.lax.optimization_barrier((moe_fused.quant_dense_rows(m_in), m_in))
     if rows is not None:
         wire = (moe_fused.gather_wire(rows[0], AX, ep), rows[1])
-    gate = _bf(mm(x, w["router"][layer])).astype(F32)
-    sgu = mm(x, w["sw13"][layer])
+    gate = wmm(x, w["router"], layer, BF16).astype(F32)
+    sgu = wmm(x, w["sw13"], layer)
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(mm(x, w["sgate"][layer]))[:, 0], layer)
     return moe_fused.fused_moe_local(
@@ -1339,6 +1376,55 @@ def embed_local(table: jax.Array, ids: jax.Array) -> jax.Array:
         return jax.lax.all_to_all(table[ids], AX, 0, 1, tiled=True)
 
 
+def layer_scan() -> bool:
+    """Q38JAX_LAYER_SCAN=1: layer periods 1.. run in one fori_loop whose body (3 GDN layers + 1
+    QSA layer) is compiled once: ~4x faster compile, ~0.3-0.6 ms more device time (loop-carry
+    copies, less cross-layer overlap). Default 0: all layers unrolled."""
+    return env_bool("Q38JAX_LAYER_SCAN", False)
+
+
+_CONV = ("conv_q", "conv_k", "conv_v")
+
+
+class _Stack(NamedTuple):
+    """What the layer loop carries: residual x, the pending (MoE output, inject) combine, QSA
+    caches [1, nq * pages, ...], GDN ssm states and every GDN layer's conv tails [ng, 3, D]."""
+    x: jax.Array
+    pend: tuple[jax.Array, jax.Array] | None
+    kv: jax.Array
+    kc: jax.Array
+    ssm: jax.Array
+    tails: tuple[jax.Array, ...]
+
+
+def _layer(s: _Stack, weights: dict, conv: dict, l: int | jax.Array, j: int, slot: int, c0,
+           pos_l) -> _Stack:
+    """Layer l = QSA_EVERY * p + j (l may be traced; j, the position in the period, is static)."""
+    p = l // C.QSA_EVERY
+    with jax.named_scope("hc"):
+        x, a_in, inj_a = _combine_mix(s.x, *(s.pend or (None, None)), weights["hc"], (l, 0))
+    kv, kc, ssm, tails = s.kv, s.kc, s.ssm, s.tails
+    if C.is_qsa(j):
+        nq = weights["qsa"]["wo"].shape[0]
+        with jax.named_scope("qsa"):
+            out, kv, kc = qsa_local(a_in, jax.tree.map(lambda a: a[p], weights["qsa"]), kv, kc, c0,
+                                    pos_l, layer=slot, wstk=weights["qsa"], win=CacheWin(p, nq))
+    else:
+        gi = (C.QSA_EVERY - 1) * p + j
+        with jax.named_scope("gdn"):
+            y, new_tails, ss = gdn_local(a_in, weights["gdn"], gi,
+                                         tuple(conv[n][gi] for n in _CONV), ssm[gi])
+            with jax.named_scope("out"):
+                out = wmm(y, weights["gdn"]["wout"], gi, BF16)
+        ssm = ssm.at[gi].set(ss)
+        tails = tuple(t.at[gi].set(v) for t, v in zip(tails, new_tails))
+    with jax.named_scope("hc"):
+        x, m_in, inj_m, rows = _combine_mix_moe(x, out, inj_a, weights["hc"], (l, 1))
+    with jax.named_scope("moe"):
+        pend = (moe_local(m_in, weights["moe"], l, rows), inj_m)
+    return _Stack(x, pend, kv, kc, ssm, tails)
+
+
 def _body(weights, state, ids, ple_e_l, c0, bad):
     # A bad chunk poisons its embeddings: every output and state write of the chunk is NaN.
     e_l = poison(embed_local(weights["embed"], ids), bad)
@@ -1348,47 +1434,39 @@ def _body(weights, state, ids, ple_e_l, c0, bad):
     d = jax.lax.axis_index(AX)
     pos_l = c0 + d * tl + jnp.arange(tl, dtype=jnp.int32)
     n_layers = weights["hc"]["norm"].shape[0]
-    x = jnp.tile(e_l, (1, C.S))
-    st = dict(state)
-    pend = None
-    qi = gi = 0
-    cnames = ("conv_q", "conv_k", "conv_v")
-    conv_tails = []
-    for l in range(n_layers):
+    per = C.QSA_EVERY
+    flat = lambda a: a.reshape((1, -1) + a.shape[3:])  # [nq, 1, pages, ...] -> [1, nq * pages, ...]
+    conv = {n: state[n] for n in _CONV}
+    s = _Stack(jnp.tile(e_l, (1, C.S)), None, flat(state["kv"]), flat(state["kc"]),
+               state["gdn_ssm"], tuple(jnp.zeros_like(state[n]) for n in _CONV))
+    ple_conv = state["ple_conv"]
+    scan = layer_scan()
+    # Period 0 stays unrolled: layer 0 has no pending combine and PLE runs before layer 1.
+    for l in range(per if scan else n_layers):
         if l == C.PLE_LAYER:
             with jax.named_scope("ple"):
-                x, st["ple_conv"] = ple_local(x, pend, ple_e_l, weights["ple"], st["ple_conv"])
-            pend = None
-        with jax.named_scope("hc"):
-            x, a_in, inj_a = _combine_mix(x, *(pend or (None, None)), weights["hc"], (l, 0))
-        if C.is_qsa(l):
-            w = jax.tree.map(lambda a: a[qi], weights["qsa"])
-            with jax.named_scope("qsa"):
-                st["kv"], st["kc"] = list(st["kv"]), list(st["kc"])
-                out, st["kv"][qi], st["kc"][qi] = qsa_local(
-                    a_in, w, st["kv"][qi], st["kc"][qi], c0, pos_l, layer=qi, wstk=weights["qsa"])
-            qi += 1
-        else:
-            with jax.named_scope("gdn"):
-                y, tails, ss = gdn_local(a_in, weights["gdn"], gi,
-                                         tuple(st[n][gi] for n in cnames), st["gdn_ssm"][gi])
-                with jax.named_scope("out"):
-                    out = _bf(mm(y, weights["gdn"]["wout"][gi]))
-            st["gdn_ssm"] = st["gdn_ssm"].at[gi].set(ss)
-            conv_tails.append(tails)
-            gi += 1
-        with jax.named_scope("hc"):
-            x, m_in, inj_m, rows = _combine_mix_moe(x, out, inj_a, weights["hc"], (l, 1))
-        with jax.named_scope("moe"):
-            pend = (moe_local(m_in, weights["moe"], l, rows), inj_m)
+                x, ple_conv = ple_local(s.x, s.pend, ple_e_l, weights["ple"], ple_conv)
+            s = s._replace(x=x, pend=None)
+        s = _layer(s, weights, conv, l, l % per, l // per, c0, pos_l)
+    if scan:
+        def period(p: jax.Array, s: _Stack) -> _Stack:
+            for j in range(per):  # one scheduling-group slot (1) for every iteration's QSA call
+                s = _layer(s, weights, conv, per * p + j, j, 1, c0, pos_l)
+            return s
+
+        s = jax.lax.fori_loop(1, n_layers // per, period, s)
+        for l in range(n_layers // per * per, n_layers):  # a partial last period: GDN layers only
+            s = _layer(s, weights, conv, l, l % per, 2, c0, pos_l)
+    if s.pend is None:
+        raise ValueError(f"{n_layers} layers: no MoE output to combine")
     with jax.named_scope("hc"):
-        _, h, _ = _combine_mix(x, *pend, weights["final"], emit_x=False)
+        _, h, _ = _combine_mix(s.x, *s.pend, weights["final"], emit_x=False)
+    st = dict(state, kv=s.kv.reshape(state["kv"].shape), kc=s.kc.reshape(state["kc"].shape),
+              gdn_ssm=s.ssm, ple_conv=ple_conv)
     # New conv states = the last device's tails; one small all-reduce for all layers (a 60 KB
     # one per layer cost ~25 us of exposed latency each).
-    for i, name in enumerate(cnames):
-        last = jnp.stack([t[i] for t in conv_tails])
-        last = jnp.where(d == jax.lax.axis_size(AX) - 1, last, jnp.zeros_like(last))
-        st[name] = jax.lax.psum(last, AX)
+    for name, t in zip(_CONV, s.tails):
+        st[name] = jax.lax.psum(jnp.where(d == jax.lax.axis_size(AX) - 1, t, jnp.zeros_like(t)), AX)
     return h, st
 
 
