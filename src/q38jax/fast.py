@@ -1128,6 +1128,8 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         return layout.kv_rows_sp(R.to_fp8(k), R.to_fp8(v))  # [Tl, 1, 4, HD]
 
     def kv_update(rows: jax.Array) -> jax.Array:
+        if _kv_gather() == "push":
+            raise ValueError("Q38JAX_SP_KV_GATHER=push covers the plain gated path only; set perm")
         if _kv_gather() == "perm":
             # One ppermute per source device (not an all-gather, which XLA runs on the SparseCore
             # ahead of the top-k calls), each written straight into the cache.
@@ -1190,13 +1192,25 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
                 rows = kv_rows()
             with _proj_groups(layer * C.DCP + 1, tl)(0):
                 q8, gate = qp((hl, hl), half)
+            kv = kv_update(rows)
+        elif _kv_gather() == "push":
+            if not (fused and gated and not balance):
+                raise ValueError("Q38JAX_SP_KV_GATHER=push needs the fused gated projection, unbalanced")
+            # The gathered rows go into the cache by one DMA kernel: aliasing the cache into the
+            # projection kernel makes XLA copy the whole layer-stacked cache at the step's ends,
+            # and a DUS costs 3x the DMA.
+            push = qsa_proj.KvPush(kv_rows(), d, nd)
+            with grp(0):
+                q8, gate, rows = qsa_proj.proj_norm_rope_push(
+                    a_q, ws["wq"], li, w["q_norm"], C.HD, C.HD, C.HD, cos, sin, push, fp8=True)
+            kv = qsa_proj.kv_write(kv[0], rows.reshape(t // layout.SP_PAGE, *kv.shape[2:]),
+                                   c0 // layout.SP_PAGE + win.off(kv))[None]
         else:
             with grp(0):
                 q8, gate = q_proj()
             with grp(1):
                 rows = kv_rows()
-        kv_new = kv_update(rows)
-        kv = kv_new
+            kv = kv_update(rows)
         mode = sel_mode
         if mode == "split":
             sel = _select_sp_split(qi, kc[0], c0 + (d + 1) * tl, layer, kpages)
@@ -1234,9 +1248,10 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
 
 
 def _kv_gather() -> str:
-    """Q38JAX_SP_KV_GATHER: how the chunk's new K / V rows reach every replica (perm, default: one
+    """Q38JAX_SP_KV_GATHER: how the chunk's new K / V rows reach every replica (push, default:
+    remote DMA from inside the q projection kernel, then one DMA into the cache; perm: one
     ppermute per source device; ag: all-gather, which XLA runs on the SparseCore)."""
-    return env_choice("Q38JAX_SP_KV_GATHER", "perm", ("ag", "perm"))
+    return env_choice("Q38JAX_SP_KV_GATHER", "push", ("ag", "perm", "push"))
 
 
 def _sp_pipe() -> int:
