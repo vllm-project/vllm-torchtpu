@@ -114,8 +114,9 @@ def wholestep_qsa_writes(
     ring_tags: the layers' ring rows and tags `[L * num_requests, ...]` as
       `read_ring_and_tags` returned them before the kernel (`qsa_step_inputs`), read
       again otherwise: nothing writes a ring page in between, and idle requests' rows
-      (null page there) are neither read nor written by the updates. Batched / stacked
-      writers only.
+      (null page there) are neither read nor written by the updates. The rows of a
+      request with no context may be zeros (the kernel's `qsa_ring`): every update
+      masks them (`_indexer_updates`). Batched / stacked writers only.
     ring_ids: `ring_page_ids(ring tables, len(context), nreq)` when the caller already
       has it (shared with `qsa_step_inputs`).
     trig_rows: `trig[positions]` (or longer: its first rows are used) when the caller

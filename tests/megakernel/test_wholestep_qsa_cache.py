@@ -261,7 +261,12 @@ def whole(
     if reuse_ring:  # read before the writes, as the whole-step kernel inputs do
         live = np.diff(np.asarray(starts))[:num_requests] > 0
         ids = jnp.asarray(np.concatenate([np.where(live, r[:num_requests, 0], 0) for r in rings]))
-        ring_tags = read_ring_and_tags(pool, ids, 8 * INDEX_DIM, 8 * 2)
+        ring, tags = read_ring_and_tags(pool, ids, 8 * INDEX_DIM, 8 * 2)
+        # as the whole-step call hands them over: the kernel's qsa_ring, zero rows
+        # where the context is empty
+        empty = np.tile(np.asarray(context)[:num_requests] == 0, len(rings))
+        empty = jnp.asarray(empty).reshape((-1,) + (1,) * (ring.ndim - 1))
+        ring_tags = (jnp.where(empty, 0, ring).astype(ring.dtype), tags)
     return fn(pool, rows, norms, tabs, positions, trig, starts, context, ring_tags)
 
 

@@ -557,21 +557,25 @@ def build_wholestep_call(
             manager_pages=KEY_MP,
             ring_ids=all_ring_ids(tables_flat, context)[lo:hi],
         )
-        return tuple(d[n] for n in names) + d["ring_raw"] + (d["rope_rows"],)
+        return tuple(d[n] for n in names) + (d["ring_raw"][1], d["rope_rows"])
 
-    # Kernel extras, then the raw ring rows, tags and rope rows the cache writer reuses.
+    # Kernel extras, then the ring tags and rope rows the cache writer reuses. Its ring
+    # rows are the kernel's own `qsa_ring` operand (an HBM input the kernel only reads):
+    # the raw rows differ only where the context is empty, which every ring update
+    # masks, and keeping them across the kernel cost two copies.
+    assert "qsa_ring" in hbm, "the writer reuses the per-rank qsa_ring operand"
     inputs = jax.shard_map(
         per_rank_inputs,
         mesh=mesh,
         in_specs=(tp, rep, rep, rep, rep, rep),
-        out_specs=out_specs_in + (tp, tp, tp),
+        out_specs=out_specs_in + (tp, tp),
         check_vma=False,
     )
     inputs_t = jax.shard_map(
         lambda *a: per_rank_inputs(*a, lo=n_att, hi=n_qsa),
         mesh=mesh,
         in_specs=(tp, rep, rep, rep, rep, rep),
-        out_specs=out_specs_in + (tp, tp, tp),
+        out_specs=out_specs_in + (tp, tp),
         check_vma=False,
     )
 
@@ -649,10 +653,9 @@ def build_wholestep_call(
             rb, wb, hi = given_blocks(meta, write)
         else:
             rb, wb, hi = gdn_blocks(meta, NS, write, stack_rows=stack_rows)
-        *xin, ring, tags, rope_rows = inputs(
-            pool, tables, positions, starts, context, trig
-        )
+        *xin, tags, rope_rows = inputs(pool, tables, positions, starts, context, trig)
         xs = dict(zip(names, xin, strict=True))
+        ring = xs["qsa_ring"]
         xs.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
         xs["gdn_wb"] = wb.reshape(wb.shape[0], -1)
         outs = fn(pos0, x, *(xs[k] for k in fn.extra_names), *w)
@@ -663,10 +666,9 @@ def build_wholestep_call(
             pool = outs[-1]
         extra: tuple = ()
         if tail:  # the pool is read-only in both kernels; every write follows them
-            *xin_t, ring_t, tags_t, _ = inputs_t(
-                pool, tables, positions, starts, context, trig
-            )
+            *xin_t, tags_t, _ = inputs_t(pool, tables, positions, starts, context, trig)
             xt = dict(zip(names, xin_t, strict=True))
+            ring_t = xt["qsa_ring"]
             outs_t = fn_t(pos0, res, *(xt[k] for k in fn_t.extra_names), *w_t)
             res, extra = outs_t[0], tuple(outs_t[1:4]) + (ring_t, tags_t)
         pool = writes(pool, ckpts, kv, kr, ir, tables, positions, starts, context,
