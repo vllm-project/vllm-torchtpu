@@ -1277,7 +1277,7 @@ def moe_local(m_in, w, layer: int, rows: tuple[jax.Array, jax.Array] | None = No
     gate = _bf(mm(x, w["router"][layer])).astype(F32)
     sgu = mm(x, w["sw13"][layer])
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
-    shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(mm(x, w["sgate"][layer])), layer)
+    shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(mm(x, w["sgate"][layer]))[:, 0], layer)
     return moe_fused.fused_moe_local(
         m_in, gate, w["w13"], w["w2"], w["w13_s"], w["w2_s"], me=jax.lax.axis_index(AX),
         axis_name=AX, ep=ep, topk=C.TOPK, layer=layer, wire=wire, shared=shared)

@@ -25,29 +25,34 @@ CHUNK = 16  # tokens per unrolled reduction body
 PARITIES = 2
 IN_DMAS = 2  # bulk arrival copies; 2 beat 1 / 8 / 32 by 0.4 / 3 / 4 us
 
-SHARED_ROWS = 256  # tokens per shared-expert dot
+SHARED_ROWS = LANES  # tokens per shared-expert dot: one lane row of the gate
 
 
 @dataclasses.dataclass(frozen=True)
 class SharedTail:
     """The shared expert's last matmul, folded into the combine: out = bf16(routed + shared),
-    shared = (h @ w2[layer]) * gate; h bf16 [t, F], w2 stacked [L, F, hidden], gate f32 [t, 1]."""
+    shared = (h @ w2[layer]) * gate; h bf16 [t, F], w2 stacked [L, F, hidden], gate f32 [t]."""
     h: jax.Array
     w2: jax.Array
     gate: jax.Array
     layer: int
 
 
-def _kernel(*refs, topk: int, words: int, lane_blocks: int, hidden: int, steps: int,
-            shared: bool, in_dmas: int):
+def _kernel(*refs, topk: int, lane_blocks: int, hidden: int, steps: int, shared: bool,
+            in_dmas: int):
     tile_rows = -(-lane_blocks // 8) * 8
     it = iter(refs)
-    pos_sm, coef_sm = next(it), next(it)
+    pos_sm = next(it)
     layer_sm = next(it) if shared else None
-    arr_hbm = next(it)
+    arr_hbm, scl_hbm, w_hbm = next(it), next(it), next(it)
     h_hbm, w2_hbm, g_hbm = (next(it), next(it), next(it)) if shared else (None,) * 3
-    out_hbm, arr_vm, tile_vm, out_vm, in_sems, out_sems = (next(it) for _ in range(6))
+    out_hbm, arr_vm, tile_vm, out_vm, coef_sm, scl_vm, w_vm, in_sems, out_sems, cf_sems = (
+        next(it) for _ in range(10))
     h_vm, w2_vm, g_vm, sh_vm, sh_sems = it if shared else (None,) * 5
+    cf = [pltpu.make_async_copy(src, dst, cf_sems.at[q])
+          for q, (src, dst) in enumerate(((scl_hbm, scl_vm), (w_hbm, w_vm)))]
+    for c in cf:
+        c.start()
     if shared:
         side = [pltpu.make_async_copy(src, dst, sh_sems.at[q]) for q, (src, dst) in enumerate(
             ((w2_hbm.at[layer_sm[0]], w2_vm), (h_hbm, h_vm), (g_hbm, g_vm)))]
@@ -64,14 +69,22 @@ def _kernel(*refs, topk: int, words: int, lane_blocks: int, hidden: int, steps: 
                                             in_sems.at[q]))
     for c in copies:
         c.start()
+    # coef = row scale * router weight, made here (under the arrival copy) and moved to SMEM.
+    for c in cf:
+        c.wait()
+    scl_vm[...] = scl_vm[...] * w_vm[...]
+    to_smem = pltpu.make_async_copy(scl_vm, coef_sm, cf_sems.at[0])
+    to_smem.start()
     if shared:
         # The shared dot runs on the MXU while the arrival copy streams in.
         for c in side:
             c.wait()
+        gate_t = jnp.transpose(g_vm[...])  # column m gates rows m * 128 + lane
         for m in range(h_vm.shape[0] // SHARED_ROWS):
             rs = pl.ds(m * SHARED_ROWS, SHARED_ROWS)
             sh_vm[rs, :] = jnp.dot(h_vm[rs, :], w2_vm[...],
-                                   preferred_element_type=jnp.float32) * g_vm[rs, :]
+                                   preferred_element_type=jnp.float32) * gate_t[:, m:m + 1]
+    to_smem.wait()
     for c in copies:
         c.wait()
 
@@ -122,38 +135,54 @@ def _kernel(*refs, topk: int, words: int, lane_blocks: int, hidden: int, steps: 
         pltpu.make_async_copy(out_vm.at[p], out_vm.at[p], out_sems.at[p]).wait()
 
 
+def _gate_rows(t_local: int) -> int:
+    """Gate rows of 128 lanes, padded to a whole (8, 128) tile for the in-kernel transpose."""
+    return -(-t_local // (8 * LANES)) * 8
+
+
 @functools.cache
 def _build(t_local: int, topk: int, hidden: int, n_words: int, out_dtype: jnp.dtype,
            shared_ff: int, interpret: bool, in_dmas: int):
     words = hidden // (4 * LANES)
     lane_blocks = hidden // LANES
+    tile_rows = -(-lane_blocks // 8) * 8
     steps = t_local // TB
-    if t_local % (TB * PARITIES) or t_local % SHARED_ROWS or n_words % words:
+    if t_local % (TB * PARITIES) or n_words % words:
         raise ValueError(f"t_local {t_local} / arrival words {n_words}: unsupported combine shape")
     shared = shared_ff > 0
     hbm = pl.BlockSpec(memory_space=pl.ANY)
-    kern = functools.partial(_kernel, topk=topk, words=words, lane_blocks=lane_blocks,
-                             hidden=hidden, steps=steps, shared=shared, in_dmas=in_dmas)
+    kern = functools.partial(_kernel, topk=topk, lane_blocks=lane_blocks, hidden=hidden,
+                             steps=steps, shared=shared, in_dmas=in_dmas)
+    pairs = t_local * topk
     scratch = [
         pltpu.VMEM((n_words + 8, LANES), jnp.uint32),
-        pltpu.VMEM((TB * (-(-lane_blocks // 8) * 8), LANES), jnp.float32),
+        pltpu.VMEM((TB * tile_rows, LANES), jnp.float32),
         pltpu.VMEM((PARITIES, TB, hidden), out_dtype),
+        pltpu.SMEM((pairs,), jnp.float32),
+        pltpu.VMEM((pairs,), jnp.float32),
+        pltpu.VMEM((pairs,), jnp.float32),
         pltpu.SemaphoreType.DMA((in_dmas,)),
         pltpu.SemaphoreType.DMA((PARITIES,)),
+        pltpu.SemaphoreType.DMA((2,)),
     ]
+    vmem = (n_words + 8) * LANES * 4 + TB * tile_rows * LANES * 4 + PARITIES * TB * hidden * 2
     if shared:
         scratch += [
             pltpu.VMEM((t_local, shared_ff), jnp.bfloat16),
             pltpu.VMEM((shared_ff, hidden), jnp.bfloat16),
-            pltpu.VMEM((t_local, 1), jnp.float32),
+            pltpu.VMEM((_gate_rows(t_local), LANES), jnp.float32),
             pltpu.VMEM((t_local, hidden), jnp.float32),
             pltpu.SemaphoreType.DMA((3,)),
         ]
+        vmem += (t_local + hidden) * shared_ff * 2 + t_local * hidden * 4
+    if vmem > host.vmem_limit():
+        raise ValueError(f"VMEM combine at t_local {t_local} needs {vmem >> 20} MiB of VMEM; "
+                         "set Q38JAX_MOE_COMBINE=dma")
     return pl.pallas_call(
         kern,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3 if shared else 2,
-            in_specs=[hbm] * (4 if shared else 1),
+            num_scalar_prefetch=2 if shared else 1,
+            in_specs=[hbm] * (6 if shared else 3),
             out_specs=hbm,
             scratch_shapes=tuple(scratch),
             grid=(),
@@ -166,19 +195,21 @@ def _build(t_local: int, topk: int, hidden: int, n_words: int, out_dtype: jnp.dt
     )
 
 
-def vmem_combine(arrivals: jax.Array, coef: jax.Array, rows: jax.Array, topk: int, hidden: int,
-                 out_dtype: jnp.dtype, shared: SharedTail | None = None) -> jax.Array:
-    """out[t] = sum_k coef[t * topk + k] * row(arrivals, rows[t * topk + k]) (+ the shared tail,
-    see SharedTail); arrivals dense u32 [R * words, 128], rows clamped into the buffer."""
+def vmem_combine(arrivals: jax.Array, scales: jax.Array, weights: jax.Array, rows: jax.Array,
+                 topk: int, hidden: int, out_dtype: jnp.dtype,
+                 shared: SharedTail | None = None) -> jax.Array:
+    """out[t] = sum_k scales[j] * weights[j] * row(arrivals, rows[j]), j = t * topk + k (+ the
+    shared tail, see SharedTail). arrivals dense u32 [R * words, 128]; rows are u32 row offsets
+    (arrival row * words) inside it."""
     t_local = rows.shape[0] // topk
-    words = hidden // (4 * LANES)
     call = _build(t_local, topk, hidden, arrivals.shape[0], jnp.dtype(out_dtype),
                   0 if shared is None else shared.h.shape[1], host.interpret_params() is not None,
                   IN_DMAS)
-    flat = (rows.astype(jnp.int32) * words, coef.astype(jnp.float32))
+    tables = (arrivals, scales.astype(jnp.float32), weights.astype(jnp.float32))
     if shared is None:
-        return call(*flat, arrivals)
-    if shared.gate.shape != (t_local, 1) or shared.h.shape[0] != t_local:
+        return call(rows.astype(jnp.int32), *tables)
+    if shared.gate.shape != (t_local,) or shared.h.shape[0] != t_local:
         raise ValueError(f"shared tail h {shared.h.shape} / gate {shared.gate.shape}, t {t_local}")
-    return call(*flat, jnp.full((1,), shared.layer, jnp.int32), arrivals,
-                shared.h.astype(jnp.bfloat16), shared.w2, shared.gate.astype(jnp.float32))
+    gate = jnp.pad(shared.gate.astype(jnp.float32), (0, _gate_rows(t_local) * LANES - t_local))
+    return call(rows.astype(jnp.int32), jnp.full((1,), shared.layer, jnp.int32), *tables,
+                shared.h.astype(jnp.bfloat16), shared.w2, gate.reshape(-1, LANES))

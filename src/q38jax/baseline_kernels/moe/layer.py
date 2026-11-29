@@ -19,6 +19,7 @@ token-replica groups (sequence-parallel input), identity mesh order, no
 Pallas plan/gather (Q38MM_MOE_PL_GATHER off in the job).
 """
 
+import dataclasses
 import functools
 import os
 from typing import cast
@@ -37,6 +38,7 @@ from q38jax.baseline_kernels.moe.host import (
     WeightFormat,
     act_scale_slab_rows,
     align_up,
+    arrival_mirror_rows,
     build_routing_tables_sharded,
     interpret_params,
     expert_visit_list,
@@ -72,33 +74,13 @@ def _combine_arrivals(
     shared: SharedTail | None = None,
 ):
     """_combine_arrivals_routed, plus the shared tail when given (see SharedTail)."""
-    use_vmem = (arrivals.ndim == 2 and combine_step_tokens(pos.shape[0]) > 0
-                and env_choice("Q38JAX_MOE_COMBINE", "vmem", ("vmem", "dma")) == "vmem")
-    if use_vmem:
-        rows, coef = _combine_tables(arrivals, arrival_scales, pos, mirror_pos, topk_weights,
-                                     hidden)
-        return vmem_combine(arrivals, coef, rows, pos.shape[1], hidden, out_dtype, shared)
     routed = _combine_arrivals_routed(arrivals, arrival_scales, pos, mirror_pos, topk_weights,
                                       out_dtype, hidden)
     if shared is None:
         return routed
     w2 = shared.w2[shared.layer]
-    tail = jnp.dot(shared.h, w2, preferred_element_type=jnp.float32) * shared.gate
+    tail = jnp.dot(shared.h, w2, preferred_element_type=jnp.float32) * shared.gate[:, None]
     return (routed.astype(jnp.float32) + tail).astype(out_dtype)
-
-
-def _combine_tables(arrivals, arrival_scales, pos, mirror_pos, topk_weights, hidden):
-    """Token-major flat [t_local * topk] (clamped arrival rows, row scale * router weight).
-
-    Flattened before the scale gather: only the gather and one multiply follow the kernel."""
-    lanes = arrivals.shape[1]
-    recv_rows = arrivals.shape[0] // (hidden // (4 * lanes))
-    scale_rows, scale_lanes = arrival_scales.shape
-    rows = jnp.minimum(pos.reshape(-1), recv_rows - 1)
-    shift = pow2_shift(scale_lanes, "the mirror's lane count")
-    scl = jnp.minimum(mirror_pos.reshape(-1), scale_rows * scale_lanes - 1)
-    row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (scale_lanes - 1)]
-    return rows, row_scales * topk_weights.astype(jnp.float32).reshape(-1)
 
 
 def _combine_arrivals_routed(
@@ -814,6 +796,20 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     visit, _ = expert_visit_list(expert_rows, g_local)
     counts = shard_count_vector(routing, expert_rows, me, e_total=e_slots, ep=ep)
     kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
+    # VMEM combine: its token-major tables (and the shared gate) are made before the expert
+    # kernel, so only the row-scale gather sits between the two kernels.
+    vmem = (dense and combine_step_tokens(t_local) > 0
+            and env_choice("Q38JAX_MOE_COMBINE", "vmem", ("vmem", "dma")) == "vmem")
+    if vmem:
+        mirror_size = arrival_mirror_rows(recv_rows, e_slots, capacity) * capacity
+        words = hidden // (4 * HIDDEN_LANE_BLOCK)
+        tables = (jnp.minimum(routing.pos.reshape(-1), recv_rows - 1) * words,
+                  jnp.minimum(routing.mirror_pos.reshape(-1), mirror_size - 1),
+                  topk_weights.astype(jnp.float32).reshape(-1))
+        gate = None if shared is None else shared.gate
+        tables, gate, token_gather = lax.optimization_barrier((tables, gate, token_gather))
+        if shared is not None:
+            shared = dataclasses.replace(shared, gate=gate)
     arrivals, arrival_scales = kfn(
         kernel_tables,
         token_gather,
@@ -833,6 +829,12 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         rank=rank_l,
         layer=layer,
     )
+    if vmem:
+        if arrival_scales.size != mirror_size:
+            raise ValueError(f"arrival mirror {arrival_scales.shape}: expected {mirror_size}")
+        rows, mirror_idx, weights = tables
+        return vmem_combine(arrivals, arrival_scales.reshape(-1)[mirror_idx], weights, rows,
+                            topk, hidden, x_l.dtype, shared)
     return _combine_arrivals(
         arrivals, arrival_scales, routing.pos, routing.mirror_pos, topk_weights, x_l.dtype,
         hidden=hidden, shared=shared,
