@@ -119,8 +119,11 @@ def wmm_many(x: jax.Array, ws: tuple[jax.Array, ...], li: int | jax.Array, out_d
 _NT = (((1,), (1,)), ((), ()))
 
 
-def _mv_kernel(li_ref, x_ref, w_ref, o_ref):
-    del li_ref
+def _mv_kernel(li_ref, x_ref, w_hbm, o_ref, w_ref, sem):
+    # One row by DMA from the stack, pinned to HBM: XLA otherwise copied the stack to VMEM per call.
+    cp = pltpu.make_async_copy(w_hbm.at[li_ref[0]], w_ref, sem)
+    cp.start()
+    cp.wait()
     w8 = jnp.broadcast_to(w_ref[...], (8, w_ref.shape[-1]))  # MXU LHS takes >= 8 rows
     o_ref[...] = jax.lax.dot_general(w8, x_ref[...], _NT, preferred_element_type=F32)[:1]
 
@@ -136,13 +139,15 @@ def stacked_mv(x: jax.Array, w: jax.Array, li: jax.Array) -> jax.Array:
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1, grid=(1,),
             in_specs=[pl.BlockSpec((t, k), lambda j, m: (0, 0)),
-                      pl.BlockSpec((None, 1, k), lambda j, m: (m[0], 0, 0))],
-            out_specs=pl.BlockSpec((1, t), lambda j, m: (0, 0))),
+                      pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=pl.BlockSpec((1, t), lambda j, m: (0, 0)),
+            scratch_shapes=[pltpu.VMEM((1, k), w.dtype), pltpu.SemaphoreType.DMA(())]),
         out_shape=jax.ShapeDtypeStruct((1, t), F32),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT),
         name="stacked_mv",
         interpret=env_bool("Q38JAX_PALLAS_INTERPRET", False),
-    )(jnp.asarray(li, jnp.int32).reshape(1), x, w.reshape(w.shape[0], 1, k))[0]
+    )(jnp.asarray(li, jnp.int32).reshape(1), x,
+      pltpu.with_memory_space_constraint(w.reshape(w.shape[0], 1, k), pltpu.HBM))[0]
 
 
 def wmv(x: jax.Array, w: jax.Array, li: int | jax.Array) -> jax.Array:
