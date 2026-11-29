@@ -74,6 +74,9 @@ def prefill_rungs():
 # DMA priority the weight refills take, so that they stay off the in-order
 # queue the token gather issues on.
 WEIGHT_DMA_PRIORITY = 1
+# q38jax: the dense wire's local copies (row gather, commit, own-run hop) share that queue
+# too, off queue 0 where the remote pushes drain at link speed.
+LOCAL_DMA_PRIORITY = 1
 # The collective this kernel's barrier and remote copies belong to. Shared
 # with any other collective kernel built with the same id.
 COLLECTIVE_ID = 0
@@ -1198,7 +1201,7 @@ def _build_fused_ep_moe_kernel(
                         trows(lhs_hbm, tg_sm[row_base + r], 1),
                         lhs32.at[slot, pl.ds(row_words * r, row_words)],
                         lhs_sems.at[slot],
-                    ).start()
+                    ).start(priority=LOCAL_DMA_PRIORITY)
 
         def issue_tile_rows(row_base, slot):
             """Start a tile's first gather_split token rows and its scale window (dense wire).
@@ -1211,12 +1214,12 @@ def _build_fused_ep_moe_kernel(
                     trows(lhs_hbm, tg_sm[row_base + r], 1),
                     lhs32.at[slot, pl.ds(row_words * r, row_words)],
                     lhs_sems.at[slot],
-                ).start()
+                ).start(priority=LOCAL_DMA_PRIORITY)
             pltpu.make_async_copy(
                 ls_hbm.at[pl.ds(row_base // HIDDEN_LANE_BLOCK, ls_window_rows)],
                 ls_vm.at[slot],
                 lhs_sems.at[slot],
-            ).start()
+            ).start(priority=LOCAL_DMA_PRIORITY)
 
         def lhs_ready_tile(live_rows, slot):
             """Wait the token rows and the scale window of one tile."""
@@ -1384,16 +1387,17 @@ def _build_fused_ep_moe_kernel(
                 assert commit_sems is not None and commit_scl_sems is not None
                 del tile_block_base
                 stage = 0 if dense_wire else parity
+                prio = LOCAL_DMA_PRIORITY if dense_wire else 0
                 pltpu.make_async_copy(
                     trows((out32 if dense_wire else out_vm).at[stage], 0, live_blocks * ROWBLK),
                     trows(contrib_hbm, slab_base + t * tile_m, live_blocks * ROWBLK),
                     commit_sems.at[parity],
-                ).start()
+                ).start(priority=prio)
                 pltpu.make_async_copy(
                     oscl_vm.at[stage],
                     _mirror_at(cscl_hbm, _mirror_base(e) + t, 1),
                     commit_scl_sems.at[parity],
-                ).start()
+                ).start(priority=prio)
 
             def ship_tile(parity, t, tile_block_base, live_blocks):
                 """Ship the tile straight out of `out_vm`, no slab in between.
@@ -1898,16 +1902,17 @@ def _build_fused_ep_moe_kernel(
             # Safe to defer: recv is read only after the drain.
             @pl.when(field(own, PLAN_COUNT) > 0)
             def _():
+                prio = LOCAL_DMA_PRIORITY if dense_wire else 0
                 pltpu.make_async_copy(
                     contrib_hbm.at[pl.ds(field(own, PLAN_SRC), field(own, PLAN_ROWS))],
                     recv_hbm.at[pl.ds(field(own, PLAN_DST), field(own, PLAN_ROWS))],
                     mehop_sem,
-                ).start()
+                ).start(priority=prio)
                 pltpu.make_async_copy(
                     cscl_hbm.at[pl.ds(field(own, PLAN_MSRC), field(own, PLAN_MROWS))],
                     rscl_hbm.at[pl.ds(field(own, PLAN_MDST), field(own, PLAN_MROWS))],
                     mehop_scl_sem,
-                ).start()
+                ).start(priority=prio)
 
         def push_run(e, d):
             """Push run (e, d) remotely, or hop it locally when d is me."""
