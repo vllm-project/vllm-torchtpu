@@ -1289,7 +1289,9 @@ class TPUModelRunner(GPUModelRunner):
             and speculative_config.method == "dspark"
         )
         if self._is_dspark_pd_producer:
-            if not self._unified_kv_layout:
+            # MiniMax admission ships the per-layer draft caches as their own
+            # pools (dspark.fa), so it needs no unified block pool.
+            if not self._unified_kv_layout and not envs.use_raiden_minimax_admission():
                 raise ValueError("DSpark PD requires the unified block pool.")
             if self.scheduler_config.async_scheduling:
                 raise ValueError(

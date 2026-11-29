@@ -44,6 +44,18 @@ TAG_DSV4_STATE_IDX = "dsv4.state.idx"
 TAG_DSV4_STATE_HCA = "dsv4.state.hca"
 
 
+# MiniMax-M3 (MSA). Every pool ships whole pages to the same-index rank of
+# an identical TP/DCP destination, so each pool carries a ``.l<ordinal>``
+# suffix (see ``layer_tag``): the K/V page, the indexer page (scale row
+# folded in), the shared per-layer-group scale page (owner layers only) and
+# the DSpark draft attention cache.
+TAG_MSA_KV = "msa.kv"
+TAG_MSA_IDX = "msa.idx"
+TAG_MSA_SCALE = "msa.scale"
+TAG_DSPARK_FA = "dspark.fa"
+MINIMAX_CLASS_TAGS = (TAG_MSA_KV, TAG_MSA_IDX, TAG_MSA_SCALE, TAG_DSPARK_FA)
+
+
 def dsv4_group_tag(base_tag: str, group_index: int) -> str:
     """``dsv4.swa`` + group 3 -> ``dsv4.swa.g3``."""
     return f"{base_tag}.g{int(group_index)}"

@@ -501,6 +501,7 @@ class TpuPlatform(Platform):
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
+        "TPU_RAIDEN_MINIMAX_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
     ]
 

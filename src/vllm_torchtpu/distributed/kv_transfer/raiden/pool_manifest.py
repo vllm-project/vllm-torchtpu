@@ -62,7 +62,9 @@ from vllm_torchtpu.gdn_pool_layout import (
 )
 
 from .tags import (
+    MINIMAX_CLASS_TAGS,
     TAG_DSA_IDX,
+    TAG_DSPARK_FA,
     TAG_DSV4_CSA_NOPE,
     TAG_DSV4_CSA_ROPE,
     TAG_DSV4_HCA,
@@ -76,6 +78,9 @@ from .tags import (
     TAG_GDN_SSM,
     TAG_MLA_NOPE,
     TAG_MLA_ROPE,
+    TAG_MSA_IDX,
+    TAG_MSA_KV,
+    TAG_MSA_SCALE,
     class_tag,
     dsv4_group_tag,
     layer_tag,
@@ -1411,6 +1416,129 @@ def build_glm_mla_pool_manifest(
     if len(block_counts) != 1:
         raise ManifestError(f"pools disagree on num_blocks: {sorted(block_counts)}")
     manifest.geometry_by_tag()  # raises on per-tag geometry divergence
+    return manifest
+
+
+# ---------------------------------------------------------------------------
+# MiniMax-M3 (MSA + DSpark draft), whole-page identity transfer.
+# ---------------------------------------------------------------------------
+
+MINIMAX_INDEX_CACHE_SUFFIX = ".attn.index_cache"
+MINIMAX_SCALE_CACHE_SUFFIX = ".attn.scale_cache"
+
+
+def classify_minimax_cache(layer_name: str, layer: Any = None) -> str:
+    """Class tag of one MiniMax-M3 cache in ``named_kv_caches``.
+
+    ``layer`` is the forward-context object bound to ``layer_name``. A
+    ``MiniMaxM3Cache`` (by class name, to stay deviceless) is an MSA cache,
+    told apart by its name suffix; anything else is a DSpark draft attention
+    layer. Without ``layer`` the name alone decides, which cannot separate an
+    MSA K/V cache from a draft layer that also ends in ``.attn``.
+    """
+    name = str(layer_name)
+    if name.endswith(MINIMAX_INDEX_CACHE_SUFFIX):
+        return TAG_MSA_IDX
+    if name.endswith(MINIMAX_SCALE_CACHE_SUFFIX):
+        return TAG_MSA_SCALE
+    if layer is not None:
+        names = {cls.__name__ for cls in type(layer).__mro__}
+        return TAG_MSA_KV if "MiniMaxM3Cache" in names else TAG_DSPARK_FA
+    return TAG_MSA_KV if name.endswith(".attn") else TAG_DSPARK_FA
+
+
+def build_minimax_pool_manifest(
+    *,
+    named_kv_caches: Mapping[str, Any],
+    raw_tensors: Sequence[Any],
+    cache_classes: Mapping[str, str],
+) -> PoolManifest:
+    """Builds the Pool Manifest for MiniMax-M3 under whole-page transfer.
+
+    ``cache_classes`` maps every layer name of ``named_kv_caches`` to its
+    class tag (``classify_minimax_cache``). Each typed cache tensor is one
+    pool declared as a single unit covering its whole page: the identity
+    lowering (``byte_spans.lower_identity_spans``) never splits a page, so
+    the intra-page layout (int4 rows, folded scale row, SEQ_ALONG_LANE
+    indexer, shared scale rows, DCP-sharded draft heads) does not matter
+    here; it travels in the layout fingerprint instead.
+
+    A scale page shared by several layers (TPU_MINIMAX_M3_KV4_SHARED_SCALES)
+    is bound once, under its owner layer, so it appears once. Tags are
+    ``<class>.l<ordinal>`` with the ordinal counted per class in layer order,
+    which matches across two engines built from the same model and flags.
+    """
+    flat: list[tuple[str, str, Any]] = []
+    for layer_name in _ordered_layers(named_kv_caches):
+        cache_class = cache_classes.get(layer_name)
+        if cache_class not in MINIMAX_CLASS_TAGS:
+            raise ManifestError(
+                f"MiniMax admission has no cache class for {layer_name}: "
+                f"{cache_class!r}"
+            )
+        cache = named_kv_caches[layer_name]
+        tensors = cache if isinstance(cache, (list, tuple)) else (cache,)
+        for tensor in tensors:
+            flat.append((cache_class, layer_name, tensor))
+    if not any(tag == TAG_MSA_KV for tag, _, _ in flat):
+        raise ManifestError("MiniMax admission found no MSA K/V (msa.kv) caches")
+
+    binding, _ = _binding_for(
+        [(layer_name, tensor) for _, layer_name, tensor in flat], raw_tensors
+    )
+    if binding != BINDING_PRIVATE_TYPED:
+        raise ManifestError(
+            "MiniMax admission requires private typed cache tensors "
+            f"(TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0); got binding {binding!r}"
+        )
+
+    ordinals: dict[str, int] = {}
+    storages = _StorageTable()
+    pools: list[PoolEntry] = []
+    for cache_class, layer_name, tensor in flat:
+        shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
+        if len(shape) < 2:
+            raise ManifestError(
+                f"cache {layer_name} must be [blocks, ...], got shape {shape}"
+            )
+        num_blocks = shape[0]
+        nbytes = _nbytes(tensor)
+        if num_blocks <= 0 or nbytes % num_blocks != 0:
+            raise ManifestError(
+                f"cache {layer_name} nbytes {nbytes} is not divisible by "
+                f"num_blocks {num_blocks}"
+            )
+        page_bytes = nbytes // num_blocks
+        ordinal = ordinals.get(cache_class, 0)
+        ordinals[cache_class] = ordinal + 1
+        pools.append(
+            PoolEntry(
+                tag=layer_tag(cache_class, ordinal),
+                layer_name=layer_name,
+                storage_index=storages.index_for(tensor),
+                base_offset_bytes=0,
+                block_stride_bytes=page_bytes,
+                num_blocks=num_blocks,
+                regions=(
+                    RegionSpec(
+                        name=f"{cache_class.replace('.', '_')}_page",
+                        offset_bytes=0,
+                        stride_bytes=page_bytes,
+                        unit_bytes=page_bytes,
+                        num_units=1,
+                        units_per_stride=1,
+                    ),
+                ),
+                dtype_tag=_dtype_tag(tensor),
+            )
+        )
+
+    manifest = PoolManifest(binding=binding, storages=storages.storages, pools=pools)
+    # One block table addresses every cache (one KV cache group), so every
+    # pool must hold the same number of pages.
+    block_counts = {pool.num_blocks for pool in manifest.pools}
+    if len(block_counts) != 1:
+        raise ManifestError(f"pools disagree on num_blocks: {sorted(block_counts)}")
     return manifest
 
 

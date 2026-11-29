@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_QWEN35_ADMISSION: bool = False
     TPU_RAIDEN_KIMIK3_ADMISSION: bool = False
     TPU_RAIDEN_GLM_ADMISSION: bool = False
+    TPU_RAIDEN_MINIMAX_ADMISSION: bool = False
     TPU_RAIDEN_DSV4_ADMISSION: bool = False
     TPU_KV_RESHARD_TRANSPORT: str = "zmq"
     TPU_RAIDEN_CONTROLLER_ADDRESS: str = ""
@@ -775,6 +776,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # must set it identically.
     "TPU_RAIDEN_POOL_TAGS_PER_LAYER": env_bool("TPU_RAIDEN_POOL_TAGS_PER_LAYER"),
     "TPU_RAIDEN_GLM_ADMISSION": env_bool("TPU_RAIDEN_GLM_ADMISSION"),
+    # MiniMax-M3 Stage-3 admission: the MSA K/V, indexer and shared scale
+    # pages plus the DSpark draft cache ship as whole pages from each prefill
+    # TP rank to the decode TP rank with the same index. Both peers must run
+    # the same TP/DCP/interleave/block size and set it. Default off.
+    "TPU_RAIDEN_MINIMAX_ADMISSION": env_bool("TPU_RAIDEN_MINIMAX_ADMISSION"),
     # DeepSeek-V4 admits several attention KV cache groups at once: CSA,
     # indexer, HCA, SWA and the compressor states. Every other model here has
     # exactly one.
@@ -2603,6 +2609,14 @@ def use_raiden_glm_admission() -> bool:
     """True when Raiden KV-cache manager and GLM Stage-3 admission are both enabled."""
     mod = sys.modules[__name__]
     return bool(mod.TPU_USE_RAIDEN_KV_CACHE_MANAGER and mod.TPU_RAIDEN_GLM_ADMISSION)
+
+
+def use_raiden_minimax_admission() -> bool:
+    """True when Raiden KV-cache manager and MiniMax Stage-3 admission are on."""
+    mod = sys.modules[__name__]
+    return bool(
+        mod.TPU_USE_RAIDEN_KV_CACHE_MANAGER and mod.TPU_RAIDEN_MINIMAX_ADMISSION
+    )
 
 
 def is_indexer_kv_cache_mode_explicit() -> bool:

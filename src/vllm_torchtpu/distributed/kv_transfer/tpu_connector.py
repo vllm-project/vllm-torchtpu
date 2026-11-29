@@ -725,6 +725,16 @@ def _use_raiden_dsv4_admission() -> bool:
     )
 
 
+def _use_raiden_minimax_admission() -> bool:
+    return tpu_envs.use_raiden_minimax_admission()
+
+
+def _use_raiden_row_span_admission() -> bool:
+    """GLM or MiniMax: TP-rank sources whose spans are lowered per exact pool
+    tag from the admitted manifest's per-tag page geometry."""
+    return _use_raiden_glm_admission() or _use_raiden_minimax_admission()
+
+
 def _is_kimi(vllm_config: VllmConfig) -> bool:
     return getattr(vllm_config.model_config, "architecture", None) in (
         "KimiK3ForConditionalGeneration",
@@ -734,7 +744,9 @@ def _is_kimi(vllm_config: VllmConfig) -> bool:
 
 def _uses_tp_stage3_source(vllm_config: VllmConfig) -> bool:
     """Whether the producer's TP ranks are transfer ranks."""
-    return (_use_raiden_glm_admission() and not _engine_is_pipeline(vllm_config)) or (
+    return (
+        _use_raiden_row_span_admission() and not _engine_is_pipeline(vllm_config)
+    ) or (
         bool(tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER)
         and bool(tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION)
         and _is_kimi(vllm_config)
@@ -1683,7 +1695,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         # A GLM producer routes tokens to DCP ranks by the destination
         # geometry it was configured with, so a DCP engine on either side
         # needs that geometry to be this engine's own.
-        if _use_raiden_glm_admission() and (
+        if _use_raiden_row_span_admission() and (
             dcp_size > 1 or (_as_int(params.get("dst_dcp_size")) or 1) > 1
         ):
             interleave_size = int(
@@ -2580,7 +2592,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         }
         if self._send_completion_enabled:
             params["kv_transfer_pending"] = True
-        if _use_raiden_glm_admission() and params["dst_dcp_size"] > 1:
+        if _use_raiden_row_span_admission() and params["dst_dcp_size"] > 1:
             params["dst_interleave_size"] = _raiden_dst_interleave_tokens(
                 self.vllm_config
             )
@@ -2827,6 +2839,7 @@ class TPURaidenConnectorWorker:
         kimi_admission = manager_enabled and tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION
         glm_admission = _use_raiden_glm_admission()
         dsv4_admission = _use_raiden_dsv4_admission()
+        minimax_admission = _use_raiden_minimax_admission()
         selected = [
             name
             for name, enabled in (
@@ -2834,6 +2847,7 @@ class TPURaidenConnectorWorker:
                 ("TPU_RAIDEN_KIMIK3_ADMISSION", kimi_admission),
                 ("TPU_RAIDEN_GLM_ADMISSION", glm_admission),
                 ("TPU_RAIDEN_DSV4_ADMISSION", dsv4_admission),
+                ("TPU_RAIDEN_MINIMAX_ADMISSION", minimax_admission),
             )
             if enabled
         ]
@@ -2844,7 +2858,8 @@ class TPURaidenConnectorWorker:
                 "TPU_KV_RESHARD_TRANSPORT=raiden requires explicit pool "
                 "admission (TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and one of "
                 "TPU_RAIDEN_QWEN35_ADMISSION=1, TPU_RAIDEN_KIMIK3_ADMISSION=1, "
-                "TPU_RAIDEN_GLM_ADMISSION=1 or TPU_RAIDEN_DSV4_ADMISSION=1)"
+                "TPU_RAIDEN_GLM_ADMISSION=1, TPU_RAIDEN_DSV4_ADMISSION=1 or "
+                "TPU_RAIDEN_MINIMAX_ADMISSION=1)"
             )
         if kimi_admission and not self._stage3_kimi:
             raise ValueError(
@@ -2854,7 +2869,9 @@ class TPURaidenConnectorWorker:
             )
         if kimi_admission and _use_per_layer_pool_tags():
             raise ValueError("Kimi K3 does not support TPU_RAIDEN_POOL_TAGS_PER_LAYER")
-        if self._stage3_kimi and (qwen_admission or glm_admission or dsv4_admission):
+        if self._stage3_kimi and (
+            qwen_admission or glm_admission or dsv4_admission or minimax_admission
+        ):
             raise ValueError(
                 "Kimi K3 requires TPU_RAIDEN_KIMIK3_ADMISSION=1; "
                 "Qwen, GLM and DSv4 admission cannot admit Kimi"
@@ -2867,6 +2884,9 @@ class TPURaidenConnectorWorker:
             return
         if dsv4_admission:
             self._admit_raiden_dsv4_kv_cache(runner)
+            return
+        if minimax_admission:
+            self._admit_raiden_minimax_kv_cache(runner)
             return
         self._ensure_raiden_transfer_engine()
 
@@ -3301,6 +3321,175 @@ class TPURaidenConnectorWorker:
                 f"interleave={interleave}, page_tokens={page_tokens}"
             )
 
+    def _admit_raiden_minimax_kv_cache(self, runner: TPUModelRunner) -> None:
+        """Constructs the Raiden engine over MiniMax-M3's caches: MSA K/V,
+        indexer (folded scale row), shared scale pages (owner layers only) and
+        the DSpark draft attention caches, each declared as whole pages."""
+        if self._raiden_transfer_engine is not None:
+            return
+        if not self._raiden_stage3_enabled():
+            raise RuntimeError(
+                "TPU_RAIDEN_MINIMAX_ADMISSION requires TPU_KV_RESHARD_TRANSPORT=raiden"
+            )
+        self._maybe_host_reshard_store()
+        controller_address = _resolved_reshard_controller_address(self.dp_rank)
+        if not controller_address:
+            raise ValueError(
+                "TPU_RAIDEN_CONTROLLER_ADDRESS is required when "
+                "TPU_KV_RESHARD_TRANSPORT=raiden"
+            )
+
+        from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+        topology = self._raiden_minimax_admission_topology()
+        role = "kv_producer" if self.is_producer else "kv_consumer"
+        named_kv_caches = self.named_kv_caches
+        if not named_kv_caches:
+            raise ValueError(
+                "Raiden pool admission requires "
+                "register_kv_caches() before register_runner()"
+            )
+        raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
+        forward_context = (
+            self.vllm_config.compilation_config.static_forward_context or {}
+        )
+        cache_classes = {
+            name: rpm.classify_minimax_cache(name, forward_context.get(name))
+            for name in named_kv_caches
+        }
+        manifest = rpm.build_minimax_pool_manifest(
+            named_kv_caches=named_kv_caches,
+            raw_tensors=raw_tensors,
+            cache_classes=cache_classes,
+        )
+        rpm.verify_storage_binding(
+            manifest=manifest,
+            named_kv_caches=named_kv_caches,
+            raw_tensors=raw_tensors,
+        )
+        rpm.materialize_storages(manifest)
+
+        storages = list(manifest.storages)
+        engine = self._construct_raiden_transfer_engine(storages, num_slots=1)
+        summary = self._register_raiden_pools(
+            engine,
+            manifest,
+            getattr(getattr(runner, "kv_cache_config", None), "kv_cache_groups", None),
+        )
+        registration = self._register_raiden_stage3_work_unit(
+            engine=engine,
+            manifest=manifest,
+            controller_address=controller_address,
+        )
+        summary["stage3_registration"] = registration
+
+        self._raiden_transfer_engine = engine
+        self._raiden_manifest = manifest
+        # Whole pages: live bytes and "row" bytes are both the page.
+        self._stage3_row_geometry = self._measure_minimax_tag_geometry(manifest)
+
+        class_counts: dict[str, int] = {}
+        for pool in manifest.pools:
+            tag = rpm.class_tag(pool.tag)
+            class_counts[tag] = class_counts.get(tag, 0) + 1
+        summary.update(
+            {
+                "topology": topology,
+                "model_server_role": role,
+                "binding": manifest.binding,
+                "tag_counts": dict(class_counts),
+            }
+        )
+        self._raiden_admission_summary = dict(summary)
+        logger.info(
+            "Raiden MiniMax pool admission complete topology=%s role=%s "
+            "binding=%s pools=%d storages=%d tag_counts=%s "
+            "bytes_per_block=%d",
+            topology,
+            role,
+            manifest.binding,
+            len(manifest.pools),
+            len(manifest.storages),
+            class_counts,
+            sum(live for live, _ in self._stage3_row_geometry.values()),
+        )
+
+    @staticmethod
+    def _measure_minimax_tag_geometry(manifest: Any) -> dict[str, tuple[int, int]]:
+        """Per exact pool tag (page_bytes, page_bytes) of a MiniMax manifest."""
+        result: dict[str, tuple[int, int]] = {}
+        for pool in manifest.pools:
+            if pool.tag in result:
+                raise RuntimeError(f"Stage-3 MiniMax manifest repeats tag {pool.tag}")
+            page = int(pool.live_bytes_per_block)
+            result[pool.tag] = (page, page)
+        return result
+
+    def _minimax_layout_attrs(self) -> dict[str, Any]:
+        """Knobs that decide what a MiniMax page holds; both peers must match."""
+        parallel_config = self.vllm_config.parallel_config
+        return {
+            "tp": int(self.tp_size),
+            "dcp": int(parallel_config.decode_context_parallel_size or 1),
+            "interleave": int(parallel_config.cp_kv_cache_interleave_size or 1),
+            "kv_cache_dtype": str(self.vllm_config.cache_config.cache_dtype),
+            "kv4_shared_scales": bool(tpu_envs.TPU_MINIMAX_M3_KV4_SHARED_SCALES),
+            "dspark_one_kv_write": bool(tpu_envs.TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE),
+            "dspark_context_kv_cat": bool(
+                tpu_envs.TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT
+            ),
+            "draft_dcp_pair_merge": bool(tpu_envs.TPU_DRAFT_DCP_PAIR_MERGE),
+        }
+
+    def _raiden_minimax_admission_topology(self) -> str:
+        """MiniMax identity transfer: both legs tp{N}/dcp{D}/dp1/pp1/pcp1 with
+        the same interleave; producer TP rank k ships to decode TP rank k."""
+        parallel_config = self.vllm_config.parallel_config
+        tp_size = int(self.tp_size)
+        dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+        dp_size = int(parallel_config.data_parallel_size or 1)
+        pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
+        interleave = int(parallel_config.cp_kv_cache_interleave_size or 1)
+        if (
+            _engine_is_pipeline(self.vllm_config)
+            or pcp_size != 1
+            or dp_size != 1
+            or tp_size < 1
+            or tp_size % dcp_size
+        ):
+            raise ValueError(
+                "Raiden MiniMax admission supports tp{N}/dcp{D} (D divides N), "
+                "dp1, pp1 and pcp1 on both legs, got "
+                f"tensor_parallel_size={tp_size}, "
+                f"decode_context_parallel_size={dcp_size}, "
+                f"data_parallel_size={dp_size}, "
+                f"prefill_context_parallel_size={pcp_size}, "
+                f"pipeline_parallel_size={_pipeline_parallel_size(self.vllm_config)}"
+            )
+        if self.is_producer:
+            dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+            dst_shards = _raiden_dst_shards()
+            dst_interleave = (
+                _raiden_dst_interleave_tokens(self.vllm_config)
+                if dst_dcp_size > 1
+                else 1
+            )
+            if (
+                dst_dcp_size != dcp_size
+                or dst_shards != tp_size
+                or (dcp_size > 1 and dst_interleave != interleave)
+            ):
+                raise ValueError(
+                    "Raiden MiniMax admission needs the destination's TP, DCP "
+                    "size and interleave to equal the producer's: set "
+                    f"TPU_RAIDEN_DST_SHARDS={tp_size}, "
+                    f"destination_decode_context_parallel_size={dcp_size} and "
+                    f"destination_cp_kv_cache_interleave_size={interleave}, got "
+                    f"{dst_shards}, {dst_dcp_size} and {dst_interleave}"
+                )
+            return f"tp{tp_size}dcp{dcp_size}_prefill"
+        return f"tp{tp_size}dcp{dcp_size}_decode"
+
     def _admit_raiden_dsv4_kv_cache(self, runner: TPUModelRunner) -> None:
         """Constructs the Raiden engine over DeepSeek-V4's cache classes.
 
@@ -3530,6 +3719,18 @@ class TPURaidenConnectorWorker:
                 page_tokens=page_tokens,
                 state_fragment_heads=total_heads // source_tp,
                 state_fragments=source_tp // self.tp_size,
+            )
+            return fingerprint, payload, page_tokens
+        if _use_raiden_minimax_admission():
+            from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (  # noqa: E501
+                measured_minimax_layout_fingerprint,
+            )
+
+            page_tokens = int(self.vllm_config.cache_config.block_size)
+            fingerprint, payload = measured_minimax_layout_fingerprint(
+                manifest,
+                page_tokens=page_tokens,
+                layout_attrs=self._minimax_layout_attrs(),
             )
             return fingerprint, payload, page_tokens
         if _use_raiden_glm_admission():
@@ -4597,6 +4798,7 @@ class TPURaidenConnectorWorker:
             lower_glm_dcp_identity_spans,
             lower_glm_dcp_row_spans,
             lower_glm_row_spans,
+            lower_identity_spans,
         )
 
         facade, _ = self._require_stage3_controller()
@@ -4639,6 +4841,9 @@ class TPURaidenConnectorWorker:
             self.vllm_config.parallel_config.decode_context_parallel_size
         )
         dcp_source = _use_raiden_glm_admission() and src_dcp_size > 1
+        # MiniMax: TP rank k ships its whole pages to decode TP rank k; one
+        # page per scheduler block of page_tokens * DCP tokens.
+        minimax_identity = _use_raiden_minimax_admission()
         for req_id, req_meta in metadata.reqs_to_send.items():
             uuid = int(req_meta.uuid)
             num_tokens = int(req_meta.num_tokens or 0)
@@ -4653,7 +4858,19 @@ class TPURaidenConnectorWorker:
                 int(block_id) for block_id in req_meta.local_block_ids
             )
             transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
-            if dcp_source:
+            if minimax_identity:
+                pool_spans = [
+                    lower_identity_spans(
+                        tag=tag,
+                        num_tokens=num_tokens,
+                        scheduler_block_tokens=page_tokens * src_dcp_size,
+                        dst_unit_ordinal=transfer_rank,
+                        live_bytes_per_block=tag_geometry[tag][0],
+                        block_ids=list(scheduler_ids),
+                    )
+                    for tag in transfer_tags
+                ]
+            elif dcp_source:
                 pool_spans = [
                     lower_glm_dcp_identity_spans(
                         tag=tag,
@@ -5870,7 +6087,7 @@ class TPURaidenConnectorWorker:
                     dst_blocks.extend(pages)
                     dst_counts.append(len(pages))
             else:
-                if _use_raiden_glm_admission():
+                if _use_raiden_row_span_admission():
                     transfer_tags = list(self._stage3_row_geometry)
                 else:
                     transfer_tags = self._stage3_fa_registration_tags()
@@ -6435,7 +6652,7 @@ class TPURaidenConnectorWorker:
             # same destination pages.
             transfer_tags = (
                 list(self._stage3_row_geometry)
-                if _use_raiden_glm_admission()
+                if _use_raiden_row_span_admission()
                 else self._stage3_fa_registration_tags()
             )
             fa_tag_count = len(transfer_tags)
@@ -7159,7 +7376,11 @@ class TPURaidenConnectorWorker:
         for pool in manifest.pools:
             tag = str(pool.tag)
             storage = int(pool.storage_index)
-            if tag.startswith(rpm.TAG_FA):
+            if (
+                tag.startswith(rpm.TAG_FA)
+                or rpm.class_tag(tag) in rpm.MINIMAX_CLASS_TAGS
+            ):
+                # MiniMax pools all page by the one scheduler block table.
                 blocks = fa_pages
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
                 blocks = 1

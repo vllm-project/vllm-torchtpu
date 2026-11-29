@@ -62,6 +62,7 @@ FA_LAYOUT_FINGERPRINT_SCHEMA = "qwen35-fa-raw-layout-fingerprint-v1"
 GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA = "glm-mla-raw-layout-fingerprint-v1"
 KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
 DSV4_LAYOUT_FINGERPRINT_SCHEMA = "dsv4-raw-layout-fingerprint-v1"
+MINIMAX_LAYOUT_FINGERPRINT_SCHEMA = "minimax-m3-page-identity-fingerprint-v1"
 
 
 def canonical_layout_fingerprint(value: str | Mapping[str, Any]) -> str:
@@ -338,6 +339,48 @@ def measured_dsv4_layout_fingerprint(
         "torch_tpu": version("torch_tpu"),
         "libtpu": libtpu_key(package_version),
         "layouts": layouts,
+    }
+    return canonical_layout_fingerprint(payload), payload
+
+
+def measured_minimax_layout_fingerprint(
+    manifest: PoolManifest,
+    *,
+    page_tokens: int,
+    layout_attrs: Mapping[str, Any],
+    package_version: Callable[[str], str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Fingerprint of the admitted MiniMax-M3 cache set (whole-page identity).
+
+    Pages ship whole to the same-index rank, so the peers must agree on the
+    exact per-pool page (shape past the block axis, dtype, bytes) and on the
+    knobs that decide what a page holds: ``layout_attrs`` carries TP, DCP,
+    interleave, the KV cache dtype and the layout flags (shared scales, draft
+    KV over DCP, DSpark KV write mode). Pool sizes (num_blocks) are left out:
+    each peer sizes its pool independently.
+    """
+    pools: dict[str, Any] = {}
+    for pool in manifest.pools:
+        storage = manifest.storages[pool.storage_index]
+        shape = [int(dim) for dim in getattr(storage, "shape", ())]
+        if not shape or shape[0] != int(pool.num_blocks):
+            raise ValueError(
+                f"MiniMax pool {pool.tag} storage shape {shape} does not lead "
+                f"with its {pool.num_blocks} blocks"
+            )
+        pools[pool.tag] = {
+            "page_shape": shape[1:],
+            "dtype": pool.dtype_tag,
+            "page_bytes": int(pool.block_stride_bytes),
+        }
+    version = package_version or importlib.metadata.version
+    payload = {
+        "schema": MINIMAX_LAYOUT_FINGERPRINT_SCHEMA,
+        "torch_tpu": version("torch_tpu"),
+        "libtpu": libtpu_key(package_version),
+        "page_tokens": int(page_tokens),
+        "attrs": {str(key): layout_attrs[key] for key in sorted(layout_attrs)},
+        "pools": pools,
     }
     return canonical_layout_fingerprint(payload), payload
 
