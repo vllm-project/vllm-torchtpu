@@ -117,6 +117,8 @@ def hp_prefill_kernel_kwargs() -> dict:
     )
     if widths:
         kw["step_widths"] = tuple(sorted(int(w) for w in widths.split("/")))
+    elif "k16:w4" in msa_attention_lse.k16_levers():
+        kw["step_widths"] = msa_attention_lse.K16_HP_WIDTHS
     elif "w56" in msa_attention_lse.k1_levers():
         kw["step_widths"] = msa_attention_lse.K1_HP_WIDTHS
     if int(slots or 0):
