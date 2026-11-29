@@ -596,6 +596,19 @@ def _ragged_paged_attention_kernel_loop(
         bkv_sz_frm_new = jnp.minimum(bkv_sz - bkv_sz_frm_cache, kv_left_frm_new)
         page_indices_offset = seq_idx * pages_per_seq + kv_p_start
 
+        # With a sliding window, the compute loop starts at the compute chunk
+        # holding the first KV position the sequence's first query can see, so
+        # the pages before that chunk are never read: do not copy them. The
+        # chunk start is a multiple of bkv_csz, hence of page_size, so whole
+        # pages are skipped. (The compute side uses each query block's own
+        # position, which is never earlier, so it never reads a skipped page.)
+        skip_sz = 0
+        if sliding_window is not None:
+            first_visible = jnp.maximum(
+                kv_len - q_len - sliding_window + 1 - kv_len_start, 0
+            )
+            skip_sz = jnp.minimum(first_visible // bkv_csz * bkv_csz, bkv_sz_frm_cache)
+
         debug_print(
             f"[RPA debug] -----------{'wait' if wait else 'start'}_fetch_bkv-----------"
         )
@@ -620,6 +633,8 @@ def _ragged_paged_attention_kernel_loop(
             for i in range(bkv_p):
                 # Ensure only effective kvs are copied.
                 sz = jnp.clip(kv_left_frm_cache - i * page_size, 0, page_size)
+                if sliding_window is not None:
+                    sz = jnp.where((i + 1) * page_size <= skip_sz, 0, sz)
                 # If the page index is out of bound, we set page_idx to the last page.
                 # And there will be no copy since sz will be 0.
                 page_idx = jnp.minimum(page_indices_offset + i, num_page_indices - 1)
@@ -640,7 +655,8 @@ def _ragged_paged_attention_kernel_loop(
                 wait,
             )
         else:
-            dst = vmem_ref.at[pl.ds(0, bkv_sz_frm_cache + bkv_sz_frm_new)]
+            # Wait for the bytes actually copied: the skipped pages sent none.
+            dst = vmem_ref.at[pl.ds(0, bkv_sz_frm_cache - skip_sz + bkv_sz_frm_new)]
             _async_copy(
                 src=dst,
                 dst=dst,
