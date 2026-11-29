@@ -699,6 +699,21 @@ class TpuPlatform(Platform):
         """
         os.environ.setdefault("TORCH_TPU_XPROF_SESSION_ID", str(time.time_ns()))
 
+        from vllm_torchtpu.worker.tpu_rank_binding import get_host_slice_size
+
+        slice_size = get_host_slice_size(world_size, os.environ)
+        if slice_size > world_size:
+            # Every server on the slice bootstraps the whole slice, so they
+            # must agree on its rendezvous endpoint as well as its addresses.
+            if "MASTER_PORT" not in os.environ:
+                raise ValueError(
+                    f"TORCH_TPU_SLICEBUILDER_ADDRESSES names a {slice_size}-device "
+                    f"slice that this server shares ({world_size} of its "
+                    "devices). Set the same MASTER_ADDR and MASTER_PORT on every "
+                    "server of the slice."
+                )
+            world_size = slice_size
+
         if world_size == 1:
             os.environ.pop("WORLD_SIZE", None)
             return
@@ -727,6 +742,24 @@ class TpuPlatform(Platform):
         # chips, not the whole cross-host slice.
         if "TORCH_TPU_TOPOLOGY" not in os.environ:
             os.environ["TORCH_TPU_TOPOLOGY"] = cls._get_tpu_topology(world_size)
+
+    @classmethod
+    def has_tpu_topology(cls, world_size: int) -> bool:
+        """Whether `world_size` devices can bootstrap a TorchTPU slice alone.
+
+        False where the local TPU has no topology of that size, such as one
+        device of a dual-core TPU v7x chip. True without a TPU, so CPU-only
+        callers keep the per-engine bootstrap.
+        """
+        try:
+            hardware.get_tpu_topology(world_size)
+        except RuntimeError as e:
+            # torch_tpu reports a missing size and a failed PCI scan with the
+            # same exception type; only the former answers the question.
+            if "No TPU topology found" not in str(e):
+                raise
+            return False
+        return True
 
     @classmethod
     def _get_tpu_topology(cls, world_size: int) -> str:
@@ -1268,12 +1301,17 @@ class TpuPlatform(Platform):
                 os.environ.setdefault(
                     "TORCH_TPU_DP_MASTER_PORT", str(portpicker.pick_unused_port())
                 )
-                if parallel_config.enable_expert_parallel:
+                from vllm_torchtpu.worker.tpu_rank_binding import uses_host_slice
+
+                if parallel_config.enable_expert_parallel or uses_host_slice(
+                    parallel_config, os.environ
+                ):
                     # EP's expert-combine collective genuinely spans every
                     # DP*TP worker, so torch_tpu needs one shared slice
                     # across all of them; the worker spawn shim exposes a
                     # DP-adjusted chip ordinal to TorchTPU for physical
-                    # binding.
+                    # binding. Dense engines that bootstrap one device of a
+                    # wider slice are bound the same way.
                     cls.device_control_env_var = (
                         "VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
                     )
@@ -1367,6 +1405,49 @@ class TpuPlatform(Platform):
                     "DP scheduler is off: scheduler %s is configured.",
                     scheduler_config.scheduler_cls,
                 )
+
+        ec_transfer_config = vllm_config.ec_transfer_config
+        if (
+            ec_transfer_config is not None
+            and ec_transfer_config.is_ec_transfer_instance
+        ):
+            from vllm_torchtpu.utils import dp_engines_in_lockstep
+
+            if parallel_config.pipeline_parallel_size > 1 or dp_engines_in_lockstep(
+                parallel_config
+            ):
+                # TODO: Return the EC connector output from a non-final pipeline
+                # stage, and load or publish around the lockstep DP encoder.
+                raise NotImplementedError(
+                    "Encoder-cache transfer (--ec-transfer-config) is not "
+                    "supported on TPU with pipeline parallelism, or with expert "
+                    "parallelism across data-parallel replicas. Run the "
+                    "instance with PP=1, and with DP=1 when "
+                    "--enable-expert-parallel is set."
+                )
+        if (
+            ec_transfer_config is not None
+            and ec_transfer_config.is_ec_consumer
+            and ec_transfer_config.ec_connector == "TPUECRemoteConnector"
+            and parallel_config.data_parallel_size > 1
+        ):
+            # TODO: Give each engine its own folder for fetched files.
+            raise NotImplementedError(
+                "TPUECRemoteConnector supports one consumer engine: engines "
+                "that share shared_storage_path delete the fetched files of "
+                "each other. Run the EC consumer with DP=1."
+            )
+        if (
+            ec_transfer_config is not None
+            and ec_transfer_config.is_ec_consumer
+            and ec_transfer_config.ec_connector == "ECExampleConnector"
+        ):
+            raise ValueError(
+                "ECExampleConnector cannot load encoder caches on TPU: "
+                "safetensors rejects the 'tpu' device. Set ec_connector to "
+                "TPUECExampleConnector and ec_connector_module_path to "
+                "vllm_torchtpu.distributed.ec_transfer.tpu_example_connector."
+            )
 
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
