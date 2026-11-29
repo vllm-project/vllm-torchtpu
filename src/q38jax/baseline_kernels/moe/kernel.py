@@ -106,9 +106,9 @@ N_COUNT_TABLES = 1  # shard_count_vector: [N_COUNTS, ep] i32
 # partitioning"). Passing the index as data is what the PCP streaming kernels
 # in this tree already do for the same reason.
 N_RANK_TABLES = 1
+N_PAIR_TABLES = N_TRANSPORT_TABLES + N_PUSH_TABLES  # shipped as one flat operand
 N_PREFETCH = (
-    N_TRANSPORT_TABLES
-    + N_PUSH_TABLES
+    1
     + N_SLAB_TABLES
     + N_VISIT_TABLES
     + N_COUNT_TABLES
@@ -555,6 +555,17 @@ def _slot_copy(src, vm, sems, slot):
     return pltpu.make_async_copy(src, vm.at[slot], sems.at[slot])
 
 
+class _PairTable:
+    """A [G, ep] table at offset `base` of a flat SMEM ref, read as [e, d]."""
+
+    def __init__(self, ref: jax.Ref, ep: int, base: int):
+        self.ref, self.ep, self.base = ref, ep, base
+
+    def __getitem__(self, idx: tuple[jax.Array | int, jax.Array | int]) -> jax.Array:
+        e, d = idx
+        return self.ref[self.base + e * self.ep + d]
+
+
 def _rows_wait(sem, ref, rows):
     """Block until `rows` rows' worth of DMAs on `sem` have landed."""
     pltpu.make_async_copy(ref.at[pl.ds(0, rows)], ref.at[pl.ds(0, rows)], sem).wait()
@@ -800,11 +811,11 @@ def _build_fused_ep_moe_kernel(
         #     is what keeps this derivation honest if recv_base ever changes to
         #     track true lengths.
         # q38jax: contrib takes the slab layout, so the d-major contrib offsets go unread.
-        (commit_start_sm, commit_len_sm, _contrib_off_sm, push_dst_sm) = (
-            next(it) for _ in range(N_TRANSPORT_TABLES)
+        # Then the row-unit push table, from shard_push_tables_in_rows; all five ride one operand.
+        pair_sm = next(it)
+        (commit_start_sm, commit_len_sm, _contrib_off_sm, push_dst_sm, true_rows_sm) = (
+            _PairTable(pair_sm, ep, i * g_local * ep) for i in range(N_PAIR_TABLES)
         )
-        # Row-unit push tables, from shard_push_tables_in_rows.
-        (true_rows_sm,) = (next(it) for _ in range(N_PUSH_TABLES))
         # (rows, base) i32 [G] row-unit tables from shard_expert_slabs.
         (expert_rows_sm, expert_base_sm) = (next(it) for _ in range(N_SLAB_TABLES))
         # visit_sm[visit_i] is the real expert at compacted step visit_i.
@@ -924,12 +935,22 @@ def _build_fused_ep_moe_kernel(
 
         me = rank_sm[0, 0]
 
-        def is_sender():
-            """Whether this shard pushes rows: always, except under the push probe."""
+        def pushes_rows(d):
+            """Whether this shard pushes its rows to dest d: always, except under the probe."""
             if push_probe is None:
                 return jnp.bool_(True)
-            return functools.reduce(jnp.logical_or, [me == s for s in sorted(push_probe)],
-                                    jnp.bool_(False))
+            def any_of(conds):
+                return functools.reduce(jnp.logical_or, conds, jnp.bool_(False))
+
+            ok = jnp.bool_(True)
+            if push_probe.senders is not None:
+                ok = any_of([me == s for s in sorted(push_probe.senders)])
+            if push_probe.xor is not None:
+                x = lax.bitwise_xor(me, jnp.int32(d) if isinstance(d, int) else d)
+                ok = ok & any_of([x == k for k in sorted(push_probe.xor)])
+            return ok
+
+        row_reps = 1 if push_probe is None else push_probe.reps
 
         def trows(ref, start, n):
             """Token rows [start, start + n) of a row buffer."""
@@ -1841,16 +1862,17 @@ def _build_fused_ep_moe_kernel(
                 # A zero-length remote DMA must never issue.
                 remote = late & (true_rows > 0)
 
-                @pl.when(remote & is_sender())
+                @pl.when(remote & pushes_rows(d))
                 def _(src=src, dst=dst, rows=rows, d=d):
-                    pltpu.make_async_remote_copy(
-                        src_ref=contrib_hbm.at[pl.ds(src, rows)],
-                        dst_ref=recv_hbm.at[pl.ds(dst, rows)],
-                        send_sem=send_sem,
-                        recv_sem=recv_sem,
-                        device_id=(d,),
-                        device_id_type=pl.DeviceIdType.MESH,
-                    ).start()
+                    for _ in range(row_reps):
+                        pltpu.make_async_remote_copy(
+                            src_ref=contrib_hbm.at[pl.ds(src, rows)],
+                            dst_ref=recv_hbm.at[pl.ds(dst, rows)],
+                            send_sem=send_sem,
+                            recv_sem=recv_sem,
+                            device_id=(d,),
+                            device_id_type=pl.DeviceIdType.MESH,
+                        ).start()
 
                 @pl.when(remote)
                 def _(msrc=msrc, mdst=mdst, mrows=mrows, d=d):
@@ -1880,6 +1902,10 @@ def _build_fused_ep_moe_kernel(
 
                 def rows_copy():
                     """The rows themselves, at their true length."""
+                    for _ in range(row_reps):
+                        rows_copy_once()
+
+                def rows_copy_once():
                     pltpu.make_async_remote_copy(
                         src_ref=trows(contrib_hbm, src_block * ROWBLK, true_rows),
                         dst_ref=trows(recv_hbm, push_dst_sm[e, d] * ROWBLK, true_rows),
@@ -1890,7 +1916,7 @@ def _build_fused_ep_moe_kernel(
                     ).start()
 
                 # A nonempty region can hold an empty (e, d) run.
-                pl.when((true_rows > 0) & is_sender())(rows_copy)
+                pl.when((true_rows > 0) & pushes_rows(d))(rows_copy)
                 # Scale mirror: the source tiles this run's rows
                 # fall in, landing at the base the destination's own
                 # plan gave the run.
@@ -1950,10 +1976,11 @@ def _build_fused_ep_moe_kernel(
                 rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
                 rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
             else:
-                n_send = jnp.where(is_sender(), count(host.COUNT_SEND_ROWS), 0)
+                n_send = count(host.COUNT_PROBE_SEND_ROWS)
                 n_recv = count(host.COUNT_PROBE_RECV_ROWS)
-                pl.when(n_send > 0)(lambda: rows_wait(send_sem, contrib_hbm, n_send))
-                pl.when(n_recv > 0)(lambda: rows_wait(recv_sem, recv_hbm, n_recv))
+                for _ in range(row_reps):
+                    pl.when(n_send > 0)(lambda: rows_wait(send_sem, contrib_hbm, n_send))
+                    pl.when(n_recv > 0)(lambda: rows_wait(recv_sem, recv_hbm, n_recv))
             # The mirror moves whole sublanes, one per tile a run spans,
             # so its counts are their own rows of the count table rather
             # than a division of the row counts.
@@ -2208,7 +2235,9 @@ def _build_fused_ep_moe_kernel(
         biases = tuple(b.astype(jnp.float32) for b in (w1b, w2b) if b is not None)
         call = make_call(recv_rows)
         res = call(
-            *tables,
+            # Flat: a [G, ep] SMEM table pads each row to 128 lanes (5 x 64 KiB at G = 128 spills
+            # the kernel's scalars to HBM); one operand, one XLA op.
+            jnp.concatenate([t.reshape(-1).astype(jnp.int32) for t in tables]),
             expert_rows.astype(jnp.int32),
             expert_base.astype(jnp.int32),
             visit.astype(jnp.int32),

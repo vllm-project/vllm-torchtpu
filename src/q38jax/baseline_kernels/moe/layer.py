@@ -66,6 +66,7 @@ from q38jax.baseline_kernels.moe.kernel import (
 )
 from q38jax.baseline_kernels.moe.router_ops import pallas_select
 from q38jax.env import env_bool, env_choice
+from q38jax.layout import DIAG_XOR, moe_diag
 from q38jax.moe_combine import SharedTail, vmem_combine
 
 
@@ -569,6 +570,51 @@ def balanced_slots(pairs, counts, *, e_total, ep, replicas):
     return slots.reshape(pairs.shape), slot_counts
 
 
+def _diag_dev(src, e, g, diag):
+    """Device that computes expert e's picks from source device src under diag copies: the copy on
+    src's chip, else (both one hop away) the one e's parity names; experts past diag stay home."""
+    home = e // g
+    mate = jnp.bitwise_xor(home, DIAG_XOR)
+    chip = lambda d: jnp.right_shift(d, 1)  # noqa: E731
+    near = jnp.where(chip(src) == chip(home), home,
+                     jnp.where((chip(src) == chip(mate)) | (e % 2 == 1), mate, home))
+    return jnp.where(e % g < diag, near, home)
+
+
+def _mate_rows(x):
+    """x [..., ep, n] with row d replaced by row d ^ DIAG_XOR: the chip order reversed (a flip,
+    not a gather), cores kept."""
+    ep = x.shape[-2]
+    if ep != 8 or DIAG_XOR != 6:
+        raise ValueError(f"diag copies assume 8 devices, 2 per chip, DIAG_XOR 6 (got {ep})")
+    y = jnp.flip(x.reshape(*x.shape[:-2], ep // 2, 2, x.shape[-1]), axis=-3)
+    return y.reshape(x.shape)
+
+
+def _diag_columns(x, src, ep, diag):
+    """Per-expert columns x [..., E] -> per-slot columns [..., E + ep * diag] (layout.mirror_experts'
+    diag slots): each count lands on the slot that computes it. src broadcasts against
+    [..., ep, E / ep]."""
+    e_total = x.shape[-1]
+    g = e_total // ep
+    e = jnp.arange(e_total, dtype=jnp.int32).reshape(ep, g)
+    xr = x.reshape(*x.shape[:-1], ep, g)
+    d = jnp.arange(ep, dtype=jnp.int32)[:, None]
+    own = jnp.where(_diag_dev(src, e, g, diag) == d, xr, 0)
+    em = _mate_rows(e)[:, :diag]
+    mate = jnp.where(_diag_dev(src, em, g, diag) == d, _mate_rows(xr)[..., :diag], 0)
+    return jnp.concatenate([own, mate], -1).reshape(*x.shape[:-1], ep * (g + diag))
+
+
+def nearest_slots(pairs, *, e_total, ep, diag):
+    """Slot ids [ep, n] of gathered picks pairs [ep, n] (device-major) under diag copies
+    (layout.moe_diag()), in [0, e_total + ep * diag)."""
+    g = e_total // ep
+    src = jnp.arange(ep, dtype=pairs.dtype)[:, None]
+    dev = _diag_dev(src, pairs, g, diag)
+    return dev * (g + diag) + jnp.where(dev == pairs // g, 0, g) + pairs % g
+
+
 def _probe_route(mode, me, t_local, topk, e_total, ep):
     """[t_local, topk] expert ids of a timing probe (Q38JAX_MOE_PROBE_ROUTE):
     conc: every token picks the same topk experts (devices k % ep);
@@ -646,9 +692,11 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     g_local = w1.shape[wi]  # local weight slots
     e_total = gate_l.shape[1]
     e_slots = g_local * ep
-    replicas = e_slots // e_total
-    if e_slots % e_total or ep % replicas or gate_l.shape[0] != t_local:
-        raise ValueError(f"gating {gate_l.shape}, {g_local} slots x {ep} shards")
+    diag = moe_diag()
+    replicas = 1 if diag else e_slots // e_total
+    if ((e_slots != e_total + ep * diag) if diag else (e_slots % e_total or ep % replicas)
+            or gate_l.shape[0] != t_local):
+        raise ValueError(f"gating {gate_l.shape}, {g_local} slots x {ep} shards, diag {diag}")
     inter = w1.shape[wi + 2] // 2
     if t_local % 8:
         raise ValueError(f"t_local {t_local} must be a multiple of 8")
@@ -733,7 +781,13 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     pairs_g, packed_g, rows_by_dest = _unpack_routing_exchange(
         exchange, layout, t_local, topk, e_total
     )
-    if replicas > 1 and not _env_on("Q38JAX_MOE_BALANCE", "1"):
+    if diag:  # elementwise remaps: no new scatter on the SparseCore ahead of the wire gather
+        pairs_g = nearest_slots(pairs_g, e_total=e_total, ep=ep, diag=diag)
+        src = jnp.arange(ep, dtype=jnp.int32)[:, None, None]
+        rows_by_dest = _diag_columns(rows_by_dest, src, ep, diag)
+        local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
+        block_hist = _diag_columns(block_hist, me, ep, diag)
+    elif replicas > 1 and not _env_on("Q38JAX_MOE_BALANCE", "1"):
         # Diagnostic control: mirrored slots, but every expert computes on its home device.
         span = e_total // ep * replicas
         home = (pairs_g % span) // (e_total // ep)
