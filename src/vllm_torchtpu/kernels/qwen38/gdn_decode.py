@@ -231,12 +231,18 @@ def wy_coefs(
     qm = jnp.where(ti[VERIFY:, None] >= ti[None, :], qm, 0.0)  # [Bl, HV, VERIFY, N]
     cr = jnp.concatenate([w * gm[..., :VERIFY, :], _mm8(qm, gm)], 2)  # [Bl, HV, N, N]
     cv = jnp.concatenate([w * m1[..., :VERIFY, :], _mm8(qm, m1)], 2)
-    cr5 = cr.reshape(bl, C.HK, REP, N, N)
-    x = jnp.einsum("bgrts,bsgk->bgrtk", cr5, kk.astype(F32), precision=_HI)
-    x = x.reshape(bl, C.HV, N, C.DK)
-    dq = (e[..., VERIFY:] * C.DK**-0.5)[..., None]
-    qv = heads(jnp.moveaxis(q, 1, 2)).astype(F32)  # [Bl, HV, VERIFY, DK]
-    x = x.at[:, :, VERIFY:].add(dq * qv)
+    # q as VERIFY more contraction columns: X = [Cr | diag(dq)] @ [kk; q] in one dot
+    dq = jnp.eye(VERIFY, dtype=F32) * (e[..., VERIFY:, None] * C.DK**-0.5)
+    crq = jnp.concatenate(
+        [cr, jnp.pad(dq, ((0, 0), (0, 0), (VERIFY, 0), (0, 0)))], -1
+    )  # [Bl, HV, N, N + VERIFY]
+    kq = jnp.concatenate([kk, q], 1).astype(F32)  # [Bl, N + VERIFY, HK, DK]
+    x = jnp.einsum(
+        "bgrts,bsgk->bgrtk",
+        crq.reshape(bl, C.HK, REP, N, N + VERIFY),
+        kq,
+        precision=_HI,
+    ).reshape(bl, C.HV, N, C.DK)
     yv = jnp.einsum("bhts,bshv->bhtv", cv, vv.astype(F32), precision=_HI)
     kl = jnp.moveaxis(kk[:, :VERIFY], 1, 2)
     return (
@@ -303,8 +309,9 @@ def state_update(
     gate: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """ssm [L, Bl, HV, DV, DK] f32, layer gi updated in place (aliased). gate: (z [Bl,
-    VERIFY, VAL_DIM], norm [1, DV]) for the gated output y [Bl, VERIFY, VAL_DIM] bf16;
-    None: raw verify outputs o [Bl, HV, VERIFY, DV] f32. Returns (ssm, y or o)."""
+    VERIFY, VAL_DIM], layer-stacked norm [L, 1, DV]) for the gated output y [Bl,
+    VERIFY, VAL_DIM] bf16; None: raw verify outputs o [Bl, HV, VERIFY, DV] f32.
+    Returns (ssm, y or o)."""
     _, bl, hv, dv, dk = ssm.shape
     st = pl.BlockSpec((None, None, hv, dv, dk), lambda b, m: (m[0], b, 0, 0, 0))
 
@@ -319,7 +326,7 @@ def state_update(
     else:
         extra = gate
         y_spec = pl.BlockSpec((None, VERIFY, hv * dv), lambda b, m: (b, 0, 0))
-        in_specs += [y_spec, pl.BlockSpec((1, dv), lambda b, m: (0, 0))]
+        in_specs += [y_spec, pl.BlockSpec((None, 1, dv), lambda b, m: (m[0], 0, 0))]
         o_spec = y_spec
         o_shape = jax.ShapeDtypeStruct((bl, VERIFY, hv * dv), BF16)
     o, ssm = pl.pallas_call(
