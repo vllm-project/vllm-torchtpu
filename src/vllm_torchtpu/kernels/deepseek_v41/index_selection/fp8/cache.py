@@ -14,6 +14,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import rank_sort
+
 from .prepare import prepare_sorted_fp8, supports_sorted_fp8
 
 PAGE_RECORDS = 128
@@ -232,10 +234,15 @@ def write_packed_pages(
     valid = (bases >= 0) & (bases + page_rows <= first_rows)
     if len(banks) == 2:
         valid |= (bases >= first_rows) & (bases + page_rows <= total_rows)
-    bases, order = jax.lax.sort_key_val(
-        jnp.where(valid, bases, total_rows), jnp.arange(count, dtype=jnp.int32)
-    )
-    columns, values = columns[order], values[order]
+    keys = jnp.where(valid, bases, total_rows)
+    if count <= rank_sort.RANK_SORT_MAX:
+        hit = rank_sort.rank_hits(rank_sort.stable_rank(keys))
+        bases, columns, values = (
+            rank_sort.take_ranked(hit, x) for x in (keys, columns, values)
+        )
+    else:
+        bases, order = jax.lax.sort_key_val(keys, jnp.arange(count, dtype=jnp.int32))
+        columns, values = columns[order], values[order]
     # The final sentinel terminates the last page's merge without an end scan.
     bases = jnp.pad(bases, (0, -count % batch + 1), constant_values=total_rows)
     columns = jnp.pad(columns, (0, -count % batch))
