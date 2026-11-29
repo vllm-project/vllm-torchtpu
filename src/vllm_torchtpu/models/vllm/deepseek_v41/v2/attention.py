@@ -206,6 +206,13 @@ def _cache_slots(
     return slots
 
 
+# Decode-sized batches look slots up in the flat table. At the 1024-token
+# mixed step the flat gather measured slower overall (the SparseCore SWA
+# publish and the stage-entry all-to-all waited longer), so those keep the 2-D
+# index.
+_FLAT_SLOT_LOOKUP_MAX_TOKENS = 64
+
+
 def _compute_cache_slots(cache, metadata, positions, *, compress_ratio, ring, wide):
     if metadata.seq_lens.numel() == 0:
         return torch.full_like(positions, -1)
@@ -217,7 +224,14 @@ def _compute_cache_slots(cache, metadata, positions, *, compress_ratio, ring, wi
     logical = positions // compress_ratio
     columns = torch.zeros_like(logical) if ring else logical // rows_per_page
     columns = columns.clamp(max=table.shape[1] - 1)
-    blocks = table[requests, columns.long() if wide else columns]
+    if positions.shape[0] <= _FLAT_SLOT_LOOKUP_MAX_TOKENS:
+        # One flat lookup (both indices are non-negative on unmasked tokens):
+        # a [request, column] index of the 2-D view materializes the whole
+        # strided table first.
+        flat = requests * table.shape[1] + columns
+        blocks = metadata.block_tables.reshape(-1)[flat.long() if wide else flat]
+    else:
+        blocks = table[requests, columns.long() if wide else columns]
     if wide:
         blocks = blocks.long()
     slots = blocks * rows_per_page + logical % rows_per_page
