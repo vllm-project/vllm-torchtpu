@@ -144,10 +144,12 @@ def mirror_experts(a: jax.Array, replicas: int, diag: int = 0) -> jax.Array:
     if replicas < 1 or C.NDEV % replicas or a.shape[1] % C.NDEV or (diag and replicas != 1):
         raise ValueError(f"replicas {replicas}, diag {diag}, experts {a.shape[1]}: need "
                          "NDEV % R == 0 == E % NDEV, diag only at R = 1")
-    if diag:  # block-wise (a device permutation + concat), so XLA never gathers the whole stack
-        x = a.reshape(a.shape[0], C.NDEV, -1, *a.shape[2:])
-        mate = x[:, [d ^ DIAG_XOR for d in range(C.NDEV)], :diag]
-        return jnp.concatenate([x, mate], 2).reshape(a.shape[0], -1, *a.shape[2:])
+    if diag:  # block-wise: d ^ DIAG_XOR reverses the chip order (a flip, never a gather)
+        if C.NDEV != 8 or DIAG_XOR != 6:
+            raise ValueError("diag copies assume 8 devices, 2 per chip, DIAG_XOR 6")
+        x = a.reshape(a.shape[0], C.NDEV // 2, 2, -1, *a.shape[2:])
+        mate = jnp.flip(x, axis=1)[:, :, :, :diag]
+        return jnp.concatenate([x, mate], 3).reshape(a.shape[0], -1, *a.shape[2:])
     ng = C.NDEV // replicas
     x = a.reshape(a.shape[0], ng, 1, -1, *a.shape[2:])
     x = jnp.broadcast_to(x, (x.shape[0], ng, replicas) + x.shape[3:])
