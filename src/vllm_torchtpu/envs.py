@@ -427,6 +427,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_SEED_EXTRAS: bool = False
     VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS: bool = False
     VLLM_TPU_ADVANCE_STEP_INPUTS: bool = False
+    VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED: bool = False
     VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD: bool = False
     VLLM_TPU_CPU_PIN_RESERVE: int = 2
     VLLM_TPU_CPU_PROBE_S: float = 0.0
@@ -2742,6 +2743,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # place of uploading and correcting the host's (host-checked, else as
     # before).
     "VLLM_TPU_ADVANCE_STEP_INPUTS": env_bool("VLLM_TPU_ADVANCE_STEP_INPUTS"),
+    # With VLLM_TPU_CANDIDATE_VERIFY_RO: the read-offset slot groups go to the
+    # candidate verify program as one [G, width] stack, built once per group
+    # list, not one operand per mamba group. Same scatter.
+    "VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED": env_bool(
+        "VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED"
+    ),
     # Prefill-bootstrap draft seed scatter at the loop bucket width (a
     # precompiled key) instead of the real request count (mid-serve compiles).
     "VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD": env_bool("VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD"),

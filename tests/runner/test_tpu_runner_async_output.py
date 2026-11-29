@@ -395,3 +395,43 @@ def test_advanced_inputs_hold_checks_the_host_move(monkeypatch):
     runner._host_rejected = (results, {"a": 1, "b": 3})
     monkeypatch.setenv("VLLM_TPU_ZERO_PADDED_SEQ_LENS", "0")
     assert not hold()
+
+
+def test_verify_ro_groups_stacked_once_and_same_scatter(monkeypatch):
+    """VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED: equal-shape slot groups go to the
+    verify program as one [G, width] stack, rebuilt only for another group
+    list, and the read-offset scatter on it equals the per-group one."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    monkeypatch.setattr(tr, "_stack_slot_groups_compiled", tr._stack_slot_groups_impl)
+    groups = [
+        torch.tensor([3, 1, 0, 0], dtype=torch.int32),
+        torch.tensor([6, 2, 0, 0], dtype=torch.int32),
+        torch.tensor([5, 4, 0, 0], dtype=torch.int32),
+    ]
+    runner = SimpleNamespace()
+
+    def ro_groups(gs):
+        return tr.TPUModelRunner._verify_ro_groups(runner, gs)
+
+    monkeypatch.setenv("VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED", "0")
+    assert ro_groups(groups) == groups
+    monkeypatch.setenv("VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED", "1")
+    (stack,) = ro_groups(groups)
+    assert torch.equal(stack, torch.stack(groups))
+    assert ro_groups(list(groups))[0] is stack
+    other = [g.clone() for g in groups]
+    assert ro_groups(other)[0] is not stack
+    mixed = [groups[0], torch.zeros(8, dtype=torch.int32)]
+    assert ro_groups(mixed) == mixed
+    next_tokens = torch.tensor(
+        [[5, 6, -1, -1], [7, 8, 9, -1]] + [[-1] * 4] * 2, dtype=torch.int32
+    )
+    num_reqs = torch.tensor(2)
+    want = torch.full((10,), 9, dtype=torch.int32)
+    got = want.clone()
+    tr._update_read_offsets_impl(want, groups, next_tokens, num_reqs)
+    tr._update_read_offsets_impl(got, [stack], next_tokens, num_reqs)
+    assert torch.equal(got, want)

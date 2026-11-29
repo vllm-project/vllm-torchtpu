@@ -403,6 +403,15 @@ def _spec_boundary_pairs_impl(
 _tpu_compile = tpu_compile
 _reset_read_offsets_compiled = _tpu_compile(_reset_read_offsets_impl)
 _update_read_offsets_compiled = _tpu_compile(_update_read_offsets_impl)
+
+
+def _stack_slot_groups_impl(*groups: torch.Tensor) -> torch.Tensor:
+    return torch.stack(groups)
+
+
+# VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED: a step's read-offset slot groups as
+# one [G, width] operand (`TPUModelRunner._verify_ro_groups`).
+_stack_slot_groups_compiled = _tpu_compile(_stack_slot_groups_impl)
 _rollback_offsets_seed_compiled = _tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = _tpu_compile(_rollback_offsets_migrate_impl)
 _spec_seed_rows_compiled = _tpu_compile(_spec_seed_rows_impl)
@@ -9125,17 +9134,22 @@ class TPUModelRunner(GPUModelRunner):
                     "CANDIDATE_VERIFY_RO warmup slot groups: %s",
                     [(len(s), sorted(set(s))) for s in warm_shapes],
                 )
+            # `_verify_ro_groups` also warms the stack program of each set
+            # it stacks (VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED).
             read_offsets = [
                 (
                     scratch,
-                    [
-                        torch.zeros(sh, dtype=torch.int32, device=self.device)
-                        for sh in shapes
-                    ],
+                    self._verify_ro_groups(
+                        [
+                            torch.zeros(sh, dtype=torch.int32, device=self.device)
+                            for sh in shapes
+                        ]
+                    ),
                     1,
                 )
                 for shapes in warm_shapes
             ] or [None]
+            self.__dict__.pop("_ro_groups_stack", None)
         # The folded async seed rides on the folded projection only, at the
         # seed keys a verify chunk of this bucket reaches.
         seeds: list = [None]
@@ -11297,7 +11311,11 @@ class TPUModelRunner(GPUModelRunner):
             # VLLM_TPU_CANDIDATE_VERIFY_RO: `read_offsets` is (buffer, slot
             # groups, rows).
             buffer, groups, rows = read_offsets
-            ro_args = (buffer, list(groups), self._num_reqs_tensor(rows))
+            ro_args = (
+                buffer,
+                self._verify_ro_groups(groups),
+                self._num_reqs_tensor(rows),
+            )
             logger.info_once(
                 "CANDIDATE_VERIFY_RO: candidate verify and the read-offset "
                 "scatter in one program"
@@ -11403,6 +11421,32 @@ class TPUModelRunner(GPUModelRunner):
                 if capacity and mamba_groups:
                     shapes.add(((capacity,),) * len(mamba_groups))
         return shapes
+
+    def _verify_ro_groups(self, groups) -> list[torch.Tensor]:
+        """The read-offset slot groups the candidate verify program takes.
+        With VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED, equal-shape 1-D groups go
+        as one [G, width] stack, built once per group list (steady steps
+        reuse the same group tensors) instead of one dispatch operand per
+        group: `_update_read_offsets_impl` flattens it to the same indices
+        and offsets."""
+        groups = list(groups)
+        if (
+            not envs.VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED
+            or len(groups) < 2
+            or any(g.ndim != 1 or g.shape != groups[0].shape for g in groups)
+        ):
+            return groups
+        cached = self.__dict__.get("_ro_groups_stack")
+        if (
+            cached is not None
+            and len(cached[0]) == len(groups)
+            and all(a is b for a, b in zip(cached[0], groups))
+        ):
+            return [cached[1]]
+        stacked = _stack_slot_groups_compiled(*groups)
+        # The cache holds the group tensors, so their ids are not reused.
+        self._ro_groups_stack = (tuple(groups), stacked)
+        return [stacked]
 
     def _candidate_read_offsets(self) -> tuple | None:
         """VLLM_TPU_CANDIDATE_VERIFY_RO: (read-offset buffer, slot groups,
