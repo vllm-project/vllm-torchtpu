@@ -915,12 +915,12 @@ def _sc_backend() -> SparseCoreTopK:
     (per-layer scheduling group slots). Q38JAX_SC_BOUNDED=1 (default): copy only each row's live
     score prefix, double-buffered.
     Q38JAX_SC_PREFILTER=1 (default): compact each long row to its possible winners first, with
-    Q38JAX_SC_FLOORS=1 (default) its floor from the scoring kernel (Q38JAX_SC_FLOOR_REFINE
-    bisection steps tighten it)."""
+    Q38JAX_SC_FLOORS=1 (default) its floor from the scoring kernel (Q38JAX_SC_FLOOR_REFINE,
+    default 6: bisection steps over 1024 class maxima tighten it, ~2% of a long row survives)."""
     bounded = env_bool("Q38JAX_SC_BOUNDED", True)
     prefilter = env_bool("Q38JAX_SC_PREFILTER", True)
     floors = env_bool("Q38JAX_SC_FLOORS", prefilter)
-    refine = int(os.environ.get("Q38JAX_SC_FLOOR_REFINE", "0"))
+    refine = int(os.environ.get("Q38JAX_SC_FLOOR_REFINE", "6" if floors else "0"))
     if (floors and not prefilter) or (refine and not floors):
         raise ValueError("Q38JAX_SC_FLOORS needs Q38JAX_SC_PREFILTER=1, "
                          "Q38JAX_SC_FLOOR_REFINE Q38JAX_SC_FLOORS=1")

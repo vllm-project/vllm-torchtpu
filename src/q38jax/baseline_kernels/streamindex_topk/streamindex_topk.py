@@ -231,8 +231,8 @@ def kernel(
     q38jax floors: score_refs end with (scores, floors [chunk_tokens, 128] i32) outputs; the
     blocked prefill path writes each long row's prefilter floor (lane 0) and tie hint (lane 1)
     from the class maxima (column % FLOOR_CLASSES) below its q block's first row length.
-    floor_refine > 0: maxima of 2 * FLOOR_CLASSES classes, and that many bisection steps from the
-    FLOOR_CLASSES-class floor toward the FLOOR_CLASSES-th largest maximum (a tighter floor).
+    floor_refine > 0: maxima of 2 * FLOOR_CLASSES classes, and that many bisection steps toward
+    the FLOOR_CLASSES-th largest maximum (a tighter floor).
     """
     floors_hbm_ref = score_refs[-1] if floors else None
     scores_hbm_ref = score_refs[-2] if floors else score_refs[-1]
@@ -936,39 +936,50 @@ def kernel(
             | (seq_tile(nxt) != seq_tile(p_id))
         )
         int_min = jnp.int32(jnp.iinfo(jnp.int32).min)
-        rb = min(bq_sz, 32)
+        rb = 128 if floor_refine else min(bq_sz, 32)
+
+        def class_floor_rows(r: int) -> None:
+            rows = pl.ds(r * rb, rb)
+            tiles = [cm_ref[rows, pl.ds(j * 128, 128)] for j in range(num_classes // 128)]
+            m = tiles[0]
+            for t in tiles[1:]:
+                m = jnp.minimum(m, t)
+            lo = jnp.min(m, axis=1, keepdims=True)
+            lim = jnp.where(lo >= 0, lo, int_min)
+            eq = sum(jnp.where(t == lim, 1, 0) for t in tiles)
+            ties = jnp.sum(eq, axis=1, keepdims=True) > 1
+            lane = lax.broadcasted_iota(jnp.int32, (rb, 128), 1)
+            fl_ref[rows, :] = jnp.where(
+                lane == 0, lim, jnp.where(lane == 1, ties.astype(jnp.int32), 0))
+
+        def refined_floor_rows(r, carry):
+            # Rows along lanes (class counts are sublane sums). Bisect toward the largest t with
+            # >= FLOOR_CLASSES maxima >= t (lo stays valid); at most FLOOR_CLASSES maxima exceed
+            # the largest pair minimum.
+            rows = pl.ds(pl.multiple_of(r * rb, rb), rb)
+            xt = cm_ref[rows, :].T
+            a, b = xt[:FLOOR_CLASSES], xt[FLOOR_CLASSES:]
+            lo = jnp.min(jnp.maximum(a, b), axis=0, keepdims=True)
+            hi = jnp.maximum(lo, jnp.max(jnp.minimum(a, b), axis=0, keepdims=True))
+            for _ in range(floor_refine):
+                mid = lo + (hi - lo + 1) // 2
+                cnt = jnp.sum(jnp.where(xt >= mid, 1, 0), axis=0, keepdims=True)
+                ok = cnt >= FLOOR_CLASSES
+                lo, hi = jnp.where(ok, mid, lo), jnp.where(ok, hi, mid - 1)
+            lim = jnp.where(lo >= 0, lo, int_min)
+            ties = jnp.sum(jnp.where(xt == lim, 1, 0), axis=0, keepdims=True) > 1
+            sub = lax.broadcasted_iota(jnp.int32, (rb, 128), 0)
+            fl_ref[rows, :] = jnp.where(
+                sub == 0, lim, jnp.where(sub == 1, ties.astype(jnp.int32), 0)).T
+            return carry
 
         @pl.when(floor_on(length) & last)
         def _():
-            lane = lax.broadcasted_iota(jnp.int32, (rb, 128), 1)
-            for r in range(bq_sz // rb):
-                rows = pl.ds(r * rb, rb)
-                tiles = [cm_ref[rows, pl.ds(j * 128, 128)] for j in range(num_classes // 128)]
-                half = FLOOR_CLASSES // 128
-                folded = tiles if not floor_refine else [
-                    jnp.maximum(tiles[j], tiles[j + half]) for j in range(half)]
-                m = folded[0]
-                for t in folded[1:]:
-                    m = jnp.minimum(m, t)
-                lo = jnp.min(m, axis=1, keepdims=True)
-                if floor_refine:
-                    # Bisect toward the largest t with >= FLOOR_CLASSES maxima >= t (lo stays
-                    # valid).
-                    top = tiles[0]
-                    for t in tiles[1:]:
-                        top = jnp.maximum(top, t)
-                    hi = jnp.max(top, axis=1, keepdims=True)
-                    for _ in range(floor_refine):
-                        mid = lo + (hi - lo + 1) // 2
-                        cnt = jnp.sum(sum(jnp.where(t >= mid, 1, 0) for t in tiles), axis=1,
-                                      keepdims=True)
-                        ok = cnt >= FLOOR_CLASSES
-                        lo, hi = jnp.where(ok, mid, lo), jnp.where(ok, hi, mid - 1)
-                lim = jnp.where(lo >= 0, lo, int_min)
-                eq = sum(jnp.where(t == lim, 1, 0) for t in tiles)
-                ties = jnp.sum(eq, axis=1, keepdims=True) > 1
-                fl_ref[rows, :] = jnp.where(
-                    lane == 0, lim, jnp.where(lane == 1, ties.astype(jnp.int32), 0))
+            if floor_refine:
+                lax.fori_loop(0, bq_sz // rb, refined_floor_rows, 0)
+            else:
+                for r in range(bq_sz // rb):
+                    class_floor_rows(r)
             end = jnp.minimum(q_e, chunk_start + floors_hbm_ref.shape[0])
             total = jnp.maximum(0, jnp.minimum(bq_sz, end - token_start))
             copy = pltpu.make_async_copy(
@@ -1012,6 +1023,8 @@ def kernel(
     # keeps the cached block unambiguous.
     if floors and not (prefill_cfg.enabled and bkv_sz % num_classes == 0):
         raise ValueError(f"floors need the blocked prefill path and {num_classes}-column kv blocks")
+    if floors and floor_refine and bq_sz % 128:
+        raise ValueError(f"floor_refine needs 128-row q blocks: {bq_sz=}")
     if prefill_cfg.enabled:
         pl.run_scoped(
             _run_all,
