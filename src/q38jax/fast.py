@@ -351,8 +351,9 @@ def _out_body(q_ref, k_ref, v_ref, z_ref, t_of: Callable[[int, int], jax.Array],
                 g_last = gr[:, c - 1 :]
                 vb = v_ref[rows, pl.ds(h * dk, dk)]
                 wu = dot(t_of(ci, h), jnp.concatenate([eg * kq, vb.astype(F32)], 1))
-                out.append((jnp.concatenate([wu[:, :dk], qq * eg], 0), wu[:, dk:],
-                            jnp.concatenate([kqt * jnp.exp(g_last - gr), qk * decay], 0), g_last))
+                out.append((wu[:, :dk], wu[:, dk:],
+                            jnp.concatenate([kqt * jnp.exp(g_last - gr), qk * decay], 0), g_last,
+                            qq * eg))
         return out
 
     # Each phase spans all heads and the next chunk's prep sits under the state chain: the MXUs
@@ -365,11 +366,13 @@ def _out_body(q_ref, k_ref, v_ref, z_ref, t_of: Callable[[int, int], jax.Array],
         ws = [dot(cur[h][0], sts[h]) for h in range(hv)]
         if ci + 1 < nb:
             nxt = prep(ci + 1)
-        od = [dot(cur[h][2], cur[h][1] - ws[h][:c]) for h in range(hv)]
+        od = [dot(cur[h][2], cur[h][1] - ws[h]) for h in range(hv)]
+        # Off the chain: queued behind the state rows, it covers their pop and the update.
+        qs = [dot(cur[h][4], sts[h]) for h in range(hv)]
         for h in range(hv):
             g_last = cur[h][3]
             st_scr[h] = jnp.exp(g_last) * sts[h] + od[h][:dk]
-            o = (ws[h][c:] + od[h][dk:]).astype(BF16)
+            o = (qs[h] + od[h][dk:]).astype(BF16)
             cols = pl.ds(h * dk, dk)
             y_ref[rows, cols] = _gate(o, z_ref[rows, cols], nw) if gate else o
 
