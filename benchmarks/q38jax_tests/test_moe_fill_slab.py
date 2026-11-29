@@ -36,12 +36,14 @@ if __name__ == "__main__":
                                                 block=block, tile_m=cap, shard_stride=stride)
             row = H.local_slab_rows(rt, me, shard_stride=stride)
             packed = jnp.zeros((stride,), jnp.int32).at[row].add(jnp.repeat(ptok, K, axis=1).reshape(-1), mode="drop")
-            tr, sr = L.unpack_slab(packed, tok_bits=tok_bits, n_tokens=T, tok_rows=tok_rows, scale_rows=scale_rows)
+            tr, sr = L.unpack_slab(packed, tok_bits=tok_bits, n_tokens=T, tok_rows=tok_rows, scale_rows=scale_rows,
+                                   pallas=False)
             mine = lambda a: a[me * g:(me + 1) * g]
             base = mine(rt.expert_base)[:, None] - me * stride + mine(rt.run_start_aligned)
             tf, sf = L.fill_slab(pairs.reshape(ep, tl, K).transpose(0, 2, 1), ptok, base.T.astype(jnp.int32),
                                  mine(rt.run_rows).T.astype(jnp.int32), jnp.int32(me * g), stride=stride,
-                                 tok_bits=tok_bits, tok_rows=tok_rows, scale_rows=scale_rows)
+                                 tok_bits=tok_bits, tok_rows=tok_rows, scale_rows=scale_rows,
+                                   pallas=False)
             same = bool(jnp.all(tr == tf)) and bool(jnp.all(jax.lax.bitcast_convert_type(sr, jnp.int32)
                                                             == jax.lax.bitcast_convert_type(sf, jnp.int32)))
             print(f"{name} shard {me}: live rows {int(jnp.sum(packed != 0))} {'ok' if same else 'MISMATCH'}")

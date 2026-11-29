@@ -63,6 +63,7 @@ from q38jax.baseline_kernels.moe.kernel import (
     rowquant_fp8,
 )
 from q38jax.baseline_kernels.moe.router_ops import pallas_select
+from q38jax.env import env_bool
 
 
 def _combine_arrivals(
@@ -195,17 +196,37 @@ def quant_dense_rows(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     )(x.astype(jnp.bfloat16))
 
 
+def _unpack_slab_kernel(p_ref, t_ref, s_ref, *, tok_bits, t_max):
+    rows = p_ref.shape[0]
+    p = p_ref[...]
+    t_ref[...] = jnp.zeros(t_ref.shape, jnp.int32)
+    s_ref[...] = jnp.zeros(s_ref.shape, jnp.float32)
+    t_ref[:rows, :] = jnp.clip(p & ((1 << tok_bits) - 1), 0, t_max)
+    s_ref[:rows, :] = _scale_of_amax_bits(jnp.right_shift(p, tok_bits))
+
+
 def unpack_slab(packed: jax.Array, *, tok_bits: int, n_tokens: int, tok_rows: int,
-                scale_rows: int) -> tuple[jax.Array, jax.Array]:
+                scale_rows: int, pallas: bool) -> tuple[jax.Array, jax.Array]:
     """Slab rows of packed (amax bits << tok_bits | token) -> (token gather [tok_rows * 128],
-    f32 row scales [scale_rows, 128]); rows past the slab are 0. The XLA scale matches
-    rowquant_fp8's (the non-dense wire)."""
+    f32 row scales [scale_rows, 128]); rows past the slab are 0. pallas: the scale is
+    recomputed by the same Mosaic _row_scale the dense quantize ran (XLA's otherwise)."""
     rows = packed.shape[0] // HIDDEN_LANE_BLOCK
     p = packed.reshape(rows, HIDDEN_LANE_BLOCK)
-    tok = jnp.clip(p & ((1 << tok_bits) - 1), 0, n_tokens - 1)
-    scale = _scale_of_amax_bits(jnp.right_shift(p, tok_bits))
-    return (jnp.pad(tok, ((0, tok_rows - rows), (0, 0))).reshape(-1),
-            jnp.pad(scale, ((0, scale_rows - rows), (0, 0))))
+    if not pallas:
+        tok = jnp.clip(p & ((1 << tok_bits) - 1), 0, n_tokens - 1)
+        scale = _scale_of_amax_bits(jnp.right_shift(p, tok_bits))
+        return (jnp.pad(tok, ((0, tok_rows - rows), (0, 0))).reshape(-1),
+                jnp.pad(scale, ((0, scale_rows - rows), (0, 0))))
+    tok, scale = pl.pallas_call(
+        functools.partial(_unpack_slab_kernel, tok_bits=tok_bits, t_max=n_tokens - 1),
+        out_shape=[
+            jax.ShapeDtypeStruct((tok_rows, HIDDEN_LANE_BLOCK), jnp.int32),
+            jax.ShapeDtypeStruct((scale_rows, HIDDEN_LANE_BLOCK), jnp.float32),
+        ],
+        name="moe_unpack_slab",
+        interpret=interpret_params(),
+    )(p)
+    return tok.reshape(-1), scale
 
 
 FILL_JB = 32  # ranks per fill_slab pass: 4 vregs of 8 sublanes
@@ -685,7 +706,10 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     tok_rows = (ragged_stride + window) // HIDDEN_LANE_BLOCK
     scale_rows = act_scale_slab_rows(ragged_stride)
     packed_g = cast(jax.Array, packed_g)
-    if dense:  # TensorCore fill under the wire all-gather
+    # Q38JAX_MOE_FILL=1: TensorCore fill under the wire all-gather (fill_slab). Off by default:
+    # -1.1 ms whole chunk under vllm_dummy at 4k / 131k, but +0.5..0.7 ms under the anvil init,
+    # whose skewed later layers make its rank scans 50-130 us.
+    if dense and env_bool("Q38JAX_MOE_FILL", False):
         first = me * g_local
 
         def mine(a):
@@ -704,7 +728,8 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         packed = jnp.zeros((ragged_stride,), jnp.int32).at[slab_row].add(
             jnp.repeat(packed_g, topk, axis=1).reshape(-1), mode="drop")
         token_gather, scale_slab = unpack_slab(
-            packed, tok_bits=tok_bits, n_tokens=T, tok_rows=tok_rows, scale_rows=scale_rows)
+            packed, tok_bits=tok_bits, n_tokens=T, tok_rows=tok_rows, scale_rows=scale_rows,
+            pallas=dense)
     expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_slots, ep=ep)
     recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_slots, ROWBLK)
     visit, _ = expert_visit_list(expert_rows, g_local)
