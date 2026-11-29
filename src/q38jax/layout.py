@@ -38,6 +38,19 @@ def moe_replicas() -> int:
     return int(os.environ.get("Q38JAX_MOE_REPLICAS", "1"))
 
 
+# Q38JAX_MOE_DIAG=k: device d also holds the first k experts of d ^ DIAG_XOR (the diagonal chip's
+# same core), so their picks never cross the 2x2's diagonal (moe/layer.py nearest_slots).
+DIAG_XOR = 6
+
+
+def moe_diag() -> int:
+    """Q38JAX_MOE_DIAG: experts per device with a diagonal copy (0: none), read per call."""
+    k = int(os.environ.get("Q38JAX_MOE_DIAG", "0"))
+    if not 0 <= k <= C.E // C.NDEV or (k and moe_replicas() != 1):
+        raise ValueError(f"Q38JAX_MOE_DIAG={k}: needs 0..{C.E // C.NDEV} and Q38JAX_MOE_REPLICAS=1")
+    return k
+
+
 MOE_KEYS = ("w13", "w13_s", "w2", "w2_s")
 
 
@@ -58,6 +71,8 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E,
     """replicas: expert copies (default moe_replicas()); 1 gives the canonical [layers, experts, ...]."""
     nq, ng = n_types(layers)
     slots = experts * (moe_replicas() if replicas is None else replicas)
+    if replicas is None:
+        slots += C.NDEV * moe_diag()
     R = P()
     hc = {
         "norm": _s(mesh, (layers, 2, C.HS), BF16, R),
@@ -122,11 +137,24 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E,
             "qsa": qsa, "gdn": gdn, "moe": moe, "ple": ple}
 
 
-def mirror_experts(a: jax.Array, replicas: int) -> jax.Array:
-    """Canonical [L, E, ...] -> slots [L, R * E, ...]: device d's E / NDEV * R slots hold the experts
-    of its replica group d // R, i.e. canonical devices [d // R * R, d // R * R + R)."""
-    if replicas < 1 or C.NDEV % replicas or a.shape[1] % C.NDEV:
-        raise ValueError(f"replicas {replicas}, experts {a.shape[1]}: need NDEV % R == 0 == E % NDEV")
+def _diag_slot_experts(experts: int, k: int) -> jax.Array:
+    """[experts + NDEV * k] canonical expert of each slot: device d's own experts, then the first
+    k of d ^ DIAG_XOR."""
+    g = experts // C.NDEV
+    d = jnp.arange(C.NDEV)[:, None]
+    j = jnp.arange(g + k)[None, :]
+    return jnp.where(j < g, d * g + j, (d ^ DIAG_XOR) * g + j - g).reshape(-1)
+
+
+def mirror_experts(a: jax.Array, replicas: int, diag: int = 0) -> jax.Array:
+    """Canonical [L, E, ...] -> slots [L, R * E (+ NDEV * diag), ...]: device d's slots hold the
+    experts of its replica group d // R (canonical devices d // R * R .. d // R * R + R - 1); with
+    diag (R = 1) its own experts, then the first diag of d ^ DIAG_XOR."""
+    if replicas < 1 or C.NDEV % replicas or a.shape[1] % C.NDEV or (diag and replicas != 1):
+        raise ValueError(f"replicas {replicas}, diag {diag}, experts {a.shape[1]}: need "
+                         "NDEV % R == 0 == E % NDEV, diag only at R = 1")
+    if diag:
+        return a[:, _diag_slot_experts(a.shape[1], diag)]
     ng = C.NDEV // replicas
     x = a.reshape(a.shape[0], ng, 1, -1, *a.shape[2:])
     x = jnp.broadcast_to(x, (x.shape[0], ng, replicas) + x.shape[3:])
@@ -134,7 +162,14 @@ def mirror_experts(a: jax.Array, replicas: int) -> jax.Array:
 
 
 def canonical_experts(a: jax.Array, experts: int) -> jax.Array:
-    """Inverse of mirror_experts on one layer: slots [R * E, ...] -> [E, ...]."""
+    """Inverse of mirror_experts on one layer: slots [R * E (+ NDEV * diag), ...] -> [E, ...]."""
+    diag = (a.shape[0] - experts) // C.NDEV if moe_diag() else 0
+    if diag:
+        if a.shape[0] != experts + C.NDEV * diag:
+            raise ValueError(f"{a.shape[0]} expert slots are not {experts} experts + diag copies")
+        g = experts // C.NDEV
+        e = jnp.arange(experts)
+        return a[e // g * (g + diag) + e % g]
     replicas = a.shape[0] // experts
     if a.shape[0] % experts or C.NDEV % replicas:
         raise ValueError(f"{a.shape[0]} expert slots are not a replica set of {experts} experts")
@@ -152,21 +187,31 @@ def place_moe(moe: dict, specs: dict) -> dict:
     """Mirror a loaded canonical moe dict onto weight_specs(mesh)["moe"], one array at a time
     (each canonical array is dropped once mirrored)."""
     out = dict(moe)
+    diag = moe_diag()
     for k in MOE_KEYS:
-        out[k] = jax.jit(lambda a, k=k: mirror_experts(a, specs[k].shape[1] // a.shape[1]),
-                         out_shardings=specs[k].sharding)(out.pop(k))
+        out[k] = jax.jit(
+            lambda a, k=k: mirror_experts(
+                a, (specs[k].shape[1] - C.NDEV * diag) // a.shape[1], diag),
+            out_shardings=specs[k].sharding)(out.pop(k))
     return out
 
 
 def check_replica_groups(devices, replicas: int | None = None) -> None:
-    """At R = 2 each replica group (mesh devices 2i, 2i + 1) must be one chip's two TensorCores."""
+    """At R = 2 or with diag copies, mesh devices 2i, 2i + 1 must be one chip's two TensorCores;
+    diag copies also need d and d ^ DIAG_XOR on diagonal chips, same core."""
     r = moe_replicas() if replicas is None else replicas
-    if r != 2 or devices[0].platform != "tpu":
+    diag = moe_diag()
+    if (r != 2 and not diag) or devices[0].platform != "tpu":
         return
     for i in range(0, len(devices), 2):
         a, b = devices[i], devices[i + 1]
         if tuple(a.coords) != tuple(b.coords) or a.core_on_chip == b.core_on_chip:
             raise ValueError(f"mesh devices {i}, {i + 1} ({a}, {b}) are not one chip's two cores")
+    for i, a in enumerate(devices if diag else ()):
+        b = devices[i ^ DIAG_XOR]
+        if a.core_on_chip != b.core_on_chip or any(
+                u == v for u, v in zip(tuple(a.coords)[:2], tuple(b.coords)[:2])):
+            raise ValueError(f"mesh devices {i}, {i ^ DIAG_XOR} ({a}, {b}): not diagonal")
 
 
 def cache_specs(mesh: Mesh | None, max_len: int, layers: int | None = None) -> dict:

@@ -66,6 +66,7 @@ from q38jax.baseline_kernels.moe.kernel import (
 )
 from q38jax.baseline_kernels.moe.router_ops import pallas_select
 from q38jax.env import env_bool, env_choice
+from q38jax.layout import DIAG_XOR, moe_diag
 from q38jax.moe_combine import SharedTail, vmem_combine
 
 
@@ -569,6 +570,27 @@ def balanced_slots(pairs, counts, *, e_total, ep, replicas):
     return slots.reshape(pairs.shape), slot_counts
 
 
+def nearest_slots(pairs, *, e_total, ep, diag):
+    """Diag copies (layout.moe_diag()): a pick of one of the first `diag` experts of a device goes
+    to its copy on the source's chip, else (both copies one hop away) to the copy its expert's
+    parity names; other picks compute at home.
+
+    pairs [ep, n] real expert ids (gathered, device-major). Returns slot ids [ep, n] in
+    [0, e_total + ep * diag) (layout.mirror_experts' diag slots) and per-source slot counts.
+    """
+    g = e_total // ep
+    src = jnp.arange(ep, dtype=pairs.dtype)[:, None]
+    home = pairs // g
+    mate = jnp.bitwise_xor(home, DIAG_XOR)
+    chip = lambda d: jnp.right_shift(d, 1)  # noqa: E731
+    near = jnp.where(chip(src) == chip(home), home,
+                     jnp.where((chip(src) == chip(mate)) | (pairs % 2 == 1), mate, home))
+    dev = jnp.where(pairs % g < diag, near, home)
+    slots = dev * (g + diag) + jnp.where(dev == home, 0, g) + pairs % g
+    counts = jax.vmap(lambda p: jnp.zeros((ep * (g + diag),), jnp.int32).at[p].add(1))(slots)
+    return slots, counts
+
+
 def _probe_route(mode, me, t_local, topk, e_total, ep):
     """[t_local, topk] expert ids of a timing probe (Q38JAX_MOE_PROBE_ROUTE):
     conc: every token picks the same topk experts (devices k % ep);
@@ -646,9 +668,11 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     g_local = w1.shape[wi]  # local weight slots
     e_total = gate_l.shape[1]
     e_slots = g_local * ep
-    replicas = e_slots // e_total
-    if e_slots % e_total or ep % replicas or gate_l.shape[0] != t_local:
-        raise ValueError(f"gating {gate_l.shape}, {g_local} slots x {ep} shards")
+    diag = moe_diag()
+    replicas = 1 if diag else e_slots // e_total
+    if ((e_slots != e_total + ep * diag) if diag else (e_slots % e_total or ep % replicas)
+            or gate_l.shape[0] != t_local):
+        raise ValueError(f"gating {gate_l.shape}, {g_local} slots x {ep} shards, diag {diag}")
     inter = w1.shape[wi + 2] // 2
     if t_local % 8:
         raise ValueError(f"t_local {t_local} must be a multiple of 8")
@@ -733,7 +757,11 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     pairs_g, packed_g, rows_by_dest = _unpack_routing_exchange(
         exchange, layout, t_local, topk, e_total
     )
-    if replicas > 1 and not _env_on("Q38JAX_MOE_BALANCE", "1"):
+    if diag:
+        pairs_g, rows_by_dest = nearest_slots(pairs_g, e_total=e_total, ep=ep, diag=diag)
+        local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
+        block_hist = pair_block_hist(local_blocks, e_slots)
+    elif replicas > 1 and not _env_on("Q38JAX_MOE_BALANCE", "1"):
         # Diagnostic control: mirrored slots, but every expert computes on its home device.
         span = e_total // ep * replicas
         home = (pairs_g % span) // (e_total // ep)

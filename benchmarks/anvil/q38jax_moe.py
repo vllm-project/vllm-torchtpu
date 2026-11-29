@@ -67,7 +67,7 @@ class Q38JaxMoe(JaxBenchCase):
         """Runners cache weights by MODEL: key it on the weight layout so layouts never mix."""
         specs = layout.weight_specs(None, _layers())["moe"]
         return "q38jax-moe-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
-    WEIGHT_ENV = ("Q38JAX_MOE_LAYERS", "Q38JAX_MOE_SKEW", "Q38JAX_MOE_REPLICAS")
+    WEIGHT_ENV = ("Q38JAX_MOE_LAYERS", "Q38JAX_MOE_SKEW", "Q38JAX_MOE_REPLICAS", "Q38JAX_MOE_DIAG")
     GRID: ClassVar[dict[str, list[Any]]] = {
         "tokens": [8192], "xprof": ["tokens8192"], "llo": ["tokens8192"]}
 

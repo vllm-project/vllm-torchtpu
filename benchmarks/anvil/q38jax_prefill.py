@@ -125,7 +125,8 @@ class Q38JaxPrefill(JaxBenchCase):
         init = _winit()
         return ("q38jax-prefill-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
                 + ("" if init == "anvil" else f"-{init}"))
-    WEIGHT_ENV = ("Q38JAX_LAYERS", "Q38JAX_WEIGHT_INIT", "Q38JAX_MOE_REPLICAS", "Q38JAX_QSA_LAYOUT")
+    WEIGHT_ENV = ("Q38JAX_LAYERS", "Q38JAX_WEIGHT_INIT", "Q38JAX_MOE_REPLICAS", "Q38JAX_QSA_LAYOUT",
+                  "Q38JAX_MOE_DIAG")
     DONATE_INPUTS: ClassVar[bool] = True
     GRID: ClassVar[dict[str, list[Any]]] = {
         "tokens": [8192], "context": [0, 4096, 65536, 131072, 253952],
