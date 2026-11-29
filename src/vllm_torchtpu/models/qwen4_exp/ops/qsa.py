@@ -30,6 +30,17 @@ _SPARSE_BLOCK_TILE = 4096
 _FP8_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 _RAW_KEY_HEAD = 0
 _POOLED_KEY_HEAD = 1
+# TPU HBM flushes subnormal bf16 and canonicalizes fp8 NaN bit patterns, so
+# cross-chunk 3-D M-RoPE block-start positions (3 int32 = 12 bytes) are stored
+# as 24 4-bit nibbles (0..15), exact in float8_e4m3fn, bfloat16, and float32.
+_MROPE_POS_BYTES = 3 * 4
+_MROPE_POS_NIBBLES = _MROPE_POS_BYTES * 2
+
+
+def _parse_mrope_modalities(raw: str) -> tuple[int, ...] | None:
+    if not raw:
+        return None
+    return tuple(int(v) for v in raw.split(","))
 
 
 def qsa_attention(
@@ -53,8 +64,16 @@ def qsa_attention(
     scale: float,
     norm_eps: float,
     token_batch: int = _SPARSE_TOKEN_BATCH,
+    mrope_dim_modalities: tuple[int, ...] | None = None,
+    rope_mscale: float = 1.0,
+    rope_cache_dtype: str = "",
 ) -> torch.Tensor:
     """Runs sparse QSA attention and updates ``index_pool`` in place."""
+    modalities_str = (
+        ""
+        if mrope_dim_modalities is None
+        else ",".join(str(m) for m in mrope_dim_modalities)
+    )
     out, new_index_pool = _qsa_op(
         q,
         index_q,
@@ -75,6 +94,9 @@ def qsa_attention(
         scale,
         norm_eps,
         token_batch,
+        modalities_str,
+        rope_mscale,
+        rope_cache_dtype,
     )
     # Donation plus copy_ is aliased in place by XLA.
     index_pool.copy_(new_index_pool)
@@ -104,6 +126,9 @@ def _qsa_op(
     scale: float,
     norm_eps: float,
     token_batch: int = _SPARSE_TOKEN_BATCH,
+    mrope_modalities: str = "",
+    rope_mscale: float = 1.0,
+    rope_cache_dtype: str = "",
 ) -> tuple[jax.Array, jax.Array]:
     return _qsa_attention(
         q,
@@ -125,6 +150,9 @@ def _qsa_op(
         scale=scale,
         norm_eps=norm_eps,
         token_batch=token_batch,
+        mrope_dim_modalities=_parse_mrope_modalities(mrope_modalities),
+        rope_mscale=rope_mscale,
+        rope_cache_dtype=rope_cache_dtype,
     )
 
 
@@ -149,6 +177,9 @@ def _(
     scale: float,
     norm_eps: float,
     token_batch: int = _SPARSE_TOKEN_BATCH,
+    mrope_modalities: str = "",
+    rope_mscale: float = 1.0,
+    rope_cache_dtype: str = "",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.empty_like(dense_out), torch.empty_like(index_pool)
 
@@ -175,6 +206,9 @@ def _qsa_attention(
     norm_eps: float,
     token_batch: int = _SPARSE_TOKEN_BATCH,
     block_tile: int = _SPARSE_BLOCK_TILE,
+    mrope_dim_modalities: tuple[int, ...] | None = None,
+    rope_mscale: float = 1.0,
+    rope_cache_dtype: str = "",
 ) -> tuple[jax.Array, jax.Array]:
     """Plain-XLA QSA math; returns (output, updated index_pool)."""
     if q.ndim != 3 or dense_out.shape != q.shape:
@@ -202,39 +236,140 @@ def _qsa_attention(
         raise ValueError(
             f"kv_scales must be [k_scale, v_scale], got {kv_scales.shape}."
         )
+    if cos_sin.ndim == 2:
+        rotary_dim = cos_sin.shape[-1]
+    elif cos_sin.ndim == 1:
+        rotary_dim = cos_sin.shape[0] * 2
+    else:
+        raise ValueError(
+            f"cos_sin must be 2-D [max_pos, rotary_dim] or 1-D [rotary_dim // 2], "
+            f"got {cos_sin.shape}."
+        )
+    is_mrope = positions.ndim == 2
+    if is_mrope:
+        if positions.shape != (3, num_tokens):
+            raise ValueError(
+                f"3-D M-RoPE positions must have shape [3, {num_tokens}], "
+                f"got {positions.shape}."
+            )
+        if mrope_dim_modalities is None or len(mrope_dim_modalities) != rotary_dim // 2:
+            raise ValueError(
+                f"3-D M-RoPE requires {rotary_dim // 2} dim modalities, "
+                f"got {mrope_dim_modalities!r}."
+            )
+    elif positions.ndim != 1 or positions.shape != (num_tokens,):
+        raise ValueError(
+            f"positions must have shape [{num_tokens}] or [3, {num_tokens}], "
+            f"got {positions.shape}."
+        )
     ratio = compress_ratio
+    if ratio <= 0:
+        raise ValueError(f"compress_ratio must be positive, got {ratio}.")
     num_reqs = seq_lens.shape[0]
+    if query_start_loc.shape != (num_reqs + 1,):
+        raise ValueError(
+            f"query_start_loc must have length {num_reqs + 1}, "
+            f"got {query_start_loc.shape}."
+        )
     request, chunk_pos, valid = _token_requests(query_start_loc, num_tokens)
+    # 1-D logical KV-slot position per token. For multimodal inputs, 3-D M-RoPE
+    # coordinates repeat across image tokens and carry a negative delta on text,
+    # so KV addressing, block completion, and sparsity use logical_pos instead.
+    query_lens = jnp.diff(query_start_loc)
+    logical_pos = jnp.where(
+        valid,
+        jnp.maximum(seq_lens[request] - query_lens[request] + chunk_pos, 0),
+        0,
+    )
     index_rows = _PagedRows(index_pool, block_tables, num_reqs)
 
     # Pooled key of the block ending at each position: earlier raw keys come
     # from this chunk or from the cache if the block started in an earlier step.
-    cached = index_rows.read(
-        index_rows.slots(request[:, None], positions[:, None] - jnp.arange(1, ratio)),
-        _RAW_KEY_HEAD,
-        index_head_dim,
-    ).astype(raw_keys.dtype)
-    shifted = jnp.stack(
-        [jnp.roll(raw_keys, shift, axis=0) for shift in range(1, ratio)], axis=1
-    )
-    in_chunk = (chunk_pos[:, None] >= jnp.arange(1, ratio))[..., None]
-    block = jnp.concatenate(
-        [raw_keys[:, None], jnp.where(in_chunk, shifted, cached)], axis=1
-    )
-    pooled = block.astype(jnp.float32).mean(axis=1).astype(raw_keys.dtype)
-    pooled = _rope(
-        _rms_norm(pooled, k_norm_weight, norm_eps),
-        jnp.maximum(positions - (ratio - 1), 0),
-        cos_sin,
-    )
-    pooled = jnp.where(((positions + 1) % ratio == 0)[:, None], pooled, 0)
+    if ratio == 1:
+        pooled = raw_keys
+    else:
+        cached = index_rows.read(
+            index_rows.slots(
+                request[:, None], logical_pos[:, None] - jnp.arange(1, ratio)
+            ),
+            _RAW_KEY_HEAD,
+            index_head_dim,
+        ).astype(raw_keys.dtype)
+        shifted = jnp.stack(
+            [jnp.roll(raw_keys, shift, axis=0) for shift in range(1, ratio)], axis=1
+        )
+        in_chunk = (chunk_pos[:, None] >= jnp.arange(1, ratio))[..., None]
+        block = jnp.concatenate(
+            [raw_keys[:, None], jnp.where(in_chunk, shifted, cached)], axis=1
+        )
+        pooled = block.astype(jnp.float32).mean(axis=1).astype(raw_keys.dtype)
+
+    is_block_end = (logical_pos + 1) % ratio == 0
+    if is_mrope:
+        pos_t3 = positions.T  # [T, 3]
+        if ratio == 1:
+            block_start_pos = pos_t3
+        else:
+            if index_pool.shape[-1] < _MROPE_POS_NIBBLES:
+                raise ValueError(
+                    f"index_pool width ({index_pool.shape[-1]}) must be at least "
+                    f"{_MROPE_POS_NIBBLES} to store 3-D M-RoPE block-start nibbles."
+                )
+            cached_nibbles = index_rows.read(
+                index_rows.slots(request, logical_pos - (ratio - 1)),
+                _POOLED_KEY_HEAD,
+                _MROPE_POS_NIBBLES,
+            )
+            cached_start_pos = _decode_mrope_positions(cached_nibbles)
+            rolled_start_pos = jnp.roll(pos_t3, ratio - 1, axis=0)
+            start_in_chunk = chunk_pos >= (ratio - 1)
+            block_start_pos = jnp.where(
+                start_in_chunk[:, None], rolled_start_pos, cached_start_pos
+            )
+            # Zero non-block-end rows before RoPE so decoded non-nibble slots
+            # never reach table indexing or trig ops.
+            block_start_pos = jnp.where(is_block_end[:, None], block_start_pos, 0)
+        pooled = _rope(
+            _rms_norm(pooled, k_norm_weight, norm_eps),
+            block_start_pos,
+            cos_sin,
+            mrope_dim_modalities=mrope_dim_modalities,
+            rope_mscale=rope_mscale,
+            rope_cache_dtype=rope_cache_dtype,
+        )
+        pooled = jnp.where(is_block_end[:, None], pooled, 0)
+        if ratio > 1:
+            # Block-start slots (logical_pos % ratio == 0) are strictly disjoint
+            # from block-end slots ((logical_pos + 1) % ratio == 0) when ratio >= 2,
+            # so _POOLED_KEY_HEAD holds block-start 3-D position nibbles at starts
+            # and roped pooled keys at ends.
+            value_dim = max(index_head_dim, _MROPE_POS_NIBBLES)
+            pooled_vals = jnp.pad(pooled, ((0, 0), (0, value_dim - index_head_dim)))
+            nibbles = _encode_mrope_positions(pos_t3, raw_keys.dtype)
+            nibbles_vals = jnp.pad(
+                nibbles, ((0, 0), (0, value_dim - _MROPE_POS_NIBBLES))
+            )
+            is_block_start = (logical_pos % ratio) == 0
+            values = jnp.where(is_block_start[:, None], nibbles_vals, pooled_vals)
+        else:
+            values = pooled
+    else:
+        pooled = _rope(
+            _rms_norm(pooled, k_norm_weight, norm_eps),
+            jnp.maximum(positions - (ratio - 1), 0),
+            cos_sin,
+            rope_mscale=rope_mscale,
+            rope_cache_dtype=rope_cache_dtype,
+        )
+        values = jnp.where(is_block_end[:, None], pooled, 0)
+
     # Padding tokens write into slot 0, the null block.
-    write_slots = jnp.where(valid, index_rows.slots(request, positions), 0)
+    write_slots = jnp.where(valid, index_rows.slots(request, logical_pos), 0)
     index_pool = _write_index_rows(
-        index_pool, write_slots, raw_keys, pooled, num_kv_heads
+        index_pool, write_slots, raw_keys, values, num_kv_heads
     )
 
-    sparse = valid & (((positions + 1) // ratio) > topk_blocks)
+    sparse = valid & (((logical_pos + 1) // ratio) > topk_blocks)
 
     def sparse_attention() -> jax.Array:
         updated_index = _PagedRows(index_pool, block_tables, num_reqs)
@@ -382,7 +517,7 @@ def _qsa_attention(
             None,
             (
                 pad_chunks(request),
-                pad_chunks(positions),
+                pad_chunks(logical_pos),
                 pad_chunks(index_q),
                 pad_chunks(q),
                 pad_chunks(sparse),
@@ -442,11 +577,13 @@ def _write_index_rows(
     num_kv_heads: int,
 ) -> jax.Array:
     """Write K = keys (head 0), V = values (head 1) to every kv head at slots."""
-    num_tokens, dim = keys.shape
+    num_tokens = keys.shape[0]
     groups, pack, width = pool.shape[2:]
-    kv = jnp.stack([keys, values], axis=1)
+    keys_pad = jnp.pad(keys, ((0, 0), (0, width - keys.shape[1])))
+    values_pad = jnp.pad(values, ((0, 0), (0, width - values.shape[1])))
+    kv = jnp.stack([keys_pad, values_pad], axis=1)
     kv = jnp.tile(kv, (1, num_kv_heads, 1))
-    kv = jnp.pad(kv, ((0, 0), (0, groups * pack - 2 * num_kv_heads), (0, width - dim)))
+    kv = jnp.pad(kv, ((0, 0), (0, groups * pack - 2 * num_kv_heads), (0, 0)))
     # TODO(QSA): normalize_kv_cache_specs_for_tpu forces Attention caches to the
     # global kv_cache_dtype, so index_pool inherits unscaled fp8 under fp8 KV.
     # Keep index keys natively bf16 once a dedicated compact index spec lands.
@@ -457,6 +594,27 @@ def _write_index_rows(
     return flat.at[slots].set(kv).reshape(pool.shape)
 
 
+def _encode_mrope_positions(pos_t3: jax.Array, dtype: jnp.dtype) -> jax.Array:
+    """Encode [T, 3] int32 positions as [T, 24] 4-bit nibbles (0..15)."""
+    raw = jax.lax.bitcast_convert_type(pos_t3.astype(jnp.int32), jnp.uint8).reshape(
+        pos_t3.shape[0], _MROPE_POS_BYTES
+    )
+    hi = (raw >> 4).astype(dtype)
+    lo = (raw & 0xF).astype(dtype)
+    return jnp.stack([hi, lo], axis=-1).reshape(pos_t3.shape[0], _MROPE_POS_NIBBLES)
+
+
+def _decode_mrope_positions(encoded: jax.Array) -> jax.Array:
+    """Decode [T, 24] 4-bit nibbles back to [T, 3] int32 positions."""
+    pairs = (
+        jnp.round(encoded.astype(jnp.float32))
+        .astype(jnp.uint8)
+        .reshape(encoded.shape[0], _MROPE_POS_BYTES, 2)
+    )
+    raw = ((pairs[..., 0] << 4) | pairs[..., 1]).reshape(encoded.shape[0], 3, 4)
+    return jax.lax.bitcast_convert_type(raw, jnp.int32)
+
+
 def _rms_norm(x: jax.Array, weight: jax.Array, eps: float) -> jax.Array:
     """GemmaRMSNorm in fp32: x / rms(x) * (1 + weight)."""
     x32 = x.astype(jnp.float32)
@@ -464,12 +622,54 @@ def _rms_norm(x: jax.Array, weight: jax.Array, eps: float) -> jax.Array:
     return (x32 * (1.0 + weight.astype(jnp.float32))).astype(x.dtype)
 
 
-def _rope(x: jax.Array, positions: jax.Array, cos_sin: jax.Array) -> jax.Array:
-    """NeoX RoPE on the first ``cos_sin.shape[-1]`` dims of [T, dim] rows."""
-    rotary_dim = cos_sin.shape[-1]
-    half = rotary_dim // 2
-    cs = cos_sin[positions].astype(jnp.float32)
-    cos, sin = cs[:, :half], cs[:, half:]
+def _rope(
+    x: jax.Array,
+    positions: jax.Array,
+    cos_sin: jax.Array,
+    *,
+    mrope_dim_modalities: tuple[int, ...] | None = None,
+    rope_mscale: float = 1.0,
+    rope_cache_dtype: str = "",
+) -> jax.Array:
+    """NeoX RoPE on the first rotary_dim dims of [T, dim] rows.
+
+    ``positions`` is [T] (1-D) or [T, 3] (3-D M-RoPE). ``cos_sin`` is either a
+    [max_pos, rotary_dim] table or a 1-D [rotary_dim // 2] inv_freq vector for
+    in-graph RoPE.
+    """
+    if cos_sin.ndim == 2:
+        rotary_dim = cos_sin.shape[-1]
+        half = rotary_dim // 2
+        if positions.ndim == 1:
+            idx = jnp.clip(positions, 0, cos_sin.shape[0] - 1)
+            cs = cos_sin[idx].astype(jnp.float32)
+            cos, sin = cs[:, :half], cs[:, half:]
+        else:
+            assert mrope_dim_modalities is not None
+            mods = jnp.asarray(mrope_dim_modalities, dtype=jnp.int32)
+            pos_per_freq = jnp.clip(positions[:, mods], 0, cos_sin.shape[0] - 1)
+            freq_idx = jnp.arange(half, dtype=jnp.int32)[None, :]
+            cos = cos_sin[pos_per_freq, freq_idx].astype(jnp.float32)
+            sin = cos_sin[pos_per_freq, freq_idx + half].astype(jnp.float32)
+    else:
+        half = cos_sin.shape[0]
+        rotary_dim = half * 2
+        if positions.ndim == 1:
+            pos_per_freq = positions[:, None]
+        else:
+            assert mrope_dim_modalities is not None
+            mods = jnp.asarray(mrope_dim_modalities, dtype=jnp.int32)
+            pos_per_freq = positions[:, mods]
+        freqs = pos_per_freq.astype(jnp.float32) * cos_sin.astype(jnp.float32)[None, :]
+        cos = jnp.cos(freqs)
+        sin = jnp.sin(freqs)
+        if rope_mscale != 1.0:
+            cos = cos * rope_mscale
+            sin = sin * rope_mscale
+        if rope_cache_dtype:
+            cache_dt = jnp.dtype(rope_cache_dtype)
+            cos = cos.astype(cache_dt).astype(jnp.float32)
+            sin = sin.astype(cache_dt).astype(jnp.float32)
     rot = x[:, :rotary_dim].astype(jnp.float32)
     x1, x2 = rot[:, :half], rot[:, half:]
     rot = jnp.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)

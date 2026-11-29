@@ -46,6 +46,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
 from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
+from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -66,6 +67,14 @@ from vllm_torchtpu.models.qwen4_exp.qsa import (
     Qwen4ExpQSAAttention,
     Qwen4ExpQSAIndexer,
 )
+
+
+def _mrope_positions_factor(vllm_config: VllmConfig) -> int:
+    if hasattr(vllm_config, "speculative_config") and hasattr(
+        vllm_config.model_config, "multimodal_config"
+    ):
+        return mrope_positions_factor(vllm_config)
+    return 1
 
 
 def _hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
@@ -115,6 +124,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 cache_config=vllm_config.cache_config,
                 quant_config=vllm_config.quant_config,
                 prefix=f"{prefix}.self_attn",
+                mrope_positions_factor=_mrope_positions_factor(vllm_config),
             )
         else:
             raise ValueError(f"Unsupported Qwen4Exp layer type {self.layer_type!r}")
@@ -182,7 +192,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
 @support_torch_compile(
     dynamic_arg_dims={
         "input_ids": 0,
-        "positions": 0,
+        # positions is [3, seq_len] under M-RoPE and [seq_len] for text-only.
+        "positions": -1,
         "inputs_embeds": 0,
     }
 )
