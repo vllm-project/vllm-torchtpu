@@ -413,3 +413,37 @@ def test_bound_route_on_when_eligible(interpret, monkeypatch):
         ratio=RATIO, query_block=256, query_tile=256, kv_tile=PAGE, dcp=True,
         cache_dtype=jnp.float8_e4m3fn,
     )
+
+
+@pytest.mark.parametrize("align", ["scatter", "gather", "dma"])
+def test_guard_cast_first_bitwise(interpret, monkeypatch, align):
+    """VLLM_TPU_QSA_PREFILL_GUARD_CAST_FIRST: gated call with the bound on, so
+    only the guard reads lse; the output is cast to bf16 before it moves back
+    to token order. Cast and row copy commute: bit-identical to the flag off
+    under every alignment, and the ALIGN_DMA copy then moves bf16, not f32."""
+    case = make_case(np.random.default_rng(8), CASES["two"], 24)
+    bsp.note_key_norm_bound(case[-1])
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_ALIGN_GATHER", align == "gather")
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_ALIGN_DMA", align == "dma")
+    copied = []
+    original = bsp.copy_row_segments
+
+    def spy(src, dst, *args, **kwargs):
+        copied.append(src.dtype)
+        return original(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(bsp, "copy_row_segments", spy)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_GUARD_CAST_FIRST", False)
+    want = attend_replicated(case, 1, gated=True)
+    off_copies = set(copied)
+    copied.clear()
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_GUARD_CAST_FIRST", True)
+    got = attend_replicated(case, 1, gated=True)
+    if align == "dma":
+        assert jnp.dtype(jnp.float32) in off_copies  # the f32 copy the flag removes
+        assert set(copied) == {jnp.dtype(jnp.bfloat16)}
+    else:
+        assert not copied and not off_copies
+    np.testing.assert_array_equal(
+        bits(got[0].astype(jnp.float32)), bits(want[0].astype(jnp.float32))
+    )

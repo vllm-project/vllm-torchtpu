@@ -406,6 +406,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_PREFILL_ALIGN_GATHER: bool = False
     VLLM_TPU_QSA_PREFILL_ALIGN_DMA: bool = False
     VLLM_TPU_QSA_PREFILL_VPU_ROW_GROUPS: bool = False
+    VLLM_TPU_QSA_PREFILL_GUARD_CAST_FIRST: bool = False
     VLLM_TPU_QSA_DCP_SPLIT_LSE: bool = False
     VLLM_TPU_QSA_DCP_PACK_LISTS: bool = False
     VLLM_TPU_QSA_DCP_META_PARTITION: bool = False
@@ -2676,6 +2677,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reused by every query head of the group. Bit-identical (a row's
     # arithmetic does not depend on its position). Not on return_lse calls.
     "VLLM_TPU_QSA_PREFILL_VPU_ROW_GROUPS": env_bool("VLLM_TPU_QSA_PREFILL_VPU_ROW_GROUPS"),
+    # QSA sparse prefill with VLLM_TPU_QSA_PREFILL_BOUND_STAB on a call whose
+    # caller takes no lse (the gated replicated route): the kernel returns f32
+    # out plus lse for the guard only. Cast out to bf16 before it is moved
+    # back to token order (realign gather or the ALIGN_DMA row copy) instead
+    # of after: the cast and the row copy commute, so bit-identical. R2: the
+    # f32 copy_row_segments was ~1 ms per call at 8192 rows, the bf16 one 7 us.
+    "VLLM_TPU_QSA_PREFILL_GUARD_CAST_FIRST": env_bool("VLLM_TPU_QSA_PREFILL_GUARD_CAST_FIRST"),
     # Main-KV DCP attention: route the partial output and its lse as two arrays
     # instead of one [.., D + 1] channel (a padded f32 concat plus the slices
     # that undo it at every 8K prefill step); same values.
