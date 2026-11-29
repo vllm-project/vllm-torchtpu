@@ -403,6 +403,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_DCP_GATE_IN_COMBINE: bool = False
     VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED: bool = False
     VLLM_TPU_QSA_PREFILL_ALIGN_GATHER: bool = False
+    VLLM_TPU_QSA_PREFILL_ALIGN_DMA: bool = False
     VLLM_TPU_QSA_DCP_SPLIT_LSE: bool = False
     VLLM_TPU_QSA_DCP_PACK_LISTS: bool = False
     VLLM_TPU_QSA_DCP_META_PARTITION: bool = False
@@ -2652,6 +2653,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # plus a fill select instead of a .at[slots].set scatter (c32 1024-row
     # step: scatter_fusion bf16[1024,6,256] x12 = 1.26 ms). Bit-identical.
     "VLLM_TPU_QSA_PREFILL_ALIGN_GATHER": env_bool("VLLM_TPU_QSA_PREFILL_ALIGN_GATHER"),
+    # QSA prefill block alignment: move the [rows, heads, dim] query into the
+    # aligned layout and the attention output back to token order as one DMA
+    # per contiguous row run (row_segments.copy_row_segments), the 32-bit
+    # blocks / lengths through a tile-aligned VMEM window per query block
+    # (row_segments.align_row_blocks), and give each aligned block its first
+    # page-table row (the only one the kernel reads), instead of per-row
+    # scatters and gathers. The attention output is bit-identical. Takes
+    # precedence over VLLM_TPU_QSA_PREFILL_ALIGN_GATHER.
+    "VLLM_TPU_QSA_PREFILL_ALIGN_DMA": env_bool("VLLM_TPU_QSA_PREFILL_ALIGN_DMA"),
     # Main-KV DCP attention: route the partial output and its lse as two arrays
     # instead of one [.., D + 1] channel (a padded f32 concat plus the slices
     # that undo it at every 8K prefill step); same values.
