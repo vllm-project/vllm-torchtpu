@@ -414,6 +414,8 @@ K16_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K16"
 #     reorders it the same).
 #   nop: timing probe only (wrong outputs): groups do no attention work.
 #   s<N>: K1 split size N instead of 32.
+#   r<N>: prefetch N groups ahead (default `_FP4_PREFETCH`) when streaming.
+#   nopd: as nop and no streaming copies either (probe).
 #   t<N>: split width bodies run their last N pages as their own chunk.
 #   pp (with pw): software-pipelined page loop (chunk i + 1's scores beside
 #     chunk i's p @ v).
@@ -433,8 +435,8 @@ def k16_levers(spec: str | None = None) -> frozenset:
         spec = _K16_DEFAULT
     levers = {x.strip() for x in spec.split("+") if x.strip()}
     for x in levers:
-        if x not in ("pw", "pp", "pg", "one", "w4", "rl2", "rls", "pv1", "nop") and not re.fullmatch(
-            r"[cuats]\d+", x
+        if x not in ("pw", "pp", "pg", "one", "w4", "rl2", "rls", "pv1", "nop", "nopd") and not re.fullmatch(
+            r"[cuatsr]\d+", x
         ):
             raise ValueError(f"{K16_ENV}={spec!r}: unknown lever {x!r}")
     _proof(K16_ENV, f"MSA prefill attention K16 levers {sorted(levers)}")
@@ -766,7 +768,8 @@ def _kernel(
     k16_chains = _k16_int(precision, "a", 1)  # independent p @ v chains
     # "t<N>": the last N pages of a width body run as their own chunk.
     k16_tail = _k16_int(precision, "t", 0) if fp4 and max_free and not pv8 else 0
-    k16_nop = fp4 and "k16:nop" in precision
+    k16_nopd = fp4 and "k16:nopd" in precision  # probe: nop without streaming DMA
+    k16_nop = fp4 and ("k16:nop" in precision or k16_nopd)
     k16_pg = fp4 and max_free and not pv8 and "k16:pg" in precision
     k16_one = (
         fp4 and max_free and not pv8 and "k16:one" in precision and not bf16_cache
@@ -941,7 +944,7 @@ def _kernel(
                 n *= 2
 
         if not cached:
-            if mode == "full":  # `pair` kernels copy and wait outside
+            if mode == "full" and not k16_nopd:  # `pair` kernels copy and wait outside
                 stream()
 
             def group_page(g):
@@ -953,7 +956,8 @@ def _kernel(
         else:
             # Each distinct page of the call is copied once, at its first
             # group, into the cache instead of once per tile that holds it.
-            pl.when(jnp.logical_not(use_cache))(stream)
+            if not k16_nopd:
+                pl.when(jnp.logical_not(use_cache))(stream)
             cache_sem = (ring, 0)  # past the streaming semaphores
 
             @pl.when(use_cache & (w == 0))
@@ -1986,7 +1990,10 @@ def _attention_call(
     fp4 = scale_rows is not None
     transposed = not fp4 and block_q >= msa_attention.DEFAULT_BLOCK_Q
     scale_inputs = (scale_cache,) if fp4 else ()
-    ring = 1 + (_FP4_PREFETCH if fp4 else 1)
+    # K16 "r<N>": 4-bit calls prefetch N groups ahead (page cache calls that
+    # stream use the cache's flat buffer, so no more VMEM up to its size).
+    k16 = k16_levers() if fp4 else frozenset()
+    ring = 1 + (_k16_int(k16, "r", _FP4_PREFETCH) if fp4 else 1)
     # `pair` (decode, streamed): two running groups + two in flight.
     pair = bool(pair) and not cache_size and not transposed and row_split == 1
     if pair:
@@ -2101,7 +2108,17 @@ def _attention_call(
                     msa_attention._VMEM_LIMIT_BYTES + cache_size * rows_per_page * 8 * row_width * 2,
                 )
                 if bf16_cache
-                else msa_attention._VMEM_LIMIT_BYTES
+                # A page cache past ~1.6K slots (20 KB a 4-bit slot) needs more
+                # than the default limit; smaller ones keep it.
+                else max(
+                    msa_attention._VMEM_LIMIT_BYTES,
+                    min(
+                        63 * 1024 * 1024,
+                        buffers[0] * (rows_per_page * packing * row_width + (
+                            scale_cache.shape[1] * scale_cache.shape[2] * 4 if fp4 else 0
+                        )) + 16 * 1024 * 1024,
+                    ),
+                )
             ),
             # Every copy's page comes from the page table, so the checks only
             # add scalar work to each step (as the ragged paged attention).
