@@ -19,6 +19,7 @@ token-replica groups (sequence-parallel input), identity mesh order, no
 Pallas plan/gather (Q38MM_MOE_PL_GATHER off in the job).
 """
 
+import dataclasses
 import functools
 import os
 from typing import cast
@@ -37,6 +38,7 @@ from q38jax.baseline_kernels.moe.host import (
     WeightFormat,
     act_scale_slab_rows,
     align_up,
+    arrival_mirror_rows,
     build_routing_tables_sharded,
     interpret_params,
     expert_visit_list,
@@ -63,10 +65,25 @@ from q38jax.baseline_kernels.moe.kernel import (
     rowquant_fp8,
 )
 from q38jax.baseline_kernels.moe.router_ops import pallas_select
-from q38jax.env import env_bool
+from q38jax.env import env_bool, env_choice
+from q38jax.moe_combine import SharedTail, vmem_combine
 
 
 def _combine_arrivals(
+    arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype, hidden=None,
+    shared: SharedTail | None = None,
+):
+    """_combine_arrivals_routed, plus the shared tail when given (see SharedTail)."""
+    routed = _combine_arrivals_routed(arrivals, arrival_scales, pos, mirror_pos, topk_weights,
+                                      out_dtype, hidden)
+    if shared is None:
+        return routed
+    w2 = shared.w2[shared.layer]
+    tail = jnp.dot(shared.h, w2, preferred_element_type=jnp.float32) * shared.gate[:, None]
+    return (routed.astype(jnp.float32) + tail).astype(out_dtype)
+
+
+def _combine_arrivals_routed(
     arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype, hidden=None
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
@@ -605,7 +622,8 @@ def dense_wire() -> bool:
 
 def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, ep, topk,
                     renormalize=True, capacity=128, layer=None,
-                    wire: tuple[jax.Array, jax.Array] | None = None):
+                    wire: tuple[jax.Array, jax.Array] | None = None,
+                    shared: SharedTail | None = None):
     """One shard's routed MoE: route, dispatch, fused expert kernel, combine.
 
     Called inside a shard_map over axis_name. x_l [t_local, hidden] bf16, gate_l [t_local, E]
@@ -613,7 +631,8 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     w2 [G, inter, hidden], w1_scale [G, 2 * inter], w2_scale [G, hidden]; with layer given,
     each carries a leading layer axis and layer selects it inside the kernel.
     me: this shard's index (i32 scalar). wire: (gather_wire of quant_dense_rows(x_l)'s rows,
-    its row scales), when the caller ran them early (dense wire only).
+    its row scales), when the caller ran them early (dense wire only). shared: the shared
+    expert's tail, added to the output (SharedTail).
     Returns [t_local, hidden] in x_l.dtype.
     With G = R * E / ep slots (layout.mirror_experts), each group of R devices holds the same
     experts and balanced_slots splits the group's rows evenly between them.
@@ -777,6 +796,20 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     visit, _ = expert_visit_list(expert_rows, g_local)
     counts = shard_count_vector(routing, expert_rows, me, e_total=e_slots, ep=ep)
     kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
+    # VMEM combine: its token-major tables (and the shared gate) are made before the expert
+    # kernel, so only the row-scale gather sits between the two kernels.
+    vmem = (dense and combine_step_tokens(t_local) > 0
+            and env_choice("Q38JAX_MOE_COMBINE", "vmem", ("vmem", "dma")) == "vmem")
+    if vmem:
+        mirror_size = arrival_mirror_rows(recv_rows, e_slots, capacity) * capacity
+        words = hidden // (4 * HIDDEN_LANE_BLOCK)
+        tables = (jnp.minimum(routing.pos.reshape(-1), recv_rows - 1) * words,
+                  jnp.minimum(routing.mirror_pos.reshape(-1), mirror_size - 1),
+                  topk_weights.astype(jnp.float32).reshape(-1))
+        gate = None if shared is None else shared.gate
+        tables, gate, token_gather = lax.optimization_barrier((tables, gate, token_gather))
+        if shared is not None:
+            shared = dataclasses.replace(shared, gate=gate)
     arrivals, arrival_scales = kfn(
         kernel_tables,
         token_gather,
@@ -796,7 +829,13 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         rank=rank_l,
         layer=layer,
     )
+    if vmem:
+        if arrival_scales.size != mirror_size:
+            raise ValueError(f"arrival mirror {arrival_scales.shape}: expected {mirror_size}")
+        rows, mirror_idx, weights = tables
+        return vmem_combine(arrivals, arrival_scales.reshape(-1)[mirror_idx], weights, rows,
+                            topk, hidden, x_l.dtype, shared)
     return _combine_arrivals(
         arrivals, arrival_scales, routing.pos, routing.mirror_pos, topk_weights, x_l.dtype,
-        hidden=hidden,
+        hidden=hidden, shared=shared,
     )

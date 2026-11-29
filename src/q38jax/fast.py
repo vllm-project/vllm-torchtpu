@@ -38,6 +38,7 @@ from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streaminde
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
 from q38jax import ple_kernel, qsa_proj
+from q38jax.moe_combine import SharedTail
 from q38jax.env import env_bool, env_choice
 from q38jax.layout import AX, CHUNK_ALIGN, any_bad, check_chunk, check_ids, poison
 
@@ -1276,11 +1277,10 @@ def moe_local(m_in, w, layer: int, rows: tuple[jax.Array, jax.Array] | None = No
     gate = _bf(mm(x, w["router"][layer])).astype(F32)
     sgu = mm(x, w["sw13"][layer])
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
-    shared = mm(sh, w["sw2"][layer]) * jax.nn.sigmoid(mm(x, w["sgate"][layer]))
-    routed = moe_fused.fused_moe_local(
+    shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(mm(x, w["sgate"][layer]))[:, 0], layer)
+    return moe_fused.fused_moe_local(
         m_in, gate, w["w13"], w["w2"], w["w13_s"], w["w2_s"], me=jax.lax.axis_index(AX),
-        axis_name=AX, ep=ep, topk=C.TOPK, layer=layer, wire=wire)
-    return _bf(routed.astype(F32) + shared)
+        axis_name=AX, ep=ep, topk=C.TOPK, layer=layer, wire=wire, shared=shared)
 
 
 # ---------------------------------------------------------------------------------------------
