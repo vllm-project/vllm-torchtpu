@@ -117,11 +117,11 @@ class Q38JaxGdn(JaxBenchCase):
         cspec = {n: P() for n in CONV}
 
         def body(w, a, conv, ssm):
+            w = dict(w, norm=w["norm"][:, None, :])
             out_ss = []
             for gi in range(_ng()):
                 with jax.named_scope("gdn"):
-                    y, _, ss = fast.gdn_local(a, w, gi, tuple(conv[n][gi] for n in CONV),
-                                              ssm[gi])
+                    y, _, ss = fast.gdn_local(a, w, gi, tuple(conv[n][gi] for n in CONV), ssm)
                     with jax.named_scope("out"):
                         out = fast._bf(fast.mm(y, w["wout"][gi]))
                 a = fast._bf(a.astype(C.F32) + out.astype(C.F32))
