@@ -2527,6 +2527,15 @@ def streamindex_topk_dcp(
     from vllm_torchtpu import envs as _envs
 
     small_ag_hbm = _envs.TPU_SMALL_COLL_HBM_OPERAND
+    small_ag_mode = (
+        "pairs"
+        if (
+            _envs.TPU_SMALL_ALL_GATHER_CHIP_PAIRS
+            and dcp_size >= 4
+            and dcp_size % 2 == 0
+        )
+        else "oneshot"
+    )
     lane_axes = tuple(a for a in mesh.axis_names if a != dcp_axis_name)
     if small_all_gather and len(lane_axes) > 1:
         raise ValueError(
@@ -2719,6 +2728,7 @@ def streamindex_topk_dcp(
                 lane_axis=lane_axis,
                 lane=lane,
                 hbm_operand=small_ag_hbm,
+                mode=small_ag_mode,
             )
         else:
             scores = lax.all_gather(
