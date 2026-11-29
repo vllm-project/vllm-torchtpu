@@ -11,6 +11,42 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+# Calls of the gathered FP8 MQA scorer of at most this many query rows ask for
+# the scoped VMEM they use plus `_VMEM_HEADROOM`, not the whole VMEM: a call
+# holding all of it makes XLA evict every small live value around it and
+# fetch it back, exposed, afterwards. Larger calls keep all of it, and so does
+# the dense scorer, which ran 3-4x slower under the same limit.
+DECODE_VMEM_ROWS = 64
+_VMEM_HEADROOM = 8 << 20
+
+
+def _padded_bytes(shape, dtype) -> int:
+    """VMEM bytes of an array in (sublane, 128-lane) tiles; 1-D in 1024s."""
+    itemsize = jnp.dtype(dtype).itemsize
+    if len(shape) == 1:
+        return pl.cdiv(shape[0], 1024) * 1024 * itemsize
+    sublanes = 8 * max(1, 4 // itemsize)
+    lead = reduce(lambda a, b: a * b, shape[:-2], 1)
+    rows = pl.cdiv(shape[-2], sublanes) * sublanes
+    lanes = pl.cdiv(shape[-1], 128) * 128
+    return lead * rows * lanes * itemsize
+
+
+def scoped_vmem_limit(rows, scratch, vmem_inputs, capacity) -> int:
+    """``vmem_limit_bytes`` of a scorer call of ``rows`` query rows: every
+    VMEM scratch buffer and VMEM-resident input (shape/dtype), tile-padded,
+    plus headroom, at decode sizes; ``capacity`` otherwise."""
+    if rows > DECODE_VMEM_ROWS:
+        return capacity
+    # Scratch also holds SMEM refs and bare semaphore types (no memory space).
+    arrays = [
+        s
+        for s in jax.tree.leaves(scratch)
+        if getattr(s, "memory_space", None) == pltpu.VMEM
+    ]
+    used = sum(_padded_bytes(a.shape, a.dtype) for a in (*arrays, *vmem_inputs))
+    return min(capacity, used + _VMEM_HEADROOM)
+
 
 class QueryTile(NamedTuple):
     start: jax.Array

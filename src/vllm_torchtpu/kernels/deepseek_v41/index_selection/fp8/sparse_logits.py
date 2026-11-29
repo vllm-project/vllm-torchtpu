@@ -21,6 +21,7 @@ from .common import (
     _reduce_heads,
     _reduce_on_mxu,
     _weighted_selector,
+    scoped_vmem_limit,
 )
 from .tuned import (
     PACKED_FP8_PREPARED_MQA_CONFIG,
@@ -446,7 +447,12 @@ def fp8_gathered_mqa_logits(
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=info.vmem_capacity_bytes,
+            vmem_limit_bytes=scoped_vmem_limit(
+                rows,
+                scratch,
+                (q, weights) if resident else (weights,),
+                info.vmem_capacity_bytes,
+            ),
             disable_bounds_checks=True,
         ),
         name="fp8_gathered_mqa_logits",
