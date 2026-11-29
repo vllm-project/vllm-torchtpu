@@ -205,6 +205,154 @@ def all_gather_small(x: jax.Array, rank: jax.Array, n: int) -> jax.Array:
     return out.reshape(n * x.shape[0], *x.shape[1:])
 
 
+# The fused add + norm call keeps x, the residual, the gathered sum, both
+# outputs and the receive slots in VMEM: ~7x the [rows, hidden] bf16 tensor.
+NORM_MAX_BYTES = 2 << 20
+
+
+def _norm_block_rows(rows: int) -> int:
+    return 16 if rows % 16 == 0 else 8
+
+
+@functools.cache
+def _norm_call(n: int, rows: int, h: int, eps: float):
+    """`_call`'s all-reduce on x's own [rows, h] layout, then the residual add
+    and Gemma RMSNorm of the gathered rows while they are still in VMEM:
+    returns (normed, new residual), both bf16."""
+    w = h // n
+    blk = _norm_block_rows(rows)
+
+    def kernel(rank_ref, x_ref, res_ref, wt_ref, normed_ref, rnew_ref,
+               full, recv, red, rs_send, rs_recv, ag_send, ag_recv):
+        me = rank_ref[0]
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(n):
+            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, n)
+
+        def chunk(ref, t):
+            return ref.at[:, pl.ds(pl.multiple_of(t * w, w), w)]
+
+        def send_all(src_of, dst, send_sem, recv_sem):
+            sends = []
+            for step in range(1, n):
+                t = lax.rem(me + step, n)
+                copy = pltpu.make_async_remote_copy(
+                    src_of(t),
+                    dst,
+                    send_sem.at[step],
+                    recv_sem.at[me],
+                    device_id=(t,),
+                    device_id_type=_MESH,
+                )
+                copy.start()
+                sends.append(copy)
+            return sends
+
+        def recv_all(dst_of, recv_sem):
+            for step in range(1, n):
+                t = lax.rem(me + n - step, n)
+                pltpu.make_async_copy(dst_of(t), dst_of(t), recv_sem.at[t]).wait_recv()
+
+        sends = send_all(lambda t: chunk(x_ref, t), recv.at[me], rs_send, rs_recv)
+        recv[me] = x_ref[:, pl.ds(pl.multiple_of(me * w, w), w)]
+        recv_all(lambda t: recv.at[t], rs_recv)
+        acc = recv[0].astype(F32)
+        for s in range(1, n):
+            acc = acc + recv[s].astype(F32)
+        red[...] = acc.astype(BF16)
+        full[:, pl.ds(pl.multiple_of(me * w, w), w)] = red[...]
+        sends += send_all(lambda t: red, chunk(full, me), ag_send, ag_recv)
+        recv_all(lambda t: chunk(full, t), ag_recv)
+
+        # The `tpu` IR provider's fused_add_rms_norm rounding points: the sum
+        # rounds to bf16 (the new residual), the norm runs on it in f32 as
+        # (r * rsqrt(mean(r^2) + eps)) * w, and rounds to bf16 once.
+        def block(i, carry):
+            sl = pl.ds(pl.multiple_of(i * blk, blk), blk)
+            r = (full[sl, :].astype(F32) + res_ref[sl, :].astype(F32)).astype(BF16)
+            rnew_ref[sl, :] = r
+            rf = r.astype(F32)
+            var = jnp.mean(rf * rf, axis=-1, keepdims=True)
+            normed_ref[sl, :] = (rf * lax.rsqrt(var + eps) * wt_ref[...]).astype(BF16)
+            return carry
+
+        lax.fori_loop(0, rows // blk, block, 0, unroll=rows // blk <= 8)
+        for copy in sends:
+            copy.wait_send()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    view = rows * h * jnp.dtype(BF16).itemsize
+    return pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((rows, h), BF16),
+            jax.ShapeDtypeStruct((rows, h), BF16),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[vmem, vmem, vmem],
+            out_specs=(vmem, vmem),
+            scratch_shapes=[
+                pltpu.VMEM((rows, h), BF16),
+                pltpu.VMEM((n, rows, w), BF16),
+                pltpu.VMEM((rows, w), BF16),
+                *[pltpu.SemaphoreType.DMA((n,)) for _ in range(4)],
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=8 * view + 16 * blk * h * 4 + (2 << 20),
+        ),
+        name=f"tp_all_reduce_add_norm-r_{rows}-h_{h}-n_{n}",
+    )
+
+
+def add_norm_ok(rows: int, hidden: int, n: int) -> bool:
+    """Whether `all_reduce_add_norm` tiles [rows, hidden] over n ranks: whole
+    8-row blocks, lane-tile column chunks, and the tensor under NORM_MAX_BYTES."""
+    return (
+        rows > 0
+        and rows % 8 == 0
+        and hidden % (n * _LANES) == 0
+        and rows * hidden * jnp.dtype(BF16).itemsize <= NORM_MAX_BYTES
+    )
+
+
+def all_reduce_add_norm(
+    x: jax.Array,
+    residual: jax.Array,
+    weight: jax.Array,
+    rank: jax.Array,
+    n: int,
+    eps: float,
+) -> tuple[jax.Array, jax.Array]:
+    """(Gemma RMSNorm of r, r) with r = bf16(sum of bf16 x over the n ranks +
+    residual): one call that all-reduces x like `all_reduce` (every element
+    summed in f32 in rank order, the same bits) and runs the residual add and
+    the norm on the gathered rows in VMEM. weight is the f32 ``1 + w`` [hidden].
+    Call under shard_map; requires `add_norm_ok`."""
+    rows, hidden = x.shape
+    return _norm_call(n, rows, hidden, float(eps))(
+        rank.reshape(1).astype(jnp.int32),
+        x,
+        residual.astype(BF16),
+        weight.reshape(1, hidden).astype(F32),
+    )
+
+
+def add_rms_norm_ref(
+    x: jax.Array, residual: jax.Array, weight: jax.Array, eps: float
+) -> tuple[jax.Array, jax.Array]:
+    """XLA reference of the epilogue (the `tpu` IR provider's
+    fused_add_rms_norm on an already reduced x): (normed, new residual)."""
+    r = (x.astype(F32) + residual.astype(F32)).astype(x.dtype)
+    rf = r.astype(F32)
+    var = jnp.mean(rf * rf, axis=-1, keepdims=True)
+    normed = rf * lax.rsqrt(var + eps) * weight.reshape(1, -1).astype(F32)
+    return normed.astype(x.dtype), r
+
+
 def direct_ok(rows: int, hidden: int, n: int, direct_rows: int) -> bool:
     """Whether `all_reduce` runs on x's own [rows, hidden] layout: direct_rows
     > 0 divides rows and every rank's column chunk is whole lane tiles."""
