@@ -45,6 +45,7 @@ import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+import safetensors.torch  # pyrefly: ignore[missing-import]
 from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
@@ -78,6 +79,10 @@ class TPUECRemoteConnector(TPUECExampleConnector):
     stays in the local folder until no request waits for it and the workers
     have loaded it. A request whose embedding no producer host has fails, and
     the client can send it again.
+
+    A fetch converts a float8 file (see `TPUECExampleConnector`) back to the
+    dtype of the model, so that float8 is the format in transit and on the
+    producer host only.
 
     A fetch waits `publish_wait_s` for an embedding that is not there yet: an
     encode-only instance with two steps in flight answers a request whose
@@ -285,6 +290,7 @@ class TPUECRemoteConnector(TPUECExampleConnector):
         while True:
             error = self._fetch_once(mm_hash, partial)
             if error is None:
+                self._convert_float8(partial)
                 # Publish with a rename, so that no rank loads a part of the
                 # file.
                 os.replace(partial, filename)
@@ -296,6 +302,20 @@ class TPUECRemoteConnector(TPUECExampleConnector):
         raise LookupError(
             f"no host of {list(self._remote_urls)} has the embedding"
         ) from error
+
+    def _convert_float8(self, path: str) -> None:
+        """Rewrites a float8 file in the dtype of the model.
+
+        The conversion runs one time, in the fetch thread. Each TP rank then
+        uploads the file as it is, with no conversion in its step.
+        """
+        tensors = safetensors.torch.load_file(path)
+        restored = self._in_model_dtype(tensors)
+        if restored is tensors:
+            return
+        converted = f"{path}.converted"
+        safetensors.torch.save_file(restored, converted)
+        os.replace(converted, path)
 
     def _fetch_once(self, mm_hash: str, partial: str) -> Exception | None:
         """Tries each producer host one time. Returns the last error, or None

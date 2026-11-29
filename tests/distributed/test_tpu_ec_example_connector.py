@@ -512,3 +512,14 @@ def test_consumer_does_not_publish(tmp_path):
 
     assert scheduler_side.build_connector_meta(Mock()).publish_again == []
     assert not any(tmp_path.iterdir())
+
+
+def test_conversion_threads_sets_target_from_single_thread_and_restores():
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        with tpu_example_connector._conversion_threads():
+            assert torch.get_num_threads() == tpu_example_connector._CONVERSION_THREADS
+        assert torch.get_num_threads() == 1
+    finally:
+        torch.set_num_threads(previous)

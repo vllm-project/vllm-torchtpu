@@ -26,8 +26,10 @@ publishes each embedding as float8_e4m3fn with one scale for each row, which
 halves the bytes of a bfloat16 embedding. A consumer reads both formats.
 """
 
+import contextlib
 import os
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -58,6 +60,12 @@ _NUM_ROWS = "num_rows"
 # Key of the row scales of a file whose `ec_cache` is float8_e4m3fn.
 _SCALE = "scale"
 _FP8_MAX = 448.0
+# Threads of one float8 conversion. A vLLM process can have 1 torch thread
+# (174 ms to convert a 1080p embedding back) or one for each CPU of the
+# instance; with the latter, the TP ranks of a host, which convert at the same
+# time, slow each other down.
+_CONVERSION_THREADS = 8
+_CONVERSION_LOCK = threading.Lock()
 
 
 @dataclass
@@ -254,6 +262,21 @@ class TPUECExampleConnector(ECExampleConnector):
             safetensors.torch.save_file(tensors, partial)
         os.replace(partial, filename)
 
+    def _in_model_dtype(
+        self, tensors: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        """Returns the tensors of a file, with a float8 `ec_cache` converted
+        back to the dtype of the model."""
+        if _SCALE not in tensors:
+            return tensors
+        restored = dict(tensors)
+        restored["ec_cache"] = _dequantize_fp8(
+            tensors["ec_cache"],
+            restored.pop(_SCALE),
+            self._vllm_config.model_config.dtype,
+        )
+        return restored
+
     def start_load_caches(self, encoder_cache: dict[str, Any], **kwargs) -> None:
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ECExampleConnectorMetadata)
@@ -263,12 +286,8 @@ class TPUECExampleConnector(ECExampleConnector):
                 continue
             filename = self._generate_filename_debug(mm_data.mm_hash)
             # The tensors map the file: the upload reads its pages.
-            tensors = safetensors.torch.load_file(filename)
+            tensors = self._in_model_dtype(safetensors.torch.load_file(filename))
             ec_cache = tensors["ec_cache"]
-            if _SCALE in tensors:
-                ec_cache = _dequantize_fp8(
-                    ec_cache, tensors[_SCALE], self._vllm_config.model_config.dtype
-                )
             if ec_cache.ndim != 2:
                 # Blocking: the host tensor is dropped when this iteration ends.
                 encoder_cache[mm_data.mm_hash] = ec_cache.to(device)
@@ -299,23 +318,37 @@ class TPUECExampleConnector(ECExampleConnector):
             logger.debug("Success load encoder cache for hash %s", mm_data.mm_hash)
 
 
+@contextlib.contextmanager
+def _conversion_threads() -> Iterator[None]:
+    """Runs one float8 conversion of the process with a few threads."""
+    with _CONVERSION_LOCK:
+        previous = torch.get_num_threads()
+        torch.set_num_threads(_CONVERSION_THREADS)
+        try:
+            yield
+        finally:
+            torch.set_num_threads(previous)
+
+
 def _quantize_fp8(values: torch.Tensor) -> dict[str, torch.Tensor]:
     """Returns the float8_e4m3fn values and the row scales of an embedding.
 
     The largest magnitude of each row maps to the largest float8 value, so a
     row with small values keeps its relative precision.
     """
-    values = values.to(torch.float32)
-    scale = values.abs().amax(dim=1, keepdim=True) / _FP8_MAX
-    # A row of zeros would divide by zero.
-    scale.clamp_(min=torch.finfo(torch.float32).tiny)
-    # The clamp keeps a rounded quotient inside the finite float8 range.
-    quantized = (values / scale).clamp_(-_FP8_MAX, _FP8_MAX)
-    return {"ec_cache": quantized.to(torch.float8_e4m3fn), _SCALE: scale}
+    with _conversion_threads():
+        values = values.to(torch.float32)
+        scale = values.abs().amax(dim=1, keepdim=True) / _FP8_MAX
+        # A row of zeros would divide by zero.
+        scale.clamp_(min=torch.finfo(torch.float32).tiny)
+        # The clamp keeps a rounded quotient inside the finite float8 range.
+        quantized = (values / scale).clamp_(-_FP8_MAX, _FP8_MAX)
+        return {"ec_cache": quantized.to(torch.float8_e4m3fn), _SCALE: scale}
 
 
 def _dequantize_fp8(
     quantized: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype
 ) -> torch.Tensor:
     """Returns the embedding of a float8 file in the dtype of the model."""
-    return (quantized.to(torch.float32) * scale).to(dtype)
+    with _conversion_threads():
+        return (quantized.to(torch.float32) * scale).to(dtype)

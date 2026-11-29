@@ -14,6 +14,7 @@
 """Tests for the encoder-cache connector that fetches from other hosts."""
 
 import http.server
+import os
 import socket
 import threading
 import time
@@ -48,6 +49,7 @@ _WAIT_S = 20.0
 
 def _vllm_config(ec_role, storage_path, connector=TPUECRemoteConnector, **extra):
     config = Mock(spec=VllmConfig)
+    config.model_config = Mock(dtype=torch.bfloat16)
     config.ec_transfer_config = ECTransferConfig(
         ec_connector=connector.__name__,
         ec_connector_module_path=connector.__module__,
@@ -57,10 +59,10 @@ def _vllm_config(ec_role, storage_path, connector=TPUECRemoteConnector, **extra)
     return config
 
 
-def _publish(root, mm_hash, embedding):
+def _publish(root, mm_hash, embedding, **extra):
     """Publishes an embedding into `root`, as a producer instance does."""
     producer = TPUECExampleConnector(
-        _vllm_config("ec_producer", root, connector=TPUECExampleConnector),
+        _vllm_config("ec_producer", root, connector=TPUECExampleConnector, **extra),
         ECConnectorRole.WORKER,
     )
     producer.save_caches({mm_hash: embedding}, mm_hash)
@@ -196,6 +198,34 @@ def test_consumer_fetches_an_embedding_and_defers_the_request_until_then(
     # The workers confirm the load, so that the scheduler side can delete.
     assert worker_side.get_finished(set()) == (None, {"image"})
     assert worker_side.get_finished(set()) == (None, None)
+
+
+def test_fetch_converts_a_float8_file_to_the_dtype_of_the_model(
+    tmp_path, producer_host
+):
+    """float8 is the format in transit; the ranks load the dtype of the model.
+
+    The conversion then runs one time for a host, not in the step of each rank.
+    """
+    root, url = producer_host
+    embedding = torch.randn(72, 64).to(torch.bfloat16)
+    published = _publish(root, "image", embedding, embedding_dtype="fp8")
+    local = tmp_path / "consumer"
+    consumer = _consumer(local, [url])
+    request = _request("r1", "image")
+
+    _wait_until(lambda: consumer.ensure_cache_available(request, 0))
+
+    in_transit = tpu_example_connector.safetensors.torch.load_file(str(published))
+    fetched = tpu_example_connector.safetensors.torch.load_file(
+        str(local / "image" / ec_file_server.EC_FILE_NAME)
+    )
+    assert in_transit["ec_cache"].dtype == torch.float8_e4m3fn
+    assert set(fetched) == {"ec_cache"}
+    assert fetched["ec_cache"].dtype == torch.bfloat16
+    error = (fetched["ec_cache"].float() - embedding.float()).abs()
+    assert (error <= embedding.float().abs() / 8 + 1e-3).all()
+    assert os.listdir(local / "image") == [ec_file_server.EC_FILE_NAME]
 
 
 def test_one_fetch_serves_all_requests_of_one_embedding(tmp_path, scripted_host):
