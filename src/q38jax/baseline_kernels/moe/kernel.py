@@ -203,13 +203,15 @@ def push_plan(commit_start, commit_len, contrib_off, push_dst, true_rows, expert
 # q38jax dense wire: a token row [lane blocks, 128] fp8 travels as row_words = lane blocks / 4
 # u32 rows of 128 lanes, word (m, l) = lane blocks 4m..4m+3 at lane l (low byte first), so a
 # run of token rows is ONE contiguous DMA chunk (the [rows, 20, 128] fp8 layout pads each row
-# to a 32-block tile and moves it as its own chunk). VMEM keeps 8 u32 rows per token row.
+# to a 32-block tile and moves it as its own chunk). The expert kernel's VMEM packs a token row
+# in row_words u32 rows (a 32-sublane load stride splits into 8 masked loads; 20 stays one);
+# the combine keeps 8.
 FP8_PER_WORD = 4
 LHS_SUBLANES = 8
 
 
 def _native_rows_from_u32(buf, height, n_words):
-    """[height, 4 * n_words * 128] native fp8 matmul rows from buf's 8-sublane token rows.
+    """[height, 4 * n_words * 128] native fp8 matmul rows from buf's n_words-sublane token rows.
 
     A strided load takes word m of rows 32i+b'+4s (s = 0..7); a 4x4 byte transpose then gives
     the native vreg (row 4s+k in byte k of sublane s) of lane block 4m+b.
@@ -219,7 +221,7 @@ def _native_rows_from_u32(buf, height, n_words):
         cols = []
         for m in range(n_words):
             xs = [
-                buf[pl.ds(LHS_SUBLANES * (32 * i + bp) + m, 8, stride=4 * LHS_SUBLANES), :]
+                buf[pl.ds(n_words * (32 * i + bp) + m, 8, stride=4 * n_words), :]
                 for bp in range(FP8_PER_WORD)
             ]
             for b in range(FP8_PER_WORD):
@@ -1187,7 +1189,7 @@ def _build_fused_ep_moe_kernel(
             for r in range(tile_m):
                 pltpu.make_async_copy(
                     trows(lhs_hbm, tg_sm[row_base + r], 1),
-                    lhs32.at[slot, pl.ds(LHS_SUBLANES * r, row_words)],
+                    lhs32.at[slot, pl.ds(row_words * r, row_words)],
                     lhs_sems.at[slot],
                 ).start()
             pltpu.make_async_copy(
@@ -2056,7 +2058,7 @@ def _build_fused_ep_moe_kernel(
         scratch = list(scratch) + [
             pltpu.SMEM((tg_len,), jnp.int32),
             pltpu.SemaphoreType.DMA,
-            pltpu.VMEM((OUT_PARITIES, tile_m * LHS_SUBLANES, HIDDEN_LANE_BLOCK), jnp.uint32),
+            pltpu.VMEM((OUT_PARITIES, tile_m * rw, HIDDEN_LANE_BLOCK), jnp.uint32),
             pltpu.VMEM((1, tile_m * rw, HIDDEN_LANE_BLOCK), jnp.uint32),
         ]
     # The staging buffer and the two weight slabs are always operands; the
