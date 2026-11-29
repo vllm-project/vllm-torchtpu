@@ -790,6 +790,8 @@ def kernel(
                     "nd,md->nm", q_rows, keys, preferred_element_type=jnp.float32
                 )
 
+        relu_sum = components is not None and components.relu_sum and not seq_along_lane
+
         def reduce_token_block(sts, tb):
             """sum_h relu(st_h) * w_h over the rows of token block `tb`.
 
@@ -805,6 +807,10 @@ def kernel(
                 for g, st in enumerate(sts):
                     r0 = tb * rows_per_group_tok_blk + i * tok_blk
                     st_h = st[r0 : r0 + tok_blk]
+                    if relu_sum:
+                        term = jnp.maximum(st_h, 0.0)
+                        acc = term if acc is None else acc + term
+                        continue
                     w_h = wb_ref[tb, i * num_head_groups + g]
                     if tiles_per_chunk > 1:
                         w_h = jnp.concatenate([w_h] * tiles_per_chunk, axis=1)
@@ -842,7 +848,9 @@ def kernel(
                 ]
                 tb_scores = []
                 for tb in range(num_tok_blks):
-                    acc = reduce_token_block(sts, tb) * scales
+                    acc = reduce_token_block(sts, tb)
+                    if not relu_sum:
+                        acc = acc * scales
                     if cm_ref is not None:
                         cls = pl.ds(c * lane_chunk % num_classes, lane_chunk)
                         rows = pl.ds(tb * tok_blk, tok_blk)

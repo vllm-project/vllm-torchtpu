@@ -994,7 +994,7 @@ def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: j
         num_queries_per_block=_idx_bq(chunk if rows % chunk == 0 else rows), decode_req_batch_size=8,
         chunk_tokens=chunk if rows % chunk == 0 else None, cp_size=C.DCP, cp_rank=rank,
         interleave_size=C.DCP_PAGE, return_scores=True,
-        components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
+        components=qsa_indexing(C.COMPRESS - 1, relu_sum=True), topk_backend=_sc_backend(),
         skip_empty_seqs=True, rowlen_onehot=True, hoist_step_metadata=True,
         scheduling_group_slot=layer if rows > chunk else None,
         score_group_id=score_group, select_group_id=select_group)
@@ -1021,7 +1021,7 @@ def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int,
         num_kv_pages_per_block=(256 // C.KC_PAGE, 1024 // C.KC_PAGE, 1024 // C.KC_PAGE),
         num_queries_per_block=_idx_bq(chunk if rows % chunk == 0 else rows), decode_req_batch_size=8,
         chunk_tokens=chunk if rows % chunk == 0 else None,
-        components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
+        components=qsa_indexing(C.COMPRESS - 1, relu_sum=True), topk_backend=_sc_backend(),
         skip_empty_seqs=True, rowlen_onehot=True, hoist_step_metadata=True,
         scheduling_group_slot=layer if rows > chunk else None)
 

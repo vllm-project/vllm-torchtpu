@@ -82,6 +82,7 @@ def qsa_indexing(
     per_token_scores: bool = False,
     table_expansion: tuple[int, int, int] = (1, 1, 0),
     coalesce_entries: bool = False,
+    relu_sum: bool = False,
 ) -> StreamIndexComponents:
     return StreamIndexComponents(
         BF16KeyReader(),
@@ -89,4 +90,5 @@ def qsa_indexing(
         per_token_scores,
         table_expansion,
         coalesce_entries,
+        relu_sum,
     )
