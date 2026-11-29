@@ -161,8 +161,10 @@ PLAN_FIELDS = 8
 PLAN_DEV, PLAN_SRC, PLAN_DST, PLAN_ROWS, PLAN_MSRC, PLAN_MDST, PLAN_MROWS, PLAN_COUNT = range(8)
 
 
-def push_plan(commit_start, commit_len, contrib_off, push_dst, true_rows, expert_rows,
-              expert_base, me, *, ep, g_local, tile_m, rw, mirror_rows, early_push):
+def push_plan(commit_start: jax.Array, commit_len: jax.Array, contrib_off: jax.Array,
+              push_dst: jax.Array, true_rows: jax.Array, expert_rows: jax.Array,
+              expert_base: jax.Array, me: jax.Array, *, ep: int, g_local: int, tile_m: int,
+              rw: int, mirror_rows: int, early_push: bool) -> jax.Array:
     """The runs push_expert issues after an expert's tiles, compacted per expert.
 
     Inputs are the kernel's [G, ep] block / row tables; a run already pushed from inside the
@@ -1531,11 +1533,19 @@ def _build_fused_ep_moe_kernel(
                         # body cost the short ones more than the overlap gave.
                         @pl.when((t >= 2) & (n_tiles >= EARLY_PUSH_MIN_TILES))
                         def _():
+                            # Run ends ascend with d (slab order): the runs ending in tile
+                            # t - 2 are d in [k_lo, k_hi), pushed by a loop of that length.
+                            k_lo = k_hi = jnp.int32(0)
                             for d in range(ep):
                                 end = commit_start_sm[e, d] + commit_len_sm[e, d]
-                                pl.when((end > (t - 2) * tile_blocks)
-                                        & (end <= (t - 1) * tile_blocks))(
-                                    functools.partial(push_run, e, d))
+                                k_lo = k_lo + (end <= (t - 2) * tile_blocks).astype(jnp.int32)
+                                k_hi = k_hi + (end <= (t - 1) * tile_blocks).astype(jnp.int32)
+
+                            def push_one(d, c):
+                                push_run(e, d)
+                                return c
+
+                            lax.fori_loop(k_lo, k_hi, push_one, jnp.int32(0))
 
                 # Wait this tile's stream, then issue tile t+1's into the other
                 # slot before compute, so the fetch runs under the MXU window.
@@ -1961,17 +1971,18 @@ def _build_fused_ep_moe_kernel(
             # Safe to defer: recv is read only after the drain.
             @pl.when(_and_nonempty(is_me, region_blocks))
             def _():
+                prio = LOCAL_DMA_PRIORITY if dense_wire else 0
                 pltpu.make_async_copy(
                     trows(contrib_hbm, src_block * ROWBLK, region_blocks * ROWBLK),
                     trows(recv_hbm, dst_block * ROWBLK, region_blocks * ROWBLK),
                     mehop_sem,
-                ).start()
+                ).start(priority=prio)
                 src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
                 pltpu.make_async_copy(
                     _mirror_at(cscl_hbm, src_sub, n_sub),
                     _mirror_at(rscl_hbm, dst_sub, n_sub),
                     mehop_scl_sem,
-                ).start()
+                ).start(priority=prio)
 
         def visit_step(visit_i, carry):
             """One step of the visit list: compute, then drain and push."""
@@ -2264,7 +2275,8 @@ def _build_fused_ep_moe_kernel(
         call = make_call(recv_rows)
         # contrib is expert-major (the slab layout): a run's source is its slab block.
         run_start, run_len, _contrib_off, push_dst, true_rows = tables
-        slab_off = jnp.right_shift(expert_base.astype(jnp.int32), host.ROWBLK_SHIFT)[:, None] + run_start
+        slab_blk = jnp.right_shift(expert_base.astype(jnp.int32), host.ROWBLK_SHIFT)
+        slab_off = slab_blk[:, None] + run_start
         tables = (run_start, run_len, slab_off.astype(jnp.int32), push_dst, true_rows)
         res = call(
             *tables,
