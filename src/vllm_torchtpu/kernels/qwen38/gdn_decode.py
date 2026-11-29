@@ -253,11 +253,17 @@ def wy_coefs(
     )
 
 
-def _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, so_ref) -> list[jax.Array]:
-    """One sequence: Y = X S^T + YV, S' = e S + W^T K. S streams through the MXU as
-    the [S_hi | S_lo] LHS against a 2N-column X (a 128 x 128 stationary S costs 16
-    weight pushes per pass). Returns each head's verify rows o of Y."""
+NC = 4  # state DMA chunks per sequence: one DMA each way is too few for HBM rate
+_SLOTS = 3
+
+
+def _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, done) -> list[jax.Array]:
+    """One sequence: Y = X S^T + YV, S' = e S + W^T K written over S in s_ref; done(c)
+    after chunk c's heads. S streams through the MXU as the [S_hi | S_lo] LHS against
+    a 2N-column X (a 128 x 128 stationary S costs 16 weight pushes per pass). Returns
+    each head's verify rows o of Y."""
     b = pl.program_id(0)
+    hv = s_ref.shape[0]
 
     def chunk(h: int) -> jax.Array:
         s = s_ref[h]
@@ -272,31 +278,97 @@ def _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, so_ref) -> list[jax.Arra
     # All heads' S passes first: the MXU runs them back to back instead of waiting out
     # each head's result latency before its update matmul (smaller groups measured
     # slower despite the spills).
-    ys = [chunk(h) for h in range(s_ref.shape[0])]
+    ys = [chunk(h) for h in range(hv)]
     for h, y in enumerate(ys):
         u = _split3(y[:VERIFY], 0)
         upd = jax.lax.dot_general(u, kw_ref[h // REP], _TN, preferred_element_type=F32)
-        so_ref[h] = e3_ref[b, h] * s_ref[h] + upd
+        s_ref[h] = e3_ref[b, h] * s_ref[h] + upd
+        if (h + 1) % (hv // NC) == 0:
+            done((h + 1) // (hv // NC) - 1)
     return [y[VERIFY:] for y in ys]
 
 
-def _state_kernel(gi_ref, e3_ref, xs_ref, yv_ref, kw_ref, s_ref, o_ref, so_ref):
-    del gi_ref  # read by the state BlockSpecs
-    for h, o in enumerate(_state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, so_ref)):
-        o_ref[h] = o
+def _state_dma(gi_ref, s_hbm, so_hbm, sbuf, sems, body) -> None:
+    """Sequence b's state through VMEM slot b % 3 in NC chunked DMAs each way: reads
+    of b + 1 and writes of b - 1 run under b's compute."""
+    b, nb = pl.program_id(0), pl.num_programs(0)
+    hc = sbuf.shape[1] // NC
+    li = gi_ref[0]
+
+    def copy(bb, c: int, out: bool) -> pltpu.AsyncCopyDescriptor:
+        sl = bb % _SLOTS
+        vm, hbm = sbuf.at[sl, pl.ds(c * hc, hc)], (so_hbm if out else s_hbm)
+        hbm = hbm.at[li, bb, pl.ds(c * hc, hc)]
+        src, dst = (vm, hbm) if out else (hbm, vm)
+        return pltpu.make_async_copy(src, dst, sems.at[int(out), sl, c])
+
+    def each(bb, out: bool, start: bool) -> None:
+        for c in range(NC):
+            cp = copy(bb, c, out)
+            cp.start() if start else cp.wait()
+
+    @pl.when(b == 0)
+    def _():
+        each(0, False, True)
+
+    @pl.when(b >= 2)
+    def _():
+        each(b - 2, True, False)  # frees slot (b + 1) % 3
+
+    @pl.when(b + 1 < nb)
+    def _():
+        each(b + 1, False, True)
+
+    each(b, False, False)
+    body(sbuf.at[b % _SLOTS], lambda c: copy(b, c, True).start())
+
+    @pl.when(b == nb - 1)
+    def _():
+        each(b, True, False)
+
+        @pl.when(b >= 1)
+        def _():
+            each(b - 1, True, False)
+
+
+def _state_kernel(
+    gi_ref, e3_ref, xs_ref, yv_ref, kw_ref, s_hbm, o_ref, so_hbm, sbuf, sems
+):
+    def body(s_ref, done):
+        for h, o in enumerate(
+            _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, done)
+        ):
+            o_ref[h] = o
+
+    _state_dma(gi_ref, s_hbm, so_hbm, sbuf, sems, body)
 
 
 def _state_gated_kernel(
-    gi_ref, e3_ref, xs_ref, yv_ref, kw_ref, s_ref, z_ref, nw_ref, o_ref, so_ref
+    gi_ref,
+    e3_ref,
+    xs_ref,
+    yv_ref,
+    kw_ref,
+    s_hbm,
+    z_ref,
+    nw_ref,
+    o_ref,
+    so_hbm,
+    sbuf,
+    sems,
 ):
     """_state_kernel with y = rmsnorm(o) * norm * sigmoid(z) as the output."""
-    del gi_ref
-    for h, o in enumerate(_state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, so_ref)):
-        o = o.astype(BF16).astype(F32)
-        o = o * jax.lax.rsqrt(jnp.mean(o * o, -1, keepdims=True) + C.EPS)
-        cols = pl.ds(h * C.DV, C.DV)
-        zg = jax.nn.sigmoid(z_ref[:, cols].astype(F32))
-        o_ref[:, cols] = (o * nw_ref[...].astype(F32) * zg).astype(o_ref.dtype)
+
+    def body(s_ref, done):
+        os_ = _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, done)
+        for h, o in enumerate(os_):
+            o = o.astype(BF16).astype(F32)
+            o = o * jax.lax.rsqrt(jnp.mean(o * o, -1, keepdims=True) + C.EPS)
+            cols = pl.ds(h * C.DV, C.DV)
+            zg = jax.nn.sigmoid(z_ref[:, cols].astype(F32))
+            o_ref[:, cols] = (o * nw_ref[...].astype(F32) * zg).astype(o_ref.dtype)
+
+    _state_dma(gi_ref, s_hbm, so_hbm, sbuf, sems, body)
 
 
 def state_update(
@@ -313,7 +385,9 @@ def state_update(
     VERIFY, VAL_DIM] bf16; None: raw verify outputs o [Bl, HV, VERIFY, DV] f32.
     Returns (ssm, y or o)."""
     _, bl, hv, dv, dk = ssm.shape
-    st = pl.BlockSpec((None, None, hv, dv, dk), lambda b, m: (m[0], b, 0, 0, 0))
+    if hv % NC:
+        raise ValueError(f"state_update: {hv} heads in {NC} DMA chunks")
+    st = pl.BlockSpec(memory_space=pl.ANY)
 
     def blk(a: jax.Array) -> pl.BlockSpec:
         return pl.BlockSpec((None,) + a.shape[1:], lambda b, m: (b, 0, 0, 0))
@@ -336,6 +410,10 @@ def state_update(
             grid=(bl,),
             in_specs=in_specs,
             out_specs=[o_spec, st],
+            scratch_shapes=[
+                pltpu.VMEM((_SLOTS, hv, dv, dk), F32),
+                pltpu.SemaphoreType.DMA((2, _SLOTS, NC)),
+            ],
         ),
         out_shape=[o_shape, jax.ShapeDtypeStruct(ssm.shape, ssm.dtype)],
         input_output_aliases={5: 1},
