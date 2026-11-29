@@ -109,6 +109,9 @@ class ExtraInput:
     dtype: Any = None
     written: bool = False
 
+    def __post_init__(self) -> None:
+        assert not self.written or self.memory_space == "hbm", self
+
 
 @dataclass(frozen=True)
 class SmallField:

@@ -68,7 +68,8 @@ def gdn_in(ctx: Any, gp: GDNParams, o: Any, slot: Any) -> Any:
                     if GCH:
                         rec_drain(ctx, gp, 0)
                     elif not rec_in_recb:
-                        pltpu.make_async_copy(recb, O[rec_out_key].at[0], sem.at[3]).wait()
+                        out = O[rec_out_key].at[0]
+                        pltpu.make_async_copy(recb, out, sem.at[3]).wait()
 
             if not GPR:
                 pltpu.make_async_copy(ST["conv"].at[o], convb, sem.at[0]).start()

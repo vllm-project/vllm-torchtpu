@@ -1026,6 +1026,10 @@ class Qwen38SegmentDriver:
                 drv.whole_hold = part[len("wholehold=") :]
         global NO_DONATE
         NO_DONATE = _parse_flag(raw, "nodonate", False)
+        if NO_DONATE and envs.VLLM_TPU_MK_GDN_CKPT_WRITE:
+            # The kernel writes the GDN checkpoints into the pool input in place, which
+            # is only the caller's pool when it is donated.
+            raise ValueError("nodonate=1 needs VLLM_TPU_MK_GDN_CKPT_WRITE=0")
         if not _parse_flag(raw, "replay", False):
             # The segment ops lower per rank (the kernel's mesh position), but the
             # traced graph is the same on every rank, so a peer would replay rank

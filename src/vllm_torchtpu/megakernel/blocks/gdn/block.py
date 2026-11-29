@@ -323,7 +323,8 @@ class GDNBlock(Block):
                     if ckpt_out is not None:  # the block writes the checkpoints itself
                         ckpt_out(ctx, gp, o)
                     else:
-                        pltpu.make_async_copy(recb, O[rec_out_key].at[o], sem.at[3]).start()
+                        out = O[rec_out_key].at[o]
+                        pltpu.make_async_copy(recb, out, sem.at[3]).start()
                 scr["xb2"][:, :Z] = scr["mix"][:, :Z].astype(BF16)
                 yo = stream.dmatmul("lin_out", scr["xb2"], H)
                 return yo * ctx.sm(slot, "out_s")

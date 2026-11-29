@@ -1412,10 +1412,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_GDN_STATE_PREFETCH": env_bool(
         "VLLM_TPU_MK_GDN_STATE_PREFETCH", default=True
     ),
-    # Whole-step and head segment megakernels, verify buckets up to 16 rows: each GDN layer
-    # writes its verify checkpoints into the unified pool in-kernel (`Qwen38PoolGDN.ckpt_write`)
-    # instead of returning them for the checkpoint scatter after the call. Exact: the same
-    # pool bytes.
+    # Qwen3.8 megakernels with GDN layers (whole-step, head and other segment
+    # calls), verify buckets up to 16 rows: each GDN layer writes its verify
+    # checkpoints into the unified pool in-kernel (`Qwen38PoolGDN.ckpt_write`)
+    # instead of returning them for the checkpoint scatter after the call.
+    # Exact: the same pool bytes. Needs the pool donated.
     "VLLM_TPU_MK_GDN_CKPT_WRITE": env_bool("VLLM_TPU_MK_GDN_CKPT_WRITE"),
     # Whole-step megakernel: also run the last QSA layer (model layer 47) in the whole-step
     # call, as a one-layer kernel after layers 3..46, its step tokens written with theirs;

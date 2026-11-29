@@ -577,8 +577,8 @@ def build_wholestep_call(
 
     dcp_size = main_kv_dcp()
 
-    # The GDN checkpoints the scatter writes: (conv, rec, write blocks), or none when the
-    # kernel wrote them.
+    # The GDN checkpoints the scatter writes: (conv, rec, write blocks), or none
+    # when the kernel wrote them.
     ckpt_specs = (tp, tp, rep) if fn.ckpts else ()
 
     def per_rank_writes(pool, ckpts, kv, kr, ir, tables_flat, positions, starts,
@@ -592,7 +592,9 @@ def build_wholestep_call(
         else:
             rank = rest
         if ckpts:
-            pool = scatter_gdn_ckpts_fast(pool, *ckpts, layout=layout, interpret=interpret)
+            pool = scatter_gdn_ckpts_fast(
+                pool, *ckpts, layout=layout, interpret=interpret
+            )
         if not write:
             return pool
         Bq = len(positions)

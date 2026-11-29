@@ -431,7 +431,9 @@ def build(
             s_leaf_offset += n_s_leaves
 
     if x_written:
-        n_s_leaves = sum(len(ssh[k]) if p.state_decls[k].tupled else 1 for k in st_names)
+        n_s_leaves = sum(
+            len(ssh[k]) if p.state_decls[k].tupled else 1 for k in st_names
+        )
         n_o_leaves = sum(
             len(osh[k]) if (k != "hidden" and p.output_decls[k].tupled) else 1
             for k in o_names
@@ -468,9 +470,8 @@ def build(
 
         def call(*args: Any) -> Any:
             xs = dict(zip(x_names, args[len(args) - len(x_names) :]))
-            return pallas([jax.ShapeDtypeStruct(xs[n].shape, xs[n].dtype) for n in x_written])(
-                *args
-            )
+            shapes = [jax.ShapeDtypeStruct(xs[n].shape, xs[n].dtype) for n in x_written]
+            return pallas(shapes)(*args)
 
     else:
         call = pallas([])

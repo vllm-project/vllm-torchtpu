@@ -134,8 +134,8 @@ def _typed_f32(block_ref: Any, interpret: bool, lanes: int) -> Any:
 
 
 def store_typed_f32(ref: Any, vals: Any, interpret: bool) -> None:
-    """f32 `vals` (row-major, 128 or 256 lanes) -> whole FP8 byte ref `[rows, 1, 4, 256]`:
-    the inverse of `_typed_f32`."""
+    """f32 `vals` (row-major, 128 or 256 lanes) -> whole FP8 byte ref
+    `[rows, 1, 4, 256]`: the inverse of `_typed_f32`."""
     if interpret:
         words = vals.reshape(-1, ref.shape[-1])
         ref[...] = pltpu.bitcast(words, ref.dtype).reshape(ref.shape)
@@ -325,11 +325,13 @@ class Qwen38PoolGDN(Qwen38GDN):
     def _write_copies(self, ctx: Any, m: Any, buf: int) -> list[Any]:
         """Staging buffer `buf` -> the state and conv rows of manager block `m`."""
         pool, scr = ctx.extra[POOL], ctx.scr
-        srcs = [scr[f"pg_raw{buf}{j}"] for j in range(SSM_BLOCKS)] + [scr[f"pg_craw{buf}"]]
+        srcs = [scr[f"pg_raw{buf}{j}"] for j in range(SSM_BLOCKS)]
+        srcs.append(scr[f"pg_craw{buf}"])
         rows = [(j * SSM_ROWS, SSM_ROWS) for j in range(SSM_BLOCKS)]
         rows.append((SSM_BLOCKS * SSM_ROWS, CONV_ROWS))
+        sem = scr["pg_wsem"]
         return [
-            pltpu.make_async_copy(src, pool_rows(pool, m, r, n), scr["pg_wsem"].at[buf, j])
+            pltpu.make_async_copy(src, pool_rows(pool, m, r, n), sem.at[buf, j])
             for j, (src, (r, n)) in enumerate(zip(srcs, rows))
         ]
 
@@ -356,8 +358,8 @@ class Qwen38PoolGDN(Qwen38GDN):
                 self._wait_write(ctx, prev, i)
 
     def _write_ckpts(self, ctx: Any, gp: GDNParams, o: Any) -> None:
-        """Layer `o`'s verify checkpoints (`recb` / `convb`) -> their pool blocks, through
-        the staging buffers (checkpoint `i` in `i % bufs`): the bytes of
+        """Layer `o`'s verify checkpoints (`recb` / `convb`) -> their pool blocks,
+        through the staging buffers (checkpoint `i` in `i % bufs`): the bytes of
         `scatter_gdn_ckpts_fast`."""
         ex, scr = ctx.ex, ctx.scr
         T, vh, KD, VD, QKV = ex.T, gp.vh, gp.KD, gp.VD, gp.QKV
@@ -377,11 +379,13 @@ class Qwen38PoolGDN(Qwen38GDN):
                 vals = scr["recb"][r0 : r0 + hb].astype(F32).reshape(hb * KD, VD)
                 store_typed_f32(scr[f"pg_raw{buf}{j}"], vals, interp)
             cv = scr["convb"][s, t + 1 : t + 4]
-            crow = jnp.concatenate(
-                [cv[r : r + 1, c * 256 : (c + 1) * 256] for r in range(3) for c in range(per)]
-                + [jnp.zeros((CONV_ROWS - 3 * per, 256), F32)],
-                axis=0,
-            )
+            win = [
+                cv[r : r + 1, c * 256 : (c + 1) * 256]
+                for r in range(3)
+                for c in range(per)
+            ]
+            pad = jnp.zeros((CONV_ROWS - 3 * per, 256), F32)
+            crow = jnp.concatenate(win + [pad], axis=0)
             store_typed_f32(scr[f"pg_craw{buf}"], crow, interp)
             m = ctx.extra[WRITE_BLOCKS][o, i]
 
