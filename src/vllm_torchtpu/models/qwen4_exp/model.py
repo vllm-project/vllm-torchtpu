@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen4Exp (Qwen3.8 Flash Next) text model for TPU.
+"""Qwen4Exp (Qwen3.8 Flash Next) text and multimodal models for TPU.
 
 Follows the layer structure of upstream vllm/models/qwen4_exp/nvidia/model.py;
 upstream enables Qwen4Exp only on CUDA and ROCm. Hyper-connections use the
@@ -26,9 +26,10 @@ from typing import cast
 
 import torch
 from torch import nn
-from transformers import Qwen3NextConfig, Qwen4ExpTextConfig
+from transformers import Qwen3NextConfig, Qwen4ExpConfig, Qwen4ExpTextConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -43,12 +44,27 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
-from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
+from vllm.model_executor.models.interfaces import (
+    HasInnerState,
+    IsHybrid,
+    MultiModalEmbeddings,
+)
+from vllm.model_executor.models.qwen3_5 import (
+    Qwen3_5ForConditionalGeneration,
+    Qwen3_5Model,
+)
 from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
-from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
+from vllm.model_executor.models.qwen3_vl import (
+    Qwen3_VisionTransformer,
+    Qwen3VLDummyInputsBuilder,
+    Qwen3VLForConditionalGeneration,
+    Qwen3VLMultiModalProcessor,
+    Qwen3VLProcessingInfo,
+    mrope_positions_factor,
+)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     extract_layer_index,
     maybe_prefix,
@@ -57,6 +73,8 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
     GatedResidual,
     HyperConnectionConfig,
 )
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.tokenizers.registry import cached_tokenizer_from_config
 
 from vllm_torchtpu.models.qwen4_exp.ple import (
     PLEStateCache,
@@ -237,7 +255,9 @@ class Qwen4ExpModel(nn.Module):
 
 
 class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
-    """Text-only Qwen4Exp on TPU, also used for the vision-language arch."""
+    """Text-only Qwen4Exp on TPU."""
+
+    requires_raw_input_tokens = True
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -260,9 +280,16 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         },
     )
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        finalize_ple_on_load: bool = True,
+    ) -> None:
         super().__init__()
         config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+        self._finalize_ple_on_load = finalize_ple_on_load
         self.model = Qwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -320,6 +347,12 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     ) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
 
+    def finalize_ple_weights(self) -> None:
+        """Chunk large PLE tables once all checkpoint shards have been loaded."""
+        for module in self.modules():
+            if isinstance(module, Qwen4ExpPLETable):
+                module.finalize_weights()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = self.hf_to_vllm_mapper
         modules = list(self.modules())
@@ -334,7 +367,184 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 orig_to_new_substr={".self_attn.indexer.": None}
             )
         loaded = AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
-        for module in self.modules():
-            if isinstance(module, Qwen4ExpPLETable):
-                module.finalize_weights()
+        if self._finalize_ple_on_load:
+            self.finalize_ple_weights()
         return loaded
+
+
+class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
+    def get_hf_config(self) -> Qwen4ExpConfig:
+        return self.ctx.get_hf_config(Qwen4ExpConfig)
+
+
+@MULTIMODAL_REGISTRY.register_processor(
+    Qwen3VLMultiModalProcessor,
+    info=Qwen4ExpProcessingInfo,
+    dummy_inputs=Qwen3VLDummyInputsBuilder,
+)
+class Qwen4ExpForConditionalGeneration(
+    Qwen3_5ForConditionalGeneration,
+    HasInnerState,
+):
+    """Qwen3-VL vision tower backed by the TPU Qwen4Exp language model."""
+
+    requires_raw_input_tokens = True
+
+    # Keep `"mtp.": None` out of the class-level mapper so DefaultModelLoader's
+    # mm-encoder-only shard filter classifies LM keys cleanly, while
+    # is_unused_checkpoint_weight drops MTP shards and unused tensors as well.
+    hf_to_vllm_mapper = Qwen3VLForConditionalGeneration.hf_to_vllm_mapper
+
+    packed_modules_mapping = (
+        Qwen3_5ForConditionalGeneration.packed_modules_mapping
+        | Qwen4ExpForCausalLM.packed_modules_mapping
+    )
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        nn.Module.__init__(self)
+        config = cast(Qwen4ExpConfig, vllm_config.model_config.hf_config)
+        quant_config = vllm_config.quant_config
+        multimodal_config = vllm_config.model_config.get_multimodal_config()
+
+        self.config = config
+        self.model_config = vllm_config.model_config
+        self.multimodal_config = multimodal_config
+        self.language_model_only = multimodal_config.language_model_only
+        self.mm_encoder_only = multimodal_config.mm_encoder_only
+
+        if self.language_model_only:
+            self.use_data_parallel = False
+            self.is_multimodal_pruning_enabled = False
+            self.video_pruning_method = None
+            self.video_pruning_rate = 0.0
+            self._tokenizer = None
+            self.visual: nn.Module = StageMissingLayer("vision_tower")
+            self._tower_model_names = []
+        else:
+            self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
+            self._init_video_pruning(multimodal_config)
+            self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
+            with self._mark_tower_model(vllm_config, {"image", "video"}):
+                self.visual = Qwen3_VisionTransformer(
+                    config.vision_config,
+                    norm_eps=config.text_config.rms_norm_eps,
+                    quant_config=quant_config,
+                    input_norm=build_mm_input_norm(self.model_config),
+                    prefix=maybe_prefix(prefix, "visual"),
+                )
+
+        deepstack_indexes = getattr(
+            config.vision_config, "deepstack_visual_indexes", None
+        )
+        if (
+            not self.language_model_only
+            and bool(deepstack_indexes)
+            and not isinstance(self.visual, StageMissingLayer)
+        ):
+            raise NotImplementedError(
+                "Qwen4Exp on TPU does not support deepstack_visual_indexes yet."
+            )
+        self.use_deepstack = False
+        self.deepstack_num_level = 0
+        self.visual_dim = config.vision_config.out_hidden_size
+        self.multiscale_dim = 0
+
+        with self._mark_language_model(vllm_config):
+            self.language_model = Qwen4ExpForCausalLM(
+                vllm_config=vllm_config,
+                prefix=maybe_prefix(prefix, "language_model"),
+                finalize_ple_on_load=False,
+            )
+
+        lm_modules = (
+            []
+            if isinstance(self.language_model, StageMissingLayer)
+            else list(self.language_model.modules())
+        )
+        self._has_ple = any(isinstance(m, Qwen4ExpPLELayer) for m in lm_modules)
+        self._has_qsa_indexer = any(
+            isinstance(m, Qwen4ExpQSAIndexer) for m in lm_modules
+        )
+
+    def embed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        multimodal_embeddings: MultiModalEmbeddings | None = None,
+        *,
+        is_multimodal: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if (
+            self.language_model_only
+            and multimodal_embeddings is not None
+            and len(multimodal_embeddings) > 0
+        ):
+            raise ValueError(
+                "Qwen4Exp language_model_only does not accept multimodal embeddings."
+            )
+        # Delegate to Qwen3_5ForConditionalGeneration so TPU's static
+        # _merge_multimodal_embeddings patch in vllm.model_executor.models.qwen3_5
+        # handles the merge without dynamic nonzero() compiles.
+        return super().embed_input_ids(
+            input_ids,
+            multimodal_embeddings=multimodal_embeddings,
+            is_multimodal=is_multimodal,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: object | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        del kwargs
+        if intermediate_tensors is not None:
+            raise NotImplementedError("Qwen4Exp on TPU does not support PP")
+        return self.language_model.model(
+            input_ids=input_ids,
+            positions=positions,
+            inputs_embeds=inputs_embeds,
+        )
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Drop unused shards and tensors before reading them from storage."""
+        if self.mm_encoder_only:
+            return not name.startswith("model.visual.")
+        if name.startswith("mtp.") or "hashstats_" in name or "token_lookup" in name:
+            return True
+        if self.language_model_only and name.startswith("model.visual."):
+            return True
+        if not self._has_ple and ".ple." in name:
+            return True
+        return not self._has_qsa_indexer and ".self_attn.indexer." in name
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        drop_prefixes: dict[str, str | None] = {"mtp.": None}
+        if self.language_model_only:
+            drop_prefixes["model.visual."] = None
+        mapper = self.hf_to_vllm_mapper | WeightsMapper(
+            orig_to_new_prefix=drop_prefixes
+        )
+        loaded = AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
+        if not isinstance(self.language_model, StageMissingLayer):
+            self.language_model.finalize_ple_weights()
+        return loaded
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[torch.dtype, torch.dtype]:
+        return Qwen4ExpForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
+
+    @classmethod
+    def get_mamba_state_shape_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+        return Qwen4ExpForCausalLM.get_mamba_state_shape_from_config(vllm_config)
+
+    @classmethod
+    def get_mamba_state_copy_func(
+        cls,
+    ) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
+        return Qwen4ExpForCausalLM.get_mamba_state_copy_func()

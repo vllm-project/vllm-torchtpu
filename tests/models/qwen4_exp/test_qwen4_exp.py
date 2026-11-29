@@ -22,7 +22,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import Qwen4ExpTextConfig
+from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 from vllm.config import CompilationMode
 from vllm.model_executor import parameter as vllm_parameter
 from vllm.model_executor.layers import linear as vllm_linear
@@ -31,8 +31,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
+from vllm.model_executor.model_loader.weight_utils import (
+    filter_mm_encoder_only_safetensors_files,
+    filter_safetensors_files_by_weight_name,
+    resolve_mm_encoder_only_lm_prefixes,
+)
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+from vllm.model_executor.models.utils import StageMissingLayer
 from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
@@ -42,8 +48,14 @@ import vllm_torchtpu.models.qwen4_exp.model as qwen4_model
 from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
 from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
-from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
-from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
+from vllm_torchtpu.models.qwen4_exp.config import (
+    TPUQwen4ExpConditionalGenerationConfig,
+    TPUQwen4ExpConfig,
+)
+from vllm_torchtpu.models.qwen4_exp.model import (
+    Qwen4ExpForCausalLM,
+    Qwen4ExpForConditionalGeneration,
+)
 from vllm_torchtpu.models.qwen4_exp.ple import (
     PLEInputs,
     Qwen4ExpNGramEmbedding,
@@ -93,15 +105,23 @@ def _text_config(**overrides) -> Qwen4ExpTextConfig:
 # Registration and config checks
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
-    "arch", ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"]
+    ("arch", "expected_cls", "expected_cfg"),
+    [
+        ("Qwen4ExpForCausalLM", Qwen4ExpForCausalLM, TPUQwen4ExpConfig),
+        (
+            "Qwen4ExpForConditionalGeneration",
+            Qwen4ExpForConditionalGeneration,
+            TPUQwen4ExpConditionalGenerationConfig,
+        ),
+    ],
 )
-def test_qwen4_exp_is_registered(arch: str) -> None:
+def test_qwen4_exp_is_registered(arch: str, expected_cls, expected_cfg) -> None:
     previous_model = ModelRegistry.models.get(arch)
     previous_config = MODELS_CONFIG_MAP.get(arch)
     try:
         register_layers()
-        assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
-        assert MODELS_CONFIG_MAP[arch] is TPUQwen4ExpConfig
+        assert ModelRegistry.models[arch].load_model_cls() is expected_cls
+        assert MODELS_CONFIG_MAP[arch] is expected_cfg
         assert arch in QWEN_GDN_ARCHITECTURES
     finally:
         if previous_model is None:
@@ -1095,3 +1115,350 @@ def test_ple_table_finalize_weights_chunks_large_table(
         assert table._weight_chunks is not None
         assert len(table._weight_chunks) > 1
         torch.testing.assert_close(table.local_rows(ids), expected, rtol=0, atol=0)
+
+
+# ---------------------------------------------------------------------------
+# Multimodal Qwen4ExpForConditionalGeneration
+# ---------------------------------------------------------------------------
+def _vl_config(**text_overrides) -> Qwen4ExpConfig:
+    text_cfg = _text_config(**text_overrides)
+    return Qwen4ExpConfig(
+        text_config=text_cfg.to_dict(),
+        vision_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 4,
+            "depth": 1,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "out_hidden_size": HIDDEN,
+            "deepstack_visual_indexes": [],
+        },
+    )
+
+
+def _vl_vllm_config(
+    vl_config: Qwen4ExpConfig,
+    *,
+    mm_encoder_only: bool = False,
+    language_model_only: bool = False,
+    max_model_len: int = 2048,
+) -> SimpleNamespace:
+    mm_cfg = SimpleNamespace(
+        mm_encoder_only=mm_encoder_only,
+        language_model_only=language_model_only,
+        mm_encoder_tp_mode="weights",
+        video_pruning_rate=0.0,
+        get_video_pruning_spec=lambda: None,
+        is_multimodal_pruning_enabled=lambda: False,
+        get_limit_per_prompt=lambda _modality: 1,
+    )
+    model_cfg = SimpleNamespace(
+        architecture="Qwen4ExpForConditionalGeneration",
+        hf_config=vl_config,
+        hf_text_config=vl_config.text_config,
+        multimodal_config=mm_cfg,
+        get_multimodal_config=lambda: mm_cfg,
+        max_model_len=max_model_len,
+        is_hybrid=True,
+    )
+    return SimpleNamespace(
+        model_config=model_cfg,
+        cache_config=SimpleNamespace(block_size=16, mamba_ssm_cache_dtype="auto"),
+        quant_config=None,
+        parallel_config=SimpleNamespace(
+            enable_dbo=False,
+            ubatch_size=1,
+            pipeline_parallel_size=1,
+            use_sequence_parallel_moe=False,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        speculative_config=None,
+        use_v2_model_runner=False,
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.NONE, static_forward_context={}
+        ),
+    )
+
+
+class _FakeVisionTower(nn.Module):
+    def __init__(self, vision_config, **kwargs) -> None:
+        super().__init__()
+        self.vision_config = vision_config
+        self.kwargs = kwargs
+        self.out_hidden_size = vision_config.out_hidden_size
+        self.patch_embed = nn.Linear(4, HIDDEN, bias=False)
+
+    def load_weights(self, weights) -> set[str]:
+        loaded = set()
+        for name, tensor in weights:
+            if name == "patch_embed.weight":
+                with torch.no_grad():
+                    self.patch_embed.weight.copy_(tensor)
+                loaded.add(name)
+        return loaded
+
+
+@pytest.fixture
+def fake_vl_sublayers(fake_sublayers, monkeypatch):
+    monkeypatch.setattr(qwen4_model, "Qwen3_VisionTransformer", _FakeVisionTower)
+    monkeypatch.setattr(qwen4_model, "build_mm_input_norm", lambda _cfg: None)
+    monkeypatch.setattr(qwen4_model, "cached_tokenizer_from_config", lambda _cfg: None)
+
+
+def test_vl_config_preserves_mrope_and_strips_on_lm_only() -> None:
+    rope = {
+        "rope_type": "default",
+        "rope_theta": 1e7,
+        "partial_rotary_factor": 0.25,
+        "mrope_section": [1, 1, 0],
+        "mrope_interleaved": True,
+    }
+    vl_cfg = _vl_config(rope_parameters=dict(rope))
+    TPUQwen4ExpConditionalGenerationConfig.verify_and_update_config(
+        _vl_vllm_config(vl_cfg)
+    )
+    assert vl_cfg.text_config.rope_parameters["mrope_section"] == [1, 1, 0]
+    assert vl_cfg.text_config.rope_parameters["mrope_interleaved"] is True
+
+    vl_cfg_lm = _vl_config(rope_parameters=dict(rope))
+    TPUQwen4ExpConditionalGenerationConfig.verify_and_update_config(
+        _vl_vllm_config(vl_cfg_lm, language_model_only=True)
+    )
+    assert "mrope_section" not in vl_cfg_lm.text_config.rope_parameters
+    assert "mrope_interleaved" not in vl_cfg_lm.text_config.rope_parameters
+
+
+def test_vl_config_mm_encoder_only_skips_lm_pool_checks(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True, raising=False
+    )
+    vl_cfg = _vl_config(ple_layer_ids=[1], eos_token_id=3)
+    TPUQwen4ExpConditionalGenerationConfig.verify_and_update_config(
+        _vl_vllm_config(vl_cfg, mm_encoder_only=True)
+    )
+
+
+def test_vl_model_modes_and_encode_only_shard_filter(
+    fake_vl_sublayers, tmp_path
+) -> None:
+    import json
+
+    from safetensors.torch import save_file
+
+    vl_cfg = _vl_config()
+    # 1. Encode-only mode: language_model is StageMissingLayer, keeps only shard 1.
+    enc_model = Qwen4ExpForConditionalGeneration(
+        vllm_config=_vl_vllm_config(vl_cfg, mm_encoder_only=True)
+    )
+    assert enc_model.requires_raw_input_tokens is True
+    assert isinstance(enc_model.visual, _FakeVisionTower)
+    assert isinstance(enc_model.language_model, StageMissingLayer)
+    assert not enc_model.is_unused_checkpoint_weight("model.visual.patch_embed.weight")
+    assert enc_model.is_unused_checkpoint_weight(
+        "model.language_model.embed_tokens.weight"
+    )
+    assert enc_model.is_unused_checkpoint_weight("mtp.fc.weight")
+
+    # Simulate Qwen3.8's 3 shard types: visual+LM, LM+MTP, and pure LM.
+    s1 = tmp_path / "model-00001-of-00003.safetensors"
+    s2 = tmp_path / "model-00002-of-00003.safetensors"
+    s3 = tmp_path / "model-00003-of-00003.safetensors"
+    save_file(
+        {
+            "model.visual.patch_embed.weight": torch.ones(HIDDEN, 4),
+            "model.language_model.embed_tokens.weight": torch.zeros(VOCAB, HIDDEN),
+        },
+        str(s1),
+    )
+    save_file(
+        {
+            "model.language_model.layers.0.linear_attn.out_proj.weight": torch.zeros(2),
+            "mtp.fc.weight": torch.zeros(2),
+        },
+        str(s2),
+    )
+    save_file({"lm_head.weight": torch.zeros(VOCAB, HIDDEN)}, str(s3))
+    index_file = "model.safetensors.index.json"
+    lm_out_proj = "model.language_model.layers.0.linear_attn.out_proj.weight"
+    (tmp_path / index_file).write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.visual.patch_embed.weight": s1.name,
+                    "model.language_model.embed_tokens.weight": s1.name,
+                    lm_out_proj: s2.name,
+                    "mtp.fc.weight": s2.name,
+                    "lm_head.weight": s3.name,
+                }
+            }
+        )
+    )
+    all_shards = [str(s1), str(s2), str(s3)]
+    lm_prefixes = resolve_mm_encoder_only_lm_prefixes(
+        enc_model._language_model_names, weights_mapper=enc_model.hf_to_vllm_mapper
+    )
+    assert lm_prefixes is not None
+    after_lm = filter_mm_encoder_only_safetensors_files(
+        all_shards,
+        str(tmp_path),
+        index_file,
+        lm_prefixes,
+        weights_mapper=enc_model.hf_to_vllm_mapper,
+    )
+    assert after_lm == [str(s1), str(s2)]
+    after_unused = filter_safetensors_files_by_weight_name(
+        after_lm, enc_model.is_unused_checkpoint_weight
+    )
+    assert after_unused == [str(s1)]
+
+    loaded_enc = enc_model.load_weights(
+        [
+            ("model.visual.patch_embed.weight", torch.full((HIDDEN, 4), 2.0)),
+            ("model.language_model.embed_tokens.weight", torch.ones(VOCAB, HIDDEN)),
+            ("mtp.fc.weight", torch.ones(2)),
+        ]
+    )
+    assert loaded_enc == {"visual.patch_embed.weight"}
+    assert torch.equal(
+        enc_model.visual.patch_embed.weight, torch.full((HIDDEN, 4), 2.0)
+    )
+
+    # 2. Language-model-only mode: visual is StageMissingLayer.
+    lm_model = Qwen4ExpForConditionalGeneration(
+        vllm_config=_vl_vllm_config(vl_cfg, language_model_only=True)
+    )
+    assert isinstance(lm_model.visual, StageMissingLayer)
+    assert lm_model.is_unused_checkpoint_weight("model.visual.patch_embed.weight")
+    assert not lm_model.is_unused_checkpoint_weight(
+        "model.language_model.embed_tokens.weight"
+    )
+    with pytest.raises(ValueError, match="language_model_only"):
+        lm_model.embed_input_ids(
+            torch.tensor([1, 2]),
+            [torch.zeros(1, HIDDEN)],
+            is_multimodal=torch.tensor([False, True]),
+        )
+
+
+def test_vl_fp8_quant_config_skips_visual_and_non_expert_lm() -> None:
+    not_converted = [
+        "model.visual.blocks.0.attn.qkv",
+        "model.visual.merger.linear_fc1",
+        *(
+            f"{_LM}.layers.0.linear_attn.{name}"
+            for name in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
+        ),
+        f"{_LM}.layers.0.linear_attn.out_proj",
+        *(
+            f"{_LM}.layers.1.self_attn.{name}"
+            for name in ("q_proj", "k_proj", "v_proj", "o_proj")
+        ),
+        *(
+            f"{_LM}.layers.0.mlp.shared_expert.{name}"
+            for name in ("gate_proj", "up_proj", "down_proj")
+        ),
+        f"{_LM}.layers.0.ple.key_proj",
+        f"{_LM}.layers.0.ple.value_proj",
+    ]
+    quant_config = VllmFp8Config.from_config(
+        {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": not_converted,
+        }
+    )
+    configure_quant_config(quant_config, Qwen4ExpForConditionalGeneration)
+
+    def skipped(prefix: str) -> bool:
+        return is_layer_skipped(
+            prefix,
+            quant_config.ignored_layers,
+            fused_mapping=quant_config.packed_modules_mapping,
+        )
+
+    for prefix in (
+        "visual.blocks.0.attn.qkv",
+        "visual.merger.linear_fc1",
+        "language_model.model.layers.0.linear_attn.in_proj_qkvz",
+        "language_model.model.layers.0.linear_attn.in_proj_ba",
+        "language_model.model.layers.0.linear_attn.out_proj",
+        "language_model.model.layers.1.self_attn.qkv_proj",
+        "language_model.model.layers.1.self_attn.o_proj",
+        "language_model.model.layers.0.mlp.shared_expert.gate_up_proj",
+        "language_model.model.layers.0.ple.key_proj",
+        "language_model.model.layers.0.ple.value_proj",
+    ):
+        assert skipped(prefix), prefix
+    assert not skipped("language_model.model.layers.0.mlp.experts")
+    table_method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(
+        quant_config,
+        "language_model.model.layers.0.ple.ple_embedding.ngram_embedding",
+    )
+    assert isinstance(table_method, Qwen4ExpPLEFp8EmbeddingMethod)
+
+
+def test_vl_forward_and_embed_merge_with_3d_mrope(fake_vl_sublayers) -> None:
+    torch.manual_seed(0)
+    vl_cfg = _vl_config()
+    model = Qwen4ExpForConditionalGeneration(vllm_config=_vl_vllm_config(vl_cfg))
+    input_ids = torch.tensor([1, 2, 3, 4, 5])
+    mm_embed = torch.full((2, HIDDEN), 7.5)
+    is_mm = torch.tensor([False, True, True, False, False])
+    merged = model.embed_input_ids(input_ids, [mm_embed], is_multimodal=is_mm)
+    torch.testing.assert_close(merged[1:3], mm_embed)
+
+    pos3 = torch.stack(
+        [
+            torch.tensor([0, 1, 1, 2, 3]),
+            torch.tensor([0, 1, 1, 2, 3]),
+            torch.tensor([0, 1, 2, 2, 3]),
+        ]
+    )
+    with torch.no_grad():
+        out = model(input_ids=input_ids, positions=pos3, inputs_embeds=merged)
+    assert out.shape == (5, HIDDEN)
+    # Self-attention layer received the 3-D M-RoPE positions tensor.
+    attn_layer = model.language_model.model.layers[1].self_attn
+    assert len(attn_layer.calls) == 1
+    assert torch.equal(attn_layer.calls[0]["positions"], pos3)
+
+
+def test_vl_load_weights_handles_interleaved_visual_and_ple_shards(
+    fake_vl_sublayers, monkeypatch
+) -> None:
+    """Interleaved visual and LM shards must not finalize PLE tables early."""
+    _set_tp(monkeypatch, 0, 1)
+    vl_cfg = _vl_config(**_PLE)
+    model = Qwen4ExpForConditionalGeneration(vllm_config=_vl_vllm_config(vl_cfg))
+    table = model.language_model.model.layers[0].ple.ple_embedding.ngram_embedding
+    # Shrink max_elements so finalize_weights() splits table.weight into chunks.
+    orig_finalize = table.finalize_weights
+    monkeypatch.setattr(
+        table, "finalize_weights", lambda: orig_finalize(max_elements=40)
+    )
+    shard_rows = math.ceil(_TABLE_ROWS / _PLE["split_ngram_parts"])
+    s0 = torch.randn(shard_rows, _HEAD_DIM)
+    s1 = torch.randn(shard_rows, _HEAD_DIM)
+    # Interleave LM shard_0 -> visual weight -> LM shard_1, forcing
+    # AutoWeightsLoader to invoke language_model.load_weights twice.
+    ple_prefix = f"{_LM}.layers.0.ple.ple_embedding.ngram_embedding"
+    loaded = model.load_weights(
+        [
+            (f"{ple_prefix}.shard_0.weight", s0),
+            ("model.visual.patch_embed.weight", torch.full((HIDDEN, 4), 3.0)),
+            (f"{ple_prefix}.shard_1.weight", s1),
+        ]
+    )
+    assert "visual.patch_embed.weight" in loaded
+    assert (
+        "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.weight"
+        in loaded
+    )
+    assert table.weight is None
+    assert table._weight_chunks is not None
+    got = table.local_rows(torch.arange(2 * shard_rows))
+    torch.testing.assert_close(got, torch.cat([s0, s1], dim=0), rtol=0, atol=0)
