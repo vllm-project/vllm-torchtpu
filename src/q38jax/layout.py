@@ -137,15 +137,6 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E,
             "qsa": qsa, "gdn": gdn, "moe": moe, "ple": ple}
 
 
-def _diag_slot_experts(experts: int, k: int) -> jax.Array:
-    """[experts + NDEV * k] canonical expert of each slot: device d's own experts, then the first
-    k of d ^ DIAG_XOR."""
-    g = experts // C.NDEV
-    d = jnp.arange(C.NDEV)[:, None]
-    j = jnp.arange(g + k)[None, :]
-    return jnp.where(j < g, d * g + j, (d ^ DIAG_XOR) * g + j - g).reshape(-1)
-
-
 def mirror_experts(a: jax.Array, replicas: int, diag: int = 0) -> jax.Array:
     """Canonical [L, E, ...] -> slots [L, R * E (+ NDEV * diag), ...]: device d's slots hold the
     experts of its replica group d // R (canonical devices d // R * R .. d // R * R + R - 1); with
@@ -153,8 +144,10 @@ def mirror_experts(a: jax.Array, replicas: int, diag: int = 0) -> jax.Array:
     if replicas < 1 or C.NDEV % replicas or a.shape[1] % C.NDEV or (diag and replicas != 1):
         raise ValueError(f"replicas {replicas}, diag {diag}, experts {a.shape[1]}: need "
                          "NDEV % R == 0 == E % NDEV, diag only at R = 1")
-    if diag:
-        return a[:, _diag_slot_experts(a.shape[1], diag)]
+    if diag:  # block-wise (a device permutation + concat), so XLA never gathers the whole stack
+        x = a.reshape(a.shape[0], C.NDEV, -1, *a.shape[2:])
+        mate = x[:, [d ^ DIAG_XOR for d in range(C.NDEV)], :diag]
+        return jnp.concatenate([x, mate], 2).reshape(a.shape[0], -1, *a.shape[2:])
     ng = C.NDEV // replicas
     x = a.reshape(a.shape[0], ng, 1, -1, *a.shape[2:])
     x = jnp.broadcast_to(x, (x.shape[0], ng, replicas) + x.shape[3:])
@@ -167,9 +160,8 @@ def canonical_experts(a: jax.Array, experts: int) -> jax.Array:
     if diag:
         if a.shape[0] != experts + C.NDEV * diag:
             raise ValueError(f"{a.shape[0]} expert slots are not {experts} experts + diag copies")
-        g = experts // C.NDEV
-        e = jnp.arange(experts)
-        return a[e // g * (g + diag) + e % g]
+        x = a.reshape(C.NDEV, -1, *a.shape[1:])
+        return x[:, :experts // C.NDEV].reshape(experts, *a.shape[1:])
     replicas = a.shape[0] // experts
     if a.shape[0] % experts or C.NDEV % replicas:
         raise ValueError(f"{a.shape[0]} expert slots are not a replica set of {experts} experts")
