@@ -414,12 +414,17 @@ K16_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K16"
 #     reorders it the same).
 #   nop: timing probe only (wrong outputs): groups do no attention work.
 #   s<N>: K1 split size N instead of 32.
+#   k<N>: head-parallel prefill calls with a page cache use N slots
+#     (`msa_dcp_heads.hp_prefill_kernel_kwargs`): calls whose distinct pages
+#     overflow 1024 slots stream every group's pages (bench mb4: +1.0-1.4 ms
+#     per 4096-row call at 186K / 336K deep layers); 2048 slots (40 MB VMEM)
+#     keep most of them cached. Same values.
 #   r<N>: prefetch N groups ahead (default `_FP4_PREFETCH`) when streaming.
 #   nopd: as nop and no streaming copies either (probe).
 #   t<N>: split width bodies run their last N pages as their own chunk.
 #   pp (with pw): software-pipelined page loop (chunk i + 1's scores beside
 #     chunk i's p @ v).
-_K16_DEFAULT = "rls"
+_K16_DEFAULT = "rls+one+k2048"
 K16_HP_WIDTHS = tuple(range(4, 64, 4))
 
 
@@ -436,7 +441,7 @@ def k16_levers(spec: str | None = None) -> frozenset:
     levers = {x.strip() for x in spec.split("+") if x.strip()}
     for x in levers:
         if x not in ("pw", "pp", "pg", "one", "w4", "rl2", "rls", "pv1", "nop", "nopd") and not re.fullmatch(
-            r"[cuatsr]\d+", x
+            r"[cuatsrk]\d+", x
         ):
             raise ValueError(f"{K16_ENV}={spec!r}: unknown lever {x!r}")
     _proof(K16_ENV, f"MSA prefill attention K16 levers {sorted(levers)}")
