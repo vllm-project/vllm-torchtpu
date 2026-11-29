@@ -51,8 +51,9 @@ def _rotate_half() -> np.ndarray:
     return p
 
 
-def _kernel(x_ref, w_ref, nw_ref, cos_ref, sin_ref, p_ref, n_ref, *r_ref, hd: int, nn: int,
-            fp8: bool):
+def _kernel(x_ref, w_ref, nw_ref, cos_ref, sin_ref, p_ref, *refs, hd: int, nn: int, fp8: bool,
+            aliased: int):
+    n_ref, *r_ref = refs[aliased:]  # the aliased inputs (HBM, untouched) come first
     out = (lambda v: R.to_fp8(v).astype(BF16)) if fp8 else (lambda v: v)
     acc = jnp.dot(x_ref[...], w_ref[...], preferred_element_type=F32)
     y = acc[:, :nn].astype(BF16).astype(F32)
@@ -71,33 +72,44 @@ def _kernel(x_ref, w_ref, nw_ref, cos_ref, sin_ref, p_ref, n_ref, *r_ref, hd: in
 
 
 def proj_norm_rope(x: jax.Array, w: jax.Array, li: int, norm: jax.Array, hd: int, nn: int,
-                   nr: int, cos: jax.Array, sin: jax.Array,
-                   tm: int = 1024, fp8: bool = False) -> tuple[jax.Array, jax.Array | None]:
+                   nr: int, cos: jax.Array, sin: jax.Array, tm: int = 1024, fp8: bool = False,
+                   rows: tuple[int, int] | None = None,
+                   into: tuple[jax.Array, ...] | None = None) -> tuple[jax.Array, jax.Array | None]:
     """y = x [T, H] @ w[li] (w [L, H, N] stacked: the BlockSpec reads layer li, no copy), N in
     blocks of nn + nr columns. Per block the first nn are hd-wide heads, returned as
     bf16(rope(bf16(gemma_rms(bf16(y), norm)))) in [T, N nn / (nn + nr)] (fp8: rounded through
-    R.to_fp8); the rest as bf16(y) in [T, N nr / (nn + nr)] (None when nr = 0)."""
+    R.to_fp8); the rest as bf16(y) in [T, N nr / (nn + nr)] (None when nr = 0).
+    rows (r0, n): only rows r0 .. r0 + n are computed, into the outputs of an earlier call
+    (into, aliased in place) or fresh [T, ...] buffers whose other rows are left unwritten."""
     t, h = x.shape
     bn, nb = nn + nr, w.shape[-1] // (nn + nr)
-    tm = math.gcd(t, tm)  # T = 1536 (12k chunk under SP) takes 512-row tiles
-    if tm % 16 or nn % hd or hd % _L or w.shape[-1] % bn:
-        raise ValueError(f"proj_norm_rope: T {t} / tm {tm}, N {w.shape[-1]} / {nn} + {nr}, hd {hd}")
-    rows = lambda c: pl.BlockSpec((tm, c), lambda i, j: (i, 0))
-    cols = lambda c: pl.BlockSpec((tm, c), lambda i, j: (i, j))
+    r0, n = rows if rows is not None else (0, t)
+    tm = math.gcd(n, tm)  # T = 1536 (12k chunk under SP) takes 512-row tiles
+    if tm % 16 or r0 % tm or nn % hd or hd % _L or w.shape[-1] % bn:
+        raise ValueError(f"proj_norm_rope: T {t} / rows {r0}+{n} / tm {tm}, N {w.shape[-1]} / "
+                         f"{nn} + {nr}, hd {hd}")
+    off = r0 // tm
+    row_spec = lambda c: pl.BlockSpec((tm, c), lambda i, j: (i + off, 0))
+    cols = lambda c: pl.BlockSpec((tm, c), lambda i, j: (i + off, j))
     outs = [jax.ShapeDtypeStruct((t, nb * nn), BF16)] + (
         [jax.ShapeDtypeStruct((t, nb * nr), BF16)] if nr else [])
+    if into is not None and len(into) != len(outs):
+        raise ValueError(f"proj_norm_rope: into needs {len(outs)} arrays")
     res = pl.pallas_call(
-        functools.partial(_kernel, hd=hd, nn=nn, fp8=fp8),
-        grid=(t // tm, nb),
-        in_specs=[rows(h), pl.BlockSpec((None, h, bn), lambda i, j: (li, 0, j)),
-                  pl.BlockSpec((1, hd), lambda i, j: (0, 0)), rows(_L), rows(_L),
-                  pl.BlockSpec((_L, _L), lambda i, j: (0, 0))],
+        functools.partial(_kernel, hd=hd, nn=nn, fp8=fp8, aliased=len(into or ())),
+        grid=(n // tm, nb),
+        in_specs=[row_spec(h), pl.BlockSpec((None, h, bn), lambda i, j: (li, 0, j)),
+                  pl.BlockSpec((1, hd), lambda i, j: (0, 0)), row_spec(_L), row_spec(_L),
+                  pl.BlockSpec((_L, _L), lambda i, j: (0, 0))]
+                 + [pl.BlockSpec(memory_space=pltpu.HBM)] * len(into or ()),
         out_specs=[cols(nn)] + ([cols(nr)] if nr else []),
         out_shape=outs,
+        input_output_aliases={6 + i: i for i in range(len(into or ()))},
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel"),
                                              vmem_limit_bytes=48 * 1024 * 1024),
         interpret=env_bool("Q38JAX_PALLAS_INTERPRET", False),
-    )(x, w, (1.0 + norm.astype(F32)).reshape(1, hd), cos, sin, jnp.asarray(_rotate_half(), BF16))
+    )(x, w, (1.0 + norm.astype(F32)).reshape(1, hd), cos, sin, jnp.asarray(_rotate_half(), BF16),
+      *(into or ()))
     return res[0], (res[1] if nr else None)
 
 

@@ -931,10 +931,22 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         out, kv, sel = _sp_batches(qi, kc[0], [c0 + d * tl + (b + 1) * rb for b in range(nb)],
                                    layer, q_proj, lambda: kv_update(kv_rows()), attend, pos_l)
     else:
-        with grp(0):
-            q8, gate = q_proj()
-        with grp(1):
-            rows = kv_rows()
+        if env_bool("Q38JAX_QPROJ_SPLIT", False) and fused and gated and sel_mode == "split":
+            # Row halves of the q projection in the two SparseCore calls' first groups (each about
+            # one top-k long), the second written in place into the first's buffers.
+            cq, sq = qsa_proj.rope_tables(pos_q) if balance else (cos, sin)
+            qp = lambda r, into: qsa_proj.proj_norm_rope(a_q, ws["wq"], li, w["q_norm"], C.HD, C.HD,
+                                                         C.HD, cq, sq, fp8=True, rows=r, into=into)
+            with grp(0):
+                half = qp((0, hl), None)
+                rows = kv_rows()
+            with _proj_groups(layer * C.DCP + 1, tl)(0):
+                q8, gate = qp((hl, hl), half)
+        else:
+            with grp(0):
+                q8, gate = q_proj()
+            with grp(1):
+                rows = kv_rows()
         kv_new = kv_update(rows)
         kv = kv_new
         mode = sel_mode
