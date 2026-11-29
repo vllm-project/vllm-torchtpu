@@ -211,8 +211,8 @@ def _kk(k_ref, r0: int, r1: int, n: int, h: int, dk: int) -> jax.Array:
     return jax.lax.dot_general(ki, kj, (((1,), (1,)), ((), ())), preferred_element_type=F32)
 
 
-def _fs_couple_kernel(k_ref, gl_ref, bl_ref, gr_ref, br_ref, td_ref, tb_ref, kk_scr, kkl_scr,
-                      tl_scr):
+def _fs_couple_kernel(k_hbm, gl_ref, bl_ref, gr_ref, br_ref, td_ref, tb_ref, kk_scr, kkl_scr,
+                      tl_scr, k_ref, ksem):
     """T for v head rep r = program id. _fs_block on both diagonal blocks: k [T, Hk * DK];
     gl/bl [m, b, L]; td out [L * b, m * b]: rows (problem, i), lanes (block, j), L = n * Hk
     problems (chunk, qk head); kk rows (problem, i) go to the lanes by sublane-strided loads and
@@ -221,13 +221,22 @@ def _fs_couple_kernel(k_ref, gl_ref, bl_ref, gr_ref, br_ref, td_ref, tb_ref, kk_
     gr/br [n, Hk, rep, c] the g / beta rows."""
     m, b, nh = gl_ref.shape
     c = m * b
-    hk = nh // (k_ref.shape[0] // c)
+    n = k_ref.shape[0] // c
+    hk = nh // n
     dk = k_ref.shape[1] // hk
     r = pl.program_id(0)
 
     @pl.when(r == 0)
     def _():
+        # k straight from HBM, chunk by chunk under the kk dots (an XLA operand gets an exposed
+        # copy into VMEM).
+        kc = [pltpu.make_async_copy(k_hbm.at[pl.ds(ci * c, c)], k_ref.at[pl.ds(ci * c, c)],
+                                    ksem.at[ci]) for ci in range(n)]
+        for cp in kc:
+            cp.start()
         for p in range(nh):
+            if p % hk == 0:
+                kc[p // hk].wait()
             kk_scr[pl.ds(p * c, c)] = _kk(k_ref, (p // hk) * c, (p // hk) * c, c, p % hk, dk)
         for i in range(c):
             col = kk_scr[pl.ds(i, nh, stride=c), :].T  # [c, L]
@@ -239,7 +248,8 @@ def _fs_couple_kernel(k_ref, gl_ref, bl_ref, gr_ref, br_ref, td_ref, tb_ref, kk_
         td_ref[pl.ds(i, nh, stride=b), :] = jnp.concatenate(
             [tl_scr[blk, i] for blk in range(m)], 0).T
 
-    dot = lambda x, y: jnp.dot(x, y, preferred_element_type=F32)  # Mosaic's f32 contraction
+    # The MXU rounds f32 operands to bf16 (RNE): cast first, packed operands halve the pushes.
+    dot = lambda x, y: jnp.dot(x.astype(BF16), y.astype(BF16), preferred_element_type=F32)
     left = jax.lax.broadcasted_iota(jnp.int32, (b, c), 1) < b
     zero = jnp.zeros((b, b), F32)
     for p in range(nh):
@@ -271,13 +281,14 @@ def _wy_inverse(k: jax.Array, g: jax.Array, bt: jax.Array, gl: jax.Array,
         full = lambda x: pl.BlockSpec(x.shape, lambda r: (0,) * x.ndim)
         td, tb = pl.pallas_call(
             _fs_couple_kernel, grid=(rep,),
-            in_specs=[full(k2), vec, vec, full(g), full(bt)],
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY), vec, vec, full(g), full(bt)],
             out_specs=[pl.BlockSpec((nh * fs, c), lambda r: (r, 0)),
                        pl.BlockSpec((None, n, hk, fs, c), lambda r: (r, 0, 0, 0, 0))],
             out_shape=[jax.ShapeDtypeStruct((rep * nh * fs, c), F32),
                        jax.ShapeDtypeStruct((rep, n, hk, fs, c), F32)],
             scratch_shapes=[pltpu.VMEM((nh * c, c), F32), pltpu.VMEM((m, fs, fs, nh), F32),
-                            pltpu.VMEM((m, fs, fs, nh), F32)],
+                            pltpu.VMEM((m, fs, fs, nh), F32), pltpu.VMEM(k2.shape, k2.dtype),
+                            pltpu.SemaphoreType.DMA((n,))],
             compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
                                                  vmem_limit_bytes=48 * 2**20),
             interpret=pallas_interpret())(k2, gl, bl, g, bt)
