@@ -2028,7 +2028,8 @@ def _build_fused_ep_moe_kernel(
             @pl.when(n_visit > 0)
             def _():
                 lhs_ready_tile(tile_m, lax.rem(carry_end[0], jnp.int32(OUT_PARITIES)))
-        _all_pairs_barrier(ep)
+        # No closing barrier: every send and arrival is drained above, and a peer pushes into
+        # the next call only after that call's two-round opening barrier.
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     # The VMEM buffers come from the same list the VMEM accounting sums, in
