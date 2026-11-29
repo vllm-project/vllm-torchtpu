@@ -24,7 +24,8 @@ loads expert ``e``'s weights into slot ``perm[e]`` and reorders the router's
 output rows (gate weight, routing bias) the same way, so the router emits slot
 ids directly and nothing changes at run time. The layer computes the same
 function; only which rank evaluates each expert changes, and with it the
-grouping of the cross-rank sum.
+grouping of the cross-rank sum (and which of two exactly tied router scores
+wins, top-k breaking ties by index).
 
 Table: ``{"L<layer index>": [slot of expert 0, slot of expert 1, ...], ...}``;
 keys starting with ``_`` are comments. Layers without an entry keep identity.
@@ -39,6 +40,9 @@ import re
 from typing import Any
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 _BUILTIN_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "moe_placements"
@@ -102,7 +106,14 @@ def table() -> dict[int, tuple[int, ...]]:
             "TPU_MOE_EXPERT_PERMUTATION and VLLM_TPU_MOE_REDUNDANT_EXPERTS "
             "cannot be combined"
         )
-    return parse_table(_read(envs.TPU_MOE_EXPERT_PERMUTATION))
+    out = parse_table(_read(envs.TPU_MOE_EXPERT_PERMUTATION))
+    logger.info(
+        "TPU_MOE_EXPERT_PERMUTATION=%s: %d MoE layers load their experts "
+        "into permuted slots",
+        envs.TPU_MOE_EXPERT_PERMUTATION,
+        len(out),
+    )
+    return out
 
 
 def layer_index(name: str) -> int | None:
@@ -125,7 +136,14 @@ def for_layer(name: str, num_experts: int | None = None) -> tuple[int, ...] | No
 def slot(name: str, expert_id: int, num_experts: int | None = None) -> int:
     """Slot that checkpoint expert ``expert_id`` of the layer ``name`` loads into."""
     perm = for_layer(name, num_experts)
-    return expert_id if perm is None else perm[expert_id]
+    if perm is None:
+        return expert_id
+    if not 0 <= expert_id < len(perm):
+        raise ValueError(
+            f"expert {expert_id} of {name} is outside its {len(perm)}-entry "
+            "expert permutation; fix the TPU_MOE_EXPERT_PERMUTATION table"
+        )
+    return perm[expert_id]
 
 
 def rows_to_slots(name: str, rows: Any) -> Any:
