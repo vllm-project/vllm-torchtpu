@@ -39,6 +39,7 @@ from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streaminde
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
 from q38jax import ple_kernel, qsa_proj
+from q38jax.stacked_mm import wmm
 from q38jax.moe_combine import SharedTail
 from q38jax.env import env_bool, env_choice
 from q38jax.layout import AX, CHUNK_ALIGN, any_bad, check_chunk, check_ids, poison
@@ -650,7 +651,7 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int | jax.Array, conv: tuple[jax.Arr
             tails.append(tail[-st.shape[0] :])
         q, k, v = outs
     with jax.named_scope("proj"):
-        z = _bf(mm(a_in, w["wz"][gi]))
+        z = _bf(wmm(a_in, w["wz"], gi))
         b = _bf(mm(a_in, w["wb"][gi])).astype(F32)
         a = _bf(mm(a_in, w["wa"][gi])).astype(F32)
     g = -jnp.exp(w["A_log"][gi].astype(F32)) * jax.nn.softplus(a + w["dt_bias"][gi].astype(F32))
@@ -879,7 +880,7 @@ def _indexer_proj(a_in, w, pos_l, fused: tuple | None) -> tuple[jax.Array, jax.A
         qi, k_raw = qsa_proj.proj_norm_rope(a_in, ws["widx"], li, w["iq_norm"], C.DIDX,
                                             C.NIDX * C.DIDX, C.DIDX, cos, sin)
         return qi.reshape(tl, C.NIDX, C.DIDX), k_raw
-    idx = mm(a_in, w["widx"])
+    idx = mm(a_in, w["widx"]) if fused is None else wmm(a_in, fused[0]["widx"], fused[1])
     qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
                                     w["iq_norm"])), pos_l))
     return qi, _bf(idx[:, C.NIDX * C.DIDX :])
@@ -1009,6 +1010,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
 
     pages = win.span(kv)
     vpages = win.ids(kv)
+    dyn_wo = wstk is not None and not isinstance(win.li, int)  # see stacked_mm
     kvt = int(os.environ.get("Q38JAX_SP_KVT", str(layout.SP_PAGE)))
     qb = int(os.environ.get("Q38JAX_SP_QB", "256"))
     qt = int(os.environ.get("Q38JAX_SP_QT", "128"))
@@ -1020,9 +1022,9 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
             q8.reshape(rows, C.NQ, C.HD), sel, pos + 1, table, kv_c[0], ratio=C.COMPRESS,
             kv_heads=C.NKV, query_block=qb, kv_tile=kvt, bf16_io=True, query_tile=qt,
             selection_runs=runs, gate=gate if gated else None,
-            out_weight=w["wo"] if gated else None)
+            out_weight=w["wo"] if gated and not dyn_wo else None)
         if gated:
-            return o
+            return _bf(wmm(o, wstk["wo"], win.li)) if dyn_wo else o
         y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(rows, C.NQ * C.HD)
         return _bf(mm(y, w["wo"]))
 
@@ -1309,8 +1311,8 @@ def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array]
         rows, x = jax.lax.optimization_barrier((moe_fused.quant_dense_rows(m_in), m_in))
     if rows is not None:
         wire = (moe_fused.gather_wire(rows[0], AX, ep), rows[1])
-    gate = _bf(mm(x, w["router"][layer])).astype(F32)
-    sgu = mm(x, w["sw13"][layer])
+    gate = _bf(wmm(x, w["router"], layer)).astype(F32)
+    sgu = wmm(x, w["sw13"], layer)
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(mm(x, w["sgate"][layer]))[:, 0], layer)
     return moe_fused.fused_moe_local(
@@ -1412,7 +1414,7 @@ def _layer(s: _Stack, weights: dict, conv: dict, l: int | jax.Array, j: int, slo
             y, new_tails, ss = gdn_local(a_in, weights["gdn"], gi,
                                          tuple(conv[n][gi] for n in _CONV), ssm[gi])
             with jax.named_scope("out"):
-                out = _bf(mm(y, weights["gdn"]["wout"][gi]))
+                out = _bf(wmm(y, weights["gdn"]["wout"], gi))
         ssm = ssm.at[gi].set(ss)
         tails = tuple(t.at[gi].set(v) for t, v in zip(tails, new_tails))
     with jax.named_scope("hc"):
