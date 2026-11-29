@@ -9,7 +9,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.qwen4_exp.ple import short_conv
+from vllm_torchtpu.kernels.qwen4_exp.ple import (
+    short_conv,
+    token_owners,
+    token_windows,
+    windowed_conv,
+)
 from vllm_torchtpu.kernels.qwen4_exp.pool import (
     request_checkpoints,
     token_checkpoints,
@@ -110,3 +115,50 @@ def test_token_checkpoints_catch_an_off_by_one_window():
     )
     shifted = {k: new[k + 1] for k in new if k + 1 in new}
     assert any(not np.array_equal(shifted[k], old[k]) for k in shifted)
+
+
+@pytest.mark.parametrize(
+    "lengths,ids_on,initial,tokens",
+    [
+        ([4, 4, 0, 2, 3], [1, 1, 0, 1, 1], [1, 0, 1, 1, 0], 16),
+        ([1, 1, 1, 1], [1, 0, 1, 1], [1, 1, 0, 1], 4),
+        ([1] + [0] * 15, [1] + [0] * 15, [1] * 16, 4),
+        ([4, 3, 6, 5], [1, 1, 1, 1], [1, 1, 0, 1], 18),
+        ([2, 0, 3, 12], [1, 1, 0, 1], [0, 1, 1, 1], 20),
+    ],
+)
+def test_windowed_conv_matches_short_conv(lengths, ids_on, initial, tokens):
+    """The conv from `token_windows` (history rows per request or per token)
+    gives `short_conv`'s output bits."""
+    rng = np.random.default_rng(sum(lengths) * 3 + tokens)
+    count = len(lengths)
+    starts = jnp.asarray(np.concatenate([[0], np.cumsum(lengths)]), jnp.int32)
+    x = jnp.asarray(rng.normal(size=(tokens, CHANNELS)), jnp.bfloat16)
+    history = jnp.asarray(rng.normal(size=(count, STATE_LEN, CHANNELS)), jnp.bfloat16)
+    weight = jnp.asarray(rng.normal(size=(CHANNELS, 4)), jnp.bfloat16)
+    initial = jnp.asarray(initial, bool)
+    active = jnp.asarray(ids_on, bool) & (starts[1:] > starts[:-1])
+    slots = jnp.where(active, jnp.arange(count, dtype=jnp.int32), -1)
+    want, _ = short_conv(
+        x,
+        weight,
+        history,
+        starts,
+        slots,
+        initial,
+        dilation=3,
+        request_owned_history=True,
+    )
+    req, first = token_owners(starts, tokens, count)
+    t = jnp.arange(tokens, dtype=jnp.int32)
+    valid = (t < starts[-1]) & active[req]
+    by_request = token_windows(x, history, req, first, initial[req])
+    by_token = token_windows(x, history[req], t, first, initial[req])
+    assert by_request.shape == (tokens, STATE_LEN + 1, CHANNELS)
+    np.testing.assert_array_equal(np.asarray(by_token), np.asarray(by_request))
+    got = windowed_conv(by_token, weight, valid, dilation=3)
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+    )
+    shifted = windowed_conv(jnp.roll(by_token, 1, axis=1), weight, valid, dilation=3)
+    assert not np.array_equal(np.asarray(shifted), np.asarray(want))

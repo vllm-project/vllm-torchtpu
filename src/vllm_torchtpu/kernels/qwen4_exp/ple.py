@@ -228,6 +228,62 @@ def _pick(hit, values):
     return jnp.where(hit, values, 0).sum(axis=1, dtype=values.dtype)
 
 
+def token_owners(query_start_loc, token_count: int, requests: int):
+    """Each token's request (padding tokens map to the last one) and the
+    first token of that request's chunk."""
+    starts = query_start_loc.astype(jnp.int32)
+    t = jnp.arange(token_count, dtype=jnp.int32)
+    req = jnp.minimum(jnp.sum(t[:, None] >= starts[None, 1:], axis=1), requests - 1)
+    return req, request_rows(starts[:-1], req)
+
+
+def token_windows(x, history, rows, first, initial):
+    """``[T, state_len + 1, C]``: for each token at chunk position ``rel``
+    (its chunk starts at token ``first``), the inputs at positions
+    ``rel - state_len .. rel``, reading the ones before the chunk from history
+    row ``rows`` (zero where ``initial`` is unset). Columns 1.. are the
+    history a chunk ending at the token carries; tap ``k`` of the conv reads
+    column ``k * dilation``.
+    """
+    token_count, channels = x.shape
+    state_len = history.shape[1]
+    t = jnp.arange(token_count, dtype=jnp.int32)
+    positions = (
+        (t - first)[:, None] - state_len + jnp.arange(state_len + 1, dtype=jnp.int32)
+    )
+    # A row gather from the flat [rows * state_len, C] history: indexing the
+    # 3-D history by (row, position) made XLA relayout it and gather slowly
+    # (token checkpoints, whole call at 16 tokens on v7x: 54 -> 27 us).
+    past = history.reshape(-1, channels)[
+        rows[:, None] * state_len + jnp.clip(positions + state_len, 0, state_len - 1)
+    ]
+    past = jnp.where(initial[:, None, None], past, 0)
+    current = x[jnp.clip(first[:, None] + positions, 0, max(token_count - 1, 0))]
+    return jnp.where((positions >= 0)[..., None], current, past.astype(x.dtype))
+
+
+def windowed_conv(windows, weight, valid, *, dilation: int):
+    """``short_conv``'s output from ``token_windows``: the same taps summed
+    in the same order and dtypes, zero where ``valid`` is unset."""
+    # The oldest tap reads column 0, the newest the token itself.
+    assert (weight.shape[-1] - 1) * dilation == windows.shape[1] - 1, (
+        weight.shape,
+        windows.shape,
+        dilation,
+    )
+    accum = jnp.zeros(windows[:, 0].shape, jnp.float32)
+    for tap in range(weight.shape[-1]):
+        value = windows[:, tap * dilation]
+        accum = accum + value.astype(jnp.float32) * weight[:, tap].astype(jnp.float32)
+    return _conv_output(accum, valid)
+
+
+def _conv_output(accum, valid):
+    pre = _bf16(accum)
+    output = _bf16(jax.nn.silu(pre.astype(jnp.float32)))
+    return jnp.where(valid[:, None], output, 0)
+
+
 def short_conv(
     x,
     weight,
@@ -309,9 +365,7 @@ def short_conv(
             past = jnp.where(request_rows(has_initial_states, req)[:, None], past, 0)
             value = jnp.where((position >= 0)[:, None], current, past)
         accum = accum + value.astype(jnp.float32) * weight[:, tap].astype(jnp.float32)
-    pre = _bf16(accum)
-    output = _bf16(jax.nn.silu(pre.astype(jnp.float32)))
-    output = jnp.where(valid[:, None], output, 0)
+    output = _conv_output(accum, valid)
 
     if state_len == 0:
         return output, history

@@ -12,7 +12,13 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import pool_adapters, typed_ldst
 from vllm_torchtpu.kernels.qwen4_exp.cache_regions import region_rows
-from vllm_torchtpu.kernels.qwen4_exp.ple import request_rows, short_conv
+from vllm_torchtpu.kernels.qwen4_exp.ple import (
+    request_rows,
+    short_conv,
+    token_owners,
+    token_windows,
+    windowed_conv,
+)
 
 
 def read_region(pool, ids, *, elements, dtype, tok0=0):
@@ -225,28 +231,43 @@ def pooled_short_conv_speculative(
     which is where a read offset of zero points.
     """
     channels = x.shape[-1]
+    token_count = x.shape[0]
     count, window = ckpt_ids.shape
-    history = read_region(
-        pool, read_ids, elements=state_len * channels, dtype=jnp.bfloat16
-    ).reshape(count, state_len, channels)
     lengths = starts[1:] - starts[:-1]
     active = (ids > 0) & (lengths > 0)
-    slots = jnp.where(active, jnp.arange(count, dtype=jnp.int32), -1)
-    output, final = short_conv(
-        x,
-        weight,
-        history,
-        starts,
-        slots,
-        initial,
-        dilation=dilation,
-        request_owned_history=True,
-    )
-    if x.shape[0] <= count * window:
+    if token_count <= count * window:
+        # Decode and verify steps: each token reads its own request's history
+        # (T rows instead of one per request), and its conv taps and its
+        # checkpoint come from one set of per-token windows.
+        req, first = token_owners(starts, token_count, count)
+        history = read_region(
+            pool,
+            request_rows(read_ids, req),
+            elements=state_len * channels,
+            dtype=jnp.bfloat16,
+        ).reshape(token_count, state_len, channels)
+        t = jnp.arange(token_count, dtype=jnp.int32)
+        windows = token_windows(x, history, t, first, request_rows(initial, req))
+        valid = (t < starts[-1]) & request_rows(active, req)
+        output = windowed_conv(windows, weight, valid, dilation=dilation)
         values, targets = token_checkpoints(
-            x, history, starts, initial, active, ckpt_ids, windowed
+            x, history, starts, initial, active, ckpt_ids, windowed, windows
         )
     else:
+        history = read_region(
+            pool, read_ids, elements=state_len * channels, dtype=jnp.bfloat16
+        ).reshape(count, state_len, channels)
+        slots = jnp.where(active, jnp.arange(count, dtype=jnp.int32), -1)
+        output, final = short_conv(
+            x,
+            weight,
+            history,
+            starts,
+            slots,
+            initial,
+            dilation=dilation,
+            request_owned_history=True,
+        )
         values, targets = request_checkpoints(
             x, history, final, starts, initial, active, ckpt_ids, windowed
         )
@@ -273,9 +294,12 @@ def request_checkpoints(x, history, final, starts, initial, active, ckpt_ids, wi
     return values.reshape(count * window, -1), targets
 
 
-def token_checkpoints(x, history, starts, initial, active, ckpt_ids, windowed):
+def token_checkpoints(
+    x, history, starts, initial, active, ckpt_ids, windowed, windows=None
+):
     """The same written (target, value) pairs as `request_checkpoints`, one row per
-    token.
+    token. ``windows``: the tokens' `token_windows`, if already built (then
+    ``history`` is not read).
 
     A checkpoint is the window ending at one chunk token, so decode and verify
     buckets (T <= count * window) build T rows instead of count * window.
@@ -284,24 +308,13 @@ def token_checkpoints(x, history, starts, initial, active, ckpt_ids, windowed):
     """
     token_count = x.shape[0]
     count, window = ckpt_ids.shape
-    state_len = history.shape[1]
     lengths = starts[1:] - starts[:-1]
     t = jnp.arange(token_count, dtype=jnp.int32)
-    req = jnp.minimum(jnp.sum(t[:, None] >= starts[None, 1:], axis=1), count - 1)
-    first = request_rows(starts[:-1], req)
+    req, first = token_owners(starts, token_count, count)
     rel = t - first
-    positions = (
-        rel[:, None] + 1 - state_len + jnp.arange(state_len, dtype=jnp.int32)[None]
-    )
-    # A row gather from the flat [count * state_len, channels] history: indexing
-    # the 3-D history by (request, position) made XLA relayout it and gather
-    # slowly (whole call at 16 tokens on v7x: 54 -> 27 us).
-    past = history.reshape(count * state_len, -1)[
-        req[:, None] * state_len + jnp.clip(positions + state_len, 0, state_len - 1)
-    ]
-    past = jnp.where(request_rows(initial, req)[:, None, None], past, 0)
-    current = x[jnp.clip(first[:, None] + positions, 0, max(token_count - 1, 0))]
-    values = jnp.where((positions >= 0)[..., None], current, past.astype(x.dtype))
+    if windows is None:
+        windows = token_windows(x, history, req, first, request_rows(initial, req))
+    values = windows[:, 1:]  # the window ending at each token
     win = request_rows(windowed, req)
     write = (
         (t < starts[-1])
