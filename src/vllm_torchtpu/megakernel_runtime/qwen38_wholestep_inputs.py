@@ -165,6 +165,8 @@ def qsa_step_inputs(
     `first page // N` (`QSAFullIndexedBlock.manager_pages`); N divides a block column's pages.
     `ring_ids`: these layers' `ring_page_ids(..., n_req, min(n_req, M // T))`, when the
     caller shares one stack among several calls (batched inputs only).
+    `rope_rows` (not a kernel input): `trig[positions]` padded to M rows, `qsa_rope`
+    before its widening, for the cache writer's key rope.
     `ring_raw` (not a kernel input): the `(ring, tags)` rows read for `qsa_ring`, as
     `read_ring_and_tags` returns them, `[layers * nreq, ...]`; idle requests read the
     null page.
@@ -233,7 +235,8 @@ def qsa_step_inputs(
     # Both rope row sets in one gather, then widen: converting the whole
     # [max_model_len, 128] table every step cost 64 us (xprof j-1e002dca, convert
     # f32[262144,128]); same values.
-    rope = trig[jnp.concatenate([pos, jnp.maximum(j0, 0)])].astype(jnp.float32)
+    rope_rows = trig[jnp.concatenate([pos, jnp.maximum(j0, 0)])]
+    rope = rope_rows.astype(jnp.float32)
     return {
         "qsa_pool": pool,
         "qsa_ck": pool.reshape(-1, 128 // GROUP // 2, pool.shape[-2], pool.shape[-1]),
@@ -248,4 +251,5 @@ def qsa_step_inputs(
         "qsa_ring": ring,
         "qsa_rope_ck": rope[M:, None, :],
         "ring_raw": ring_raw,
+        "rope_rows": rope_rows[:M],
     }

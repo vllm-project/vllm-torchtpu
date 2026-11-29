@@ -91,6 +91,7 @@ def wholestep_qsa_writes(
     compressed_dcp: tuple[Any, int] | None = None,
     ring_tags: tuple[Any, Any] | None = None,
     ring_ids: Any = None,
+    trig_rows: Any = None,
 ) -> Any:
     """Write every QSA layer's step tokens, in layer order; returns the pool.
 
@@ -117,6 +118,8 @@ def wholestep_qsa_writes(
       writers only.
     ring_ids: `ring_page_ids(ring tables, len(context), nreq)` when the caller already
       has it (shared with `qsa_step_inputs`).
+    trig_rows: `trig[positions]` (or longer: its first rows are used) when the caller
+      already gathered it (`qsa_step_inputs`' `rope_rows`). Stacked writer only.
     """
     n = len(context)
     nreq = n if num_requests is None else min(n, num_requests)
@@ -141,6 +144,7 @@ def wholestep_qsa_writes(
                 pool, rows, norms, tables, layers, positions, trig, starts, context,
                 compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim,
                 dcp=dcp, compressed_dcp=compressed_dcp, ring_tags=ring_tags,
+                trig_rows=None if trig_rows is None else trig_rows[: len(positions)],
             )
         return _batched_writes(
             pool, rows, norms, tables, layers, positions, trig, starts, context,
@@ -324,7 +328,7 @@ def _stacked_ok(pool, layers, count: int) -> bool:
 
 def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, context, *,
                     compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None,
-                    ring_tags=None):
+                    ring_tags=None, trig_rows=None):
     """`_batched_writes` with every per-layer writer stacked over the layer axis.
 
     For decode-sized steps (not a multiple of 128 tokens) the stock main K/V writer is
@@ -352,7 +356,9 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     keys = jnp.stack([r[0] for r in rows])
     values = jnp.stack([r[1] for r in rows])
     k, v = jax.vmap(
-        lambda key, value, nk: produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
+        lambda key, value, nk: produce_kv(
+            key, value, nk, positions, trig, norm_eps, rotary_dim, trig_rows
+        )
     )(keys, values, select_stack([n[0] for n in norms]))
     if fp8:
         scales = jnp.asarray([[lay.k_scale, lay.v_scale] for lay in layers], jnp.float32)

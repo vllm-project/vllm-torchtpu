@@ -548,28 +548,28 @@ def build_wholestep_call(
             manager_pages=KEY_MP,
             ring_ids=all_ring_ids(tables_flat, context)[lo:hi],
         )
-        return tuple(d[n] for n in names) + d["ring_raw"]
+        return tuple(d[n] for n in names) + d["ring_raw"] + (d["rope_rows"],)
 
-    # Kernel extras, then the raw ring rows and tags the cache writer reuses.
+    # Kernel extras, then the raw ring rows, tags and rope rows the cache writer reuses.
     inputs = jax.shard_map(
         per_rank_inputs,
         mesh=mesh,
         in_specs=(tp, rep, rep, rep, rep, rep),
-        out_specs=out_specs_in + (tp, tp),
+        out_specs=out_specs_in + (tp, tp, tp),
         check_vma=False,
     )
     inputs_t = jax.shard_map(
         lambda *a: per_rank_inputs(*a, lo=n_att, hi=n_qsa),
         mesh=mesh,
         in_specs=(tp, rep, rep, rep, rep, rep),
-        out_specs=out_specs_in + (tp, tp),
+        out_specs=out_specs_in + (tp, tp, tp),
         check_vma=False,
     )
 
     dcp_size = main_kv_dcp()
 
     def per_rank_writes(pool, conv_ck, rec_ck, wb, kv, kr, ir, tables_flat, positions, starts,
-                        context, trig, norms_flat, ring, tags, *rest):
+                        context, trig, norms_flat, ring, tags, rope_rows, *rest):
         if tail:  # the tail kernel's rows: layer n_att of this call's QSA layers
             kv_t, kr_t, ir_t, ring_t, tags_t, *rank = rest
             kv, kr, ir = (jnp.concatenate([a, b[:1]]) for a, b in
@@ -596,12 +596,13 @@ def build_wholestep_call(
             compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim, max_query_len=T,
             num_requests=M // T, dcp=dcp, compressed_dcp=dcp if compressed_dcp() else None,
             ring_tags=(ring, tags), ring_ids=all_ring_ids(tables_flat, context),
+            trig_rows=rope_rows,
         )
 
     writes = jax.shard_map(
         per_rank_writes,
         mesh=mesh,
-        in_specs=(tp, tp, tp, rep, tp, tp, tp, rep, rep, rep, rep, rep, rep, tp, tp)
+        in_specs=(tp, tp, tp, rep, tp, tp, tp, rep, rep, rep, rep, rep, rep, tp, tp, tp)
         + ((tp, tp, tp, tp, tp) if tail else ())
         + ((tp,) if dcp_size > 1 else ()),
         out_specs=tp,
@@ -629,21 +630,23 @@ def build_wholestep_call(
         rank = args[i + 4 + 2 * n_qsa :]  # main-KV DCP: the pair rank, int32 [1] per rank
         x = pad(hidden)
         rb, wb, hi = gdn_blocks(meta, NS, write, stack_rows=stack_rows)
-        *xin, ring, tags = inputs(pool, tables, positions, starts, context, trig)
+        *xin, ring, tags, rope_rows = inputs(
+            pool, tables, positions, starts, context, trig
+        )
         xs = dict(zip(names, xin, strict=True))
         xs.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
         outs = fn(pos0, x, *(xs[k] for k in fn.extra_names), *w)
         res, conv_ck, rec_ck, kv, kr, ir = outs[:6]
         extra: tuple = ()
         if tail:  # the pool is read-only in both kernels; every write follows them
-            *xin_t, ring_t, tags_t = inputs_t(
+            *xin_t, ring_t, tags_t, _ = inputs_t(
                 pool, tables, positions, starts, context, trig
             )
             xt = dict(zip(names, xin_t, strict=True))
             outs_t = fn_t(pos0, res, *(xt[k] for k in fn_t.extra_names), *w_t)
             res, extra = outs_t[0], tuple(outs_t[1:4]) + (ring_t, tags_t)
         pool = writes(pool, conv_ck, rec_ck, wb, kv, kr, ir, tables, positions, starts, context,
-                      trig, norms, ring, tags, *extra, *rank)
+                      trig, norms, ring, tags, rope_rows, *extra, *rank)
         return (unpad(res), pool, outs[6]) if stats else (unpad(res), pool)
 
     in_specs = (

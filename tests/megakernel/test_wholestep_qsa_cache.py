@@ -241,6 +241,10 @@ def whole(
             )
             if reuse_ring
             else None,
+            # the kernel inputs' rope rows: padded past the step's tokens
+            trig_rows=(
+                jnp.pad(trig[positions], ((0, 3), (0, 0))) if reuse_ring else None
+            ),
         )
     )
     rows = [(p["key"], p["value"], p["index_qk"][:, -INDEX_DIM:]) for p in per_layer]

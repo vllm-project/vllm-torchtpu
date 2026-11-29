@@ -36,11 +36,13 @@ def _fma(a, b, c):
     return bf16(adjusted)
 
 
-def _rope_parts(x, positions, cache, rotary_dim):
-    # Gather complete aligned rows before slicing the logical cos/sin values.
-    # Folding the slice into the gather lowers to serial partial-row reads;
-    # a [positions, 2, half] owner instead incurs a whole-table layout copy.
-    rows = jax.lax.optimization_barrier(cache[positions])
+def _rope_parts(x, positions, cache, rotary_dim, rows=None):
+    """``rows``: ``cache[positions]``, when the caller has gathered it already."""
+    if rows is None:
+        # Gather complete aligned rows before slicing the logical cos/sin values.
+        # Folding the slice into the gather lowers to serial partial-row reads;
+        # a [positions, 2, half] owner instead incurs a whole-table layout copy.
+        rows = jax.lax.optimization_barrier(cache[positions])
     half = rotary_dim // 2
     cs = rows[:, :rotary_dim].reshape(len(x), 2, half).astype(jnp.float32)
     shape = (len(x),) + (1,) * (x.ndim - 2) + (half,)
@@ -52,9 +54,9 @@ def _rope_parts(x, positions, cache, rotary_dim):
     )
 
 
-def main_rope(x, positions, cache, rotary_dim):
+def main_rope(x, positions, cache, rotary_dim, rows=None):
     """Main rotary uses promoted BF16 trig and FP32 two-product arithmetic."""
-    a, b, c, s = _rope_parts(x, positions, cache, rotary_dim)
+    a, b, c, s = _rope_parts(x, positions, cache, rotary_dim, rows)
     return jnp.concatenate(
         [bf16(a * c - b * s), bf16(b * c + a * s), x[..., rotary_dim:]], -1
     )
@@ -73,12 +75,15 @@ def index_rope(x, positions, cache, rotary_dim):
     )
 
 
-def produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim):
-    """Cached keys and values ``[T, kv_heads, D]`` from the k / v projections."""
+def produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim, trig_rows=None):
+    """Cached keys and values ``[T, kv_heads, D]`` from the k / v projections.
+    ``trig_rows``: ``trig[positions]``, when the caller has gathered it already."""
     head_dim = nk.shape[0]
     key = key.reshape(len(key), key.shape[1] // head_dim, head_dim)
     value = value.reshape(len(value), value.shape[1] // head_dim, head_dim)
-    key = main_rope(gemma_norm(key, nk, norm_eps), positions, trig, rotary_dim)
+    key = main_rope(
+        gemma_norm(key, nk, norm_eps), positions, trig, rotary_dim, trig_rows
+    )
     # VLLM_TPU_QSA_PREFILL_BOUND_STAB: this layer's key norm bound for the
     # prefill attention traced next (no-op when the bound stabilizer is off).
     from vllm_torchtpu.kernels.qwen4_exp import block_sparse_gqa_prefill as bsp
