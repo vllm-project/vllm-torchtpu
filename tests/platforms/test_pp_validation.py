@@ -314,16 +314,58 @@ def _glm52(**overrides):
     return SimpleNamespace(**fields)
 
 
+def _with_dcp(config, dcp):
+    config.parallel_config.decode_context_parallel_size = dcp
+    return config
+
+
 def test_rejects_a_stage_starting_on_a_shared_topk_layer(monkeypatch):
-    # The default 39/39 split starts stage 1 at layer 39, which reuses layer
-    # 38's top-k.
+    # The default 39/39 split starts stage 1 at layer 39, which reuses layer 38's.
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
     with pytest.raises(
         NotImplementedError,
         match=r"reuses the top-k \(stage 1 starts at layer 39\)"
         r".*VLLM_PP_LAYER_PARTITION",
     ):
-        validate_pipeline_parallel_config(_config(pp=2, hf_config=_glm52()))
+        validate_pipeline_parallel_config(
+            _with_dcp(_config(pp=2, hf_config=_glm52()), 2)
+        )
+
+
+@pytest.mark.parametrize("pp", [2, 8, 16])
+def test_dcp1_admits_the_default_split(monkeypatch, pp):
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    validate_pipeline_parallel_config(_with_dcp(_config(pp=pp, hf_config=_glm52()), 1))
+
+
+def test_dcp_without_the_small_bucket_variants_admits_the_default_split(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    monkeypatch.setattr(envs, "TPU_DCP_MLA_SEND_LAYOUT", False)
+    monkeypatch.setattr(envs, "TPU_MLA_FUSED_SMALL_A2A", False)
+    monkeypatch.setattr(envs, "TPU_INDEXER_QB_OVERLAP", False)
+    validate_pipeline_parallel_config(_with_dcp(_config(pp=8, hf_config=_glm52()), 2))
+
+
+@pytest.mark.parametrize(
+    "knob",
+    ["TPU_DCP_MLA_SEND_LAYOUT", "TPU_MLA_FUSED_SMALL_A2A", "TPU_INDEXER_QB_OVERLAP"],
+)
+def test_any_small_bucket_variant_keeps_the_refusal(monkeypatch, knob):
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    for k in (
+        "TPU_DCP_MLA_SEND_LAYOUT",
+        "TPU_MLA_FUSED_SMALL_A2A",
+        "TPU_INDEXER_QB_OVERLAP",
+    ):
+        monkeypatch.setattr(envs, k, k == knob)
+    with pytest.raises(NotImplementedError, match="TPU_DCP_MLA_SEND_LAYOUT=0"):
+        validate_pipeline_parallel_config(
+            _with_dcp(_config(pp=8, hf_config=_glm52()), 2)
+        )
 
 
 @pytest.mark.parametrize("partition", ["42,36", "38,40"])
@@ -337,9 +379,12 @@ def test_topk_pattern_overrides_the_frequency(monkeypatch):
     pattern = ["F", "S", "S", "F"]
     with pytest.raises(NotImplementedError, match="starts at layer 2"):
         validate_pipeline_parallel_config(
-            _config(
-                pp=2,
-                hf_config=_glm52(num_hidden_layers=4, index_topk_pattern=pattern),
+            _with_dcp(
+                _config(
+                    pp=2,
+                    hf_config=_glm52(num_hidden_layers=4, index_topk_pattern=pattern),
+                ),
+                2,
             )
         )
 
