@@ -47,7 +47,7 @@ def stacked_mm(x: jax.Array, w: jax.Array, li: jax.Array, out_dtype=F32, tn: int
 
 
 def wmm(x: jax.Array, w: jax.Array, li: int | jax.Array, out_dtype=F32) -> jax.Array:
-    """x @ w[li] (f32 accumulation) as out_dtype: XLA for a static li, stacked_mm for a traced one."""
+    """x @ w[li] (f32 accumulation) as out_dtype: XLA for a static li, else stacked_mm."""
     if isinstance(li, int):
         return jnp.dot(x, w[li], preferred_element_type=F32).astype(out_dtype)
     return stacked_mm(x, w, li, out_dtype)

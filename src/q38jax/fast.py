@@ -841,7 +841,7 @@ def _select_sp_split(qi: jax.Array, kc: jax.Array, seq_len, layer: int,
     j = jnp.arange(kpages.shape[0] // C.DCP, dtype=jnp.int32)
     vals, gids = [], []
     for h in range(C.DCP):
-        pages = kpages[(j // per) * (per * C.DCP) + h * per + j % per]
+        pages = kpages[0] + (j // per) * (per * C.DCP) + h * per + j % per  # kpages: an iota
         v, g = _select_shard(qi, kc, seq_len, jnp.int32(h), layer * C.DCP + h, page_indices=pages)
         vals.append(v)
         gids.append(g)
@@ -859,7 +859,7 @@ def _select_sp_pair(qi: jax.Array, kc: jax.Array, c0, d, layer: int,
     r = d % C.DCP
     per = C.DCP_PAGE // (C.COMPRESS * C.KC_PAGE)  # kc pages per owned DCP page
     j = jnp.arange(kpages.shape[0] // C.DCP, dtype=jnp.int32)
-    pages = kpages[(j // per) * (per * C.DCP) + r * per + j % per]
+    pages = kpages[0] + (j // per) * (per * C.DCP) + r * per + j % per
     vals, gid = _select_shard(_pair_gather(qi).reshape(2 * tl, C.NIDX, C.DIDX), kc,
                               c0 + (d // C.DCP + 1) * 2 * tl, r, layer, page_indices=pages)
     own = dcp_own_selection(jnp.stack([vals, _partner(vals)]), jnp.stack([gid, _partner(gid)]),
@@ -1146,7 +1146,7 @@ def _sp_batches(qi: jax.Array, kc: jax.Array, kpages: jax.Array, seq_ends: list,
 
     per = C.DCP_PAGE // (C.COMPRESS * C.KC_PAGE)
     jp = jnp.arange(kpages.shape[0] // C.DCP, dtype=jnp.int32)
-    pages = [kpages[(jp // per) * (per * C.DCP) + h * per + jp % per] for h in range(C.DCP)]
+    pages = [kpages[0] + (jp // per) * (per * C.DCP) + h * per + jp % per for h in range(C.DCP)]
     kv_new = kv_update()
     rows = [slice(b * rb, (b + 1) * rb) for b in range(nb)]
     qs: list[tuple[jax.Array, jax.Array]] = []
