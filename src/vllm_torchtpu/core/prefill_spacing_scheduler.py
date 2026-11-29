@@ -53,6 +53,8 @@ warmest-first admission, each step this scheduler:
   (running chunks, then the waiting window, each shortest first), the whole
   remaining prefills that fit the largest prefill-token bin whose measured
   step time stays within every decoding request's slack (no chunk is cut).
+  Each such step costs every decoding request its extra time, so a bin fits
+  only while that slack covers ``VLLM_TPU_PREFILL_TPOT_FIT_HORIZON`` times it.
 
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.prefill_spacing_scheduler.PrefillSpacingScheduler``.
@@ -100,6 +102,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.tpot_target_s = envs.VLLM_TPU_PREFILL_TPOT_TARGET_MS / 1e3
         self.max_hold_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S
         self.priced = envs.VLLM_TPU_PREFILL_TPOT_PRICED
+        self.fit_horizon = envs.VLLM_TPU_PREFILL_TPOT_FIT_HORIZON
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
         # Decoding request id -> when it was first scheduled to decode, and
@@ -303,7 +306,9 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         fit = 0
         for tokens in _FIT_BINS:
             step_s = self._bin_s.get(tokens)
-            if step_s is not None and step_s - decode_s < self._slack_s:
+            if step_s is not None and (
+                (step_s - decode_s) * self.fit_horizon < self._slack_s
+            ):
                 fit = tokens
         return fit
 

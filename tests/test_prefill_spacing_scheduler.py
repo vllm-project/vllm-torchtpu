@@ -22,6 +22,7 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.request import Request
 
 from tests.test_srpt_prefill_scheduler import _build_real_scheduler
+from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.core import prefill_spacing_scheduler as pss
 from vllm_torchtpu.core.prefill_spacing_scheduler import PrefillSpacingScheduler
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
@@ -277,6 +278,24 @@ def test_priced_hold_runs_only_whole_prefills_that_fit_the_slack(
     if not priced:  # flag off: decode-only whatever the bins say
         scheduled = {"dec"}
     scheduler._bin_s = dict(bin_s)
+    scheduler.add_request(_request("short", 16, hasher, seed=3))
+    assert set(scheduler.schedule().num_scheduled_tokens) == scheduled
+
+
+@pytest.mark.parametrize(
+    ("fit_horizon", "scheduled"), [(1.0, {"dec", "short"}), (1.5, {"dec"})]
+)
+def test_fit_horizon_scales_the_priced_step_price(
+    model_config, monkeypatch, fit_horizon, scheduled
+):
+    # A 512-token step 0.03 s longer than decode against 0.037 s of slack.
+    monkeypatch.setenv("VLLM_TPU_PREFILL_TPOT_FIT_HORIZON", str(fit_horizon))
+    scheduler, _, hasher = _tpot_scheduler(model_config, monkeypatch, target_ms=40.3)
+    assert scheduler.fit_horizon == fit_horizon
+    name = "VLLM_TPU_PREFILL_TPOT_FIT_HORIZON"
+    assert name in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    scheduler.priced = True
+    scheduler._bin_s = {512: 0.07}
     scheduler.add_request(_request("short", 16, hasher, seed=3))
     assert set(scheduler.schedule().num_scheduled_tokens) == scheduled
 

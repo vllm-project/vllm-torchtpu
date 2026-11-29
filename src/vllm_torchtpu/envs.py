@@ -278,6 +278,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_TPOT_TARGET_MS: float = 0.0
     VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S: float = 10.0
     VLLM_TPU_PREFILL_TPOT_PRICED: bool = False
+    VLLM_TPU_PREFILL_TPOT_FIT_HORIZON: float = 1.0
     VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON: float = 1.0
     VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S: float = 0.0
     VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH: bool = False
@@ -1773,6 +1774,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # whole remaining prefills up to the largest prefill-token bin (512-4096)
     # whose measured step time fits every decoding request's slack.
     "VLLM_TPU_PREFILL_TPOT_PRICED": env_bool("VLLM_TPU_PREFILL_TPOT_PRICED"),
+    # PrefillSpacingScheduler, priced hold: a prefill-token bin fits only while
+    # every decoding request's slack covers this many times its extra step time.
+    "VLLM_TPU_PREFILL_TPOT_FIT_HORIZON": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TPOT_FIT_HORIZON", 1.0
+    ),
     # PrefillSpacingScheduler: the TPOT target defers prefill while a decoding
     # request's slack is below this many long-chunk step prices (long minus
     # decode step time). Above 1 it also covers the step async scheduling has
