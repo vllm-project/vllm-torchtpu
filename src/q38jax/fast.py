@@ -186,100 +186,99 @@ def _kk(k_ref, r0: int, r1: int, n: int, h: int, dk: int) -> jax.Array:
     return jax.lax.dot_general(ki, kj, (((1,), (1,)), ((), ())), preferred_element_type=F32)
 
 
-def _fs_nat_kernel(k_ref, g_ref, b_ref, t_ref, kkh_ref, kk_scr, kkl_scr, tl_scr):
-    """_fs_block for v head rep r = program id, both diagonal blocks. k [T, Hk * DK];
-    g/beta [m, b, L]; T out [L * b, m * b]: rows (problem, i), lanes (block, j), L = n * Hk
-    problems (chunk, qk head); kkh out [n, Hk, b, c]: kk's second-block rows for the couple
-    kernel. kk rows (problem, i) go to the lanes by sublane-strided loads and full-tile
-    transposes, T rows back by strided stores."""
-    m, b, nh = g_ref.shape
+def _fs_couple_kernel(k_ref, gl_ref, bl_ref, gr_ref, br_ref, td_ref, tb_ref, kk_scr, kkl_scr,
+                      tl_scr):
+    """T for v head rep r = program id. _fs_block on both diagonal blocks: k [T, Hk * DK];
+    gl/bl [m, b, L]; td out [L * b, m * b]: rows (problem, i), lanes (block, j), L = n * Hk
+    problems (chunk, qk head); kk rows (problem, i) go to the lanes by sublane-strided loads and
+    full-tile transposes, T rows back by strided stores. Then tb out [n, Hk, b, c] = [T21 | T22]
+    with T21 = -T22 E21 T11, E21 = diag(beta_hi) (kk[hi, lo] * exp(g_hi - g_lo)) (f32 matmuls);
+    gr/br [n, Hk, rep, c] the g / beta rows."""
+    m, b, nh = gl_ref.shape
     c = m * b
     hk = nh // (k_ref.shape[0] // c)
     dk = k_ref.shape[1] // hk
+    r = pl.program_id(0)
 
-    @pl.when(pl.program_id(0) == 0)
+    @pl.when(r == 0)
     def _():
         for p in range(nh):
-            kk = _kk(k_ref, (p // hk) * c, (p // hk) * c, c, p % hk, dk)
-            kk_scr[pl.ds(p * c, c)] = kk
-            kkh_ref[p // hk, p % hk] = kk[b:]
+            kk_scr[pl.ds(p * c, c)] = _kk(k_ref, (p // hk) * c, (p // hk) * c, c, p % hk, dk)
         for i in range(c):
             col = kk_scr[pl.ds(i, nh, stride=c), :].T  # [c, L]
             kkl_scr[i // b, i % b] = col[(i // b) * b : (i // b + 1) * b]
 
     for blk in range(m):
-        _fs_block(kkl_scr.at[blk], g_ref.at[blk], b_ref.at[blk], tl_scr.at[blk])
+        _fs_block(kkl_scr.at[blk], gl_ref.at[blk], bl_ref.at[blk], tl_scr.at[blk])
     for i in range(b):
-        t_ref[pl.ds(i, nh, stride=b), :] = jnp.concatenate(
+        td_ref[pl.ds(i, nh, stride=b), :] = jnp.concatenate(
             [tl_scr[blk, i] for blk in range(m)], 0).T
 
-
-def _couple_kernel(td_ref, kk_ref, g_ref, b_ref, t_ref):
-    """Full T from its diagonal blocks: T21 = -T22 E21 T11, E21 = A[hi, lo] = diag(beta_hi) M,
-    M = kk[hi, lo] * exp(g_hi - g_lo). td [rep, nb, hk, h, 2h] (lanes: T11 row | T22 row),
-    kk [nb, hk, h, 2h] (rows hi), g/beta rows [nb, hk, rep, 2h], T out [nb, hv, 2h, 2h]."""
-    rep, nb, hk, h, _ = td_ref.shape
-    dot = lambda a, b: jnp.dot(a, b, preferred_element_type=F32)  # Mosaic's f32 contraction
-    left = jax.lax.broadcasted_iota(jnp.int32, (h, 2 * h), 1) < h
-    zero = jnp.zeros((h, h), F32)
-    for ci in range(nb):
-        for v in range(hk * rep):
-            d = td_ref[v % rep, ci, v // rep]
-            gr = g_ref[ci, v // rep, pl.ds(v % rep, 1), :]
-            br = b_ref[ci, v // rep, pl.ds(v % rep, 1), :]
-            gi = jnp.broadcast_to(gr[:, h:], (h, h)).T  # [i, j] = g_(h+i)
-            m = kk_ref[ci, v // rep, :, :h] * jnp.exp(gi - gr[:, :h])
-            t21 = -dot(d[:, h:] * br[:, h:], dot(m, d[:, :h]))
-            t_ref[ci, v, :h] = jnp.where(left, d, 0.0)
-            t_ref[ci, v, h:] = jnp.where(left, jnp.concatenate([t21, zero], 1), d)
+    dot = lambda x, y: jnp.dot(x, y, preferred_element_type=F32)  # Mosaic's f32 contraction
+    left = jax.lax.broadcasted_iota(jnp.int32, (b, c), 1) < b
+    zero = jnp.zeros((b, b), F32)
+    for p in range(nh):
+        ci, h = p // hk, p % hk
+        d = td_ref[pl.ds(p * b, b), :]
+        gr = gr_ref[ci, h, pl.ds(r, 1), :]
+        br = br_ref[ci, h, pl.ds(r, 1), :]
+        gi = jnp.broadcast_to(gr[:, b:], (b, b)).T  # [i, j] = g_(b+i)
+        e = kk_scr[pl.ds(p * c + b, b), pl.ds(0, b)] * jnp.exp(gi - gr[:, :b])
+        t21 = -dot(d[:, b:] * br[:, b:], dot(e, d[:, :b]))
+        tb_ref[ci, h] = jnp.where(left, jnp.concatenate([t21, zero], 1), d)
 
 
 def _wy_inverse(k: jax.Array, g: jax.Array, bt: jax.Array, gl: jax.Array,
-                bl: jax.Array) -> jax.Array:
+                bl: jax.Array) -> tuple[jax.Array, jax.Array]:
     """T = (I + A)^-1 per chunk and v head, A = strict_lower(beta_i k_i.k_j exp(g_i - g_j)).
 
     k [T, Hk, DK] bf16; g, bt [n, Hk, rep, c] chunk-local cumsum of g and beta; gl, bl the same
-    in the FS layout (see _gdn_prep). Returns [n, Hv, c, c]. Diagonal (c/2)-blocks by forward
-    substitution, then T21 = -T22 E21 T11 (f32 matmuls, E21 formed in-kernel).
+    in the FS layout (see _gdn_prep). Returns (td, tb) [rep, n, Hk, c/2, c]: T's upper half rows
+    are td's with lanes >= c/2 zeroed (see _t_rows), its lower half is tb. Diagonal (c/2)-blocks
+    by forward substitution, then T21 = -T22 E21 T11, in one kernel.
     """
     n, hk, rep, c = g.shape
-    hv, m, fs = hk * rep, 2, c // 2
+    m, fs = 2, c // 2
     k2 = k.reshape(n * c, -1)
     with jax.named_scope("fs"):
         nh = n * hk  # FS lanes: (chunk, qk head), one grid step per v head rep
         vec = pl.BlockSpec((m, None, fs, nh), lambda r: (0, r, 0, 0))
-        td, kkh = pl.pallas_call(
-            _fs_nat_kernel, grid=(rep,),
-            in_specs=[pl.BlockSpec(k2.shape, lambda r: (0, 0)), vec, vec],
+        full = lambda x: pl.BlockSpec(x.shape, lambda r: (0,) * x.ndim)
+        td, tb = pl.pallas_call(
+            _fs_couple_kernel, grid=(rep,),
+            in_specs=[full(k2), vec, vec, full(g), full(bt)],
             out_specs=[pl.BlockSpec((nh * fs, c), lambda r: (r, 0)),
-                       pl.BlockSpec((n, hk, fs, c), lambda r: (0, 0, 0, 0))],
+                       pl.BlockSpec((None, n, hk, fs, c), lambda r: (r, 0, 0, 0, 0))],
             out_shape=[jax.ShapeDtypeStruct((rep * nh * fs, c), F32),
-                       jax.ShapeDtypeStruct((n, hk, fs, c), F32)],
+                       jax.ShapeDtypeStruct((rep, n, hk, fs, c), F32)],
             scratch_shapes=[pltpu.VMEM((nh * c, c), F32), pltpu.VMEM((m, fs, fs, nh), F32),
                             pltpu.VMEM((m, fs, fs, nh), F32)],
             compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
                                                  vmem_limit_bytes=48 * 2**20),
-            interpret=pallas_interpret())(k2, gl, bl)
-    with jax.named_scope("lvl"):
-        nb, hb = math.gcd(n, 8), math.gcd(hv, HG)
-        rows = pl.BlockSpec((nb, hb // rep, rep, c), lambda i, j: (i, j, 0, 0))
-        t = pl.pallas_call(
-            _couple_kernel, grid=(n // nb, hv // hb),
-            in_specs=[pl.BlockSpec((rep, nb, hb // rep, fs, c), lambda i, j: (0, i, j, 0, 0)),
-                      pl.BlockSpec((nb, hb // rep, fs, c), lambda i, j: (i, j, 0, 0)),
-                      rows, rows],
-            out_specs=pl.BlockSpec((nb, hb, c, c), lambda i, j: (i, j, 0, 0)),
-            out_shape=jax.ShapeDtypeStruct((n, hv, c, c), F32),
-            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
-            interpret=pallas_interpret())(td.reshape(rep, n, hk, fs, c), kkh, g, bt)
-    return t
+            interpret=pallas_interpret())(k2, gl, bl, g, bt)
+    return td.reshape(rep, n, hk, fs, c), tb
+
+
+def _t_rows(td: jax.Array, tb: jax.Array) -> jax.Array:
+    """T [c, c] from td [c/2, c] (lanes: T11 row | T22 row) and tb [c/2, c] = [T21 | T22]."""
+    left = jax.lax.broadcasted_iota(jnp.int32, td.shape, 1) < td.shape[0]
+    return jnp.concatenate([jnp.where(left, td, 0.0), tb], 0)
+
+
+def _full_t(tinv: tuple[jax.Array, jax.Array]) -> jax.Array:
+    """[n, Hv, c, c] from _wy_inverse's (td, tb)."""
+    rep, n, hk, fs, c = tinv[0].shape
+    td, tb = (jnp.transpose(x, (1, 2, 0, 3, 4)).reshape(n, hk * rep, fs, c) for x in tinv)
+    return jax.vmap(jax.vmap(_t_rows))(td, tb)
 
 
 HG = 6  # v heads per recurrence grid step (2 qk heads)
 
 
-def _out_body(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, brow_ref, nw_ref, st_scr, y_ref):
+def _out_body(q_ref, k_ref, v_ref, z_ref, t_of: Callable[[int, int], jax.Array], gr_ref,
+              brow_ref, nw_ref, st_scr, y_ref):
     """nb chunks of c tokens, HG v heads, from S^T in st_scr [HG, DK, DV] (updated in place).
+    t_of(ci, h): T of chunk ci, v head h.
 
     Per chunk and v head (WY form, T from _wy_inverse): w = T (beta e^g k), u = T (beta v),
     vn = u - w S^T, o = (q e^g) S^T + (qk * decay) vn, S^T <- e^g_last S^T + (k^T e^(g_last-g)) vn;
@@ -312,7 +311,7 @@ def _out_body(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, brow_ref, nw_ref, st_sc
                 eg = jnp.exp(gcl if c == dk else jnp.broadcast_to(gcl[:, :1], (c, dk)))
                 g_last = gr[:, c - 1 :]
                 vb = v_ref[rows, pl.ds(h * dk, dk)]
-                wu = dot(t_ref[ci, h] * br, jnp.concatenate([eg * kq, vb.astype(F32)], 1))
+                wu = dot(t_of(ci, h) * br, jnp.concatenate([eg * kq, vb.astype(F32)], 1))
                 out.append((jnp.concatenate([wu[:, :dk], qq * eg], 0), wu[:, dk:],
                             jnp.concatenate([qk * decay, kqt * jnp.exp(g_last - gr)], 0), g_last))
         return out
@@ -344,7 +343,8 @@ def _gdn_kernel(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, brow_ref, nw_ref, s0_
     def _():
         st_scr[...] = s0_ref[...]
 
-    _out_body(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, brow_ref, nw_ref, st_scr, y_ref)
+    _out_body(q_ref, k_ref, v_ref, z_ref, lambda ci, h: t_ref[ci, h], gr_ref, brow_ref, nw_ref,
+              st_scr, y_ref)
 
 
 def _map_init(st_scr):
@@ -444,6 +444,7 @@ def gdn_outputs(q, k, v, z, g, beta, norm_w, s0, chunk: int = 128, block: int = 
     """
     t, hv = g.shape
     grow, brow, tinv = prep or gdn_prep_all(k, g, beta, chunk)
+    tinv = _full_t(tinv)
     hg = grow.shape[2]
     dv = C.DV
     nwb = pl.BlockSpec((1, dv), lambda h, i: (0, 0))
@@ -479,6 +480,7 @@ def gdn_prep_all(k, g, beta, chunk: int = 128, hg: int = HG):
 def gdn_state_map(k, v, prep, chunk: int = 128, block: int = 8) -> jax.Array:
     """[Hv, DK, DV + DK]: per v head [B | M] of the token range's map S^T -> M S^T + B."""
     grow, brow, tinv = prep
+    tinv = _full_t(tinv)
     n, _, hg, _ = grow.shape
     gcol, bcol = jnp.swapaxes(grow, 2, 3), jnp.swapaxes(brow, 2, 3)
     hv = v.shape[1] // C.DV
@@ -505,7 +507,7 @@ GDN_COLLECTIVE_ID = 3  # barrier semaphore id (the reused MoE kernels take 0)
 WG = 3  # v heads per wavefront step (one qk head)
 
 
-def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, brow_ref, nw_ref,
+def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, td_ref, tb_ref, gr_ref, brow_ref, nw_ref,
                      x0_ref, y_ref, xo_ref, land, fin, send, recv, recv_fin):
     """Device me runs head group g = s - me at step s from its entering state in land[g] (device 0:
     x0 from the group's owner, else pushed by device me - 1) and pushes the state it leaves to
@@ -541,7 +543,8 @@ def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, brow_ref
     @pl.when(jnp.logical_and(g >= 0, g < ng))
     def _():
         push(land.at[g], land.at[g], recv.at[g], me).wait_recv()
-        _out_body(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, brow_ref, nw_ref,
+        _out_body(q_ref, k_ref, v_ref, z_ref,
+                  lambda ci, h: _t_rows(td_ref[h, ci], tb_ref[h, ci]), gr_ref, brow_ref, nw_ref,
                   land.at[g], y_ref)
         owner = g // go
 
@@ -580,11 +583,14 @@ def gdn_cp_wave(q, k, v, z, norm_w, x0, prep, chunk: int = 128):
     t = n * chunk
     dk, dv = C.DK, C.DV
     go = x0.shape[0] // wg
+    if tinv[0].shape[0] != wg:
+        raise ValueError(f"wavefront GDN: groups of {wg} v heads, {tinv[0].shape[0]} per qk head")
     if go * nd != ng:
         raise ValueError(f"wavefront GDN: {ng} groups of {wg} heads over {nd} devices holding "
                          f"{x0.shape[0]} heads each")
     me = jax.lax.axis_index(AX).astype(jnp.int32).reshape(1)
     grp = lambda s, m: jnp.clip(s - m[0], 0, ng - 1)
+    tblk = pl.BlockSpec((wg, n, None, chunk // 2, chunk), lambda s, m: (0, 0, grp(s, m), 0, 0))
     col = lambda a: pl.BlockSpec((t, a.shape[1] // ng), lambda s, m: (0, grp(s, m)))
     full = lambda *sh: pl.BlockSpec(sh, lambda s, m: (0,) * len(sh))
     with jax.named_scope("cpk"):
@@ -593,7 +599,7 @@ def gdn_cp_wave(q, k, v, z, norm_w, x0, prep, chunk: int = 128):
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1, grid=(nd + ng - 1,),
                 in_specs=[col(q), col(k), col(v), col(z),
-                          pl.BlockSpec((n, wg, chunk, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
+                          tblk, tblk,
                           pl.BlockSpec((n, None, wg, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
                           pl.BlockSpec((n, None, wg, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
                           full(1, dv), full(go * wg, dk, dv)],
@@ -608,7 +614,7 @@ def gdn_cp_wave(q, k, v, z, norm_w, x0, prep, chunk: int = 128):
                 dimension_semantics=("arbitrary",), collective_id=GDN_COLLECTIVE_ID,
                 vmem_limit_bytes=48 * 2**20),
             interpret=pltpu.InterpretParams() if pallas_interpret() else False,
-        )(me, q, k, v, z, tinv, grow, brow, norm_w.astype(F32).reshape(1, dv), x0)
+        )(me, q, k, v, z, *tinv, grow, brow, norm_w.astype(F32).reshape(1, dv), x0)
     return y, xo
 
 
