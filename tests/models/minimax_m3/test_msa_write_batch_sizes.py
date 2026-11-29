@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_fp4
+from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_fp4, msa_write
 
 PAGE, D, PAGES = 128, 128, 64
 ENV = "TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS"
@@ -46,7 +46,7 @@ def _batch(rng, q_lens, num_tokens):
     return jnp.asarray(pages), jnp.asarray(pos)
 
 
-def _reference(kv, idx, sc, k, v, ik, pages, pos):
+def _reference(kv, idx, sc, k, v, ik, pages, pos, row0=0):
     """The same writes as numpy scatters over unpacked caches."""
     k_nib, k_scale = msa_fp4.quantize(msa_fp4.rotate_keys(k))
     v_nib, v_scale = msa_fp4.quantize(msa_fp4.rotate_keys(v))
@@ -65,7 +65,7 @@ def _reference(kv, idx, sc, k, v, ik, pages, pos):
         kv_nib[page, slot] = kv_rows[i]
         idx_nib[page, slot] = np.asarray(i_nib)[i]
         idx_scale[page, slot] = np.asarray(i_scale)[i]
-        sc[page, : scales.shape[1], slot] = scales[i]
+        sc[page, row0 : row0 + scales.shape[1], slot] = scales[i]
     return (
         msa_fp4.pack_rows(jnp.asarray(kv_nib)),
         msa_fp4.pack_rows(jnp.asarray(idx_nib), jnp.asarray(idx_scale)),
@@ -109,4 +109,37 @@ def test_write_fp4_matches_reference(monkeypatch, in_kernel, q_lens, num_tokens)
         np.testing.assert_array_equal(
             np.asarray(msa_fp4.pages_of(a)).view(np.uint8),
             np.asarray(b).view(np.uint8),
+        )
+
+
+@pytest.mark.parametrize("heads", [1, 2])
+@pytest.mark.parametrize(
+    "q_lens,num_tokens,row0",
+    [([8, 8], 16, 0), ([8] * 6, 48, 0), ([8] * 11, 96, 2), ([8, 100, 8], 128, 0)],
+)
+def test_write_fp4_runs_matches_reference(heads, q_lens, num_tokens, row0):
+    """The in-kernel quantize (`msa_write.write_fp4_runs`) against the XLA reference."""
+    rng = np.random.default_rng(num_tokens + heads)
+    pages, pos = _batch(rng, q_lens, num_tokens)
+    kv = jnp.asarray(
+        rng.integers(0, 256, (PAGES, PAGE // 8, 4, 2 * heads * D)), jnp.uint8
+    )
+    idx = jnp.asarray(rng.integers(0, 256, (PAGES, PAGE // 8 + 1, 4, D)), jnp.uint8)
+    sc = jnp.asarray(
+        rng.uniform(0.0, 1.0, (PAGES, msa_fp4.SCALE_ROWS, PAGE)), jnp.float32
+    )
+    k = rng.standard_normal((num_tokens, heads, D)) * rng.uniform(
+        0.1, 4.0, (num_tokens, heads, 1)
+    )
+    k[0, 0] = 0.0  # scale 0
+    k = jnp.asarray(k, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((num_tokens, heads, D)), jnp.bfloat16)
+    ik = jnp.asarray(rng.standard_normal((num_tokens, D)), jnp.bfloat16)
+    got = msa_write.write_fp4_runs(
+        kv, idx, sc, row0, k, v, ik, pages, pos % PAGE, max_runs=40, interpret=True
+    )
+    want = _reference(kv, idx, sc, k, v, ik, pages, pos, row0)
+    for a, b in zip(got, want):
+        np.testing.assert_array_equal(
+            np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8)
         )
