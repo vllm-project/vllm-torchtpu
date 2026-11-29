@@ -21,11 +21,10 @@ utils.py holds the v0.33.0 helpers the copies call that v0.34.0 deletes. The
 layout mirrors upstream's vllm/v1/ so each file diffs cleanly against its
 source.
 
-Only imports differ from upstream, except in two files. worker/gpu_model_runner.py
+Only imports differ from upstream, except in worker/gpu_model_runner.py, which
 keeps only the GPUModelRunner methods TPUModelRunner reaches (including the
 ones vLLM's WorkerBase looks up by name) and drops the GPU-only drafter,
-sampler, CUDA graph and n-gram GPU code. worker/ec_connector_model_runner_mixin.py
-keeps only maybe_save_ec_to_connector. Rules for edits are in
+sampler, CUDA graph and n-gram GPU code. Rules for edits are in
 docs/developers_guide/coding_guidance.md (R-3.1). Moving TPUModelRunner onto
 Model Runner V2 retires this package:
 https://github.com/vllm-project/vllm-torchtpu/issues/3723
