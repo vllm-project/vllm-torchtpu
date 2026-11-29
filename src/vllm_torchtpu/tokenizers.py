@@ -68,7 +68,10 @@ def _tpu_deepseek_v4_tokenizer(tokenizer: Any) -> Any:
             # The V4 encoder renders ``conversation`` when it is there and
             # ``messages`` otherwise; the V4.1 encoder renders ``messages``
             # and ignores the kwarg. Mark both so either encoder sees it.
-            if kwargs.pop("continue_final_message", False):
+            # The flag itself stays in kwargs: the pinned tokenizers ignore
+            # it, and a V4.1 tokenizer that drops caller-set ``wo_eos`` reads
+            # the flag instead.
+            if kwargs.get("continue_final_message", False):
                 marked_messages = _mark_continued_turn(messages)
                 if "conversation" in kwargs:
                     kwargs["conversation"] = _mark_continued_turn(
@@ -102,8 +105,7 @@ class TpuDeepseekV4Tokenizer(TokenizerLike):
 # TODO(vllm v0.34.0): Delete TpuDeepseekV41Tokenizer and the "deepseek_v41"
 # registration below once pinned to vLLM v0.34.0 (vllm-project/vllm#62729),
 # where encode_messages in vllm/tokenizers/deepseek_v41_encoding.py honors
-# continue_final_message directly (popping it in _TpuDeepseekV4Tokenizer
-# would otherwise bypass upstream handling).
+# continue_final_message directly.
 class TpuDeepseekV41Tokenizer(TokenizerLike):
     """Registry entry point for ``tokenizer_mode=deepseek_v41``."""
 

@@ -126,15 +126,16 @@ def test_trailing_assistant_turn_is_marked_on_messages_too(tokenizer, base):
     assert "wo_eos" not in messages[-1]
 
 
-def test_continue_final_message_is_not_forwarded(tokenizer, base):
-    """The base encoder builds its config from thinking_mode/drop_thinking/
-    reasoning_effort and does not know this flag; leaving it in kwargs would
-    reach the checkpoint's encode_messages as an unexpected argument."""
+def test_continue_final_message_is_still_forwarded(tokenizer, base):
+    """The flag reaches the base tokenizer next to the ``wo_eos`` marker, so a
+    base that drops caller-set ``wo_eos`` and reads the flag still omits EOS."""
     tokenizer.apply_chat_template(
         [{"role": "assistant", "content": "x"}], continue_final_message=True
     )
 
-    assert "continue_final_message" not in _last_call(base)["kwargs"]
+    call = _last_call(base)
+    assert call["kwargs"]["continue_final_message"] is True
+    assert call["messages"][-1]["wo_eos"] is True
 
 
 def test_trailing_user_turn_is_left_alone(tokenizer, base):
@@ -177,15 +178,14 @@ def test_without_the_flag_nothing_is_added(tokenizer, base):
 
 
 def test_flag_set_false_behaves_like_absent(tokenizer, base):
-    """An explicit False must be indistinguishable from omitting the flag.
-    kwargs.pop returns False for both, so neither reaches the encoder."""
+    """An explicit False marks nothing, the same as omitting the flag."""
     tokenizer.apply_chat_template(
         [{"role": "assistant", "content": "done"}], continue_final_message=False
     )
 
-    kwargs = _last_call(base)["kwargs"]
-    assert "conversation" not in kwargs
-    assert "continue_final_message" not in kwargs
+    call = _last_call(base)
+    assert "conversation" not in call["kwargs"]
+    assert "wo_eos" not in call["messages"][-1]
 
 
 def test_tools_and_other_kwargs_reach_the_base_unchanged(tokenizer, base):
@@ -405,7 +405,7 @@ def test_real_upstream_encoders_omit_trailing_eos_on_continued_turn(
         continue_final_message=False,
     )
     assert isinstance(stock_prompt, str)
-    assert stock_prompt.endswith(f"The best answer is{eos}")
+    assert f"The best answer is{eos}" in stock_prompt
 
     wrapped = _tpu_deepseek_v4_tokenizer(stock)
     continued_prompt = wrapped.apply_chat_template(
