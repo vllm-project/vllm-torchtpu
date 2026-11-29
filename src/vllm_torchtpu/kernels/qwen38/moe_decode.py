@@ -92,11 +92,11 @@ def _expert_kernel(
 
     @pl.when(e == 0)
     def _():
+        xc = pltpu.make_async_copy(x_hbm, xb, sems.at[4, 0])
+        xc.start()
         for i in range(min(NSLOT - 1, e_loc)):
             for c in copies(i):
                 c.start()
-        xc = pltpu.make_async_copy(x_hbm, xb, sems.at[4, 0])
-        xc.start()
         acc_ref[...] = jnp.zeros(acc_ref.shape, F32)
         xc.wait()
 
@@ -196,6 +196,34 @@ def expert_pass(
     )(meta, key, tw.reshape(-1), x, w["w13"], w["w13_s"], w["w2"], w["w2_s"])
 
 
+def _topk_kernel(p_ref, o_ref) -> None:
+    """Rows' top-k of p (descending, ties to the lower index, as lax.top_k) as words
+    [indices | value bits]."""
+    k = o_ref.shape[1] // 2
+    p = p_ref[...]
+    lane = jax.lax.broadcasted_iota(jnp.int32, p.shape, 1)
+    for j in range(k):
+        m = jnp.max(p, axis=-1, keepdims=True)
+        i = jnp.min(jnp.where(p == m, lane, p.shape[1]), axis=-1, keepdims=True)
+        o_ref[:, j : j + 1] = i
+        o_ref[:, k + j : k + j + 1] = pltpu.bitcast(m, jnp.int32)
+        p = jnp.where(lane == i, -1.0, p)  # probabilities are >= 0
+
+
+def topk_words(p: jax.Array, k: int) -> jax.Array:
+    """int32 [T, 2k]: lax.top_k(p, k) indices, then the values' f32 bits."""
+    if p.dtype != F32:
+        raise ValueError(f"topk_words takes f32 probabilities, got {p.dtype}")
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        _topk_kernel,
+        in_specs=[vmem],
+        out_specs=vmem,
+        out_shape=jax.ShapeDtypeStruct((p.shape[0], 2 * k), jnp.int32),
+        name="moe_decode_topk",
+    )(p)
+
+
 def moe_decode(
     m_in: jax.Array, w: dict[str, jax.Array], li: int | jax.Array
 ) -> jax.Array:
@@ -205,16 +233,16 @@ def moe_decode(
     e_loc = w["router"].shape[-1] // nd
     x = jax.lax.all_gather(m_in, AX, tiled=True)
     r = wmm(m_in, w["router"], li, BF16).astype(F32)
-    tw, ti = jax.lax.top_k(jax.nn.softmax(r, -1), C.TOPK)
-    words = jnp.concatenate([ti, jax.lax.bitcast_convert_type(tw, jnp.int32)], -1)
+    words = topk_words(jax.nn.softmax(r, -1), C.TOPK)
+    d = jax.lax.axis_index(AX).astype(jnp.int32)
     words = jax.lax.all_gather(words, AX, tiled=True)
     ti, tw = words[:, : C.TOPK], jax.lax.bitcast_convert_type(words[:, C.TOPK :], F32)
     tw = tw / jnp.sum(tw, -1, keepdims=True)  # on [T, TOPK], as the reference rounds it
-    d = jax.lax.axis_index(AX).astype(jnp.int32)
     le = ti - d * e_loc
     local = jnp.logical_and(le >= 0, le < e_loc)
     flat = jax.lax.iota(jnp.int32, ti.size)
-    key = jax.lax.sort((jnp.where(local, le, e_loc).reshape(-1) << PICK_BITS) | flat)
+    keys = (jnp.where(local, le, e_loc).reshape(-1) << PICK_BITS) | flat
+    key = jax.lax.sort(keys, is_stable=False)  # keys are distinct
     hit = (le[:, :, None] == jnp.arange(e_loc, dtype=jnp.int32)).astype(jnp.int32)
     counts = jnp.sum(hit, (0, 1))
     meta = jnp.concatenate(
