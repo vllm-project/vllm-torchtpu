@@ -4,10 +4,12 @@ Outputs checked against the reference: out [T, H]; blocks [T, 512] (ascending, -
 1 + the count of rows whose selection differs from the reference top-k on the reference's own
 scores, so that part's ref_err is the mismatch count. Sweep with --checkout <wt> --roots src.
 Q38JAX_CACHE_INIT=zero: zero prior caches (prior scores all exactly 0, the tie-heavy case).
+Q38JAX_QSA_STRESS=f: q (and so every attention score) scaled by f, a large-logit stress case.
 """
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -96,7 +98,12 @@ class Q38JaxQsa(JaxBenchCase):
         return {"kv": kv, "kc": kc, "a_in": a, "c0": run_params["context"]}
 
     def _w(self, weights):
-        return jax.tree.map(lambda a: a[0], weights)
+        w = jax.tree.map(lambda a: a[0], weights)
+        f = float(os.environ.get("Q38JAX_QSA_STRESS", "1"))  # scales q, so attention scores, by f
+        if f != 1:
+            qn = w["q_norm"]
+            w = dict(w, q_norm=(f * (1 + qn.astype(jnp.float32)) - 1).astype(qn.dtype))
+        return w
 
     def _ref_select(self, w, a_in, kc_all, c0):
         t = a_in.shape[0]

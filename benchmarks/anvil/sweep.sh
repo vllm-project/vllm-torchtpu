@@ -13,7 +13,8 @@ name=${Q38JAX_RECIPE:-${RECIPE:-q38jax_prefill}}
 name=${name%.py}
 recipe=$(mktemp /tmp/$name.XXXXXX.py)
 cp "$wt/benchmarks/anvil/$name.py" "$recipe"
-printf '\n# checkout %s state %s\n' "$wt" "$state" >> "$recipe"
+# The args too: the runner also caches reference outputs per recipe, so --env arms must differ.
+printf '\n# checkout %s state %s args %s\n' "$wt" "$state" "$*" >> "$recipe"
 cd /home/junyanxu_google_com/nfs/code/tpu-perf-forge
 python3 -m anvil --controller 172.27.0.4:50060 sweep create --script "$recipe" \
   --checkout "$wt" --roots src --topology tpu7x:2x2x1 --detach \
