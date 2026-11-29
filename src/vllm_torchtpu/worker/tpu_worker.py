@@ -448,6 +448,17 @@ class TPUWorker(WorkerBase):
                 decode_context_model_parallel_size=self.parallel_config.decode_context_parallel_size,
             )
 
+        if (
+            envs.VLLM_TPU_TP_ONESHOT_AR_PALLAS
+            and envs.VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS
+            and self.parallel_config.tensor_parallel_size > 1
+        ):
+            from vllm_torchtpu.layers.adapter.custom_ops import (
+                tp_oneshot_all_gather_op,
+            )
+
+            tp_oneshot_all_gather_op.build()
+
         pp_group = get_pp_group()
         is_first_rank = pp_group.is_first_rank
         is_last_rank = pp_group.is_last_rank

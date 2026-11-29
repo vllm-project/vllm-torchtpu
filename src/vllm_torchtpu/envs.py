@@ -404,6 +404,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_DCP_PACK_LISTS: bool = False
     VLLM_TPU_QSA_DCP_META_PARTITION: bool = False
     VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS: int = 0
+    VLLM_TPU_TP_ONESHOT_AR_PALLAS: bool = False
     VLLM_TPU_VERIFY_FUSED: bool = False
     VLLM_TPU_VERIFY_FUSED_CHECK: int = 0
     VLLM_TPU_VERIFY_FUSED_CHECK_FAULT: int = 0
@@ -2651,6 +2652,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-gather + local f32 sum (tpu_communicator.TpuDeviceCommunicator.all_reduce).
     # Faster for decode-sized tensors; not bit-identical to psum.
     "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS": env_nonnegative_int("VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", 0),
+    # With VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS: that all-reduce gathers the ranks'
+    # tensors with the one-shot remote-DMA all-gather
+    # (kernels/collectives/oneshot_all_gather.py) instead of XLA's all-gather,
+    # which costs its latency at decode sizes. Same values. Tensors whose
+    # gathered size passes 16 MiB keep XLA's gather; refused under PP > 1.
+    "VLLM_TPU_TP_ONESHOT_AR_PALLAS": env_bool("VLLM_TPU_TP_ONESHOT_AR_PALLAS"),
     # Non-greedy spec verify as one program (tpu_runner._verify_fused_impl).
     "VLLM_TPU_VERIFY_FUSED": env_bool("VLLM_TPU_VERIFY_FUSED"),
     # Compare the fused verify and draft seed (and the advanced step inputs

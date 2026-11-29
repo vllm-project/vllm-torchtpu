@@ -44,7 +44,9 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         most that many rows runs one-shot, an all-gather of every rank's tensor and
         a local f32 sum in rank order, which is latency-bound decode's faster
         collective (half the time of psum at 16-64 rows of 2560). The f32 sum
-        rounds differently from psum (not bit-identical)."""
+        rounds differently from psum (not bit-identical). With
+        VLLM_TPU_TP_ONESHOT_AR_PALLAS the gather is one remote-DMA round (same
+        values) when the gathered tensor fits its VMEM budget."""
         max_rows = envs.VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS
         if (
             max_rows
@@ -56,7 +58,16 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             # small takes psum, so the traced graph never branches on it.
             and statically_known_true(input_.shape[0] <= max_rows)
         ):
-            gathered = self.all_gather(input_.unsqueeze(0), dim=0)
+            gathered = None
+            if envs.VLLM_TPU_TP_ONESHOT_AR_PALLAS:
+                from vllm_torchtpu.layers.adapter.custom_ops import (
+                    tp_oneshot_all_gather_op as oneshot,
+                )
+
+                if oneshot.fits(input_):
+                    gathered = oneshot.tp_oneshot_all_gather(input_)
+            if gathered is None:
+                gathered = self.all_gather(input_.unsqueeze(0), dim=0)
             return gathered.float().sum(0).to(input_.dtype)
         return super().all_reduce(input_)
 
