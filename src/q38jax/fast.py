@@ -800,12 +800,14 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     kc = jax.lax.dynamic_update_slice(kc, kc_new, (0, c0 // (C.COMPRESS * C.KC_PAGE), 0, 0, 0))
 
     sel_mode = env_choice("Q38JAX_SP_SEL", "split", ("split", "pair", "single"))
-    bal_mode = env_choice("Q38JAX_SP_BALANCE", "0", ("0", "1", "zig"))
+    bal_mode = env_choice("Q38JAX_SP_BALANCE", "0", ("0", "1", "zig", "own"))
     split = int(os.environ.get("Q38JAX_SP_HEADSPLIT", "1"))
     nb = _sp_pipe()
-    if nb > 1 and (sel_mode != "split" or not _split_runs() or bal_mode != "0" or split != 1):
-        raise ValueError("Q38JAX_SP_PIPE > 1 needs Q38JAX_SP_SEL=split, Q38JAX_SP_MERGE=runs, "
-                         "Q38JAX_SP_BALANCE=0 and Q38JAX_SP_HEADSPLIT=1 (or Q38JAX_SP_PIPE=1)")
+    own = bal_mode == "own"
+    if (nb > 1 or own) and (sel_mode != "split" or not _split_runs() or bal_mode not in ("0", "own")
+                            or split != 1 or nb > 2):
+        raise ValueError("Q38JAX_SP_PIPE > 1 / Q38JAX_SP_BALANCE=own need Q38JAX_SP_SEL=split, "
+                         "Q38JAX_SP_MERGE=runs, Q38JAX_SP_HEADSPLIT=1 (own: Q38JAX_SP_PIPE <= 2)")
     # The SparseCore call whose scheduling groups the projections join: split mode's first half
     # (slot 2 * layer, Tl rows), pair mode's pair call (slot layer, 2 * Tl rows).
     grp = (_proj_groups(layer * C.DCP, tl) if sel_mode == "split"
@@ -814,6 +816,8 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     # gets block d of every device's rows), so a dense early-token range does not land on one
     # device; a_in / selection all-to-all in, the o_proj output all-to-all back. zig: devices d
     # and nd - 1 - d swap their second halves (one ppermute each for a_in, selection, output).
+    # own: devices swap second halves with a partner (_sp_partner) and select, attend and project
+    # the received rows themselves; only a_in goes out and the o_proj output comes back.
     balance = bal_mode != "0"
     g_rows, hl = tl // nd, tl // 2
     if bal_mode == "1" and tl % nd:
@@ -830,19 +834,39 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     elif bal_mode == "zig":
         a_q = a2a(a_in)
         pos_q = jnp.concatenate([pos_l[:hl], pos_l[hl:] + (nd - 1 - 2 * d) * tl])
+    elif own:  # query rows: the partner's second half first, then this device's first half
+        pdev, swap = _sp_partner(d, nd)
+        a_b = swap(a_in[hl:])
+        pos_b = pos_l[hl:] + (pdev - d) * tl
+        qi_b = _indexer_proj(a_b, w, pos_b, (ws, li, *qsa_proj.rope_tables(pos_b)) if fused
+                             else None)[0]
+        a_q, pos_q = jnp.concatenate([a_b, a_in[:hl]]), jnp.concatenate([pos_b, pos_l[:hl]])
+        qi_q = jnp.concatenate([qi_b, qi[:hl]])
+        seq_ends = [c0 + (pdev + 1) * tl, c0 + d * tl + hl]
     else:
         a_q, pos_q = a_in, pos_l
 
-    def q_proj() -> tuple[jax.Array, jax.Array]:
+    # Q38JAX_SP_GATED=1 (default): q and gate stay [rows, NQ * HD] and the attention kernel applies
+    # the gate, so no relayout copies of q, gate or the output.
+    gated = env_bool("Q38JAX_SP_GATED", True) and split == 1
+
+    def q_proj(r: slice = slice(None)) -> tuple[jax.Array, jax.Array]:
+        """q (fp8-rounded) and gate of query rows r."""
+        a_r, pos_r = a_q[r], pos_q[r]
+        n = a_r.shape[0]
         if fused:  # wq blocks: one head's [q | gate]; balanced rows need their own rope tables
-            cq, sq = qsa_proj.rope_tables(pos_q) if balance else (cos, sin)
-            q, gate = qsa_proj.proj_norm_rope(a_q, ws["wq"], li, w["q_norm"], C.HD, C.HD, C.HD,
-                                              cq, sq)
-            q, gate = q.reshape(tl, C.NQ, C.HD), gate.reshape(tl, C.NQ, C.HD)
+            cq, sq = qsa_proj.rope_tables(pos_r) if balance else (cos[r], sin[r])
+            q, gate = qsa_proj.proj_norm_rope(a_r, ws["wq"], li, w["q_norm"], C.HD, C.HD, C.HD,
+                                              cq, sq, fp8=gated)
+            if gated:
+                return q, gate
+            q, gate = q.reshape(n, C.NQ, C.HD), gate.reshape(n, C.NQ, C.HD)
         else:
-            q_all = mm(a_q, w["wq"]).reshape(tl, C.NQ, 2, C.HD)
-            q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_q)
+            q_all = mm(a_r, w["wq"]).reshape(n, C.NQ, 2, C.HD)
+            q = R.rope(_bf(R.gemma_rms(_bf(q_all[:, :, 0]), w["q_norm"])), pos_r)
             gate = _bf(q_all[:, :, 1])
+            if gated:
+                return R.to_fp8(q).astype(BF16).reshape(n, -1), gate.reshape(n, -1)
         return R.to_fp8(q).astype(BF16), gate
 
     def kv_rows() -> jax.Array:
@@ -855,6 +879,19 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         return layout.kv_rows_sp(R.to_fp8(k), R.to_fp8(v))  # [Tl, 1, 4, HD]
 
     def kv_update(rows: jax.Array) -> jax.Array:
+        if _kv_gather() == "perm":
+            # One ppermute per source device (not an all-gather, which XLA runs on the SparseCore
+            # ahead of the top-k calls), each written straight into the cache.
+            out = kv
+            pg = tl // layout.SP_PAGE
+            blk = lambda x: x.reshape(1, pg, layout.SP_PAGE, 1, C.KV_SLOTS, C.HD)
+            for sh in range(nd):
+                part = rows if sh == 0 else jax.lax.ppermute(
+                    rows, AX, [(i, (i + sh) % nd) for i in range(nd)])
+                src = (d - sh) % nd
+                out = jax.lax.dynamic_update_slice(
+                    out, blk(part), (0, c0 // layout.SP_PAGE + src * pg, 0, 0, 0, 0))
+            return out
         rows = jax.lax.all_gather(rows, AX, tiled=True).reshape(
             1, t // layout.SP_PAGE, layout.SP_PAGE, 1, C.KV_SLOTS, C.HD)
         return jax.lax.dynamic_update_slice(kv, rows, (0, c0 // layout.SP_PAGE, 0, 0, 0, 0))
@@ -868,15 +905,24 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         rows = q8.shape[0]
         table = jnp.broadcast_to(jnp.arange(pages, dtype=jnp.int32), (rows, pages))
         o = block_sparse_gqa_prefill(
-            q8, sel, pos + 1, table, kv_c[0], ratio=C.COMPRESS, kv_heads=C.NKV, query_block=qb,
-            kv_tile=kvt, bf16_io=True, query_tile=qt, selection_runs=runs)
+            q8.reshape(rows, C.NQ, C.HD), sel, pos + 1, table, kv_c[0], ratio=C.COMPRESS,
+            kv_heads=C.NKV, query_block=qb, kv_tile=kvt, bf16_io=True, query_tile=qt,
+            selection_runs=runs, gate=gate if gated else None,
+            out_weight=w["wo"] if gated else None)
+        if gated:
+            return o
         y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(rows, C.NQ * C.HD)
         return _bf(mm(y, w["wo"]))
 
-    if nb > 1:
-        out, kv_new, sel = _sp_pipelined(qi, kc[0], c0 + d * tl, layer, nb, q_proj,
-                                         lambda: kv_update(kv_rows()), attend, pos_l)
-        kv = kv_new
+    if own:
+        out, kv, sel = _sp_batches(qi_q, kc[0], seq_ends, layer, q_proj,
+                                   lambda: kv_update(kv_rows()), attend, pos_q)
+        out = jnp.concatenate([out[hl:], swap(out[:hl])])
+        sel = jnp.concatenate([sel[hl:], swap(sel[:hl])])
+    elif nb > 1:
+        rb = tl // nb
+        out, kv, sel = _sp_batches(qi, kc[0], [c0 + d * tl + (b + 1) * rb for b in range(nb)],
+                                   layer, q_proj, lambda: kv_update(kv_rows()), attend, pos_l)
     else:
         with grp(0):
             q8, gate = q_proj()
@@ -920,25 +966,40 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     return out, kv, kc, blocks
 
 
+def _kv_gather() -> str:
+    """Q38JAX_SP_KV_GATHER: how the chunk's new K / V rows reach every replica (ag: all-gather;
+    perm: one ppermute per source device)."""
+    return env_choice("Q38JAX_SP_KV_GATHER", "ag", ("ag", "perm"))
+
+
 def _sp_pipe() -> int:
     """Q38JAX_SP_PIPE row batches: the SparseCore top-k of each batch's two group halves runs
     while the TensorCore scores the next call. Default 1: 2 costs ~0.5 ms @4k for ~0.6 ms @254k."""
     return int(env_choice("Q38JAX_SP_PIPE", "1", ("1", "2", "4")))
 
 
-def _sp_pipelined(qi: jax.Array, kc: jax.Array, row0: jax.Array, layer: int, nb: int,
-                  q_proj: Callable[[], tuple[jax.Array, jax.Array]],
-                  kv_update: Callable[[], jax.Array],
-                  attend: Callable[..., jax.Array],
-                  pos_l: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Split-mode selection and attention over nb row batches of this device's Tl rows (row0:
-    the position of row 0). SparseCore calls j = 2 * batch + half run in order; group j holds
-    call j's top-k with the scoring of call j + 1; batch b's merge rides call 2b + 2, its
-    attention call 2b + 3. Returns (out [Tl, H], updated kv, selection [Tl, 1024])."""
-    tl = qi.shape[0]
+def _sp_partner(d: jax.Array, nd: int) -> tuple[jax.Array, Callable[[jax.Array], jax.Array]]:
+    """Q38JAX_SP_PAIR: the partner device of Q38JAX_SP_BALANCE=own (mirror: nd - 1 - d; far:
+    d ^ nd / 2, one ICI hop on 2x2x1) and the ppermute that swaps arrays with it."""
+    far = env_choice("Q38JAX_SP_PAIR", "mirror", ("mirror", "far")) == "far"
+    perm = [(i, i ^ (nd // 2) if far else nd - 1 - i) for i in range(nd)]
+    return (d ^ (nd // 2) if far else nd - 1 - d), lambda x: jax.lax.ppermute(x, AX, perm)
+
+
+def _sp_batches(qi: jax.Array, kc: jax.Array, seq_ends: list, layer: int,
+                q_proj: Callable[[slice], tuple[jax.Array, jax.Array]],
+                kv_update: Callable[[], jax.Array],
+                attend: Callable[..., jax.Array],
+                pos: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Split-mode selection and attention over len(seq_ends) equal row batches of the query rows
+    qi (batch b: the request's last rows up to seq_ends[b]). SparseCore calls j = 2 * batch + half
+    run in order; group j holds call j's top-k with the scoring of call j + 1 and the q
+    projection of batch j; batch b's merge rides call 2b + 2, its attention follows call 2b + 3.
+    Returns (out [rows, H], updated kv, selection [rows, 1024])."""
+    tl, nb = qi.shape[0], len(seq_ends)
     rb = tl // nb
     if tl % nb or rb % 256:
-        raise ValueError(f"Q38JAX_SP_PIPE={nb}: {tl} rows do not split into 256-row multiples")
+        raise ValueError(f"{nb} row batches: {tl} rows do not split into 256-row multiples")
     ncall = 2 * nb
     base = slot_scheduling_group_ids(layer * C.DCP, ncall)
 
@@ -949,28 +1010,28 @@ def _sp_pipelined(qi: jax.Array, kc: jax.Array, row0: jax.Array, layer: int, nb:
     jp = jnp.arange(kc.shape[0] // C.DCP, dtype=jnp.int32)
     pages = [(jp // per) * (per * C.DCP) + h * per + jp % per for h in range(C.DCP)]
     kv_new = kv_update()
-    with group(0):
-        q8, gate = q_proj()
+    rows = [slice(b * rb, (b + 1) * rb) for b in range(nb)]
+    qs: list[tuple[jax.Array, jax.Array]] = []
     shard: list[tuple[jax.Array, jax.Array]] = []
     sels: list[jax.Array] = []
     outs: list[jax.Array] = []
     for j in range(ncall):
         b, h = divmod(j, C.DCP)
-        rows = slice(b * rb, (b + 1) * rb)
         score_grp = j - 1 if j > 0 else None
         shard.append(_select_shard(
-            qi[rows], kc, row0 + (b + 1) * rb, jnp.int32(h), layer * C.DCP + h, page_indices=pages[h],
+            qi[rows[b]], kc, seq_ends[b], jnp.int32(h), layer * C.DCP + h, page_indices=pages[h],
             groups=(None if score_grp is None else base + score_grp, base + j)))
+        if j < nb:
+            with group(j):
+                qs.append(q_proj(rows[j]))
         prev = b - 1  # the batch whose selection finished before call j started
         if h == 0 and prev >= 0:
             with group(j):
                 sels.append(_merge_halves(shard[2 * prev:2 * prev + 2]))
         if h == 1 and prev >= 0:  # not grouped: XLA rejects the attention's retry cond in a group
-            r = slice(prev * rb, (prev + 1) * rb)
-            outs.append(attend(kv_new, q8[r], gate[r], sels[prev], pos_l[r], 2))
-    last = slice((nb - 1) * rb, tl)
+            outs.append(attend(kv_new, *qs[prev], sels[prev], pos[rows[prev]], 2))
     sels.append(_merge_halves(shard[-2:]))
-    outs.append(attend(kv_new, q8[last], gate[last], sels[-1], pos_l[last], 2))
+    outs.append(attend(kv_new, *qs[-1], sels[-1], pos[rows[-1]], 2))
     return jnp.concatenate(outs, 0), kv_new, jnp.concatenate(sels, 0)
 
 
