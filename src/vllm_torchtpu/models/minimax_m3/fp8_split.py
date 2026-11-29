@@ -30,8 +30,10 @@ def split_e4m3_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Arr
 
     Per row, ``s`` is a power of two that puts the row's abs-max at or below
     448; ``hi = e4m3(x / s)``, ``lo = e4m3((x / s - hi) * 16)``. Both terms
-    share the weight push: the matmul runs over ``[hi; lo]`` (2 x rows) and
-    ``out = (y_hi + y_lo / 16) * s * w_scale``, accumulated in f32."""
+    share the weight push: the matmul runs over ``[hi; lo]`` (2 x rows),
+    ``(y_hi + y_lo / 16) * s`` is accumulated in f32, rounded to x's dtype and
+    scaled by ``w_scale``, which must be a power of two (as
+    ``requantize_mxfp8_per_channel`` builds it) for that scaling to be exact."""
     lead, k = x.shape[:-1], x.shape[-1]
     x2 = x.reshape(-1, k).astype(jnp.float32)
     rows = x2.shape[0]
@@ -46,5 +48,7 @@ def split_e4m3_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Arr
         jnp.concatenate([hi, lo], axis=0), w, preferred_element_type=jnp.float32
     )
     out = (y[:rows] + y[rows:] * (1.0 / _SPLIT_LO)) * s
-    out = out * w_scale.astype(jnp.float32)
-    return out.astype(x.dtype).reshape(*lead, w.shape[-1])
+    # w_scale is a power of two, so scaling after the rounding is exact; in
+    # x's dtype it needs no per-step f32 convert of the scale.
+    out = out.astype(x.dtype) * w_scale.astype(x.dtype)
+    return out.reshape(*lead, w.shape[-1])
