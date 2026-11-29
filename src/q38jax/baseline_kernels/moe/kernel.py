@@ -1825,7 +1825,8 @@ def _build_fused_ep_moe_kernel(
 
                     # Safe to defer: recv is read only after the drain.
                     @pl.when(late)
-                    def _(src=src, dst=dst, rows=rows, msrc=msrc, mdst=mdst, mrows=mrows):
+                    def _(src=src, dst=dst, rows=rows, msrc=msrc, mdst=mdst, mrows=mrows,
+                          prio=prio):
                         pltpu.make_async_copy(
                             contrib_hbm.at[pl.ds(src, rows)], recv_hbm.at[pl.ds(dst, rows)],
                             mehop_sem,
