@@ -149,6 +149,73 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         return ffn(hidden_states), residual
 
+    def forward_ar_norm(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        pending: bool,
+        index_reuse: dict | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`forward` with each TP all-reduce fused into the next residual add
+        + RMSNorm (TPU_MINIMAX_M3_AR_NORM_FUSION). ``pending``: hidden_states
+        is the previous layer's unreduced FFN output. Returns this layer's
+        unreduced FFN output and the residual; the caller reduces it (the next
+        layer's `forward_ar_norm` or `ar_add_norm`). The partials are the
+        tensors `forward`'s all-reduces take, so the sums and the new
+        residuals have the same bits."""
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        elif pending and not (
+            envs.TPU_MINIMAX_M3_FP8_CAST_NORM
+            and quant.fp8_norm_applies(self.self_attn.qkv_proj, hidden_states.shape[0])
+        ):
+            hidden_states, residual = ar_add_norm(self.input_layernorm, hidden_states, residual)
+        else:
+            if pending:
+                hidden_states = tensor_model_parallel_all_reduce(hidden_states)
+            return self._forward_reduced_input(positions, hidden_states, residual, index_reuse)
+        return self._attn_ffn_partial(positions, hidden_states, residual, index_reuse)
+
+    def _forward_reduced_input(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        index_reuse: dict | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if envs.TPU_MINIMAX_M3_FP8_CAST_NORM and quant.fp8_norm_applies(
+            self.self_attn.qkv_proj, hidden_states.shape[0]
+        ):
+            hidden_states, residual = quant.fused_add_rms_norm_e4m3(
+                hidden_states,
+                residual,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+            )
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        return self._attn_ffn_partial(positions, hidden_states, residual, index_reuse)
+
+    def _attn_ffn_partial(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        index_reuse: dict | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with self._layer_owned_reductions():
+            if index_reuse is None:
+                attn = self.self_attn(positions, hidden_states)
+            else:
+                attn = self.self_attn(positions, hidden_states, index_reuse)
+            hidden_states, residual = ar_add_norm(
+                self.post_attention_layernorm, attn, residual
+            )
+            ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
+            return ffn(hidden_states), residual
+
     def _attn_rs(
         self,
         positions: torch.Tensor,
@@ -327,6 +394,31 @@ class MiniMaxM3DecoderLayer(nn.Module):
             shards.append(piece)
             gathered.append(normed)
         return torch.cat(shards), gathered
+
+
+def ar_add_norm(
+    norm: GemmaRMSNorm, x: torch.Tensor, residual: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``norm(all_reduce(x), residual)``: one fused Pallas op when armed
+    (TPU_MINIMAX_M3_AR_NORM_FUSION), else the usual all-reduce and norm."""
+    out = pallas_all_reduce.all_reduce_add_norm(
+        get_tp_group().ranks,
+        x,
+        residual,
+        norm_hoist.gemma_weight(norm),
+        norm.variance_epsilon,
+    )
+    if out is not None:
+        return out
+    return norm(tensor_model_parallel_all_reduce(x), residual)
+
+
+def _ar_norm_fusion(tp_size: int) -> bool:
+    return (
+        envs.TPU_MINIMAX_M3_AR_NORM_FUSION
+        and tp_size > 1
+        and pallas_all_reduce.norm_fusion_armed(get_tp_group().ranks)
+    )
 
 
 def _sp_mode() -> str:
@@ -532,15 +624,47 @@ class MiniMaxM3Model(nn.Module):
                 kwargs = {"index_reuse": {}}
             else:
                 kwargs = {}
-            for idx, layer in enumerate(self.layers):
-                hidden_states, residual = layer(
-                    positions, hidden_states, residual, **kwargs
+            if not sp_step and _ar_norm_fusion(self.tp_size):
+                hidden_states = self._forward_ar_norm(
+                    positions, hidden_states, aux_hidden_states, **kwargs
                 )
-                if idx + 1 in self.aux_hidden_state_layers:
-                    aux_hidden_states.append(hidden_states + residual)
-            hidden_states, _ = self.norm(hidden_states, residual)
+            else:
+                for idx, layer in enumerate(self.layers):
+                    hidden_states, residual = layer(
+                        positions, hidden_states, residual, **kwargs
+                    )
+                    if idx + 1 in self.aux_hidden_state_layers:
+                        aux_hidden_states.append(hidden_states + residual)
+                hidden_states, _ = self.norm(hidden_states, residual)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
+        return hidden_states
+
+    def _forward_ar_norm(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor],
+        index_reuse: dict | None = None,
+    ) -> torch.Tensor:
+        """The layer loop with TPU_MINIMAX_M3_AR_NORM_FUSION: each layer
+        returns its unreduced FFN output, which the next layer's (or the final)
+        fused all-reduce + add + norm reduces. Before an aux hidden-state layer
+        the output is reduced on its own, as `forward` does."""
+        residual, pending = None, False
+        for idx, layer in enumerate(self.layers):
+            hidden_states, residual = layer.forward_ar_norm(
+                positions, hidden_states, residual, pending, index_reuse
+            )
+            pending = True
+            if idx + 1 in self.aux_hidden_state_layers:
+                hidden_states = tensor_model_parallel_all_reduce(hidden_states)
+                pending = False
+                aux_hidden_states.append(hidden_states + residual)
+        if pending:
+            hidden_states, _ = ar_add_norm(self.norm, hidden_states, residual)
+        else:
+            hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

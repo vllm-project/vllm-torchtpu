@@ -79,6 +79,10 @@ class _Armed:
     # (`armed_for`).
     mesh: Any = None
     max_bytes: int = 0
+    # Fused all-reduce + residual add + Gemma RMSNorm op
+    # (TPU_MINIMAX_M3_AR_NORM_FUSION) and its epsilon, or None.
+    norm_op: Any = None
+    norm_eps: float | None = None
 
 
 _ARMED: _Armed | None = None
@@ -99,11 +103,19 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           qdq_min_rows: int = 0, qar_min_rows: int = 0,
           qar_tab: np.ndarray | None = None, hier_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
-          hier_min_rows: int = 0):
+          hier_min_rows: int = 0, norm_eps: float | None = None,
+          norm_max_rows: int = 0):
+    def qar_applies(rows):
+        return qar_tab is not None and 0 < qar_min_rows <= rows
+
+    def hier_applies(rows, hidden):
+        return (hier_tab is not None and rows >= hier_min_rows
+                and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows))
+
     def body(x, rank):
         rows, hidden = x.shape
         # Static per bucket: decided at trace time inside the op.
-        if qar_tab is not None and 0 < qar_min_rows <= rows:
+        if qar_applies(rows):
             if rows not in _QAR_TRACED:
                 # JAX trace time (once per bucket), not the torch forward.
                 _QAR_TRACED.add(rows)
@@ -113,8 +125,7 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         if qdq:
             x = _qdq(x)
         if 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
-            if (hier_tab is not None and rows >= hier_min_rows
-                    and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
+            if hier_applies(rows, hidden):
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
             else:
                 out = kernel.all_reduce(x, rank, n, direct_rows)
@@ -122,7 +133,30 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
             out = lax.psum(x, axis)
         return _qdq(out) if qdq else out
 
-    return body
+    if norm_eps is None:
+        return body
+
+    def fused_applies(rows, hidden):
+        """The fused kernel gives the plain op's sum bits on its Pallas
+        buckets (flat, two-level ag and direct all sum in f32 in rank order);
+        not where the op rounds (qar, qdq, two-level full). Up to
+        norm_max_rows it also replaces the op's psum."""
+        if not kernel.add_norm_ok(rows, hidden, n):
+            return False
+        if qar_applies(rows) or 0 < qdq_min_rows <= rows:
+            return False
+        if hier_mode != "ag" and hier_applies(rows, hidden):
+            return False
+        return 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes or rows <= norm_max_rows
+
+    def norm_body(x, residual, weight, rank):
+        """TPU_MINIMAX_M3_AR_NORM_FUSION: (normed, new residual)."""
+        rows, hidden = x.shape
+        if fused_applies(rows, hidden):
+            return kernel.all_reduce_add_norm(x, residual, weight, rank, n, norm_eps)
+        return kernel.add_rms_norm_ref(body(x, rank), residual, weight, norm_eps)
+
+    return norm_body
 
 
 def hier_applies_ar(rows: int, hidden: int, n: int, hier_rows: int,
@@ -207,16 +241,23 @@ def _hier_table(mesh, n: int, hidden: int) -> np.ndarray | None:
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
              qdq_min_rows: int = 0, qar_min_rows: int = 0,
-             hier_tab: np.ndarray | None = None):
+             hier_tab: np.ndarray | None = None, norm_eps: float | None = None):
+    """The all-reduce op (x, rank) -> sum; with norm_eps, the fused op
+    (x, residual, weight [1, hidden] f32, rank) -> (normed, new residual)
+    over the same all-reduce (TPU_MINIMAX_M3_AR_NORM_FUSION)."""
     axis = mesh.axis_names[0]
     qar_tab = qar.layout_table(_qar_devices(mesh)) if qar_min_rows else None
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
+    body = _body(int(mesh.size), max_bytes, axis, direct_rows, qdq_min_rows,
+                 qar_min_rows, qar_tab, hier_rows, hier_tab,
+                 envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE,
+                 envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, norm_eps,
+                 envs.TPU_MINIMAX_M3_AR_NORM_FUSION_MAX_ROWS)
+    if norm_eps is not None:
+        return _make_norm_op(mesh, body, qdq_min_rows, qar_min_rows, hier_rows)
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
-        _body(int(mesh.size), max_bytes, axis, direct_rows, qdq_min_rows,
-              qar_min_rows, qar_tab, hier_rows, hier_tab,
-              envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE,
-              envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS),
+        body,
         mesh=mesh,
         in_specs=specs,
         out_specs=P(axis),
@@ -244,6 +285,42 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
         output_partition_specs=P(axis),
     )
     op.register_fake(lambda x, rank: torch.empty_like(x))
+    return op
+
+
+def _make_norm_op(mesh, body, qdq_min_rows: int, qar_min_rows: int, hier_rows: int):
+    axis = mesh.axis_names[0]
+    specs = (P(axis),) * 4
+    sharded = jax.shard_map(
+        body,
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=(P(axis), P(axis)),
+        check_vma=False,
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(x: jax.Array, residual: jax.Array, weight: jax.Array,
+           rank: jax.Array) -> tuple[jax.Array, jax.Array]:
+        args = (x, residual, weight, rank)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::tp_all_reduce_add_norm"
+        + ("_qdq" if qdq_min_rows else "")
+        + ("_qar" if qar_min_rows else "")
+        + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else ""),
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=(P(axis), P(axis)),
+    )
+    op.register_fake(
+        lambda x, residual, weight, rank: (torch.empty_like(x), torch.empty_like(x))
+    )
     return op
 
 
@@ -445,6 +522,34 @@ def _selftest(
     return failures
 
 
+def _norm_selftest(norm_op, op, rank, n: int, hidden: int, device, eps: float) -> dict:
+    """The fused op against the plain op followed by the add + norm: the new
+    residual bit for bit, the normed rows within bf16 rounding (the in-kernel
+    mean may sum in another order than XLA's)."""
+    me = int(rank.reshape(-1)[0].item())
+    out = {"rank": me, "ok": True}
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        for rows in (8, 32):
+            x = _selftest_inputs(n, rows, hidden)
+            mine = torch.from_numpy(x[me]).to(torch.bfloat16).to(device)
+            res = torch.from_numpy(x[(me + 1) % n] * 0.5).to(torch.bfloat16).to(device)
+            w = torch.from_numpy(
+                (1.0 + 0.25 * np.sin(np.arange(hidden))).astype(np.float32)
+            ).to(device).reshape(1, hidden)
+            normed, r = norm_op(mine, res, w, rank)
+            r_ref = (op(mine, rank).float() + res.float()).to(torch.bfloat16)
+            rf = r_ref.float()
+            n_ref = (rf * torch.rsqrt(rf.pow(2).mean(-1, keepdim=True) + eps) * w)
+            err = (normed.float() - n_ref).abs().max() / n_ref.abs().max()
+            r_exact = bool(torch.equal(r.cpu(), r_ref.cpu()))
+            out[f"r{rows}"] = (r_exact, round(float(err.cpu()), 6))
+            out["ok"] = out["ok"] and r_exact and float(err.cpu()) < 1e-2
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    return out
+
+
 def _qar_selftest(op, rank, n: int, hidden: int, device, rows: int) -> dict:
     """One qar all-reduce of known partials: rel L2 against the exact sum and a
     digest of the bits (the caller requires every rank's digest to agree)."""
@@ -504,9 +609,11 @@ def collective_flags(libtpu_args: str) -> dict[str, str]:
     return found
 
 
-def arm(hidden: int, device: torch.device) -> bool:
+def arm(hidden: int, device: torch.device, norm_eps: float | None = None) -> bool:
     """Route the TP group's small bf16 all-reduces through the kernel; returns
-    whether it armed. Collective over the TP group."""
+    whether it armed. Collective over the TP group. With norm_eps and
+    TPU_MINIMAX_M3_AR_NORM_FUSION, also builds the fused all-reduce + add +
+    RMSNorm op (`all_reduce_add_norm`) over the same all-reduce."""
     global _ARMED
     max_bytes = min(envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES, kernel.MAX_VIEW_BYTES)
     tp = parallel_state.get_tp_group()
@@ -622,6 +729,25 @@ def arm(hidden: int, device: torch.device) -> bool:
                 raise RuntimeError("tp_all_gather_small: self-test failed")
             logger.info("tp_all_gather_small: armed (TPU_TP_PALLAS_SMALL_ALL_GATHER);"
                         " self-test passed")
+    norm_op = None
+    if norm_eps is not None and envs.TPU_MINIMAX_M3_AR_NORM_FUSION:
+        # The same all-reduce settings as the final `op` above.
+        if qar_min_rows > 0:
+            norm_args = (_qdq_min_rows(), qar_min_rows)
+        elif qdq_min_rows:
+            norm_args = (qdq_min_rows, 0)
+        else:
+            norm_args = (0, 0)
+        norm_op = _make_op(mesh, max_bytes, direct_rows, *norm_args, hier_tab,
+                           norm_eps=float(norm_eps))
+        seen = _gather(_norm_selftest(norm_op, op, rank, n, hidden, device, float(norm_eps)))
+        if not all(r["ok"] for r in seen):
+            raise RuntimeError(f"tp_all_reduce_add_norm: self-test failed: {seen}")
+        logger.info(
+            "tp_all_reduce: fused all-reduce + add + RMSNorm armed "
+            "(TPU_MINIMAX_M3_AR_NORM_FUSION, max rows %d); self-test passed: %s",
+            envs.TPU_MINIMAX_M3_AR_NORM_FUSION_MAX_ROWS, seen,
+        )
     _ARMED = _Armed(
         ranks=tuple(int(r) for r in tp.ranks),
         op=op,
@@ -631,6 +757,8 @@ def arm(hidden: int, device: torch.device) -> bool:
         gather_op=gather_op,
         mesh=mesh,
         max_bytes=max_bytes,
+        norm_op=norm_op,
+        norm_eps=None if norm_op is None else float(norm_eps),
     )
     logger.info(
         "tp_all_reduce: armed over %d ranks (mesh index %d), Pallas up to %d B views"
@@ -664,6 +792,28 @@ def all_reduce(ranks, x: torch.Tensor) -> torch.Tensor | None:
     # branch here would give the model's Dynamo traces different graphs (and
     # inputs) per bucket, which shape_variants refuses to hand buckets between.
     return armed.op(x, armed.rank)
+
+
+def all_reduce_add_norm(
+    ranks, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """(Gemma RMSNorm of r, r), r = all-reduce(x) + residual, with the armed
+    fused op (TPU_MINIMAX_M3_AR_NORM_FUSION); weight is the f32 ``1 + w``.
+    None when it is not armed for this group, tensor or epsilon (the caller
+    all-reduces and normalizes as usual)."""
+    armed = _ARMED
+    if armed is None or armed.norm_op is None or tuple(ranks) != armed.ranks:
+        return None
+    if x.dtype != torch.bfloat16 or x.dim() != 2 or residual.dtype != torch.bfloat16:
+        return None
+    if eps != armed.norm_eps or weight.dtype != torch.float32:
+        return None
+    return armed.norm_op(x, residual, weight.reshape(1, -1), armed.rank)
+
+
+def norm_fusion_armed(ranks) -> bool:
+    armed = _ARMED
+    return armed is not None and armed.norm_op is not None and tuple(ranks) == armed.ranks
 
 
 def reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor | None:
