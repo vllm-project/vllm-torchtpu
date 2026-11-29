@@ -60,7 +60,7 @@ BOUNDED_CHUNK_WORDS = (8192, 1024)
 PREFILTER_MIN_CHUNKS = 512
 
 L0_SHIFT = 24
-REFINEMENT_LEVELS = ((16, 0xFF), (8, 0xFF), (0, 0xFF))
+REFINE_LEVELS, REFINE_BITS = 3, 8  # shifts 16, 8, 0 below L0_SHIFT, 8-bit buckets
 MONO_MASK = 0x7FFFFFFF
 BITS_NEG_INF = int(np.array(-np.inf, np.float32).view(np.int32))
 KEY_NEG_INF = int(np.int32(BITS_NEG_INF) ^ np.int32(0x7FFFFFFF))
@@ -360,17 +360,22 @@ def _topk_body(
             # Many classes topping out at exactly L (all-zero prior context) predict a tie at the
             # k-th key: find the tie cap first and compact once. Otherwise compact the keys above
             # L, and only under k of them add the ties in a second pass.
+            # Pass 1 runs only when pass 0 compacted without the cap and found under k keys; one
+            # copy of each loop (code size).
             put(1, 0)
 
-            @pl.when(ties_first)
-            def _():
-                put(1, tie_cap())
+            def attempt(t, carry):
+                @pl.when((t == 0) | (jnp.logical_not(ties_first) & (vec_at(glob_vmem, 2 * LANES) < k)))
+                def _():
+                    @pl.when((t > 0) | ties_first)
+                    def _():
+                        put(1, tie_cap())
 
-            put(2, compact(vec_at(glob_vmem, LANES)))
+                    put(2, compact(vec_at(glob_vmem, LANES)))
 
-            @pl.when(jnp.logical_not(ties_first) & (vec_at(glob_vmem, 2 * LANES) < k))
-            def _():
-                put(2, compact(tie_cap()))
+                return carry
+
+            lax.fori_loop(0, 2, attempt, 0)
 
             cnt = vec_at(glob_vmem, 2 * LANES)
 
@@ -464,29 +469,24 @@ def _topk_body(
             shift = jnp.where(is_zero, 0, shift)
             done = done | is_zero
 
-        for lvl_idx, (lvl_shift, lvl_mask) in enumerate(REFINEMENT_LEVELS, start=1):
+        # One loop over the refinement levels (not unrolled: the SparseCore's code size costs).
+        def refine(lvl_idx, carry):
+            prefix, shift, quota, cnt, done = carry
+            lvl_shift = L0_SHIFT - REFINE_BITS * lvl_idx
             hist_bound = jnp.where(done, 0, NUM_BUCKETS // LANES)
             zero_hist(hist_bound)
             active_walk = jnp.where(done, 0, walk_chunks)
             lo_excl, hi_incl = key_window(prefix, shift)
 
-            def ref_body(
-                i,
-                lvl_shift=lvl_shift,
-                lvl_mask=lvl_mask,
-                lo_excl=lo_excl,
-                hi_incl=hi_incl,
-            ):
+            def ref_body(i):
                 key = scores_vmem.load(i * LANES)
                 match = (key > lo_excl) & (key <= hi_incl)
-                bucket = jnp.bitwise_and(
-                    jnp.right_shift(key, lvl_shift), jnp.int32(lvl_mask)
-                )
+                bucket = jnp.bitwise_and(jnp.right_shift(key, lvl_shift), jnp.int32(NUM_BUCKETS - 1))
                 hist_add(bucket, match)
 
             plsc.parallel_loop(0, active_walk, unroll=SCAN_UNROLL)(ref_body)
 
-            sync_and_reduce_hist(lvl_idx % 2, ~done)
+            sync_and_reduce_hist(jnp.bitwise_and(lvl_idx, 1), ~done)
 
             sub_total = scan_glob(hist_bound)
             b2 = find_bucket(hist_bound, sub_total - quota)
@@ -496,16 +496,19 @@ def _topk_body(
             cnt2 = cum_at2 - cum_lo2
             quota2 = quota - c_above2
 
-            width = shift - lvl_shift
-            new_prefix = jnp.left_shift(prefix, width) | b2
+            new_prefix = jnp.left_shift(prefix, shift - lvl_shift) | b2
             new_done = done | (quota2 == cnt2) | (quota2 == 0)
+            return (
+                jnp.where(done, prefix, new_prefix),
+                jnp.where(done, shift, lvl_shift),
+                jnp.where(done, quota, quota2),
+                jnp.where(done, cnt, cnt2),
+                new_done,
+            )
 
-            prefix = jnp.where(done, prefix, new_prefix)
-            shift = jnp.where(done, shift, jnp.int32(lvl_shift))
-            c_hi = jnp.where(done, c_hi, c_hi + c_above2)
-            quota = jnp.where(done, quota, quota2)
-            cnt = jnp.where(done, cnt, cnt2)
-            done = new_done
+        prefix, shift, quota, cnt, done = lax.fori_loop(
+            1, REFINE_LEVELS + 1, refine, (prefix, jnp.int32(shift), quota, cnt, done),
+        )
 
         def fill_body(i):
             rowbuf_vmem[pl.ds(i * LANES, LANES)] = jnp.full((LANES,), -1, jnp.int32)
