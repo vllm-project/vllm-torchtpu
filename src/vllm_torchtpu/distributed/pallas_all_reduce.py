@@ -107,7 +107,8 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
             if rows not in _QAR_TRACED:
                 # JAX trace time (once per bucket), not the torch forward.
                 _QAR_TRACED.add(rows)
-                logger.warning("tp_all_reduce: qar_all_reduce lowered for [%d, %d]", rows, hidden)
+                logger.warning("tp_all_reduce: qar_all_reduce lowered for [%d, %d], %d row parts",
+                               rows, hidden, qar.parts_for(rows, qar._PARTS))
             return qar.all_reduce_v2(x, rank, qar_tab)
         qdq = 0 < qdq_min_rows <= rows
         if qdq:
