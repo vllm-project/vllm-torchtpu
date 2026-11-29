@@ -35,7 +35,10 @@ from q38jax.baseline_kernels.moe.host import (
     MAX_ROUTING_BLOCK,
     ROWBLK,
     GatheredPairs,
+    ShardRoutingTables,
     WeightFormat,
+    _lookup_per_pair,
+    _rank_within_block,
     act_scale_slab_rows,
     align_up,
     arrival_mirror_rows,
@@ -65,9 +68,10 @@ from q38jax.baseline_kernels.moe.kernel import (
     rowquant_fp8,
 )
 from q38jax.baseline_kernels.moe.router_ops import pallas_select
-from q38jax.env import env_bool, env_choice
+from q38jax.env import env_choice
 from q38jax.layout import DIAG_XOR, moe_diag
 from q38jax.moe_combine import SharedTail, vmem_combine
+from q38jax.moe_dispatch import assemble_slab, sort_by_slot
 
 
 def _combine_arrivals(
@@ -244,169 +248,6 @@ def unpack_slab(packed: jax.Array, *, tok_bits: int, n_tokens: int, tok_rows: in
         name="moe_unpack_slab",
         interpret=interpret_params(),
     )(p)
-    return tok.reshape(-1), scale
-
-
-FILL_JB = 32  # ranks per fill_slab pass: 4 vregs of 8 sublanes
-
-
-def _fill_slab_kernel(first_ref, base_ref, cnt_ref, pairs_ref, ptok_ref, tok_out, scale_out,
-                      cx, cinc, prow, stg, tsc, buf, big, *, tok_bits, n_tokens):
-    """See fill_slab. A pass covers lanes / g_local sources; lane l is run (l // g_local)-th
-    source, local expert l % g_local."""
-    ep, topk, t_local = pairs_ref.shape
-    g_local = base_ref.shape[1]
-    lanes, rows = HIDDEN_LANE_BLOCK, buf.shape[0] - 1
-    lane = lax.broadcasted_iota(jnp.int32, (1, lanes), 1)
-    sub = lax.broadcasted_iota(jnp.int32, (8, lanes), 0)
-    ri, ci = lax.broadcasted_iota(jnp.int32, (lanes, lanes), 0), lax.broadcasted_iota(
-        jnp.int32, (lanes, lanes), 1)
-    upper = (ri < ci).astype(jnp.bfloat16)
-    expert = first_ref[0] + lax.broadcasted_iota(jnp.int32, (g_local, lanes), 0)
-    buf[...] = jnp.zeros(buf.shape, jnp.int32)
-
-    per = lanes // g_local
-    for sp in range(ep // per):
-        srcs = [sp + i * (ep // per) for i in range(per)]
-        # Exclusive rank of each token among its source's tokens on the lane's expert (-1: not
-        # on it): runs on sublanes, tokens on lanes, 128-token upper-triangle matmuls (exact in
-        # f32), then transposed to tokens on sublanes.
-        carry = jnp.zeros((lanes, 1), jnp.float32)
-        for b in range(t_local // lanes):
-            r = pl.ds(b * lanes, lanes)
-            halves = []
-            for d in srcs:
-                mh = jnp.zeros((g_local, lanes), jnp.bool_)
-                for k in range(topk):
-                    mh = mh | (jnp.broadcast_to(pairs_ref[d, pl.ds(k, 1), r], (g_local, lanes))
-                               == expert)
-                halves.append(mh)
-            mt = jnp.concatenate(halves, 0).astype(jnp.float32)  # [run, token]
-            ce = jnp.dot(mt.astype(jnp.bfloat16), upper, preferred_element_type=jnp.float32) + carry
-            carry = carry + jnp.sum(mt, axis=1, keepdims=True)
-            m, ce = mt.T > 0, ce.astype(jnp.int32).T
-            cx[r, :] = jnp.where(m, ce, -1)
-            cinc[r, :] = ce + m.astype(jnp.int32)
-            prow[r, :] = jnp.concatenate(
-                [jnp.broadcast_to(ptok_ref[pl.ds(d, 1), r], (g_local, lanes)) for d in srcs], 0).T
-        cnt = carry.T.astype(jnp.int32)
-        maxcnt = jnp.max(cnt)
-
-        # Pass j0: stg[j0 + i, lane] = the packed word of the lane's rank-(j0 + i) token. The
-        # scan covers the 8-token groups holding those ranks on any lane still short of them.
-        cend = cinc[pl.ds(7, t_local // 8, stride=8), :]  # inclusive count at each group's end
-
-        def jpass(bi, _, cnt=cnt, cend=cend):
-            j0 = bi * FILL_JB
-            live = cnt > j0
-            g0 = jnp.min(jnp.where(live, jnp.sum((cend <= j0).astype(jnp.int32), 0, keepdims=True),
-                                   t_local // 8))
-            g1 = jnp.max(jnp.where(live, jnp.sum((cend < jnp.minimum(cnt, j0 + FILL_JB)).astype(
-                jnp.int32), 0, keepdims=True), 0))
-            jv = [j0 + 8 * i + sub for i in range(FILL_JB // 8)]
-
-            def scan(gi, accs):
-                t = pl.multiple_of(gi * 8, 8)
-                xc, xp = cx[pl.ds(t, 8), :], prow[pl.ds(t, 8), :]
-                accs = list(accs)
-                for u in range(8):
-                    rc = jnp.broadcast_to(xc[u:u + 1], (8, lanes))
-                    rp = jnp.broadcast_to(xp[u:u + 1], (8, lanes))
-                    for i in range(len(jv)):
-                        accs[i] = jnp.where(rc == jv[i], rp, accs[i])
-                return tuple(accs)
-
-            zero = jnp.zeros((8, lanes), jnp.int32)
-            accs = lax.fori_loop(g0, g1 + 1, scan, (zero,) * len(jv))
-            for i, acc in enumerate(accs):
-                stg[pl.ds(pl.multiple_of(j0 + 8 * i, 8), 8), :] = acc
-            return 0
-
-        lax.fori_loop(0, (maxcnt + FILL_JB - 1) // FILL_JB, jpass, 0)
-
-        # Each lane's ranks are its run: masked stores at the run's slab row (no read-back, so
-        # runs do not serialize on each other). Ranks past the first 128 only for the lanes
-        # that have them (big[:nbig]).
-        def run_of(ln, srcs=srcs):
-            d, g = jnp.int32(srcs[0]), ln
-            for i in range(1, per):
-                d = jnp.where(ln >= i * g_local, srcs[i], d)
-                g = jnp.where(ln >= i * g_local, ln - i * g_local, g)
-            return d, g
-
-        def wlane(ln, jb):
-            d, g = run_of(ln)
-            n = jnp.minimum(cnt_ref[d, g] - jb * lanes, lanes)
-            o = jnp.minimum(base_ref[d, g] + jb * lanes, (rows - 1) * lanes)
-            row, l0 = jnp.right_shift(o, 7), o & (lanes - 1)
-            v = pltpu.roll(tsc[pl.ds(ln, 1), :], l0, 1)
-            pltpu.store(buf.at[pl.ds(row, 1), :], v, mask=(lane >= l0) & (lane < l0 + n))
-            pltpu.store(buf.at[pl.ds(row + 1, 1), :], v, mask=lane < l0 + n - lanes)
-
-        def stage(jb):
-            tsc[...] = stg[pl.ds(pl.multiple_of(jb * lanes, lanes), lanes), :].T
-
-        stage(0)
-
-        def first_block(ln, nbig):
-            wlane(ln, 0)
-            d, g = run_of(ln)
-            big[nbig] = ln
-            return nbig + (cnt_ref[d, g] > lanes).astype(jnp.int32)
-
-        nbig = lax.fori_loop(0, lanes, first_block, jnp.int32(0), unroll=8)
-
-        def later_block(jb, _, nbig=nbig):
-            stage(jb)
-
-            def one(i, _):
-                wlane(big[i], jb)
-                return 0
-
-            lax.fori_loop(0, nbig, one, 0)
-            return 0
-
-        lax.fori_loop(1, (maxcnt + lanes - 1) // lanes, later_block, 0)
-
-    p = buf[:rows, :]
-    tok_out[...] = jnp.zeros(tok_out.shape, jnp.int32)
-    scale_out[...] = jnp.zeros(scale_out.shape, jnp.float32)
-    tok_out[:rows, :] = jnp.clip(p & ((1 << tok_bits) - 1), 0, n_tokens - 1)
-    scale_out[:rows, :] = _scale_of_amax_bits(jnp.right_shift(p, tok_bits))
-
-
-def fill_slab(pairs: jax.Array, ptok: jax.Array, base: jax.Array, cnt: jax.Array,
-              first: jax.Array, *, stride: int, tok_bits: int, tok_rows: int,
-              scale_rows: int) -> tuple[jax.Array, jax.Array]:
-    """The token gather and scale slab of this shard's runs, on the TensorCore (no scatter).
-
-    pairs [ep, K, t_local]: gathered expert (slot) ids; ptok [ep, t_local]: each source token's
-    packed word (amax bits << tok_bits | token); base / cnt [ep, g_local]: slab row and rows of
-    run (source d, local expert g); first: this shard's first slot id. Run (d, g) holds source
-    d's tokens on expert first + g in token order. Returns (token gather [tok_rows * 128], f32
-    scale slab [scale_rows, 128]), equal to unpack_slab of the slab scatter.
-    """
-    ep, _, t_local = pairs.shape
-    g_local = base.shape[1]
-    lanes = HIDDEN_LANE_BLOCK
-    if lanes % g_local or ep % (lanes // g_local) or t_local % lanes or stride % lanes:
-        raise ValueError(f"fill_slab: {ep} sources, {g_local} local experts, {t_local} tokens")
-    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
-    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    tok, scale = pl.pallas_call(
-        functools.partial(_fill_slab_kernel, tok_bits=tok_bits, n_tokens=ep * t_local),
-        in_specs=[smem, smem, smem, vmem, vmem],
-        out_specs=[vmem, vmem],
-        out_shape=[
-            jax.ShapeDtypeStruct((tok_rows, lanes), jnp.int32),
-            jax.ShapeDtypeStruct((scale_rows, lanes), jnp.float32),
-        ],
-        scratch_shapes=[pltpu.VMEM((t_local, lanes), jnp.int32) for _ in range(4)]
-        + [pltpu.VMEM((lanes, lanes), jnp.int32),
-           pltpu.VMEM((stride // lanes + 1, lanes), jnp.int32), pltpu.SMEM((lanes,), jnp.int32)],
-        name="moe_fill_slab",
-        interpret=interpret_params(),
-    )(first.reshape(1), base, cnt, pairs, ptok)
     return tok.reshape(-1), scale
 
 
@@ -606,11 +447,10 @@ def _diag_columns(x, src, ep, diag):
     return jnp.concatenate([own, mate], -1).reshape(*x.shape[:-1], ep * (g + diag))
 
 
-def nearest_slots(pairs, *, e_total, ep, diag):
-    """Slot ids [ep, n] of gathered picks pairs [ep, n] (device-major) under diag copies
+def nearest_slots(pairs, src, *, e_total, ep, diag):
+    """Slot ids of picks pairs made on source device src (broadcasting) under diag copies
     (layout.moe_diag()), in [0, e_total + ep * diag)."""
     g = e_total // ep
-    src = jnp.arange(ep, dtype=pairs.dtype)[:, None]
     dev = _diag_dev(src, pairs, g, diag)
     return dev * (g + diag) + jnp.where(dev == pairs // g, 0, g) + pairs % g
 
@@ -664,6 +504,106 @@ def gather_wire(q_rows: jax.Array, axis_name: str, ep: int) -> jax.Array:
 def dense_wire() -> bool:
     """Q38JAX_MOE_DENSE: dense u32 wire rows (default on)."""
     return _env_on("Q38JAX_MOE_DENSE", "1")
+
+
+def _routing_plan(local_blocks: jax.Array, block_hist: jax.Array, rows_by_dest: jax.Array,
+                  expert_blocks: jax.Array | None, *, me: jax.Array, e_slots: int, ep: int,
+                  t_local: int, topk: int, block: int, capacity: int,
+                  ragged_stride: int) -> ShardRoutingTables:
+    gathered = GatheredPairs(
+        expert_blocks=expert_blocks,
+        local_blocks=local_blocks,
+        block_hist=block_hist,
+        rows_by_dest=rows_by_dest,
+        n_tokens=ep * t_local,
+        topk=topk,
+    )
+    return build_routing_tables_sharded(
+        None, me, gathered=gathered, e_total=e_slots, ep=ep, t_local=t_local,
+        block=block, tile_m=capacity, shard_stride=ragged_stride,
+    )
+
+
+def _slot_order(local_blocks: jax.Array, block_hist: jax.Array, block: int) -> jax.Array:
+    """Each local pair's place [n_blocks, block] in (slot, token) order: the plan's own block
+    offsets and in-block ranks (shared with its arrival rows), plus the slot's start."""
+    tot = block_hist.sum(axis=0)
+    table = (jnp.cumsum(block_hist, axis=0) - block_hist) + (jnp.cumsum(tot) - tot)
+    bins = jnp.arange(block_hist.shape[1], dtype=jnp.int32)
+    return _lookup_per_pair(table, local_blocks, bins) + _rank_within_block(local_blocks, block)
+
+
+def _slab_by_sorted_lists(topk_idx: jax.Array, packed_l: jax.Array, hist_e: jax.Array,
+                          counts_l: jax.Array, *, diag: int, me: jax.Array, e_total: int,
+                          e_slots: int, ep: int, t_local: int, topk: int, block: int,
+                          capacity: int, ragged_stride: int
+                          ) -> tuple[ShardRoutingTables, jax.Array]:
+    """(routing plan, packed slab rows) from slot-sorted packed words exchanged with the routing
+    counts (moe_dispatch): no gathered pairs, no scatter."""
+    g_local = e_slots // ep
+    slots = nearest_slots(topk_idx, me, e_total=e_total, ep=ep, diag=diag) if diag else topk_idx
+    local_blocks = slots.reshape(t_local * topk // block, block)
+    block_hist = _diag_columns(hist_e, me, ep, diag) if diag else hist_e
+    n_pairs = align_up(t_local * topk, HIDDEN_LANE_BLOCK)
+    sorted_l = sort_by_slot(_slot_order(local_blocks, block_hist, block).reshape(-1), packed_l,
+                            n_pairs)
+    cw = align_up(e_total, HIDDEN_LANE_BLOCK)
+    exchange = tc_all_gather(
+        jnp.concatenate([sorted_l, counts_l, jnp.zeros((cw - e_total,), jnp.int32)]), me, ep)
+    rows_by_dest = lax.slice(exchange, (0, n_pairs), (ep, n_pairs + e_total))
+    if diag:
+        rows_by_dest = _diag_columns(rows_by_dest, jnp.arange(ep, dtype=jnp.int32)[:, None, None],
+                                     ep, diag)
+    routing = _routing_plan(local_blocks, block_hist, rows_by_dest, None, me=me, e_slots=e_slots,
+                            ep=ep, t_local=t_local, topk=topk, block=block, capacity=capacity,
+                            ragged_stride=ragged_stride)
+    # Run (local slot g, source d): source d's list from its slot offset, to the run's slab row.
+    first = me * g_local
+    off = jnp.cumsum(rows_by_dest.T, axis=0) - rows_by_dest.T  # [e_slots, ep]: list offsets
+    mine = lambda a: lax.dynamic_slice_in_dim(a, first, g_local, 0)  # noqa: E731
+    src = mine(off) + jnp.arange(ep, dtype=jnp.int32)[None, :] * exchange.shape[1]
+    dst = mine(routing.expert_base)[:, None] - me * ragged_stride + mine(routing.run_start_aligned)
+    cnt = mine(routing.run_rows)
+    packed = assemble_slab(exchange.reshape(-1, HIDDEN_LANE_BLOCK), src.reshape(-1),
+                           dst.reshape(-1), cnt.reshape(-1), ragged_stride)
+    return routing, packed
+
+
+def _slab_by_scatter(topk_idx: jax.Array, packed_l: jax.Array, counts_l: jax.Array,
+                     q_g: jax.Array, *, replicas: int, me: jax.Array, e_total: int, e_slots: int,
+                     ep: int, t_local: int, topk: int, block: int, capacity: int,
+                     ragged_stride: int) -> tuple[ShardRoutingTables, jax.Array]:
+    """(routing plan, packed slab rows) for replica groups: gathered pairs, balanced_slots and a
+    slab scatter (SparseCore, after the wire all-gather)."""
+    T = ep * t_local
+    local_blocks = topk_idx.reshape(t_local * topk // block, block)
+    layout = _exchange_layout(t_local, topk, e_total, True)
+    payload = _pack_routing_exchange(local_blocks.reshape(-1), packed_l, counts_l, layout)
+    exchange = tc_all_gather(payload, me, ep)
+    pairs_g, packed_g, rows_by_dest = _unpack_routing_exchange(
+        exchange, layout, t_local, topk, e_total
+    )
+    if not _env_on("Q38JAX_MOE_BALANCE", "1"):
+        # Diagnostic control: mirrored slots, but every expert computes on its home device.
+        span = e_total // ep * replicas
+        home = (pairs_g % span) // (e_total // ep)
+        pairs_g = pairs_g + ((pairs_g // span) * (replicas - 1) + home) * span
+        rows_by_dest = jax.vmap(lambda p: jnp.zeros((e_slots,), jnp.int32).at[p].add(1))(pairs_g)
+    else:
+        pairs_g, rows_by_dest = balanced_slots(
+            pairs_g, rows_by_dest, e_total=e_total, ep=ep, replicas=replicas
+        )
+    local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
+    routing = _routing_plan(local_blocks, pair_block_hist(local_blocks, e_slots), rows_by_dest,
+                            pairs_g.reshape(T * topk // block, block), me=me, e_slots=e_slots,
+                            ep=ep, t_local=t_local, topk=topk, block=block, capacity=capacity,
+                            ragged_stride=ragged_stride)
+    slab_row = local_slab_rows(routing, me, shard_stride=ragged_stride)
+    if t_local >= AGQ_MIN_LOCAL_TOKENS:
+        slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
+    packed = jnp.zeros((ragged_stride,), jnp.int32).at[slab_row].add(
+        jnp.repeat(cast(jax.Array, packed_g), topk, axis=1).reshape(-1), mode="drop")
+    return routing, packed
 
 
 def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, ep, topk,
@@ -737,8 +677,8 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
             amax_l = _amax_bits(jnp.max(jnp.abs(xb), axis=-1, keepdims=True))
             q_rows = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
         q_g = gather_wire(q_rows, ax, ep)
-    # Each pair's slab row carries (amax bits << tok_bits | token): one scatter fills the token
-    # gather and the scale slab.
+    # A slab row carries its pair's (amax bits << tok_bits | token): the token gather and the
+    # scale slab in one word.
     tok_bits = max((T - 1).bit_length(), 1)
     if tok_bits + 16 > 31:
         raise ValueError(f"{T} tokens: packed slab rows need T <= 2**15")
@@ -768,83 +708,29 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         topk_idx = jnp.where(zero_row, spread.astype(topk_idx.dtype), topk_idx)
         topk_weights = jnp.where(zero_row, jnp.zeros_like(topk_weights), topk_weights)
         expert_counts = None
-    local_blocks = topk_idx.astype(jnp.int32).reshape(t_local * topk // block, block)
-    block_hist = pair_block_hist(local_blocks, e_total)
+    topk_idx = topk_idx.astype(jnp.int32)
     tok_l = me * t_local + jnp.arange(t_local, dtype=jnp.int32)
     packed_l = jnp.left_shift(amax_l[:, 0], tok_bits) | tok_l
-    layout = _exchange_layout(t_local, topk, e_total, True)
-    payload = _pack_routing_exchange(
-        local_blocks.reshape(-1), packed_l,
-        block_hist.sum(axis=0) if expert_counts is None else expert_counts, layout
-    )
-    exchange = tc_all_gather(payload, me, ep)
-    pairs_g, packed_g, rows_by_dest = _unpack_routing_exchange(
-        exchange, layout, t_local, topk, e_total
-    )
-    if diag:  # elementwise remaps: no new scatter on the SparseCore ahead of the wire gather
-        pairs_g = nearest_slots(pairs_g, e_total=e_total, ep=ep, diag=diag)
-        src = jnp.arange(ep, dtype=jnp.int32)[:, None, None]
-        rows_by_dest = _diag_columns(rows_by_dest, src, ep, diag)
-        local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
-        block_hist = _diag_columns(block_hist, me, ep, diag)
-    elif replicas > 1 and not _env_on("Q38JAX_MOE_BALANCE", "1"):
-        # Diagnostic control: mirrored slots, but every expert computes on its home device.
-        span = e_total // ep * replicas
-        home = (pairs_g % span) // (e_total // ep)
-        pairs_g = pairs_g + ((pairs_g // span) * (replicas - 1) + home) * span
-        rows_by_dest = jax.vmap(lambda p: jnp.zeros((e_slots,), jnp.int32).at[p].add(1))(pairs_g)
-        local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
-        block_hist = pair_block_hist(local_blocks, e_slots)
-    elif replicas > 1:
-        pairs_g, rows_by_dest = balanced_slots(
-            pairs_g, rows_by_dest, e_total=e_total, ep=ep, replicas=replicas
-        )
-        local_blocks = lax.dynamic_slice_in_dim(pairs_g, me, 1, 0).reshape(local_blocks.shape)
-        block_hist = pair_block_hist(local_blocks, e_slots)
-    gathered = GatheredPairs(
-        expert_blocks=pairs_g.reshape(T * topk // block, block),
-        local_blocks=local_blocks,
-        block_hist=block_hist,
-        rows_by_dest=rows_by_dest,
-        n_tokens=T,
-        topk=topk,
-    )
-    routing = build_routing_tables_sharded(
-        None, me, gathered=gathered, e_total=e_slots, ep=ep, t_local=t_local,
-        block=block, tile_m=capacity, shard_stride=ragged_stride,
-    )
-    block_tables = shard_transport_tables_in_blocks(routing, me, e_total=e_slots, ep=ep)
-    row_tables = shard_push_tables_in_rows(routing, me, e_total=e_slots, ep=ep)
+    hist_e = pair_block_hist(topk_idx.reshape(t_local * topk // block, block), e_total)
+    counts_l = hist_e.sum(axis=0) if expert_counts is None else expert_counts
     window = token_gather_window_rows(capacity)
     if ragged_stride % HIDDEN_LANE_BLOCK or window % HIDDEN_LANE_BLOCK:
         raise ValueError(f"slab stride {ragged_stride} / window {window}: not lane-block rows")
     tok_rows = (ragged_stride + window) // HIDDEN_LANE_BLOCK
     scale_rows = act_scale_slab_rows(ragged_stride)
-    packed_g = cast(jax.Array, packed_g)
-    # Q38JAX_MOE_FILL=1: TensorCore fill under the wire all-gather (fill_slab). Off by default:
-    # -1.1 ms whole chunk under vllm_dummy at 4k / 131k, but +0.5..0.7 ms under the anvil init,
-    # whose skewed later layers make its rank scans 50-130 us.
-    if dense and env_bool("Q38JAX_MOE_FILL", False):
-        first = me * g_local
-
-        def mine(a):
-            return lax.dynamic_slice_in_dim(a, first, g_local, 0)
-
-        base = (mine(routing.expert_base)[:, None] - me * ragged_stride
-                + mine(routing.run_start_aligned))
-        token_gather, scale_slab = fill_slab(
-            pairs_g.reshape(ep, t_local, topk).transpose(0, 2, 1), packed_g, base.T.astype(jnp.int32),
-            mine(routing.run_rows).T.astype(jnp.int32), jnp.asarray(first, jnp.int32),
-            stride=ragged_stride, tok_bits=tok_bits, tok_rows=tok_rows, scale_rows=scale_rows)
+    plan = dict(me=me, e_total=e_total, e_slots=e_slots, ep=ep, t_local=t_local, topk=topk,
+                block=block, capacity=capacity, ragged_stride=ragged_stride)
+    if replicas > 1:
+        routing, packed = _slab_by_scatter(topk_idx, packed_l, counts_l, q_g,
+                                           replicas=replicas, **plan)
     else:
-        slab_row = local_slab_rows(routing, me, shard_stride=ragged_stride)
-        if t_local >= AGQ_MIN_LOCAL_TOKENS:
-            slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
-        packed = jnp.zeros((ragged_stride,), jnp.int32).at[slab_row].add(
-            jnp.repeat(packed_g, topk, axis=1).reshape(-1), mode="drop")
-        token_gather, scale_slab = unpack_slab(
-            packed, tok_bits=tok_bits, n_tokens=T, tok_rows=tok_rows, scale_rows=scale_rows,
-            pallas=dense)
+        routing, packed = _slab_by_sorted_lists(topk_idx, packed_l, hist_e, counts_l, diag=diag,
+                                                **plan)
+    token_gather, scale_slab = unpack_slab(
+        packed, tok_bits=tok_bits, n_tokens=T, tok_rows=tok_rows, scale_rows=scale_rows,
+        pallas=dense)
+    block_tables = shard_transport_tables_in_blocks(routing, me, e_total=e_slots, ep=ep)
+    row_tables = shard_push_tables_in_rows(routing, me, e_total=e_slots, ep=ep)
     expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_slots, ep=ep)
     recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_slots, ROWBLK)
     visit, _ = expert_visit_list(expert_rows, g_local)

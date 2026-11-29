@@ -628,7 +628,7 @@ class ShardRoutingTables(NamedTuple):
     pos: jax.Array
     mirror_pos: jax.Array
     run_tiles: jax.Array
-    slab_row: jax.Array
+    slab_row: jax.Array | None
     run_rows: jax.Array
     run_rows_aligned: jax.Array
     run_start_aligned: jax.Array
@@ -803,7 +803,7 @@ class GatheredPairs(NamedTuple):
     the ``[T, topk]`` selection array it would otherwise reshape.
     """
 
-    expert_blocks: jax.Array
+    expert_blocks: jax.Array | None
     local_blocks: jax.Array
     block_hist: jax.Array
     rows_by_dest: jax.Array
@@ -927,27 +927,12 @@ def build_routing_tables_sharded(
         t_local, K
     )
 
-    # Across all tokens, compute offsets only for this rank's local experts.
-    first = me * g_local
-    my_experts = first + jnp.arange(g_local, dtype=jnp.int32)
-    win_hist = _window_hist(expert_blocks, my_experts, window)
-    hist_mine = _over_sub_blocks(win_hist)
-    by_source = hist_mine.reshape(ep, blocks_per_dest, g_local)
-    off_in_source = jnp.cumsum(by_source, axis=1) - by_source
-    run_base = (
-        lax.dynamic_slice(expert_base, (first,), (g_local,))[None, :]
-        + lax.dynamic_slice(run_start_aligned, (first, 0), (g_local, ep)).T
-    )
-    row_table = _window_table(
-        (off_in_source + run_base[:, None, :]).reshape(n_blocks, g_local), win_hist
-    )
-    on_me = (expert_blocks >= first) & (expert_blocks < first + g_local)
-    my_row = _lookup_per_sub_pair(
-        row_table, expert_blocks, my_experts, window
-    ) + _rank_within_window(expert_blocks, window)
-    slab_row = jnp.where(
-        on_me, my_row, jnp.int32(off_shard_slab_row(shard_stride, ep))
-    ).reshape(-1)
+    # Across all tokens, compute offsets only for this rank's local experts (q38jax: skipped
+    # without gathered pairs, when the caller builds the slab from slot-sorted lists).
+    slab_row = None if expert_blocks is None else _local_slab_row(
+        expert_blocks, me, g_local=g_local, ep=ep, n_blocks=n_blocks,
+        blocks_per_dest=blocks_per_dest, window=window, expert_base=expert_base,
+        run_start_aligned=run_start_aligned, shard_stride=shard_stride)
 
     return ShardRoutingTables(
         pos=pos,
@@ -966,6 +951,31 @@ def build_routing_tables_sharded(
         n_tokens=T,
         topk=K,
     )
+
+
+def _local_slab_row(expert_blocks, me, *, g_local, ep, n_blocks, blocks_per_dest, window,
+                    expert_base, run_start_aligned, shard_stride):
+    """The slab row of every gathered pair on shard me's experts (a sentinel for the rest)."""
+    first = me * g_local
+    my_experts = first + jnp.arange(g_local, dtype=jnp.int32)
+    win_hist = _window_hist(expert_blocks, my_experts, window)
+    hist_mine = _over_sub_blocks(win_hist)
+    by_source = hist_mine.reshape(ep, blocks_per_dest, g_local)
+    off_in_source = jnp.cumsum(by_source, axis=1) - by_source
+    run_base = (
+        lax.dynamic_slice(expert_base, (first,), (g_local,))[None, :]
+        + lax.dynamic_slice(run_start_aligned, (first, 0), (g_local, ep)).T
+    )
+    row_table = _window_table(
+        (off_in_source + run_base[:, None, :]).reshape(n_blocks, g_local), win_hist
+    )
+    on_me = (expert_blocks >= first) & (expert_blocks < first + g_local)
+    my_row = _lookup_per_sub_pair(
+        row_table, expert_blocks, my_experts, window
+    ) + _rank_within_window(expert_blocks, window)
+    return jnp.where(
+        on_me, my_row, jnp.int32(off_shard_slab_row(shard_stride, ep))
+    ).reshape(-1)
 
 
 def shard_expert_slabs(routing, me, *, e_total, ep):
@@ -991,6 +1001,8 @@ def local_slab_rows(routing, me, *, shard_stride):
     shard_stride, not to a negative offset, because jax indexing wraps a
     negative index around the destination instead of dropping it.
     """
+    if routing.slab_row is None:
+        raise ValueError("local_slab_rows: the routing plan was built without gathered pairs")
     base = me * shard_stride
     return jnp.where(
         routing.slab_row < base, jnp.int32(shard_stride), routing.slab_row - base
