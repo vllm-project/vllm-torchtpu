@@ -14,7 +14,8 @@
 """16-bit page tables for the MSA kernels' SMEM (``TPU_MINIMAX_M3_PT16``).
 
 The MSA kernels scalar-prefetch vLLM's whole flat block table (``int32
-[max_num_seqs * pages_per_seq]``, page key -> physical page) into SMEM. At a
+[max_num_seqs * pages_per_seq]``, page key -> physical page) into SMEM
+(streamed `msa_attention_lse` calls copy only the rows they need). At a
 1M max_model_len that is 16 KiB per request at DCP2 (8 KiB at DCP4), which
 caps max_num_seqs (`layers.adapter.attention.get_tpu_min_page_size` keeps the
 table within half of the 1 MiB SMEM). A rank's KV pool has far fewer than
@@ -118,13 +119,23 @@ def run_safe(table, pages_per_seq: int, run: int) -> bool:
     return pages_per_seq % run == 0 and table.shape[0] % pages_per_seq == 0
 
 
+def word_index(table_ref, key):
+    """Index of the word of `table_ref` (array or ref) that holds `key`."""
+    if not is_packed(table_ref):
+        return key
+    half = table_ref.shape[0]
+    return key - jnp.where(key >= half, half, 0)
+
+
+def from_word(table_ref, key, word):
+    """``table[key]`` (int32) from its word (`word_index`)."""
+    if not is_packed(table_ref):
+        return word
+    shift = jnp.where(key >= table_ref.shape[0], _HALF_BITS, 0).astype(jnp.uint32)
+    return ((word >> shift) & _HALF_MASK).astype(jnp.int32)
+
+
 def load(table_ref, key):
     """``table[key]`` (an int32 scalar) of a packed or plain SMEM table, in a
     kernel body or an index map."""
-    if not is_packed(table_ref):
-        return table_ref[key]
-    half = table_ref.shape[0]
-    high = key >= half
-    word = table_ref[key - jnp.where(high, half, 0)]
-    shift = jnp.where(high, _HALF_BITS, 0).astype(jnp.uint32)
-    return ((word >> shift) & _HALF_MASK).astype(jnp.int32)
+    return from_word(table_ref, key, table_ref[word_index(table_ref, key)])

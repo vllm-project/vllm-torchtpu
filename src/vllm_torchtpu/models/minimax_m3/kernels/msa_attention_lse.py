@@ -155,6 +155,7 @@ elif PREFILL_STEP_WIDTHS != _STEP_WIDTHS:
 # One step per group paid a per-step cost worth ~2-3% of the call (pool48
 # selections, 1-2 groups a tile; bench j-caec1354).
 TILES_PER_STEP = 4
+_TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
 # Groups whose pages are in flight ahead of the running one: 4-bit groups
 # (a page and a scale page each) gain from 2 (bench j-caec1354: c64 shared
 # 2206 -> 2026, forced 2150 -> 2075 us per call), 8/16-bit ones do not.
@@ -682,6 +683,7 @@ def _kernel(
     tiles_per_head: int = 0,
     precision: frozenset = frozenset(),
     pair: bool = False,
+    table_rows=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -714,7 +716,16 @@ def _kernel(
 
     With `tiles_per_head`, the call's tiles run over every KV head
     (`_one_call_heads`): a group's cache-row KV head is its tile //
-    `tiles_per_head`, not `head_ref[0]`."""
+    `tiles_per_head`, not `head_ref[0]`.
+
+    With `table_rows` ``(rows_ref, sems, window_ref)`` (streamed pages),
+    `page_table_ref` is the table outside SMEM (a whole table in SMEM costs
+    its scalar prefetch on every call: ~8.5 us for 512 KiB, the 4-bit decode
+    call's fixed cost). A group copies the table words its pages need into
+    SMEM ``rows_ref`` slot ``w % len(sems)`` a group before starting its page
+    copies: one window of `pages_per_step` 128-word rows from its first
+    page's row when its last page's falls in it (the union is sorted by key;
+    ``window_ref`` notes which, and where it starts), else one row a page."""
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -788,6 +799,81 @@ def _kernel(
     # (and a zero output). Against a true max a seen row's sum is >= 1;
     # against max-free's 0 it is only positive.
     denom_floor = float(jnp.finfo(jnp.float32).tiny) if max_free else 1.0
+
+    # `table_rows`: a ring slot holds `pages_per_step` table rows, one per
+    # page, or (`row_window`) the window of as many rows from the group's
+    # first page's row, when its last page's falls in it.
+    window = pages_per_step * _TABLE_ROW
+    row_slots = table_rows[1].shape[0] if table_rows is not None else 0
+    windows = page_table_ref.shape[0] >= window  # a table this small: rows only
+
+    def row_copy(slot, at, n, start=None):
+        """Copy of ``n`` table words from word `start` to word `at` of ring
+        slot `slot`; with no `start`, one sized for a wait only."""
+        rows_ref, sems, _ = table_rows
+        dst = rows_ref.at[pl.ds(pl.multiple_of(slot * window + at, _TABLE_ROW), n)]
+        src = (
+            dst
+            if start is None
+            else page_table_ref.at[pl.ds(pl.multiple_of(start, _TABLE_ROW), n)]
+        )
+        return pltpu.make_async_copy(src, dst, sems.at[slot])
+
+    def row_window(group):
+        """(Whether the group's pages fit one window, its first word.) The
+        union is sorted by key: its words rise unless it straddles the halves
+        of a packed table."""
+        base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
+        count = work_count_ref[group]
+        first = work_page_ref[base]
+        last = work_page_ref[base + jnp.maximum(count - 1, 0)]
+        lo = page_table_lib.word_index(page_table_ref, first)
+        hi = page_table_lib.word_index(page_table_ref, last)
+        # Keys in both halves of a packed table: words not monotone in keys.
+        one_half = lo - first == hi - last
+        start = jnp.minimum(
+            lo // _TABLE_ROW * _TABLE_ROW, page_table_ref.shape[0] - window
+        )
+        fits = (count > 0) & one_half & (hi - start < window) & windows
+        return fits, start
+
+    def copy_rows(group):
+        slot = group % row_slots
+        base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
+        fits, start = row_window(group)
+        window_ref = table_rows[2]
+        window_ref[2 * slot] = fits.astype(jnp.int32)
+        window_ref[2 * slot + 1] = start
+        if windows:
+            pl.when(fits)(lambda: row_copy(slot, 0, window, start).start())
+
+        @pl.when(jnp.logical_not(fits))
+        def _rows():
+            def one(g, carry):
+                key = work_page_ref[base + g]
+                word = page_table_lib.word_index(page_table_ref, key)
+                row = word // _TABLE_ROW * _TABLE_ROW
+                row_copy(slot, g * _TABLE_ROW, _TABLE_ROW, row).start()
+                return carry
+
+            jax.lax.fori_loop(0, work_count_ref[group], one, 0)
+
+    def wait_rows(group, slot, fits):
+        """Waits for `copy_rows` of `group`."""
+        if windows:
+            pl.when(fits)(row_copy(slot, 0, window).wait)
+        count = jnp.where(fits, 0, work_count_ref[group])
+        n = 1
+        while n <= pages_per_step:
+            pl.when((count & n) != 0)(row_copy(slot, 0, n * _TABLE_ROW).wait)
+            n *= 2
+
+    def row_page(slot, g, key, fits, start):
+        word = page_table_lib.word_index(page_table_ref, key)
+        at = slot * window + jnp.where(
+            fits, word - start, g * _TABLE_ROW + word % _TABLE_ROW
+        )
+        return page_table_lib.from_word(page_table_ref, key, table_rows[0][at])
 
     def group_head(w):
         if not tiles_per_head:
@@ -904,10 +990,18 @@ def _kernel(
             def start_group(group, half):
                 base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
                 kv_head = group_head(group)
+                if table_rows is not None:
+                    row_slot = group % row_slots
+                    fits = table_rows[2][2 * row_slot] != 0
+                    row_start = table_rows[2][2 * row_slot + 1]
+                    wait_rows(group, row_slot, fits)
 
                 def start(g, queue=0):
-                    page = page_table_lib.load(
-                        page_table_ref, work_page_ref[base + g]
+                    key = work_page_ref[base + g]
+                    page = (
+                        page_table_lib.load(page_table_ref, key)
+                        if table_rows is None
+                        else row_page(row_slot, g, key, fits, row_start)
                     )
                     for copy in page_copies(
                         (half, pl.ds(g, 1), 0), (half, 0), page, kv_head
@@ -934,12 +1028,22 @@ def _kernel(
 
             @pl.when(w == 0)
             def _first():
+                if table_rows is not None:
+                    for d in range(row_slots):
+                        pl.when(d < num_groups)(functools.partial(copy_rows, d))
                 for d in range(ring - 1):
                     pl.when(d < num_groups)(functools.partial(start_group, d, d))
 
             @pl.when(w + ring - 1 < num_groups)
             def _next():
                 start_group(w + ring - 1, (w + ring - 1) % ring)
+
+            if table_rows is not None:
+                # Into the slot of group w, whose page copies started at
+                # w + 1 - ring; waited at w + 1 + row_slots - ring.
+                @pl.when(w + row_slots < num_groups)
+                def _rows():
+                    copy_rows(w + row_slots)
 
             # One wait per set bit of `count` (the source only sizes the wait).
             n = 1
@@ -1958,6 +2062,11 @@ def _attention_call(
     )
 
     def kernel(packed_ref, *refs, **kwargs):
+        if table_rows:
+            *refs, rows_ref, sems, window_ref = refs
+            head_ref, offset_ref, *ins, table_ref = refs[:7]
+            refs = (table_ref, head_ref, offset_ref, *ins, *refs[7:])
+            kwargs["table_rows"] = (rows_ref, sems, window_ref)
         return _kernel(
             packed_ref.at[pl.ds(offsets[0], union_len)],
             packed_ref.at[pl.ds(offsets[1], max_groups)],
@@ -1977,15 +2086,15 @@ def _attention_call(
 
     steps_per_head = tiles_per_head // tiles_per_step if tiles_per_head else 0
 
-    def tile_block(b, packed, table, heads, offset):
+    def tile_block(b, *prefetch):  # (packed, [table], heads, offset)
         if steps_per_head:
             return (b % steps_per_head, 0)
-        return (offset[0] // tiles_per_step + b, 0)
+        return (prefetch[-1][0] // tiles_per_step + b, 0)
 
     def head_major_block(w, *prefetch):
         if steps_per_head:
             return (w // steps_per_head, *tile_block(w, *prefetch))
-        return (prefetch[2][1], *tile_block(w, *prefetch))
+        return (prefetch[-2][1], *tile_block(w, *prefetch))
 
     def lse_block(w, *prefetch):
         return (*head_major_block(w, *prefetch), 0)
@@ -2003,6 +2112,16 @@ def _attention_call(
     pair = bool(pair) and not cache_size and not transposed and row_split == 1
     if pair:
         ring = 4
+    # Streamed pages (no page cache, no `pair`): the table stays out of SMEM,
+    # its rows copied a group ahead (two ahead measured the same).
+    # A table copies in whole rows: a plain one is padded to them, a packed
+    # one (its halves split at its length) must hold them.
+    rows_short = page_table.shape[0] % _TABLE_ROW
+    packed_short = rows_short and page_table_lib.is_packed(page_table)
+    table_rows = not cache_size and not pair and not packed_short
+    row_slots = ring
+    if table_rows and rows_short:
+        page_table = jnp.pad(page_table, (0, _TABLE_ROW - rows_short))
     # Page buffers: a ring of groups, or (page cache) one flat array of
     # max(cache_size, ring groups) pages; the cache's semaphore row follows.
     if cache_size:
@@ -2029,7 +2148,7 @@ def _attention_call(
     if row_split < 1 or num_heads % row_split or (num_heads // row_split * block_q) % 128:
         row_split = 1
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=4,
+        num_scalar_prefetch=3 if table_rows else 4,
         grid=(num_steps,),
         in_specs=[
             pl.BlockSpec(
@@ -2038,6 +2157,7 @@ def _attention_call(
             pl.BlockSpec((None, tiles_per_step * block_q, topk), head_major_block),
             pl.BlockSpec((tiles_per_step * block_q, 1), tile_block),
             pl.BlockSpec((tiles_per_step * block_q, 1), tile_block),
+            *((pl.BlockSpec(memory_space=pl.ANY),) if table_rows else ()),
             pl.BlockSpec(memory_space=pl.ANY),
             *(pl.BlockSpec(memory_space=pl.ANY) for _ in scale_inputs),
             *in_place,
@@ -2069,6 +2189,17 @@ def _attention_call(
             pltpu.SemaphoreType.DMA(semaphores),
             *scale_scratch,
             *bf16_scratch,
+            *(
+                (
+                    pltpu.SMEM(
+                        (row_slots * pages_per_step * _TABLE_ROW,), page_table.dtype
+                    ),
+                    pltpu.SemaphoreType.DMA((row_slots,)),
+                    pltpu.SMEM((2 * row_slots,), jnp.int32),
+                )
+                if table_rows
+                else ()
+            ),
         ],
     )
     num_inputs = 4 + 5 + len(scale_inputs)
@@ -2134,13 +2265,14 @@ def _attention_call(
         name="minimax_m3_msa_sparse_attention_lse",
     )(
         packed,
-        page_table,
+        *(() if table_rows else (page_table,)),
         head,
         tile_offset,
         q,
         selected,
         local_page,
         local_limit,
+        *((page_table,) if table_rows else ()),
         kv_cache,
         *scale_inputs,
         *(out if aliased else ()),
