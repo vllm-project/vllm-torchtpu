@@ -596,21 +596,25 @@ def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, t_ref, gr_ref, nw_ref,
         a_copy.start()
         wz_copy(0).start()
 
+    def own_x0(j: int):
+        for h in range(wg):
+            land[j, h] = x0_ref[j * wg + h].T
+
     @pl.when(s == 0)
     def _():
         for i in range(nd):
             pl.semaphore_signal(barrier, inc=1, **dev(jnp.int32(i)))
-        for j in range(go):
-            for h in range(wg):
-                x0t[j, h] = x0_ref[j * wg + h].T
 
+        # Device 0's own groups go straight to land (no copy, no wait); group 0's first.
         @pl.when(me == 0)
         def _():
-            for j in range(go):
-                pltpu.make_async_copy(x0t.at[j], land.at[j], recv.at[j]).start()
+            own_x0(0)
 
         @pl.when(me != 0)
         def _():
+            for j in range(go):
+                for h in range(wg):
+                    x0t[j, h] = x0_ref[j * wg + h].T
             pl.semaphore_wait(barrier, nd)
             for j in range(go):
                 gid = me * go + j
@@ -659,7 +663,9 @@ def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, t_ref, gr_ref, nw_ref,
 
     @pl.when(jnp.logical_and(s >= me, s < me + ng))
     def _():
-        push(land.at[g], land.at[g], recv.at[g], me).wait_recv()
+        @pl.when(jnp.logical_or(me != 0, g >= go))
+        def _():
+            push(land.at[g], land.at[g], recv.at[g], me).wait_recv()
 
         t_of = lambda ci, h: t_ref[h, ci]
         ready = g < nf * zg
@@ -691,6 +697,11 @@ def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, t_ref, gr_ref, nw_ref,
         @pl.when(ready)
         def _():
             y_copy(g).start()
+
+    @pl.when(jnp.logical_and(me == 0, s == 0))
+    def _():
+        for j in range(1, go):
+            own_x0(j)
 
     @pl.when(s == pl.num_programs(0) - 1)
     def _():
