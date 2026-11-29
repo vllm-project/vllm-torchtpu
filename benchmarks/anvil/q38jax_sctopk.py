@@ -34,6 +34,11 @@ from q38jax.env import env_bool  # noqa: E402
 K = 512
 
 
+def _row_len() -> int:
+    """Q38JAX_SCT_LEN: row lengths (live columns), default the whole row."""
+    return int(os.environ.get("Q38JAX_SCT_LEN", str(1 << 30)))
+
+
 @dataclass(frozen=True, order=True)
 class SctBucket(Bucket):
     rows: int = bucket_param("score rows per device")
@@ -84,7 +89,7 @@ class Q38JaxScTopk(JaxBenchCase):
         def body(s):
             outs = []
             for c in range(calls):
-                lens = jnp.full((s.shape[0],), s.shape[1] - c, jnp.int32)
+                lens = jnp.full((s.shape[0],), min(s.shape[1], _row_len()) - c, jnp.int32)
                 fl = class_floors(s, lens, K) if floors else None
                 outs.append(sparsecore_topk(s, K, lens, bounded_copy=bounded, prefilter=prefilter,
                                             row_floors=fl))
@@ -97,7 +102,8 @@ class Q38JaxScTopk(JaxBenchCase):
         calls = int(os.environ.get("Q38JAX_SCT_CALLS", "4"))
 
         def body(s):
-            return jnp.stack([sparsecore_topk(s, K, jnp.full((s.shape[0],), s.shape[1] - c, jnp.int32))
+            return jnp.stack([sparsecore_topk(s, K, jnp.full((s.shape[0],), min(s.shape[1], _row_len()) - c,
+                                                             jnp.int32))
                               for c in range(calls)])
 
         return jax.shard_map(body, in_specs=(P("x"),), out_specs=P(None, "x"), check_vma=False)(inputs["s"])
