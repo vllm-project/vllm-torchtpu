@@ -175,17 +175,32 @@ def _fs_block(kk_ref, g_ref, b_ref, t_ref):
             t_ref[i, pl.ds(nz, b - nz), :] = jnp.zeros((b - nz, lanes), F32)
 
 
-def _fs_nat_kernel(kk_ref, g_ref, b_ref, t_ref, kkl_scr, tl_scr):
-    """_fs_block for v head rep r = program id, both diagonal blocks. kk [L * c, c] rows
-    (problem, i); g/beta [m, b, L]; T out [L * b, m * b]: rows (problem, i), lanes (block, j).
-    Rows move to and from the lanes by sublane-strided loads / stores and full-tile transposes."""
+def _kk(k_ref, r0: int, r1: int, n: int, h: int, dk: int) -> jax.Array:
+    """k_i . k_j for rows i in [r0, r0 + n), j in [r1, r1 + n) of qk head h (exact products)."""
+    ki = k_ref[pl.ds(r0, n), pl.ds(h * dk, dk)]
+    kj = k_ref[pl.ds(r1, n), pl.ds(h * dk, dk)]
+    return jax.lax.dot_general(ki, kj, (((1,), (1,)), ((), ())), preferred_element_type=F32)
+
+
+def _fs_nat_kernel(k_ref, g_ref, b_ref, t_ref, kkh_ref, kk_scr, kkl_scr, tl_scr):
+    """_fs_block for v head rep r = program id, both diagonal blocks. k [T, Hk * DK];
+    g/beta [m, b, L]; T out [L * b, m * b]: rows (problem, i), lanes (block, j), L = n * Hk
+    problems (chunk, qk head); kkh out [n, Hk, b, c]: kk's second-block rows for the couple
+    kernel. kk rows (problem, i) go to the lanes by sublane-strided loads and full-tile
+    transposes, T rows back by strided stores."""
     m, b, nh = g_ref.shape
     c = m * b
+    hk = nh // (k_ref.shape[0] // c)
+    dk = k_ref.shape[1] // hk
 
     @pl.when(pl.program_id(0) == 0)
     def _():
+        for p in range(nh):
+            kk = _kk(k_ref, (p // hk) * c, (p // hk) * c, c, p % hk, dk)
+            kk_scr[pl.ds(p * c, c)] = kk
+            kkh_ref[p // hk, p % hk] = kk[b:]
         for i in range(c):
-            col = kk_ref[pl.ds(i, nh, stride=c), :].T  # [c, L]
+            col = kk_scr[pl.ds(i, nh, stride=c), :].T  # [c, L]
             kkl_scr[i // b, i % b] = col[(i // b) * b : (i // b + 1) * b]
 
     for blk in range(m):
@@ -225,32 +240,34 @@ def _wy_inverse(k: jax.Array, g: jax.Array, bt: jax.Array, gl: jax.Array,
     """
     n, hk, rep, c = g.shape
     hv, m, fs = hk * rep, 2, c // 2
-    kc = k.reshape(n, c, hk, -1).swapaxes(1, 2)  # [n, Hk, c, DK]
-    kk = jnp.einsum("nhid,nhjd->nhij", kc, kc, preferred_element_type=F32)  # exact: bf16 inputs
+    k2 = k.reshape(n * c, -1)
     with jax.named_scope("fs"):
         nh = n * hk  # FS lanes: (chunk, qk head), one grid step per v head rep
         vec = pl.BlockSpec((m, None, fs, nh), lambda r: (0, r, 0, 0))
-        td = pl.pallas_call(
+        td, kkh = pl.pallas_call(
             _fs_nat_kernel, grid=(rep,),
-            in_specs=[pl.BlockSpec((nh * c, c), lambda r: (0, 0)), vec, vec],
-            out_specs=pl.BlockSpec((nh * fs, c), lambda r: (r, 0)),
-            out_shape=jax.ShapeDtypeStruct((rep * nh * fs, c), F32),
-            scratch_shapes=[pltpu.VMEM((m, fs, fs, nh), F32), pltpu.VMEM((m, fs, fs, nh), F32)],
+            in_specs=[pl.BlockSpec(k2.shape, lambda r: (0, 0)), vec, vec],
+            out_specs=[pl.BlockSpec((nh * fs, c), lambda r: (r, 0)),
+                       pl.BlockSpec((n, hk, fs, c), lambda r: (0, 0, 0, 0))],
+            out_shape=[jax.ShapeDtypeStruct((rep * nh * fs, c), F32),
+                       jax.ShapeDtypeStruct((n, hk, fs, c), F32)],
+            scratch_shapes=[pltpu.VMEM((nh * c, c), F32), pltpu.VMEM((m, fs, fs, nh), F32),
+                            pltpu.VMEM((m, fs, fs, nh), F32)],
             compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
                                                  vmem_limit_bytes=48 * 2**20),
-            interpret=pallas_interpret())(kk.reshape(nh * c, c), gl, bl)
+            interpret=pallas_interpret())(k2, gl, bl)
     with jax.named_scope("lvl"):
         nb, hb = math.gcd(n, 8), math.gcd(hv, HG)
         rows = pl.BlockSpec((nb, hb // rep, rep, c), lambda i, j: (i, j, 0, 0))
         t = pl.pallas_call(
             _couple_kernel, grid=(n // nb, hv // hb),
             in_specs=[pl.BlockSpec((rep, nb, hb // rep, fs, c), lambda i, j: (0, i, j, 0, 0)),
-                      pl.BlockSpec((nb, hb // rep, fs, c), lambda i, j: (i, j, 1, 0)),
+                      pl.BlockSpec((nb, hb // rep, fs, c), lambda i, j: (i, j, 0, 0)),
                       rows, rows],
             out_specs=pl.BlockSpec((nb, hb, c, c), lambda i, j: (i, j, 0, 0)),
             out_shape=jax.ShapeDtypeStruct((n, hv, c, c), F32),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
-            interpret=pallas_interpret())(td.reshape(rep, n, hk, fs, c), kk, g, bt)
+            interpret=pallas_interpret())(td.reshape(rep, n, hk, fs, c), kkh, g, bt)
     return t
 
 
