@@ -648,11 +648,12 @@ def _sc_chunk(rows: int) -> int:
 
 
 def _proj_groups(layer: int, rows: int):
-    """Q38JAX_QPROJ_GROUPS=1: put the selection-independent projections into the SparseCore top-k
+    """Q38JAX_QPROJ_GROUPS=1 (default 0: XLA then keeps the top-k calls back to back): put the
+    selection-independent projections into the SparseCore top-k
     scheduling groups (section i -> group i), so they run while the SparseCore selects."""
     chunk = _sc_chunk(rows)
     n = rows // chunk if rows % chunk == 0 else 1
-    on = env_bool("Q38JAX_QPROJ_GROUPS", True) and n > 1 and env_bool("Q38JAX_SC_OVERLAP", True)
+    on = env_bool("Q38JAX_QPROJ_GROUPS", False) and n > 1 and env_bool("Q38JAX_SC_OVERLAP", True)
     base = slot_scheduling_group_ids(layer, n - 1) if on else 0
 
     def grp(i: int):
@@ -931,7 +932,10 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
         out, kv, sel = _sp_batches(qi, kc[0], [c0 + d * tl + (b + 1) * rb for b in range(nb)],
                                    layer, q_proj, lambda: kv_update(kv_rows()), attend, pos_l)
     else:
-        if env_bool("Q38JAX_QPROJ_SPLIT", False) and fused and gated and sel_mode == "split":
+        if env_bool("Q38JAX_QPROJ_SPLIT", False):
+            if not (fused and gated and sel_mode == "split" and env_bool("Q38JAX_QPROJ_GROUPS", False)):
+                raise ValueError("Q38JAX_QPROJ_SPLIT needs the fused gated projection, "
+                                 "Q38JAX_SP_SEL=split and Q38JAX_QPROJ_GROUPS=1")
             # Row halves of the q projection in the two SparseCore calls' first groups (each about
             # one top-k long), the second written in place into the first's buffers.
             cq, sq = qsa_proj.rope_tables(pos_q) if balance else (cos, sin)
@@ -986,9 +990,9 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
 
 
 def _kv_gather() -> str:
-    """Q38JAX_SP_KV_GATHER: how the chunk's new K / V rows reach every replica (ag: all-gather;
-    perm: one ppermute per source device)."""
-    return env_choice("Q38JAX_SP_KV_GATHER", "ag", ("ag", "perm"))
+    """Q38JAX_SP_KV_GATHER: how the chunk's new K / V rows reach every replica (perm, default: one
+    ppermute per source device; ag: all-gather, which XLA runs on the SparseCore)."""
+    return env_choice("Q38JAX_SP_KV_GATHER", "perm", ("ag", "perm"))
 
 
 def _sp_pipe() -> int:
@@ -1023,9 +1027,15 @@ def _sp_batches(qi: jax.Array, kc: jax.Array, seq_ends: list, layer: int,
     base = slot_scheduling_group_ids(layer * C.DCP, ncall)
     # Q38JAX_SP_QGROUPS: the scheduling groups of the per-batch q projections (each: batch j in
     # group j; first: all in group 0; b0: only batch 0, in group 0).
-    qgroups = env_choice("Q38JAX_SP_QGROUPS", "b0", ("each", "first", "b0"))
+    qgroups = env_choice("Q38JAX_SP_QGROUPS", "b0", ("each", "first", "b0", "none"))
+    merge_grouped = env_bool("Q38JAX_SP_MERGE_GROUPED", True)
+
+    # Q38JAX_SP_BATCH_GROUPS=0: no scheduling groups at all (XLA orders the calls itself).
+    grouped = env_bool("Q38JAX_SP_BATCH_GROUPS", True)
 
     def group(j: int):
+        if not grouped:
+            return contextlib.nullcontext()
         return xla_metadata.set_xla_metadata(_scheduling_group_id=base + j)
 
     per = C.DCP_PAGE // (C.COMPRESS * C.KC_PAGE)
@@ -1042,14 +1052,15 @@ def _sp_batches(qi: jax.Array, kc: jax.Array, seq_ends: list, layer: int,
         score_grp = j - 1 if j > 0 else None
         shard.append(_select_shard(
             qi[rows[b]], kc, seq_ends[b], jnp.int32(h), layer * C.DCP + h, page_indices=pages[h],
-            groups=(None if score_grp is None else base + score_grp, base + j)))
+            groups=((None if score_grp is None else base + score_grp, base + j) if grouped
+                    else (None, None))))
         if j < nb:
-            g = {"each": j, "first": 0, "b0": 0 if j == 0 else None}[qgroups]
+            g = {"each": j, "first": 0, "b0": 0 if j == 0 else None, "none": None}[qgroups]
             with group(g) if g is not None else contextlib.nullcontext():
                 qs.append(q_proj(rows[j]))
         prev = b - 1  # the batch whose selection finished before call j started
         if h == 0 and prev >= 0:
-            with group(j):
+            with group(j) if merge_grouped else contextlib.nullcontext():
                 sels.append(_merge_halves(shard[2 * prev:2 * prev + 2]))
         if h == 1 and prev >= 0:  # not grouped: XLA rejects the attention's retry cond in a group
             outs.append(attend(kv_new, *qs[prev], sels[prev], pos[rows[prev]], 2))
