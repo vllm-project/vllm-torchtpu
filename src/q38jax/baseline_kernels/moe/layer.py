@@ -392,6 +392,48 @@ def fill_slab(pairs: jax.Array, ptok: jax.Array, base: jax.Array, cnt: jax.Array
     return tok.reshape(-1), scale
 
 
+XCHG_COLLECTIVE_ID = 4  # barrier semaphore of tc_all_gather (MoE kernels 0, GDN 3)
+
+
+def _xchg_kernel(me_ref, x_ref, o_ref, send, recv):
+    me, nd = me_ref[0], o_ref.shape[0]
+    dev = lambda d: dict(device_id=(d,), device_id_type=pl.DeviceIdType.MESH)
+    barrier = pltpu.get_barrier_semaphore()
+    for i in range(nd):
+        pl.semaphore_signal(barrier, inc=1, **dev(jnp.int32(i)))
+    pl.semaphore_wait(barrier, nd)
+    push = lambda i: pltpu.make_async_remote_copy(x_ref, o_ref.at[pl.ds(me, 1)], send, recv,
+                                                  **dev(jnp.int32(i)))
+    for i in range(nd):
+        @pl.when(i != me)
+        def _():
+            push(i).start()
+    o_ref[pl.ds(me, 1), :] = x_ref[...]
+    for i in range(nd):
+        @pl.when(i != me)
+        def _():
+            push(i).wait_send()
+    for _ in range(nd - 1):
+        push(0).wait_recv()
+
+
+def tc_all_gather(x: jax.Array, me: jax.Array, ep: int) -> jax.Array:
+    """all_gather of a small i32 row over the mesh axis by TensorCore remote DMA ([W] -> [ep, W]),
+    keeping it off the SparseCore queue the wire all-gather waits in."""
+    w = x.shape[0]
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        _xchg_kernel,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), vmem],
+        out_specs=vmem,
+        out_shape=jax.ShapeDtypeStruct((ep, w), jnp.int32),
+        scratch_shapes=[pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.DMA],
+        compiler_params=pltpu.CompilerParams(collective_id=XCHG_COLLECTIVE_ID),
+        name="moe_xchg",
+        interpret=interpret_params(),
+    )(jnp.asarray(me, jnp.int32).reshape(1), x.reshape(1, w))
+
+
 def _exchange_layout(t_local, topk, e_total, quantized):
     """(scale offset, count offset, width) of the flat routing payload.
 
@@ -668,7 +710,7 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         local_blocks.reshape(-1), packed_l,
         block_hist.sum(axis=0) if expert_counts is None else expert_counts, layout
     )
-    exchange = lax.all_gather(payload, ax, axis=0, tiled=True).reshape(ep, layout[-1])
+    exchange = tc_all_gather(payload, me, ep)
     pairs_g, packed_g, rows_by_dest = _unpack_routing_exchange(
         exchange, layout, t_local, topk, e_total
     )
