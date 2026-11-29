@@ -39,7 +39,7 @@ from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streaminde
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
 from q38jax import ple_kernel, qsa_proj
-from q38jax.stacked_mm import wmm
+from q38jax.stacked_mm import wmm, wmm_many, wmv
 from q38jax.moe_combine import SharedTail
 from q38jax.env import env_bool, env_choice
 from q38jax.layout import AX, CHUNK_ALIGN, any_bad, check_chunk, check_ids, poison
@@ -734,8 +734,9 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int | jax.Array, conv: tuple[jax.Arr
               ssm: jax.Array):
     """Context-parallel GDN on this device's Tl tokens, all heads. w: layer-stacked weights
     (replicated), layer gi; conv: replicated (q, k, v) conv states [3, D]; ssm: this device's Hv/nd
-    heads of the state [Hv/nd, DV, DK]. Returns gated y [Tl, Hv*DV] bf16, this device's last
-    projected rows (the new conv state if this is the last device) and the new ssm state."""
+    heads of the state [Hv/nd, DV, DK]. Returns gated y [Tl, Hv*DV] bf16, this device's last HALO
+    projected rows (the last CONV_K - 1: the new conv state if this is the last device) and the new
+    ssm state."""
     nd = jax.lax.axis_size(AX)
     ring = [(i, (i + 1) % nd) for i in range(nd)]
     with jax.named_scope("pconv"):
@@ -748,11 +749,10 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int | jax.Array, conv: tuple[jax.Arr
             st16 = jnp.pad(st, ((HALO - st.shape[0], 0), (0, 0)))
             y_, tail = proj_conv(a_in, a_halo, (w[n], gi), (w[cname], gi), st16, l2)
             outs.append(y_)
-            tails.append(tail[-st.shape[0] :])
+            tails.append(tail)
         q, k, v = outs
     with jax.named_scope("proj"):
-        ba = _bf(mm(a_in, jnp.concatenate([w["wb"][gi], w["wa"][gi]], -1))).astype(F32)
-        b, a = ba[:, : C.HV], ba[:, C.HV :]
+        b, a = (v.astype(F32) for v in wmm_many(a_in, (w["wb"], w["wa"]), gi, BF16))
     g = -jnp.exp(w["A_log"][gi].astype(F32)) * jax.nn.softplus(a + w["dt_bias"][gi].astype(F32))
     beta = jax.nn.sigmoid(b)
     y, ssm = gdn_cp(q, k, v, a_in, (w["wz"], gi), g, beta, w["norm"][gi], ssm,
@@ -1086,7 +1086,8 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
                                         cos, sin)[0].reshape(tl, C.NKV, C.HD)
         else:
             k = R.rope(_bf(R.gemma_rms(_bf(mm(a_in, w["wk"]).reshape(tl, C.NKV, C.HD)), w["k_norm"])), pos_l)
-        v = _bf(mm(a_in, w["wv"]).reshape(tl, C.NKV, C.HD))
+        v = (wmm(a_in, ws["wv"], li, BF16) if fused else _bf(mm(a_in, w["wv"])))
+        v = v.reshape(tl, C.NKV, C.HD)
         return layout.kv_rows_sp(R.to_fp8(k), R.to_fp8(v))  # [Tl, 1, 4, HD]
 
     def kv_update(rows: jax.Array) -> jax.Array:
@@ -1414,7 +1415,7 @@ def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array]
     gate = wmm(x, w["router"], layer, BF16).astype(F32)
     sgu = wmm(x, w["sw13"], layer)
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
-    shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(mm(x, w["sgate"][layer]))[:, 0], layer)
+    shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(wmv(x, w["sgate"], layer)), layer)
     return moe_fused.fused_moe_local(
         m_in, gate, w["w13"], w["w2"], w["w13_s"], w["w2_s"], me=jax.lax.axis_index(AX),
         axis_name=AX, ep=ep, topk=C.TOPK, layer=layer, wire=wire, shared=shared)
@@ -1481,22 +1482,24 @@ _CONV = ("conv_q", "conv_k", "conv_v")
 
 class _Stack(NamedTuple):
     """What the layer loop carries: residual x, the pending (MoE output, inject) combine, QSA
-    caches [1, nq * pages, ...], GDN ssm states and every GDN layer's conv tails [ng, 3, D]."""
+    caches [1, nq * pages, ...], GDN ssm states and every GDN layer's last HALO projected rows
+    [ng, HALO, CONV_DIM] (q | k | v columns; whole tiles, so the per-layer update is not a retile)."""
     x: jax.Array
     pend: tuple[jax.Array, jax.Array] | None
     kv: jax.Array
     kc: jax.Array
     ssm: jax.Array
-    tails: tuple[jax.Array, ...]
+    tails: jax.Array
 
 
 def _layer(s: _Stack, weights: dict, conv: dict, l: int | jax.Array, j: int, slot: int, c0,
-           pos_l) -> _Stack:
-    """Layer l = QSA_EVERY * p + j (l may be traced; j, the position in the period, is static)."""
+           pos_l, ssm_out: list[jax.Array]) -> _Stack:
+    """Layer l = QSA_EVERY * p + j (l may be traced; j, the position in the period, is static).
+    A GDN layer's new ssm state goes to ssm_out; _flush writes them."""
     p = l // C.QSA_EVERY
     with jax.named_scope("hc"):
         x, a_in, inj_a = _combine_mix(s.x, *(s.pend or (None, None)), weights["hc"], (l, 0))
-    kv, kc, ssm, tails = s.kv, s.kc, s.ssm, s.tails
+    kv, kc, tails = s.kv, s.kc, s.tails
     if C.is_qsa(j):
         nq = weights["qsa"]["wo"].shape[0]
         with jax.named_scope("qsa"):
@@ -1506,16 +1509,24 @@ def _layer(s: _Stack, weights: dict, conv: dict, l: int | jax.Array, j: int, slo
         gi = (C.QSA_EVERY - 1) * p + j
         with jax.named_scope("gdn"):
             y, new_tails, ss = gdn_local(a_in, weights["gdn"], gi,
-                                         tuple(conv[n][gi] for n in _CONV), ssm[gi])
+                                         tuple(conv[n][gi] for n in _CONV), s.ssm[gi])
             with jax.named_scope("out"):
                 out = wmm(y, weights["gdn"]["wout"], gi, BF16)
-        ssm = ssm.at[gi].set(ss)
-        tails = tuple(t.at[gi].set(v) for t, v in zip(tails, new_tails))
+        ssm_out.append(ss)
+        tails = jax.lax.dynamic_update_index_in_dim(tails, jnp.concatenate(new_tails, -1), gi, 0)
     with jax.named_scope("hc"):
         x, m_in, inj_m, rows = _combine_mix_moe(x, out, inj_a, weights["hc"], (l, 1))
     with jax.named_scope("moe"):
         pend = (moe_local(m_in, weights["moe"], l, rows), inj_m)
-    return _Stack(x, pend, kv, kc, ssm, tails)
+    return s._replace(x=x, pend=pend, kv=kv, kc=kc, tails=tails)
+
+
+def _flush(s: _Stack, p: int | jax.Array, outs: list[jax.Array]) -> _Stack:
+    """Writes period p's GDN ssm states (stack rows (QSA_EVERY - 1) * p ..) in one update."""
+    if not outs:
+        return s
+    return s._replace(ssm=jax.lax.dynamic_update_slice_in_dim(
+        s.ssm, jnp.stack(outs), (C.QSA_EVERY - 1) * p, 0))
 
 
 def _body(weights, state, ids, ple_e_l, c0, bad):
@@ -1528,28 +1539,37 @@ def _body(weights, state, ids, ple_e_l, c0, bad):
     pos_l = c0 + d * tl + jnp.arange(tl, dtype=jnp.int32)
     n_layers = weights["hc"]["norm"].shape[0]
     per = C.QSA_EVERY
+    # Reshaped once: inside the loop XLA relayouts the whole stack on every call.
+    moe = weights["moe"]
+    weights = dict(weights, hc=dict(weights["hc"], norm=weights["hc"]["norm"][..., None, :]),
+                   moe=dict(moe, sgate=jnp.swapaxes(moe["sgate"], 1, 2)))
     flat = lambda a: a.reshape((1, -1) + a.shape[3:])  # [nq, 1, pages, ...] -> [1, nq * pages, ...]
     conv = {n: state[n] for n in _CONV}
     s = _Stack(jnp.tile(e_l, (1, C.S)), None, flat(state["kv"]), flat(state["kc"]),
-               state["gdn_ssm"], tuple(jnp.zeros_like(state[n]) for n in _CONV))
+               state["gdn_ssm"], jnp.zeros((state["gdn_ssm"].shape[0], HALO, C.CONV_DIM), BF16))
     ple_conv = state["ple_conv"]
     # Period 0 stays unrolled: layer 0 has no pending combine and PLE runs before layer 1.
     # Periods 1.. run in one fori_loop (3 GDN + 1 QSA layers, compiled once).
+    outs: list[jax.Array] = []
     for l in range(per):
         if l == C.PLE_LAYER:
             with jax.named_scope("ple"):
                 x, ple_conv = ple_local(s.x, s.pend, ple_e_l, weights["ple"], ple_conv)
             s = s._replace(x=x, pend=None)
-        s = _layer(s, weights, conv, l, l % per, l // per, c0, pos_l)
+        s = _layer(s, weights, conv, l, l % per, l // per, c0, pos_l, outs)
+    s = _flush(s, 0, outs)
 
     def period(p: jax.Array, s: _Stack) -> _Stack:
+        outs: list[jax.Array] = []
         for j in range(per):  # one scheduling-group slot (1) for every iteration's QSA call
-            s = _layer(s, weights, conv, per * p + j, j, 1, c0, pos_l)
-        return s
+            s = _layer(s, weights, conv, per * p + j, j, 1, c0, pos_l, outs)
+        return _flush(s, p, outs)
 
     s = jax.lax.fori_loop(1, n_layers // per, period, s)
+    outs = []
     for l in range(n_layers // per * per, n_layers):  # a partial last period: GDN layers only
-        s = _layer(s, weights, conv, l, l % per, 2, c0, pos_l)
+        s = _layer(s, weights, conv, l, l % per, 2, c0, pos_l, outs)
+    s = _flush(s, n_layers // per, outs)
     if s.pend is None:
         raise ValueError(f"{n_layers} layers: no MoE output to combine")
     with jax.named_scope("hc"):
@@ -1558,8 +1578,11 @@ def _body(weights, state, ids, ple_e_l, c0, bad):
               gdn_ssm=s.ssm, ple_conv=ple_conv)
     # New conv states = the last device's tails; one small all-reduce for all layers (a 60 KB
     # one per layer cost ~25 us of exposed latency each).
-    for name, t in zip(_CONV, s.tails):
-        st[name] = jax.lax.psum(jnp.where(d == jax.lax.axis_size(AX) - 1, t, jnp.zeros_like(t)), AX)
+    tails = s.tails[:, HALO - (C.CONV_K - 1):]
+    tails = jax.lax.psum(jnp.where(d == jax.lax.axis_size(AX) - 1, tails, 0), AX)
+    cols = (0, C.KEY_DIM, 2 * C.KEY_DIM, C.CONV_DIM)
+    for i, name in enumerate(_CONV):
+        st[name] = tails[..., cols[i]:cols[i + 1]]
     return h, st
 
 
