@@ -365,7 +365,9 @@ def _topk_body(
             put(1, 0)
 
             def attempt(t, carry):
-                @pl.when((t == 0) | (jnp.logical_not(ties_first) & (vec_at(glob_vmem, 2 * LANES) < k)))
+                short = jnp.logical_not(ties_first) & (vec_at(glob_vmem, 2 * LANES) < k)
+
+                @pl.when((t == 0) | short)
                 def _():
                     @pl.when((t > 0) | ties_first)
                     def _():
@@ -481,7 +483,8 @@ def _topk_body(
             def ref_body(i):
                 key = scores_vmem.load(i * LANES)
                 match = (key > lo_excl) & (key <= hi_incl)
-                bucket = jnp.bitwise_and(jnp.right_shift(key, lvl_shift), jnp.int32(NUM_BUCKETS - 1))
+                bucket = jnp.bitwise_and(jnp.right_shift(key, lvl_shift),
+                                         jnp.int32(NUM_BUCKETS - 1))
                 hist_add(bucket, match)
 
             plsc.parallel_loop(0, active_walk, unroll=SCAN_UNROLL)(ref_body)
@@ -812,8 +815,8 @@ def _topk_body(
         def out_copies(wv, slot):
             off = pl.multiple_of(row_of(wv) * k, LANES)
             hbm = (out_hbm, keys_hbm) if return_scores else (out_hbm,)
-            return [pltpu.make_async_copy(bounded_out.at[pl.ds(pl.multiple_of((2 * slot + j) * k, LANES), k)],
-                                          dst.at[pl.ds(off, k)], out_sems.at[slot])
+            src = lambda j: bounded_out.at[pl.ds(pl.multiple_of((2 * slot + j) * k, LANES), k)]
+            return [pltpu.make_async_copy(src(j), dst.at[pl.ds(off, k)], out_sems.at[slot])
                     for j, dst in enumerate(hbm)]
 
         copy_row(0, 0, False)
@@ -1184,7 +1187,8 @@ def sparsecore_topk(
     words = _align_to(n, LANES) * (3 if prefilter else 2)
     bounded = bounded_copy and b >= 32 and words <= BOUNDED_MAX_WORDS
     if bounded_copy and not bounded:
-        raise ValueError(f"bounded_copy needs b >= 32 rows of <= {BOUNDED_MAX_WORDS} buffer words: {b=}, {words=}")
+        raise ValueError(f"bounded_copy needs b >= 32 rows of <= {BOUNDED_MAX_WORDS} buffer "
+                         f"words: {b=}, {words=}")
     p = 1 if bounded else _pick_partition(b, n, k)
     return _sc_topk_direct(
         scores,
