@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """VLLM_TPU_MK_PLE_TRIM: each trim gives the same bytes as the path it replaces."""
 
+import pytest
 import torch
 
 from vllm_torchtpu.models.vllm.qwen4_exp.ple import (
@@ -8,29 +9,74 @@ from vllm_torchtpu.models.vllm.qwen4_exp.ple import (
     layer_multipliers,
     merged_embed_all_reduce,
     ngram_ids,
+    remainder_int32,
     token_requests,
 )
 
 
-def test_ngram_ids_with_constant_hash_parameters_match_buffers() -> None:
+def _int64_ngram_ids(
+    input_ids, context, request, chunk_pos, multipliers, sizes, offsets
+):
+    """The int64 hash the int32 remainders replace (8 heads per n-gram)."""
+    eos, heads_per_ngram = 248044, 8
+    tokens, context = input_ids.long(), context.long()
+    crossed = torch.zeros_like(tokens, dtype=torch.bool)
+    mixed, blocks = tokens * multipliers[0], []
+    for shift in (1, 2):
+        from_step = torch.nn.functional.pad(tokens, (shift, 0))[: tokens.shape[0]]
+        column = (2 - shift + chunk_pos).clamp(0, 1)
+        token = torch.where(chunk_pos >= shift, from_step, context[request, column])
+        token = torch.where(crossed, eos, token)
+        crossed = crossed | (token == eos)
+        mixed = mixed ^ (token * multipliers[shift])
+        heads = slice((shift - 1) * heads_per_ngram, shift * heads_per_ngram)
+        divisors, starts = torch.tensor(sizes[heads]), torch.tensor(offsets[heads])
+        blocks.append(mixed.unsqueeze(-1) % divisors + starts)
+    return torch.cat(blocks, dim=-1)
+
+
+def test_ngram_ids_match_int64_hash() -> None:
     vocab_size, eos, heads_per_ngram = 248320, 248044, 8
     multipliers = layer_multipliers(vocab_size, 3, 1, 1234)
     sizes = head_vocab_sizes(20_000_000, 2 * heads_per_ngram, 1)
     offsets = [sum(sizes[:h]) for h in range(len(sizes))]
     gen = torch.Generator().manual_seed(0)
-    for num_tokens, qsl in ((16, [0, 4, 8, 12, 16]), (7, [0, 1, 5, 7])):
-        input_ids = torch.randint(0, vocab_size, (num_tokens,), generator=gen)
-        input_ids[3] = eos
-        context = torch.randint(0, vocab_size, (len(qsl) - 1, 2), generator=gen)
-        context[0, 1] = eos
-        request, chunk_pos = token_requests(torch.tensor(qsl), num_tokens)
-        args = (input_ids, context, request, chunk_pos)
-        kw = dict(eos_token_id=eos, heads_per_ngram=heads_per_ngram)
-        ref = ngram_ids(
-            *args, torch.tensor(multipliers), torch.tensor(sizes), torch.tensor(offsets), **kw
-        )
-        got = ngram_ids(*args, multipliers, sizes, offsets, **kw)
-        assert got.dtype == ref.dtype and torch.equal(got, ref)
+    for num_tokens, qsl in ((16, [0, 4, 8, 12, 16]), (7, [0, 1, 5, 7]), (4, [0, 4])):
+        for _ in range(20):
+            input_ids = torch.randint(0, vocab_size, (num_tokens,), generator=gen)
+            input_ids[torch.rand(num_tokens, generator=gen) < 0.1] = eos
+            input_ids[0] = vocab_size - 1
+            context = torch.randint(0, vocab_size, (len(qsl) - 1, 2), generator=gen)
+            context[torch.rand(context.shape, generator=gen) < 0.1] = eos
+            request, chunk_pos = token_requests(torch.tensor(qsl), num_tokens)
+            args = (input_ids, context, request, chunk_pos, multipliers, sizes, offsets)
+            got = ngram_ids(*args, eos_token_id=eos, heads_per_ngram=heads_per_ngram)
+            assert got.dtype == torch.int32
+            assert torch.equal(got.long(), _int64_ngram_ids(*args))
+
+
+@pytest.mark.parametrize(
+    "divisors",
+    [
+        head_vocab_sizes(20_000_000, 16, 1),
+        [2, 3, 5, 7, 11, 13],
+        [2**30, 2**30 - 35, 1, 33_554_393],
+    ],
+)
+def test_remainder_int32_matches_int64(divisors) -> None:
+    gen = torch.Generator().manual_seed(1)
+    values = torch.cat(
+        [
+            torch.randint(0, 2**63 - 1, (4096,), generator=gen),
+            torch.randint(0, 2**33, (256,), generator=gen),
+            torch.tensor([0, 1, 2**31 - 1, 2**32, 2**32 - 1, 2**63 - 1, 2**62]),
+            torch.tensor(divisors) * 12345 - 1,
+            torch.tensor(divisors) * (2**32 + 7),
+        ]
+    )
+    got = remainder_int32(values.unsqueeze(-1), divisors)
+    assert got.dtype == torch.int32
+    assert torch.equal(got.long(), values.unsqueeze(-1) % torch.tensor(divisors))
 
 
 def _all_reduce_over_ranks(per_rank_inputs):

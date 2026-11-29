@@ -174,25 +174,60 @@ def token_requests(
     return request, positions - query_start_loc[request]
 
 
+def int32_row(values: Sequence[int], device: torch.device) -> torch.Tensor:
+    """``values`` as an int32 vector built by selects over an iota, so the
+    compiled program folds it into its consumer instead of reading an operand."""
+    index = torch.arange(len(values), dtype=torch.int32, device=device)
+    row = torch.full_like(index, values[0])
+    for position, value in enumerate(values[1:], 1):
+        row = torch.where(index == position, value, row)
+    return row
+
+
+def remainder_int32(value: torch.Tensor, divisors: Sequence[int]) -> torch.Tensor:
+    """``value % divisors`` in int32 for int64 ``value`` in [0, 2**63) and
+    divisors in [1, 2**30], broadcast over the last dim.
+
+    The high word's remainder absorbs the low word a few bits at a time
+    (Horner), as many as keep ``rest * 2**bits + chunk`` below 2**31. Equal to
+    the int64 remainder, which the TPU compiles to a bitwise long division
+    of about 1700 instructions per divisor.
+    """
+    width = 31 - (max(divisors) - 1).bit_length()
+    if width < 1 or min(divisors) < 1:
+        raise ValueError(f"divisors must lie in [1, 2**30], got {list(divisors)}")
+    modulus = int32_row(divisors, value.device)
+    rest = (value >> 32).to(torch.int32) % modulus
+    low_bits = 32
+    while low_bits:
+        bits = min(width, low_bits)
+        low_bits -= bits
+        chunk = ((value >> low_bits) & ((1 << bits) - 1)).to(torch.int32)
+        rest = (rest * (1 << bits) + chunk) % modulus
+    return rest
+
+
 def ngram_ids(
     input_ids: torch.Tensor,
     ngram_context: torch.Tensor,
     request: torch.Tensor,
     chunk_pos: torch.Tensor,
     multipliers: torch.Tensor | Sequence[int],
-    vocab_sizes: torch.Tensor | Sequence[int],
-    offsets: torch.Tensor | Sequence[int],
+    vocab_sizes: Sequence[int],
+    offsets: Sequence[int],
     *,
     eos_token_id: int,
     heads_per_ngram: int,
 ) -> torch.Tensor:
-    """Table rows for every head of every token, shape [num_tokens, heads].
+    """Table rows for every head of every token, int32 [num_tokens, heads].
 
     ``ngram_context[r]`` holds the tokens just before request ``r``'s chunk,
     oldest first, with EOS where the request has none; ``request`` and
     ``chunk_pos`` come from token_requests. Follows upstream's
     ``_ple_ngram_ids_kernel``, reading in-step predecessors as static shifts.
     """
+    if max(o + v for o, v in zip(offsets, vocab_sizes, strict=True)) > 2**31:
+        raise ValueError("n-gram table rows must fit int32")
     tokens = input_ids.long()
     context = ngram_context.long()
     num_tokens = tokens.shape[0]
@@ -203,7 +238,7 @@ def ngram_ids(
     eos = torch.full_like(tokens, eos_token_id)
     crossed = torch.zeros_like(tokens, dtype=torch.bool)
     mixed = tokens * multipliers[0]
-    blocks = []
+    per_ngram = []
     for shift in range(1, context_len + 1):
         from_step = F.pad(tokens, (shift, 0))[:num_tokens]
         column = (context_len - shift + chunk_pos).clamp(0, context_len - 1)
@@ -214,24 +249,18 @@ def ngram_ids(
         # Each product fits int64 (see layer_multipliers), so the XOR stays
         # non-negative and the remainder matches the reference.
         mixed = torch.bitwise_xor(mixed, token * multipliers[shift])
-        heads = slice((shift - 1) * heads_per_ngram, shift * heads_per_ngram)
-        if isinstance(vocab_sizes, torch.Tensor):
-            blocks.append(
-                torch.remainder(mixed.unsqueeze(-1), vocab_sizes[heads]) + offsets[heads]
-            )
-        else:  # trace-time constants: same int64 math
-            blocks.append(
-                torch.stack(
-                    [
-                        torch.remainder(mixed, size) + offset
-                        for size, offset in zip(
-                            vocab_sizes[heads], offsets[heads], strict=True
-                        )
-                    ],
-                    dim=-1,
-                )
-            )
-    return torch.cat(blocks, dim=-1)
+        per_ngram.append(mixed)
+    # Every head of n-gram block `b` hashes block b's value. Selects, not a
+    # stack and reshape: those compile to per-column relayout copies.
+    head = torch.arange(
+        context_len * heads_per_ngram, dtype=torch.int32, device=tokens.device
+    )
+    per_head = per_ngram[0].unsqueeze(-1)
+    for block in range(1, context_len):
+        per_head = torch.where(
+            head >= block * heads_per_ngram, per_ngram[block].unsqueeze(-1), per_head
+        )
+    return remainder_int32(per_head, vocab_sizes) + int32_row(offsets, tokens.device)
 
 
 def merged_embed_all_reduce(

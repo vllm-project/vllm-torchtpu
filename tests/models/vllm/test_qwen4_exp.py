@@ -474,11 +474,12 @@ def test_ngram_ids_match_reference_for_any_chunking(
             request,
             chunk_pos,
             multipliers,
-            sizes,
-            offsets,
+            sizes.tolist(),
+            offsets.tolist(),
             eos_token_id=eos,
             heads_per_ngram=heads_per_ngram,
         )
+        assert ids.dtype == torch.int32
         for index, (request, _, _) in enumerate(step):
             start, end = query_start_loc[index], query_start_loc[index + 1]
             got[request].append(ids[start:end])

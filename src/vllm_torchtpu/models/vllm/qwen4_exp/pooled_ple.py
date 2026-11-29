@@ -139,9 +139,8 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         ids = self.ple_embedding.compute_ids(
             inputs.input_ids, inputs.ngram_context, request, chunk_pos
         )
-        # Hash products use int64. The bounded row ids cross an int32 Pallas ABI.
-        ids = ids.to(torch.int32)
-        valid = torch.arange(ids.shape[0], device=ids.device) < valid_tokens
+        positions = torch.arange(ids.shape[0], dtype=torch.int32, device=ids.device)
+        valid = positions < valid_tokens
         return self.parallel.gather_ids(torch.where(valid[:, None], ids, -1))
 
     def lookup_for_model(
@@ -263,9 +262,10 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         if state_indices.shape[0] == 0:
             return torch.zeros_like(hidden_states)
         request, _ = token_requests(inputs.query_start_loc, num_tokens)
-        valid = (
-            torch.arange(num_tokens, device=hidden_states.device) < valid_tokens
-        ) & (request_rows(state_indices, request) >= 0)
+        positions = torch.arange(
+            num_tokens, dtype=torch.int32, device=hidden_states.device
+        )
+        valid = (positions < valid_tokens) & (request_rows(state_indices, request) >= 0)
         output = torch.where(valid[:, None], gated + conv, 0)
         if sequence_parallel:
             from . import sequence_parallel as sp
