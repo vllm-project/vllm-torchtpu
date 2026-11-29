@@ -57,3 +57,6 @@ class StreamIndexComponents:
     # With table_expansion and a KV block of whole entries: one DMA per entry
     # (its `expansion` kernel pages are consecutive) instead of one per page.
     coalesce_entries: bool = False
+    # The caller's indexer weights and key scales are all ones: blocked prefill scores
+    # sum_h relu(q_h . k) without the multiplies (bitwise the same scores).
+    relu_sum: bool = False

@@ -915,12 +915,12 @@ def _sc_backend() -> SparseCoreTopK:
     (per-layer scheduling group slots). Q38JAX_SC_BOUNDED=1 (default): copy only each row's live
     score prefix, double-buffered.
     Q38JAX_SC_PREFILTER=1 (default): compact each long row to its possible winners first, with
-    Q38JAX_SC_FLOORS=1 (default) its floor from the scoring kernel (Q38JAX_SC_FLOOR_REFINE
-    bisection steps tighten it)."""
+    Q38JAX_SC_FLOORS=1 (default) its floor from the scoring kernel (Q38JAX_SC_FLOOR_REFINE,
+    default 6: bisection steps over 1024 class maxima tighten it, ~2% of a long row survives)."""
     bounded = env_bool("Q38JAX_SC_BOUNDED", True)
     prefilter = env_bool("Q38JAX_SC_PREFILTER", True)
     floors = env_bool("Q38JAX_SC_FLOORS", prefilter)
-    refine = int(os.environ.get("Q38JAX_SC_FLOOR_REFINE", "0"))
+    refine = int(os.environ.get("Q38JAX_SC_FLOOR_REFINE", "6" if floors else "0"))
     if (floors and not prefilter) or (refine and not floors):
         raise ValueError("Q38JAX_SC_FLOORS needs Q38JAX_SC_PREFILTER=1, "
                          "Q38JAX_SC_FLOOR_REFINE Q38JAX_SC_FLOORS=1")
@@ -994,7 +994,7 @@ def _select_shard(qi_pair: jax.Array, kc: jax.Array, seq_len: jax.Array, rank: j
         num_queries_per_block=_idx_bq(chunk if rows % chunk == 0 else rows), decode_req_batch_size=8,
         chunk_tokens=chunk if rows % chunk == 0 else None, cp_size=C.DCP, cp_rank=rank,
         interleave_size=C.DCP_PAGE, return_scores=True,
-        components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
+        components=qsa_indexing(C.COMPRESS - 1, relu_sum=True), topk_backend=_sc_backend(),
         skip_empty_seqs=True, rowlen_onehot=True, hoist_step_metadata=True,
         scheduling_group_slot=layer if rows > chunk else None,
         score_group_id=score_group, select_group_id=select_group)
@@ -1021,7 +1021,7 @@ def _select_sp(qi: jax.Array, kc: jax.Array, seq_len: jax.Array, layer: int,
         num_kv_pages_per_block=(256 // C.KC_PAGE, 1024 // C.KC_PAGE, 1024 // C.KC_PAGE),
         num_queries_per_block=_idx_bq(chunk if rows % chunk == 0 else rows), decode_req_batch_size=8,
         chunk_tokens=chunk if rows % chunk == 0 else None,
-        components=qsa_indexing(C.COMPRESS - 1), topk_backend=_sc_backend(),
+        components=qsa_indexing(C.COMPRESS - 1, relu_sum=True), topk_backend=_sc_backend(),
         skip_empty_seqs=True, rowlen_onehot=True, hoist_step_metadata=True,
         scheduling_group_slot=layer if rows > chunk else None)
 

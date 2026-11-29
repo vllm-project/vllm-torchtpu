@@ -2,10 +2,12 @@
 
 Each device runs Q38JAX_SCT_CALLS sequential top-512 calls over its own [rows, n] f32 score bits.
 kind 0: random positive scores; 1: zeros with the last 1024 columns positive (a zero-cache row
-past k positives); 2: zeros with the last 256 positive (k-th score 0). Q38JAX_SCT_FLOORS=1: prefilter floors from
-XLA (class_floors) instead of the kernel's class-max pass. The reference is the default
-kernel (variants must select the same columns in the same order). Sweep with --checkout <wt>
---roots src.
+past k positives); 2: zeros with the last 256 positive (k-th score 0); 3: indexer-like
+sum_h relu(N(0, 1)) over 4 heads. Q38JAX_SCT_FLOORS=1: prefilter floors from XLA (class_floors)
+instead of the kernel's class-max pass; exact: just under the k-th score (the tightest floor);
+c1024 / c2048 / c4096: the k-th largest of that many class maxima (the refined floors). The
+reference is the default kernel (variants must select the same columns in the same order).
+Sweep with --checkout <wt> --roots src.
 """
 from __future__ import annotations
 
@@ -43,7 +45,23 @@ def _row_len() -> int:
 class SctBucket(Bucket):
     rows: int = bucket_param("score rows per device")
     n: int = bucket_param("score columns")
-    kind: int = run_param("0 random, 1 zeros + 1024 positives, 2 zeros + 256 positives")
+    kind: int = run_param("0 random, 1 zeros + 1024 positives, 2 zeros + 256 positives, 3 relu sum")
+
+
+def _exact_floors(s: jax.Array, lens: jax.Array) -> jax.Array:
+    """[b, 2] row_floors just under the k-th largest live score (raw bits, positive scores), so
+    the kernel's strict compare keeps exactly the top k."""
+    live = jnp.where(jnp.arange(s.shape[1])[None] < lens[:, None], s, jnp.iinfo(jnp.int32).min)
+    kth = jax.lax.top_k(live, K)[0][:, -1]
+    return jnp.stack([kth - 1, jnp.zeros_like(kth)], 1)
+
+
+def _kth_max_floors(s: jax.Array, lens: jax.Array, classes: int) -> jax.Array:
+    """[b, 2] row_floors: the k-th largest of the maxima of column classes c % classes."""
+    live = jnp.where(jnp.arange(s.shape[1])[None] < lens[:, None], s, jnp.iinfo(jnp.int32).min)
+    cmax = jnp.max(live.reshape(s.shape[0], -1, classes), axis=1)
+    kth = jax.lax.top_k(cmax, K)[0][:, -1]
+    return jnp.stack([kth, jnp.zeros_like(kth)], 1)
 
 
 class Q38JaxScTopk(JaxBenchCase):
@@ -76,6 +94,8 @@ class Q38JaxScTopk(JaxBenchCase):
             col = jnp.arange(spec.shape[1])[None, :]
             pos = jnp.where(kind == 1, 1024, 256)
             v = jnp.where((kind == 0) | (col >= spec.shape[1] - pos), r, 0.0)
+            g = jax.random.normal(jax.random.key(5), (4, *spec.shape), jnp.float32)
+            v = jnp.where(kind == 3, jnp.sum(jnp.maximum(g, 0.0), 0), v)
             return jax.lax.bitcast_convert_type(v, jnp.int32)
 
         return {"s": jax.jit(make, out_shardings=spec.sharding)(kind)}
@@ -84,13 +104,17 @@ class Q38JaxScTopk(JaxBenchCase):
         calls = int(os.environ.get("Q38JAX_SCT_CALLS", "4"))
         bounded = env_bool("Q38JAX_SC_BOUNDED", False)
         prefilter = env_bool("Q38JAX_SC_PREFILTER", False)
-        floors = env_bool("Q38JAX_SCT_FLOORS", False)
+        floors = os.environ.get("Q38JAX_SCT_FLOORS", "0")
+        if floors not in ("0", "1", "exact", "c1024", "c2048", "c4096"):
+            raise ValueError(f"Q38JAX_SCT_FLOORS={floors}")
 
         def body(s):
             outs = []
             for c in range(calls):
                 lens = jnp.full((s.shape[0],), min(s.shape[1], _row_len()) - c, jnp.int32)
-                fl = class_floors(s, lens, K) if floors else None
+                fl = (None if floors == "0" else class_floors(s, lens, K) if floors == "1"
+                      else _exact_floors(s, lens) if floors == "exact"
+                      else _kth_max_floors(s, lens, int(floors[1:])))
                 outs.append(sparsecore_topk(s, K, lens, bounded_copy=bounded, prefilter=prefilter,
                                             row_floors=fl))
             return jnp.stack(outs)

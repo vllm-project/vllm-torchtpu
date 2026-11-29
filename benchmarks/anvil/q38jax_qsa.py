@@ -3,7 +3,8 @@
 Outputs checked against the reference: out [T, H]; blocks [T, 512] (ascending, -1 padded); and
 1 + the count of rows whose selection differs from the reference top-k on the reference's own
 scores, so that part's ref_err is the mismatch count. Sweep with --checkout <wt> --roots src.
-Q38JAX_CACHE_INIT=zero: zero prior caches (prior scores all exactly 0, the tie-heavy case).
+Q38JAX_CACHE_INIT=zero: zero prior caches (prior scores all exactly 0, the tie-heavy case);
+default: pattern KV, standard-normal indexer keys (as q38jax_prefill).
 Q38JAX_QSA_STRESS=f: q (and so every attention score) scaled by f, a large-logit stress case.
 """
 from __future__ import annotations
@@ -94,7 +95,7 @@ class Q38JaxQsa(JaxBenchCase):
             kv, kc = jnp.zeros(s["kv"].shape, C.FP8), jnp.zeros(s["kc"].shape, C.BF16)
         else:
             kv = layout.kv_replicate(_pattern(s["kv"].shape, C.FP8, 1))
-            kc = layout.kc_replicate(_pattern(s["kc"].shape, C.BF16, 2, 1.0))
+            kc = layout.kc_replicate(jax.random.normal(jax.random.key(7), s["kc"].shape, C.BF16))
         return {"kv": kv, "kc": kc, "a_in": a, "c0": run_params["context"]}
 
     def _w(self, weights):
