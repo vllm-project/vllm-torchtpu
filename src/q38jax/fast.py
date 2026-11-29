@@ -822,11 +822,12 @@ def _pair_gather(x: jax.Array) -> jax.Array:
 
 def _sc_backend() -> SparseCoreTopK:
     """Q38JAX_SC_OVERLAP=1 (default): SparseCore top-k of chunk g overlaps the scoring of chunk g + 1
-    (per-layer scheduling group slots). Q38JAX_SC_BOUNDED=1: copy only each row's live score prefix.
+    (per-layer scheduling group slots). Q38JAX_SC_BOUNDED=1 (default): copy only each row's live
+    score prefix, double-buffered.
     Q38JAX_SC_PREFILTER=1 (default): compact each long row to its possible winners first, with
     Q38JAX_SC_FLOORS=1 (default) its floor from the scoring kernel (Q38JAX_SC_FLOOR_REFINE
     bisection steps tighten it)."""
-    bounded = env_bool("Q38JAX_SC_BOUNDED", False)
+    bounded = env_bool("Q38JAX_SC_BOUNDED", True)
     prefilter = env_bool("Q38JAX_SC_PREFILTER", True)
     floors = env_bool("Q38JAX_SC_FLOORS", prefilter)
     refine = int(os.environ.get("Q38JAX_SC_FLOOR_REFINE", "0"))
@@ -845,9 +846,10 @@ class _SequentialSparseCoreTopK(SparseCoreTopK):
 
 
 def _sc_chunk(rows: int) -> int:
-    """Q38JAX_SC_CHUNK selection rows per SparseCore top-k chunk; raises where the requested
+    """Q38JAX_SC_CHUNK selection rows per SparseCore top-k chunk (default 1024: one call per split
+    half; each call costs ~10 us of launch and first row load); raises where the requested
     overlap (Q38JAX_SC_OVERLAP) cannot split rows into chunks."""
-    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "512"))
+    chunk = int(os.environ.get("Q38JAX_SC_CHUNK", "1024"))
     if rows > chunk and rows % chunk and env_bool("Q38JAX_SC_OVERLAP", True):
         raise ValueError(f"Q38JAX_SC_OVERLAP: {rows} selection rows are not a multiple of "
                          f"Q38JAX_SC_CHUNK={chunk}")
