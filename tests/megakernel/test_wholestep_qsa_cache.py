@@ -64,6 +64,7 @@ from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_cache import (
     QSALayerCache,
     wholestep_qsa_writes,
 )
+from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_inputs import ring_page_ids
 
 PAGES, PAGE_ROWS, WIDTH = 48, 512, 256
 HEAD_DIM, INDEX_DIM, HEADS, INDEX_HEADS = 256, 128, 2, 2
@@ -234,6 +235,12 @@ def whole(
             num_requests=num_requests,
             batched=batched,
             ring_tags=ring_tags,
+            # shared with the kernel inputs, as the whole-step call does
+            ring_ids=ring_page_ids(
+                [t[0] for t in tabs], len(context), min(len(context), num_requests)
+            )
+            if reuse_ring
+            else None,
         )
     )
     rows = [(p["key"], p["value"], p["index_qk"][:, -INDEX_DIM:]) for p in per_layer]

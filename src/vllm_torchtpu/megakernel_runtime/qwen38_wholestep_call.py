@@ -56,7 +56,7 @@ from .qwen38_segment_call import (
 from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
-from .qwen38_wholestep_inputs import qsa_step_inputs
+from .qwen38_wholestep_inputs import qsa_step_inputs, ring_page_ids
 
 QSA_TABLES = 3  # per QSA layer: ring ids, main table, compressed table
 # Served indexer options: page tables in HBM with per-layer SMEM windows, one request's
@@ -521,6 +521,11 @@ def build_wholestep_call(
     )
     out_specs_in = tuple(tp if n in hbm else rep for n in names)
 
+    def all_ring_ids(tables_flat, context):
+        # Every layer's, in each caller alike, so XLA computes them once.
+        n = len(context)
+        return ring_page_ids(tables_flat[0:n_tab:QSA_TABLES], n, min(n, M // T))
+
     def per_rank_inputs(pool, tables_flat, positions, starts, context, trig, lo=0, hi=n_att):
         tables = [
             tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)
@@ -541,6 +546,7 @@ def build_wholestep_call(
             v_scale=scales[1],
             layer_major_tables=LONG_CONTEXT["hbm_tables"],
             manager_pages=KEY_MP,
+            ring_ids=all_ring_ids(tables_flat, context)[lo:hi],
         )
         return tuple(d[n] for n in names) + d["ring_raw"]
 
@@ -589,7 +595,7 @@ def build_wholestep_call(
             pool, rows, norms, tables, qsa_layers, positions, trig, starts, context,
             compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim, max_query_len=T,
             num_requests=M // T, dcp=dcp, compressed_dcp=dcp if compressed_dcp() else None,
-            ring_tags=(ring, tags),
+            ring_tags=(ring, tags), ring_ids=all_ring_ids(tables_flat, context),
         )
 
     writes = jax.shard_map(

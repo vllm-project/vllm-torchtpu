@@ -89,6 +89,7 @@ def wholestep_qsa_writes(
     dcp: tuple[Any, int] | None = None,
     compressed_dcp: tuple[Any, int] | None = None,
     ring_tags: tuple[Any, Any] | None = None,
+    ring_ids: Any = None,
 ) -> Any:
     """Write every QSA layer's step tokens, in layer order; returns the pool.
 
@@ -113,6 +114,8 @@ def wholestep_qsa_writes(
       again otherwise: nothing writes a ring page in between, and idle requests' rows
       (null page there) are neither read nor written by the updates. Batched / stacked
       writers only.
+    ring_ids: `ring_page_ids(ring tables, len(context), nreq)` when the caller already
+      has it (shared with `qsa_step_inputs`).
     """
     n = len(context)
     nreq = n if num_requests is None else min(n, num_requests)
@@ -125,7 +128,8 @@ def wholestep_qsa_writes(
             for x in ring_tags
         )
     context, starts = context[:nreq], starts[: nreq + 1]
-    ring_ids = ring_page_ids([r for r, _, _ in tables], n)[:, :nreq]
+    if ring_ids is None:
+        ring_ids = ring_page_ids([r for r, _, _ in tables], n, nreq)
     tables = [
         (ring_ids[o], m.reshape(n, -1)[:nreq], c.reshape(n, -1)[:nreq])
         for o, (_, m, c) in enumerate(tables)

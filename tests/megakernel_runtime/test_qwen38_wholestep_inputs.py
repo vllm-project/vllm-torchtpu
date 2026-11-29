@@ -32,6 +32,7 @@ from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_inputs as wsi
 from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_inputs import (
     carrier_pages_per_block,
     qsa_step_inputs,
+    ring_page_ids,
 )
 
 
@@ -157,6 +158,20 @@ def test_shared_addressing_is_the_former_inline_stock_formula():
             np.testing.assert_array_equal(
                 compressed_kernel_pages(pages, pool, slot), want
             )
+
+
+@pytest.mark.parametrize(
+    "n_req,cols,rows", [(16, 32, 4), (16, 32, 16), (3, 1, 2), (5, 7, 5)]
+)
+def test_ring_page_ids_are_column_zero_of_each_table(n_req, cols, rows):
+    """The select-stacked ring ids equal each layer's `[n_req, cols]` view, column 0."""
+    rng = np.random.default_rng(n_req * cols + rows)
+    tables = [jnp.asarray(rng.integers(-1, 1 << 20, size=n_req * cols), jnp.int32)
+              for _ in range(12)]
+    want = np.stack([np.asarray(t).reshape(n_req, cols)[:rows, 0] for t in tables])
+    got = jax.jit(lambda ts: ring_page_ids(ts, n_req, rows))(tables)
+    assert got.dtype == jnp.int32
+    np.testing.assert_array_equal(np.asarray(got), want)
 
 
 @pytest.mark.parametrize("layer_major", [False, True])

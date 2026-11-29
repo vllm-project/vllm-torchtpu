@@ -58,16 +58,23 @@ def _fit(x: Any, n: int) -> Any:
     return x
 
 
-def ring_page_ids(ring_tables: list[Any], n_req: int) -> Any:
-    """Column 0 of each layer's `[n_req * cols]` ring table (flat, as the runner hands
-    it over), `[layers, n_req]` int32. One concatenate and one strided slice: a
-    per-layer `[n_req, cols]` view is a relayout per layer (cols is not a lane
-    multiple)."""
+def ring_page_ids(ring_tables: list[Any], n_req: int, rows: int) -> Any:
+    """Column 0 of the first `rows` requests of each layer's `[n_req * cols]` ring table
+    (flat, as the runner hands it over), `[layers, rows]` int32.
+
+    The tables are stacked by a select per layer, one fusion over whole tables (which
+    XLA prefetches), then strided: a concatenate costs one HBM dynamic-update-slice
+    per layer, a slice of each table one HBM slice per layer, and a `[rows, cols]` view
+    a relayout (cols is not a lane multiple)."""
     size = ring_tables[0].size
-    assert size % n_req == 0, "ring tables of n_req rows"
+    assert size % n_req == 0 and rows <= n_req, "ring tables of n_req rows"
     assert all(t.size == size for t in ring_tables), "one ring table width"
-    flat = jnp.concatenate([t.reshape(-1).astype(jnp.int32) for t in ring_tables])
-    return flat[:: size // n_req].reshape(len(ring_tables), n_req)
+    layer = jnp.arange(len(ring_tables))[:, None]
+    stacked = jnp.zeros((len(ring_tables), size), jnp.int32)
+    for i, t in enumerate(ring_tables):
+        stacked = jnp.where(layer == i, t.reshape(1, -1).astype(jnp.int32), stacked)
+    cols = size // n_req
+    return stacked[:, : rows * cols : cols]
 
 
 def carrier_pages_per_block(pool: Any) -> int:
@@ -88,7 +95,8 @@ def manager_page_table(cktab: Any, mp: int, lp: int, physical: int) -> Any:
     return cktab[..., ::mp] // mp
 
 
-def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp):
+def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp,
+                          ring_ids=None):
     """`qsa_step_inputs`' per-layer table and ring prep for all layers at once
     (VLLM_TPU_MK_WHOLE_BATCHED_INPUTS): `[layers, nreq, cols]` page tables and one ring
     read for every layer's requests. Same values as the per-layer loop; 11 ring-read calls
@@ -107,7 +115,9 @@ def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per
     cktab = comp[..., None] * physical + first[:, None, None, :]
     cktab = cktab.reshape(len(tables), nreq, cols * lp)
     cktab = cktab[:, :, :n_ck].astype(jnp.int32)
-    ids = ring_page_ids([tab[0] for tab in tables], n_req)[:, :nreq]
+    if ring_ids is None:
+        ring_ids = ring_page_ids([tab[0] for tab in tables], n_req, min(n_req, nreq))
+    ids = ring_ids
     ids = jnp.pad(ids, ((0, 0), (0, nreq - ids.shape[1])))
     ids = jnp.where(live[None], ids, 0).reshape(-1)
     raw = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
@@ -133,6 +143,7 @@ def qsa_step_inputs(
     v_scale: float = 1.0,
     layer_major_tables: bool = False,
     manager_pages: int = 0,
+    ring_ids: Any = None,
 ) -> dict[str, Any]:
     """`{name: array}` of the stage-C QSA extras for `len(tables)` QSA layers.
 
@@ -145,6 +156,8 @@ def qsa_step_inputs(
     (the indexer's `hbm_tables` form) instead of `[layers * requests, cols]`.
     `manager_pages` = N > 0: `qsa_cktab` holds one entry per run of N consecutive kernel pages,
     `first page // N` (`QSAFullIndexedBlock.manager_pages`); N divides a block column's pages.
+    `ring_ids`: these layers' `ring_page_ids(..., n_req, min(n_req, M // T))`, when the
+    caller shares one stack among several calls (batched inputs only).
     `ring_raw` (not a kernel input): the `(ring, tags)` rows read for `qsa_ring`, as
     `read_ring_and_tags` returns them, `[layers * nreq, ...]`; idle requests read the
     null page.
@@ -168,7 +181,7 @@ def qsa_step_inputs(
     lp = pool.shape[1] // 128
     if envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS:
         mtab, cktab, ring, ring_raw = _layer_batched_tables(
-            pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp
+            pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp, ring_ids
         )
         if not layer_major_tables:
             mtab = mtab.reshape(-1, mtab.shape[-1])
