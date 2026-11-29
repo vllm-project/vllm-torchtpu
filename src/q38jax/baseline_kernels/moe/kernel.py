@@ -189,8 +189,11 @@ def push_plan(commit_start, commit_len, contrib_off, push_dst, true_rows, expert
         (hi - lo + 1) * mirror_rows,
         jnp.zeros_like(commit_start),
     ], axis=-1)  # [G, ep, F]
-    # Remote runs keep their dest order in slots [0, n); the own run goes to the last slot.
-    slot = jnp.where(remote, jnp.cumsum(remote, axis=1) - 1, ep)
+    # Remote runs in slots [0, n), dests rotated to start at me + 1 so the shards' pushes
+    # spread over the links instead of all hitting one dest; the own run takes the last slot.
+    key = jnp.remainder(d - me + ep, ep)  # [1, ep]
+    rank = jnp.sum(remote[:, None, :] & (key[:, None, :] < key[:, :, None]), axis=2)  # [G, d]
+    slot = jnp.where(remote, rank, ep)
     slot = jnp.where(is_me, ep - 1, slot)
     onehot = slot[:, :, None] == jnp.arange(ep, dtype=jnp.int32)[None, None, :]  # [G, d, s]
     plan = jnp.sum(jnp.where(onehot[..., None], fields[:, :, None, :], 0), axis=1)  # [G, s, F]
