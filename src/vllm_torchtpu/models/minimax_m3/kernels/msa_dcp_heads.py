@@ -126,6 +126,10 @@ def hp_prefill_kernel_kwargs() -> dict:
         kw["page_cache_bf16"] = msa_attention_lse.PREFILL_PAGE_CACHE_BF16
         if tile_pages:
             kw["page_cache_tile_pages"] = tile_pages
+        # K16 "k<N>": N page cache slots (fewer calls overflow into streaming).
+        k16_slots = msa_attention_lse._k16_int(msa_attention_lse.k16_levers(), "k", 0)
+        if k16_slots:
+            kw["page_cache_slots"] = k16_slots
     if not _hp_config_logged:
         _hp_config_logged = True
         init_logger(__name__).warning(
