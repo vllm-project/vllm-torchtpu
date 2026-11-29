@@ -528,7 +528,8 @@ def expert_ffn_int8(
 
 
 def _all_pairs_barrier(ep):
-    """Barrier over every shard: transport peers are not only neighbours."""
+    """Barrier over every shard: transport peers are not only neighbours. One round suffices:
+    a peer cannot finish a call (it needs our pushes) before we pass that call's barrier."""
     barrier_sem = pltpu.get_barrier_semaphore()
     for i in range(ep):
         pl.semaphore_signal(
@@ -538,17 +539,6 @@ def _all_pairs_barrier(ep):
             device_id_type=pl.DeviceIdType.MESH,
         )
     pl.semaphore_wait(barrier_sem, ep)
-
-    @functools.partial(pl.run_scoped, second=pltpu.SemaphoreType.REGULAR)
-    def _(second):
-        for i in range(ep):
-            pl.semaphore_signal(
-                second,
-                inc=1,
-                device_id=(jnp.int32(i),),
-                device_id_type=pl.DeviceIdType.MESH,
-            )
-        pl.semaphore_wait(second, ep)
 
 
 def _slot_copy(src, vm, sems, slot):
@@ -2028,7 +2018,8 @@ def _build_fused_ep_moe_kernel(
             @pl.when(n_visit > 0)
             def _():
                 lhs_ready_tile(tile_m, lax.rem(carry_end[0], jnp.int32(OUT_PARITIES)))
-        _all_pairs_barrier(ep)
+        # No closing barrier: every send and arrival is drained above, and a peer pushes into
+        # the next call only after that call's opening barrier.
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     # The VMEM buffers come from the same list the VMEM accounting sums, in
