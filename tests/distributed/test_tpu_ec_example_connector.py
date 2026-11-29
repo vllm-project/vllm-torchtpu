@@ -36,20 +36,21 @@ from vllm_torchtpu.distributed.ec_transfer.tpu_example_connector import (
 from vllm_torchtpu.runner.mm_encoder_rows import EncoderRows, split_batch_output
 
 
-def _vllm_config(ec_role, storage_path):
+def _vllm_config(ec_role, storage_path, **extra):
     config = Mock(spec=VllmConfig)
     config.ec_transfer_config = ECTransferConfig(
         ec_connector="TPUECExampleConnector",
         ec_connector_module_path=tpu_example_connector.__name__,
         ec_role=ec_role,
-        ec_connector_extra_config={"shared_storage_path": str(storage_path)},
+        ec_connector_extra_config={"shared_storage_path": str(storage_path), **extra},
     )
+    config.model_config = Mock(dtype=torch.bfloat16)
     return config
 
 
-def _connector(ec_role, storage_path):
+def _connector(ec_role, storage_path, **extra):
     return TPUECExampleConnector(
-        _vllm_config(ec_role, storage_path), ECConnectorRole.WORKER
+        _vllm_config(ec_role, storage_path, **extra), ECConnectorRole.WORKER
     )
 
 
@@ -359,3 +360,88 @@ def test_consumer_with_other_buckets_than_the_producer_pads_again(tmp_path):
     assert not loaded_finer["image"].source[72:].any()
     assert len(loaded_finer["image"]) == 72
     assert torch.equal(loaded_dense["image"], batch_output[:72])
+
+
+def _fp8_error_bound(embedding):
+    """Largest error of a float8_e4m3fn round trip with one scale for each row.
+
+    float8_e4m3fn has 3 mantissa bits, so a value moves by at most 1/16 of its
+    magnitude, or by half a subnormal step (2**-10 of the scaled value). The
+    results are bfloat16, which moves a value by at most 1/256 more.
+    """
+    row_max = embedding.float().abs().amax(dim=1, keepdim=True)
+    return embedding.float().abs() * (1 / 16 + 1 / 128) + row_max / 448 * 2**-10
+
+
+def test_fp8_producer_halves_the_file_and_consumer_restores_the_dtype(tmp_path):
+    """Each value comes back within the precision of float8_e4m3fn."""
+    producer = _connector("ec_producer", tmp_path, embedding_dtype="fp8")
+    consumer = _connector("ec_consumer", tmp_path)
+    # Rows with magnitudes from 1e-3 to 1e3, as a scale for each row must hold.
+    embedding = (torch.randn(72, 64) * torch.logspace(-3, 3, 72)[:, None]).to(
+        torch.bfloat16
+    )
+
+    producer.save_caches({"image": embedding}, "image")
+
+    published = _file_tensors(tmp_path, "image")
+    assert published["ec_cache"].dtype == torch.float8_e4m3fn
+    assert published["ec_cache"].shape == embedding.shape
+    assert published["scale"].shape == (72, 1)
+    loaded: dict[str, torch.Tensor] = {}
+    _load(consumer, ["image"], loaded)
+    restored = loaded["image"]
+    assert restored.dtype == torch.bfloat16
+    assert torch.isfinite(restored).all()
+    error = (restored.float() - embedding.float()).abs()
+    assert (error <= _fp8_error_bound(embedding)).all()
+    # The largest value of each row is exact up to the bfloat16 rounding.
+    row_max = embedding.float().abs().amax(dim=1)
+    assert torch.allclose(restored.float().abs().amax(dim=1), row_max, rtol=1 / 128)
+
+
+def test_fp8_keeps_rows_of_zeros_and_the_sign(tmp_path):
+    producer = _connector("ec_producer", tmp_path, embedding_dtype="fp8")
+    consumer = _connector("ec_consumer", tmp_path)
+    embedding = torch.tensor(
+        [[0.0, 0.0, 0.0], [448.0, -448.0, 1.0], [-3.0, 0.0, 3.0]]
+    ).to(torch.bfloat16)
+
+    producer.save_caches({"image": embedding}, "image")
+
+    loaded: dict[str, torch.Tensor] = {}
+    _load(consumer, ["image"], loaded)
+    assert torch.equal(loaded["image"], embedding)
+
+
+def test_fp8_item_keeps_its_row_bucket_and_row_count(tmp_path):
+    """The float8 file of a layout-free producer still has the bucket rows."""
+    producer = _connector("ec_producer", tmp_path, embedding_dtype="fp8")
+    consumer = _connector("ec_consumer", tmp_path)
+    producer.configure_row_handles([64, 128])
+    device_tensor = torch.empty(0)
+    upload = Mock(return_value=device_tensor)
+    consumer.configure_row_handles([64, 128], upload=upload)
+    batch_output = torch.randn(128, 16).to(torch.bfloat16)
+    (item,) = split_batch_output(batch_output, [72])
+
+    with patch.object(tpu_example_connector, "synchronize_tensors"):
+        producer.save_caches({"image": item}, "image")
+
+    published = _file_tensors(tmp_path, "image")
+    assert published["ec_cache"].dtype == torch.float8_e4m3fn
+    assert published["ec_cache"].shape == (128, 16)
+    assert int(published["num_rows"]) == 72
+    loaded: dict[str, EncoderRows] = {}
+    _load(consumer, ["image"], loaded, device="tpu")
+    (uploaded,) = upload.call_args.args
+    assert uploaded.dtype == torch.bfloat16 and uploaded.shape == (128, 16)
+    error = (uploaded[:72].float() - batch_output[:72].float()).abs()
+    assert (error <= _fp8_error_bound(batch_output[:72])).all()
+    assert loaded["image"].source is device_tensor
+    assert len(loaded["image"]) == 72
+
+
+def test_unknown_embedding_dtype_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="embedding_dtype 'int8'"):
+        _connector("ec_producer", tmp_path, embedding_dtype="int8")

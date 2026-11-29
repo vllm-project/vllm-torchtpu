@@ -20,6 +20,10 @@ Select it with:
             "vllm_torchtpu.distributed.ec_transfer.tpu_example_connector",
         "ec_role": "ec_consumer",
         "ec_connector_extra_config": {"shared_storage_path": "/dev/shm/ec"}}'
+
+A producer with `"embedding_dtype": "fp8"` in `ec_connector_extra_config`
+publishes each embedding as float8_e4m3fn with one scale for each row, which
+halves the bytes of a bfloat16 embedding. A consumer reads both formats.
 """
 
 import os
@@ -46,6 +50,9 @@ logger = init_logger(__name__)
 
 # Key of the row count of an item in a file whose `ec_cache` holds more rows.
 _NUM_ROWS = "num_rows"
+# Key of the row scales of a file whose `ec_cache` is float8_e4m3fn.
+_SCALE = "scale"
+_FP8_MAX = 448.0
 
 
 class TPUECExampleConnector(ECExampleConnector):
@@ -68,6 +75,16 @@ class TPUECExampleConnector(ECExampleConnector):
 
     def __init__(self, vllm_config: VllmConfig, role: ECConnectorRole) -> None:
         super().__init__(vllm_config=vllm_config, role=role)
+        transfer_config = vllm_config.ec_transfer_config
+        assert transfer_config is not None
+        embedding_dtype = transfer_config.get_from_extra_config("embedding_dtype", None)
+        if embedding_dtype not in (None, "fp8"):
+            raise ValueError(
+                f"Unsupported embedding_dtype {embedding_dtype!r} in "
+                'ec_connector_extra_config. Use "fp8", or omit the key to '
+                "publish embeddings in the dtype of the model."
+            )
+        self._publish_fp8 = embedding_dtype == "fp8"
         self._row_buckets: tuple[int, ...] = ()
         self._upload: Callable[[torch.Tensor], torch.Tensor] | None = None
         # Maps id(source) -> (source_ref, host_copy) within a single step so
@@ -108,6 +125,8 @@ class TPUECExampleConnector(ECExampleConnector):
         else:
             with gpu_sync_allowed():
                 tensors = {"ec_cache": ec_cache.detach().cpu()}
+        if self._publish_fp8 and tensors["ec_cache"].ndim == 2:
+            tensors.update(_quantize_fp8(tensors["ec_cache"]))
         self._publish(mm_hash, tensors)
         logger.debug("Save cache successful for mm_hash %s", mm_hash)
 
@@ -185,6 +204,10 @@ class TPUECExampleConnector(ECExampleConnector):
             # The tensors map the file: the upload reads its pages.
             tensors = safetensors.torch.load_file(filename)
             ec_cache = tensors["ec_cache"]
+            if _SCALE in tensors:
+                ec_cache = _dequantize_fp8(
+                    ec_cache, tensors[_SCALE], self._vllm_config.model_config.dtype
+                )
             if ec_cache.ndim != 2:
                 # Blocking: the host tensor is dropped when this iteration ends.
                 encoder_cache[mm_data.mm_hash] = ec_cache.to(device)
@@ -213,3 +236,25 @@ class TPUECExampleConnector(ECExampleConnector):
                     device_source, np.arange(num_rows, dtype=np.int64)
                 )
             logger.debug("Success load encoder cache for hash %s", mm_data.mm_hash)
+
+
+def _quantize_fp8(values: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Returns the float8_e4m3fn values and the row scales of an embedding.
+
+    The largest magnitude of each row maps to the largest float8 value, so a
+    row with small values keeps its relative precision.
+    """
+    values = values.to(torch.float32)
+    scale = values.abs().amax(dim=1, keepdim=True) / _FP8_MAX
+    # A row of zeros would divide by zero.
+    scale.clamp_(min=torch.finfo(torch.float32).tiny)
+    # The clamp keeps a rounded quotient inside the finite float8 range.
+    quantized = (values / scale).clamp_(-_FP8_MAX, _FP8_MAX)
+    return {"ec_cache": quantized.to(torch.float8_e4m3fn), _SCALE: scale}
+
+
+def _dequantize_fp8(
+    quantized: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """Returns the embedding of a float8 file in the dtype of the model."""
+    return (quantized.to(torch.float32) * scale).to(dtype)
