@@ -65,7 +65,7 @@ def _cmp(base, new):
     return rel
 
 
-@pytest.mark.parametrize("k15", ["w32+i8+c64", "w16+i16+c64+u2+p1", "w32+i8+c64+u2+k1"])
+@pytest.mark.parametrize("k15", ["w32+i8+c128", "w16+i16+c128+u2+p1", "w32+i8+c128+u2+k1"])
 def test_k15_matches_tile_kernel(k15, monkeypatch):
     args = _data(64, 48)
     base = _call(args, "0", monkeypatch)
@@ -77,15 +77,15 @@ def test_k15_matches_tile_kernel(k15, monkeypatch):
 def test_k15_duplicates_and_token_major(monkeypatch):
     args = _data(40, 32, seed=1, dup=True)
     base = _call(args, "0", monkeypatch, head_major=False)
-    new = _call(args, "w16+i8+c32", monkeypatch, head_major=False)
+    new = _call(args, "w16+i8+c128", monkeypatch, head_major=False)
     _cmp(base, new)
 
 
-def test_k15_overflow_falls_back(monkeypatch):
-    args = _data(32, 64, seed=2)
+def test_k15_page_chunks(monkeypatch):
+    args = _data(64, 300, seed=2)
     base = _call(args, "0", monkeypatch)
-    new = _call(args, "w32+i8+c8", monkeypatch)  # > 8 pages a window: tile kernel
-    assert np.array_equal(base[0], new[0]) and np.array_equal(base[1], new[1])
+    new = _call(args, "w64+i8+c128+u2", monkeypatch)  # ~400 pages a window: 3 chunks
+    _cmp(base, new)
 
 
 def test_plan_items():
@@ -93,10 +93,10 @@ def test_plan_items():
     lp = jnp.asarray([3, 2, -1, 1], jnp.int32)
     ll = jnp.asarray([5, 7, 0, 9], jnp.int32)
     keys, starts, npages, items, overflow = PM._plan(sel, lp, ll, window=4, item=2, cap=4, page_size=128)
-    assert int(npages[0]) == 3 and not bool(overflow)
+    assert npages.tolist() == [3, 0, 0] and not bool(overflow)
     assert keys[0].tolist() == [1, 2, 3, -1]
     # page 1: tokens 0, 1, 1 (dup), 3 -> 2 items; page 2: 1, 3 -> 1; page 3: 0, 3 -> 1
-    assert starts[0].tolist() == [0, 2, 3, 4, 0]
+    assert starts[0].tolist()[:5] == [0, 2, 3, 4, 0]
     it = np.asarray(items[0]).reshape(-1, 2)
     tok, row, lim = it & 0x7FF, (it >> 11) & 0x7FF, it >> 22
     assert tok[:4].tolist() == [[0, 1], [1, 3], [1, 3], [0, 3]]
