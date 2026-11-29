@@ -1331,6 +1331,7 @@ def _build_fused_ep_moe_kernel(
                 )
 
             w1_copy(e, slot).wait()
+            w2_copy(e, w2_slot).wait()
             if rhs_packed4:
                 w1s_copy(e, slot).wait()
                 w2s_copy(e, slot).wait()
@@ -1360,13 +1361,14 @@ def _build_fused_ep_moe_kernel(
                 """Commit the tile's live rows to its slab position in contrib (expert-major)."""
                 assert commit_sems is not None and commit_scl_sems is not None
                 del tile_block_base
+                stage = 0 if dense_wire else parity
                 pltpu.make_async_copy(
-                    trows((out32 if dense_wire else out_vm).at[parity], 0, live_blocks * ROWBLK),
+                    trows((out32 if dense_wire else out_vm).at[stage], 0, live_blocks * ROWBLK),
                     trows(contrib_hbm, slab_base + t * tile_m, live_blocks * ROWBLK),
                     commit_sems.at[parity],
                 ).start()
                 pltpu.make_async_copy(
-                    oscl_vm.at[parity],
+                    oscl_vm.at[stage],
                     _mirror_at(cscl_hbm, _mirror_base(e) + t, 1),
                     commit_scl_sems.at[parity],
                 ).start()
@@ -1489,7 +1491,8 @@ def _build_fused_ep_moe_kernel(
                 else:
                     pending = jnp.where(parity == 0, carried[1], carried[2])
 
-                    @pl.when(pending > 0)
+                    # Dense: one staging slot, guarded before the store (compute_tile).
+                    @unless_dense(pending > 0)
                     def _():
                         wait_commits(parity, pending)
 
@@ -1593,14 +1596,9 @@ def _build_fused_ep_moe_kernel(
                     )
 
                     def wait_down_weights():
-                        # One wait per expert, at its first down read. All
-                        # later tiles reuse W2 without consuming the DMA again.
-                        @pl.when(t == 0)
-                        def _():
-                            w2_copy(e, w2_slot).wait()
+                        """W2 was waited at the expert head (keeps the FFN one basic block)."""
 
                     def read_down_weights():
-                        wait_down_weights()
                         return w2_vm[w2_slot]
 
                     if rhs_packed4:
@@ -1715,6 +1713,17 @@ def _build_fused_ep_moe_kernel(
                                 wire_scales_staged
                             )
 
+                    if dense_wire:
+                        # One staging slot: the previous tile's commit must have read it.
+                        prev = jnp.where(parity == 0, carried[2], carried[1])
+
+                        @pl.when(prev > 0)
+                        def _():
+                            wait_commits(other_parity, prev)
+
+                        store_parity(0)
+                        return
+
                     # Store slots must be static, so these branches stay
                     # static.
                     @pl.when(parity == 0)
@@ -1751,11 +1760,12 @@ def _build_fused_ep_moe_kernel(
                     )
 
                 commit_tile(parity, t, tile_block_base, live_blocks)
-
+                # Dense: the other parity's commit was waited before the store.
+                keep = jnp.int32(0) if dense_wire else None
                 return (
                     tile_count + 1,
-                    jnp.where(parity == 0, live_blocks, carried[1]),
-                    jnp.where(parity == 1, live_blocks, carried[2]),
+                    jnp.where(parity == 0, live_blocks, carried[1] if keep is None else keep),
+                    jnp.where(parity == 1, live_blocks, carried[2] if keep is None else keep),
                     wslot,
                 )
 
@@ -2047,7 +2057,7 @@ def _build_fused_ep_moe_kernel(
             pltpu.SMEM((tg_len,), jnp.int32),
             pltpu.SemaphoreType.DMA,
             pltpu.VMEM((OUT_PARITIES, tile_m * LHS_SUBLANES, HIDDEN_LANE_BLOCK), jnp.uint32),
-            pltpu.VMEM((OUT_PARITIES, tile_m * rw, HIDDEN_LANE_BLOCK), jnp.uint32),
+            pltpu.VMEM((1, tile_m * rw, HIDDEN_LANE_BLOCK), jnp.uint32),
         ]
     # The staging buffer and the two weight slabs are always operands; the
     # activation row scale, the two weight scale tables and the two bias
