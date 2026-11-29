@@ -39,13 +39,44 @@ from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streaminde
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
 from q38jax import ple_kernel, qsa_proj
-from q38jax.stacked_mm import wmm, wmm_many, wmv
+from q38jax.stacked_mm import fixed_layer, wmm, wmm_many, wmv
 from q38jax.moe_combine import SharedTail
 from q38jax.env import env_bool, env_choice
 from q38jax.layout import AX, CHUNK_ALIGN, any_bad, check_chunk, check_ids, poison
 
 _bf = R._bf
 mm = R.mm
+
+
+def _knobs() -> tuple[tuple[str, str], ...]:
+    return tuple(sorted((k, v) for k, v in os.environ.items()
+                        if k.startswith(("Q38JAX_", "VLLM_TPU_"))))
+
+
+def _strong_index(a: object) -> object:
+    """Int scalars as strong int32: constant and loop (weak) layer indices share a cache entry."""
+    if type(a) is int or (isinstance(a, jax.Array) and a.ndim == 0
+                          and jnp.issubdtype(a.dtype, jnp.integer)):
+        return jax.lax.convert_element_type(a, jnp.int32)
+    return a
+
+
+def shared_trace[R](fn: Callable[..., R]) -> Callable[..., R]:
+    """jax.jit shared by a block's call sites: one trace and one Pallas lowering, not one per
+    site (they dominated compile time). An int layer arg keeps the static-layer XLA dots."""
+    def keyed(knobs: tuple[tuple[str, str], ...], fixed: bool, *args: object) -> R:
+        del knobs
+        with fixed_layer(fixed):
+            return fn(*args)
+
+    keyed.__name__ = keyed.__qualname__ = fn.__name__
+    jitted = jax.jit(keyed, static_argnums=(0, 1))
+
+    @functools.wraps(fn)
+    def call(*args: object) -> R:
+        fixed = any(type(a) is int for a in args)
+        return jitted(_knobs(), fixed, *(_strong_index(a) for a in args))
+    return call
 
 
 def _hc_tile() -> dict[str, int]:
@@ -271,6 +302,7 @@ def _fs_couple_kernel(k_hbm, gl_ref, bl_ref, gr_ref, br_ref, t_ref, kk_scr, kkl_
         t_ref[ci, h] = (jnp.concatenate([lo, hi], 0) * br).astype(BF16)
 
 
+@shared_trace
 def _wy_inverse(k: jax.Array, g: jax.Array, bt: jax.Array, gl: jax.Array,
                 bl: jax.Array) -> jax.Array:
     """bf16(T diag(beta)) [rep, n, Hk, c, c] per chunk and v head, T = (I + A)^-1,
@@ -797,6 +829,7 @@ def gdn_cp(q, k, v, a_in, wz: tuple[jax.Array, int | jax.Array], g, beta, norm_w
     return gdn_cp_wave(q, k, v, a_in, wz, norm_w, ssm, prep, chunk)
 
 
+@shared_trace
 def gdn_local(a_in: jax.Array, w: dict, gi: int | jax.Array, conv: tuple[jax.Array, ...],
               ssm: jax.Array):
     """Context-parallel GDN on this device's Tl tokens, all heads. w: layer-stacked weights
@@ -1484,6 +1517,7 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
 # MoE: reused q38mm-baseline fused EP kernels (fp8 row all-gather, push to token owners, combine)
 
 
+@shared_trace
 def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array] | None = None):
     """Routed experts: the q38mm baseline's fused EP kernel (fp8 rows all-gathered, each
     expert's rows pushed back to their token's shard, then combined); w is layer-stacked and
@@ -1498,10 +1532,17 @@ def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array]
         wire = (moe_fused.gather_wire(rows[0], AX, ep), rows[1])
     sgu = wmm(x, w["sw13"], layer, hbm_out=True)
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
-    shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(wmv(x, w["sgate"], layer)), layer)
+    return _routed_moe(x, w, layer, wire, sh, jax.nn.sigmoid(wmv(x, w["sgate"], layer)))
+
+
+@shared_trace
+def _routed_moe(x: jax.Array, w: dict, layer: jax.Array, wire: tuple[jax.Array, jax.Array] | None,
+                sh: jax.Array, gate: jax.Array) -> jax.Array:
+    """moe_local's fused EP kernel and combine (no static-layer dots: one trace for all sites)."""
     return moe_fused.fused_moe_local(
         x, w["router"], w["w13"], w["w2"], w["w13_s"], w["w2_s"], me=jax.lax.axis_index(AX),
-        axis_name=AX, ep=ep, topk=C.TOPK, layer=layer, wire=wire, shared=shared)
+        axis_name=AX, ep=jax.lax.axis_size(AX), topk=C.TOPK, layer=layer, wire=wire,
+        shared=SharedTail(sh, w["sw2"], gate, layer))
 
 
 # ---------------------------------------------------------------------------------------------

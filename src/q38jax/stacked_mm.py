@@ -5,8 +5,11 @@ tiling, i.e. relayout the whole stack once per step; the BlockSpec reads layer l
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import itertools
 import math
+from collections.abc import Iterator
 
 import jax
 import jax.numpy as jnp
@@ -17,6 +20,22 @@ from q38jax.config import F32
 from q38jax.env import env_bool
 
 _VMEM_LIMIT = 48 * 1024 * 1024
+_FIXED = contextvars.ContextVar("q38jax_fixed_layer", default=False)
+
+
+@contextlib.contextmanager
+def fixed_layer(on: bool) -> Iterator[None]:
+    """A traced li that is a constant at the call site takes the static-li (XLA) path; XLA folds
+    the index, so the program is the int li one."""
+    tok = _FIXED.set(on)
+    try:
+        yield
+    finally:
+        _FIXED.reset(tok)
+
+
+def _static(li: int | jax.Array) -> bool:
+    return isinstance(li, int) or _FIXED.get()
 
 
 def _kernel(li_ref, x_ref, w_ref, o_ref):
@@ -114,7 +133,7 @@ def wmm_many(x: jax.Array, ws: tuple[jax.Array, ...], li: int | jax.Array, out_d
              ) -> tuple[jax.Array, ...]:
     """x @ w[li].T for several small weights [L, N_i, K]: one XLA dot on the concatenated w[li]
     for a static li, else stacked_mm_many (a traced li would concatenate per call)."""
-    if isinstance(li, int):
+    if _static(li):
         y = jax.lax.dot_general(x, jnp.concatenate([w[li] for w in ws], 0), _NT,
                                 preferred_element_type=F32).astype(out_dtype)
         return tuple(jnp.split(y, list(itertools.accumulate(w.shape[1] for w in ws[:-1])), -1))
@@ -154,7 +173,7 @@ def stacked_mv(x: jax.Array, w: jax.Array, li: jax.Array) -> jax.Array:
 
 def wmv(x: jax.Array, w: jax.Array, li: int | jax.Array) -> jax.Array:
     """x @ w[li] (w as stacked_mv takes it) as f32 [T]: XLA for a static li, else stacked_mv."""
-    if isinstance(li, int):
+    if _static(li):
         return jnp.dot(x, w[li].reshape(-1, 1), preferred_element_type=F32)[:, 0]
     return stacked_mv(x, w, li)
 
@@ -162,7 +181,7 @@ def wmv(x: jax.Array, w: jax.Array, li: int | jax.Array) -> jax.Array:
 def wmm(x: jax.Array, w: jax.Array, li: int | jax.Array, out_dtype=F32, hbm_out: bool = False
         ) -> jax.Array:
     """x @ w[li] (f32 accumulation) as out_dtype: XLA for a static li, else stacked_mm."""
-    if isinstance(li, int):
+    if _static(li):
         return jnp.dot(x, w[li], preferred_element_type=F32).astype(out_dtype)
     return stacked_mm(x, w, li, out_dtype, hbm_out=hbm_out)
 
