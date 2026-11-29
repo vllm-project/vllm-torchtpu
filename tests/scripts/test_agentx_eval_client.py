@@ -26,7 +26,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 from typing import Any
 
 import pytest
@@ -51,14 +50,40 @@ _FORWARDER_SCRIPT = (
 _CHECK_REG_SCRIPT = (
     _REPO_ROOT / "scripts" / "vllm" / "benchmarking" / "check_regression.py"
 )
+_TOPOLOGY_ENV = {
+    "IS_MULTINODE": "true",
+    "DISAGG": "false",
+    "PREFILL_TP": "8",
+    "PREFILL_EP": "32",
+    "PREFILL_DP_ATTN": "true",
+    "PREFILL_NUM_WORKERS": "4",
+    "DECODE_TP": "0",
+    "DECODE_EP": "0",
+    "DECODE_DP_ATTN": "false",
+    "DECODE_NUM_WORKERS": "0",
+}
+
+
+def _install_fast_sleep(fake_bin: pathlib.Path) -> None:
+    """Stub sleep so wait_server_idle drains quickly instead of sleeping 20s."""
+    sleep_stub = fake_bin / "sleep"
+    sleep_stub.write_text("#!/bin/bash\nexec /bin/sleep 0.05\n")
+    sleep_stub.chmod(sleep_stub.stat().st_mode | stat.S_IXUSR)
 
 
 def _load_module(name: str, path: pathlib.Path) -> Any:
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    prev = sys.modules.get(name)
     sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if prev is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = prev
     return mod
 
 
@@ -177,7 +202,9 @@ class _MockDisaggEndpoint:
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = int(self._server.server_address[1])
         self.url = f"http://127.0.0.1:{self.port}{prefix}"
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self._server.serve_forever, args=(0.05,), daemon=True
+        ).start()
 
     def close(self) -> None:
         self._server.shutdown()
@@ -223,7 +250,7 @@ def make_forwarder():
     ) -> tuple[str, int]:
         srv = mod.create_server(upstream, timeout=timeout, api_key=api_key)
         servers.append(srv)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
         return "127.0.0.1", int(srv.server_address[1])
 
     yield _make
@@ -303,6 +330,7 @@ def test_agentx_eval_client_remote_url_standalone_defaults_and_schema_normalizat
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
+    _install_fast_sleep(fake_bin)
     lm_eval_stub = fake_bin / "lm_eval"
     lm_eval_stub.write_text(
         """#!/bin/bash
@@ -336,11 +364,16 @@ JSON
             "mmlu_pro,kimi_tool_call_schema_full",
             "--server-url",
             endpoint.url,
+            "--model-prefix",
+            "kimik3",
+            "--precision",
+            "fp8",
             "--results-dir",
             str(results_dir),
         ],
         cwd=str(_REPO_ROOT),
         env={
+            **_TOPOLOGY_ENV,
             "PATH": f"{fake_bin}:/usr/bin:/bin",
             "STUB_LOG_DIR": str(tmp_path),
             "AGENTX_SCRATCH_DIR": str(scratch),
@@ -351,13 +384,16 @@ JSON
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
-    # 1. mmlu_pro ran with standalone default concurrency 16 against the remote URL.
+    # 1. mmlu_pro ran with standalone default concurrency 16 and limit 100
+    #    against the remote URL.
     lm_args = (tmp_path / "lm_eval.args").read_text().splitlines()
     model_args = [lm_args[i + 1] for i, a in enumerate(lm_args) if a == "--model_args"]
+    limit_args = [lm_args[i + 1] for i, a in enumerate(lm_args) if a == "--limit"]
     assert model_args == [
         f"model=moonshotai/Kimi-K3,base_url={endpoint.url}/v1/chat/completions,"
         "num_concurrent=16,max_retries=3,timeout=1800"
     ]
+    assert limit_args == ["100"]
 
     # 2. kimi_tool_call_schema_full emits exact_match,strict-match (hyphen), which
     #    normalize_suite_results augments with acc,none + acc_stderr,none so
@@ -390,7 +426,7 @@ JSON
     assert gate.failed_count == 0
 
 
-def test_agentx_eval_client_unknown_suite_lists_mmlu_pro(tmp_path):
+def test_agentx_eval_client_unknown_suite_lists_mmlu_pro():
     proc = subprocess.run(
         ["bash", str(_AGENTX_EVAL_CLIENT), "--suites", "bogus"],
         cwd=str(_REPO_ROOT),
@@ -400,6 +436,87 @@ def test_agentx_eval_client_unknown_suite_lists_mmlu_pro(tmp_path):
     )
     assert proc.returncode == 2
     assert "mmlu_pro" in proc.stderr
+
+
+@pytest.mark.parametrize("bad_limit", ["0", "-5", "abc"])
+def test_agentx_eval_client_rejects_invalid_mmlu_limit(bad_limit):
+    proc = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            "mmlu_pro",
+            "--mmlu-limit",
+            bad_limit,
+        ],
+        cwd=str(_REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 2
+    assert "--mmlu-limit must be a positive integer" in proc.stderr
+
+
+@pytest.mark.parametrize("suite", ["gsm8k", "kimi_tool_call_schema"])
+def test_agentx_eval_client_requires_prefix_precision_and_topology_for_inferencex(
+    suite,
+):
+    no_prefix = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            suite,
+            "--precision",
+            "fp8",
+        ],
+        cwd=str(_REPO_ROOT),
+        env={**_TOPOLOGY_ENV, "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert no_prefix.returncode == 2
+    assert "--model-prefix NAME is required" in no_prefix.stderr
+
+    no_precision = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            suite,
+            "--model-prefix",
+            "kimik3",
+        ],
+        cwd=str(_REPO_ROOT),
+        env={**_TOPOLOGY_ENV, "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert no_precision.returncode == 2
+    assert "--precision LABEL is required" in no_precision.stderr
+
+    no_topology = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            suite,
+            "--model-prefix",
+            "kimik3",
+            "--precision",
+            "fp8",
+        ],
+        cwd=str(_REPO_ROOT),
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert no_topology.returncode == 2
+    assert "IS_MULTINODE is unset" in no_topology.stdout
 
 
 @pytest.mark.parametrize(
@@ -439,8 +556,6 @@ def test_agentx_eval_client_mmlu_pro_failure_writes_fail_verdict(
     tmp_path, make_endpoint
 ):
     endpoint = make_endpoint(model_id="moonshotai/Kimi-K3")
-    scratch = tmp_path / "scratch"
-    _make_fake_inferencex(scratch)
     results_dir = tmp_path / "eval_results_fail"
 
     fake_bin = tmp_path / "bin"
@@ -461,10 +576,7 @@ def test_agentx_eval_client_mmlu_pro_failure_writes_fail_verdict(
             str(results_dir),
         ],
         cwd=str(_REPO_ROOT),
-        env={
-            "PATH": f"{fake_bin}:/usr/bin:/bin",
-            "AGENTX_SCRATCH_DIR": str(scratch),
-        },
+        env={"PATH": f"{fake_bin}:/usr/bin:/bin"},
         capture_output=True,
         text=True,
         timeout=30,
@@ -475,6 +587,48 @@ def test_agentx_eval_client_mmlu_pro_failure_writes_fail_verdict(
     assert "### mmlu_pro: FAIL (eval rc=1, validate rc=0)" in summary
     assert "FAIL: mmlu_pro lm_eval failed (rc=1)" in summary
     assert "PASS: mmlu_pro" not in summary
+
+
+@pytest.mark.parametrize("mode", ["eval_fail", "normalize_fail"])
+def test_agentx_eval_client_removes_stale_results_json_on_failed_rerun(
+    tmp_path, make_endpoint, mode
+):
+    endpoint = make_endpoint(model_id="moonshotai/Kimi-K3")
+    results_dir = tmp_path / "eval_results_stale"
+    results_dir.mkdir()
+    stale_file = results_dir / "results_mmlu_pro.json"
+    stale_file.write_text(
+        json.dumps({"results": {"mmlu_pro": {"exact_match,custom-extract": 0.99}}})
+    )
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    lm_eval_stub = fake_bin / "lm_eval"
+    if mode == "eval_fail":
+        lm_eval_stub.write_text("#!/bin/bash\nexit 1\n")
+    else:
+        lm_eval_stub.write_text("#!/bin/bash\nexit 0\n")
+    lm_eval_stub.chmod(lm_eval_stub.stat().st_mode | stat.S_IXUSR)
+
+    proc = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            "mmlu_pro",
+            "--server-url",
+            endpoint.url,
+            "--results-dir",
+            str(results_dir),
+        ],
+        cwd=str(_REPO_ROOT),
+        env={"PATH": f"{fake_bin}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 1
+    assert not stale_file.exists()
 
 
 def test_forwarder_returns_502_when_upstream_is_unreachable(make_forwarder):
@@ -622,16 +776,18 @@ def test_forwarder_streams_sse_chunks_immediately(make_forwarder):
 def test_forwarder_respects_configurable_timeout(make_forwarder):
     """A hung upstream returns 502 promptly when configured with a short timeout."""
     release = threading.Event()
+    released = False
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     up_port = listener.getsockname()[1]
 
     def hang() -> None:
+        nonlocal released
         conn, _ = listener.accept()
         try:
             conn.recv(4096)
-            release.wait(timeout=5.0)
+            released = release.wait(timeout=15.0)
         finally:
             conn.close()
             listener.close()
@@ -639,20 +795,70 @@ def test_forwarder_respects_configurable_timeout(make_forwarder):
     t = threading.Thread(target=hang, daemon=True)
     t.start()
     host, port = make_forwarder(f"http://127.0.0.1:{up_port}", timeout=0.3)
-    t0 = time.monotonic()
     conn = http.client.HTTPConnection(host, port, timeout=5)
     try:
         conn.request("GET", "/v1/models")
         resp = conn.getresponse()
         body = resp.read()
     finally:
-        elapsed = time.monotonic() - t0
         release.set()
         conn.close()
         t.join(timeout=5)
     assert resp.status == 502
     assert body == b"502 Bad Gateway"
-    assert elapsed < 3.0
+    assert released is True
+
+
+def test_forwarder_default_timeout_matches_lm_eval():
+    mod = _load_module("loopback_forwarder_default_timeout", _FORWARDER_SCRIPT)
+    assert mod.DEFAULT_TIMEOUT_SEC == 1800.0
+    assert mod.parse_timeout("1800") == 1800.0
+
+
+@pytest.mark.parametrize("raw_timeout", ["0", "-1", "nan", "inf", "abc"])
+def test_forwarder_rejects_invalid_timeout(tmp_path, capsys, raw_timeout):
+    mod = _load_module("loopback_forwarder_invalid_timeout", _FORWARDER_SCRIPT)
+    with pytest.raises(ValueError):
+        mod.parse_timeout(raw_timeout)
+    port_file = tmp_path / "port.txt"
+    rc = mod.main(["http://127.0.0.1:8000", str(port_file), "--timeout", raw_timeout])
+    assert rc == 2
+    assert not port_file.exists()
+    assert "loopback_forwarder.py:" in capsys.readouterr().err
+
+
+def test_agentx_eval_client_fails_fast_when_forwarder_exits_early(
+    tmp_path, make_endpoint
+):
+    endpoint = make_endpoint(prefix="/gw")
+    results_dir = tmp_path / "early_exit_results"
+    proc = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            "kimi_tool_call_schema",
+            "--server-url",
+            endpoint.url,
+            "--model-prefix",
+            "kimik3",
+            "--precision",
+            "fp8",
+            "--results-dir",
+            str(results_dir),
+        ],
+        cwd=str(_REPO_ROOT),
+        env={
+            **_TOPOLOGY_ENV,
+            "PATH": "/usr/bin:/bin",
+            "AGENTX_FORWARD_TIMEOUT_SEC": "0",
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 1
+    assert "exited before binding a port" in proc.stdout
 
 
 def test_forwarder_server_config_sets_queue_size_and_daemon_threads():
@@ -694,7 +900,7 @@ def test_forwarder_forces_identity_encoding_and_strips_hop_by_hop_headers(
             self.wfile.write(raw)
 
     up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GzipCapableHandler)
-    threading.Thread(target=up.serve_forever, daemon=True).start()
+    threading.Thread(target=up.serve_forever, args=(0.05,), daemon=True).start()
     try:
         host, port = make_forwarder(f"http://127.0.0.1:{up.server_address[1]}")
         conn = http.client.HTTPConnection(host, port, timeout=5)
@@ -772,6 +978,25 @@ def test_forwarder_rejects_invalid_content_length_with_400(
     assert ep.requests == []
 
 
+def test_forwarder_rejects_duplicate_content_length_with_400(
+    make_forwarder, make_endpoint
+):
+    ep = make_endpoint()
+    host, port = make_forwarder(ep.url)
+    with socket.create_connection((host, port), timeout=5) as sock:
+        sock.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Length: 2\r\n"
+            b"Content-Length: 2\r\n"
+            b"\r\n"
+            b"{}"
+        )
+        raw = sock.recv(4096)
+    assert raw.startswith(b"HTTP/1.1 400 ")
+    assert ep.requests == []
+
+
 @pytest.mark.parametrize("bad_path", ["//evil.example/v1/models", "http://evil/v1"])
 def test_forwarder_rejects_non_origin_path_with_400(
     make_forwarder, make_endpoint, bad_path
@@ -801,7 +1026,7 @@ def test_forwarder_passes_through_http_error_status_and_body(make_forwarder):
             self.wfile.write(body)
 
     up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ErrorHandler)
-    threading.Thread(target=up.serve_forever, daemon=True).start()
+    threading.Thread(target=up.serve_forever, args=(0.05,), daemon=True).start()
     try:
         host, port = make_forwarder(f"http://127.0.0.1:{up.server_address[1]}")
         conn = http.client.HTTPConnection(host, port, timeout=5)
@@ -916,9 +1141,70 @@ JSON
         timeout=30,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "local_port=8000" in proc.stdout
     assert not (scratch / "InferenceX").exists()
     assert (tmp_path / "lm_eval.api_key").read_text().strip() == "EMPTY"
     assert (results_dir / "results_mmlu_pro.json").exists()
+
+
+def test_agentx_eval_client_mmlu_limit_override_passes_limit_to_lm_eval(
+    tmp_path, make_endpoint
+):
+    endpoint = make_endpoint(model_id="org/remote-model", include_max_model_len=False)
+    results_dir = tmp_path / "mmlu_limit_results"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    lm_eval_stub = fake_bin / "lm_eval"
+    lm_eval_stub.write_text(
+        """#!/bin/bash
+printf '%s\\n' "$@" >> "$STUB_LOG_DIR/lm_eval.args"
+out=""
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --output_path) out="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+cat > "$out/results_mmlu_pro.json" << 'JSON'
+{
+  "results": {
+    "mmlu_pro": {
+      "exact_match,custom-extract": 0.77,
+      "exact_match_stderr,custom-extract": 0.02
+    }
+  }
+}
+JSON
+"""
+    )
+    lm_eval_stub.chmod(lm_eval_stub.stat().st_mode | stat.S_IXUSR)
+
+    proc = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            "mmlu_pro",
+            "--mmlu-limit",
+            "42",
+            "--server-url",
+            endpoint.url,
+            "--results-dir",
+            str(results_dir),
+        ],
+        cwd=str(_REPO_ROOT),
+        env={
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "STUB_LOG_DIR": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    lm_args = (tmp_path / "lm_eval.args").read_text().splitlines()
+    limit_args = [lm_args[i + 1] for i, a in enumerate(lm_args) if a == "--limit"]
+    assert limit_args == ["42"]
 
 
 def test_agentx_eval_client_preserves_openai_api_key_for_auth_gateway(
@@ -930,10 +1216,16 @@ def test_agentx_eval_client_preserves_openai_api_key_for_auth_gateway(
         required_api_key="gw-secret-key",
     )
     scratch = tmp_path / "scratch"
-    _make_fake_inferencex(scratch)
+    ix = _make_fake_inferencex(scratch)
+    # Simulate InferenceX's runtime_settings.sh resetting OPENAI_API_KEY=EMPTY;
+    # agentx_eval_client.sh must restore the caller's key afterwards.
+    (ix / "benchmarks" / "runtime_settings.sh").write_text(
+        "#!/bin/bash\nexport OPENAI_API_KEY=EMPTY\n"
+    )
     results_dir = tmp_path / "auth_results"
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
+    _install_fast_sleep(fake_bin)
     lm_eval_stub = fake_bin / "lm_eval"
     lm_eval_stub.write_text(
         """#!/bin/bash
@@ -967,11 +1259,16 @@ JSON
             "mmlu_pro,kimi_tool_call_schema_full",
             "--server-url",
             endpoint.url,
+            "--model-prefix",
+            "kimik3",
+            "--precision",
+            "fp8",
             "--results-dir",
             str(results_dir),
         ],
         cwd=str(_REPO_ROOT),
         env={
+            **_TOPOLOGY_ENV,
             "PATH": f"{fake_bin}:/usr/bin:/bin",
             "STUB_LOG_DIR": str(tmp_path),
             "AGENTX_SCRATCH_DIR": str(scratch),
@@ -1005,11 +1302,19 @@ def test_agentx_eval_client_gsm8k_requires_max_model_len_unless_overridden(
             "gsm8k",
             "--server-url",
             endpoint.url,
+            "--model-prefix",
+            "kimik3",
+            "--precision",
+            "fp8",
             "--results-dir",
             str(results_dir),
         ],
         cwd=str(_REPO_ROOT),
-        env={"PATH": "/usr/bin:/bin", "AGENTX_SCRATCH_DIR": str(scratch)},
+        env={
+            **_TOPOLOGY_ENV,
+            "PATH": "/usr/bin:/bin",
+            "AGENTX_SCRATCH_DIR": str(scratch),
+        },
         capture_output=True,
         text=True,
         timeout=30,
@@ -1029,11 +1334,19 @@ def test_agentx_eval_client_gsm8k_requires_max_model_len_unless_overridden(
             "model-b",
             "--max-model-len",
             "32768",
+            "--model-prefix",
+            "kimik3",
+            "--precision",
+            "fp8",
             "--results-dir",
             str(results_dir),
         ],
         cwd=str(_REPO_ROOT),
-        env={"PATH": "/usr/bin:/bin", "AGENTX_SCRATCH_DIR": str(scratch)},
+        env={
+            **_TOPOLOGY_ENV,
+            "PATH": "/usr/bin:/bin",
+            "AGENTX_SCRATCH_DIR": str(scratch),
+        },
         capture_output=True,
         text=True,
         timeout=30,
@@ -1043,6 +1356,159 @@ def test_agentx_eval_client_gsm8k_requires_max_model_len_unless_overridden(
     )
     assert "served model: model-b, context 32768" in ok_proc.stdout
     assert (results_dir / "results_gsm8k.json").exists()
+
+
+def test_agentx_eval_client_selects_and_validates_requested_model_from_v1_models(
+    tmp_path, make_endpoint
+):
+    endpoint = make_endpoint(
+        model_ids=["model-a", "model-b"],
+        include_max_model_len=True,
+    )
+    scratch = tmp_path / "scratch"
+    _make_fake_inferencex(scratch)
+    results_dir = tmp_path / "model_lookup_results"
+
+    ok_proc = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            "gsm8k",
+            "--server-url",
+            endpoint.url,
+            "--model",
+            "model-b",
+            "--model-prefix",
+            "kimik3",
+            "--precision",
+            "fp8",
+            "--results-dir",
+            str(results_dir),
+        ],
+        cwd=str(_REPO_ROOT),
+        env={
+            **_TOPOLOGY_ENV,
+            "PATH": "/usr/bin:/bin",
+            "AGENTX_SCRATCH_DIR": str(scratch),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert ok_proc.returncode == 0, (
+        f"STDOUT:\n{ok_proc.stdout}\nSTDERR:\n{ok_proc.stderr}"
+    )
+    assert "served model: model-b, context 65536" in ok_proc.stdout
+    assert (results_dir / "results_gsm8k.json").exists()
+
+    bad_proc = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            "gsm8k",
+            "--server-url",
+            endpoint.url,
+            "--model",
+            "model-missing",
+            "--model-prefix",
+            "kimik3",
+            "--precision",
+            "fp8",
+            "--results-dir",
+            str(results_dir),
+        ],
+        cwd=str(_REPO_ROOT),
+        env={
+            **_TOPOLOGY_ENV,
+            "PATH": "/usr/bin:/bin",
+            "AGENTX_SCRATCH_DIR": str(scratch),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert bad_proc.returncode == 1
+    assert "--model 'model-missing' is not served" in bad_proc.stdout
+    assert "model-a, model-b" in bad_proc.stderr
+
+    bad_mmlu = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            "mmlu_pro",
+            "--server-url",
+            endpoint.url,
+            "--model",
+            "model-missing",
+            "--results-dir",
+            str(results_dir),
+        ],
+        cwd=str(_REPO_ROOT),
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert bad_mmlu.returncode == 1
+    assert "--model 'model-missing' is not served" in bad_mmlu.stdout
+
+
+def test_agentx_eval_client_normalizes_single_task_gsm8k_variant_key(
+    tmp_path, make_endpoint
+):
+    endpoint = make_endpoint(include_max_model_len=True)
+    scratch = tmp_path / "scratch"
+    ix = _make_fake_inferencex(scratch)
+    (ix / "benchmarks" / "benchmark_lib.sh").write_text(
+        """#!/bin/bash
+run_eval() {
+    mkdir -p "${EVAL_RESULT_DIR:-.}"
+    cat > "${EVAL_RESULT_DIR:-.}/results_gsm8k_cot.json" << 'JSON'
+{
+  "results": {
+    "gsm8k_cot": {
+      "exact_match,strict-match": 0.91,
+      "exact_match_stderr,strict-match": 0.015
+    }
+  }
+}
+JSON
+}
+"""
+    )
+    results_dir = tmp_path / "gsm8k_cot_results"
+    proc = subprocess.run(
+        [
+            "bash",
+            str(_AGENTX_EVAL_CLIENT),
+            "--suites",
+            "gsm8k",
+            "--server-url",
+            endpoint.url,
+            "--model-prefix",
+            "kimik3",
+            "--precision",
+            "fp8",
+            "--results-dir",
+            str(results_dir),
+        ],
+        cwd=str(_REPO_ROOT),
+        env={
+            **_TOPOLOGY_ENV,
+            "PATH": "/usr/bin:/bin",
+            "AGENTX_SCRATCH_DIR": str(scratch),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    check_reg = _load_module("check_reg_gsm8k_cot", _CHECK_REG_SCRIPT)
+    loaded = check_reg.load_eval_results(results_dir)
+    assert loaded["gsm8k"] == {"acc,none": 0.91, "acc_stderr,none": 0.015}
 
 
 def test_agentx_eval_client_fails_on_malformed_models_json(tmp_path, make_endpoint):
@@ -1120,11 +1586,21 @@ echo '{"score": 0.99}' > "$out/stray.json"
     ("vendor_payload", "expected_score"),
     [
         pytest.param(
+            {"schema_accuracy": 0.9},
+            0.9,
+            id="valid_direct_score",
+        ),
+        pytest.param(
             {"successful_ToolCalls": 19, "total_ToolCalls": 20},
             0.95,
             id="valid_ratio",
         ),
         pytest.param({"schema_accuracy": True}, None, id="bool_direct_score"),
+        pytest.param({"schema_accuracy": float("nan")}, None, id="nan_direct_score"),
+        pytest.param({"schema_accuracy": float("inf")}, None, id="inf_direct_score"),
+        pytest.param(
+            {"schema_accuracy": float("-inf")}, None, id="neg_inf_direct_score"
+        ),
         pytest.param({"schema_accuracy": 95.0}, None, id="out_of_range_gt_1"),
         pytest.param({"schema_accuracy": -0.1}, None, id="negative_score"),
         pytest.param(
@@ -1162,11 +1638,19 @@ def test_agentx_eval_client_vendor_normalization_rejects_bool_and_out_of_range_s
             "kimi_tool_call_schema",
             "--server-url",
             endpoint.url,
+            "--model-prefix",
+            "kimik3",
+            "--precision",
+            "fp8",
             "--results-dir",
             str(results_dir),
         ],
         cwd=str(_REPO_ROOT),
-        env={"PATH": "/usr/bin:/bin", "AGENTX_SCRATCH_DIR": str(scratch)},
+        env={
+            **_TOPOLOGY_ENV,
+            "PATH": "/usr/bin:/bin",
+            "AGENTX_SCRATCH_DIR": str(scratch),
+        },
         capture_output=True,
         text=True,
         timeout=30,
@@ -1174,8 +1658,9 @@ def test_agentx_eval_client_vendor_normalization_rejects_bool_and_out_of_range_s
     out_file = results_dir / "results_kimi_tool_call_schema.json"
     if expected_score is None:
         assert proc.returncode == 1
+        assert "Could not extract normalized score" in proc.stderr
         assert not out_file.exists()
     else:
         assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         doc = json.loads(out_file.read_text())
-        assert doc["results"]["kimi_tool_call_schema"]["acc,none"] == expected_score
+        assert doc["results"]["kimi_tool_call_schema"] == {"acc,none": expected_score}

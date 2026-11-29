@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-DEFAULT_TIMEOUT_SEC = 300.0
+DEFAULT_TIMEOUT_SEC = 1800.0
 # RFC 9110 §7.6.1 hop-by-hop headers plus host and accept-encoding (forced to
 # identity so gateways never return raw compressed bytes without Content-Encoding).
 _HOP_BY_HOP_HEADERS = frozenset(
@@ -247,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--timeout",
         default=str(DEFAULT_TIMEOUT_SEC),
-        help="Upstream request timeout in seconds (default: 300).",
+        help="Upstream request timeout in seconds (default: 1800).",
     )
     args = parser.parse_args(argv)
     try:

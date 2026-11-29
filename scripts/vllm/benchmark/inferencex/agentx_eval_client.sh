@@ -27,12 +27,16 @@
 #       [--ix-ref SHA] [--gsm8k-limit N] [--mmlu-limit N]
 #       [--gcs-root gs://...] [--port 8000]
 #
+# --model-prefix, --precision, and an exported topology (ix_export_topology)
+# are required whenever any InferenceX suite (gsm8k, kimi_tool_call_schema*)
+# is requested; they are optional only for mmlu_pro-only runs.
+#
 # How gsm8k and kimi_tool_call_schema* run is InferenceX's: the checkout's
 # benchmark_lib.sh is sourced and its run_eval called, as its own srt_eval.sh
 # does. When --server-url points to a remote host, https, or a path prefix, a
 # local loopback forwarder bridges 127.0.0.1:$PORT (which run_eval addresses)
 # to that endpoint (timeout controlled by AGENTX_FORWARD_TIMEOUT_SEC, default
-# 300s). Every suite also writes results_<suite>.json in --results-dir so
+# 1800s). Every suite also writes results_<suite>.json in --results-dir so
 # check_regression.py --mode eval gates them uniformly.
 #
 # Exit status: 1 if the server was unreachable, a suite could not run, or any
@@ -109,6 +113,19 @@ for _s in "${_raw_suites[@]}"; do
 done
 [ "${#SUITE_LIST[@]}" -gt 0 ] || { echo "agentx_eval_client.sh: --suites is required" >&2; exit 2; }
 
+if [ "$NEEDS_INFERENCEX" = 1 ]; then
+    # The prefix is what thresholds.yaml is keyed by, so a wrong one silently
+    # applies another model's floor; neither label has a sensible default.
+    [ -n "$MODEL_PREFIX_ARG" ] || {
+        echo "agentx_eval_client.sh: --model-prefix NAME is required (InferenceX keys its thresholds by it)" >&2
+        exit 2
+    }
+    [ -n "$PRECISION_ARG" ] || {
+        echo "agentx_eval_client.sh: --precision LABEL is required (InferenceX files the row under it)" >&2
+        exit 2
+    }
+fi
+
 # Standalone defaults when invoked outside a full AgentX job wrapper.
 EVAL_CONC="${EVAL_CONC:-16}"
 [[ "$EVAL_CONC" =~ ^[1-9][0-9]*$ ]] || {
@@ -176,6 +193,9 @@ export IX_SWEEP_TAG="agentx-evals"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/sweep_lib.sh"
 IX_REF="${IX_REF:-$IX_DEFAULT_REF}"
+if [ "$NEEDS_INFERENCEX" = 1 ]; then
+    ix_require_topology || exit 2
+fi
 
 _curl_api() {
     if [ -n "${OPENAI_API_KEY:-}" ]; then
@@ -226,7 +246,7 @@ if [ "$NEEDS_LOCAL_FORWARDER" = 1 ]; then
     _forward_port_file=$(mktemp)
     python3 "$SCRIPT_DIR/loopback_forwarder.py" \
         "$IX_SERVER_URL" "$_forward_port_file" \
-        --timeout "${AGENTX_FORWARD_TIMEOUT_SEC:-300}" &
+        --timeout "${AGENTX_FORWARD_TIMEOUT_SEC:-1800}" &
     _forward_pid=$!
     for _ in $(seq 1 50); do
         if [ -s "$_forward_port_file" ]; then
@@ -248,38 +268,57 @@ if [ "$NEEDS_LOCAL_FORWARDER" = 1 ]; then
 fi
 
 log "server=$(ix_server_url) (local_port=$PORT) suites=${SUITE_LIST[*]} eval_conc=$EVAL_CONC gsm8k_limit=${GSM8K_LIMIT:-all} ix_ref=$IX_REF"
-# The served name and the context window, from the server (or explicit CLI
-# overrides): every request carries the name, and the context is run_lm_eval's
+# The served name and the context window, from /v1/models (with optional CLI
+# overrides): every request carries the name, an explicit --model is verified
+# against /v1/models so typos fail fast, and the context is run_lm_eval's
 # EVAL_MAX_MODEL_LEN, which sizes GSM8K's output budget.
-if [ -n "$MODEL_ARG" ] && { [ -n "$MAX_MODEL_LEN_ARG" ] || [ "$NEEDS_GSM8K" = 0 ]; }; then
-    MODEL="$MODEL_ARG"
-    CTX="${MAX_MODEL_LEN_ARG:-0}"
-else
-    _models_json=$(_curl_api -sf --max-time 30 "$(ix_server_url)/v1/models") \
-        || { log "FATAL: cannot read /v1/models from $(ix_server_url)"; exit 1; }
-    _model_info=$(printf '%s' "$_models_json" | python3 -c '
+_models_json=$(_curl_api -sf --max-time 30 "$(ix_server_url)/v1/models") \
+    || { log "FATAL: cannot read /v1/models from $(ix_server_url)"; exit 1; }
+_model_rc=0
+_model_info=$(printf '%s' "$_models_json" | python3 -c '
 import json, sys
+sys.path.insert(0, sys.argv[2])
+from endpoint_url import ModelNotServedError, choose_served_model
+
 wanted = sys.argv[1]
 payload = json.load(sys.stdin)
 data = payload.get("data") if isinstance(payload, dict) else None
 if not isinstance(data, list) or not data:
     sys.exit("empty /v1/models data list")
+cards = [
+    c for c in data
+    if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"].strip()
+]
+if not cards:
+    sys.exit("missing model id in /v1/models")
 if wanted:
-    card = next((c for c in data if isinstance(c, dict) and c.get("id") == wanted), None)
-    model_id = wanted
-    ctx = (card.get("max_model_len") or 0) if card else 0
+    listed = [c["id"] for c in cards]
+    try:
+        model_id = choose_served_model(listed, config_model=wanted)
+    except ModelNotServedError:
+        served = ", ".join(listed)
+        print(
+            f"--model {wanted!r} is not a model the endpoint serves (it lists: {served})",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+    card = next(c for c in cards if c["id"] == model_id)
 else:
-    card = data[0]
-    if not isinstance(card, dict) or not isinstance(card.get("id"), str) or not card["id"].strip():
-        sys.exit("missing model id in /v1/models")
+    card = cards[0]
     model_id = card["id"]
-    ctx = card.get("max_model_len") or 0
+ctx = card.get("max_model_len") or 0
 print(f"{model_id}\t{ctx}")
-' "$MODEL_ARG") || { log "FATAL: cannot parse /v1/models from $(ix_server_url)"; exit 1; }
-    IFS=$'\t' read -r MODEL CTX <<< "$_model_info"
-    if [ -n "$MAX_MODEL_LEN_ARG" ]; then
-        CTX="$MAX_MODEL_LEN_ARG"
-    fi
+' "$MODEL_ARG" "$BENCHMARKING_DIR") || _model_rc=$?
+if [ "$_model_rc" -eq 3 ]; then
+    log "FATAL: --model '$MODEL_ARG' is not served by $(ix_server_url)"
+    exit 1
+elif [ "$_model_rc" -ne 0 ]; then
+    log "FATAL: cannot parse /v1/models from $(ix_server_url)"
+    exit 1
+fi
+IFS=$'\t' read -r MODEL CTX <<< "$_model_info"
+if [ -n "$MAX_MODEL_LEN_ARG" ]; then
+    CTX="$MAX_MODEL_LEN_ARG"
 fi
 if [ "$NEEDS_GSM8K" = 1 ] && [ "${CTX:-0}" -le 0 ] 2>/dev/null; then
     log "FATAL: gsm8k requires max_model_len (server did not report it; pass --max-model-len)"
@@ -287,8 +326,9 @@ if [ "$NEEDS_GSM8K" = 1 ] && [ "${CTX:-0}" -le 0 ] 2>/dev/null; then
 fi
 log "served model: $MODEL, context ${CTX:-0}"
 
-if [ -z "$MODEL_PREFIX_ARG" ]; then
-    MODEL_PREFIX_ARG=$(python3 -c '
+if [ "$NEEDS_INFERENCEX" = 0 ]; then
+    if [ -z "$MODEL_PREFIX_ARG" ]; then
+        MODEL_PREFIX_ARG=$(python3 -c '
 import re, sys
 m = sys.argv[1].lower()
 if "kimi" in m and "k3" in m:
@@ -297,8 +337,9 @@ else:
     stem = m.rsplit("/", 1)[-1]
     print(re.sub(r"[^a-z0-9._-]+", "-", stem).strip("-") or "model")
 ' "$MODEL")
+    fi
+    PRECISION_ARG="${PRECISION_ARG:-standalone}"
 fi
-PRECISION_ARG="${PRECISION_ARG:-fp8}"
 
 # ---- Scratch and the InferenceX checkout (skipped for mmlu_pro-only runs) ---
 if [ "$NEEDS_INFERENCEX" = 1 ]; then
@@ -318,16 +359,16 @@ if [ "$NEEDS_INFERENCEX" = 1 ]; then
     done
 
     # ---- InferenceX's eval library -------------------------------------------
+    _SAVED_OPENAI_API_KEY="${OPENAI_API_KEY:-}"
     # shellcheck disable=SC1091
     source "$IX_ROOT/benchmarks/runtime_settings.sh"
     export INFMAX_CONTAINER_WORKSPACE="$IX_ROOT"
     # shellcheck disable=SC1091
     source "$IX_ROOT/benchmarks/benchmark_lib.sh"
-
-    # Standalone callers need not pre-export topology; default to single-worker.
-    if [ -z "${IS_MULTINODE:-}" ]; then
-        ix_export_topology 1 1 1 0
+    if [ -n "$_SAVED_OPENAI_API_KEY" ]; then
+        export OPENAI_API_KEY="$_SAVED_OPENAI_API_KEY"
     fi
+
     ix_require_topology || exit 2
     export MODEL MODEL_NAME="$MODEL"
     export EVAL_ONLY=true IS_AGENTIC=1 IS_MULTINODE
@@ -402,6 +443,11 @@ if suite in ("mmlu_pro", "gsm8k"):
         sys.exit(f"Failed to read {lm_jsons[-1]} for {suite}: {err}")
     results = payload.get("results") if isinstance(payload, dict) else None
     metrics = results.get(suite) if isinstance(results, dict) else None
+    if metrics is None and isinstance(results, dict) and len(results) == 1:
+        only_metrics = next(iter(results.values()))
+        if isinstance(only_metrics, dict):
+            metrics = dict(only_metrics)
+            results[suite] = metrics
     if not ensure_check_regression_metric(metrics):
         sys.exit(
             f"{lm_jsons[-1]} does not contain a valid accuracy metric for {suite}"
@@ -464,7 +510,6 @@ normalized = {
     "results": {
         suite: {
             "acc,none": score,
-            "acc_stderr,none": 0.0,
         }
     },
     "meta": {
@@ -482,7 +527,9 @@ FAIL=0
 for idx in "${!SUITE_LIST[@]}"; do
     suite="${SUITE_LIST[$idx]}"
     dir="$RESULTS_DIR/$suite"
-    rm -rf "$dir"; mkdir -p "$dir"
+    rm -rf "$dir"
+    rm -f "$RESULTS_DIR/results_${suite}.json"
+    mkdir -p "$dir"
     log "===== $suite ($((idx+1))/${#SUITE_LIST[@]}) ====="
     if ! server_alive; then log "FATAL: server down before $suite"; FAIL=1; break; fi
 
