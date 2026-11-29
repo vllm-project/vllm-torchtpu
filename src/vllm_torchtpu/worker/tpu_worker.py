@@ -21,6 +21,7 @@ import gc
 import os
 import time
 import types
+from collections.abc import Mapping
 from typing import Any, cast
 from urllib.parse import urlparse
 
@@ -38,8 +39,11 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
+    get_dp_group,
+    get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
     get_world_group,
     init_distributed_environment,
     model_parallel_is_initialized,
@@ -180,6 +184,34 @@ def _drop_traced_module_refs() -> None:
     logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
 
 
+def _resolve_sharding_coords(worker: "TPUWorker"):
+    """Return local ``ShardingCoords`` for ``tp``, ``dp``, ``ep``, and ``moe_tp``."""
+    from vllm_torchtpu.rl.weight_installer import resolve_sharding_coords
+
+    pc = worker.parallel_config
+    tp_size = int(get_tensor_model_parallel_world_size())
+    tp_rank = int(get_tensor_model_parallel_rank())
+    dp_size = int(worker._dp_size)
+    dp_rank = int(worker._dp_rank)
+    ep_group = None
+    if pc.enable_expert_parallel:
+        ep_group = get_ep_group()
+        dp_group = get_dp_group()
+        if int(dp_group.world_size) > 1:
+            dp_size = int(dp_group.world_size)
+            dp_rank = int(dp_group.rank_in_group)
+    elif dp_size <= 1 and int(utils.get_dp_size(pc)) > 1:
+        dp_rank = int(pc.data_parallel_index)
+    return resolve_sharding_coords(
+        parallel_config=pc,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        dp_rank=dp_rank,
+        dp_size=dp_size,
+        ep_group=ep_group,
+    )
+
+
 class TPUWorker(WorkerBase):
     # Runner class to build in init_device(); Omni workers override it with a
     # runner that adds the stage-specific hooks.
@@ -270,6 +302,8 @@ class TPUWorker(WorkerBase):
             logger.info(
                 "Profiling enabled. Traces will be saved to: %s", self.profile_dir
             )
+        self._dp_rank: int = 0
+        self._dp_size: int = 1
 
     def set_kv_cache_layout(
         self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
@@ -318,6 +352,8 @@ class TPUWorker(WorkerBase):
         # takes these at construction time.
         self.profile_rank = binding.rank
         self.profile_world_size = binding.world_size
+        self._dp_rank = int(binding.dp_rank)
+        self._dp_size = int(binding.dp_size)
         if dp_size > 1:
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank
@@ -1063,6 +1099,59 @@ class TPUWorker(WorkerBase):
             transpose_keys=transpose_keys,
             reshard_fn=reshard_fn,
         )
+
+    def get_weight_mapping_manifest(self, *, expert_axis_grouped: bool = True) -> str:
+        """Return the serialized ``weight_mapping`` JSON manifest for this model."""
+        from vllm_torchtpu.rl.manifest_generator import generate_manifest
+
+        return generate_manifest(
+            self.get_model(),
+            parallel_config=self.parallel_config,
+            model_config=self.model_config,
+            vllm_config=self.vllm_config,
+            expert_axis_grouped=expert_axis_grouped,
+        )
+
+    def apply_converted_weights(
+        self,
+        converted_weights: Mapping[str, torch.Tensor],
+        manifest_json: str | None = None,
+    ) -> None:
+        """Local test/debug RPC: install pre-converted global tensors in place.
+
+        Delegates manifest validation, rank slicing, and exact key/shape/dtype
+        checks to :func:`vllm_torchtpu.rl.weight_installer.stage_converted_weights`,
+        then copies shards in-place without calling ``load_weights()`` or
+        ``process_weights_after_loading()`` and materializes TPU buffers via
+        ``synchronize_tensors()``.
+        """
+        from vllm_torchtpu.rl.weight_installer import stage_converted_weights
+
+        manifest_str = (
+            manifest_json
+            if manifest_json is not None
+            else self.get_weight_mapping_manifest()
+        )
+        staged = stage_converted_weights(
+            self.get_model(),
+            converted_weights,
+            manifest_str,
+            _resolve_sharding_coords(self),
+        )
+
+        updated_tensors: list[torch.Tensor] = []
+        with torch.no_grad():
+            for param, shard in staged:
+                src = (
+                    utils.fresh_buffer(shard)
+                    if shard.device.type == "tpu"
+                    else shard.contiguous()
+                )
+                param.data.copy_(src)
+                updated_tensors.append(param.data)
+
+        if updated_tensors and any(t.device.type == "tpu" for t in updated_tensors):
+            utils.synchronize_tensors(updated_tensors, wait=True)
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():
