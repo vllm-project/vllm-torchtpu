@@ -20,7 +20,7 @@ the runner has no KV cache, compiles no backbone or sampling program, and never
 samples. It is the TPU counterpart of vLLM's `MMEncoderModelRunner`.
 """
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.sequence import IntermediateTensors
@@ -80,6 +80,14 @@ class TPUMMEncoderModelRunner(TPUModelRunner):
             )
         # The connector publishes each item with the rows of its bucket.
         self._configure_ec_row_handles()
+
+    def _dummy_run(self, *args: Any, **kwargs: Any) -> None:
+        """Run no forward: an encode-only instance has no language model.
+
+        For a MoE model with DP > 1, vLLM runs a dummy batch on each idle
+        engine, to keep the expert-parallel collectives of the engines in step.
+        """
+        return None
 
     @torch.no_grad()
     def execute_model(

@@ -36,6 +36,7 @@ from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.vllm_v1.worker import ec_connector_model_runner_mixin
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
+from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
 
 def _connector(*, producer, consumer):
@@ -133,6 +134,24 @@ def test_encode_only_step_without_encoder_inputs_skips_the_device_sync():
 
     synchronize.assert_not_called()
     runner._execute_mm_encoder.assert_called_once()
+
+
+def test_encode_only_runner_runs_no_dummy_batch():
+    """An idle engine of a MoE model with DP > 1 gets dummy batches.
+
+    They keep the expert-parallel collectives of the language model in step,
+    and an encode-only instance has no language model and no slot mappings.
+    """
+    runner = TPUMMEncoderModelRunner.__new__(TPUMMEncoderModelRunner)
+    runner.model = Mock()
+    runner._dp_coordinated_step = lambda *_args: (None, 0)
+    runner.num_tokens_paddings = [16]
+    runner.num_reqs_max_model_len = 1
+    runner.max_num_blocks_per_req = 2
+
+    TPUWorker.execute_dummy_batch(SimpleNamespace(model_runner=runner))
+
+    assert not runner.model.mock_calls
 
 
 def test_encode_only_runner_has_no_kv_cache():
