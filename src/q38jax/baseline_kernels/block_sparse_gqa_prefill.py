@@ -195,14 +195,16 @@ def _bitset_kernel(first_ref, end_ref, *refs, ranged=False):
     lax.fori_loop(first_ref[block], end_ref[block], group, None)
 
 
-def _bitset_direct_kernel(first_ref, end_ref, lo_ref, hi_ref, sel_ref, tw_ref, tb_ref, out_ref,
-                          *refs, runs: int = 1, tile_words: int = 0):
+def _bitset_direct_kernel(first_ref, end_ref, occ_ref, lo_ref, hi_ref, sel_ref, tw_ref, tb_ref,
+                          out_ref, *refs, runs: int = 1, tile_words: int = 0, span: int = 1):
     """q38jax: _bitset_kernel (ranged) reading the [width, k] rank-local selection rows directly:
     the word / bit layout is built in VMEM by one transpose, and the open tail group is one extra
     8-row chunk (tw_ref / tb_ref, rows 1..7 empty) every word group visits. runs: the rows are
     that many ascending runs, each with its own chunk ranges. tile_words: also flag each tile of
     that many words holding a bit (tiles_ref, SMEM) and leave the words of untouched 8-word
-    groups unwritten (only flagged tiles are ever read)."""
+    groups unwritten (only flagged tiles are ever read). occ_ref: bit s set if any selection lies in
+    groups [s * span, (s + 1) * span); the others are skipped, so tied far-apart selections do not
+    walk the empty groups between them."""
     tiles_ref = refs[0] if tile_words else None
     word_v, bit_v = refs[1:] if tile_words else refs
     block = pl.program_id(0)
@@ -248,7 +250,15 @@ def _bitset_direct_kernel(first_ref, end_ref, lo_ref, hi_ref, sel_ref, tw_ref, t
             tiles_ref[0, 0, index * (8 // tile_words) + t] = jnp.max(hit.astype(jnp.int32))
         return None
 
-    lax.fori_loop(first_ref[block], end_ref[block], group, None)
+    first, end, occ = first_ref[block], end_ref[block], occ_ref[block]
+
+    def superset(s, _):
+        g0 = jnp.maximum(s * span, first)
+        g1 = jnp.where((occ >> s) & 1 != 0, jnp.minimum((s + 1) * span, end), g0)
+        lax.fori_loop(g0, g1, group, None)
+        return None
+
+    lax.fori_loop(first // span, (end + span - 1) // span, superset, None)
 
 
 def _selection_bitset_direct(blocks, tail_word, tail_bit, *, words, query_block, interpret=False,
@@ -271,6 +281,12 @@ def _selection_bitset_direct(blocks, tail_word, tail_bit, *, words, query_block,
     bmin = jnp.minimum(jnp.min(cmin, axis=1), jnp.min(jnp.where(tw >= 0, tw, words), axis=1))
     first = jnp.minimum(bmin, words) // 8
     end = jnp.where(bmax >= 0, bmax // 8 + 1, 0)
+    # One occupancy bit per span of 8-word groups (bitwise-or reduce: duplicates are free).
+    span = pl.next_power_of_2(-(-words // 8 // 32))
+    shift = 3 + span.bit_length() - 1
+    occ_of = lambda w: lax.reduce(jnp.where(w >= 0, jnp.left_shift(jnp.int32(1), w >> shift), 0),
+                                  jnp.int32(0), lax.bitwise_or, (1,))
+    occ = occ_of(w4.reshape(nblocks, -1)) | occ_of(tw)
     per = k // 8 // runs  # chunks per run
     cmin_r = cmin.reshape(nblocks, runs, per)
     cmax_r = cmax.reshape(nblocks, runs, per)
@@ -289,9 +305,9 @@ def _selection_bitset_direct(blocks, tail_word, tail_bit, *, words, query_block,
         raise ValueError(f"tile_words {tile_words} must divide the 8-word groups")
     out_bits = pl.BlockSpec((1, words, query_block), lambda b, *_: (b, 0, 0))
     res = pl.pallas_call(
-        functools.partial(_bitset_direct_kernel, runs=runs, tile_words=tile_words),
+        functools.partial(_bitset_direct_kernel, runs=runs, tile_words=tile_words, span=span),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=4,
+            num_scalar_prefetch=5,
             grid=(nblocks,),
             in_specs=[
                 pl.BlockSpec((query_block, k), lambda b, *_: (b, 0)),
@@ -309,7 +325,8 @@ def _selection_bitset_direct(blocks, tail_word, tail_bit, *, words, query_block,
             [jax.ShapeDtypeStruct((nblocks, 1, words // tile_words), jnp.int32)] if tile_words else []),
         interpret=interpret,
         name="qsa_prefill_selection_bitset_direct",
-    )(first, end, lo.reshape(-1), hi.reshape(-1), blocks, pad(tail_word, -1), pad(tail_bit, 0))
+    )(first, end, occ, lo.reshape(-1), hi.reshape(-1), blocks, pad(tail_word, -1),
+      pad(tail_bit, 0))
     return (res[0], res[1][:, 0]) if tile_words else res[0]
 
 
