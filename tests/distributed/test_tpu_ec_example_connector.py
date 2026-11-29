@@ -15,6 +15,7 @@
 
 import os
 import shutil
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -445,3 +446,69 @@ def test_fp8_item_keeps_its_row_bucket_and_row_count(tmp_path):
 def test_unknown_embedding_dtype_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="embedding_dtype 'int8'"):
         _connector("ec_producer", tmp_path, embedding_dtype="int8")
+
+
+def _scheduler_side(ec_role, storage_path):
+    return TPUECExampleConnector(
+        _vllm_config(ec_role, storage_path), ECConnectorRole.SCHEDULER
+    )
+
+
+def _request(*mm_hashes):
+    return SimpleNamespace(
+        request_id="request",
+        mm_features=[SimpleNamespace(identifier=mm_hash) for mm_hash in mm_hashes],
+    )
+
+
+def test_producer_publishes_again_an_item_whose_file_is_gone(tmp_path):
+    """The file server deletes files; the encoder cache can outlive them.
+
+    The encoder does not run for an item that its cache holds, so no save
+    follows. The scheduler side names the item, and the worker side publishes
+    it from the encoder cache before the step.
+    """
+    scheduler_side = _scheduler_side("ec_producer", tmp_path)
+    worker_side = _connector("ec_producer", tmp_path)
+    consumer = _connector("ec_consumer", tmp_path)
+    embedding = torch.randn(4, 8)
+    encoder_cache = {"cached": embedding}
+
+    assert scheduler_side.ensure_cache_available(_request("cached", "new"), 0)
+    metadata = scheduler_side.build_connector_meta(Mock())
+    worker_side.bind_connector_metadata(metadata)
+    worker_side.start_save_caches(encoder_cache=encoder_cache)
+    worker_side.clear_connector_metadata()
+
+    assert metadata.publish_again == ["cached", "new"]
+    assert metadata.mm_datas == []
+    # "new" is not encoded yet: the encoder step of this request publishes it.
+    assert os.listdir(tmp_path) == ["cached"]
+    loaded: dict[str, torch.Tensor] = {}
+    _load(consumer, ["cached"], loaded)
+    assert torch.equal(loaded["cached"], embedding)
+    # The list is for one step.
+    assert scheduler_side.build_connector_meta(Mock()).publish_again == []
+
+
+def test_producer_renews_the_file_time_of_an_item_that_a_request_uses(tmp_path):
+    """The file server deletes a file a retention time after its last use."""
+    scheduler_side = _scheduler_side("ec_producer", tmp_path)
+    worker_side = _connector("ec_producer", tmp_path)
+    worker_side.save_caches({"image": torch.zeros(4, 8)}, "image")
+    path = tmp_path / "image" / "encoder_cache.safetensors"
+    os.utime(path, (1_000, 1_000))
+
+    assert scheduler_side.ensure_cache_available(_request("image"), 0)
+
+    assert path.stat().st_mtime > 1_000
+    assert scheduler_side.build_connector_meta(Mock()).publish_again == []
+
+
+def test_consumer_does_not_publish(tmp_path):
+    scheduler_side = _scheduler_side("ec_consumer", tmp_path)
+
+    assert scheduler_side.ensure_cache_available(_request("image"), 0)
+
+    assert scheduler_side.build_connector_meta(Mock()).publish_again == []
+    assert not any(tmp_path.iterdir())

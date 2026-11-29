@@ -163,7 +163,7 @@ class TPUECRemoteConnector(TPUECExampleConnector):
         self, request: "Request", num_computed_tokens: int
     ) -> bool:
         if self._executor is None:
-            return True
+            return super().ensure_cache_available(request, num_computed_tokens)
         if request.request_id in self._unavailable:
             return False
         ready = True

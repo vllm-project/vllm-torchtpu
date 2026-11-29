@@ -16,8 +16,10 @@
 A producer instance with `TPUECExampleConnector` publishes each embedding as
 `<root>/<mm_hash>/encoder_cache.safetensors`. This server lets consumers on
 other hosts fetch those files (see `tpu_remote_connector`), and deletes each
-file `--retention-s` seconds after its publication, so that the folder stays
-bounded. Run it next to the producer instance:
+file `--retention-s` seconds after its last use, so that the folder stays
+bounded. The producer renews the time of a file for each request that uses
+it, and publishes a deleted file again when a request needs it. Run the server
+next to the producer instance:
 
     python -m vllm_torchtpu.distributed.ec_transfer.ec_file_server \
         --root /dev/shm/ec --port 8300
@@ -56,7 +58,7 @@ def item_path(root: str, mm_hash: str) -> str:
 
 
 def delete_expired(root: str, retention_s: float, now: float) -> int:
-    """Deletes the embeddings published more than `retention_s` seconds ago.
+    """Deletes the embeddings whose file time is older than `retention_s`.
 
     Also deletes files that a producer left behind in the middle of a write.
     Returns the number of deleted embeddings.
@@ -174,8 +176,8 @@ def main(argv: list[str] | None = None) -> None:
         "--retention-s",
         type=float,
         default=600.0,
-        help="Delete an embedding this many seconds after its publication. "
-        "0 keeps every file.",
+        help="Delete an embedding this many seconds after its last use by "
+        "the producer. 0 keeps every file.",
     )
     args = parser.parse_args(argv)
     if args.retention_s < 0:

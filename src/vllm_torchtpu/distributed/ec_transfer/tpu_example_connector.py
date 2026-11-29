@@ -28,7 +28,8 @@ halves the bytes of a bfloat16 embedding. A consumer reads both formats.
 
 import os
 from collections.abc import Callable, Sequence
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import safetensors.torch  # pyrefly: ignore[missing-import]
@@ -41,10 +42,14 @@ from vllm.distributed.ec_transfer.ec_connector.example_connector import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.mm_encoder_rows import EncoderRows
 from vllm_torchtpu.utils import synchronize_tensors
+
+if TYPE_CHECKING:
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -53,6 +58,17 @@ _NUM_ROWS = "num_rows"
 # Key of the row scales of a file whose `ec_cache` is float8_e4m3fn.
 _SCALE = "scale"
 _FP8_MAX = 448.0
+
+
+@dataclass
+class TPUECConnectorMetadata(ECExampleConnectorMetadata):
+    """The items to load, and the items that a producer must publish again."""
+
+    publish_again: list[str]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.publish_again = []
 
 
 class TPUECExampleConnector(ECExampleConnector):
@@ -69,6 +85,12 @@ class TPUECExampleConnector(ECExampleConnector):
     file as it is: `ec_cache` holds the bucket rows and `num_rows` the rows of
     the item. The consumer pads on the host only if the file has another row
     count than its bucket, and wraps the uploaded tensor in `EncoderRows`.
+
+    A published file can be deleted (ec_file_server deletes after a retention
+    time). The producer therefore renews the file time for each request that
+    uses an item, and publishes an item again if its file is gone while the
+    encoder cache still holds it: for such an item the encoder does not run,
+    so `save_caches` is not called.
     """
 
     supports_row_handles: bool = True
@@ -91,6 +113,9 @@ class TPUECExampleConnector(ECExampleConnector):
         # multiple items from the same encoder batch output trigger one D2H
         # copy and Python cannot reuse id(source) while cached.
         self._host_sources: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        # Scheduler side of a producer: items of scheduled requests that have
+        # no file.
+        self._publish_again: set[str] = set()
 
     def configure_row_handles(
         self,
@@ -113,6 +138,42 @@ class TPUECExampleConnector(ECExampleConnector):
     def clear_connector_metadata(self) -> None:
         self._host_sources.clear()
         super().clear_connector_metadata()
+
+    def ensure_cache_available(
+        self, request: "Request", num_computed_tokens: int
+    ) -> bool:
+        if self.is_producer:
+            for feature in request.mm_features:
+                filename = self._generate_filename_debug(
+                    feature.identifier, create_folder=False
+                )
+                try:
+                    # This request uses the file: keep it for one more
+                    # retention time.
+                    os.utime(filename)
+                except FileNotFoundError:
+                    self._publish_again.add(feature.identifier)
+        return super().ensure_cache_available(request, num_computed_tokens)
+
+    def build_connector_meta(
+        self, scheduler_output: SchedulerOutput
+    ) -> TPUECConnectorMetadata:
+        metadata = TPUECConnectorMetadata()
+        metadata.mm_datas = super().build_connector_meta(scheduler_output).mm_datas
+        metadata.publish_again = sorted(self._publish_again)
+        self._publish_again.clear()
+        return metadata
+
+    def start_save_caches(self, **kwargs: Any) -> None:
+        """Publish the items of this step that the encoder cache holds and
+        that have no file. The encoder does not run for them."""
+        metadata = self._get_connector_metadata()
+        encoder_cache = kwargs.get("encoder_cache")
+        if encoder_cache is None or not isinstance(metadata, TPUECConnectorMetadata):
+            return
+        for mm_hash in metadata.publish_again:
+            if mm_hash in encoder_cache and not self._found_match_for_mm_data(mm_hash):
+                self.save_caches(encoder_cache, mm_hash)
 
     def save_caches(
         self, encoder_cache: dict[str, Any], mm_hash: str, **kwargs
