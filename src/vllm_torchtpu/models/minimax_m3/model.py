@@ -769,6 +769,7 @@ class MiniMaxM3Model(nn.Module):
         on = msa_attention_lse.configure_max_free(bound)
         logger.info("MiniMax-M3 MSA score bound %.1f: max-free softmax %s", bound, on)
         msa_attention_lse.WIDE_TILES = envs.TPU_MINIMAX_M3_MSA_WIDE_TILES
+        msa_attention_lse.PAGE_MAJOR = envs.TPU_MINIMAX_M3_MSA_PAGE_MAJOR
         return loaded_params
 
 

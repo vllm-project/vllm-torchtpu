@@ -28,7 +28,11 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_fp4
+from vllm_torchtpu.models.minimax_m3.kernels import (
+    msa_attention,
+    msa_fp4,
+    msa_page_attention,
+)
 
 # Page counts a kernel step may run at besides the full group (`_kernel`).
 # 24 serves 32-page groups (32, 48: 64-page ones): a step costs per score
@@ -2054,6 +2058,44 @@ _WIDE_TILE_MAX_RATIO = {"fp4": 4.0, "8bit": 3.0}
 _UNION_BITS = 1024
 
 
+# Prefill-size calls of one KV head attend page by page (`msa_page_attention`)
+# when a 32-token tile's page union is this many times its tokens' mean pages
+# (`_union_ratio`): a tile then mostly computes masked keys, while a page-major
+# call costs about its pairs / 32 + its pages. Kernel bench on served
+# selections (16 heads, 2,048-token calls, both KV-cache kinds; ratios at this
+# sampling), dispatch included: tile-major 1.4x faster at ~3.1-4.0 (L3, L10 of
+# the c4 capture), even at ~6.2 (L59), page-major 1.25x faster at ~9.8 (L45),
+# 1.5-2x at ~12-15 (L20-L30).
+# "auto" (as above), "on" (every such call) or "off"
+# (`TPU_MINIMAX_M3_MSA_PAGE_MAJOR`).
+PAGE_MAJOR = "auto"
+PAGE_MAJOR_MIN_TOKENS = msa_attention.SMALL_BATCH_TOKENS
+_PAGE_MAJOR_MIN_RATIO = 6.0
+_PAGE_MAJOR_TILE = msa_attention.PREFILL_BLOCK_Q
+# The ratio from every this-many-th tile: the cond waits on it, and every 4th
+# tile made the dispatch cost ~17 us per 2,048-token call, every 8th ~7 us
+# (kernel bench), with the same choices on the captured layers.
+_PAGE_MAJOR_SAMPLE_STRIDE = 8
+
+
+def _page_major_fits(
+    q, num_tokens: int, num_keys: int, head_major: bool, q_head_major: bool
+) -> bool:
+    """Whether a call may attend page by page: head-major results (as the
+    page-major kernel writes them), prefill size, `MAX_FREE` sums, shapes the
+    kernel takes."""
+    leaves = jax.tree.leaves(q)
+    num_heads = sum(x.shape[0 if q_head_major else 1] for x in leaves)
+    return (
+        PAGE_MAJOR != "off"
+        and MAX_FREE
+        and head_major
+        and num_tokens >= PAGE_MAJOR_MIN_TOKENS
+        and num_tokens % _PAGE_MAJOR_TILE == 0
+        and msa_page_attention.fits(num_tokens, num_keys, num_heads, leaves[0].shape[2])
+    )
+
+
 def _wide_tile_kind(kv_cache, scale_cache, head_dim):
     """The `_WIDE_TILE_MAX_RATIO` key of a call's cache, or None where wide
     tiles were not measured (16-bit pages) or do not run `attend_t` with the
@@ -2239,7 +2281,80 @@ def msa_sparse_attention_lse(
     q, selected, local_page, local_limit = _pad_tokens(
         q, selected, local_page, local_limit, multiple, q_head_major
     )
-    out, lse = _adaptive_call(
+    tile_major = functools.partial(
+        _tile_major_call,
+        kv_cache=kv_cache,
+        page_table=page_table,
+        head=head,
+        sm_scale=sm_scale,
+        block_q=block_q,
+        pages_per_step=pages_per_step,
+        scale_cache=scale_cache,
+        k_scale_row=k_scale_row,
+        v_scale_row=v_scale_row,
+        interpret=interpret,
+        head_major=head_major,
+        q_head_major=q_head_major,
+        kernel_unions=kernel_unions,
+    )
+    operands = (q, selected, local_page, local_limit)
+    num_keys = page_table.shape[0]
+    if not _page_major_fits(q, selected.shape[0], num_keys, head_major, q_head_major):
+        out, lse = tile_major(operands)
+    else:
+
+        def page_major(operands):
+            q, selected, local_page, local_limit = operands
+            return msa_page_attention.msa_page_attention_lse(
+                q,
+                kv_cache,
+                selected,
+                local_page,
+                local_limit,
+                page_table,
+                sm_scale=sm_scale,
+                head=head,
+                scale_cache=scale_cache,
+                k_scale_row=k_scale_row,
+                v_scale_row=v_scale_row,
+                q_head_major=q_head_major,
+                interpret=interpret,
+            )
+
+        if PAGE_MAJOR == "on":
+            out, lse = page_major(operands)
+        else:
+            tiles = selected.reshape(-1, _PAGE_MAJOR_TILE, selected.shape[1])
+            sample = tiles[::_PAGE_MAJOR_SAMPLE_STRIDE].reshape(-1, selected.shape[1])
+            ratio = _union_ratio(sample[:, None], _PAGE_MAJOR_TILE)
+            out, lse = jax.lax.cond(
+                ratio > _PAGE_MAJOR_MIN_RATIO, page_major, tile_major, operands
+            )
+    if head_major:
+        return out[:, :num_tokens], lse[:, :num_tokens]
+    return out[:num_tokens], lse[:num_tokens]
+
+
+def _tile_major_call(
+    operands,
+    *,
+    kv_cache,
+    page_table,
+    head,
+    sm_scale,
+    block_q,
+    pages_per_step,
+    scale_cache,
+    k_scale_row,
+    v_scale_row,
+    interpret,
+    head_major,
+    q_head_major,
+    kernel_unions,
+):
+    """`msa_sparse_attention_lse`'s tile-major attention of padded operands."""
+    q, selected, local_page, local_limit = operands
+    return _adaptive_call(
         q,
         kv_cache,
         selected[:, None],
@@ -2257,9 +2372,6 @@ def msa_sparse_attention_lse(
         q_head_major=q_head_major,
         kernel_unions=kernel_unions,
     )
-    if head_major:
-        return out[:, :num_tokens], lse[:, :num_tokens]
-    return out[:num_tokens], lse[:num_tokens]
 
 
 @functools.partial(
