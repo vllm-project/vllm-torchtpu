@@ -29,6 +29,7 @@ _DEFAULTS: dict[str, int] = {
     "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": 1,
     "VLLM_TPU_QSA_BF16_REDUCE_PRECISION": 0,
     "Q38JAX_COMPACT_COUNT": 1,  # q38jax: _compact_active without the scatter
+    "Q38JAX_BITSET_TILE_FLAGS": 1,  # q38jax: active tiles flagged by the direct bitset kernel
 }
 
 

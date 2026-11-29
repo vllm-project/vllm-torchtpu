@@ -1012,8 +1012,8 @@ def _sp_batches(qi: jax.Array, kc: jax.Array, seq_ends: list, layer: int,
                 pos: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Split-mode selection and attention over len(seq_ends) equal row batches of the query rows
     qi (batch b: the request's last rows up to seq_ends[b]). SparseCore calls j = 2 * batch + half
-    run in order; group j holds call j's top-k with the scoring of call j + 1 and the q
-    projection of batch j; batch b's merge rides call 2b + 2, its attention follows call 2b + 3.
+    run in order; group j holds call j's top-k with the scoring of call j + 1 (and q projections,
+    Q38JAX_SP_QGROUPS); batch b's merge rides call 2b + 2, its attention follows call 2b + 3.
     Returns (out [rows, H], updated kv, selection [rows, 1024])."""
     tl, nb = qi.shape[0], len(seq_ends)
     rb = tl // nb
@@ -1021,6 +1021,9 @@ def _sp_batches(qi: jax.Array, kc: jax.Array, seq_ends: list, layer: int,
         raise ValueError(f"{nb} row batches: {tl} rows do not split into 256-row multiples")
     ncall = 2 * nb
     base = slot_scheduling_group_ids(layer * C.DCP, ncall)
+    # Q38JAX_SP_QGROUPS: the scheduling groups of the per-batch q projections (each: batch j in
+    # group j; first: all in group 0; b0: only batch 0, in group 0).
+    qgroups = env_choice("Q38JAX_SP_QGROUPS", "b0", ("each", "first", "b0"))
 
     def group(j: int):
         return xla_metadata.set_xla_metadata(_scheduling_group_id=base + j)
@@ -1041,7 +1044,8 @@ def _sp_batches(qi: jax.Array, kc: jax.Array, seq_ends: list, layer: int,
             qi[rows[b]], kc, seq_ends[b], jnp.int32(h), layer * C.DCP + h, page_indices=pages[h],
             groups=(None if score_grp is None else base + score_grp, base + j)))
         if j < nb:
-            with group(j):
+            g = {"each": j, "first": 0, "b0": 0 if j == 0 else None}[qgroups]
+            with group(g) if g is not None else contextlib.nullcontext():
                 qs.append(q_proj(rows[j]))
         prev = b - 1  # the batch whose selection finished before call j started
         if h == 0 and prev >= 0:

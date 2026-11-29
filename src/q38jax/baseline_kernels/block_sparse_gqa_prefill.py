@@ -196,18 +196,29 @@ def _bitset_kernel(first_ref, end_ref, *refs, ranged=False):
 
 
 def _bitset_direct_kernel(first_ref, end_ref, lo_ref, hi_ref, sel_ref, tw_ref, tb_ref, out_ref,
-                          word_v, bit_v, *, runs: int = 1):
+                          *refs, runs: int = 1, tile_words: int = 0):
     """q38jax: _bitset_kernel (ranged) reading the [width, k] rank-local selection rows directly:
     the word / bit layout is built in VMEM by one transpose, and the open tail group is one extra
     8-row chunk (tw_ref / tb_ref, rows 1..7 empty) every word group visits. runs: the rows are
-    that many ascending runs, each with its own chunk ranges."""
+    that many ascending runs, each with its own chunk ranges. tile_words: also flag each tile of
+    that many words holding a bit (tiles_ref, SMEM) and leave the words of untouched 8-word
+    groups unwritten (only flagged tiles are ever read)."""
+    tiles_ref = refs[0] if tile_words else None
+    word_v, bit_v = refs[1:] if tile_words else refs
     block = pl.program_id(0)
     sel = sel_ref[...].T  # [k, width]
     ok = sel >= 0
     word_v[...] = jnp.where(ok, sel >> 5, -1)
     bit_v[...] = jnp.where(ok, jnp.left_shift(jnp.int32(1), sel & 31), 0)
     width = sel.shape[1]
-    out_ref[...] = jnp.zeros(out_ref.shape, jnp.int32)
+    if tile_words:
+        def clear(t, _):
+            tiles_ref[0, 0, t] = jnp.int32(0)
+            return None
+
+        lax.fori_loop(0, tiles_ref.shape[2], clear, None)
+    else:
+        out_ref[...] = jnp.zeros(out_ref.shape, jnp.int32)
     sublane = lax.broadcasted_iota(jnp.int32, (8, width), 0)
     ngroups = out_ref.shape[1] // 8
     tw = tw_ref[0]
@@ -232,17 +243,22 @@ def _bitset_direct_kernel(first_ref, end_ref, lo_ref, hi_ref, sel_ref, tw_ref, t
                 acc = acc + pltpu.roll(acc, shift, 0)
             slab = jnp.where(sublane == k, acc, slab)
         out_ref[0, pl.ds(pl.multiple_of(base, 8), 8), :] = slab
+        for t in range(8 // tile_words if tile_words else 0):
+            hit = slab[t * tile_words:(t + 1) * tile_words] != 0
+            tiles_ref[0, 0, index * (8 // tile_words) + t] = jnp.max(hit.astype(jnp.int32))
         return None
 
     lax.fori_loop(first_ref[block], end_ref[block], group, None)
 
 
 def _selection_bitset_direct(blocks, tail_word, tail_bit, *, words, query_block, interpret=False,
-                             runs: int = 1):
+                             runs: int = 1, tile_words: int = 0):
     """q38jax: int32[blocks, words, query_block] bitset of rank-local selections blocks [T, k]
     (-1 empty) plus one tail word / bit per row (-1 / 0 none); equals _selection_bitset's
     local_blocks result. Chunk ranges come from one reduction over blocks, no relayout. runs: each
-    row is that many equal-width runs, ascending within a run (ranges per run; exact either way)."""
+    row is that many equal-width runs, ascending within a run (ranges per run; exact either way).
+    tile_words: returns (bitset, int32[blocks, words / tile_words] tile flags); the bitset's words
+    outside flagged tiles are then unspecified."""
     tokens, k = blocks.shape
     nblocks = tokens // query_block
     if k % (8 * runs) or query_block % 128:
@@ -269,8 +285,11 @@ def _selection_bitset_direct(blocks, tail_word, tail_bit, *, words, query_block,
     pad = lambda x, fill: jnp.concatenate(
         (x.reshape(nblocks, 1, query_block),
          jnp.full((nblocks, 7, query_block), fill, jnp.int32)), axis=1)
-    return pl.pallas_call(
-        functools.partial(_bitset_direct_kernel, runs=runs),
+    if tile_words and 8 % tile_words:
+        raise ValueError(f"tile_words {tile_words} must divide the 8-word groups")
+    out_bits = pl.BlockSpec((1, words, query_block), lambda b, *_: (b, 0, 0))
+    res = pl.pallas_call(
+        functools.partial(_bitset_direct_kernel, runs=runs, tile_words=tile_words),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(nblocks,),
@@ -279,15 +298,19 @@ def _selection_bitset_direct(blocks, tail_word, tail_bit, *, words, query_block,
                 pl.BlockSpec((1, 8, query_block), lambda b, *_: (b, 0, 0)),
                 pl.BlockSpec((1, 8, query_block), lambda b, *_: (b, 0, 0)),
             ],
-            out_specs=pl.BlockSpec((1, words, query_block), lambda b, *_: (b, 0, 0)),
+            out_specs=[out_bits] + ([pl.BlockSpec((1, 1, words // tile_words),
+                                                  lambda b, *_: (b, 0, 0),
+                                                  memory_space=pltpu.SMEM)] if tile_words else []),
             scratch_shapes=[pltpu.VMEM((k, query_block), jnp.int32),
                             pltpu.VMEM((k, query_block), jnp.int32)],
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-        out_shape=jax.ShapeDtypeStruct((nblocks, words, query_block), jnp.int32),
+        out_shape=[jax.ShapeDtypeStruct((nblocks, words, query_block), jnp.int32)] + (
+            [jax.ShapeDtypeStruct((nblocks, 1, words // tile_words), jnp.int32)] if tile_words else []),
         interpret=interpret,
         name="qsa_prefill_selection_bitset_direct",
     )(first, end, lo.reshape(-1), hi.reshape(-1), blocks, pad(tail_word, -1), pad(tail_bit, 0))
+    return (res[0], res[1][:, 0]) if tile_words else res[0]
 
 
 def bitset_chunk_ranges(word_layout, words):
@@ -328,8 +351,10 @@ def _selection_bitset(
     owned=None,
     local_blocks=False,
     runs: int = 1,
+    tile_words: int = 0,
 ):
-    """int32[blocks, words, width] selection bitset without a scatter.
+    """int32[blocks, words, width] selection bitset without a scatter (tile_words: plus the
+    direct kernel's tile flags, see _selection_bitset_direct).
 
     q38jax ``local_blocks`` (with ``owned``): blocks are already this rank's rank-local group ids
     (-1 elsewhere); only the open tail group is mapped and filtered.
@@ -347,10 +372,13 @@ def _selection_bitset(
     nblocks = tokens // query_block
     word, bit = _selection_words(blocks, lengths, ratio=ratio, groups=groups)
     direct = _bitset_direct(width == query_block and (owned is None or local_blocks))
+    if tile_words and not (owned is None and direct):
+        raise ValueError("tile flags need the direct bitset kernel without owned words")
     if owned is None and direct:
         return _selection_bitset_direct(jnp.where((blocks >= 0) & (blocks < groups), blocks, -1),
                                         word[:, -1], bit[:, -1], words=words,
-                                        query_block=query_block, interpret=interpret, runs=runs)
+                                        query_block=query_block, interpret=interpret, runs=runs,
+                                        tile_words=tile_words)
     if runs != 1:
         raise ValueError("selection_runs needs the direct bitset kernel (no DCP, width == block)")
     if local_blocks:
@@ -1081,6 +1109,10 @@ def block_sparse_gqa_prefill(
         raise ValueError("local_blocks needs DCP with the owned bitset kernel")
     if selection_runs != 1 and not envs.VLLM_TPU_QSA_PREFILL_BITSET_KERNEL:
         raise ValueError("selection_runs needs the bitset kernel")
+    # q38jax: tile flags from the direct bitset kernel (no zero fill, no reduce over the bitset).
+    flagged = bool(envs.Q38JAX_BITSET_TILE_FLAGS and envs.VLLM_TPU_QSA_PREFILL_BITSET_KERNEL
+                   and not dcp and paired_pages and parts == 1 and part_width == query_block
+                   and env_opt_bool("Q38JAX_BITSET_DIRECT") is not False)
     if envs.VLLM_TPU_QSA_PREFILL_BITSET_KERNEL:
         block_bits_native = _selection_bitset(
             blocks,
@@ -1097,11 +1129,16 @@ def block_sparse_gqa_prefill(
                 if owned_kernel
                 else {}
             ),
+            **({"tile_words": words_per_tile} if flagged else {}),
         )
+        if flagged:
+            block_bits_native, tile_flags = block_bits_native
         if dcp and not owned_kernel:
             block_bits_native = own_words(block_bits_native, 1)
         part_bits = block_bits_native.reshape(nblocks, parts, words, part_width)
-        if paired_pages:
+        if flagged:
+            active = tile_flags[:, :num_kv_tiles] != 0
+        elif paired_pages:
             active = jnp.any(
                 part_bits[:, :, : words_per_tile * num_kv_tiles].reshape(
                     nblocks, parts, num_kv_tiles, words_per_tile * part_width
