@@ -63,9 +63,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 _NEG_INF = float("-inf")
-# The narrowest column count `local_candidates` scans (a vreg's lanes), and
-# the fewest tokens for which it picks a width per row block.
-_MIN_CANDIDATE_WIDTH = 128
+# The fewest tokens for which `local_candidates` picks a width per row block.
 _MIN_CANDIDATE_TOKENS = 1024
 
 # Up to this many tokens (`msa_attention.SMALL_BATCH_TOKENS` is the non-DCP
@@ -129,7 +127,6 @@ def local_seq_lens(
 
 def _candidates_kernel(
     rank_ref,
-    widths_ref,
     scores_ref,
     pos_ref,
     score_out_ref,
@@ -140,51 +137,33 @@ def _candidates_kernel(
     init_blocks,
     local_blocks,
     dcp,
-    widths,
 ):
     """`msa_select._kernel` over this rank's columns (column ``c`` is block
     ``c * dcp + rank``), also returning the picked scores. The rank is read
-    from SMEM so that every rank runs the same program.
-
-    Row block ``i`` scans only its first ``widths_ref[i]`` columns (one of
-    the static `widths`, covering every block its rows see): the scores span
-    the whole max-model-len width, mostly past every row's context (c4
-    prefill twin, j-3c651507: ~240 of 1,024 columns visible)."""
+    from SMEM so that every rank runs the same program."""
     rank = rank_ref[0]
-    width_now = widths_ref[pl.program_id(0)]
-    rows = scores_ref.shape[0]
+    rows, width = scores_ref.shape
     num_visible = pos_ref[...] // block_size + 1
-
-    def select(width):
-        s = scores_ref[:, :width]
-        cols = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 1)
-        blocks = cols * dcp + rank
-        visible = blocks < num_visible
-        s = jnp.where(visible, s, _NEG_INF)
-        s = jnp.where(
-            visible & (blocks >= num_visible - local_blocks),
-            msa_select._FORCED_LOCAL_SCORE,
-            s,
-        )
-        s = jnp.where(
-            visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s
-        )
-        picked_scores, picked_blocks = [], []
-        for _ in range(topk):
-            best_score = jnp.max(s, axis=1, keepdims=True)
-            best = jnp.min(
-                jnp.where(s == best_score, cols, width), axis=1, keepdims=True
-            )
-            picked_scores.append(best_score)
-            picked_blocks.append(
-                jnp.where(best_score > _NEG_INF, best * dcp + rank, -1)
-            )
-            s = jnp.where(cols == best, _NEG_INF, s)
-        score_out_ref[...] = jnp.concatenate(picked_scores, axis=1)
-        block_out_ref[...] = jnp.concatenate(picked_blocks, axis=1)
-
-    for width in widths:
-        pl.when(width_now == width)(functools.partial(select, width))
+    s = scores_ref[...]
+    cols = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 1)
+    blocks = cols * dcp + rank
+    visible = blocks < num_visible
+    s = jnp.where(visible, s, _NEG_INF)
+    s = jnp.where(
+        visible & (blocks >= num_visible - local_blocks),
+        msa_select._FORCED_LOCAL_SCORE,
+        s,
+    )
+    s = jnp.where(visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s)
+    picked_scores, picked_blocks = [], []
+    for _ in range(topk):
+        best_score = jnp.max(s, axis=1, keepdims=True)
+        best = jnp.min(jnp.where(s == best_score, cols, width), axis=1, keepdims=True)
+        picked_scores.append(best_score)
+        picked_blocks.append(jnp.where(best_score > _NEG_INF, best * dcp + rank, -1))
+        s = jnp.where(cols == best, _NEG_INF, s)
+    score_out_ref[...] = jnp.concatenate(picked_scores, axis=1)
+    block_out_ref[...] = jnp.concatenate(picked_blocks, axis=1)
 
 
 def _candidates_kernel_t(
@@ -194,80 +173,114 @@ def _candidates_kernel_t(
     pos_ref,
     score_out_ref,
     block_out_ref,
+    s_ref,
     *,
     block_size,
     topk,
     init_blocks,
     local_blocks,
     dcp,
-    widths,
-    pretransposed=False,
+    chunk,
+    pretransposed,
 ):
     """`_candidates_kernel` with the row block transposed in VMEM: columns
     on sublanes, rows on lanes (``pos_ref [1, rows]``, outputs ``[topk,
     rows]``). Each pick's max and first index then reduce across vregs and
     sublanes on the VPU instead of across lanes on the XLU, which bound the
     row-major picks (~310 bundles per pick of a 256 x 128 block in the LLO).
-    `pretransposed` scores already come as ``[columns, rows]``."""
+    `pretransposed` scores already come as ``[columns, rows]``.
+
+    Row block ``i`` scans only its first ``widths_ref[i]`` columns (a
+    multiple of `chunk` covering every block its rows see): the scores span
+    the whole max-model-len width, mostly past every row's context. One
+    body loops over the width in `chunk`-column steps, so the code does not
+    grow with the widths: with a body per static width (20 at 4,096
+    columns, ~70k bundles), a 157k-context 8K-token pick took 970 us, and
+    149 us with only the bodies up to its 768 columns compiled.
+
+    The masked scores go to `s_ref` while the first pick folds them; every
+    later pick reads them back, drops the previous pick and folds again:
+    one pass per pick."""
     rank = rank_ref[0]
-    width_now = widths_ref[pl.program_id(0)]
+    num_chunks = widths_ref[pl.program_id(0)] // chunk
     rows = pos_ref.shape[1]
     num_visible = pos_ref[...] // block_size + 1  # [1, rows]
+    # Each fold slot keeps the max of its columns and the first column
+    # holding it; the slots of a chunk's sub-slices fold independently.
+    slots = _FOLD_SLOTS if chunk % _FOLD_SLOTS == 0 else chunk
+    iota = jax.lax.broadcasted_iota(jnp.int32, (slots, rows), 0)
+    empty = (
+        jnp.full((slots, rows), _NEG_INF, jnp.float32),
+        jnp.full((slots, rows), _NO_COLUMN, jnp.int32),
+    )
 
-    def select(width):
-        s = scores_ref[:width, :] if pretransposed else scores_ref[:, :width].T
-        cols = jax.lax.broadcasted_iota(jnp.int32, (width, rows), 0)
-        blocks = cols * dcp + rank
-        visible = blocks < num_visible
-        s = jnp.where(visible, s, _NEG_INF)
-        s = jnp.where(
-            visible & (blocks >= num_visible - local_blocks),
-            msa_select._FORCED_LOCAL_SCORE,
-            s,
+    def fold(acc, s, cols):
+        best, col = acc
+        return jnp.maximum(best, s), jnp.where(s > best, cols, col)
+
+    def emit(k, acc):
+        best, col = acc
+        best_score = jnp.max(best, axis=0, keepdims=True)
+        best = jnp.min(
+            jnp.where(best == best_score, col, _NO_COLUMN), axis=0, keepdims=True
         )
-        s = jnp.where(
-            visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s
+        score_out_ref[pl.ds(k, 1), :] = best_score
+        block_out_ref[pl.ds(k, 1), :] = jnp.where(
+            best_score > _NEG_INF, best * dcp + rank, -1
         )
-        # Column ids as f32 (exact below 2**24): the first of a pick's ties is
-        # one f32 min, where an int32 min takes a compare and a select.
-        col_ids = cols.astype(jnp.float32)
+        return best
 
-        def pick(k, s):
-            best_score = jnp.max(s, axis=0, keepdims=True)
-            best = jnp.min(
-                jnp.where(s == best_score, col_ids, float(width)),
-                axis=0,
-                keepdims=True,
+    def mask(j, acc):
+        base = pl.multiple_of(j * chunk, chunk)
+        if not pretransposed:
+            block = scores_ref[:, pl.ds(base, chunk)].T
+        for h in range(0, chunk, slots):
+            if pretransposed:
+                s = scores_ref[pl.ds(base + h, slots), :]
+            else:
+                s = block[h : h + slots]
+            cols = iota + (base + h)
+            blocks = cols * dcp + rank
+            visible = blocks < num_visible
+            s = jnp.where(visible, s, _NEG_INF)
+            s = jnp.where(
+                visible & (blocks >= num_visible - local_blocks),
+                msa_select._FORCED_LOCAL_SCORE,
+                s,
             )
-            score_out_ref[pl.ds(k, 1), :] = best_score
-            block_out_ref[pl.ds(k, 1), :] = jnp.where(
-                best_score > _NEG_INF, best.astype(jnp.int32) * dcp + rank, -1
+            s = jnp.where(
+                visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s
             )
-            return jnp.where(col_ids == best, _NEG_INF, s)
+            s_ref[pl.ds(base + h, slots), :] = s
+            acc = fold(acc, s, cols)
+        return acc
 
-        if width <= _UNROLLED_WIDTH:
-            for k in range(topk):
-                s = pick(k, s)
-        else:
-            jax.lax.fori_loop(0, topk, pick, s, unroll=_PICK_UNROLL)
+    def pick(k, picked):
+        picked = jnp.broadcast_to(picked, (slots, rows))
 
-    for width in widths:
-        pl.when(width_now == width)(functools.partial(select, width))
+        def drop_and_fold(j, acc):
+            base = pl.multiple_of(j * chunk, chunk)
+            for h in range(0, chunk, slots):
+                cols = iota + (base + h)
+                s = s_ref[pl.ds(base + h, slots), :]
+                s = jnp.where(cols == picked, _NEG_INF, s)
+                s_ref[pl.ds(base + h, slots), :] = s
+                acc = fold(acc, s, cols)
+            return acc
+
+        return emit(k, jax.lax.fori_loop(0, num_chunks, drop_and_fold, empty))
+
+    picked = emit(0, jax.lax.fori_loop(0, num_chunks, mask, empty))
+    jax.lax.fori_loop(1, topk, pick, picked)
 
 
-# Scan widths step by this many pretransposed columns up to
-# `_FINE_WIDTH_LIMIT`, then by 128.
-_FINE_WIDTH_STEP = 32
-_FINE_WIDTH_LIMIT = 256
-# Up to this width a block's picks unroll; past it they loop two at a time:
-# unrolled bodies of every wider width would multiply the kernel's code, and
-# the loop costs ~15% more per column there (AOT bundles: 384 columns 4,468
-# looped, 1,024 columns 12,541 looped vs 10,876 unrolled).
-_UNROLLED_WIDTH = 512
-_PICK_UNROLL = 2
-# Past this width the scan widths step by half of it (bounding the
-# kernel's bodies: 20 at 4,096 columns).
-_COARSE_WIDTH_FROM = 1024
+# `_candidates_kernel_t` scans in steps of this many columns (AOT: ~51
+# bundles per 128 x 256 step; 64- and 256-column steps measured 7% and 11%
+# slower on a 157k-context 8K-token pick), and folds them into this many
+# slots per row.
+_PICK_CHUNK = 128
+_FOLD_SLOTS = 32
+_NO_COLUMN = 2**30
 
 # Row blocks of a multiple of this many rows (a vreg's lanes) pick
 # transposed (`_candidates_kernel_t`, `_merge_kernel_t`); smaller decode
@@ -275,25 +288,13 @@ _COARSE_WIDTH_FROM = 1024
 _TRANSPOSED_ROWS = 128
 
 
-def _scan_widths(num_cols: int, pretransposed: bool) -> list[int]:
-    """`local_candidates`' scan widths up to `num_cols`. A pick costs per
-    scanned column, so widths step finely: by `_FINE_WIDTH_STEP` columns
-    (sublanes of the pretransposed scores) up to `_FINE_WIDTH_LIMIT`, then by
-    a vreg's 128 lanes (powers of two cost ~25% more scan on average: c64's
-    146-column blocks scanned 256)."""
-    step = _FINE_WIDTH_STEP if pretransposed else _MIN_CANDIDATE_WIDTH
-    widths = list(range(step, min(num_cols, _FINE_WIDTH_LIMIT) + 1, step))
-    # Then steps of 128 up to _COARSE_WIDTH_FROM, and of half of that
-    # past it: one kernel body per width.
-    for lo, hi, step in (
-        (_MIN_CANDIDATE_WIDTH, _COARSE_WIDTH_FROM, _MIN_CANDIDATE_WIDTH),
-        (_COARSE_WIDTH_FROM, num_cols, _COARSE_WIDTH_FROM // 2),
-    ):
-        first = (widths[-1] if widths else 0) + step
-        widths += range(max(first, lo), min(hi, num_cols) + 1, step)
-    if not widths or widths[-1] != num_cols:
-        widths.append(num_cols)
-    return widths
+def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
+    """`_candidates_kernel_t`'s scan step: `_PICK_CHUNK` columns, or for
+    pretransposed scores the widest sublane-aligned step dividing
+    `num_cols`; else the whole width in one step (token-major scores are
+    sliced on lanes, which take only whole vregs)."""
+    steps = (_PICK_CHUNK,) if not pretransposed else (_PICK_CHUNK, 64, 32, 16, 8)
+    return next((c for c in steps if num_cols % c == 0), num_cols)
 
 
 @functools.partial(
@@ -359,54 +360,55 @@ def local_candidates(
     # reads past them only when the live rows reach it. Padding rows pick from
     # garbage and are dropped, as the kernels reduce within a row only.
     p = jnp.pad(pos, (0, pad))[:, None]
-    # Static scan widths (`_scan_widths`, one kernel body each); each row
-    # block takes the narrowest one holding every block its rows see (a
-    # rank's blocks below n are among its first ceil(n / dcp) columns). A
-    # decode batch scans the full width: its scan is a few us, and picking a
-    # width would cost more.
-    widths = (
-        _scan_widths(num_cols, pretransposed)
-        if num_tokens > _MIN_CANDIDATE_TOKENS
-        else [num_cols]
-    )
     num_blocks = (num_tokens + pad) // block_rows
-    if len(widths) == 1:
-        row_widths = jnp.full((num_blocks,), num_cols, jnp.int32)
-    else:
-        last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
-        needed = -(-(last_pos // block_size + 1) // dcp)
-        w = jnp.asarray(widths, jnp.int32)
-        row_widths = jnp.min(jnp.where(w >= needed[:, None], w, num_cols), axis=1)
+    grid = (
+        num_blocks
+        if live_rows is None
+        else jnp.clip(-(-live_rows // block_rows), 1, num_blocks),
+    )
+    params = dict(
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        dcp=dcp,
+    )
     transposed = block_rows % _TRANSPOSED_ROWS == 0
     if transposed:
-        kernel = functools.partial(_candidates_kernel_t, pretransposed=pretransposed)
+        # Each row block scans the fewest whole chunks holding every block
+        # its rows see (a rank's blocks below n are among its first
+        # ceil(n / dcp) columns). A decode batch scans the full width: its
+        # scan is a few us, and picking a width would cost more.
+        chunk = _pick_chunk(num_cols, pretransposed)
+        if num_tokens > _MIN_CANDIDATE_TOKENS:
+            last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
+            needed = -(-(last_pos // block_size + 1) // dcp)
+            row_widths = jnp.minimum(-(-needed // chunk) * chunk, num_cols)
+        else:
+            row_widths = jnp.full((num_blocks,), num_cols, jnp.int32)
+        kernel = functools.partial(
+            _candidates_kernel_t, chunk=chunk, pretransposed=pretransposed, **params
+        )
+        operands = (rank_array(rank), row_widths, s, p.T)
+        widths_spec = [pl.BlockSpec(memory_space=pltpu.SMEM)]
         pos_spec = pl.BlockSpec((1, block_rows), lambda i: (0, i))
-        p = p.T
         out_spec = pl.BlockSpec((topk, block_rows), lambda i: (0, i))
         out_dims = (topk, num_tokens + pad)
+        scratch = [pltpu.VMEM((num_cols, block_rows), jnp.float32)]
     else:
-        kernel = _candidates_kernel
+        kernel = functools.partial(_candidates_kernel, **params)
+        operands = (rank_array(rank), s, p)
+        widths_spec = []
         pos_spec = pl.BlockSpec((block_rows, 1), lambda i: (i, 0))
         out_spec = pl.BlockSpec((block_rows, topk), lambda i: (i, 0))
         out_dims = (num_tokens + pad, topk)
+        scratch = []
     picked_scores, picked_blocks = tight_vmem.pallas_call(
-        functools.partial(
-            kernel,
-            block_size=block_size,
-            topk=topk,
-            init_blocks=init_blocks,
-            local_blocks=local_blocks,
-            dcp=dcp,
-            widths=tuple(widths),
-        ),
-        grid=(
-            num_blocks
-            if live_rows is None
-            else jnp.clip(-(-live_rows // block_rows), 1, num_blocks),
-        ),
+        kernel,
+        grid=grid,
         in_specs=[
             pl.BlockSpec(memory_space=pltpu.SMEM),
-            pl.BlockSpec(memory_space=pltpu.SMEM),
+            *widths_spec,
             (
                 pl.BlockSpec((num_cols, block_rows), lambda i: (0, i))
                 if pretransposed
@@ -419,13 +421,14 @@ def local_candidates(
             jax.ShapeDtypeStruct(out_dims, jnp.float32),
             jax.ShapeDtypeStruct(out_dims, jnp.int32),
         ],
+        scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",) if live_rows is None else ("arbitrary",),
             vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES,
         ),
         interpret=interpret,
         name="minimax_m3_msa_dcp_candidates",
-    )(rank_array(rank), row_widths, s, p)
+    )(*operands)
     if transposed:
         picked_scores, picked_blocks = picked_scores.T, picked_blocks.T
     return picked_scores[:num_tokens], picked_blocks[:num_tokens]
