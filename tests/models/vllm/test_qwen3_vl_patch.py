@@ -343,3 +343,69 @@ def test_host_item_selection_matches_upstream(modality):
     assert got.keys() == want.keys()
     assert torch.equal(torch.cat(got[pixel_key]), want[pixel_key])
     assert got[f"{modality}_grid_thw"] == want[f"{modality}_grid_thw"]
+
+
+def test_budget_inputs_warmup_uses_template_pixel_dtype():
+    """Warmup stand-in pixels match template['pixel_values'].dtype (e.g. uint8)."""
+    tower_cls = qwen3_vl.Qwen3_VisionTransformer
+    grid_side, merge, hidden, rope = 8, 2, 32, 16
+    cache = torch.randn(64, rope)
+    visual = SimpleNamespace(
+        spatial_merge_size=merge,
+        num_grid_per_side=grid_side,
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        pos_embed=torch.nn.Embedding(grid_side**2, hidden).to(torch.bfloat16),
+        rotary_pos_emb=SimpleNamespace(
+            cos_sin_cache=cache, get_cos_sin=lambda n: cache[:n].chunk(2, dim=-1)
+        ),
+        _rot_pos_ids_cache={},
+        attn_backend=AttentionBackendEnum.TORCH_SDPA,
+        hidden_size=hidden,
+        tp_size=1,
+        fp8_padded_hidden_size=None,
+    )
+    visual.rot_pos_ids = MethodType(tower_cls.rot_pos_ids, visual)
+    model = SimpleNamespace(
+        visual=visual, model_config=SimpleNamespace(dtype=torch.bfloat16)
+    )
+    template = {
+        "pixel_values": torch.zeros(64, 12, dtype=torch.uint8),
+        "pos_embeds": torch.zeros(64, hidden, dtype=torch.bfloat16),
+        "cu_seqlens": torch.zeros(5, dtype=torch.int32),
+    }
+    got = qwen3_vl_patch._prepare_encoder_budget_inputs(
+        model, None, template, upload=torch.clone
+    )
+    pixels = got["pixel_values"]
+    assert isinstance(pixels, list) and len(pixels) == 1
+    assert pixels[0].dtype == torch.uint8
+    assert pixels[0].shape == (64, 12)
+
+
+def test_clear_deepstack_wrapper_flushes_buffers_when_active(monkeypatch):
+    import vllm_torchtpu.utils as tpu_utils
+
+    synced = []
+    monkeypatch.setattr(
+        tpu_utils,
+        "synchronize_tensors",
+        lambda tensors, wait=True: synced.append((list(tensors), wait)),
+    )
+    buf = [torch.ones(8, 4), torch.ones(8, 4)]
+
+    def upstream_clear(self, num_tokens: int) -> None:
+        if self.deepstack_input_embeds_num_tokens > 0:
+            for b in self.deepstack_input_embeds:
+                b[:num_tokens].zero_()
+            self.deepstack_input_embeds_num_tokens = 0
+
+    wrapped = qwen3_vl_patch._wrap_clear_deepstack_input_embeds(upstream_clear)
+    model = SimpleNamespace(
+        deepstack_input_embeds=buf, deepstack_input_embeds_num_tokens=4
+    )
+    wrapped(model, 4)
+    assert synced == [(buf, False)]
+    # No-op when inactive: does not flush again.
+    wrapped(model, 4)
+    assert len(synced) == 1
