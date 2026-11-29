@@ -45,18 +45,31 @@ _bf = R._bf
 mm = R.mm
 
 
+def _hc_tile() -> dict[str, int]:
+    knobs = (("tm", "Q38JAX_HC_TM"), ("lc", "Q38JAX_HC_LC"), ("mr", "Q38JAX_HC_MR"))
+    return {k: int(os.environ[e]) for k, e in knobs if e in os.environ}  # read at trace time
+
+
 def _combine_mix(x, out, inj, p, idx: tuple[int, ...] = (), emit_x: bool = True):
     """Residual combine (skipped when out is None) then the HC mix of module p[idx]."""
     if env_bool("Q38JAX_HC_KERNEL", True):  # read per trace: --env lands after import
-        knobs = (("tm", "Q38JAX_HC_TM"), ("lc", "Q38JAX_HC_LC"), ("mr", "Q38JAX_HC_MR"))
-        tile = {k: int(os.environ[e]) for k, e in knobs if e in os.environ}  # read at trace time
         return hc_kernel.combine_mix(x, out, inj, p, idx, emit_x, interpret=pallas_interpret(),
-                                     **tile)
+                                     **_hc_tile())
     if out is not None:
         x = R.hc_combine(x, out, inj)
     p = jax.tree.map(lambda a: a[idx], p)
     b, i = R.hc_mix(x, p, inject="wi" in p)
     return x, b, i
+
+
+def _combine_mix_moe(x, out, inj, p, idx: tuple[int, ...]):
+    """_combine_mix before a MoE block: also returns the block input's dense wire rows
+    (moe layer.quant_dense_rows), from the HC kernel's epilogue when both kernels are on."""
+    if env_bool("Q38JAX_HC_KERNEL", True) and moe_fused.dense_wire():
+        return hc_kernel.combine_mix_wire(x, out, inj, p, idx, interpret=pallas_interpret(),
+                                          **_hc_tile())
+    x, b, i = _combine_mix(x, out, inj, p, idx)
+    return x, b, i, (moe_fused.quant_dense_rows(b) if moe_fused.dense_wire() else None)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1191,17 +1204,18 @@ def qsa_local(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer: in
 # MoE: reused q38mm-baseline fused EP kernels (fp8 row all-gather, push to token owners, combine)
 
 
-def moe_local(m_in, w, layer: int):
+def moe_local(m_in, w, layer: int, rows: tuple[jax.Array, jax.Array] | None = None):
     """Routed experts: the q38mm baseline's fused EP kernel (fp8 rows all-gathered, each
     expert's rows pushed back to their token's shard, then combined); w is layer-stacked and
-    the kernel indexes the layer (no weight copy)."""
+    the kernel indexes the layer (no weight copy). rows: quant_dense_rows(m_in), if done."""
     ep = jax.lax.axis_size(AX)
     wire, x = None, m_in
-    if moe_fused.dense_wire():
+    if rows is None and moe_fused.dense_wire():
         # Quantize first and hold the router and shared expert behind it: the wire all-gather is
         # enqueued as early as the routing exchange allows and they run under it.
-        (q_rows, amax), x = jax.lax.optimization_barrier((moe_fused.quant_dense_rows(m_in), m_in))
-        wire = (moe_fused.gather_wire(q_rows, AX, ep), amax)
+        rows, x = jax.lax.optimization_barrier((moe_fused.quant_dense_rows(m_in), m_in))
+    if rows is not None:
+        wire = (moe_fused.gather_wire(rows[0], AX, ep), rows[1])
     gate = _bf(mm(x, w["router"][layer])).astype(F32)
     sgu = mm(x, w["sw13"][layer])
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
@@ -1307,9 +1321,9 @@ def _body(weights, state, ids, ple_e_l, c0, bad):
             conv_tails.append(tails)
             gi += 1
         with jax.named_scope("hc"):
-            x, m_in, inj_m = _combine_mix(x, out, inj_a, weights["hc"], (l, 1))
+            x, m_in, inj_m, rows = _combine_mix_moe(x, out, inj_a, weights["hc"], (l, 1))
         with jax.named_scope("moe"):
-            pend = (moe_local(m_in, weights["moe"], l), inj_m)
+            pend = (moe_local(m_in, weights["moe"], l, rows), inj_m)
     with jax.named_scope("hc"):
         _, h, _ = _combine_mix(x, *pend, weights["final"], emit_x=False)
     # New conv states = the last device's tails; one small all-reduce for all layers (a 60 KB
