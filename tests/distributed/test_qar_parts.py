@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """qar_all_reduce v2 row parts (TPU_TP_QAR_PARTS): part selection, and the
-fused call in Pallas TPU interpret mode on 8 CPU devices — 4 parts (plain and
-staggered d2d) must match the default 2 parts bit for bit, agree across ranks
+fused call in Pallas TPU interpret mode on 8 CPU devices — 4 parts must match the default 2 parts bit for bit, agree across ranks
 and stay within the int8 payload error of the exact sum."""
 import os
 import subprocess
@@ -42,17 +41,16 @@ _SCRIPT = textwrap.dedent("""
     exact = np.asarray(xs.astype(jnp.float32), np.float64).sum(0)
     x = jax.device_put(xs.reshape(8 * T, H), sh)
     rank = jax.device_put(jnp.arange(8, dtype=jnp.int32).reshape(8, 1), sh)
-    def run(nh, st):
-        f = lambda a, r: qar.all_reduce_v2(a, r, tab, parts=nh, stagger=st)
+    def run(nh):
+        f = lambda a, r: qar.all_reduce_v2(a, r, tab, parts=nh)
         g = jax.jit(jax.shard_map(f, mesh=mesh, in_specs=(P("x"), P("x")), out_specs=P("x"), check_vma=False))
         return np.asarray(g(x, rank).astype(jnp.float32)).reshape(8, T, H)
-    base = run(2, False)
+    base = run(2)
     rel = np.linalg.norm(base[0] - exact) / np.linalg.norm(exact)
     assert rel < 0.012, rel
     assert all(np.array_equal(base[0], base[i]) for i in range(8))
-    for nh, st in ((4, False), (4, True)):
-        o = run(nh, st)
-        assert np.array_equal(o, base), (nh, st, np.abs(o - base).max())
+    o = run(4)
+    assert np.array_equal(o, base), np.abs(o - base).max()
     print("QAR_PARTS_OK rel", rel)
 """)
 

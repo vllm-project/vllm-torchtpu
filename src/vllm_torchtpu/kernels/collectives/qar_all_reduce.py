@@ -625,12 +625,8 @@ def _put_body(q_cw, s_cw, q_cc, s_cc, f_cw, f_cc):
 
 # Row parts of the fused call (TPU_TP_QAR_PARTS, default 2). Parts are
 # interleaved through every leg, so with more parts less of the first d2d
-# reduce-scatter and of the last d2d all-gather stays exposed. With
-# TPU_TP_QAR_D2D_STAGGER=1 at most two d2d reduce-scatter parts are in flight,
-# so part 0 lands after 1/parts of the transfer instead of sharing the link
-# with every other part.
+# reduce-scatter and of the last d2d all-gather stays exposed.
 _PARTS = int(os.environ.get("TPU_TP_QAR_PARTS", "2"))
-_D2D_STAGGER = os.environ.get("TPU_TP_QAR_D2D_STAGGER", "0") == "1"
 _INTERPRET = None  # tests: pltpu.InterpretParams() runs the fused call on CPU
 
 
@@ -644,17 +640,16 @@ def parts_for(rows: int, parts: int) -> int:
 
 
 @functools.cache
-def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
+def _fused_call(t: int, h: int):
     hh = h // 2
     w = hh // 8
-    th = t // nh  # rows per part
-    nt = th // _TILE  # tiles per part
+    th = t // 2  # rows per half
+    nt = th // _TILE  # tiles per half
     sr = _TILE // QROWS
-    nbuf = 3 * 2 * nh  # (step, direction, part)
-    halves = range(nh)
+    nbuf = 3 * 2 * 2  # (step, direction, half)
 
     def slot(i, d, hf):
-        return (i * 2 + d) * nh + hf
+        return (i * 2 + d) * 2 + hf
 
     def kernel(rank_ref, tab_ref, x_ref, full, recv, sq, ss, rq, rs, fq, fs, aq, as_,
                d2d_send, d2d_recv, rs_send, rs_recv, ag_send, ag_recv, fin_send, fin_recv):
@@ -678,9 +673,8 @@ def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
         # 1. d2d reduce-scatter of both halves (x's other column half, strided).
         other = pl.ds(pl.multiple_of((1 - core) * hh, 128), hh)
         d2d = [remote(x_ref.at[rows(hf), other], recv.at[rows(hf)], d2d_send.at[hf],
-                      d2d_recv.at[hf], sib) for hf in halves]
-        inflight = 2 if stagger else nh
-        for c in d2d[:inflight]:
+                      d2d_recv.at[hf], sib) for hf in range(2)]
+        for c in d2d:
             c.start()
 
         def kblk(d, k):  # chunk k of direction d: column block in units of w
@@ -707,11 +701,9 @@ def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
 
         # 2. ring reduce-scatter, interleaved over the halves.
         for i in range(4):
-            for hf in halves:
+            for hf in range(2):
                 if i == 0:
                     d2d[hf].wait_recv()
-                    if hf + inflight < nh:
-                        d2d[hf + inflight].start()
                 else:
                     for d in range(2):
                         for c in rs_copies[(i - 1, d, hf)]:
@@ -737,7 +729,7 @@ def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
                 else:
                     out_specs, outs = [], []
                     for d in range(2):
-                        j = d * nh + hf
+                        j = d * 2 + hf
                         out_specs += [pl.BlockSpec((_TILE, w), lambda r, j=j: (j * nt + r, 0)),
                                       pl.BlockSpec((sr, w), lambda r, j=j: (j * nt + r, 0))]
                         outs += [fq, fs]
@@ -754,7 +746,7 @@ def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
                         sends += list(rs_copies[(i, d, hf)])
                 else:  # owned chunk quantized once: start the all-gather
                     for d in range(2):
-                        j = d * nh + hf
+                        j = d * 2 + hf
                         qs = pl.ds(j * th, th)
                         ssl = pl.ds(j * (th // QROWS), th // QROWS)
                         g = slot(0, d, hf)
@@ -775,7 +767,7 @@ def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
 
         fin_sends = []
         for jstep in range(3):
-            for hf in halves:
+            for hf in range(2):
                 for d in range(2):
                     g = slot(jstep, d, hf)
                     for c in ag_pair(g, d, hf, peer[d], ag_send):
@@ -805,7 +797,7 @@ def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
                 if jstep == 2:  # half done: 4. d2d all-gather of this half
                     mine = pl.ds(pl.multiple_of(core * hh, 128), hh)
                     c = remote(full.at[rows(hf), mine], full.at[rows(hf), mine],
-                               fin_send.at[4 * nh + hf], fin_recv.at[hf], sib)
+                               fin_send.at[8 + hf], fin_recv.at[hf], sib)
                     c.start()
                     sends.append(c)
                     fin_sends.append(c)
@@ -822,8 +814,8 @@ def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
         jax.ShapeDtypeStruct((nbuf * th // QROWS, w), F32),      # ss
         jax.ShapeDtypeStruct((nbuf * th, w), I8),                # rq
         jax.ShapeDtypeStruct((nbuf * th // QROWS, w), F32),      # rs
-        jax.ShapeDtypeStruct((2 * nh * th, w), I8),              # fq (owned, per (d, hf))
-        jax.ShapeDtypeStruct((2 * nh * th // QROWS, w), F32),    # fs
+        jax.ShapeDtypeStruct((4 * th, w), I8),                   # fq (owned, per (d, hf))
+        jax.ShapeDtypeStruct((4 * th // QROWS, w), F32),         # fs
         jax.ShapeDtypeStruct((nbuf * th, w), I8),                # aq (all-gather slots)
         jax.ShapeDtypeStruct((nbuf * th // QROWS, w), F32),      # as
     )
@@ -835,10 +827,10 @@ def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
             in_specs=[hbm],
             out_specs=[hbm] * len(outs),
             scratch_shapes=[
-                pltpu.SemaphoreType.DMA((nh,)), pltpu.SemaphoreType.DMA((nh,)),        # d2d rs
+                pltpu.SemaphoreType.DMA((2,)), pltpu.SemaphoreType.DMA((2,)),          # d2d rs
                 pltpu.SemaphoreType.DMA((2 * nbuf,)), pltpu.SemaphoreType.DMA((2 * nbuf,)),  # rs
                 pltpu.SemaphoreType.DMA((2 * nbuf,)), pltpu.SemaphoreType.DMA((2 * nbuf,)),  # ag
-                pltpu.SemaphoreType.DMA((5 * nh,)), pltpu.SemaphoreType.DMA((nh,)),    # owned AG start + d2d ag
+                pltpu.SemaphoreType.DMA((10,)), pltpu.SemaphoreType.DMA((2,)),          # owned AG start + d2d ag
             ],
         ),
         # No has_side_effects: under the serving shard_map (torch_tpu jax_op) the SPMD
@@ -846,22 +838,220 @@ def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
         # used output keeps the call alive, like tp_all_reduce.
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
         **({"interpret": _INTERPRET} if _INTERPRET is not None else {}),
-        name=f"qar_fused-t_{t}-h_{h}" + (f"-p_{nh}" if nh != 2 else "") + ("-st" if stagger else ""),
+        name=f"qar_fused-t_{t}-h_{h}",
     )
 
 
-def all_reduce_v2(x: jax.Array, me: jax.Array, tab: np.ndarray, parts: int | None = None,
-                  stagger: bool | None = None) -> jax.Array:
+@functools.cache
+def _fused_call_parts(t: int, h: int, nh: int):
+    """`_fused_call` with `nh` > 2 row parts. The part loop is rolled
+    (fori_loop), so the kernel's code stays the size of one part per leg
+    however many parts there are: the call is inlined at every all-reduce
+    site of the served program."""
+    hh = h // 2
+    w = hh // 8
+    th = t // nh  # rows per part
+    nt = th // _TILE  # tiles per part
+    tq = th // QROWS  # scale rows per part
+    sr = _TILE // QROWS
+    nbuf = 3 * 2 * nh  # (step, direction, part)
+
+    def slot(i, d, hf):
+        return (i * 2 + d) * nh + hf
+
+    def kernel(rank_ref, tab_ref, x_ref, full, recv, sq, ss, rq, rs, fq, fs, aq, as_,
+               d2d_send, d2d_recv, rs_send, rs_recv, ag_send, ag_recv, fin_send, fin_recv):
+        me = rank_ref[0]
+        core = tab_ref[CORE, me]
+        pos = tab_ref[POS, me]
+        sib = tab_ref[SIB, me]
+        peer = (tab_ref[CW_NEXT, me], tab_ref[CW_PREV, me])
+        barrier = pltpu.get_barrier_semaphore()
+        for dv in range(_N):
+            pl.semaphore_signal(barrier, 1, device_id=(dv,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, _N)
+
+        def parts(body):
+            def step(hf, carry):
+                body(hf)
+                return carry
+            lax.fori_loop(0, nh, step, 0)
+
+        def rows(hf):
+            return pl.ds(pl.multiple_of(hf * th, _TILE), th)
+
+        def qrows(j):
+            return pl.ds(pl.multiple_of(j * th, _TILE), th)
+
+        def srows(j):
+            return pl.ds(pl.multiple_of(j * tq, 8), tq)
+
+        def remote(src, dst, ssem, rsem, dev):
+            return pltpu.make_async_remote_copy(src, dst, ssem, rsem, device_id=(dev,),
+                                                device_id_type=_MESH)
+
+        other = pl.ds(pl.multiple_of((1 - core) * hh, 128), hh)
+        mine = pl.ds(pl.multiple_of(core * hh, 128), hh)
+
+        def d2d(hf):  # 1. d2d reduce-scatter of part hf
+            return remote(x_ref.at[rows(hf), other], recv.at[rows(hf)], d2d_send.at[hf],
+                          d2d_recv.at[hf], sib)
+
+        def rs_copy(i, d, hf):  # ring reduce-scatter step i
+            j = slot(i, d, hf)
+            return (remote(sq.at[qrows(j)], rq.at[qrows(j)], rs_send.at[2 * j], rs_recv.at[2 * j], peer[d]),
+                    remote(ss.at[srows(j)], rs.at[srows(j)], rs_send.at[2 * j + 1], rs_recv.at[2 * j + 1], peer[d]))
+
+        def own_copy(d, hf):  # owned chunk into the first all-gather slot
+            j, g = d * nh + hf, slot(0, d, hf)
+            return (remote(fq.at[qrows(j)], aq.at[qrows(g)], fin_send.at[2 * j], ag_recv.at[2 * g], peer[d]),
+                    remote(fs.at[srows(j)], as_.at[srows(g)], fin_send.at[2 * j + 1], ag_recv.at[2 * g + 1], peer[d]))
+
+        def ag_copy(js, d, hf):  # forward all-gather slot js into js + 1
+            g, g2 = slot(js, d, hf), slot(js + 1, d, hf)
+            return (remote(aq.at[qrows(g)], aq.at[qrows(g2)], ag_send.at[2 * g], ag_recv.at[2 * g2], peer[d]),
+                    remote(as_.at[srows(g)], as_.at[srows(g2)], ag_send.at[2 * g + 1], ag_recv.at[2 * g2 + 1], peer[d]))
+
+        def ag_arrival(js, d, hf):  # what lands in slot js (receive side only)
+            g = slot(js, d, hf)
+            return (remote(aq.at[qrows(g)], aq.at[qrows(g)], ag_send.at[2 * g], ag_recv.at[2 * g], peer[d]),
+                    remote(as_.at[srows(g)], as_.at[srows(g)], ag_send.at[2 * g + 1], ag_recv.at[2 * g + 1], peer[d]))
+
+        def d2d_ag(hf):  # 4. d2d all-gather of part hf
+            return remote(full.at[rows(hf), mine], full.at[rows(hf), mine], fin_send.at[4 * nh + hf],
+                          fin_recv.at[hf], sib)
+
+        def kblk(d, k):
+            return d * 4 + lax.rem(k + 8, 4)
+
+        def tile_spec(base_blk, col_blk):
+            return pl.BlockSpec((_TILE, w), lambda r: (base_blk + r, col_blk))
+
+        def slot_specs(j):
+            return [pl.BlockSpec((_TILE, w), lambda r: (j * nt + r, 0)),
+                    pl.BlockSpec((sr, w), lambda r: (j * nt + r, 0))]
+
+        parts(lambda hf: d2d(hf).start())
+
+        # 2. ring reduce-scatter, parts interleaved per step.
+        for i in range(4):
+            def rs_step(hf, i=i):
+                if i == 0:
+                    d2d(hf).wait_recv()
+                else:
+                    for d in range(2):
+                        for c in rs_copy(i - 1, d, hf):
+                            c.wait_recv()
+                k = (pos - i, pos + i)
+                hb = hf * nt
+                in_specs = [tile_spec(hb, core * 8 + kblk(0, k[0])), tile_spec(hb, kblk(0, k[0])),
+                            tile_spec(hb, core * 8 + kblk(1, k[1])), tile_spec(hb, kblk(1, k[1]))]
+                args = [x_ref, recv, x_ref, recv]
+                if i > 0:
+                    for d in range(2):
+                        in_specs += slot_specs(slot(i - 1, d, hf))
+                        args += [rq, rs]
+                out_specs, outs = [], []
+                if i < 3:
+                    for d in range(2):
+                        out_specs += slot_specs(slot(i, d, hf))
+                        outs += [sq, ss]
+                else:
+                    for d in range(2):
+                        out_specs += slot_specs(d * nh + hf)
+                        outs += [fq, fs]
+                    out_specs += [tile_spec(hb, core * 8 + kblk(0, k[0])),
+                                  tile_spec(hb, core * 8 + kblk(1, k[1]))]
+                    outs += [full, full]
+                pltpu.emit_pipeline(_rs_body(i > 0, i == 3), grid=(nt,), in_specs=in_specs,
+                                    out_specs=out_specs)(*args, *outs)
+                for d in range(2):
+                    for c in (rs_copy(i, d, hf) if i < 3 else own_copy(d, hf)):
+                        c.start()
+            parts(rs_step)
+
+        # 3. ring all-gather: receive, forward unchanged, put in place.
+        for js in range(3):
+            def ag_step(hf, js=js):
+                for d in range(2):
+                    for c in ag_arrival(js, d, hf):
+                        c.wait_recv()
+                    if js < 2:
+                        for c in ag_copy(js, d, hf):
+                            c.start()
+                k = (pos - js, pos + js)
+                hb = hf * nt
+                in_specs = slot_specs(slot(js, 0, hf)) + slot_specs(slot(js, 1, hf))
+                out_specs = [tile_spec(hb, core * 8 + kblk(0, k[0])),
+                             tile_spec(hb, core * 8 + kblk(1, k[1]))]
+                pltpu.emit_pipeline(_put_body, grid=(nt,), in_specs=in_specs,
+                                    out_specs=out_specs)(aq, as_, aq, as_, full, full)
+                if js == 2:
+                    d2d_ag(hf).start()
+            parts(ag_step)
+
+        parts(lambda hf: d2d_ag(hf).wait_recv())
+
+        # Drain every send semaphore.
+        def drain(hf):
+            d2d(hf).wait_send()
+            for d in range(2):
+                for i in range(3):
+                    for c in rs_copy(i, d, hf):
+                        c.wait_send()
+                for c in own_copy(d, hf):
+                    c.wait_send()
+                for js in range(2):
+                    for c in ag_copy(js, d, hf):
+                        c.wait_send()
+            d2d_ag(hf).wait_send()
+        parts(drain)
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    outs = (
+        jax.ShapeDtypeStruct((t, h), BF16),                      # full
+        jax.ShapeDtypeStruct((t, hh), BF16),                     # recv (d2d)
+        jax.ShapeDtypeStruct((nbuf * th, w), I8),                # sq
+        jax.ShapeDtypeStruct((nbuf * tq, w), F32),               # ss
+        jax.ShapeDtypeStruct((nbuf * th, w), I8),                # rq
+        jax.ShapeDtypeStruct((nbuf * tq, w), F32),               # rs
+        jax.ShapeDtypeStruct((2 * nh * th, w), I8),              # fq (owned, per (d, part))
+        jax.ShapeDtypeStruct((2 * nh * tq, w), F32),             # fs
+        jax.ShapeDtypeStruct((nbuf * th, w), I8),                # aq (all-gather slots)
+        jax.ShapeDtypeStruct((nbuf * tq, w), F32),               # as
+    )
+    return pl.pallas_call(
+        kernel,
+        out_shape=outs,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[hbm],
+            out_specs=[hbm] * len(outs),
+            scratch_shapes=[
+                pltpu.SemaphoreType.DMA((nh,)), pltpu.SemaphoreType.DMA((nh,)),          # d2d rs
+                pltpu.SemaphoreType.DMA((2 * nbuf,)), pltpu.SemaphoreType.DMA((2 * nbuf,)),  # rs
+                pltpu.SemaphoreType.DMA((2 * nbuf,)), pltpu.SemaphoreType.DMA((2 * nbuf,)),  # ag
+                pltpu.SemaphoreType.DMA((5 * nh,)), pltpu.SemaphoreType.DMA((nh,)),      # owned AG start + d2d ag
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
+        **({"interpret": _INTERPRET} if _INTERPRET is not None else {}),
+        name=f"qar_fused-t_{t}-h_{h}-p_{nh}",
+    )
+
+
+def all_reduce_v2(x: jax.Array, me: jax.Array, tab: np.ndarray,
+                  parts: int | None = None) -> jax.Array:
     """v2 of `all_reduce` (TPU only): one fused call, `parts` interleaved row
     parts (default TPU_TP_QAR_PARTS, 2)."""
     rows, h = x.shape
     if h % (2 * 2 * 4 * 128):
         raise ValueError(f"hidden {h} must split into 16 lane-aligned chunks")
     nh = parts_for(rows, _PARTS if parts is None else parts)
-    st = _D2D_STAGGER if stagger is None else stagger
     t = -(-rows // (nh * _TILE)) * (nh * _TILE)
     if t != rows:
         x = jnp.pad(x, ((0, t - rows), (0, 0)))
     rank = me.reshape(1).astype(jnp.int32)
-    full = _fused_call(t, h, nh, st and nh > 2)(rank, jnp.asarray(tab), x)[0]
+    call = _fused_call(t, h) if nh == 2 else _fused_call_parts(t, h, nh)
+    full = call(rank, jnp.asarray(tab), x)[0]
     return full[:rows]
