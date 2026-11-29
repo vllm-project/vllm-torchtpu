@@ -60,6 +60,41 @@ def stacked_mamba_operands() -> bool:
     return bool(envs.VLLM_TPU_MK_STACKED_MAMBA_OPERANDS and envs.VLLM_TPU_STAGED_WALK_STACKED)
 
 
+def gdn_meta_operands(
+    mds: list[Any], stack_rows: tuple[int, ...] | None
+) -> list[torch.Tensor]:
+    """`gdn_blocks`' `meta` from these GDN layers' attention metadata: five operands
+    per layer, or with `stack_rows` the staged walk's stacks once (the layers' rows
+    are static in the call; serving and warmup metadata carry the same rows, see
+    `mamba_stack_layout`)."""
+    if stack_rows is None:
+        return [
+            x
+            for m in mds
+            for x in (
+                mamba_state_of(m).to(torch.int32),
+                m.mamba_slot_read_offsets.to(torch.int32),
+                mamba_ckpt_of(m).to(torch.int32),
+                m.query_start_loc.to(torch.int32),
+                m.seq_lens.to(torch.int32),
+            )
+        ]
+    m0 = mds[0]
+    shared = (
+        "mamba_state_stack",
+        "mamba_slot_read_offsets",
+        "mamba_ckpt_stack",
+        "query_start_loc",
+        "seq_lens",
+    )
+    assert all(getattr(m, f) is getattr(m0, f) for m in mds for f in shared), (
+        "the GDN layers span more than one staged-walk class"
+    )
+    rows = tuple(m.mamba_stack_row for m in mds)
+    assert rows == stack_rows, (rows, stack_rows)
+    return [getattr(m0, f).to(torch.int32) for f in shared]
+
+
 def qsa_layer_cache(attn: Any) -> QSALayerCache:
     kw = getattr(attn, "_select_keywords", {}) or {}
     scales = (attn._k_scale_float, attn._v_scale_float) if attn.fp8_kv else (1.0, 1.0)
@@ -92,6 +127,7 @@ class _WholeKind:
         tag: str,
         tail: bool = False,
         L: int = L_WHOLE,
+        stack_rows: tuple[int, ...] | None = None,
     ) -> None:
         self.mesh, self.g, self.layout, self.qsa = mesh, g, layout, qsa
         self.tail, self.L = tail, L
@@ -101,7 +137,7 @@ class _WholeKind:
             norm_eps=norm_eps,
             rotary_dim=rotary_dim,
             write=write,
-            stacked_meta=stacked_mamba_operands(),
+            stack_rows=stack_rows,
         )
         self._calls: dict[int, Any] = {}
         self.tag = tag
@@ -287,6 +323,14 @@ class Qwen38WholeStep(nn.Module):
         )
         self.pool: torch.Tensor | None = None
         self.kind: _WholeKind | None = None
+        # stacked_mamba_operands(): the GDN layers' rows in the staged walk's stacks
+        # (static: `mamba_stack_rows(runner, self.gdn_layer_names)`), set before
+        # bind_pool.
+        self.stack_rows: tuple[int, ...] | None = None
+
+    @property
+    def gdn_layer_names(self) -> list[str]:
+        return [self.layers[i].linear_attn.prefix for i in self.gdn_ids]
 
     def bind_pool(self, pool: torch.Tensor, layout: Any) -> None:
         self.pool = pool
@@ -316,6 +360,7 @@ class Qwen38WholeStep(nn.Module):
             tag=self.tag,
             tail=self.tail and not self.fused,
             L=self.L,
+            stack_rows=self.stack_rows,
         )
         self.kind.pool_index = self.n_w
 
@@ -331,35 +376,9 @@ class Qwen38WholeStep(nn.Module):
         assert self.pool is not None
         assert self.kind is not None
         md: Any = get_forward_context().attn_metadata
-        meta: list[torch.Tensor] = []
-        if stacked_mamba_operands():
-            ms = [md[self.layers[i].linear_attn.prefix] for i in self.gdn_ids]
-            m0 = ms[0]
-            assert all(
-                m.mamba_state_stack is m0.mamba_state_stack
-                and m.mamba_ckpt_stack is m0.mamba_ckpt_stack
-                for m in ms
-            ), "whole-step GDN layers span more than one staged-walk class"
-            rows = torch.tensor(
-                [m.mamba_stack_row for m in ms], dtype=torch.int32, device=hidden.device
-            )
-            meta = [
-                m0.mamba_state_stack.to(torch.int32),
-                m0.mamba_ckpt_stack.to(torch.int32),
-                rows,
-                m0.mamba_slot_read_offsets.to(torch.int32),
-                m0.query_start_loc.to(torch.int32),
-                m0.seq_lens.to(torch.int32),
-            ]
-        for i in self.gdn_ids if not meta else ():
-            m = md[self.layers[i].linear_attn.prefix]
-            meta += [
-                mamba_state_of(m).to(torch.int32),
-                m.mamba_slot_read_offsets.to(torch.int32),
-                mamba_ckpt_of(m).to(torch.int32),
-                m.query_start_loc.to(torch.int32),
-                m.seq_lens.to(torch.int32),
-            ]
+        meta = gdn_meta_operands(
+            [md[name] for name in self.gdn_layer_names], self.stack_rows
+        )
         tables: list[torch.Tensor] = []
         norms: list[torch.Tensor] = []
         for i in self.qsa_ids:

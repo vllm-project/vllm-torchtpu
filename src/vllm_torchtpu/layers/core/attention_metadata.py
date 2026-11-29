@@ -289,6 +289,24 @@ def served_mamba_stack_layout(runner) -> dict[int, tuple[int, int]]:
     return layouts[0]
 
 
+def mamba_stack_rows(runner, layer_names: list[str]) -> tuple[int, ...]:
+    """The static rows of these mamba layers in their (one) staged-walk stack."""
+    layout = served_mamba_stack_layout(runner)
+    gid_of = {
+        name: group.metadata_builders[0].kv_cache_group_id
+        for group_list in runner.attn_groups
+        for group in group_list
+        for name in group.layer_names
+    }
+    places = [layout.get(gid_of[name]) for name in layer_names]
+    if None in places or len({c for c, _ in places}) != 1:
+        raise ValueError(
+            f"layers {layer_names} are not rows of one staged-walk mamba stack "
+            f"({places})"
+        )
+    return tuple(k for _, k in places)
+
+
 def _stack_layout(entries, mamba_geom) -> dict[int, tuple[int, int]]:
     return {
         entries[mamba_geom[j][0]][0]: (c, k)

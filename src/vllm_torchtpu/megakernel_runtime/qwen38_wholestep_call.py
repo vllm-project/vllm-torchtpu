@@ -46,7 +46,13 @@ from vllm_torchtpu.megakernel.wholestep.qsa_full_c import IR_NEW, KR_NEW, UNION_
 from vllm_torchtpu.megakernel.wholestep.spec import wholestep_spec
 
 from .qwen38_scatter import scatter_gdn_ckpts_fast
-from .qwen38_segment_call import GDN_META, T_VERIFY, gdn_blocks, ring_depths, segment_tiles
+from .qwen38_segment_call import (
+    T_VERIFY,
+    gdn_blocks,
+    gdn_meta_count,
+    ring_depths,
+    segment_tiles,
+)
 from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
@@ -390,13 +396,14 @@ def build_wholestep_call(
     interpret: bool = False,
     tiles: Tiles | None = None,
     tail: bool = False,
-    stacked_meta: bool = False,
+    stack_rows: tuple[int, ...] | None = None,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`tail` (VLLM_TPU_MK_WHOLE_L47): the last QSA layer (model layer 47) runs as a
     second, one-layer kernel (`wholestep_spec(L=1)`) right after the `L`-layer one, in
     this function; `qsa_layers`, the tables and the norms then carry it last, and its
     step tokens go through the same cache writer as the other QSA layers. Weights:
-    the `L`-layer kernel's, then the tail kernel's."""
+    the `L`-layer kernel's, then the tail kernel's. `stack_rows`: the GDN metadata
+    as the staged walk's stacks (see `gdn_blocks`)."""
     R = mesh.size
     T = T_VERIFY
     # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
@@ -490,11 +497,7 @@ def build_wholestep_call(
         lambda r: r[:B], mesh=mesh, in_specs=tp, out_specs=tp, check_vma=False
     )
     pos0 = jnp.zeros((B,), jnp.int32)
-    # `stacked_meta` (VLLM_TPU_MK_STACKED_MAMBA_OPERANDS): the GDN metadata as six operands,
-    # `(state_stack [G, NS], ckpt_stack [G, NS, W], rows int32 [n_gdn], read_offsets,
-    # query_start_loc, seq_lens)` (the staged walk's stacks, VLLM_TPU_STAGED_WALK_STACKED)
-    # instead of five per GDN layer; the per-layer rows are sliced in the call.
-    n_meta = 6 if stacked_meta else GDN_META * n_gdn
+    n_meta = gdn_meta_count(n_gdn, stack_rows)
     n_tab = QSA_TABLES * n_qsa
     slots = [(lay.main_slot, lay.compressed_slot) for lay in qsa_layers]
     scales = (qsa_layers[0].k_scale, qsa_layers[0].v_scale)
@@ -613,17 +616,13 @@ def build_wholestep_call(
         pool = args[i]
         meta = args[i + 1 : i + 1 + n_meta]
         i += 1 + n_meta
-        if stacked_meta:
-            st_stack, ck_stack, rows, ro, qsl, seq = meta
-            st, ck = st_stack[rows], ck_stack[rows]
-            meta = [x for o in range(n_gdn) for x in (st[o], ro, ck[o], qsl, seq)]
         tables = args[i : i + n_tab]
         i += n_tab
         positions, starts, context, trig = args[i : i + 4]
         norms = args[i + 4 : i + 4 + 2 * n_qsa]  # per QSA layer: k_norm, index k_norm (cache writer)
         rank = args[i + 4 + 2 * n_qsa :]  # main-KV DCP: the pair rank, int32 [1] per rank
         x = pad(hidden)
-        rb, wb, hi = gdn_blocks(meta, NS, write)
+        rb, wb, hi = gdn_blocks(meta, NS, write, stack_rows=stack_rows)
         *xin, ring, tags = inputs(pool, tables, positions, starts, context, trig)
         xs = dict(zip(names, xin, strict=True))
         xs.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))

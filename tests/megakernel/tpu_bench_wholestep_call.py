@@ -289,9 +289,13 @@ def main():
             tail=a.tail,
         )
         if a.stacked_meta_check:
+            # The walk's stacks: rows in a shuffled order plus 4 unused rows (PLE etc.).
+            G = n_gdn + 4
+            order = np.random.default_rng(B).permutation(G)[:n_gdn]
             call_s, _, _, _ = build_wholestep_call(
                 mesh, g, B, layout, layers, L=L, budget=a.budget, max_groups=a.max_groups,
-                norm_eps=1e-6, rotary_dim=64, tail=a.tail, stacked_meta=True,
+                norm_eps=1e-6, rotary_dim=64, tail=a.tail,
+                stack_rows=tuple(int(r) for r in order),
             )
         spec = wholestep_spec(
             g,
@@ -464,17 +468,14 @@ def main():
             print(f"B={B} L={L} tail={a.tail} traced: {[o.shape for o in out]}", flush=True)
             continue
         if a.stacked_meta_check:
-            # The walk's stacks: rows in a shuffled order plus 4 unused rows (PLE etc.).
             i0 = 2 + len(ws)
             per = [np.asarray(m) for m in meta]
-            G = n_gdn + 4
-            order = rng.permutation(G)[:n_gdn]
             st_stack = np.full((G, NR), 7, np.int32)
             ck_stack = np.full((G, NR, 4), 7, np.int32)
             for o in range(n_gdn):
                 st_stack[order[o]] = per[5 * o]
                 ck_stack[order[o]] = per[5 * o + 2]
-            meta_s = [st_stack, ck_stack, order.astype(np.int32), per[1], per[3], per[4]]
+            meta_s = [st_stack, per[1], ck_stack, per[3], per[4]]
             args_s = args[:i0] + list(map(put, meta_s)) + args[i0 + len(meta):]
             zero_pool = jax.jit(lambda p: jnp.zeros_like(p), out_shardings=tp)
             fs = jax.jit(call_s, donate_argnums=donate)

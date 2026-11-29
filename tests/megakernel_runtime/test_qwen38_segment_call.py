@@ -87,20 +87,25 @@ def _blocks(NL):
 
 
 @pytest.mark.parametrize(
-    "L,head,pool_gdn,kb,flat_smalls",
+    "L,head,pool_gdn,kb,flat_smalls,stacked",
     [
-        (4, False, False, 128, False),
-        (4, False, True, 128, False),
-        (2, True, True, 128, False),
-        (4, False, True, 512, False),
-        (2, True, True, 512, False),
-        (4, False, True, 128, True),
-        (2, True, True, 128, True),
+        (4, False, False, 128, False, False),
+        (4, False, True, 128, False, False),
+        (2, True, True, 128, False, False),
+        (4, False, True, 512, False, False),
+        (2, True, True, 512, False, False),
+        (4, False, True, 128, True, False),
+        (2, True, True, 128, True, False),
+        (4, False, True, 128, False, True),
+        (2, True, True, 128, False, True),
     ],
 )
 def test_segment_call_matches_reference_and_writes_checkpoints(
-    L, head, pool_gdn, kb, flat_smalls
+    L, head, pool_gdn, kb, flat_smalls, stacked
 ):
+    """`stacked` (VLLM_TPU_MK_STACKED_MAMBA_OPERANDS): the GDN metadata as the
+    staged walk's stacks at static rows, among unused rows; the runner's one
+    read-offset table. The call must also equal the per-layer operands' bitwise."""
     POOL_SHAPE = (NMB * (512 // kb), kb, 1, 4, 256)  # served: 128- or 512-row blocks
     NL = L if head else L - 1
     rng = np.random.default_rng(0)
@@ -167,29 +172,53 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
             jnp.arange(NS + 1, dtype=jnp.int32) * T_VERIFY,
             jnp.full((NS,), 100, jnp.int32),
         ]
+    stack_rows = None
+    if stacked:
+        # Every layer's read ids in one table (the ids are distinct across layers).
+        shared_off = jnp.asarray(off.max(axis=0))
+        meta = [shared_off if k % 5 == 1 else m for k, m in enumerate(meta)]
+        stack_rows = tuple(int(r) for r in rng.permutation(NL + 2)[:NL])
+        st_stack = np.full((NL + 2, NS), 7, np.int32)
+        ck_stack = np.full((NL + 2, NS, T_VERIFY), 7, np.int32)
+        for ln, r in enumerate(stack_rows):
+            st_stack[r], ck_stack[r] = ck[ln, :, 0], ck[ln]
+        meta_s = [jnp.asarray(st_stack), shared_off, jnp.asarray(ck_stack), *meta[3:5]]
     meta = [jax.device_put(m, rep) for m in meta]
 
     layout = gs.Qwen38GdnPoolLayout(pool_shape=POOL_SHAPE, pool_dtype="float8_e4m3fn")
-    fn, in_specs, out_specs, donate = build_segment_call(
-        mesh,
-        G,
-        L,
-        B,
-        layout,
-        interpret=True,
-        tiles=TILES,
-        head=head,
-        pool_gdn=pool_gdn,
-        flat_smalls=flat_smalls,
-    )
     lead = (hidden,) if head else (hidden, attn)
-    assert len(in_specs) == len(lead) + len(flat) + 1 + len(meta)
-    assert donate == (len(lead) + len(flat),)
     # Through the fixed-arity wrapper the TPU bridge needs (no *args signature).
     from vllm_torchtpu.megakernel_runtime.exported_bridge import make_typed_step_wrapper
 
-    typed = make_typed_step_wrapper("seg_call_test", fn, len(in_specs), len(out_specs))
-    res, new_pool = jax.jit(typed)(*lead, *flat, pool, *meta)
+    def run(meta, rows):
+        fn, in_specs, out_specs, donate = build_segment_call(
+            mesh,
+            G,
+            L,
+            B,
+            layout,
+            interpret=True,
+            tiles=TILES,
+            head=head,
+            pool_gdn=pool_gdn,
+            flat_smalls=flat_smalls,
+            stack_rows=rows,
+        )
+        assert len(in_specs) == len(lead) + len(flat) + 1 + len(meta)
+        assert donate == (len(lead) + len(flat),)
+        typed = make_typed_step_wrapper(
+            "seg_call_test", fn, len(in_specs), len(out_specs)
+        )
+        return jax.jit(typed)(*lead, *flat, pool, *meta)
+
+    res, new_pool = run(meta, None)
+    if stacked:
+        res_s, pool_s = run([jax.device_put(m, rep) for m in meta_s], stack_rows)
+        np.testing.assert_array_equal(np.asarray(res_s), np.asarray(res))
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(pool_s, jnp.uint8)),
+            np.asarray(jax.lax.bitcast_convert_type(new_pool, jnp.uint8)),
+        )
 
     res0 = np.asarray(res.reshape(R, B, -1)[0], np.float32)
     refn = np.asarray(ref, np.float32)

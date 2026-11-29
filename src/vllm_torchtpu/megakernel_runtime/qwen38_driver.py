@@ -35,7 +35,11 @@ import torch
 from torch import nn
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.layers.core.attention_metadata import mamba_ckpt_of, mamba_state_of
+from vllm_torchtpu.layers.core.attention_metadata import (
+    mamba_ckpt_of,
+    mamba_stack_rows,
+    mamba_state_of,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.errors import MegakernelSetupError
 from vllm_torchtpu.megakernel.exec_spec import ExecSpec
@@ -52,6 +56,7 @@ from .operand_hold import hbm_summary
 from .qwen38_mtp_tail import MtpTailKind
 from .qwen38_segment_call import GDN_META, T_VERIFY, build_segment_call, segment_tiles
 from .qwen38_weights import head_groups, pack_segment_operands, segment_layers
+from .qwen38_wholestep import gdn_meta_operands, stacked_mamba_operands
 
 logger = init_logger(__name__)
 
@@ -352,13 +357,19 @@ class _SegmentKind:
         write: bool,
         head: bool = False,
         suffix: str = "",
+        stack_rows: tuple[int, ...] | None = None,
     ) -> None:
         self.mesh, self.g, self.L, self.layout, self.write = mesh, g, L, layout, write
         self.head = head
         self.has_gdn = head or L > 1
+        # The GDN layers' rows in the staged walk's stacks (see `gdn_blocks`).
+        self.stack_rows = stack_rows
         self._calls: dict[int, Any] = {}
+        rows = "" if stack_rows is None else f"_r{stack_rows[0]}"
         self.tag = (
-            f"{'head' if head else 'seg'}_l{L}" + ("" if write else "_shadow") + suffix
+            f"{'head' if head else 'seg'}_l{L}{rows}"
+            + ("" if write else "_shadow")
+            + suffix
         )
         name = f"qwen38_mk::{self.tag}"
         has_gdn = self.has_gdn
@@ -402,7 +413,17 @@ class _SegmentKind:
             b = min(KERNEL_ROWS, B - r0)
             s0, ns = r0 // T_VERIFY, b // T_VERIFY
             io: list = []
-            if self.has_gdn:
+            if self.has_gdn and self.stack_rows is not None:
+                st, off, ck, qsl, seq = meta
+                io = [
+                    pool,
+                    st[:, s0 : s0 + ns],
+                    off,
+                    ck[:, s0 : s0 + ns],
+                    qsl[s0 : s0 + ns + 1],
+                    seq[s0 : s0 + ns],
+                ]
+            elif self.has_gdn:
                 io = [pool]
                 for i in range(0, len(meta), GDN_META):
                     st, off, ck, qsl, seq = meta[i : i + GDN_META]
@@ -439,6 +460,7 @@ class _SegmentKind:
                 tiles=head_segment_tiles(B) if self.head else None,
                 head=self.head,
                 flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+                stack_rows=self.stack_rows,
             )
             # JaxCallable needs explicit, jax.Array-annotated positional parameters.
             typed = make_typed_step_wrapper(
@@ -481,7 +503,11 @@ class Qwen38Segments(nn.Module):
         self.layers = list(model.model.layers)
         self.n_seg = g.L // g.att_every
         self.head_groups = head_groups(model, g) if head else []
-        self.kinds: dict[tuple[int, bool], _SegmentKind] = {}
+        # (layers, head, GDN stack rows) -> kind
+        self.kinds: dict[tuple[int, bool, tuple[int, ...] | None], _SegmentKind] = {}
+        # VLLM_TPU_MK_STACKED_MAMBA_OPERANDS: GDN layer ids -> their staged-walk stack
+        # rows (`bind_stack_rows`); None: five operands per GDN layer.
+        self.gdn_rows: dict[tuple[int, ...], tuple[int, ...]] | None = None
         if shared is not None:
             # A shadow view: same operands, GDN checkpoints not written.
             self.n_w, self.n_hw = shared.n_w, shared.n_hw
@@ -558,9 +584,29 @@ class Qwen38Segments(nn.Module):
                 )
         return ops
 
+    def _gdn_groups(self) -> list[list[int]]:
+        """The GDN layer ids of each call: head groups, then segments (the first
+        layer of a segment is its QSA layer)."""
+        groups = [list(ids) for ids in self.head_groups]
+        groups += [segment_layers(self.g, s)[1:] for s in range(self.n_seg)]
+        return [ids for ids in groups if ids]
+
+    def _rows(self, ids: list[int]) -> tuple[int, ...] | None:
+        return None if self.gdn_rows is None else self.gdn_rows[tuple(ids)]
+
+    def bind_stack_rows(self, runner: Any) -> None:
+        """Pass each call's GDN metadata as the staged walk's stacks at static rows."""
+        self.gdn_rows = {
+            tuple(ids): mamba_stack_rows(
+                runner, [self.layers[i].linear_attn.prefix for i in ids]
+            )
+            for ids in self._gdn_groups()
+        }
+
     def bind_pool(self) -> None:
         if self._shared is not None:
             self.pool, self.layout = self._shared.pool, self._shared.layout
+            self.gdn_rows = self._shared.gdn_rows
         else:
             pools = [
                 layer.linear_attn.kv_cache[0]
@@ -591,30 +637,33 @@ class Qwen38Segments(nn.Module):
                 base = base.detach()
             self.pool = base
             self.layout = pool_layout_of(base)
-        for L in sorted({len(segment_layers(self.g, s)) for s in range(self.n_seg)}):
-            self.kinds[(L, False)] = _SegmentKind(
-                self.mesh, self.g, L, self.layout, self.write_ckpts
+        keys = {
+            self._kind_key(segment_layers(self.g, s), False) for s in range(self.n_seg)
+        }
+        keys |= {self._kind_key(list(gr), True) for gr in self.head_groups}
+        for L, head, rows in sorted(keys, key=lambda k: (k[1], k[0], k[2] or ())):
+            self.kinds[(L, head, rows)] = _SegmentKind(
+                self.mesh,
+                self.g,
+                L,
+                self.layout,
+                self.write_ckpts,
+                head=head,
+                stack_rows=rows,
             )
-        for L in sorted({len(gr) for gr in self.head_groups}):
-            self.kinds[(L, True)] = _SegmentKind(
-                self.mesh, self.g, L, self.layout, self.write_ckpts, head=True
-            )
+
+    def _kind_key(
+        self, ids: list[int], head: bool
+    ) -> tuple[int, bool, tuple[int, ...] | None]:
+        gdn = ids if head else ids[1:]
+        return len(ids), head, self._rows(gdn) if gdn else None
 
     def _gdn_meta(self, layer_ids: list[int]) -> list[torch.Tensor]:
         from vllm.forward_context import get_forward_context
 
         md_all: Any = get_forward_context().attn_metadata
-        meta: list[torch.Tensor] = []
-        for i in layer_ids:
-            md: Any = md_all[self.layers[i].linear_attn.prefix]
-            meta += [
-                mamba_state_of(md).to(torch.int32),
-                md.mamba_slot_read_offsets.to(torch.int32),
-                mamba_ckpt_of(md).to(torch.int32),
-                md.query_start_loc.to(torch.int32),
-                md.seq_lens.to(torch.int32),
-            ]
-        return meta
+        mds = [md_all[self.layers[i].linear_attn.prefix] for i in layer_ids]
+        return gdn_meta_operands(mds, self._rows(layer_ids))
 
     def _run(self, kind, hidden, lead, w, meta):
         """One `kind.op` call; the GDN pool is written back after it.
@@ -635,7 +684,7 @@ class Qwen38Segments(nn.Module):
         self, s: int, hidden: torch.Tensor, attention: torch.Tensor
     ) -> torch.Tensor:
         ids = segment_layers(self.g, s)
-        kind = self.kinds[(len(ids), False)]
+        kind = self.kinds[self._kind_key(ids, False)]
         w = [getattr(self, f"w{s}_{i}") for i in range(self.n_w[s])]
         meta = self._gdn_meta(ids[1:]) if kind.has_gdn else []
         return self._run(kind, hidden, attention, w, meta)
@@ -643,7 +692,7 @@ class Qwen38Segments(nn.Module):
     def head(self, h: int, hidden: torch.Tensor) -> torch.Tensor:
         """Head group `h` (layers before the first QSA layer) in one kernel call."""
         ids = self.head_groups[h]
-        kind = self.kinds[(len(ids), True)]
+        kind = self.kinds[self._kind_key(ids, True)]
         w = [getattr(self, f"h{h}_{i}") for i in range(self.n_hw[h])]
         return self._run(kind, hidden, hidden, w, self._gdn_meta(ids))
 
@@ -1125,6 +1174,8 @@ class Qwen38SegmentDriver:
             self.disabled_reason = "stock_host_ple"
             return
         self._start_watchdog(runner)
+        if stacked_mamba_operands():
+            self.segments.bind_stack_rows(runner)
         self.segments.bind_pool()
         self.cfg = self._segment_config(runner)
         from vllm.compilation.backends import set_model_tag
@@ -1770,6 +1821,8 @@ class Qwen38SegmentDriver:
                 max_groups=max_groups,
                 hold=self.whole_hold,
             )
+            if stacked_mamba_operands():
+                whole.stack_rows = mamba_stack_rows(runner, whole.gdn_layer_names)
             assert self.segments.pool is not None
             whole.bind_pool(self.segments.pool, self.segments.layout)
             self.whole_module = whole

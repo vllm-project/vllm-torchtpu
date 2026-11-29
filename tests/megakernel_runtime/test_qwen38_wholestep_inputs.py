@@ -235,6 +235,45 @@ def test_layer_batched_gdn_blocks_match_the_per_layer_loop(n_blocks, monkeypatch
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
+@pytest.mark.parametrize("n_blocks", [None, 50])
+@pytest.mark.parametrize("n", [3, 6])
+@pytest.mark.parametrize("rows", [(2, 3, 4, 5), (5, 0, 3, 6)])
+def test_stacked_gdn_blocks_match_the_per_layer_operands(
+    rows, n, n_blocks, monkeypatch
+):
+    """VLLM_TPU_MK_STACKED_MAMBA_OPERANDS: gdn_blocks on the staged walk's stacks
+    (static rows, consecutive or not, among unused rows) equals gdn_blocks on the
+    per-layer operands those rows hold, in both per-layer paths: request slots
+    fewer or more than the stacks' width, idle / negative / out-of-range ids."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.megakernel_runtime.qwen38_segment_call import (
+        gdn_blocks,
+        gdn_meta_count,
+    )
+
+    rng = np.random.default_rng(5)
+    G, NS, slots = 8, 4, 9
+    st_stack = jnp.asarray(rng.integers(-1, slots, size=(G, n)), jnp.int32)
+    ck_stack = jnp.asarray(rng.integers(-3, 64, size=(G, n, 5)), jnp.int32)
+    off = jnp.asarray(rng.integers(0, 5, size=slots), jnp.int32)
+    qsl = jnp.asarray([0, 4, 4, 8, 12, 16, 20][: n + 1], jnp.int32)  # request 1 idle
+    seq = jnp.asarray(rng.integers(0, 9, size=n), jnp.int32)
+    per_layer = [x for r in rows for x in (st_stack[r], off, ck_stack[r], qsl, seq)]
+    stacked = [st_stack, off, ck_stack, qsl, seq]
+    assert len(stacked) == gdn_meta_count(len(rows), rows)
+    assert len(per_layer) == gdn_meta_count(len(rows), None)
+    for write in (True, False):
+        got = gdn_blocks(stacked, NS, write, n_blocks, stack_rows=rows)
+        for batched in (False, True):
+            monkeypatch.setattr(
+                envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", batched, raising=False
+            )
+            want = gdn_blocks(per_layer, NS, write, n_blocks)
+            for a, b in zip(want, got, strict=True):
+                assert a.shape == b.shape and a.dtype == b.dtype
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("mp", [2, 4])
 def test_manager_page_table_expands_to_the_per_page_table(mp, batched, monkeypatch):

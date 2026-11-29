@@ -552,6 +552,57 @@ def test_pool_warmup_state_operands_match_the_served_walk(monkeypatch, stacked):
         col = (seq_lens[:3].long() - 1) // specs[i].block_size
         assert torch.equal(mamba_state_of(md)[:3], table[torch.arange(3), col])
         assert torch.equal(mamba_ckpt_of(md)[:3, 0], table[torch.arange(3), col])
+    _check_megakernel_gdn_operands(runner, served, warmup, stacked)
+
+
+def _check_megakernel_gdn_operands(runner, served, warmup, stacked):
+    """The Qwen3.8 megakernel's GDN operands (whole-step layers 3..46, head
+    groups 0 and 1-2): with stacks, five operands at the walk's static rows,
+    the same for warmup, and the same block ids as five per layer."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.layers.core.attention_metadata import (
+        mamba_ckpt_of,
+        mamba_stack_rows,
+        mamba_state_of,
+    )
+    from vllm_torchtpu.megakernel_runtime.qwen38_segment_call import gdn_blocks
+    from vllm_torchtpu.megakernel_runtime.qwen38_wholestep import gdn_meta_operands
+
+    gdn = sorted(
+        (n for n, md in served.items() if n.endswith(".linear_attn")),
+        key=lambda n: int(n.split(".")[2]),
+    )
+    for names in (gdn[3:], gdn[:1], gdn[1:3]):
+        if not stacked:
+            assert len(gdn_meta_operands([served[n] for n in names], None)) == (
+                5 * len(names)
+            )
+            continue
+        rows = mamba_stack_rows(runner, names)
+        assert rows == tuple(served[n].mamba_stack_row for n in names)
+        for per_layer in (served, warmup):
+            ops = gdn_meta_operands([per_layer[n] for n in names], rows)
+            assert len(ops) == 5
+        ops = gdn_meta_operands([served[n] for n in names], rows)
+        flat = [
+            x
+            for n in names
+            for x in (
+                mamba_state_of(served[n]),
+                ops[1],
+                mamba_ckpt_of(served[n]),
+                ops[3],
+                ops[4],
+            )
+        ]
+        flat, ops = ([jnp.asarray(x.numpy()) for x in xs] for xs in (flat, ops))
+        want = gdn_blocks(flat, 4, True)
+        got = gdn_blocks(ops, 4, True, stack_rows=rows)
+        for a, b in zip(want, got, strict=True):
+            assert a.shape == b.shape and a.dtype == b.dtype
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
 @pytest.mark.parametrize("symbolic", [False, True])

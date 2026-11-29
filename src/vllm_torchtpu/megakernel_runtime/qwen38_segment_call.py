@@ -96,11 +96,35 @@ def _fit(x: Any, n: int) -> Any:
     return x
 
 
+def stacked_rows(x: Any, rows: tuple[int, ...]) -> Any:
+    """`x[rows]` for static rows: a slice when they are consecutive."""
+    r0 = rows[0]
+    if rows == tuple(range(r0, r0 + len(rows))):
+        return x[r0 : r0 + len(rows)]
+    return x[jnp.asarray(rows, jnp.int32)]
+
+
+def gdn_meta_count(n_layers: int, stack_rows: tuple[int, ...] | None) -> int:
+    """GDN metadata operands of `n_layers` GDN layers (see `gdn_blocks`)."""
+    if stack_rows is None:
+        return GDN_META * n_layers
+    assert len(stack_rows) == n_layers, (stack_rows, n_layers)
+    return GDN_META
+
+
 def gdn_blocks(
-    meta: Any, NS: int, write: bool, n_blocks: int | None = None
+    meta: Any,
+    NS: int,
+    write: bool,
+    n_blocks: int | None = None,
+    stack_rows: tuple[int, ...] | None = None,
 ) -> tuple[Any, Any, Any]:
     """`(read [NL,NS], write [NL,NS,T], has_state [NL,NS])` block ids from GDN metadata.
 
+    `meta` holds GDN_META operands per layer, or with `stack_rows`
+    (VLLM_TPU_MK_STACKED_MAMBA_OPERANDS) the staged walk's five
+    `(state_stack [G, n], read_offsets, ckpt_stack [G, n, W], query_start_loc,
+    seq_lens)`, layer l's ids being row `stack_rows[l]`.
     Requests past the live ones (and every write when `write` is False) point
     at the null block 0; with `n_blocks`, so does any id outside `[0, n_blocks)`.
     """
@@ -108,21 +132,38 @@ def gdn_blocks(
     def inside(x):
         return x if n_blocks is None else jnp.where((x >= 0) & (x < n_blocks), x, 0)
 
-    def one(idx, ck, qsl, seq):  # idx: this layer's `off[st]`
-        ck = _fit(ck[:, :T_VERIFY], NS)
+    def requests(qsl, seq):  # (live [NS], has_state [NS]) of each request slot
         qsl = _fit(qsl, NS + 1)
         q_len = qsl[1:] - qsl[:-1]
         live = q_len > 0
-        # `ck[q, idx[q]]` (idx: the read offset, in [0, T_VERIFY)) as selects, not a
-        # gather.
+        return live, live & ((_fit(seq, NS) - q_len) > 0)
+
+    def blocks(rb, ck, live):  # rb [..., NS]: `ck[q, off[st[q]]]`
+        wb = jnp.where(live[:, None] & write, ck, 0)
+        return inside(jnp.where(live, rb, 0)), inside(wb)
+
+    if stack_rows is not None:
+        # The layers share query_start_loc / seq_lens: the request masks once.
+        st_stack, off, ck_stack, qsl, seq = meta
+        fit = jax.vmap(lambda x: _fit(x, NS))
+        st = fit(stacked_rows(st_stack, stack_rows))
+        ck = fit(stacked_rows(ck_stack, stack_rows)[:, :, :T_VERIFY])
+        live, has = requests(qsl, seq)
+        # The read offset's column (clipped, like the select chain below) as a
+        # one-hot sum over the [L, NS, T] block: no per-column slice.
+        col = jnp.clip(off[st], 0, ck.shape[-1] - 1)[..., None]
+        pick = jnp.arange(ck.shape[-1], dtype=col.dtype) == col
+        rb = jnp.sum(jnp.where(pick, ck, 0), axis=-1, dtype=ck.dtype)
+        return *blocks(rb, ck, live), jnp.broadcast_to(has, rb.shape)
+
+    def one(idx, ck, qsl, seq):  # idx: this layer's `off[st]`
+        ck = _fit(ck[:, :T_VERIFY], NS)
+        live, has = requests(qsl, seq)
+        # `ck[q, idx[q]]` (idx in [0, T_VERIFY)) as selects, not a gather.
         rb = ck[:, 0]
         for c in range(1, ck.shape[1]):
             rb = jnp.where(idx >= c, ck[:, c], rb)
-        return (
-            inside(jnp.where(live, rb, 0)),
-            inside(jnp.where(live[:, None] & write, ck, 0)),
-            live & ((_fit(seq, NS) - q_len) > 0),
-        )
+        return *blocks(rb, ck, live), has
 
     metas = [meta[i : i + GDN_META] for i in range(0, len(meta), GDN_META)]
     if (
@@ -163,6 +204,7 @@ def build_segment_call(
     fast_scatter: bool = True,
     flat_smalls: bool = False,
     tail: dict[str, Any] | None = None,
+    stack_rows: tuple[int, ...] | None = None,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`(fn, in_specs, out_specs, donate_argnums)` of segment kind `L` at `B` rows.
 
@@ -175,6 +217,7 @@ def build_segment_call(
     region adapter.
     `tail` (`L = 1`, no GDN: the MTP draft tail): `segment_spec(tail=...)`; `fn`
     returns `(residual, greedy tokens [B] int32)`.
+    `stack_rows`: `meta` as the staged walk's stacks (see `gdn_blocks`).
     `interpret` / `tiles` are for CPU tests.
     """
     R = mesh.size
@@ -223,7 +266,7 @@ def build_segment_call(
     )
     pos = jnp.zeros((B,), jnp.int32)
     n_lead = 1 if head else 2
-    n_meta = GDN_META * (L if head else L - 1) if has_gdn else 0
+    n_meta = gdn_meta_count(L if head else L - 1, stack_rows) if has_gdn else 0
 
     gather = jax.shard_map(
         lambda pool, rb, hi: gather_gdn_states(
@@ -270,6 +313,7 @@ def build_segment_call(
                 NS,
                 write,
                 layout.pool_shape[0] // layout.split if CLAMP_BLOCKS else None,
+                stack_rows=stack_rows,
             )
             if pool_gdn:
                 named.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
