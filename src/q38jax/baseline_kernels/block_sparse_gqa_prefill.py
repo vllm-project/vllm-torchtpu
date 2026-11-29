@@ -462,6 +462,17 @@ def scrub_fp8_nan_bytes(words):
     return words & ~nan_bytes
 
 
+def _row_sum(p16: jax.Array, lane_sum: bool) -> jax.Array:
+    """f32 row sums of bf16 probabilities [rows, keys]. lane_sum: the 128-lane blocks are added in
+    bf16 first (one unpack per row vreg, not per key vreg); each bf16 add rounds <= 4 terms."""
+    if not lane_sum:
+        return jnp.sum(p16.astype(jnp.float32), axis=1)
+    parts = [p16[:, i : i + 128] for i in range(0, p16.shape[1], 128)]
+    while len(parts) > 1:
+        parts = [a + b for a, b in zip(parts[::2], parts[1::2])] + parts[len(parts) & ~1 :]
+    return jnp.sum(parts[0].astype(jnp.float32), axis=1)
+
+
 def _kernel(
     table_ref,
     active_tiles_ref,
@@ -493,6 +504,9 @@ def _kernel(
     lean_tile: int = 0,
     mxu_rowsum: bool = False,
     gated: bool = False,
+    fp8_qk: bool = False,
+    lane_sum: bool = False,
+    pipe: bool = False,
 ):
     # DCP: a fourth scalar operand holds this rank; its KV tiles are its owned
     # page-sized blocks only (local tile t is global block t * dcp_world + rank).
@@ -505,8 +519,9 @@ def _kernel(
     refs = refs[7 if gated else 5:]
     lse_ref = refs[0] if return_lse else None
     kv0_ref, kv1_ref, sem0_ref, sem1_ref, max_ref, mass_ref, accumulator_ref = refs[
-        1 if return_lse else 0 :
+        1 if return_lse else 0 : 8 if return_lse else 7
     ]
+    p_ref = refs[-1] if pipe else None
     block = pl.program_id(0)
     # The model produces BF16 queries.  A BF16 call boundary can avoid a large
     # FP32 input window while preserving the existing FP32 QK accumulation.
@@ -533,10 +548,12 @@ def _kernel(
         # KERN-MM L5D: scores in log2 units, so the softmax takes one exp2 per
         # score (Mosaic lowers exp as a multiply by log2(e) and an exp2).
         score_scale = score_scale * 1.4426950408889634
-    if not bf16_mxu:
+    # q38jax fp8_qk: the queries are fp8-rounded, so fp8 x fp8 QK is exact; scale the f32 scores.
+    q8 = q.astype(jnp.float8_e4m3fn) if fp8_qk else None
+    if not bf16_mxu and not fp8_qk:
         q = q * score_scale
     exp_fn = jnp.exp2 if exp2_fold else jnp.exp
-    if fp8_mxu:
+    if fp8_mxu and not fp8_qk:
         # KERN P17 R-A: BF16 MXU LHS (the scaled queries cast once per block)
         # against the cache's FP8 keys as MXU weights, BF16 values; the
         # served FP32 dot rounds its LHS to BF16 in its one pass anyway.
@@ -702,6 +719,44 @@ def _kernel(
                 key = key.astype(jnp.bfloat16)
                 value = value.astype(jnp.bfloat16)
             key_values.append((key, value))
+        if pipe:
+            # q38jax: FOS V2 with each unit's P.V issued after the next unit's QK and softmax (P
+            # through a two-slot VMEM buffer), so MXU-bound P.V overlaps VALU-bound softmax.
+            assert p_ref is not None and fos == 2 and bf16_softmax
+            rows = query_tile * q_heads_per_kv
+            pending = None
+
+            def flush(slot, qti, head, value):
+                accumulator_ref[qti, head, :, :] = accumulator_ref[qti, head, :, :] + lax.dot(
+                    p_ref[slot], value, dimension_numbers=(([1], [0]), ([], [])),
+                    preferred_element_type=jnp.float32)
+
+            unit = 0
+            for qti in range(num_query_tiles):
+                start = qti * query_tile
+                row_visible = jnp.broadcast_to(
+                    visible[start : start + query_tile][None, :, :],
+                    (q_heads_per_kv, query_tile, kv_tile)).reshape(rows, kv_tile)
+                for head, (key, value) in enumerate(key_values):
+                    qsrc = q8 if fp8_qk else q16
+                    assert qsrc is not None
+                    query = qsrc[head, :, start : start + query_tile].reshape(rows, head_dim)
+                    score = lax.dot(query, key, dimension_numbers=(([1], [1]), ([], [])),
+                                    preferred_element_type=jnp.float32)
+                    if fp8_qk:
+                        score = score * score_scale
+                    p16 = exp_fn(jnp.where(row_visible, score.astype(jnp.bfloat16),
+                                           jnp.asarray(-jnp.inf, jnp.bfloat16)))
+                    slot = unit % 2
+                    p_ref[slot] = p16
+                    mass_ref[qti, head, :] = mass_ref[qti, head, :] + _row_sum(p16, lane_sum)
+                    if pending is not None:
+                        flush(*pending)
+                    pending = (slot, qti, head, value)
+                    unit += 1
+            assert pending is not None
+            flush(*pending)
+            return
         for query_tile_index in range(num_query_tiles):
             start = query_tile_index * query_tile
             tile_visible = visible[start : start + query_tile]
@@ -710,7 +765,10 @@ def _kernel(
                 mass = mass_ref[query_tile_index, head, :]
                 acc = accumulator_ref[query_tile_index, head, :, :]
                 rows = query_tile * q_heads_per_kv
-                if bf16_mxu or fp8_mxu:
+                if fp8_qk:
+                    assert q8 is not None
+                    query = q8[head, :, start : start + query_tile].reshape(rows, head_dim)
+                elif bf16_mxu or fp8_mxu:
                     assert q16 is not None
                     query = q16[head, :, start : start + query_tile].reshape(
                         rows, head_dim
@@ -725,6 +783,8 @@ def _kernel(
                     dimension_numbers=(([1], [1]), ([], [])),
                     preferred_element_type=jnp.float32,
                 )
+                if fp8_qk:
+                    score = score * score_scale
                 row_visible = jnp.broadcast_to(
                     tile_visible[None, :, :],
                     (q_heads_per_kv, query_tile, kv_tile),
@@ -759,7 +819,7 @@ def _kernel(
                             preferred_element_type=jnp.float32,
                         )[:, 0]
                     else:
-                        row_sum = jnp.sum(p16.astype(jnp.float32), axis=1)
+                        row_sum = _row_sum(p16, lane_sum)
                     if fos == 1:
                         next_m = jnp.maximum(m, jnp.max(s16, axis=1).astype(jnp.float32))
                         alpha = jnp.where(jnp.isneginf(next_m), 1.0, exp_fn(off - next_m))
@@ -1237,6 +1297,12 @@ def block_sparse_gqa_prefill(
     if lean_tile not in (0, 1, 2):
         raise ValueError("VLLM_TPU_QSA_PREFILL_LEAN_TILE must be 0, 1 or 2")
     mxu_rowsum = bool(envs.VLLM_TPU_QSA_PREFILL_MXU_ROWSUM and bf16_softmax)
+    fp8_qk = bool(envs.Q38JAX_QSA_FP8_QK)
+    pipe = bool(envs.Q38JAX_QSA_PIPE)
+    if pipe and not (fos == 2 and lean_tile):
+        raise ValueError("Q38JAX_QSA_PIPE needs FOS V2 on the fp8 MXU path with a lean tile")
+    if fp8_qk and not (bf16_softmax and lean_tile):
+        raise ValueError("Q38JAX_QSA_FP8_QK needs the fp8 MXU path with BF16 softmax and a lean tile")
     # K2 markers (ATTN lane; log only, once per lever per process, at trace time, outside any torch trace): one key
     # per lever so INFRA's shared step counter can attribute each.
     if fos:
@@ -1290,6 +1356,9 @@ def block_sparse_gqa_prefill(
                 **({"lean_tile": lean_tile} if lean_tile else {}),
                 **({"mxu_rowsum": True} if mxu_rowsum else {}),
                 **({"gated": True} if gated else {}),
+                **({"fp8_qk": True} if fp8_qk else {}),
+                **({"lane_sum": True} if envs.Q38JAX_QSA_LANE_SUM else {}),
+                **({"pipe": True} if pipe and fos_value == 2 else {}),
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4 if dcp else 3,
@@ -1322,6 +1391,8 @@ def block_sparse_gqa_prefill(
                     pltpu.VMEM(state_shape, jnp.float32),
                     pltpu.VMEM(state_shape, jnp.float32),
                     pltpu.VMEM((*state_shape, head_dim), jnp.float32),
+                    *([pltpu.VMEM((2, query_tile * (query_heads // kv_heads), kv_tile), jnp.bfloat16)]
+                      if pipe else []),
                 ],
             ),
             # B128 retains two B64 FP32 online-softmax states so one resident KV

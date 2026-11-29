@@ -30,6 +30,9 @@ _DEFAULTS: dict[str, int] = {
     "VLLM_TPU_QSA_BF16_REDUCE_PRECISION": 0,
     "Q38JAX_COMPACT_COUNT": 1,  # q38jax: _compact_active without the scatter
     "Q38JAX_BITSET_TILE_FLAGS": 1,  # q38jax: active tiles flagged by the direct bitset kernel
+    "Q38JAX_QSA_FP8_QK": 1,  # q38jax: fp8 x fp8 QK on the fp8-rounded queries
+    "Q38JAX_QSA_LANE_SUM": 1,  # q38jax: softmax row sum with bf16 lane-block partials
+    "Q38JAX_QSA_PIPE": 1,  # q38jax: P.V of each unit issued after the next unit's softmax
 }
 
 
