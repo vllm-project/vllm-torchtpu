@@ -542,11 +542,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL": env_bool(
         "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL", default=False
     ),
-    # DP>1 / EP / TP1 / FP8 KV: in steps of 16 tokens per rank, each chip's two
-    # TensorCores split the attention output projection: each runs half of
-    # the wo_a groups and half of wo_b's columns for both cores' rows, so a
-    # core streams half of the weights (fused_output_projection_pair). Same
-    # outputs as the replicated projection; no extra HBM.
+    # DP>1 / EP / TP1 / FP8 KV: in steps of up to 64 tokens per rank (target
+    # and lockstep DSpark draft layers), each chip's two TensorCores split the
+    # attention output projection: each runs half of the wo_a groups and half
+    # of wo_b's columns for both cores' rows, so a core streams half of the
+    # weights (fused_output_projection_pair). Same outputs as the replicated
+    # projection; no extra HBM. Every rank must run the same token bucket.
     "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT", default=False
     ),
