@@ -14,14 +14,18 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from q38jax import config as C
+from q38jax.baseline_kernels.moe.host import HIDDEN_LANE_BLOCK
+from q38jax.baseline_kernels.moe.kernel import FP8_PER_WORD
+from q38jax.baseline_kernels.moe.layer import quant_dense_tile
 from q38jax.config import BF16, F32
 
 _VMEM_LIMIT = 60 * 1024 * 1024
 _NT = (((1,), (1,)), ((), ()))  # a @ b.T: wd / wi arrive transposed (see combine_mix)
+_QROWS = 128  # rows per quantize staging tile (two in VMEM)
 
 
-def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, idx: tuple[int, ...], rows: int,
-            lc: int, mr: int):
+def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, idx: tuple[int, ...],
+            rows: int, lc: int, mr: int):
     it = iter(refs)
     x_hbm = next(it)
     out_hbm, injp_ref = (next(it), next(it)) if combine else (None, None)
@@ -30,12 +34,14 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, idx: tuple[int, ..
     xo_hbm = next(it) if emit_x else None
     bin_ref = next(it)
     inj_ref = next(it) if inject else None
+    q_ref, a_ref = (next(it), next(it)) if quant else (None, None)
     t = x_hbm.shape[0]
     nt = t // mr
     # One ref per tile: tile T - 1's matmul reads another ref than tile T's phase 1 writes, so the
     # scheduler can interleave them.
     xn_tiles = [next(it) for _ in range(nt)]
-    xbuf, obuf, xobuf, wdi, wu, di_ref, in_sem, out_sem, w_sem = it
+    xbuf, obuf, xobuf, wdi, wu, di_ref, in_sem, out_sem, w_sem = (next(it) for _ in range(9))
+    qst, ast, q_sem = it if quant else (None, None, None)
 
     n = t // rows
     rank = wu.shape[0]
@@ -139,12 +145,31 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, idx: tuple[int, ..
         return carry
 
     jax.lax.fori_loop(0, C.H // lc, phase2, 0)
+    if quant:  # the MoE wire rows of block_in (moe layer.quant_dense_rows), via VMEM staging
+        words, qr = C.H // (FP8_PER_WORD * HIDDEN_LANE_BLOCK), _QROWS
+
+        def q_copies(i):
+            slot = i % 2
+            return [pltpu.make_async_copy(qst.at[slot], q_ref.at[pl.ds(i * qr * words, qr * words)],
+                                          q_sem.at[0, slot]),
+                    pltpu.make_async_copy(ast.at[slot], a_ref.at[pl.ds(i * qr, qr)], q_sem.at[1, slot])]
+
+        nq = t // qr
+        for i in range(nq):
+            if i >= 2:
+                for cp in q_copies(i - 2):
+                    cp.wait()
+            quant_dense_tile(bin_ref[pl.ds(i * qr, qr), :], qst.at[i % 2], ast.at[i % 2], words)
+            for cp in q_copies(i):
+                cp.start()
+        for i in range(max(nq - 2, 0), nq):
+            for cp in q_copies(i):
+                cp.wait()
     if emit_x:
         for i in range(max(n - 2, 0), n):
             xo_copy(i, i % 2).wait()
 
 
-@functools.partial(jax.jit, static_argnames=("idx", "emit_x", "tm", "lc", "mr", "interpret"))
 def combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None, p: dict,
                 idx: tuple[int, ...] = (), emit_x: bool = True, tm: int = 128, lc: int = 1280,
                 mr: int = 256, interpret: bool = False) -> tuple[jax.Array | None, jax.Array, jax.Array | None]:
@@ -154,6 +179,26 @@ def combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None,
 
     Returns (x_new or x, or None without emit_x; block_in [Tl, H]; inj [Tl, S] or None).
     """
+    xo, bi, inj, _ = _combine_mix(x, out, inj_prev, p, idx, emit_x, False, tm, lc, mr, interpret)
+    return xo, bi, inj
+
+
+def combine_mix_wire(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None, p: dict,
+                     idx: tuple[int, ...] = (), emit_x: bool = True, tm: int = 128, lc: int = 1280,
+                     mr: int = 256, interpret: bool = False
+                     ) -> tuple[jax.Array | None, jax.Array, jax.Array | None, tuple[jax.Array, jax.Array]]:
+    """combine_mix plus moe layer.quant_dense_rows(block_in) from the same kernel."""
+    xo, bi, inj, wire = _combine_mix(x, out, inj_prev, p, idx, emit_x, True, tm, lc, mr, interpret)
+    if wire is None:
+        raise ValueError("combine_mix_wire: kernel returned no wire rows")
+    return xo, bi, inj, wire
+
+
+@functools.partial(jax.jit, static_argnums=(4, 5, 6, 7, 8, 9, 10))
+def _combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None, p: dict,
+                 idx: tuple[int, ...], emit_x: bool, quant: bool, tm: int, lc: int, mr: int,
+                 interpret: bool) -> tuple[jax.Array | None, jax.Array, jax.Array | None,
+                                           tuple[jax.Array, jax.Array] | None]:
     t = x.shape[0]
     combine, inject = out is not None, "wi" in p
     emit = combine and emit_x
@@ -182,13 +227,17 @@ def combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None,
         ins.append(jnp.swapaxes(p["wi"], -1, -2))
         in_specs.append(hbm)
     shapes = (([(t, C.HS)] if emit else []) + [(t, C.H)] + ([(t, C.S)] if inject else []))
-    out_specs = ([hbm] if emit else []) + [full(s) for s in shapes[int(emit):]]
+    words = C.H // (FP8_PER_WORD * HIDDEN_LANE_BLOCK)
+    qshapes = [(t * words, HIDDEN_LANE_BLOCK), (t, 1)] if quant else []
+    if quant and t % _QROWS:
+        raise ValueError(f"combine_mix: {t} rows do not split into {_QROWS}-row quantize tiles")
+    out_specs = ([hbm] if emit else []) + [full(s) for s in shapes[int(emit):]] + [hbm] * len(qshapes)
     rank = p["wu"].shape[-2]
     # Phase 1 keeps the whole chunk's xn resident: Tl > ~1024 rows overflows VMEM.
     nw = rank + 16 if inject else rank
     vmem = 2 * (t * C.HS + 2 * rows * C.HS * (1 + emit) + 2 * rows * C.H * combine
                 + (2 * rank + 16) * C.HS + t * C.H + t * 128 * (inject + combine)
-                + 2 * t * nw * (mr < t))
+                + 2 * t * nw * (mr < t)) + quant * 2 * _QROWS * (C.H + 4 * 128)
     if vmem > _VMEM_LIMIT:
         raise ValueError(f"combine_mix: {t} rows need ~{vmem >> 20} MiB VMEM, over "
                          f"{_VMEM_LIMIT >> 20} MiB (tile the rows before raising Tl)")
@@ -202,17 +251,23 @@ def combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None,
                pltpu.VMEM((t, nw) if mr < t else dummy[1:], F32),
                pltpu.SemaphoreType.DMA((2, 2)), pltpu.SemaphoreType.DMA((2,)),
                pltpu.SemaphoreType.DMA((3,))]
+    if quant:
+        scratch += [pltpu.VMEM((2, _QROWS * words, HIDDEN_LANE_BLOCK), jnp.uint32),
+                    pltpu.VMEM((2, _QROWS, 1), jnp.int32), pltpu.SemaphoreType.DMA((2, 2))]
     res = list(pl.pallas_call(
-        functools.partial(_kernel, combine=combine, emit_x=emit, inject=inject, idx=idx,
-                          rows=rows, lc=lc, mr=mr),
+        functools.partial(_kernel, combine=combine, emit_x=emit, inject=inject, quant=quant,
+                          idx=idx, rows=rows, lc=lc, mr=mr),
         grid=(1,),
         in_specs=in_specs,
         out_specs=out_specs,
-        out_shape=[jax.ShapeDtypeStruct(s, BF16) for s in shapes],
+        out_shape=[jax.ShapeDtypeStruct(s, BF16) for s in shapes]
+        + [jax.ShapeDtypeStruct(s, d) for s, d in zip(qshapes, (jnp.uint32, jnp.int32))],
         scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT),
+        name="combine_mix",
         interpret=interpret,
     )(*ins))
     xo = res.pop(0) if emit else (x if emit_x else None)
     bi = res.pop(0)
-    return xo, bi, (res.pop(0) if inject else None)
+    inj = res.pop(0) if inject else None
+    return xo, bi, inj, ((res[0], res[1]) if quant else None)
