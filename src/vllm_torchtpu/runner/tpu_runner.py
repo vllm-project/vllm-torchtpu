@@ -66,6 +66,7 @@ from vllm.model_executor.layers.rotary_embedding import (
 )
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.models import supports_lora
+from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
 from vllm.sequence import IntermediateTensors
@@ -4345,7 +4346,10 @@ class TPUModelRunner(GPUModelRunner):
                 is_multimodal=is_mm_embed,
             )
 
-            return None, inputs_embeds
+            return (
+                input_ids if requires_raw_input_tokens(self.model) else None,
+                inputs_embeds,
+            )
         else:
             # For text-only models, we use token ids as input.
             # While it is possible to use embeddings as input just like the
