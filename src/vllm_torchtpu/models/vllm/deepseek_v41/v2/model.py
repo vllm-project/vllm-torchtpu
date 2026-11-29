@@ -1167,13 +1167,19 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             bounds, replay_starts, decoder_padding = _replay_bounds(
                 plan, positions, self._replay_upload
             )
-            decoder_metadata = {
-                key: replace(
-                    value, input_positions=decoder_positions, query_start_loc=bounds
-                )
-                # pyrefly: ignore[unbound-name]
-                for key, value in metadata.items()
-            }
+            # Every layer of a KV-cache group shares its group's metadata
+            # (`_build_attention_metadata`): copy each group's once, not once
+            # per layer name.
+            copies = {}
+            decoder_metadata = {}
+            # pyrefly: ignore[unbound-name]
+            for key, value in metadata.items():
+                group = copies.get(id(value))
+                if group is None:
+                    group = copies[id(value)] = replace(
+                        value, input_positions=decoder_positions, query_start_loc=bounds
+                    )
+                decoder_metadata[key] = group
         decoder_context = replace(
             context,
             dp_metadata=(
