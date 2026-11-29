@@ -231,16 +231,22 @@ def _gather_sc_banked_deep(words, scales, records):
     assert info is not None
     lanes = info.num_lanes
     cores = info.num_cores * info.num_subcores
-    streams, subchunks, slots = (4 if len(words) == 1 else 2), 512 // lanes, 3
+    streams, slots = (4 if len(words) == 1 else 2), 3
+    # A smaller per-subcore strip covers the 48-row decode chunk without
+    # scheduling pad-only stripes through the sparse DMA and the HBM stores.
+    strip_rows = 512
+    if records.shape[0] == 48:
+        while (
+            records.size % (cores * strip_rows)
+            and strip_rows // 2 >= 2 * streams * lanes
+        ):
+            strip_rows //= 2
+    subchunks = strip_rows // lanes
     block = cores * lanes * subchunks
     count = records.size
     padding = -count % block
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
-    # Invalid ids gather a zero row. Give every subcore lane its own row: when
-    # all ids are invalid (DP-lockstep dummy steps, short selections) a single
-    # shared zero row turns every lane's DMA into a same-address read, which
-    # serializes and made idle-rank gathers ~15x slower than real ones.
-    zero_rows = cores * lanes
+    zero_rows = cores * streams * lanes
     zero_words = jnp.zeros((zero_rows, 128), jnp.int32)
     zero_scales = jnp.zeros((zero_rows,), jnp.float32)
     mesh = plsc.VectorSubcoreMesh(
@@ -266,7 +272,6 @@ def _gather_sc_banked_deep(words, scales, records):
         core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
         split = word_refs[0].shape[0]
         steps = subchunks // streams
-        zero_row = core * lanes + jax.lax.broadcasted_iota(jnp.int32, (lanes,), 0)
 
         def outer(ids):
             base = (pl.program_id(0) * cores + core) * subchunks * lanes
@@ -288,11 +293,16 @@ def _gather_sc_banked_deep(words, scales, records):
                                 jnp.where(own, local, -1),
                             )
                         )
+                    # Distinct zero-source rows avoid routing every masked
+                    # lane through a single physical DMA address.
+                    zero_ids = (core * streams + stream) * lanes + jnp.arange(
+                        lanes, dtype=jnp.int32
+                    )
                     targets.append(
                         (
                             zero_word_ref,
                             zero_scale_ref,
-                            jnp.where(selected < 0, zero_row, -1),
+                            jnp.where(selected < 0, zero_ids, -1),
                         )
                     )
                     for word_src, scale_src, rows in targets:
