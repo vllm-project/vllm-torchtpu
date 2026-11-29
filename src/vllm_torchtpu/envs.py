@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
     TPU_MOE_SKIP_PADDED_MIN_ROUTES: int = 0
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
+    TPU_MOE_EXPERT_PERMUTATION: str = ""
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
     TPU_KERNEL_RELOAD_MODULES: str = ""
@@ -1362,6 +1363,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MoE layer, with no extra slots. "builtin:<name>", a JSON path or inline
     # JSON {"moe<i>": [slot of logical expert e, ...]}. Empty = off.
     "VLLM_TPU_MOE_EXPERT_PERMUTATION": env_str("VLLM_TPU_MOE_EXPERT_PERMUTATION", ""),
+    # Per-layer slot of every checkpoint expert under EP
+    # (layers/adapter/moe_permutation.py): a JSON file path or "builtin:<name>".
+    # Applied at weight load (expert weights and router rows), so the compiled
+    # graph is unchanged. Empty (default) = checkpoint order.
+    "TPU_MOE_EXPERT_PERMUTATION": env_str("TPU_MOE_EXPERT_PERMUTATION", ""),
     # Capture one trace per inference phase instead of one continuous trace.
     # The trace directory and iteration limits come from `profiler_config`;
     # this only selects which profiler consumes them.

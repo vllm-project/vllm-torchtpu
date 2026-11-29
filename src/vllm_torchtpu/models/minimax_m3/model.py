@@ -45,7 +45,7 @@ from vllm.model_executor.models.utils import (
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import pallas_all_reduce
-from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.adapter import moe_permutation, token_padding
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import norm_hoist, quant, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
@@ -364,6 +364,12 @@ def _ffn_pieces(shard_rows: int, tp_size: int) -> int:
 
 
 _PIECE_ROW_TILE = 32
+# Router tensors with one row per expert, reordered with the experts
+# (TPU_MOE_EXPERT_PERMUTATION).
+_ROUTER_ROW_SUFFIXES = (
+    ".block_sparse_moe.gate.weight",
+    ".block_sparse_moe.e_score_correction_bias",
+)
 
 
 def _piece_major_rows(
@@ -444,6 +450,7 @@ class MiniMaxM3Model(nn.Module):
         self.config = config
         # Keys this model's compile-artifact cache directory.
         self.prefix = prefix
+        moe_permutation.model_applies_permutation()
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size, prefix=f"{prefix}.embed_tokens"
         )
@@ -584,7 +591,9 @@ class MiniMaxM3Model(nn.Module):
                         loaded_weight,
                         name,
                         shard_id=shard_id,
-                        expert_id=expert_id,
+                        expert_id=moe_permutation.slot(
+                            name, expert_id, self.config.num_local_experts
+                        ),
                     )
                     break
                 else:
@@ -598,6 +607,10 @@ class MiniMaxM3Model(nn.Module):
                     param.weight_loader(param, loaded_weight, shard_id)
                     break
                 else:
+                    if name.endswith(_ROUTER_ROW_SUFFIXES):
+                        loaded_weight = moe_permutation.rows_to_slots(
+                            name, loaded_weight
+                        )
                     param = params_dict[name]
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
