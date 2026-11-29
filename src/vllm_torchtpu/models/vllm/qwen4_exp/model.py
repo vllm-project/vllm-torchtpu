@@ -229,7 +229,9 @@ def ple_speculative_state(metadata):
     distribution = cast(torch.Tensor, metadata.mamba_request_distribution)
     assert offsets is not None and distribution is not None
     ckpt = cast(torch.Tensor, ckpt).to(torch.int32)
-    offset = offsets[state.long()].to(torch.int32).clamp(0, ckpt.shape[1] - 1)
+    # Indexed by the int32 ids as they are: an int64 index is split into two 32-bit
+    # words on the TPU (two more reads of the ids).
+    offset = offsets[state].to(torch.int32).clamp(0, ckpt.shape[1] - 1)
     # A compare-select over the few window columns fuses with its neighbours.
     # int32 throughout: int64 compares compile to paired 32-bit scalar ops.
     columns = torch.arange(ckpt.shape[1], dtype=torch.int32, device=ckpt.device)

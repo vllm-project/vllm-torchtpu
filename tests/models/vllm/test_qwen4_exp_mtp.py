@@ -338,6 +338,16 @@ def test_ple_checkpoint_addressing_follows_read_offsets():
     assert read.tolist() == [12, 23, 5, 0]
     assert read.dtype == ckpt.dtype == torch.int32
     assert windowed.tolist() == [True, True, False, False]
+    # The runner's int32 ids (indexed as they are) address the same checkpoints.
+    read32, _, _ = ple_speculative_state(
+        NS(
+            mamba_ckpt_indices=ckpt,
+            mamba_state_indices=torch.tensor([10, 20, 5, 0], dtype=torch.int32),
+            mamba_slot_read_offsets=offsets,
+            mamba_request_distribution=torch.tensor([2, 2, 3]),
+        )
+    )
+    assert torch.equal(read32, read)
 
 
 def _short_conv_reference(history, x, state_len):
