@@ -1010,7 +1010,19 @@ def _ragged_paged_attention_kernel_loop(
 
                 num_loops = cdiv(effective_bkv_sz, bkv_csz)
 
-                @pl.loop(0, num_loops, unroll=False)
+                # With a sliding window, start at the first compute chunk that
+                # any query row in this block can see: earlier chunks are fully
+                # masked. The fetch block is already skipped at bkv_sz
+                # granularity above, but one fetch block can span the whole
+                # sequence when it is computed in small chunks.
+                start_loop = 0
+                if sliding_window is not None:
+                    first_visible_kv = jnp.maximum(
+                        processed_q_len - sliding_window + 1 - processed_kv_len, 0
+                    )
+                    start_loop = jnp.minimum(first_visible_kv // bkv_csz, num_loops)
+
+                @pl.loop(start_loop, num_loops, unroll=False)
                 def attention_loop(idx):
                     prev_lm_slice = None
                     prev_p = None
