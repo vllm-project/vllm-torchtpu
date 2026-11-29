@@ -110,22 +110,45 @@ def _fill_slabs(xp_scr, rows, x):
         xp_scr[h, rows, :] = x[:, h * 128 : (h + 1) * 128].astype(F32)
 
 
-def _proj_conv_kernel(me_ref, a_ref, ah_ref, w_ref, cw_ref, st_ref, o_ref, tail_ref, xp_scr, *,
-                      l2: bool):
+def _proj_conv_kernel(me_ref, a_ref, ah_ref, w_ref, cw_ref, st_ref, o_hbm, tail_hbm, xp_scr,
+                      o_buf, t_buf, sems, *, l2: bool):
     """Projection column block (bf16-rounded like _bf(mm)) then _conv_rows, by row blocks: one
     block's conv only needs the rows before it, so it overlaps the next block's dot. ah: the
     previous device's last HALO a_in rows, projected here for the halo; device 0 takes the conv
-    state."""
+    state. Outputs go to HBM by DMA from two VMEM slots per column block (an XLA-placed VMEM
+    output costs an exposed copy to HBM after the kernel)."""
     r = a_ref.shape[0]
     rb = r // math.gcd(8, r // 16)
     dot = lambda rows: jnp.dot(rows, w_ref[...], preferred_element_type=F32).astype(BF16)
+    j, nj, tn = pl.program_id(0), pl.num_programs(0), o_buf.shape[-1]
+    slot = j % 2
+    drain = lambda s: (pltpu.make_async_copy(o_buf.at[s], o_buf.at[s], sems.at[s]).wait(),
+                       pltpu.make_async_copy(t_buf.at[s], t_buf.at[s], sems.at[s]).wait())
+
+    @pl.when(j >= 2)
+    def _():
+        drain(slot)
+
+    o_vm, t_vm = o_buf.at[slot], t_buf.at[slot]
     _fill_slabs(xp_scr, pl.ds(0, HALO), jnp.where(me_ref[0] == 0, st_ref[...], dot(ah_ref[...])))
     for r0 in range(0, r, rb):
         x = dot(a_ref[pl.ds(r0, rb)])
         if r0 + rb == r:
-            tail_ref[...] = x[rb - HALO :]
+            t_vm[...] = x[rb - HALO :]
         _fill_slabs(xp_scr, pl.ds(HALO + r0, rb), x)
-        _conv_rows(xp_scr, cw_ref, o_ref, l2, r0, rb)
+        _conv_rows(xp_scr, cw_ref, o_vm, l2, r0, rb)
+    # Started once per column block: a DMA start mid-loop fences the dot / conv overlap.
+    cols = pl.ds(j * tn, tn)
+    pltpu.make_async_copy(t_vm, tail_hbm.at[:, cols], sems.at[slot]).start()
+    pltpu.make_async_copy(o_vm, o_hbm.at[:, cols], sems.at[slot]).start()
+
+    @pl.when(j == nj - 1)
+    def _():
+        drain(slot)
+
+        @pl.when(j >= 1)
+        def _():
+            drain(1 - slot)
 
 
 def proj_conv(a_in, a_halo, w, cw, st16, l2: bool, tn: int = 512):
@@ -147,10 +170,12 @@ def proj_conv(a_in, a_halo, w, cw, st16, l2: bool, tn: int = 512):
             in_specs=[full(t), full(HALO),
                       pl.BlockSpec((None, h, tn), lambda j, m: (m[1], 0, j)),
                       pl.BlockSpec((None, C.CONV_K, tn), lambda j, m: (m[1], 0, j)), col(HALO)],
-            out_specs=[col(t), col(HALO)],
-            scratch_shapes=[pltpu.VMEM((tn // 128, t + HALO, 128), F32)]),
-        out_shape=[jax.ShapeDtypeStruct((t, d), BF16), jax.ShapeDtypeStruct((HALO, d), BF16)],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",),
+            out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 2,
+            scratch_shapes=[pltpu.VMEM((tn // 128, t + HALO, 128), F32),
+                            pltpu.VMEM((2, t, tn), BF16), pltpu.VMEM((2, HALO, tn), BF16),
+                            pltpu.SemaphoreType.DMA((2,))]),
+        out_shape=[pltpu.HBM((t, d), BF16), pltpu.HBM((HALO, d), BF16)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
                                              vmem_limit_bytes=48 * 2**20),
         interpret=pallas_interpret(),
     )(me, a_in, a_halo, ws, cws, st16)
@@ -1137,7 +1162,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
             selection_runs=runs, gate=gate if gated else None,
             out_weight=w["wo"] if gated and not dyn_wo else None)
         if gated:
-            return wmm(o, wstk["wo"], win.li, BF16) if dyn_wo else o
+            return wmm(o, wstk["wo"], win.li, BF16, hbm_out=True) if dyn_wo else o
         y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(rows, C.NQ * C.HD)
         return _bf(mm(y, w["wo"]))
 
@@ -1425,7 +1450,7 @@ def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array]
     if rows is not None:
         wire = (moe_fused.gather_wire(rows[0], AX, ep), rows[1])
     gate = wmm(x, w["router"], layer, BF16).astype(F32)
-    sgu = wmm(x, w["sw13"], layer)
+    sgu = wmm(x, w["sw13"], layer, hbm_out=True)
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(wmv(x, w["sgate"], layer)), layer)
     return moe_fused.fused_moe_local(
@@ -1523,7 +1548,7 @@ def _layer(s: _Stack, weights: dict, conv: dict, l: int | jax.Array, j: int, slo
             y, new_tails, ss = gdn_local(a_in, weights["gdn"], gi,
                                          tuple(conv[n][gi] for n in _CONV), s.ssm[gi])
             with jax.named_scope("out"):
-                out = wmm(y, weights["gdn"]["wout"], gi, BF16)
+                out = wmm(y, weights["gdn"]["wout"], gi, BF16, hbm_out=True)
         ssm_out.append(ss)
         tails = jax.lax.dynamic_update_index_in_dim(tails, jnp.concatenate(new_tails, -1), gi, 0)
     with jax.named_scope("hc"):
