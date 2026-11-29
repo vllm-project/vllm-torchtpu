@@ -36,12 +36,12 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
     idx_sm = next(it)
     idx = tuple(idx_sm[k] for k in range(nidx))
     x_hbm = next(it)
-    out_hbm, injp_ref = (next(it), next(it)) if combine else (None, None)
-    norm_ref, wdt_hbm, wu_hbm = next(it), next(it), next(it)
+    out_hbm, injp_hbm = (next(it), next(it)) if combine else (None, None)
+    norm_hbm, wdt_hbm, wu_hbm = next(it), next(it), next(it)
     wit_hbm = next(it) if inject else None
     xo_hbm = next(it) if emit_x else None
     bin_hbm = next(it)
-    inj_ref = next(it) if inject else None
+    inj_hbm = next(it) if inject else None
     q_ref, a_ref = (next(it), next(it)) if quant else (None, None)
     t = x_hbm.shape[0]
     nt = t // mr
@@ -53,6 +53,7 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
     bst = [next(it) for _ in range(ng)]
     xbuf, obuf, nrm, wdi, wu, uh_ref, di_ref, in_sem, out_sem, w_sem, b_sem = (
         next(it) for _ in range(11))
+    norm_v, injp_v, inj_ref, s_sem = (next(it) for _ in range(4))
     qst, ast, q_sem = it if quant else (None, None, None)
 
     n = t // rows
@@ -64,11 +65,18 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
     ahead = nx - 2 if emit_x else nx - 1
     # wi rides along as extra rows of wd: N = 320 + 4 still fits the two MXU column tiles that
     # 320 needs, where a separate N = 4 matmul costs a full tile pass over xn.
-    wd_copies = [pltpu.make_async_copy(wdt_hbm.at[idx], wdi.at[pl.ds(0, rank)], w_sem.at[0])]
-    if inject:
-        wd_copies.append(pltpu.make_async_copy(wit_hbm.at[idx], wdi.at[pl.ds(rank, C.S)],
-                                               w_sem.at[2]))
-    wu_copy = pltpu.make_async_copy(wu_hbm.at[idx], wu, w_sem.at[1])
+    # wd / wi arrive in tile 0's K chunks: its first chunk starts before the rest has landed.
+    nwk = m if nt > 1 else 1
+    wd_parts = []
+    for k in range(nwk):
+        ks = pl.ds(k * (C.HS // nwk), C.HS // nwk)
+        part = [pltpu.make_async_copy(wdt_hbm.at[idx].at[:, ks], wdi.at[pl.ds(0, rank), ks],
+                                      w_sem.at[0, k])]
+        if inject:
+            part.append(pltpu.make_async_copy(wit_hbm.at[idx].at[:, ks],
+                                              wdi.at[pl.ds(rank, C.S), ks], w_sem.at[1, k]))
+        wd_parts.append(part)
+    wu_copy = pltpu.make_async_copy(wu_hbm.at[idx], wu, w_sem.at[2, 0])
 
     def in_copies(i):
         cps = [pltpu.make_async_copy(x_hbm.at[pl.ds(i * rows, rows)], xbuf.at[i % nx],
@@ -86,6 +94,12 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
         dst = bin_hbm.at[pl.ds(g0[g] * mr, groups[g] * mr), pl.ds(c * lc, lc)]
         return pltpu.make_async_copy(bst[g].at[:, pl.ds(c * lc, lc)], dst, b_sem.at[0])
 
+    inj_copies = []
+
+    def inj_copy(r: pl.Slice):
+        inj_copies.append(pltpu.make_async_copy(inj_ref.at[r], inj_hbm.at[r], s_sem.at[2]))
+        inj_copies[-1].start()
+
     words, qr = C.H // (FP8_PER_WORD * HIDDEN_LANE_BLOCK), _QROWS
 
     def q_copies(i):
@@ -94,15 +108,23 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
                                       q_sem.at[0, slot]),
                 pltpu.make_async_copy(ast.at[slot], a_ref.at[pl.ds(i * qr, qr)], q_sem.at[1, slot])]
 
+    # Small operands by hand: as BlockSpecs the pipeline prologue waits for them before the
+    # body can start the x stream.
+    norm_copy = pltpu.make_async_copy(norm_hbm.at[idx], norm_v, s_sem.at[0])
+    norm_copy.start()
+    if combine:
+        injp_copy = pltpu.make_async_copy(injp_hbm, injp_v, s_sem.at[1])
+        injp_copy.start()
     for i in range(min(ahead, n)):
         for cp in in_copies(i):
             cp.start()
     # Phase 2 first needs wu after step g0[1] m - 1: start it two steps before,
     # not alongside the first x steps and wd.
     wu_step = max(g0[1] * m - 3, 0)
-    for cp in wd_copies + ([wu_copy] if wu_step == 0 else []):  # overlaps phase 1
+    for cp in sum(wd_parts, []) + ([wu_copy] if wu_step == 0 else []):  # overlaps phase 1
         cp.start()
-    nrm[...] = jnp.broadcast_to(1.0 + norm_ref[...].astype(F32), nrm.shape)
+    norm_copy.wait()
+    nrm[...] = jnp.broadcast_to(1.0 + norm_v[...].astype(F32), nrm.shape)
 
     def phase1(i: int):
         tile, j = divmod(i, m)
@@ -115,8 +137,10 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
                 cp.start()
         if i == wu_step > 0:
             wu_copy.start()
+        if combine and i == 0:
+            injp_copy.wait()
         if combine:
-            alpha = 1.0 + jnp.tanh(injp_ref[pl.ds(i * rows, rows), :].astype(F32) / (2 * C.S))
+            alpha = 1.0 + jnp.tanh(injp_v[pl.ds(i * rows, rows), :].astype(F32) / (2 * C.S))
             o = obuf[i % no].astype(F32)
         for s in range(C.S):
             sl = pl.ds(s * C.H, C.H)
@@ -135,9 +159,6 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
     def d_matmul(tile: int):
         """d / inj of one tile; uh feeds phase 2."""
         xn = xn_tiles[tile]
-        if tile == 0:
-            for cp in wd_copies:
-                cp.wait()
         # m K chunks summed in f32 below the last tile, one full-K matmul for it: the numerics
         # of the earlier schedule, which ran tile T's chunks under tile T + 1's steps. The
         # running sum goes through VMEM as before: summed as values, the add folds into the
@@ -145,6 +166,9 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
         kch = m if tile < nt - 1 else 1
         kc = C.HS // kch
         for k in range(kch):
+            if tile == 0:
+                for cp in sum(wd_parts[k * nwk // kch:(k + 1) * nwk // kch], []):
+                    cp.wait()
             ks = pl.ds(k * kc, kc)
             part = jax.lax.dot_general(xn[:, ks], wdi[:, ks], _NT, preferred_element_type=F32)
             if kch == 1:
@@ -157,6 +181,7 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
         d = di[:, :rank].astype(BF16).astype(F32)
         if inject:
             inj_ref[r, :] = di[:, rank:rank + C.S].astype(BF16)
+            inj_copy(r)
         # u / 2 is exact in bf16, so z = bf16(u/2 @ wu) = bf16(u @ wu) / 2 and
         # sigmoid = (1 + tanh z) / 2.
         uh_ref[r, :] = (0.5 * jax.nn.silu(d / C.S)).astype(BF16)
@@ -203,6 +228,8 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
                 d_matmul(a)
             else:
                 phase2(a, c)
+    for cp in inj_copies:
+        cp.wait()
     for g in range(ng):
         for c in range(nc):
             bin_copy(g, c).wait()
@@ -268,8 +295,6 @@ def _combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None
         raise ValueError(f"combine_mix: {mr // rows} phase-1 steps per tile must split {C.HS} "
                          "into 128-lane chunks")
     hbm = pl.BlockSpec(memory_space=pl.ANY)
-    full = lambda shape: pl.BlockSpec(shape, lambda i, s: (0,) * len(shape),
-                                      pipeline_mode=pl.Buffered(1))
     norm = p["norm"]  # [..., HS], or [..., 1, HS] as fast.py hoists it out of the layer loop
     if norm.shape[-2:] != (1, C.HS):
         norm = norm.reshape(norm.shape[:-1] + (1, C.HS))
@@ -280,19 +305,14 @@ def _combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None
     # while row-major operands cost a full relayout of the stacked weights every call.
     wdt = jnp.swapaxes(p["wd"], -1, -2)
     ins = [x] + ([out, inj_prev] if combine else []) + [norm, wdt, p["wu"]]
-    in_specs = ([hbm] + ([hbm, full(inj_prev.shape)] if combine else [])
-                + [pl.BlockSpec((None,) * nidx + (1, C.HS),
-                                lambda i, s: tuple(s[k] for k in range(nidx)) + (0, 0)), hbm, hbm])
     if inject:
         ins.append(jnp.swapaxes(p["wi"], -1, -2))
-        in_specs.append(hbm)
     shapes = (([(t, C.HS)] if emit else []) + [(t, C.H)] + ([(t, C.S)] if inject else []))
     words = C.H // (FP8_PER_WORD * HIDDEN_LANE_BLOCK)
     qshapes = [(t * words, HIDDEN_LANE_BLOCK), (t, 1)] if quant else []
     if quant and mr % _QROWS:
         raise ValueError(f"combine_mix: mr {mr} rows do not split into {_QROWS}-row quantize tiles")
-    out_specs = ([hbm] * (emit + 1) + [full(s) for s in shapes[emit + 1:]]
-                 + [hbm] * len(qshapes))
+    in_specs, out_specs = [hbm] * len(ins), [hbm] * (len(shapes) + len(qshapes))
     rank = p["wu"].shape[-2]
     nw = rank + 16 if inject else rank
     nx = 4  # x slots: prefetch two steps ahead while xo drains from its slot
@@ -315,7 +335,11 @@ def _combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None
                pltpu.VMEM((t, rank), BF16),
                pltpu.VMEM((mr, nw), F32),
                pltpu.SemaphoreType.DMA((2, nx)), pltpu.SemaphoreType.DMA((nx,)),
-               pltpu.SemaphoreType.DMA((3,)), pltpu.SemaphoreType.DMA((1,))])
+               pltpu.SemaphoreType.DMA((3, mr // rows)), pltpu.SemaphoreType.DMA((1,)),
+               pltpu.VMEM((1, C.HS), norm.dtype),
+               pltpu.VMEM((t, C.S) if combine else dummy, BF16),
+               pltpu.VMEM((t, C.S) if inject else dummy, BF16),
+               pltpu.SemaphoreType.DMA((3,))])
     if quant:
         scratch += [pltpu.VMEM((2, _QROWS * words, HIDDEN_LANE_BLOCK), jnp.uint32),
                     pltpu.VMEM((2, _QROWS, 1), jnp.int32), pltpu.SemaphoreType.DMA((2, 2))]
