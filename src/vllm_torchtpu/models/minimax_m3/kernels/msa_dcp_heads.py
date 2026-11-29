@@ -1489,11 +1489,14 @@ def _head_parallel_attend(
     q_rotated,
     interpret,
     started=None,
+    fence=None,
 ):
     """Attention ``[T, Hl * D]`` (unrotated, token-major) of the rows of the
     requests in ``hp_req`` over their pages of this rank's KV head; other
     rows are zero. ``tokens`` is `msa.token_positions` of the step; ``q``
-    is rotated (`msa_fp4.rotate_queries`) unless `q_rotated`.
+    is rotated (`msa_fp4.rotate_queries`) unless `q_rotated`. With
+    ``fence`` (arrays), returns ``(attention, fence)``, ``fence`` computed
+    before the attention kernel starts.
 
     Requests are attended in rounds of at most ``pages_per_seq`` logical
     blocks (one max-length request): each round exchanges the live pages
@@ -1635,7 +1638,13 @@ def _head_parallel_attend(
         if not merge:
             # One call over every row: rows outside the round see no page
             # and come back zero (cheap empty tiles, or no pairs).
-            return attend(q, kv, keys, local, limit, page_table, more=more)
+            if fence is None:
+                return attend(q, kv, keys, local, limit, page_table, more=more)
+            (q_, keys_, local_, limit_), fenced = jax.lax.optimization_barrier(
+                ((q, keys, local, limit), fence)
+            )
+            out = attend(q_, kv, keys_, local_, limit_, page_table, more=more)
+            return out, fenced
 
         def window_body(i, acc):
             start = jnp.minimum(lo + i * window, rows - window)
@@ -1674,9 +1683,13 @@ def _head_parallel_attend(
         more=(plan[4] < max_num_seqs, more_rounds),
         exchanged=first_round,
     )
+    if fence is not None:
+        acc, fenced = acc
     if split:
-        return _replica_heads(*acc, rank, axis=axis, dcp=dcp, interpret=interpret)
-    return unrotate_to_rows(acc, interpret=interpret)
+        out = _replica_heads(*acc, rank, axis=axis, dcp=dcp, interpret=interpret)
+    else:
+        out = unrotate_to_rows(acc, interpret=interpret)
+    return out if fence is None else (out, fenced)
 
 
 def _attend_head(
@@ -1901,7 +1914,11 @@ def attend_and_merge(
         **common,
     )
     tokens = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
-    hp_out = _head_parallel_attend(
+    # The decode rows' merged output is fenced ahead of the prefill rows'
+    # attention kernel: XLA placed the decode attention and its partials'
+    # all-to-all after that conditional and overlapped nothing with it; so
+    # it crosses under the head-parallel prelude (page exchange) instead.
+    hp_out, dcp_out = _head_parallel_attend(
         q,
         kv_cache,
         scale_cache,
@@ -1914,6 +1931,7 @@ def attend_and_merge(
         kv_head_replicas=kv_head_replicas,
         q_rotated=q_rotated,
         started=first_exchange,
+        fence=dcp_out,
         **common,
     )
     dcp_out = dcp_out.reshape(rows, -1)
