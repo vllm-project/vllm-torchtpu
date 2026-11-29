@@ -28,8 +28,9 @@ def _on_tpu7x() -> bool:
     )
 
 
-# 32 rows per rank is past PAIR_ROWS: those steps keep the replicated kernel.
-@pytest.mark.parametrize("rows", [output_projection.PAIR_ROWS, 32])
+# 128 rows per rank is past PAIR_MAX_ROWS: those steps keep the replicated
+# kernel.
+@pytest.mark.parametrize("rows", [16, 48, output_projection.PAIR_MAX_ROWS, 128])
 def test_pairs_match_replicated(rows):
     if not _on_tpu7x():
         pytest.skip("needs the 8 TensorCores of a tpu7x host")

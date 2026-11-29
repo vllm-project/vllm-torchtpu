@@ -589,9 +589,11 @@ def token_tiles(total: int) -> tuple[int, int, int]:
 # Chip-pair split (``fused_output_projection_pair``): the two TensorCores of a
 # chip each run half of the wo_a groups and half of wo_b's output columns for
 # both cores' rows, so each core streams half of the weights.
-# Rows per core: both cores' rows fill one QUANT_ROWS accumulator tile, which
-# a single core's 16 rows already pad to.
-PAIR_ROWS = 16
+# Rows per core: STORE_ROWS multiples up to PAIR_MAX_ROWS. At 16, both cores'
+# rows fill the QUANT_ROWS accumulator tile a single core's rows pad to; up to
+# 64 (128 rows) the split kernel stays weight-stream bound (v7, 8 cores, us
+# per call replicated -> split: T48 29.5 -> 18.4, T64 28.9 -> 18.0).
+PAIR_MAX_ROWS = 64
 # wo_b output columns per weight window; a core's 2560 columns are 5 of them.
 PAIR_WINDOW = 512
 # wo_a step (the group's index in this core's half) at which each wo_b window
@@ -605,7 +607,11 @@ def is_pair_supported(
     x: jax.Array, wa: jax.Array, sa: jax.Array, wb: jax.Array, sb: jax.Array
 ) -> bool:
     """Whether ``fused_output_projection_pair`` takes these per-core inputs."""
-    return x.shape[0] == PAIR_ROWS and is_supported(x, wa, sa, wb, sb)
+    return (
+        x.shape[0] % STORE_ROWS == 0
+        and x.shape[0] <= PAIR_MAX_ROWS
+        and is_supported(x, wa, sa, wb, sb)
+    )
 
 
 def _pair_kernel(
@@ -867,7 +873,7 @@ def _pair_kernel(
 
 @jax.jit
 def fused_output_projection_pair(
-    x: jax.Array,  # [PAIR_ROWS, 64, 512] bf16, this core's rows
+    x: jax.Array,  # [T, 64, 512] bf16, this core's rows (is_pair_supported)
     wa: jax.Array,  # [4096, 8192] fp8
     sa: jax.Array,  # [8192] f32
     wb: jax.Array,  # [8192, 5120] fp8
