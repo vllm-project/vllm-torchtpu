@@ -32,17 +32,16 @@ from jax.experimental.pallas import tpu as pltpu
 
 from q38jax.baseline_kernels.moe.host import (
     HIDDEN_LANE_BLOCK,
-    MAX_ROUTING_BLOCK,
     ROWBLK,
     GatheredPairs,
     ShardRoutingTables,
     WeightFormat,
-    _lookup_per_pair,
-    _rank_within_block,
     act_scale_slab_rows,
     align_up,
     arrival_mirror_rows,
     build_routing_tables_sharded,
+    count_tables,
+    routing_tables_from_counts,
     interpret_params,
     expert_visit_list,
     local_slab_rows,
@@ -67,11 +66,11 @@ from q38jax.baseline_kernels.moe.kernel import (
     combine_step_tokens,
     rowquant_fp8,
 )
-from q38jax.baseline_kernels.moe.router_ops import pallas_select
 from q38jax.env import env_choice
-from q38jax.layout import DIAG_XOR, moe_diag
+from q38jax.layout import moe_diag
 from q38jax.moe_combine import SharedTail, vmem_combine
 from q38jax.moe_dispatch import assemble_slab, sort_by_slot
+from q38jax.moe_route import FIELD, POS, SLOT, SORT, Route, mirror_positions, route_tokens
 
 
 def _combine_arrivals(
@@ -411,71 +410,6 @@ def balanced_slots(pairs, counts, *, e_total, ep, replicas):
     return slots.reshape(pairs.shape), slot_counts
 
 
-def _diag_dev(src, e, g, diag):
-    """Device that computes expert e's picks from source device src under diag copies: the copy on
-    src's chip, else (both one hop away) the one e's parity names; experts past diag stay home."""
-    home = e // g
-    mate = jnp.bitwise_xor(home, DIAG_XOR)
-    chip = lambda d: jnp.right_shift(d, 1)  # noqa: E731
-    near = jnp.where(chip(src) == chip(home), home,
-                     jnp.where((chip(src) == chip(mate)) | (e % 2 == 1), mate, home))
-    return jnp.where(e % g < diag, near, home)
-
-
-def _mate_rows(x):
-    """x [..., ep, n] with row d replaced by row d ^ DIAG_XOR: the chip order reversed (a flip,
-    not a gather), cores kept."""
-    ep = x.shape[-2]
-    if ep != 8 or DIAG_XOR != 6:
-        raise ValueError(f"diag copies assume 8 devices, 2 per chip, DIAG_XOR 6 (got {ep})")
-    y = jnp.flip(x.reshape(*x.shape[:-2], ep // 2, 2, x.shape[-1]), axis=-3)
-    return y.reshape(x.shape)
-
-
-def _diag_columns(x, src, ep, diag):
-    """Per-expert columns x [..., E] -> per-slot columns [..., E + ep * diag] (layout.mirror_experts'
-    diag slots): each count lands on the slot that computes it. src broadcasts against
-    [..., ep, E / ep]."""
-    e_total = x.shape[-1]
-    g = e_total // ep
-    e = jnp.arange(e_total, dtype=jnp.int32).reshape(ep, g)
-    xr = x.reshape(*x.shape[:-1], ep, g)
-    d = jnp.arange(ep, dtype=jnp.int32)[:, None]
-    own = jnp.where(_diag_dev(src, e, g, diag) == d, xr, 0)
-    em = _mate_rows(e)[:, :diag]
-    mate = jnp.where(_diag_dev(src, em, g, diag) == d, _mate_rows(xr)[..., :diag], 0)
-    return jnp.concatenate([own, mate], -1).reshape(*x.shape[:-1], ep * (g + diag))
-
-
-def nearest_slots(pairs, src, *, e_total, ep, diag):
-    """Slot ids of picks pairs made on source device src (broadcasting) under diag copies
-    (layout.moe_diag()), in [0, e_total + ep * diag)."""
-    g = e_total // ep
-    dev = _diag_dev(src, pairs, g, diag)
-    return dev * (g + diag) + jnp.where(dev == pairs // g, 0, g) + pairs % g
-
-
-def _probe_route(mode, me, t_local, topk, e_total, ep):
-    """[t_local, topk] expert ids of a timing probe (Q38JAX_MOE_PROBE_ROUTE):
-    conc: every token picks the same topk experts (devices k % ep);
-    conc_bal: devices balanced, but each device's rows on 2 experts;
-    dev0 / chip0: half of each token's picks on device 0's (chip 0's) experts, spread over them;
-    rest spread over the other experts."""
-    g = e_total // ep
-    t = (me * t_local + jnp.arange(t_local, dtype=jnp.int32))[:, None]
-    k = jnp.arange(topk, dtype=jnp.int32)[None, :]
-    if mode == "conc":
-        return jnp.broadcast_to((k % ep) * g + k // ep, (t_local, topk))
-    if mode == "conc_bal":
-        return ((k + t) % ep) * g + k // ep
-    if mode in ("dev0", "chip0"):
-        hot = g if mode == "dev0" else 2 * g
-        half = topk // 2
-        i = t * half + k
-        return jnp.where(k < half, i % hot, hot + i % (e_total - hot))
-    raise ValueError(f"Q38JAX_MOE_PROBE_ROUTE={mode}: conc, conc_bal, dev0 or chip0")
-
-
 # Local tokens at or above which the activation all-gather is enqueued ahead
 # of the slab scatter (baseline measurement, two scatters then). Measured, not chosen: +2.80% at t_local 2048 and
 # -0.01 / -7.81 / -1.92 / -1.94% at 1024 / 256 / 64 / 32, because the scatters
@@ -524,43 +458,27 @@ def _routing_plan(local_blocks: jax.Array, block_hist: jax.Array, rows_by_dest: 
     )
 
 
-def _slot_order(local_blocks: jax.Array, block_hist: jax.Array, block: int) -> jax.Array:
-    """Each local pair's place [n_blocks, block] in (slot, token) order: the plan's own block
-    offsets and in-block ranks (shared with its arrival rows), plus the slot's start."""
-    tot = block_hist.sum(axis=0)
-    table = (jnp.cumsum(block_hist, axis=0) - block_hist) + (jnp.cumsum(tot) - tot)
-    bins = jnp.arange(block_hist.shape[1], dtype=jnp.int32)
-    return _lookup_per_pair(table, local_blocks, bins) + _rank_within_block(local_blocks, block)
-
-
-def _slab_by_sorted_lists(topk_idx: jax.Array, packed_l: jax.Array, hist_e: jax.Array,
-                          counts_l: jax.Array, *, diag: int, me: jax.Array, e_total: int,
-                          e_slots: int, ep: int, t_local: int, topk: int, block: int,
-                          capacity: int, ragged_stride: int
-                          ) -> tuple[ShardRoutingTables, jax.Array]:
-    """(routing plan, packed slab rows) from slot-sorted packed words exchanged with the routing
-    counts (moe_dispatch): no gathered pairs, no scatter."""
+def _slab_by_route(route: Route, packed_l: jax.Array, *, me: jax.Array, e_slots: int, ep: int,
+                   t_local: int, topk: int, capacity: int, ragged_stride: int,
+                   mirror_limit: int) -> tuple[ShardRoutingTables, jax.Array]:
+    """(routing plan, packed slab rows) from slot-sorted packed words exchanged with the per-slot
+    counts (moe_route positions, moe_dispatch sort and assemble): no gathered pairs, no
+    scatter."""
     g_local = e_slots // ep
-    slots = nearest_slots(topk_idx, me, e_total=e_total, ep=ep, diag=diag) if diag else topk_idx
-    local_blocks = slots.reshape(t_local * topk // block, block)
-    block_hist = _diag_columns(hist_e, me, ep, diag) if diag else hist_e
     n_pairs = align_up(t_local * topk, HIDDEN_LANE_BLOCK)
-    sorted_l = sort_by_slot(_slot_order(local_blocks, block_hist, block).reshape(-1), packed_l,
-                            n_pairs)
-    cw = align_up(e_total, HIDDEN_LANE_BLOCK)
-    exchange = tc_all_gather(
-        jnp.concatenate([sorted_l, counts_l, jnp.zeros((cw - e_total,), jnp.int32)]), me, ep)
-    rows_by_dest = lax.slice(exchange, (0, n_pairs), (ep, n_pairs + e_total))
-    if diag:
-        rows_by_dest = _diag_columns(rows_by_dest, jnp.arange(ep, dtype=jnp.int32)[:, None, None],
-                                     ep, diag)
-    routing = _routing_plan(local_blocks, block_hist, rows_by_dest, None, me=me, e_slots=e_slots,
-                            ep=ep, t_local=t_local, topk=topk, block=block, capacity=capacity,
-                            ragged_stride=ragged_stride)
+    field = lambda f: route.pairs[:, f * FIELD: f * FIELD + topk]  # noqa: E731
+    sorted_l = sort_by_slot(field(SORT).reshape(-1), packed_l, n_pairs)
+    exchange = tc_all_gather(jnp.concatenate([sorted_l, route.counts[0]]), me, ep)
+    rows_by_dest = lax.slice(exchange, (0, n_pairs), (ep, n_pairs + e_slots))
+    counts = count_tables(rows_by_dest, ep=ep, shard_stride=ragged_stride)
+    own = lax.dynamic_slice_in_dim(counts.run_start_aligned, me, 1, 1)[:, 0]
+    mirror = mirror_positions(route.pairs, own & (capacity - 1), mirror_limit)[:, :topk]
+    routing = routing_tables_from_counts(
+        counts, field(POS), mirror, ep=ep, shard_stride=ragged_stride, n_tokens=ep * t_local,
+        topk=topk, tile_m=capacity)
+    mine = lambda a: lax.dynamic_slice_in_dim(a, me * g_local, g_local, 0)  # noqa: E731
     # Run (local slot g, source d): source d's list from its slot offset, to the run's slab row.
-    first = me * g_local
     off = jnp.cumsum(rows_by_dest.T, axis=0) - rows_by_dest.T  # [e_slots, ep]: list offsets
-    mine = lambda a: lax.dynamic_slice_in_dim(a, first, g_local, 0)  # noqa: E731
     src = mine(off) + jnp.arange(ep, dtype=jnp.int32)[None, :] * exchange.shape[1]
     dst = mine(routing.expert_base)[:, None] - me * ragged_stride + mine(routing.run_start_aligned)
     cnt = mine(routing.run_rows)
@@ -606,14 +524,14 @@ def _slab_by_scatter(topk_idx: jax.Array, packed_l: jax.Array, counts_l: jax.Arr
     return routing, packed
 
 
-def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, ep, topk,
+def fused_moe_local(x_l, w_router, w1, w2, w1_scale, w2_scale, *, me, axis_name, ep, topk,
                     renormalize=True, capacity=128, layer=None,
                     wire: tuple[jax.Array, jax.Array] | None = None,
                     shared: SharedTail | None = None):
     """One shard's routed MoE: route, dispatch, fused expert kernel, combine.
 
-    Called inside a shard_map over axis_name. x_l [t_local, hidden] bf16, gate_l [t_local, E]
-    f32 router logits. FP8 per-output-channel weights: w1 [G, hidden, 2 * inter],
+    Called inside a shard_map over axis_name. x_l [t_local, hidden] bf16, w_router
+    [L, hidden, E] the layer-stacked router (moe_route reads layer, 0 when unstacked). FP8 per-output-channel weights: w1 [G, hidden, 2 * inter],
     w2 [G, inter, hidden], w1_scale [G, 2 * inter], w2_scale [G, hidden]; with layer given,
     each carries a leading layer axis and layer selects it inside the kernel.
     me: this shard's index (i32 scalar). wire: (gather_wire of quant_dense_rows(x_l)'s rows,
@@ -630,19 +548,21 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     capacity = int(os.environ.get("Q38JAX_MOE_CAP", "256" if dense else str(capacity)))
     t_local, hidden = x_l.shape
     g_local = w1.shape[wi]  # local weight slots
-    e_total = gate_l.shape[1]
+    e_total = w_router.shape[-1]
     e_slots = g_local * ep
     diag = moe_diag()
     replicas = 1 if diag else e_slots // e_total
     if ((e_slots != e_total + ep * diag) if diag else (e_slots % e_total or ep % replicas)
-            or gate_l.shape[0] != t_local):
-        raise ValueError(f"gating {gate_l.shape}, {g_local} slots x {ep} shards, diag {diag}")
+            or w_router.shape[1] != hidden):
+        raise ValueError(f"router {w_router.shape}, {g_local} slots x {ep} shards, diag {diag}")
+    for knob in ("Q38JAX_MOE_PROBE_ROUTE", "Q38MM_MOE_SPREAD_PAD_ROWS"):
+        if os.environ.get(knob, "") not in ("", "0"):
+            raise ValueError(f"{knob}: routing is fused in moe_route, which has no such mode")
     inter = w1.shape[wi + 2] // 2
     if t_local % 8:
         raise ValueError(f"t_local {t_local} must be a multiple of 8")
     T = ep * t_local
     ragged_stride = ragged_stride_bound(T, topk, e_slots, capacity)
-    block = routing_block(t_local, topk)
     kfn = build_fused_ep_moe_kernel(
         g_local=g_local,
         capacity=capacity,
@@ -683,56 +603,39 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     if tok_bits + 16 > 31:
         raise ValueError(f"{T} tokens: packed slab rows need T <= 2**15")
 
-    scores = jax.nn.softmax(gate_l, axis=-1)
-    select_rows = MAX_ROUTING_BLOCK
-    while t_local % select_rows:
-        select_rows //= 2
-    topk_weights, topk_idx, expert_counts = pallas_select(
-        scores, topk=topk, block_rows=select_rows, counts=True)
-    probe = os.environ.get("Q38JAX_MOE_PROBE_ROUTE", "")
-    if probe:  # timing probe only (wrong output): a fixed routing shape replaces the router's
-        topk_idx = _probe_route(probe, me, t_local, topk, e_total, ep).astype(topk_idx.dtype)
-        expert_counts = None
-    # A row of scores carrying no real value routes nowhere (see the baseline).
-    row_routes = jnp.any(jnp.isfinite(scores), axis=-1, keepdims=True)
+    route = route_tokens(x_l, w_router, 0 if layer is None else layer, me, topk=topk, ep=ep,
+                         diag=diag, slots=e_total + ep * diag, tile_m=capacity)
+    topk_weights = route.weights[:, :topk]
+    row_routes = route.weights[:, topk:topk + 1] > 0  # finite scores (see the baseline select)
     if renormalize:
         denom = topk_weights.sum(axis=-1, keepdims=True)
         topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
     topk_weights = jnp.where(row_routes, topk_weights, 0.0)
-    if _env_on("Q38MM_MOE_SPREAD_PAD_ROWS", "0"):  # prefill chunks carry no zero pad rows
-        # A zero row's output is zero for any routing; spread such rows over all experts with
-        # weight 0 so padded rows do not pile onto one rank.
-        zero_row = ~jnp.any(x_l != 0, axis=-1, keepdims=True)
-        row_id = me * t_local + jnp.arange(t_local, dtype=jnp.int32)[:, None]
-        spread = (row_id * topk + jnp.arange(topk, dtype=jnp.int32)[None, :]) % e_total
-        topk_idx = jnp.where(zero_row, spread.astype(topk_idx.dtype), topk_idx)
-        topk_weights = jnp.where(zero_row, jnp.zeros_like(topk_weights), topk_weights)
-        expert_counts = None
-    topk_idx = topk_idx.astype(jnp.int32)
     tok_l = me * t_local + jnp.arange(t_local, dtype=jnp.int32)
     packed_l = jnp.left_shift(amax_l[:, 0], tok_bits) | tok_l
-    hist_e = pair_block_hist(topk_idx.reshape(t_local * topk // block, block), e_total)
-    counts_l = hist_e.sum(axis=0) if expert_counts is None else expert_counts
     window = token_gather_window_rows(capacity)
     if ragged_stride % HIDDEN_LANE_BLOCK or window % HIDDEN_LANE_BLOCK:
         raise ValueError(f"slab stride {ragged_stride} / window {window}: not lane-block rows")
     tok_rows = (ragged_stride + window) // HIDDEN_LANE_BLOCK
     scale_rows = act_scale_slab_rows(ragged_stride)
-    plan = dict(me=me, e_total=e_total, e_slots=e_slots, ep=ep, t_local=t_local, topk=topk,
-                block=block, capacity=capacity, ragged_stride=ragged_stride)
-    if replicas > 1:
-        routing, packed = _slab_by_scatter(topk_idx, packed_l, counts_l, q_g,
-                                           replicas=replicas, **plan)
+    recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_slots, ROWBLK)
+    mirror_size = arrival_mirror_rows(recv_rows, e_slots, capacity) * capacity
+    if replicas > 1:  # slots are experts (no diag)
+        routing, packed = _slab_by_scatter(
+            route.pairs[:, SLOT * FIELD: SLOT * FIELD + topk], packed_l, route.counts[0], q_g,
+            replicas=replicas, me=me, e_total=e_total, e_slots=e_slots, ep=ep, t_local=t_local,
+            topk=topk, block=routing_block(t_local, topk), capacity=capacity,
+            ragged_stride=ragged_stride)
     else:
-        routing, packed = _slab_by_sorted_lists(topk_idx, packed_l, hist_e, counts_l, diag=diag,
-                                                **plan)
+        routing, packed = _slab_by_route(
+            route, packed_l, me=me, e_slots=e_slots, ep=ep, t_local=t_local, topk=topk,
+            capacity=capacity, ragged_stride=ragged_stride, mirror_limit=mirror_size - 1)
     token_gather, scale_slab = unpack_slab(
         packed, tok_bits=tok_bits, n_tokens=T, tok_rows=tok_rows, scale_rows=scale_rows,
         pallas=dense)
     block_tables = shard_transport_tables_in_blocks(routing, me, e_total=e_slots, ep=ep)
     row_tables = shard_push_tables_in_rows(routing, me, e_total=e_slots, ep=ep)
     expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_slots, ep=ep)
-    recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_slots, ROWBLK)
     visit, _ = expert_visit_list(expert_rows, g_local)
     counts = shard_count_vector(routing, expert_rows, me, e_total=e_slots, ep=ep)
     kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
@@ -741,7 +644,6 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     vmem = (dense and combine_step_tokens(t_local) > 0
             and env_choice("Q38JAX_MOE_COMBINE", "vmem", ("vmem", "dma")) == "vmem")
     if vmem:
-        mirror_size = arrival_mirror_rows(recv_rows, e_slots, capacity) * capacity
         words = hidden // (4 * HIDDEN_LANE_BLOCK)
         tables = (jnp.minimum(routing.pos.reshape(-1), recv_rows - 1) * words,
                   jnp.minimum(routing.mirror_pos.reshape(-1), mirror_size - 1),

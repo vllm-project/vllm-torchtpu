@@ -876,21 +876,9 @@ def build_routing_tables_sharded(
         rows_by_dest = gathered.rows_by_dest
     my_off = jnp.cumsum(my_hist, axis=0) - my_hist
 
-    run_rows = rows_by_dest.T
-    run_rows_aligned = (run_rows + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
-    run_start_aligned = jnp.cumsum(run_rows_aligned, axis=1) - run_rows_aligned
-    expert_rows_aligned = run_rows_aligned.sum(axis=1)
-    rows_by_shard = expert_rows_aligned.reshape(ep, g_local)
-    local_base = jnp.cumsum(rows_by_shard, axis=1) - rows_by_shard
-    expert_base = (
-        local_base + (jnp.arange(ep, dtype=jnp.int32)[:, None] * shard_stride)
-    ).reshape(e_total)
-    region_rows = run_rows_aligned.reshape(ep, g_local, ep)
-    rows_per_dest = region_rows.transpose(2, 0, 1).reshape(ep, ep * g_local)
-    recv_base = (jnp.cumsum(rows_per_dest, axis=1) - rows_per_dest).reshape(
-        ep, ep, g_local
-    )
-    recv_rows = rows_per_dest.sum(axis=1)
+    c = count_tables(rows_by_dest, ep=ep, shard_stride=shard_stride)
+    run_rows_aligned, run_start_aligned = c.run_rows_aligned, c.run_start_aligned
+    expert_base, recv_base = c.expert_base, c.recv_base
 
     # For a pair in this rank's token block the source prefix cancels from
     # the arrival row, leaving the destination receive base plus its offset
@@ -935,22 +923,52 @@ def build_routing_tables_sharded(
         run_start_aligned=run_start_aligned, shard_stride=shard_stride)
 
     return ShardRoutingTables(
-        pos=pos,
-        mirror_pos=mirror_pos,
-        run_tiles=run_tiles,
-        slab_row=slab_row,
-        run_rows=run_rows,
-        run_rows_aligned=run_rows_aligned,
-        run_start_aligned=run_start_aligned,
-        region_rows=region_rows,
-        recv_base=recv_base,
-        recv_rows=recv_rows,
-        expert_rows_aligned=expert_rows_aligned,
-        expert_base=expert_base,
-        rows_alloc=ep * shard_stride,
-        n_tokens=T,
-        topk=K,
+        pos=pos, mirror_pos=mirror_pos, run_tiles=run_tiles, slab_row=slab_row, **c._asdict(),
+        rows_alloc=ep * shard_stride, n_tokens=T, topk=K)
+
+
+class CountTables(NamedTuple):
+    """The routing plan's tables that depend only on the [ep, e_total] count table."""
+
+    run_rows: jax.Array
+    run_rows_aligned: jax.Array
+    run_start_aligned: jax.Array
+    region_rows: jax.Array
+    recv_base: jax.Array
+    recv_rows: jax.Array
+    expert_rows_aligned: jax.Array
+    expert_base: jax.Array
+
+
+def count_tables(rows_by_dest, *, ep, shard_stride):
+    e_total = rows_by_dest.shape[1]
+    g_local = e_total // ep
+    run_rows = rows_by_dest.T
+    run_rows_aligned = (run_rows + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
+    run_start_aligned = jnp.cumsum(run_rows_aligned, axis=1) - run_rows_aligned
+    expert_rows_aligned = run_rows_aligned.sum(axis=1)
+    rows_by_shard = expert_rows_aligned.reshape(ep, g_local)
+    local_base = jnp.cumsum(rows_by_shard, axis=1) - rows_by_shard
+    expert_base = (
+        local_base + (jnp.arange(ep, dtype=jnp.int32)[:, None] * shard_stride)
+    ).reshape(e_total)
+    region_rows = run_rows_aligned.reshape(ep, g_local, ep)
+    rows_per_dest = region_rows.transpose(2, 0, 1).reshape(ep, ep * g_local)
+    recv_base = (jnp.cumsum(rows_per_dest, axis=1) - rows_per_dest).reshape(
+        ep, ep, g_local
     )
+    return CountTables(run_rows, run_rows_aligned, run_start_aligned, region_rows, recv_base,
+                       rows_per_dest.sum(axis=1), expert_rows_aligned, expert_base)
+
+
+def routing_tables_from_counts(c, pos, mirror_pos, *, ep, shard_stride, n_tokens, topk, tile_m):
+    """ShardRoutingTables from count_tables of the exchanged [ep, e_total] count table, with the
+    caller's own arrival rows and mirror elements (moe_route); no slab rows."""
+    return ShardRoutingTables(
+        pos=pos, mirror_pos=mirror_pos,
+        run_tiles=mirror_run_tiles(c.run_start_aligned, c.run_rows_aligned, tile_m),
+        slab_row=None, **c._asdict(), rows_alloc=ep * shard_stride, n_tokens=n_tokens,
+        topk=topk)
 
 
 def _local_slab_row(expert_blocks, me, *, g_local, ep, n_blocks, blocks_per_dest, window,
