@@ -172,6 +172,8 @@ def _combine_arrivals(
             out_dtype=out_dtype,
         )
         return combine(arrivals, coef, rows)
+    # TODO(#3893): Stream pos and coef in SMEM windows so large steps stay on
+    # the combine kernel.
     if combine_step_tokens(t_local):
         logger.info_once(
             "fused_ep_moe_v2: combine kernel scalar prefetch (%d bytes for "
