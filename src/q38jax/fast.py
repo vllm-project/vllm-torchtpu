@@ -651,7 +651,7 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int | jax.Array, conv: tuple[jax.Arr
             tails.append(tail[-st.shape[0] :])
         q, k, v = outs
     with jax.named_scope("proj"):
-        z = _bf(wmm(a_in, w["wz"], gi))
+        z = wmm(a_in, w["wz"], gi, BF16)
         b = _bf(mm(a_in, w["wb"][gi])).astype(F32)
         a = _bf(mm(a_in, w["wa"][gi])).astype(F32)
     g = -jnp.exp(w["A_log"][gi].astype(F32)) * jax.nn.softplus(a + w["dt_bias"][gi].astype(F32))
@@ -880,7 +880,7 @@ def _indexer_proj(a_in, w, pos_l, fused: tuple | None) -> tuple[jax.Array, jax.A
         qi, k_raw = qsa_proj.proj_norm_rope(a_in, ws["widx"], li, w["iq_norm"], C.DIDX,
                                             C.NIDX * C.DIDX, C.DIDX, cos, sin)
         return qi.reshape(tl, C.NIDX, C.DIDX), k_raw
-    idx = mm(a_in, w["widx"]) if fused is None else wmm(a_in, fused[0]["widx"], fused[1])
+    idx = mm(a_in, w["widx"]) if fused is None else wmm(a_in, fused[0]["widx"], fused[1], BF16)
     qi = _bf(R.rope(_bf(R.gemma_rms(_bf(idx[:, : C.NIDX * C.DIDX].reshape(tl, C.NIDX, C.DIDX)),
                                     w["iq_norm"])), pos_l))
     return qi, _bf(idx[:, C.NIDX * C.DIDX :])
@@ -1024,7 +1024,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
             selection_runs=runs, gate=gate if gated else None,
             out_weight=w["wo"] if gated and not dyn_wo else None)
         if gated:
-            return _bf(wmm(o, wstk["wo"], win.li)) if dyn_wo else o
+            return wmm(o, wstk["wo"], win.li, BF16) if dyn_wo else o
         y = _bf(_bf(o).astype(F32) * jax.nn.sigmoid(gate.astype(F32))).reshape(rows, C.NQ * C.HD)
         return _bf(mm(y, w["wo"]))
 
@@ -1311,7 +1311,7 @@ def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array]
         rows, x = jax.lax.optimization_barrier((moe_fused.quant_dense_rows(m_in), m_in))
     if rows is not None:
         wire = (moe_fused.gather_wire(rows[0], AX, ep), rows[1])
-    gate = _bf(wmm(x, w["router"], layer)).astype(F32)
+    gate = wmm(x, w["router"], layer, BF16).astype(F32)
     sgu = wmm(x, w["sw13"], layer)
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(mm(x, w["sgate"][layer]))[:, 0], layer)
@@ -1414,7 +1414,7 @@ def _layer(s: _Stack, weights: dict, conv: dict, l: int | jax.Array, j: int, slo
             y, new_tails, ss = gdn_local(a_in, weights["gdn"], gi,
                                          tuple(conv[n][gi] for n in _CONV), ssm[gi])
             with jax.named_scope("out"):
-                out = _bf(wmm(y, weights["gdn"]["wout"], gi))
+                out = wmm(y, weights["gdn"]["wout"], gi, BF16)
         ssm = ssm.at[gi].set(ss)
         tails = tuple(t.at[gi].set(v) for t, v in zip(tails, new_tails))
     with jax.named_scope("hc"):
