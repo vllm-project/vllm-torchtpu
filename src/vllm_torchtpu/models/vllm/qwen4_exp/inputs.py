@@ -45,7 +45,7 @@ def ngram_context_from_store(
         1 - ngram_size, 0, dtype=torch.int64, device=token_store.device
     )
     gathered = token_store[row_indices[:, None], columns.clamp(min=0)]
-    return torch.where(columns >= 0, gathered.to(torch.int64), eos_token_id)
+    return torch.where(columns >= 0, gathered.to(torch.int32), eos_token_id)
 
 
 def ngram_window_from_host(
@@ -167,7 +167,8 @@ def fused_step_inputs(
     ``ngram_window_from_host`` array. ``previous`` / ``current`` are the
     packed records (``pack_recent_record``); ``current`` is updated in place
     exactly like ``_speculative_ngram_context``. Returns
-    (context, history, slots, valid_tokens), context and history as int64.
+    (context, history, slots, valid_tokens), context int64 and history int32
+    (token ids; the model's n-gram hash widens them itself).
     The bookkeeping runs in ``scalars``' dtype: int32 from the adapter, with
     the window and the records int32 too (token ids, positions and row
     numbers; int64 compiles to paired 32-bit ops on the TPU). With ``functional``
@@ -231,7 +232,7 @@ def fused_step_inputs(
     valid_tokens = (
         torch.arange(ids.shape[0], dtype=starts.dtype, device=ids.device) < starts[-1]
     )
-    out = (context.to(torch.int64), history.to(torch.int64), slots, valid_tokens)
+    out = (context.to(torch.int64), history.to(torch.int32), slots, valid_tokens)
     if functional:
         out += (record if spec_window else None,)
     if substitution is not None:
@@ -503,7 +504,7 @@ class Qwen4ExpAdapter:
             tables.append(table)
         kwargs = dict(
             query_start_loc=starts,
-            ngram_context=history,
+            ngram_context=history.to(torch.int32),
             state_slots=slots,
             context_lens=context,
             valid_tokens=torch.arange(snapshot.num_tokens, device=runner.device)
@@ -961,7 +962,7 @@ class Qwen4ExpAdapter:
             ngram_context=torch.full(
                 (num_reqs, self.config.ngram_size - 1),
                 self.config.eos_token_id,
-                dtype=torch.int64,
+                dtype=torch.int32,
                 device=device,
             ),
             state_slots=slots,

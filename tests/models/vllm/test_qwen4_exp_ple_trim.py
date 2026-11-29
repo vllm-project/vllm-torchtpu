@@ -50,9 +50,13 @@ def test_ngram_ids_match_int64_hash() -> None:
             context[torch.rand(context.shape, generator=gen) < 0.1] = eos
             request, chunk_pos = token_requests(torch.tensor(qsl), num_tokens)
             args = (input_ids, context, request, chunk_pos, multipliers, sizes, offsets)
-            got = ngram_ids(*args, eos_token_id=eos, heads_per_ngram=heads_per_ngram)
-            assert got.dtype == torch.int32
-            assert torch.equal(got.long(), _int64_ngram_ids(*args))
+            want = _int64_ngram_ids(*args)
+            # The runner hands ngram_context over as int32.
+            for ctx in (context, context.to(torch.int32)):
+                args = (input_ids, ctx, request, chunk_pos, multipliers, sizes, offsets)
+                got = ngram_ids(*args, eos_token_id=eos, heads_per_ngram=8)
+                assert got.dtype == torch.int32
+                assert torch.equal(got.long(), want)
 
 
 @pytest.mark.parametrize(

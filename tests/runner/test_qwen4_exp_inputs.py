@@ -209,6 +209,7 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(monkeypatch, 
     assert kwargs["main_block_table"].max().item() == 1
     assert adapter.token_store.shape == (8, 4096)
     assert kwargs["ngram_context"].tolist() == [[248044, 248044]] * 8
+    assert kwargs["ngram_context"].dtype == torch.int32
     assert "ple_raw_embeddings" not in kwargs
     logits.assert_not_called()
     runner.input_batch.num_reqs = 1
@@ -238,6 +239,7 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(monkeypatch, 
     assert not kwargs["valid_tokens"].any()
     assert kwargs["state_slots"].tolist() == [-1] * 8
     assert kwargs["ngram_context"].tolist() == [[248044, 248044]] * 8
+    assert kwargs["ngram_context"].dtype == torch.int32
     assert "ple_raw_embeddings" not in kwargs
     for value in (
         kwargs["query_start_loc"],
@@ -445,6 +447,7 @@ def test_fused_prepare_inputs_matches_eager(
         if check == "fault":
             continue
         assert eager.keys() == fused.keys()
+        assert fused["ngram_context"].dtype == torch.int32
         for key in eager:
             assert eager[key].dtype == fused[key].dtype, (step, key)
             assert torch.equal(eager[key], fused[key]), (step, key)

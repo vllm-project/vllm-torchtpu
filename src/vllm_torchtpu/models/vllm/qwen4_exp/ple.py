@@ -229,9 +229,8 @@ def ngram_ids(
     if max(o + v for o, v in zip(offsets, vocab_sizes, strict=True)) > 2**31:
         raise ValueError("n-gram table rows must fit int32")
     tokens = input_ids.long()
-    context = ngram_context.long()
     num_tokens = tokens.shape[0]
-    context_len = context.shape[-1]
+    context_len = ngram_context.shape[-1]
 
     # Walk predecessors from newest to oldest. Everything behind an EOS reads
     # as EOS, which is how the reference resets the n-gram history.
@@ -242,7 +241,7 @@ def ngram_ids(
     for shift in range(1, context_len + 1):
         from_step = F.pad(tokens, (shift, 0))[:num_tokens]
         column = (context_len - shift + chunk_pos).clamp(0, context_len - 1)
-        from_context = request_rows(context, request, column)
+        from_context = request_rows(ngram_context, request, column).long()
         token = torch.where(chunk_pos >= shift, from_step, from_context)
         token = torch.where(crossed, eos, token)
         crossed = crossed | (token == eos_token_id)
