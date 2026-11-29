@@ -29,6 +29,10 @@ import json
 from pathlib import Path
 from typing import Any, NamedTuple
 
+# Guards exactly-at-threshold gate comparisons against binary floating-point
+# error (e.g. 0.88 - 0.90 == -0.020000000000000018, not -0.02).
+FLOAT_EPSILON = 1e-9
+
 POLICY_KEY = "_policy"
 DEVELOPMENT = "development"
 FROZEN = "frozen"

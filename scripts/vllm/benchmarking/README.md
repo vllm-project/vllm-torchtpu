@@ -85,7 +85,7 @@ python3 scripts/vllm/benchmarking/check_regression.py \
   --baseline scripts/vllm/benchmarking/baselines/perf/<chip>/<config>.baseline.json
 ```
 
-#### Roofline report (`--roofline-targets`)
+#### Roofline speed gate (`--roofline-targets`)
 
 `baselines/perf/<chip>/roofline_targets.json` (for example
 `baselines/perf/v7x/roofline_targets.json`) holds modeled output throughput per
@@ -100,28 +100,35 @@ appear in both maps. The other fields describe the model run and are not read.
 
 Pass `--roofline-targets <file>` and `--config-name <config>` in perf check mode
 to print each measured cell as a percentage of its target. `--baseline` is then
-optional, so one run can check the baseline, print the report, or do both. The
-report is advisory: a ratio never changes the exit code.
+optional, so one run can check the baseline, check roofline targets, or do both.
+The report stays advisory (`exit 0`) until `--min-roofline-ratio` is passed.
 
 - The measured value is the cell's `output_throughput` divided by the physical
   chip count (`--chips <N>`, or else the config's `num_chips`). When an explicit
   chip count differs from the modeled `num_chips`, a `NOTE:` line is printed to
   stderr.
-- A cell whose target has `status` `unverified` is marked
-  `ADVISORY (unverified)`.
+- Add `--min-roofline-ratio <float>` (for example `0.8`) to turn the roofline
+  report into a blocking gate on `status == "ok"` cells. Cells with
+  `status == "unverified"` stay advisory unless `--enforce-unverified-rooflines`
+  is also passed. A gated cell fails the gate when it has no result file, like
+  a baseline cell with no result, or when its `output_throughput` is missing,
+  negative, or non-finite. If no non-`oom` measured cell matches a target cell
+  in blocking mode, the run exits `2` before printing any table.
 - A measured cell is listed as `SKIP` when the config has no target for it,
-  when its target has `status` `oom`, or when its result has a missing,
-  negative, or non-finite `output_throughput`. A target cell that was not
-  measured is not listed.
+  when its target has `status` `oom`, or (when the cell is not gated) when its
+  result has a missing, negative, or non-finite `output_throughput`. A
+  target cell that was not measured is listed only when it is gated.
 - A config under `not_modeled`, or not listed in either map, prints a
   not-modeled note instead of a table and keeps the baseline exit code. Such a
   run needs no result files unless `--baseline` is also given.
 
-The run exits `2` when the targets file is malformed, when `--chips` is invalid,
-when no chip count is known, or when a modeled config's results directory has no
-`isl*_osl*_c*.json` files. `--roofline-targets` needs `--config-name`, and
-`--config-name` and `--chips` need `--roofline-targets`. All three flags are
-usage errors outside perf check mode.
+The run exits `2` when the targets file is malformed, when a chip or ratio flag
+is invalid, when no chip count is known, or when a modeled config's results
+directory has no `isl*_osl*_c*.json` files. `--roofline-targets` needs
+`--config-name`, `--min-roofline-ratio` needs `--roofline-targets`,
+`--enforce-unverified-rooflines` needs `--min-roofline-ratio`, and
+`--config-name` and `--chips` need `--roofline-targets`. All five roofline and
+chip flags are usage errors outside perf check mode.
 
 ```bash
 python3 scripts/vllm/benchmarking/check_regression.py \
@@ -129,7 +136,8 @@ python3 scripts/vllm/benchmarking/check_regression.py \
   --results-dir <DIR> \
   --roofline-targets scripts/vllm/benchmarking/baselines/perf/v7x/roofline_targets.json \
   --config-name qwen3.5-397b-fp8-tp1-dp8-ep \
-  --chips 4
+  --chips 4 \
+  --min-roofline-ratio 0.8
 ```
 
 ### Accuracy (`--mode eval`)
