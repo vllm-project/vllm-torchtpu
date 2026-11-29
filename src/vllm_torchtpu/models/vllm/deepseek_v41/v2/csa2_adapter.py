@@ -478,15 +478,12 @@ def _metadata_tables(
 
     Each page lookup runs once over the stacked tables: a small TensorCore
     gather costs ~1-2 us of fixed overhead, so G per-table lookups in every
-    stage cost more than copying G small tables once. The request, window
-    and bound computation does not depend on the table.
+    stage cost more than copying G small tables once.
     """
-    metadata, bounds, records = jax.vmap(
-        lambda table: _metadata(
-            table, starts, positions, minimum, page_size, page_stride, 0, non_causal
-        )
-    )(jnp.stack(tables))
-    return metadata, bounds[0], records
+    return _metadata(
+        jnp.stack(tables), starts, positions, minimum, page_size, page_stride, 0,
+        non_causal,
+    )
 
 
 def _fake_metadata_tables(tables, starts, positions, minimum, page_size, *_):
