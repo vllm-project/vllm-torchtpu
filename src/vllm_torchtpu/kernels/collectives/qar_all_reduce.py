@@ -631,6 +631,16 @@ def _put_body(q_cw, s_cw, q_cc, s_cc, f_cw, f_cc):
 # with every other part.
 _PARTS = int(os.environ.get("TPU_TP_QAR_PARTS", "2"))
 _D2D_STAGGER = os.environ.get("TPU_TP_QAR_D2D_STAGGER", "0") == "1"
+_INTERPRET = None  # tests: pltpu.InterpretParams() runs the fused call on CPU
+
+
+def parts_for(rows: int, parts: int) -> int:
+    """Row parts for `rows`: halve `parts` (down to 2) until every part keeps
+    at least two 256-row tiles."""
+    nh = parts
+    while nh > 2 and rows < nh * 2 * _TILE:
+        nh //= 2
+    return nh
 
 
 @functools.cache
@@ -835,6 +845,7 @@ def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
         # partitioner refuses a side-effecting custom call without a sharding; the
         # used output keeps the call alive, like tp_all_reduce.
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
+        **({"interpret": _INTERPRET} if _INTERPRET is not None else {}),
         name=f"qar_fused-t_{t}-h_{h}" + (f"-p_{nh}" if nh != 2 else "") + ("-st" if stagger else ""),
     )
 
@@ -846,11 +857,8 @@ def all_reduce_v2(x: jax.Array, me: jax.Array, tab: np.ndarray, parts: int | Non
     rows, h = x.shape
     if h % (2 * 2 * 4 * 128):
         raise ValueError(f"hidden {h} must split into 16 lane-aligned chunks")
-    nh = _PARTS if parts is None else parts
+    nh = parts_for(rows, _PARTS if parts is None else parts)
     st = _D2D_STAGGER if stagger is None else stagger
-    # Fewer parts for small inputs: every part keeps at least two tiles.
-    while nh > 2 and rows < nh * 2 * _TILE:
-        nh //= 2
     t = -(-rows // (nh * _TILE)) * (nh * _TILE)
     if t != rows:
         x = jnp.pad(x, ((0, t - rows), (0, 0)))
