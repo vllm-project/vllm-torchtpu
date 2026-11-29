@@ -2,7 +2,8 @@
 
 Each device runs Q38JAX_SCT_CALLS sequential top-512 calls over its own [rows, n] f32 score bits.
 kind 0: random positive scores; 1: zeros with the last 1024 columns positive (a zero-cache row
-past k positives); 2: zeros with the last 256 positive (k-th score 0). The reference is the default
+past k positives); 2: zeros with the last 256 positive (k-th score 0). Q38JAX_SCT_FLOORS=1: prefilter floors from
+XLA (class_floors) instead of the kernel's class-max pass. The reference is the default
 kernel (variants must select the same columns in the same order). Sweep with --checkout <wt>
 --roots src.
 """
@@ -27,10 +28,15 @@ TOPOLOGY = "2x2x1"
 
 for _m in [m for m in sys.modules if m == "q38jax" or m.startswith("q38jax.")]:
     del sys.modules[_m]
-from q38jax.baseline_kernels.sparsecore_topk import sparsecore_topk  # noqa: E402
+from q38jax.baseline_kernels.sparsecore_topk import class_floors, sparsecore_topk  # noqa: E402
 from q38jax.env import env_bool  # noqa: E402
 
 K = 512
+
+
+def _row_len() -> int:
+    """Q38JAX_SCT_LEN: row lengths (live columns), default the whole row."""
+    return int(os.environ.get("Q38JAX_SCT_LEN", str(1 << 30)))
 
 
 @dataclass(frozen=True, order=True)
@@ -78,12 +84,15 @@ class Q38JaxScTopk(JaxBenchCase):
         calls = int(os.environ.get("Q38JAX_SCT_CALLS", "4"))
         bounded = env_bool("Q38JAX_SC_BOUNDED", False)
         prefilter = env_bool("Q38JAX_SC_PREFILTER", False)
+        floors = env_bool("Q38JAX_SCT_FLOORS", False)
 
         def body(s):
             outs = []
             for c in range(calls):
-                lens = jnp.full((s.shape[0],), s.shape[1] - c, jnp.int32)
-                outs.append(sparsecore_topk(s, K, lens, bounded_copy=bounded, prefilter=prefilter))
+                lens = jnp.full((s.shape[0],), min(s.shape[1], _row_len()) - c, jnp.int32)
+                fl = class_floors(s, lens, K) if floors else None
+                outs.append(sparsecore_topk(s, K, lens, bounded_copy=bounded, prefilter=prefilter,
+                                            row_floors=fl))
             return jnp.stack(outs)
 
         return jax.shard_map(body, in_specs=(P("x"),), out_specs=P(None, "x"), check_vma=False)(inputs["s"])
@@ -93,7 +102,8 @@ class Q38JaxScTopk(JaxBenchCase):
         calls = int(os.environ.get("Q38JAX_SCT_CALLS", "4"))
 
         def body(s):
-            return jnp.stack([sparsecore_topk(s, K, jnp.full((s.shape[0],), s.shape[1] - c, jnp.int32))
+            return jnp.stack([sparsecore_topk(s, K, jnp.full((s.shape[0],), min(s.shape[1], _row_len()) - c,
+                                                             jnp.int32))
                               for c in range(calls)])
 
         return jax.shard_map(body, in_specs=(P("x"),), out_specs=P(None, "x"), check_vma=False)(inputs["s"])

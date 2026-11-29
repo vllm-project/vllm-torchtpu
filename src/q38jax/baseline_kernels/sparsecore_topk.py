@@ -108,6 +108,7 @@ def _topk_body(
     local_idxs_hbm: Any = None,
     bounded_copy: bool = False,
     prefilter: bool = False,
+    floors: bool = False,
 ):
     dcp_merge = local_idxs_hbm is not None
     num_subcores = 16
@@ -226,11 +227,41 @@ def _topk_body(
             body
         )  # pytype: disable=bad-argument-type
 
-    def _prefilter(scores_vmem, i_hi, walk_chunks, use):
+    def class_floor(scores_vmem, nacc, nblk, int_min):
+        """L = min over the k column classes of the class max, and whether several classes top out
+        at exactly L."""
+        # Raw bits: a class holding a key >= 0 has its true max; a min below 0 (a class without
+        # nonnegative scores) disables the filter.
+        def blk(r, accs):
+            return tuple(
+                jnp.maximum(a, scores_vmem[pl.ds((r * nacc + j) * LANES, LANES)])
+                for j, a in enumerate(accs)
+            )
+
+        accs = plsc.parallel_loop(
+            0, nblk, unroll=1,
+            carry=tuple(jnp.full((LANES,), int_min, jnp.int32) for _ in range(nacc)),
+        )(blk)  # pytype: disable=bad-argument-type
+        m = accs[0]
+        for a in accs[1:]:
+            m = jnp.minimum(m, a)
+        glob_vmem[pl.ds(0, LANES)] = m
+        lim = vec_at(glob_vmem, 0)
+        for lane in range(1, LANES):
+            lim = jnp.minimum(lim, glob_vmem[pl.ds(lane, LANES)][0])
+        # Bits >= 0 order as keys and every negative-float bit pattern is below lim >= 0.
+        lim = jnp.where(lim >= 0, lim, int_min)
+        eq_classes = jnp.zeros((LANES,), jnp.int32)
+        for a in accs:
+            eq_classes = eq_classes + (a == lim).astype(jnp.int32)
+        return lim, plsc.cumsum(eq_classes)[LANES - 1] > 1
+
+    def _prefilter(scores_vmem, len_slice_vmem, i_hi, walk_chunks, use):
         """q38jax: compacts the row in place to the keys that can win, original columns in
         cand_idx_vmem; returns the candidate count. L = min over the k column classes (column % k)
         of the class max, so >= k keys are >= L: keep keys > L and the first k keys == L (ties
-        go to lower columns). Same winners, in the same column order."""
+        go to lower columns). Same winners, in the same column order. floors: L and the tie hint
+        come precomputed in lanes 1 and 2 of the row's lengths vector (row_floors)."""
         # Rows under PREFILTER_MIN_CHUNKS vectors skip it (its fixed per-row cost dominates).
         glob_vmem[pl.ds(3 * LANES, LANES)] = jnp.full((LANES,), i_hi, jnp.int32)
 
@@ -254,27 +285,11 @@ def _topk_body(
 
             plsc.parallel_loop(walk_chunks, nblk * nacc, unroll=1)(pad)
 
-            # Raw bits: a class holding a key >= 0 has its true max; a min below 0 (a class without
-            # nonnegative scores) disables the filter.
-            def blk(r, accs):
-                return tuple(
-                    jnp.maximum(a, scores_vmem[pl.ds((r * nacc + j) * LANES, LANES)])
-                    for j, a in enumerate(accs)
-                )
-
-            accs = plsc.parallel_loop(
-                0, nblk, unroll=1,
-                carry=tuple(jnp.full((LANES,), int_min, jnp.int32) for _ in range(nacc)),
-            )(blk)  # pytype: disable=bad-argument-type
-            m = accs[0]
-            for a in accs[1:]:
-                m = jnp.minimum(m, a)
-            glob_vmem[pl.ds(0, LANES)] = m
-            lim = vec_at(glob_vmem, 0)
-            for lane in range(1, LANES):
-                lim = jnp.minimum(lim, glob_vmem[pl.ds(lane, LANES)][0])
-            # Bits >= 0 order as keys and every negative-float bit pattern is below lim >= 0.
-            lim = jnp.where(lim >= 0, lim, int_min)
+            if floors:
+                hint = len_slice_vmem[pl.ds(0, LANES)]
+                lim, ties_first = hint[1], hint[2] != 0
+            else:
+                lim, ties_first = class_floor(scores_vmem, nacc, nblk, int_min)
 
             def compact(col_cap):
                 # Columns below col_cap (whole vectors) keep keys >= L, the rest keys > L: two loops,
@@ -326,10 +341,6 @@ def _topk_body(
             # Many classes topping out at exactly L (all-zero prior context) predict a tie at the
             # k-th key: find the tie cap first and compact once. Otherwise compact the keys above
             # L, and only under k of them add the ties in a second pass.
-            eq_classes = jnp.zeros((LANES,), jnp.int32)
-            for a in accs:
-                eq_classes = eq_classes + (a == lim).astype(jnp.int32)
-            ties_first = plsc.cumsum(eq_classes)[LANES - 1] > 1
             put(1, 0)
 
             @pl.when(ties_first)
@@ -388,7 +399,7 @@ def _topk_body(
         walk_chunks = _cdiv_dyn(i_hi)
         use_pf = walk_chunks >= PREFILTER_MIN_CHUNKS
         if prefilter:
-            i_hi = _prefilter(scores_vmem, i_hi, walk_chunks, use_pf)
+            i_hi = _prefilter(scores_vmem, len_slice_vmem, i_hi, walk_chunks, use_pf)
             walk_chunks = _cdiv_dyn(i_hi)
 
         zero_hist(l0_chunks)
@@ -902,6 +913,7 @@ def _sc_topk_direct(
     scheduling_group_id: int | None = None,
     bounded_copy: bool = False,
     prefilter: bool = False,
+    row_floors: jax.Array | None = None,  # i32[b, 2]
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Single-stage SparseCore top-k on 32 subcores.
 
@@ -941,7 +953,13 @@ def _sc_topk_direct(
     lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b))
     if p > 1:
         lengths = jnp.repeat(lengths, p)
-    lengths_2d = jnp.pad(lengths[:, None], ((0, 0), (0, LANES - 1)))
+    if row_floors is not None:
+        if not prefilter or row_floors.shape != (b, 2):
+            raise ValueError(f"row_floors {row_floors.shape} needs prefilter and shape {(b, 2)}")
+        hint = jnp.pad(row_floors.astype(jnp.int32), ((0, padded_b - b), (0, 0)))
+        lengths_2d = jnp.pad(jnp.concatenate([lengths[:, None], hint], 1), ((0, 0), (0, LANES - 3)))
+    else:
+        lengths_2d = jnp.pad(lengths[:, None], ((0, 0), (0, LANES - 1)))
     if bounded_copy:
         # Keep the lengths a buffer: XLA folds lengths known at compile time into
         # a literal, which the SparseCore lowering cannot address as an operand.
@@ -1003,6 +1021,7 @@ def _sc_topk_direct(
         return_scores=return_scores,
         bounded_copy=bounded_copy,
         prefilter=prefilter,
+        floors=row_floors is not None,
     )
     if local_idxs is not None:
         orig_body = body_fn
@@ -1033,6 +1052,21 @@ def _sc_topk_direct(
         keys_2d = keys.reshape(padded_b, k)[:b]
         return slots_2d, keys_2d
     return slots_2d
+
+
+def class_floors(score_bits: jax.Array, row_lengths: jax.Array, k: int) -> jax.Array:
+    """row_floors of the prefilter in XLA: [b, 2] (min over column classes c % k of the class max
+    below each row's length, raw bits; whether several classes top out at it)."""
+    b, n = score_bits.shape
+    if n % k:
+        raise ValueError(f"class_floors: {n=} % {k=}")
+    int_min = jnp.int32(np.iinfo(np.int32).min)
+    bits = jnp.where(jnp.arange(n)[None] < row_lengths[:, None], score_bits, int_min)
+    cmax = jnp.max(bits.reshape(b, n // k, k), axis=1)
+    lim = jnp.min(cmax, axis=1)
+    lim = jnp.where(lim >= 0, lim, int_min)
+    ties = jnp.sum(cmax == lim[:, None], axis=1) > 1
+    return jnp.stack([lim, ties.astype(jnp.int32)], 1)
 
 
 def _pick_partition(b: int, n: int, k: int) -> int:
@@ -1078,6 +1112,7 @@ def sparsecore_topk(
     return_scores: bool = False,
     bounded_copy: bool = False,
     prefilter: bool = False,
+    row_floors: jax.Array | None = None,  # i32[b, 2]
 ) -> jax.Array | tuple[jax.Array, jax.Array]:  # i32[b, k] or (i32[b, k], i32[b, k])
     """Exact top-k indices per row, unsorted, -1 suffix-padded.
 
@@ -1087,7 +1122,9 @@ def sparsecore_topk(
     candidates back to HBM.
 
     ``scores`` may be f32 or i32 holding those f32 bits; the comparison is on
-    raw bits either way.
+    raw bits either way. row_floors (prefilter): per row the filter floor L (raw bits, a valid
+    lower bound of the k-th key: class_floor or any looser one) and a nonzero tie hint, which
+    replace the kernel's class-max pass.
     """
     if scores.ndim != 2:
         raise ValueError(f"scores must be 2D, got {scores.shape}")
@@ -1123,6 +1160,7 @@ def sparsecore_topk(
         scheduling_group_id=scheduling_group_id,
         bounded_copy=bounded,
         prefilter=prefilter,
+        row_floors=row_floors,
     )
 
 
