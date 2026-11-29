@@ -819,7 +819,7 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int | jax.Array, conv: tuple[jax.Arr
             tails.append(tail)
         q, k, v = outs
     with jax.named_scope("proj"):
-        b, a = (v.astype(F32) for v in wmm_many(a_in, (w["wb"], w["wa"]), gi, BF16))
+        b, a = (v.astype(F32) for v in wmm_many(a_in, (w["wb_t"], w["wa_t"]), gi, BF16))
     g = -jnp.exp(w["A_log"][gi].astype(F32)) * jax.nn.softplus(a + w["dt_bias"][gi].astype(F32))
     beta = jax.nn.sigmoid(b)
     y, ssm = gdn_cp(q, k, v, a_in, (w["wz"], gi), g, beta, w["norm"], ssm,
@@ -1625,7 +1625,9 @@ def _body(weights, state, ids, ple_e_l, c0, bad):
     # Reshaped once: inside the loop XLA relayouts the whole stack on every call.
     moe = weights["moe"]
     weights = dict(weights, hc=dict(weights["hc"], norm=weights["hc"]["norm"][..., None, :]),
-                   gdn=dict(weights["gdn"], norm=weights["gdn"]["norm"][:, None, :]),
+                   gdn=dict(weights["gdn"], norm=weights["gdn"]["norm"][:, None, :],
+                            wb_t=jnp.swapaxes(weights["gdn"]["wb"], 1, 2),
+                            wa_t=jnp.swapaxes(weights["gdn"]["wa"], 1, 2)),
                    moe=dict(moe, sgate=jnp.swapaxes(moe["sgate"], 1, 2)))
     flat = lambda a: a.reshape((1, -1) + a.shape[3:])  # [nq, 1, pages, ...] -> [1, nq * pages, ...]
     conv = {n: state[n] for n in _CONV}

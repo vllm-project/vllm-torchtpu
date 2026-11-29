@@ -117,7 +117,8 @@ class Q38JaxGdn(JaxBenchCase):
         cspec = {n: P() for n in CONV}
 
         def body(w, a, conv, ssm):
-            w = dict(w, norm=w["norm"][:, None, :])
+            w = dict(w, norm=w["norm"][:, None, :], wb_t=jnp.swapaxes(w["wb"], 1, 2),
+                     wa_t=jnp.swapaxes(w["wa"], 1, 2))
             out_ss = []
             for gi in range(_ng()):
                 with jax.named_scope("gdn"):
