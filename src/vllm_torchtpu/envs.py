@@ -2304,7 +2304,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # runs inside the write kernel (a scalar pass over the tokens' pages and
     # slots, `kernels.msa_write._runs_kernel`) instead of XLA's compare /
     # cumsum / gather glue (`token_runs`); the same cache bytes. 4-bit writes
-    # of one run window also rotate and quantize the keys in that kernel
+    # of one run window instead rotate and quantize the keys in the write
+    # kernel, from run tables XLA computes once per step for every layer
     # (`kernels.msa_write.write_fp4_runs`). 0 (default) = off.
     "TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS", 0
