@@ -25,8 +25,10 @@ from PIL import Image
 from transformers import (
     Cosmos3OmniConfig,
     Qwen3_5Config,
+    Qwen3_5MoeConfig,
     Qwen3VLConfig,
     Qwen3VLMoeConfig,
+    Qwen4ExpConfig,
 )
 from vllm.config import ModelConfig
 from vllm.model_executor.models import qwen3_vl
@@ -90,6 +92,8 @@ def _expanded_text(model: str, prompt: str) -> str:
         (Qwen3VLMoeConfig(), None),
         (Cosmos3OmniConfig(), None),
         (Qwen3_5Config(), False),
+        (Qwen3_5MoeConfig(), False),
+        (Qwen4ExpConfig(), False),
     ],
     ids=lambda v: type(v).__name__,
 )
@@ -99,6 +103,72 @@ def test_maybe_patch_qwen3_vl_video_prompt_selects_models(hf_config, expected):
     model_config = SimpleNamespace(hf_config=hf_config)
     assert qwen3_vl_patch.maybe_patch_qwen3_vl_video_prompt(model_config) is expected
     assert (processor_cls._postprocess_prompt is stock) == (expected is False)
+
+
+@pytest.mark.parametrize(
+    "patch_fn",
+    [
+        qwen3_vl_patch.maybe_patch_qwen3_vl_image_hf_text,
+        qwen3_vl_patch.maybe_patch_qwen3_vl_video_hf_text,
+        qwen3_vl_patch.maybe_patch_qwen3_vl_budget_inputs,
+    ],
+    ids=lambda fn: fn.__name__,
+)
+@pytest.mark.parametrize(
+    ("hf_config", "expected"),
+    [
+        (Qwen3VLConfig(), None),
+        (Qwen3VLMoeConfig(), None),
+        (Cosmos3OmniConfig(), None),
+        (Qwen3_5Config(), None),
+        (Qwen3_5MoeConfig(), None),
+        (Qwen4ExpConfig(), None),
+        (SimpleNamespace(), False),
+    ],
+    ids=lambda v: type(v).__name__,
+)
+def test_vision_patches_select_qwen3_vl_family(
+    monkeypatch: pytest.MonkeyPatch, patch_fn, hf_config, expected
+):
+    processor_cls = qwen3_vl.Qwen3VLMultiModalProcessor
+    model_cls = qwen3_vl.Qwen3VLForConditionalGeneration
+    monkeypatch.setattr(processor_cls, "_get_hf_mm_text", processor_cls._get_hf_mm_text)
+    monkeypatch.setattr(
+        processor_cls, "_tpu_image_hf_text_skipped", False, raising=False
+    )
+    monkeypatch.setattr(
+        processor_cls,
+        "_apply_hf_processor_main",
+        processor_cls._apply_hf_processor_main,
+    )
+    monkeypatch.setattr(
+        processor_cls, "_tpu_video_hf_text_skipped", False, raising=False
+    )
+    monkeypatch.setattr(
+        InputProcessingContext,
+        "call_hf_processor",
+        InputProcessingContext.call_hf_processor,
+    )
+    monkeypatch.setattr(
+        model_cls,
+        "select_encoder_cudagraph_items",
+        model_cls.select_encoder_cudagraph_items,
+    )
+    monkeypatch.setattr(
+        model_cls,
+        "_clear_deepstack_input_embeds",
+        model_cls._clear_deepstack_input_embeds,
+    )
+    from vllm_torchtpu.runner.mm_encoder_manager import (
+        BUDGET_INPUTS_HOOK,
+        MERGE_WARMUP_HOOK,
+    )
+
+    monkeypatch.delattr(model_cls, BUDGET_INPUTS_HOOK, raising=False)
+    monkeypatch.delattr(model_cls, MERGE_WARMUP_HOOK, raising=False)
+
+    model_config = SimpleNamespace(hf_config=hf_config)
+    assert patch_fn(model_config) is expected
 
 
 @pytest.mark.parametrize(
@@ -343,3 +413,69 @@ def test_host_item_selection_matches_upstream(modality):
     assert got.keys() == want.keys()
     assert torch.equal(torch.cat(got[pixel_key]), want[pixel_key])
     assert got[f"{modality}_grid_thw"] == want[f"{modality}_grid_thw"]
+
+
+def test_budget_inputs_warmup_uses_template_pixel_dtype():
+    """Warmup stand-in pixels match template['pixel_values'].dtype (e.g. uint8)."""
+    tower_cls = qwen3_vl.Qwen3_VisionTransformer
+    grid_side, merge, hidden, rope = 8, 2, 32, 16
+    cache = torch.randn(64, rope)
+    visual = SimpleNamespace(
+        spatial_merge_size=merge,
+        num_grid_per_side=grid_side,
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        pos_embed=torch.nn.Embedding(grid_side**2, hidden).to(torch.bfloat16),
+        rotary_pos_emb=SimpleNamespace(
+            cos_sin_cache=cache, get_cos_sin=lambda n: cache[:n].chunk(2, dim=-1)
+        ),
+        _rot_pos_ids_cache={},
+        attn_backend=AttentionBackendEnum.TORCH_SDPA,
+        hidden_size=hidden,
+        tp_size=1,
+        fp8_padded_hidden_size=None,
+    )
+    visual.rot_pos_ids = MethodType(tower_cls.rot_pos_ids, visual)
+    model = SimpleNamespace(
+        visual=visual, model_config=SimpleNamespace(dtype=torch.bfloat16)
+    )
+    template = {
+        "pixel_values": torch.zeros(64, 12, dtype=torch.uint8),
+        "pos_embeds": torch.zeros(64, hidden, dtype=torch.bfloat16),
+        "cu_seqlens": torch.zeros(5, dtype=torch.int32),
+    }
+    got = qwen3_vl_patch._prepare_encoder_budget_inputs(
+        model, None, template, upload=torch.clone
+    )
+    pixels = got["pixel_values"]
+    assert isinstance(pixels, list) and len(pixels) == 1
+    assert pixels[0].dtype == torch.uint8
+    assert pixels[0].shape == (64, 12)
+
+
+def test_clear_deepstack_wrapper_flushes_buffers_when_active(monkeypatch):
+    import vllm_torchtpu.utils as tpu_utils
+
+    synced = []
+    monkeypatch.setattr(
+        tpu_utils,
+        "synchronize_tensors",
+        lambda tensors, wait=True: synced.append((list(tensors), wait)),
+    )
+    buf = [torch.ones(8, 4), torch.ones(8, 4)]
+
+    def upstream_clear(self, num_tokens: int) -> None:
+        if self.deepstack_input_embeds_num_tokens > 0:
+            for b in self.deepstack_input_embeds:
+                b[:num_tokens].zero_()
+            self.deepstack_input_embeds_num_tokens = 0
+
+    wrapped = qwen3_vl_patch._wrap_clear_deepstack_input_embeds(upstream_clear)
+    model = SimpleNamespace(
+        deepstack_input_embeds=buf, deepstack_input_embeds_num_tokens=4
+    )
+    wrapped(model, 4)
+    assert synced == [(buf, False)]
+    # No-op when inactive: does not flush again.
+    wrapped(model, 4)
+    assert len(synced) == 1
