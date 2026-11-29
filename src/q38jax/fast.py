@@ -39,7 +39,7 @@ from q38jax.baseline_kernels.streamindex_topk.streamindex_topk import streaminde
 from q38jax.baseline_kernels.streamindex_topk.config import slot_scheduling_group_ids
 from q38jax.baseline_kernels.streamindex_topk.topk_backend import SparseCoreTopK
 from q38jax import ple_kernel, qsa_proj
-from q38jax.stacked_mm import wmm
+from q38jax.stacked_mm import wmm, wmm_many, wmv
 from q38jax.moe_combine import SharedTail
 from q38jax.env import env_bool, env_choice
 from q38jax.layout import AX, CHUNK_ALIGN, any_bad, check_chunk, check_ids, poison
@@ -751,8 +751,7 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int | jax.Array, conv: tuple[jax.Arr
             tails.append(tail[-st.shape[0] :])
         q, k, v = outs
     with jax.named_scope("proj"):
-        ba = _bf(mm(a_in, jnp.concatenate([w["wb"][gi], w["wa"][gi]], -1))).astype(F32)
-        b, a = ba[:, : C.HV], ba[:, C.HV :]
+        b, a = (v.astype(F32) for v in wmm_many(a_in, (w["wb"], w["wa"]), gi, BF16))
     g = -jnp.exp(w["A_log"][gi].astype(F32)) * jax.nn.softplus(a + w["dt_bias"][gi].astype(F32))
     beta = jax.nn.sigmoid(b)
     y, ssm = gdn_cp(q, k, v, a_in, (w["wz"], gi), g, beta, w["norm"][gi], ssm,
@@ -1086,7 +1085,8 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
                                         cos, sin)[0].reshape(tl, C.NKV, C.HD)
         else:
             k = R.rope(_bf(R.gemma_rms(_bf(mm(a_in, w["wk"]).reshape(tl, C.NKV, C.HD)), w["k_norm"])), pos_l)
-        v = _bf(mm(a_in, w["wv"]).reshape(tl, C.NKV, C.HD))
+        v = (wmm(a_in, ws["wv"], li, BF16) if fused else _bf(mm(a_in, w["wv"])))
+        v = v.reshape(tl, C.NKV, C.HD)
         return layout.kv_rows_sp(R.to_fp8(k), R.to_fp8(v))  # [Tl, 1, 4, HD]
 
     def kv_update(rows: jax.Array) -> jax.Array:
@@ -1414,7 +1414,7 @@ def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array]
     gate = wmm(x, w["router"], layer, BF16).astype(F32)
     sgu = wmm(x, w["sw13"], layer)
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
-    shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(mm(x, w["sgate"][layer]))[:, 0], layer)
+    shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(wmv(x, w["sgate"], layer)), layer)
     return moe_fused.fused_moe_local(
         m_in, gate, w["w13"], w["w2"], w["w13_s"], w["w2_s"], me=jax.lax.axis_index(AX),
         axis_name=AX, ep=ep, topk=C.TOPK, layer=layer, wire=wire, shared=shared)
@@ -1528,6 +1528,8 @@ def _body(weights, state, ids, ple_e_l, c0, bad):
     pos_l = c0 + d * tl + jnp.arange(tl, dtype=jnp.int32)
     n_layers = weights["hc"]["norm"].shape[0]
     per = C.QSA_EVERY
+    # Reshaped once: inside the loop XLA relayouts the whole stack on every call.
+    weights = dict(weights, moe=dict(weights["moe"], sgate=jnp.swapaxes(weights["moe"]["sgate"], 1, 2)))
     flat = lambda a: a.reshape((1, -1) + a.shape[3:])  # [nq, 1, pages, ...] -> [1, nq * pages, ...]
     conv = {n: state[n] for n in _CONV}
     s = _Stack(jnp.tile(e_l, (1, C.S)), None, flat(state["kv"]), flat(state["kc"]),
