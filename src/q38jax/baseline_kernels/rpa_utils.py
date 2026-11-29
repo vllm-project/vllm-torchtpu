@@ -16,8 +16,9 @@
 import jax
 import jax.experimental.pallas as pl
 import jax.experimental.pallas.tpu as pltpu
-from .tpu_info import tpu_info as _tpu_info
 import jax.numpy as jnp
+
+from .tpu_info import tpu_info as _tpu_info
 
 
 def align_to(a, b):

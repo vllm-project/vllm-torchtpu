@@ -19,14 +19,14 @@ fits. Nothing here runs inside the Pallas body."""
 import dataclasses
 import enum
 import math
+import os
 from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax import lax
-from jax.experimental.pallas import tpu as pltpu
 from jax._src.pallas.mosaic import tpu_info as _tpu_info_mod
-import os
+from jax.experimental.pallas import tpu as pltpu
 
 FP8_MAX = 448.0
 FP8 = jnp.float8_e4m3fn
@@ -193,7 +193,8 @@ def arrival_mirror_rows(recv_rows, e_total, tile_m):
 
 
 def mirror_rows_per_tile(tile_m):
-    """128-lane rows one tile's mirror sublane of tile_m f32 occupies (fused_moe/v2 #3389)."""
+    """128-lane rows one tile's mirror sublane of tile_m f32 occupies (fused_moe/v2
+    #3389)."""
     if tile_m <= HIDDEN_LANE_BLOCK:
         return 1
     if tile_m % HIDDEN_LANE_BLOCK:
@@ -732,11 +733,16 @@ def _window_hist(expert_blocks, bins, window):
     if window == block:
         return _block_hist(expert_blocks, bins)[:, None, :]
     if bins.shape[0] > WINDOW_HIST_BINS:
-        # q38jax: 128 bins (mirrored slots) got a lane-major layout at 8x the 64-bin time.
+        # q38jax: 128 bins (mirrored slots) got a lane-major layout at 8x the 64-bin
+        # time.
         # (Same for _lookup_per_sub_pair below.)
         return jnp.concatenate(
-            [_window_hist(expert_blocks, bins[i : i + WINDOW_HIST_BINS], window)
-             for i in range(0, bins.shape[0], WINDOW_HIST_BINS)], axis=-1)
+            [
+                _window_hist(expert_blocks, bins[i : i + WINDOW_HIST_BINS], window)
+                for i in range(0, bins.shape[0], WINDOW_HIST_BINS)
+            ],
+            axis=-1,
+        )
     eb = expert_blocks.reshape(n_blocks, block // window, window)
     return jnp.sum(
         (eb[:, :, :, None] == bins[None, None, None, :]).astype(jnp.int32), axis=2
@@ -777,10 +783,16 @@ def _lookup_per_sub_pair(table, expert_blocks, bins, window):
     """
     if table.shape[1] == 1:
         return _lookup_per_pair(table[:, 0], expert_blocks, bins)
-    if bins.shape[0] > WINDOW_HIST_BINS:  # q38jax: as in _window_hist; one bin matches per pair
+    if (
+        bins.shape[0] > WINDOW_HIST_BINS
+    ):  # q38jax: as in _window_hist; one bin matches per pair
         n = WINDOW_HIST_BINS
-        return sum(_lookup_per_sub_pair(table[..., i : i + n], expert_blocks, bins[i : i + n], window)
-                   for i in range(0, bins.shape[0], n))
+        return sum(
+            _lookup_per_sub_pair(
+                table[..., i : i + n], expert_blocks, bins[i : i + n], window
+            )
+            for i in range(0, bins.shape[0], n)
+        )
     return jnp.sum(
         jnp.where(
             expert_blocks[:, :, None] == bins[None, None, :],
@@ -915,16 +927,36 @@ def build_routing_tables_sharded(
         t_local, K
     )
 
-    # Across all tokens, compute offsets only for this rank's local experts (q38jax: skipped
-    # without gathered pairs, when the caller builds the slab from slot-sorted lists).
-    slab_row = None if expert_blocks is None else _local_slab_row(
-        expert_blocks, me, g_local=g_local, ep=ep, n_blocks=n_blocks,
-        blocks_per_dest=blocks_per_dest, window=window, expert_base=expert_base,
-        run_start_aligned=run_start_aligned, shard_stride=shard_stride)
+    # Across all tokens, compute offsets only for this rank's local experts (q38jax:
+    # skipped without gathered pairs, when the caller builds the slab from slot-sorted
+    # lists).
+    slab_row = (
+        None
+        if expert_blocks is None
+        else _local_slab_row(
+            expert_blocks,
+            me,
+            g_local=g_local,
+            ep=ep,
+            n_blocks=n_blocks,
+            blocks_per_dest=blocks_per_dest,
+            window=window,
+            expert_base=expert_base,
+            run_start_aligned=run_start_aligned,
+            shard_stride=shard_stride,
+        )
+    )
 
     return ShardRoutingTables(
-        pos=pos, mirror_pos=mirror_pos, run_tiles=run_tiles, slab_row=slab_row, **c._asdict(),
-        rows_alloc=ep * shard_stride, n_tokens=T, topk=K)
+        pos=pos,
+        mirror_pos=mirror_pos,
+        run_tiles=run_tiles,
+        slab_row=slab_row,
+        **c._asdict(),
+        rows_alloc=ep * shard_stride,
+        n_tokens=T,
+        topk=K,
+    )
 
 
 class CountTables(NamedTuple):
@@ -957,23 +989,50 @@ def count_tables(rows_by_dest, *, ep, shard_stride):
     recv_base = (jnp.cumsum(rows_per_dest, axis=1) - rows_per_dest).reshape(
         ep, ep, g_local
     )
-    return CountTables(run_rows, run_rows_aligned, run_start_aligned, region_rows, recv_base,
-                       rows_per_dest.sum(axis=1), expert_rows_aligned, expert_base)
+    return CountTables(
+        run_rows,
+        run_rows_aligned,
+        run_start_aligned,
+        region_rows,
+        recv_base,
+        rows_per_dest.sum(axis=1),
+        expert_rows_aligned,
+        expert_base,
+    )
 
 
-def routing_tables_from_counts(c, pos, mirror_pos, *, ep, shard_stride, n_tokens, topk, tile_m):
-    """ShardRoutingTables from count_tables of the exchanged [ep, e_total] count table, with the
-    caller's own arrival rows and mirror elements (moe_route); no slab rows."""
+def routing_tables_from_counts(
+    c, pos, mirror_pos, *, ep, shard_stride, n_tokens, topk, tile_m
+):
+    """ShardRoutingTables from count_tables of the exchanged [ep, e_total] count table,
+    with the caller's own arrival rows and mirror elements (moe_route); no slab rows."""
     return ShardRoutingTables(
-        pos=pos, mirror_pos=mirror_pos,
+        pos=pos,
+        mirror_pos=mirror_pos,
         run_tiles=mirror_run_tiles(c.run_start_aligned, c.run_rows_aligned, tile_m),
-        slab_row=None, **c._asdict(), rows_alloc=ep * shard_stride, n_tokens=n_tokens,
-        topk=topk)
+        slab_row=None,
+        **c._asdict(),
+        rows_alloc=ep * shard_stride,
+        n_tokens=n_tokens,
+        topk=topk,
+    )
 
 
-def _local_slab_row(expert_blocks, me, *, g_local, ep, n_blocks, blocks_per_dest, window,
-                    expert_base, run_start_aligned, shard_stride):
-    """The slab row of every gathered pair on shard me's experts (a sentinel for the rest)."""
+def _local_slab_row(
+    expert_blocks,
+    me,
+    *,
+    g_local,
+    ep,
+    n_blocks,
+    blocks_per_dest,
+    window,
+    expert_base,
+    run_start_aligned,
+    shard_stride,
+):
+    """The slab row of every gathered pair on shard me's experts (a sentinel for the
+    rest)."""
     first = me * g_local
     my_experts = first + jnp.arange(g_local, dtype=jnp.int32)
     win_hist = _window_hist(expert_blocks, my_experts, window)
@@ -1020,7 +1079,9 @@ def local_slab_rows(routing, me, *, shard_stride):
     negative index around the destination instead of dropping it.
     """
     if routing.slab_row is None:
-        raise ValueError("local_slab_rows: the routing plan was built without gathered pairs")
+        raise ValueError(
+            "local_slab_rows: the routing plan was built without gathered pairs"
+        )
     base = me * shard_stride
     return jnp.where(
         routing.slab_row < base, jnp.int32(shard_stride), routing.slab_row - base
@@ -1196,17 +1257,19 @@ COUNT_SEND_MIRROR = 5
 COUNT_RECV_MIRROR = 6
 COUNT_SELF_MIRROR = 7
 N_COUNTS = 8
-# Push probe only (push_probe()): remote rows this shard receives / sends under the probe.
+# Push probe only (push_probe()): remote rows this shard receives / sends under the
+# probe.
 COUNT_PROBE_RECV_ROWS = N_COUNTS
 COUNT_PROBE_SEND_ROWS = N_COUNTS + 1
 
 
 @dataclasses.dataclass(frozen=True)
 class PushProbe:
-    """Timing probe (wrong output): which remote row pushes issue, each repeated reps times.
+    """Timing probe (wrong output): which remote row pushes issue, each repeated reps
+    times.
 
-    senders: shards that push (None: all). xor: pushes go only to dests d with me ^ d in xor
-    (None: every dest). Scale mirrors are untouched, so only row bytes change.
+    senders: shards that push (None: all). xor: pushes go only to dests d with me ^ d in
+    xor (None: every dest). Scale mirrors are untouched, so only row bytes change.
     """
 
     senders: frozenset[int] | None
@@ -1214,8 +1277,11 @@ class PushProbe:
     reps: int
 
     def pushes(self, s: int, d: int) -> bool:
-        return (s != d and (self.senders is None or s in self.senders)
-                and (self.xor is None or (s ^ d) in self.xor))
+        return (
+            s != d
+            and (self.senders is None or s in self.senders)
+            and (self.xor is None or (s ^ d) in self.xor)
+        )
 
 
 def _int_set(name: str) -> frozenset[int] | None:
@@ -1226,8 +1292,11 @@ def _int_set(name: str) -> frozenset[int] | None:
 def push_probe() -> PushProbe | None:
     """Q38JAX_MOE_PUSH_PROBE=s[,s] senders, Q38JAX_MOE_PUSH_XOR=k[,k] dests me ^ k,
     Q38JAX_MOE_PUSH_REPS=n row pushes per run."""
-    probe = PushProbe(_int_set("Q38JAX_MOE_PUSH_PROBE"), _int_set("Q38JAX_MOE_PUSH_XOR"),
-                      int(os.environ.get("Q38JAX_MOE_PUSH_REPS", "1")))
+    probe = PushProbe(
+        _int_set("Q38JAX_MOE_PUSH_PROBE"),
+        _int_set("Q38JAX_MOE_PUSH_XOR"),
+        int(os.environ.get("Q38JAX_MOE_PUSH_REPS", "1")),
+    )
     if probe.reps < 1 or (probe.xor is not None and 0 in probe.xor):
         raise ValueError(f"bad push probe {probe}")
     return None if probe == PushProbe(None, None, 1) else probe
@@ -1301,11 +1370,14 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
     if probe is not None:
         # from_s[s, d]: rows sender s ships dest d, summed over its experts.
         from_s = all_run_rows.astype(jnp.int32).reshape(ep, g_local, ep).sum(axis=1)
-        pairs = jnp.array([[int(probe.pushes(s, d)) for d in range(ep)] for s in range(ep)],
-                          jnp.int32)
+        pairs = jnp.array(
+            [[int(probe.pushes(s, d)) for d in range(ep)] for s in range(ep)], jnp.int32
+        )
         recv = jnp.sum(from_s[:, me] * pairs[:, me])
         send = jnp.sum(from_s[me, :] * pairs[me, :])
-        probe_rows = [jnp.zeros((2, ep), jnp.int32).at[:, 0].set(jnp.stack([recv, send]))]
+        probe_rows = [
+            jnp.zeros((2, ep), jnp.int32).at[:, 0].set(jnp.stack([recv, send]))
+        ]
 
     return jnp.concatenate(
         [
@@ -1330,12 +1402,18 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
 
 
 def interpret_params():
-    """q38jax: Pallas interpret mode via Q38JAX_PALLAS_INTERPRET (read at trace time)."""
-    return pltpu.InterpretParams() if os.environ.get("Q38JAX_PALLAS_INTERPRET") == "1" else None
+    """q38jax: Pallas interpret mode via Q38JAX_PALLAS_INTERPRET (read at trace
+    time)."""
+    return (
+        pltpu.InterpretParams()
+        if os.environ.get("Q38JAX_PALLAS_INTERPRET") == "1"
+        else None
+    )
 
 
 def tpu_info():
-    """q38jax: the device record, or TPU7x's when compiling on a CPU host against a TPU target."""
+    """q38jax: the device record, or TPU7x's when compiling on a CPU host against a TPU
+    target."""
     if _tpu_info_mod.is_tpu_device():
         return pltpu.get_tpu_info()
     return _tpu_info_mod.get_tpu_info_for_chip(_tpu_info_mod.ChipVersion.TPU_7X, 1)
@@ -1526,8 +1604,11 @@ def vmem_scratch_arrays(
         ),
         (
             "oscl_vm",
-            (OUT_PARITIES, mirror_rows_per_tile(capacity),
-             capacity // mirror_rows_per_tile(capacity)),
+            (
+                OUT_PARITIES,
+                mirror_rows_per_tile(capacity),
+                capacity // mirror_rows_per_tile(capacity),
+            ),
             jnp.float32,
         ),
     ]
@@ -1672,6 +1753,7 @@ def select_weight_buffers(
     if info is None:
         info = tpu_info()
     limit = int(info.vmem_capacity_bytes * VMEM_FRACTION)
+    estimate: int | None = None
     for w1_nbuf in range(NBUF, 1, -1):
         w2_nbuf = w1_nbuf - 1
         estimate = vmem_estimate_bytes(
@@ -1689,6 +1771,7 @@ def select_weight_buffers(
         )
         if estimate <= limit:
             return WeightBufferPlan(w1_nbuf, w2_nbuf, estimate)
+    assert estimate is not None
     raise ValueError(
         f"the kernel's minimum W1/W2=2/1 buffers need "
         f"{estimate / 2**20:.1f}MiB, over the {limit / 2**20:.1f}MiB VMEM "

@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """VLLM_TPU_QSA_FUSED_DCP_BLOCKS: ``pooled_qsa.compressed_dcp_blocks`` as one
 TensorCore Pallas kernel, bit-identical.
 
@@ -12,6 +24,7 @@ Per row tile of TR rows (rows on lanes, the 2*k candidates on sublanes):
 Bit-exact with pooled_qsa.compressed_dcp_blocks (SC top-k validity: a key
 <= KEY_NEG_INF is never taken).
 """
+
 import functools
 
 import jax
@@ -68,7 +81,9 @@ def _sort(x):
                 is_lo = (sub & j) == 0
                 p = jnp.where(is_lo, up, dn)
                 asc = (gidx & kk) == 0
-                take_min = jnp.bitwise_xor(is_lo.astype(jnp.int32), asc.astype(jnp.int32)) == 0
+                take_min = (
+                    jnp.bitwise_xor(is_lo.astype(jnp.int32), asc.astype(jnp.int32)) == 0
+                )
                 x = jnp.where(take_min, jnp.minimum(x, p), jnp.maximum(x, p))
             j //= 2
         kk *= 2
@@ -123,10 +138,12 @@ def _kernel(vals_ref, pos_ref, out_ref, *, k, own_local=None, keep_only=False):
     thr_pos = jnp.where(ambiguous & full, cut, ALL_TIES)
     fullb = jnp.broadcast_to(full[None], key.shape)
     keep_full = (key > kth[None]) | ((key == kth[None]) & (pos <= thr_pos[None]))
-    keep = filled & ((fullb & keep_full) | (jnp.logical_not(fullb) & (key >= KEY_NEG_INF)))
+    keep = filled & (
+        (fullb & keep_full) | (jnp.logical_not(fullb) & (key >= KEY_NEG_INF))
+    )
     if own_local is not None:
-        # q38jax: this rank's winners only (candidates of vals_ref[0]), as rank-local group ids in
-        # candidate order; no sort. own_local = (interleave, world).
+        # q38jax: this rank's winners only (candidates of vals_ref[0]), as rank-local
+        # group ids in candidate order; no sort. own_local = (interleave, world).
         il, world = own_local
         own = keep.reshape(d * w, tr)[:w]
         p0 = pos.reshape(d * w, tr)[:w]
@@ -134,7 +151,8 @@ def _kernel(vals_ref, pos_ref, out_ref, *, k, own_local=None, keep_only=False):
         out_ref[...] = jnp.where(own, local, -1).T
         return
     if keep_only:
-        # q38jax: the winners of every list in list order (-1 elsewhere), [tr, d * w]; no sort.
+        # q38jax: the winners of every list in list order (-1 elsewhere), [tr, d * w];
+        # no sort.
         out_ref[...] = jnp.where(keep, pos, -1).reshape(d * w, tr).T
         return
     masked = jnp.where(keep, pos, EMPTY)
@@ -150,7 +168,9 @@ def fused_dcp_blocks(vals_pair, pos_pair, block_topk, *, tr=128, interpret=False
     tp = -(-t // tr) * tr
     if tp != t:
         vals_pair = jnp.pad(vals_pair, ((0, 0), (0, tp - t), (0, 0)))
-        pos_pair = jnp.pad(pos_pair, ((0, 0), (0, tp - t), (0, 0)), constant_values=EMPTY)
+        pos_pair = jnp.pad(
+            pos_pair, ((0, 0), (0, tp - t), (0, 0)), constant_values=EMPTY
+        )
     out = pl.pallas_call(
         functools.partial(_kernel, k=block_topk),
         grid=(tp // tr,),
@@ -166,15 +186,22 @@ def fused_dcp_blocks(vals_pair, pos_pair, block_topk, *, tr=128, interpret=False
     return out[:t]
 
 
-@functools.partial(jax.jit, static_argnames=("block_topk", "interleave", "world", "tr", "interpret"))
-def dcp_own_selection(vals_pair, pos_pair, block_topk, *, interleave, world, tr=128, interpret=False):
-    """q38jax: fused_dcp_blocks' winners restricted to this rank's list (vals_pair[0] / pos_pair[0],
-    global group ids), returned as rank-local group ids in list order, -1 elsewhere [t, w]. The
-    same keep rule (radix k-th, lower group id wins ties), so the two ranks' outputs together are
-    exactly fused_dcp_blocks' selection; the bitonic sort and the global ids drop out."""
+@functools.partial(
+    jax.jit, static_argnames=("block_topk", "interleave", "world", "tr", "interpret")
+)
+def dcp_own_selection(
+    vals_pair, pos_pair, block_topk, *, interleave, world, tr=128, interpret=False
+):
+    """q38jax: fused_dcp_blocks' winners restricted to this rank's list (vals_pair[0] /
+    pos_pair[0], global group ids), returned as rank-local group ids in list order, -1
+    elsewhere [t, w]. The same keep rule (radix k-th, lower group id wins ties), so the
+    two ranks' outputs together are exactly fused_dcp_blocks' selection; the bitonic
+    sort and the global ids drop out."""
     d, t, w = vals_pair.shape
     if t % tr or w != block_topk:
-        raise ValueError(f"rows {t} must be a multiple of {tr} and lists {w} wide = k {block_topk}")
+        raise ValueError(
+            f"rows {t} must be a multiple of {tr} and lists {w} wide = k {block_topk}"
+        )
     return pl.pallas_call(
         functools.partial(_kernel, k=block_topk, own_local=(interleave, world)),
         grid=(t // tr,),
@@ -191,9 +218,9 @@ def dcp_own_selection(vals_pair, pos_pair, block_topk, *, interleave, world, tr=
 
 @functools.partial(jax.jit, static_argnames=("block_topk", "tr", "interpret"))
 def dcp_keep_lists(vals_pair, pos_pair, block_topk, *, tr=128, interpret=False):
-    """q38jax: fused_dcp_blocks' selection without the sort: [t, d * w], list r's winners at
-    columns [r * w, (r + 1) * w) in its list order, -1 elsewhere. Ascending lists stay ascending
-    runs (block_sparse_gqa_prefill selection_runs=d)."""
+    """q38jax: fused_dcp_blocks' selection without the sort: [t, d * w], list r's
+    winners at columns [r * w, (r + 1) * w) in its list order, -1 elsewhere. Ascending
+    lists stay ascending runs (block_sparse_gqa_prefill selection_runs=d)."""
     d, t, w = vals_pair.shape
     if t % tr:
         raise ValueError(f"rows {t} must be a multiple of {tr}")

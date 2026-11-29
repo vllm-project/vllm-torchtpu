@@ -25,7 +25,6 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
-from ..tpu_info import tpu_info as _tpu_info
 from jax.sharding import PartitionSpec as P
 
 from ..sparsecore_topk import (
@@ -34,6 +33,7 @@ from ..sparsecore_topk import (
     sparsecore_topk,
     sparsecore_topk_dcp_merge,
 )
+from ..tpu_info import tpu_info as _tpu_info
 from . import (
     bref_override,
     config,
@@ -228,11 +228,12 @@ def kernel(
 ):
     """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K.
 
-    q38jax floors: score_refs end with (scores, floors [chunk_tokens, 128] i32) outputs; the
-    blocked prefill path writes each long row's prefilter floor (lane 0) and tie hint (lane 1)
-    from the class maxima (column % FLOOR_CLASSES) below its q block's first row length.
-    floor_refine > 0: maxima of 2 * FLOOR_CLASSES classes, and that many bisection steps toward
-    the FLOOR_CLASSES-th largest maximum (a tighter floor).
+    q38jax floors: score_refs end with (scores, floors [chunk_tokens, 128] i32) outputs;
+    the blocked prefill path writes each long row's prefilter floor (lane 0) and tie
+    hint (lane 1) from the class maxima (column % FLOOR_CLASSES) below its q block's
+    first row length.
+    floor_refine > 0: maxima of 2 * FLOOR_CLASSES classes, and that many bisection steps
+    toward the FLOOR_CLASSES-th largest maximum (a tighter floor).
     """
     floors_hbm_ref = score_refs[-1] if floors else None
     scores_hbm_ref = score_refs[-2] if floors else score_refs[-1]
@@ -854,8 +855,9 @@ def kernel(
                     if cm_ref is not None:
                         cls = pl.ds(c * lane_chunk % num_classes, lane_chunk)
                         rows = pl.ds(tb * tok_blk, tok_blk)
-                        cm_ref[rows, cls] = jnp.maximum(cm_ref[rows, cls],
-                                                        pltpu.bitcast(acc, jnp.int32))
+                        cm_ref[rows, cls] = jnp.maximum(
+                            cm_ref[rows, cls], pltpu.bitcast(acc, jnp.int32)
+                        )
                     if scores_rows is None:
                         tb_scores.append(acc)
                         continue
@@ -893,7 +895,8 @@ def kernel(
             write_floors(*floor_refs)
 
     def floor_scalars():
-        """(q block's first row length in local columns, its first token, the sequence's end)."""
+        """(q block's first row length in local columns, its first token, the sequence's
+        end)."""
         p_id = pl.program_id(0)
         seq = seq_tile(p_id)
         chunk_start = start_end_seq_idx_ref[2]
@@ -905,15 +908,21 @@ def kernel(
         if components is not None:
             pos = components.schedule.positions(pos)
         vis = jnp.maximum(jnp.minimum(s_l >> shift_comp, (pos >> shift_comp) + 1), 0)
-        return cp_local_length(vis, cp_rank_ref[0], cp_size, interleave_c), token_start, q_e
+        return (
+            cp_local_length(vis, cp_rank_ref[0], cp_size, interleave_c),
+            token_start,
+            q_e,
+        )
 
     def floor_on(length):
-        return length + bq_sz >= PREFILTER_MIN_CHUNKS * 16  # rows the SparseCore prefilters
+        return (
+            length + bq_sz >= PREFILTER_MIN_CHUNKS * 16
+        )  # rows the SparseCore prefilters
 
     def floor_state(cm_ref, fl_ref, fl_sem):
         """Whether this step folds its scores into the q block's class maxima (column %
-        FLOOR_CLASSES): only kv blocks wholly below the block's first row length, a subset of
-        every row's visible columns (row lengths grow within a block)."""
+        FLOOR_CLASSES): only kv blocks wholly below the block's first row length, a
+        subset of every row's visible columns (row lengths grow within a block)."""
         del fl_ref, fl_sem
         length, _, _ = floor_scalars()
         bkv_idx = bkv_block(pl.program_id(0))
@@ -925,7 +934,8 @@ def kernel(
         return floor_on(length) & ((bkv_idx + 1) * bkv_sz <= length)
 
     def write_floors(cm_ref, fl_ref, fl_sem):
-        """The q block's last step writes its rows' floor (lane 0) and tie hint (lane 1)."""
+        """The q block's last step writes its rows' floor (lane 0) and tie hint (lane
+        1)."""
         p_id = pl.program_id(0)
         length, token_start, q_e = floor_scalars()
         chunk_start = start_end_seq_idx_ref[2]
@@ -940,7 +950,9 @@ def kernel(
 
         def class_floor_rows(r: int) -> None:
             rows = pl.ds(r * rb, rb)
-            tiles = [cm_ref[rows, pl.ds(j * 128, 128)] for j in range(num_classes // 128)]
+            tiles = [
+                cm_ref[rows, pl.ds(j * 128, 128)] for j in range(num_classes // 128)
+            ]
             m = tiles[0]
             for t in tiles[1:]:
                 m = jnp.minimum(m, t)
@@ -950,12 +962,13 @@ def kernel(
             ties = jnp.sum(eq, axis=1, keepdims=True) > 1
             lane = lax.broadcasted_iota(jnp.int32, (rb, 128), 1)
             fl_ref[rows, :] = jnp.where(
-                lane == 0, lim, jnp.where(lane == 1, ties.astype(jnp.int32), 0))
+                lane == 0, lim, jnp.where(lane == 1, ties.astype(jnp.int32), 0)
+            )
 
         def refined_floor_rows(r, carry):
-            # Rows along lanes (class counts are sublane sums). Bisect toward the largest t with
-            # >= FLOOR_CLASSES maxima >= t (lo stays valid); at most FLOOR_CLASSES maxima exceed
-            # the largest pair minimum.
+            # Rows along lanes (class counts are sublane sums). Bisect toward the
+            # largest t with >= FLOOR_CLASSES maxima >= t (lo stays valid); at most
+            # FLOOR_CLASSES maxima exceed the largest pair minimum.
             rows = pl.ds(pl.multiple_of(r * rb, rb), rb)
             xt = cm_ref[rows, :].T
             a, b = xt[:FLOOR_CLASSES], xt[FLOOR_CLASSES:]
@@ -970,7 +983,8 @@ def kernel(
             ties = jnp.sum(jnp.where(xt == lim, 1, 0), axis=0, keepdims=True) > 1
             sub = lax.broadcasted_iota(jnp.int32, (rb, 128), 0)
             fl_ref[rows, :] = jnp.where(
-                sub == 0, lim, jnp.where(sub == 1, ties.astype(jnp.int32), 0)).T
+                sub == 0, lim, jnp.where(sub == 1, ties.astype(jnp.int32), 0)
+            ).T
             return carry
 
         @pl.when(floor_on(length) & last)
@@ -980,6 +994,7 @@ def kernel(
             else:
                 for r in range(bq_sz // rb):
                     class_floor_rows(r)
+            assert floors_hbm_ref is not None
             end = jnp.minimum(q_e, chunk_start + floors_hbm_ref.shape[0])
             total = jnp.maximum(0, jnp.minimum(bq_sz, end - token_start))
             copy = pltpu.make_async_copy(
@@ -993,7 +1008,9 @@ def kernel(
     def _run_all(q_hm_ref=None, wb_ref=None, *floor_refs):
         if prefill_cfg.enabled:
             body = functools.partial(
-                blocked_prefill_step, q_hm_ref=q_hm_ref, wb_ref=wb_ref,
+                blocked_prefill_step,
+                q_hm_ref=q_hm_ref,
+                wb_ref=wb_ref,
                 floor_refs=floor_refs or None,
             )
         else:
@@ -1022,7 +1039,9 @@ def kernel(
     # Only the multi-token path reorders q, and only a single sequence per tile
     # keeps the cached block unambiguous.
     if floors and not (prefill_cfg.enabled and bkv_sz % num_classes == 0):
-        raise ValueError(f"floors need the blocked prefill path and {num_classes}-column kv blocks")
+        raise ValueError(
+            f"floors need the blocked prefill path and {num_classes}-column kv blocks"
+        )
     if floors and floor_refine and bq_sz % 128:
         raise ValueError(f"floor_refine needs 128-row q blocks: {bq_sz=}")
     if prefill_cfg.enabled:
@@ -1038,9 +1057,15 @@ def kernel(
                 ),
                 prefill_cfg.wb_dtype,
             ),
-            *((pltpu.VMEM((bq_sz, num_classes), jnp.int32),
-               pltpu.VMEM((bq_sz, 128), jnp.int32),
-               pltpu.SemaphoreType.DMA) if floors else ()),
+            *(
+                (
+                    pltpu.VMEM((bq_sz, num_classes), jnp.int32),
+                    pltpu.VMEM((bq_sz, 128), jnp.int32),
+                    pltpu.SemaphoreType.DMA,
+                )
+                if floors
+                else ()
+            ),
         )
     elif seq_batch_size == 1 and bq_sz > 1 and not per_token_scores:
         pl.run_scoped(
@@ -1283,8 +1308,8 @@ def _effective_row_lengths(
     ``onehot`` (q38mm-kernidx IXR, VLLM_TPU_QSA_INDEXER_ROWLEN_ONEHOT): read each
     row's request start / end / length with masked sums over the request slots
     instead of three per-row gathers from the slot tables. TPU lowers those
-    gathers to per-element loops (33-68 us per call at 768-2,048 rows; M, c48-mix
-    j-ed3c3078 rank0, streamindex_topk.py:1149-1161). The tables are padded with
+    gathers to per-element loops (33-68 us per call at 768-2,048 rows in a
+    profiled mixed-context run). The tables are padded with
     their last entry, which is what an out-of-range gather index clamps to, so
     every row (valid or not) gets the same integers: bit-identical output.
     """
@@ -1307,7 +1332,9 @@ def _effective_row_lengths(
 
         q_start = take(cu)
         q_len = take(jnp.concatenate([cu[1:], cu[-1:]])) - q_start
-        seq_len = take(jnp.concatenate([seq_lens, seq_lens[-1:]]).astype(seq_lens.dtype))
+        seq_len = take(
+            jnp.concatenate([seq_lens, seq_lens[-1:]]).astype(seq_lens.dtype)
+        )
     else:
         q_start = cu_q_lens[seq_ids]
         q_len = cu_q_lens[seq_ids + 1] - q_start
@@ -1392,12 +1419,13 @@ def streamindex_topk(
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """StreamIndex Top-K retrieval.
 
-    q38jax ``score_group_id`` / ``select_group_id``: scheduling groups of a single-chunk call's
-    scoring and top-k, for pipelines across calls.
+    q38jax ``score_group_id`` / ``select_group_id``: scheduling groups of a single-chunk
+    call's scoring and top-k, for pipelines across calls.
 
-    ``scheduling_group_slot`` (from the main tree's streamindex_topk): a per-call-site slot owning a
-    fixed block of scheduling group ids, so jit-cached calls of later layers do not reuse the first
-    layer's ids (one group across layers fails the compile with "annotation groups with gaps").
+    ``scheduling_group_slot`` (from the main tree's streamindex_topk): a per-call-site
+    slot owning a fixed block of scheduling group ids, so jit-cached calls of later
+    layers do not reuse the first layer's ids (one group across layers fails the compile
+    with "annotation groups with gaps").
 
     ``skip_empty_seqs`` (q38mm-kernidx F2): in single-chunk schedules the
     variable-length passes give zero-length sequences no query block instead
@@ -1735,8 +1763,11 @@ def streamindex_topk(
                     jax.ShapeDtypeStruct(
                         shape=(chunk_tokens, num_sublanes_total, 128), dtype=out_dtype
                     ),
-                    *((jax.ShapeDtypeStruct(floors_init.shape, floors_init.dtype),)
-                      if floors else ()),
+                    *(
+                        (jax.ShapeDtypeStruct(floors_init.shape, floors_init.dtype),)
+                        if floors
+                        else ()
+                    ),
                 ),
                 input_output_aliases=input_output_aliases,
                 name=scope_name,
@@ -1773,9 +1804,13 @@ def streamindex_topk(
         if not decode_passes:
             return (mixed,)
         if short_split is not None:
-            short = dict(mixed, num_queries_per_block=num_queries_per_blocks[1],
-                         num_kv_pages_per_block=num_kv_pages_per_blocks[1],
-                         buffer_count=buffer_counts[1], end_seq_idx=short_split)
+            short = dict(
+                mixed,
+                num_queries_per_block=num_queries_per_blocks[1],
+                num_kv_pages_per_block=num_kv_pages_per_blocks[1],
+                buffer_count=buffer_counts[1],
+                end_seq_idx=short_split,
+            )
             mixed = dict(mixed, start_seq_idx=short_split)
             mixed_passes = (short, mixed)
         else:
@@ -1850,14 +1885,18 @@ def streamindex_topk(
         floors: bool = False,
         floor_refine: int = 0,
     ):
-        """Scores for one window of the flat token axis, in a private buffer, and with floors
-        the mixed passes' prefilter floors [chunk_tokens, 2] (rows they leave: int32 min, no
-        filter)."""
+        """Scores for one window of the flat token axis, in a private buffer, and with
+        floors the mixed passes' prefilter floors [chunk_tokens, 2] (rows they leave:
+        int32 min, no filter)."""
         # `scores=None`: no -inf pre-fill. It would write all of HBM scores, and
         # XLA would common the identical per-chunk fills into one buffer then clone
         # it back out (~370us on 1GB of scores). `row_lengths` bounds the reads.
         scores = None
-        fl = jnp.full((chunk_tokens, 128), jnp.iinfo(jnp.int32).min, jnp.int32) if floors else None
+        fl = (
+            jnp.full((chunk_tokens, 128), jnp.iinfo(jnp.int32).min, jnp.int32)
+            if floors
+            else None
+        )
         for spec, pass_meta in passes:
             mixed = spec["case"] == MlaCase.MIXED
             scores, fl_out = run_scores_kernel(
@@ -1953,13 +1992,23 @@ def streamindex_topk(
         # Ids count from 1, so the 0 is never a real group: a single chunk has no
         # pair to annotate and takes the `None` branch below both times.
         group_base = 0
-        if num_chunks > 1 and topk_backend.overlaps_scoring and scheduling_group_slot is not None:
-            group_base = config.slot_scheduling_group_ids(scheduling_group_slot, num_chunks - 1)
+        if (
+            num_chunks > 1
+            and topk_backend.overlaps_scoring
+            and scheduling_group_slot is not None
+        ):
+            group_base = config.slot_scheduling_group_ids(
+                scheduling_group_slot, num_chunks - 1
+            )
         elif num_chunks > 1 and topk_backend.overlaps_scoring:
             group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
-        if num_chunks > 1 and (score_group_id is not None or select_group_id is not None):
-            raise ValueError("score_group_id / select_group_id need a single-chunk call")
+        if num_chunks > 1 and (
+            score_group_id is not None or select_group_id is not None
+        ):
+            raise ValueError(
+                "score_group_id / select_group_id need a single-chunk call"
+            )
 
         topk_idxs = []
         topk_scores_list = []

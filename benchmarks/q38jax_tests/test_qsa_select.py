@@ -1,14 +1,37 @@
-"""qsa_select.select_groups (Pallas interpret) vs lax.top_k exact selection (ties: lower index).
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""qsa_select.select_groups (Pallas interpret) vs lax.top_k exact selection (ties: lower
+index).
 
-Integer-valued qi/kc make every score exact in f32, so the check is order-independent and
-produces heavy ties; random normal checks the generic case.
+Integer-valued qi/kc make every score exact in f32, so the check is order-independent
+and produces heavy ties; random normal checks the generic case.
 """
-import os, sys
+
+import os
+import sys
+
 os.environ["Q38JAX_PALLAS_INTERPRET"] = "1"
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
-_HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(_HERE, "../../src"))
-import jax, jax.numpy as jnp, numpy as np
-from q38jax import config as C, qsa_select as S
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../src")
+)
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from q38jax import config as C
+from q38jax import qsa_select as S
 
 G = int(os.environ.get("G", 8192))
 
@@ -29,9 +52,11 @@ def check(name, qi, pos, kc, nv):
 
 ks = jax.random.split(jax.random.key(0), 6)
 tq = 384
-# Positions: block 0 all small (vis <= 512, partial), block 1 mixed around 512, block 2 large.
-pos = jnp.concatenate([jnp.arange(128) * 13, 2040 + jnp.arange(128) * 3,
-                       4 * G - 1 - jnp.arange(128) * 37]).astype(jnp.int32)
+# Positions: block 0 all small (vis <= 512, partial), block 1 mixed around 512, block 2
+# large.
+pos = jnp.concatenate(
+    [jnp.arange(128) * 13, 2040 + jnp.arange(128) * 3, 4 * G - 1 - jnp.arange(128) * 37]
+).astype(jnp.int32)
 nv = G - 5  # last groups of the cache not yet valid
 qn = jax.random.normal(ks[0], (tq, C.NIDX, C.DIDX)).astype(C.BF16)
 kn = jax.random.normal(ks[1], (G, C.DIDX)).astype(C.BF16)

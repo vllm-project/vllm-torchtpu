@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Static selection backends for StreamIndex's score-buffer contract."""
 
 from dataclasses import dataclass
@@ -49,10 +61,10 @@ class SparseCoreTopK:
     """The original selector, including its score/next-chunk overlap schedule.
 
     ``bounded_copy`` copies only each row's live prefix of the score buffer
-    (see ``sparsecore_topk``); same winners. q38jax ``prefilter``: compact each row to its
-    possible winners first (see ``sparsecore_topk``); same winners. q38jax floors: the
-    prefilter floors come from the scoring kernel (row_floors) instead of the SparseCore's
-    class-max pass; refine: its bisection steps toward a tighter floor.
+    (see ``sparsecore_topk``); same winners. q38jax ``prefilter``: compact each row to
+    its possible winners first (see ``sparsecore_topk``); same winners. q38jax floors:
+    the prefilter floors come from the scoring kernel (row_floors) instead of the
+    SparseCore's class-max pass; refine: its bisection steps toward a tighter floor.
     """
 
     overlaps_scoring: ClassVar[bool] = True
@@ -80,7 +92,9 @@ class SparseCoreTopK:
         row_floors: jax.Array | None = None,
     ) -> jax.Array | tuple[jax.Array, jax.Array]:
         if (row_floors is not None) != self.kernel_floors:
-            raise ValueError(f"row_floors given: {row_floors is not None}, floors={self.floors}")
+            raise ValueError(
+                f"row_floors given: {row_floors is not None}, floors={self.floors}"
+            )
         return sparsecore_topk(
             score_bits,
             k,

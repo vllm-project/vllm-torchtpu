@@ -38,11 +38,13 @@ NEG = -3.0e38  # below any real softmax score (>=0); avoids inf
 def _select_kernel(x_ref, w_ref, i_ref, *c_ref, topk, n):
     """One block of rows: take the top `topk` by repeated max-and-mask.
 
-    c_ref (optional): [1, 8, n] selections per expert over the block, in every sublane."""
+    c_ref (optional): [1, 8, n] selections per expert over the block, in every
+    sublane."""
     # NaN is flushed to the sentinel so every row has a maximum some
     # column equals; an all-NaN row selects expert 0 with weight NEG.
     x = jnp.where(jnp.isnan(x_ref[...]), NEG, x_ref[...])  # [R, n] f32
     iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    total: jax.Array | None = None
     for j in range(topk):
         m = jnp.max(x, axis=1, keepdims=True)  # [R,1] rowmax
         ismax = x == m
@@ -55,14 +57,15 @@ def _select_kernel(x_ref, w_ref, i_ref, *c_ref, topk, n):
         x = jnp.where(hit, NEG, x)
         if c_ref:
             cnt = jnp.sum(hit.astype(jnp.int32), axis=0, keepdims=True)
-            total = cnt if j == 0 else total + cnt
+            total = cnt if total is None else total + cnt
     if c_ref:
+        assert total is not None
         c_ref[0][...] = jnp.broadcast_to(total, (8, n))[None]
 
 
 def pallas_select(scores, topk=10, block_rows=256, counts=False):
-    """Top-k over [R, N] scores -> (weights f32, indices i32) [R, topk], and with counts the
-    selections per expert [N] i32."""
+    """Top-k over [R, N] scores -> (weights f32, indices i32) [R, topk], and with counts
+    the selections per expert [N] i32."""
     R, N = scores.shape
     assert R % block_rows == 0, (R, block_rows)
     grid = (R // block_rows,)
