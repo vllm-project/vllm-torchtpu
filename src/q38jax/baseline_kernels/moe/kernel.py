@@ -604,6 +604,7 @@ def _build_fused_ep_moe_kernel(
     push_mode="auto",
     early_push=True,
     dense_wire=False,
+    push_probe=None,
     interpret=False,
 ):
     """Build the pallas_call and the function that invokes it.
@@ -770,6 +771,8 @@ def _build_fused_ep_moe_kernel(
                 or row_words > LHS_SUBLANES or capacity % 32):
             raise ValueError("dense_wire needs fp8, hidden % 512 == 0 and 32-row tiles")
         push_from_vmem = False
+    if push_probe is not None and push_from_vmem:
+        raise ValueError("the push probe gates the slab push only")
     ls_window_rows = host.act_scale_window_rows(tile_m)
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m
@@ -916,6 +919,13 @@ def _build_fused_ep_moe_kernel(
             mehop_scl_sem = next(it)
 
         me = rank_sm[0, 0]
+
+        def is_sender():
+            """Whether this shard pushes rows: always, except under the push probe."""
+            if push_probe is None:
+                return jnp.bool_(True)
+            return functools.reduce(jnp.logical_or, [me == s for s in sorted(push_probe)],
+                                    jnp.bool_(False))
 
         def trows(ref, start, n):
             """Token rows [start, start + n) of a row buffer."""
@@ -1826,7 +1836,7 @@ def _build_fused_ep_moe_kernel(
                     ).start()
 
                 # A nonempty region can hold an empty (e, d) run.
-                pl.when(true_rows > 0)(rows_copy)
+                pl.when((true_rows > 0) & is_sender())(rows_copy)
                 # Scale mirror: the source tiles this run's rows
                 # fall in, landing at the base the destination's own
                 # plan gave the run.
@@ -1881,8 +1891,14 @@ def _build_fused_ep_moe_kernel(
                 return
             # The per-tile head waits consume every commit but the last one
             # per parity; the drains below consume those.
-            rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
-            rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
+            if push_probe is None:
+                rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
+                rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
+            else:
+                n_send = jnp.where(is_sender(), count(host.COUNT_SEND_ROWS), 0)
+                n_recv = count(host.COUNT_PROBE_RECV_ROWS)
+                pl.when(n_send > 0)(lambda: rows_wait(send_sem, contrib_hbm, n_send))
+                pl.when(n_recv > 0)(lambda: rows_wait(recv_sem, recv_hbm, n_recv))
             # The mirror moves whole sublanes, one per tile a run spans,
             # so its counts are their own rows of the count table rather
             # than a division of the row counts.
@@ -2177,6 +2193,7 @@ def build_fused_ep_moe_kernel(**kwargs):
     programs says so, rather than being read off host memory afterwards.
     """
     kwargs.setdefault("interpret", host.interpret_params() is not None)
+    kwargs.setdefault("push_probe", host.push_probe())
     key = tuple(sorted(kwargs.items())) + (("prefill_rungs", prefill_rungs()),)
     fn = _BUILD_CACHE.get(key)
     if fn is None:

@@ -1165,6 +1165,14 @@ COUNT_SEND_MIRROR = 5
 COUNT_RECV_MIRROR = 6
 COUNT_SELF_MIRROR = 7
 N_COUNTS = 8
+# Push probe only (push_probe()): remote rows this shard receives from the probe's senders.
+COUNT_PROBE_RECV_ROWS = N_COUNTS
+
+
+def push_probe() -> frozenset[int] | None:
+    """Q38JAX_MOE_PUSH_PROBE=0[,1...]: timing probe, only these shards push rows (wrong output)."""
+    v = os.environ.get("Q38JAX_MOE_PUSH_PROBE", "")
+    return frozenset(int(t) for t in v.split(",")) if v else None
 
 
 def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
@@ -1230,6 +1238,15 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
         """One count's reduction, keeping the expert-parallel axis."""
         return term.sum(axis=0, keepdims=True)  # [1, ep]
 
+    probe = push_probe()
+    probe_rows = []
+    if probe is not None:
+        # Rows sender s ships me: its true run rows to dest me, summed over its experts.
+        from_s = all_run_rows.astype(jnp.int32).reshape(ep, g_local, ep).sum(axis=1)  # [s, d]
+        senders = jnp.zeros((ep,), jnp.int32).at[jnp.array(sorted(probe))].set(1)
+        recv = jnp.sum(from_s[:, me] * senders * (jnp.arange(ep) != me))
+        probe_rows = [jnp.zeros((1, ep), jnp.int32).at[0, 0].set(recv)]
+
     return jnp.concatenate(
         [
             over_experts(true_rows * other[None, :]),
@@ -1246,9 +1263,10 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
                 (recv_tiles_all * mine)[None, :] * first - tiles * mine[None, :]
             ),
             over_experts(tiles * mine[None, :]),
+            *probe_rows,
         ],
         axis=0,
-    ).astype(jnp.int32)  # [N_COUNTS, ep]
+    ).astype(jnp.int32)  # [N_COUNTS (+1 under the probe), ep]
 
 
 def interpret_params():
