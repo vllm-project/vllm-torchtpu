@@ -798,6 +798,8 @@ def _build_fused_ep_moe_kernel(
     mirror_lanes = tile_m // mirror_rows
     g_rows = g_local // expert_replicas
     height_rungs = tile_height_rungs(tile_m, ragged_rows_alloc, g_rows, ep)
+    # Dense gather: rows past the second-highest rung move only for a tile that reaches them.
+    gather_split = height_rungs[-2] if len(height_rungs) > 1 else tile_m
     # The contribution slab exists for one reason: to give the push an HBM
     # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
     # read straight back out of it by the push that ships it -- two local
@@ -1183,13 +1185,28 @@ def _build_fused_ep_moe_kernel(
                     lhs_sems.at[slot],
                 ).start()
 
+        def gathered_rows(live_rows):
+            """Rows a tile's gather moves: the second-highest rung, or the full tile."""
+            return jnp.where(live_rows > gather_split, tile_m, gather_split)
+
+        def issue_tile_tail(row_base, slot, live_rows):
+            """The rows past gather_split, only for a tile that has live rows there."""
+            @pl.when(live_rows > gather_split)
+            def _():
+                for r in range(gather_split, tile_m):
+                    pltpu.make_async_copy(
+                        trows(lhs_hbm, tg_sm[row_base + r], 1),
+                        lhs32.at[slot, pl.ds(row_words * r, row_words)],
+                        lhs_sems.at[slot],
+                    ).start()
+
         def issue_tile_rows(row_base, slot):
-            """Start a full tile of token rows and its scale window (dense wire).
+            """Start a tile's first gather_split token rows and its scale window (dense wire).
 
             Straight-line and unpredicated so it schedules inside the compute block; rows past
             the live ones fetch valid clipped tokens that are never committed.
             """
-            for r in range(tile_m):
+            for r in range(gather_split):
                 pltpu.make_async_copy(
                     trows(lhs_hbm, tg_sm[row_base + r], 1),
                     lhs32.at[slot, pl.ds(row_words * r, row_words)],
@@ -1204,7 +1221,7 @@ def _build_fused_ep_moe_kernel(
         def lhs_ready_tile(live_rows, slot):
             """Wait the token rows and the scale window of one tile."""
             if dense_wire:
-                n = row_words * tile_m
+                n = row_words * gathered_rows(live_rows)
                 pltpu.make_async_copy(
                     lhs32.at[slot, pl.ds(0, n)], lhs32.at[slot, pl.ds(0, n)], lhs_sems.at[slot]
                 ).wait()
@@ -1530,6 +1547,12 @@ def _build_fused_ep_moe_kernel(
                         row_base + tile_m,
                         jnp.where(visit_i + 1 < n_visit, expert_base_sm[nxt_e], row_base),
                     )
+                    next_rows = jnp.where(
+                        t + 1 < n_tiles,
+                        jnp.minimum(rows - (t + 1) * tile_m, tile_m),
+                        jnp.where(visit_i + 1 < n_visit,
+                                  jnp.minimum(expert_rows_sm[nxt_e], tile_m), live_rows),
+                    )
 
                 @unless_dense(t + 1 < n_tiles)
                 def _():
@@ -1751,6 +1774,9 @@ def _build_fused_ep_moe_kernel(
                         def _(rung=rung):
                             compute_tile(rung)
 
+                if dense_wire:
+                    issue_tile_tail(next_base, other_parity, next_rows)
+
                 if push_from_vmem:
                     rows_out, subs_out = ship_tile(
                         parity, t, tile_block_base, live_blocks
@@ -1825,7 +1851,10 @@ def _build_fused_ep_moe_kernel(
 
             @pl.when(n_visit > 0)
             def _():
-                issue_tile_rows(expert_base_sm[visit_sm[0]], jnp.int32(0))
+                first = visit_sm[0]
+                issue_tile_rows(expert_base_sm[first], jnp.int32(0))
+                issue_tile_tail(expert_base_sm[first], jnp.int32(0),
+                                jnp.minimum(expert_rows_sm[first], tile_m))
 
         else:
 
@@ -1988,7 +2017,9 @@ def _build_fused_ep_moe_kernel(
             # The last tile re-issued its own rows into the idle slot.
             @pl.when(n_visit > 0)
             def _():
-                lhs_ready_tile(tile_m, lax.rem(carry_end[0], jnp.int32(OUT_PARITIES)))
+                last_rows = expert_rows_sm[visit_sm[n_visit - 1]]
+                last_live = last_rows - (-(-last_rows // tile_m) - 1) * tile_m
+                lhs_ready_tile(last_live, lax.rem(carry_end[0], jnp.int32(OUT_PARITIES)))
         _all_pairs_barrier(ep)
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
