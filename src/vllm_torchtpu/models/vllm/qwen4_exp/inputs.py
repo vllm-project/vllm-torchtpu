@@ -167,8 +167,8 @@ def fused_step_inputs(
     ``ngram_window_from_host`` array. ``previous`` / ``current`` are the
     packed records (``pack_recent_record``); ``current`` is updated in place
     exactly like ``_speculative_ngram_context``. Returns
-    (context, history, slots, valid_tokens), context int64 and history int32
-    (token ids; the model's n-gram hash widens them itself).
+    (context, history, slots, valid_tokens), context and history as int32
+    (the model's n-gram hash widens the history itself).
     The bookkeeping runs in ``scalars``' dtype: int32 from the adapter, with
     the window and the records int32 too (token ids, positions and row
     numbers; int64 compiles to paired 32-bit ops on the TPU). With ``functional``
@@ -232,7 +232,7 @@ def fused_step_inputs(
     valid_tokens = (
         torch.arange(ids.shape[0], dtype=starts.dtype, device=ids.device) < starts[-1]
     )
-    out = (context.to(torch.int64), history.to(torch.int32), slots, valid_tokens)
+    out = (context.to(torch.int32), history.to(torch.int32), slots, valid_tokens)
     if functional:
         out += (record if spec_window else None,)
     if substitution is not None:
@@ -506,7 +506,7 @@ class Qwen4ExpAdapter:
             query_start_loc=starts,
             ngram_context=history.to(torch.int32),
             state_slots=slots,
-            context_lens=context,
+            context_lens=context.to(torch.int32),
             valid_tokens=torch.arange(snapshot.num_tokens, device=runner.device)
             < starts[-1],
             main_block_table=tables[0],
@@ -848,7 +848,7 @@ class Qwen4ExpAdapter:
         starts_cpu = torch.tensor(
             [0] + lengths, dtype=torch.int32, device="cpu"
         ).cumsum(0, dtype=torch.int32)
-        context_cpu = torch.zeros(num_reqs, dtype=torch.int64, device="cpu")
+        context_cpu = torch.zeros(num_reqs, dtype=torch.int32, device="cpu")
         if profile_prefix is not None:
             context_cpu[0] = profile_prefix
         if (
@@ -941,7 +941,7 @@ class Qwen4ExpAdapter:
         """Participate in remote work without touching local live owners."""
         device = self.runner.device
         starts = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
-        context = torch.zeros(num_reqs, dtype=torch.int64, device=device)
+        context = torch.zeros(num_reqs, dtype=torch.int32, device=device)
         slots = torch.full((num_reqs,), -1, dtype=torch.int32, device=device)
         positions = torch.zeros(num_tokens, dtype=torch.int32, device=device)
         table = torch.zeros(
