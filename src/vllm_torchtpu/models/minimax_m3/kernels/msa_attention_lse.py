@@ -1965,9 +1965,19 @@ def _chunk_work(
     (built per call inside it, each call paid its own two union sorts and
     glue: ~9 us per call, x G x 4 calls per layer)."""
     num_tokens, num_heads, topk = selected.shape
+    most = _decode_tiles_per_step(block_q, fp4, num_q_heads // num_heads) or (
+        PREFILL_TILES_PER_STEP_4BIT
+        if fp4
+        and block_q < msa_attention.DEFAULT_BLOCK_Q
+        and num_tokens > msa_attention.SMALL_BATCH_TOKENS
+        else None
+    )
     limit = msa_attention.MAX_TOKENS_PER_CALL
     step = min(num_tokens, max(block_q, limit - limit % block_q))
     num_chunks = -(-num_tokens // step)
+    step, num_chunks = _even_chunks(
+        num_tokens, step, num_chunks, block_q * (most or TILES_PER_STEP)
+    )
     pad = num_chunks * step - num_tokens
     selected = jnp.pad(
         selected, ((0, pad), (0, 0), (0, 0)), constant_values=-1
@@ -1977,18 +1987,26 @@ def _chunk_work(
         block_q,
         pages_per_step,
         align=_merged_store_rows(block_q, num_q_heads // num_heads, dtype, packed),
-        most=_decode_tiles_per_step(block_q, fp4, num_q_heads // num_heads)
-        or (
-            PREFILL_TILES_PER_STEP_4BIT
-            if fp4
-            and block_q < msa_attention.DEFAULT_BLOCK_Q
-            and num_tokens > msa_attention.SMALL_BATCH_TOKENS
-            else None
-        ),
+        most=most,
         num_keys=num_keys,
         interpret=interpret,
     )
     return step, num_chunks, pad, selected, packed
+
+
+def _even_chunks(num_tokens, step, num_chunks, unit):
+    """``(step, chunks)``: `num_chunks` (or one more) equal calls of whole
+    `unit`-token grid steps that hold exactly `num_tokens`, when there are
+    such, else the given ones. Padding copies the whole query and slices
+    every output back, and the padded call runs its empty tiles (served c4
+    3,072-token chunk: ~23 us of pad and slice per layer, j-4db52106; kernel
+    bench, 8-bit 3,072 / 7,168 tokens: 268 -> 235 / 597 -> 553 us)."""
+    if num_tokens == num_chunks * step:
+        return step, num_chunks
+    for chunks in (num_chunks, num_chunks + 1):
+        if num_tokens % (chunks * unit) == 0:
+            return num_tokens // chunks, chunks
+    return step, num_chunks
 
 
 def _union_ratio(selected, tile):

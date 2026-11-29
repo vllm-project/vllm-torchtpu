@@ -103,6 +103,7 @@ def _check(got, want):
         (150, 140, 16, 64, True, 16),  # the prefill (sorted) work list
         (150, 140, 16, 64, True, 5),  # groups per tile padded to a power of two
         (150, 140, 32, 64, True, 16),  # prefill (32-token) tiles
+        (192, 190, 16, 128, True, 16),  # equal calls, no padded one (_even_chunks)
     ],
 )
 def test_lse_matches_dense_reference(
@@ -686,3 +687,20 @@ def test_head_calls_kernel_work_lists_match_xla(num_tokens, num_real, monkeypatc
     monkeypatch.setattr(msa_attention_lse, "HEAD_PLAN_MAX_TOKENS", 0)
     for got, want in zip(planned, run(), strict=True):
         np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize(
+    "num_tokens,want",
+    [
+        (2048, (2048, 1)),
+        (3072, (1536, 2)),  # served c4 3,072-token chunk
+        (6144, (2048, 3)),
+        (7168, (1792, 4)),
+        (5120, (1280, 4)),  # one call more than the padded split
+        (2144, (2048, 2)),  # no equal split of whole steps: padded
+    ],
+)
+def test_even_chunks(num_tokens, want):
+    step = min(num_tokens, 2048)
+    chunks = -(-num_tokens // step)
+    assert msa_attention_lse._even_chunks(num_tokens, step, chunks, 128) == want
