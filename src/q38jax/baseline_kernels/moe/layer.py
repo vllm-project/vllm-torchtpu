@@ -581,6 +581,16 @@ def _diag_dev(src, e, g, diag):
     return jnp.where(e % g < diag, near, home)
 
 
+def _mate_rows(x):
+    """x [..., ep, n] with row d replaced by row d ^ DIAG_XOR: the chip order reversed (a flip,
+    not a gather), cores kept."""
+    ep = x.shape[-2]
+    if ep != 8 or DIAG_XOR != 6:
+        raise ValueError(f"diag copies assume 8 devices, 2 per chip, DIAG_XOR 6 (got {ep})")
+    y = jnp.flip(x.reshape(*x.shape[:-2], ep // 2, 2, x.shape[-1]), axis=-3)
+    return y.reshape(x.shape)
+
+
 def _diag_columns(x, src, ep, diag):
     """Per-expert columns x [..., E] -> per-slot columns [..., E + ep * diag] (layout.mirror_experts'
     diag slots): each count lands on the slot that computes it. src broadcasts against
@@ -591,9 +601,8 @@ def _diag_columns(x, src, ep, diag):
     xr = x.reshape(*x.shape[:-1], ep, g)
     d = jnp.arange(ep, dtype=jnp.int32)[:, None]
     own = jnp.where(_diag_dev(src, e, g, diag) == d, xr, 0)
-    perm = [k ^ DIAG_XOR for k in range(ep)]
-    em = e[perm, :diag]
-    mate = jnp.where(_diag_dev(src, em, g, diag) == d, xr[..., perm, :diag], 0)
+    em = _mate_rows(e)[:, :diag]
+    mate = jnp.where(_diag_dev(src, em, g, diag) == d, _mate_rows(xr)[..., :diag], 0)
     return jnp.concatenate([own, mate], -1).reshape(*x.shape[:-1], ep * (g + diag))
 
 
