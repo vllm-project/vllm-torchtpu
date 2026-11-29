@@ -82,7 +82,7 @@ from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorOutput
 from vllm_torchtpu import envs, expert_relayout, gc_policy, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
-from vllm_torchtpu.compilation.direct_call import direct_compile
+from vllm_torchtpu.compilation.direct_call import DirectCompiled, direct_compile
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
@@ -8255,7 +8255,6 @@ class TPUModelRunner(GPUModelRunner):
             )
         return self._shard_rng_state
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_tokens_vocab_parallel(
         self,
         hidden_states: torch.Tensor,
@@ -8268,7 +8267,36 @@ class TPUModelRunner(GPUModelRunner):
         """Each selected row's token, sampled on the vocabulary slices
         (`VocabParallelHeads.target_samples`), with the rows padded to the
         DP-wide ``dp_rows``; and the next draw state. ``row_params`` is
-        `_target_row_params_for`'s; a row's draw skips its draft token."""
+        `_target_row_params_for`'s; a row's draw skips its draft token.
+
+        One compiled program called directly (``DirectCompiled``): every
+        rank runs it on every decode step, where Dynamo's per-call wrapper
+        costs host time. It reads the vocab-parallel heads, whose weights a
+        reload copies in place; it must read no attribute that is reassigned,
+        since the direct call does not guard on them.
+        """
+        program = self.__dict__.get("_direct_tokens_vocab_parallel")
+        if program is None:
+            runner = self
+
+            def tokens_vocab_parallel(*args):
+                return runner._tokens_vocab_parallel(*args)
+
+            program = DirectCompiled(tokens_vocab_parallel, backend="tpu")
+            self._direct_tokens_vocab_parallel = program
+        return program(
+            hidden_states, indices, dp_rows, row_params, draft_token_ids, state
+        )
+
+    def _tokens_vocab_parallel(
+        self,
+        hidden_states: torch.Tensor,
+        indices: torch.Tensor | None,
+        dp_rows: int,
+        row_params: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         selected = (
             hidden_states
             if indices is None
