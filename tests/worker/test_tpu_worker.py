@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for TPUWorker"""
 
+import contextlib
 import gc
 import multiprocessing
 import os
@@ -35,6 +36,7 @@ import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.worker.tpu_rank_binding import TpuWorkerBinding
 from vllm_torchtpu.worker.tpu_worker import (
     TPUWorker,
     _configure_tpu_process_env,
@@ -1012,6 +1014,198 @@ def test_release_free_host_heap_falls_back_to_malloc_trim(monkeypatch):
     monkeypatch.setattr(tpu_worker.ctypes, "CDLL", lambda name: FakeProcess())
     tpu_worker._release_free_host_heap()
     assert calls == [0]
+
+
+def _init_device(binding, *, dp_size, env, encoder_only=False):
+    """Runs TPUWorker.init_device with `binding` and no real device or group.
+
+    Returns the worker, the mocks that the call reached and the environment
+    after the call.
+    """
+    vllm_config = _make_vllm_config()
+    vllm_config.is_mm_encoder_only = encoder_only
+    pc = vllm_config.parallel_config
+    pc.world_size = 1
+    pc.tensor_parallel_size = 1
+    pc.prefill_context_parallel_size = 1
+    pc.decode_context_parallel_size = 1
+    pc.data_parallel_size = dp_size
+    pc.enable_expert_parallel = False
+    worker = _build_worker(vllm_config)
+    worker.distributed_init_method = "file:///tmp/vllm_dist_test"
+    worker.is_driver_worker = True
+    default_runner_cls = MagicMock()
+    worker.model_runner_cls = default_runner_cls
+    module = "vllm_torchtpu.worker.tpu_worker."
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch(module + "get_tpu_worker_binding", return_value=binding),
+        patch(module + "init_distributed_environment") as init_distributed,
+        patch(module + "ensure_model_parallel_initialized"),
+        patch(module + "ensure_ec_transfer_initialized") as init_ec_transfer,
+        patch(module + "pcp_topology_order", return_value=contextlib.nullcontext()),
+        patch(
+            module + "set_current_vllm_config", return_value=contextlib.nullcontext()
+        ),
+        patch(
+            module + "get_pp_group",
+            return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        ),
+        patch(module + "dist_utils"),
+        patch(module + "vllm_utils"),
+        patch(module + "TPUMMEncoderModelRunner") as encoder_runner_cls,
+    ):
+        worker.init_device()
+        env_after = dict(os.environ)
+    init_ec_transfer.assert_called_once_with(vllm_config)
+    return SimpleNamespace(
+        worker=worker,
+        init_distributed=init_distributed,
+        default_runner_cls=default_runner_cls,
+        encoder_runner_cls=encoder_runner_cls,
+        env=env_after,
+    )
+
+
+def _host_slice_binding(rank, **kwargs):
+    return TpuWorkerBinding(
+        rank=rank,
+        local_rank=rank,
+        world_size=8,
+        local_world_size=8,
+        init_rank=0,
+        init_world_size=1,
+        init_local_rank=0,
+        native_local_rank=rank,
+        host_slice=True,
+        **kwargs,
+    )
+
+
+def test_init_device_binds_one_engine_to_its_rank_of_a_shared_slice():
+    """A TP=1 server placed in a slice it shares takes one device of it.
+
+    TorchTPU gets the slice-wide RANK and WORLD_SIZE; vLLM gets a world of
+    this one engine, so it needs no TPU collective backend.
+    """
+    addresses = ",".join(f"localhost:{29800 + i}" for i in range(8))
+    env = {
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES": addresses,
+        "MASTER_ADDR": "127.0.0.1",
+        "MASTER_PORT": "29808",
+    }
+
+    result = _init_device(_host_slice_binding(7), dp_size=1, env=env)
+
+    assert {k: result.env[k] for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE")} == {
+        "RANK": "7",
+        "LOCAL_RANK": "7",
+        "WORLD_SIZE": "8",
+    }
+    assert result.env["LOCAL_WORLD_SIZE"] == "8"
+    assert result.env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == addresses
+    assert result.env["MASTER_PORT"] == "29808"
+    result.init_distributed.assert_called_once_with(
+        world_size=1,
+        rank=0,
+        local_rank=0,
+        distributed_init_method="file:///tmp/vllm_dist_test",
+        backend="gloo",
+    )
+    assert (result.worker.profile_rank, result.worker.profile_world_size) == (7, 8)
+
+
+def test_init_device_keeps_the_dp_wide_slice_for_a_host_slice_replica():
+    """A dense DP replica without a slice of its own joins the DP-wide one.
+
+    It must not narrow the address list to itself or pin a chip, as a replica
+    with its own slice does: every rank has to agree on the slice.
+    """
+    addresses = ",".join(f"localhost:{29800 + i}" for i in range(8))
+    env = {
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES": addresses,
+        "TORCH_TPU_TOPOLOGY": "2,2,1,2",
+        "TORCH_TPU_DP_SIZE": "8",
+        "TORCH_TPU_DP_MASTER_PORT": "29808",
+    }
+
+    result = _init_device(
+        _host_slice_binding(3, dp_rank=3, dp_size=8), dp_size=8, env=env
+    )
+
+    assert (result.env["RANK"], result.env["WORLD_SIZE"]) == ("3", "8")
+    assert result.env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == addresses
+    assert result.env["TORCH_TPU_TOPOLOGY"] == "2,2,1,2"
+    assert (result.env["MASTER_ADDR"], result.env["MASTER_PORT"]) == (
+        "localhost",
+        "29808",
+    )
+    assert "TPU_VISIBLE_CHIPS" not in result.env
+    assert result.worker.parallel_config.data_parallel_size == 1
+    result.init_distributed.assert_called_once_with(
+        world_size=1,
+        rank=0,
+        local_rank=0,
+        distributed_init_method="file:///tmp/vllm_dist_test",
+        backend="gloo",
+    )
+
+
+@pytest.mark.parametrize("encoder_only", [False, True])
+def test_init_device_builds_the_encode_only_runner_for_an_encoder_instance(
+    encoder_only,
+):
+    """An EC producer-only instance loads no language model to run."""
+    result = _init_device(
+        _host_slice_binding(7), dp_size=1, env={}, encoder_only=encoder_only
+    )
+
+    used, unused = (
+        (result.encoder_runner_cls, result.default_runner_cls)
+        if encoder_only
+        else (result.default_runner_cls, result.encoder_runner_cls)
+    )
+    used.assert_called_once()
+    unused.assert_not_called()
+    assert result.worker.model_runner is used.return_value
+
+
+def test_load_model_starts_the_ec_connector_services_after_the_weights(monkeypatch):
+    events = []
+    connector = SimpleNamespace(start_worker_services=lambda: events.append("ec"))
+    monkeypatch.setattr(patch_registry, "apply", lambda stage, **kwargs: None)
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker._release_free_host_heap", lambda: None
+    )
+    monkeypatch.setattr("vllm_torchtpu.worker.tpu_worker.has_ec_transfer", lambda: True)
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker.get_ec_transfer", lambda: connector
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker.set_torch_threads_for_runtime", lambda: None
+    )
+    worker = SimpleNamespace(
+        model_config=object(),
+        model_runner=SimpleNamespace(load_model=lambda: events.append("load")),
+    )
+
+    TPUWorker.load_model(worker)
+
+    assert events == ["load", "ec"]
+
+
+def test_shutdown_stops_the_ec_connector(monkeypatch):
+    shutdown_ec_transfer = MagicMock()
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker.ensure_ec_transfer_shutdown",
+        shutdown_ec_transfer,
+    )
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, None)
+
+    worker.shutdown()
+
+    shutdown_ec_transfer.assert_called_once_with()
 
 
 if __name__ == "__mp_main__":

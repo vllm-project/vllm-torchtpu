@@ -419,17 +419,29 @@ def maybe_patch_qwen3_vl(model_config: Optional["ModelConfig"] = None) -> bool |
     return None
 
 
-def _qwen3_vl_configs() -> tuple[type, ...]:
-    """Configs of the models built on the Qwen3-VL vision tower and processor."""
+def _legacy_video_prompt_configs() -> tuple[type, ...]:
+    """Configs trained on the legacy Qwen3-VL video placeholder expansion."""
     from transformers import Cosmos3OmniConfig, Qwen3VLConfig, Qwen3VLMoeConfig
 
     return (Qwen3VLConfig, Qwen3VLMoeConfig, Cosmos3OmniConfig)
 
 
+def _qwen3_vl_vision_configs() -> tuple[type, ...]:
+    """Configs of the models built on the Qwen3-VL vision tower and processor."""
+    from transformers import Qwen3_5Config, Qwen3_5MoeConfig, Qwen4ExpConfig
+
+    return (
+        *_legacy_video_prompt_configs(),
+        Qwen3_5Config,
+        Qwen3_5MoeConfig,
+        Qwen4ExpConfig,
+    )
+
+
 def _has_qwen3_vl_vision(model_config: Optional["ModelConfig"]) -> bool:
-    """Whether the model is Qwen3-VL, Qwen3-VL-MoE or Cosmos3."""
+    """Whether the model uses the Qwen3-VL vision tower and processor."""
     return model_config is not None and isinstance(
-        model_config.hf_config, _qwen3_vl_configs()
+        model_config.hf_config, _qwen3_vl_vision_configs()
     )
 
 
@@ -468,9 +480,9 @@ def maybe_patch_qwen3_vl_video_prompt(
     patch once vLLM expands these videos in the trained format, which the strict
     xfail ``test_upstream_expands_trained_video_layout`` reports by passing.
     """
-    if not _has_qwen3_vl_vision(model_config):
+    trained_configs = _legacy_video_prompt_configs()
+    if model_config is None or not isinstance(model_config.hf_config, trained_configs):
         return False
-    trained_configs = _qwen3_vl_configs()
     from vllm.model_executor.models import qwen3_vl
 
     processor_cls = qwen3_vl.Qwen3VLMultiModalProcessor
@@ -648,9 +660,11 @@ def _prepare_encoder_budget_inputs(
     if mm_kwargs is None:
         side = int(rows**0.5) // merge * merge
         grid = [(1, side, side)]
-        # In the dtype vLLM's processor gives served pixels.
+        # Match the template's pixel dtype (uint8 when input_norm normalizes on
+        # device, else model_config.dtype) so rows_to_device warms the same
+        # gather/cast graph that served pixels run.
         stand_in = template["pixel_values"]
-        pixels = [torch.zeros(stand_in.shape, dtype=self.model_config.dtype)]
+        pixels = [torch.zeros(stand_in.shape, dtype=stand_in.dtype)]
     else:
         grid = [
             tuple(int(v) for v in g) for g in self._get_grid_thw_by_modality(mm_kwargs)
@@ -756,18 +770,48 @@ def _select_encoder_items(upstream):
     return select
 
 
-def _finish_warmup_merge(self, num_tokens: int) -> None:
-    """Read the deepstack inputs the merge staged, as the forward does (which
-    compiles the read at this token bucket), then clear them, or the next
-    forward would add them."""
+def _finish_warmup_merge(
+    self, num_tokens: int, embeds: torch.Tensor | None = None
+) -> None:
+    """Read embeds together with the deepstack inputs the merge staged, as the
+    forward does (compiling the combined flush at this token bucket), then
+    clear and flush the deepstack buffers so the clear op is also warmed."""
     from vllm_torchtpu.utils import synchronize_tensors
 
+    to_sync = [embeds] if embeds is not None else []
     try:
         staged = self._get_deepstack_input_embeds(num_tokens)
         if staged is not None:
-            synchronize_tensors(list(staged.tensors.values()))
+            to_sync.extend(staged.tensors.values())
+        if to_sync:
+            synchronize_tensors(to_sync)
     finally:
         self._clear_deepstack_input_embeds(num_tokens)
+        buffers = getattr(self, "deepstack_input_embeds", None)
+        if buffers:
+            synchronize_tensors(list(buffers), wait=True)
+
+
+def _wrap_clear_deepstack_input_embeds(upstream):
+    """Flush zeroed deepstack buffers asynchronously after clearing them.
+
+    Without a flush, `deepstack_input_embeds[i][:num_tokens].zero_()` stays
+    deferred until the next forward step and fuses with that step's token
+    bucket, compiling one graph per (prefill_bucket, next_step_bucket) pair.
+    """
+
+    @functools.wraps(upstream)
+    def clear(self, num_tokens: int) -> None:
+        was_active = getattr(self, "deepstack_input_embeds_num_tokens", 0) > 0
+        upstream(self, num_tokens)
+        if was_active and num_tokens > 0:
+            buffers = getattr(self, "deepstack_input_embeds", None)
+            if buffers:
+                from vllm_torchtpu.utils import synchronize_tensors
+
+                synchronize_tensors(list(buffers), wait=False)
+
+    return clear
 
 
 def maybe_patch_qwen3_vl_budget_inputs(
@@ -793,6 +837,9 @@ def maybe_patch_qwen3_vl_budget_inputs(
         setattr(model_cls, MERGE_WARMUP_HOOK, _finish_warmup_merge)
         model_cls.select_encoder_cudagraph_items = _select_encoder_items(
             model_cls.select_encoder_cudagraph_items
+        )
+        model_cls._clear_deepstack_input_embeds = _wrap_clear_deepstack_input_embeds(
+            model_cls._clear_deepstack_input_embeds
         )
         logger.info(
             "Applied TPU patch: Qwen3-VL builds encoder inputs at budget shapes."
