@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""VLLM_TPU_QSA_PREFILL_ALIGN_GATHER: the block-aligned layout built by a row
-gather is bit-identical to the ``.at[slots].set`` scatter layout.
+"""VLLM_TPU_QSA_PREFILL_ALIGN_GATHER / _ALIGN_DMA: the block-aligned layout
+built by a row gather or by row-segment DMAs (and the DMA back to token
+order) is bit-identical to the ``.at[slots].set`` scatter layout.
 
 Part 1 swaps the block-sparse core for a recorder and compares the aligned
 query / blocks / lengths / page_table it receives, plus the wrapper output,
@@ -22,8 +23,14 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels import sorted_search
 from vllm_torchtpu.kernels.qwen4_exp import block_sparse_gqa_prefill as bsp
+from vllm_torchtpu.kernels.qwen4_exp.row_segments import (
+    align_row_blocks,
+    copy_row_segments,
+)
 
-COMBOS = list(itertools.product([False, True], [False, True]))  # (gather, sorted)
+# (gather, sorted, dma)
+COMBOS = [(g, s, False) for g, s in itertools.product([False, True], [False, True])]
+COMBOS += [(False, False, True), (True, True, True)]
 
 
 def _bits(x):
@@ -41,9 +48,10 @@ def _assert_same(a, b):
     np.testing.assert_array_equal(a, b)
 
 
-def _set_flags(monkeypatch, gather, sorted_mask):
+def _set_flags(monkeypatch, gather, sorted_mask, dma=False):
     monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_ALIGN_GATHER", gather)
     monkeypatch.setattr(envs, "VLLM_TPU_SORTED_SEARCH_MASK", sorted_mask)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_ALIGN_DMA", dma)
     jax.clear_caches()
 
 
@@ -60,7 +68,10 @@ def recorder(monkeypatch):
 
         jax.debug.callback(keep, query, blocks, lengths, page_table)
         value = query.astype(jnp.float32) * (lengths[:, None, None] + 1)
-        value = value + page_table[:, :1, None].astype(jnp.float32)
+        # Like the real core, read one page-table row per query block.
+        table = page_table.reshape(-1, query_block, page_table.shape[1])[:, :1, :1]
+        table = jnp.broadcast_to(table, (len(query) // query_block, query_block, 1))
+        value = value + table.reshape(-1, 1, 1).astype(jnp.float32)
         value = value + blocks[:, :1, None].astype(jnp.float32) * 0.5
         if kw.get("return_lse"):
             lse = jnp.where(lengths[:, None] > 0, value[:, :, 0], -jnp.inf)
@@ -115,12 +126,14 @@ MIXES = [
 @pytest.mark.parametrize("query_block", [32, 256])
 @pytest.mark.parametrize("return_lse", [False, True])
 @pytest.mark.parametrize("mix", MIXES, ids=lambda m: f"{len(m[0])}req-{m[1]}tok")
-def test_aligned_inputs_and_output_match(recorder, monkeypatch, mix, query_block, return_lse):
+def test_aligned_inputs_and_output_match(
+    recorder, interpret, monkeypatch, mix, query_block, return_lse
+):
     real, tokens = mix
     query, gate, blocks, lengths, table, starts = _inputs(real, tokens, seed=len(real) + tokens)
     results = {}
-    for gather, sorted_mask in COMBOS:
-        _set_flags(monkeypatch, gather, sorted_mask)
+    for gather, sorted_mask, dma in COMBOS:
+        _set_flags(monkeypatch, gather, sorted_mask, dma)
         recorder.clear()
         out = jax.jit(
             lambda q, b, n, t, s: bsp.block_sparse_gqa_attention(
@@ -130,11 +143,21 @@ def test_aligned_inputs_and_output_match(recorder, monkeypatch, mix, query_block
         )(query, blocks, lengths, table, starts)
         jax.effects_barrier()
         assert len(recorder) == 1, len(recorder)
-        results[gather, sorted_mask] = (recorder[0], jax.tree.leaves(out[:2] if return_lse else out))
-    base_inputs, base_out = results[False, False]
+        results[gather, sorted_mask, dma] = (
+            recorder[0], jax.tree.leaves(out[:2] if return_lse else out)
+        )
+    base_inputs, base_out = results[False, False, False]
     for key, (inputs, out) in results.items():
-        for a, b in zip(inputs, base_inputs):
+        *rows, table = inputs
+        for a, b in zip(rows, base_inputs):
             _assert_same(a, b)
+        # The core reads one page-table row per query block, its first.
+        def firsts(t):
+            return t.reshape(-1, query_block, t.shape[1])[:, 0]
+
+        _assert_same(firsts(table), firsts(base_inputs[3]))
+        if not key[2]:
+            _assert_same(table, base_inputs[3])
         for a, b in zip(out, base_out):
             _assert_same(a, b)
 
@@ -192,6 +215,93 @@ def test_aligned_sources_vs_scatter(max_tokens):
             np.testing.assert_array_equal(np.where(filled, source, -1), want)
 
 
+@pytest.mark.parametrize("query_block", [32, 128])
+@pytest.mark.parametrize("extra_blocks", [0, 1, 4])
+def test_aligned_blocks_vs_scatter(query_block, extra_blocks):
+    """Direct check of the block gather, including rows dropped past max_tokens
+    and blocks whose slice runs past the last token."""
+    rng = np.random.default_rng(query_block * 10 + extra_blocks)
+    for _ in range(40):
+        nreq = int(rng.integers(1, 40))
+        real = rng.integers(0, 3 * query_block, nreq) * (rng.random(nreq) < 0.8)
+        tokens = max(int(real.sum() + rng.integers(0, 40)), 1)
+        bucket = -(-tokens // query_block) * query_block
+        max_tokens = bucket + extra_blocks * query_block
+        starts = np.r_[0, np.cumsum(real)].astype(np.int32)
+        padded = -(-real // query_block) * query_block
+        offsets = np.r_[0, np.cumsum(padded)].astype(np.int32)
+        token = np.arange(tokens)
+        req = np.minimum(np.searchsorted(starts[1:], token, side="right"), nreq - 1)
+        valid = token < starts[-1]
+        slots = np.where(valid, offsets[req] + token - starts[req], max_tokens)
+        data = rng.integers(0, 1 << 30, (tokens, 3)).astype(np.int32)
+        want = np.full((max_tokens, 3), -1, np.int32)
+        keep = slots < max_tokens
+        want[slots[keep]] = data[keep]
+        first, count = bsp._aligned_block_sources(
+            jnp.asarray(starts), jnp.asarray(offsets), jnp.asarray(real, jnp.int32),
+            tokens, query_block, max_tokens,
+        )
+        got = bsp._gather_aligned_blocks(
+            jnp.asarray(data), first, count, query_block, -1
+        )
+        np.testing.assert_array_equal(np.asarray(got), want)
+
+
+def test_copy_row_segments(interpret):
+    """Segments land exactly; rows outside every segment keep dst's values."""
+    rng = np.random.default_rng(11)
+    for _ in range(20):
+        rows, out_rows = (int(x) for x in rng.integers(1, 300, 2))
+        src = jnp.asarray(rng.standard_normal((rows, 3, 8)), jnp.bfloat16)
+        dst = jnp.full((out_rows, 3, 8), 7, jnp.bfloat16)
+        want = np.asarray(dst).copy()
+        src_row, dst_row, length, d = [], [], [], 0
+        while d < out_rows and len(length) < 6:
+            n = min(int(rng.integers(0, 65)), out_rows - d, rows)
+            s0 = int(rng.integers(0, rows - n + 1))
+            want[d : d + n] = np.asarray(src)[s0 : s0 + n]
+            src_row.append(s0), dst_row.append(d), length.append(n)
+            d += n + int(rng.integers(0, 5))
+        got = copy_row_segments(
+            src, dst, jnp.asarray(src_row), jnp.asarray(dst_row), jnp.asarray(length),
+            max_length=64,
+        )
+        _assert_same(got, want)
+
+
+@pytest.mark.parametrize("width", [None, 1, 24])
+@pytest.mark.parametrize("query_block", [32, 128])
+def test_align_row_blocks_vs_scatter(interpret, width, query_block):
+    """The tile-aligned VMEM window plus rotate gives the scatter's layout."""
+    rng = np.random.default_rng(width or 0)
+    for _ in range(20):
+        nreq = int(rng.integers(1, 12))
+        real = rng.integers(0, 3 * query_block, nreq) * (rng.random(nreq) < 0.8)
+        tokens = max(int(real.sum() + rng.integers(0, 40)), 1)
+        max_tokens = (-(-tokens // query_block) + int(rng.integers(0, 3))) * query_block
+        starts = np.r_[0, np.cumsum(real)].astype(np.int32)
+        padded = -(-real // query_block) * query_block
+        offsets = np.r_[0, np.cumsum(padded)].astype(np.int32)
+        token = np.arange(tokens)
+        req = np.minimum(np.searchsorted(starts[1:], token, side="right"), nreq - 1)
+        valid = token < starts[-1]
+        slots = np.where(valid, offsets[req] + token - starts[req], max_tokens)
+        shape = (tokens,) if width is None else (tokens, width)
+        data = rng.integers(0, 1 << 30, shape).astype(np.int32)
+        want = np.full((max_tokens, *shape[1:]), -1, np.int32)
+        keep = slots < max_tokens
+        want[slots[keep]] = data[keep]
+        first, count = bsp._aligned_block_sources(
+            jnp.asarray(starts), jnp.asarray(offsets), jnp.asarray(real, jnp.int32),
+            tokens, query_block, max_tokens,
+        )
+        got = align_row_blocks(
+            jnp.asarray(data), first, count, block=query_block, fill=-1
+        )
+        np.testing.assert_array_equal(np.asarray(got), want)
+
+
 # ---- Part 2: the real kernel in interpret mode, DCP ranks 0 and 1 ----
 
 PAGE, HEADS, DIM, RATIO, D = 512, 3, 256, 4, 2
@@ -247,8 +357,8 @@ def test_kernel_output_matches(interpret, monkeypatch, pieces, extra, dcp_rank):
     if dcp_rank is not None:
         kw = {"dcp": (jnp.asarray([dcp_rank], jnp.int32), D), "return_lse": True}
     results = []
-    for gather, sorted_mask in COMBOS:
-        _set_flags(monkeypatch, gather, sorted_mask)
+    for gather, sorted_mask, dma in COMBOS:
+        _set_flags(monkeypatch, gather, sorted_mask, dma)
         out = jax.jit(lambda q, c: bsp.block_sparse_gqa_attention(
             q, gate, blocks, lengths, table, c, starts, kv_heads=1, ratio=RATIO,
             k_scale=0.5, v_scale=2.0, query_block=256, kv_tile=PAGE, query_tile=256,
