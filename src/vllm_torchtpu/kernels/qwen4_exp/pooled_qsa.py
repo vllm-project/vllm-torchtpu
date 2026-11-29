@@ -690,29 +690,32 @@ def write_compressed_pairs(pool, pair, write, mask, values):
 def write_compressed_pairs_unique(pool, pair, write, mask, values):
     """``write_compressed_pairs`` for steps whose writers hit distinct pairs.
 
-    The writers (``write``) are compacted to the front in order and handled by
-    one kernel step: all partial pairs are read with concurrent DMAs, merged in
-    VMEM, then all pairs written with concurrent DMAs, instead of one grid step
-    and two serial DMAs per row. Distinct destinations make the order of the
-    writes unobservable, so the pool ends with ``write_compressed_pairs``'
-    bytes. If two writers share a pair the ordered writer runs instead.
+    One kernel step lists the writers (``write``) in order in SMEM, reads all
+    their partial pairs with concurrent DMAs, merges them in VMEM, then writes
+    all pairs with concurrent DMAs, instead of one grid step and two serial
+    DMAs per row. Distinct destinations make the order of the writes
+    unobservable, so the pool ends with ``write_compressed_pairs``' bytes. If
+    two writers share a pair the writers run one after another, in order.
     """
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
     width = pool.shape[-1]
     n = len(pair)
     write = write.astype(jnp.bool_)
-    order = jnp.argsort(~write, stable=True)
-    count = jnp.sum(write, dtype=jnp.int32)
-    pair_c = pair.astype(jnp.int32)[order]
-    mask_c = mask.astype(jnp.int32)[order]
-    values_c = values[order]
-    live = jnp.arange(n) < count
-    dup = (pair_c[:, None] == pair_c[None, :]) & live[:, None] & live[None, :]
+    pair = pair.astype(jnp.int32)
+    mask = mask.astype(jnp.int32)
+    dup = (pair[:, None] == pair[None, :]) & write[:, None] & write[None, :]
     unique = ~jnp.any(dup & ~jnp.eye(n, dtype=jnp.bool_))
     view = pool.reshape(-1, packing, width)
 
-    def kernel(scalars, pair_ref, smask_ref, vmask_ref, values_ref, _old, out, buf, sem):
+    def kernel(unique_ref, write_ref, pair_ref, smask_ref, vmask_ref, values_ref, _old,
+               out, buf, order, sem):
         bf = buf.bitcast(jnp.bfloat16) if pool.dtype != jnp.bfloat16 else buf
+
+        def listed(i, count):
+            order[count] = i  # kept only if row i writes
+            return count + (write_ref[i] != 0).astype(jnp.int32)
+
+        count = jax.lax.fori_loop(0, n, listed, jnp.int32(0))
 
         def partial(i):
             return (smask_ref[i, 0] == 0) | (smask_ref[i, 1] == 0)
@@ -723,11 +726,11 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
             return pltpu.make_async_copy(*((src, dst) if read else (dst, src)), sem)
 
         def each(fn):
-            def body(i, c):
-                fn(i)
+            def body(k, c):
+                fn(order[k])
                 return c
 
-            jax.lax.fori_loop(0, scalars[0], body, 0)
+            jax.lax.fori_loop(0, count, body, 0)
 
         def if_partial(fn):
             def run(i):
@@ -742,7 +745,7 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
             keep = jnp.where(rows == 0, vmask_ref[i, 0], vmask_ref[i, 1]) != 0
             bf[i] = jnp.where(keep, values_ref[i], bf[i])
 
-        @pl.when(scalars[1] != 0)
+        @pl.when(unique_ref[0] != 0)
         def concurrent():
             each(if_partial(lambda i: copy(i, True).start()))
             each(if_partial(lambda i: copy(i, True).wait()))
@@ -750,7 +753,7 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
             each(lambda i: copy(i, False).start())
             each(lambda i: copy(i, False).wait())
 
-        @pl.when(scalars[1] == 0)
+        @pl.when(unique_ref[0] == 0)
         def ordered():
             def row(i):
                 @pl.when(partial(i))
@@ -767,7 +770,7 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
     view = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=4,
             grid=(1,),
             in_specs=[
                 pl.BlockSpec((n, 2), lambda i, *_: (0, 0)),
@@ -777,13 +780,15 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=[
                 pltpu.VMEM((n, packing, width), pool.dtype),
+                pltpu.SMEM((n,), jnp.int32),
                 pltpu.SemaphoreType.DMA,
             ],
         ),
         out_shape=jax.ShapeDtypeStruct(view.shape, view.dtype),
-        input_output_aliases={5: 0},
+        input_output_aliases={6: 0},
         name="qwen4_exp_compressed_kv_unique_pairs",
-    )(jnp.stack([count, unique.astype(jnp.int32)]), pair_c, mask_c, mask_c, values_c, view)
+    )(unique.astype(jnp.int32).reshape(1), write.astype(jnp.int32), pair, mask, mask,
+      values, view)
     return view.reshape(pool.shape)
 
 
