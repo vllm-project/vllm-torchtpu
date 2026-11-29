@@ -200,6 +200,8 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_UATTN_LITE: bool = False
     VLLM_TPU_MK_WHOLE_SKIP_IDLE: bool = False
     VLLM_TPU_MK_WHOLE_SKIP_IDLE_BUCKETS: str = ""
+    VLLM_TPU_MK_QSA_UNION_SPLIT: int = 0
+    VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS: str = ""
     VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC: bool = False
     VLLM_TPU_MK_WHOLE_L47: bool = False
     VLLM_TPU_MK_WHOLE_L45: bool = False
@@ -1443,6 +1445,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # listed buckets (overrides VLLM_TPU_MK_WHOLE_SKIP_IDLE), so NVIS_BALANCE (which needs
     # skip_idle off) keeps working in the others (exos c32: idle-mix b16 -22, b32 -84 us).
     "VLLM_TPU_MK_WHOLE_SKIP_IDLE_BUCKETS": env_str("VLLM_TPU_MK_WHOLE_SKIP_IDLE_BUCKETS", ""),
+    # Whole-step megakernel QSA union attention without main-KV DCP (main call): S = 2 or 4
+    # ranks sharing a KV head each stream and score 1/S of every request's union tiles for
+    # all S ranks' heads, and combine their partials by LSE (`QSAFullIndexedBlock.union_split`;
+    # the main-KV DCP combine's math). 0 = off. Not bit-exact: f32 rounding of the combine.
+    "VLLM_TPU_MK_QSA_UNION_SPLIT": env_int("VLLM_TPU_MK_QSA_UNION_SPLIT", 0),
+    # Per row bucket "4,8,16" or "4;8;16" (default unset): when set, the union split only in
+    # the listed buckets of the main call; unset = every bucket.
+    "VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS": env_str("VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS", ""),
     # Whole-step megakernel MoE routing (EP, no redundant expert copies): build the
     # per-layer hit list with lane compares on the top-k ids instead of the per-pick
     # scalar SMEM dedup loop (`MoETunables.dedup_vec`). Exact: same experts, same

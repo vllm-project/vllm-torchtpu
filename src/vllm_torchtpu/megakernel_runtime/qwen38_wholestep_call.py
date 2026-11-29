@@ -198,6 +198,7 @@ _MK_BLOCK_FIELDS = (
     ("lane_major_select", "lane_major_select"),  # VLLM_TPU_MK_QSA_LANE_MAJOR_SELECT
     ("phys_mxu", "union_phys_mxu"),  # wholephysmxu: copied table columns (0 = off)
     ("phys_one", "union_phys_one"),  # wholephysmxu=2: one matmul per 128 ids
+    ("union_split", "union_split"),  # VLLM_TPU_MK_QSA_UNION_SPLIT (0 = off)
 )
 _MK_TILE_FIELDS = ("hier", "rel_fetch", "nbe", "nbd", "vmem_mib")
 
@@ -310,16 +311,53 @@ def skip_idle_on(B: int | None) -> bool:
     return B is not None and str(B) in bucket_entries(raw)
 
 
+def union_split_for(B: int | None) -> int:
+    """Union-split ways of the `B`-row main kernel: VLLM_TPU_MK_QSA_UNION_SPLIT (2 or 4; 0 =
+    off), only in the buckets VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS lists when that is set (none
+    without a bucket). 0 without union attention or under main-KV DCP (the split needs an
+    unsplit main KV)."""
+    ways = int(envs.VLLM_TPU_MK_QSA_UNION_SPLIT or 0)
+    if ways <= 1 or not UNION_ATTN or main_kv_dcp() > 1:
+        return 0
+    assert ways in (2, 4), ways
+    raw = envs.VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS
+    if raw and (B is None or str(B) not in bucket_entries(raw)):
+        return 0
+    return ways
+
+
+_LOGGED_UNION_SPLIT = False
+
+
+def _log_union_split_once(ways: int) -> None:
+    global _LOGGED_UNION_SPLIT
+    if _LOGGED_UNION_SPLIT:
+        return
+    _LOGGED_UNION_SPLIT = True
+    from vllm_torchtpu.logger import init_logger
+
+    init_logger(__name__).info(
+        "MK union split active: %d ranks per KV head split union tiles, LSE combine "
+        "(buckets: %s)", ways, envs.VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS or "all",
+    )
+
+
 def main_call_options(B: int | None = None) -> dict:
     """Main whole-step call only (the draft passes its own `skip_idle`): VLLM_TPU_MK_QSA_XMERGE
-    (one exchange per QSA layer) and `skip_idle` (request loops stop after the last live
-    request; VLLM_TPU_MK_WHOLE_SKIP_IDLE or, per bucket, VLLM_TPU_MK_WHOLE_SKIP_IDLE_BUCKETS).
-    Empty when both are off, so the spec is unchanged."""
+    (one exchange per QSA layer), `skip_idle` (request loops stop after the last live
+    request; VLLM_TPU_MK_WHOLE_SKIP_IDLE or, per bucket, VLLM_TPU_MK_WHOLE_SKIP_IDLE_BUCKETS)
+    and `union_split` (union tiles split over the ranks sharing a KV head;
+    VLLM_TPU_MK_QSA_UNION_SPLIT, per bucket VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS). Empty when
+    all are off, so the spec is unchanged."""
     out: dict = {}
     if envs.VLLM_TPU_MK_QSA_XMERGE:
         out["xmerge"] = True
     if skip_idle_on(B) and LOOP_REQUESTS:
         out["skip_idle"] = True
+    ways = union_split_for(B)
+    if ways:
+        out["union_split"] = ways
+        _log_union_split_once(ways)
     return out
 
 
