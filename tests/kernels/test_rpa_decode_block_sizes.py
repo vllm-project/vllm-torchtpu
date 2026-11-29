@@ -208,3 +208,71 @@ def test_chunked_decode_matches_reference_with_long_fetch_block(kv_dtype):
     # The default sizes take the same path on v6.
     if K.get_tpu_version() == 6:
         np.testing.assert_allclose(run(K.ragged_paged_attention), chunked, atol=1e-6)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("kv_dtype", KV_DTYPES)
+def test_chunked_sliding_window_decode_matches_reference(kv_dtype):
+    """Sliding-window decode over a fetch block that spans the whole context:
+    chunks (and pages) before the window are skipped, so the result must still
+    match the reference and the one-chunk kernel for KV lengths below, at and
+    far beyond the window."""
+    _require_tpu()
+    rng = np.random.default_rng(1)
+    dtype = jnp.bfloat16
+    head_dim, num_kv_heads, num_q_heads = 128, 2, 8
+    page_size, pages_per_seq, window = 16, 512, 1024
+    kv_lens_list = [37, 1024, 1300, 5000, 8000]
+    num_seqs = len(kv_lens_list)
+    total_pages = num_seqs * pages_per_seq
+
+    def r(*shape):
+        return (rng.standard_normal(shape) * 0.5).astype(np.float32)
+
+    cache_shape = K.get_kv_cache_shape(
+        total_pages, page_size, num_kv_heads, head_dim, kv_dtype
+    )
+    cache = np.zeros(cache_shape, np.float32)
+    flat = cache.reshape(total_pages * page_size, *cache_shape[2:])
+    for i, kv_len in enumerate(kv_lens_list):
+        merged = np.asarray(
+            K.merge_kv(
+                jnp.asarray(r(kv_len, num_kv_heads, head_dim), kv_dtype),
+                jnp.asarray(r(kv_len, num_kv_heads, head_dim), kv_dtype),
+            ).astype(jnp.float32)
+        )
+        start = i * pages_per_seq * page_size
+        flat[start : start + kv_len] = merged
+    cache = flat.reshape(cache_shape)
+
+    query = r(num_seqs, num_q_heads, head_dim)
+    keys = r(num_seqs, num_kv_heads, head_dim)
+    values = r(num_seqs, num_kv_heads, head_dim)
+
+    def make_args():
+        # The kernel donates the KV cache buffer, so build fresh inputs per call.
+        return (
+            jnp.asarray(query, dtype),
+            jnp.asarray(keys, kv_dtype),
+            jnp.asarray(values, kv_dtype),
+            jnp.asarray(cache, kv_dtype),
+            jnp.asarray(kv_lens_list, jnp.int32),
+            jnp.arange(total_pages, dtype=jnp.int32),
+            jnp.arange(num_seqs + 1, dtype=jnp.int32),
+            jnp.asarray([num_seqs, num_seqs, num_seqs], jnp.int32),
+        )
+
+    bkv_csz, bkv_sz = K._decode_compute_block(pages_per_seq * page_size, page_size)
+
+    def run(fn, **kwargs):
+        out, _ = fn(
+            *make_args(), sm_scale=head_dim**-0.5, sliding_window=window, **kwargs
+        )
+        return np.asarray(out.astype(jnp.float32))
+
+    ref_atol = 6e-2 if kv_dtype == jnp.float8_e4m3fn else 2e-2
+    ref = run(K.ref_ragged_paged_attention)
+    one_chunk = run(K.ragged_paged_attention, d_block_sizes=(1, bkv_sz, 1, bkv_sz))
+    chunked = run(K.ragged_paged_attention, d_block_sizes=(1, bkv_sz, 1, bkv_csz))
+    np.testing.assert_allclose(chunked, one_chunk, atol=1e-2)
+    np.testing.assert_allclose(chunked, ref, atol=ref_atol)
