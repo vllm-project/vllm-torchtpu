@@ -1205,7 +1205,9 @@ class Qwen4ExpBackbone(nn.Module):
         )
         combined = {} if merged is None else merged[1]
         embedding = self.embed_tokens(input_ids) if merged is None else merged[0]
-        hidden = embedding.repeat(1, self.hc_count)
+        # The streams as one concatenate: `repeat` lowers to a broadcast plus a relayout
+        # copy that the head call's row pad then reads (same values).
+        hidden = torch.cat([embedding] * self.hc_count, dim=1)
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
         for h, group in enumerate(segment_call.head_groups):
             hidden = layers[group[0]].apply_ple(
