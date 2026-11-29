@@ -42,6 +42,7 @@ queries of the group's heads along with the query heads.
 """
 
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -1113,10 +1114,15 @@ def msa_write_and_candidates_dcp(
     scale_cache: jax.Array | None = None,
     index_q_rotated: bool = False,
     kv_rows: tuple[jax.Array, jax.Array] | None = None,
+    after_write: Callable[..., jax.Array] | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
     """First half of the DCP forward: write this rank's tokens, score its
     blocks and pick its candidates.
+
+    `after_write(kv_cache, index_cache, scale_cache)` runs on the written
+    caches before the scoring and returns the index cache the scoring reads
+    (so a caller can order work of its own ahead of the scoring).
 
     With 4-bit caches (`msa_fp4`, one KV head per rank) pass `scale_cache`;
     it is returned updated after `index_cache`. `index_q` is then rotated
@@ -1177,6 +1183,8 @@ def msa_write_and_candidates_dcp(
             max_num_seqs=max_num_seqs,
             interpret=interpret,
         )
+    if after_write is not None:
+        index_cache = after_write(kv_cache, index_cache, scale_cache)
     local_lens = local_seq_lens(seq_lens, block_size=block_size, rank=rank, dcp=dcp)
     candidates = functools.partial(
         local_candidates,

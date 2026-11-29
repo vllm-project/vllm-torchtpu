@@ -1264,55 +1264,17 @@ def _own_selection(
     return selected
 
 
-def _head_parallel_attend(
-    q,
-    kv_cache,
-    scale_cache,
-    candidates,
-    seq_lens,
-    block_tables,
-    cu,
-    hp_req,
-    tokens,
-    *,
-    axis,
-    rank,
-    dcp,
-    kv_head_replicas,
-    sm_scale,
-    topk,
-    q_rotated,
-    interpret,
-):
-    """Attention ``[T, Hl * D]`` (unrotated, token-major) of the rows of the
-    requests in ``hp_req`` over their pages of this rank's KV head; other
-    rows are zero. ``tokens`` is `msa.token_positions` of the step; ``q``
-    is rotated (`msa_fp4.rotate_queries`) unless `q_rotated`.
-
-    Requests are attended in rounds of at most ``pages_per_seq`` logical
-    blocks (one max-length request): each round exchanges the live pages
-    of one page buffer and attends the round's rows in windows of one
-    kernel call. The first round's pages cross the chips under this rank's
-    candidate merge and query exchange."""
-    num_tokens, num_q_heads, head_dim = q.shape
+def _round_planner(kv_cache, seq_lens, block_tables, hp_req, *, dcp, replicas):
+    """``(plan_round, round_pages)`` of a step's head-parallel requests
+    ``hp_req``: ``plan_round(first)`` is the round of at most one page
+    buffer's logical blocks from request ``first`` on, ``(csum, in_round,
+    base, total, next)``; ``round_pages(plan)`` its buffer of pages, part
+    by part."""
     block_size = msa.page_size(kv_cache)
     max_num_seqs = seq_lens.shape[0]
     block_tables_2d = block_tables.reshape(max_num_seqs, -1)
     capacity = block_tables_2d.shape[1]  # logical blocks per round
-    replicas = kv_head_replicas
     part = -(-capacity // replicas)  # each replica's share of the buffer
-    # The two replicas of a KV head split the rows (`_replica_rows`): each
-    # attends half the tokens, in alternate blocks, with all the head's query
-    # heads.
-    split = (
-        replicas == 2
-        and num_tokens % (2 * _BLOCK_Q) == 0
-        and num_tokens % (2 * _INTERLEAVE_TOKENS) == 0
-    )
-    rows = num_tokens // replicas if split else num_tokens
-    offset = rank % replicas * rows if split else 0
-    if split:
-        tokens = tuple(_interleave(x) for x in tokens)
     seq_blocks = -(-seq_lens // (block_size * dcp))
     blocks = jnp.where(hp_req, seq_blocks, 0)
     seq_idx = jnp.arange(max_num_seqs, dtype=jnp.int32)
@@ -1343,17 +1305,127 @@ def _head_parallel_attend(
         j = jnp.clip(logical - base[q_of], 0, capacity - 1)
         return jnp.where(logical < total, block_tables_2d[q_of, j], 0)
 
-    exchange = dict(dcp=dcp, replicas=replicas, axis=axis, interpret=interpret)
-    plan = plan_round(jnp.min(jnp.where(hp_req, seq_idx, max_num_seqs)))
-    started = _start_exchange(
+    return plan_round, round_pages
+
+
+def _step_requests(seq_lens, cu_q_lens, distribution, decode_rows):
+    """``(dcp_req, hp_req)``: a step's decode-sized requests (at most
+    ``decode_rows`` rows) and the rest, which attend head-parallel."""
+    seq_idx = jnp.arange(seq_lens.shape[0], dtype=jnp.int32)
+    q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
+    live = (seq_idx < distribution[2]) & (q_lens > 0)
+    return live & (q_lens <= decode_rows), live & (q_lens > decode_rows)
+
+
+def start_first_exchange(
+    kv_cache: jax.Array,
+    scale_cache: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    rank: jax.Array,
+    *,
+    axis: str,
+    dcp: int,
+    kv_head_replicas: int,
+    decode_rows: int,
+    interpret: bool = False,
+):
+    """The first round's page exchange of a head-parallel step
+    (`head_parallel`), started on the step's written caches: pass it to
+    `attend_and_merge` as ``first_exchange``. A caller that starts it as soon
+    as the cache is written runs its own work (the candidate scoring) while
+    the pages cross the chips; nothing may write the caches in between."""
+    rank = msa_dcp.rank_array(rank)[0]
+    _, hp_req = _step_requests(seq_lens, cu_q_lens, distribution, decode_rows)
+    replicas = kv_head_replicas
+    plan_round, round_pages = _round_planner(
+        kv_cache, seq_lens, block_tables, hp_req, dcp=dcp, replicas=replicas
+    )
+    seq_idx = jnp.arange(seq_lens.shape[0], dtype=jnp.int32)
+    plan = plan_round(jnp.min(jnp.where(hp_req, seq_idx, seq_lens.shape[0])))
+    return _start_exchange(
         kv_cache,
         scale_cache,
         round_pages(plan),
         plan[3],
         rank,
-        head_width=2 * head_dim,
-        **exchange,
+        dcp=dcp,
+        replicas=replicas,
+        head_width=kv_cache.shape[3] // (dcp // replicas),
+        axis=axis,
+        interpret=interpret,
     )
+
+
+def _head_parallel_attend(
+    q,
+    kv_cache,
+    scale_cache,
+    candidates,
+    seq_lens,
+    block_tables,
+    cu,
+    hp_req,
+    tokens,
+    *,
+    axis,
+    rank,
+    dcp,
+    kv_head_replicas,
+    sm_scale,
+    topk,
+    q_rotated,
+    interpret,
+    started=None,
+):
+    """Attention ``[T, Hl * D]`` (unrotated, token-major) of the rows of the
+    requests in ``hp_req`` over their pages of this rank's KV head; other
+    rows are zero. ``tokens`` is `msa.token_positions` of the step; ``q``
+    is rotated (`msa_fp4.rotate_queries`) unless `q_rotated`.
+
+    Requests are attended in rounds of at most ``pages_per_seq`` logical
+    blocks (one max-length request): each round exchanges the live pages
+    of one page buffer and attends the round's rows in windows of one
+    kernel call. The first round's pages cross the chips under this rank's
+    candidate merge and query exchange, or from earlier on when the caller
+    `started` them (`start_first_exchange`)."""
+    num_tokens, num_q_heads, head_dim = q.shape
+    block_size = msa.page_size(kv_cache)
+    max_num_seqs = seq_lens.shape[0]
+    block_tables_2d = block_tables.reshape(max_num_seqs, -1)
+    capacity = block_tables_2d.shape[1]  # logical blocks per round
+    replicas = kv_head_replicas
+    part = -(-capacity // replicas)  # each replica's share of the buffer
+    # The two replicas of a KV head split the rows (`_replica_rows`): each
+    # attends half the tokens, in alternate blocks, with all the head's query
+    # heads.
+    split = (
+        replicas == 2
+        and num_tokens % (2 * _BLOCK_Q) == 0
+        and num_tokens % (2 * _INTERLEAVE_TOKENS) == 0
+    )
+    rows = num_tokens // replicas if split else num_tokens
+    offset = rank % replicas * rows if split else 0
+    if split:
+        tokens = tuple(_interleave(x) for x in tokens)
+    plan_round, round_pages = _round_planner(
+        kv_cache, seq_lens, block_tables, hp_req, dcp=dcp, replicas=replicas
+    )
+    exchange = dict(dcp=dcp, replicas=replicas, axis=axis, interpret=interpret)
+    seq_idx = jnp.arange(max_num_seqs, dtype=jnp.int32)
+    plan = plan_round(jnp.min(jnp.where(hp_req, seq_idx, max_num_seqs)))
+    if started is None:
+        started = _start_exchange(
+            kv_cache,
+            scale_cache,
+            round_pages(plan),
+            plan[3],
+            rank,
+            head_width=2 * head_dim,
+            **exchange,
+        )
     # The work below runs after the copies start (it does not wait on them).
     (pages_in_flight, *sems), recv_sc = started
     pages_in_flight, candidates = jax.lax.optimization_barrier(
@@ -1639,13 +1711,15 @@ def attend_and_merge(
     rs_out_precision: bool,
     head_parallel_min_tokens: int = HEAD_PARALLEL_MIN_TOKENS,
     q_rotated: bool = True,
+    first_exchange=None,
     interpret: bool = False,
 ) -> jax.Array:
     """This rank's (``rank``, ``int32[1]``) attention output ``[T, Hl * D]``
     (unrotated) for its query heads ``q [T, Hl, D]``, rotated
     (`msa_fp4.rotate_queries`) unless `q_rotated`, and its packed
     ``candidates [T, G * 2 * topk]`` (`msa_dcp.msa_write_and_candidates_dcp`);
-    4-bit caches.
+    4-bit caches. ``first_exchange``: the head-parallel step's
+    `start_first_exchange`, when the caller started it.
     Runs inside a ``shard_map`` over `axis` (the DCP group)."""
     num_tokens = q.shape[0]
     # The rank is an input: torch_tpu's SPMD partitioner refuses the
@@ -1660,6 +1734,8 @@ def attend_and_merge(
     if not head_parallel(
         num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
     ):
+        if first_exchange is not None:
+            raise ValueError("a started page exchange needs a head-parallel step")
         return _dcp_attend(
             rotate(q),
             kv_cache,
@@ -1671,11 +1747,8 @@ def attend_and_merge(
             rs_out_precision=rs_out_precision,
             **common,
         ).reshape(num_tokens, -1)
-    seq_idx = jnp.arange(max_num_seqs, dtype=jnp.int32)
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
-    live = (seq_idx < distribution[2]) & (q_lens > 0)
-    dcp_req = live & (q_lens <= decode_rows)
-    hp_req = live & (q_lens > decode_rows)
+    dcp_req, hp_req = _step_requests(seq_lens, cu_q_lens, distribution, decode_rows)
 
     # The decode requests' rows, compacted: their own cu_q_lens.
     cu_d = jnp.concatenate(
@@ -1714,6 +1787,7 @@ def attend_and_merge(
         tokens,
         kv_head_replicas=kv_head_replicas,
         q_rotated=q_rotated,
+        started=first_exchange,
         **common,
     )
     dcp_out = dcp_out.reshape(rows, -1)

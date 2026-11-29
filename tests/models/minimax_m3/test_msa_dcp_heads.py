@@ -38,7 +38,11 @@ HL = HEADS * Q_PER_KV // DCP  # query heads per rank
 SM_SCALE = HEAD_DIM**-0.5
 
 
-def _step(rng, q_lens, ctx_lens, pages_per_seq, num_tokens):
+def _step(rng, q_lens, ctx_lens, pages_per_seq, num_tokens, written=True):
+    """A step's queries, every rank's caches with the step's tokens written
+    and its candidates, the metadata and the real token count. Without
+    `written`: the caches before the write and the write's inputs in place
+    of the candidates."""
     num_seqs = len(q_lens)
     max_num_seqs = num_seqs + 1
     num_real = sum(q_lens)
@@ -59,6 +63,7 @@ def _step(rng, q_lens, ctx_lens, pages_per_seq, num_tokens):
         for _ in range(3)
     ]
     ik = jnp.asarray(rng.standard_normal((num_tokens, HEAD_DIM)), jnp.bfloat16)
+    raw = []
     for rank in range(DCP):
         kv = msa_fp4.pack_rows(
             jnp.asarray(
@@ -73,6 +78,7 @@ def _step(rng, q_lens, ctx_lens, pages_per_seq, num_tokens):
             rng.uniform(0.5, 1.5, (num_pages, msa_fp4.scale_rows(HEADS), PAGE)),
             jnp.float32,
         )
+        raw.append((kv, index, sc))
         kv, _, sc, cand = msa_dcp.msa_write_and_candidates_dcp(
             x[0],
             x[1],
@@ -94,6 +100,8 @@ def _step(rng, q_lens, ctx_lens, pages_per_seq, num_tokens):
         jnp.asarray(rng.standard_normal((num_tokens, HL, HEAD_DIM)), jnp.bfloat16)
         for _ in range(DCP)
     ]
+    if not written:
+        return q, raw, (*x, ik), meta, num_real
     return q, kvs, scs, cands, meta, num_real
 
 
@@ -223,6 +231,98 @@ def test_attend_and_merge_rotates_queries(q_lens, ctx_lens, num_tokens, min_toke
     for r in range(DCP):
         np.testing.assert_allclose(
             got[r][:num_real], np.asarray(want[r])[:num_real], rtol=2e-2, atol=2e-2
+        )
+
+
+def test_attend_and_merge_with_started_exchange():
+    """The first page exchange started on the written caches ahead of the
+    scoring (`start_first_exchange`, as the fused score and heads op runs
+    it) gives the same attention."""
+    if len(jax.devices()) < DCP:
+        pytest.skip(
+            "needs 8 devices (XLA_FLAGS=--xla_force_host_platform_device_count=8)"
+        )
+    q_lens, ctx_lens, num_tokens = [8, 8, 200, 100], [3000, 5000, 8800, 3900], 384
+    *step, num_real = _step(np.random.default_rng(3), q_lens, ctx_lens, 12, num_tokens)
+    want = _spmd(*step, decode_rows=8, head_parallel_min_tokens=64, q_rotated=False)
+    q, raw, write_inputs, meta, _ = _step(
+        np.random.default_rng(3), q_lens, ctx_lens, 12, num_tokens, written=False
+    )
+    group = dict(axis="dcp", dcp=DCP, kv_head_replicas=REPLICAS, interpret=True)
+
+    def body(rank, q, kv, index, sc, write_inputs, seq_lens, tables, cu, dist):
+        started = []
+
+        def after_write(kv, index, sc):
+            started.append(
+                msa_dcp_heads.start_first_exchange(
+                    kv, sc, seq_lens, tables, cu, dist, rank, decode_rows=8, **group
+                )
+            )
+            return index
+
+        kv, _, sc, cand = msa_dcp.msa_write_and_candidates_dcp(
+            *write_inputs,
+            kv,
+            index,
+            seq_lens,
+            tables,
+            cu,
+            dist,
+            topk=TOPK,
+            init_blocks=1,
+            local_blocks=1,
+            rank=rank,
+            dcp=DCP,
+            scale_cache=sc,
+            after_write=after_write,
+            interpret=True,
+        )
+        return msa_dcp_heads.attend_and_merge(
+            rank,
+            q,
+            kv,
+            sc,
+            cand,
+            seq_lens,
+            tables,
+            cu,
+            dist,
+            sm_scale=SM_SCALE,
+            topk=TOPK,
+            decode_rows=8,
+            rs_out_precision=False,
+            head_parallel_min_tokens=64,
+            q_rotated=False,
+            first_exchange=started[0],
+            **group,
+        )
+
+    mesh = Mesh(np.asarray(jax.devices()[:DCP]), ("dcp",))
+    sharded, rep = P("dcp"), P()
+    f = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(sharded,) * 5 + (rep,) * 5,
+            out_specs=sharded,
+            check_vma=False,
+        )
+    )
+    kv, index, sc = (jnp.concatenate(a) for a in zip(*raw))
+    out = f(
+        jnp.arange(DCP, dtype=jnp.int32),
+        jnp.concatenate(q),
+        kv,
+        index,
+        sc,
+        write_inputs,
+        *meta,
+    )
+    got = np.split(np.asarray(out, np.float32), DCP)
+    for r in range(DCP):
+        np.testing.assert_array_equal(
+            got[r].reshape(-1, HL, HEAD_DIM)[:num_real], want[r][:num_real]
         )
 
 

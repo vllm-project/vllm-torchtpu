@@ -786,6 +786,7 @@ def _get_msa_dcp_fp4_op(
         request_distribution,
         dcp_rank,
         kv_rows,
+        after_write=None,
     ):
         return msa_dcp.msa_write_and_candidates_dcp(
             k,
@@ -806,6 +807,7 @@ def _get_msa_dcp_fp4_op(
             scale_cache=scale_cache,
             index_q_rotated=q_rotated,
             kv_rows=kv_rows,
+            after_write=after_write,
         )
 
     def _write_and_score(
@@ -849,6 +851,7 @@ def _get_msa_dcp_fp4_op(
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
         dcp_rank: jax.Array,
+        after_write: Callable[..., jax.Array] | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         # `gather_packed_group_kv`'s words.
         index_q, *kv_rows = msa_quantize.unpack_group_rows(packed, kv_head_replicas)
@@ -866,6 +869,7 @@ def _get_msa_dcp_fp4_op(
             request_distribution,
             dcp_rank,
             tuple(kv_rows),
+            after_write=after_write,
         )
 
     def _score_and_rotate_packed(
@@ -978,13 +982,11 @@ def _get_msa_dcp_fp4_op(
     late_score_op = (
         score_op_of(_write_and_score, "late_", False) if kv_heads > 1 else None
     )
-    packed_score_op, packed_late_score_op = (
-        (
-            score_op_of(_score_and_rotate_packed, "packed_", True, True),
-            score_op_of(_write_and_score_packed, "packed_late_", False, True),
-        )
+    # Head-parallel steps with packed K/V run `packed_score_heads_op` below.
+    packed_score_op = (
+        score_op_of(_score_and_rotate_packed, "packed_", True, True)
         if kv_heads > 1
-        else (None, None)
+        else None
     )
     attend_merge_op = (
         _get_msa_dcp_attend_merge_op(sm_scale, topk, dcp, True, suffix)
@@ -1001,6 +1003,163 @@ def _get_msa_dcp_fp4_op(
         if kv_heads > 1
         else (None, None)
     )
+
+    def _score_and_attend_packed(
+        packed,
+        index_k,
+        kv_cache,
+        index_cache,
+        scale_cache,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        dcp_rank,
+        q,
+        *,
+        axis,
+    ):
+        """A head-parallel step's packed late score and heads' attention in
+        one program, the first page exchange started as soon as the cache is
+        written: the pages cross the chips under the block scoring and the
+        candidate pick instead of after them."""
+        started = []
+
+        def after_write(kv, index, scales):
+            (pages_in_flight, *semaphores), recv_sc = (
+                msa_dcp_heads.start_first_exchange(
+                    kv,
+                    scales,
+                    seq_lens,
+                    block_tables,
+                    query_start_loc,
+                    request_distribution,
+                    dcp_rank,
+                    axis=axis,
+                    dcp=dcp,
+                    kv_head_replicas=kv_head_replicas,
+                    decode_rows=decode_rows,
+                )
+            )
+            # The scoring runs after the copies start.
+            pages_in_flight, index = jax.lax.optimization_barrier(
+                (pages_in_flight, index)
+            )
+            started.append(((pages_in_flight, *semaphores), recv_sc))
+            return index
+
+        kv_cache, index_cache, scale_cache, candidates = _write_and_score_packed(
+            packed,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            dcp_rank,
+            after_write=after_write,
+        )
+        out = msa_dcp_heads.attend_and_merge(
+            dcp_rank,
+            q,
+            kv_cache,
+            scale_cache,
+            candidates,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            axis=axis,
+            dcp=dcp,
+            kv_head_replicas=kv_head_replicas,
+            sm_scale=sm_scale,
+            topk=topk,
+            decode_rows=decode_rows,
+            rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
+            q_rotated=False,
+            first_exchange=started[0],
+        )
+        return kv_cache, index_cache, scale_cache, out
+
+    def score_heads_op_of() -> Any:
+        """`_score_and_attend_packed` as one SPMD op over the DCP mesh."""
+        from jax.sharding import NamedSharding, PartitionSpec
+
+        from vllm_torchtpu.distributed.dcp import (
+            DCP_AXIS_NAME,
+            get_or_create_dcp_mesh,
+        )
+
+        mesh = get_or_create_dcp_mesh()
+        sharded, replicated = PartitionSpec(DCP_AXIS_NAME), PartitionSpec()
+        specs = (sharded,) * 5 + (replicated,) * 4 + (sharded,) * 2
+        body = jax.shard_map(
+            functools.partial(_score_and_attend_packed, axis=DCP_AXIS_NAME),
+            mesh=mesh,
+            in_specs=specs,
+            out_specs=(sharded,) * 4,
+            check_vma=False,
+        )
+
+        # torch_tpu reads the operand types from these annotations.
+        def _score_heads_jax(
+            packed: jax.Array,
+            index_k: jax.Array,
+            kv_cache: jax.Array,
+            index_cache: jax.Array,
+            scale_cache: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            dcp_rank: jax.Array,
+            q: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            args = (
+                packed,
+                index_k,
+                kv_cache,
+                index_cache,
+                scale_cache,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                dcp_rank,
+                q,
+            )
+            return body(
+                *(
+                    jax.device_put(a, NamedSharding(mesh, s))
+                    for a, s in zip(args, specs)
+                )
+            )
+
+        # pyrefly: ignore[no-matching-overload]
+        op = pallas.jax_op(
+            f"pallas::minimax_m3_msa_dcp_fp4_score_heads_{suffix}_r{decode_rows}",
+            _score_heads_jax,
+            donate_argnums=(2, 3, 4),
+            mesh=mesh,
+            input_partition_specs=specs,
+            output_partition_specs=(sharded,) * 4,
+        )
+
+        def fake(packed, index_k, kv_cache, index_cache, scale_cache, *args):
+            q = args[-1]
+            return (
+                torch.empty_like(kv_cache),
+                torch.empty_like(index_cache),
+                torch.empty_like(scale_cache),
+                q.new_empty((q.shape[0], q.shape[1] * q.shape[2])),
+            )
+
+        op.register_fake(fake)
+        return op
+
+    packed_score_heads_op = score_heads_op_of() if kv_heads > 1 else None
 
     def op(
         q: torch.Tensor,
@@ -1026,12 +1185,33 @@ def _get_msa_dcp_fp4_op(
         if kv_heads > 1 and k.shape[1] != kv_heads:
             # Else the caller projected the group's K/V heads (dcp_local_kv).
             if packs_group_kv(k.shape[0], kv_head_replicas):
-                ops = (packed_late_score_op, packed_score_op)
+                ops = (None, packed_score_op)  # late steps return below
                 kv = (
                     gather_packed_group_kv(
                         k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
                     ),
                 )
+                if late:
+                    assert packed_score_heads_op is not None
+                    new_kv_cache, new_index_cache, new_scale_cache, out = (
+                        packed_score_heads_op(
+                            *kv,
+                            index_k,
+                            kv_cache,
+                            index_cache,
+                            scale_cache,
+                            metadata.seq_lens,
+                            metadata.block_tables,
+                            metadata.query_start_loc,
+                            metadata.request_distribution,
+                            dcp_rank,
+                            q,
+                        )
+                    )
+                    kv_cache.copy_(new_kv_cache)
+                    index_cache.copy_(new_index_cache)
+                    scale_cache.copy_(new_scale_cache)
+                    return out
             else:
                 kv = gather_group_kv(
                     k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
