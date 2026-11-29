@@ -1224,14 +1224,19 @@ class Qwen4ExpBackbone(nn.Module):
         # copy that the head call's row pad then reads (same values).
         hidden = torch.cat([embedding] * self.hc_count, dim=1)
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
+        # VLLM_TPU_MK_STACKED_MAMBA_OPERANDS: every call's GDN block ids in one op.
+        blocks = whole.prep(hidden) if whole.prep is not None else None
         for h, group in enumerate(segment_call.head_groups):
             hidden = layers[group[0]].apply_ple(
                 hidden, ids64, query_start_loc, ngram_context, state_slots, context_lens,
                 ple_raw if group[0] == self.host_ple_index else None,
                 ple_combined_raw=combined.get(group[0]),
             )
-            hidden = segment_call.head(h, hidden)
-        hidden = whole(hidden, positions, query_start_loc, context_lens)
+            hidden = segment_call.head(h, hidden, None if blocks is None else blocks[h])
+        hidden = whole(
+            hidden, positions, query_start_loc, context_lens,
+            None if blocks is None else blocks[-1],
+        )
         if getattr(whole, "tail", False):  # VLLM_TPU_MK_WHOLE_L47: L47 ran in the call
             assert not with_pre_last, "wholecheck needs the stock last QSA layer"
             mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]

@@ -11,9 +11,10 @@ import torch
 from vllm_torchtpu.megakernel_runtime import qwen38_driver as drv
 
 
-def _kind(stack_rows):
+def _kind(stack_rows, pre_blocks=False):
     kind = object.__new__(drv._SegmentKind)
     kind.head, kind.has_gdn, kind.stack_rows = True, True, stack_rows
+    kind.pre_blocks = pre_blocks
     calls = []
 
     def callable_for(b):
@@ -53,13 +54,29 @@ def test_chunked_stacks_carry_the_per_layer_chunks():
                 assert torch.equal(a, b)
 
 
+def test_chunked_block_ids_carry_their_request_columns():
+    """GdnPrepKind's block ids ([layers, requests, ...]) chunk by request."""
+    n = 48
+    B = n * drv.T_VERIFY
+    rb = torch.arange(2 * n, dtype=torch.int32).reshape(2, n)
+    wb = torch.arange(2 * n * 4, dtype=torch.int32).reshape(2, n, 4)
+    hi = rb % 2
+    kind, calls = _kind(None, pre_blocks=True)
+    kind._chunked(torch.zeros(B, 8), None, [], [torch.zeros(3), rb, wb, hi], B)
+    for i, (b, io) in enumerate(calls):
+        s0 = i * drv.KERNEL_ROWS // drv.T_VERIFY
+        ns = b // drv.T_VERIFY
+        for got, full in zip(io[1:], (rb, wb, hi), strict=True):
+            assert torch.equal(got, full[:, s0 : s0 + ns])
+
+
 def test_head_groups_get_kinds_keyed_by_their_stack_rows():
     seg = object.__new__(drv.Qwen38Segments)
     object.__setattr__(seg, "_shared", None)
     seg.g = types.SimpleNamespace(L=8, att_every=4)
     seg.n_seg, seg.head_groups = 2, [[0], [1, 2]]
     seg.gdn_rows = None
-    assert seg._kind_key([0], True) == (1, True, None)
+    assert seg._kind_key([0], True) == (1, True, None, False)
     seg.gdn_rows = {(0,): (0,), (1, 2): (1, 2)}
-    assert seg._kind_key([0], True) == (1, True, (0,))
-    assert seg._kind_key([1, 2], True) == (2, True, (1, 2))
+    assert seg._kind_key([0], True) == (1, True, (0,), False)
+    assert seg._kind_key([1, 2], True, True) == (2, True, (1, 2), True)

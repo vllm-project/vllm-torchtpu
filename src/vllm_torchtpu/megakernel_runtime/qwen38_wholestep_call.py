@@ -50,6 +50,7 @@ from .qwen38_segment_call import (
     T_VERIFY,
     gdn_blocks,
     gdn_meta_count,
+    given_blocks,
     ring_depths,
     segment_tiles,
 )
@@ -397,13 +398,15 @@ def build_wholestep_call(
     tiles: Tiles | None = None,
     tail: bool = False,
     stack_rows: tuple[int, ...] | None = None,
+    pre_blocks: bool = False,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`tail` (VLLM_TPU_MK_WHOLE_L47): the last QSA layer (model layer 47) runs as a
     second, one-layer kernel (`wholestep_spec(L=1)`) right after the `L`-layer one, in
     this function; `qsa_layers`, the tables and the norms then carry it last, and its
     step tokens go through the same cache writer as the other QSA layers. Weights:
     the `L`-layer kernel's, then the tail kernel's. `stack_rows`: the GDN metadata
-    as the staged walk's stacks (see `gdn_blocks`)."""
+    as the staged walk's stacks (see `gdn_blocks`); `pre_blocks`: as `gdn_prep`'s
+    block ids."""
     R = mesh.size
     T = T_VERIFY
     # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
@@ -497,7 +500,7 @@ def build_wholestep_call(
         lambda r: r[:B], mesh=mesh, in_specs=tp, out_specs=tp, check_vma=False
     )
     pos0 = jnp.zeros((B,), jnp.int32)
-    n_meta = gdn_meta_count(n_gdn, stack_rows)
+    n_meta = gdn_meta_count(n_gdn, stack_rows, pre_blocks)
     n_tab = QSA_TABLES * n_qsa
     slots = [(lay.main_slot, lay.compressed_slot) for lay in qsa_layers]
     scales = (qsa_layers[0].k_scale, qsa_layers[0].v_scale)
@@ -629,7 +632,10 @@ def build_wholestep_call(
         norms = args[i + 4 : i + 4 + 2 * n_qsa]  # per QSA layer: k_norm, index k_norm (cache writer)
         rank = args[i + 4 + 2 * n_qsa :]  # main-KV DCP: the pair rank, int32 [1] per rank
         x = pad(hidden)
-        rb, wb, hi = gdn_blocks(meta, NS, write, stack_rows=stack_rows)
+        if pre_blocks:
+            rb, wb, hi = given_blocks(meta, write)
+        else:
+            rb, wb, hi = gdn_blocks(meta, NS, write, stack_rows=stack_rows)
         *xin, ring, tags, rope_rows = inputs(
             pool, tables, positions, starts, context, trig
         )

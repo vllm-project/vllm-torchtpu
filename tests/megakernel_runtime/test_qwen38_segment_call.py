@@ -58,6 +58,7 @@ from vllm_torchtpu.megakernel_runtime import qwen38_gdn_state as gs  # noqa: E40
 from vllm_torchtpu.megakernel_runtime.qwen38_segment_call import (  # noqa: E402
     T_VERIFY,
     build_segment_call,
+    gdn_prep,
 )
 
 _spec = importlib.util.spec_from_file_location(
@@ -193,7 +194,7 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
     # Through the fixed-arity wrapper the TPU bridge needs (no *args signature).
     from vllm_torchtpu.megakernel_runtime.exported_bridge import make_typed_step_wrapper
 
-    def run(meta, rows):
+    def run(meta, rows, pre_blocks=False):
         fn, in_specs, out_specs, donate = build_segment_call(
             mesh,
             G,
@@ -206,6 +207,7 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
             pool_gdn=pool_gdn,
             flat_smalls=flat_smalls,
             stack_rows=rows,
+            pre_blocks=pre_blocks,
         )
         assert len(in_specs) == len(lead) + len(flat) + 1 + len(meta)
         assert donate == (len(lead) + len(flat),)
@@ -216,12 +218,18 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
 
     res, new_pool = run(meta, None)
     if stacked:
-        res_s, pool_s = run([jax.device_put(m, rep) for m in meta_s], stack_rows)
-        np.testing.assert_array_equal(np.asarray(res_s), np.asarray(res))
-        np.testing.assert_array_equal(
-            np.asarray(jax.lax.bitcast_convert_type(pool_s, jnp.uint8)),
-            np.asarray(jax.lax.bitcast_convert_type(new_pool, jnp.uint8)),
-        )
+        # The stacks at static rows, and gdn_prep's block ids for this call.
+        pre = gdn_prep(meta_s, NS, ((NL + 1,), stack_rows))[3:]
+        for io, rows, pre_blocks in (
+            (meta_s, stack_rows, False),
+            (pre, None, True),
+        ):
+            res_s, pool_s = run([jax.device_put(m, rep) for m in io], rows, pre_blocks)
+            np.testing.assert_array_equal(np.asarray(res_s), np.asarray(res))
+            np.testing.assert_array_equal(
+                np.asarray(jax.lax.bitcast_convert_type(pool_s, jnp.uint8)),
+                np.asarray(jax.lax.bitcast_convert_type(new_pool, jnp.uint8)),
+            )
 
     res0 = np.asarray(res.reshape(R, B, -1)[0], np.float32)
     refn = np.asarray(ref, np.float32)

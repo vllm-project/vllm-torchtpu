@@ -307,6 +307,40 @@ def test_stacked_gdn_blocks_match_the_per_layer_operands(
                 np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
+@pytest.mark.parametrize("n_blocks", [None, 50])
+def test_gdn_prep_matches_each_calls_gdn_blocks(n_blocks):
+    """gdn_prep (one pass over every call's stack rows) then given_blocks equals
+    each call's own gdn_blocks on the stacks, written or not."""
+    from vllm_torchtpu.megakernel_runtime.qwen38_segment_call import (
+        GDN_BLOCKS,
+        gdn_blocks,
+        gdn_meta_count,
+        gdn_prep,
+        given_blocks,
+    )
+
+    rng = np.random.default_rng(7)
+    G, n, NS, slots = 8, 6, 4, 9
+    stacked = [
+        jnp.asarray(rng.integers(-1, slots, size=(G, n)), jnp.int32),
+        jnp.asarray(rng.integers(0, 5, size=slots), jnp.int32),
+        jnp.asarray(rng.integers(-3, 64, size=(G, n, 5)), jnp.int32),
+        jnp.asarray([0, 4, 4, 8, 12, 16, 20], jnp.int32),
+        jnp.asarray(rng.integers(0, 9, size=n), jnp.int32),
+    ]
+    groups = ((0,), (1, 2), (3, 4, 5, 6))
+    assert gdn_meta_count(2, (1, 2), pre_blocks=True) == GDN_BLOCKS
+    out = gdn_prep(stacked, NS, groups)
+    assert len(out) == GDN_BLOCKS * len(groups)
+    for i, rows in enumerate(groups):
+        for write in (True, False):
+            got = given_blocks(out[3 * i : 3 * i + 3], write, n_blocks)
+            want = gdn_blocks(stacked, NS, write, n_blocks, stack_rows=rows)
+            for a, b in zip(want, got, strict=True):
+                assert a.shape == b.shape
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("mp", [2, 4])
 def test_manager_page_table_expands_to_the_per_page_table(mp, batched, monkeypatch):

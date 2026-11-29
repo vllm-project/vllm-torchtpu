@@ -567,14 +567,29 @@ def _check_megakernel_gdn_operands(runner, served, warmup, stacked):
         mamba_stack_rows,
         mamba_state_of,
     )
-    from vllm_torchtpu.megakernel_runtime.qwen38_segment_call import gdn_blocks
+    from vllm_torchtpu.megakernel_runtime.qwen38_segment_call import (
+        gdn_blocks,
+        gdn_prep,
+    )
     from vllm_torchtpu.megakernel_runtime.qwen38_wholestep import gdn_meta_operands
 
     gdn = sorted(
         (n for n, md in served.items() if n.endswith(".linear_attn")),
         key=lambda n: int(n.split(".")[2]),
     )
-    for names in (gdn[3:], gdn[:1], gdn[1:3]):
+    calls = (gdn[:1], gdn[1:3], gdn[3:])
+    if stacked:
+        # GdnPrepKind's computation: all three calls' block ids in one pass.
+        groups = tuple(mamba_stack_rows(runner, names) for names in calls)
+        union = tuple(r for g in groups for r in g)
+        ops = gdn_meta_operands([served[n] for names in calls for n in names], union)
+        ops = [jnp.asarray(x.numpy()) for x in ops]
+        pre = gdn_prep(ops, 4, groups)
+        for i, rows in enumerate(groups):
+            want = gdn_blocks(ops, 4, True, stack_rows=rows)
+            for a, b in zip(want, pre[3 * i : 3 * i + 3], strict=True):
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    for names in calls:
         if not stacked:
             assert len(gdn_meta_operands([served[n] for n in names], None)) == (
                 5 * len(names)

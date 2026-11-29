@@ -40,7 +40,7 @@ from vllm_torchtpu.layers.core.attention_metadata import mamba_ckpt_of, mamba_st
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.wholestep.qsa_full_c import UNION_STATS_REQS
 
-from .qwen38_segment_call import T_VERIFY
+from .qwen38_segment_call import GDN_META, T_VERIFY, gdn_prep
 from .qwen38_wholestep_cache import QSALayerCache
 from .qwen38_wholestep_call import (
     expert_slots,
@@ -95,6 +95,76 @@ def gdn_meta_operands(
     return [getattr(m0, f).to(torch.int32) for f in shared]
 
 
+class GdnPrepKind:
+    """One torch op computing the GDN block ids of several calls (the head groups and
+    the whole step) from the staged walk's stacks at once (`gdn_prep`): each stack
+    and the read-offset table are read once per step instead of once per call."""
+
+    def __init__(
+        self,
+        mesh: Any,
+        groups: tuple[tuple[int, ...], ...],
+        names: list[list[str]],
+        tag: str,
+    ) -> None:
+        """`groups`: each call's stack rows; `names`: its GDN layers' names."""
+        assert [len(g) for g in groups] == [len(n) for n in names], (groups, names)
+        self.mesh, self.groups, self.names = mesh, groups, names
+        self._calls: dict[int, Any] = {}
+        name = f"qwen38_mk::{tag}"
+
+        @torch.library.custom_op(name, mutates_args=())
+        def op(hidden: torch.Tensor, meta: list[torch.Tensor]) -> list[torch.Tensor]:
+            return list(self.callable_for(int(hidden.shape[0]))(*meta))
+
+        @op.register_fake
+        def _(hidden, meta):
+            NS = hidden.shape[0] // T_VERIFY
+            out = []
+            for g in groups:
+                out += [
+                    hidden.new_empty((len(g), NS), dtype=torch.int32),
+                    hidden.new_empty((len(g), NS, T_VERIFY), dtype=torch.int32),
+                    hidden.new_empty((len(g), NS), dtype=torch.int32),
+                ]
+            return out
+
+        self.op = op
+        self.tag = tag
+
+    def callable_for(self, B: int) -> Any:
+        if B not in self._calls:
+            from jax.sharding import PartitionSpec as P
+
+            from .exported_bridge import make_typed_step_wrapper, sharded_jax_callable
+
+            NS, groups = B // T_VERIFY, self.groups
+
+            def full(*meta):
+                return tuple(gdn_prep(list(meta), NS, groups))
+
+            n_out = 3 * len(groups)
+            typed = make_typed_step_wrapper(
+                f"qwen38_mk_{self.tag}_b{B}", full, GDN_META, n_out
+            )
+            self._calls[B] = sharded_jax_callable(
+                f"qwen38_mk::{self.tag}_b{B}", typed, mesh=self.mesh,
+                input_partition_specs=(P(),) * GDN_META,
+                output_partition_specs=(P(),) * n_out,
+            )
+        return self._calls[B]
+
+    def __call__(self, hidden: torch.Tensor) -> list[list[torch.Tensor]]:
+        """Per group `[read, write, has_state]` for this step (`hidden`: its rows)."""
+        from vllm.forward_context import get_forward_context
+
+        md: Any = get_forward_context().attn_metadata
+        mds = [md[name] for names in self.names for name in names]
+        rows = tuple(r for g in self.groups for r in g)
+        outs = self.op(hidden, gdn_meta_operands(mds, rows))
+        return [outs[3 * i : 3 * i + 3] for i in range(len(self.groups))]
+
+
 def qsa_layer_cache(attn: Any) -> QSALayerCache:
     kw = getattr(attn, "_select_keywords", {}) or {}
     scales = (attn._k_scale_float, attn._v_scale_float) if attn.fp8_kv else (1.0, 1.0)
@@ -128,6 +198,7 @@ class _WholeKind:
         tail: bool = False,
         L: int = L_WHOLE,
         stack_rows: tuple[int, ...] | None = None,
+        pre_blocks: bool = False,
     ) -> None:
         self.mesh, self.g, self.layout, self.qsa = mesh, g, layout, qsa
         self.tail, self.L = tail, L
@@ -138,6 +209,7 @@ class _WholeKind:
             rotary_dim=rotary_dim,
             write=write,
             stack_rows=stack_rows,
+            pre_blocks=pre_blocks,
         )
         self._calls: dict[int, Any] = {}
         self.tag = tag
@@ -327,6 +399,9 @@ class Qwen38WholeStep(nn.Module):
         # (static: `mamba_stack_rows(runner, self.gdn_layer_names)`), set before
         # bind_pool.
         self.stack_rows: tuple[int, ...] | None = None
+        # With stack rows: the step's GDN block-id op shared with the head groups
+        # (`gdn_prep`), set before bind_pool.
+        self.prep: GdnPrepKind | None = None
 
     @property
     def gdn_layer_names(self) -> list[str]:
@@ -361,6 +436,7 @@ class Qwen38WholeStep(nn.Module):
             tail=self.tail and not self.fused,
             L=self.L,
             stack_rows=self.stack_rows,
+            pre_blocks=self.prep is not None,
         )
         self.kind.pool_index = self.n_w
 
@@ -370,15 +446,21 @@ class Qwen38WholeStep(nn.Module):
         positions: torch.Tensor,
         query_start_loc: torch.Tensor,
         context_lens: torch.Tensor,
+        gdn_blocks: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        """`gdn_blocks`: this call's group of `gdn_prep`'s outputs (with `prep`)."""
         from vllm.forward_context import get_forward_context
 
         assert self.pool is not None
         assert self.kind is not None
         md: Any = get_forward_context().attn_metadata
-        meta = gdn_meta_operands(
-            [md[name] for name in self.gdn_layer_names], self.stack_rows
-        )
+        if self.prep is not None:
+            assert gdn_blocks is not None, "the whole step takes gdn_prep's block ids"
+            meta = list(gdn_blocks)
+        else:
+            meta = gdn_meta_operands(
+                [md[name] for name in self.gdn_layer_names], self.stack_rows
+            )
         tables: list[torch.Tensor] = []
         norms: list[torch.Tensor] = []
         for i in self.qsa_ids:

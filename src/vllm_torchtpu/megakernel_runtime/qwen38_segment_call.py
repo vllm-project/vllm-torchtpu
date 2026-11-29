@@ -104,12 +104,47 @@ def stacked_rows(x: Any, rows: tuple[int, ...]) -> Any:
     return x[jnp.asarray(rows, jnp.int32)]
 
 
-def gdn_meta_count(n_layers: int, stack_rows: tuple[int, ...] | None) -> int:
+# `gdn_blocks`' outputs passed in precomputed (`gdn_prep`): read, write, has_state.
+GDN_BLOCKS = 3
+
+
+def gdn_meta_count(
+    n_layers: int, stack_rows: tuple[int, ...] | None, pre_blocks: bool = False
+) -> int:
     """GDN metadata operands of `n_layers` GDN layers (see `gdn_blocks`)."""
+    if pre_blocks:
+        return GDN_BLOCKS
     if stack_rows is None:
         return GDN_META * n_layers
     assert len(stack_rows) == n_layers, (stack_rows, n_layers)
     return GDN_META
+
+
+def gdn_prep(meta: Any, NS: int, groups: tuple[tuple[int, ...], ...]) -> list:
+    """`gdn_blocks` of several calls' stack rows in one pass (one read of each
+    stack, one read-offset gather): per group `(read, write, has_state int32)`,
+    write ids unmasked (each call applies its own `write`, see `given_blocks`)."""
+    rows = tuple(r for g in groups for r in g)
+    rb, wb, hi = gdn_blocks(meta, NS, True, stack_rows=rows)
+    hi = hi.astype(jnp.int32)
+    out: list = []
+    o = 0
+    for g in groups:
+        out += [rb[o : o + len(g)], wb[o : o + len(g)], hi[o : o + len(g)]]
+        o += len(g)
+    return out
+
+
+def given_blocks(
+    meta: Any, write: bool, n_blocks: int | None = None
+) -> tuple[Any, Any, Any]:
+    """`gdn_blocks`' result from one group of `gdn_prep`'s outputs."""
+    rb, wb, hi = meta
+    if not write:
+        wb = jnp.zeros_like(wb)
+    if n_blocks is not None:
+        rb, wb = (jnp.where((x >= 0) & (x < n_blocks), x, 0) for x in (rb, wb))
+    return rb, wb, hi
 
 
 def gdn_blocks(
@@ -205,6 +240,7 @@ def build_segment_call(
     flat_smalls: bool = False,
     tail: dict[str, Any] | None = None,
     stack_rows: tuple[int, ...] | None = None,
+    pre_blocks: bool = False,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`(fn, in_specs, out_specs, donate_argnums)` of segment kind `L` at `B` rows.
 
@@ -217,7 +253,8 @@ def build_segment_call(
     region adapter.
     `tail` (`L = 1`, no GDN: the MTP draft tail): `segment_spec(tail=...)`; `fn`
     returns `(residual, greedy tokens [B] int32)`.
-    `stack_rows`: `meta` as the staged walk's stacks (see `gdn_blocks`).
+    `stack_rows`: `meta` as the staged walk's stacks (see `gdn_blocks`);
+    `pre_blocks`: `meta` is this call's group of `gdn_prep`'s outputs.
     `interpret` / `tiles` are for CPU tests.
     """
     R = mesh.size
@@ -266,7 +303,8 @@ def build_segment_call(
     )
     pos = jnp.zeros((B,), jnp.int32)
     n_lead = 1 if head else 2
-    n_meta = gdn_meta_count(L if head else L - 1, stack_rows) if has_gdn else 0
+    n_gdn = L if head else L - 1
+    n_meta = gdn_meta_count(n_gdn, stack_rows, pre_blocks) if has_gdn else 0
 
     gather = jax.shard_map(
         lambda pool, rb, hi: gather_gdn_states(
@@ -308,17 +346,17 @@ def build_segment_call(
         wb: Any = None
         if has_gdn:
             pool, meta = args[n_lead + n_w], args[n_lead + n_w + 1 :]
-            rb, wb, hi = gdn_blocks(
-                meta,
-                NS,
-                write,
-                layout.pool_shape[0] // layout.split if CLAMP_BLOCKS else None,
-                stack_rows=stack_rows,
-            )
+            n_blocks = layout.pool_shape[0] // layout.split if CLAMP_BLOCKS else None
+            if pre_blocks:
+                rb, wb, hi = given_blocks(meta, write, n_blocks)
+            else:
+                rb, wb, hi = gdn_blocks(
+                    meta, NS, write, n_blocks, stack_rows=stack_rows
+                )
             if pool_gdn:
                 named.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
             else:
-                states = gather(pool, rb, hi)
+                states = gather(pool, rb, hi.astype(jnp.bool_))
         xs = tuple(named[k] for k in fn.extra_names)
         outs = fn(pos, x, *xs, *w, *states)
         if greedy is not None:
