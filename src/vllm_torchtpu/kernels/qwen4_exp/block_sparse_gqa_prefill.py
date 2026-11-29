@@ -2064,8 +2064,22 @@ def block_sparse_gqa_attention(
     if ascending:
         offset["ascending"] = True
 
+    cast_first = envs.VLLM_TPU_QSA_PREFILL_GUARD_CAST_FIRST
+
+    def guarded_output(output, extra):
+        # VLLM_TPU_QSA_PREFILL_GUARD_CAST_FIRST: only the bound guard reads
+        # lse and the caller keeps bf16(out), so cast before any row copy back
+        # to token order (cast and row copy commute: the same values).
+        if cast_first and extra.get("return_lse") and not return_lse:
+            logger.info_once(
+                "QSA prefill guard output cast to bf16 before realign active "
+                "(VLLM_TPU_QSA_PREFILL_GUARD_CAST_FIRST)"
+            )
+            return output[0].astype(jnp.bfloat16), output[1]
+        return output
+
     def run_aligned(_, extra):
-        return block_sparse_gqa_prefill(
+        output = block_sparse_gqa_prefill(
             query,
             blocks,
             lengths,
@@ -2080,6 +2094,7 @@ def block_sparse_gqa_attention(
             bf16_io=True,
             **{**offset, **extra},
         )
+        return guarded_output(output, extra)
 
     padded = ((real + query_block - 1) // query_block) * query_block
     offsets = jnp.concatenate((jnp.zeros((1,), jnp.int32), jnp.cumsum(padded)))
@@ -2185,6 +2200,7 @@ def block_sparse_gqa_attention(
             bf16_io=True,
             **{**offset, **extra},
         )
+        output = guarded_output(output, extra)
         back = jnp.minimum(slots, max_tokens - 1)
         if extra.get("return_lse", return_lse):
             out, lse = realign(output[0]), realign(output[1])
@@ -2256,7 +2272,9 @@ def block_sparse_gqa_attention(
             jnp.isnan(lse) | jnp.isposinf(lse) | (lse - stab > BOUND_STAB_GUARD_HIGH)
         )
         rerun = jnp.any(low | lost | high)
-        # Without return_lse the kernel writes bf16(out): the same values.
+        # Without return_lse the kernel writes bf16(out): the same values
+        # (already bf16 under VLLM_TPU_QSA_PREFILL_GUARD_CAST_FIRST, where the
+        # cast is a no-op).
         output = (out_b, lse) if return_lse else out_b.astype(jnp.bfloat16)
         output = lax.cond(rerun, lambda o: routed({}), lambda o: o, output)
     else:
