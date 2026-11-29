@@ -71,7 +71,7 @@ def test_work_list_kernel_matches_xla(calls, tokens, block_q, fill):
 
 def _attention_inputs(rng, heads, reqs, fp4):
     tokens = reqs * 8
-    pages = reqs * 6 + 4
+    pages = reqs * 8 + 4
     pps = 8  # page keys per sequence
     table = rng.permutation(pages)[: reqs * pps].astype(np.int32)
     seq = np.arange(tokens) // 8
