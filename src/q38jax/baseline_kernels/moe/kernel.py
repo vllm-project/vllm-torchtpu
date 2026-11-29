@@ -74,6 +74,9 @@ def prefill_rungs():
 # DMA priority the weight refills take, so that they stay off the in-order
 # queue the token gather issues on.
 WEIGHT_DMA_PRIORITY = 1
+# q38jax: the dense wire's local copies (row gather, commit, own-run hop) share that queue
+# too, off queue 0 where the remote pushes drain at link speed.
+LOCAL_DMA_PRIORITY = 1
 # The collective this kernel's barrier and remote copies belong to. Shared
 # with any other collective kernel built with the same id.
 COLLECTIVE_ID = 0
@@ -147,18 +150,18 @@ def _apply_act(gate, up, act_fn):
 # q38jax early push: experts of at least this many tiles push each (expert, dest) run as soon
 # as its last tile is committed.
 EARLY_PUSH_MIN_TILES = 8
-
-
 # q38jax dense wire: a token row [lane blocks, 128] fp8 travels as row_words = lane blocks / 4
 # u32 rows of 128 lanes, word (m, l) = lane blocks 4m..4m+3 at lane l (low byte first), so a
 # run of token rows is ONE contiguous DMA chunk (the [rows, 20, 128] fp8 layout pads each row
-# to a 32-block tile and moves it as its own chunk). VMEM keeps 8 u32 rows per token row.
+# to a 32-block tile and moves it as its own chunk). The expert kernel's VMEM packs a token row
+# in row_words u32 rows (a 32-sublane load stride splits into 8 masked loads; 20 stays one);
+# the combine keeps 8.
 FP8_PER_WORD = 4
 LHS_SUBLANES = 8
 
 
 def _native_rows_from_u32(buf, height, n_words):
-    """[height, 4 * n_words * 128] native fp8 matmul rows from buf's 8-sublane token rows.
+    """[height, 4 * n_words * 128] native fp8 matmul rows from buf's n_words-sublane token rows.
 
     A strided load takes word m of rows 32i+b'+4s (s = 0..7); a 4x4 byte transpose then gives
     the native vreg (row 4s+k in byte k of sublane s) of lane block 4m+b.
@@ -168,7 +171,7 @@ def _native_rows_from_u32(buf, height, n_words):
         cols = []
         for m in range(n_words):
             xs = [
-                buf[pl.ds(LHS_SUBLANES * (32 * i + bp) + m, 8, stride=4 * LHS_SUBLANES), :]
+                buf[pl.ds(n_words * (32 * i + bp) + m, 8, stride=4 * n_words), :]
                 for bp in range(FP8_PER_WORD)
             ]
             for b in range(FP8_PER_WORD):
@@ -604,6 +607,7 @@ def _build_fused_ep_moe_kernel(
     push_mode="auto",
     early_push=True,
     dense_wire=False,
+    push_probe=None,
     interpret=False,
 ):
     """Build the pallas_call and the function that invokes it.
@@ -770,6 +774,8 @@ def _build_fused_ep_moe_kernel(
                 or row_words > LHS_SUBLANES or capacity % 32):
             raise ValueError("dense_wire needs fp8, hidden % 512 == 0 and 32-row tiles")
         push_from_vmem = False
+    if push_probe is not None and push_from_vmem:
+        raise ValueError("the push probe gates the slab push only")
     ls_window_rows = host.act_scale_window_rows(tile_m)
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m
@@ -793,7 +799,8 @@ def _build_fused_ep_moe_kernel(
         #     tests/kernels/fused_moe/test_fused_ep_moe_v2_tables.py; that test
         #     is what keeps this derivation honest if recv_base ever changes to
         #     track true lengths.
-        (commit_start_sm, commit_len_sm, contrib_off_sm, push_dst_sm) = (
+        # q38jax: contrib takes the slab layout, so the d-major contrib offsets go unread.
+        (commit_start_sm, commit_len_sm, _contrib_off_sm, push_dst_sm) = (
             next(it) for _ in range(N_TRANSPORT_TABLES)
         )
         # Row-unit push tables, from shard_push_tables_in_rows.
@@ -916,6 +923,13 @@ def _build_fused_ep_moe_kernel(
             mehop_scl_sem = next(it)
 
         me = rank_sm[0, 0]
+
+        def is_sender():
+            """Whether this shard pushes rows: always, except under the push probe."""
+            if push_probe is None:
+                return jnp.bool_(True)
+            return functools.reduce(jnp.logical_or, [me == s for s in sorted(push_probe)],
+                                    jnp.bool_(False))
 
         def trows(ref, start, n):
             """Token rows [start, start + n) of a row buffer."""
@@ -1125,14 +1139,14 @@ def _build_fused_ep_moe_kernel(
             for r in range(tile_m):
                 pltpu.make_async_copy(
                     trows(lhs_hbm, tg_sm[row_base + r], 1),
-                    lhs32.at[slot, pl.ds(LHS_SUBLANES * r, row_words)],
+                    lhs32.at[slot, pl.ds(row_words * r, row_words)],
                     lhs_sems.at[slot],
-                ).start()
+                ).start(priority=LOCAL_DMA_PRIORITY)
             pltpu.make_async_copy(
                 ls_hbm.at[pl.ds(row_base // HIDDEN_LANE_BLOCK, ls_window_rows)],
                 ls_vm.at[slot],
                 lhs_sems.at[slot],
-            ).start()
+            ).start(priority=LOCAL_DMA_PRIORITY)
 
         def lhs_ready_tile(live_rows, slot):
             """Wait the token rows and the scale window of one tile."""
@@ -1295,51 +1309,21 @@ def _build_fused_ep_moe_kernel(
             next_wslot = lax.rem(wslot + n_groups, jnp.int32(2))
 
             def commit_tile(parity, t, tile_block_base, live_blocks):
-                """Commit the tile's intersection with each (expert, dest) run."""
+                """Commit the tile's live rows to its slab position in contrib (expert-major)."""
                 assert commit_sems is not None and commit_scl_sems is not None
-                # The runs tile the expert slab contiguously, so the
-                # per-dest lengths sum to exactly live_blocks. Rows go per
-                # run; the scales go once, below, because a tile's are one
-                # sublane wherever its rows went.
-                for d in range(ep):
-                    run_start = commit_start_sm[e, d]
-                    run_len = commit_len_sm[e, d]
-                    lo = jnp.maximum(run_start, tile_block_base)
-                    hi = jnp.minimum(run_start + run_len, tile_block_base + live_blocks)
-                    overlap = jnp.maximum(hi - lo, 0)
-                    # An empty intersection leaves lo unclamped, so the
-                    # offsets below can point out of range; the copies are
-                    # predicated out rather than issued at zero length. The
-                    # commit waits count bytes, and a skipped copy
-                    # contributes zero bytes either way.
-                    lo = jnp.minimum(lo, hi)
-                    src_block = lo - tile_block_base
-                    dst_block = contrib_off_sm[e, d] + (lo - run_start)
-
-                    @pl.when(overlap > 0)
-                    def _(
-                        src_block=src_block,
-                        dst_block=dst_block,
-                        overlap=overlap,
-                        parity=parity,
-                    ):
-                        pltpu.make_async_copy(
-                            trows(
-                                (out32 if dense_wire else out_vm).at[parity],
-                                src_block * ROWBLK,
-                                overlap * ROWBLK,
-                            ),
-                            trows(contrib_hbm, dst_block * ROWBLK, overlap * ROWBLK),
-                            commit_sems.at[parity],
-                        ).start()
-
-                # The tile's scales are one sublane wherever its rows
-                # went, so they commit once, outside the per-dest loop.
+                del tile_block_base
+                stage = 0 if dense_wire else parity
+                prio = LOCAL_DMA_PRIORITY if dense_wire else 0
                 pltpu.make_async_copy(
-                    oscl_vm.at[parity],
+                    trows((out32 if dense_wire else out_vm).at[stage], 0, live_blocks * ROWBLK),
+                    trows(contrib_hbm, slab_base + t * tile_m, live_blocks * ROWBLK),
+                    commit_sems.at[parity],
+                ).start(priority=prio)
+                pltpu.make_async_copy(
+                    oscl_vm.at[stage],
                     _mirror_at(cscl_hbm, _mirror_base(e) + t, 1),
                     commit_scl_sems.at[parity],
-                ).start()
+                ).start(priority=prio)
 
             def ship_tile(parity, t, tile_block_base, live_blocks):
                 """Ship the tile straight out of `out_vm`, no slab in between.
@@ -1459,7 +1443,8 @@ def _build_fused_ep_moe_kernel(
                 else:
                     pending = jnp.where(parity == 0, carried[1], carried[2])
 
-                    @pl.when(pending > 0)
+                    # Dense: one staging slot, guarded before the store (compute_tile).
+                    @unless_dense(pending > 0)
                     def _():
                         wait_commits(parity, pending)
 
@@ -1473,11 +1458,19 @@ def _build_fused_ep_moe_kernel(
                         # body cost the short ones more than the overlap gave.
                         @pl.when((t >= 2) & (n_tiles >= EARLY_PUSH_MIN_TILES))
                         def _():
+                            # Run ends ascend with d (slab order): the runs ending in tile
+                            # t - 2 are d in [k_lo, k_hi), pushed by a loop of that length.
+                            k_lo = k_hi = jnp.int32(0)
                             for d in range(ep):
                                 end = commit_start_sm[e, d] + commit_len_sm[e, d]
-                                pl.when((end > (t - 2) * tile_blocks)
-                                        & (end <= (t - 1) * tile_blocks))(
-                                    functools.partial(push_run, e, d))
+                                k_lo = k_lo + (end <= (t - 2) * tile_blocks).astype(jnp.int32)
+                                k_hi = k_hi + (end <= (t - 1) * tile_blocks).astype(jnp.int32)
+
+                            def push_one(d, c):
+                                push_run(e, d)
+                                return c
+
+                            lax.fori_loop(k_lo, k_hi, push_one, jnp.int32(0))
 
                 # Wait this tile's stream, then issue tile t+1's into the other
                 # slot before compute, so the fetch runs under the MXU window.
@@ -1545,7 +1538,6 @@ def _build_fused_ep_moe_kernel(
                     """
                     full = height == tile_m
                     if dense_wire:
-                        issue_tile_rows(next_base, other_parity)
                         act_rows = _native_rows_from_u32(lhs32.at[parity], height, row_words)
                     else:
                         act_rows = (
@@ -1556,13 +1548,15 @@ def _build_fused_ep_moe_kernel(
                         if has_act_scale
                         else None
                     )
+                    if dense_wire:
+                        # After this tile's loads, so the row DMAs can overlap the matmuls.
+                        issue_tile_rows(next_base, other_parity)
                     w1b_row = (
                         cast(jax.Ref, w1b_vm)[pl.ds(e, 1), :] if has_w1_bias else None
                     )
 
                     def wait_down_weights():
-                        # One wait per expert, at its first down read. All
-                        # later tiles reuse W2 without consuming the DMA again.
+                        # One wait per expert, at its first down read.
                         @pl.when(t == 0)
                         def _():
                             w2_copy(e, w2_slot).wait()
@@ -1683,6 +1677,17 @@ def _build_fused_ep_moe_kernel(
                                 wire_scales_staged
                             )
 
+                    if dense_wire:
+                        # One staging slot: the previous tile's commit must have read it.
+                        prev = jnp.where(parity == 0, carried[2], carried[1])
+
+                        @pl.when(prev > 0)
+                        def _():
+                            wait_commits(other_parity, prev)
+
+                        store_parity(0)
+                        return
+
                     # Store slots must be static, so these branches stay
                     # static.
                     @pl.when(parity == 0)
@@ -1719,11 +1724,12 @@ def _build_fused_ep_moe_kernel(
                     )
 
                 commit_tile(parity, t, tile_block_base, live_blocks)
-
+                # Dense: the other parity's commit was waited before the store.
+                keep = jnp.int32(0) if dense_wire else None
                 return (
                     tile_count + 1,
-                    jnp.where(parity == 0, live_blocks, carried[1]),
-                    jnp.where(parity == 1, live_blocks, carried[2]),
+                    jnp.where(parity == 0, live_blocks, carried[1] if keep is None else keep),
+                    jnp.where(parity == 1, live_blocks, carried[2] if keep is None else keep),
                     wslot,
                 )
 
@@ -1786,18 +1792,76 @@ def _build_fused_ep_moe_kernel(
             def _():
                 prime_expert(visit_sm[0], jnp.int32(0), jnp.int32(0), jnp.bool_(False))
 
+        def slab_block(e, d):
+            """Run (e, d)'s first contrib block: contrib takes the slab layout (expert-major)."""
+            return jnp.right_shift(expert_base_sm[e], host.ROWBLK_SHIFT) + commit_start_sm[e, d]
+
         def push_expert(e):
-            """Push expert e's runs not already pushed from inside its tile loop."""
-            if not early_push:
-                for d in range(ep):
-                    push_run(e, d)
-                return
+            """Push expert e's runs not already pushed from inside its tile loop.
+
+            Operands are loaded unconditionally so only the DMA starts carry predicates; the
+            remote dests start at me + 1 so the shards' pushes spread over the links.
+            """
             n_tiles = -(-expert_rows_sm[e] // tile_m)
-            pushed_below = jnp.where(
-                n_tiles >= EARLY_PUSH_MIN_TILES, (n_tiles - 2) * tile_blocks, 0)
-            for d in range(ep):
-                end = commit_start_sm[e, d] + commit_len_sm[e, d]
-                pl.when(end > pushed_below)(functools.partial(push_run, e, d))
+            early = (n_tiles >= EARLY_PUSH_MIN_TILES) if early_push else jnp.bool_(False)
+            pushed_below = jnp.where(early, (n_tiles - 2) * tile_blocks, 0)
+            mirror_base = _mirror_base(e)
+            for j in range(ep):
+                d = me if j == 0 else lax.rem(me + j, jnp.int32(ep))
+                start = commit_start_sm[e, d]
+                n_blocks = commit_len_sm[e, d]
+                late = (start + n_blocks > pushed_below) & (n_blocks > 0)
+                src = slab_block(e, d) * (ROWBLK * rw)
+                dst = push_dst_sm[e, d] * (ROWBLK * rw)
+                lo = jnp.right_shift(start, tile_block_shift)
+                hi = jnp.right_shift(start + n_blocks - 1, tile_block_shift)
+                msrc = (mirror_base + lo) * mirror_rows
+                mdst = (jnp.right_shift(push_dst_sm[e, d], tile_block_shift)
+                        + 2 * (me * g_local + e)) * mirror_rows
+                mrows = (hi - lo + 1) * mirror_rows
+                if j == 0:
+                    rows = n_blocks * (ROWBLK * rw)
+                    prio = LOCAL_DMA_PRIORITY if dense_wire else 0
+
+                    # Safe to defer: recv is read only after the drain.
+                    @pl.when(late)
+                    def _(src=src, dst=dst, rows=rows, msrc=msrc, mdst=mdst, mrows=mrows,
+                          prio=prio):
+                        pltpu.make_async_copy(
+                            contrib_hbm.at[pl.ds(src, rows)], recv_hbm.at[pl.ds(dst, rows)],
+                            mehop_sem,
+                        ).start(priority=prio)
+                        pltpu.make_async_copy(
+                            cscl_hbm.at[pl.ds(msrc, mrows)], rscl_hbm.at[pl.ds(mdst, mrows)],
+                            mehop_scl_sem,
+                        ).start(priority=prio)
+                    continue
+                true_rows = true_rows_sm[e, d]
+                rows = true_rows * rw
+                # A zero-length remote DMA must never issue.
+                remote = late & (true_rows > 0)
+
+                @pl.when(remote & is_sender())
+                def _(src=src, dst=dst, rows=rows, d=d):
+                    pltpu.make_async_remote_copy(
+                        src_ref=contrib_hbm.at[pl.ds(src, rows)],
+                        dst_ref=recv_hbm.at[pl.ds(dst, rows)],
+                        send_sem=send_sem,
+                        recv_sem=recv_sem,
+                        device_id=(d,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ).start()
+
+                @pl.when(remote)
+                def _(msrc=msrc, mdst=mdst, mrows=mrows, d=d):
+                    pltpu.make_async_remote_copy(
+                        src_ref=cscl_hbm.at[pl.ds(msrc, mrows)],
+                        dst_ref=rscl_hbm.at[pl.ds(mdst, mrows)],
+                        send_sem=send_scl_sem,
+                        recv_sem=recv_scl_sem,
+                        device_id=(d,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ).start()
 
         def push_run(e, d):
             """Push run (e, d) remotely, or hop it locally when d is me."""
@@ -1805,7 +1869,7 @@ def _build_fused_ep_moe_kernel(
             # stay aligned, so recv positions are unchanged. Each is predicated
             # on its own length: a zero-length REMOTE DMA must never issue.
             region_blocks = commit_len_sm[e, d]
-            src_block = contrib_off_sm[e, d]
+            src_block = slab_block(e, d)
             dst_block = push_dst_sm[e, d]
             is_me = jnp.int32(d) == me
 
@@ -1817,7 +1881,7 @@ def _build_fused_ep_moe_kernel(
                 def rows_copy():
                     """The rows themselves, at their true length."""
                     pltpu.make_async_remote_copy(
-                        src_ref=trows(contrib_hbm, contrib_off_sm[e, d] * ROWBLK, true_rows),
+                        src_ref=trows(contrib_hbm, src_block * ROWBLK, true_rows),
                         dst_ref=trows(recv_hbm, push_dst_sm[e, d] * ROWBLK, true_rows),
                         send_sem=send_sem,
                         recv_sem=recv_sem,
@@ -1826,7 +1890,7 @@ def _build_fused_ep_moe_kernel(
                     ).start()
 
                 # A nonempty region can hold an empty (e, d) run.
-                pl.when(true_rows > 0)(rows_copy)
+                pl.when((true_rows > 0) & is_sender())(rows_copy)
                 # Scale mirror: the source tiles this run's rows
                 # fall in, landing at the base the destination's own
                 # plan gave the run.
@@ -1843,17 +1907,18 @@ def _build_fused_ep_moe_kernel(
             # Safe to defer: recv is read only after the drain.
             @pl.when(_and_nonempty(is_me, region_blocks))
             def _():
+                prio = LOCAL_DMA_PRIORITY if dense_wire else 0
                 pltpu.make_async_copy(
                     trows(contrib_hbm, src_block * ROWBLK, region_blocks * ROWBLK),
                     trows(recv_hbm, dst_block * ROWBLK, region_blocks * ROWBLK),
                     mehop_sem,
-                ).start()
+                ).start(priority=prio)
                 src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
                 pltpu.make_async_copy(
                     _mirror_at(cscl_hbm, src_sub, n_sub),
                     _mirror_at(rscl_hbm, dst_sub, n_sub),
                     mehop_scl_sem,
-                ).start()
+                ).start(priority=prio)
 
         def visit_step(visit_i, carry):
             """One step of the visit list: compute, then drain and push."""
@@ -1881,8 +1946,14 @@ def _build_fused_ep_moe_kernel(
                 return
             # The per-tile head waits consume every commit but the last one
             # per parity; the drains below consume those.
-            rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
-            rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
+            if push_probe is None:
+                rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
+                rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
+            else:
+                n_send = jnp.where(is_sender(), count(host.COUNT_SEND_ROWS), 0)
+                n_recv = count(host.COUNT_PROBE_RECV_ROWS)
+                pl.when(n_send > 0)(lambda: rows_wait(send_sem, contrib_hbm, n_send))
+                pl.when(n_recv > 0)(lambda: rows_wait(recv_sem, recv_hbm, n_recv))
             # The mirror moves whole sublanes, one per tile a run spans,
             # so its counts are their own rows of the count table rather
             # than a division of the row counts.
@@ -1974,8 +2045,8 @@ def _build_fused_ep_moe_kernel(
         scratch = list(scratch) + [
             pltpu.SMEM((tg_len,), jnp.int32),
             pltpu.SemaphoreType.DMA,
-            pltpu.VMEM((OUT_PARITIES, tile_m * LHS_SUBLANES, HIDDEN_LANE_BLOCK), jnp.uint32),
             pltpu.VMEM((OUT_PARITIES, tile_m * rw, HIDDEN_LANE_BLOCK), jnp.uint32),
+            pltpu.VMEM((1, tile_m * rw, HIDDEN_LANE_BLOCK), jnp.uint32),
         ]
     # The staging buffer and the two weight slabs are always operands; the
     # activation row scale, the two weight scale tables and the two bias
@@ -2177,6 +2248,7 @@ def build_fused_ep_moe_kernel(**kwargs):
     programs says so, rather than being read off host memory afterwards.
     """
     kwargs.setdefault("interpret", host.interpret_params() is not None)
+    kwargs.setdefault("push_probe", host.push_probe())
     key = tuple(sorted(kwargs.items())) + (("prefill_rungs", prefill_rungs()),)
     fn = _BUILD_CACHE.get(key)
     if fn is None:
