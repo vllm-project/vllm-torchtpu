@@ -48,7 +48,6 @@ from q38jax.baseline_kernels.moe.host import (
     shard_count_vector,
     shard_expert_slabs,
     shard_push_tables_in_rows,
-    shard_token_gather,
     shard_transport_tables_in_blocks,
     token_gather_window_rows,
 )
@@ -145,17 +144,28 @@ def _combine_arrivals(
 QUANT_ROWS = 256
 
 
-def _quant_dense_kernel(x_ref, q_ref, s_ref, *, rows, words):
+def _amax_bits(amax: jax.Array) -> jax.Array:
+    """The 16 bits of a bf16 row max (as i32): the row scale is _row_scale of it."""
+    return jnp.right_shift(lax.bitcast_convert_type(amax.astype(jnp.float32), jnp.int32), 16)
+
+
+def _scale_of_amax_bits(bits: jax.Array) -> jax.Array:
+    """_row_scale's scale from _amax_bits (bf16 -> f32 is a 16-bit shift)."""
+    return _row_scale(lax.bitcast_convert_type(jnp.left_shift(bits, 16), jnp.float32))[0]
+
+
+def _quant_dense_kernel(x_ref, q_ref, a_ref, *, rows, words):
     x = x_ref[...]
-    scale, sinv, usable = _row_scale(jnp.max(jnp.abs(x), axis=-1, keepdims=True))
+    amax = jnp.max(jnp.abs(x), axis=-1, keepdims=True)
+    _, sinv, usable = _row_scale(amax)
     _store_dense_rows(q_ref, _quant_apply(x, sinv.astype(x.dtype), usable), rows, words)
-    s_ref[...] = scale
+    a_ref[...] = _amax_bits(amax)
 
 
 def quant_dense_rows(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """rowquant_fp8 written straight into the dense u32 wire layout.
 
-    x [t, hidden] bf16 -> (u32 [t * hidden / 512, 128] wire rows, f32 [t, 1] row scales).
+    x [t, hidden] bf16 -> (u32 [t * hidden / 512, 128] wire rows, i32 [t, 1] _amax_bits).
     """
     t, hidden = x.shape
     words = hidden // (FP8_PER_WORD * HIDDEN_LANE_BLOCK)
@@ -172,7 +182,7 @@ def quant_dense_rows(x: jax.Array) -> tuple[jax.Array, jax.Array]:
         ],
         out_shape=[
             jax.ShapeDtypeStruct((t * words, HIDDEN_LANE_BLOCK), jnp.uint32),
-            jax.ShapeDtypeStruct((t, 1), jnp.float32),
+            jax.ShapeDtypeStruct((t, 1), jnp.int32),
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         name="moe_quant_dense",
@@ -180,12 +190,45 @@ def quant_dense_rows(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     )(x.astype(jnp.bfloat16))
 
 
+def _unpack_slab_kernel(p_ref, t_ref, s_ref, *, tok_bits, t_max):
+    rows = p_ref.shape[0]
+    p = p_ref[...]
+    t_ref[...] = jnp.zeros(t_ref.shape, jnp.int32)
+    s_ref[...] = jnp.zeros(s_ref.shape, jnp.float32)
+    t_ref[:rows, :] = jnp.clip(p & ((1 << tok_bits) - 1), 0, t_max)
+    s_ref[:rows, :] = _scale_of_amax_bits(jnp.right_shift(p, tok_bits))
+
+
+def unpack_slab(packed: jax.Array, *, tok_bits: int, n_tokens: int, tok_rows: int,
+                scale_rows: int, pallas: bool) -> tuple[jax.Array, jax.Array]:
+    """Slab rows of packed (amax bits << tok_bits | token) -> (token gather [tok_rows * 128],
+    f32 row scales [scale_rows, 128]); rows past the slab are 0. pallas: the scale is
+    recomputed by the same Mosaic _row_scale the dense quantize ran (XLA's otherwise)."""
+    rows = packed.shape[0] // HIDDEN_LANE_BLOCK
+    p = packed.reshape(rows, HIDDEN_LANE_BLOCK)
+    if not pallas:
+        tok = jnp.clip(p & ((1 << tok_bits) - 1), 0, n_tokens - 1)
+        scale = _scale_of_amax_bits(jnp.right_shift(p, tok_bits))
+        return (jnp.pad(tok, ((0, tok_rows - rows), (0, 0))).reshape(-1),
+                jnp.pad(scale, ((0, scale_rows - rows), (0, 0))))
+    tok, scale = pl.pallas_call(
+        functools.partial(_unpack_slab_kernel, tok_bits=tok_bits, t_max=n_tokens - 1),
+        out_shape=[
+            jax.ShapeDtypeStruct((tok_rows, HIDDEN_LANE_BLOCK), jnp.int32),
+            jax.ShapeDtypeStruct((scale_rows, HIDDEN_LANE_BLOCK), jnp.float32),
+        ],
+        name="moe_unpack_slab",
+        interpret=interpret_params(),
+    )(p)
+    return tok.reshape(-1), scale
+
+
 def _exchange_layout(t_local, topk, e_total, quantized):
     """(scale offset, count offset, width) of the flat routing payload.
 
     ONE all-gather carries everything the other shards need to know about
-    this shard's tokens: the selections, the row scales the wire quantized
-    them by, and the per-expert pair counts the routing plan exchanges. The
+    this shard's tokens: the selections, each pair's packed slab row
+    (unpack_slab), and the per-expert pair counts the routing plan exchanges. The
     plan's own count collective disappears into this one, and the selections
     arrive already flat -- the pair grid the plan reads is a reshape of the
     gathered payload rather than a [T, topk] array whose 10 live lanes sit in
@@ -194,13 +237,13 @@ def _exchange_layout(t_local, topk, e_total, quantized):
     Section starts are lane-block aligned so every unpack slice is a view.
     """
     idx = align_up(t_local * topk, HIDDEN_LANE_BLOCK)
-    # q38jax: one scale per pair; the sender's [t] -> [t*K] repeat is 1/ep of a receiver's.
+    # q38jax: one packed row per pair; the sender's [t] -> [t*K] repeat is 1/ep of a receiver's.
     scale = idx if quantized else 0
     return idx, idx + scale, idx + scale + e_total
 
 
 def _pack_routing_exchange(pairs, scale_bits, counts, layout):
-    """The flat i32 payload: pairs [t*K], row-scale bits [t*K], counts [E].
+    """The flat i32 payload: pairs [t*K], packed slab rows [t*K], counts [E].
 
     The router weight stays local: the destination combine applies it in f32
     from its own copy, so the wire never carries it.
@@ -219,9 +262,8 @@ def _pack_routing_exchange(pairs, scale_bits, counts, layout):
 def _unpack_routing_exchange(exchange, layout, t_local, topk, e_total):
     """Inverse of _pack_routing_exchange over the gathered [ep, width] rows.
 
-    Returns the gathered pairs [ep, t*K], the row-scale BIT PATTERNS [T*K] (the
-    scale slab wants them as int32, so nothing is bitcast back) and the
-    [ep, e_total] count table. The bits are None where the payload has none.
+    Returns the gathered pairs [ep, t*K], the packed slab rows [T*K] (None where the
+    payload has none) and the [ep, e_total] count table.
     """
     scale_at, count_at, _ = layout
     ep = exchange.shape[0]
@@ -322,7 +364,7 @@ def _probe_route(mode, me, t_local, topk, e_total, ep):
 
 
 # Local tokens at or above which the activation all-gather is enqueued ahead
-# of the slab scatters. Measured, not chosen: +2.80% at t_local 2048 and
+# of the slab scatter (baseline measurement, two scatters then). Measured, not chosen: +2.80% at t_local 2048 and
 # -0.01 / -7.81 / -1.92 / -1.94% at 1024 / 256 / 64 / 32, because the scatters
 # lose ~90 us of cover to buy a ~129 us hoist and only the largest shape's
 # plan is long enough to pay for it.
@@ -408,14 +450,21 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     if wire is not None:
         if not dense:
             raise ValueError("wire rows are the dense wire's (Q38JAX_MOE_DENSE=1)")
-        q_g, row_scale_l = wire
+        q_g, amax_l = wire
     else:
         if dense:
-            q_rows, row_scale_l = quant_dense_rows(x_l)
+            q_rows, amax_l = quant_dense_rows(x_l)
         else:
-            q_l, row_scale_l = rowquant_fp8(x_l.astype(jnp.bfloat16))
+            xb = x_l.astype(jnp.bfloat16)
+            q_l, _ = rowquant_fp8(xb)
+            amax_l = _amax_bits(jnp.max(jnp.abs(xb), axis=-1, keepdims=True))
             q_rows = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
         q_g = gather_wire(q_rows, ax, ep)
+    # Each pair's slab row carries (amax bits << tok_bits | token): one scatter fills the token
+    # gather and the scale slab.
+    tok_bits = max((T - 1).bit_length(), 1)
+    if tok_bits + 16 > 31:
+        raise ValueError(f"{T} tokens: packed slab rows need T <= 2**15")
 
     scores = jax.nn.softmax(gate_l, axis=-1)
     select_rows = MAX_ROUTING_BLOCK
@@ -444,15 +493,15 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
         expert_counts = None
     local_blocks = topk_idx.astype(jnp.int32).reshape(t_local * topk // block, block)
     block_hist = pair_block_hist(local_blocks, e_total)
-    scale_bits_l = jnp.repeat(
-        lax.bitcast_convert_type(row_scale_l[:, 0].astype(jnp.float32), jnp.int32), topk)
+    tok_l = me * t_local + jnp.arange(t_local, dtype=jnp.int32)
+    packed_l = jnp.repeat(jnp.left_shift(amax_l[:, 0], tok_bits) | tok_l, topk)
     layout = _exchange_layout(t_local, topk, e_total, True)
     payload = _pack_routing_exchange(
-        local_blocks.reshape(-1), scale_bits_l,
+        local_blocks.reshape(-1), packed_l,
         block_hist.sum(axis=0) if expert_counts is None else expert_counts, layout
     )
     exchange = lax.all_gather(payload, ax, axis=0, tiled=True).reshape(ep, layout[-1])
-    pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
+    pairs_g, packed_g, rows_by_dest = _unpack_routing_exchange(
         exchange, layout, t_local, topk, e_total
     )
     if replicas > 1 and not _env_on("Q38JAX_MOE_BALANCE", "1"):
@@ -486,16 +535,15 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     slab_row = local_slab_rows(routing, me, shard_stride=ragged_stride)
     if t_local >= AGQ_MIN_LOCAL_TOKENS:
         slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
-    token_gather = shard_token_gather(routing, me, shard_stride=ragged_stride, rows=slab_row)
-    token_gather = jnp.pad(token_gather, (0, token_gather_window_rows(capacity)))
-    scale_bits = cast(jax.Array, scale_bits_g)
-    scale_rows = act_scale_slab_rows(ragged_stride)
-    scale_slab = lax.bitcast_convert_type(
-        jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
-        .at[slab_row]
-        .add(scale_bits, mode="drop"),
-        jnp.float32,
-    ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
+    window = token_gather_window_rows(capacity)
+    if ragged_stride % HIDDEN_LANE_BLOCK or window % HIDDEN_LANE_BLOCK:
+        raise ValueError(f"slab stride {ragged_stride} / window {window}: not lane-block rows")
+    packed = jnp.zeros((ragged_stride,), jnp.int32).at[slab_row].add(
+        cast(jax.Array, packed_g), mode="drop")
+    token_gather, scale_slab = unpack_slab(
+        packed, tok_bits=tok_bits, n_tokens=T,
+        tok_rows=(ragged_stride + window) // HIDDEN_LANE_BLOCK,
+        scale_rows=act_scale_slab_rows(ragged_stride), pallas=dense)
     expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_slots, ep=ep)
     recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_slots, ROWBLK)
     visit, _ = expert_visit_list(expert_rows, g_local)

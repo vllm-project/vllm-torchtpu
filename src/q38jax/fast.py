@@ -1200,8 +1200,8 @@ def moe_local(m_in, w, layer: int):
     if moe_fused.dense_wire():
         # Quantize first and hold the router and shared expert behind it: the wire all-gather is
         # enqueued as early as the routing exchange allows and they run under it.
-        (q_rows, row_scale), x = jax.lax.optimization_barrier((moe_fused.quant_dense_rows(m_in), m_in))
-        wire = (moe_fused.gather_wire(q_rows, AX, ep), row_scale)
+        (q_rows, amax), x = jax.lax.optimization_barrier((moe_fused.quant_dense_rows(m_in), m_in))
+        wire = (moe_fused.gather_wire(q_rows, AX, ep), amax)
     gate = _bf(mm(x, w["router"][layer])).astype(F32)
     sgu = mm(x, w["sw13"][layer])
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
