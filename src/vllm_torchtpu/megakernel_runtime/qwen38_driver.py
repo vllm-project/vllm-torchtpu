@@ -523,6 +523,7 @@ class Qwen38Segments(nn.Module):
                 self.register_buffer(name, buf, persistent=False)
             # Plain reference (not a submodule), like `layers`.
             object.__setattr__(self, "_shared", shared)
+            self.head_embed_reduce = shared.head_embed_reduce
             self.pool = self.layout = None
             return
         object.__setattr__(self, "_shared", None)
@@ -1855,6 +1856,8 @@ class Qwen38SegmentDriver:
             if stacked_mamba_operands():
                 whole.stack_rows = mamba_stack_rows(runner, whole.gdn_layer_names)
                 rows, names = self.segments.prep_groups()
+                # One staged-walk class for all three calls, checked here (setup).
+                mamba_stack_rows(runner, [*(n for ns in names for n in ns), *whole.gdn_layer_names])
                 whole.prep = GdnPrepKind(
                     self.mesh,
                     (*rows, whole.stack_rows),
