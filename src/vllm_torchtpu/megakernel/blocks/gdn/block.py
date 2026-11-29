@@ -318,8 +318,12 @@ class GDNBlock(Block):
                     with sc("gdn_rec"):
                         gdn_rec(ctx, gp, u, ybuf, slot)
             with sc("gdn_out"):
+                ckpt_out = ctx.ST.get("ckpt_out")
                 if not GCH and "gdn_state" not in skip:
-                    pltpu.make_async_copy(recb, O[rec_out_key].at[o], sem.at[3]).start()
+                    if ckpt_out is not None:  # the block writes the checkpoints itself
+                        ckpt_out(ctx, gp, o)
+                    else:
+                        pltpu.make_async_copy(recb, O[rec_out_key].at[o], sem.at[3]).start()
                 scr["xb2"][:, :Z] = scr["mix"][:, :Z].astype(BF16)
                 yo = stream.dmatmul("lin_out", scr["xb2"], H)
                 return yo * ctx.sm(slot, "out_s")

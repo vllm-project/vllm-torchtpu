@@ -47,6 +47,8 @@ def gdn_in(ctx: Any, gp: GDNParams, o: Any, slot: Any) -> Any:
     convb, recb, sem = scr["convb"], scr["recb"], scr["st_sem"]
     # The pool reader already gathered the states into `recb` (after the drain).
     rec_in_recb = bool(ST.get("rec_in_recb", False))
+    # A pool block writes the checkpoints itself (`ST["ckpt_out"]`): no output DMAs.
+    ckpt_out = "ckpt_out" in ST
     with sc("gdn_in"):
         if "gdn_state" not in skip:
             if GPR:
@@ -54,17 +56,19 @@ def gdn_in(ctx: Any, gp: GDNParams, o: Any, slot: Any) -> Any:
                 for s_ in range(NRB):
                     rec_chunk(ctx, gp, o, s_, s_, False).start()
 
-            @pl.when(o > 0)
-            def _():
-                pltpu.make_async_copy(
-                    conv_out_src(ctx, gp),
-                    O[conv_out_key].at[0],
-                    sem.at[2],
-                ).wait()
-                if GCH:
-                    rec_drain(ctx, gp, 0)
-                elif not rec_in_recb:
-                    pltpu.make_async_copy(recb, O[rec_out_key].at[0], sem.at[3]).wait()
+            if not ckpt_out:
+
+                @pl.when(o > 0)
+                def _():
+                    pltpu.make_async_copy(
+                        conv_out_src(ctx, gp),
+                        O[conv_out_key].at[0],
+                        sem.at[2],
+                    ).wait()
+                    if GCH:
+                        rec_drain(ctx, gp, 0)
+                    elif not rec_in_recb:
+                        pltpu.make_async_copy(recb, O[rec_out_key].at[0], sem.at[3]).wait()
 
             if not GPR:
                 pltpu.make_async_copy(ST["conv"].at[o], convb, sem.at[0]).start()
@@ -154,7 +158,7 @@ def conv_step(ctx: Any, gp: GDNParams, o: Any, slot: Any, ybuf: Any) -> Any:
             convb[2 * B : 3 * B, :] = x
         if GPR:
             scr["convb16"][...] = convb[...].astype(BF16)
-        if "gdn_state" not in skip:
+        if "gdn_state" not in skip and "ckpt_out" not in ST:
             pltpu.make_async_copy(
                 conv_out_src(ctx, gp),
                 O[conv_out_key].at[o],

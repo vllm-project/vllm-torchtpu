@@ -53,7 +53,10 @@ def make_flat_segment_step(
 
     `fn.extra_names` lists the extra inputs `fn` takes after `hidden`;
     `extra_outs` names block outputs returned after the residual and the GDN
-    checkpoints (the whole-step kernel's per-QSA-layer cache rows).
+    checkpoints (the whole-step kernel's per-QSA-layer cache rows). `fn.ckpts`:
+    the GDN checkpoints are returned (else the kernel wrote them into the pool);
+    `fn.written`: the extras the kernel writes that `fn` returns last (interpret
+    mode only, `ExtraInput.written`).
     """
     step, info = kernel.make_step(mesh, spec, ex)
     p, wsh = info["plan"], info["wshape"]
@@ -66,8 +69,11 @@ def make_flat_segment_step(
     extras = kernel.extra_inputs(spec, info["exec"])
     n_x = len(extras)
     states = GDN_STATES if has_states else ()
-    outs = ((RESIDUAL_OUT, *GDN_CKPTS) if has_ckpts else (RESIDUAL_OUT,)) + tuple(
-        extra_outs
+    written = info["written_extras"]
+    outs = (
+        ((RESIDUAL_OUT, *GDN_CKPTS) if has_ckpts else (RESIDUAL_OUT,))
+        + tuple(extra_outs)
+        + written
     )
 
     def fn(pos, hidden, *rest):
@@ -86,6 +92,8 @@ def make_flat_segment_step(
 
     fn_any: Any = fn
     fn_any.extra_names = tuple(x.name for x in extras)
+    fn_any.ckpts = has_ckpts
+    fn_any.written = written
     fn_any.weight_layout = tuple(layout)
     fn_any.smalls_width = p.smalls_width
     x_specs = tuple(P("tp") if x.memory_space == "hbm" else P() for x in extras)

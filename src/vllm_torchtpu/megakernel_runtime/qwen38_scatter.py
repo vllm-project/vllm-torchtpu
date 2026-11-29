@@ -37,6 +37,7 @@ from vllm_torchtpu.megakernel.models.qwen38_gdn_pool import (
     SSM_BLOCKS,
     SSM_ROWS,
     pool_rows,
+    store_typed_f32,
 )
 
 from .qwen38_gdn_state import Qwen38GdnPoolLayout
@@ -54,17 +55,6 @@ AUTO_RING, AUTO_PREFETCH = 12, 6
 # (132 at 4 rows, 528 at 16). j-eaee59c4 (NL 33): 4 rows r4/p1 96 us -> r16/p12 46;
 # 16 rows r12/p6 156 -> r16/p12 140. Deep ring from 64 checkpoints.
 DEEP_MIN_CKPTS, DEEP_RING, DEEP_PREFETCH = 64, 16, 12
-
-
-def _store_typed(ref: Any, vals: Any, interpret: bool) -> None:
-    """f32 `vals` (row-major, 128 lanes) -> whole FP8 byte ref `[rows, 1, 4, 256]`."""
-    if interpret:
-        rows, _, pack, lanes = ref.shape
-        words = vals.reshape(-1, lanes)
-        ref[...] = pltpu.bitcast(words, ref.dtype).reshape(ref.shape)
-        return
-    view = ref.bitcast(jnp.float32)
-    view.reshape(-1, vals.shape[-1])[...] = vals
 
 
 def scatter_gdn_ckpts_fast(
@@ -174,7 +164,7 @@ def scatter_gdn_ckpts_fast(
             vals = vin[slot].astype(jnp.float32).reshape(vh * KD, VD)
             rows = vals.shape[0] // SSM_BLOCKS
             for j in range(SSM_BLOCKS):
-                _store_typed(
+                store_typed_f32(
                     vout.at[slot, j], vals[j * rows : (j + 1) * rows], interpret
                 )
             t = lax.rem(i, T)
@@ -194,7 +184,7 @@ def scatter_gdn_ckpts_fast(
                         + [jnp.zeros((CONV_ROWS - 3 * per, 256), jnp.float32)],
                         axis=0,
                     )
-                    _store_typed(cout.at[slot], crow, interpret)
+                    store_typed_f32(cout.at[slot], crow, interpret)
 
             @pl.when(ids_ref[i] != 0)
             def _():

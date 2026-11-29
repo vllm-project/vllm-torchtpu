@@ -22,7 +22,19 @@ the kernel block size `kb` (128 or 512 in served configs).
 `gdn_rb [NGDN, NS]` (SMEM) names each request's read block and `gdn_hi`
 whether it has a prior state (0 = start from zero). Bytes are reinterpreted
 with the same typed view as the model's own GDN kernel (`ref.bitcast` to f32,
-row-major). Checkpoints are still returned as `conv_ckpt` / `rec_ckpt`.
+row-major). Checkpoints are returned as `conv_ckpt` / `rec_ckpt`, or with
+`ckpt_write` on the whole-state verify path written into the pool by the kernel.
+
+Checkpoint writes (`ckpt_write`, VLLM_TPU_MK_GDN_CKPT_WRITE; verify buckets up to
+`wide_rows`): each verify row's checkpoint goes straight from `recb` / `convb` to
+its write block `gdn_wb [NGDN, NS * T]` (0 = not written), the bytes
+`qwen38_scatter.scatter_gdn_ckpts_fast` writes from the kernel's outputs: the
+state widened to f32 in the pool's typed view (rows 0 .. 383), then the conv
+window (rows `t + 1 .. t + 3` of the history, zero-padded to `CONV_ROWS`). Each
+checkpoint is staged in request staging buffer `i % bufs` and written by DMA
+straight into the pool input (`ExtraInput.written`); the layer's last copies are
+waited before the next GDN layer reuses the staging buffers, so they overlap the
+MoE sublayer.
 
 With an f32 recurrent state (`VLLM_TPU_MK_GDN_REC_F32=1`) on the whole-state path
 the gather writes each request's state straight into the block's `recb` instead
@@ -55,6 +67,7 @@ from .qwen38 import Qwen38GDN
 
 POOL = "gdn_pool"
 READ_BLOCKS = "gdn_rb"
+WRITE_BLOCKS = "gdn_wb"
 HAS_STATE = "gdn_hi"
 MANAGER_ROWS = 512  # pool rows (tokens) per manager block
 SSM_ROWS = 128  # pool rows per staged recurrent-state chunk
@@ -118,6 +131,17 @@ def _typed_f32(block_ref: Any, interpret: bool, lanes: int) -> Any:
         return words.reshape(-1, lanes)
     view = block_ref.bitcast(jnp.float32)
     return view.reshape(-1, lanes)[...]
+
+
+def store_typed_f32(ref: Any, vals: Any, interpret: bool) -> None:
+    """f32 `vals` (row-major, 128 or 256 lanes) -> whole FP8 byte ref `[rows, 1, 4, 256]`:
+    the inverse of `_typed_f32`."""
+    if interpret:
+        words = vals.reshape(-1, ref.shape[-1])
+        ref[...] = pltpu.bitcast(words, ref.dtype).reshape(ref.shape)
+        return
+    view = ref.bitcast(jnp.float32)
+    view.reshape(-1, vals.shape[-1])[...] = vals
 
 
 def _pool_state(raws: list[Any], interp: bool, vh: int, KD: int, VD: int) -> Any:
@@ -205,22 +229,44 @@ class Qwen38PoolGDN(Qwen38GDN):
     `state_prefetch` (VLLM_TPU_MK_GDN_STATE_PREFETCH; the block under an `HCSublayer`,
     which calls `prefetch`): the gather's first requests' pool copies (the chunk gather: their
     conv histories only), one per staging buffer, start before the layer's HC mix instead of
-    in `gdn_pool_gather`."""
+    in `gdn_pool_gather`.
 
-    def __init__(self, *, state_prefetch: bool = False, **kw: Any) -> None:
+    `ckpt_write`: the verify checkpoints are written into the pool in-kernel where
+    `writes_ckpts` holds (module docstring); no `conv_ckpt` / `rec_ckpt` outputs."""
+
+    ckpt_write = False
+
+    def __init__(
+        self, *, state_prefetch: bool = False, ckpt_write: bool = False, **kw: Any
+    ) -> None:
         super().__init__(**kw)
         self.state_prefetch = bool(state_prefetch)
+        self.ckpt_write = bool(ckpt_write)
+
+    def writes_ckpts(self, ex: ExecSpec) -> bool:
+        """In-kernel checkpoint writes: whole-state (`GCH=False`) verify only."""
+        if not (self.ckpt_write and ex.VER):
+            return False
+        ce = cache_exec(ex)
+        return not (ex.WIDE or ce.GPR or ce.FUSED)
 
     def states(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
         return []
 
+    def outputs(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
+        return [] if self.writes_ckpts(ex) else super().outputs(g, ex)
+
     def extra_inputs(self, g: Any, ex: ExecSpec) -> list[ExtraInput]:
         n = (g.NGDN, ex.NS)
-        return [
-            ExtraInput(POOL, "hbm"),
+        writes = self.writes_ckpts(ex)
+        out = [
+            ExtraInput(POOL, "hbm", written=writes),
             ExtraInput(READ_BLOCKS, "smem", n, I32),
             ExtraInput(HAS_STATE, "smem", n, I32),
         ]
+        if writes:
+            out.append(ExtraInput(WRITE_BLOCKS, "smem", (g.NGDN, ex.NS * ex.T), I32))
+        return out
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> dict[str, Any]:
         scr = dict(super().scratch(g, ex, plan))
@@ -242,6 +288,9 @@ class Qwen38PoolGDN(Qwen38GDN):
             pg_sem=pltpu.SemaphoreType.DMA((self._bufs(gp, ex), SSM_BLOCKS + 1)),
             pg_conv=pltpu.VMEM((ex.NS, rup(3 + ex.T, 8), lay.QKV), F32),
         )
+        if self.writes_ckpts(ex):
+            assert raw and n_raw == self._bufs(gp, ex), (raw, n_raw)
+            scr["pg_wsem"] = pltpu.SemaphoreType.DMA((n_raw, SSM_BLOCKS + 1))
         if _chunk_gather(gp, ex):
             # Per ring slot and request of a chunk: the state's FP8 pool rows.
             for sv in range(gp.NRB):
@@ -273,6 +322,74 @@ class Qwen38PoolGDN(Qwen38GDN):
         )
         return cps
 
+    def _write_copies(self, ctx: Any, m: Any, buf: int) -> list[Any]:
+        """Staging buffer `buf` -> the state and conv rows of manager block `m`."""
+        pool, scr = ctx.extra[POOL], ctx.scr
+        srcs = [scr[f"pg_raw{buf}{j}"] for j in range(SSM_BLOCKS)] + [scr[f"pg_craw{buf}"]]
+        rows = [(j * SSM_ROWS, SSM_ROWS) for j in range(SSM_BLOCKS)]
+        rows.append((SSM_BLOCKS * SSM_ROWS, CONV_ROWS))
+        return [
+            pltpu.make_async_copy(src, pool_rows(pool, m, r, n), scr["pg_wsem"].at[buf, j])
+            for j, (src, (r, n)) in enumerate(zip(srcs, rows))
+        ]
+
+    def _wait_write(self, ctx: Any, o: Any, i: int) -> None:
+        """Wait for checkpoint `i`'s write of GDN layer `o` (none to its block 0)."""
+        m = ctx.extra[WRITE_BLOCKS][o, i]
+
+        @pl.when(m != 0)
+        def _():
+            for c in self._write_copies(ctx, m, i % self._staged(ctx.scr)):
+                c.wait()
+
+    def _drain_writes(self, ctx: Any, o: Any) -> None:
+        """Wait for the previous GDN layer's writes still in flight, before layer `o`
+        reuses the staging buffers (`_write_ckpts` waited for the earlier ones)."""
+        if not self.writes_ckpts(ctx.ex) or "gdn_state" in ctx.skip:
+            return
+        n, nb = ctx.ex.NS * ctx.ex.T, self._staged(ctx.scr)
+        prev = o - 1 if isinstance(o, int) else jnp.maximum(o - 1, 0)
+
+        @pl.when(o > 0)
+        def _():
+            for i in range(max(0, n - nb), n):
+                self._wait_write(ctx, prev, i)
+
+    def _write_ckpts(self, ctx: Any, gp: GDNParams, o: Any) -> None:
+        """Layer `o`'s verify checkpoints (`recb` / `convb`) -> their pool blocks, through
+        the staging buffers (checkpoint `i` in `i % bufs`): the bytes of
+        `scatter_gdn_ckpts_fast`."""
+        ex, scr = ctx.ex, ctx.scr
+        T, vh, KD, VD, QKV = ex.T, gp.vh, gp.KD, gp.VD, gp.QKV
+        interp = bool(ex.interpret)
+        nb = self._staged(scr)
+        hb = vh // SSM_BLOCKS  # heads per staged state block
+        assert hb * SSM_BLOCKS == vh and hb * KD * VD == SSM_ROWS * 256, (vh, KD, VD)
+        per = QKV // 256
+        assert per * 256 == QKV and 3 * per <= CONV_ROWS, QKV
+        for i in range(ex.NS * T):
+            s, t = divmod(i, T)
+            buf = i % nb
+            if i >= nb:  # the buffer's previous checkpoint has left
+                self._wait_write(ctx, o, i - nb)
+            for j in range(SSM_BLOCKS):
+                r0 = i * vh + j * hb
+                vals = scr["recb"][r0 : r0 + hb].astype(F32).reshape(hb * KD, VD)
+                store_typed_f32(scr[f"pg_raw{buf}{j}"], vals, interp)
+            cv = scr["convb"][s, t + 1 : t + 4]
+            crow = jnp.concatenate(
+                [cv[r : r + 1, c * 256 : (c + 1) * 256] for r in range(3) for c in range(per)]
+                + [jnp.zeros((CONV_ROWS - 3 * per, 256), F32)],
+                axis=0,
+            )
+            store_typed_f32(scr[f"pg_craw{buf}"], crow, interp)
+            m = ctx.extra[WRITE_BLOCKS][o, i]
+
+            @pl.when(m != 0)
+            def _(m=m, buf=buf):
+                for c in self._write_copies(ctx, m, buf):
+                    c.start()
+
     # Requests whose pool copies the last traced `prefetch` started (trace time; the
     # next `_gather` takes them).
     _inflight = 0
@@ -296,6 +413,7 @@ class Qwen38PoolGDN(Qwen38GDN):
             return
         ssm = not _chunk_gather(ctx.block_params(self.name), ctx.ex)
         o, nb = ctx.stream.sp.block_ord(l, self.name), self._staged(ctx.scr)
+        self._drain_writes(ctx, o)
         self._inflight = min(ctx.ex.NS, nb)
         for s in range(self._inflight):
             for c in self._copies(ctx, o, s, s % nb, ssm):
@@ -316,7 +434,7 @@ class Qwen38PoolGDN(Qwen38GDN):
         interp = bool(ex.interpret)
         if direct:
             rec_dst, rec_stride = scr["recb"], (ex.T if ex.VER else 1) * vh
-            if "gdn_state" not in ctx.skip:
+            if "gdn_state" not in ctx.skip and not self.writes_ckpts(ex):
 
                 @pl.when(o > 0)
                 def _():
@@ -330,6 +448,8 @@ class Qwen38PoolGDN(Qwen38GDN):
             rec_dst, rec_stride = scr["pg_rec"], vh
         scr["pg_conv"][...] = jnp.zeros(scr["pg_conv"].shape, F32)
         started, self._inflight = self._inflight, 0
+        if not started:  # else `prefetch` drained them
+            self._drain_writes(ctx, o)
         nb = self._staged(scr)
         # Every staging buffer holds a request in flight: request `s + nb` refills buffer
         # `s % nb` once request `s` has been read out of it.
@@ -373,9 +493,20 @@ class Qwen38PoolGDN(Qwen38GDN):
             st["rec_in_recb"] = True
         else:
             st["rec"] = _LayerView(ctx.scr["pg_rec"])
+        if self.writes_ckpts(ctx.ex):
+            st["ckpt_out"] = self._write_ckpts
         return super().emit(dataclasses.replace(ctx, ST=st), l, slot)
 
+    def epilogue(self, ctx: Any) -> None:
+        if not self.writes_ckpts(ctx.ex):
+            super().epilogue(ctx)
+            return
+        gp = ctx.block_params(self.name)
+        self._drain_writes(ctx, gp.NGDN)
+
     def host_update_states(self, g, ex, pos, states, raw_outputs):
+        if self.writes_ckpts(ex):  # interpret mode returns the written pool
+            return {POOL: raw_outputs[POOL]} if POOL in raw_outputs else {}
         return {
             "conv_ckpt": raw_outputs["conv_ckpt"],
             "rec_ckpt": raw_outputs["rec_ckpt"],

@@ -241,6 +241,7 @@ def build_segment_call(
     tail: dict[str, Any] | None = None,
     stack_rows: tuple[int, ...] | None = None,
     pre_blocks: bool = False,
+    ckpt_write: bool | None = None,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`(fn, in_specs, out_specs, donate_argnums)` of segment kind `L` at `B` rows.
 
@@ -250,7 +251,8 @@ def build_segment_call(
     they are gathered into per-layer arrays first. The per-token checkpoints
     are scattered into the (donated) pool after the kernel either way, with
     `qwen38_scatter` (only the changed bytes) or, `fast_scatter=False`, the
-    region adapter.
+    region adapter. `ckpt_write` (default VLLM_TPU_MK_GDN_CKPT_WRITE, with `pool_gdn`):
+    the kernel writes them itself where it can (`Qwen38PoolGDN.writes_ckpts`).
     `tail` (`L = 1`, no GDN: the MTP draft tail): `segment_spec(tail=...)`; `fn`
     returns `(residual, greedy tokens [B] int32)`.
     `stack_rows`: `meta` as the staged walk's stacks (see `gdn_blocks`);
@@ -270,9 +272,12 @@ def build_segment_call(
         interpret=interpret,
     )
     pool_gdn = pool_gdn and has_gdn
+    if ckpt_write is None:
+        ckpt_write = envs.VLLM_TPU_MK_GDN_CKPT_WRITE
     spec = qwen38.segment_spec(
         g, R, L=L, head=head, pool_gdn=pool_gdn,
         gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH, tail=tail,
+        gdn_ckpt_write=pool_gdn and ckpt_write,
     )
     greedy = None
     if tail is not None:
@@ -355,6 +360,7 @@ def build_segment_call(
                 )
             if pool_gdn:
                 named.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
+                named["gdn_wb"] = wb.reshape(wb.shape[0], -1)
             else:
                 states = gather(pool, rb, hi.astype(jnp.bool_))
         xs = tuple(named[k] for k in fn.extra_names)
@@ -363,8 +369,12 @@ def build_segment_call(
             return unpad(outs[0]), greedy(outs[1])[:B]
         if not has_gdn:
             return (unpad(outs[0]),)
-        res, conv_ck, rec_ck = outs
-        return unpad(res), scatter(pool, conv_ck, rec_ck, wb)
+        if fn.ckpts:
+            res, conv_ck, rec_ck = outs
+            return unpad(res), scatter(pool, conv_ck, rec_ck, wb)
+        # The kernel wrote the checkpoints into the donated pool (interpret mode: into
+        # its pool output).
+        return unpad(outs[0]), outs[-1] if fn.written else pool
 
     in_specs = (tp,) * n_lead + (tp,) * n_w
     if has_gdn:

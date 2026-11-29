@@ -255,3 +255,91 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
                         rtol=2e-2,
                         err_msg=f"layer {ln} rank {r} req {s} token {t}",
                     )
+
+
+def _ckpt_write_inputs(L, head, kb):
+    """Segment-call operands with random pool states (block 0 = null, never written)."""
+    POOL_SHAPE = (NMB * (512 // kb), kb, 1, 4, 256)
+    NL = L if head else L - 1
+    rng = np.random.default_rng(4)
+    ck, off = _blocks(NL)
+    ck[0, 1, 3] = 0  # a checkpoint addressed to the null block is not written
+    raws = []
+    for _ in range(R):
+        raw = rng.integers(0, 120, POOL_SHAPE, dtype=np.uint8)  # finite FP8 bytes
+        for m in range(1, NMB):
+            _gst.ref_write(
+                raw,
+                m,
+                rng.standard_normal((6, 128, 128)).astype(np.float32) * 0.05,
+                rng.standard_normal((3, 1280)).astype(np.float32) * 0.05,
+            )
+        raws.append(raw)
+    ex = ExecSpec(R=R, B=B, T=T_VERIFY, ctx=128, interpret=True, tiles=TILES)
+    inp = random_segment_inputs(jax.random.PRNGKey(7), G, ex, L, gain=0.25, head=head)
+    spec = qwen38.segment_spec(G, R, L=L, head=head)
+    w_mk, _, _ = pack_segment(spec, G, ex, inp, head=head)
+    mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
+    tp, rep = NamedSharding(mesh, P("tp")), NamedSharding(mesh, P())
+    flat = []
+    for name in kernel.build(qwen38.segment_spec(G, R, L=L, head=head, pool_gdn=True), ex)[1][
+        "plan"
+    ].w_names:
+        v = w_mk[name]
+        flat.extend(v if isinstance(v, tuple) else (v,))
+    flat = [jax.device_put(kernel.fold(x), tp) for x in flat]
+    lead = (jax.device_put(jnp.tile(inp.x, (R, 1)), tp),)
+    if not head:
+        lead += (jax.device_put(inp.attn.reshape(R * B, -1), tp),)
+    pool = jnp.concatenate([_gst._to_pool(r) for r in raws], axis=0)
+    meta = []
+    for ln in range(NL):
+        meta += [
+            jnp.asarray(ck[ln, :, 0]),
+            jnp.asarray(off[ln]),
+            jnp.asarray(ck[ln]),
+            jnp.arange(NS + 1, dtype=jnp.int32) * T_VERIFY,
+            jnp.full((NS,), 100, jnp.int32),
+        ]
+    layout = gs.Qwen38GdnPoolLayout(pool_shape=POOL_SHAPE, pool_dtype="float8_e4m3fn")
+    return mesh, layout, lead, flat, pool, [jax.device_put(m, rep) for m in meta], tp
+
+
+def _ckpt_write_run(L, head, kb, ckpt_write):
+    mesh, layout, lead, flat, pool, meta, tp = _ckpt_write_inputs(L, head, kb)
+    fn, in_specs, out_specs, donate = build_segment_call(
+        mesh, G, L, B, layout, interpret=True, tiles=TILES, head=head, ckpt_write=ckpt_write
+    )
+    res, new_pool = jax.jit(fn)(*lead, *flat, jax.device_put(pool, tp), *meta)
+    raw = np.asarray(jax.lax.bitcast_convert_type(new_pool, jnp.uint8))
+    return np.asarray(res), raw, np.asarray(jax.lax.bitcast_convert_type(pool, jnp.uint8))
+
+
+@pytest.mark.parametrize(
+    "L,head,kb", [(2, True, 128), (4, False, 128), (2, True, 512), (4, False, 512)]
+)
+def test_in_kernel_ckpt_writes_match_the_scatter(L, head, kb):
+    """VLLM_TPU_MK_GDN_CKPT_WRITE: the kernel's own checkpoint writes leave the pool
+    bytes of kernel + `scatter_gdn_ckpts_fast`, written rows and untouched rows alike,
+    and the residual is unchanged."""
+    res0, pool0, before = _ckpt_write_run(L, head, kb, False)
+    res1, pool1, _ = _ckpt_write_run(L, head, kb, True)
+    assert (pool0 != before).any()
+    np.testing.assert_array_equal(res1, res0)
+    np.testing.assert_array_equal(pool1, pool0)
+
+
+def test_in_kernel_ckpt_write_check_catches_a_wrong_write_block(monkeypatch):
+    """Positive control: checkpoints t = 0 and 1 written to each other's block."""
+    from vllm_torchtpu.megakernel_runtime import qwen38_segment_call as sc
+
+    _, pool0, _ = _ckpt_write_run(2, True, 128, False)
+    real = sc.gdn_blocks
+
+    def swapped(*a, **k):
+        rb, wb, hi = real(*a, **k)
+        return rb, wb[..., jnp.array([1, 0, 2, 3])], hi
+
+    monkeypatch.setattr(sc, "gdn_blocks", swapped)
+    _, pool1, _ = _ckpt_write_run(2, True, 128, True)
+    assert (pool1 != pool0).any()

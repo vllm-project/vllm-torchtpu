@@ -399,6 +399,7 @@ def build_wholestep_call(
     tail: bool = False,
     stack_rows: tuple[int, ...] | None = None,
     pre_blocks: bool = False,
+    ckpt_write: bool | None = None,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`tail` (VLLM_TPU_MK_WHOLE_L47): the last QSA layer (model layer 47) runs as a
     second, one-layer kernel (`wholestep_spec(L=1)`) right after the `L`-layer one, in
@@ -406,9 +407,13 @@ def build_wholestep_call(
     step tokens go through the same cache writer as the other QSA layers. Weights:
     the `L`-layer kernel's, then the tail kernel's. `stack_rows`: the GDN metadata
     as the staged walk's stacks (see `gdn_blocks`); `pre_blocks`: as `gdn_prep`'s
-    block ids."""
+    block ids. `ckpt_write` (default VLLM_TPU_MK_GDN_CKPT_WRITE): the kernel writes the
+    GDN checkpoints into the pool itself where it can (`Qwen38PoolGDN.writes_ckpts`),
+    and there is no scatter."""
     R = mesh.size
     T = T_VERIFY
+    if ckpt_write is None:
+        ckpt_write = envs.VLLM_TPU_MK_GDN_CKPT_WRITE
     # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
     scopes = int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)
     # VLLM_TPU_MK_DEBUG_SKIP=experts,comm,...: phase ablation (benchmarks only; wrong outputs).
@@ -444,6 +449,7 @@ def build_wholestep_call(
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
             gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
+            gdn_ckpt_write=ckpt_write,
             # the main kernel only (a one-layer tail kernel keeps E / R slots)
             expert_slots=expert_slots(g, R) if layers > 1 else 0,
         )
@@ -571,7 +577,11 @@ def build_wholestep_call(
 
     dcp_size = main_kv_dcp()
 
-    def per_rank_writes(pool, conv_ck, rec_ck, wb, kv, kr, ir, tables_flat, positions, starts,
+    # The GDN checkpoints the scatter writes: (conv, rec, write blocks), or none when the
+    # kernel wrote them.
+    ckpt_specs = (tp, tp, rep) if fn.ckpts else ()
+
+    def per_rank_writes(pool, ckpts, kv, kr, ir, tables_flat, positions, starts,
                         context, trig, norms_flat, ring, tags, rope_rows, *rest):
         if tail:  # the tail kernel's rows: layer n_att of this call's QSA layers
             kv_t, kr_t, ir_t, ring_t, tags_t, *rank = rest
@@ -581,7 +591,8 @@ def build_wholestep_call(
             tags = jnp.concatenate([tags, tags_t])
         else:
             rank = rest
-        pool = scatter_gdn_ckpts_fast(pool, conv_ck, rec_ck, wb, layout=layout, interpret=interpret)
+        if ckpts:
+            pool = scatter_gdn_ckpts_fast(pool, *ckpts, layout=layout, interpret=interpret)
         if not write:
             return pool
         Bq = len(positions)
@@ -605,7 +616,7 @@ def build_wholestep_call(
     writes = jax.shard_map(
         per_rank_writes,
         mesh=mesh,
-        in_specs=(tp, tp, tp, rep, tp, tp, tp, rep, rep, rep, rep, rep, rep, tp, tp, tp)
+        in_specs=(tp, ckpt_specs, tp, tp, tp, rep, rep, rep, rep, rep, rep, tp, tp, tp)
         + ((tp, tp, tp, tp, tp) if tail else ())
         + ((tp,) if dcp_size > 1 else ()),
         out_specs=tp,
@@ -641,8 +652,13 @@ def build_wholestep_call(
         )
         xs = dict(zip(names, xin, strict=True))
         xs.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
+        xs["gdn_wb"] = wb.reshape(wb.shape[0], -1)
         outs = fn(pos0, x, *(xs[k] for k in fn.extra_names), *w)
-        res, conv_ck, rec_ck, kv, kr, ir = outs[:6]
+        n_ck = 2 if fn.ckpts else 0
+        res, kv, kr, ir = outs[0], *outs[1 + n_ck : 4 + n_ck]
+        ckpts = (*outs[1 : 1 + n_ck], wb) if fn.ckpts else ()
+        if fn.written:  # interpret mode: the pool the kernel wrote the checkpoints into
+            pool = outs[-1]
         extra: tuple = ()
         if tail:  # the pool is read-only in both kernels; every write follows them
             *xin_t, ring_t, tags_t, _ = inputs_t(
@@ -651,9 +667,9 @@ def build_wholestep_call(
             xt = dict(zip(names, xin_t, strict=True))
             outs_t = fn_t(pos0, res, *(xt[k] for k in fn_t.extra_names), *w_t)
             res, extra = outs_t[0], tuple(outs_t[1:4]) + (ring_t, tags_t)
-        pool = writes(pool, conv_ck, rec_ck, wb, kv, kr, ir, tables, positions, starts, context,
+        pool = writes(pool, ckpts, kv, kr, ir, tables, positions, starts, context,
                       trig, norms, ring, tags, rope_rows, *extra, *rank)
-        return (unpad(res), pool, outs[6]) if stats else (unpad(res), pool)
+        return (unpad(res), pool, outs[4 + n_ck]) if stats else (unpad(res), pool)
 
     in_specs = (
         (tp,) + (tp,) * (n_w + n_w_t) + (tp,) + (rep,) * n_meta + (rep,) * n_tab + (rep,) * 4

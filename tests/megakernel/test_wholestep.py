@@ -1594,3 +1594,98 @@ def test_qsa_xmerge_lost_union_is_caught(monkeypatch):
     run = _main_run(monkeypatch, 16, xmerge=True)
     with pytest.raises(AssertionError):
         _assert_live_identical(base, run, 4)
+
+
+def _gdn_pool_bytes(rng, n_blocks: int, kb: int, scale: float = 0.05) -> np.ndarray:
+    """One rank's unified-pool bytes `[n_blocks * 512 / kb, kb, 1, 4, 256]`: random
+    bytes, and in every manager block but the null block 0 a random f32 state (typed
+    rows 0 .. 383) and conv history (rows 384 ..) in the pool's typed view."""
+    raw = rng.integers(0, 120, (n_blocks * 512, 1, 4, 256), dtype=np.uint8)  # finite FP8
+    vals = rng.standard_normal((n_blocks, 400 * 256)).astype(np.float32) * scale
+    words = vals.view(np.uint8).reshape(n_blocks, 400, 256, 4).transpose(0, 1, 3, 2)
+    raw = raw.reshape(n_blocks, 512, 1, 4, 256)
+    raw[1:, :400, 0] = words[1:]
+    return raw.reshape(n_blocks * 512 // kb, kb, 1, 4, 256)
+
+
+@pytest.mark.parametrize("kb", [128, 512])
+def test_pool_gdn_in_kernel_ckpt_writes_match_the_scatter(kb):
+    """`Qwen38PoolGDN(ckpt_write=True)` in the whole-step layout (QSA, GDN, GDN, GDN x 2):
+    the pool after the kernel's own checkpoint writes == after the kernel's checkpoint
+    outputs and `scatter_gdn_ckpts_fast`, byte for byte (written and untouched rows),
+    with one request without a prior state and checkpoints to the null block; the
+    residual is unchanged."""
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.megakernel.models.qwen38_gdn_pool import POOL
+    from vllm_torchtpu.megakernel_runtime.qwen38_gdn_state import Qwen38GdnPoolLayout
+    from vllm_torchtpu.megakernel_runtime.qwen38_scatter import scatter_gdn_ckpts_fast
+
+    R, T = 2, 4
+    ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=_TILES)
+    NS, NGDN = ex.NS, L - L // G.att_every
+    d = wi.random_wholestep_inputs(
+        11, G, ex, L, budget=BUDGET, n_pages=PAGES, kv_len=KV_LEN, identical_experts=True
+    )
+    d["first"] = "qsa"
+    rng = np.random.default_rng(2)
+    n_blocks = 1 + NGDN * NS * (T + 1)
+    ids = 1 + rng.permutation(n_blocks - 1).astype(np.int32)
+    rb = ids[: NGDN * NS].reshape(NGDN, NS)
+    wb = ids[NGDN * NS :].reshape(NGDN, NS, T)
+    wb[1, 0, 2] = wb[4, 1, :] = 0  # not written
+    hi = np.ones((NGDN, NS), np.int32)
+    hi[2, 1] = 0
+    pool = np.concatenate([_gdn_pool_bytes(rng, n_blocks, kb) for _ in range(R)])
+    pool = jax.lax.bitcast_convert_type(jnp.asarray(pool), jnp.float8_e4m3fn)
+    mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
+    tp, rep = NamedSharding(mesh, P("tp")), NamedSharding(mesh, P())
+    layout = Qwen38GdnPoolLayout(
+        pool_shape=(n_blocks * 512 // kb, kb, 1, 4, 256), pool_dtype="float8_e4m3fn"
+    )
+    as_u8 = functools.partial(jax.lax.bitcast_convert_type, new_dtype=jnp.uint8)
+
+    def run(ckpt_write: bool):
+        spec = wholestep_spec(
+            G, R, L=L, qsa=dict(budget=BUDGET), first="qsa", pool_gdn=True,
+            gdn_prefetch=True, gdn_ckpt_write=ckpt_write,
+        )
+        w_mk, states = wi.pack_wholestep(spec, G, ex, d, L)
+        pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(
+            mesh, ex, d["inp"].pos, d["inp"].x, w_mk, {}
+        )
+        gdn = [
+            jax.device_put(pool, tp),
+            jax.device_put(jnp.asarray(rb), rep),
+            jax.device_put(jnp.asarray(hi), rep),
+        ]
+        if ckpt_write:
+            gdn.append(jax.device_put(jnp.asarray(wb.reshape(NGDN, NS * T)), rep))
+        names = [x.name for x in kernel.extra_inputs(spec, ex)]
+        assert names == wi.EXTRA_NAMES + ["gdn_pool", "gdn_rb", "gdn_hi"] + (
+            ["gdn_wb"] if ckpt_write else []
+        )
+        step, _ = kernel.make_step(mesh, spec, ex)
+        _, outs = step(pos_mk, hid_mk, w_mk, st_mk, *wi.extras(d, mesh, R), *gdn)
+        if ckpt_write:
+            assert "rec_ckpt" not in outs
+            new_pool = outs[POOL]
+        else:
+            scatter = jax.shard_map(
+                lambda p, c, r, w: scatter_gdn_ckpts_fast(
+                    p, c, r, w, layout=layout, interpret=True
+                ),
+                mesh=mesh, in_specs=(P("tp"), P("tp"), P("tp"), P()), out_specs=P("tp"),
+                check_vma=False,
+            )
+            new_pool = jax.jit(scatter)(
+                gdn[0], outs["conv_ckpt"], outs["rec_ckpt"], jnp.asarray(wb)
+            )
+        return np.asarray(outs[RESIDUAL_OUT]), np.asarray(as_u8(new_pool))
+
+    res0, pool0 = run(False)
+    res1, pool1 = run(True)
+    assert (pool0 != np.asarray(as_u8(pool))).any()
+    np.testing.assert_array_equal(res1, res0)
+    np.testing.assert_array_equal(pool1, pool0)
