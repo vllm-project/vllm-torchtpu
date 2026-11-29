@@ -33,7 +33,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_fp4
+from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_attention_pm, msa_fp4
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 logger = init_logger(__name__)
@@ -2536,6 +2536,56 @@ def msa_sparse_attention_lse(
     k_scale_row, v_scale_row = k_scale_row + row0, v_scale_row + row0
     msa_attention.check_cache(kv_cache, scale_cache)
     _check_rows(kv_cache, head_dim, head)
+    k15 = msa_attention_pm.k15_config()
+    if (
+        k15 is not None
+        and scale_cache is not None
+        and page_cache_slots
+        and not q_head_major
+        and num_tokens
+        and MAX_FREE
+        and prefill_precision_levers(prefill_precision) == frozenset({"qk8"})
+    ):
+        _proof(msa_attention_pm.K15_ENV, f"MSA prefill attention page-major {k15}")
+        base = functools.partial(
+            _lse_base,
+            q, kv_cache, selected, local_page, local_limit, page_table,
+            sm_scale=sm_scale, block_q=block_q, pages_per_step=pages_per_step,
+            head=head, scale_cache=scale_cache, k_scale_row=k_scale_row,
+            v_scale_row=v_scale_row, interpret=interpret, head_major=False,
+            step_widths=step_widths, page_cache_slots=page_cache_slots,
+            page_cache_bf16=page_cache_bf16, row_split=row_split,
+            page_cache_tile_pages=page_cache_tile_pages, q_head_major=False,
+            prefill_precision=prefill_precision,
+        )
+        out, lse, _ = msa_attention_pm.pm_attention(
+            q, kv_cache, selected, local_page, local_limit, page_table,
+            scale_cache, sm_scale=sm_scale, head=head, k_scale_row=k_scale_row,
+            v_scale_row=v_scale_row, cfg=k15, interpret=interpret, fallback=base,
+        )
+        if head_major:
+            return out.transpose(1, 0, 2), lse.T
+        return out, lse
+    return _lse_base(
+        q, kv_cache, selected, local_page, local_limit, page_table,
+        sm_scale=sm_scale, block_q=block_q, pages_per_step=pages_per_step,
+        head=head, scale_cache=scale_cache, k_scale_row=k_scale_row,
+        v_scale_row=v_scale_row, interpret=interpret, head_major=head_major,
+        step_widths=step_widths, page_cache_slots=page_cache_slots,
+        page_cache_bf16=page_cache_bf16, row_split=row_split,
+        page_cache_tile_pages=page_cache_tile_pages, q_head_major=q_head_major,
+        prefill_precision=prefill_precision,
+    )
+
+
+def _lse_base(
+    q, kv_cache, selected, local_page, local_limit, page_table, *, sm_scale,
+    block_q, pages_per_step, head, scale_cache, k_scale_row, v_scale_row,
+    interpret, head_major, step_widths, page_cache_slots, page_cache_bf16,
+    row_split, page_cache_tile_pages, q_head_major, prefill_precision,
+):
+    """`msa_sparse_attention_lse` after its scale split and checks."""
+    num_tokens = selected.shape[0]
     q, selected, local_page, local_limit = _pad_tokens(
         q, selected, local_page, local_limit, block_q, q_head_major
     )
