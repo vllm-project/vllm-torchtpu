@@ -12,6 +12,7 @@ import pytest
 from vllm_torchtpu.kernels.qwen4_exp.ple import (
     short_conv,
     token_owners,
+    token_taps,
     token_windows,
     windowed_conv,
 )
@@ -128,7 +129,7 @@ def test_token_checkpoints_catch_an_off_by_one_window():
     ],
 )
 def test_windowed_conv_matches_short_conv(lengths, ids_on, initial, tokens):
-    """The conv from `token_windows` (history rows per request or per token)
+    """The conv from `token_taps` (history rows per request or per token)
     gives `short_conv`'s output bits."""
     rng = np.random.default_rng(sum(lengths) * 3 + tokens)
     count = len(lengths)
@@ -152,13 +153,19 @@ def test_windowed_conv_matches_short_conv(lengths, ids_on, initial, tokens):
     req, first = token_owners(starts, tokens, count)
     t = jnp.arange(tokens, dtype=jnp.int32)
     valid = (t < starts[-1]) & active[req]
-    by_request = token_windows(x, history, req, first, initial[req])
-    by_token = token_windows(x, history[req], t, first, initial[req])
-    assert by_request.shape == (tokens, STATE_LEN + 1, CHANNELS)
+    taps = dict(kernel=4, dilation=3)
+    by_request = token_taps(x, history, req, first, initial[req], **taps)
+    by_token = token_taps(x, history[req], t, first, initial[req], **taps)
+    assert by_request.shape == (3, tokens, CHANNELS)
     np.testing.assert_array_equal(np.asarray(by_token), np.asarray(by_request))
-    got = windowed_conv(by_token, weight, valid, dilation=3)
+    got = windowed_conv(by_token, x, weight, valid)
     np.testing.assert_array_equal(
         np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
     )
-    shifted = windowed_conv(jnp.roll(by_token, 1, axis=1), weight, valid, dilation=3)
+    shifted = windowed_conv(jnp.roll(by_token, 1, axis=0), x, weight, valid)
     assert not np.array_equal(np.asarray(shifted), np.asarray(want))
+    # The checkpoint windows read per-token history rows the same way.
+    np.testing.assert_array_equal(
+        np.asarray(token_windows(x, history[req], t, first, initial[req])),
+        np.asarray(token_windows(x, history, req, first, initial[req])),
+    )

@@ -16,6 +16,7 @@ from vllm_torchtpu.kernels.qwen4_exp.ple import (
     request_rows,
     short_conv,
     token_owners,
+    token_taps,
     token_windows,
     windowed_conv,
 )
@@ -238,7 +239,7 @@ def pooled_short_conv_speculative(
     if token_count <= count * window:
         # Decode and verify steps: each token reads its own request's history
         # (T rows instead of one per request), and its conv taps and its
-        # checkpoint come from one set of per-token windows.
+        # checkpoint window are gathered from it directly.
         req, first = token_owners(starts, token_count, count)
         history = read_region(
             pool,
@@ -247,11 +248,20 @@ def pooled_short_conv_speculative(
             dtype=jnp.bfloat16,
         ).reshape(token_count, state_len, channels)
         t = jnp.arange(token_count, dtype=jnp.int32)
-        windows = token_windows(x, history, t, first, request_rows(initial, req))
+        initial_rows = request_rows(initial, req)
+        taps = token_taps(
+            x,
+            history,
+            t,
+            first,
+            initial_rows,
+            kernel=weight.shape[-1],
+            dilation=dilation,
+        )
         valid = (t < starts[-1]) & request_rows(active, req)
-        output = windowed_conv(windows, weight, valid, dilation=dilation)
+        output = windowed_conv(taps, x, weight, valid)
         values, targets = token_checkpoints(
-            x, history, starts, initial, active, ckpt_ids, windowed, windows
+            x, history, starts, initial, active, ckpt_ids, windowed, history_rows=t
         )
     else:
         history = read_region(
@@ -295,11 +305,11 @@ def request_checkpoints(x, history, final, starts, initial, active, ckpt_ids, wi
 
 
 def token_checkpoints(
-    x, history, starts, initial, active, ckpt_ids, windowed, windows=None
+    x, history, starts, initial, active, ckpt_ids, windowed, history_rows=None
 ):
     """The same written (target, value) pairs as `request_checkpoints`, one row per
-    token. ``windows``: the tokens' `token_windows`, if already built (then
-    ``history`` is not read).
+    token. ``history_rows``: each token's history row (default its request's,
+    for per-request ``history``).
 
     A checkpoint is the window ending at one chunk token, so decode and verify
     buckets (T <= count * window) build T rows instead of count * window.
@@ -312,9 +322,8 @@ def token_checkpoints(
     t = jnp.arange(token_count, dtype=jnp.int32)
     req, first = token_owners(starts, token_count, count)
     rel = t - first
-    if windows is None:
-        windows = token_windows(x, history, req, first, request_rows(initial, req))
-    values = windows[:, 1:]  # the window ending at each token
+    rows = req if history_rows is None else history_rows
+    values = token_windows(x, history, rows, first, request_rows(initial, req))
     win = request_rows(windowed, req)
     write = (
         (t < starts[-1])

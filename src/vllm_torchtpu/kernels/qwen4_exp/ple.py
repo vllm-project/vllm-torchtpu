@@ -238,19 +238,15 @@ def token_owners(query_start_loc, token_count: int, requests: int):
 
 
 def token_windows(x, history, rows, first, initial):
-    """``[T, state_len + 1, C]``: for each token at chunk position ``rel``
-    (its chunk starts at token ``first``), the inputs at positions
-    ``rel - state_len .. rel``, reading the ones before the chunk from history
-    row ``rows`` (zero where ``initial`` is unset). Columns 1.. are the
-    history a chunk ending at the token carries; tap ``k`` of the conv reads
-    column ``k * dilation``.
+    """``[T, state_len, C]``: the history a chunk ending at each token carries,
+    i.e. its inputs at chunk positions ``rel - state_len + 1 .. rel`` (token
+    t's chunk starts at token ``first[t]``), reading positions before the
+    chunk from history row ``rows[t]`` (zero where ``initial[t]`` is unset).
     """
     token_count, channels = x.shape
     state_len = history.shape[1]
-    t = jnp.arange(token_count, dtype=jnp.int32)
-    positions = (
-        (t - first)[:, None] - state_len + jnp.arange(state_len + 1, dtype=jnp.int32)
-    )
+    rel = jnp.arange(token_count, dtype=jnp.int32) - first
+    positions = rel[:, None] + 1 - state_len + jnp.arange(state_len, dtype=jnp.int32)
     # A row gather from the flat [rows * state_len, C] history: indexing the
     # 3-D history by (row, position) made XLA relayout it and gather slowly
     # (token checkpoints, whole call at 16 tokens on v7x: 54 -> 27 us).
@@ -262,18 +258,40 @@ def token_windows(x, history, rows, first, initial):
     return jnp.where((positions >= 0)[..., None], current, past.astype(x.dtype))
 
 
-def windowed_conv(windows, weight, valid, *, dilation: int):
-    """``short_conv``'s output from ``token_windows``: the same taps summed
-    in the same order and dtypes, zero where ``valid`` is unset."""
-    # The oldest tap reads column 0, the newest the token itself.
-    assert (weight.shape[-1] - 1) * dilation == windows.shape[1] - 1, (
-        weight.shape,
-        windows.shape,
-        dilation,
+def token_taps(x, history, rows, first, initial, *, kernel: int, dilation: int):
+    """``[kernel - 1, T, C]``: the input row each tap but the last of
+    ``short_conv`` reads for each token (the last tap reads the token itself),
+    tap-major so that every tap is a contiguous ``[T, C]`` slab. History rows
+    and the initial-state mask are as in ``token_windows``."""
+    token_count, channels = x.shape
+    state_len = history.shape[1]
+    distances = [state_len - tap * dilation for tap in range(kernel - 1)]
+    assert min(distances) > 0 and distances[-1] == dilation, distances
+    rel = jnp.arange(token_count, dtype=jnp.int32) - first
+    positions = rel[None, :] - jnp.asarray(distances, jnp.int32)[:, None]
+    index = rows[None, :] * state_len + jnp.clip(
+        positions + state_len, 0, state_len - 1
     )
-    accum = jnp.zeros(windows[:, 0].shape, jnp.float32)
+    # Whole 8-row tiles per tap, so splitting the gathered rows by tap is free.
+    padded = -(-token_count // 8) * 8
+    index = jnp.pad(index, ((0, 0), (0, padded - token_count)))
+    past = history.reshape(-1, channels)[index.reshape(-1)]
+    past = past.reshape(-1, padded, channels)[:, :token_count]
+    past = jnp.where(initial[:, None], past, 0)
+    # x[t - distance] as a static shift: it is the chunk input wherever the
+    # position is in the chunk.
+    current = jnp.stack([jnp.pad(x, ((d, 0), (0, 0)))[:token_count] for d in distances])
+    return jnp.where((positions >= 0)[..., None], current, past.astype(x.dtype))
+
+
+def windowed_conv(taps, x, weight, valid):
+    """``short_conv``'s output from ``token_taps`` and the tokens ``x`` (the
+    last tap): the same taps summed in the same order and dtypes, zero where
+    ``valid`` is unset."""
+    assert taps.shape[0] == weight.shape[-1] - 1, (taps.shape, weight.shape)
+    accum = jnp.zeros(x.shape, jnp.float32)
     for tap in range(weight.shape[-1]):
-        value = windows[:, tap * dilation]
+        value = taps[tap] if tap < taps.shape[0] else x
         accum = accum + value.astype(jnp.float32) * weight[:, tap].astype(jnp.float32)
     return _conv_output(accum, valid)
 
