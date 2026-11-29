@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_ATTN_PIECES: bool = False
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
     TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE: bool = False
+    TPU_MINIMAX_M3_SP_SHARD_ROUTER: bool = True
     TPU_TP_PALLAS_SMALL_ALL_GATHER: bool = False
     TPU_MINIMAX_M3_SP_HALVES: bool = False
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
@@ -896,6 +897,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pass: per piece the fp4 experts are re-streamed and re-quantized.)
     "TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE": env_bool(
         "TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE", default=False
+    ),
+    # SP steps with an e4m3 FFN gather: each rank routes its own rows (per
+    # row piece) before the rows' all-gather and the packed routing rides the
+    # row scales' small gather, so routing runs under the rows' gather instead
+    # of after it.
+    "TPU_MINIMAX_M3_SP_SHARD_ROUTER": env_bool(
+        "TPU_MINIMAX_M3_SP_SHARD_ROUTER", default=True
     ),
     # With TPU_MINIMAX_M3_SP_FFN_PIECES=2 and TPU_MINIMAX_M3_SP_ATTN_PIECES:
     # the row pieces are the step's two token halves and attention runs per

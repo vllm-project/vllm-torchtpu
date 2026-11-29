@@ -25,6 +25,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
+from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.dense_fp4_dual import dual_operands
 from vllm_torchtpu.layers.adapter.dense_fp4_shared import (
     SHARED_ROWS_ATTR,
@@ -234,22 +235,47 @@ class MiniMaxM3MoE(nn.Module):
             return None
         return tuple(pieces)
 
+    def takes_shard_routing(self) -> bool:
+        """Whether the routed experts' quant method routes with a gathered
+        `shard_routing` (moe_routing.PRECOMPUTED_ROUTING_ATTR)."""
+        layer = getattr(self.experts, "routed_experts", None)
+        method = getattr(layer, "quant_method", None)
+        takes = getattr(method, "takes_precomputed_routing", None)
+        return takes is not None and takes()
+
+    def shard_routing(self, q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        """The routing of an SP step's rows from this rank's e4m3 rows and
+        scales, before their all-gather, packed for a 32-bit gather
+        (`moe_routing.pack_routing`). Routing is row-local, so the gathered
+        result equals routing the gathered rows."""
+        x = _dequant((q, scale))
+        logits, _ = self.gate(x)
+        # It runs ahead of the rows' SparseCore all-gather: an offloaded
+        # score gather would hold that all-gather back.
+        with moe_routing.scores_on_tensorcore():
+            weights, ids = moe_routing.route(self.experts.routed_experts, x, logits)
+        return moe_routing.pack_routing(weights, ids)
+
     def forward(
-        self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | list
+        self,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | list,
+        shard_routing: torch.Tensor | None = None,
     ) -> torch.Tensor | list[torch.Tensor]:
         """``hidden_states`` may come as e4m3 rows with per-row f32 scales (an
         SP step's e4m3 all-gather), or as a list of such gathered pieces: the
         router and routed experts take them dequantized, a model-side shared
-        expert contracts them as e4m3, and the output comes per piece."""
+        expert contracts them as e4m3, and the output comes per piece.
+        ``shard_routing`` is the gathered `shard_routing` of the rows."""
         pieces = hidden_states if isinstance(hidden_states, list) else None
+        router_logits = None
         if pieces is not None:
-            # Gathered pieces: dequantize and route each as it lands.
-            router_logits = torch.cat([self.gate(_dequant(p))[0] for p in pieces])
+            if shard_routing is None:
+                # Gathered pieces: dequantize and route each as it lands.
+                router_logits = torch.cat([self.gate(_dequant(p))[0] for p in pieces])
             x = self._join_pieces(pieces)
             hidden_states = cat_rows(pieces)
         else:
             x = _dequant(hidden_states)
-            router_logits = None
         e4m3 = isinstance(hidden_states, tuple)
         routed_layer = getattr(self.experts, "routed_experts", None)
         shared = shared_rows = None
@@ -257,6 +283,14 @@ class MiniMaxM3MoE(nn.Module):
             shared = shared_operands(routed_layer)
         elif routed_layer is not None and pieces is not None:
             shared_rows = self._shared_rows(routed_layer, pieces)
+        if shard_routing is not None:
+            topk = routed_layer.moe_config.experts_per_token
+            routing = moe_routing.unpack_routing(shard_routing, topk)
+            setattr(routed_layer, moe_routing.PRECOMPUTED_ROUTING_ATTR, routing)
+            # The quant method takes the routing above and never reads these.
+            router_logits = x.new_zeros(
+                (x.shape[0], self.gate.weight.shape[0]), dtype=torch.float32
+            )
         if router_logits is None:
             router_logits, _ = self.gate(x)
         if shared_rows is not None:
@@ -264,6 +298,8 @@ class MiniMaxM3MoE(nn.Module):
         out = self.experts(hidden_states=x, router_logits=router_logits)
         if shared_rows is not None:
             setattr(routed_layer, SHARED_ROWS_ATTR, None)
+        if shard_routing is not None:
+            setattr(routed_layer, moe_routing.PRECOMPUTED_ROUTING_ATTR, None)
         if shared is None:
             return out
         act_fn = self.shared_experts.act_fn

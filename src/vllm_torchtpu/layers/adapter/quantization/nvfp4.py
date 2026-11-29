@@ -525,6 +525,14 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 "NVFP4 GMM W4A16 enabled: block-%d", requant_block or self.group_size
             )
 
+    def takes_precomputed_routing(self) -> bool:
+        """Whether apply_monolithic routes with a step's
+        moe_routing.PRECOMPUTED_ROUTING_ATTR when set (the GMM paths; the
+        adaptive and fused EP kernels route from the logits themselves)."""
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+
+        return not self._use_adaptive_fused_moe and not fused_moe_ep_supported(self)
+
     def apply_monolithic(
         self,
         layer: RoutedExperts,
@@ -537,6 +545,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         assert activation_str is not None, (
             "[moe] process_weights_after_loading did not run for this layer"
         )
+        precomputed = getattr(layer, moe_routing.PRECOMPUTED_ROUTING_ATTR, None)
+        assert precomputed is None or self.takes_precomputed_routing()
         if self._use_adaptive_fused_moe:
             return adaptive_moe.run_adaptive_fused_moe(
                 self,
@@ -580,9 +590,14 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
         route = getattr(layer, _DENSE_ROUTE_ATTR, None)
         fused_route = None
-        if not enable_pipelined_collective_and_compute():
+        if precomputed is None and not enable_pipelined_collective_and_compute():
             fused_route = moe_routing.fused_dense_route(layer, router_logits, route)
-        if fused_route is not None:
+        if precomputed is not None:
+            topk_weights, topk_ids = precomputed
+            # A runner that dispatched x across DP or PCP has other rows.
+            assert topk_ids.shape[0] == x.shape[0]
+            route = None
+        elif fused_route is not None:
             topk_weights, topk_ids = fused_route
         else:
             topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)

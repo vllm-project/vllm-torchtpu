@@ -220,10 +220,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
         update: torch.Tensor | None,
         fp8: bool,
         e4m3_out: bool = False,
+        shard_rows: Callable[[torch.Tensor, torch.Tensor], object] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
         """(shard + update, all-gathered norm(shard + update)): one fused pass
         over the shard when it feeds an e4m3 gather and an update is pending.
-        ``e4m3_out`` returns the gathered e4m3 rows and their scales."""
+        ``e4m3_out`` returns the gathered e4m3 rows and their scales, and with
+        ``shard_rows`` a third value: ``shard_rows`` (int32 [rows, words]) of
+        this rank's e4m3 rows and scales, gathered with the scales."""
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
         if update is not None and fp8 and fused:
             weight = norm.weight.float() + 1.0
@@ -235,6 +238,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if not fp8:
                 return shard, tensor_model_parallel_all_gather(normed, 0)
             q, scale = _quantize_rows(normed)
+        if shard_rows is not None and e4m3_out:
+            q, scale, extra = _gather_rows_e4m3(q, scale, shard_rows(q, scale))
+            return shard, (q, scale), extra
         q, scale = _gather_rows_e4m3(q, scale)
         if e4m3_out:
             return shard, (q, scale)
@@ -364,15 +370,34 @@ class MiniMaxM3DecoderLayer(nn.Module):
             else 1
         )
         gather = self._norm_gather_pieces if n > 1 else self._norm_gather
-        shard, gathered = gather(
-            self.post_attention_layernorm,
-            shard,
-            update,
-            envs.TPU_MINIMAX_M3_SP_FP8_GATHER,
-            envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
-        )
+        fp8, e4m3 = envs.TPU_MINIMAX_M3_SP_FP8_GATHER, envs.TPU_MINIMAX_M3_SP_E4M3_QKV
+        ffn_kwargs = {}
+        if (
+            self.is_moe_layer
+            and fp8
+            and e4m3
+            and envs.TPU_MINIMAX_M3_SP_SHARD_ROUTER
+            and ffn.takes_shard_routing()
+        ):
+            # Each rank routes its own rows (routing is row-local) and the
+            # routing rides the scales' small gather, so the MoE's routing
+            # plan waits for that, not for the rows' own gather.
+            shard, gathered, routing = gather(
+                self.post_attention_layernorm,
+                shard,
+                update,
+                fp8,
+                e4m3,
+                shard_rows=ffn.shard_routing,
+            )
+            ffn_kwargs["shard_routing"] = routing if n == 1 else torch.cat(routing)
+        else:
+            shard, gathered = gather(
+                self.post_attention_layernorm, shard, update, fp8, e4m3
+            )
         if n == 1:
-            return shard, tensor_model_parallel_reduce_scatter(ffn(gathered), 0)
+            out = ffn(gathered, **ffn_kwargs)
+            return shard, tensor_model_parallel_reduce_scatter(out, 0)
         # The MoE's padding mask is indexed by row: give it piece-major rows
         # (the halves layout gathers the step's rows in order).
         rows = (
@@ -392,7 +417,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         with (
             contextlib.nullcontext() if halves else token_padding.padding_of_rows(rows)
         ):
-            out = ffn(gathered)
+            out = ffn(gathered, **ffn_kwargs)
         chunks = out if isinstance(out, list) else out.chunk(n)
         out_updates = [tensor_model_parallel_reduce_scatter(o, 0) for o in chunks]
         return shard, torch.cat(out_updates)
@@ -404,19 +429,26 @@ class MiniMaxM3DecoderLayer(nn.Module):
         update: torch.Tensor | None,
         fp8: bool,
         e4m3_out: bool,
-    ) -> tuple[torch.Tensor, object]:
+        shard_rows: Callable[[torch.Tensor, torch.Tensor], object] | None = None,
+    ) -> tuple:
         """`_norm_gather` per row piece of the shard (_ffn_pieces): the
         gathered pieces come as a list, so their consumer can start on a
-        piece while the next lands; one piece gives `_norm_gather`'s result."""
+        piece while the next lands; one piece gives `_norm_gather`'s result.
+        With ``shard_rows`` its per-piece values come as a third list."""
         n = _ffn_pieces(shard.shape[0], self.tp_size)
         if n == 1:
-            return self._norm_gather(norm, shard, update, fp8, e4m3_out)
+            return self._norm_gather(norm, shard, update, fp8, e4m3_out, shard_rows)
         updates = (None,) * n if update is None else update.chunk(n)
-        shards, gathered = [], []
+        shards, gathered, local = [], [], []
         for piece, piece_update in zip(shard.chunk(n), updates):
-            piece, normed = self._norm_gather(norm, piece, piece_update, fp8, e4m3_out)
+            piece, normed, *rest = self._norm_gather(
+                norm, piece, piece_update, fp8, e4m3_out, shard_rows
+            )
             shards.append(piece)
             gathered.append(normed)
+            local.extend(rest)
+        if shard_rows is not None and e4m3_out:
+            return torch.cat(shards), gathered, local
         return torch.cat(shards), gathered
 
 
@@ -535,12 +567,20 @@ def _quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _gather_rows_e4m3(
-    q: torch.Tensor, scale: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    scales = pallas_all_reduce.all_gather_small(get_tp_group().ranks, scale)
-    if scales is None:
-        scales = tensor_model_parallel_all_gather(scale, 0)
-    return tensor_model_parallel_all_gather(q, 0), scales
+    q: torch.Tensor, scale: torch.Tensor, extra: torch.Tensor | None = None
+) -> tuple[torch.Tensor, ...]:
+    """All-gathered e4m3 rows and f32 [rows, 1] scales; with ``extra`` (int32
+    [rows, words]) also it, gathered with the scales in one small gather."""
+    if extra is None:
+        scales = pallas_all_reduce.all_gather_small(get_tp_group().ranks, scale)
+        if scales is None:
+            scales = tensor_model_parallel_all_gather(scale, 0)
+        return tensor_model_parallel_all_gather(q, 0), scales
+    # The rows first: their gather needs nothing the routing in ``extra`` does.
+    q = tensor_model_parallel_all_gather(q, 0)
+    words = torch.cat([scale.view(torch.int32), extra], 1)
+    gathered = pallas_all_reduce.tp_all_gather(words, 0)
+    return q, gathered[:, :1].contiguous().view(torch.float32), gathered[:, 1:]
 
 
 @support_torch_compile(

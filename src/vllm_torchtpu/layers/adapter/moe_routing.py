@@ -13,6 +13,9 @@
 # limitations under the License.
 """Routing helpers for TPU local MoE kernels."""
 
+import contextlib
+from collections.abc import Iterator
+
 import torch
 import vllm.envs as vllm_envs
 
@@ -245,11 +248,51 @@ def _hash_moe_select(
 # compare instead of an XLA gather (c48 192-token decode: a 4 us gather per
 # layer); larger steps keep the gather, which they offload to SparseCore.
 _SELECT_SCORES_MAX_TOKENS = 512
+_scores_on_tensorcore = False
+
+
+@contextlib.contextmanager
+def scores_on_tensorcore() -> Iterator[None]:
+    """Inside, routing weights are selected with the compare at every step
+    size: for routing that runs under a SparseCore collective, where the
+    offloaded gather would queue behind that collective, and the collective
+    behind the routing that precedes the gather."""
+    global _scores_on_tensorcore
+    saved = _scores_on_tensorcore
+    _scores_on_tensorcore = True
+    try:
+        yield
+    finally:
+        _scores_on_tensorcore = saved
+
+
+# A step's routing computed ahead of the MoE call (`pack_routing` /
+# `unpack_routing`), which the quant method's apply then uses instead of
+# routing ``router_logits`` itself.
+PRECOMPUTED_ROUTING_ATTR = "_tpu_precomputed_routing"
+
+
+def pack_routing(weights: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """[rows, k] routing weights and int32 ids as one int32 [rows, words]
+    tensor (ids, then the weights' bits), for a 32-bit collective."""
+    assert (weights.shape[1] * weights.element_size()) % 4 == 0
+    return torch.cat([ids.to(torch.int32), weights.contiguous().view(torch.int32)], 1)
+
+
+def unpack_routing(
+    packed: torch.Tensor, topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Inverse of `pack_routing`: (weights, ids)."""
+    words = packed.shape[1] - topk
+    weight_dtype = torch.float32 if words == topk else torch.bfloat16
+    assert words * (4 // weight_dtype.itemsize) == topk
+    weights = packed[:, topk:].contiguous().view(weight_dtype)
+    return weights, packed[:, :topk].contiguous()
 
 
 def _take_scores(scores: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     """``scores.gather(-1, ids)`` for [tokens, E] scores and [tokens, k] ids."""
-    if scores.shape[0] > _SELECT_SCORES_MAX_TOKENS:
+    if scores.shape[0] > _SELECT_SCORES_MAX_TOKENS and not _scores_on_tensorcore:
         return scores.gather(-1, ids.long())
     experts = torch.arange(scores.shape[-1], device=scores.device, dtype=ids.dtype)
     hit = ids.unsqueeze(-1) == experts
