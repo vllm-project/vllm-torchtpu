@@ -123,6 +123,12 @@ def main():
                     help="served-like union: each request's 4 rows get hidden = (1 - m) * row0 + "
                     "m * own row (m = 0: identical inputs, rows differ by position only; m = 1 "
                     "or < 0: independent rows, a near-disjoint union)")
+    ap.add_argument("--same-ranks", action="store_true",
+                    help="every rank gets the same weight shard and (with --rand-pool) the same "
+                         "pool, so ranks sharing a KV head hold identical K / V (numerics arms)")
+    ap.add_argument("--save-res", default="",
+                    help="directory: save the first call's residual output per bucket "
+                         "(b<B>_ctx<ctx>.npy, F32) for an offline diff")
     ap.add_argument("--fill-keys", action="store_true",
                     help="random FP8 in the requests' compressed-key and main-KV blocks (else "
                     "zeros: equal scores, attention of zeros), so a hash sees the selection")
@@ -216,7 +222,8 @@ def main():
             pool = args = res = None  # the previous bucket's pool: freed before the new one
 
             def rand_pool(nb=NB, per=per, kb=kb):
-                k = jax.random.fold_in(jax.random.PRNGKey(5), jax.lax.axis_index("tp"))
+                rank = 0 if a.same_ranks else jax.lax.axis_index("tp")
+                k = jax.random.fold_in(jax.random.PRNGKey(5), rank)
                 v = jax.random.normal(k, (nb * per, kb, 1, 4, 256), jnp.bfloat16) * 0.5
                 return v.astype(jnp.float8_e4m3fn)
 
@@ -278,6 +285,12 @@ def main():
                 return jax.ShapeDtypeStruct(shape, dtype, sharding=tp)
             key, k = jax.random.split(key)
             if jnp.issubdtype(dtype, jnp.floating):
+                if a.same_ranks:  # one rank's shard, repeated on every rank
+                    one = jax.random.normal(k, (shape[0] // R,) + tuple(shape[1:]), jnp.float32)
+                    return jax.device_put(
+                        jnp.tile((one * a.wstd).astype(dtype), (R,) + (1,) * (len(shape) - 1)),
+                        tp,
+                    )
                 return jax.device_put(
                     (jax.random.normal(k, shape, jnp.float32) * a.wstd).astype(dtype),
                     tp,
@@ -428,9 +441,15 @@ def main():
             print(f"B={B} STACKED_META bitwise={same}", flush=True)
             pool = p0
             args[1 + len(ws)] = pool
+        if a.save_res:  # the input rows (before the call: its arguments may be donated)
+            os.makedirs(a.save_res, exist_ok=True)
+            np.save(f"{a.save_res}/b{B}_ctx{a.ctx}_in.npy", np.asarray(hidden.astype(jnp.float32)))
         t0 = time.time()
         res, pool, *sel = f(*args)
         jax.block_until_ready(res)
+        if a.save_res:
+            os.makedirs(a.save_res, exist_ok=True)
+            np.save(f"{a.save_res}/b{B}_ctx{a.ctx}.npy", np.asarray(res.astype(jnp.float32)))
         if sel:
             _check_selection(np.asarray(sel[0]), R, B, a.budget, ctx_q)
         if a.hash:
