@@ -131,7 +131,7 @@ def gdn_decode(
     gate = (z.reshape(bl, VERIFY, C.VAL_DIM), w["norm"][gi].reshape(1, C.DV))
     ssm, y = GD.state_update(ssm, gi, xs, yv, kw, e3, gate)
     y = y.reshape(bl * VERIFY, C.VAL_DIM)
-    return GD.stream_mm(y, (w["wout"],), gi)[0], conv, ba, ssm
+    return GD.stream_mm_rows(y, (w["wout"],), gi)[0], conv, ba, ssm
 
 
 # PLE (layer 1): per sequence on its committed conv inputs

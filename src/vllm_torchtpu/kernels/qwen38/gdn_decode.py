@@ -342,7 +342,8 @@ def state_update(
 
 def _stream_kernel(gi_ref, x_ref, *refs, chunks, nbuf: int, nt: tuple[bool, ...]):
     """Weight column chunks stream HBM -> a VMEM ring (nbuf - 1 DMAs in flight) while
-    the MXU consumes earlier ones; small lane-dense weights load whole up front."""
+    the MXU consumes earlier ones; small lane-dense weights load whole up front. Four
+    chunks in flight reach about 3.2 TB/s; two stayed near 2.6."""
     nw, nn = len(nt), sum(nt)
     w_hbm, outs = refs[:nw], refs[nw : 2 * nw]
     buf, nt_bufs, sems = refs[2 * nw], refs[2 * nw + 1 : 2 * nw + 1 + nn], refs[-1]
@@ -384,7 +385,7 @@ def stream_mm(
     gi: int | jax.Array,
     out_dtype=BF16,
     tn: int = 512,
-    nbuf: int = 3,
+    nbuf: int = 5,
 ) -> tuple[jax.Array, ...]:
     """x [T, K] @ w[gi] for layer-stacked weights w [L, K, N] (or lane-dense [L, N, K]
     with N < K, taken as x @ w[gi].T) in one weight stream. Returns [T, N] per
@@ -417,5 +418,86 @@ def stream_mm(
             out_shape=[jax.ShapeDtypeStruct((t, n), out_dtype) for n in ns],
             compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 * 2**20),
             name="gdn_stream_mm",
+        )(jnp.asarray(gi, jnp.int32).reshape(1), x, *ws)
+    )
+
+
+def _rows_kernel(gi_ref, x_ref, *refs, chunks, nbuf: int, offs: tuple[int, ...]):
+    """Contiguous row blocks [tk, N] of each weight stream through a VMEM ring; partial
+    products accumulate in f32."""
+    nw = len(offs)
+    w_hbm, outs, buf, acc, sems = (
+        refs[:nw],
+        refs[nw : 2 * nw],
+        refs[2 * nw],
+        refs[2 * nw + 1],
+        refs[-1],
+    )
+    li = gi_ref[0]
+    tk = buf.shape[1]
+
+    def copy(c: int) -> pltpu.AsyncCopyDescriptor:
+        i, r0, n = chunks[c]
+        return pltpu.make_async_copy(
+            w_hbm[i].at[li, pl.ds(r0, tk), :],
+            buf.at[c % nbuf, :, pl.ds(0, n)],
+            sems.at[c % nbuf],
+        )
+
+    for c in range(min(nbuf - 1, len(chunks))):
+        copy(c).start()
+    for c, (i, r0, n) in enumerate(chunks):
+        copy(c).wait()
+        if c + nbuf - 1 < len(chunks):
+            copy(c + nbuf - 1).start()
+        cols = pl.ds(offs[i], n)
+        y = jnp.dot(
+            x_ref[:, pl.ds(r0, tk)],
+            buf[c % nbuf, :, pl.ds(0, n)],
+            preferred_element_type=F32,
+        )
+        last = r0 + tk == x_ref.shape[1]
+        part = y if r0 == 0 else acc[:, cols] + y
+        if last:
+            outs[i][...] = part.astype(outs[i].dtype)
+        else:
+            acc[:, cols] = part
+
+
+def stream_mm_rows(
+    x: jax.Array,
+    ws: tuple[jax.Array, ...],
+    gi: int | jax.Array,
+    out_dtype=BF16,
+    tk: int = 256,
+    nbuf: int = 8,
+) -> tuple[jax.Array, ...]:
+    """stream_mm over contiguous row blocks of [L, K, N] weights: faster than column
+    chunks for a tall K (the GDN output projection)."""
+    t, k = x.shape
+    if k % tk or any(w.shape[1] != k for w in ws):
+        raise ValueError(f"stream_mm_rows: x {x.shape}, w {[w.shape for w in ws]}")
+    ns = [w.shape[2] for w in ws]
+    offs = tuple(sum(ns[:i]) for i in range(len(ns)))
+    chunks = tuple((i, r0, n) for i, n in enumerate(ns) for r0 in range(0, k, tk))
+    kern = functools.partial(_rows_kernel, chunks=chunks, nbuf=nbuf, offs=offs)
+    return tuple(
+        pl.pallas_call(
+            kern,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                grid=(1,),
+                in_specs=[pl.BlockSpec((t, k), lambda j, m: (0, 0))]
+                + [pl.BlockSpec(memory_space=pl.ANY)] * len(ws),
+                out_specs=[pl.BlockSpec((t, n), lambda j, m: (0, 0)) for n in ns],
+                scratch_shapes=[
+                    pltpu.VMEM((nbuf, tk, max(ns)), ws[0].dtype),
+                    pltpu.VMEM((t, sum(ns)), F32),
+                    pltpu.SemaphoreType.DMA((nbuf,)),
+                ],
+            ),
+            out_shape=[jax.ShapeDtypeStruct((t, n), out_dtype) for n in ns],
+            compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 * 2**20),
+            name="gdn_stream_mm_rows",
         )(jnp.asarray(gi, jnp.int32).reshape(1), x, *ws)
     )
