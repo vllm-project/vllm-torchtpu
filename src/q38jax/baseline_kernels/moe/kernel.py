@@ -1356,7 +1356,6 @@ def _build_fused_ep_moe_kernel(
                 )
 
             w1_copy(e, slot).wait()
-            w2_copy(e, w2_slot).wait()
             if rhs_packed4:
                 w1s_copy(e, slot).wait()
                 w2s_copy(e, slot).wait()
@@ -1628,9 +1627,13 @@ def _build_fused_ep_moe_kernel(
                     )
 
                     def wait_down_weights():
-                        """W2 was waited at the expert head (keeps the FFN one basic block)."""
+                        # One wait per expert, at its first down read.
+                        @pl.when(t == 0)
+                        def _():
+                            w2_copy(e, w2_slot).wait()
 
                     def read_down_weights():
+                        wait_down_weights()
                         return w2_vm[w2_slot]
 
                     if rhs_packed4:
