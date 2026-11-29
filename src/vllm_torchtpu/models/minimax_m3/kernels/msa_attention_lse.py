@@ -182,6 +182,21 @@ def _fp4_scales(scale_ref, k_row, v_row):
     return jnp.where(jnp.isfinite(sk), sk, 0.0), jnp.where(jnp.isfinite(sv), sv, 0.0)
 
 
+def _fp4_kv_words(kv_ref, mode: str):
+    """K and V words ``[S / 8, D]`` u32 of a 4-bit page ``[1, S / 8, 4, 2D]``
+    (`_fp4_ints`' rows, unbitcast), read through a 2D view of the page so
+    no vector relayout assembles the rows (K16 "rl<mode>")."""
+    words = kv_ref.bitcast(jnp.uint32)
+    rows, width = words.shape[1], words.shape[3]
+    half = width // 2
+    if mode == "2":  # [S / 8, 2D] view
+        w = words.reshape(rows, width)[...]
+        return w[:, :half], w[:, half:]
+    # "s": [S / 4, D] view, K rows even, V rows odd (sublane-strided loads)
+    flat = words.reshape(rows * 2, half)
+    return flat[pl.ds(0, rows, stride=2), :], flat[pl.ds(1, rows, stride=2), :]
+
+
 def _fp4_ints(kv_ref) -> jax.Array:
     """Int4 rows ``[S, 2D]`` of a 4-bit page in slot order (unscaled)."""
     words = kv_ref.bitcast(jnp.uint32)[0, :, 0, :]
@@ -370,6 +385,54 @@ def k1_levers(spec: str | None = None) -> frozenset:
             raise ValueError(f"{K1_ENV}={spec!r}: unknown lever {x!r}")
     _proof(K1_ENV, f"MSA prefill attention K1 levers {sorted(levers)}")
     return frozenset({"k1"} | levers)
+
+
+K16_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K16"
+# K16 levers ("+"-separated; "1" = `_K16_DEFAULT`) of 4-bit max-free prefill
+# calls (K1's path), default off (off = the K1 / incumbent code, bit for bit):
+#   pw: a group runs its pages in a loop of `c<N>`-page chunks (default 2)
+#     up to its page count, `u<N>` chunks per iteration (default 1), instead
+#     of one unrolled body per step width: the softmax state (row-sum lane
+#     partials and p @ v) is a loop carry of [rows, S + D] f32, not a
+#     [rows, W * S] score slab (fewer spills), and no column past the group's
+#     last chunk is computed (no width padding). Same per-score ops; sums in
+#     page order, p @ v added per chunk (f32 rounding apart from K1).
+#   rls: page words read through a [S / 4, D] u32 view of the page (K rows
+#     even, V rows odd, sublane-strided loads) instead of the [S / 8, 1, 2D]
+#     bitcast, whose rows a vector relayout assembled (~36 VALU ops a page in
+#     the LLO). Same values (bit for bit); also in the width bodies. "rl2":
+#     a [S / 8, 2D] view (does not remove the relayout; reference).
+#   pv1: width bodies run p @ v one dot a page, added in a chain (the MXU
+#     accumulates in its result buffer: 16 fewer pops and adds a page), in
+#     `a<N>` independent chains (default 1). f32 rounding apart.
+_K16_DEFAULT = "rls"
+
+
+def k16_levers(spec: str | None = None) -> frozenset:
+    """TPU_MINIMAX_M3_MSA_PREFILL_K16 (or `spec`; read when a program is
+    traced): empty when unset or "0", else ``{"k16", "k16:<lever>"...}``."""
+    if spec is None:
+        spec = os.environ.get(K16_ENV, "0")
+    spec = spec.strip()
+    if spec in ("", "0"):
+        return frozenset()
+    if spec == "1":
+        spec = _K16_DEFAULT
+    levers = {x.strip() for x in spec.split("+") if x.strip()}
+    for x in levers:
+        if x not in ("pw", "rl2", "rls", "pv1") and not re.fullmatch(
+            r"[cua]\d+", x
+        ):
+            raise ValueError(f"{K16_ENV}={spec!r}: unknown lever {x!r}")
+    _proof(K16_ENV, f"MSA prefill attention K16 levers {sorted(levers)}")
+    return frozenset({"k16"} | {"k16:" + x for x in levers})
+
+
+def _k16_int(precision: frozenset, key: str, default: int) -> int:
+    return next(
+        (int(x[5:]) for x in precision if x.startswith("k16:" + key) and x[5:].isdigit()),
+        default,
+    )
 
 
 def max_free_levers() -> frozenset:
@@ -673,6 +736,20 @@ def _kernel(
     k1_split = next(
         (int(x[5:]) for x in precision if x.startswith("split")), 0
     ) if (fp4 and max_free and not pv8 and "k1" in precision) else 0
+    # K16 levers (`k16_levers`), the same calls as K1's.
+    k16_on = (
+        fp4 and max_free and not pv8 and "k16:pw" in precision
+        and row_split == 1 and not bf16_cache
+    )
+    k16_chunk = _k16_int(precision, "c", 2)
+    k16_unroll = _k16_int(precision, "u", 1)
+    k16_rl = (
+        "2" if "k16:rl2" in precision else "s" if "k16:rls" in precision else ""
+    ) if fp4 and "k16" in precision else ""
+    k16_pv1 = fp4 and max_free and not pv8 and "k16:pv1" in precision
+    k16_chains = _k16_int(precision, "a", 1)  # independent p @ v chains
+    if k16_on and pages_per_step % (k16_chunk * k16_unroll):
+        k16_on = False
     # The least softmax sum a tile divides by: a row that saw no slot has 0
     # (and a zero output). Against a true max a seen row's sum is >= 1;
     # against max-free's 0 it is only positive.
@@ -1188,6 +1265,15 @@ def _kernel(
                     if from_bf16:
                         rows = bfc_ref[slot]
                         sk, sv = _fp4_scales(scale_ref, k_row, v_row)
+                    elif k16_rl:  # same values, no relayout of the page rows
+                        k_w, v_w = _fp4_kv_words(kv_ref, k16_rl)
+                        rows = None
+                        k_int = pltpu.bitcast(k_w, jnp.int4)
+                        v_int = pltpu.bitcast(v_w, jnp.int4)
+                        if not (qk8 or pv8):
+                            k_int = k_int.astype(jnp.bfloat16)
+                            v_int = v_int.astype(jnp.bfloat16)
+                        sk, sv = _fp4_scales(scale_ref, k_row, v_row)
                     elif qk8 or pv8:
                         rows = _fp4_ints(kv_ref)  # int4 [S, 2D]
                         sk, sv = _fp4_scales(scale_ref, k_row, v_row)
@@ -1195,7 +1281,8 @@ def _kernel(
                         rows, sk, sv = msa_attention._fp4_page(
                             kv_ref, scale_ref, k_row, v_row
                         )
-                    k_int, v_int = rows[:, :head_dim], rows[:, head_dim:]
+                    if rows is not None:
+                        k_int, v_int = rows[:, :head_dim], rows[:, head_dim:]
                     # int4 values are exact in fp8; scales apply around the dots.
                     values.append(
                         v_int.astype(jnp.float8_e4m3fn if pv8 else jnp.bfloat16)
@@ -1232,12 +1319,12 @@ def _kernel(
             for part in range(row_split):
                 heads = slice(part * part_heads, (part + 1) * part_heads)
                 rows_at = pl.ds(part * part_rows, part_rows)
-                if k1_split and width > k1_split:
+                if (k1_split and width > k1_split) or k16_pv1:
                     q = q_ref[heads].reshape(part_rows, head_dim)
                     if qk8:
                         q = q.astype(jnp.float8_e4m3fn)
                     pv = p_sum = None
-                    parts = -(-width // k1_split)
+                    parts = -(-width // (k1_split or width))
                     chunk = -(-width // parts)
                     for g0 in range(0, width, chunk):
                         g1 = min(width, g0 + chunk)
@@ -1254,6 +1341,28 @@ def _kernel(
                         for j in range(g1 - g0):
                             piece = p_c[:, j * page_size : (j + 1) * page_size]
                             p_sum = piece if p_sum is None else p_sum + piece
+                        if k16_pv1:
+                            # One dot a page, added in a chain: the MXU
+                            # accumulates them in its result buffer (one
+                            # pop per group, not one per page).
+                            pv_in = (p_c * v_scale[:, cols]).astype(v_c.dtype)
+                            if pv is None:
+                                pv = [None] * k16_chains
+                            for j in range(g1 - g0):
+                                pv_j = jax.lax.dot_general(
+                                    pv_in[:, j * page_size : (j + 1) * page_size],
+                                    values[g0 + j],
+                                    (((1,), (0,)), ((), ())),
+                                    preferred_element_type=jnp.float32,
+                                )
+                                i = (g0 + j) % k16_chains
+                                pv[i] = pv_j if pv[i] is None else pv[i] + pv_j
+                            if g1 == width:
+                                chains = [x for x in pv if x is not None]
+                                pv = chains[0]
+                                for x in chains[1:]:
+                                    pv = pv + x
+                            continue
                         pv_c = jax.lax.dot_general(
                             (p_c * v_scale[:, cols]).astype(v_c.dtype),
                             v_c,
@@ -1334,6 +1443,104 @@ def _kernel(
 
                 pl.when(jnp.logical_not(last))(_carry)
 
+        def attend_k16(single):
+            """`attend` (4-bit, max-free) over the group's `count` pages in a
+            loop of `k16_chunk`-page chunks (`k16_levers` "pw"). Slots past
+            `count` up to the loop's last chunk have page -1 (limit 0): their
+            p is 0 and their (finite int4) values meet a zero p."""
+            if fp4_rows == "head":
+                k_row = 2 * group_head(w)
+                v_row = k_row + 1
+            elif isinstance(fp4_rows, tuple) and fp4_rows[0] == "head":
+                k_row = fp4_rows[1] + 2 * group_head(w)
+                v_row = k_row + 1
+            else:
+                k_row, v_row = fp4_rows
+            c, u = k16_chunk, k16_unroll
+            scale = sm_scale * _LOG2_E
+            rows = num_heads * block_q
+            slots = jax.lax.broadcasted_iota(jnp.int32, (1, page_size), 1)
+
+            def chunk(g0, carry):
+                p_sum, pv = carry
+                selected = selected_ref[...]
+                local_page = local_page_ref[...]
+                local_limit = local_limit_ref[...]
+                keys, values, masks, k_scales, v_scales = [], [], [], [], []
+                for j in range(c):
+                    page, kv_ref, scale_ref = group_page(g0 + j)
+                    is_selected = jnp.max(
+                        (selected == page).astype(jnp.int32), axis=1, keepdims=True
+                    )
+                    limit = jnp.where(local_page == page, local_limit, page_size)
+                    limit = jnp.where(page >= 0, limit * is_selected, 0)  # [Bq, 1]
+                    sk, sv = _fp4_scales(scale_ref, k_row, v_row)
+                    if k16_rl:
+                        k_w, v_w = _fp4_kv_words(kv_ref, k16_rl)
+                        k_int = pltpu.bitcast(k_w, jnp.int4)
+                        v_int = pltpu.bitcast(v_w, jnp.int4)
+                    else:
+                        page_rows = _fp4_ints(kv_ref)
+                        k_int = page_rows[:, :head_dim]
+                        v_int = page_rows[:, head_dim:]
+                    keys.append(
+                        k_int.astype(jnp.float8_e4m3fn if qk8 else jnp.bfloat16)
+                    )
+                    values.append(v_int.astype(jnp.bfloat16))
+                    k_scales.append(sk)
+                    v_scales.append(sv)
+                    masks.append(slots < limit)  # [Bq, S]
+                k = keys[0] if c == 1 else jnp.concatenate(keys, axis=0)
+                v = values[0] if c == 1 else jnp.concatenate(values, axis=0)
+                k_scale = jnp.concatenate(k_scales, axis=1) * scale
+                v_scale = jnp.concatenate(v_scales, axis=1)
+                token_mask = jnp.concatenate(masks, axis=1)
+                q = q_ref[...].reshape(rows, head_dim)
+                if qk8:
+                    q = q.astype(jnp.float8_e4m3fn)
+                s_c = jax.lax.dot_general(
+                    q, k, (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                s_c = s_c * k_scale
+                tm = jnp.concatenate([token_mask] * num_heads, axis=0)
+                p_c = jnp.exp2(jnp.where(tm, s_c, -jnp.inf))
+                for j in range(c):
+                    p_sum = p_sum + p_c[:, j * page_size : (j + 1) * page_size]
+                pv = pv + jax.lax.dot_general(
+                    (p_c * v_scale).astype(v.dtype),
+                    v,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                return p_sum, pv
+
+            def body(i, carry):
+                for r in range(u):
+                    carry = chunk((i * u + r) * c, carry)
+                return carry
+
+            init = (
+                jnp.zeros((rows, page_size), jnp.float32),
+                jnp.zeros((rows, head_dim), jnp.float32),
+            )
+            per_iter = c * u
+            p_sum, pv = jax.lax.fori_loop(
+                0, (count + per_iter - 1) // per_iter, body, init
+            )
+            l_cur = jnp.sum(p_sum, axis=1, keepdims=True)
+            if single:
+                finish(0.0, l_cur, pv)
+                return
+            l_new = l_ref[...] + l_cur
+            acc_new = acc_ref[...] + pv
+            pl.when(last)(functools.partial(finish, 0.0, l_new, acc_new))
+
+            @pl.when(jnp.logical_not(last))
+            def _carry_k16():
+                l_ref[...] = l_new
+                acc_ref[...] = acc_new
+
         # Slots past the group's pages hold stale bytes: their limits are 0, so
         # their scores are masked and their value rows zeroed.
         # Run at the narrowest width holding the group's pages (`_STEP_WIDTHS`;
@@ -1342,6 +1549,12 @@ def _kernel(
         # j-952e8a64), plus ~0.7 us whatever its width (j-aec3278d).
         def run_widths(count=count, first=first, last=last):
             single = first & last
+            if k16_on:
+                pl.when((count > 0) & single)(functools.partial(attend_k16, True))
+                pl.when((count > 0) & jnp.logical_not(single))(
+                    functools.partial(attend_k16, False)
+                )
+                return
             widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
             for i, width in enumerate(widths):
                 fits = count > (widths[i - 1] if i else 0)
@@ -1752,7 +1965,7 @@ def _attention_call(
             tiles_per_head=tiles_per_head,
             precision=(precision if fp4 else precision & frozenset(_FP8_LEVERS))
             | max_free_levers()
-            | (k1_levers() if fp4 else frozenset()),
+            | (k1_levers() | k16_levers() if fp4 else frozenset()),
             pair=pair,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
