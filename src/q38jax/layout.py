@@ -11,6 +11,7 @@ import os
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
@@ -55,11 +56,16 @@ def moe_diag() -> int:
 MOE_KEYS = ("w13", "w13_s", "w2", "w2_s")
 
 
-def _s(mesh: Mesh | None, shape, dtype, spec: P):
-    """A sharded ShapeDtypeStruct, or just the PartitionSpec when mesh is None."""
+def _s(mesh: Mesh | None, shape, dtype, spec: P, row_major: bool = False):
+    """A sharded ShapeDtypeStruct, or just the PartitionSpec when mesh is None. row_major pins the
+    layout: the TPU default stores e.g. [V, 320] V-minor (320 pads its lanes), which a row gather
+    reads only after a full SparseCore relayout per step."""
     if mesh is None:
         return spec
-    return jax.ShapeDtypeStruct(tuple(shape), dtype, sharding=NamedSharding(mesh, spec))
+    sh = NamedSharding(mesh, spec)
+    if row_major:
+        sh = Format(Layout(major_to_minor=tuple(range(len(shape)))), sh)
+    return jax.ShapeDtypeStruct(tuple(shape), dtype, sharding=sh)
 
 
 def n_types(layers: int) -> tuple[int, int]:
@@ -134,7 +140,8 @@ def weight_specs(mesh: Mesh | None, layers: int = C.LAYERS, experts: int = C.E,
         "norm_conv": _s(mesh, (C.HS,), BF16, R),
         "conv": _s(mesh, (C.PLE_CONV_K, C.HS), BF16, R),
     }
-    return {"embed": _s(mesh, (C.VOCAB, C.H), BF16, P(None, AX)), "hc": hc, "final": final,
+    return {"embed": _s(mesh, (C.VOCAB, C.H), BF16, P(None, AX), row_major=True), "hc": hc,
+            "final": final,
             "qsa": qsa, "gdn": gdn, "moe": moe, "ple": ple}
 
 

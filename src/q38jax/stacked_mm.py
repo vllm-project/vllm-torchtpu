@@ -78,27 +78,32 @@ def stacked_mm(x: jax.Array, w: jax.Array, li: jax.Array, out_dtype=F32, tn: int
     )(jnp.asarray(li, jnp.int32).reshape(1), x, w)
 
 
+_NT = (((1,), (1,)), ((), ()))
+
+
 def _many_kernel(li_ref, x_ref, *refs):
     del li_ref
     n = len(refs) // 2
     for w_ref, o_ref in zip(refs[:n], refs[n:]):
-        o_ref[...] = jnp.dot(x_ref[...], w_ref[...], preferred_element_type=F32).astype(o_ref.dtype)
+        o_ref[...] = jax.lax.dot_general(x_ref[...], w_ref[...], _NT,
+                                         preferred_element_type=F32).astype(o_ref.dtype)
 
 
 def stacked_mm_many(x: jax.Array, ws: tuple[jax.Array, ...], li: jax.Array, out_dtype=F32
                     ) -> tuple[jax.Array, ...]:
-    """stacked_mm for several small weights [L, K, N_i] in one kernel (one read of x)."""
+    """x @ w[li].T for several small weights [L, N_i, K] in one kernel (one read of x). Lane-dense:
+    [L, K, N_i] stacks got a K-minor parameter layout and a relayout copy per step."""
     t, k = x.shape
-    if any(w.shape[1] != k for w in ws):
+    if any(w.shape[2] != k for w in ws):
         raise ValueError(f"stacked_mm_many: x {x.shape}, w {[w.shape for w in ws]}")
     return tuple(pl.pallas_call(
         _many_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1, grid=(1,),
             in_specs=[pl.BlockSpec((t, k), lambda j, m: (0, 0))]
-            + [pl.BlockSpec((None, k, w.shape[-1]), lambda j, m: (m[0], 0, 0)) for w in ws],
-            out_specs=[pl.BlockSpec((t, w.shape[-1]), lambda j, m: (0, 0)) for w in ws]),
-        out_shape=[jax.ShapeDtypeStruct((t, w.shape[-1]), out_dtype) for w in ws],
+            + [pl.BlockSpec((None, w.shape[1], k), lambda j, m: (m[0], 0, 0)) for w in ws],
+            out_specs=[pl.BlockSpec((t, w.shape[1]), lambda j, m: (0, 0)) for w in ws]),
+        out_shape=[jax.ShapeDtypeStruct((t, w.shape[1]), out_dtype) for w in ws],
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT),
         name="stacked_mm_many",
         interpret=env_bool("Q38JAX_PALLAS_INTERPRET", False),
@@ -107,16 +112,13 @@ def stacked_mm_many(x: jax.Array, ws: tuple[jax.Array, ...], li: jax.Array, out_
 
 def wmm_many(x: jax.Array, ws: tuple[jax.Array, ...], li: int | jax.Array, out_dtype=F32
              ) -> tuple[jax.Array, ...]:
-    """x @ w[li] for several small weights: one XLA dot on the concatenated w[li] for a static
-    li, else stacked_mm_many (a traced li would concatenate per call)."""
+    """x @ w[li].T for several small weights [L, N_i, K]: one XLA dot on the concatenated w[li]
+    for a static li, else stacked_mm_many (a traced li would concatenate per call)."""
     if isinstance(li, int):
-        y = jnp.dot(x, jnp.concatenate([w[li] for w in ws], -1),
-                    preferred_element_type=F32).astype(out_dtype)
-        return tuple(jnp.split(y, list(itertools.accumulate(w.shape[-1] for w in ws[:-1])), -1))
+        y = jax.lax.dot_general(x, jnp.concatenate([w[li] for w in ws], 0), _NT,
+                                preferred_element_type=F32).astype(out_dtype)
+        return tuple(jnp.split(y, list(itertools.accumulate(w.shape[1] for w in ws[:-1])), -1))
     return stacked_mm_many(x, ws, li, out_dtype)
-
-
-_NT = (((1,), (1,)), ((), ()))
 
 
 def _mv_kernel(li_ref, x_ref, w_hbm, o_ref, w_ref, sem):

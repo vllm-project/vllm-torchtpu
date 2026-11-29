@@ -53,7 +53,7 @@ def _synthetic(specs: Any) -> Any:
         return [(jax.random.normal(k, s.shape, jnp.float32) * 0.02).astype(s.dtype)
                 for k, s in zip(keys, leaves)]
 
-    return jax.tree.unflatten(tree, jax.jit(make, out_shardings=[s.sharding for s in leaves])(
+    return jax.tree.unflatten(tree, jax.jit(make, out_shardings=[s.format for s in leaves])(
         jax.random.key(0)))
 
 
@@ -120,10 +120,11 @@ class Q38JaxPrefill(JaxBenchCase):
     RUNTIME: ClassVar[str] = "vllm"
     @property
     def MODEL(self) -> str:  # noqa: N802
-        """Runners cache weights by MODEL: key it on the weight layout so layouts never mix."""
+        """Runners cache weights by MODEL: key it on the weight layout so layouts never mix (rm: the
+        row-major embed, which the PartitionSpecs below do not show)."""
         specs = layout.weight_specs(None, _layers())
         init = _winit()
-        return ("q38jax-prefill-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
+        return ("q38jax-prefill-rm-" + hashlib.sha1(str(specs).encode()).hexdigest()[:10]
                 + ("" if init == "anvil" else f"-{init}"))
     WEIGHT_ENV = ("Q38JAX_LAYERS", "Q38JAX_WEIGHT_INIT", "Q38JAX_MOE_REPLICAS", "Q38JAX_QSA_LAYOUT",
                   "Q38JAX_MOE_DIAG")
@@ -154,7 +155,7 @@ class Q38JaxPrefill(JaxBenchCase):
         if init == "vllm_dummy":  # leaf by leaf: one f32 slice at a time
             w = jax.tree_util.tree_map_with_path(
                 lambda p, s: jax.jit(lambda: dummy_leaf(tuple(k.key for k in p), s.shape, s.dtype),
-                                     out_shardings=s.sharding)(), canon)
+                                     out_shardings=s.format)(), canon)
             w["moe"] = layout.place_moe(w["moe"], self.weight_specs(mesh)["moe"])
             return w
         w = _synthetic(canon)
