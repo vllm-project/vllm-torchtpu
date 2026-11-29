@@ -1114,7 +1114,7 @@ def qsa_local_sp(a_in, w, kv, kc, c0, pos_l, return_blocks: bool = False, layer:
     dyn_wo = wstk is not None and not isinstance(win.li, int)  # see stacked_mm
     kvt = int(os.environ.get("Q38JAX_SP_KVT", str(layout.SP_PAGE)))
     qb = int(os.environ.get("Q38JAX_SP_QB", "256"))
-    qt = int(os.environ.get("Q38JAX_SP_QT", "128"))
+    qt = int(os.environ.get("Q38JAX_SP_QT", "32"))
 
     def attend(kv_c, q8, gate, sel, pos, runs: int) -> jax.Array:
         rows = q8.shape[0]
