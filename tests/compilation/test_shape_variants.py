@@ -653,12 +653,16 @@ def _trace_first_compiles_every_subgraph_across_traces(cache_root):
     assert CALLS == [(16, 0), (16, 1), (2048, 0), (2048, 1), (4096, 0), (4096, 2)]
 
     # Repeat session on a fresh model: no stale accepted/refused state carries over.
+    # Use a fresh cache root and config so SplitWaveModel's persisted subgraph_0
+    # cache (same input signature as FlatModel) is not replayed.
     backend.compiled.clear()
-    flat = build(FlatModel, config)
-    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
+    os.environ["VLLM_CACHE_ROOT"] = os.path.join(cache_root, "flat")
+    flat_config = make_config(splitting_ops=["tpu_shape_variants_test::split"])
+    flat = build(FlatModel, flat_config)
+    with set_current_vllm_config(flat_config), shape_variants.warmup() as tracked:
         with shape_variants.trace_only() as deferred:
             for num_tokens in BUCKETS[:2]:
-                run(flat, config, num_tokens)
+                run(flat, flat_config, num_tokens)
             assert not tracked.refused
         deferred.compile()
     assert backend.compiled == [(4096, 1), (2048, 1), (16, 1)]
