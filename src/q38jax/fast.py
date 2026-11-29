@@ -275,10 +275,18 @@ def _full_t(tinv: tuple[jax.Array, jax.Array]) -> jax.Array:
 HG = 6  # v heads per recurrence grid step (2 qk heads)
 
 
+def _gate(o: jax.Array, z: jax.Array, nw: jax.Array) -> jax.Array:
+    """bf16(rmsnorm(o) * nw * sigmoid(z)) of bf16 o, z [rows, DV]."""
+    o = o.astype(F32)
+    y = o * jax.lax.rsqrt(jnp.mean(o * o, -1, keepdims=True) + C.EPS) * nw
+    return (y * jax.nn.sigmoid(z.astype(F32))).astype(BF16)
+
+
 def _out_body(q_ref, k_ref, v_ref, z_ref, t_of: Callable[[int, int], jax.Array], gr_ref,
-              brow_ref, nw_ref, st_scr, y_ref):
+              brow_ref, nw_ref, st_scr, y_ref, gate: bool = True):
     """nb chunks of c tokens, HG v heads, from S^T in st_scr [HG, DK, DV] (updated in place).
-    t_of(ci, h): T of chunk ci, v head h.
+    t_of(ci, h): T of chunk ci, v head h. gate False: y_ref gets bf16(o), gated later (_gate).
+    z_ref may alias y_ref.
 
     Per chunk and v head (WY form, T from _wy_inverse): w = T (beta e^g k), u = T (beta v),
     vn = u - w S^T, o = (q e^g) S^T + (qk * decay) vn, S^T <- e^g_last S^T + (k^T e^(g_last-g)) vn;
@@ -330,10 +338,9 @@ def _out_body(q_ref, k_ref, v_ref, z_ref, t_of: Callable[[int, int], jax.Array],
         for h in range(hv):
             g_last = cur[h][3]
             st_scr[h] = jnp.exp(g_last) * sts[h] + od[h][c:]
-            o = (ws[h][c:] + od[h][:c]).astype(BF16).astype(F32)
-            y = o * jax.lax.rsqrt(jnp.mean(o * o, -1, keepdims=True) + C.EPS) * nw_ref[...]
-            zh = z_ref[rows, pl.ds(h * dk, dk)].astype(F32)
-            y_ref[rows, pl.ds(h * dk, dk)] = (y * jax.nn.sigmoid(zh)).astype(y_ref.dtype)
+            o = (ws[h][c:] + od[h][:c]).astype(BF16)
+            cols = pl.ds(h * dk, dk)
+            y_ref[rows, cols] = _gate(o, z_ref[rows, cols], nw_ref[...]) if gate else o
 
 
 def _gdn_kernel(q_ref, k_ref, v_ref, z_ref, t_ref, gr_ref, brow_ref, nw_ref, s0_ref,
@@ -507,23 +514,47 @@ GDN_COLLECTIVE_ID = 3  # barrier semaphore id (the reused MoE kernels take 0)
 WG = 3  # v heads per wavefront step (one qk head)
 
 
-def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, td_ref, tb_ref, gr_ref, brow_ref, nw_ref,
-                     x0_ref, y_ref, xo_ref, land, fin, send, recv, recv_fin):
+def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, td_ref, tb_ref, gr_ref, brow_ref, nw_ref,
+                     x0_ref, a_hbm, wz_hbm, y_hbm, xo_ref, land, fin, buf, a_scr, wz_buf,
+                     send, recv, recv_fin, asem, wsem, ysem, *, kz: int):
     """Device me runs head group g = s - me at step s from its entering state in land[g] (device 0:
     x0 from the group's owner, else pushed by device me - 1) and pushes the state it leaves to
-    device me + 1 (the last device: to the owner), which needs it a step later."""
+    device me + 1 (the last device: to the owner), which needs it a step later.
+
+    The z projection runs in the wavefront's idle steps (me fill steps, nd - 1 - me drain steps):
+    idle slot i computes groups kz + i * zg ... of z = bf16(a_in @ wz[layer]); every device
+    projects the first kz groups at step 0. buf[g] holds group g's z, then its y; a group whose z
+    is not ready at its step stores o there and is gated in the drain slot that computes its z.
+    me_ref: (device, layer)."""
     s = pl.program_id(0)
     ng = land.shape[0]
     nd = pl.num_programs(0) - ng + 1
     go = fin.shape[0]  # groups per owner
     wg = land.shape[1]
-    me = me_ref[0]
+    t, gw = buf.shape[1:]
+    zg = (ng - kz) // (nd - 1)
+    cw = zg * gw
+    me, gi = me_ref[0], me_ref[1]
     g = s - me
     dev = lambda d: dict(device_id=(d,), device_id_type=pl.DeviceIdType.MESH)
     push = lambda src, dst, sem, d: pltpu.make_async_remote_copy(src, dst, send, sem, **dev(d))
+    is_idle = lambda st: jnp.logical_or(st < me, st >= me + ng)
+    slot_of = lambda st: jnp.where(st < me, st, st - ng)
+    wz_copy = lambda i: pltpu.make_async_copy(  # slot -1: the first kz groups, into buffer 2
+        wz_hbm.at[gi, :, pl.ds(kz * gw + i * cw, cw)], wz_buf.at[i % 3], wsem.at[i % 3])
+    zr = math.gcd(t, 512)  # rows per z dot: 128-row dots re-push wz per block
+    a_copy = pltpu.make_async_copy(a_hbm, a_scr, asem)
+    y_copy = lambda j: pltpu.make_async_copy(buf.at[j], y_hbm.at[:, pl.ds(j * gw, gw)], ysem)
 
     @pl.when(s == 0)
     def _():
+        a_copy.start()
+        wz_copy(-1).start()
+
+        @pl.when(me > 0)
+        def _():
+            wz_copy(0).start()
+
         barrier = pltpu.get_barrier_semaphore()
         for i in range(nd):
             pl.semaphore_signal(barrier, inc=1, **dev(jnp.int32(i)))
@@ -540,12 +571,58 @@ def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, td_ref, tb_ref, gr_ref,
             def _():
                 push(x0, land.at[gid], recv.at[gid], 0).start()
 
-    @pl.when(jnp.logical_and(g >= 0, g < ng))
+        a_copy.wait()
+        wz_copy(-1).wait()
+        for r0 in range(0, t, zr):
+            rows = pl.ds(r0, zr)
+            zc = jnp.dot(a_scr[rows], wz_buf[2], preferred_element_type=F32).astype(BF16)
+            for j in range(kz):
+                buf[j, rows] = zc[:, j * gw : (j + 1) * gw]
+
+    @pl.when(jnp.logical_and(s + 1 < pl.num_programs(0), is_idle(s + 1)))
+    def _():
+        wz_copy(slot_of(s + 1)).start()
+
+    @pl.when(is_idle(s))
+    def _():
+        i = slot_of(s)
+
+        wz_copy(i).wait()
+        for drain in (False, True):
+
+            @pl.when((s >= me + ng) == drain)
+            def _():
+                for r0 in range(0, t, zr):
+                    rows = pl.ds(r0, zr)
+                    zc = jnp.dot(a_scr[rows], wz_buf[i % 3],
+                                 preferred_element_type=F32).astype(BF16)
+                    for j in range(zg):
+                        gg = kz + i * zg + j
+                        if not drain:
+                            buf[gg, rows] = zc[:, j * gw : (j + 1) * gw]
+                            continue
+                        for h in range(wg):
+                            c0 = j * gw + h * C.DV
+                            cols = pl.ds(h * C.DV, C.DV)
+                            buf[gg, rows, cols] = _gate(buf[gg, rows, cols],
+                                                        zc[:, c0 : c0 + C.DV], nw_ref[...])
+                if drain:
+                    for j in range(zg):
+                        y_copy(kz + i * zg + j).start()
+
+    @pl.when(jnp.logical_not(is_idle(s)))
     def _():
         push(land.at[g], land.at[g], recv.at[g], me).wait_recv()
-        _out_body(q_ref, k_ref, v_ref, z_ref,
-                  lambda ci, h: _t_rows(td_ref[h, ci], tb_ref[h, ci]), gr_ref, brow_ref, nw_ref,
-                  land.at[g], y_ref)
+
+        t_of = lambda ci, h: _t_rows(td_ref[h, ci], tb_ref[h, ci])
+        ready = jnp.logical_or(g < kz, (g - kz) // zg < me)
+        for gate in (True, False):
+
+            @pl.when(ready == gate)
+            def _():
+                _out_body(q_ref, k_ref, v_ref, buf.at[g], t_of, gr_ref, brow_ref, nw_ref,
+                          land.at[g], buf.at[g], gate=gate)
+
         owner = g // go
 
         @pl.when(me < nd - 1)
@@ -560,6 +637,10 @@ def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, td_ref, tb_ref, gr_ref,
         def _():
             pltpu.make_async_copy(land.at[g], fin.at[g % go], recv_fin.at[g % go]).start()
 
+        @pl.when(ready)
+        def _():
+            y_copy(g).start()
+
     @pl.when(s == pl.num_programs(0) - 1)
     def _():
         sends = jnp.where(me < nd - 1, ng, ng - go) + jnp.where(me != 0, go, 0)
@@ -572,49 +653,60 @@ def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, z_ref, td_ref, tb_ref, gr_ref,
         for j in range(go):
             push(fin.at[j], fin.at[j], recv_fin.at[j], me).wait_recv()
             xo_ref[pl.ds(j * wg, wg)] = fin[j]
+        for j in range(ng):  # every group's y leaves by one DMA of the same size
+            y_copy(0).wait()
 
 
-def gdn_cp_wave(q, k, v, z, norm_w, x0, prep, chunk: int = 128):
+def gdn_cp_wave(q, k, v, a_in, wz: tuple[jax.Array, int | jax.Array], norm_w, x0, prep,
+                chunk: int = 128, kz: int = 2):
     """gdn_cp in one kernel (inside the shard_map): x0 this device's Hv/nd heads S^T
-    [Hv/nd, DK, DV]. Returns (y, new S^T of those heads)."""
+    [Hv/nd, DK, DV]; wz (stacked [L, H, Hv*DV], layer) the z projection of a_in [T, H], made in
+    the kernel. Returns (y, new S^T of those heads)."""
     nd = jax.lax.axis_size(AX)
     grow, brow, tinv = prep
     n, ng, wg, _ = grow.shape
     t = n * chunk
     dk, dv = C.DK, C.DV
+    gw = wg * dv
+    ws, gi = wz
     go = x0.shape[0] // wg
     if tinv[0].shape[0] != wg:
         raise ValueError(f"wavefront GDN: groups of {wg} v heads, {tinv[0].shape[0]} per qk head")
     if go * nd != ng:
         raise ValueError(f"wavefront GDN: {ng} groups of {wg} heads over {nd} devices holding "
                          f"{x0.shape[0]} heads each")
-    me = jax.lax.axis_index(AX).astype(jnp.int32).reshape(1)
+    if (ng - kz) % (nd - 1) or (ng - kz) // (nd - 1) != kz:
+        raise ValueError(f"wavefront GDN: {ng - kz} z groups over {nd - 1} idle slots of {kz}")
+    me = jnp.stack([jax.lax.axis_index(AX), jnp.asarray(gi)]).astype(jnp.int32)  # device, layer
     grp = lambda s, m: jnp.clip(s - m[0], 0, ng - 1)
     tblk = pl.BlockSpec((wg, n, None, chunk // 2, chunk), lambda s, m: (0, 0, grp(s, m), 0, 0))
     col = lambda a: pl.BlockSpec((t, a.shape[1] // ng), lambda s, m: (0, grp(s, m)))
     full = lambda *sh: pl.BlockSpec(sh, lambda s, m: (0,) * len(sh))
+    anyb = pl.BlockSpec(memory_space=pl.ANY)
     with jax.named_scope("cpk"):
         y, xo = pl.pallas_call(
-            _gdn_wave_kernel,
+            functools.partial(_gdn_wave_kernel, kz=kz),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1, grid=(nd + ng - 1,),
-                in_specs=[col(q), col(k), col(v), col(z),
-                          tblk, tblk,
+                in_specs=[col(q), col(k), col(v), tblk, tblk,
                           pl.BlockSpec((n, None, wg, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
                           pl.BlockSpec((n, None, wg, chunk), lambda s, m: (0, grp(s, m), 0, 0)),
-                          full(1, dv), full(go * wg, dk, dv)],
-                out_specs=[col(v), full(go * wg, dk, dv)],
+                          full(1, dv), full(go * wg, dk, dv), anyb, anyb],
+                out_specs=[anyb, full(go * wg, dk, dv)],
                 scratch_shapes=[
                     pltpu.VMEM((ng, wg, dk, dv), F32), pltpu.VMEM((go, wg, dk, dv), F32),
+                    pltpu.VMEM((ng, t, gw), BF16), pltpu.VMEM(a_in.shape, BF16),
+                    pltpu.VMEM((3, a_in.shape[1], (ng - kz) // (nd - 1) * gw), BF16),
                     pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.DMA((ng,)),
-                    pltpu.SemaphoreType.DMA((go,))]),
+                    pltpu.SemaphoreType.DMA((go,)), pltpu.SemaphoreType.DMA,
+                    pltpu.SemaphoreType.DMA((3,)), pltpu.SemaphoreType.DMA]),
             out_shape=[jax.ShapeDtypeStruct(v.shape, BF16),
                        jax.ShapeDtypeStruct((go * wg, dk, dv), F32)],
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("arbitrary",), collective_id=GDN_COLLECTIVE_ID,
-                vmem_limit_bytes=48 * 2**20),
+                vmem_limit_bytes=60 * 2**20),
             interpret=pltpu.InterpretParams() if pallas_interpret() else False,
-        )(me, q, k, v, z, *tinv, grow, brow, norm_w.astype(F32).reshape(1, dv), x0)
+        )(me, q, k, v, *tinv, grow, brow, norm_w.astype(F32).reshape(1, dv), x0, a_in, ws)
     return y, xo
 
 
@@ -628,11 +720,13 @@ def gdn_chunked(q, k, v, z, g, beta, norm_w, s0, chunk: int = 128, block: int = 
     return y, jnp.swapaxes(st, -1, -2)
 
 
-def gdn_cp(q, k, v, z, g, beta, norm_w, ssm, chunk: int = 128):
+def gdn_cp(q, k, v, a_in, wz: tuple[jax.Array, int | jax.Array], g, beta, norm_w, ssm,
+           chunk: int = 128):
     """gdn_outputs over the token axis split across devices (inside the shard_map), see
-    gdn_cp_wave. ssm: this device's Hv/nd heads [Hv/nd, DV, DK]; returns y and them updated."""
+    gdn_cp_wave (z = bf16(a_in @ wz)). ssm: this device's Hv/nd heads [Hv/nd, DV, DK]; returns y
+    and them updated."""
     prep = gdn_prep_all(k, g, beta, chunk, WG)
-    y, xo = gdn_cp_wave(q, k, v, z, norm_w, jnp.swapaxes(ssm, -1, -2), prep, chunk)
+    y, xo = gdn_cp_wave(q, k, v, a_in, wz, norm_w, jnp.swapaxes(ssm, -1, -2), prep, chunk)
     return y, jnp.swapaxes(xo, -1, -2)
 
 
@@ -657,12 +751,12 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int | jax.Array, conv: tuple[jax.Arr
             tails.append(tail[-st.shape[0] :])
         q, k, v = outs
     with jax.named_scope("proj"):
-        z = wmm(a_in, w["wz"], gi, BF16)
         ba = _bf(mm(a_in, jnp.concatenate([w["wb"][gi], w["wa"][gi]], -1))).astype(F32)
         b, a = ba[:, : C.HV], ba[:, C.HV :]
     g = -jnp.exp(w["A_log"][gi].astype(F32)) * jax.nn.softplus(a + w["dt_bias"][gi].astype(F32))
     beta = jax.nn.sigmoid(b)
-    y, ssm = gdn_cp(q, k, v, z, g, beta, w["norm"][gi], ssm, chunk=min(128, a_in.shape[0]))
+    y, ssm = gdn_cp(q, k, v, a_in, (w["wz"], gi), g, beta, w["norm"][gi], ssm,
+                    chunk=min(128, a_in.shape[0]))
     return y, tails, ssm
 
 
