@@ -249,6 +249,53 @@ def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     )
 
 
+def _take_layers(x, idx):
+    """`x[idx]` for static layer indices; a strided slice when they are evenly spaced
+    (an index array is a gather)."""
+    step = idx[1] - idx[0] if len(idx) > 1 else 1
+    if step > 0 and list(idx) == list(range(idx[0], idx[-1] + 1, step)):
+        return x[idx[0] : idx[-1] + 1 : step]
+    return x[np.asarray(idx)]
+
+
+def _main_rows(pool, packed, layers, groups, page, offsets):
+    """`_merged_main_rows`; when every group has one layer per head slot (served), its
+    rows are those layers' (K, V) pairs side by side in slot order, nothing of the old
+    rows survives, and the groups are built at once."""
+    half = pool.shape[-2] // 2
+    head_slots = [[layers[i].main_slot for i in m] for m in groups.values()]
+    if not all(sorted(s) == list(range(half)) for s in head_slots):
+        return _merged_main_rows(pool, packed, layers, groups, page, offsets)
+    by_slot = [[m[s.index(j)] for m, s in zip(groups.values(), head_slots)]
+               for j in range(half)]
+    return jnp.concatenate(
+        [_take_layers(packed, idx)[..., :2, :] for idx in by_slot], axis=-2
+    )
+
+
+def _merged_main_rows(pool, packed, layers, groups, page, offsets):
+    """Each main group's rows with its layers' head slots merged in layer order."""
+    packing = pool.shape[-2]
+    # A group whose layers write every head slot of its rows needs no read of the
+    # old rows.
+    full = [{layers[i].main_slot for i in m} == set(range(packing // 2))
+            for m in groups.values()]
+    if not all(full):
+        old = pool[jnp.minimum(page, len(pool) - 1), offsets[None]]
+    merged = []
+    for g, members in enumerate(groups.values()):
+        row = (
+            jnp.zeros(page.shape[1:] + pool.shape[2:], pool.dtype)
+            if full[g]
+            else old[g]
+        )
+        for i in members:
+            mine = (np.arange(packing) // 2 == layers[i].main_slot)[:, None]
+            row = jnp.where(mine, main_slot_rows(packed[i], layers[i].main_slot), row)
+        merged.append(row)
+    return jnp.stack(merged)
+
+
 def _write_rows(pool, rows, page, offsets):
     """`pool.at[page, offsets[None]].set(rows, mode="drop")` for `[groups, tokens]`
     pages: distinct groups own distinct pages and a group's valid tokens distinct
@@ -321,25 +368,8 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         lead = [g[0] for g in groups.values()]
         main = jnp.stack([tables[i][1] for i in lead])
         page = jnp.where(main_valid[None], main[:, req, logical // span], len(pool))
-        packing = pool.shape[-2]
-        # A group whose layers write every head slot of its rows (served: both) needs no
-        # read of the old rows.
-        full = [{layers[i].main_slot for i in m} == set(range(packing // 2))
-                for m in groups.values()]
-        if not all(full):
-            old = pool[jnp.minimum(page, len(pool) - 1), offsets[None]]
-        merged = []
-        for g, members in enumerate(groups.values()):
-            row = (
-                jnp.zeros(page.shape[1:] + pool.shape[2:], pool.dtype)
-                if full[g]
-                else old[g]
-            )
-            for i in members:
-                mine = (np.arange(packing) // 2 == layers[i].main_slot)[:, None]
-                row = jnp.where(mine, main_slot_rows(packed[i], layers[i].main_slot), row)
-            merged.append(row)
-        pool = _write_rows(pool, jnp.stack(merged), page, offsets)
+        merged = _main_rows(pool, packed, layers, groups, page, offsets)
+        pool = _write_rows(pool, merged, page, offsets)
     else:
         main = jnp.stack([t[1] for t in tables])
         page = jnp.where(main_valid[None], main[:, req, logical // span], len(pool))

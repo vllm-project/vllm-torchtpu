@@ -380,3 +380,36 @@ def test_check_catches_swapped_ring_pages_in_the_batched_writer(interpret, monke
         pool0, per_layer, positions, trig, starts, context, main, comp, rings[::-1]
     )
     assert not np.array_equal(raw(got), raw(want))
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        [("a", 0), ("a", 1)],
+        [(f"g{o // 2}", o % 2) for o in range(12)],  # served: consecutive pairs
+        [("a", 1), ("b", 0), ("a", 0), ("b", 1), ("c", 1), ("c", 0)],  # gathered
+        [("a", 0), ("b", 0), ("a", 1)],  # b lacks slot 1: merged with its old rows
+    ],
+)
+def test_main_rows_equal_the_per_group_merge(layout):
+    """The groups-at-once main rows equal the per-layer merge of each group."""
+    from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_cache as wc
+
+    rng = np.random.default_rng(len(layout))
+    layers = [QSALayerCache(main_slot=s, main_group=g) for g, s in layout]
+    groups: dict[str, list[int]] = {}
+    for i, lay in enumerate(layers):
+        groups.setdefault(lay.main_group, []).append(i)
+    pool = jnp.asarray(
+        rng.normal(0, 1, (PAGES, PAGE_ROWS, 1, 4, WIDTH)), jnp.float8_e4m3fn
+    )
+    tokens = 6
+    packed = jnp.asarray(
+        rng.normal(0, 1, (len(layers), tokens, 1, 4, WIDTH)), jnp.float8_e4m3fn
+    )
+    page = jnp.asarray(rng.integers(0, PAGES, (len(groups), tokens)), jnp.int32)
+    offsets = jnp.asarray(rng.integers(0, PAGE_ROWS, tokens), jnp.int32)
+    args = (pool, packed, layers, groups, page, offsets)
+    want = wc._merged_main_rows(*args)
+    got = wc._main_rows(*args)
+    np.testing.assert_array_equal(raw(got), raw(want))
