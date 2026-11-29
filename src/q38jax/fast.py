@@ -1377,9 +1377,10 @@ def embed_local(table: jax.Array, ids: jax.Array) -> jax.Array:
 
 
 def layer_scan() -> bool:
-    """Q38JAX_LAYER_SCAN=1 (default): layer periods 1.. run in one fori_loop whose body (3 GDN
-    layers + 1 QSA layer) is compiled once; 0 unrolls all layers."""
-    return env_bool("Q38JAX_LAYER_SCAN", True)
+    """Q38JAX_LAYER_SCAN=1: layer periods 1.. run in one fori_loop whose body (3 GDN layers + 1
+    QSA layer) is compiled once: ~4x faster compile, ~0.3-0.6 ms more device time (loop-carry
+    copies, less cross-layer overlap). Default 0: all layers unrolled."""
+    return env_bool("Q38JAX_LAYER_SCAN", False)
 
 
 _CONV = ("conv_q", "conv_k", "conv_v")
