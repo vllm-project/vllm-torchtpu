@@ -17,6 +17,10 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa import utils
 from vllm_torchtpu.kernels.qwen4_exp.prefill_tiles import PAIRED_PAGE_VMEM_MIB
 from vllm_torchtpu.kernels.qwen4_exp.rounding import bf16
+from vllm_torchtpu.kernels.qwen4_exp.row_segments import (
+    align_row_blocks,
+    copy_row_segments,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -1927,8 +1931,48 @@ def _aligned_sources(starts, offsets, real, rows, max_tokens):
     return jnp.maximum(inverse, 0), inverse >= 0
 
 
+def _aligned_block_sources(starts, offsets, real, rows, query_block, max_tokens):
+    """Source of each block of the block-aligned row placement, for a gather.
+
+    Token ``i`` of request ``r`` (``starts[r] <= i < starts[r + 1]``) goes to
+    aligned row ``offsets[r] + i - starts[r]``; rows at or past ``max_tokens``
+    are dropped. Every request starts on a query-block boundary, so aligned
+    block ``b`` holds rows of one request only: tokens ``first[b] + j`` for
+    ``j < count[b]``, then fill rows. Returns ``(first, count)``, int32
+    ``[max_tokens // query_block]``. Same placement as the
+    ``.at[slots].set(mode="drop")`` scatter (``starts[0] == 0``, sorted
+    ``starts``), so tensors aligned row by row from it are bit-identical (the
+    VLLM_TPU_QSA_PREFILL_ALIGN_DMA page table only on the rows the core reads,
+    see ``align_table`` in ``block_sparse_gqa_attention``).
+    """
+    assert max_tokens % query_block == 0, (max_tokens, query_block)
+    block = jnp.arange(max_tokens // query_block, dtype=jnp.int32) * query_block
+    requests = real.shape[0]
+    req = jnp.sum(offsets[1:][None, :] <= block[:, None], axis=1, dtype=jnp.int32)
+    req = jnp.minimum(req, requests - 1)
+    position = block - offsets[req]
+    first = starts[req] + position
+    count = jnp.minimum(real[req] - position, rows - first)
+    return first, jnp.clip(count, 0, query_block)
 
 
+def _gather_aligned_blocks(array, first, count, query_block, fill):
+    """``array`` in the block-aligned layout: one ``query_block``-row slice per
+    block (``_aligned_block_sources``), rows past ``count`` set to ``fill``.
+
+    XLA runs a slice per block as a streaming copy; a per-row scatter or
+    gather of the same rows runs element-serial (scatter_fusion
+    bf16[8192,3,256]: 0.97 ms per QSA layer)."""
+    rows = array.shape[0]
+    # Pad so a block near the end never has its slice start clamped.
+    padded = jnp.pad(array, [(0, query_block)] + [(0, 0)] * (array.ndim - 1))
+    tiles = jax.vmap(lambda s: lax.dynamic_slice_in_dim(padded, s, query_block))(
+        jnp.clip(first, 0, rows)
+    )
+    keep = jnp.arange(query_block, dtype=jnp.int32)[None, :] < count[:, None]
+    keep = keep.reshape(*keep.shape, *([1] * (array.ndim - 1)))
+    tiles = jnp.where(keep, tiles, jnp.asarray(fill, array.dtype))
+    return tiles.reshape(-1, *array.shape[1:])
 
 
 def block_sparse_gqa_attention(
@@ -2015,24 +2059,71 @@ def block_sparse_gqa_attention(
         valid = jnp.arange(len(query)) < starts[-1]
         slots = jnp.where(valid, offsets[req] + positions, max_tokens)
 
-        if envs.VLLM_TPU_QSA_PREFILL_ALIGN_GATHER:
+        dma = envs.VLLM_TPU_QSA_PREFILL_ALIGN_DMA
+        if dma:
+            logger.info_once("QSA prefill ALIGN_DMA active (row-segment DMA align/realign)")
+            first, count = _aligned_block_sources(
+                starts, offsets, real, len(query), query_block, max_tokens
+            )
+        elif envs.VLLM_TPU_QSA_PREFILL_ALIGN_GATHER:
             source, filled = _aligned_sources(starts, offsets, real, len(query), max_tokens)
 
-            def align(array, fill):
+        def align(array, fill):
+            shape = (max_tokens, *array.shape[1:])
+            if dma and array.ndim >= 3:
+                block_rows = jnp.arange(len(first), dtype=jnp.int32) * query_block
+                return copy_row_segments(
+                    array,
+                    jnp.full(shape, fill, array.dtype),
+                    first,
+                    block_rows,
+                    count,
+                    max_length=query_block,
+                )
+            if dma and array.dtype.itemsize == 4:
+                return align_row_blocks(
+                    array, first, count, block=query_block, fill=fill
+                )
+            if dma:
+                return _gather_aligned_blocks(array, first, count, query_block, fill)
+            if envs.VLLM_TPU_QSA_PREFILL_ALIGN_GATHER:
                 rows = jnp.take(array, source, axis=0)
                 keep = filled.reshape(-1, *([1] * (array.ndim - 1)))
                 return jnp.where(keep, rows, jnp.asarray(fill, array.dtype))
-        else:
+            return jnp.full(shape, fill, array.dtype).at[slots].set(array, mode="drop")
 
-            def align(array, fill):
-                shape = (max_tokens, *array.shape[1:])
-                return jnp.full(shape, fill, array.dtype).at[slots].set(array, mode="drop")
+        def align_table(table):
+            if not dma:
+                return align(table, 0)
+            # The core reads one page-table row per query block, its first
+            # (``page_table.reshape(nblocks, query_block, -1)[:, 0]`` in
+            # _block_sparse_gqa_prefill and _prepare_metadata_bounded): give
+            # every row of a block that row, 0 for an empty block. A core
+            # reading other rows must drop this.
+            rows = table[jnp.clip(first, 0, len(table) - 1)]
+            rows = jnp.where((count > 0)[:, None], rows, 0)
+            shape = (len(first), query_block, table.shape[1])
+            return jnp.broadcast_to(rows[:, None], shape).reshape(max_tokens, -1)
+
+        def realign(rows):
+            if dma and rows.ndim >= 3:
+                # Each request's rows back to its tokens; the rest read row
+                # max_tokens - 1, as ``back`` does.
+                rest = jnp.broadcast_to(
+                    rows[max_tokens - 1], (len(query), *rows.shape[1:])
+                )
+                count = jnp.minimum(real, max_tokens - offsets[:-1])
+                count = jnp.clip(jnp.minimum(count, len(query) - starts[:-1]), 0)
+                return copy_row_segments(
+                    rows, rest, offsets[:-1], starts[:-1], count, max_length=len(query)
+                )
+            return rows[back]
 
         output = block_sparse_gqa_prefill(
             align(query, 0),
             align(blocks, -1),
             align(lengths, 0),
-            align(page_table, 0),
+            align_table(page_table),
             cache,
             ratio=ratio,
             kv_heads=kv_heads,
@@ -2045,14 +2136,14 @@ def block_sparse_gqa_attention(
         )
         back = jnp.minimum(slots, max_tokens - 1)
         if extra.get("return_lse", return_lse):
-            out, lse = output[0][back], output[1][back]
+            out, lse = realign(output[0]), realign(output[1])
             if mask_in_padding:
                 # Tokens past the step's rows read the last aligned row, which
-                # can be a real one: mask them here, fused with the gather.
+                # can be a real one: mask them here.
                 out = jnp.where(live[:, None, None], out, 0)
                 lse = jnp.where(live[:, None], lse, -jnp.inf)
             return out, lse
-        return output[back]
+        return realign(output)
 
     live = lengths > 0
     # VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED: only the padded layouts mask
