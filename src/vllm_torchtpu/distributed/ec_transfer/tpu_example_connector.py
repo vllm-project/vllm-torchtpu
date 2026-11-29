@@ -22,6 +22,7 @@ Select it with:
         "ec_connector_extra_config": {"shared_storage_path": "/dev/shm/ec"}}'
 """
 
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -83,10 +84,16 @@ class TPUECExampleConnector(ECExampleConnector):
         if not self.is_producer:
             return
         ec_cache = encoder_cache[mm_hash]
-        if not isinstance(ec_cache, EncoderRows):
-            super().save_caches(encoder_cache, mm_hash, **kwargs)
-            return
+        if isinstance(ec_cache, EncoderRows):
+            tensor = self._host_rows(ec_cache)
+        else:
+            with gpu_sync_allowed():
+                tensor = ec_cache.detach().cpu()
+        self._publish(mm_hash, tensor)
+        logger.debug("Save cache successful for mm_hash %s", mm_hash)
 
+    def _host_rows(self, ec_cache: EncoderRows) -> torch.Tensor:
+        """Returns the rows of one item as a host tensor."""
         source = ec_cache.source
         cached = self._host_sources.get(id(source))
         if cached is not None and cached[0] is source:
@@ -99,17 +106,31 @@ class TPUECExampleConnector(ECExampleConnector):
 
         rows = ec_cache.rows
         if len(rows) == 0:
-            tensor = host_source[:0].contiguous()
-        elif int(rows[-1]) - int(rows[0]) + 1 == len(rows) and (
+            return host_source[:0].contiguous()
+        if int(rows[-1]) - int(rows[0]) + 1 == len(rows) and (
             len(rows) == 1 or bool(np.all(np.diff(rows) == 1))
         ):
-            tensor = host_source[int(rows[0]) : int(rows[-1]) + 1].contiguous()
-        else:
-            tensor = host_source[torch.from_numpy(rows)].contiguous()
+            return host_source[int(rows[0]) : int(rows[-1]) + 1].contiguous()
+        return host_source[torch.from_numpy(rows)].contiguous()
 
+    def _publish(self, mm_hash: str, tensor: torch.Tensor) -> None:
+        """Writes the file of one embedding under its final name in one step.
+
+        A reader on this host or a fetch from another host (ec_file_server)
+        then never sees a part of the file.
+        """
         filename = self._generate_filename_debug(mm_hash)
-        safetensors.torch.save_file({"ec_cache": tensor}, filename)
-        logger.debug("Save cache successful for mm_hash %s", mm_hash)
+        partial = f"{filename}.{os.getpid()}.tmp"
+        try:
+            safetensors.torch.save_file({"ec_cache": tensor}, partial)
+        except (FileNotFoundError, safetensors.SafetensorError):
+            if os.path.isdir(os.path.dirname(partial)):
+                raise
+            # The retention sweep of ec_file_server removed the folder between
+            # its creation and the write.
+            self._generate_foldername_debug(mm_hash)
+            safetensors.torch.save_file({"ec_cache": tensor}, partial)
+        os.replace(partial, filename)
 
     def start_load_caches(self, encoder_cache: dict[str, Any], **kwargs) -> None:
         metadata = self._get_connector_metadata()

@@ -13,9 +13,12 @@
 # limitations under the License.
 """Tests for the file-based encoder-cache connector for TPU."""
 
+import os
+import shutil
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
+import pytest
 import torch
 from vllm.config import VllmConfig
 from vllm.config.ec_transfer import ECTransferConfig
@@ -196,3 +199,62 @@ def test_load_pads_to_smallest_row_bucket_and_returns_row_handle(tmp_path):
 
     assert isinstance(loaded["big"], torch.Tensor)
     assert torch.equal(loaded["big"], oversized)
+
+
+def test_save_publishes_the_file_with_a_rename(tmp_path):
+    """A reader of the folder never sees a part of an embedding."""
+    producer = _connector("ec_producer", tmp_path)
+    final = tmp_path / "image" / "encoder_cache.safetensors"
+    seen = []
+
+    def replace(source, target):
+        seen.append((os.path.exists(source), final.exists(), target))
+        os.rename(source, target)
+
+    with patch.object(tpu_example_connector.os, "replace", replace):
+        producer.save_caches({"image": torch.zeros(4, 8)}, "image")
+
+    assert seen == [(True, False, str(final))]
+    assert os.listdir(tmp_path / "image") == ["encoder_cache.safetensors"]
+
+
+def test_save_writes_again_when_a_sweep_removed_the_new_folder(tmp_path):
+    """The retention sweep of ec_file_server can remove a folder before the
+    producer writes into it."""
+    producer = _connector("ec_producer", tmp_path)
+    consumer = _connector("ec_consumer", tmp_path)
+    embedding = torch.randn(4, 8)
+    save_file = tpu_example_connector.safetensors.torch.save_file
+    calls = []
+
+    def save_after_sweep(tensors, filename):
+        if not calls:
+            shutil.rmtree(tmp_path / "image")
+        calls.append(filename)
+        save_file(tensors, filename)
+
+    with patch.object(
+        tpu_example_connector.safetensors.torch, "save_file", save_after_sweep
+    ):
+        producer.save_caches({"image": embedding}, "image")
+
+    assert len(calls) == 2
+    loaded: dict[str, torch.Tensor] = {}
+    _load(consumer, ["image"], loaded)
+    assert torch.equal(loaded["image"], embedding)
+
+
+def test_save_reports_a_write_error_of_an_existing_folder(tmp_path):
+    producer = _connector("ec_producer", tmp_path)
+
+    with (
+        patch.object(
+            tpu_example_connector.safetensors.torch,
+            "save_file",
+            side_effect=FileNotFoundError("write failed"),
+        ) as save_file,
+        pytest.raises(FileNotFoundError, match="write failed"),
+    ):
+        producer.save_caches({"image": torch.zeros(4, 8)}, "image")
+
+    save_file.assert_called_once()
