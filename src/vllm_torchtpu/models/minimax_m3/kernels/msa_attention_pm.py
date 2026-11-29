@@ -75,6 +75,8 @@ _TOK_BITS = 16
 _ROW_BITS = 11
 _MAX_UNROLL = 8
 _RMW_TOKENS = 4
+# Entries past a window's pairs: an item read past the last page stays in bounds.
+_ENTRY_PAD = 1024
 
 
 def k15_config(spec: str | None = None) -> dict | None:
@@ -104,13 +106,6 @@ def k15_config(spec: str | None = None) -> dict | None:
     return cfg
 
 
-def _trash_rows(n, window, item, unroll):
-    """Accumulator row of each item slot that adds nothing: past the window,
-    distinct within any `unroll` consecutive items (one loop iteration)."""
-    j = jnp.arange(n, dtype=jnp.int32)
-    return window + (j // item) % unroll * item + j % item
-
-
 def _chunks(window, topk, cap, num_pool_pages):
     """Static page chunks a window may need: its distinct pages are at most
     its pairs and the pool's pages."""
@@ -122,80 +117,58 @@ def _plan(
     num_chunks=None,
 ):
     """Per window of `window` tokens (``selected [T, K]`` page keys, -1
-    padded; T a multiple of `window`), its distinct pages ascending in
-    `num_chunks` chunks of `cap` pages; per chunk row ``r = w * C + c``:
+    padded; T a multiple of `window`): its (page, token) pairs sorted, and
+    its distinct pages ascending in `num_chunks` chunks of `cap` pages. One
+    sort, a cumsum and a search; no scatter.
 
-    ``keys [R, cap]``: the chunk's page keys (-1 past them); ``starts [R,
-    1024]``: item offsets of its pages (``starts[j] .. starts[j + 1] - 1`` are
-    page ``j``'s items, chunk-local); ``npages [R]``; ``items [R, NI *
-    item]``: per item slot ``q row | accumulator row << 11 | limit << 22``
-    (rows within the window; limit = visible slots of the page for that
-    token; zero-limit slots add into trash rows past the window)."""
+    ``entries [W, n + _ENTRY_PAD]``: per sorted pair ``token | limit << 22``
+    (limit = visible slots of the page for the token, 0 for a repeated pair
+    and past the pairs); per chunk row ``r = w * C + c``: ``keys [R, cap]``
+    (-1 past the chunk's pages), ``starts [R, 1024]`` (page ``j``'s pairs are
+    entries ``starts[j] .. starts[j + 1] - 1``), ``npages [R]``."""
     num_tokens, topk = selected.shape
     nw = num_tokens // window
     n = window * topk
     nc = num_chunks or _chunks(window, topk, cap, n)
-    # A chunk holds at most n pairs over at most `cap` pages; items per page
-    # round up to `unroll`, and an unrolled group reads `unroll` - 1 past.
-    ni = n // item + cap * unroll + _MAX_UNROLL
-    # An SMEM block of a 1-D array: a multiple of 1024 entries.
-    ni = -(-ni * item // 1024) * 1024 // item if 1024 % item == 0 else ni
+    limit = jnp.where(
+        selected == local_page[:, None], local_limit[:, None], page_size
+    ).astype(jnp.int32)
     sel = selected.reshape(nw, n)
     tok = jnp.broadcast_to(
         jnp.arange(window, dtype=jnp.int32)[:, None], (window, topk)
     ).reshape(1, n)
     tok = jnp.broadcast_to(tok, (nw, n))
     key = jnp.where(sel >= 0, sel, _NO_KEY)
-    key, tok = jax.lax.sort((key, tok), dimension=1, num_keys=2)
+    key, tok, limit = jax.lax.sort(
+        (key, tok, limit.reshape(nw, n)), dimension=1, num_keys=2
+    )
     valid = key != _NO_KEY
-    idx = jnp.broadcast_to(jnp.arange(n, dtype=jnp.int32), (nw, n))
     prev_key = jnp.concatenate([jnp.full((nw, 1), -1, jnp.int32), key[:, :-1]], 1)
     prev_tok = jnp.concatenate([jnp.full((nw, 1), -1, jnp.int32), tok[:, :-1]], 1)
     newp = valid & (key != prev_key)
     dup = valid & (key == prev_key) & (tok == prev_tok)
-    page_idx = jnp.cumsum(newp, axis=1, dtype=jnp.int32) - 1
+    limit = jnp.where(valid & ~dup, limit, 0)
+    entries = tok | (limit << (2 * _ROW_BITS))
+    entries = jnp.pad(entries, ((0, 0), (0, _ENTRY_PAD + -n % 1024)))
+    page_idx = jnp.where(valid, jnp.cumsum(newp, axis=1, dtype=jnp.int32) - 1, _NO_KEY)
     npages = jnp.sum(newp, axis=1, dtype=jnp.int32)
-    nvalid = jnp.sum(valid, axis=1, dtype=jnp.int32)
-    run_start = jax.lax.cummax(jnp.where(newp, idx, 0), axis=1)
-    pos = idx - run_start
-    starts_at = jnp.where(newp, idx, n)
-    nxt = jax.lax.cummin(starts_at[:, ::-1], axis=1)[:, ::-1]
-    nxt_excl = jnp.concatenate([nxt[:, 1:], jnp.full((nw, 1), n, jnp.int32)], 1)
-    cnt = jnp.minimum(nxt_excl, nvalid[:, None]) - run_start
-    # Items per page, a multiple of `unroll` (the loop runs whole groups).
-    items_p = (cnt + item * unroll - 1) // (item * unroll) * unroll
-    incl = jnp.cumsum(jnp.where(newp, items_p, 0), axis=1, dtype=jnp.int32)
-    before = incl - items_p  # window items ahead of the entry's page
-    chunk = jnp.minimum(page_idx // cap, nc - 1)
-    j = page_idx % cap
-    wrow = jnp.broadcast_to(jnp.arange(nw, dtype=jnp.int32)[:, None], (nw, n))
-    crow = wrow * nc + chunk  # chunk row of the entry
-    # Window items ahead of each chunk's first page.
-    first = jnp.zeros((nw * nc,), jnp.int32).at[
-        jnp.where(newp & (j == 0), crow, nw * nc)
-    ].set(before, mode="drop")
-    base = before - first[crow]
-    slot = (base + pos // item) * item + pos % item
-    gtok = jnp.minimum(wrow * window + tok, num_tokens - 1)
-    lp = local_page[gtok]
-    ll = local_limit[gtok]
-    limit = jnp.where(key == lp, ll, page_size)
-    limit = jnp.where(dup, 0, limit)
-    trash = _trash_rows(ni * item, window, item, unroll)
-    acc_row = jnp.where(limit > 0, tok, trash[jnp.clip(slot, 0, ni * item - 1)])
-    val = tok | (acc_row << _ROW_BITS) | (limit << (2 * _ROW_BITS))
-    items = jnp.broadcast_to(trash << _ROW_BITS, (nw * nc, ni * item))
-    items = items.at[crow, jnp.where(valid, slot, ni * item)].set(val, mode="drop")
-    keys = jnp.full((nw * nc, cap), -1, jnp.int32)
-    keys = keys.at[crow, jnp.where(newp, j, cap)].set(key, mode="drop")
-    starts = jnp.zeros((nw * nc, 1024), jnp.int32)
-    starts = starts.at[crow, jnp.where(newp, j + 1, 1024)].set(
-        incl - first[crow], mode="drop"
-    )
+    p_ids = jnp.arange(nc * cap + 1, dtype=jnp.int32)
+    starts_all = jax.vmap(
+        lambda a: jnp.searchsorted(a, p_ids, side="left", method="sort")
+    )(page_idx).astype(jnp.int32)  # [W, C * cap + 1]
     c_ids = jnp.arange(nc, dtype=jnp.int32)
+    j_ids = jnp.arange(cap + 1, dtype=jnp.int32)
+    at = (c_ids[:, None] * cap + j_ids[None, :]).reshape(-1)  # static
+    starts = starts_all[:, at].reshape(nw * nc, cap + 1)
+    starts = jnp.pad(starts, ((0, 0), (0, 1024 - cap - 1)))
     npc = jnp.clip(npages[:, None] - c_ids[None, :] * cap, 0, cap).reshape(-1)
-    overflow = jnp.any(npages > nc * cap)
-    return keys, starts, npc, items, overflow
+    first = jnp.take_along_axis(
+        key, jnp.minimum(starts_all[:, : nc * cap], n - 1), axis=1
+    ).reshape(nw * nc, cap)
+    keys = jnp.where(
+        jnp.arange(cap, dtype=jnp.int32)[None, :] < npc[:, None], first, -1
+    )
+    return keys, starts, npc, entries, jnp.zeros((), bool)
 
 
 def _kernel(
@@ -204,7 +177,7 @@ def _kernel(
     keys_ref,  # SMEM block [cap]: this step's page keys
     next_keys_ref,  # SMEM block [cap]: the next step's
     starts_ref,  # SMEM block [1024]: this step's page item offsets
-    items_ref,  # SMEM block [NI * item]: this step's items
+    items_ref,  # SMEM block [n + _ENTRY_PAD]: this window's sorted pair entries
     q_ref,  # [window, H, D] bf16
     kv_hbm_ref,  # [pages, S / 8, 4, G * 2D] u8
     sc_hbm_ref,  # [pages, R, S] f32
@@ -303,22 +276,26 @@ def _kernel(
         vs = jnp.where(jnp.isfinite(sv), sv, 0.0)
         i0 = starts_ref[j]
         i1 = starts_ref[j + 1]
+        groups = (i1 - i0 + item * unroll - 1) // (item * unroll)
 
         row_mask = (1 << _ROW_BITS) - 1
 
         def load_group(g):
             """Decoded slots and gathered query rows of the `unroll` items of
-            group `g` (a group may be past the page: its loads stay in
-            bounds and the loop does not run it)."""
+            group `g`: entries ``i0 + (g * unroll + u) * item + i``; slots past
+            the page (``>= i1``) have limit 0 and add into trash rows, so the
+            accumulator rows of a group are distinct."""
             out = []
             for u in range(unroll):
-                base = (i0 + g * unroll + u) * item
+                base = i0 + (g * unroll + u) * item
                 qrows, arows, lims = [], [], []
                 for i in range(item):
                     e = items_ref[base + i]
-                    qrows.append(e & row_mask)
-                    arows.append((e >> _ROW_BITS) & row_mask)
-                    lims.append(e >> (2 * _ROW_BITS))
+                    tok = e & row_mask
+                    lim = jnp.where(base + i < i1, e >> (2 * _ROW_BITS), 0)
+                    qrows.append(tok)
+                    lims.append(lim)
+                    arows.append(jnp.where(lim > 0, tok, window + u * item + i))
                 q = jnp.concatenate([q_ref[t] for t in qrows], axis=0)  # [item * H, D]
                 out.append((tuple(arows), tuple(lims), q))
             return tuple(out)
@@ -344,7 +321,7 @@ def _kernel(
                 (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )  # [item * H, D]
-            # Distinct rows within a group (`_trash_rows`): loads, then stores,
+            # Distinct rows within a group (`load_group`): loads, then stores,
             # `_RMW_TOKENS` tokens (16 vregs) at a time.
             for c0 in range(0, item, _RMW_TOKENS):
                 ids = range(c0, min(item, c0 + _RMW_TOKENS))
@@ -370,9 +347,9 @@ def _kernel(
             return carry
 
         if pipeline:
-            jax.lax.fori_loop(0, (i1 - i0) // unroll, group_body, load_group(0))
+            jax.lax.fori_loop(0, groups, group_body, load_group(0))
         else:
-            jax.lax.fori_loop(0, (i1 - i0) // unroll, group_body_flat, 0)
+            jax.lax.fori_loop(0, groups, group_body_flat, 0)
         return carry
 
     jax.lax.fori_loop(0, num_pages, page_body, 0)
@@ -465,7 +442,9 @@ def _run(
                 memory_space=pltpu.SMEM,
             ),
             pl.BlockSpec((1024,), lambda s, *_: (s,), memory_space=pltpu.SMEM),
-            pl.BlockSpec((ni_slots,), lambda s, *_: (s,), memory_space=pltpu.SMEM),
+            pl.BlockSpec(
+                (ni_slots,), lambda s, *_: (s // num_chunks,), memory_space=pltpu.SMEM
+            ),
             pl.BlockSpec(
                 (window, num_heads, head_dim), lambda s, *_: (s // num_chunks, 0, 0)
             ),

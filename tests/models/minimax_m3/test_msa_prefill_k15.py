@@ -88,19 +88,15 @@ def test_k15_page_chunks(monkeypatch):
     _cmp(base, new)
 
 
-def test_plan_items():
+def test_plan_entries():
     sel = jnp.asarray([[3, 1, -1], [1, 1, 2], [-1, -1, -1], [2, 3, 1]], jnp.int32)
     lp = jnp.asarray([3, 2, -1, 1], jnp.int32)
     ll = jnp.asarray([5, 7, 0, 9], jnp.int32)
-    keys, starts, npages, items, overflow = PM._plan(sel, lp, ll, window=4, item=2, cap=4, page_size=128)
-    assert npages.tolist() == [3, 0, 0] and not bool(overflow)
-    assert keys[0].tolist() == [1, 2, 3, -1]
-    # page 1: tokens 0, 1, 1 (dup), 3 -> 2 items; page 2: 1, 3 -> 1; page 3: 0, 3 -> 1
-    assert starts[0].tolist()[:5] == [0, 2, 3, 4, 0]
-    it = np.asarray(items[0]).reshape(-1, 2)
-    tok, row, lim = it & 0x7FF, (it >> 11) & 0x7FF, it >> 22
-    assert tok[:4].tolist() == [[0, 1], [1, 3], [1, 3], [0, 3]]
-    assert lim[:4].tolist() == [[128, 128], [0, 9], [7, 128], [5, 128]]
-    # zero-limit slots add into trash rows past the window
-    assert row[:4].tolist() == [[0, 1], [4, 3], [1, 3], [0, 3]]
-    assert row[4:6].tolist() == [[4, 5], [4, 5]]
+    keys, starts, npages, entries, _ = PM._plan(sel, lp, ll, window=4, item=2, cap=128, page_size=128)
+    assert npages.tolist() == [3] and keys[0, :4].tolist() == [1, 2, 3, -1]
+    # page 1: tokens 0, 1, 1 (repeat), 3; page 2: 1, 3; page 3: 0, 3
+    assert starts[0, :5].tolist() == [0, 4, 6, 8, 8]
+    e = np.asarray(entries[0, :9])
+    tok, lim = e & 0x7FF, e >> 22
+    assert tok[:8].tolist() == [0, 1, 1, 3, 1, 3, 0, 3]
+    assert lim.tolist() == [128, 128, 0, 9, 7, 128, 5, 128, 0]
