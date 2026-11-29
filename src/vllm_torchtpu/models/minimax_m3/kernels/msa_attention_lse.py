@@ -412,6 +412,7 @@ K16_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K16"
 #     about K1's code size): less width padding.
 #   pg: width bodies written page by page (reference; the LLO scheduler
 #     reorders it the same).
+#   nop: timing probe only (wrong outputs): groups do no attention work.
 #   t<N>: split width bodies run their last N pages as their own chunk.
 #   pp (with pw): software-pipelined page loop (chunk i + 1's scores beside
 #     chunk i's p @ v).
@@ -431,7 +432,7 @@ def k16_levers(spec: str | None = None) -> frozenset:
         spec = _K16_DEFAULT
     levers = {x.strip() for x in spec.split("+") if x.strip()}
     for x in levers:
-        if x not in ("pw", "pp", "pg", "one", "w4", "rl2", "rls", "pv1") and not re.fullmatch(
+        if x not in ("pw", "pp", "pg", "one", "w4", "rl2", "rls", "pv1", "nop") and not re.fullmatch(
             r"[cuat]\d+", x
         ):
             raise ValueError(f"{K16_ENV}={spec!r}: unknown lever {x!r}")
@@ -764,6 +765,7 @@ def _kernel(
     k16_chains = _k16_int(precision, "a", 1)  # independent p @ v chains
     # "t<N>": the last N pages of a width body run as their own chunk.
     k16_tail = _k16_int(precision, "t", 0) if fp4 and max_free and not pv8 else 0
+    k16_nop = fp4 and "k16:nop" in precision
     k16_pg = fp4 and max_free and not pv8 and "k16:pg" in precision
     k16_one = (
         fp4 and max_free and not pv8 and "k16:one" in precision and not bf16_cache
@@ -1646,6 +1648,9 @@ def _kernel(
         # j-952e8a64), plus ~0.7 us whatever its width (j-aec3278d).
         def run_widths(count=count, first=first, last=last):
             single = first & last
+            if k16_nop:  # timing probe: no attention work, zero outputs
+                pl.when(count > 0)(empty)
+                return
             if k16_on:
                 pl.when((count > 0) & single)(functools.partial(attend_k16, True))
                 pl.when((count > 0) & jnp.logical_not(single))(
