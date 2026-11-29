@@ -360,7 +360,7 @@ def test_replica_rows_round_trip():
         )
 
 
-@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("split", [None, "done", "forward"])
 @pytest.mark.parametrize(
     "live,lanes,buffer",
     [(0, 1, 12), (5, 1, 12), (11, 1, 12), (12, 1, 12), (5, 0, 12), (37, 1, 38)],
@@ -368,7 +368,8 @@ def test_replica_rows_round_trip():
 def test_exchange_head_pages(live, lanes, buffer, split):
     """`lanes = 0`: the served (lane, dcp) mesh, with a lane axis of size 1.
     A 38-page buffer: two chunks per part, the second ragged. `split`: the
-    `exchange_head_pages_start` / `_done` pair."""
+    `exchange_head_pages_start` / `_done` pair, or start / `_forward` /
+    `_finish`."""
     if len(jax.devices()) < DCP:
         pytest.skip(
             "needs 8 devices (XLA_FLAGS=--xla_force_host_platform_device_count=8)"
@@ -389,8 +390,16 @@ def test_exchange_head_pages(live, lanes, buffer, split):
             recv, *semaphores = msa_dcp_heads.exchange_head_pages_start(
                 c, p, n, r, head_width=width, **group
             )
-            return msa_dcp_heads.exchange_head_pages_done(
-                recv, semaphores, n, r, **group
+            if split == "done":
+                return msa_dcp_heads.exchange_head_pages_done(
+                    recv, semaphores, n, r, **group
+                )
+            tail = dict(axis="dcp", dcp=DCP, replicas=REPLICAS)
+            recv, semaphores = msa_dcp_heads.exchange_head_pages_forward(
+                recv, semaphores, n, r, **tail
+            )
+            return msa_dcp_heads.exchange_head_pages_finish(
+                recv, semaphores, n, r, **tail
             )
 
     else:

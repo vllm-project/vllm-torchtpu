@@ -990,14 +990,86 @@ def exchange_head_pages_done(
     """Waits for the copies `exchange_head_pages_start` started, forwards
     each chunk to the head's other replicas as it lands (as
     `exchange_head_pages` forwards them) and returns the filled buffer."""
+    return _exchange_tail(
+        recv,
+        semaphores,
+        live,
+        rank,
+        axis=axis,
+        dcp=dcp,
+        replicas=replicas,
+        stage="done",
+        interpret=interpret,
+    )
+
+
+def exchange_head_pages_forward(
+    recv: jax.Array,
+    semaphores: Sequence[jax.Array],
+    live: jax.Array,
+    rank: jax.Array,
+    *,
+    axis: str,
+    dcp: int,
+    replicas: int,
+) -> tuple[jax.Array, list[jax.Array]]:
+    """`exchange_head_pages_done` in two: this call waits for the received
+    chunks and starts their forwards to the head's other replicas;
+    `exchange_head_pages_finish`, later, waits for every copy. Work between
+    the two runs while the forwards cross the chip. Returns the buffer and
+    the semaphores to hand to the finish call."""
+    recv, *semaphores = _exchange_tail(
+        recv,
+        semaphores,
+        live,
+        rank,
+        axis=axis,
+        dcp=dcp,
+        replicas=replicas,
+        stage="forward",
+    )
+    return recv, semaphores
+
+
+def exchange_head_pages_finish(
+    recv: jax.Array,
+    semaphores: Sequence[jax.Array],
+    live: jax.Array,
+    rank: jax.Array,
+    *,
+    axis: str,
+    dcp: int,
+    replicas: int,
+) -> jax.Array:
+    """The filled buffer of an `exchange_head_pages_forward`, once every
+    page copy and forward has landed."""
+    return _exchange_tail(
+        recv,
+        semaphores,
+        live,
+        rank,
+        axis=axis,
+        dcp=dcp,
+        replicas=replicas,
+        stage="finish",
+    )
+
+
+def _exchange_tail(
+    recv, semaphores, live, rank, *, axis, dcp, replicas, stage, interpret=False
+):
+    """The receiving end of `exchange_head_pages_start`'s copies: ``stage``
+    "forward" waits for the received chunks and starts their forwards,
+    "finish" waits for every send and forward, "done" does both."""
     part = recv.shape[2]
     heads = dcp // replicas
     chunk = min(_EXCHANGE_CHUNK_PAGES, part)
     nchunks = -(-part // chunk)
 
     def kernel(live_ref, rank_ref, recv_in, send_sem, *rest):
-        del recv_in  # aliased to out_ref
-        *recv_sems, fwd_send, fwd_sem, out_ref = rest
+        del recv_in  # aliased to out_ref (and the semaphores to theirs)
+        recv_sems = rest[:nchunks]
+        fwd_send, fwd_sem, out_ref = rest[nchunks : nchunks + 3]
         me = rank_ref[0]
         replica = me % replicas
         counts = [live_part(live_ref[0], j, replicas, part) for j in range(replicas)]
@@ -1012,6 +1084,7 @@ def exchange_head_pages_done(
             return (n + chunk - 1) // chunk
 
         mine = count_of(replica)
+        recv_chunks = chunks(mine)
         peers = [me - replica + (replica + k) % replicas for k in range(1, replicas)]
 
         def page_wait(sem):
@@ -1039,23 +1112,31 @@ def exchange_head_pages_done(
                         )
                     )
 
-        def receive_and_forward(c):
-            pages_in = jnp.minimum(mine - c * chunk, chunk)
-            jax.lax.fori_loop(0, pages_in * dcp, page_wait(recv_sems[c]), 0)
-            forwards(c, lambda copy: copy.start())
-            if c >= 2:
-                forwards(c - 2, lambda copy: copy.wait_send())
+        def forward_waits(lo, hi):
+            def wait(c, carry):
+                forwards(c, lambda copy: copy.wait_send())
+                return carry
 
-        recv_chunks = chunks(mine)
-        for c in range(nchunks):
-            pl.when(c < recv_chunks)(functools.partial(receive_and_forward, c))
+            jax.lax.fori_loop(lo, hi, wait, 0)
+
+        if stage in ("forward", "done"):
+
+            def receive_and_forward(c):
+                pages_in = jnp.minimum(mine - c * chunk, chunk)
+                jax.lax.fori_loop(0, pages_in * dcp, page_wait(recv_sems[c]), 0)
+                forwards(c, lambda copy: copy.start())
+                if stage == "done" and c >= 2:
+                    forwards(c - 2, lambda copy: copy.wait_send())
+
+            for c in range(nchunks):
+                pl.when(c < recv_chunks)(functools.partial(receive_and_forward, c))
+        if stage == "forward":
+            return
         jax.lax.fori_loop(0, sum(counts) * heads, page_wait(send_sem), 0)
-
-        def drain(c, carry):
-            forwards(c, lambda copy: copy.wait_send())
-            return carry
-
-        jax.lax.fori_loop(jnp.maximum(recv_chunks - 2, 0), recv_chunks, drain, 0)
+        if stage == "done":
+            forward_waits(jnp.maximum(recv_chunks - 2, 0), recv_chunks)
+        else:
+            forward_waits(0, recv_chunks)
         theirs = sum(
             chunks(count_of((replica + k) % replicas)) for k in range(1, replicas)
         )
@@ -1068,19 +1149,28 @@ def exchange_head_pages_done(
         jax.lax.fori_loop(0, theirs * dcp, chunk_wait, 0)
 
     semaphore = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
-    return pl.pallas_call(
+    buffer = pl.BlockSpec(memory_space=pl.ANY)
+    # The forward stage hands its semaphores on (aliased) to the finish
+    # stage: handing the start's semaphores to both stages lost forwards
+    # (the finish read pages that had not landed, j-a102edf8).
+    sems_out = len(semaphores) if stage == "forward" else 0
+    outs = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             grid=(1,),
-            in_specs=[pl.BlockSpec(memory_space=pl.ANY)] + [semaphore] * (nchunks + 3),
-            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+            in_specs=[buffer] + [semaphore] * len(semaphores),
+            out_specs=(buffer, *[semaphore] * sems_out),
         ),
-        out_shape=jax.ShapeDtypeStruct(recv.shape, recv.dtype),
-        input_output_aliases={2: 0},
+        out_shape=(
+            jax.ShapeDtypeStruct(recv.shape, recv.dtype),
+            *[pltpu.SemaphoreType.DMA(())] * sems_out,
+        ),
+        input_output_aliases={2 + i: i for i in range(1 + sems_out)},
         interpret=pltpu.InterpretParams() if interpret else False,
-        name="minimax_m3_msa_dcp_exchange_head_pages_done",
+        name=f"minimax_m3_msa_dcp_exchange_head_pages_{stage}",
     )(live, rank, recv, *semaphores)
+    return outs if sems_out else outs[0]
 
 
 def _exchange_pages(
@@ -1187,11 +1277,14 @@ def _start_exchange(
     return started, recv_sc
 
 
-def _finish_exchange(started, live, rank, *, dcp, replicas, axis, interpret):
-    """`_exchange_pages`'s result for a `_start_exchange`."""
+def _forward_exchange(started, live, rank, *, dcp, replicas, axis, interpret):
+    """A `_start_exchange` whose received chunks have been forwarded on
+    (`exchange_head_pages_forward`): `_finish_exchange` it with
+    ``forwarded``."""
+    del interpret  # the interpret path has no copies in flight
     (recv, *semaphores), recv_sc = started
     if semaphores:
-        recv = exchange_head_pages_done(
+        recv, semaphores = exchange_head_pages_forward(
             recv,
             semaphores,
             live.reshape(1),
@@ -1199,8 +1292,25 @@ def _finish_exchange(started, live, rank, *, dcp, replicas, axis, interpret):
             axis=axis,
             dcp=dcp,
             replicas=replicas,
-            interpret=interpret,
         )
+    return (recv, *semaphores), recv_sc
+
+
+def _finish_exchange(
+    started, live, rank, *, dcp, replicas, axis, interpret, forwarded=False
+):
+    """`_exchange_pages`'s result for a `_start_exchange` (or, `forwarded`,
+    a `_forward_exchange`)."""
+    (recv, *semaphores), recv_sc = started
+    if semaphores:
+        group = dict(axis=axis, dcp=dcp, replicas=replicas)
+        live, rank = live.reshape(1), rank.reshape(1)
+        if forwarded:
+            recv = exchange_head_pages_finish(recv, semaphores, live, rank, **group)
+        else:
+            recv = exchange_head_pages_done(
+                recv, semaphores, live, rank, interpret=interpret, **group
+            )
     return _exchanged(recv, recv_sc)
 
 
@@ -1416,7 +1526,19 @@ def _head_parallel_attend(
     exchange = dict(dcp=dcp, replicas=replicas, axis=axis, interpret=interpret)
     seq_idx = jnp.arange(max_num_seqs, dtype=jnp.int32)
     plan = plan_round(jnp.min(jnp.where(hp_req, seq_idx, max_num_seqs)))
-    if started is None:
+    forwarded = started is not None
+    if forwarded:
+        # The caller started the copies before its scoring, so most chunks
+        # have landed by the time it has the candidates: their forwards
+        # cross the chip under the selection.
+        (pages_in_flight, *sems), recv_sc = started
+        pages_in_flight, candidates = jax.lax.optimization_barrier(
+            (pages_in_flight, candidates)
+        )
+        started = _forward_exchange(
+            ((pages_in_flight, *sems), recv_sc), plan[3], rank, **exchange
+        )
+    else:
         started = _start_exchange(
             kv_cache,
             scale_cache,
@@ -1457,7 +1579,11 @@ def _head_parallel_attend(
         (pages_in_flight, q, selected)
     )
     first_round = _finish_exchange(
-        ((pages_in_flight, *sems), recv_sc), plan[3], rank, **exchange
+        ((pages_in_flight, *sems), recv_sc),
+        plan[3],
+        rank,
+        forwarded=forwarded,
+        **exchange,
     )
     # Rows per kernel call (the caller pads tokens to a block_q multiple).
     window = min(rows, msa_attention.MAX_TOKENS_PER_CALL)
