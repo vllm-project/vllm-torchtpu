@@ -192,12 +192,21 @@ def conv_prep(
     return conv, ba, q, k, v, g, beta
 
 
+def _x_cat(x: jax.Array) -> jax.Array:
+    """X [..., N, DK] f32 as the state pass's stationary operand [..., 2N, 2 DK] bf16:
+    [[X_hi, X_hi], [X_lo, 0]] against [S_hi | S_lo] gives X_hi S^T + X_lo S_hi^T."""
+    hi = x.astype(BF16)
+    lo = (x - hi.astype(F32)).astype(BF16)
+    top = jnp.concatenate([hi, hi], -1)
+    return jnp.concatenate([top, jnp.concatenate([lo, jnp.zeros_like(lo)], -1)], -2)
+
+
 def wy_coefs(
     q: jax.Array, kk: jax.Array, vv: jax.Array, gg: jax.Array, bb: jax.Array
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """q [Bl, VERIFY, HK, DK], kk [Bl, N, HK, DK] (log then verify; bf16, l2-normed), vv
     [Bl, N, HV, DV], gg, bb [Bl, N, HV] decay and beta (0 for dead log tokens).
-    Returns xs [Bl, HV, 3N, DK] bf16 (X as three bf16 terms), yv [Bl, HV, N, DV] f32,
+    Returns xs [Bl, HV, 2N, 2 DK] bf16 (_x_cat of X), yv [Bl, HV, N, DV] f32,
     kw [Bl, HK, 3 VERIFY, DK] bf16 (k_log for each bf16 term of W), e3 [Bl, HV] f32
     (the accepted tokens' total decay)."""
     bl = q.shape[0]
@@ -231,7 +240,7 @@ def wy_coefs(
     yv = jnp.einsum("bhts,bshv->bhtv", cv, vv.astype(F32), precision=_HI)
     kl = jnp.moveaxis(kk[:, :VERIFY], 1, 2)
     return (
-        _split3(x, 2),
+        _x_cat(x),
         yv,
         jnp.concatenate([kl, kl, kl], 2),
         e[..., VERIFY - 1],
@@ -239,21 +248,24 @@ def wy_coefs(
 
 
 def _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, so_ref) -> list[jax.Array]:
-    """One sequence: Y = X S^T + YV (bf16 term passes), S' = e S + W^T K. Returns each
-    head's verify rows o of Y."""
+    """One sequence: Y = X S^T + YV, S' = e S + W^T K. S streams through the MXU as
+    the [S_hi | S_lo] LHS against a 2N-column X (a 128 x 128 stationary S costs 16
+    weight pushes per pass). Returns each head's verify rows o of Y."""
     b = pl.program_id(0)
 
     def chunk(h: int) -> jax.Array:
         s = s_ref[h]
         s_hi = s.astype(BF16)
         s_lo = (s - s_hi.astype(F32)).astype(BF16)
-        xs = xs_ref[h]  # [3N, DK]: hi, mid, lo rows
-        y3 = jax.lax.dot_general(xs, s_hi, _NT, preferred_element_type=F32)
-        y2 = jax.lax.dot_general(xs[: 2 * N], s_lo, _NT, preferred_element_type=F32)
-        return yv_ref[h] + ((y3[:N] + y2[:N]) + (y3[N : 2 * N] + y2[N:]) + y3[2 * N :])
+        yt = jax.lax.dot_general(
+            jnp.concatenate([s_hi, s_lo], 1), xs_ref[h], _NT, preferred_element_type=F32
+        )  # [DV, 2N]
+        y2 = yt.T
+        return yv_ref[h] + (y2[:N] + y2[N:])
 
-    # All heads' S^T passes first: the MXU runs them back to back instead of waiting
-    # out each head's result latency before its update matmul.
+    # All heads' S passes first: the MXU runs them back to back instead of waiting out
+    # each head's result latency before its update matmul (smaller groups measured
+    # slower despite the spills).
     ys = [chunk(h) for h in range(s_ref.shape[0])]
     for h, y in enumerate(ys):
         u = _split3(y[:VERIFY], 0)
