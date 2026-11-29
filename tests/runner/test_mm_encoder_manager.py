@@ -168,6 +168,38 @@ def test_eager_fallback_gets_a_host_selection_as_upstream_selects():
     assert got["image_grid_thw"] == grid
 
 
+def test_host_encoder_batches_patches_in_tree_gpu_model_runner(
+    compile_mock, monkeypatch
+):
+    from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
+
+    calls = []
+
+    def fake_group(mm_kwargs, *, device=None, pin_memory=False):
+        calls.append((mm_kwargs, device, pin_memory))
+        return []
+
+    monkeypatch.setattr(gpu_model_runner, "group_and_batch_mm_kwargs", fake_group)
+    mgr = _make_manager(lambda budget: {"pixels": torch.zeros(budget, 2)}, budgets=(4,))
+    mgr.layout_free = True
+    mgr.supports_modality = lambda modality: modality == "image"
+    runner = SimpleNamespace(encoder_cudagraph_manager=mgr)
+
+    with mm.host_encoder_batches(runner):
+        assert mgr.host_batches is True
+        gpu_model_runner.group_and_batch_mm_kwargs(
+            [("image", object())], device=torch.device("meta"), pin_memory=True
+        )
+        gpu_model_runner.group_and_batch_mm_kwargs(
+            [("audio", object())], device=torch.device("meta"), pin_memory=True
+        )
+
+    assert mgr.host_batches is False
+    assert gpu_model_runner.group_and_batch_mm_kwargs is fake_group
+    assert calls[0][1:] == (None, False)
+    assert calls[1][1:] == (torch.device("meta"), True)
+
+
 def test_exact_shape_uses_input_without_overwriting_template(manager):
     source = torch.ones(4, 2)
     result = manager._pad_to_template({"pixels": source}, 4, "global")
@@ -647,6 +679,11 @@ class _PostprocessingModel(_BudgetInputsModel):
         (Mock, {}, False),
         (_PostprocessingModel, {}, False),
         (_BudgetInputsModel, {"ec_transfer": True}, False),
+        (
+            _BudgetInputsModel,
+            {"ec_transfer": True, "ec_supports_row_handles": True},
+            True,
+        ),
         (_BudgetInputsModel, {"_dp_lockstep_enabled": lambda: True}, False),
         (_BudgetInputsModel, {"is_multimodal_pruning_enabled": True}, False),
         (_BudgetInputsModel, {"requires_sequential_video_encoding": True}, False),
@@ -675,7 +712,13 @@ def test_layout_free_encoder_only_where_outputs_need_no_tensors(
         **runner_config,
     }
     has_ec_transfer = config.pop("ec_transfer", False)
+    ec_supports_row_handles = config.pop("ec_supports_row_handles", False)
     monkeypatch.setattr(ec_transfer, "has_ec_transfer", lambda: has_ec_transfer)
+    monkeypatch.setattr(
+        ec_transfer,
+        "get_ec_transfer",
+        lambda: SimpleNamespace(supports_row_handles=ec_supports_row_handles),
+    )
     manager = _make_manager(
         lambda budget: {"pixels": torch.zeros(budget, 2)}, model_cls=model_cls
     )

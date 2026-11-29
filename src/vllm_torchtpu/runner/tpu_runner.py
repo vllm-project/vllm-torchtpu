@@ -47,6 +47,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.distributed import get_pcp_group
+from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
@@ -65,6 +66,7 @@ from vllm.model_executor.layers.rotary_embedding import (
 )
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.models import supports_lora
+from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
 from vllm.sequence import IntermediateTensors
@@ -81,6 +83,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     DraftTokenIds,
+    ECConnectorOutput,
     KVConnectorOutput,
     LogprobsTensors,
     ModelRunnerOutput,
@@ -276,6 +279,7 @@ class ExecuteModelState:
     prompt_logprobs_chunks: list[prompt_logprobs.PromptLogprobsChunk] = field(
         default_factory=list
     )
+    ec_connector_output: ECConnectorOutput | None = None
 
 
 @dataclass(frozen=True)
@@ -3754,8 +3758,11 @@ class TPUModelRunner(GPUModelRunner):
                 self.mrope_positions.cpu[
                     :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
                 ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
+            # Slicing columns of (3, max_num_tokens + 1) is non-contiguous;
+            # make it contiguous on host and stage it so TPU does not compile a
+            # strided copy program per token bucket.
+            self.position_ids = stage_h2d_upload(
+                self, self.mrope_positions.cpu[:, local_token_slice].contiguous()
             )
         else:
             self.position_ids = self.positions_cpu[local_token_slice].to(
@@ -4146,15 +4153,28 @@ class TPUModelRunner(GPUModelRunner):
             chunked_video_encoding(self.model, self.model_config),
             host_encoder_batches(self),
         ):
-            return super()._execute_mm_encoder(scheduler_output)
+            encoder_outputs = super()._execute_mm_encoder(scheduler_output)
+        if encoder_outputs and has_ec_transfer():
+            connector = get_ec_transfer()
+            if connector.is_consumer and not connector.is_producer:
+                logger.warning(
+                    "[ec_transfer] EC consumer encoded %d multi-modal item(s) "
+                    "itself: the connector did not hold them when the request "
+                    "was scheduled. The encoder instance must publish an item "
+                    "before the request reaches this instance.",
+                    len(encoder_outputs),
+                )
+        return encoder_outputs
 
     def _maybe_enable_layout_free_encoder(self, manager: MMEncoderManager) -> None:
         """Keep encoder outputs as row handles (see `runner.mm_encoder_rows`)
         unless this config needs vLLM's per-item output tensors."""
-        from vllm.distributed.ec_transfer import has_ec_transfer
+        from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 
         spec = self.speculative_config
-        if has_ec_transfer():
+        if has_ec_transfer() and not getattr(
+            get_ec_transfer(), "supports_row_handles", False
+        ):
             reason = "an EC connector saves and loads encoder outputs as tensors"
         elif self._dp_lockstep_enabled():
             reason = "DP-coordinated encoding"
@@ -4175,6 +4195,22 @@ class TPUModelRunner(GPUModelRunner):
             logger.info("Layout-free multimodal encoder: outputs as row handles.")
         else:
             logger.info("Multimodal encoder keeps per-item outputs: %s.", reason)
+
+    def _configure_ec_row_handles(
+        self, upload: Callable[[torch.Tensor], torch.Tensor] | None = None
+    ) -> None:
+        """Give the EC connector the output-row buckets of the layout-free
+        encoder, and the upload for the embeddings it loads.
+
+        A producer publishes each item with the rows of its bucket, and a
+        consumer loads into the precompiled bucket shape.
+        """
+        manager = self.encoder_cudagraph_manager
+        if manager is None or not manager.layout_free or not has_ec_transfer():
+            return
+        configure = getattr(get_ec_transfer(), "configure_row_handles", None)
+        if callable(configure):
+            configure(sorted(set(manager.output_rows.values())), upload=upload)
 
     @torch.no_grad()
     def _precompile_layout_free_embeds(self) -> None:
@@ -4199,21 +4235,27 @@ class TPUModelRunner(GPUModelRunner):
             self._wait_input_staging_fence()
             is_mm = torch.zeros(num_tokens, dtype=torch.bool)
             is_mm[: len(sources)] = True
-            ids = torch.zeros(num_tokens, dtype=torch.int32, device=self.device)
+            # Upload from CPU so ids is a materialized device buffer, matching
+            # serving's staged input_ids rather than folding Broadcast(0).
+            ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
             parts = [EncoderRows(source, one) for source in sources]
             _, embeds = self._get_model_inputs(ids, ([EncoderEmbeds(parts)], is_mm))
             assert embeds is not None
-            synchronize_tensors([embeds])
-            self._record_input_staging_fence()
             if finish is not None:
-                finish(num_tokens)
+                finish(num_tokens, embeds)
+            else:
+                synchronize_tensors([embeds])
+            self._record_input_staging_fence()
 
         def outputs(rows: int, count: int) -> list[torch.Tensor]:
-            # Shaped as the budget graph's output, which row handles index.
-            return [
+            # Shaped as the budget graph's output, materialized so warm-up
+            # compiles against real device buffers rather than folding zeros.
+            tensors = [
                 torch.zeros(rows, hidden, dtype=dtype, device=self.device)
                 for _ in range(count)
             ]
+            synchronize_tensors(tensors, wait=True)
+            return tensors
 
         output_rows = sorted(set(manager.output_rows.values()))
         if not output_rows:
@@ -4225,6 +4267,37 @@ class TPUModelRunner(GPUModelRunner):
             merge(outputs(rows, 2), self.num_tokens_paddings[0])
         for num_tokens in self.num_tokens_paddings[1:]:
             merge(outputs(output_rows[0], 2), num_tokens)
+
+    @torch.no_grad()
+    def _precompile_deepstack_slices(self) -> None:
+        """Materialize persistent deepstack buffers and warm their per-bucket
+        view slices (`tt_jit_execute_as_strided`) before backbone warm-up.
+
+        `synchronize_tensors` on slice views does not invoke TorchTPU's
+        view-materialization path; passing the tuple of slices into a compiled
+        callable does, precompiling the exact 3-output slice graph that
+        `Qwen3LLMModel.forward` triggers on first use of each token bucket.
+        """
+        deepstack_buffers = getattr(self.model, "deepstack_input_embeds", None)
+        if not deepstack_buffers:
+            return
+        synchronize_tensors(list(deepstack_buffers), wait=True)
+        get_deepstack = getattr(self.model, "_get_deepstack_input_embeds", None)
+        if not callable(get_deepstack):
+            return
+
+        @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+        def _warm_views(*tensors: torch.Tensor) -> torch.Tensor:
+            out = tensors[0]
+            for t in tensors[1:]:
+                out = out + t
+            return out
+
+        for num_tokens in self.num_tokens_paddings:
+            staged = get_deepstack(num_tokens)
+            if staged is not None and staged.tensors:
+                out = _warm_views(*staged.tensors.values())
+                synchronize_tensors([out], wait=True)
 
     def _get_model_inputs(
         self,
@@ -4273,7 +4346,10 @@ class TPUModelRunner(GPUModelRunner):
                 is_multimodal=is_mm_embed,
             )
 
-            return None, inputs_embeds
+            return (
+                input_ids if requires_raw_input_tokens(self.model) else None,
+                inputs_embeds,
+            )
         else:
             # For text-only models, we use token ids as input.
             # While it is possible to use embeddings as input just like the
@@ -4609,19 +4685,25 @@ class TPUModelRunner(GPUModelRunner):
         # GPUModelRunner.execute_model does this; our override must do it
         # explicitly, otherwise the encoder never runs, image placeholder
         # tokens get plain text embeddings, and the model produces garbage.
+        ec_connector_output = None
         if self.supports_mm_inputs and self._pp_is_first:
             if self._dp_lockstep_enabled():
                 self._execute_dp_mm_encoder(scheduler_output)
             else:
-                has_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
-                if has_encoder_inputs:
-                    synchronize_tensors()
-                self._execute_mm_encoder(scheduler_output)
-                if has_encoder_inputs:
-                    # Enqueue the encoder as programs of its own, then prepare
-                    # the LM inputs while it runs rather than with the device
-                    # idle.
-                    synchronize_tensors(wait=False)
+                # An EC consumer loads the embeddings the encoder instance
+                # published; an EC producer publishes the ones encoded here.
+                with self.maybe_get_ec_connector_output(
+                    scheduler_output, encoder_cache=self.encoder_cache
+                ) as ec_connector_output:
+                    has_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
+                    if has_encoder_inputs:
+                        synchronize_tensors()
+                    self._execute_mm_encoder(scheduler_output)
+                    if has_encoder_inputs:
+                        # Enqueue the encoder as programs of its own, then prepare
+                        # the LM inputs while it runs rather than with the device
+                        # idle.
+                        synchronize_tensors(wait=False)
 
         # Profile the current batch composition (prefill vs decode) if phased profiling
         # is enabled.
@@ -5032,6 +5114,7 @@ class TPUModelRunner(GPUModelRunner):
             top_tokens=top_tokens,
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
+            ec_connector_output=ec_connector_output,
         )
 
         if self.is_pooling_model:
@@ -6376,6 +6459,7 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 pooler_output=pooler_output,
                 kv_connector_output=kv_connector_output,
+                ec_connector_output=state.ec_connector_output,
             )
             # Read by SrptPrefillScheduler.update_from_output.
             # pyrefly: ignore[missing-attribute]
@@ -8038,6 +8122,7 @@ class TPUModelRunner(GPUModelRunner):
             with self._precompile_timed("LoRA adapter activation"):
                 lora_manager.precompile_activation()
         with self.maybe_setup_dummy_loras(self.lora_config):
+            self._precompile_deepstack_slices()
             with self._precompile_timed("model backbone"):
                 self._precompile_backbone()
 
@@ -8065,6 +8150,9 @@ class TPUModelRunner(GPUModelRunner):
                         max_step_tokens=max_step_tokens
                     )
                     self._precompile_layout_free_embeds()
+                    self._configure_ec_row_handles(
+                        upload=self.encoder_cudagraph_manager.upload
+                    )
 
             # Warm the drafter's forward + sampling subgraphs at every
             # bucket shape it may see at runtime.

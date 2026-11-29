@@ -62,6 +62,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
             top_tokens=False,
             kv_save_nan_check=None,
             prompt_logprobs_chunks=[],
+            ec_connector_output=None,
         ),
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
