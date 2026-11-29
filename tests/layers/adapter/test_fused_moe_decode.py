@@ -499,8 +499,8 @@ def test_admission_declines_adaptive_and_fused_ep(monkeypatch, kernel):
     ],
 )
 def test_admission_declines_hidden_dim_padding_and_transforms(monkeypatch, case):
-    """The static-dispatch fast path skips MoERunner's routed transforms and
-    hidden-dim padding/unpadding, so _admit declines layers that use them."""
+    """Every armed layer requires unpadded hidden_dim == w1.shape[1] and no
+    routed input/output transforms, so _admit declines layers that use them."""
     import vllm.distributed
 
     monkeypatch.setattr(
@@ -508,8 +508,9 @@ def test_admission_declines_hidden_dim_padding_and_transforms(monkeypatch, case)
     )
     runner = _glm_runner(DeepseekV2MLP(256, 128))
     runner.moe_config.hidden_dim = 256
-    runner.moe_config.hidden_dim_unpadded = 256
-    assert bridge._admit(runner, 2) is not None
+    for unpadded in (None, 0, 256):
+        runner.moe_config.hidden_dim_unpadded = unpadded
+        assert bridge._admit(runner, 2) is not None
 
     if case == "hidden_dim_padded":
         runner.moe_config.hidden_dim = 384
@@ -685,6 +686,7 @@ class _StubRoutedExperts(torch.nn.Module):
             persistent=False,
         )
         self.moe_config = SimpleNamespace(experts_per_token=2)
+        self.capture_fn = None
 
     def _ensure_moe_quant_config_init(self) -> None:
         return None
@@ -902,6 +904,7 @@ def test_arm_static_dispatch_preserves_shared_experts_and_scaling(monkeypatch, c
     assert getattr(runner, bridge.RUNNER_MAX_TOKENS_ATTR) == 64
     assert bridge.fused_moe_decode_supported(qm) is False
     assert runner._fused_output_is_reduced is False
+    assert runner.picks_experts_in_route is True
     assert built_calls[0][0][5] is False  # shared_gated=False
 
 
@@ -1724,3 +1727,312 @@ def test_static_dispatch_float32_reference_output_matches_stock_moe_runner(
 
     assert out_decode.abs().max().item() > 0.1
     torch.testing.assert_close(out_decode, out_stock, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("pass_as", ["positional", "keyword"])
+def test_static_dispatch_shared_experts_input_falls_back_to_stock(monkeypatch, pass_as):
+    """Passing non-None shared_experts_input (as positional args[3] or as a
+    keyword) bypasses static dispatch and runs stock MoERunner.forward on that
+    input even when m <= max_tokens."""
+    from vllm_torchtpu.layers.adapter.custom_ops import moe_runner as moe_runner_mod
+
+    ar_calls: list[int] = []
+    _patch_cpu_moe_runtime(monkeypatch, all_reduce_calls=ar_calls)
+    runner = _build_static_dispatch_runner(
+        gated=False, ep=False, max_tokens=16, routed_scale=1.0
+    )
+    mlp = runner._shared_experts._layer
+    mlp.gate_up_proj.weight.data.fill_(1.0)
+    mlp.down_proj.weight.data.fill_(1.0)
+
+    x = torch.zeros((16, 8), dtype=torch.float32)
+    logits = torch.ones((16, 4), dtype=torch.float32)
+    if pass_as == "positional":
+        out_none = runner(x, logits, None, None)
+    else:
+        out_none = runner(x, logits, shared_experts_input=None)
+    assert ar_calls == []
+    expected_decode = x + mlp.gate_up_proj.weight.numel() + mlp.down_proj.weight.numel()
+    torch.testing.assert_close(out_none, expected_decode)
+
+    monkeypatch.setattr(
+        moe_runner_mod,
+        "fused_moe_decode_runner_forward",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("decode path called")),
+    )
+    shared_in = torch.ones((16, 8), dtype=torch.float32)
+    if pass_as == "positional":
+        out = runner(x, logits, None, shared_in)
+    else:
+        out = runner(x, logits, shared_experts_input=shared_in)
+
+    assert ar_calls == [16]
+    expected_shared = mlp(shared_in)
+    assert expected_shared.abs().max().item() > 0.1
+    # Stock path: x=0 so gmm=0, shared=mlp(shared_in), external all-reduce scales by 3.
+    torch.testing.assert_close(out, expected_shared * 3.0)
+
+
+@pytest.mark.parametrize("gated", [True, False])
+@pytest.mark.parametrize("ep", [False, True])
+def test_static_dispatch_routed_experts_capture_parity(monkeypatch, gated, ep):
+    """With TPU routed-experts capture bound, static-dispatch layers pass
+    admission, record identical topk_ids on m <= max_tokens and m > max_tokens
+    for the same input/logits, and keep top-level and per-subgraph FX
+    placeholder parity across split_module under torch.compile."""
+    from typing import cast
+
+    import vllm.distributed.parallel_state as vllm_ps
+    from torch.fx.passes.split_module import split_module
+    from vllm.config import VllmConfig
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        bind_routed_experts_capturer,
+    )
+    from vllm.platforms import current_platform
+
+    from vllm_torchtpu.compilation import shape_variants
+    from vllm_torchtpu.distributed import pcp as tpu_pcp
+    from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+    from vllm_torchtpu.layers.adapter.routed_experts_capturer import (
+        TPURoutedExpertsCapturer,
+    )
+    from vllm_torchtpu.runner import routed_experts as routed_experts_mod
+
+    ar_calls: list[int] = []
+    real_route = moe_routing.route
+    _patch_cpu_moe_runtime(monkeypatch, all_reduce_calls=ar_calls)
+    # Restore real moe_routing.route so layer.capture_fn fires on both paths.
+    monkeypatch.setattr(moe_routing, "route", real_route)
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "topk")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+    pad_state = token_padding.TokenPaddingState.create(64, torch.device("cpu"))
+    pad_state.update(10, 16)
+    monkeypatch.setattr(token_padding, "_padding_state", pad_state)
+    monkeypatch.setattr(vllm_ps, "get_dp_group", lambda: None)
+    monkeypatch.setattr(tpu_pcp, "get_pcp_group", lambda: None)
+
+    vllm_config = cast(
+        VllmConfig,
+        SimpleNamespace(
+            model_config=SimpleNamespace(
+                get_total_num_hidden_layers=lambda: 3,
+                get_num_experts=lambda: 4,
+                get_num_experts_per_tok=lambda: 2,
+                hf_text_config=SimpleNamespace(model_type="qwen3_moe"),
+            ),
+            parallel_config=SimpleNamespace(
+                data_parallel_rank=0,
+                data_parallel_size=1,
+                enable_expert_parallel=ep,
+                tensor_parallel_size=2,
+                decode_context_parallel_size=1,
+                use_sequence_parallel_moe=False,
+                is_moe_model=True,
+            ),
+            compilation_config=SimpleNamespace(
+                fast_moe_cold_start=False,
+                static_forward_context={},
+            ),
+        ),
+    )
+
+    gen = torch.Generator().manual_seed(7)
+    runners = []
+    for layer_idx in range(3):
+        runner = _build_static_dispatch_runner(
+            gated=gated,
+            ep=ep,
+            has_gate=(layer_idx == 0),
+            max_tokens=16,
+            layer_name=f"model.layers.{layer_idx}.mlp.experts",
+        )
+        if runner.gate is not None:
+            runner.gate.weight.data.copy_(
+                torch.randn((8, 4), generator=gen, dtype=torch.float32).to(
+                    torch.bfloat16
+                )
+            )
+        layer = runner.routed_experts
+        layer.custom_routing_function = None
+        layer.renormalize = True
+        layer.scoring_func = "softmax"
+        layer.use_grouped_topk = False
+        layer.num_expert_group = 1
+        layer.topk_group = 1
+        layer.e_score_correction_bias = None
+        layer.routed_scaling_factor = 1.0
+        layer.hash_indices_table = None
+        layer.capture_fn = None
+        runners.append(runner)
+
+    class SplitCapturedThreeLayerMoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.l0, self.l1, self.l2 = runners
+
+        def forward(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+            x = self.l0(x, logits[:, 0])
+            x = self.l1(x, logits[:, 1])
+            x = _SPLIT_BARRIER_OP(x)
+            return self.l2(x, logits[:, 2])
+
+    model = SplitCapturedThreeLayerMoE()
+    for runner in runners:
+        assert runner.picks_experts_in_route is True
+    routed_experts_mod._reject_uncapturable_layers(model)
+
+    capturer = TPURoutedExpertsCapturer(
+        vllm_config,
+        moe_layer_ids=(0, 1, 2),
+        copies_to_host=True,
+        num_gathered_dp_ranks=1,
+        gathered_rows_index=0,
+    )
+    bind_routed_experts_capturer(model, capturer)
+
+    # Part 1: Same input/logits on m <= cap vs m > cap capture identical topk_ids.
+    x_same = torch.randn((16, 8), generator=gen, dtype=torch.float32)
+    logits_same = torch.randn((16, 3, 4), generator=gen, dtype=torch.float32)
+
+    for runner in runners:
+        object.__setattr__(runner, bridge.RUNNER_MAX_TOKENS_ATTR, 16)
+    ar_calls.clear()
+    with set_forward_context(None, vllm_config, num_tokens=16):
+        model(x_same, logits_same)
+    assert ar_calls == []
+    table_decode = capturer.check_forward(16).clone()
+
+    for runner in runners:
+        object.__setattr__(runner, bridge.RUNNER_MAX_TOKENS_ATTR, 8)
+    ar_calls.clear()
+    with set_forward_context(None, vllm_config, num_tokens=16):
+        model(x_same, logits_same)
+    assert ar_calls == [16, 16, 16]
+    table_stock = capturer.check_forward(16).clone()
+
+    assert torch.equal(table_decode, table_stock)
+    # Must-fail check: captured IDs match independent routing and vary across layers.
+    l0_gate_logits = runners[0].gate(x_same)[0]
+    _, expected_l0 = moe_routing.select_experts(
+        x_same,
+        l0_gate_logits,
+        topk=2,
+        renormalize=True,
+        scoring_fn="softmax",
+        layer=runners[0].routed_experts,
+    )
+    _, expected_l2 = moe_routing.select_experts(
+        x_same,
+        logits_same[:, 2],
+        topk=2,
+        renormalize=True,
+        scoring_fn="softmax",
+        layer=runners[2].routed_experts,
+    )
+    assert torch.equal(table_decode[:, 0].to(torch.int32), expected_l0)
+    assert torch.equal(table_decode[:, 2].to(torch.int32), expected_l2)
+    assert not torch.equal(table_decode[:, 0], table_decode[:, 2])
+
+    # Part 2: torch.compile + split_module placeholder & graph_signature parity
+    # across m <= cap (16) and m > cap (32) with routed-experts capture bound.
+    for runner in runners:
+        object.__setattr__(runner, bridge.RUNNER_MAX_TOKENS_ATTR, 16)
+    captured: list[
+        tuple[tuple, list[str], list[tuple[tuple, list[str]]], object, int]
+    ] = []
+
+    def _split_subgraphs(gm: torch.fx.GraphModule) -> list[tuple[tuple, list[str]]]:
+        node_to_part: dict[torch.fx.Node, int] = {}
+        part = 0
+        for node in gm.graph.nodes:
+            if node.op in ("placeholder", "output"):
+                continue
+            if node.target in (_SPLIT_BARRIER_OP, _SPLIT_BARRIER_OP.default):
+                part += 1
+                node_to_part[node] = part
+                part += 1
+            else:
+                node_to_part[node] = part
+        split_gm = split_module(
+            gm,
+            None,
+            lambda n: node_to_part[n],
+            keep_original_order=True,
+            tuple_return=True,
+        )
+        out = []
+        for sub_name in ("submod_0", "submod_2"):
+            sub = getattr(split_gm, sub_name)
+            out.append(
+                (
+                    shape_variants.graph_signature(sub),
+                    [n.name for n in sub.graph.nodes if n.op == "placeholder"],
+                )
+            )
+        return out
+
+    def capture_backend(gm, _example_inputs):
+        ar_nodes = sum(
+            1
+            for n in gm.graph.nodes
+            if n.target in (_ALL_REDUCE_OP, _ALL_REDUCE_OP.default)
+        )
+        captured.append(
+            (
+                shape_variants.graph_signature(gm),
+                [n.name for n in gm.graph.nodes if n.op == "placeholder"],
+                _split_subgraphs(gm),
+                shape_variants.trace_shape_env(gm),
+                ar_nodes,
+            )
+        )
+        return gm
+
+    with shape_variants.warmup():
+        for tokens in (16, 32):
+            x = torch.randn((tokens, 8), generator=gen, dtype=torch.float32)
+            logits = torch.randn((tokens, 3, 4), generator=gen, dtype=torch.float32)
+            ar_calls.clear()
+            with set_forward_context(None, vllm_config, num_tokens=0):
+                eager_out = model(x, logits)
+            eager_table = capturer.check_forward(tokens).clone()
+            expected_ar = [] if tokens <= 16 else [tokens, tokens, tokens]
+            assert ar_calls == expected_ar
+
+            torch._dynamo.reset()
+            compiled = torch.compile(model, backend=capture_backend, fullgraph=True)
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.mark_dynamic(logits, 0)
+            ar_calls.clear()
+            with set_forward_context(None, vllm_config, num_tokens=0):
+                compiled_out = compiled(x, logits)
+            compiled_table = capturer.check_forward(tokens).clone()
+            assert ar_calls == expected_ar
+            torch.testing.assert_close(compiled_out, eager_out)
+            assert torch.equal(compiled_table, eager_table)
+
+    (
+        (sig_dec, names_dec, subs_dec, env_dec, ar_nodes_dec),
+        (sig_pre, names_pre, subs_pre, env_pre, ar_nodes_pre),
+    ) = captured
+    assert ar_nodes_dec == 0
+    assert ar_nodes_pre == 3
+    assert sig_dec == sig_pre
+    assert names_dec == names_pre
+    for (sub_sig_dec, sub_names_dec), (sub_sig_pre, sub_names_pre) in zip(
+        subs_dec, subs_pre, strict=True
+    ):
+        assert sub_sig_dec == sub_sig_pre
+        dec_params = [
+            n for n in sub_names_dec if n.startswith(("l_self_", "g_import_"))
+        ]
+        pre_params = [
+            n for n in sub_names_pre if n.startswith(("l_self_", "g_import_"))
+        ]
+        assert dec_params == pre_params
+    assert shape_variants.unsupported_reason(env_dec, 16) is None
+    assert shape_variants.unsupported_reason(env_dec, 32) is not None
+    assert shape_variants.unsupported_reason(env_pre, 16) is not None
+    assert shape_variants.unsupported_reason(env_pre, 32) is None

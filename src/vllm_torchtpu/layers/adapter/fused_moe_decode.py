@@ -549,8 +549,9 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     e, h, two_i = w1.shape
     i = two_i // 2
     i_s = shared_w2.shape[0]  # the shared expert is a TP slice, even under EP
-    # Match MoERunner.forward: the static-dispatch fast path skips
-    # _maybe_pad_hidden_states and output truncation, so decline padded dims.
+    # Decline padded hidden dims on every armed layer: the static-dispatch fast
+    # path skips MoERunner._maybe_pad_hidden_states and output truncation, and
+    # the decode kernel requires unpadded hidden_dim == w1.shape[1].
     if (
         cfg.hidden_dim != h
         or (cfg.hidden_dim_unpadded not in (None, 0) and cfg.hidden_dim_unpadded != h)
@@ -609,6 +610,14 @@ def _check_same_arming_on_every_rank(signature: tuple, what: str) -> None:
         )
 
 
+def _supports_static_dispatch(runner: Any, vllm_runner_cls: type) -> bool:
+    """Whether `runner` qualifies for trace-time static dispatch."""
+    par = runner.moe_config.moe_parallel_config
+    return (
+        isinstance(runner, vllm_runner_cls) and par.dp_size == 1 and par.pcp_size == 1
+    )
+
+
 def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     """Arm every eligible MoE layer of `model`; returns how many were armed.
 
@@ -652,12 +661,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         ),
     )
     _check_same_arming_on_every_rank(signature, what)
-    if any(
-        isinstance(r, VllmMoERunner)
-        and r.moe_config.moe_parallel_config.dp_size == 1
-        and r.moe_config.moe_parallel_config.pcp_size == 1
-        for r, *_ in plan
-    ):
+    if any(_supports_static_dispatch(r, VllmMoERunner) for r, *_ in plan):
         check_upstream_forward_signature()
     armed = 0
     static_armed = 0
@@ -695,10 +699,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
                 routed_scale,
             ),
         )
-        par = runner.moe_config.moe_parallel_config
-        can_static_dispatch = (
-            isinstance(runner, VllmMoERunner) and par.dp_size == 1 and par.pcp_size == 1
-        )
+        can_static_dispatch = _supports_static_dispatch(runner, VllmMoERunner)
         setattr(qm, _QM_STATIC_DISPATCH_ATTR, can_static_dispatch)
         if can_static_dispatch:
             # Keep runner._shared_experts and runner.routed_scaling_factor
