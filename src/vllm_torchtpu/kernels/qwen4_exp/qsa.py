@@ -196,6 +196,8 @@ def _indexer_updates(
     rows = ring.shape[1]
     group_start = logical // ratio * ratio
     members = group_start[:, None] + jnp.arange(ratio)[None]
+    # `safe_slots[req]`: with rows_are_slots that is `req` itself.
+    req_slot = req if rows_are_slots else safe_slots[req]
     chunk_indices = starts[req, None] + members - context[req, None]
     first_index = starts[req] + group_start - context[req]
     if envs.VLLM_TPU_QSA_INDEXER_UPDATE_SHIFT:
@@ -208,17 +210,17 @@ def _indexer_updates(
         current = jnp.stack(
             [_select_shift(raw, phase, j, ratio) for j in range(ratio)], axis=1
         )
-        lane = safe_slots[req, None] * rows + members % rows
+        lane = req_slot[:, None] * rows + members % rows
         previous = _onehot_rows(lane, ring.reshape(-1, ring.shape[-1]))
         old_position = _onehot_rows(
-            (safe_slots[req] * rows + group_start % rows)[:, None],
+            (req_slot * rows + group_start % rows)[:, None],
             tags[..., 0].reshape(-1, 1),
         )[:, 0, 0]
         first_current = _select_shift(positions, phase, 0, ratio)
     else:
         current = raw[jnp.clip(chunk_indices, 0, count - 1)]
-        previous = ring[safe_slots[req, None], members % rows]
-        old_position = tags[safe_slots[req], group_start % rows, 0]
+        previous = ring[req_slot[:, None], members % rows]
+        old_position = tags[req_slot, group_start % rows, 0]
         first_current = positions[jnp.clip(first_index, 0, count - 1)]
     previous = jnp.where((context[req] > 0)[:, None, None], previous, 0)
     joined = jnp.where(
