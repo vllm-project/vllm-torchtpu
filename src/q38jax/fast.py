@@ -320,7 +320,8 @@ def _out_body(q_ref, k_ref, v_ref, z_ref, t_of: Callable[[int, int], jax.Array],
     z_ref may alias y_ref.
 
     Per chunk and v head (WY form, T from _wy_inverse): w = T (beta e^g k), u = T (beta v),
-    vn = u - w S^T, o = (q e^g) S^T + (qk * decay) vn, S^T <- e^g_last S^T + (k^T e^(g_last-g)) vn;
+    vn = u - w S^T, o = (q e^g) S^T + (qk * decay) vn, S^T <- e^g_last S^T + (k^T e^(g_last-g)) vn
+    (the state rows lead each dot: the chain waits only on them);
     y = rmsnorm(bf16(o)) * w_norm * sigmoid(z).
     """
     nb, hv, c = gr_ref.shape
@@ -351,7 +352,7 @@ def _out_body(q_ref, k_ref, v_ref, z_ref, t_of: Callable[[int, int], jax.Array],
                 vb = v_ref[rows, pl.ds(h * dk, dk)]
                 wu = dot(t_of(ci, h), jnp.concatenate([eg * kq, vb.astype(F32)], 1))
                 out.append((jnp.concatenate([wu[:, :dk], qq * eg], 0), wu[:, dk:],
-                            jnp.concatenate([qk * decay, kqt * jnp.exp(g_last - gr)], 0), g_last))
+                            jnp.concatenate([kqt * jnp.exp(g_last - gr), qk * decay], 0), g_last))
         return out
 
     # Each phase spans all heads and the next chunk's prep sits under the state chain: the MXUs
@@ -367,8 +368,8 @@ def _out_body(q_ref, k_ref, v_ref, z_ref, t_of: Callable[[int, int], jax.Array],
         od = [dot(cur[h][2], cur[h][1] - ws[h][:c]) for h in range(hv)]
         for h in range(hv):
             g_last = cur[h][3]
-            st_scr[h] = jnp.exp(g_last) * sts[h] + od[h][c:]
-            o = (ws[h][c:] + od[h][:c]).astype(BF16)
+            st_scr[h] = jnp.exp(g_last) * sts[h] + od[h][:dk]
+            o = (ws[h][c:] + od[h][dk:]).astype(BF16)
             cols = pl.ds(h * dk, dk)
             y_ref[rows, cols] = _gate(o, z_ref[rows, cols], nw) if gate else o
 
