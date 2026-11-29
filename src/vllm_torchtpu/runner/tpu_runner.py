@@ -5133,6 +5133,7 @@ class TPUModelRunner(GPUModelRunner):
         validate_online_fp8(model, self.vllm_config.quant_config)
         self.model = model
         self._init_fused_greedy_head()
+        self._init_output_projection_pairs()
         if self._is_deepseek_v41:
             depth = getattr(model, "token_lookback_depth", 0)
             self.lookback_token_ids = (
@@ -7481,6 +7482,33 @@ class TPUModelRunner(GPUModelRunner):
     def compute_greedy_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:
         assert self._fused_greedy_head is not None
         return self._fused_greedy_head(hidden_states)
+
+    def _init_output_projection_pairs(self) -> None:
+        if envs.TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT:
+            self._lockstep_deepseek_v41(
+                "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT"
+            ).pair_output_projections()
+
+    def _lockstep_deepseek_v41(self, flag: str):
+        """The DeepSeek-V4.1 model, for a flag whose collectives every EP
+        rank must run."""
+        from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import (
+            DeepseekV41ForCausalLM,
+        )
+
+        model = (
+            self.model.get_language_model()
+            if supports_multimodal(self.model)
+            else self.model
+        )
+        if not isinstance(model, DeepseekV41ForCausalLM):
+            raise ValueError(f"{flag}=1 applies to DeepSeek-V4.1")
+        if not self._dp_lockstep_enabled():
+            raise ValueError(
+                f"{flag}=1 needs EP-DP lockstep (DP > 1 with expert "
+                "parallelism): every rank must run the projection's collectives"
+            )
+        return model
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_logits(

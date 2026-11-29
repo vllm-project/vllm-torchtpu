@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
     TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
+    TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
@@ -508,6 +509,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "auto",
         ["auto", "off", "first", "all"],
         case_sensitive=False,
+    ),
+    # DP>1 / EP / TP1 / FP8 KV: in steps of 16 tokens per rank, each chip's two
+    # TensorCores split the attention output projection: each runs half of
+    # the wo_a groups and half of wo_b's columns for both cores' rows, so a
+    # core streams half of the weights (fused_output_projection_pair). Same
+    # outputs as the replicated projection; no extra HBM.
+    "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT", default=False
     ),
     # DSv4.1 decode preparation region fusions (decode_preparation.admit).
     # "auto" (default): fuse measured decode buckets and log one warning per

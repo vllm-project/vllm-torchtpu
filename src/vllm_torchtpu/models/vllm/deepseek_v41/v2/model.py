@@ -1584,6 +1584,16 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
             engram.upload_hbm_table()
         return loaded
 
+    def pair_output_projections(self) -> None:
+        """TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT: split every attention layer's
+        decode-step output projection with the chip-mate; the runner calls
+        this once the weights are processed."""
+        model = self.model
+        for layer in islice(model.layers, model.start_layer, model.end_layer):
+            for module in layer.modules():
+                if isinstance(module, DeepseekV41Attention):
+                    module.pair_output_projection()
+
     def forward(self, *args, **kwargs):
         # Materialize upstream's persistent history outside the compiled model.
         # Its lazy first-use zeros allocation must not become an operation that
