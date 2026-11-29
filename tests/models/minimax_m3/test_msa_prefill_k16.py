@@ -131,3 +131,11 @@ def test_pw_close(served, spec, union, pool, slots):
     served(spec)
     new = run(args, sc, slots)
     _close(new, base, oracle(args, sc))
+
+
+def test_streamed_prefetch_bitwise(served):
+    args, sc = make(64, 5)
+    served(None)
+    base = run(args, sc, 16)  # 16 slots: the call streams
+    served("rls+one+r4")
+    assert _same(base, run(args, sc, 16))
