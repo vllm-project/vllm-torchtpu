@@ -62,7 +62,7 @@ def _materialization(*, csa2=True):
         SWA: ((NUM_BLOCKS, 32, 512), torch.bfloat16, PAGE_BYTES, 0),
         ATTN: ((NUM_BLOCKS, 64, 512), torch.uint8, PAGE_BYTES, 0),
         STATE: ((NUM_BLOCKS, 8, 1024), torch.float32, PAGE_BYTES, 0),
-        IDX: ((NUM_BLOCKS, 128, 256), torch.uint8, PAGE_BYTES, 0),
+        IDX: ((NUM_BLOCKS, 128, 132), torch.uint8, PAGE_BYTES, 0),
     }
     named = {name: torch.empty(0) for name in layouts}
     materialized = types.SimpleNamespace(
@@ -137,29 +137,33 @@ def swa_token_bytes(block, token, page_tokens=32):
     return [(row * 512, 512) for row in rows]
 
 
-def test_swa_pages_are_two_plane_pools_under_csa2():
+def test_swa_pages_consolidate_to_single_whole_page_pool():
     manifest = _build(csa2=True)
     tags = sorted(pool.tag for pool in manifest.pools)
-    assert "dsv4.swa.g0" not in tags
-    assert "dsv4.swa.p0.g0" in tags and "dsv4.swa.p1.g0" in tags
-    p0, p1 = _pool(manifest, "dsv4.swa.p0.g0"), _pool(manifest, "dsv4.swa.p1.g0")
-    assert (p0.base_offset_bytes, p1.base_offset_bytes) == (0, 32 * 512)
-    assert p0.block_stride_bytes == p1.block_stride_bytes == PAGE_BYTES
-    assert p0.live_bytes_per_block == p1.live_bytes_per_block == 32 * 512
+    assert "dsv4.swa.g0" in tags
+    assert "dsv4.swa.p0.g0" not in tags and "dsv4.swa.p1.g0" not in tags
+    swa = _pool(manifest, "dsv4.swa.g0")
+    assert swa.base_offset_bytes == 0
+    assert swa.block_stride_bytes == PAGE_BYTES
+    assert swa.live_bytes_per_block == PAGE_BYTES
+    assert (swa.regions[0].unit_bytes, swa.regions[0].num_units) == (PAGE_BYTES, 1)
 
-    # A partial page: every byte the kernel wrote for the live tokens must be
-    # inside the transferred ranges, and no byte of a dead token may be.
-    block, live = 3, 5
-    ranges = _live_byte_ranges(p0, block, live, 32) + _live_byte_ranges(p1, block, live, 32)
-    for token in range(32):
-        for start, size in swa_token_bytes(block, token):
-            assert _covered(ranges, start, size) == (token < live), (token, start)
+    # Even a partial tail page (e.g. 2 or 5 tokens) travels whole so token-pair
+    # word packing never misses half of the final pair.
+    block = 3
+    for live in (1, 2, 5, 32):
+        ranges = _live_byte_ranges(swa, block, live, 32)
+        for token in range(live):
+            pair = token // 2
+            assert _covered(ranges, block * PAGE_BYTES + pair * 4 * 512, 4 * 512)
+            for start, size in swa_token_bytes(block, token):
+                assert _covered(ranges, start, size), (token, start)
 
 
-def test_swa_without_csa2_keeps_the_view_rows():
+def test_swa_without_csa2_travels_whole_pages():
     manifest = _build(csa2=False)
     swa = _pool(manifest, "dsv4.swa.g0")
-    assert swa.regions[0].unit_bytes == 1024 and swa.regions[0].num_units == 32
+    assert swa.regions[0].unit_bytes == PAGE_BYTES and swa.regions[0].num_units == 1
 
 
 def test_compressor_ring_pool_is_one_whole_block():
@@ -196,21 +200,15 @@ def _build_with(materialized_overrides):
         dsv41_materialized_kv=materialized)
 
 
-def test_layer_without_csa2_keeps_token_rows():
-    """A layer whose attention does not run CSA2 (`_csa2=False`, e.g. the two
-    compressor-less layers 0..1 of V4.1 Flash) keeps token-major 1024-byte
-    SWA rows even while CSA2 layers write plane-major."""
+def test_swa_is_packing_agnostic_across_csa2_and_non_csa2_layers():
     manifest = _build_with({"csa2_layers": frozenset({"model.layers.9.attn"})})
     swa = _pool(manifest, "dsv4.swa.g0")
-    assert swa.regions[0].unit_bytes == 1024 and swa.regions[0].num_units == 32
+    assert swa.regions[0].unit_bytes == PAGE_BYTES and swa.regions[0].num_units == 1
 
-
-def test_exact_swa_word_flag_wins_over_owner_heuristic():
-    planes = _build_with({"csa2_layers": frozenset(), "swa_word_layers": frozenset({SWA})})
-    assert {p.tag for p in planes.pools} >= {"dsv4.swa.p0.g0", "dsv4.swa.p1.g0"}
-    rows = _build_with({"csa2_layers": frozenset({ATTN}),
-                        "swa_word_layers": frozenset({"model.layers.9.attn.swa_cache"})})
-    assert _pool(rows, "dsv4.swa.g0").regions[0].unit_bytes == 1024
+    flag_manifest = _build_with(
+        {"csa2_layers": frozenset(), "swa_word_layers": frozenset({SWA})}
+    )
+    assert _pool(flag_manifest, "dsv4.swa.g0").regions[0].num_units == 1
 
 
 def test_ring_groups_are_slot_groups_in_the_transfer_plan():
@@ -373,18 +371,25 @@ def test_dsv4_skip_reason(skip, external, ok):
     assert (reason is None) == ok, reason
 
 
-def test_index_k_pages_travel_as_whole_halfplane_owner_rows():
-    """Halfplane Index-K packs records 2r and 2r+1 into the low and high 16
-    bits of owner row r, so a partial tail must ship whole owner rows: half
-    a row would carry only half the channels of its records."""
-    pool = _pool(_build(), "dsv4.idx.r2.g3")
-    (region,) = pool.regions
-    assert (region.unit_bytes, region.num_units) == (512, 64)
-    assert pool.live_bytes_per_block == PAGE_BYTES
-    # 6 tokens at 2 tokens per record = 3 records: owner rows 0 and 1, where
-    # row 1 holds record 2 in its low halfplanes.
-    base = pool.base_offset_bytes + pool.block_stride_bytes
-    assert _live_byte_ranges(pool, 1, 6, 256) == [(base, base + 2 * 512)]
+def test_non_packed_index_k_and_legacy_rope_pools_fail_closed():
+    named, groups, raw, mat = _materialization()
+    mat.native_cache_layouts[IDX] = ((NUM_BLOCKS, 128, 256), torch.uint8, PAGE_BYTES, 0)
+    with pytest.raises(rpm.ManifestError, match="packed 132-byte FP8 records"):
+        rpm.build_dsv4_pool_manifest(
+            named_kv_caches=named,
+            kv_cache_groups=groups,
+            raw_tensors=raw,
+            dsv41_materialized_kv=mat,
+        )
+    named, groups, raw, mat2 = _materialization()
+    mat2.rope_pools = {ATTN: torch.zeros((ROWS, 32), dtype=torch.int32)}
+    with pytest.raises(rpm.ManifestError, match="legacy rope_pools"):
+        rpm.build_dsv4_pool_manifest(
+            named_kv_caches=named,
+            kv_cache_groups=groups,
+            raw_tensors=raw,
+            dsv41_materialized_kv=mat2,
+        )
 
 
 PRIVATE_SWA_PAGES = 7
@@ -538,10 +543,11 @@ def test_block_outer_shared_swa_and_uniform_ring_groups():
         raw_tensors=[shared_raw, scale_raw],
         dsv41_materialized_kv=materialized,
     )
-    # 1 token-major SWA pool + 2*2 plane-major SWA pools + 2 ring pools = 7 pools
-    assert len(manifest.pools) == 7
-    p0_entries = [p for p in manifest.pools if p.tag == "dsv4.swa.p0.g0"]
-    assert [p.base_offset_bytes for p in p0_entries] == [
+    # 3 consolidated whole-page SWA pools (1 tag) + 2 ring pools = 5 pools
+    assert len(manifest.pools) == 5
+    swa_entries = [p for p in manifest.pools if p.tag == "dsv4.swa.g0"]
+    assert [p.base_offset_bytes for p in swa_entries] == [
+        0,
         swa_page_bytes,
         2 * swa_page_bytes,
     ]

@@ -535,28 +535,36 @@ def lower_dsv4_row_spans(
     # Every page but the last is a full page whose span depends only on the
     # page ordinal and the geometry, so the full-page spans (and their wire
     # tuples) are built once per geometry and shared by all requests.
-    full_spans, full_wire = _dsv4_full_page_spans(
-        live_bytes_per_block, transfer_rank, parallelism, num_pages - 1
-    )
-    # Owned full pages are transfer_rank, transfer_rank + parallelism, ...
-    num_full = len(range(transfer_rank, num_pages - 1, parallelism))
-    spans = full_spans[:num_full]
-    wire = full_wire[:num_full]
-    declared_bytes = num_full * live_bytes_per_block
-    last = num_pages - 1
-    if last % parallelism == transfer_rank:
-        offset = last * live_bytes_per_block
-        spans += (
-            PoolByteSpan(
-                src_block_ordinal=last,
-                src_offset_bytes=0,
-                dst_block_index=0,
-                dst_offset_bytes=offset,
-                size_bytes=tail_bytes,
-            ),
+    if tail_bytes == live_bytes_per_block:
+        full_spans, full_wire = _dsv4_full_page_spans(
+            live_bytes_per_block, transfer_rank, parallelism, num_pages
         )
-        wire += ((last, 0, 0, offset, tail_bytes, 0, 0, 1, -1),)
-        declared_bytes += tail_bytes
+        num_owned = len(range(transfer_rank, num_pages, parallelism))
+        spans = full_spans[:num_owned]
+        wire = full_wire[:num_owned]
+        declared_bytes = num_owned * live_bytes_per_block
+    else:
+        full_spans, full_wire = _dsv4_full_page_spans(
+            live_bytes_per_block, transfer_rank, parallelism, num_pages - 1
+        )
+        num_full = len(range(transfer_rank, num_pages - 1, parallelism))
+        spans = full_spans[:num_full]
+        wire = full_wire[:num_full]
+        declared_bytes = num_full * live_bytes_per_block
+        last = num_pages - 1
+        if last % parallelism == transfer_rank:
+            offset = last * live_bytes_per_block
+            spans += (
+                PoolByteSpan(
+                    src_block_ordinal=last,
+                    src_offset_bytes=0,
+                    dst_block_index=0,
+                    dst_offset_bytes=offset,
+                    size_bytes=tail_bytes,
+                ),
+            )
+            wire += ((last, 0, 0, offset, tail_bytes, 0, 0, 1, -1),)
+            declared_bytes += tail_bytes
     return PoolSpanRegistration(
         tag=tag,
         block_ids=tuple(map(int, block_ids)),
@@ -573,11 +581,14 @@ _DSV4_FULL_PAGE_SPANS: dict[
     tuple[int, int, int],
     tuple[tuple[PoolByteSpan, ...], tuple[tuple[int, ...], ...]],
 ] = {}
+_DSV4_FULL_PAGE_SPANS_MAX_KEYS = 64
 
 
 def _dsv4_full_page_spans(
     live_bytes_per_block: int, transfer_rank: int, parallelism: int, num_pages: int
 ) -> tuple[tuple[PoolByteSpan, ...], tuple[tuple[int, ...], ...]]:
+    if num_pages <= 0:
+        return (), ()
     key = (live_bytes_per_block, transfer_rank, parallelism)
     cached = _DSV4_FULL_PAGE_SPANS.get(key)
     if cached is not None and len(cached[0]) >= len(
@@ -604,5 +615,9 @@ def _dsv4_full_page_spans(
         (page, 0, 0, page * live_bytes_per_block, live_bytes_per_block, 0, 0, 1, -1)
         for page in pages
     )
+    if key not in _DSV4_FULL_PAGE_SPANS and (
+        len(_DSV4_FULL_PAGE_SPANS) >= _DSV4_FULL_PAGE_SPANS_MAX_KEYS
+    ):
+        _DSV4_FULL_PAGE_SPANS.pop(next(iter(_DSV4_FULL_PAGE_SPANS)))
     _DSV4_FULL_PAGE_SPANS[key] = (spans, wire)
     return spans, wire

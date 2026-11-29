@@ -894,7 +894,7 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         if use_raiden and _use_raiden_stage3_transport():
             speculative_depths: set[int] = set()
             for index, group in enumerate(kv_cache_config.kv_cache_groups):
-                spec = group.kv_cache_spec
+                spec = _stage3_unwrap_group_spec(group.kv_cache_spec)
                 if isinstance(spec, MambaSpec):
                     self._stage3_mamba_group_indices.append(index)
                     speculative_depths.add(spec.num_speculative_blocks)
@@ -1120,6 +1120,15 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         assert self.connector_worker is not None
         return self.connector_worker.get_finished(finished_req_ids)
+
+    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+        scheduler = self.connector_scheduler
+        fn = getattr(scheduler, "get_loaded_kv_cache_group_ids", None)
+        if fn is not None:
+            loaded = fn(request)
+            if loaded is not None:
+                return loaded
+        return super().get_loaded_kv_cache_group_ids(request)
 
     def skips_prefix_replay(self, request: "Request") -> bool:
         """Read by the (patched) vLLM scheduler: this request's load restores
@@ -1679,7 +1688,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         where the extra token changes nothing anyone reads.
         """
         return bool(self._stage3_mamba_group_indices) or any(
-            group.window_tokens for group in self._stage3_transfer_groups
+            group.window_tokens or group.slot
+            for group in self._stage3_transfer_groups
         )
 
     def on_new_request(self, request: "Request") -> None:
@@ -1791,6 +1801,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             owner = self._stage3_active_source_req_ids.get(source_req_id or "")
             if owner is None or owner == request.request_id:
                 self._enqueue_stage3_release(request)
+        self._stage3_local_hit_tokens.pop(request.request_id, None)
+        self._stage3_exact_load_reqs.discard(request.request_id)
         super()._reject_kv_transfer_params(request, params, reason)
 
     def get_num_new_matched_tokens(
@@ -1932,6 +1944,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         """Declares a destination transfer without source physical IDs."""
         local_hit_tokens = self._stage3_local_hit_tokens.pop(request.request_id, 0)
         if num_external_tokens <= 0:
+            self._stage3_exact_load_reqs.discard(request.request_id)
             # First admission with a full local prefix hit: nothing to pull,
             # but the producer holds a request-block registration pinned until
             # unless released. request.num_computed_tokens is still 0 here
@@ -2027,21 +2040,33 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 f"external={external_tokens}, num_tokens={num_tokens}",
             )
             return
-        if multi_group and self._stage3_exact_loads_enabled():
-            # DSv4: the local hit's pages of the prefix-cacheable groups stay;
-            # everything past it, plus the sliding-window and ring groups at
-            # the producer's length, travels.
-            skip_tokens = int(local_hit_tokens)
-            reason = self._stage3_dsv4_skip_reason(
-                skip_tokens, external_tokens, num_tokens
-            )
-            if reason is not None:
-                self._fail_load(request, local_block_ids, reason)
+        if multi_group:
+            if self._stage3_exact_loads_enabled():
+                # DSv4: the local hit's pages of the prefix-cacheable groups
+                # stay; everything past it, plus SWA and ring groups, travels.
+                skip_tokens = int(local_hit_tokens)
+                reason = self._stage3_dsv4_skip_reason(
+                    skip_tokens, external_tokens, num_tokens
+                )
+                if reason is not None:
+                    self._fail_load(request, local_block_ids, reason)
+                    return
+            elif local_hit_tokens > 0 or external_tokens != num_tokens:
+                self._fail_load(
+                    request,
+                    local_block_ids,
+                    "Stage-3 multi-group load with a local prefix hit requires "
+                    "TPU_RAIDEN_PREFIX_AWARE_LOAD=1: "
+                    f"local_hit={local_hit_tokens}, external={external_tokens}, "
+                    f"num_tokens={num_tokens}",
+                )
                 return
+            else:
+                skip_tokens = 0
         else:
             skip_tokens = (
                 num_tokens - external_tokens
-                if (self._stage3_prefix_aware_load_enabled and not multi_group)
+                if self._stage3_prefix_aware_load_enabled
                 else 0
             )
         if skip_tokens and not multi_group:
@@ -2165,6 +2190,15 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             and len(self._stage3_transfer_groups) > 1
         )
 
+    def get_loaded_kv_cache_group_ids(
+        self, request: "Request"
+    ) -> tuple[int, ...] | None:
+        if request.request_id in self._stage3_exact_load_reqs:
+            return tuple(
+                group.cache_group_index for group in self._stage3_transfer_groups
+            )
+        return None
+
     def skips_prefix_replay(self, request: "Request") -> bool:
         return request.request_id in self._stage3_exact_load_reqs
 
@@ -2191,6 +2225,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         self, request: "Request", local_block_ids: list[int], reason: str
     ) -> None:
         """Fails one admitted request's remote load."""
+        self._stage3_local_hit_tokens.pop(request.request_id, None)
+        self._stage3_exact_load_reqs.discard(request.request_id)
         logger.error(
             "Failing the remote KV load for req_id=%s: %s", request.request_id, reason
         )
@@ -5869,7 +5905,9 @@ class TPURaidenConnectorWorker:
             fa_skip_bytes = 0
             clip_kwargs: dict[str, Any] = {}
             if skip_tokens > 0 and _use_raiden_dsv4_admission():
-                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(req_meta)
+                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(req_meta) + [
+                    0
+                ] * (len(transfer_tags) - fa_tag_count)
             elif skip_tokens > 0:
                 token_bytes = self._stage3_fa_token_bytes(
                     int(self.vllm_config.cache_config.block_size)
@@ -6397,7 +6435,9 @@ class TPURaidenConnectorWorker:
             fa_skip_bytes = 0
             clip_kwargs: dict[str, Any] = {}
             if skip_tokens > 0 and _use_raiden_dsv4_admission():
-                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(req_meta)
+                clip_kwargs["dst_skip_bytes"] = self._stage3_dsv4_skip_bytes(req_meta) + [
+                    0
+                ] * (len(transfer_tags) - fa_tag_count)
             elif skip_tokens > 0:
                 if _raiden_seq_on_lane_layout():
                     from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501

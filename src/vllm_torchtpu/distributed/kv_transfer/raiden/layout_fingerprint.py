@@ -357,48 +357,53 @@ def _measure_packed_row_layouts(
         tag = class_tag(pool.tag)
         tensor = manifest.storages[pool.storage_index]
         shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
-        word_rows_1d = (
-            len(shape) == 1
-            and int(tensor.element_size()) == 4
-            and len(pool.regions) == 1
-        )
-        word_rows_2d = (
-            len(shape) == 2
-            and int(tensor.element_size()) == 4
-            and len(pool.regions) == 1
-        )
-        # Rank-3 pages of any element width are row arrays too: DSv4 CSA word
-        # pools are int32, and DeepSeek-V4.1's private CSA2 SWA pool is a BF16
-        # [pages, rows, width] owner. Either way the tile check below admits
-        # only layouts where a row prefix is a byte prefix of the page.
-        word_rows = len(shape) == 3 or word_rows_2d or word_rows_1d
-        if len(shape) != 4 and not word_rows:
-            raise RuntimeError(
-                f"admitted {pool.tag} storage must be rank-4: shape={shape} "
-                f"element_size={int(tensor.element_size())}"
-            )
-        region = pool.regions[0] if (word_rows_2d or word_rows_1d) else None
-        shape_key = (
-            (int(region.num_units), int(region.unit_bytes), shape[-1])
-            if region is not None
-            else shape
-        )
-        known = shape_by_tag.setdefault(tag, shape_key)
-        if known != shape_key:
-            raise RuntimeError(
-                f"admitted {pool.tag} storages disagree on shape: {known} vs {shape_key}"
-            )
-        # A pool that moves each page as one whole unit copies raw page bytes,
-        # which is exact under any physical order or tiling.
-        page_bytes = (
-            math.prod(shape[1:]) * int(tensor.element_size()) if len(shape) >= 2 else 0
-        )
+        itemsize = int(tensor.element_size())
+        # A rank >= 3 pool that moves each page as one whole unit copies raw
+        # page bytes, which is exact under any physical order or tiling. Flat
+        # 1D/2D shared pools are row arrays, not [pages, ...] owners, so they
+        # still require natural order and aligned tile padding.
+        page_bytes = math.prod(shape[1:]) * itemsize if len(shape) >= 3 else 0
         whole_page = (
             len(pool.regions) == 1
             and int(pool.regions[0].num_units) == 1
             and page_bytes > 0
             and int(pool.regions[0].unit_bytes) == page_bytes
         )
+        word_rows_1d = len(shape) == 1 and itemsize == 4 and len(pool.regions) == 1
+        word_rows_2d = len(shape) == 2 and itemsize == 4 and len(pool.regions) == 1
+        word_rows = (
+            (len(shape) == 3 and (itemsize == 4 or whole_page))
+            or word_rows_2d
+            or word_rows_1d
+        )
+        if len(shape) != 4 and not word_rows:
+            raise RuntimeError(
+                f"admitted {pool.tag} storage must be rank-4: shape={shape} "
+                f"element_size={itemsize}"
+            )
+        region = pool.regions[0] if (word_rows_2d or word_rows_1d) else None
+        if region is not None and (
+            int(region.unit_bytes) <= 0 or int(region.unit_bytes) % itemsize != 0
+        ):
+            raise RuntimeError(
+                f"admitted {pool.tag} region unit_bytes={int(region.unit_bytes)} "
+                f"must be a positive multiple of element_size={itemsize}"
+            )
+        shape_key = (
+            (
+                int(region.num_units),
+                int(region.unit_bytes),
+                1 if word_rows_1d else shape[-1],
+            )
+            if region is not None
+            else shape
+        )
+        known = shape_by_tag.setdefault(tag, shape_key)
+        if known != shape_key:
+            raise RuntimeError(
+                f"admitted {pool.tag} storages disagree on shape: "
+                f"{known} vs {shape_key}"
+            )
         layout = getter(tensor)
         if layout is None:
             raise RuntimeError(
@@ -409,16 +414,21 @@ def _measure_packed_row_layouts(
         tiles = tuple(tuple(int(dim) for dim in tile) for tile in raw_tiles)
         # The measured element bits are unreliable (0 for these tensors);
         # the dtype is authoritative.
-        element_bits = 8 * int(tensor.element_size())
+        element_bits = 8 * itemsize
         if region is not None:
             rows = int(region.num_units)
             width = shape[-1]
             packing = 1
             row_bytes = int(region.unit_bytes)
-            page_width = row_bytes // int(tensor.element_size())
+            page_width = row_bytes // itemsize
         else:
+            assert len(shape) >= 3
             rows, width = shape[1], shape[-1]
-            packing = 1 if word_rows else shape[2]
+            if word_rows:
+                packing = 1
+            else:
+                assert len(shape) == 4
+                packing = shape[2]
             row_bytes = packing * width * element_bits // 8
             page_width = width
         if page_tokens is not None:
@@ -440,19 +450,28 @@ def _measure_packed_row_layouts(
                 f"minor_to_major={minor_to_major}"
             )
         if word_rows_1d:
-            tiles_ok = len(tiles) <= 1
+            tiles_ok = not tiles or (
+                len(tiles) == 1
+                and len(tiles[0]) == 1
+                and tiles[0][0] > 0
+                and shape[0] % tiles[0][0] == 0
+            )
         elif word_rows_2d:
             tiles_ok = (
                 len(tiles) == 1
+                and len(tiles[0]) == 2
+                and tiles[0][0] > 0
                 and tiles[0][1] == width
                 and shape[0] % tiles[0][0] == 0
             )
         elif word_rows:
-            # A row prefix is a byte prefix only under one tile level that
-            # spans the row and divides the page. XLA shrinks the (8, 128)
-            # tile on pages under 8 rows rather than padding them.
-            tiles_ok = len(tiles) == 1 and tiles[0][1] == width
-            tiles_ok = tiles_ok and rows % tiles[0][0] == 0
+            tiles_ok = (
+                len(tiles) == 1
+                and len(tiles[0]) == 2
+                and tiles[0][0] > 0
+                and tiles[0][1] == width
+                and rows % tiles[0][0] == 0
+            )
         else:
             tiles_ok = tiles == ((packing, 128), (packing, 1))
         if not tiles_ok and not whole_page:
@@ -460,7 +479,7 @@ def _measure_packed_row_layouts(
                 "Packed-row transfers require the packed tile shape "
                 f"(({packing},128),({packing},1)): tag={pool.tag}, "
                 f"layer={pool.layer_name}, shape={shape}, "
-                f"element_size={int(tensor.element_size())}, tiles={tiles}"
+                f"element_size={itemsize}, tiles={tiles}"
             )
         measured = per_tag.setdefault(
             tag,

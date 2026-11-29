@@ -1374,13 +1374,7 @@ def build_glm_mla_pool_manifest(
 DSV4_STATE_CACHE_SUFFIX = ".compressor.state_cache"
 DSV4_INDEXER_CACHE_SUFFIX = ".indexer.k_cache"
 DSV41_SWA_CACHE_SUFFIX = ".swa_cache"
-# CSA2 plane-major SWA pages: one pool per plane, sharing the group's block
-# table exactly as `dsv4.csa.nope` and `dsv4.csa.rope.scale` do.
-TAG_DSV41_SWA_PLANES = ("dsv4.swa.p0", "dsv4.swa.p1")
 DSV4_CSA_COMPRESS_RATIO = 4
-# Halfplane Index-K: records per int32[128] owner row (see
-# vllm_torchtpu.kernels.deepseek_v41.index_key_layout.SLOTS).
-DSV41_INDEX_RECORDS_PER_ROW = 2
 
 _DSV4_STATE_TAG_BY_KV_TAG = {
     TAG_DSV4_CSA_NOPE: TAG_DSV4_STATE_CSA,
@@ -1632,51 +1626,32 @@ def _build_dsv41_pool_manifest(
     raw_tensors: Sequence[Any],
     materialized: Any,
 ) -> PoolManifest:
-    """Builds the Pool Manifest for DeepSeek-V4.1 shared word-row KV pools."""
+    """Builds the Pool Manifest for DeepSeek-V4.1 shared word-row KV pools.
+
+    Every SWA cache (shared int32 token-pair, legacy plane-major, token-major,
+    block-outer multi-layer, or private BF16) is emitted as a single contiguous
+    whole-page ``dsv4.swa.g<N>`` pool. Moving the full page avoids packing
+    assumptions on partial tail pages (e.g. token-pair 16-bit halves) and keeps
+    one pool/tag per SWA layer instead of splitting into half-page planes.
+    """
     layouts = getattr(materialized, "native_cache_layouts", None) or {}
     raw_by_layer = getattr(materialized, "native_raw_cache", None) or {}
-    rope_pools = getattr(materialized, "rope_pools", None) or {}
     scale_pools = getattr(materialized, "scale_pools", None) or {}
-    csa2_layers = frozenset(getattr(materialized, "csa2_layers", None) or ())
-    swa_word_layers = frozenset(getattr(materialized, "swa_word_layers", None) or ())
+    if getattr(materialized, "rope_pools", None):
+        raise ManifestError(
+            "DSv4.1 Stage-3 admission does not support legacy rope_pools; "
+            "use scale_pools"
+        )
     if not layouts:
         raise ManifestError("DSv4.1 materialized KV cache has no native_cache_layouts")
-
-    def _swa_plane_major(layer_name: str) -> bool:
-        """Whether this SWA cache is written by the CSA2 plane-major kernel.
-
-        `write_swa_word_pool` stores token t of a P-token page at word rows
-        t (plane 0) and P + t (plane 1), 512 bytes each. The upstream view
-        shape ([blocks, P, 1024 B]) describes the same bytes but not that
-        order, so a row-prefix transfer against the view would ship plane 0
-        of 2n tokens and none of plane 1.
-
-        Which layers write plane-major is a per-layer kernel property, not a
-        count to assume: on DeepSeek-V4.1 Flash every layer with a compress
-        ratio (layers 2..39, `_csa2=True`, KV-sharing layers included) does,
-        while the two layers without a compressor (layers 0..1, compress
-        ratio 0, `_csa2=False`) write token-major 1024-byte rows. The
-        materialized cache carries the exact per-layer `_tpu_swa_words` flag;
-        the owner's membership in `csa2_layers` is the fallback
-        (`<owner>.swa_cache`).
-        """
-        if layer_name in swa_word_layers:
-            return True
-        if swa_word_layers:
-            return False
-        if not csa2_layers:
-            return False
-        owner = layer_name.rsplit(DSV41_SWA_CACHE_SUFFIX, 1)[0]
-        return owner in csa2_layers or any(
-            owner.startswith(name + ".") for name in csa2_layers
-        )
 
     storages = _StorageTable()
     for raw in raw_tensors:
         storages.index_for(raw)
 
     pools: list[PoolEntry] = []
-    claimed_ranges: dict[tuple[int, int], list[tuple[int, int, str]]] = {}
+    # (group_idx, storage_idx) -> list of (base, stride, live, bbox_end, layer)
+    claimed_ranges: dict[tuple[int, int], list[tuple[int, int, int, int, str]]] = {}
 
     def _claim_range(
         group_idx: int,
@@ -1684,24 +1659,42 @@ def _build_dsv41_pool_manifest(
         base_offset: int,
         live_bytes: int,
         stride: int,
+        num_blocks: int,
+        storage_nbytes: int,
         layer: str,
     ) -> None:
-        page_offset = base_offset % stride if stride > 0 else base_offset
-        end_offset = page_offset + live_bytes
-        if stride > 0 and end_offset > stride:
+        if num_blocks <= 0 or live_bytes <= 0 or stride <= 0 or base_offset < 0:
             raise ManifestError(
-                f"DSv4.1 layer {layer} live range [{page_offset}, {end_offset}) "
+                f"DSv4.1 layer {layer} has invalid geometry: "
+                f"base_offset={base_offset}, live_bytes={live_bytes}, "
+                f"stride={stride}, num_blocks={num_blocks}"
+            )
+        if live_bytes > stride:
+            raise ManifestError(
+                f"DSv4.1 layer {layer} live size {live_bytes} "
                 f"exceeds block stride {stride}"
             )
+        bbox_end = base_offset + (num_blocks - 1) * stride + live_bytes
+        if bbox_end > storage_nbytes:
+            raise ManifestError(
+                f"DSv4.1 layer {layer} byte range [{base_offset}, {bbox_end}) "
+                f"exceeds storage size {storage_nbytes}"
+            )
         existing = claimed_ranges.setdefault((group_idx, storage_idx), [])
-        for prev_start, prev_end, prev_layer in existing:
-            if page_offset < prev_end and prev_start < end_offset:
-                raise ManifestError(
-                    f"DSv4.1 layers {prev_layer} and {layer} overlap in "
-                    f"(group={group_idx}, storage={storage_idx}): "
-                    f"[{prev_start}, {prev_end}) vs [{page_offset}, {end_offset})"
-                )
-        existing.append((page_offset, end_offset, layer))
+        for prev_base, prev_stride, prev_live, prev_end, prev_layer in existing:
+            if bbox_end <= prev_base or prev_end <= base_offset:
+                continue
+            if stride == prev_stride:
+                delta = (base_offset - prev_base) % stride
+                if delta >= prev_live and (stride - delta) >= live_bytes:
+                    continue
+            raise ManifestError(
+                f"DSv4.1 layers {prev_layer} and {layer} overlap in "
+                f"(group={group_idx}, storage={storage_idx}): "
+                f"base={prev_base} stride={prev_stride} live={prev_live} vs "
+                f"base={base_offset} stride={stride} live={live_bytes}"
+            )
+        existing.append((base_offset, stride, live_bytes, bbox_end, layer))
 
     for group_index, group in enumerate(kv_cache_groups):
         for layer_name in group.layer_names:
@@ -1718,6 +1711,11 @@ def _build_dsv41_pool_manifest(
                     f"DSv4.1 layer {layer_name} requires a single-bank raw pool"
                 )
             shape, dtype, stride_bytes, offset_bytes = layouts[layer_name]
+            if len(shape) < 2:
+                raise ManifestError(
+                    f"DSv4.1 layer {layer_name} shape must be at least rank-2: "
+                    f"got {shape}"
+                )
             num_blocks, rows = int(shape[0]), int(shape[1])
             itemsize = int(
                 getattr(dtype, "itemsize", 0)
@@ -1726,14 +1724,15 @@ def _build_dsv41_pool_manifest(
             row_bytes = math.prod(int(d) for d in shape[2:]) * itemsize
             stride_bytes = int(stride_bytes)
             offset_bytes = int(offset_bytes)
+            raw_itemsize = _element_size(raw)
+            raw_nbytes = _nbytes(raw)
             spec = _dsv4_layer_spec(group.kv_cache_spec, layer_name)
             tokens_per_state = int(getattr(spec, "tokens_per_state", 1) or 1)
 
-            rope = rope_pools.get(layer_name)
             scale = scale_pools.get(layer_name)
-            if isinstance(rope, tuple) or isinstance(scale, tuple):
+            if isinstance(scale, tuple):
                 raise ManifestError(
-                    f"DSv4.1 layer {layer_name} companion pool must be single-bank"
+                    f"DSv4.1 layer {layer_name} scale companion must be single-bank"
                 )
 
             if layer_name.endswith(DSV4_STATE_CACHE_SUFFIX):
@@ -1743,116 +1742,42 @@ def _build_dsv41_pool_manifest(
                     if kv_layer.endswith(DSV4_INDEXER_CACHE_SUFFIX)
                     else TAG_DSV4_STATE_CSA
                 )
-            elif "swa_cache" in layer_name:
+            elif layer_name.endswith(DSV41_SWA_CACHE_SUFFIX):
                 tag_base = TAG_DSV4_SWA
             elif layer_name.endswith(DSV4_INDEXER_CACHE_SUFFIX):
                 tag_base = f"{TAG_DSV4_IDX}.r{tokens_per_state}"
             else:
-                has_companion = (rope is not None) or (scale is not None)
-                base = TAG_DSV4_CSA_NOPE if has_companion else TAG_DSV4_HCA
+                base = TAG_DSV4_CSA_NOPE if scale is not None else TAG_DSV4_HCA
                 tag_base = f"{base}.r{tokens_per_state}"
 
             storage_index = storages.index_for(raw)
-            if tag_base == TAG_DSV4_SWA and _element_size(raw) != 4:
-                # DeepSeek-V4.1 private CSA2 SWA pool: its own BF16 [pages,
-                # rows, width] owner (not a view of the shared int32 word
-                # pool, whose SWA pages are plane-major below) that XLA tiles ((8, 128), (2, 1)), so neither a
-                # token row nor a plane is a byte range of the page. Pages
-                # travel whole: a raw page copy is exact whatever the tiling,
-                # and the rows past a partial tail page are rewritten by the
-                # receiver before its window reads them.
-                page_bytes = rows * row_bytes
-                if stride_bytes < page_bytes:
-                    raise ManifestError(
-                        f"DSv4.1 SWA cache {layer_name} page stride {stride_bytes} "
-                        f"is smaller than its {page_bytes}-byte page"
-                    )
-                _claim_range(
-                    group_index,
-                    storage_index,
-                    offset_bytes,
-                    page_bytes,
-                    stride_bytes,
-                    layer_name,
-                )
-                pools.append(
-                    PoolEntry(
-                        tag=dsv4_group_tag(tag_base, group_index),
-                        layer_name=layer_name,
-                        storage_index=storage_index,
-                        base_offset_bytes=offset_bytes,
-                        block_stride_bytes=stride_bytes,
-                        num_blocks=num_blocks,
-                        regions=_dsv4_row_region(row_bytes=page_bytes, num_rows=1),
-                        dtype_tag=_dtype_tag(raw),
-                    )
-                )
-                continue
-            if tag_base == TAG_DSV4_SWA and _swa_plane_major(layer_name):
-                # Plane-major page: [plane 0: rows x 512 B][plane 1: rows x 512 B].
-                # Token t lives at row t of each plane, so each plane is its own
-                # row-prefix pool and both must travel.
-                plane_rows = rows
-                plane_row_bytes = row_bytes // 2
-                if plane_row_bytes * 2 != row_bytes or plane_row_bytes != 512:
-                    raise ManifestError(
-                        f"DSv4.1 CSA2 SWA cache {layer_name} needs 1024-byte token "
-                        f"rows (two 512-byte planes); got row_bytes={row_bytes}"
-                    )
-                plane_bytes = 2 * plane_rows * plane_row_bytes
-                if (
-                    stride_bytes < plane_bytes
-                    or stride_bytes % DSV41_OWNER_ROW_BYTES
-                    or offset_bytes % DSV41_OWNER_ROW_BYTES
+            owner_row_bytes = DSV41_OWNER_ROW_BYTES
+            if tag_base == TAG_DSV4_SWA:
+                live_bytes = rows * row_bytes
+                if raw_itemsize == 4 and (
+                    offset_bytes % owner_row_bytes
+                    or stride_bytes % owner_row_bytes
+                    or live_bytes % owner_row_bytes
                 ):
                     raise ManifestError(
-                        f"DSv4.1 CSA2 SWA cache {layer_name} page stride "
-                        f"{stride_bytes} (offset {offset_bytes}) cannot hold "
-                        f"512-byte-aligned planes of {plane_rows} rows"
+                        f"DSv4.1 word-pool SWA cache {layer_name} must align to "
+                        f"{owner_row_bytes}-byte owner rows: "
+                        f"page_bytes={live_bytes}, offset={offset_bytes}, "
+                        f"stride={stride_bytes}"
                     )
-                for plane, plane_tag in enumerate(TAG_DSV41_SWA_PLANES):
-                    plane_offset = offset_bytes + plane * plane_rows * plane_row_bytes
-                    _claim_range(
-                        group_index,
-                        storage_index,
-                        plane_offset,
-                        plane_rows * plane_row_bytes,
-                        stride_bytes,
-                        f"{layer_name}.p{plane}",
+                unit_rows, unit_bytes = 1, live_bytes
+            elif layer_name.endswith(DSV4_INDEXER_CACHE_SUFFIX):
+                if itemsize != 1 or row_bytes != DSV41_PACKED_FP8_INDEX_RECORD_BYTES:
+                    raise ManifestError(
+                        f"DSv4.1 Index-K cache {layer_name} requires packed "
+                        f"{DSV41_PACKED_FP8_INDEX_RECORD_BYTES}-byte FP8 records: "
+                        f"got itemsize={itemsize}, row_bytes={row_bytes}"
                     )
-                    pools.append(
-                        PoolEntry(
-                            tag=dsv4_group_tag(plane_tag, group_index),
-                            layer_name=layer_name,
-                            storage_index=storage_index,
-                            base_offset_bytes=plane_offset,
-                            block_stride_bytes=stride_bytes,
-                            num_blocks=num_blocks,
-                            regions=_dsv4_row_region(
-                                row_bytes=plane_row_bytes, num_rows=plane_rows
-                            ),
-                            dtype_tag=_dtype_tag(raw),
-                        )
-                    )
-                continue
-            packed_fp8_index = (
-                layer_name.endswith(DSV4_INDEXER_CACHE_SUFFIX)
-                and itemsize == 1
-                and row_bytes == DSV41_PACKED_FP8_INDEX_RECORD_BYTES
-            )
-            if packed_fp8_index:
-                # Packed FP8 Index-K (upstream indexer_cache.PackedFP8IndexCacheRows):
-                # a page of `rows` 132-byte records is stored transposed in
-                # ceil(rows * 132 / 512) whole 512-byte owner rows, so no row
-                # prefix of the page is a prefix of its tokens. The page travels
-                # whole as one unit; a partial tail page ships its unused record
-                # slots too, which the receiver's freshly allocated page ignores.
-                owner_row_bytes = DSV41_OWNER_ROW_BYTES
                 page_bytes = -(-rows * row_bytes // owner_row_bytes) * owner_row_bytes
                 if (
                     offset_bytes % owner_row_bytes
                     or stride_bytes % owner_row_bytes
-                    or (stride_bytes < page_bytes)
+                    or stride_bytes < page_bytes
                 ):
                     raise ManifestError(
                         f"DSv4.1 packed FP8 Index-K cache {layer_name} pages must "
@@ -1861,37 +1786,21 @@ def _build_dsv41_pool_manifest(
                         f"stride={stride_bytes}"
                     )
                 live_bytes = page_bytes
+                unit_rows, unit_bytes = 1, live_bytes
             else:
                 live_bytes = rows * row_bytes
+                unit_rows, unit_bytes = rows, row_bytes
+
             _claim_range(
                 group_index,
                 storage_index,
                 offset_bytes,
                 live_bytes,
                 stride_bytes,
+                num_blocks,
+                raw_nbytes,
                 layer_name,
             )
-            unit_rows, unit_bytes = rows, row_bytes
-            if packed_fp8_index:
-                unit_rows, unit_bytes = 1, live_bytes
-            elif layer_name.endswith(DSV4_INDEXER_CACHE_SUFFIX):
-                # Halfplane Index-K packs two records into each int32[128]
-                # owner row (low/high 16 bits of every word), so a record is
-                # not a byte range of its own: half a row carries half the
-                # channels of both records. A page still covers whole owner
-                # rows (IndexCacheRows enforces even rows, offset and stride),
-                # so it travels as owner rows and a partial tail rounds up to
-                # a whole row; the extra record is an unused sibling slot.
-                slots = DSV41_INDEX_RECORDS_PER_ROW
-                if rows % slots or offset_bytes % (row_bytes * slots) or (
-                    stride_bytes % (row_bytes * slots)
-                ):
-                    raise ManifestError(
-                        f"DSv4.1 Index-K cache {layer_name} pages must cover whole "
-                        f"{slots}-record owner rows: rows={rows}, "
-                        f"offset={offset_bytes}, stride={stride_bytes}"
-                    )
-                unit_rows, unit_bytes = rows // slots, row_bytes * slots
             pools.append(
                 PoolEntry(
                     tag=dsv4_group_tag(tag_base, group_index),
@@ -1907,35 +1816,13 @@ def _build_dsv41_pool_manifest(
                 )
             )
 
-            if rope is not None:
-                rope_row_bytes = 128
-                rope_offset = offset_bytes // 4
-                rope_stride = stride_bytes // 4
-                rope_storage_index = storages.index_for(rope)
-                rope_tag_base = f"{TAG_DSV4_CSA_ROPE}.r{tokens_per_state}"
-                _claim_range(
-                    group_index,
-                    rope_storage_index,
-                    rope_offset,
-                    rows * rope_row_bytes,
-                    rope_stride,
-                    f"{layer_name}.rope",
-                )
-                pools.append(
-                    PoolEntry(
-                        tag=dsv4_group_tag(rope_tag_base, group_index),
-                        layer_name=layer_name,
-                        storage_index=rope_storage_index,
-                        base_offset_bytes=rope_offset,
-                        block_stride_bytes=rope_stride,
-                        num_blocks=num_blocks,
-                        regions=_dsv4_row_region(
-                            row_bytes=rope_row_bytes, num_rows=rows
-                        ),
-                        dtype_tag=_dtype_tag(rope),
+            if scale is not None:
+                if offset_bytes % owner_row_bytes or stride_bytes % owner_row_bytes:
+                    raise ManifestError(
+                        f"DSv4.1 scale companion for {layer_name} requires "
+                        f"{owner_row_bytes}-byte aligned main offsets/strides: "
+                        f"offset={offset_bytes}, stride={stride_bytes}"
                     )
-                )
-            elif scale is not None:
                 scale_row_bytes = 4
                 scale_offset = offset_bytes // 128
                 scale_stride = stride_bytes // 128
@@ -1947,6 +1834,8 @@ def _build_dsv41_pool_manifest(
                     scale_offset,
                     rows * scale_row_bytes,
                     scale_stride,
+                    num_blocks,
+                    _nbytes(scale),
                     f"{layer_name}.scale",
                 )
                 pools.append(
