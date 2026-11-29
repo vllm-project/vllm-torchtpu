@@ -330,3 +330,31 @@ def test_spec_decode_metadata_cache_miss_on_changed_inputs(device):
             f"{f} differs from uncached build"
         )
     assert np.array_equal(m2.draft_lengths_cpu, nd2)
+
+
+def test_spec_decode_metadata_drafts_on_device_skips_the_draft_upload(device):
+    # With drafts gathered on device, neither a cache miss nor a hit extracts
+    # or uploads the host drafts: draft_token_ids is the empty placeholder,
+    # and every index tensor equals the default build's.
+    input_ids = torch.arange(1, 21, dtype=torch.int32)
+    nd = np.array([3, 2], dtype=np.int32)
+    cu = np.array([4, 7], dtype=np.int32)
+    manager = _fresh_metadata_manager(device, input_ids)
+    miss = manager.get_spec_decode_metadata(nd, cu, 4, drafts_on_device=True)
+    hit = manager.get_spec_decode_metadata(nd, cu, 4, drafts_on_device=True)
+    ref = _fresh_metadata_manager(device, input_ids).get_spec_decode_metadata(nd, cu, 4)
+    for metadata in (miss, hit):
+        assert metadata.draft_token_ids.numel() == 0
+        assert metadata.draft_token_ids.device.type == device.type
+        for f in (
+            "draft_lengths",
+            "target_logits_indices",
+            "bonus_logits_indices",
+            "final_logits_indices",
+            "segment_ids",
+            "group_indices",
+        ):
+            assert torch.equal(getattr(metadata, f).cpu(), getattr(ref, f).cpu()), f
+    # The host drafts come back on a step that needs them.
+    host = manager.get_spec_decode_metadata(nd, cu, 4)
+    assert torch.equal(host.draft_token_ids.cpu(), ref.draft_token_ids.cpu())
