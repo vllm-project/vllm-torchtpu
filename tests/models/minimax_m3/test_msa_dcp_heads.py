@@ -260,37 +260,53 @@ def test_replica_rows_round_trip():
         )
 
 
+@pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize(
     "live,lanes,buffer",
     [(0, 1, 12), (5, 1, 12), (11, 1, 12), (12, 1, 12), (5, 0, 12), (37, 1, 38)],
 )
-def test_exchange_head_pages(live, lanes, buffer):
+def test_exchange_head_pages(live, lanes, buffer, split):
     """`lanes = 0`: the served (lane, dcp) mesh, with a lane axis of size 1.
-    A 38-page buffer: two chunks per part, the second ragged."""
+    A 38-page buffer: two chunks per part, the second ragged. `split`: the
+    `exchange_head_pages_start` / `_done` pair."""
     if len(jax.devices()) < DCP:
         pytest.skip(
             "needs 8 devices (XLA_FLAGS=--xla_force_host_platform_device_count=8)"
         )
+    on_tpu = jax.devices()[0].platform == "tpu"
+    if split and not on_tpu:
+        pytest.skip("interpret mode cannot carry semaphores between calls")
     rng = np.random.default_rng(live)
     num_pages, width = 40, 256
     caches = rng.integers(0, 256, (DCP, num_pages, 2, 4, HEADS * width), np.uint8)
     pages = rng.integers(0, num_pages, (DCP, buffer)).astype(np.int32)
     devices = np.asarray(jax.devices()[:DCP])
     mesh = Mesh(devices, ("dcp",)) if lanes else Mesh(devices[None], ("lane", "dcp"))
-    body = functools.partial(
-        msa_dcp_heads.exchange_head_pages,
-        axis="dcp",
-        dcp=DCP,
-        replicas=REPLICAS,
-        head_width=width,
-        interpret=True,
-    )
-    f = jax.shard_map(
-        lambda c, p, n, r: body(c, p[0], n, r)[None],
-        mesh=mesh,
-        in_specs=(P("dcp"), P("dcp"), P(), P("dcp")),
-        out_specs=P("dcp"),
-        check_vma=False,
+    group = dict(axis="dcp", dcp=DCP, replicas=REPLICAS, interpret=not on_tpu)
+    if split:
+
+        def body(c, p, n, r):
+            recv, *semaphores = msa_dcp_heads.exchange_head_pages_start(
+                c, p, n, r, head_width=width, **group
+            )
+            return msa_dcp_heads.exchange_head_pages_done(
+                recv, semaphores, n, r, **group
+            )
+
+    else:
+        body = functools.partial(
+            msa_dcp_heads.exchange_head_pages, head_width=width, **group
+        )
+    # One jitted program: the start's semaphores cannot leave it between
+    # calls (an eager shard_map crashed the TPU compiler copying them).
+    f = jax.jit(
+        jax.shard_map(
+            lambda c, p, n, r: body(c, p[0], n, r)[None],
+            mesh=mesh,
+            in_specs=(P("dcp"), P("dcp"), P(), P("dcp")),
+            out_specs=P("dcp"),
+            check_vma=False,
+        )
     )
     got = np.asarray(
         f(

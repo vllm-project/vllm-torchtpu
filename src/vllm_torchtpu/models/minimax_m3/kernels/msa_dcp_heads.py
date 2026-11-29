@@ -34,6 +34,7 @@ normalizes in one pass instead of merging bf16 partials.
 """
 
 import functools
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -685,6 +686,20 @@ def live_part(live: jax.Array, replica, replicas: int, part: int) -> jax.Array:
     return jnp.clip((live - replica + replicas - 1) // replicas, 0, part)
 
 
+def _signal_all(axis, dcp):
+    """Barrier over the group: every rank has entered the call, so every
+    rank's output buffer is live before any copy lands in it."""
+    barrier = pltpu.get_barrier_semaphore()
+    for d in range(dcp):
+        pl.semaphore_signal(
+            barrier,
+            inc=1,
+            device_id={axis: jnp.int32(d)},
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+    pl.semaphore_wait(barrier, dcp)
+
+
 def exchange_head_pages(
     kv_cache: jax.Array,
     pages: jax.Array,
@@ -747,16 +762,7 @@ def exchange_head_pages(
         me = rank_ref[0]
         replica = me % replicas
         counts = [live_part(live_ref[0], j, replicas, part) for j in range(replicas)]
-        barrier = pltpu.get_barrier_semaphore()
-        for d in range(dcp):
-            pl.semaphore_signal(
-                barrier,
-                inc=1,
-                device_id={axis: jnp.int32(d)},
-                device_id_type=pl.DeviceIdType.MESH,
-            )
-        # Every rank has entered the call: its output buffer is live.
-        pl.semaphore_wait(barrier, dcp)
+        _signal_all(axis, dcp)
 
         def count_of(r):
             count = counts[-1]
@@ -877,6 +883,206 @@ def exchange_head_pages(
     )(pages, live, rank, kv_cache)
 
 
+def exchange_head_pages_start(
+    kv_cache: jax.Array,
+    pages: jax.Array,
+    live: jax.Array,
+    rank: jax.Array,
+    *,
+    axis: str,
+    dcp: int,
+    replicas: int,
+    head_width: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, ...]:
+    """`exchange_head_pages` split in two: this call starts every page copy
+    (in `_EXCHANGE_CHUNK_PAGES`-page chunks, each chunk counted on its own
+    receive semaphore) and returns at once with the output buffer
+    still filling and its semaphores; `exchange_head_pages_done` forwards
+    each chunk to the other replicas once it has landed. Work between the
+    two runs while the pages cross the chips (the copies take no core time
+    once started). The cache must not be written before the done call. The
+    forwards' semaphores come from here too: the done call signals its
+    peers' with no barrier of its own, and the start's barrier is what makes
+    every peer hold them."""
+    _, rows, packing, width = kv_cache.shape
+    part = pages.shape[0] // replicas
+    chunk = min(_EXCHANGE_CHUNK_PAGES, part)
+    nchunks = -(-part // chunk)
+    if kv_cache.dtype != jnp.uint8:
+        raise ValueError(f"4-bit (uint8) caches only, got {kv_cache.dtype}")
+    if width != dcp // replicas * head_width:
+        raise ValueError(
+            f"cache rows {kv_cache.shape} do not hold {dcp // replicas} KV heads "
+            f"of {head_width} columns"
+        )
+
+    def kernel(pages_ref, live_ref, rank_ref, kv_ref, out_ref, send_sem, *rest):
+        recv_sems = rest[:nchunks]
+        me = rank_ref[0]
+        counts = [live_part(live_ref[0], j, replicas, part) for j in range(replicas)]
+        _signal_all(axis, dcp)
+
+        def sends(c):
+            def send(i, carry):
+                for d in range(dcp):
+                    head, j = divmod(d, replicas)
+
+                    def copy(d=d, head=head, j=j):
+                        columns = pl.ds(head * head_width, head_width)
+                        pltpu.make_async_remote_copy(
+                            kv_ref.at[pages_ref[j * part + i], :, :, columns],
+                            out_ref.at[j, me, i],
+                            send_sem,
+                            recv_sems[c],
+                            device_id={axis: d},
+                            device_id_type=pl.DeviceIdType.MESH,
+                        ).start()
+
+                    pl.when(i < counts[j])(copy)
+                return carry
+
+            end = jnp.minimum((c + 1) * chunk, counts[0])
+            jax.lax.fori_loop(c * chunk, end, send, 0)
+
+        # No bound in flight: once the DMA queue is full the issue waits for
+        # copies to finish, which need nothing from their receivers.
+        for c in range(nchunks):
+            pl.when(c * chunk < counts[0])(functools.partial(sends, c))
+
+    semaphore = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=3,
+            grid=(1,),
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=(
+                pl.BlockSpec(memory_space=pl.ANY),
+                *[semaphore] * (nchunks + 3),
+            ),
+        ),
+        # One scalar receive semaphore per chunk: a semaphore array passed
+        # from one call to the next crashed the TPU compiler (j-5c36f127).
+        out_shape=(
+            jax.ShapeDtypeStruct(
+                (replicas, dcp, part, rows, packing, head_width), kv_cache.dtype
+            ),
+            *[pltpu.SemaphoreType.DMA(())] * (nchunks + 3),
+        ),
+        compiler_params=pltpu.CompilerParams(collective_id=_EXCHANGE_COLLECTIVE_ID),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_exchange_head_pages_start",
+    )(pages, live, rank, kv_cache)
+
+
+def exchange_head_pages_done(
+    recv: jax.Array,
+    semaphores: Sequence[jax.Array],
+    live: jax.Array,
+    rank: jax.Array,
+    *,
+    axis: str,
+    dcp: int,
+    replicas: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Waits for the copies `exchange_head_pages_start` started, forwards
+    each chunk to the head's other replicas as it lands (as
+    `exchange_head_pages` forwards them) and returns the filled buffer."""
+    part = recv.shape[2]
+    heads = dcp // replicas
+    chunk = min(_EXCHANGE_CHUNK_PAGES, part)
+    nchunks = -(-part // chunk)
+
+    def kernel(live_ref, rank_ref, recv_in, send_sem, *rest):
+        del recv_in  # aliased to out_ref
+        *recv_sems, fwd_send, fwd_sem, out_ref = rest
+        me = rank_ref[0]
+        replica = me % replicas
+        counts = [live_part(live_ref[0], j, replicas, part) for j in range(replicas)]
+
+        def count_of(r):
+            count = counts[-1]
+            for j in range(replicas - 1):
+                count = jnp.where(r == j, counts[j], count)
+            return count
+
+        def chunks(n):
+            return (n + chunk - 1) // chunk
+
+        mine = count_of(replica)
+        peers = [me - replica + (replica + k) % replicas for k in range(1, replicas)]
+
+        def page_wait(sem):
+            def wait(i, carry):
+                page = out_ref.at[0, 0, 0]
+                pltpu.make_async_copy(page, page, sem).wait()
+                return carry
+
+            return wait
+
+        def forwards(c, op):
+            # Whole chunks, as `exchange_head_pages` forwards them.
+            start = jnp.minimum(c * chunk, part - chunk)
+            for peer in peers:
+                for src in range(dcp):
+                    page = out_ref.at[replica, src, pl.ds(start, chunk)]
+                    op(
+                        pltpu.make_async_remote_copy(
+                            page,
+                            page,
+                            fwd_send,
+                            fwd_sem,
+                            device_id={axis: peer},
+                            device_id_type=pl.DeviceIdType.MESH,
+                        )
+                    )
+
+        def receive_and_forward(c):
+            pages_in = jnp.minimum(mine - c * chunk, chunk)
+            jax.lax.fori_loop(0, pages_in * dcp, page_wait(recv_sems[c]), 0)
+            forwards(c, lambda copy: copy.start())
+            if c >= 2:
+                forwards(c - 2, lambda copy: copy.wait_send())
+
+        recv_chunks = chunks(mine)
+        for c in range(nchunks):
+            pl.when(c < recv_chunks)(functools.partial(receive_and_forward, c))
+        jax.lax.fori_loop(0, sum(counts) * heads, page_wait(send_sem), 0)
+
+        def drain(c, carry):
+            forwards(c, lambda copy: copy.wait_send())
+            return carry
+
+        jax.lax.fori_loop(jnp.maximum(recv_chunks - 2, 0), recv_chunks, drain, 0)
+        theirs = sum(
+            chunks(count_of((replica + k) % replicas)) for k in range(1, replicas)
+        )
+
+        def chunk_wait(i, carry):
+            page = out_ref.at[0, 0, pl.ds(0, chunk)]
+            pltpu.make_async_copy(page, page, fwd_sem).wait()
+            return carry
+
+        jax.lax.fori_loop(0, theirs * dcp, chunk_wait, 0)
+
+    semaphore = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(1,),
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)] + [semaphore] * (nchunks + 3),
+            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+        ),
+        out_shape=jax.ShapeDtypeStruct(recv.shape, recv.dtype),
+        input_output_aliases={2: 0},
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_exchange_head_pages_done",
+    )(live, rank, recv, *semaphores)
+
+
 def _exchange_pages(
     kv_cache,
     scale_cache,
@@ -903,9 +1109,6 @@ def _exchange_pages(
     head each receive a ``1 / replicas`` part of the scales over an
     all-to-all and share them with an all-gather inside the replica group
     (one chip's cores at c64)."""
-    num_pages = pages.shape[0]
-    part = num_pages // replicas
-    _, rows, packing, _ = kv_cache.shape
     heads = dcp // replicas
     if kv_cache.shape[3] != heads * head_width:
         raise ValueError(
@@ -923,6 +1126,89 @@ def _exchange_pages(
         head_width=head_width,
         interpret=interpret,
     )
+    recv_sc = _exchange_scales(
+        scale_cache, pages, dcp=dcp, replicas=replicas, axis=axis
+    )
+    return _exchanged(recv, recv_sc)
+
+
+def _exchanged(recv, recv_sc):
+    replicas, dcp, part, *page = recv.shape
+    num_pages = replicas * part
+    return (
+        recv.reshape(num_pages * dcp, *page),
+        recv_sc.reshape(num_pages * dcp, 2, recv_sc.shape[-1]),
+    )
+
+
+def _start_exchange(
+    kv_cache,
+    scale_cache,
+    pages,
+    live,
+    rank,
+    *,
+    dcp,
+    replicas,
+    head_width,
+    axis,
+    interpret,
+):
+    """`_exchange_pages` started: the copies run under the caller's next work
+    until `_finish_exchange`. Interpret mode cannot carry semaphores from one
+    call to the next: there the pages move at once, by `exchange_head_pages`."""
+    if interpret:
+        recv = exchange_head_pages(
+            kv_cache,
+            pages,
+            live.reshape(1),
+            rank.reshape(1),
+            axis=axis,
+            dcp=dcp,
+            replicas=replicas,
+            head_width=head_width,
+            interpret=interpret,
+        )
+        started = (recv,)
+    else:
+        started = exchange_head_pages_start(
+            kv_cache,
+            pages,
+            live.reshape(1),
+            rank.reshape(1),
+            axis=axis,
+            dcp=dcp,
+            replicas=replicas,
+            head_width=head_width,
+        )
+    recv_sc = _exchange_scales(
+        scale_cache, pages, dcp=dcp, replicas=replicas, axis=axis
+    )
+    return started, recv_sc
+
+
+def _finish_exchange(started, live, rank, *, dcp, replicas, axis, interpret):
+    """`_exchange_pages`'s result for a `_start_exchange`."""
+    (recv, *semaphores), recv_sc = started
+    if semaphores:
+        recv = exchange_head_pages_done(
+            recv,
+            semaphores,
+            live.reshape(1),
+            rank.reshape(1),
+            axis=axis,
+            dcp=dcp,
+            replicas=replicas,
+            interpret=interpret,
+        )
+    return _exchanged(recv, recv_sc)
+
+
+def _exchange_scales(scale_cache, pages, *, dcp, replicas, axis):
+    """The scales of `_exchange_pages`, ``[dcp, part * 2, lanes]`` per
+    replica part."""
+    part = pages.shape[0] // replicas
+    heads = dcp // replicas
     # Destination rank d = h * replicas + j gets part j of head h.
     sc = scale_cache[pages][:, : 2 * heads]  # K/V rows of every head
     sc = sc.reshape(replicas, part, heads, 2, sc.shape[-1])
@@ -935,8 +1221,7 @@ def _exchange_pages(
         recv_sc = jax.lax.all_gather(
             recv_sc, axis, axis_index_groups=groups, tiled=True
         )
-    recv = recv.reshape(num_pages * dcp, rows, packing, head_width)
-    return recv, recv_sc.reshape(num_pages * dcp, 2, recv_sc.shape[-1])
+    return recv_sc
 
 
 def _own_selection(
@@ -1007,7 +1292,8 @@ def _head_parallel_attend(
     Requests are attended in rounds of at most ``pages_per_seq`` logical
     blocks (one max-length request): each round exchanges the live pages
     of one page buffer and attends the round's rows in windows of one
-    kernel call."""
+    kernel call. The first round's pages cross the chips under this rank's
+    candidate merge and query exchange."""
     num_tokens, num_q_heads, head_dim = q.shape
     block_size = msa.page_size(kv_cache)
     max_num_seqs = seq_lens.shape[0]
@@ -1027,6 +1313,52 @@ def _head_parallel_attend(
     offset = rank % replicas * rows if split else 0
     if split:
         tokens = tuple(_interleave(x) for x in tokens)
+    seq_blocks = -(-seq_lens // (block_size * dcp))
+    blocks = jnp.where(hp_req, seq_blocks, 0)
+    seq_idx = jnp.arange(max_num_seqs, dtype=jnp.int32)
+
+    def plan_round(first):
+        csum = jnp.cumsum(jnp.where(seq_idx >= first, blocks, 0))
+        # A request never exceeds the buffer (the block table's width); always
+        # admitting `first` keeps the rounds moving if that ever broke.
+        in_round = (
+            hp_req & (seq_idx >= first) & ((csum <= capacity) | (seq_idx == first))
+        )
+        base = csum - blocks  # the request's first logical block in the buffer
+        total = jnp.max(jnp.where(in_round, csum, 0))
+        nxt = jnp.min(
+            jnp.where((seq_idx >= first) & ~in_round & hp_req, seq_idx, max_num_seqs)
+        )
+        return csum, in_round, base, total, nxt
+
+    def round_pages(plan):
+        csum, _, base, total, _ = plan
+        num_pages = part * replicas
+        # Buffer page b holds logical block l = b % part * replicas + b //
+        # part: logical block s - base[q] of request q.
+        buf = jnp.arange(num_pages, dtype=jnp.int32)
+        logical = buf % part * replicas + buf // part
+        q_of = jnp.searchsorted(csum, logical, side="right", method="compare_all")
+        q_of = jnp.minimum(q_of, max_num_seqs - 1)
+        j = jnp.clip(logical - base[q_of], 0, capacity - 1)
+        return jnp.where(logical < total, block_tables_2d[q_of, j], 0)
+
+    exchange = dict(dcp=dcp, replicas=replicas, axis=axis, interpret=interpret)
+    plan = plan_round(jnp.min(jnp.where(hp_req, seq_idx, max_num_seqs)))
+    started = _start_exchange(
+        kv_cache,
+        scale_cache,
+        round_pages(plan),
+        plan[3],
+        rank,
+        head_width=2 * head_dim,
+        **exchange,
+    )
+    # The work below runs after the copies start (it does not wait on them).
+    (pages_in_flight, *sems), recv_sc = started
+    pages_in_flight, candidates = jax.lax.optimization_barrier(
+        (pages_in_flight, candidates)
+    )
 
     selected = _own_selection(
         candidates.T,  # [G * 2K, T]: the score op's layout
@@ -1048,52 +1380,32 @@ def _head_parallel_attend(
         )
     elif not q_rotated:
         q = msa_fp4.rotate_queries(q)
-    seq_blocks = -(-seq_lens // (block_size * dcp))
-    blocks = jnp.where(hp_req, seq_blocks, 0)
-    seq_idx = jnp.arange(max_num_seqs, dtype=jnp.int32)
+    # ... and before the exchange is waited on.
+    pages_in_flight, q, selected = jax.lax.optimization_barrier(
+        (pages_in_flight, q, selected)
+    )
+    first_round = _finish_exchange(
+        ((pages_in_flight, *sems), recv_sc), plan[3], rank, **exchange
+    )
     # Rows per kernel call (the caller pads tokens to a block_q multiple).
     window = min(rows, msa_attention.MAX_TOKENS_PER_CALL)
     sel_block = jnp.maximum(selected, 0)
     own_block = pos // block_size
     limit = pos % block_size + 1
 
-    def plan_round(first):
-        csum = jnp.cumsum(jnp.where(seq_idx >= first, blocks, 0))
-        # A request never exceeds the buffer (the block table's width); always
-        # admitting `first` keeps the rounds moving if that ever broke.
-        in_round = (
-            hp_req & (seq_idx >= first) & ((csum <= capacity) | (seq_idx == first))
-        )
-        base = csum - blocks  # the request's first logical block in the buffer
-        total = jnp.max(jnp.where(in_round, csum, 0))
-        nxt = jnp.min(
-            jnp.where((seq_idx >= first) & ~in_round & hp_req, seq_idx, max_num_seqs)
-        )
-        return csum, in_round, base, total, nxt
-
-    def attend_round(plan, acc, merge, more=None):
+    def attend_round(plan, acc, merge, more=None, exchanged=None):
         csum, in_round, base, total, _ = plan
-        num_pages = part * replicas
-        # Buffer page b holds logical block l = b % part * replicas + b //
-        # part: logical block s - base[q] of request q.
-        buf = jnp.arange(num_pages, dtype=jnp.int32)
-        logical = buf % part * replicas + buf // part
-        q_of = jnp.searchsorted(csum, logical, side="right", method="compare_all")
-        q_of = jnp.minimum(q_of, max_num_seqs - 1)
-        j = jnp.clip(logical - base[q_of], 0, capacity - 1)
-        pages = jnp.where(logical < total, block_tables_2d[q_of, j], 0)
-        kv, sc = _exchange_pages(
-            kv_cache,
-            scale_cache,
-            pages,
-            total,
-            rank,
-            dcp=dcp,
-            replicas=replicas,
-            head_width=2 * head_dim,
-            axis=axis,
-            interpret=interpret,
-        )
+        if exchanged is None:
+            exchanged = _exchange_pages(
+                kv_cache,
+                scale_cache,
+                round_pages(plan),
+                total,
+                rank,
+                head_width=2 * head_dim,
+                **exchange,
+            )
+        kv, sc = exchanged
 
         def slot(base, block):
             # Logical block l = base + block // dcp of rank block % dcp.
@@ -1112,7 +1424,7 @@ def _head_parallel_attend(
         lo, hi = (jnp.clip(x - offset, 0, rows) for x in (lo, hi))
         if split:  # a request's rows are spread over the half
             lo, hi = 0, rows
-        page_table = jnp.arange(dcp * num_pages, dtype=jnp.int32)
+        page_table = jnp.arange(dcp * part * replicas, dtype=jnp.int32)
 
         attend = functools.partial(
             _attend_head,
@@ -1144,9 +1456,6 @@ def _head_parallel_attend(
 
         return jax.lax.fori_loop(0, -(-(hi - lo) // window), window_body, acc)
 
-    first = jnp.min(jnp.where(hp_req, seq_idx, max_num_seqs))
-    plan = plan_round(first)
-
     # Further rounds sit under a conditional: a while loop that reads the
     # cache makes XLA copy the whole cache ahead of it (0.45 ms per layer at
     # c64). It shares the first round's kernel pick (`_attend_head`): a cond
@@ -1161,7 +1470,11 @@ def _head_parallel_attend(
         return jax.lax.while_loop(lambda s: s[0] < max_num_seqs, body, state)[1]
 
     acc = attend_round(
-        plan, None, merge=False, more=(plan[4] < max_num_seqs, more_rounds)
+        plan,
+        None,
+        merge=False,
+        more=(plan[4] < max_num_seqs, more_rounds),
+        exchanged=first_round,
     )
     if split:
         return _replica_heads(*acc, rank, axis=axis, dcp=dcp, interpret=interpret)
