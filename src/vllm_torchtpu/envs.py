@@ -474,6 +474,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_STEP_KERNEL_METADATA: bool = False
     VLLM_TPU_CANDIDATE_SAMPLING: bool = False
     VLLM_TPU_CANDIDATE_ONESHOT_GATHER: bool = False
+    VLLM_TPU_MK_GREEDY_ONESHOT_GATHER: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
@@ -3019,6 +3020,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-gather, whose few-KiB payload costs its latency. Same values.
     "VLLM_TPU_CANDIDATE_ONESHOT_GATHER": env_bool(
         "VLLM_TPU_CANDIDATE_ONESHOT_GATHER"
+    ),
+    # The MK draft step and the MTP greedy tail exchange their per-rank greedy
+    # (max, index) pairs with the one-shot remote-DMA all-gather
+    # (megakernel/wholestep/tail.mesh_greedy_tokens) instead of XLA's
+    # all-gather, which costs its latency at this payload. Same tokens.
+    "VLLM_TPU_MK_GREEDY_ONESHOT_GATHER": env_bool(
+        "VLLM_TPU_MK_GREEDY_ONESHOT_GATHER"
     ),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the

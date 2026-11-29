@@ -40,6 +40,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives.oneshot_all_gather import oneshot_all_gather
+
 from ..blocks.hc import HCSublayer
 from ..exec_spec import ExecSpec
 from ..models.qwen38 import QWEN38_SEGMENT, Qwen38Geometry, Qwen38ResidualGeometry
@@ -181,18 +183,26 @@ def greedy_tokens(top: jax.Array, R: int, M: int) -> jax.Array:
     return jnp.take_along_axis(t[:, :, 1], best[None], axis=0)[0].astype(I32)
 
 
-def mesh_greedy_tokens(mesh: Any) -> Any:
+def mesh_greedy_tokens(mesh: Any, oneshot: bool = False) -> Any:
     """`tokens [M] int32` (replicated) from the tail's per-rank `(max, index)` pairs
     `[R*M, 128]` (tp-sharded): `greedy_tokens` inside the mesh, so each rank
     all-gathers the pairs and takes the first maximal rank (ties to the lower rank).
     Outside shard_map the rank split of the pairs lowers to a partition id, which the
     served SPMD compile refuses (exos j-760b499c: "partitionId instruction is not
-    supported for SPMD partitioning")."""
+    supported for SPMD partitioning"). `oneshot`: the pairs cross the ranks by
+    `oneshot_all_gather` instead of XLA's all-gather (same values)."""
     from jax.sharding import PartitionSpec as P
+
+    R = mesh.shape["tp"]
 
     def per_rank(top):
         # Only lanes 0-1 (max, index) cross the ranks: 1/64 of the pair rows' bytes.
-        t = jax.lax.all_gather(top[:, :2], "tp")  # [R, M, 2]
+        pairs = top[:, :2]
+        t = (  # [R, M, 2]
+            oneshot_all_gather(pairs, "tp", R)
+            if oneshot
+            else jax.lax.all_gather(pairs, "tp")
+        )
         best = jnp.argmax(t[:, :, 0], axis=0)
         return jnp.take_along_axis(t[:, :, 1], best[None], axis=0)[0].astype(I32)
 

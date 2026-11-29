@@ -204,7 +204,7 @@ def build_draft_call(
         out_specs=tp, check_vma=False,
     )
 
-    greedy = mesh_greedy_tokens(mesh)
+    greedy = mesh_greedy_tokens(mesh, envs.VLLM_TPU_MK_GREEDY_ONESHOT_GATHER)
 
     def call(*args):
         hidden = args[0]

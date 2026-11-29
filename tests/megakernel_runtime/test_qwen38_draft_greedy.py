@@ -29,6 +29,7 @@ os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
+import pytest  # noqa: E402
 from jax.sharding import Mesh, NamedSharding  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
@@ -51,6 +52,26 @@ def test_draft_greedy_has_no_partition_id_and_matches_greedy_tokens():
     assert "partition-id" not in hlo
     np.testing.assert_array_equal(
         np.asarray(f(x)), np.asarray(greedy_tokens(jnp.asarray(top), R, M))
+    )
+
+
+@pytest.mark.multichip
+def test_draft_greedy_oneshot_gather_matches_xla_gather():
+    """VLLM_TPU_MK_GREEDY_ONESHOT_GATHER: the same tokens as XLA's all-gather, ties
+    across ranks included. Needs 8 TPU cores."""
+    devices = [d for d in jax.devices() if d.platform == "tpu"]
+    if len(devices) < 8:
+        pytest.skip(f"needs 8 TPU cores, found {len(devices)}")
+    R, M = 8, 16
+    mesh = Mesh(np.array(devices[:R]), ("tp",))
+    rng = np.random.default_rng(1)
+    top = np.zeros((R * M, 128), np.float32)
+    top[:, 0] = rng.integers(0, 4, R * M)
+    top[:, 1] = np.arange(R * M) % 997
+    x = jax.device_put(jnp.asarray(top), NamedSharding(mesh, P("tp")))
+    np.testing.assert_array_equal(
+        np.asarray(jax.jit(mesh_greedy_tokens(mesh, oneshot=True))(x)),
+        np.asarray(jax.jit(mesh_greedy_tokens(mesh))(x)),
     )
 
 

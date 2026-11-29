@@ -284,7 +284,7 @@ def build_segment_call(
         from vllm_torchtpu.megakernel.wholestep.tail import TOP, mesh_greedy_tokens
 
         assert not has_gdn, "the greedy tail is the MTP draft's L=1 segment"
-        greedy = mesh_greedy_tokens(mesh)
+        greedy = mesh_greedy_tokens(mesh, envs.VLLM_TPU_MK_GREEDY_ONESHOT_GATHER)
     fn, _, _, n_w = make_flat_segment_step(
         mesh, spec, ex, extra_outs=(TOP,) if greedy is not None else ()
     )
