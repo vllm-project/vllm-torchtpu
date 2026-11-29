@@ -122,19 +122,20 @@ def write_caches(
         else t._replace(rows=_cache_rows(t.cache, t.rows))
         for t in targets
     ]
-    from vllm_torchtpu import envs
-
-    in_kernel = (
-        0 < num_tokens <= envs.TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS
-    )
     return msa_write.write_runs(
         targets,
         pages,
         pos % block_size,
         max_runs=max_runs,
         interpret=interpret,
-        runs_in_kernel=in_kernel,
+        runs_in_kernel=_runs_in_kernel(num_tokens),
     )
+
+
+def _runs_in_kernel(num_tokens: int) -> bool:
+    from vllm_torchtpu import envs
+
+    return 0 < num_tokens <= envs.TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS
 
 
 def write_rows(
@@ -183,6 +184,28 @@ def write_fp4(
     """
     num_tokens, num_heads, _ = k.shape
     scale_pages, row0 = msa_fp4.split_scales(scale_cache)
+    block_size = page_size(kv_cache)
+    if _runs_in_kernel(num_tokens) and msa_write.fp4_fits(
+        kv_cache, scale_pages, row0, k, v, index_k
+    ):  # rotate and quantize in the write kernel
+        kv_cache, index_cache, scale_cache = msa_write.write_fp4_runs(
+            kv_cache,
+            index_cache,
+            scale_pages,
+            row0,
+            k,
+            v,
+            index_k,
+            pages,
+            pos % block_size,
+            max_runs=msa_write.max_write_runs(
+                num_tokens,
+                num_tokens if max_num_seqs is None else max_num_seqs,
+                block_size,
+            ),
+            interpret=interpret,
+        )
+        return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
     k_nib, k_scale = msa_fp4.quantize(msa_fp4.rotate_keys(k))
     v_nib, v_scale = msa_fp4.quantize(msa_fp4.rotate_keys(v))
     i_nib, i_scale = msa_fp4.quantize(msa_fp4.rotate_keys(index_k))
