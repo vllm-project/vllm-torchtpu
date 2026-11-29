@@ -118,12 +118,8 @@ def test_plain_path_reads_the_rescaled_block(monkeypatch, ranks, mode):
     assert _rel(partials, ref) < 5e-3
 
 
-@pytest.mark.parametrize("mode", ["gather", "replicate"])
-@pytest.mark.parametrize("e4m3, tol", [(False, 5e-3), (True, 5e-2)])
-def test_all_to_all_path_gives_each_rank_its_rows(monkeypatch, ranks, mode, e4m3, tol):
-    attn, w8, scale, ref = ranks
-    mods, _ = _prepared(monkeypatch, mode, w8, scale)
-    monkeypatch.setenv("TPU_MINIMAX_M3_SP_A2A_E4M3", "1" if e4m3 else "0")
+def _e4m3_ops(monkeypatch, mods):
+    """sp_o_proj's jax ops run eagerly on the host, the weight gather emulated."""
     monkeypatch.setattr(
         sp_o_proj,
         "tensor_model_parallel_all_gather",
@@ -139,19 +135,62 @@ def test_all_to_all_path_gives_each_rank_its_rows(monkeypatch, ranks, mode, e4m3
         "_o_proj_e4m3_op",
         lambda q, r, w, s: _torch(sp_o_proj._o_proj_e4m3(*map(_jax, (q, r, w, s)))),
     )
+    monkeypatch.setattr(
+        sp_o_proj,
+        "_quantize_packed_op",
+        lambda x: _torch(sp_o_proj._quantize_packed(_jax(x))),
+    )
+    monkeypatch.setattr(
+        sp_o_proj,
+        "_o_proj_e4m3_packed_op",
+        lambda q, p, w, s: _torch(
+            sp_o_proj._o_proj_e4m3_packed(*map(_jax, (q, p, w, s)))
+        ),
+    )
+
+
+@pytest.mark.parametrize("mode", ["gather", "replicate"])
+@pytest.mark.parametrize("e4m3, tol", [(False, 5e-3), (True, 5e-2)])
+def test_all_to_all_path_gives_each_rank_its_rows(monkeypatch, ranks, mode, e4m3, tol):
+    attn, w8, scale, ref = ranks
+    mods, _ = _prepared(monkeypatch, mode, w8, scale)
+    monkeypatch.setenv("TPU_MINIMAX_M3_SP_A2A_E4M3", "1" if e4m3 else "0")
+    _e4m3_ops(monkeypatch, mods)
     rows = T // TP
     for r in range(TP):
         _as_rank(monkeypatch, r)
-        sent = [sp_o_proj._quantize_op(a) if e4m3 else (a,) for a in attn]
+        if e4m3:
+            sent = [sp_o_proj._quantize_packed_op(a.view(TP, rows, K)) for a in attn]
+        else:
+            sent = [a.view(TP, rows, K) for a in attn]
 
         def all_to_all_rows(x, r=r, sent=sent):
-            part = 1 if x.shape[-1] == 1 else 0
-            return torch.cat([s[part][r * rows : (r + 1) * rows] for s in sent])
+            return torch.cat([s[r] for s in sent])
 
         monkeypatch.setattr(sp_o_proj, "all_to_all_rows", all_to_all_rows)
         got = sp_o_proj.sp_o_proj(mods[r], attn[r])
         assert got.shape == (rows, N)
         assert _rel(got, ref[r * rows : (r + 1) * rows]) < tol
+
+
+@pytest.mark.parametrize("rows", [8, 48, 300])
+def test_packed_scales_are_bit_exact(rows):
+    """The scale rows carry every f32 scale's bits, in any compiled program."""
+    gen = torch.Generator().manual_seed(1)
+    x = torch.randn(TP, rows, K, generator=gen)
+    x = x * torch.exp2(torch.randint(-60, 60, (TP, rows, 1), generator=gen))
+    x = _jax(x.bfloat16())
+    packed = sp_o_proj._quantize_packed(x)
+    s = sp_o_proj._scale_rows(rows, K)
+    assert packed.shape == (TP, rows + s, K) and (rows + s) % 8 == 0
+    q, scale = sp_o_proj._quantize_rows_pow2(x)
+    got = sp_o_proj._unpack_scales(packed[:, rows:], rows)
+    assert np.array_equal(
+        np.asarray(got).view(np.uint32), np.asarray(scale).view(np.uint32)
+    )
+    assert np.array_equal(
+        np.asarray(packed[:, :rows].view(jnp.uint8)), np.asarray(q.view(jnp.uint8))
+    )
 
 
 def test_row_scales_are_exact_powers_of_two():
@@ -199,21 +238,7 @@ def test_all_to_all_pieces_give_each_rank_its_rows(monkeypatch, ranks, pieces):
     attn, w8, scale, ref = ranks
     mods, _ = _prepared(monkeypatch, "gather", w8, scale)
     monkeypatch.setenv("TPU_MINIMAX_M3_SP_A2A_E4M3", "1")
-    monkeypatch.setattr(
-        sp_o_proj,
-        "tensor_model_parallel_all_gather",
-        lambda w, dim: torch.cat([m.weight for m in mods], 0),
-    )
-    monkeypatch.setattr(
-        sp_o_proj,
-        "_quantize_op",
-        lambda x: tuple(_torch(a) for a in sp_o_proj._quantize_rows_pow2(_jax(x))),
-    )
-    monkeypatch.setattr(
-        sp_o_proj,
-        "_o_proj_e4m3_op",
-        lambda q, r, w, s: _torch(sp_o_proj._o_proj_e4m3(*map(_jax, (q, r, w, s)))),
-    )
+    _e4m3_ops(monkeypatch, mods)
     rows = T // TP
     for r in range(TP):
         _as_rank(monkeypatch, r)

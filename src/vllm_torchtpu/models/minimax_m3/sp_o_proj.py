@@ -178,6 +178,42 @@ def _quantize_rows_pow2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     return (x.astype(jnp.float32) * inv).astype(jnp.float8_e4m3fn), scale
 
 
+def _scale_rows(rows: int, k: int) -> int:
+    """Rows of ``k`` bytes that carry ``rows`` f32 scales as four byte planes,
+    padded so ``rows`` plus them is a multiple of 8."""
+    planes = 4 * -(-rows // k)
+    return -(-(rows + planes) // 8) * 8 - rows
+
+
+def _quantize_packed(x: jax.Array) -> jax.Array:
+    """bf16 x [TP, P, K] -> e4m3 [TP, P + S, K]: block d holds the rows bound
+    for rank d, then byte planes of their f32 scales (`_scale_rows`), so one
+    all-to-all carries rows and scales. A power-of-two scale's bytes are 0x00,
+    0x80 and its exponent's top bits, so never an e4m3 NaN below 2**127."""
+    tp, p, k = x.shape
+    q, scale = _quantize_rows_pow2(x)
+    bits = jax.lax.bitcast_convert_type(scale[..., 0], jnp.uint32)
+    planes = jnp.stack(
+        [((bits >> (8 * j)) & 0xFF).astype(jnp.uint8) for j in range(4)], -2
+    )
+    chunks = -(-p // k)
+    planes = jnp.pad(planes, ((0, 0), (0, 0), (0, chunks * k - p)))
+    planes = planes.reshape(tp, 4 * chunks, k)
+    planes = jnp.pad(planes, ((0, 0), (0, _scale_rows(p, k) - 4 * chunks), (0, 0)))
+    planes = jax.lax.bitcast_convert_type(planes, jnp.float8_e4m3fn)
+    return jnp.concatenate([q, planes], axis=1)
+
+
+def _unpack_scales(planes: jax.Array, rows: int) -> jax.Array:
+    """f32 [E, rows, 1] scales from the scale rows of `_quantize_packed`."""
+    e, _, k = planes.shape
+    chunks = -(-rows // k)
+    b = jax.lax.bitcast_convert_type(planes[:, : 4 * chunks], jnp.uint8)
+    b = b.reshape(e, 4, chunks * k)[..., :rows].astype(jnp.uint32)
+    bits = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16) | (b[:, 3] << 24)
+    return jax.lax.bitcast_convert_type(bits, jnp.float32)[..., None]
+
+
 def _o_proj_e4m3(q: jax.Array, r: jax.Array, w: jax.Array, s: jax.Array) -> jax.Array:
     """q e4m3 [E, T, I] with power-of-two row scales r [E, T, 1], every rank's
     heads of T rows; w e4m3 [E, I, N] with s [N]: bf16 [T, N]. The rows are
@@ -189,6 +225,14 @@ def _o_proj_e4m3(q: jax.Array, r: jax.Array, w: jax.Array, s: jax.Array) -> jax.
         q, w, (((0, 2), (0, 1)), ((), ())), preferred_element_type=jnp.float32
     )
     return (acc * top * s.astype(jnp.float32)[None, :]).astype(jnp.bfloat16)
+
+
+def _o_proj_e4m3_packed(
+    q: jax.Array, planes: jax.Array, w: jax.Array, s: jax.Array
+) -> jax.Array:
+    """`_o_proj_e4m3` on a received packed block: q e4m3 [E, T, I] and its
+    scale rows ``planes`` [E, S, I] (`_quantize_packed`)."""
+    return _o_proj_e4m3(q, _unpack_scales(planes, q.shape[1]), w, s)
 
 
 # Built at import: torch_tpu cannot create a jax_op inside a traced forward.
@@ -207,34 +251,58 @@ _o_proj_e4m3_op.register_fake(
 )
 
 
+_quantize_packed_op = pallas.jax_op(
+    "pallas::minimax_m3_sp_quantize_packed", _quantize_packed
+)
+_quantize_packed_op.register_fake(
+    lambda x: x.new_empty(
+        (x.shape[0], x.shape[1] + _scale_rows(x.shape[1], x.shape[2]), x.shape[2]),
+        dtype=torch.float8_e4m3fn,
+    )
+)
+_o_proj_e4m3_packed_op = pallas.jax_op(
+    "pallas::minimax_m3_sp_o_proj_e4m3_packed", _o_proj_e4m3_packed
+)
+_o_proj_e4m3_packed_op.register_fake(
+    lambda q, planes, w, s: q.new_empty((q.shape[1], w.shape[2]), dtype=torch.bfloat16)
+)
+
+
 def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.Tensor:
     """o_proj(attn) summed over TP, for this rank's row shard: ``attn`` is
     this rank's heads for all T rows, bf16 [T, K/TP]; returns [T/TP, N].
     TPU_MINIMAX_M3_SP_A2A_E4M3 sends the heads as e4m3 rows (power-of-two
     row scales) and contracts e4m3 x e4m3, one all-to-all and o_proj per
     row piece of the shard (``pieces``), so a piece's o_proj can run while
-    the next piece crosses; the bf16 path ignores ``pieces``."""
+    the next piece crosses; the bf16 path ignores ``pieces``. With one
+    piece the scales cross inside the rows' all-to-all."""
     tp = get_tp_group().world_size
     rows, k = attn.shape
     w = _full_weight(o_proj, tp)
     # A replicated weight starts at this rank's block: rotate the heads alike.
     order = _rotate_blocks if o_proj.weight.dim() == 3 else (lambda x: x)
     if envs.TPU_MINIMAX_M3_SP_A2A_E4M3:
+        piece_rows = rows // (tp * pieces)
+        # The weight is the ops' first reader of o_proj's parameters, as in the
+        # plain trace (placeholders follow first use; shape_variants compares).
+        if pieces == 1:
+            # Nothing would overlap a separate scale exchange: the scales ride
+            # in the rows' all-to-all.
+            x = _quantize_packed_op(attn.reshape(tp, piece_rows, k))
+            x = order(all_to_all_rows(x.view(-1, k)).view(tp, -1, k))
+            return _o_proj_e4m3_packed_op(
+                x[:, :piece_rows], x[:, piece_rows:], w, o_proj.weight_scale
+            )
         q, r = _quantize_op(attn)
         # Piece i: row block i of every destination's shard.
-        q = q.view(tp, pieces, -1, k)
-        r = r.view(tp, pieces, -1, 1)
+        q = q.view(tp, pieces, piece_rows, k)
+        r = r.view(tp, pieces, piece_rows, 1)
         out = []
         for i in range(pieces):
-            qi, ri = q[:, i], r[:, i]
-            piece_rows = qi.shape[1]
-            qi = order(all_to_all_rows(qi.reshape(-1, k)).view(tp, piece_rows, k))
-            ri = order(all_to_all_rows(ri.reshape(-1, 1)).view(tp, piece_rows, 1))
-            # The weight is the op's first reader of o_proj's parameters, as in
-            # the plain trace (placeholders follow first use; shape_variants
-            # compares).
+            qi = order(all_to_all_rows(q[:, i].reshape(-1, k)).view(tp, piece_rows, k))
+            ri = order(all_to_all_rows(r[:, i].reshape(-1, 1)).view(tp, piece_rows, 1))
             out.append(_o_proj_e4m3_op(qi, ri, w, o_proj.weight_scale))
-        return out[0] if pieces == 1 else torch.cat(out)
+        return torch.cat(out)
     heads = order(all_to_all_rows(attn).view(tp, rows // tp, k))
     weight = w.to(torch.bfloat16) * o_proj.weight_scale.to(torch.bfloat16)
     return torch.einsum("eti,eio->to", heads, weight)
