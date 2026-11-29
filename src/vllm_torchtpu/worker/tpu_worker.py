@@ -31,6 +31,12 @@ from torch._dynamo.utils import counters as dynamo_counters
 from torch.compiler._cache import CacheArtifactManager
 from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.distributed.ec_transfer import (
+    ensure_ec_transfer_initialized,
+    ensure_ec_transfer_shutdown,
+    get_ec_transfer,
+    has_ec_transfer,
+)
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     get_kv_transfer_group,
@@ -56,6 +62,7 @@ from vllm_torchtpu import envs, profiler_trace, utils
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.tpu_mm_encoder_runner import TPUMMEncoderModelRunner
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
@@ -334,6 +341,15 @@ class TPUWorker(WorkerBase):
                 init_rank = binding.rank - dp_rank * per_engine_world
                 init_world = binding.init_world_size
                 dist_init_method = self.distributed_init_method
+            elif binding.host_slice:
+                # The replica is one rank of the slice that
+                # check_and_update_config prepared, so it keeps the inherited
+                # slice-wide addresses and topology (RANK/WORLD_SIZE above
+                # address that slice via binding.as_env()). It still runs no
+                # collective: vLLM gets a world of this one engine below.
+                init_rank = binding.init_rank
+                init_world = binding.init_world_size
+                dist_init_method = self.distributed_init_method
             else:
                 # Dense DP has no cross-rank collective, so each replica
                 # should bootstrap its own isolated torch_tpu slice instead
@@ -386,7 +402,9 @@ class TPUWorker(WorkerBase):
                 init_world = binding.init_world_size
                 dist_init_method = self.distributed_init_method
             local_rank_for_init = binding.init_local_rank
-            dist_world_size = binding.world_size
+            # binding.world_size is the slice a host-slice replica bootstraps
+            # on, not the world its collectives span.
+            dist_world_size = init_world if binding.host_slice else binding.world_size
             logger.info(
                 "TPU DP worker: dp_size=%d dp_rank=%d per_engine_world=%d "
                 "self.rank=%d self.local_rank=%d -> tpu_rank=%d "
@@ -439,6 +457,20 @@ class TPUWorker(WorkerBase):
                 init_world = binding.init_world_size
                 local_rank_for_init = binding.init_local_rank
                 dist_world_size = binding.world_size
+                os.environ.update(binding.as_env())
+            elif binding.host_slice:
+                logger.info(
+                    "TPU host-slice binding | rank=%d local_rank=%d -> "
+                    "tpu_rank=%d tpu_world=%d",
+                    self.rank,
+                    self.local_rank,
+                    binding.rank,
+                    binding.world_size,
+                )
+                init_rank = binding.init_rank
+                init_world = binding.init_world_size
+                local_rank_for_init = binding.init_local_rank
+                dist_world_size = init_world
                 os.environ.update(binding.as_env())
             else:
                 local_world = os.environ.get("LOCAL_WORLD_SIZE") or pc.world_size
@@ -523,15 +555,23 @@ class TPUWorker(WorkerBase):
                 decode_context_model_parallel_size=self.parallel_config.decode_context_parallel_size,
             )
 
+        ensure_ec_transfer_initialized(self.vllm_config)
+
         pp_group = get_pp_group()
         is_first_rank = pp_group.is_first_rank
         is_last_rank = pp_group.is_last_rank
 
+        # An encode-only instance (EC producer) loads no language model.
+        model_runner_cls = (
+            TPUMMEncoderModelRunner
+            if self.vllm_config.is_mm_encoder_only
+            else self.model_runner_cls
+        )
         # TODO: Fix device assignment
         # WorkerBase declares `nn.Module | None`; this worker always holds a
         # TPUModelRunner from here on.
         # pyrefly: ignore[bad-override-mutable-attribute]
-        self.model_runner: TPUModelRunner = self.model_runner_cls(
+        self.model_runner: TPUModelRunner = model_runner_cls(
             self.vllm_config,
             self.devices[0],
             profiler_rank=self.profile_rank,
@@ -897,6 +937,8 @@ class TPUWorker(WorkerBase):
 
         patch_registry.apply("model_load", model_config=self.model_config)
         self.model_runner.load_model()
+        if has_ec_transfer():
+            get_ec_transfer().start_worker_services()
         # The host buffers the weights were staged in are freed, but the
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
@@ -1023,4 +1065,5 @@ class TPUWorker(WorkerBase):
         # None until init_device builds it.
         if self.model_runner is not None:
             self.model_runner.close_routed_experts()
+        ensure_ec_transfer_shutdown()
         super().shutdown()

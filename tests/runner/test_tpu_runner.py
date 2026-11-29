@@ -4584,3 +4584,68 @@ class TestLogitsAtDpVocabRows:
             TPUModelRunner._logits_at_dp_vocab_rows(
                 runner, torch.zeros(9, 2), torch.arange(9)
             )
+
+
+class TestGetModelInputsRawTokens:
+    """_get_model_inputs preserves raw input_ids when requires_raw_input_tokens."""
+
+    @staticmethod
+    def _runner(*, needs_raw_ids: bool) -> SimpleNamespace:
+        recorded: list[dict] = []
+
+        class _FakeMMModel:
+            requires_raw_input_tokens = needs_raw_ids
+
+            def embed_input_ids(
+                self,
+                input_ids: torch.Tensor,
+                multimodal_embeddings=None,
+                is_multimodal=None,
+            ) -> torch.Tensor:
+                recorded.append(
+                    {
+                        "input_ids": input_ids,
+                        "multimodal_embeddings": multimodal_embeddings,
+                        "is_multimodal": is_multimodal,
+                    }
+                )
+                return torch.ones((input_ids.shape[0], 4), dtype=torch.bfloat16)
+
+        return SimpleNamespace(
+            supports_mm_inputs=True,
+            max_num_tokens=16,
+            model=_FakeMMModel(),
+            recorded=recorded,
+        )
+
+    @pytest.mark.parametrize("needs_raw_ids", [False, True])
+    @pytest.mark.parametrize("with_mm", [False, True])
+    def test_preserves_raw_input_ids_iff_model_requires_them(
+        self, needs_raw_ids: bool, with_mm: bool
+    ):
+        runner = self._runner(needs_raw_ids=needs_raw_ids)
+        input_ids = torch.tensor([10, 20, 30, 0], dtype=torch.int32)
+        mm_embed_inputs = (
+            ([torch.zeros((1, 4), dtype=torch.bfloat16)], torch.tensor([False, True]))
+            if with_mm
+            else None
+        )
+        got_ids, got_embeds = TPUModelRunner._get_model_inputs(
+            runner, input_ids, mm_embed_inputs
+        )
+        if needs_raw_ids:
+            assert got_ids is input_ids
+        else:
+            assert got_ids is None
+        assert got_embeds is not None
+        assert got_embeds.shape == (4, 4)
+        assert len(runner.recorded) == 1
+        if with_mm:
+            assert runner.recorded[0]["is_multimodal"].tolist() == [
+                False,
+                True,
+                False,
+                False,
+            ]
+        else:
+            assert runner.recorded[0]["is_multimodal"] is None
