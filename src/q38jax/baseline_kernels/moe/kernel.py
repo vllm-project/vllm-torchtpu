@@ -924,12 +924,22 @@ def _build_fused_ep_moe_kernel(
 
         me = rank_sm[0, 0]
 
-        def is_sender():
-            """Whether this shard pushes rows: always, except under the push probe."""
+        def pushes_rows(d):
+            """Whether this shard pushes its rows to dest d: always, except under the probe."""
             if push_probe is None:
                 return jnp.bool_(True)
-            return functools.reduce(jnp.logical_or, [me == s for s in sorted(push_probe)],
-                                    jnp.bool_(False))
+            def any_of(conds):
+                return functools.reduce(jnp.logical_or, conds, jnp.bool_(False))
+
+            ok = jnp.bool_(True)
+            if push_probe.senders is not None:
+                ok = any_of([me == s for s in sorted(push_probe.senders)])
+            if push_probe.xor is not None:
+                x = lax.bitwise_xor(me, jnp.int32(d) if isinstance(d, int) else d)
+                ok = ok & any_of([x == k for k in sorted(push_probe.xor)])
+            return ok
+
+        row_reps = 1 if push_probe is None else push_probe.reps
 
         def trows(ref, start, n):
             """Token rows [start, start + n) of a row buffer."""
@@ -1841,16 +1851,17 @@ def _build_fused_ep_moe_kernel(
                 # A zero-length remote DMA must never issue.
                 remote = late & (true_rows > 0)
 
-                @pl.when(remote & is_sender())
+                @pl.when(remote & pushes_rows(d))
                 def _(src=src, dst=dst, rows=rows, d=d):
-                    pltpu.make_async_remote_copy(
-                        src_ref=contrib_hbm.at[pl.ds(src, rows)],
-                        dst_ref=recv_hbm.at[pl.ds(dst, rows)],
-                        send_sem=send_sem,
-                        recv_sem=recv_sem,
-                        device_id=(d,),
-                        device_id_type=pl.DeviceIdType.MESH,
-                    ).start()
+                    for _ in range(row_reps):
+                        pltpu.make_async_remote_copy(
+                            src_ref=contrib_hbm.at[pl.ds(src, rows)],
+                            dst_ref=recv_hbm.at[pl.ds(dst, rows)],
+                            send_sem=send_sem,
+                            recv_sem=recv_sem,
+                            device_id=(d,),
+                            device_id_type=pl.DeviceIdType.MESH,
+                        ).start()
 
                 @pl.when(remote)
                 def _(msrc=msrc, mdst=mdst, mrows=mrows, d=d):
@@ -1880,6 +1891,10 @@ def _build_fused_ep_moe_kernel(
 
                 def rows_copy():
                     """The rows themselves, at their true length."""
+                    for _ in range(row_reps):
+                        rows_copy_once()
+
+                def rows_copy_once():
                     pltpu.make_async_remote_copy(
                         src_ref=trows(contrib_hbm, src_block * ROWBLK, true_rows),
                         dst_ref=trows(recv_hbm, push_dst_sm[e, d] * ROWBLK, true_rows),
@@ -1890,7 +1905,7 @@ def _build_fused_ep_moe_kernel(
                     ).start()
 
                 # A nonempty region can hold an empty (e, d) run.
-                pl.when((true_rows > 0) & is_sender())(rows_copy)
+                pl.when((true_rows > 0) & pushes_rows(d))(rows_copy)
                 # Scale mirror: the source tiles this run's rows
                 # fall in, landing at the base the destination's own
                 # plan gave the run.
@@ -1950,10 +1965,11 @@ def _build_fused_ep_moe_kernel(
                 rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
                 rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
             else:
-                n_send = jnp.where(is_sender(), count(host.COUNT_SEND_ROWS), 0)
+                n_send = count(host.COUNT_PROBE_SEND_ROWS)
                 n_recv = count(host.COUNT_PROBE_RECV_ROWS)
-                pl.when(n_send > 0)(lambda: rows_wait(send_sem, contrib_hbm, n_send))
-                pl.when(n_recv > 0)(lambda: rows_wait(recv_sem, recv_hbm, n_recv))
+                for _ in range(row_reps):
+                    pl.when(n_send > 0)(lambda: rows_wait(send_sem, contrib_hbm, n_send))
+                    pl.when(n_recv > 0)(lambda: rows_wait(recv_sem, recv_hbm, n_recv))
             # The mirror moves whole sublanes, one per tile a run spans,
             # so its counts are their own rows of the count table rather
             # than a division of the row counts.

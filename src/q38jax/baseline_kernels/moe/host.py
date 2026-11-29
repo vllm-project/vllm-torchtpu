@@ -16,6 +16,7 @@ constants the two halves share, the routing tables a call builds before it
 enters the kernel, and the VMEM accounting that answers whether a build
 fits. Nothing here runs inside the Pallas body."""
 
+import dataclasses
 import enum
 import math
 from typing import Any, NamedTuple
@@ -1165,14 +1166,41 @@ COUNT_SEND_MIRROR = 5
 COUNT_RECV_MIRROR = 6
 COUNT_SELF_MIRROR = 7
 N_COUNTS = 8
-# Push probe only (push_probe()): remote rows this shard receives from the probe's senders.
+# Push probe only (push_probe()): remote rows this shard receives / sends under the probe.
 COUNT_PROBE_RECV_ROWS = N_COUNTS
+COUNT_PROBE_SEND_ROWS = N_COUNTS + 1
 
 
-def push_probe() -> frozenset[int] | None:
-    """Q38JAX_MOE_PUSH_PROBE=0[,1...]: timing probe, only these shards push rows (wrong output)."""
-    v = os.environ.get("Q38JAX_MOE_PUSH_PROBE", "")
+@dataclasses.dataclass(frozen=True)
+class PushProbe:
+    """Timing probe (wrong output): which remote row pushes issue, each repeated reps times.
+
+    senders: shards that push (None: all). xor: pushes go only to dests d with me ^ d in xor
+    (None: every dest). Scale mirrors are untouched, so only row bytes change.
+    """
+
+    senders: frozenset[int] | None
+    xor: frozenset[int] | None
+    reps: int
+
+    def pushes(self, s: int, d: int) -> bool:
+        return (s != d and (self.senders is None or s in self.senders)
+                and (self.xor is None or (s ^ d) in self.xor))
+
+
+def _int_set(name: str) -> frozenset[int] | None:
+    v = os.environ.get(name, "")
     return frozenset(int(t) for t in v.split(",")) if v else None
+
+
+def push_probe() -> PushProbe | None:
+    """Q38JAX_MOE_PUSH_PROBE=s[,s] senders, Q38JAX_MOE_PUSH_XOR=k[,k] dests me ^ k,
+    Q38JAX_MOE_PUSH_REPS=n row pushes per run."""
+    probe = PushProbe(_int_set("Q38JAX_MOE_PUSH_PROBE"), _int_set("Q38JAX_MOE_PUSH_XOR"),
+                      int(os.environ.get("Q38JAX_MOE_PUSH_REPS", "1")))
+    if probe.reps < 1 or (probe.xor is not None and 0 in probe.xor):
+        raise ValueError(f"bad push probe {probe}")
+    return None if probe == PushProbe(None, None, 1) else probe
 
 
 def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
@@ -1241,11 +1269,13 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
     probe = push_probe()
     probe_rows = []
     if probe is not None:
-        # Rows sender s ships me: its true run rows to dest me, summed over its experts.
-        from_s = all_run_rows.astype(jnp.int32).reshape(ep, g_local, ep).sum(axis=1)  # [s, d]
-        senders = jnp.zeros((ep,), jnp.int32).at[jnp.array(sorted(probe))].set(1)
-        recv = jnp.sum(from_s[:, me] * senders * (jnp.arange(ep) != me))
-        probe_rows = [jnp.zeros((1, ep), jnp.int32).at[0, 0].set(recv)]
+        # from_s[s, d]: rows sender s ships dest d, summed over its experts.
+        from_s = all_run_rows.astype(jnp.int32).reshape(ep, g_local, ep).sum(axis=1)
+        pairs = jnp.array([[int(probe.pushes(s, d)) for d in range(ep)] for s in range(ep)],
+                          jnp.int32)
+        recv = jnp.sum(from_s[:, me] * pairs[:, me])
+        send = jnp.sum(from_s[me, :] * pairs[me, :])
+        probe_rows = [jnp.zeros((2, ep), jnp.int32).at[:, 0].set(jnp.stack([recv, send]))]
 
     return jnp.concatenate(
         [
@@ -1266,7 +1296,7 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
             *probe_rows,
         ],
         axis=0,
-    ).astype(jnp.int32)  # [N_COUNTS (+1 under the probe), ep]
+    ).astype(jnp.int32)  # [N_COUNTS (+2 under the probe), ep]
 
 
 def interpret_params():
