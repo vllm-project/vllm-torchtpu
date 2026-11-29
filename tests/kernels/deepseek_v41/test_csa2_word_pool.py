@@ -134,6 +134,56 @@ def test_publish_plan_matches_shifted_native(monkeypatch, case, shift):
     )
 
 
+@pytest.mark.parametrize(
+    "case", ["decode", "null_page", "bounds", "duplicates", "random"]
+)
+def test_rank_sort_matches_the_argsort(monkeypatch, case):
+    """Up to rank_sort.RANK_SORT_MAX the native pack and the publish plan order
+    records by their stable rank; every output equals the argsort path's,
+    value bits (NaN and -0 patterns among them) included, and so does the
+    pack built at the publish's padded size."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.kernels import rank_sort
+    from vllm_torchtpu.kernels.mla import paged_swa
+
+    sparse_core = SimpleNamespace(num_lanes=16, num_cores=2, num_subcores=16)
+    monkeypatch.setattr(
+        paged_swa.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(sparse_core=sparse_core),
+    )
+    capacity, page_size = 4096, 64
+    rng = np.random.default_rng(len(case))
+    records = _plan_records(case, capacity, rng)
+    assert records.size <= rank_sort.RANK_SORT_MAX
+    bits = rng.integers(0, 1 << 16, (records.size, 512), dtype=np.uint16)
+    values = jnp.asarray(bits.view(jnp.bfloat16))
+    groups = jnp.asarray(np.stack((records, np.roll(records, 3))))
+
+    slots = 128  # the publish's 512-row padding (16 lanes x 32 workers) / 4
+
+    def outputs():
+        native = paged_swa._pack_native(
+            jnp.asarray(records), values, capacity, page_size
+        )
+        padded = paged_swa._pack_native(
+            jnp.asarray(records), values, capacity, page_size, slots=slots
+        )
+        rows = 4 * slots - padded[0].size
+        padded = (
+            jnp.pad(padded[0], (0, rows), constant_values=-1),
+            *(jnp.pad(x, ((0, rows), (0, 0))) for x in padded[1:]),
+        )
+        plan = paged_swa.swa_publish_plan(groups)
+        return [np.asarray(x) for x in (*native, *padded, *plan)]
+
+    ranked = outputs()
+    monkeypatch.setattr(rank_sort, "RANK_SORT_MAX", 0)
+    for got, want in zip(ranked, outputs(), strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
 @pytest.mark.parametrize("banked", [False, True])
 @pytest.mark.parametrize("shift", [0, 128])
 @pytest.mark.parametrize("every_pattern", [False, True])

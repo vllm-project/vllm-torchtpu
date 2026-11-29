@@ -10,6 +10,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
+from vllm_torchtpu.kernels import rank_sort
+
 
 def swa_word_pages(
     raw: jax.Array | tuple[jax.Array, jax.Array], page_size: int
@@ -89,8 +91,11 @@ def _publish_swa_sc(raw, records, values, page_size, planned=None):
     elif planned is not None:
         return _publish_planned(banks, values, *planned, page_size, capacity, info, raw)
     else:
-        ids, words, masks = _pack_native(records, _bf16(values), capacity, page_size)
-        padding = -ids.size % (lanes * cores)
+        rows = -(-4 * records.size // (lanes * cores)) * (lanes * cores)
+        ids, words, masks = _pack_native(
+            records, _bf16(values), capacity, page_size, slots=rows // 4
+        )
+        padding = rows - ids.size
         ids = jnp.pad(ids, (0, padding), constant_values=-1)
         words = jnp.pad(words, ((0, padding), (0, 0)))
         masks = jnp.pad(masks, ((0, padding), (0, 0)))
@@ -104,12 +109,29 @@ def _bf16(values):
     return jax.lax.bitcast_convert_type(values.astype(jnp.uint16), jnp.bfloat16)
 
 
-def _pack_native(records, values, capacity, page_size):
-    """XLA sort/pair of SWA records into 128-word physical rows (unpadded)."""
+def _pack_native(records, values, capacity, page_size, slots=None):
+    """XLA sort/pair of SWA records into 128-word physical rows.
+
+    ``slots`` (at least the record count) asks for that many records' rows,
+    the tail as `_publish_swa_sc` pads it (id -1, zero words and masks); the
+    rank path builds them in place, the sort path returns its rows unpadded.
+    """
     valid = (records >= page_size) & (records < capacity)
     local = jnp.where(valid, records, capacity)
-    order = jnp.argsort(local, stable=True)
-    ids = local[order]
+    if records.size <= rank_sort.RANK_SORT_MAX:
+        slots = records.size if slots is None else slots
+        hit = rank_sort.rank_hits(rank_sort.stable_rank(local), slots)
+        real = jnp.arange(slots) < records.size
+        # A padding slot holds `capacity`: no boundary, so its id is -1.
+        ids = jnp.where(real, rank_sort.take_ranked(hit, local), capacity)
+        words16 = jax.lax.bitcast_convert_type(values, jnp.uint16).astype(jnp.int32)
+        bits = rank_sort.take_ranked(hit, words16).astype(jnp.uint32)
+    else:
+        real = None
+        order = jnp.argsort(local, stable=True)
+        ids = local[order]
+        bits = jax.lax.bitcast_convert_type(values[order], jnp.uint16)
+        bits = bits.astype(jnp.uint32)
     next_ids = jnp.concatenate((ids[1:], jnp.array([capacity], jnp.int32)))
     pairs = ids // 2
     boundary = (ids < capacity) & jnp.concatenate(
@@ -117,7 +139,6 @@ def _pack_native(records, values, capacity, page_size):
     )
     even = ids % 2 == 0
     has_odd = (~even) | (next_ids // 2 == pairs)
-    bits = jax.lax.bitcast_convert_type(values[order], jnp.uint16).astype(jnp.uint32)
     next_bits = jnp.concatenate((bits[1:], jnp.zeros((1, 512), jnp.uint32)))
     low = jnp.where(even[:, None], bits, jnp.uint32(0))
     high = jnp.where(even[:, None], next_bits, bits)
@@ -126,9 +147,9 @@ def _pack_native(records, values, capacity, page_size):
     masks = jnp.where(even, jnp.int32(65535), jnp.int32(0)) | jnp.where(
         has_odd, jnp.int32(-65536), jnp.int32(0)
     )
-    masks = jnp.broadcast_to(masks[:, None, None], (records.size, 4, 128)).reshape(
-        -1, 128
-    )
+    if real is not None:
+        masks = jnp.where(real, masks, 0)
+    masks = jnp.broadcast_to(masks[:, None, None], (ids.size, 4, 128)).reshape(-1, 128)
     physical = pairs[:, None] * 4 + jnp.arange(4, dtype=jnp.int32)[None, :]
     physical = jnp.where(boundary[:, None], physical, -1).reshape(-1)
     return physical, words, masks
@@ -186,8 +207,13 @@ def _plan_records(records, lanes):
     slots = swa_plan_slots(n)
     padding = jnp.iinfo(jnp.int32).max
     key = jnp.where(records >= 0, records, padding)
-    order = jnp.argsort(key, stable=True).astype(jnp.int32)
-    ids = key[order]
+    if n <= rank_sort.RANK_SORT_MAX:
+        hit = rank_sort.rank_hits(rank_sort.stable_rank(key))
+        order = rank_sort.take_ranked(hit, jnp.arange(n, dtype=jnp.int32))
+        ids = rank_sort.take_ranked(hit, key)
+    else:
+        order = jnp.argsort(key, stable=True).astype(jnp.int32)
+        ids = key[order]
     pairs = ids // 2
     first = (ids < padding) & jnp.concatenate(
         (jnp.ones(1, jnp.bool_), pairs[1:] != pairs[:-1])
