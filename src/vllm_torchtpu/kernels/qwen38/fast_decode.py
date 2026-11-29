@@ -18,6 +18,7 @@ HC, GDN, QSA and PLE locally; only MoE crosses devices (qsa_decode, moe_decode).
 
 from __future__ import annotations
 
+import functools
 from typing import NamedTuple
 
 import jax
@@ -62,9 +63,8 @@ def gate_beta(ba: jax.Array, w: dict[str, jax.Array]) -> tuple[jax.Array, jax.Ar
     return g, jax.nn.sigmoid(b)
 
 
-def delta_chunk_stack(
+def delta_chunk(
     ssm: jax.Array,
-    gi: int | jax.Array,
     k_log: jax.Array,
     v_log: jax.Array,
     g_log: jax.Array,
@@ -76,19 +76,34 @@ def delta_chunk_stack(
     g: jax.Array,
     beta: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """ssm: layer-stacked states [L, Bl, HV, DV, DK], layer gi updated in place; log /
-    verify q, k [Bl, VERIFY, HK, DK] (bf16, l2-normed), v [Bl, VERIFY, HV, DV], g, beta
-    [Bl, VERIFY, HV]. Returns (ssm with layer gi after the n_acc accepted log tokens,
-    verify o [Bl, VERIFY, HV, DV] bf16)."""
-    xs, yv, k8, e3 = GD.wy_coefs(k_log, v_log, g_log, b_log, n_acc, q, k, v, g, beta)
-    ssm, o = GD.state_update(ssm, gi, xs, yv, k8, e3)
-    return ssm, jnp.swapaxes(o, 1, 2).astype(BF16)
+    """One layer's ssm [Bl, HV, DV, DK]; log / verify q, k [Bl, VERIFY, HK, DK] (bf16,
+    l2-normed), v [Bl, VERIFY, HV, DV], g, beta [Bl, VERIFY, HV]. Returns (state after
+    the n_acc accepted log tokens, verify o [Bl, VERIFY, HV, DV] bf16)."""
+    cat = functools.partial(jnp.concatenate, axis=1)
+    live = jnp.concatenate(
+        [
+            jnp.arange(VERIFY)[None] < n_acc[:, None],
+            jnp.ones((len(n_acc), VERIFY), bool),
+        ],
+        1,
+    )[:, :, None]
+    gg = jnp.where(live, cat([g_log, g]), 0.0)
+    bb = jnp.where(live, cat([b_log, beta]), 0.0)
+    xs, yv, kw, e3 = GD.wy_coefs(q, cat([k_log, k]), cat([v_log, v]), gg, bb)
+    st, o = GD.state_update(ssm[None], 0, xs, yv, kw, e3)
+    return st[0], jnp.swapaxes(o, 1, 2).astype(BF16)
 
 
-def delta_chunk(ssm: jax.Array, *args: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """delta_chunk_stack on one layer's states ssm [Bl, HV, DV, DK]."""
-    st, o = delta_chunk_stack(ssm[None], 0, *args)
-    return st[0], o
+def gdn_weights(w: dict[str, jax.Array]) -> dict[str, jax.Array]:
+    """Per-step views gdn_decode takes: b / a projections lane-dense [L, HV, H], gate
+    parameters as [L, 1, HV]."""
+    return dict(
+        w,
+        wb_t=jnp.swapaxes(w["wb"], 1, 2),
+        wa_t=jnp.swapaxes(w["wa"], 1, 2),
+        A_log=w["A_log"][:, None, :],
+        dt_bias=w["dt_bias"][:, None, :],
+    )
 
 
 def gdn_decode(
@@ -100,33 +115,23 @@ def gdn_decode(
     ssm: jax.Array,
     n_acc: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """GDN layer gi of stacked weights w (wb_t / wa_t as [L, HV, H]) and stacked states
-    ssm [L, Bl, HV, DV, DK]. Returns (out [T, H], new conv, new ba, ssm with layer gi
-    committed)."""
+    """GDN layer gi of stacked weights w (gdn_weights), stacked conv histories conv [L,
+    Bl, HIST, CONV_DIM], logged b | a ba [L, Bl, VERIFY, 2 HV] and states ssm [L, Bl,
+    HV, DV, DK]. Returns (out [T, H], conv, ba, ssm with layer gi updated in place)."""
     bl = n_acc.shape[0]
     names = ("wq", "wk", "wv", "wz", "wb_t", "wa_t")
     xq, xk, xv, z, b, a = GD.stream_mm(a_in, tuple(w[n] for n in names), gi)
-    x = jnp.concatenate([xq, xk, xv], -1).reshape(bl, VERIFY, C.CONV_DIM)
-    z = z.reshape(bl, VERIFY, C.HV, C.DV)
-    ba_new = jnp.concatenate([b, a], -1).reshape(bl, VERIFY, 2 * C.HV)
-    lw = {
-        k: w[k][gi] for k in ("conv_q", "conv_k", "conv_v", "A_log", "dt_bias", "norm")
-    }
-    cw = jnp.concatenate([lw["conv_q"], lw["conv_k"], lw["conv_v"]], -1)
-    _, k_log, v_log = split_qkv(conv_rows(conv, cw))
-    c3 = D.committed(conv, n_acc, D.CONV_HIST)
-    xp = jnp.concatenate([c3, x], 1)
-    q, k, v = split_qkv(conv_rows(xp, cw))
-    g_log, b_log = gate_beta(ba, lw)
-    g, beta = gate_beta(ba_new, lw)
-    ssm, o = delta_chunk_stack(
-        ssm, gi, k_log, v_log, g_log, b_log, n_acc, q, k, v, g, beta
+    conv, ba, q, kk, vv, gg, bb = GD.conv_prep(
+        xq, xk, xv, jnp.concatenate([b, a], -1), w, gi, conv, ba, n_acc
     )
-    of = o.astype(F32)
-    y = of * jax.lax.rsqrt(jnp.mean(of * of, -1, keepdims=True) + C.EPS)
-    y = y * lw["norm"].astype(F32)
-    y = bf16(y * jax.nn.sigmoid(z.astype(F32))).reshape(bl * VERIFY, C.VAL_DIM)
-    return GD.stream_mm(y, (w["wout"],), gi)[0], xp, ba_new, ssm
+    q = q.reshape(bl, VERIFY, C.HK, C.DK)
+    kk = kk.reshape(bl, GD.N, C.HK, C.DK)
+    vv = vv.reshape(bl, GD.N, C.HV, C.DV)
+    xs, yv, kw, e3 = GD.wy_coefs(q, kk, vv, gg, bb)
+    gate = (z.reshape(bl, VERIFY, C.VAL_DIM), w["norm"][gi].reshape(1, C.DV))
+    ssm, y = GD.state_update(ssm, gi, xs, yv, kw, e3, gate)
+    y = y.reshape(bl * VERIFY, C.VAL_DIM)
+    return GD.stream_mm(y, (w["wout"],), gi)[0], conv, ba, ssm
 
 
 # PLE (layer 1): per sequence on its committed conv inputs
@@ -221,13 +226,9 @@ def _layer(
         gi = (C.QSA_EVERY - 1) * pi + j
         with jax.named_scope("gdn"):
             out, cv, ba, ss = gdn_decode(
-                a_in, weights["gdn"], gi, c.conv[gi], c.ba[gi], c.ssm, n_acc
+                a_in, weights["gdn"], gi, c.conv, c.ba, c.ssm, n_acc
             )
-
-        def upd(a: jax.Array, v: jax.Array) -> jax.Array:
-            return jax.lax.dynamic_update_index_in_dim(a, v, gi, 0)
-
-        c = c._replace(conv=upd(c.conv, cv), ba=upd(c.ba, ba), ssm=ss)
+        c = c._replace(conv=cv, ba=ba, ssm=ss)
     with jax.named_scope("hc"):
         x, m_in, inj_m = hc_kernel.combine_mix(x, out, inj_a, weights["hc"], (li, 1))
     with jax.named_scope("moe"):
@@ -261,9 +262,7 @@ def _body(
     weights = dict(
         weights,
         hc=dict(weights["hc"], norm=weights["hc"]["norm"][..., None, :]),
-        gdn=dict(
-            gdn, wb_t=jnp.swapaxes(gdn["wb"], 1, 2), wa_t=jnp.swapaxes(gdn["wa"], 1, 2)
-        ),
+        gdn=gdn_weights(gdn),
         moe=dict(
             moe,
             sgate=jnp.swapaxes(moe["sgate"], 1, 2),
