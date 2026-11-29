@@ -790,6 +790,17 @@ class TestTpuPlatform:
             ),
             # One EP engine has no replica to stay in lockstep with.
             ("TPUECExampleConnector", "ec_consumer", True, 1, None, None),
+            # Consumer engines that share a folder delete each other's fetches.
+            (
+                "TPUECRemoteConnector",
+                "ec_consumer",
+                False,
+                2,
+                NotImplementedError,
+                "one consumer engine",
+            ),
+            ("TPUECRemoteConnector", "ec_consumer", False, 1, None, None),
+            ("TPUECRemoteConnector", "ec_producer", False, 2, None, None),
             ("TPUECExampleConnector", "ec_consumer", False, 1, None, None),
             ("ECExampleConnector", "ec_producer", False, 1, None, None),
         ],

@@ -1428,6 +1428,18 @@ class TpuPlatform(Platform):
         if (
             ec_transfer_config is not None
             and ec_transfer_config.is_ec_consumer
+            and ec_transfer_config.ec_connector == "TPUECRemoteConnector"
+            and parallel_config.data_parallel_size > 1
+        ):
+            # TODO: Give each engine its own folder for fetched files.
+            raise NotImplementedError(
+                "TPUECRemoteConnector supports one consumer engine: engines "
+                "that share shared_storage_path delete the fetched files of "
+                "each other. Run the EC consumer with DP=1."
+            )
+        if (
+            ec_transfer_config is not None
+            and ec_transfer_config.is_ec_consumer
             and ec_transfer_config.ec_connector == "ECExampleConnector"
         ):
             raise ValueError(
