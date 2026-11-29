@@ -347,6 +347,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A: bool = False
     TPU_MINIMAX_M3_PT16: bool = False
     TPU_MINIMAX_M3_INDEX_FOLD_OPT: str = ""
@@ -2357,6 +2358,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reduce-scatter of the weighted partials. 0 = off.
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 decode-only steps of at most this many rows at DCP 4 (several
+    # KV heads per group, `msa_dcp_heads`, 4-bit caches) run the DCP attention
+    # (query and candidate exchange, per-head candidate merge, work lists and
+    # sparse attention, partial exchange, LSE merge) as one Pallas call with
+    # remote DMAs between the four ranks
+    # (`models.minimax_m3.kernels.msa_dcp_fused4`) instead of ~6 XLA
+    # collectives per layer. Bitwise equal to the all-to-all + f32 merge of
+    # TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS, not to the default bf16
+    # reduce-scatter merge. Whole 8-row tiles, at most 256; 0 (default) = off.
+    "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS", 0
     ),
     # MiniMax M3 head-parallel prefill steps: merge the decode rows' DCP
     # partials (static max_num_seqs * decode_rows rows) by the all-to-all +
