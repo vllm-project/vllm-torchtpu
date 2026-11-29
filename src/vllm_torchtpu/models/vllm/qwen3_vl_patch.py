@@ -419,17 +419,29 @@ def maybe_patch_qwen3_vl(model_config: Optional["ModelConfig"] = None) -> bool |
     return None
 
 
-def _qwen3_vl_configs() -> tuple[type, ...]:
-    """Configs of the models built on the Qwen3-VL vision tower and processor."""
+def _legacy_video_prompt_configs() -> tuple[type, ...]:
+    """Configs trained on the legacy Qwen3-VL video placeholder expansion."""
     from transformers import Cosmos3OmniConfig, Qwen3VLConfig, Qwen3VLMoeConfig
 
     return (Qwen3VLConfig, Qwen3VLMoeConfig, Cosmos3OmniConfig)
 
 
+def _qwen3_vl_vision_configs() -> tuple[type, ...]:
+    """Configs of the models built on the Qwen3-VL vision tower and processor."""
+    from transformers import Qwen3_5Config, Qwen3_5MoeConfig, Qwen4ExpConfig
+
+    return (
+        *_legacy_video_prompt_configs(),
+        Qwen3_5Config,
+        Qwen3_5MoeConfig,
+        Qwen4ExpConfig,
+    )
+
+
 def _has_qwen3_vl_vision(model_config: Optional["ModelConfig"]) -> bool:
-    """Whether the model is Qwen3-VL, Qwen3-VL-MoE or Cosmos3."""
+    """Whether the model uses the Qwen3-VL vision tower and processor."""
     return model_config is not None and isinstance(
-        model_config.hf_config, _qwen3_vl_configs()
+        model_config.hf_config, _qwen3_vl_vision_configs()
     )
 
 
@@ -468,9 +480,9 @@ def maybe_patch_qwen3_vl_video_prompt(
     patch once vLLM expands these videos in the trained format, which the strict
     xfail ``test_upstream_expands_trained_video_layout`` reports by passing.
     """
-    if not _has_qwen3_vl_vision(model_config):
+    trained_configs = _legacy_video_prompt_configs()
+    if model_config is None or not isinstance(model_config.hf_config, trained_configs):
         return False
-    trained_configs = _qwen3_vl_configs()
     from vllm.model_executor.models import qwen3_vl
 
     processor_cls = qwen3_vl.Qwen3VLMultiModalProcessor

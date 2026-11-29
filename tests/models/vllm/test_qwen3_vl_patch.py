@@ -25,8 +25,10 @@ from PIL import Image
 from transformers import (
     Cosmos3OmniConfig,
     Qwen3_5Config,
+    Qwen3_5MoeConfig,
     Qwen3VLConfig,
     Qwen3VLMoeConfig,
+    Qwen4ExpConfig,
 )
 from vllm.config import ModelConfig
 from vllm.model_executor.models import qwen3_vl
@@ -90,6 +92,8 @@ def _expanded_text(model: str, prompt: str) -> str:
         (Qwen3VLMoeConfig(), None),
         (Cosmos3OmniConfig(), None),
         (Qwen3_5Config(), False),
+        (Qwen3_5MoeConfig(), False),
+        (Qwen4ExpConfig(), False),
     ],
     ids=lambda v: type(v).__name__,
 )
@@ -99,6 +103,72 @@ def test_maybe_patch_qwen3_vl_video_prompt_selects_models(hf_config, expected):
     model_config = SimpleNamespace(hf_config=hf_config)
     assert qwen3_vl_patch.maybe_patch_qwen3_vl_video_prompt(model_config) is expected
     assert (processor_cls._postprocess_prompt is stock) == (expected is False)
+
+
+@pytest.mark.parametrize(
+    "patch_fn",
+    [
+        qwen3_vl_patch.maybe_patch_qwen3_vl_image_hf_text,
+        qwen3_vl_patch.maybe_patch_qwen3_vl_video_hf_text,
+        qwen3_vl_patch.maybe_patch_qwen3_vl_budget_inputs,
+    ],
+    ids=lambda fn: fn.__name__,
+)
+@pytest.mark.parametrize(
+    ("hf_config", "expected"),
+    [
+        (Qwen3VLConfig(), None),
+        (Qwen3VLMoeConfig(), None),
+        (Cosmos3OmniConfig(), None),
+        (Qwen3_5Config(), None),
+        (Qwen3_5MoeConfig(), None),
+        (Qwen4ExpConfig(), None),
+        (SimpleNamespace(), False),
+    ],
+    ids=lambda v: type(v).__name__,
+)
+def test_vision_patches_select_qwen3_vl_family(
+    monkeypatch: pytest.MonkeyPatch, patch_fn, hf_config, expected
+):
+    processor_cls = qwen3_vl.Qwen3VLMultiModalProcessor
+    model_cls = qwen3_vl.Qwen3VLForConditionalGeneration
+    monkeypatch.setattr(processor_cls, "_get_hf_mm_text", processor_cls._get_hf_mm_text)
+    monkeypatch.setattr(
+        processor_cls, "_tpu_image_hf_text_skipped", False, raising=False
+    )
+    monkeypatch.setattr(
+        processor_cls,
+        "_apply_hf_processor_main",
+        processor_cls._apply_hf_processor_main,
+    )
+    monkeypatch.setattr(
+        processor_cls, "_tpu_video_hf_text_skipped", False, raising=False
+    )
+    monkeypatch.setattr(
+        InputProcessingContext,
+        "call_hf_processor",
+        InputProcessingContext.call_hf_processor,
+    )
+    monkeypatch.setattr(
+        model_cls,
+        "select_encoder_cudagraph_items",
+        model_cls.select_encoder_cudagraph_items,
+    )
+    monkeypatch.setattr(
+        model_cls,
+        "_clear_deepstack_input_embeds",
+        model_cls._clear_deepstack_input_embeds,
+    )
+    from vllm_torchtpu.runner.mm_encoder_manager import (
+        BUDGET_INPUTS_HOOK,
+        MERGE_WARMUP_HOOK,
+    )
+
+    monkeypatch.delattr(model_cls, BUDGET_INPUTS_HOOK, raising=False)
+    monkeypatch.delattr(model_cls, MERGE_WARMUP_HOOK, raising=False)
+
+    model_config = SimpleNamespace(hf_config=hf_config)
+    assert patch_fn(model_config) is expected
 
 
 @pytest.mark.parametrize(
