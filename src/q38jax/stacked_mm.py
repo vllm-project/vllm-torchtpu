@@ -24,25 +24,56 @@ def _kernel(li_ref, x_ref, w_ref, o_ref):
     o_ref[...] = jnp.dot(x_ref[...], w_ref[...], preferred_element_type=F32).astype(o_ref.dtype)
 
 
-def stacked_mm(x: jax.Array, w: jax.Array, li: jax.Array, out_dtype=F32, tn: int = 512
-               ) -> jax.Array:
-    """dot(x [T, K], w[li] [K, N], f32 accumulation) as out_dtype [T, N]."""
+def _hbm_kernel(li_ref, x_ref, w_ref, o_hbm, buf, sems):
+    """_kernel with the output column blocks DMA'd straight to HBM (two slots in flight)."""
+    del li_ref
+    j, nj, tn = pl.program_id(0), pl.num_programs(0), buf.shape[-1]
+    slot = j % 2
+    copy = lambda jj, s: pltpu.make_async_copy(buf.at[s], o_hbm.at[:, pl.ds(jj * tn, tn)],
+                                               sems.at[s])
+
+    @pl.when(j >= 2)
+    def _():
+        copy(j - 2, slot).wait()
+
+    buf[slot] = jnp.dot(x_ref[...], w_ref[...], preferred_element_type=F32).astype(buf.dtype)
+    copy(j, slot).start()
+
+    @pl.when(j == nj - 1)
+    def _():
+        copy(j, slot).wait()
+
+        @pl.when(j >= 1)
+        def _():
+            copy(j - 1, 1 - slot).wait()
+
+
+def stacked_mm(x: jax.Array, w: jax.Array, li: jax.Array, out_dtype=F32, tn: int = 512,
+               hbm_out: bool = False) -> jax.Array:
+    """dot(x [T, K], w[li] [K, N], f32 accumulation) as out_dtype [T, N]. hbm_out: the kernel
+    writes the result to HBM itself, so XLA cannot stage it in VMEM and copy it out after."""
     t, k = x.shape
     n = w.shape[-1]
     tn = math.gcd(n, tn) if n % 128 == 0 else n  # small N (e.g. GDN b / a): one full-width block
     if w.shape[1] != k:
         raise ValueError(f"stacked_mm: x {x.shape}, w {w.shape}, tn {tn}")
+    x_spec = pl.BlockSpec((t, k), lambda j, l: (0, 0), pipeline_mode=pl.Buffered(1))
+    w_spec = pl.BlockSpec((None, k, tn), lambda j, l: (l[0], 0, j))
+    if hbm_out:
+        kern, out_spec, sem = _hbm_kernel, pl.BlockSpec(memory_space=pltpu.HBM), "arbitrary"
+        scratch = [pltpu.VMEM((2, t, tn), out_dtype), pltpu.SemaphoreType.DMA((2,))]
+    else:
+        kern, out_spec, sem = _kernel, pl.BlockSpec((t, tn), lambda j, l: (0, j)), "parallel"
+        scratch = []
     return pl.pallas_call(
-        _kernel,
+        kern,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1, grid=(n // tn,),
-            in_specs=[pl.BlockSpec((t, k), lambda j, l: (0, 0), pipeline_mode=pl.Buffered(1)),
-                      pl.BlockSpec((None, k, tn), lambda j, l: (l[0], 0, j))],
-            out_specs=pl.BlockSpec((t, tn), lambda j, l: (0, j))),
-        out_shape=jax.ShapeDtypeStruct((t, n), out_dtype),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",),
+            num_scalar_prefetch=1, grid=(n // tn,), in_specs=[x_spec, w_spec],
+            out_specs=out_spec, scratch_shapes=scratch),
+        out_shape=(pltpu.HBM if hbm_out else jax.ShapeDtypeStruct)((t, n), out_dtype),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=(sem,),
                                              vmem_limit_bytes=_VMEM_LIMIT),
-        name="stacked_mm",
+        name="stacked_mm_hbm" if hbm_out else "stacked_mm",
         interpret=env_bool("Q38JAX_PALLAS_INTERPRET", False),
     )(jnp.asarray(li, jnp.int32).reshape(1), x, w)
 
@@ -121,9 +152,10 @@ def wmv(x: jax.Array, w: jax.Array, li: int | jax.Array) -> jax.Array:
     return stacked_mv(x, w, li)
 
 
-def wmm(x: jax.Array, w: jax.Array, li: int | jax.Array, out_dtype=F32) -> jax.Array:
+def wmm(x: jax.Array, w: jax.Array, li: int | jax.Array, out_dtype=F32, hbm_out: bool = False
+        ) -> jax.Array:
     """x @ w[li] (f32 accumulation) as out_dtype: XLA for a static li, else stacked_mm."""
     if isinstance(li, int):
         return jnp.dot(x, w[li], preferred_element_type=F32).astype(out_dtype)
-    return stacked_mm(x, w, li, out_dtype)
+    return stacked_mm(x, w, li, out_dtype, hbm_out=hbm_out)
 
