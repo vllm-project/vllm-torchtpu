@@ -1192,6 +1192,7 @@ def _kernel(
         "dcp_world",
         "local_blocks",
         "selection_runs",
+        "exact",
     ),
 )
 def block_sparse_gqa_prefill(
@@ -1217,8 +1218,12 @@ def block_sparse_gqa_prefill(
     selection_runs: int = 1,
     gate: jax.Array | None = None,
     out_weight: jax.Array | None = None,
+    exact: bool = False,
 ):
     """Run exact selected-group attention with query-block KV reuse.
+
+    q38jax exact (gated): run the FOS V2 guard's exact path directly (another kernel's
+    fallback).
 
     q38jax selection_runs: each blocks row is that many equal-width ascending runs (-1
     holes).
@@ -1525,7 +1530,9 @@ def block_sparse_gqa_prefill(
             *([gate.astype(jnp.bfloat16)] if gated else []),
         )
 
-    output = call_kernel(fos)
+    if exact and not gated:
+        raise ValueError("exact needs gate")
+    output = call_kernel(0 if exact else fos)
     if gated:
         y, flags = output
         fin = (
@@ -1537,6 +1544,8 @@ def block_sparse_gqa_prefill(
                 ).astype(jnp.bfloat16)
             )
         )
+        if exact:
+            return fin(y)
         # The FOS V2 guard on the kernel's per-block mass flags.
         return lax.cond(
             jnp.any(flags != 0),

@@ -38,7 +38,13 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.qwen38 import config as C
-from vllm_torchtpu.kernels.qwen38 import hc_kernel, layout, ple_kernel, qsa_proj
+from vllm_torchtpu.kernels.qwen38 import (
+    hc_kernel,
+    layout,
+    ple_kernel,
+    qsa_compact,
+    qsa_proj,
+)
 from vllm_torchtpu.kernels.qwen38.baseline_kernels import dcp_select
 from vllm_torchtpu.kernels.qwen38.baseline_kernels.block_sparse_gqa_prefill import (
     block_sparse_gqa_prefill,
@@ -1060,6 +1066,7 @@ IDX_BQ = 512  # queries per indexer scoring block
 
 SP_QUERY_BLOCK = 256  # attention query rows per block
 SP_QUERY_TILE = 32
+QSA_COMPACT_TILES = 250  # sampled-row tile union from which the compact kernel runs
 
 
 def _sc_backend() -> topk_backend.SparseCoreTopK:
@@ -1258,23 +1265,53 @@ def qsa_local(
     # there, out of the top-k window it fills.
     sel, q8, gate = jax.lax.optimization_barrier((sel, q8, gate))
     table = jnp.broadcast_to(vpages, (tl, pages))
-    # q and gate stay [rows, NQ * HD] and the attention kernel applies the gate, so no
-    # relayout copies of q, gate or the output.
-    o = block_sparse_gqa_prefill(
-        q8.reshape(tl, C.NQ, C.HD),
-        sel,
-        pos_l + 1,
-        table,
-        kv[0],
-        ratio=C.COMPRESS,
-        kv_heads=C.NKV,
-        query_block=SP_QUERY_BLOCK,
-        kv_tile=layout.SP_PAGE,
-        bf16_io=True,
-        query_tile=SP_QUERY_TILE,
-        selection_runs=2,  # the split halves' ascending runs
-        gate=gate,
-        out_weight=None if dyn_wo else w["wo"],
+    ow = None if dyn_wo else w["wo"]
+    groups = pages * layout.SP_PAGE // C.COMPRESS
+
+    # q and gate stay [rows, NQ * HD] and the attention kernels apply the gate, so no
+    # relayout copies of q, gate or the output. q8 is reshaped inside the cond branches:
+    # outside, it costs two relayout copies.
+    def tiles(exact: bool = False, out_weight: jax.Array | None = ow) -> jax.Array:
+        return block_sparse_gqa_prefill(
+            q8.reshape(tl, C.NQ, C.HD),
+            sel,
+            pos_l + 1,
+            table,
+            kv[0],
+            ratio=C.COMPRESS,
+            kv_heads=C.NKV,
+            query_block=SP_QUERY_BLOCK,
+            kv_tile=layout.SP_PAGE,
+            bf16_io=True,
+            query_tile=SP_QUERY_TILE,
+            selection_runs=2,  # the split halves' ascending runs
+            gate=gate,
+            out_weight=out_weight,
+            exact=exact,
+        )
+
+    def compact(_) -> jax.Array:
+        y = qsa_compact.attend(
+            q8,
+            gate,
+            sel,
+            pos_l + 1,
+            kv[0],
+            win.off(kv) * layout.SP_PAGE,
+            groups,
+            lambda: tiles(True, None),
+        )
+        return (
+            y if ow is None else jnp.dot(y, ow, preferred_element_type=F32).astype(BF16)
+        )
+
+    # Two exact kernels, chosen by structure: the compact one where the selections
+    # scatter over enough tiles that the tile kernel would walk nearly every tile.
+    o = jax.lax.cond(
+        qsa_compact.scattered(sel, groups, QSA_COMPACT_TILES),
+        compact,
+        lambda _: tiles(),
+        None,
     )
     out = wmm(o, wstk["wo"], li, BF16, hbm_out=True) if dyn_wo else o
     return out, kv, kc
