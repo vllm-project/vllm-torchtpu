@@ -38,12 +38,13 @@ def _layer(i):
     cfg = SimpleNamespace(
         moe_parallel_config=SimpleNamespace(use_ep=True), ep_size=2, ep_rank=0
     )
-    return SimpleNamespace(
-        layer_name=f"model.layers.{i}.block_sparse_moe.experts",
-        global_num_experts=8,
-        w13_weight=torch.zeros(1),
-        moe_config=cfg,
-    )
+    # A module: register() keeps the row index as a per-layer buffer.
+    layer = torch.nn.Module()
+    layer.layer_name = f"model.layers.{i}.block_sparse_moe.experts"
+    layer.global_num_experts = 8
+    layer.w13_weight = torch.zeros(1)
+    layer.moe_config = cfg
+    return layer
 
 
 def test_off_by_default(monkeypatch):
