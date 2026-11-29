@@ -1376,13 +1376,6 @@ def embed_local(table: jax.Array, ids: jax.Array) -> jax.Array:
         return jax.lax.all_to_all(table[ids], AX, 0, 1, tiled=True)
 
 
-def layer_scan() -> bool:
-    """Q38JAX_LAYER_SCAN=1: layer periods 1.. run in one fori_loop whose body (3 GDN layers + 1
-    QSA layer) is compiled once: ~4x faster compile, ~0.3-0.6 ms more device time (loop-carry
-    copies, less cross-layer overlap). Default 0: all layers unrolled."""
-    return env_bool("Q38JAX_LAYER_SCAN", False)
-
-
 _CONV = ("conv_q", "conv_k", "conv_v")
 
 
@@ -1440,23 +1433,23 @@ def _body(weights, state, ids, ple_e_l, c0, bad):
     s = _Stack(jnp.tile(e_l, (1, C.S)), None, flat(state["kv"]), flat(state["kc"]),
                state["gdn_ssm"], tuple(jnp.zeros_like(state[n]) for n in _CONV))
     ple_conv = state["ple_conv"]
-    scan = layer_scan()
     # Period 0 stays unrolled: layer 0 has no pending combine and PLE runs before layer 1.
-    for l in range(per if scan else n_layers):
+    # Periods 1.. run in one fori_loop (3 GDN + 1 QSA layers, compiled once).
+    for l in range(per):
         if l == C.PLE_LAYER:
             with jax.named_scope("ple"):
                 x, ple_conv = ple_local(s.x, s.pend, ple_e_l, weights["ple"], ple_conv)
             s = s._replace(x=x, pend=None)
         s = _layer(s, weights, conv, l, l % per, l // per, c0, pos_l)
-    if scan:
-        def period(p: jax.Array, s: _Stack) -> _Stack:
-            for j in range(per):  # one scheduling-group slot (1) for every iteration's QSA call
-                s = _layer(s, weights, conv, per * p + j, j, 1, c0, pos_l)
-            return s
 
-        s = jax.lax.fori_loop(1, n_layers // per, period, s)
-        for l in range(n_layers // per * per, n_layers):  # a partial last period: GDN layers only
-            s = _layer(s, weights, conv, l, l % per, 2, c0, pos_l)
+    def period(p: jax.Array, s: _Stack) -> _Stack:
+        for j in range(per):  # one scheduling-group slot (1) for every iteration's QSA call
+            s = _layer(s, weights, conv, per * p + j, j, 1, c0, pos_l)
+        return s
+
+    s = jax.lax.fori_loop(1, n_layers // per, period, s)
+    for l in range(n_layers // per * per, n_layers):  # a partial last period: GDN layers only
+        s = _layer(s, weights, conv, l, l % per, 2, c0, pos_l)
     if s.pend is None:
         raise ValueError(f"{n_layers} layers: no MoE output to combine")
     with jax.named_scope("hc"):
