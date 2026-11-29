@@ -308,6 +308,8 @@ class TPUWorker(WorkerBase):
             )
         self._dp_rank: int = 0
         self._dp_size: int = 1
+        self._raiden_rl_weight_sync: Any = None
+        self._weight_update_active: bool = False
 
     def set_kv_cache_layout(
         self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
@@ -1142,6 +1144,186 @@ class TPUWorker(WorkerBase):
             manifest_str,
             _resolve_sharding_coords(self),
         )
+
+    # ------------------------------------------------------------------
+    # RL Raiden (tpu-sync) weight-transfer hooks & Tunix transport RPCs
+    #
+    # Two surfaces coexist until migration to upstream WeightTransferEngine:
+    # - Upstream vLLM lifecycle hooks: init_weight_transfer_engine,
+    #   start_weight_update, update_weights (no-op; data moves out-of-band),
+    #   finish_weight_update, has_incomplete_weight_update,
+    #   shutdown_weight_transfer_engine.
+    # - Raiden / Tunix RPCs: bind_raiden_sync, get_raiden_metadata,
+    #   raiden_h2d, raiden_metrics, refresh_model_state_leaves (no-op).
+    #
+    # Call order:
+    #   Startup:  init_weight_transfer_engine (or bind_raiden_sync)
+    #             -> get_raiden_metadata
+    #   Per step: pause serving -> start_weight_update -> trainer d2h + H2H
+    #             -> [update_weights no-op] -> raiden_h2d(uuid)
+    #             -> [refresh_model_state_leaves no-op]
+    #             -> finish_weight_update -> resume serving
+    # ------------------------------------------------------------------
+
+    def _shutdown_raiden_sync(self) -> None:
+        sync = self._raiden_rl_weight_sync
+        self._raiden_rl_weight_sync = None
+        if sync is not None:
+            sync.shutdown()
+
+    def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
+        """Initialize Raiden weight transfer in-process via vLLM's RL hook."""
+        info = init_info or {}
+        auto_h2d = info.get("auto_h2d")
+        raw_parallelism = info.get("parallelism")
+        self.bind_raiden_sync(
+            worker_index=int(info.get("worker_index", 0)),
+            parallelism=None if raw_parallelism is None else int(raw_parallelism),
+            job_name=str(info.get("job_name", "rollout")),
+            auto_h2d=None if auto_h2d is None else bool(auto_h2d),
+        )
+
+    def shutdown_weight_transfer_engine(self) -> None:
+        """Release Raiden weight synchronizer resources without stopping inference."""
+        if self._weight_update_active:
+            raise RuntimeError(
+                "Cannot release a trainer connection during an active weight update; "
+                "call finish_weight_update first."
+            )
+        self._shutdown_raiden_sync()
+
+    def has_incomplete_weight_update(self) -> bool:
+        """Forward-compat hook polled by newer upstream EngineCore."""
+        return self._weight_update_active
+
+    def start_weight_update(self, free_kv_cache: bool = True) -> None:
+        """Open an in-place RL weight update session (idempotent for retry safety).
+
+        ``free_kv_cache`` is kept as a compatibility parameter for external RL
+        orchestrators and ignored because Raiden updates weights in place.
+        """
+        if self._weight_update_active:
+            logger.warning(
+                "[raiden_sync] start_weight_update called while already active; "
+                "continuing idempotently."
+            )
+            return
+        if free_kv_cache:
+            logger.info_once(
+                "[raiden_sync] Keeping TPU KV cache allocated during in-place "
+                "weight update (free_kv_cache=True ignored)."
+            )
+        self._weight_update_active = True
+
+    def update_weights(self, update_info: dict[str, Any]) -> None:
+        """No-op: Raiden's transport lands weight updates out of band."""
+        if not self._weight_update_active:
+            raise RuntimeError(
+                "start_weight_update must be called before update_weights."
+            )
+        del update_info
+
+    def finish_weight_update(self) -> None:
+        """Close the active RL weight update session (idempotent for abort/retry)."""
+        if not self._weight_update_active:
+            logger.warning(
+                "[raiden_sync] finish_weight_update called without an active "
+                "session; ignoring idempotently."
+            )
+            return
+        self._weight_update_active = False
+
+    def shutdown(self) -> None:
+        self._weight_update_active = False
+        self._shutdown_raiden_sync()
+        super().shutdown()
+
+    def _require_raiden_sync(self, op: str) -> Any:
+        sync = self._raiden_rl_weight_sync
+        if sync is None:
+            raise RuntimeError(f"bind_raiden_sync must run before {op}.")
+        return sync
+
+    def bind_raiden_sync(
+        self,
+        worker_index: int = 0,
+        parallelism: int | None = None,
+        job_name: str = "rollout",
+        auto_h2d: bool | None = None,
+    ) -> dict[str, Any]:
+        """Bind live TPU model parameters on this worker to Raiden."""
+        from vllm_torchtpu.rl import raiden_worker_sync
+
+        if self._weight_update_active:
+            raise RuntimeError(
+                "Cannot bind or recreate Raiden synchronizer during an active "
+                "weight update; call finish_weight_update first."
+            )
+        if parallelism is None:
+            parallelism = raiden_worker_sync.DEFAULT_RAIDEN_PARALLELISM
+
+        coords = _resolve_sharding_coords(self)
+
+        sync = self._raiden_rl_weight_sync
+        if sync is not None and not sync.matches_binding(
+            job_name=job_name,
+            worker_index=int(worker_index),
+            tp_rank=coords.tp_rank,
+            tp_size=coords.tp_size,
+            dp_rank=coords.dp_rank,
+            dp_size=coords.dp_size,
+            parallelism=int(parallelism),
+            auto_h2d=auto_h2d,
+        ):
+            self._shutdown_raiden_sync()
+            sync = None
+
+        created = sync is None
+        if created:
+            sync = raiden_worker_sync.RaidenWorkerSync(
+                job_name=job_name,
+                worker_index=int(worker_index),
+                tp_rank=coords.tp_rank,
+                tp_size=coords.tp_size,
+                dp_rank=coords.dp_rank,
+                dp_size=coords.dp_size,
+                parallelism=int(parallelism),
+                auto_h2d=auto_h2d,
+            )
+
+        try:
+            sync.bind(
+                self.get_model(),
+                parallel_config=self.parallel_config,
+                model_config=self.model_config,
+                vllm_config=self.vllm_config,
+            )
+            meta = sync.metadata_dict()
+        except Exception:
+            if created:
+                sync.shutdown()
+            raise
+        self._raiden_rl_weight_sync = sync
+        if envs.VERIFY_WEIGHTS:
+            logger.info_once("[raiden_sync] Bound variables:\n%s", sync.describe())
+        return meta
+
+    def refresh_model_state_leaves(self) -> None:
+        """No-op RPC called by Tunix VllmSampler post-H2D; PyTorch updates in place."""
+
+    def get_raiden_metadata(self) -> dict[str, Any]:
+        return self._require_raiden_sync("get_raiden_metadata").metadata_dict()
+
+    def raiden_h2d(self, uuid: int) -> dict[str, float | int]:
+        if not self._weight_update_active:
+            raise RuntimeError("start_weight_update must be called before raiden_h2d.")
+        sync = self._require_raiden_sync("raiden_h2d")
+        sync.h2d(uuid=uuid)
+        return sync.checksums() if envs.VERIFY_WEIGHTS else {}
+
+    def raiden_metrics(self) -> dict[str, Any]:
+        return self._require_raiden_sync("raiden_metrics").metrics()
+
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():

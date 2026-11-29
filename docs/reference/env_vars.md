@@ -178,6 +178,11 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | Selects `"controller"` or `"host"` KV cache resharding when Prefill and Decode topologies differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
+| `TPU_RAIDEN_DATA_NICS` | `""` | Comma-separated NIC names (e.g. `"eth0"`) used by `tpu_sync` to resolve NUMA-local data endpoints for Raiden KV and RL weight transfers. |
+| `WEIGHT_SYNC_PARALLEL_H2H` | `False` | Shared with Tunix/MaxText RL launchers; separates host-to-host Raiden weight transfer from the device H2D barrier (`auto_h2d=False`). |
+| `RAIDEN_PARALLELISM` | `None` | Shared with Tunix/MaxText RL launchers; overrides the parallel stream count used by RL `RaidenWorkerSync` (must be `>= 1` when set; falls back to caller's `parallelism` when unset). |
+| `RAIDEN_BIND_IP` | `""` | Explicit IP address bound and advertised by RL `RaidenWorkerSync` (when empty, falls back to `get_ip()` and `tpu_sync` NIC resolution via `TPU_RAIDEN_DATA_NICS`). |
+| `VERIFY_WEIGHTS` | `False` | Shared with Tunix/MaxText RL launchers; logs bound parameter layouts on bind and returns L1 checksums after `raiden_h2d`. |
 
 ---
 
