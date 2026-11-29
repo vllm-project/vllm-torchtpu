@@ -57,7 +57,7 @@ def test_levers_parse(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     assert msa_attention_lse.k16_levers() == frozenset()
     assert msa_attention_lse.k16_levers("0") == frozenset()
-    assert "k16:pw" in msa_attention_lse.k16_levers("1")
+    assert msa_attention_lse.k16_levers("1") == {"k16", "k16:rls"}
     assert msa_attention_lse.k16_levers("pw+c4+u2") == {"k16", "k16:pw", "k16:c4", "k16:u2"}
     with pytest.raises(ValueError):
         msa_attention_lse.k16_levers("pw+bogus")
@@ -77,6 +77,27 @@ def test_off_and_rls_bitwise(served):
     assert _same(base, run(args, sc))
     served("rl2")
     assert _same(base, run(args, sc))
+    served("rls+one")
+    assert _same(base, run(args, sc))
+
+
+def test_one_multi_group_bitwise(served):
+    args, sc = make(64, 3, union=100, pool=160)
+    served(None)
+    base = run(args, sc, 256)
+    served("one")
+    assert _same(base, run(args, sc, 256))
+
+
+def test_hp_widths(monkeypatch):
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads
+
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG", "8:64::1024")
+    monkeypatch.setenv(msa_attention_lse.K1_ENV, "1")
+    monkeypatch.setenv(ENV, "rls+one+w4")
+    assert msa_dcp_heads.hp_prefill_kernel_kwargs()["step_widths"] == tuple(range(4, 64, 4))
+    monkeypatch.setenv(ENV, "rls")
+    assert msa_dcp_heads.hp_prefill_kernel_kwargs()["step_widths"] == msa_attention_lse.K1_HP_WIDTHS
 
 
 def _close(new, base, ora):
@@ -99,6 +120,8 @@ def _close(new, base, ora):
         ("pw+c8+rls", 48, 96, 128),  # single-group tiles, cached
         ("pw+c4+u2", 48, 96, 16),  # streamed (too few cache slots)
         ("pw+c2+rls", 100, 160, 256),  # two groups a tile (carried state)
+        ("pw+pp+c4+rls", 100, 160, 256),  # pipelined loop, two groups
+        ("rls+pv1+a2", 100, 160, 256),
     ],
 )
 def test_pw_close(served, spec, union, pool, slots):
