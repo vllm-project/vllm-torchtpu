@@ -52,6 +52,7 @@ def case(seed, rows_are_slots):
 @pytest.mark.parametrize("ras", [False, True])
 def test_shift_path_matches_gathers(seed, ras, monkeypatch):
     args, ras = case(seed, ras)
+    monkeypatch.setattr(qsa, "_UPDATE_SHIFT_MIN_ROWS", 0)  # every step shifts
     outs = []
     for flag in (False, True):
         monkeypatch.setattr(envs, "VLLM_TPU_QSA_INDEXER_UPDATE_SHIFT", flag)
@@ -77,6 +78,7 @@ def test_shift_path_matches_gathers(seed, ras, monkeypatch):
 
 def test_fault_ignoring_the_phase_is_caught(monkeypatch):
     args, ras = case(1, False)
+    monkeypatch.setattr(qsa, "_UPDATE_SHIFT_MIN_ROWS", 0)
     monkeypatch.setattr(
         qsa, "_select_shift", lambda x, phase, j, ratio: qsa._shift_clip(x, j)
     )
@@ -93,3 +95,23 @@ def test_fault_ignoring_the_phase_is_caught(monkeypatch):
         np.asarray(outs[0][0])[c].view(np.uint8),
         np.asarray(outs[1][0])[c].view(np.uint8),
     )
+
+
+def test_short_steps_take_the_gathers(monkeypatch):
+    """Under `_UPDATE_SHIFT_MIN_ROWS` tokens the flag changes nothing: same ops."""
+    args, ras = case(2, True)
+    assert len(args[0]) < qsa._UPDATE_SHIFT_MIN_ROWS
+    texts = []
+    for flag in (False, True):
+        monkeypatch.setattr(envs, "VLLM_TPU_QSA_INDEXER_UPDATE_SHIFT", flag)
+        texts.append(
+            jax.jit(
+                lambda *a: qsa._indexer_updates(
+                    *a[:-3], a[-3], a[-2], a[-1], rows_are_slots=ras
+                ),
+                static_argnums=(9, 10, 11),
+            )
+            .lower(*args)
+            .as_text()
+        )
+    assert texts[0] == texts[1]

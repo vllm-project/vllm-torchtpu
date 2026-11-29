@@ -165,6 +165,12 @@ def _onehot_rows(index, table):
     return out.astype(table.dtype)
 
 
+# Steps with fewer tokens (decode, verify and draft steps) take the row gathers:
+# there the shift's per-offset slice fusions and the one-hot products are more
+# ops than the few gathers they replace.
+_UPDATE_SHIFT_MIN_ROWS = 128
+
+
 def _indexer_updates(
     raw,
     positions,
@@ -205,7 +211,7 @@ def _indexer_updates(
     req_slot = req if rows_are_slots else safe_slots[req]
     chunk_indices = starts[req, None] + members - context[req, None]
     first_index = starts[req] + group_start - context[req]
-    if envs.VLLM_TPU_QSA_INDEXER_UPDATE_SHIFT:
+    if envs.VLLM_TPU_QSA_INDEXER_UPDATE_SHIFT and count >= _UPDATE_SHIFT_MIN_ROWS:
         # Same values without per-token row gathers: a token's group members sit at
         # static
         # offsets -3..3 from it (selected by logical % ratio), and the ring / tag rows
