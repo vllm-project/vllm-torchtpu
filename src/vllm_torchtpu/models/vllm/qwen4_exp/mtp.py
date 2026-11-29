@@ -417,6 +417,10 @@ class Qwen4ExpMTP(nn.Module):
         (the input fusion stays here). `starts` / `seq_lens`: see `MkDraft.step`."""
         mk = self.model.mk_draft
         assert mk is not None
+        # The MK program is compiled only up to the kernel's rows
+        # (`mk_draft_compile_config`); the bound lets the token embedding's
+        # all-reduce take the one-shot path (VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS).
+        torch._check(input_ids.shape[0] <= mk.max_rows[rows_per_request])
         hidden = self.model.fuse_inputs(input_ids, hidden_states, None)
         metadata = get_forward_context().attn_metadata
         return mk.step(hidden, positions, rows_per_request, metadata,
