@@ -588,12 +588,16 @@ def prepare_swa_metadata(
     at most 64 queries. Minimum visibility carries replay/window-start state.
     Bounds are passed to csa2 ONLY for noncausal calls; causal visibility stays
     query-dependent. Padding records are -1. Empty requests have empty bounds.
+    A [G,R,W] table gives [G,...] metadata and records with shared bounds; its
+    lookups index the [G*R,W] row view, since a batched gather makes XLA
+    relayout the whole table first (29 of 72 us at G=6, R=8, W=16384).
     """
     tokens = positions.shape[0]
-    requests = block_table.shape[0]
+    groups = block_table.shape[0] if block_table.ndim == 3 else 1
+    requests, width = block_table.shape[-2:]
     if (
-        block_table.ndim != 2
-        or block_table.shape[1] < 1
+        block_table.ndim not in (2, 3)
+        or width < 1
         or starts.shape != (requests + 1,)
         or minimum_visible.shape != (requests,)
         or not tokens
@@ -603,6 +607,7 @@ def prepare_swa_metadata(
         or row_offset % page_size
     ):
         raise ValueError("CSA2 requires nonempty, whole-page aligned SWA metadata")
+    rows = block_table.reshape(groups * requests, width)
     first = positions[jnp.minimum(starts[:-1], tokens - 1)]
     count = starts[1:] - starts[:-1]
     left = jnp.maximum(first - (128 if non_causal else 127), 0)
@@ -614,28 +619,30 @@ def prepare_swa_metadata(
     columns = (tokens + 128 + page_size - 1) // page_size + 1
     logical_pages = first_page[:, None] + jnp.arange(columns, dtype=jnp.int32)
     blocks = jnp.take_along_axis(
-        block_table, jnp.minimum(logical_pages, block_table.shape[1] - 1), axis=1
-    )
+        rows, jnp.tile(jnp.minimum(logical_pages, width - 1), (groups, 1)), axis=1
+    ).reshape(groups, requests, columns)
     physical = blocks * (page_stride // page_size) + row_offset // page_size
     visible = (
         (count[:, None] > 0)
-        & (logical_pages < block_table.shape[1])
+        & (logical_pages < width)
         & (logical_pages * page_size < right[:, None])
     )
+    shared = (groups, requests, 1)
     metadata = jnp.concatenate(
         (
-            (first_page * page_size)[:, None],
-            minimum_visible[:, None],
+            jnp.broadcast_to((first_page * page_size)[:, None], shared),
+            jnp.broadcast_to(minimum_visible[:, None], shared),
             jnp.where(visible, physical, 0),
         ),
-        axis=1,
+        axis=2,
     ).astype(jnp.int32)
     req = _requests(starts, tokens, onehot=onehot_requests)
-    current_blocks = block_table[
-        req, jnp.minimum(positions // page_size, block_table.shape[1] - 1)
-    ]
+    row = jnp.arange(groups, dtype=req.dtype)[:, None] * requests + req
+    current_blocks = rows[row, jnp.minimum(positions // page_size, width - 1)]
     records = row_offset + current_blocks * page_stride + positions % page_size
     records = jnp.where(jnp.arange(tokens) < starts[-1], records, -1)
+    if block_table.ndim == 2:
+        metadata, records = metadata[0], records[0]
     return metadata, jnp.stack((left, right), axis=1), records.astype(jnp.int32)
 
 
