@@ -162,7 +162,9 @@ that the other runs reported.
 - The code tasks use the full EvalPlus datasets, with evalplus-style instruct
   prompting and code-block extraction (see `lm_eval_tasks/`).
 - Each task gates only when its baseline file exists, except `json_schema`,
-  which always gates.
+  which always has its shared pass-rule baseline (like other suites,
+  `EVAL_SOFT_FAIL=1` still turns a `json_schema` regression failure into a
+  warning via `eval_regression_failed`).
 - `json_schema` sends every prompt of a task config with its case's JSON Schema
   as `response_format` (`json_schema`, `strict`). A response is valid when it
   is not truncated (`finish_reason` other than `length`), parses as JSON, and
@@ -170,7 +172,9 @@ that the other runs reported.
   response; any other HTTP error (such as 401, 403, 404, 429, or 5xx) or an
   unreachable endpoint fails the suite without a result.
   The pass rule is the same for every config and is not calibrated: `acc` must
-  be 1.0 (`baselines/eval/json_schema.pass_rule.baseline.json`, tolerance 0).
+  be 1.0 (`baselines/eval/json_schema.pass_rule.baseline.json`, tolerance 0),
+  with `EVAL_SOFT_FAIL=1` still turning a regression failure into a warning via
+  `eval_regression_failed`.
   The default task config, `task_configs/json_schema_default.yaml`, has 28
   prompts in 4 cases; a config names another file with
   `JSON_SCHEMA_TASK_CONFIG`. `eval_json_schema.py` checks a fixed set of JSON

@@ -85,6 +85,12 @@ _JSON_TYPES: dict[str, tuple[type, ...]] = {
 
 
 def _has_type(value: Any, type_name: str) -> bool:
+    """Check JSON Schema primitive type; ``integer`` requires a JSON integer.
+
+    Intentionally stricter than JSON Schema for ``integer``: integral floats
+    such as ``1.0`` decode as Python ``float`` and are rejected so integer
+    fields cannot pass with decimal notation.
+    """
     if isinstance(value, bool):
         return type_name == "boolean"
     return isinstance(value, _JSON_TYPES[type_name])
@@ -94,12 +100,18 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {token!r}")
 
 
-def _translate_ecma_end_anchor(pattern: str) -> str:
-    """Replace unescaped ``$`` outside character classes with ``\\Z``.
+def _translate_ecma_pattern(pattern: str) -> str:
+    """Translate ECMA-262 regex constructs that differ from Python ``re``.
 
-    Python's ``$`` matches before a trailing newline as well as at end of
-    string; ECMA-262 ``$`` (without multiline mode) matches only at end of
-    string.
+    Applies two ECMA-262 rules without ``re.ASCII`` (so ``\\s`` keeps its
+    ECMA-262 Unicode whitespace meaning):
+
+    - Unescaped ``$`` outside character classes becomes ``\\Z`` so a trailing
+      newline never satisfies end-of-string.
+    - Unescaped ``\\d``/``\\w`` (inside and outside character classes) and
+      ``\\D``/``\\W`` (outside character classes) become their ECMA-262 ASCII
+      equivalents. ``\\D`` or ``\\W`` inside a character class raises
+      ``ValueError`` so an unsupported constraint is never silently weakened.
     """
     out: list[str] = []
     in_char_class = False
@@ -109,7 +121,17 @@ def _translate_ecma_end_anchor(pattern: str) -> str:
     while i < n:
         ch = pattern[i]
         if ch == "\\" and i + 1 < n:
-            out.append(pattern[i : i + 2])
+            nxt = pattern[i + 1]
+            if nxt == "d":
+                out.append("0-9" if in_char_class else "[0-9]")
+            elif nxt == "w":
+                out.append("A-Za-z0-9_" if in_char_class else "[A-Za-z0-9_]")
+            elif nxt in ("D", "W"):
+                if in_char_class:
+                    raise ValueError(f"Unsupported escape \\{nxt} inside [...]")
+                out.append("[^0-9]" if nxt == "D" else "[^A-Za-z0-9_]")
+            else:
+                out.append(pattern[i : i + 2])
             i += 2
             continue
         if in_char_class:
@@ -208,9 +230,13 @@ class SchemaValidator:
                     f"pattern at {where} must be a string, got {pattern!r}"
                 )
             try:
-                self._patterns[pattern] = re.compile(
-                    _translate_ecma_end_anchor(pattern)
-                )
+                translated = _translate_ecma_pattern(pattern)
+            except ValueError as err:
+                raise ValueError(
+                    f"Unsupported pattern {pattern!r} at {where}: {err}"
+                ) from err
+            try:
+                self._patterns[pattern] = re.compile(translated)
             except re.error as err:
                 raise ValueError(
                     f"Invalid pattern {pattern!r} at {where}: {err}"

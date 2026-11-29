@@ -106,6 +106,12 @@ def test_validator_accepts_a_value_that_satisfies_the_schema(schema, value):
             id="float_is_not_an_integer",
         ),
         pytest.param(
+            {"type": "integer"},
+            1.0,
+            "Expected JSON type integer, got float",
+            id="integral_float_is_not_an_integer",
+        ),
+        pytest.param(
             {"type": "string", "pattern": "^[a-z-]+$"},
             "A b",
             "String 'A b' failed pattern '^[a-z-]+$'",
@@ -225,6 +231,16 @@ def test_validator_reports_the_first_violation(schema, value, error):
             {"pattern": "[unclosed"},
             "Invalid pattern '[unclosed' at #",
             id="invalid_regex_pattern",
+        ),
+        pytest.param(
+            {"pattern": r"^[\D]+$"},
+            r"Unsupported escape \D inside [...]",
+            id="negated_digit_inside_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[\W]+$"},
+            r"Unsupported escape \W inside [...]",
+            id="negated_word_inside_char_class",
         ),
         pytest.param(
             {"pattern": 123},
@@ -375,6 +391,65 @@ def test_validator_enforces_ecma_end_anchor_without_trailing_newline(
     assert validator.check(json.dumps(valid_value), "stop") is None
     error = validator.check(json.dumps(trailing_newline_value), "stop")
     assert error == f"String {trailing_newline_value!r} failed pattern {pattern!r}"
+
+
+@pytest.mark.parametrize(
+    ("pattern", "passing", "failing"),
+    [
+        pytest.param(
+            r"^[\w]+$",
+            ("Remus_123", "Jose"),
+            ("é", "Rémus", "José", "٣"),
+            id="word_in_char_class_is_ascii",
+        ),
+        pytest.param(
+            r"^[\w\d\s]{1,16}$",
+            ("Remus 42", "Jose_0", "foo\u00a0bar"),
+            ("é", "Rémus", "José", "٣"),
+            id="character_schema_word_digit_ascii_space_unicode",
+        ),
+        pytest.param(
+            r"^\w+$",
+            ("abc_9",),
+            ("é", "Rémus", "José", "٣"),
+            id="word_outside_char_class_is_ascii",
+        ),
+        pytest.param(
+            r"^\d+$",
+            ("0123456789",),
+            ("٣", "a"),
+            id="digit_outside_char_class_is_ascii",
+        ),
+        pytest.param(
+            r"^\D+$",
+            ("٣", "abc"),
+            ("4",),
+            id="non_digit_outside_char_class_is_ascii",
+        ),
+        pytest.param(
+            r"^\W+$",
+            ("é", "٣", "-!"),
+            ("a", "0", "_"),
+            id="non_word_outside_char_class_is_ascii",
+        ),
+        pytest.param(
+            r"^\\d$",
+            (r"\d",),
+            ("5",),
+            id="escaped_backslash_before_d_stays_literal",
+        ),
+    ],
+)
+def test_validator_enforces_ecma_ascii_word_and_digit_classes(
+    pattern, passing, failing
+):
+    validator = eval_json_schema.SchemaValidator({"type": "string", "pattern": pattern})
+
+    for value in passing:
+        assert validator.check(json.dumps(value), "stop") is None
+    for value in failing:
+        error = validator.check(json.dumps(value), "stop")
+        assert error == f"String {value!r} failed pattern {pattern!r}"
 
 
 def _write_task_config(tmp_path: pathlib.Path, config: Any) -> pathlib.Path:
@@ -660,7 +735,10 @@ def test_evaluate_raises_on_fatal_http_status(status_code):
         server.server_close()
 
 
-def test_evaluate_accepts_400_and_422_as_invalid_trials_and_strips_trailing_slash():
+def test_evaluate_accepts_400_and_422_as_invalid_trials_and_strips_trailing_slash(
+    monkeypatch,
+):
+    monkeypatch.setattr(eval_json_schema, "_CONCURRENCY", 1)
     seen_paths: list[str] = []
     codes = iter([400, 422, 200])
 
@@ -700,18 +778,12 @@ def test_evaluate_accepts_400_and_422_as_invalid_trials_and_strips_trailing_slas
                 eval_json_schema.Sample("2", "p2"),
             ),
         )
-        # Single worker guarantees deterministic code order across samples.
-        orig_concurrency = eval_json_schema._CONCURRENCY
-        eval_json_schema._CONCURRENCY = 1
-        try:
-            trials = eval_json_schema.evaluate(
-                f"http://127.0.0.1:{server.server_address[1]}/",
-                "any-model",
-                [case],
-                api_key=None,
-            )
-        finally:
-            eval_json_schema._CONCURRENCY = orig_concurrency
+        trials = eval_json_schema.evaluate(
+            f"http://127.0.0.1:{server.server_address[1]}/",
+            "any-model",
+            [case],
+            api_key=None,
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -769,7 +841,9 @@ def test_evaluate_rejects_non_string_message_content():
 
 def test_evaluate_aborts_queued_trials_immediately_on_first_fatal_error(monkeypatch):
     monkeypatch.setattr(eval_json_schema, "_CONCURRENCY", 2)
+    slow_started = threading.Event()
     release_slow = threading.Event()
+    slow_done = threading.Event()
     seen_prompts: list[str] = []
     lock = threading.Lock()
 
@@ -785,7 +859,9 @@ def test_evaluate_aborts_queued_trials_immediately_on_first_fatal_error(monkeypa
             with lock:
                 seen_prompts.append(prompt)
             if prompt == "slow":
+                slow_started.set()
                 release_slow.wait(timeout=10.0)
+                slow_done.set()
                 body = json.dumps(
                     {
                         "choices": [
@@ -795,6 +871,7 @@ def test_evaluate_aborts_queued_trials_immediately_on_first_fatal_error(monkeypa
                 ).encode("utf-8")
                 self.send_response(200)
             else:
+                slow_started.wait(timeout=5.0)
                 body = b'{"error": "unauthorized"}'
                 self.send_response(401)
             self.send_header("Content-Type", "application/json")
@@ -822,9 +899,11 @@ def test_evaluate_aborts_queued_trials_immediately_on_first_fatal_error(monkeypa
                 [case],
                 api_key=None,
             )
-        # Returning before release_slow is set proves we did not wait for the
-        # in-flight slow request, and queued prompts were never dispatched.
-        assert not release_slow.is_set()
+        # slow_started is set while slow_done is still clear, proving evaluate()
+        # returned without waiting for the in-flight slow request and without
+        # dispatching the remaining queued prompts.
+        assert slow_started.is_set()
+        assert not slow_done.is_set()
         with lock:
             assert len(seen_prompts) < len(samples)
     finally:

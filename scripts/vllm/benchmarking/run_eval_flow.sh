@@ -417,7 +417,9 @@ print('$task: score=' + str(report['score']) + ' (num=' + str(report['num']) + '
 
 # Structured outputs via eval_json_schema.py. The pass rule is fixed, not
 # calibrated: every response must be valid on every config, so there is one
-# shared baseline at 1.0 and no tolerance.
+# shared baseline at 1.0 and no tolerance. Regression failures still route
+# through eval_regression_failed, so EVAL_SOFT_FAIL=1 turns them into a
+# warning like every other suite.
 run_json_schema_eval() {
     local task="json_schema"
     local pass_rule="scripts/vllm/benchmarking/baselines/eval/json_schema.pass_rule.baseline.json"
