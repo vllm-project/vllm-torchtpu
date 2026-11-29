@@ -658,8 +658,8 @@ def gdn_local(a_in: jax.Array, w: dict, gi: int | jax.Array, conv: tuple[jax.Arr
         q, k, v = outs
     with jax.named_scope("proj"):
         z = wmm(a_in, w["wz"], gi, BF16)
-        b = _bf(mm(a_in, w["wb"][gi])).astype(F32)
-        a = _bf(mm(a_in, w["wa"][gi])).astype(F32)
+        ba = _bf(mm(a_in, jnp.concatenate([w["wb"][gi], w["wa"][gi]], -1))).astype(F32)
+        b, a = ba[:, : C.HV], ba[:, C.HV :]
     g = -jnp.exp(w["A_log"][gi].astype(F32)) * jax.nn.softplus(a + w["dt_bias"][gi].astype(F32))
     beta = jax.nn.sigmoid(b)
     y, ssm = gdn_cp(q, k, v, z, g, beta, w["norm"][gi], ssm, chunk=min(128, a_in.shape[0]))
