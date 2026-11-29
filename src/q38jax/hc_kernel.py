@@ -97,7 +97,10 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
     for i in range(min(ahead, n)):
         for cp in in_copies(i):
             cp.start()
-    for cp in wd_copies + [wu_copy]:  # overlaps phase 1
+    # Phase 2 first needs wu after step g0[1] m - 1: start it two steps before,
+    # not alongside the first x steps and wd.
+    wu_step = max(g0[1] * m - 3, 0)
+    for cp in wd_copies + ([wu_copy] if wu_step == 0 else []):  # overlaps phase 1
         cp.start()
     nrm[...] = jnp.broadcast_to(1.0 + norm_ref[...].astype(F32), nrm.shape)
 
@@ -110,6 +113,8 @@ def _kernel(*refs, combine: bool, emit_x: bool, inject: bool, quant: bool, nidx:
         if i + ahead < n:
             for cp in in_copies(i + ahead):
                 cp.start()
+        if i == wu_step > 0:
+            wu_copy.start()
         if combine:
             alpha = 1.0 + jnp.tanh(injp_ref[pl.ds(i * rows, rows), :].astype(F32) / (2 * C.S))
             o = obuf[i % no].astype(F32)
