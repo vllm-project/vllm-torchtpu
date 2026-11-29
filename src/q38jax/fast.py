@@ -1540,7 +1540,9 @@ def _body(weights, state, ids, ple_e_l, c0, bad):
     n_layers = weights["hc"]["norm"].shape[0]
     per = C.QSA_EVERY
     # Reshaped once: inside the loop XLA relayouts the whole stack on every call.
-    weights = dict(weights, moe=dict(weights["moe"], sgate=jnp.swapaxes(weights["moe"]["sgate"], 1, 2)))
+    moe = weights["moe"]
+    weights = dict(weights, hc=dict(weights["hc"], norm=weights["hc"]["norm"][..., None, :]),
+                   moe=dict(moe, sgate=jnp.swapaxes(moe["sgate"], 1, 2)))
     flat = lambda a: a.reshape((1, -1) + a.shape[3:])  # [nq, 1, pages, ...] -> [1, nq * pages, ...]
     conv = {n: state[n] for n in _CONV}
     s = _Stack(jnp.tile(e_l, (1, C.S)), None, flat(state["kv"]), flat(state["kc"]),

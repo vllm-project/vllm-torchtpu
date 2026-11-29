@@ -230,7 +230,9 @@ def _combine_mix(x: jax.Array, out: jax.Array | None, inj_prev: jax.Array | None
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     full = lambda shape: pl.BlockSpec(shape, lambda i, s: (0,) * len(shape),
                                       pipeline_mode=pl.Buffered(1))
-    norm = p["norm"].reshape(p["norm"].shape[:-1] + (1, C.HS))
+    norm = p["norm"]  # [..., HS], or [..., 1, HS] as fast.py hoists it out of the layer loop
+    if norm.shape[-2:] != (1, C.HS):
+        norm = norm.reshape(norm.shape[:-1] + (1, C.HS))
     nidx = norm.ndim - 2
     if idx.shape != (max(nidx, 1),):
         raise ValueError(f"combine_mix: idx {idx.shape} for {nidx} stacked dims")
