@@ -627,6 +627,9 @@ def _put_body(q_cw, s_cw, q_cc, s_cc, f_cw, f_cc):
 # interleaved through every leg, so with more parts less of the first d2d
 # reduce-scatter and of the last d2d all-gather stays exposed.
 _PARTS = int(os.environ.get("TPU_TP_QAR_PARTS", "2"))
+# Buckets below TPU_TP_QAR_PARTS_MIN_ROWS rows keep the 2-part kernel
+# (default 0 = every bucket uses TPU_TP_QAR_PARTS).
+_PARTS_MIN_ROWS = int(os.environ.get("TPU_TP_QAR_PARTS_MIN_ROWS", "0"))
 _INTERPRET = None  # tests: pltpu.InterpretParams() runs the fused call on CPU
 
 
@@ -637,6 +640,14 @@ def parts_for(rows: int, parts: int) -> int:
     while nh > 2 and rows < nh * 2 * _TILE:
         nh //= 2
     return nh
+
+
+def parts_for_rows(rows: int, parts: int | None = None) -> int:
+    """Row parts used for a `rows` bucket: `parts` (default TPU_TP_QAR_PARTS)
+    if `rows` >= TPU_TP_QAR_PARTS_MIN_ROWS, else 2; then `parts_for`."""
+    if parts is None:
+        parts = _PARTS if rows >= _PARTS_MIN_ROWS else 2
+    return parts_for(rows, parts)
 
 
 @functools.cache
@@ -1043,11 +1054,11 @@ def _fused_call_parts(t: int, h: int, nh: int):
 def all_reduce_v2(x: jax.Array, me: jax.Array, tab: np.ndarray,
                   parts: int | None = None) -> jax.Array:
     """v2 of `all_reduce` (TPU only): one fused call, `parts` interleaved row
-    parts (default TPU_TP_QAR_PARTS, 2)."""
+    parts (default TPU_TP_QAR_PARTS, 2; 2 below TPU_TP_QAR_PARTS_MIN_ROWS)."""
     rows, h = x.shape
     if h % (2 * 2 * 4 * 128):
         raise ValueError(f"hidden {h} must split into 16 lane-aligned chunks")
-    nh = parts_for(rows, _PARTS if parts is None else parts)
+    nh = parts_for_rows(rows, parts)
     t = -(-rows // (nh * _TILE)) * (nh * _TILE)
     if t != rows:
         x = jnp.pad(x, ((0, t - rows), (0, 0)))

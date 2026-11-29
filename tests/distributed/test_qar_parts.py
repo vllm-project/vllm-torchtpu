@@ -20,6 +20,17 @@ def test_parts_for(rows, parts, want):
     assert qar.parts_for(rows, parts) == want
 
 
+@pytest.mark.parametrize("rows,min_rows,want", [
+    (8192, 4096, 8), (4096, 4096, 8), (3072, 4096, 2), (2048, 4096, 2),
+    (1024, 4096, 2), (2048, 0, 4), (3072, 0, 4),
+])
+def test_parts_for_rows_min_rows(monkeypatch, rows, min_rows, want):
+    monkeypatch.setattr(qar, "_PARTS", 8)
+    monkeypatch.setattr(qar, "_PARTS_MIN_ROWS", min_rows)
+    assert qar.parts_for_rows(rows) == want
+    assert qar.parts_for_rows(rows, 2) == 2
+
+
 _SCRIPT = textwrap.dedent("""
     import types, numpy as np, jax, jax.numpy as jnp
     from jax.sharding import Mesh, PartitionSpec as P, NamedSharding
