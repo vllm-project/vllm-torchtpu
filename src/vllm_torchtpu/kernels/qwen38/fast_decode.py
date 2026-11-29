@@ -26,6 +26,7 @@ from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.qwen38 import config as C
 from vllm_torchtpu.kernels.qwen38 import decode_layout as D
+from vllm_torchtpu.kernels.qwen38 import gdn_decode as GD
 from vllm_torchtpu.kernels.qwen38 import hc_kernel, layout
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32
 from vllm_torchtpu.kernels.qwen38.decode_layout import VERIFY, Geom
@@ -33,9 +34,6 @@ from vllm_torchtpu.kernels.qwen38.layout import AX
 from vllm_torchtpu.kernels.qwen38.moe_decode import moe_decode
 from vllm_torchtpu.kernels.qwen38.numerics import bf16, gemma_rms, hc_combine, l2n, mm
 from vllm_torchtpu.kernels.qwen38.qsa_decode import qsa_decode
-from vllm_torchtpu.kernels.qwen38.stacked_mm import wmm, wmm_many
-
-_HI = jax.lax.Precision.HIGHEST
 
 # GDN: replay + verify as one chunk of 2 * VERIFY tokens (WY form; masked log tokens
 # are no-ops)
@@ -64,25 +62,9 @@ def gate_beta(ba: jax.Array, w: dict[str, jax.Array]) -> tuple[jax.Array, jax.Ar
     return g, jax.nn.sigmoid(b)
 
 
-def _split_dot(st: jax.Array, x: jax.Array) -> jax.Array:
-    """st [Bl, HV, DV, DK] f32 times bf16-exact x [Bl, n, HV, DK] -> [Bl, n, HV, DV]:
-    two single bf16 passes (hi / lo halves of st) instead of a six-pass f32 dot."""
-    hi = st.astype(BF16)
-    lo = (st - hi.astype(F32)).astype(BF16)
-    xb = x.astype(BF16)
-
-    def dot(a: jax.Array) -> jax.Array:
-        return jnp.einsum("bhvk,bthk->bthv", a, xb, preferred_element_type=F32)
-
-    return dot(hi) + dot(lo)
-
-
-def _mm_hi(x: jax.Array, y: jax.Array) -> jax.Array:
-    return jnp.einsum("bhts,bhsr->bhtr", x, y, precision=_HI)
-
-
-def delta_chunk(
+def delta_chunk_stack(
     ssm: jax.Array,
+    gi: int | jax.Array,
     k_log: jax.Array,
     v_log: jax.Array,
     g_log: jax.Array,
@@ -94,50 +76,19 @@ def delta_chunk(
     g: jax.Array,
     beta: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """ssm [Bl, HV, DV, DK]; log / verify q, k [Bl, VERIFY, HK, DK] (bf16, l2-normed),
-    v [Bl, VERIFY, HV, DV], g, beta [Bl, VERIFY, HV]. Returns (state after the n_acc
-    accepted log tokens, verify o bf16). (I + A)^-1 of the strictly lower A by its exact
-    product form (A^8 = 0)."""
-    rep = C.HV // C.HK
-    n = 2 * VERIFY
-    kk = jnp.repeat(jnp.concatenate([k_log, k], 1), rep, axis=2)  # [Bl, n, HV, DK]
-    qq = jnp.repeat(q, rep, axis=2)
-    vv = jnp.concatenate([v_log, v], 1).astype(F32)
-    live = jnp.concatenate(
-        [
-            jnp.arange(VERIFY)[None] < n_acc[:, None],
-            jnp.ones((n_acc.shape[0], VERIFY), bool),
-        ],
-        1,
-    )[:, :, None]
-    gg = jnp.where(live, jnp.concatenate([g_log, g], 1), 0.0)
-    bb = jnp.where(live, jnp.concatenate([b_log, beta], 1), 0.0)
-    cum = jnp.cumsum(gg, 1)  # [Bl, n, HV]
-    sp = _split_dot(ssm, jnp.concatenate([kk, qq], 1))
-    sk, sq = sp[:, :n], sp[:, n:] * C.DK**-0.5
-    kf, qf = kk.astype(F32), qq.astype(F32) * C.DK**-0.5
-    ti = jnp.arange(n)
-    dec = jnp.exp(cum[:, :, None, :] - cum[:, None, :, :])  # [Bl, t, s, HV]
-    a = jnp.einsum("bthk,bshk->bhts", kf, kf, precision=_HI) * jnp.moveaxis(
-        dec * bb[:, :, None, :], 3, 1
-    )
-    a = jnp.where((ti[:, None] > ti[None, :])[None, None], a, 0.0)  # [Bl, HV, t, s]
-    eye = jnp.eye(n, dtype=F32)
-    a2 = _mm_hi(a, a)
-    tinv = _mm_hi(_mm_hi(eye - a, eye + a2), eye + _mm_hi(a2, a2))
-    rhs = bb[..., None] * (vv - jnp.exp(cum)[..., None] * sk)  # [Bl, n, HV, DV]
-    uu = jnp.einsum("bhts,bshv->bthv", tinv, rhs, precision=_HI)
-    qk = jnp.einsum("bthk,bshk->btsh", qf, kf, precision=_HI) * dec[:, VERIFY:]
-    qk = jnp.where((ti[VERIFY:, None] >= ti[None, :])[None, :, :, None], qk, 0.0)
-    o = jnp.exp(cum[:, VERIFY:])[..., None] * sq + jnp.einsum(
-        "btsh,bshv->bthv", qk, uu, precision=_HI
-    )
-    c = VERIFY - 1
-    wu = jnp.exp(cum[:, c : c + 1] - cum[:, :VERIFY])[..., None] * uu[:, :VERIFY]
-    st = jnp.exp(cum[:, c])[:, :, None, None] * ssm
-    for s_ in range(VERIFY):  # rank-1 updates: a K = 4 dot would run 6 MXU passes
-        st = st + wu[:, s_, :, :, None] * kf[:, s_, :, None, :]
-    return st, o.astype(BF16)
+    """ssm: layer-stacked states [L, Bl, HV, DV, DK], layer gi updated in place; log /
+    verify q, k [Bl, VERIFY, HK, DK] (bf16, l2-normed), v [Bl, VERIFY, HV, DV], g, beta
+    [Bl, VERIFY, HV]. Returns (ssm with layer gi after the n_acc accepted log tokens,
+    verify o [Bl, VERIFY, HV, DV] bf16)."""
+    xs, yv, k8, e3 = GD.wy_coefs(k_log, v_log, g_log, b_log, n_acc, q, k, v, g, beta)
+    ssm, o = GD.state_update(ssm, gi, xs, yv, k8, e3)
+    return ssm, jnp.swapaxes(o, 1, 2).astype(BF16)
+
+
+def delta_chunk(ssm: jax.Array, *args: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """delta_chunk_stack on one layer's states ssm [Bl, HV, DV, DK]."""
+    st, o = delta_chunk_stack(ssm[None], 0, *args)
+    return st[0], o
 
 
 def gdn_decode(
@@ -149,14 +100,15 @@ def gdn_decode(
     ssm: jax.Array,
     n_acc: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """GDN layer gi of stacked weights w (wb_t / wa_t as [L, HV, H]). Returns (out
-    [T, H], new conv, new ba, committed ssm)."""
+    """GDN layer gi of stacked weights w (wb_t / wa_t as [L, HV, H]) and stacked states
+    ssm [L, Bl, HV, DV, DK]. Returns (out [T, H], new conv, new ba, ssm with layer gi
+    committed)."""
     bl = n_acc.shape[0]
-    x = jnp.concatenate([wmm(a_in, w[n], gi, BF16) for n in ("wq", "wk", "wv")], -1)
-    x = x.reshape(bl, VERIFY, C.CONV_DIM)
-    z = wmm(a_in, w["wz"], gi, BF16).reshape(bl, VERIFY, C.HV, C.DV)
-    ba_new = jnp.concatenate(wmm_many(a_in, (w["wb_t"], w["wa_t"]), gi, BF16), -1)
-    ba_new = ba_new.reshape(bl, VERIFY, 2 * C.HV)
+    names = ("wq", "wk", "wv", "wz", "wb_t", "wa_t")
+    xq, xk, xv, z, b, a = GD.stream_mm(a_in, tuple(w[n] for n in names), gi)
+    x = jnp.concatenate([xq, xk, xv], -1).reshape(bl, VERIFY, C.CONV_DIM)
+    z = z.reshape(bl, VERIFY, C.HV, C.DV)
+    ba_new = jnp.concatenate([b, a], -1).reshape(bl, VERIFY, 2 * C.HV)
     lw = {
         k: w[k][gi] for k in ("conv_q", "conv_k", "conv_v", "A_log", "dt_bias", "norm")
     }
@@ -167,12 +119,14 @@ def gdn_decode(
     q, k, v = split_qkv(conv_rows(xp, cw))
     g_log, b_log = gate_beta(ba, lw)
     g, beta = gate_beta(ba_new, lw)
-    ssm, o = delta_chunk(ssm, k_log, v_log, g_log, b_log, n_acc, q, k, v, g, beta)
+    ssm, o = delta_chunk_stack(
+        ssm, gi, k_log, v_log, g_log, b_log, n_acc, q, k, v, g, beta
+    )
     of = o.astype(F32)
     y = of * jax.lax.rsqrt(jnp.mean(of * of, -1, keepdims=True) + C.EPS)
     y = y * lw["norm"].astype(F32)
     y = bf16(y * jax.nn.sigmoid(z.astype(F32))).reshape(bl * VERIFY, C.VAL_DIM)
-    return wmm(y, w["wout"], gi, BF16), xp, ba_new, ssm
+    return GD.stream_mm(y, (w["wout"],), gi)[0], xp, ba_new, ssm
 
 
 # PLE (layer 1): per sequence on its committed conv inputs
@@ -267,13 +221,13 @@ def _layer(
         gi = (C.QSA_EVERY - 1) * pi + j
         with jax.named_scope("gdn"):
             out, cv, ba, ss = gdn_decode(
-                a_in, weights["gdn"], gi, c.conv[gi], c.ba[gi], c.ssm[gi], n_acc
+                a_in, weights["gdn"], gi, c.conv[gi], c.ba[gi], c.ssm, n_acc
             )
 
         def upd(a: jax.Array, v: jax.Array) -> jax.Array:
             return jax.lax.dynamic_update_index_in_dim(a, v, gi, 0)
 
-        c = c._replace(conv=upd(c.conv, cv), ba=upd(c.ba, ba), ssm=upd(c.ssm, ss))
+        c = c._replace(conv=upd(c.conv, cv), ba=upd(c.ba, ba), ssm=ss)
     with jax.named_scope("hc"):
         x, m_in, inj_m = hc_kernel.combine_mix(x, out, inj_a, weights["hc"], (li, 1))
     with jax.named_scope("moe"):
