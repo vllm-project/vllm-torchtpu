@@ -73,6 +73,7 @@ _TOK_BITS = 16
 # Item slot encoding: query row | accumulator row << 11 | limit << 22.
 _ROW_BITS = 11
 _MAX_UNROLL = 8
+_RMW_TOKENS = 4
 
 
 def k15_config(spec: str | None = None) -> dict | None:
@@ -318,14 +319,17 @@ def _kernel(
                 (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )  # [item * H, D]
-            # Distinct rows within a group (`_trash_rows`): loads, then stores.
-            old = [acc_ref[r] for r in arows]
-            new = [
-                o + jnp.concatenate([pv[i * num_heads : (i + 1) * num_heads], ps[i]], 1)
-                for i, o in enumerate(old)
-            ]
-            for r, x in zip(arows, new):
-                acc_ref[r] = x
+            # Distinct rows within a group (`_trash_rows`): loads, then stores,
+            # `_RMW_TOKENS` tokens (16 vregs) at a time.
+            for c0 in range(0, item, _RMW_TOKENS):
+                ids = range(c0, min(item, c0 + _RMW_TOKENS))
+                old = [acc_ref[arows[i]] for i in ids]
+                new = [
+                    o + jnp.concatenate([pv[i * num_heads : (i + 1) * num_heads], ps[i]], 1)
+                    for i, o in zip(ids, old)
+                ]
+                for i, x in zip(ids, new):
+                    acc_ref[arows[i]] = x
 
         def group_body(g, cur):
             # Software pipeline: the next group's slot decode and query
