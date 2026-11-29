@@ -62,6 +62,7 @@ from concurrent.futures import ThreadPoolExecutor
 import torch
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.layers.adapter import moe_permutation
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -85,7 +86,8 @@ def _should_skip(name: str, local_expert_ids: set[int]) -> bool:
         return False
     if not name.endswith(_EXPERT_WEIGHT_SUFFIXES):
         return False
-    return expert_id not in local_expert_ids
+    # Local ids are slots; a permuted layer loads expert e into its slot.
+    return moe_permutation.slot(name, expert_id) not in local_expert_ids
 
 
 def _should_skip_weight_tpu(
