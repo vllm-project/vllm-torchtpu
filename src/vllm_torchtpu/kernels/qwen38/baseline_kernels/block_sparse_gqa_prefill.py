@@ -22,6 +22,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.qwen38.sc_bitset import selection_bitset_sc
+
 from . import rpa_utils as utils
 
 # Copied from the baseline's qwen4_exp/prefill_tiles.py.
@@ -417,20 +419,37 @@ def _selection_bitset(
     """
     tokens = blocks.shape[0]
     nblocks = tokens // query_block
-    word, bit = _selection_words(blocks, lengths, ratio=ratio, groups=groups)
     direct = width == query_block and (owned is None or local_blocks)
     if tile_words and not (owned is None and direct):
         raise ValueError("tile flags need the direct bitset kernel without owned words")
-    if owned is None and direct:
+    if owned is None and direct:  # the tail word / bit only
+        tw, tb = (
+            x[:, 0]
+            for x in _selection_words(
+                blocks[:, :0], lengths, ratio=ratio, groups=groups
+            )
+        )
+        sel = jnp.where((blocks >= 0) & (blocks < groups), blocks, -1)
+        if tile_words:  # SparseCore scatter: cost follows the count, not the span
+            return selection_bitset_sc(
+                sel,
+                tw,
+                tb,
+                jnp.max(lengths) // (ratio * 32) + 1,
+                words=words,
+                query_block=query_block,
+                tile_words=tile_words,
+            )
         return _selection_bitset_direct(
-            jnp.where((blocks >= 0) & (blocks < groups), blocks, -1),
-            word[:, -1],
-            bit[:, -1],
+            sel,
+            tw,
+            tb,
             words=words,
             query_block=query_block,
             runs=runs,
             tile_words=tile_words,
         )
+    word, bit = _selection_words(blocks, lengths, ratio=ratio, groups=groups)
     if runs != 1:
         raise ValueError(
             "selection_runs needs the direct bitset kernel (no DCP, width == block)"

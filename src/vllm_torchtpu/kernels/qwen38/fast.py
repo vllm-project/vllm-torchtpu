@@ -1254,6 +1254,9 @@ def qsa_local(
         c0 // layout.SP_PAGE + win.off(kv),
     )[None]
     sel = _select_sp_split(qi, kc[0], c0 + (d + 1) * tl, layer, kpages)
+    # The q projection must not wait for the SparseCore bitset: XLA otherwise moves it
+    # there, out of the top-k window it fills.
+    sel, q8, gate = jax.lax.optimization_barrier((sel, q8, gate))
     table = jnp.broadcast_to(vpages, (tl, pages))
     # q and gate stay [rows, NQ * HD] and the attention kernel applies the gate, so no
     # relayout copies of q, gate or the output.

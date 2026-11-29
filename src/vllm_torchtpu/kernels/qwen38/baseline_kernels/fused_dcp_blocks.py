@@ -16,7 +16,8 @@ TensorCore Pallas kernel, bit-identical.
 
 Per row tile of TR rows (rows on lanes, the 2*k candidates on sublanes):
   1. key = monotone f32-bit key; invalid (unfilled or <= -inf key) -> INT_MIN
-  2. radix select (31+1 bit passes): kth = k-th largest key over valid
+  2. radix select below the bits an exact [lo, hi] bracket shares: kth = k-th
+     largest key over valid
   3. strict/tied counts -> quota; ambiguous rows -> binary search on pos for
      the quota-th smallest tied pos (lower group id wins), only if any row
      of the tile is ambiguous
@@ -110,9 +111,28 @@ def _kernel(vals_ref, pos_ref, out_ref, *, k, own_local=None, keep_only=False):
         c = _count(skey >= thr[None])
         return jnp.where(c >= k, cand, ans)
 
-    ans = jax.lax.fori_loop(0, 32, bit, jnp.zeros((1, tr), jnp.int32))
-    kth = jnp.bitwise_xor(ans, INT_MIN)  # (1, tr)
+    # kth lies in [lo, hi] (lo: min of a list of k valid keys; hi: max). lo steps to the
+    # next key if that keeps count >= k; the search then skips the bits lo, hi share.
     nvalid = _count(valid)
+    per = w // SUB
+    lo = jnp.full((1, tr), INT_MIN, jnp.int32)
+    for r in range(d):
+        v_r, k_r = valid[r * per : (r + 1) * per], skey[r * per : (r + 1) * per]
+        mn = jnp.min(jnp.min(jnp.where(v_r, k_r, EMPTY), axis=0), axis=0, keepdims=True)
+        lo = jnp.where(_count(v_r) >= k, jnp.maximum(lo, mn), lo)
+    hi = jnp.max(jnp.max(skey, axis=0), axis=0, keepdims=True)
+    above = jnp.where(skey > lo[None], skey, EMPTY)
+    nxt = jnp.min(jnp.min(above, axis=0), axis=0, keepdims=True)
+    step = (nxt <= hi) & (_count(skey >= nxt[None]) >= k)
+    lo = jnp.where(step, nxt, lo)
+    hi = jnp.where(
+        step & (nvalid >= k), hi, lo
+    )  # short rows keep every key: kth unused
+    ul = jnp.bitwise_xor(lo, INT_MIN)
+    common = jax.lax.clz(jnp.bitwise_xor(ul, jnp.bitwise_xor(hi, INT_MIN)))
+    low = jnp.where(common >= 32, 0, jax.lax.shift_right_logical(jnp.int32(-1), common))
+    ans = jax.lax.fori_loop(jnp.min(common), 32, bit, ul & ~low)
+    kth = jnp.bitwise_xor(ans, INT_MIN)  # (1, tr)
     full = nvalid >= k
     strict = filled & (key > kth[None])
     tied = filled & (key == kth[None])
