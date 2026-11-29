@@ -195,9 +195,10 @@ def _fs_nat_kernel(kk_ref, g_ref, b_ref, t_ref, kkl_scr, tl_scr):
             [tl_scr[blk, i] for blk in range(m)], 0).T
 
 
-def _couple_kernel(td_ref, e_ref, t_ref):
-    """Full T from its diagonal blocks: T21 = -T22 E21 T11. td [rep, nb, hk, h, 2h] (lanes: T11
-    row | T22 row), e [nb, hv, h, h], T out [nb, hv, 2h, 2h]."""
+def _couple_kernel(td_ref, kk_ref, g_ref, b_ref, t_ref):
+    """Full T from its diagonal blocks: T21 = -T22 E21 T11, E21 = A[hi, lo] = diag(beta_hi) M,
+    M = kk[hi, lo] * exp(g_hi - g_lo). td [rep, nb, hk, h, 2h] (lanes: T11 row | T22 row),
+    kk [nb, hk, h, 2h] (rows hi), g/beta rows [nb, hk, rep, 2h], T out [nb, hv, 2h, 2h]."""
     rep, nb, hk, h, _ = td_ref.shape
     dot = lambda a, b: jnp.dot(a, b, preferred_element_type=F32)  # Mosaic's f32 contraction
     left = jax.lax.broadcasted_iota(jnp.int32, (h, 2 * h), 1) < h
@@ -205,7 +206,11 @@ def _couple_kernel(td_ref, e_ref, t_ref):
     for ci in range(nb):
         for v in range(hk * rep):
             d = td_ref[v % rep, ci, v // rep]
-            t21 = -dot(d[:, h:], dot(e_ref[ci, v], d[:, :h]))
+            gr = g_ref[ci, v // rep, pl.ds(v % rep, 1), :]
+            br = b_ref[ci, v // rep, pl.ds(v % rep, 1), :]
+            gi = jnp.broadcast_to(gr[:, h:], (h, h)).T  # [i, j] = g_(h+i)
+            m = kk_ref[ci, v // rep, :, :h] * jnp.exp(gi - gr[:, :h])
+            t21 = -dot(d[:, h:] * br[:, h:], dot(m, d[:, :h]))
             t_ref[ci, v, :h] = jnp.where(left, d, 0.0)
             t_ref[ci, v, h:] = jnp.where(left, jnp.concatenate([t21, zero], 1), d)
 
@@ -216,7 +221,7 @@ def _wy_inverse(k: jax.Array, g: jax.Array, bt: jax.Array, gl: jax.Array,
 
     k [T, Hk, DK] bf16; g, bt [n, Hk, rep, c] chunk-local cumsum of g and beta; gl, bl the same
     in the FS layout (see _gdn_prep). Returns [n, Hv, c, c]. Diagonal (c/2)-blocks by forward
-    substitution, then T21 = -T22 E21 T11 (f32 matmuls).
+    substitution, then T21 = -T22 E21 T11 (f32 matmuls, E21 formed in-kernel).
     """
     n, hk, rep, c = g.shape
     hv, m, fs = hk * rep, 2, c // 2
@@ -235,19 +240,17 @@ def _wy_inverse(k: jax.Array, g: jax.Array, bt: jax.Array, gl: jax.Array,
                                                  vmem_limit_bytes=48 * 2**20),
             interpret=pallas_interpret())(kk.reshape(nh * c, c), gl, bl)
     with jax.named_scope("lvl"):
-        lo, hi_ = slice(0, fs), slice(fs, c)
-        dec = jnp.exp(g[..., hi_, None] - g[..., None, lo])
-        e21 = bt[..., hi_, None] * kk[:, :, None, hi_, lo] * dec
         nb, hb = math.gcd(n, 8), math.gcd(hv, HG)
+        rows = pl.BlockSpec((nb, hb // rep, rep, c), lambda i, j: (i, j, 0, 0))
         t = pl.pallas_call(
             _couple_kernel, grid=(n // nb, hv // hb),
             in_specs=[pl.BlockSpec((rep, nb, hb // rep, fs, c), lambda i, j: (0, i, j, 0, 0)),
-                      pl.BlockSpec((nb, hb, fs, fs), lambda i, j: (i, j, 0, 0))],
+                      pl.BlockSpec((nb, hb // rep, fs, c), lambda i, j: (i, j, 1, 0)),
+                      rows, rows],
             out_specs=pl.BlockSpec((nb, hb, c, c), lambda i, j: (i, j, 0, 0)),
             out_shape=jax.ShapeDtypeStruct((n, hv, c, c), F32),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
-            interpret=pallas_interpret())(td.reshape(rep, n, hk, fs, c),
-                                          e21.reshape(n, hv, fs, fs))
+            interpret=pallas_interpret())(td.reshape(rep, n, hk, fs, c), kk, g, bt)
     return t
 
 
