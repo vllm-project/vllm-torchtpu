@@ -37,6 +37,7 @@ import math
 from typing import Any
 
 import jax.numpy as jnp
+import numpy as np
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.qwen4_exp.pooled_qsa import compressed_kernel_pages
@@ -58,22 +59,28 @@ def _fit(x: Any, n: int) -> Any:
     return x
 
 
+def select_stack(xs: list[Any]) -> Any:
+    """`[len(xs), size]` of the flat arrays `xs` (one dtype and size), built by a select
+    per array: one fusion, which XLA folds into its consumer. A stack or concatenate
+    of separate operands costs a dynamic-update-slice (or, for a 1-D operand whose
+    tiling differs from a row's, a relayout) per operand."""
+    size, dtype = xs[0].size, xs[0].dtype
+    assert all(x.size == size and x.dtype == dtype for x in xs), "one size and dtype"
+    index = np.arange(len(xs))[:, None]  # trace-time row masks: constants, no ops
+    out = jnp.zeros((len(xs), size), dtype)
+    for i, x in enumerate(xs):
+        out = jnp.where(index == i, x.reshape(1, -1), out)
+    return out
+
+
 def ring_page_ids(ring_tables: list[Any], n_req: int, rows: int) -> Any:
     """Column 0 of the first `rows` requests of each layer's `[n_req * cols]` ring table
-    (flat, as the runner hands it over), `[layers, rows]` int32.
-
-    The tables are stacked by a select per layer, one fusion over whole tables (which
-    XLA prefetches), then strided: a concatenate costs one HBM dynamic-update-slice
-    per layer, a slice of each table one HBM slice per layer, and a `[rows, cols]` view
-    a relayout (cols is not a lane multiple)."""
-    size = ring_tables[0].size
-    assert size % n_req == 0 and rows <= n_req, "ring tables of n_req rows"
-    assert all(t.size == size for t in ring_tables), "one ring table width"
-    layer = jnp.arange(len(ring_tables))[:, None]
-    stacked = jnp.zeros((len(ring_tables), size), jnp.int32)
-    for i, t in enumerate(ring_tables):
-        stacked = jnp.where(layer == i, t.reshape(1, -1).astype(jnp.int32), stacked)
-    cols = size // n_req
+    (flat, as the runner hands it over), `[layers, rows]` int32: `select_stack`, then
+    a strided slice (a `[rows, cols]` view is a relayout, cols is not a lane
+    multiple)."""
+    assert ring_tables[0].size % n_req == 0 and rows <= n_req, "tables of n_req rows"
+    cols = ring_tables[0].size // n_req
+    stacked = select_stack([t.astype(jnp.int32) for t in ring_tables])
     return stacked[:, : rows * cols : cols]
 
 

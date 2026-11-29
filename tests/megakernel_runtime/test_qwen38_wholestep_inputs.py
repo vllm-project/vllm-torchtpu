@@ -33,6 +33,7 @@ from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_inputs import (
     carrier_pages_per_block,
     qsa_step_inputs,
     ring_page_ids,
+    select_stack,
 )
 
 
@@ -172,6 +173,23 @@ def test_ring_page_ids_are_column_zero_of_each_table(n_req, cols, rows):
     got = jax.jit(lambda ts: ring_page_ids(ts, n_req, rows))(tables)
     assert got.dtype == jnp.int32
     np.testing.assert_array_equal(np.asarray(got), want)
+
+
+@pytest.mark.parametrize("dtype,size", [(jnp.bfloat16, 256), (jnp.int32, 512)])
+def test_select_stack_is_the_stack_bit_for_bit(dtype, size):
+    """Signed zeros, NaN payloads and extremes come through the selects unchanged."""
+    rng = np.random.default_rng(size)
+    bits = rng.integers(0, 1 << 16, size=(12, size)).astype(np.uint16)
+    bits[:, :4] = [0x0000, 0x8000, 0x7FC1, 0xFF81]
+    xs = [jnp.asarray(b.view(np.int16).astype(np.int32)) for b in bits]
+    if dtype == jnp.bfloat16:
+        xs = [jnp.asarray(b.view(jnp.bfloat16)) for b in bits]
+    got = jax.jit(select_stack)(xs)
+    want = jnp.stack(xs)
+    assert got.dtype == want.dtype and got.shape == want.shape
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8)
+    )
 
 
 @pytest.mark.parametrize("layer_major", [False, True])

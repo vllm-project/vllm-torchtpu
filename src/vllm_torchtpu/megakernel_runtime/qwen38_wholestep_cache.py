@@ -30,6 +30,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.qwen4_exp.pooled_qsa import (
@@ -53,7 +54,7 @@ from vllm_torchtpu.kernels.qwen4_exp.qsa_state import (
     write_ring_and_tags,
 )
 
-from .qwen38_wholestep_inputs import ring_page_ids
+from .qwen38_wholestep_inputs import ring_page_ids, select_stack
 
 
 @dataclasses.dataclass(frozen=True)
@@ -305,7 +306,7 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     values = jnp.stack([r[1] for r in rows])
     k, v = jax.vmap(
         lambda key, value, nk: produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
-    )(keys, values, jnp.stack([n[0] for n in norms]))
+    )(keys, values, select_stack([n[0] for n in norms]))
     if fp8:
         scales = jnp.asarray([[lay.k_scale, lay.v_scale] for lay in layers], jnp.float32)
         packed = jax.vmap(lambda k, v, s: pack_rows(k, v, fp8=True, k_scale=s[0], v_scale=s[1]))(
@@ -335,7 +336,7 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
                 else old[g]
             )
             for i in members:
-                mine = (jnp.arange(packing) // 2 == layers[i].main_slot)[:, None]
+                mine = (np.arange(packing) // 2 == layers[i].main_slot)[:, None]
                 row = jnp.where(mine, main_slot_rows(packed[i], layers[i].main_slot), row)
             merged.append(row)
         pool = _write_rows(pool, jnp.stack(merged), page, offsets)
@@ -360,7 +361,7 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         )
     )
     completed, complete, _, _, ring, tags = update(
-        raw, ring, tags, jnp.stack([n[1] for n in norms])
+        raw, ring, tags, select_stack([n[1] for n in norms])
     )
     dcp_kw = {"dcp": compressed_dcp} if compressed_dcp is not None else {}
     pair, write, mask, vals = jax.vmap(
