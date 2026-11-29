@@ -4195,6 +4195,22 @@ class TPUModelRunner(GPUModelRunner):
         else:
             logger.info("Multimodal encoder keeps per-item outputs: %s.", reason)
 
+    def _configure_ec_row_handles(
+        self, upload: Callable[[torch.Tensor], torch.Tensor] | None = None
+    ) -> None:
+        """Give the EC connector the output-row buckets of the layout-free
+        encoder, and the upload for the embeddings it loads.
+
+        A producer publishes each item with the rows of its bucket, and a
+        consumer loads into the precompiled bucket shape.
+        """
+        manager = self.encoder_cudagraph_manager
+        if manager is None or not manager.layout_free or not has_ec_transfer():
+            return
+        configure = getattr(get_ec_transfer(), "configure_row_handles", None)
+        if callable(configure):
+            configure(sorted(set(manager.output_rows.values())), upload=upload)
+
     @torch.no_grad()
     def _precompile_layout_free_embeds(self) -> None:
         """Compile the embedding merge of row handles (`EncoderEmbeds.gather`):
@@ -8130,17 +8146,9 @@ class TPUModelRunner(GPUModelRunner):
                         max_step_tokens=max_step_tokens
                     )
                     self._precompile_layout_free_embeds()
-                    if self.encoder_cudagraph_manager.layout_free and has_ec_transfer():
-                        connector = get_ec_transfer()
-                        configure = getattr(connector, "configure_row_handles", None)
-                        if callable(configure):
-                            configure(
-                                sorted(
-                                    set(
-                                        self.encoder_cudagraph_manager.output_rows.values()
-                                    )
-                                )
-                            )
+                    self._configure_ec_row_handles(
+                        upload=self.encoder_cudagraph_manager.upload
+                    )
 
             # Warm the drafter's forward + sampling subgraphs at every
             # bucket shape it may see at runtime.

@@ -185,10 +185,19 @@ def test_encode_only_warm_up_compiles_the_vision_encoder_only(enforce_eager):
     runner._precompile_backbone = Mock()
     runner._precompile_sampling_subgraphs = Mock()
     manager = Mock()
+    manager.layout_free = True
+    manager.output_rows = {64: 64, 128: 128, 4096: 128}
+    connector = _connector(producer=True, consumer=False)
+    connector.configure_row_handles = Mock()
 
-    with patch.object(
-        tpu_mm_encoder_runner, "maybe_create_mm_encoder_manager", return_value=manager
-    ) as create:
+    with (
+        _ec_transfer(connector),
+        patch.object(
+            tpu_mm_encoder_runner,
+            "maybe_create_mm_encoder_manager",
+            return_value=manager,
+        ) as create,
+    ):
         runner.capture_model()
 
     runner._precompile_backbone.assert_not_called()
@@ -197,11 +206,28 @@ def test_encode_only_warm_up_compiles_the_vision_encoder_only(enforce_eager):
         create.assert_not_called()
         runner._maybe_enable_layout_free_encoder.assert_not_called()
         assert runner.encoder_cudagraph_manager is None
+        connector.configure_row_handles.assert_not_called()
     else:
         create.assert_called_once_with(runner.vllm_config, runner.device, runner.model)
         runner._maybe_enable_layout_free_encoder.assert_called_once_with(manager)
         assert runner.encoder_cudagraph_manager is manager
         manager.precompile_vision_encoder.assert_called_once_with(max_step_tokens=4096)
+        # The producer publishes each item with the rows of its bucket.
+        connector.configure_row_handles.assert_called_once_with([64, 128], upload=None)
+
+
+def test_connector_gets_no_row_buckets_when_the_encoder_keeps_item_outputs():
+    runner = TPUMMEncoderModelRunner.__new__(TPUMMEncoderModelRunner)
+    runner.encoder_cudagraph_manager = SimpleNamespace(
+        layout_free=False, output_rows={64: 64}
+    )
+    connector = _connector(producer=True, consumer=False)
+    connector.configure_row_handles = Mock()
+
+    with _ec_transfer(connector):
+        runner._configure_ec_row_handles()
+
+    connector.configure_row_handles.assert_not_called()
 
 
 def _runner_with_fake_encoder(encoder_outputs):
@@ -324,7 +350,8 @@ def test_step_without_ec_transfer_has_no_connector_output():
 
 
 def test_capture_model_configures_connector_row_handles_and_warms_deepstack():
-    """capture_model warms deepstack slices and passes output_rows to EC."""
+    """capture_model warms deepstack slices, and passes output_rows and its
+    non-blocking upload to EC."""
     encoder_mgr = Mock()
     encoder_mgr.layout_free = True
     encoder_mgr.output_rows = {64: 64, 128: 128, 256: 256}
@@ -340,6 +367,9 @@ def test_capture_model_configures_connector_row_handles_and_warms_deepstack():
     runner.scheduler_config = SimpleNamespace(max_num_encoder_input_tokens=256)
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
+    runner._configure_ec_row_handles = lambda **kwargs: (
+        TPUModelRunner._configure_ec_row_handles(runner, **kwargs)
+    )
 
     with (
         _ec_transfer(connector),
@@ -350,7 +380,14 @@ def test_capture_model_configures_connector_row_handles_and_warms_deepstack():
         TPUModelRunner.capture_model(runner)
 
     runner._precompile_deepstack_slices.assert_called_once_with()
-    connector.configure_row_handles.assert_called_once_with([64, 128, 256])
+    connector.configure_row_handles.assert_called_once_with(
+        [64, 128, 256], upload=encoder_mgr.upload
+    )
+    host = torch.zeros(4, 2)
+    with patch.object(tpu_runner, "stage_h2d_upload") as stage_h2d_upload:
+        uploaded = encoder_mgr.upload(host)
+    stage_h2d_upload.assert_called_once_with(runner, host)
+    assert uploaded is stage_h2d_upload.return_value
 
 
 def test_precompile_deepstack_slices_materializes_and_compiles_each_bucket():

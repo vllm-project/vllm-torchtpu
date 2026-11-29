@@ -258,3 +258,104 @@ def test_save_reports_a_write_error_of_an_existing_folder(tmp_path):
         producer.save_caches({"image": torch.zeros(4, 8)}, "image")
 
     save_file.assert_called_once()
+
+
+def _file_tensors(tmp_path, mm_hash):
+    return tpu_example_connector.safetensors.torch.load_file(
+        str(tmp_path / mm_hash / "encoder_cache.safetensors")
+    )
+
+
+def test_consumer_uploads_the_bucket_rows_of_a_lone_item_as_published(tmp_path):
+    """A consumer with the buckets of the producer uploads the file as it is.
+
+    Its load then has no host copy, and with the upload of the model runner it
+    does not wait for the device.
+    """
+    producer = _connector("ec_producer", tmp_path)
+    consumer = _connector("ec_consumer", tmp_path)
+    producer.configure_row_handles([64, 128])
+    device_tensor = torch.empty(0)
+    upload = Mock(return_value=device_tensor)
+    consumer.configure_row_handles([64, 128], upload=upload)
+    batch_output = torch.randn(128, 16).to(torch.bfloat16)
+    (item,) = split_batch_output(batch_output, [72])
+
+    with patch.object(tpu_example_connector, "synchronize_tensors"):
+        producer.save_caches({"image": item}, "image")
+
+    published = _file_tensors(tmp_path, "image")
+    assert torch.equal(published["ec_cache"], batch_output)
+    assert int(published["num_rows"]) == 72
+
+    loaded: dict[str, EncoderRows] = {}
+    # No device "tpu" exists here: the load must use `upload` only.
+    _load(consumer, ["image"], loaded, device="tpu")
+    (uploaded,) = upload.call_args.args
+    assert torch.equal(uploaded, batch_output)
+    assert loaded["image"].source is device_tensor
+    assert loaded["image"].rows.tolist() == list(range(72))
+
+
+def test_producer_pads_an_item_of_a_shared_batch_output_with_zeros(tmp_path):
+    """The file of an item must not hold the rows of another item."""
+    producer = _connector("ec_producer", tmp_path)
+    consumer = _connector("ec_consumer", tmp_path)
+    producer.configure_row_handles([64, 128])
+    consumer.configure_row_handles([64, 128])
+    batch_output = torch.randn(128, 8)
+    first, second = split_batch_output(batch_output, [40, 72])
+    encoder_cache = {"a": first, "b": second}
+
+    with patch.object(tpu_example_connector, "synchronize_tensors"):
+        producer.save_caches(encoder_cache, "a")
+        producer.save_caches(encoder_cache, "b")
+
+    published = _file_tensors(tmp_path, "a")["ec_cache"]
+    assert published.shape == (64, 8)
+    assert torch.equal(published[:40], batch_output[:40])
+    assert not published[40:].any()
+    loaded: dict[str, EncoderRows] = {}
+    _load(consumer, ["a", "b"], loaded)
+    assert torch.equal(loaded["b"].source[:72], batch_output[40:112])
+    assert not loaded["b"].source[72:].any()
+    assert len(loaded["b"]) == 72
+
+
+def test_producer_pads_rows_that_are_not_adjacent(tmp_path):
+    producer = _connector("ec_producer", tmp_path)
+    producer.configure_row_handles([8])
+    batch_output = torch.arange(40, dtype=torch.float32).reshape(10, 4)
+    rows = np.array([1, 4, 7], dtype=np.int64)
+
+    with patch.object(tpu_example_connector, "synchronize_tensors"):
+        producer.save_caches({"img": EncoderRows(batch_output, rows)}, "img")
+
+    published = _file_tensors(tmp_path, "img")
+    assert int(published["num_rows"]) == 3
+    assert torch.equal(published["ec_cache"][:3], batch_output[[1, 4, 7]])
+    assert published["ec_cache"].shape == (8, 4)
+    assert not published["ec_cache"][3:].any()
+
+
+def test_consumer_with_other_buckets_than_the_producer_pads_again(tmp_path):
+    producer = _connector("ec_producer", tmp_path)
+    producer.configure_row_handles([128])
+    batch_output = torch.randn(128, 8)
+    (item,) = split_batch_output(batch_output, [72])
+    with patch.object(tpu_example_connector, "synchronize_tensors"):
+        producer.save_caches({"image": item}, "image")
+
+    finer = _connector("ec_consumer", tmp_path)
+    finer.configure_row_handles([96, 128])
+    no_buckets = _connector("ec_consumer", tmp_path)
+    loaded_finer: dict[str, EncoderRows] = {}
+    loaded_dense: dict[str, torch.Tensor] = {}
+    _load(finer, ["image"], loaded_finer)
+    _load(no_buckets, ["image"], loaded_dense)
+
+    assert loaded_finer["image"].source.shape == (96, 8)
+    assert torch.equal(loaded_finer["image"].source[:72], batch_output[:72])
+    assert not loaded_finer["image"].source[72:].any()
+    assert len(loaded_finer["image"]) == 72
+    assert torch.equal(loaded_dense["image"], batch_output[:72])

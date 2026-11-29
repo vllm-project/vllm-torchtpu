@@ -78,6 +78,8 @@ class TPUMMEncoderModelRunner(TPUModelRunner):
             self.encoder_cudagraph_manager.precompile_vision_encoder(
                 max_step_tokens=max_step_tokens
             )
+        # The connector publishes each item with the rows of its bucket.
+        self._configure_ec_row_handles()
 
     @torch.no_grad()
     def execute_model(
