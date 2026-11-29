@@ -234,6 +234,16 @@ def pooled_short_conv_speculative(
     channels = x.shape[-1]
     token_count = x.shape[0]
     count, window = ckpt_ids.shape
+    if token_count <= count * window:
+        # Derive the step metadata only once x exists. XLA otherwise hoists it
+        # (and merges it with the model's own token/request math) ahead of the
+        # layers that produce x, and its small results cross those layers
+        # through HBM and come back by async copies.
+        x, starts, ids, initial, read_ids, ckpt_ids, windowed = (
+            jax.lax.optimization_barrier(
+                (x, starts, ids, initial, read_ids, ckpt_ids, windowed)
+            )
+        )
     lengths = starts[1:] - starts[:-1]
     active = (ids > 0) & (lengths > 0)
     if token_count <= count * window:
