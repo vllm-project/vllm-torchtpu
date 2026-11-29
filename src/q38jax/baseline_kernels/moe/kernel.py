@@ -119,6 +119,7 @@ N_PREFETCH = (
 # weight scale tables, the two expert bias tables -- are there where the
 # weight format and the model carry them, and each absent one has to drop
 # out of the MIDDLE of the tuple, leaving the operands after it in place.
+TG_HEAD_ROWS = 16384  # token-table rows copied first: a near-uniform shard reads ~10k
 N_STAGING_INPUTS = 2  # token-gather table and ungathered token buffer
 N_WEIGHT_SLABS = 2  # the gate/up and down weight slabs
 N_SCALE_TABLES = 2  # a weight scale table per matmul, where the format has
@@ -994,8 +995,12 @@ def _build_fused_ep_moe_kernel(
         def prologue():
             """Land the resident tables and start the first weight refills."""
             if has_scales and not rhs_packed4:
-                sync(w1s_hbm, w1s_vm)
-                sync(w2s_hbm, w2s_vm)
+                scl = [pltpu.make_async_copy(w1s_hbm, w1s_vm, cp_sem),
+                       pltpu.make_async_copy(w2s_hbm, w2s_vm, cp_sem)]
+                for c in scl:
+                    c.start()
+                for c in scl:
+                    c.wait()
             if has_w1_bias:
                 sync(w1b_hbm, w1b_vm)
             if has_w2_bias:
@@ -1012,6 +1017,21 @@ def _build_fused_ep_moe_kernel(
                     if b < w2_prefetch:
                         w2_copy(visit_sm[b], b).start(priority=WEIGHT_DMA_PRIORITY)
 
+        if dense_wire:
+            # The SMEM token table (~0.3 MB at ~50 GB/s) lands under the prologue and the
+            # barrier; its no-drop tail is waited early only if a tile reads it.
+            head = min(TG_HEAD_ROWS, tg_len)
+            tg_copies = [pltpu.make_async_copy(token_gather_hbm.at[pl.ds(lo, n)],
+                                               tg_sm.at[pl.ds(lo, n)], tg_sem.at[q])
+                         for q, (lo, n) in enumerate(((0, head), (head, tg_len - head)))
+                         if n > 0]
+            for c in tg_copies:
+                c.start()
+            read_end = jnp.int32(0)  # past the last row any tile's gather reads
+            for e in range(g_local):
+                tiles = (expert_rows_sm[e] + (tile_m - 1)) // tile_m
+                read_end = jnp.maximum(read_end, expert_base_sm[e] + tiles * tile_m)
+            tail_late = read_end <= head
         prologue()
         _all_pairs_barrier(ep)
 
@@ -1799,9 +1819,12 @@ def _build_fused_ep_moe_kernel(
                 wait_shipped(p, carried[1 + p], carried[3 + p])
 
         if dense_wire:
-            tg_copy = pltpu.make_async_copy(token_gather_hbm, tg_sm, tg_sem)
-            tg_copy.start()
-            tg_copy.wait()
+            tg_copies[0].wait()
+            if len(tg_copies) > 1:
+
+                @pl.when(jnp.logical_not(tail_late))
+                def _():
+                    tg_copies[1].wait()
 
             @pl.when(n_visit > 0)
             def _():
@@ -1995,6 +2018,11 @@ def _build_fused_ep_moe_kernel(
             _rows_wait(mehop_scl_sem, rscl_hbm, mirror_rows * count(host.COUNT_SELF_MIRROR))
 
         drain_transport()
+        if dense_wire and len(tg_copies) > 1:
+
+            @pl.when(tail_late)
+            def _():
+                tg_copies[1].wait()
         if dense_wire:
             # The last tile re-issued its own rows into the idle slot.
             @pl.when(n_visit > 0)
@@ -2071,7 +2099,7 @@ def _build_fused_ep_moe_kernel(
     if dense_wire:
         scratch = list(scratch) + [
             pltpu.SMEM((tg_len,), jnp.int32),
-            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA((2,)),
             pltpu.VMEM((OUT_PARITIES, tile_m * rw, HIDDEN_LANE_BLOCK), jnp.uint32),
             pltpu.VMEM((1, tile_m * rw, HIDDEN_LANE_BLOCK), jnp.uint32),
         ]
