@@ -153,6 +153,12 @@ def test_full_mode_agrees_and_rounds_like_a_tree(interpret):
     assert rel < 2.5 * rel1, (rel, rel1)
 
 
+def test_parts():
+    assert hier._parts(2304) == 2  # 48 rows of 6144 on the [16, w] view
+    assert hier._parts(768) == 2  # [rows, 6144] direct
+    assert hier._parts(384) == 1  # 3 lane tiles
+
+
 def test_supported():
     assert hier.supported(32, 6144)
     assert hier.supported(16, 12288)
