@@ -44,8 +44,9 @@ DIAG_XOR = 6
 
 
 def moe_diag() -> int:
-    """Q38JAX_MOE_DIAG: experts per device with a diagonal copy (0: none), read per call."""
-    k = int(os.environ.get("Q38JAX_MOE_DIAG", "0"))
+    """Q38JAX_MOE_DIAG: experts per device with a diagonal copy (default 16 at R = 1, +3.75 GB / TC;
+    0: none), read per call."""
+    k = int(os.environ.get("Q38JAX_MOE_DIAG", "16" if moe_replicas() == 1 else "0"))
     if not 0 <= k <= C.E // C.NDEV or (k and moe_replicas() != 1):
         raise ValueError(f"Q38JAX_MOE_DIAG={k}: needs 0..{C.E // C.NDEV} and Q38JAX_MOE_REPLICAS=1")
     return k
