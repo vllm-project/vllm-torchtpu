@@ -9,7 +9,7 @@ os.environ["Q38JAX_PALLAS_INTERPRET"] = "1"
 _HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(_HERE, "../../src")); sys.path.insert(0, _HERE)
 import jax, jax.numpy as jnp, numpy as np
 from jax.sharding import Mesh, PartitionSpec as P
-from q38jax import fast as Fz, reference as R
+from q38jax import config as C, fast as Fz, reference as R
 from test_gdn_chunked import scan_ref, rel
 
 if __name__ == "__main__":
@@ -25,7 +25,9 @@ if __name__ == "__main__":
     g = -A * jax.nn.softplus(jax.random.normal(ks[5], (T, HV)) * 0.5 + dt_bias)
     beta = jax.nn.sigmoid(jax.random.normal(ks[6], (T, HV)))
     s0 = jax.random.normal(ks[7], (HV, D, D)) * 0.05
-    z = jax.random.normal(jax.random.key(1), (T, HV, D)).astype(jnp.bfloat16)
+    a_in = jax.random.normal(jax.random.key(1), (T, C.H)).astype(jnp.bfloat16)
+    wz = (jax.random.normal(jax.random.key(3), (1, C.H, HV * D)) * 0.02).astype(jnp.bfloat16)
+    z = R._bf(R.mm(a_in, wz[0])).reshape(T, HV, D)
     norm_w = (1.0 + 0.1 * jax.random.normal(jax.random.key(2), (D,))).astype(jnp.bfloat16)
 
     def gate(o):
@@ -36,8 +38,8 @@ if __name__ == "__main__":
     o_r, s_r = jax.jit(lambda *a: scan_ref(*a, rep=HV // HK))(q, k, v, g, beta, s0)
     mesh = Mesh(np.array(jax.devices()), ("x",))
     flat = lambda x: x.reshape(T, -1)
-    f = jax.shard_map(lambda q, k, v, z, g, b, s: Fz.gdn_cp(q, k, v, z, g, b, norm_w, s, chunk=min(128, TL)),
-                      in_specs=P("x"), out_specs=P("x"), check_vma=False)
+    f = jax.shard_map(lambda q, k, v, a, w, g, b, s: Fz.gdn_cp(q, k, v, a, (w, 0), g, b, norm_w, s, chunk=min(128, TL)),
+                      in_specs=(P("x"),) * 4 + (P(),) + (P("x"),) * 3, out_specs=P("x"), check_vma=False)
     with jax.set_mesh(mesh):
-        y_f, s_f = jax.jit(f)(flat(q), flat(k), flat(v), flat(z), g, beta, s0)
+        y_f, s_f = jax.jit(f)(flat(q), flat(k), flat(v), a_in, wz, g, beta, s0)
     print(f"TL={TL} y rel={rel(y_f.reshape(T, HV, D), gate(o_r)):.2e} state rel={rel(s_f, s_r):.2e}")
