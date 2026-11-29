@@ -502,12 +502,13 @@ def _quantize(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     return (q.astype(jnp.int32) & 0xF).astype(jnp.uint32), scale
 
 
-def _fp4_kernel(pages_ref, slots_ref, k_hbm, v_hbm, ik_hbm, *refs, row0: int, **kw):
-    """`_runs_kernel` over `write_fp4`'s three caches, rotating and quantizing
+def _fp4_kernel(*refs, row0: int, **kw):
+    """`_kernel` over `write_fp4`'s three caches, rotating and quantizing
     the step's keys in the kernel (`stage`) instead of in XLA: K/V nibbles of
     head ``g`` into folds ``2g`` / ``2g + 1``, their scales into lanes
     ``row0 + 2g`` / ``row0 + 2g + 1``, index-key nibbles into the index
     staging and its scale into lane 127 (`write_fp4`'s targets)."""
+    run_tables, (k_hbm, v_hbm, ik_hbm), refs = refs[:5], refs[5:8], refs[8:]
     caches = refs[:6]  # aliased inputs, then outputs
     k_buf, v_buf, ik_buf, sem = refs[6:10]
     page_size = kw["page_size"]
@@ -541,7 +542,7 @@ def _fp4_kernel(pages_ref, slots_ref, k_hbm, v_hbm, ik_hbm, *refs, row0: int, **
         lanes = jnp.where(lane == _LANES - 1, pltpu.bitcast(scale, jnp.uint32), lanes)
         lane_window[0, rows, :] = lanes
 
-    _runs_kernel(pages_ref, slots_ref, *caches, *refs[10:], stage=stage, **kw)
+    _kernel(*run_tables, *caches, *refs[10:], stage=stage, **kw)
 
 
 def fp4_fits(kv_cache, scale_pages, row0, k, v, index_k) -> bool:
@@ -603,9 +604,6 @@ def write_fp4_runs(
     ]
     scratch += pages_scratch + pages_scratch
     scratch += [pltpu.SemaphoreType.DMA((_DEPTH,))] * 2
-    scratch += [pltpu.SMEM((1,), jnp.int32)] + [
-        pltpu.SMEM((max_runs,), jnp.int32) for _ in range(4)
-    ]
     vmem_bytes = sum(x.size * x.dtype.itemsize for x in inputs)
     vmem_bytes += (2 * num_heads + 2) * buffer_rows * _LANES * 4
     vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
@@ -617,15 +615,16 @@ def write_fp4_runs(
         num_tokens=num_tokens,
         window=num_tokens,
         has_lanes=True,
-        num_pages=num_pages,
-        max_runs=max_runs,
     )
+    # XLA's run tables: every layer's write of a step shares one computation
+    # (the same pages), and the kernel starts its page copies on entry.
+    num_runs, *run_tables = token_runs(pages, slots, num_pages, max_runs)
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
-    first_cache = 2 + len(inputs)
+    first_cache = 5 + len(inputs)
     return tight_vmem.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=5,
             grid=(1,),
             in_specs=[any_spec] * (len(inputs) + len(caches)),
             out_specs=[any_spec] * len(caches),
@@ -639,7 +638,7 @@ def write_fp4_runs(
         ),
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
-    )(pages.astype(jnp.int32), slots.astype(jnp.int32), *inputs, *caches)
+    )(num_runs[None], *run_tables, *inputs, *caches)
 
 
 def token_runs(pages: jax.Array, slots: jax.Array, num_pages: int, max_runs: int):
