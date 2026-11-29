@@ -562,6 +562,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     _current_host_inputs: HostEngramInputs | None = None
     _prefetched_uploads: dict[int, "PreparedEngramUpload"] | None = None
     _hbm_engram_cached: bool | None = None
+    _cpu_offloaded_engram_cached: bool | None = None
+    # (start, end) -> the Engram modules of those layers (`_record_engram_consumers`).
+    _engrams_in_layers: dict[tuple[int, int], list] | None = None
     # Device hashes handed to the stage that runs the HBM Engram layer.
     _stage_engram_hashes: torch.Tensor | None = None
 
@@ -618,13 +621,14 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         return hashes.to(torch.int32)
 
     def _has_cpu_offloaded_engram(self) -> bool:
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
-            engram = getattr(layer, "engram", None)
-            if engram is not None and getattr(
-                engram.embed_tokens, "host_offload", False
-            ):
-                return True
-        return False
+        # Fixed at construction; asked several times per step.
+        if self._cpu_offloaded_engram_cached is None:
+            self._cpu_offloaded_engram_cached = any(
+                getattr(layer, "engram", None) is not None
+                and getattr(layer.engram.embed_tokens, "host_offload", False)
+                for layer in islice(self.layers, self.start_layer, self.end_layer)
+            )
+        return self._cpu_offloaded_engram_cached
 
     def _host_hash_inputs(self, input_ids, swa_metadata, lookback_token_ids):
         """CPU ``hash_on_host`` arguments for this step, or None.
@@ -918,12 +922,20 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     def _record_engram_consumers(self, start: int, end: int, output) -> None:
         if not self._raw_dma_enabled:
             return
+        if self._engrams_in_layers is None:
+            self._engrams_in_layers = {}
+        engrams = self._engrams_in_layers.get((start, end))
+        if engrams is None:
+            engrams = self._engrams_in_layers[start, end] = [
+                layer.engram
+                for layer in islice(self.layers, start, end)
+                if isinstance(layer.engram, Engram)
+            ]
         uploads = [
-            layer.engram._active_upload
-            for layer in islice(self.layers, start, end)
-            if isinstance(layer.engram, Engram)
-            and layer.engram._active_upload is not None
-            and layer.engram._active_upload.needs_consumer
+            engram._active_upload
+            for engram in engrams
+            if engram._active_upload is not None
+            and engram._active_upload.needs_consumer
         ]
         if not uploads:
             return
