@@ -103,6 +103,8 @@ N_COUNT_TABLES = 1  # shard_count_vector: [N_COUNTS, ep] i32
 # partitioning"). Passing the index as data is what the PCP streaming kernels
 # in this tree already do for the same reason.
 N_RANK_TABLES = 1
+# q38jax: the per-expert push plan (push_plan), flat i32 [G * PLAN_STRIDE].
+N_PLAN_TABLES = 1
 N_PREFETCH = (
     N_TRANSPORT_TABLES
     + N_PUSH_TABLES
@@ -110,6 +112,7 @@ N_PREFETCH = (
     + N_VISIT_TABLES
     + N_COUNT_TABLES
     + N_RANK_TABLES
+    + N_PLAN_TABLES
 )
 # The HBM operands, in the order the kernel body unpacks them. Only these
 # two are on every build: the rest -- the activation row scale, the two
@@ -147,6 +150,54 @@ def _apply_act(gate, up, act_fn):
 # q38jax early push: experts of at least this many tiles push each (expert, dest) run as soon
 # as its last tile is committed.
 EARLY_PUSH_MIN_TILES = 8
+# Push plan layout: per expert PLAN_SLOTS slots of PLAN_FIELDS i32, remote runs compacted into
+# slots [0, ep - 1), the own-destination run in the last slot. A run's fields (buffer rows):
+# device, source row, destination row, rows, mirror source, mirror destination, mirror rows;
+# field 7 of slot 0 holds the remote run count, of the last slot the own-run flag.
+PLAN_FIELDS = 8
+PLAN_DEV, PLAN_SRC, PLAN_DST, PLAN_ROWS, PLAN_MSRC, PLAN_MDST, PLAN_MROWS, PLAN_COUNT = range(8)
+
+
+def push_plan(commit_start, commit_len, contrib_off, push_dst, true_rows, expert_rows,
+              expert_base, me, *, ep, g_local, tile_m, rw, mirror_rows, early_push):
+    """The runs push_expert issues after an expert's tiles, compacted per expert.
+
+    Inputs are the kernel's [G, ep] block / row tables; a run already pushed from inside the
+    tile loop (early push: end <= (tiles - 2) tiles) is left out. Flat i32 [G * ep * 8].
+    """
+    tb = tile_m // ROWBLK
+    tbs = host.pow2_shift(tb, "tile_m // ROWBLK")
+    d = jnp.arange(ep, dtype=jnp.int32)[None, :]
+    e = jnp.arange(g_local, dtype=jnp.int32)[:, None]
+    n_tiles = -(-expert_rows // tile_m)
+    early = (n_tiles >= EARLY_PUSH_MIN_TILES) & early_push
+    pushed_below = jnp.where(early, (n_tiles - 2) * tb, 0)[:, None]
+    late = (commit_start + commit_len > pushed_below) & (commit_len > 0)
+    is_me = d == me
+    remote = late & ~is_me & (true_rows > 0)
+    lo = jnp.right_shift(commit_start, tbs)
+    hi = jnp.right_shift(commit_start + commit_len - 1, tbs)
+    mirror_base = jnp.right_shift(expert_base, host.pow2_shift(tile_m, "tile_m"))[:, None] + 2 * e
+    rows = jnp.where(is_me, commit_len * ROWBLK, true_rows)
+    fields = jnp.stack([
+        jnp.broadcast_to(d, commit_start.shape),
+        contrib_off * (ROWBLK * rw),
+        push_dst * (ROWBLK * rw),
+        rows * rw,
+        (mirror_base + lo) * mirror_rows,
+        (jnp.right_shift(push_dst, tbs) + 2 * (me * g_local + e)) * mirror_rows,
+        (hi - lo + 1) * mirror_rows,
+        jnp.zeros_like(commit_start),
+    ], axis=-1)  # [G, ep, F]
+    # Remote runs keep their dest order in slots [0, n); the own run goes to the last slot.
+    slot = jnp.where(remote, jnp.cumsum(remote, axis=1) - 1, ep)
+    slot = jnp.where(is_me, ep - 1, slot)
+    onehot = slot[:, :, None] == jnp.arange(ep, dtype=jnp.int32)[None, None, :]  # [G, d, s]
+    plan = jnp.sum(jnp.where(onehot[..., None], fields[:, :, None, :], 0), axis=1)  # [G, s, F]
+    n_remote = remote.sum(axis=1).astype(jnp.int32)
+    own = jnp.sum(late & is_me, axis=1).astype(jnp.int32)
+    plan = plan.at[:, 0, PLAN_COUNT].set(n_remote).at[:, ep - 1, PLAN_COUNT].set(own)
+    return plan.reshape(-1).astype(jnp.int32)
 
 
 # q38jax dense wire: a token row [lane blocks, 128] fp8 travels as row_words = lane blocks / 4
@@ -810,6 +861,7 @@ def _build_fused_ep_moe_kernel(
         # This shard's expert-parallel index, as data rather than
         # `lax.axis_index` -- see N_RANK_TABLES.
         rank_sm = next(it)
+        plan_sm = next(it)
         layer_sm = next(it) if stacked_layers else None
 
         def count(row):
@@ -1305,46 +1357,14 @@ def _build_fused_ep_moe_kernel(
             next_wslot = lax.rem(wslot + n_groups, jnp.int32(2))
 
             def commit_tile(parity, t, tile_block_base, live_blocks):
-                """Commit the tile's intersection with each (expert, dest) run."""
+                """Commit the tile's live rows to its slab position in contrib (expert-major)."""
                 assert commit_sems is not None and commit_scl_sems is not None
-                # The runs tile the expert slab contiguously, so the
-                # per-dest lengths sum to exactly live_blocks. Rows go per
-                # run; the scales go once, below, because a tile's are one
-                # sublane wherever its rows went.
-                for d in range(ep):
-                    run_start = commit_start_sm[e, d]
-                    run_len = commit_len_sm[e, d]
-                    lo = jnp.maximum(run_start, tile_block_base)
-                    hi = jnp.minimum(run_start + run_len, tile_block_base + live_blocks)
-                    overlap = jnp.maximum(hi - lo, 0)
-                    # An empty intersection leaves lo unclamped, so the
-                    # offsets below can point out of range; the copies are
-                    # predicated out rather than issued at zero length. The
-                    # commit waits count bytes, and a skipped copy
-                    # contributes zero bytes either way.
-                    lo = jnp.minimum(lo, hi)
-                    src_block = lo - tile_block_base
-                    dst_block = contrib_off_sm[e, d] + (lo - run_start)
-
-                    @pl.when(overlap > 0)
-                    def _(
-                        src_block=src_block,
-                        dst_block=dst_block,
-                        overlap=overlap,
-                        parity=parity,
-                    ):
-                        pltpu.make_async_copy(
-                            trows(
-                                (out32 if dense_wire else out_vm).at[parity],
-                                src_block * ROWBLK,
-                                overlap * ROWBLK,
-                            ),
-                            trows(contrib_hbm, dst_block * ROWBLK, overlap * ROWBLK),
-                            commit_sems.at[parity],
-                        ).start()
-
-                # The tile's scales are one sublane wherever its rows
-                # went, so they commit once, outside the per-dest loop.
+                del tile_block_base
+                pltpu.make_async_copy(
+                    trows((out32 if dense_wire else out_vm).at[parity], 0, live_blocks * ROWBLK),
+                    trows(contrib_hbm, slab_base + t * tile_m, live_blocks * ROWBLK),
+                    commit_sems.at[parity],
+                ).start()
                 pltpu.make_async_copy(
                     oscl_vm.at[parity],
                     _mirror_at(cscl_hbm, _mirror_base(e) + t, 1),
@@ -1555,7 +1575,6 @@ def _build_fused_ep_moe_kernel(
                     """
                     full = height == tile_m
                     if dense_wire:
-                        issue_tile_rows(next_base, other_parity)
                         act_rows = _native_rows_from_u32(lhs32.at[parity], height, row_words)
                     else:
                         act_rows = (
@@ -1566,6 +1585,9 @@ def _build_fused_ep_moe_kernel(
                         if has_act_scale
                         else None
                     )
+                    if dense_wire:
+                        # After this tile's loads, so the row DMAs can overlap the matmuls.
+                        issue_tile_rows(next_base, other_parity)
                     w1b_row = (
                         cast(jax.Ref, w1b_vm)[pl.ds(e, 1), :] if has_w1_bias else None
                     )
@@ -1797,17 +1819,51 @@ def _build_fused_ep_moe_kernel(
                 prime_expert(visit_sm[0], jnp.int32(0), jnp.int32(0), jnp.bool_(False))
 
         def push_expert(e):
-            """Push expert e's runs not already pushed from inside its tile loop."""
-            if not early_push:
-                for d in range(ep):
-                    push_run(e, d)
-                return
-            n_tiles = -(-expert_rows_sm[e] // tile_m)
-            pushed_below = jnp.where(
-                n_tiles >= EARLY_PUSH_MIN_TILES, (n_tiles - 2) * tile_blocks, 0)
-            for d in range(ep):
-                end = commit_start_sm[e, d] + commit_len_sm[e, d]
-                pl.when(end > pushed_below)(functools.partial(push_run, e, d))
+            """Push expert e's runs not already pushed from inside its tile loop (push_plan)."""
+            base = e * (ep * PLAN_FIELDS)
+
+            def field(k, f):
+                return plan_sm[base + k * PLAN_FIELDS + f]
+
+            n_remote = field(0, PLAN_COUNT)
+            for k in range(ep - 1):
+                @pl.when((k < n_remote) & is_sender())
+                def _(k=k):
+                    pltpu.make_async_remote_copy(
+                        src_ref=contrib_hbm.at[pl.ds(field(k, PLAN_SRC), field(k, PLAN_ROWS))],
+                        dst_ref=recv_hbm.at[pl.ds(field(k, PLAN_DST), field(k, PLAN_ROWS))],
+                        send_sem=send_sem,
+                        recv_sem=recv_sem,
+                        device_id=(field(k, PLAN_DEV),),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ).start()
+
+                @pl.when(k < n_remote)
+                def _(k=k):
+                    pltpu.make_async_remote_copy(
+                        src_ref=cscl_hbm.at[pl.ds(field(k, PLAN_MSRC), field(k, PLAN_MROWS))],
+                        dst_ref=rscl_hbm.at[pl.ds(field(k, PLAN_MDST), field(k, PLAN_MROWS))],
+                        send_sem=send_scl_sem,
+                        recv_sem=recv_scl_sem,
+                        device_id=(field(k, PLAN_DEV),),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ).start()
+
+            own = ep - 1
+
+            # Safe to defer: recv is read only after the drain.
+            @pl.when(field(own, PLAN_COUNT) > 0)
+            def _():
+                pltpu.make_async_copy(
+                    contrib_hbm.at[pl.ds(field(own, PLAN_SRC), field(own, PLAN_ROWS))],
+                    recv_hbm.at[pl.ds(field(own, PLAN_DST), field(own, PLAN_ROWS))],
+                    mehop_sem,
+                ).start()
+                pltpu.make_async_copy(
+                    cscl_hbm.at[pl.ds(field(own, PLAN_MSRC), field(own, PLAN_MROWS))],
+                    rscl_hbm.at[pl.ds(field(own, PLAN_MDST), field(own, PLAN_MROWS))],
+                    mehop_scl_sem,
+                ).start()
 
         def push_run(e, d):
             """Push run (e, d) remotely, or hop it locally when d is me."""
@@ -2152,6 +2208,10 @@ def _build_fused_ep_moe_kernel(
         )
         biases = tuple(b.astype(jnp.float32) for b in (w1b, w2b) if b is not None)
         call = make_call(recv_rows)
+        # contrib is expert-major (the slab layout): a run's source is its slab block.
+        run_start, run_len, _contrib_off, push_dst, true_rows = tables
+        slab_off = jnp.right_shift(expert_base.astype(jnp.int32), host.ROWBLK_SHIFT)[:, None] + run_start
+        tables = (run_start, run_len, slab_off.astype(jnp.int32), push_dst, true_rows)
         res = call(
             *tables,
             expert_rows.astype(jnp.int32),
@@ -2159,6 +2219,9 @@ def _build_fused_ep_moe_kernel(
             visit.astype(jnp.int32),
             counts.astype(jnp.int32),
             rank.astype(jnp.int32),
+            push_plan(*tables, expert_rows.astype(jnp.int32), expert_base.astype(jnp.int32),
+                      rank.astype(jnp.int32)[0, 0], ep=ep, g_local=g_local, tile_m=tile_m, rw=rw,
+                      mirror_rows=mirror_rows, early_push=early_push),
             *((jnp.asarray(layer, jnp.int32).reshape(1),) if stacked_layers else ()),
             token_gather.astype(jnp.int32),
             act_q_gathered.reshape(
