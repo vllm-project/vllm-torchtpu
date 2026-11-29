@@ -7,7 +7,7 @@ table lives on the host as in serving, so its looked-up rows are an input. forwa
 reference_forward = q38jax.reference. Sweep with --checkout <wt> --roots src.
 Knobs (--env, read at trace time): Q38JAX_LAYERS, Q38JAX_HC_KERNEL (0: XLA HC path),
 Q38JAX_CACHE_INIT=zero (zero prior QSA caches, like the baseline's dummy pool: selections
-concentrate on few pages), Q38JAX_WEIGHT_INIT (WEIGHT_INITS: sets MoE routing balance).
+concentrate on few pages; default pattern: standard-normal prior indexer keys), Q38JAX_WEIGHT_INIT (WEIGHT_INITS: sets MoE routing balance).
 """
 from __future__ import annotations
 
@@ -188,6 +188,8 @@ class Q38JaxPrefill(JaxBenchCase):
             st[k] = jnp.stack(parts) if k in ("kv", "kc") else parts[0]
             salt += n
         st["gdn_ssm"] = st["gdn_ssm"] * 0.1
+        # Standard random prior indexer keys: a 0.05-scale prior loses every top-k to the chunk.
+        st["kc"] = jax.random.normal(jax.random.key(7), st["kc"].shape, st["kc"].dtype)
         st["kv"] = jax.vmap(layout.kv_replicate)(st["kv"])  # devices sharing a cache shard agree
         st["kc"] = jax.vmap(layout.kc_replicate)(st["kc"])
         if env_choice("Q38JAX_CACHE_INIT", "pattern", ("pattern", "zero")) == "zero":  # prior QSA context all zeros
