@@ -1410,18 +1410,21 @@ class TpuPlatform(Platform):
         if (
             ec_transfer_config is not None
             and ec_transfer_config.is_ec_transfer_instance
-            and (
-                parallel_config.pipeline_parallel_size > 1
-                or parallel_config.enable_expert_parallel
-            )
         ):
-            # TODO: Return the EC connector output from a non-final pipeline
-            # stage, and load or publish around the lockstep DP encoder.
-            raise NotImplementedError(
-                "Encoder-cache transfer (--ec-transfer-config) is not supported "
-                "on TPU with pipeline parallelism or expert parallelism. Run "
-                "the instance with PP=1 and without --enable-expert-parallel."
-            )
+            from vllm_torchtpu.utils import dp_engines_in_lockstep
+
+            if parallel_config.pipeline_parallel_size > 1 or dp_engines_in_lockstep(
+                parallel_config
+            ):
+                # TODO: Return the EC connector output from a non-final pipeline
+                # stage, and load or publish around the lockstep DP encoder.
+                raise NotImplementedError(
+                    "Encoder-cache transfer (--ec-transfer-config) is not "
+                    "supported on TPU with pipeline parallelism, or with expert "
+                    "parallelism across data-parallel replicas. Run the "
+                    "instance with PP=1, and with DP=1 when "
+                    "--enable-expert-parallel is set."
+                )
         if (
             ec_transfer_config is not None
             and ec_transfer_config.is_ec_consumer

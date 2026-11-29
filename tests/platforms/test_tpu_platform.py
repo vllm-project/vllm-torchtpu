@@ -767,26 +767,31 @@ class TestTpuPlatform:
         TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
-        ("connector", "ec_role", "parallel_field", "error", "message"),
+        ("connector", "ec_role", "expert_parallel", "dp_size", "error", "message"),
         [
             # The stock file connector asks safetensors for the "tpu" device.
             (
                 "ECExampleConnector",
                 "ec_consumer",
-                None,
+                False,
+                1,
                 ValueError,
                 "TPUECExampleConnector",
             ),
-            # Combinations whose EC connector output the runner would drop.
+            # EP couples the DP engines, and their lockstep encoder step would
+            # drop the EC connector output.
             (
                 "TPUECExampleConnector",
                 "ec_consumer",
-                "enable_expert_parallel",
+                True,
+                2,
                 NotImplementedError,
                 "Encoder-cache transfer",
             ),
-            ("TPUECExampleConnector", "ec_consumer", None, None, None),
-            ("ECExampleConnector", "ec_producer", None, None, None),
+            # One EP engine has no replica to stay in lockstep with.
+            ("TPUECExampleConnector", "ec_consumer", True, 1, None, None),
+            ("TPUECExampleConnector", "ec_consumer", False, 1, None, None),
+            ("ECExampleConnector", "ec_producer", False, 1, None, None),
         ],
     )
     @patch("vllm_torchtpu.patch_registry.apply")
@@ -800,7 +805,8 @@ class TestTpuPlatform:
         vllm_config,
         connector,
         ec_role,
-        parallel_field,
+        expert_parallel,
+        dp_size,
         error,
         message,
     ):
@@ -808,14 +814,18 @@ class TestTpuPlatform:
             ec_connector=connector, ec_role=ec_role
         )
         vllm_config.cache_config.block_size = 16
-        if parallel_field is not None:
-            setattr(vllm_config.parallel_config, parallel_field, True)
+        vllm_config.parallel_config.enable_expert_parallel = expert_parallel
+        vllm_config.parallel_config.data_parallel_size = dp_size
+        vllm_config.parallel_config.data_parallel_size_local = dp_size
+        vllm_config.parallel_config.data_parallel_master_ip = ""
 
-        if error is None:
-            TpuPlatform.check_and_update_config(vllm_config)
-        else:
-            with pytest.raises(error, match=message):
+        # The single-host DP setup exports its rendezvous to the environment.
+        with patch.dict(os.environ):
+            if error is None:
                 TpuPlatform.check_and_update_config(vllm_config)
+            else:
+                with pytest.raises(error, match=message):
+                    TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
         ("compile_sizes", "shapes_type", "expected_type"),
