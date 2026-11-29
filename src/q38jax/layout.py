@@ -169,24 +169,28 @@ def check_replica_groups(devices, replicas: int | None = None) -> None:
             raise ValueError(f"mesh devices {i}, {i + 1} ({a}, {b}) are not one chip's two cores")
 
 
-def state_specs(mesh: Mesh | None, max_len: int, layers: int = C.LAYERS) -> dict:
-    """max_len: cache rows (context + chunk), a multiple of 4."""
-    nq, ng = n_types(layers)
-    R = P()
-    dev = P(AX)
+def cache_specs(mesh: Mesh | None, max_len: int, layers: int | None = None) -> dict:
+    """QSA kv / kc cache specs of one layer, or stacked [layers, ...] (one buffer the layer loop
+    indexes in place) when layers is given. max_len: cache rows, a multiple of DCP * DCP_PAGE."""
+    dev = P(AX) if layers is None else P(None, AX)
+    lead = () if layers is None else (layers,)
     if max_len % (C.DCP * C.DCP_PAGE):
         raise ValueError(f"max_len {max_len} must be a multiple of {C.DCP * C.DCP_PAGE}")
     pages = max_len // (C.DCP * C.DCP_PAGE)
     kpages = max_len // (C.DCP * C.COMPRESS * C.KC_PAGE)
     if qsa_sp():  # every device a full copy: max_len rows, all groups
         pages, kpages = max_len // SP_PAGE, max_len // (C.COMPRESS * C.KC_PAGE)
+    page = SP_PAGE if qsa_sp() else C.DCP_PAGE
+    return {"kv": _s(mesh, lead + (C.NDEV, pages, page, 1, C.KV_SLOTS, C.HD), FP8, dev),
+            "kc": _s(mesh, lead + (C.NDEV, kpages, C.KC_PAGE // 2, 2, C.KC_LANES), BF16, dev)}
+
+
+def state_specs(mesh: Mesh | None, max_len: int, layers: int = C.LAYERS) -> dict:
+    """max_len: cache rows (context + chunk), a multiple of 4."""
+    nq, ng = n_types(layers)
+    R = P()
     return {
-        # One array per QSA layer: the kernels read them in place, and a write never shares a
-        # buffer with another layer's read (layer-paired pages made XLA copy the whole cache).
-        "kv": [_s(mesh, (C.NDEV, pages, SP_PAGE if qsa_sp() else C.DCP_PAGE, 1, C.KV_SLOTS, C.HD), FP8, dev)
-               for _ in range(nq)],
-        "kc": [_s(mesh, (C.NDEV, kpages, C.KC_PAGE // 2, 2, C.KC_LANES), BF16, dev)
-               for _ in range(nq)],
+        **cache_specs(mesh, max_len, nq),
         "conv_q": _s(mesh, (ng, C.CONV_K - 1, C.KEY_DIM), BF16, R),
         "conv_k": _s(mesh, (ng, C.CONV_K - 1, C.KEY_DIM), BF16, R),
         "conv_v": _s(mesh, (ng, C.CONV_K - 1, C.VAL_DIM), BF16, R),

@@ -35,7 +35,7 @@ class SharedTail:
     h: jax.Array
     w2: jax.Array
     gate: jax.Array
-    layer: int
+    layer: int | jax.Array
 
 
 def _kernel(*refs, topk: int, lane_blocks: int, hidden: int, steps: int, shared: bool,

@@ -297,12 +297,10 @@ def prefill(weights: dict, state: dict, ids: jax.Array, ple_e: jax.Array, c0: ja
             kv, kc = st["kv"][qi], st["kc"][qi]
             k0, v0 = layout.kv_tokens(kv)
             out, k_, v_, kc_ = qsa_layer(a_in, w, k0, v0, layout.kc_groups(kc), c0, pos)
-            st["kv"] = list(st["kv"])
-            st["kv"][qi] = layout.kv_write(kv, jax.lax.dynamic_slice_in_dim(k_, c0, t),
-                                           jax.lax.dynamic_slice_in_dim(v_, c0, t), c0)
-            st["kc"] = list(st["kc"])
-            st["kc"][qi] = layout.kc_write(
-                kc, jax.lax.dynamic_slice_in_dim(kc_, c0 // C.COMPRESS, t // C.COMPRESS), c0)
+            k_, v_ = (jax.lax.dynamic_slice_in_dim(a, c0, t) for a in (k_, v_))
+            st["kv"] = st["kv"].at[qi].set(layout.kv_write(kv, k_, v_, c0))
+            st["kc"] = st["kc"].at[qi].set(layout.kc_write(
+                kc, jax.lax.dynamic_slice_in_dim(kc_, c0 // C.COMPRESS, t // C.COMPRESS), c0))
             qi += 1
         else:
             w = jax.tree.map(lambda a: a[gi], weights["gdn"])

@@ -178,14 +178,19 @@ class Q38JaxPrefill(JaxBenchCase):
     def init_inputs(self, mesh: Mesh, bucket: ChunkBucket,
                     run_params: Mapping[str, jax.Array]) -> Any:
         specs = self.input_specs(mesh, bucket)
-        leaves, tree = jax.tree.flatten(specs["state"])
-        st = jax.tree.unflatten(tree, [_pattern(s.shape, s.dtype, i) for i, s in enumerate(leaves)])
+        st, salt = {}, 0
+        for k, s in sorted(specs["state"].items()):  # salts of one leaf per QSA layer
+            n = s.shape[0] if k in ("kv", "kc") else 1
+            parts = [_pattern(s.shape[1:] if k in ("kv", "kc") else s.shape, s.dtype, salt + i)
+                     for i in range(n)]
+            st[k] = jnp.stack(parts) if k in ("kv", "kc") else parts[0]
+            salt += n
         st["gdn_ssm"] = st["gdn_ssm"] * 0.1
-        st["kv"] = [layout.kv_replicate(a) for a in st["kv"]]  # devices sharing a cache shard agree
-        st["kc"] = [layout.kc_replicate(a) for a in st["kc"]]
+        st["kv"] = jax.vmap(layout.kv_replicate)(st["kv"])  # devices sharing a cache shard agree
+        st["kc"] = jax.vmap(layout.kc_replicate)(st["kc"])
         if env_choice("Q38JAX_CACHE_INIT", "pattern", ("pattern", "zero")) == "zero":  # prior QSA context all zeros
-            st["kv"] = [jnp.zeros_like(a) for a in st["kv"]]
-            st["kc"] = [jnp.zeros_like(a) for a in st["kc"]]
+            st["kv"] = jnp.zeros_like(st["kv"])
+            st["kc"] = jnp.zeros_like(st["kc"])
         t = bucket.tokens
         return {"state": st, "ids": init_ids(t, run_params["context"]), "ple_e": init_ple(t),
                 "c0": run_params["context"]}
