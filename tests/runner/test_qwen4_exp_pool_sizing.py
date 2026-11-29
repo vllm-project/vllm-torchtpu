@@ -132,6 +132,7 @@ def _cache(monkeypatch, tp=1):
         cache_config=cfg.cache_config,
         max_model_len=cfg.model_config.max_model_len,
         device=torch.device("cpu"),
+        attn_groups=[],
         kv_cache_dtype=torch.float8_e4m3fn,
         enforce_eager=True,
         may_reinitialize_input_batch=lambda *a: None,

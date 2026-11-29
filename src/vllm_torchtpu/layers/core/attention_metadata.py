@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, cast
 
 import jax
@@ -206,6 +207,96 @@ def stacked_mamba_metadata(ref: "MambaStackRef", **kwargs) -> AttentionMetadata:
     )
 
 
+def staged_walk_stacks_enabled() -> bool:
+    """Whether staged walks emit each block-geometry class's mamba ids as one
+    stack (VLLM_TPU_STAGED_WALK_STACKED, on the class gather)."""
+    return bool(
+        envs.VLLM_TPU_STAGED_WALK_STACKED and envs.VLLM_TPU_STAGED_WALK_CLASS_GATHER
+    )
+
+
+def mamba_walk_classes(mamba_geom) -> dict[tuple[int, int], list[int]]:
+    """The staged walk's mamba classes: indices into `mamba_geom` (entries
+    `(table index, num_blocks, block_size)`) grouped by `(num_blocks,
+    block_size)`, in walk order. A stack's row k is the class's k-th member."""
+    classes: dict[tuple[int, int], list[int]] = {}
+    for j, (_, t, bs) in enumerate(mamba_geom):
+        classes.setdefault((t, bs), []).append(j)
+    return classes
+
+
+def _walk_entries(runner, ctx, gids: set[int] | None = None) -> tuple[list, list]:
+    """`([(gid, block_table, target_num_blocks)], [builder])` in the order the
+    builds walk the groups, deduping shared group ids."""
+    entries = []
+    entry_builders = []
+    seen: set[int] = set()
+    for group_list in runner.attn_groups:
+        for group in group_list:
+            builder = group.metadata_builders[0]
+            gid = builder.kv_cache_group_id
+            if gid in seen or (gids is not None and gid not in gids):
+                continue
+            seen.add(gid)
+            block_table_obj, target_num_blocks = builder._block_table_geometry(ctx)
+            entries.append((gid, block_table_obj, target_num_blocks))
+            entry_builders.append(builder)
+    return entries, entry_builders
+
+
+def mamba_stack_layout(
+    runner, use_max_model_len: bool, mamba_ckpt_window: int
+) -> dict[int, tuple[int, int]]:
+    """`{gid: (class, row)}` of the stacks a full staged walk of this geometry
+    hands the mamba groups (`MambaStackRef`), or `{}` when it hands them
+    per-group ids. Warmup metadata built outside the walk must take the same
+    form: the compiled forward keeps no guards, so a program traced with
+    per-group ids would later be fed stacks (and a static row of the wrong
+    group would read another group's ids)."""
+    if (
+        not staged_walk_stacks_enabled()
+        or not runner.attn_groups
+        or not runner._unified_kv_layout
+        # Serving sets ctx.mamba_state_indices (the compact path) exactly then.
+        or runner._has_mamba_state
+    ):
+        return {}
+    geometry = SimpleNamespace(
+        use_max_model_len=use_max_model_len, mamba_ckpt_window=mamba_ckpt_window
+    )
+    entries, entry_builders = _walk_entries(runner, geometry)
+    mamba_geom = [
+        (i, entries[i][2], builder.target_block_size)
+        for i, builder in enumerate(entry_builders)
+        if builder.is_mamba_group
+    ]
+    return _stack_layout(entries, mamba_geom)
+
+
+def served_mamba_stack_layout(runner) -> dict[int, tuple[int, int]]:
+    """`mamba_stack_layout` of every walk serving runs (max- and, with
+    `most_model_len`, most-model-length chunks): one traced forward serves
+    both, so they must agree."""
+    layouts = [
+        mamba_stack_layout(runner, use_max, runner._mamba_ckpt_window)
+        for use_max in (True, False)[: 1 + (runner.most_model_len is not None)]
+    ]
+    if any(other != layouts[0] for other in layouts[1:]):
+        raise ValueError(
+            "VLLM_TPU_STAGED_WALK_STACKED: the mamba stack classes differ "
+            "between the max- and most-model-length walks"
+        )
+    return layouts[0]
+
+
+def _stack_layout(entries, mamba_geom) -> dict[int, tuple[int, int]]:
+    return {
+        entries[mamba_geom[j][0]][0]: (c, k)
+        for c, members in enumerate(mamba_walk_classes(mamba_geom).values())
+        for k, j in enumerate(members)
+    }
+
+
 @dataclass
 class AttentionMetadataBuilderContext:
     """Per-call inputs the TPU metadata builder reads from the runner.
@@ -324,9 +415,7 @@ def _staged_walk_products(
         # Groups sharing (num_blocks, block_size) share every row offset, so
         # each such class is one gather over the flat staged buffer instead
         # of one small gather per group (~1.5 us each, ~70 per step).
-        classes: dict[tuple[int, int], list[int]] = {}
-        for j, (_, t, bs) in enumerate(mamba_geom):
-            classes.setdefault((t, bs), []).append(j)
+        classes = mamba_walk_classes(mamba_geom)
         for (t, bs), members in classes.items():
             n = table_geom[mamba_geom[members[0]][0]][1]
             # Flat offset of row r of member g: table offset + r * t.
@@ -843,19 +932,7 @@ def stage_block_table_uploads(
     if cached_entries is not None and cached_entries[0] == entries_key:
         entries, entry_builders = cached_entries[1], cached_entries[2]
     else:
-        entries = []
-        entry_builders = []
-        seen: set[int] = set()
-        for group_list in runner.attn_groups:
-            for group in group_list:
-                builder = group.metadata_builders[0]
-                gid = builder.kv_cache_group_id
-                if gid in seen or (gids is not None and gid not in gids):
-                    continue
-                seen.add(gid)
-                block_table_obj, target_num_blocks = builder._block_table_geometry(ctx)
-                entries.append((gid, block_table_obj, target_num_blocks))
-                entry_builders.append(builder)
+        entries, entry_builders = _walk_entries(runner, ctx, gids)
         if envs.VLLM_TPU_STAGE_ENTRIES_CACHE:
             runner._stage_entries_cache = (entries_key, entries, entry_builders)
     if not entries:
@@ -1129,11 +1206,7 @@ def _issue_walk_products(
     # The upload was reused outright, so the previous walk's table outputs
     # (read-only device tensors) are still exact: derive only the mamba
     # indices, which follow seq_lens, instead of re-emitting every table.
-    stacked = bool(
-        envs.VLLM_TPU_STAGED_WALK_STACKED
-        and envs.VLLM_TPU_STAGED_WALK_CLASS_GATHER
-        and mamba_geom
-    )
+    stacked = staged_walk_stacks_enabled() and bool(mamba_geom)
     cached = runner.__dict__.get("_block_table_stage_tables")
     # VLLM_TPU_STEADY_DECODE_METADATA: a steady-decode target walk over an
     # outright reused upload whose rows all stay in their mamba blocks yields
@@ -1215,11 +1288,8 @@ def _issue_walk_products(
         )
     n_mamba = len(mamba_geom)
     if stacked:
-        # Same class grouping (and order) as `_staged_walk_products`.
-        classes: dict[tuple[int, int], list[int]] = {}
-        for j, (_, t, bs) in enumerate(mamba_geom):
-            classes.setdefault((t, bs), []).append(j)
-        n_cls = len(classes)
+        layout = _stack_layout(entries, mamba_geom)
+        n_cls = len(mamba_walk_classes(mamba_geom))
         has_ckpt = ctx.mamba_ckpt_window > 1
         state_stacks = products[n_tables : n_tables + n_cls]
         ckpt_stacks = (
@@ -1227,13 +1297,10 @@ def _issue_walk_products(
             if has_ckpt
             else (None,) * n_cls
         )
-        refs: dict = {}
-        for c, members in enumerate(classes.values()):
-            for k, j in enumerate(members):
-                refs[entries[mamba_entry_indices[j]][0]] = MambaStackRef(
-                    state_stacks[c], ckpt_stacks[c], k
-                )
-        ctx.staged_mamba_products = refs
+        ctx.staged_mamba_products = {
+            gid: MambaStackRef(state_stacks[c], ckpt_stacks[c], k)
+            for gid, (c, k) in layout.items()
+        }
         _record_ro_group_shapes(runner, ctx, state_stacks)
         if not runner.__dict__.get("_staged_walk_stacked_logged"):
             runner._staged_walk_stacked_logged = True

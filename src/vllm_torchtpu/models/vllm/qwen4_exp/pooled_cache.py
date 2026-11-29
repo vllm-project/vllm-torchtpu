@@ -2,7 +2,7 @@
 """Qwen4Exp binding over the native planner and existing unified pool allocator."""
 
 import gc
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import torch
 from vllm.v1.core.kv_cache_utils import (
@@ -17,7 +17,12 @@ from vllm_torchtpu.kv_cache_materializer import (
     LayerKVCache,
     materialize_kv_cache_tensors,
 )
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
+from vllm_torchtpu.layers.core.attention_metadata import (
+    AttentionMetadataBuilder,
+    MambaStackRef,
+    served_mamba_stack_layout,
+    stacked_mamba_metadata,
+)
 from vllm_torchtpu.utils import compute_hbm_budget, synchronize_tensors
 
 from .cache import TEMP_HEADROOM, logger
@@ -361,7 +366,7 @@ class Qwen4ExpPooledCache:
         """
         rows = metadata.seq_lens.shape[0]
         seq_lens_cpu = metadata.seq_lens.to("cpu")
-        result = {}
+        items = []
         next_page = 1
         # Speculative decoding: state groups own one checkpoint block per
         # verify position. The compiled forward keeps no guards, so profiling
@@ -447,6 +452,49 @@ class Qwen4ExpPooledCache:
                 )
             if state and prefill_ckpt is not None:
                 item = replace(item, mamba_prefill_ckpt=prefill_ckpt)
-            result.update({name: item for name in group.layer_names})
+            items.append(item)
         assert next_page <= self.pages, "dummy owner pages exceed the planned pool"
-        return result
+        items = self._stack_state_groups(items, window)
+        return {
+            name: item
+            for group, item in zip(self.groups, items, strict=True)
+            for name in group.layer_names
+        }
+
+    def _stack_state_groups(self, items, window):
+        """VLLM_TPU_STAGED_WALK_STACKED: the state groups' ids as the rows of
+        the per-class stacks the staged walk hands serving steps, so warmup
+        traces the operands (and static rows) serving passes."""
+        runner = self.runner
+        if not runner.attn_groups:
+            # Before the KV cache exists: no walk runs, nor any served step.
+            return items
+        layout = served_mamba_stack_layout(runner)
+        if not layout:
+            return items
+        state_gids = {
+            gid
+            for gid, group in enumerate(self.groups)
+            if isinstance(group.kv_cache_spec, MambaSpec)
+        }
+        assert set(layout) == state_gids, (sorted(layout), sorted(state_gids))
+        assert runner._mamba_ckpt_window == window, (runner._mamba_ckpt_window, window)
+        classes: dict[int, list[int]] = {}
+        for gid, (c, k) in sorted(layout.items(), key=lambda kv: kv[1]):
+            assert k == len(classes.setdefault(c, [])), layout
+            classes[c].append(gid)
+        items = list(items)
+        for members in classes.values():
+            state = torch.stack([items[g].mamba_state_indices for g in members])
+            ckpt = (
+                torch.stack([items[g].mamba_ckpt_indices for g in members])
+                if window > 1
+                else None
+            )
+            for k, g in enumerate(members):
+                item = items[g]
+                kwargs = {f.name: getattr(item, f.name) for f in fields(item) if f.init}
+                items[g] = stacked_mamba_metadata(
+                    MambaStackRef(state, ckpt, k), **kwargs
+                )
+        return items

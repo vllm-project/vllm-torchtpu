@@ -191,7 +191,9 @@ def test_pool_warmup_tables_match_native_ring_padding():
     cfg = pool_config()
     layout, specs = pooled_cache_specs(cfg)
     cfg.cache_config.block_size = cfg.cache_config.mamba_block_size = layout.block_size
-    runner = NS(vllm_config=cfg, max_model_len=9216, device=torch.device("cpu"))
+    runner = NS(
+        vllm_config=cfg, max_model_len=9216, device=torch.device("cpu"), attn_groups=[]
+    )
     cache = Qwen4ExpPooledCache(runner, model=None)
     specs = [g.kv_cache_spec for g in cache.groups]
     native = MultiGroupBlockTable(
@@ -258,7 +260,9 @@ def test_pool_warmup_state_tables_match_serving_under_tail_fold(
     cfg = pool_config()
     layout, _ = pooled_cache_specs(cfg)
     cfg.cache_config.block_size = cfg.cache_config.mamba_block_size = layout.block_size
-    runner = NS(vllm_config=cfg, max_model_len=9216, device=torch.device("cpu"))
+    runner = NS(
+        vllm_config=cfg, max_model_len=9216, device=torch.device("cpu"), attn_groups=[]
+    )
     cache = Qwen4ExpPooledCache(runner, model=None)
     # MTP: the warmup traces one checkpoint block per verify position, and
     # serving's state specs carry them as speculative blocks.
@@ -350,6 +354,204 @@ def test_pool_warmup_state_tables_match_serving_under_tail_fold(
         ckpt[0, 3], ckpt[1, 3] = 512, width - 1
         _, blocks = prefill_checkpoint_targets(ckpt, table.reshape(-1), rows)
         assert blocks.tolist() == [0, 0, 0, 77] + [0] * (rows - 4)
+
+
+# Every metadata field the GDN / PLE consumers read. A state group's block
+# table is not among them (read only through its state and checkpoint ids;
+# `dummy_metadata` traces it `window` wide).
+_STATE_FIELDS = (
+    "mamba_state_indices",
+    "mamba_ckpt_indices",
+    "mamba_state_stack",
+    "mamba_ckpt_stack",
+    "mamba_slot_read_offsets",
+    "mamba_request_distribution",
+    "seq_lens",
+    "query_start_loc",
+)
+
+
+def _state_operands(per_layer, state_layers):
+    """Per state layer: metadata type, the stack row, and each field's shape,
+    dtype and identity class (first-seen numbering, so layers sharing one
+    tensor share its number). Two dicts with equal signatures hand a traced
+    forward the same operand list."""
+    ids: dict[int, int] = {}
+    out = []
+    for name in sorted(state_layers):
+        md = per_layer[name]
+        row = [type(md).__name__, getattr(md, "mamba_stack_row", None)]
+        for f in _STATE_FIELDS:
+            x = getattr(md, f, None)
+            row.append(
+                None
+                if x is None
+                else (tuple(x.shape), x.dtype, ids.setdefault(id(x), len(ids)))
+            )
+        out.append(tuple(row))
+    return out, len(ids)
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_pool_warmup_state_operands_match_the_served_walk(monkeypatch, stacked):
+    """Warmup's forwards take their metadata from `dummy_metadata`, serving's
+    from the staged walk. The compiled forward keeps no guards, so the two
+    must hand every state layer the same operands. Under
+    VLLM_TPU_STAGED_WALK_STACKED the walk hands each block-geometry class one
+    [G, rows] / [G, rows, window] stack and a static row; a per-group warmup
+    trace made the first served step pass fewer arguments than the program
+    was built for. The rows must also be the walk's: a static row of another
+    group would read that group's ids."""
+    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.worker.block_table import MultiGroupBlockTable, SlotMappingMode
+
+    from vllm_torchtpu.layers.core.attention_metadata import (
+        AttentionMetadata,
+        AttentionMetadataBuilder,
+        AttentionMetadataBuilderContext,
+        StackedMambaAttentionMetadata,
+        mamba_ckpt_of,
+        mamba_state_of,
+        stage_block_table_uploads,
+    )
+    from vllm_torchtpu.models.vllm.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
+
+    monkeypatch.delenv("VLLM_TPU_MAMBA_TAIL_FOLD", raising=False)
+    monkeypatch.setenv("VLLM_TPU_STAGED_WALK_CLASS_GATHER", "1")
+    if stacked:
+        monkeypatch.setenv("VLLM_TPU_STAGED_WALK_STACKED", "1")
+    else:
+        monkeypatch.delenv("VLLM_TPU_STAGED_WALK_STACKED", raising=False)
+    num_spec, rows, pages = 3, 8, 4096
+    window = num_spec + 1
+    cfg = pool_config()
+    layout, _ = pooled_cache_specs(cfg)
+    cfg.cache_config.block_size = cfg.cache_config.mamba_block_size = layout.block_size
+    runner = NS(
+        vllm_config=cfg,
+        max_model_len=9216,
+        most_model_len=None,
+        device=torch.device("cpu"),
+        attn_groups=[],
+        _unified_kv_layout=True,
+        _has_mamba_state=False,
+        _mamba_ckpt_window=window,
+        # Host staging of the walk's batched upload (see stage_h2d_upload).
+        _unfenced_h2d_sources=[],
+        _free_h2d_sources={},
+        _registered_h2d_sources=set(),
+        _block_table_stage_cpu=None,
+        position_ids=torch.zeros(128, dtype=torch.int32),
+    )
+    cache = Qwen4ExpPooledCache(runner, model=None)
+    cfg.speculative_config = NS(num_speculative_tokens=num_spec)
+    cache.groups = [
+        replace(
+            g, kv_cache_spec=replace(g.kv_cache_spec, num_speculative_blocks=num_spec)
+        )
+        if isinstance(g.kv_cache_spec, MambaSpec)
+        else g
+        for g in cache.groups
+    ]
+    specs = [g.kv_cache_spec for g in cache.groups]
+    state_gids = [i for i, s in enumerate(specs) if isinstance(s, MambaSpec)]
+    table_kwargs = dict(
+        max_num_reqs=rows,
+        max_num_batched_tokens=128,
+        pin_memory=False,
+        device=runner.device,
+        block_sizes=[s.block_size for s in specs],
+        kernel_block_sizes=[s.block_size for s in specs],
+        max_num_blocks=[s.max_num_blocks_per_req(cfg, 9216) for s in specs],
+        slot_mapping_modes=[
+            SlotMappingMode.NONE
+            if isinstance(s, MambaSpec)
+            else SlotMappingMode.TOKEN_TO_KV_SLOT
+            for s in specs
+        ],
+    )
+    accepted = inspect.signature(MultiGroupBlockTable.__init__).parameters
+    runner.input_batch = NS(
+        block_table=MultiGroupBlockTable(
+            **{k: v for k, v in table_kwargs.items() if k in accepted}
+        )
+    )
+    # Distinct ids per group and row, so a wrong row or group shows.
+    for gid in range(len(specs)):
+        table = runner.input_batch.block_table[gid].get_cpu_tensor()
+        table.copy_(
+            torch.arange(table.numel(), dtype=table.dtype).reshape(table.shape)
+            + 1000 * gid
+            + 1
+        )
+    runner.attn_groups = [
+        [
+            NS(
+                layer_names=list(group.layer_names),
+                metadata_builders=[
+                    AttentionMetadataBuilder(
+                        group.kv_cache_spec,
+                        list(group.layer_names),
+                        cfg,
+                        runner.device,
+                        runner=runner,
+                        kv_cache_group_id=gid,
+                    )
+                ],
+            )
+        ]
+        for gid, group in enumerate(cache.groups)
+    ]
+    state_layers = [n for i in state_gids for n in cache.groups[i].layer_names]
+
+    lengths = [window] * 3 + [0] * (rows - 3)
+    seq_lens = torch.tensor([600, 700, 900] + [0] * (rows - 3), dtype=torch.int32)
+    starts = torch.tensor([0] + lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    combined = torch.tensor([3, 3, 3] * 2, dtype=torch.int32)
+    ctx = AttentionMetadataBuilderContext(
+        num_reqs=3,
+        start_index=0,
+        use_max_model_len=True,
+        seq_lens=seq_lens,
+        query_start_loc=starts,
+        request_distribution=combined[0:3],
+        mamba_slot_read_offsets=torch.zeros(pages, dtype=torch.int32),
+        mamba_ckpt_window=window,
+        mamba_request_distribution=combined[3:6],
+    )
+    runner._attn_metadata_builder_ctx = ctx
+    stage_block_table_uploads(runner, ctx, rows)
+    served = {}
+    for (group,) in runner.attn_groups:
+        built = group.metadata_builders[0].build(0, NS(num_reqs=rows))
+        served.update({name: built for name in group.layer_names})
+
+    metadata = AttentionMetadata(
+        input_positions=torch.zeros(128, dtype=torch.int32),
+        query_start_loc=starts,
+        seq_lens=seq_lens,
+        request_distribution=torch.tensor([0, 0, 3], dtype=torch.int32),
+    )
+    cache.pages = pages
+    warmup = cache.dummy_metadata(metadata, active_rows=3)
+
+    served_sig, served_n = _state_operands(served, state_layers)
+    warmup_sig, warmup_n = _state_operands(warmup, state_layers)
+    assert warmup_sig == served_sig
+    assert warmup_n == served_n
+    kind = StackedMambaAttentionMetadata if stacked else AttentionMetadata
+    assert all(type(served[n]) is kind for n in state_layers)
+    if stacked:
+        # One state and one checkpoint stack per class, shared by its members.
+        classes = {id(served[n].mamba_state_stack) for n in state_layers}
+        assert len(classes) < len(state_gids)
+    # The walk's ids are this group's own (row k of its class is group k).
+    for i in state_gids:
+        md = served[cache.groups[i].layer_names[0]]
+        table = runner.input_batch.block_table[i].get_cpu_tensor()
+        col = (seq_lens[:3].long() - 1) // specs[i].block_size
+        assert torch.equal(mamba_state_of(md)[:3], table[torch.arange(3), col])
+        assert torch.equal(mamba_ckpt_of(md)[:3, 0], table[torch.arange(3), col])
 
 
 @pytest.mark.parametrize("symbolic", [False, True])
