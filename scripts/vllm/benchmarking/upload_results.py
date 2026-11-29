@@ -96,11 +96,6 @@ class _RunContext:
     config: dict
     run_config: dict
     run_type: str
-    created_by: str
-    device: str
-    code_hash: str
-    job_ref: str | None
-    run_by: str | None
     bq_table: str | None
 
 
@@ -349,6 +344,7 @@ def _plan_spanner_insert(
     accuracy_metrics: dict[str, float],
 ) -> PlannedInsert:
     config = ctx.config
+    run_config = ctx.run_config
     tensor_parallelism = config["tensor_parallelism"]
     columns = {
         "RecordId": f"'{record_id}'",
@@ -358,11 +354,11 @@ def _plan_spanner_insert(
         "TensorParallelSize": str(tensor_parallelism),
         "MaxModelLen": str(config["max_model_len"]),
         "Dataset": f"'{sql_escape(res['backend'])}'",
-        "CreatedBy": f"'{sql_escape(ctx.created_by)}'",
+        "CreatedBy": f"'{sql_escape(run_config['created_by'])}'",
         "InputLen": str(input_len),
         "OutputLen": str(output_len),
-        "Device": f"'{sql_escape(ctx.device)}'",
-        "CodeHash": f"'{sql_escape(ctx.code_hash)}'",
+        "Device": f"'{sql_escape(run_config['device_type'])}'",
+        "CodeHash": f"'{sql_escape(run_config['code_hash'])}'",
         "Model": f"'{sql_escape(config['model'])}'",
         "Status": "'COMPLETED'",
         "LastUpdate": "CURRENT_TIMESTAMP()",
@@ -388,10 +384,10 @@ def _plan_spanner_insert(
         if val is not None:
             columns[col_name] = str(val)
 
-    if ctx.job_ref is not None:
-        columns["JobReference"] = f"'{sql_escape(str(ctx.job_ref))}'"
-    if ctx.run_by is not None:
-        columns["RunBy"] = f"'{sql_escape(ctx.run_by)}'"
+    if run_config.get("job_reference") is not None:
+        columns["JobReference"] = f"'{sql_escape(str(run_config['job_reference']))}'"
+    if run_config.get("run_by") is not None:
+        columns["RunBy"] = f"'{sql_escape(run_config['run_by'])}'"
 
     # ExtraArgs construction
     extra_args_parts = [
@@ -559,11 +555,20 @@ def _plan_agentx_rows(
             )
             all_ok = False
             continue
+        agentx_metrics = bq_utils.extract_agentx_metrics(export)
+        if not agentx_metrics:
+            print(
+                f"Error: AgentX export {export_path} contains no recognized "
+                "aiperf metrics",
+                file=sys.stderr,
+            )
+            all_ok = False
+            continue
         if export_model:
             export_models.add(export_model)
 
         record_id = str(uuid.uuid4())
-        bq_metrics = [("agentx", bq_utils.extract_agentx_metrics(export))]
+        bq_metrics = [("agentx", agentx_metrics)]
         derived = bench_metrics.agentx_derived_metrics(export)
         if derived:
             bq_metrics.append(("derived", derived))
@@ -781,11 +786,6 @@ def main():
         config=config,
         run_config=run_config,
         run_type=run_type,
-        created_by=created_by,
-        device=device,
-        code_hash=code_hash,
-        job_ref=job_ref,
-        run_by=run_by,
         bq_table=args.bq_table,
     )
 

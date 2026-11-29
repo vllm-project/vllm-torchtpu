@@ -858,6 +858,53 @@ def test_conflicting_accuracy_models_abort_before_writing_agentx_rows(
     assert out == ""
 
 
+def test_conflicting_agentx_models_abort_accuracy_row_before_writing(
+    tmp_path, monkeypatch, capsys
+):
+    results_dir = _results_dir(tmp_path, "conc_8", "results_mmmu_pro.json")
+    shutil.copytree(results_dir / "conc_8", results_dir / "conc_16")
+    other_export_path = (
+        results_dir / "conc_16/aiperf_artifacts/profile_export_aiperf.json"
+    )
+    other_export = json.loads(other_export_path.read_text())
+    other_export["input_config"]["models"]["items"][0]["name"] = "other/Model-B"
+    other_export_path.write_text(json.dumps(other_export))
+
+    returncode, out, err = _run_upload(monkeypatch, capsys, results_dir)
+
+    assert returncode == 1
+    assert (
+        "conflicting model names across AgentX exports "
+        f"({_AGENTX_MODEL}, other/Model-B)"
+    ) in err
+    assert out == ""
+
+
+@pytest.mark.parametrize(
+    ("fixtures", "expected_row"),
+    [
+        (
+            ("config.json", "isl1024_osl1024_c64.json", "lm_eval"),
+            _SPEED_GRID_ROW,
+        ),
+        (("conc_8",), _AGENTX_ROW),
+        (("config.json", "lm_eval"), _ACCURACY_ROW),
+    ],
+)
+def test_corrupt_accuracy_file_with_healthy_results_uploads_healthy_and_exits_1(
+    tmp_path, monkeypatch, capsys, fixtures, expected_row
+):
+    results_dir = _results_dir(tmp_path, *fixtures)
+    broken = results_dir / "results_broken.json"
+    broken.write_text('{"results": {"mmlu":')
+
+    returncode, out, err = _run_upload(monkeypatch, capsys, results_dir)
+
+    assert returncode == 1
+    assert str(broken) in err
+    assert _rows(out) == [expected_row]
+
+
 def _agentx_results_dir(tmp_path: pathlib.Path, edit) -> pathlib.Path:
     """A results directory holding the fixture point, its export changed by
     `edit`."""
@@ -971,28 +1018,43 @@ def test_unreadable_agentx_export_fails_the_upload_but_keeps_the_other_points(
     assert _rows(out) == [_AGENTX_ROW]
 
 
+@pytest.mark.parametrize("with_config", [False, True])
 @pytest.mark.parametrize(
     "payload",
     [
         "[]",
         "{}",
+        json.dumps({"unexpected": 1}),
         json.dumps({"input_config": None}),
         json.dumps({"input_config": {"models": {"items": [{"name": ""}]}}}),
+        json.dumps({"input_config": {"models": {"items": [{"name": _AGENTX_MODEL}]}}}),
     ],
 )
 def test_malformed_agentx_export_fails_gracefully_and_keeps_healthy_points(
-    tmp_path, monkeypatch, capsys, payload
+    tmp_path, monkeypatch, capsys, with_config, payload
 ):
-    results_dir = _results_dir(tmp_path, "conc_8")
+    fixtures = ("config.json", "conc_8") if with_config else ("conc_8",)
+    results_dir = _results_dir(tmp_path, *fixtures)
     broken = results_dir / "conc_16/aiperf_artifacts/profile_export_aiperf.json"
     broken.parent.mkdir(parents=True)
     broken.write_text(payload)
 
     returncode, out, err = _run_upload(monkeypatch, capsys, results_dir)
 
+    expected_row = (
+        {
+            **_AGENTX_ROW,
+            "model_id": _GRID_MODEL,
+            "config": {**_AGENTX_ROW["config"], "engine_flags": _ENGINE_FLAGS},
+        }
+        if with_config
+        else _AGENTX_ROW
+    )
     assert returncode == 1
     assert str(broken) in err
-    assert _rows(out) == [_AGENTX_ROW]
+    if payload != "[]" and (with_config or _AGENTX_MODEL in payload):
+        assert "no recognized aiperf metrics" in err
+    assert _rows(out) == [expected_row]
 
 
 def _agentx_row(record: int, concurrency: int) -> dict:

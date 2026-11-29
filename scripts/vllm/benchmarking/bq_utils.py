@@ -144,6 +144,9 @@ def created_time_sql(date_str) -> str:
                 )
                 dt = datetime.fromisoformat(iso)
             if dt.tzinfo is not None:
+                # Buildkite CPU hosts run Python 3.10+
+                # (.buildkite/scripts/bootstrap.py), where datetime.UTC does
+                # not exist and fromisoformat does not accept trailing 'Z'.
                 dt = dt.astimezone(timezone.utc)  # noqa: UP017
             return f"TIMESTAMP '{dt.strftime('%Y-%m-%dT%H:%M:%SZ')}'"
         except (ValueError, TypeError):
