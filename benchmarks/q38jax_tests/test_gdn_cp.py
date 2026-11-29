@@ -38,8 +38,9 @@ if __name__ == "__main__":
     o_r, s_r = jax.jit(lambda *a: scan_ref(*a, rep=HV // HK))(q, k, v, g, beta, s0)
     mesh = Mesh(np.array(jax.devices()), ("x",))
     flat = lambda x: x.reshape(T, -1)
-    f = jax.shard_map(lambda q, k, v, a, w, g, b, s: Fz.gdn_cp(q, k, v, a, (w, 0), g, b, norm_w, s, chunk=min(128, TL)),
-                      in_specs=(P("x"),) * 4 + (P(),) + (P("x"),) * 3, out_specs=P("x"), check_vma=False)
+    f = jax.shard_map(lambda q, k, v, a, w, g, b, s: Fz.gdn_cp(q, k, v, a, (w, 0), g, b, norm_w[None, None], s, chunk=min(128, TL)),
+                      in_specs=(P("x"),) * 4 + (P(),) + (P("x"),) * 2 + (P(None, "x"),), out_specs=P("x"),
+                      check_vma=False)
     with jax.set_mesh(mesh):
-        y_f, s_f = jax.jit(f)(flat(q), flat(k), flat(v), a_in, wz, g, beta, s0)
+        y_f, s_f = jax.jit(f)(flat(q), flat(k), flat(v), a_in, wz, g, beta, s0[None])
     print(f"TL={TL} y rel={rel(y_f.reshape(T, HV, D), gate(o_r)):.2e} state rel={rel(s_f, s_r):.2e}")
