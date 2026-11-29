@@ -412,6 +412,7 @@ K16_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K16"
 #     about K1's code size): less width padding.
 #   pg: width bodies written page by page (reference; the LLO scheduler
 #     reorders it the same).
+#   t<N>: split width bodies run their last N pages as their own chunk.
 #   pp (with pw): software-pipelined page loop (chunk i + 1's scores beside
 #     chunk i's p @ v).
 _K16_DEFAULT = "rls"
@@ -431,7 +432,7 @@ def k16_levers(spec: str | None = None) -> frozenset:
     levers = {x.strip() for x in spec.split("+") if x.strip()}
     for x in levers:
         if x not in ("pw", "pp", "pg", "one", "w4", "rl2", "rls", "pv1") and not re.fullmatch(
-            r"[cua]\d+", x
+            r"[cuat]\d+", x
         ):
             raise ValueError(f"{K16_ENV}={spec!r}: unknown lever {x!r}")
     _proof(K16_ENV, f"MSA prefill attention K16 levers {sorted(levers)}")
@@ -761,6 +762,8 @@ def _kernel(
     ) if fp4 and "k16" in precision else ""
     k16_pv1 = fp4 and max_free and not pv8 and "k16:pv1" in precision
     k16_chains = _k16_int(precision, "a", 1)  # independent p @ v chains
+    # "t<N>": the last N pages of a width body run as their own chunk.
+    k16_tail = _k16_int(precision, "t", 0) if fp4 and max_free and not pv8 else 0
     k16_pg = fp4 and max_free and not pv8 and "k16:pg" in precision
     k16_one = (
         fp4 and max_free and not pv8 and "k16:one" in precision and not bf16_cache
@@ -1360,10 +1363,14 @@ def _kernel(
                     if qk8:
                         q = q.astype(jnp.float8_e4m3fn)
                     pv = p_sum = None
-                    parts = -(-width // (k1_split or width))
-                    chunk = -(-width // parts)
-                    for g0 in range(0, width, chunk):
-                        g1 = min(width, g0 + chunk)
+                    tail = k16_tail if 0 < k16_tail < width else 0
+                    head_w = width - tail
+                    parts = -(-head_w // (k1_split or head_w))
+                    chunk = -(-head_w // parts)
+                    bounds = [
+                        (g0, min(head_w, g0 + chunk)) for g0 in range(0, head_w, chunk)
+                    ] + ([(head_w, width)] if tail else [])
+                    for g0, g1 in bounds:
                         k_c = jnp.concatenate(keys[g0:g1], axis=0)
                         v_c = jnp.concatenate(values[g0:g1], axis=0)
                         cols = slice(g0 * page_size, g1 * page_size)
