@@ -63,10 +63,45 @@ from q38jax.baseline_kernels.moe.kernel import (
     rowquant_fp8,
 )
 from q38jax.baseline_kernels.moe.router_ops import pallas_select
-from q38jax.env import env_bool
+from q38jax.env import env_bool, env_choice
+from q38jax.moe_combine import SharedTail, vmem_combine
 
 
 def _combine_arrivals(
+    arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype, hidden=None,
+    shared: SharedTail | None = None,
+):
+    """_combine_arrivals_routed, plus the shared tail when given (see SharedTail)."""
+    use_vmem = (arrivals.ndim == 2 and combine_step_tokens(pos.shape[0]) > 0
+                and env_choice("Q38JAX_MOE_COMBINE", "vmem", ("vmem", "dma")) == "vmem")
+    if use_vmem:
+        rows, coef = _combine_tables(arrivals, arrival_scales, pos, mirror_pos, topk_weights,
+                                     hidden)
+        return vmem_combine(arrivals, coef, rows, pos.shape[1], hidden, out_dtype, shared)
+    routed = _combine_arrivals_routed(arrivals, arrival_scales, pos, mirror_pos, topk_weights,
+                                      out_dtype, hidden)
+    if shared is None:
+        return routed
+    w2 = shared.w2[shared.layer]
+    tail = jnp.dot(shared.h, w2, preferred_element_type=jnp.float32) * shared.gate
+    return (routed.astype(jnp.float32) + tail).astype(out_dtype)
+
+
+def _combine_tables(arrivals, arrival_scales, pos, mirror_pos, topk_weights, hidden):
+    """Token-major flat [t_local * topk] (clamped arrival rows, row scale * router weight).
+
+    Flattened before the scale gather: only the gather and one multiply follow the kernel."""
+    lanes = arrivals.shape[1]
+    recv_rows = arrivals.shape[0] // (hidden // (4 * lanes))
+    scale_rows, scale_lanes = arrival_scales.shape
+    rows = jnp.minimum(pos.reshape(-1), recv_rows - 1)
+    shift = pow2_shift(scale_lanes, "the mirror's lane count")
+    scl = jnp.minimum(mirror_pos.reshape(-1), scale_rows * scale_lanes - 1)
+    row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (scale_lanes - 1)]
+    return rows, row_scales * topk_weights.astype(jnp.float32).reshape(-1)
+
+
+def _combine_arrivals_routed(
     arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype, hidden=None
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
@@ -605,7 +640,8 @@ def dense_wire() -> bool:
 
 def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, ep, topk,
                     renormalize=True, capacity=128, layer=None,
-                    wire: tuple[jax.Array, jax.Array] | None = None):
+                    wire: tuple[jax.Array, jax.Array] | None = None,
+                    shared: SharedTail | None = None):
     """One shard's routed MoE: route, dispatch, fused expert kernel, combine.
 
     Called inside a shard_map over axis_name. x_l [t_local, hidden] bf16, gate_l [t_local, E]
@@ -613,7 +649,8 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     w2 [G, inter, hidden], w1_scale [G, 2 * inter], w2_scale [G, hidden]; with layer given,
     each carries a leading layer axis and layer selects it inside the kernel.
     me: this shard's index (i32 scalar). wire: (gather_wire of quant_dense_rows(x_l)'s rows,
-    its row scales), when the caller ran them early (dense wire only).
+    its row scales), when the caller ran them early (dense wire only). shared: the shared
+    expert's tail, added to the output (SharedTail).
     Returns [t_local, hidden] in x_l.dtype.
     With G = R * E / ep slots (layout.mirror_experts), each group of R devices holds the same
     experts and balanced_slots splits the group's rows evenly between them.
@@ -798,5 +835,5 @@ def fused_moe_local(x_l, gate_l, w1, w2, w1_scale, w2_scale, *, me, axis_name, e
     )
     return _combine_arrivals(
         arrivals, arrival_scales, routing.pos, routing.mirror_pos, topk_weights, x_l.dtype,
-        hidden=hidden,
+        hidden=hidden, shared=shared,
     )
