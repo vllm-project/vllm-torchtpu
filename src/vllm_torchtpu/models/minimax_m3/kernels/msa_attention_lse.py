@@ -413,6 +413,7 @@ K16_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K16"
 #   pg: width bodies written page by page (reference; the LLO scheduler
 #     reorders it the same).
 #   nop: timing probe only (wrong outputs): groups do no attention work.
+#   s<N>: K1 split size N instead of 32.
 #   t<N>: split width bodies run their last N pages as their own chunk.
 #   pp (with pw): software-pipelined page loop (chunk i + 1's scores beside
 #     chunk i's p @ v).
@@ -433,7 +434,7 @@ def k16_levers(spec: str | None = None) -> frozenset:
     levers = {x.strip() for x in spec.split("+") if x.strip()}
     for x in levers:
         if x not in ("pw", "pp", "pg", "one", "w4", "rl2", "rls", "pv1", "nop") and not re.fullmatch(
-            r"[cuat]\d+", x
+            r"[cuats]\d+", x
         ):
             raise ValueError(f"{K16_ENV}={spec!r}: unknown lever {x!r}")
     _proof(K16_ENV, f"MSA prefill attention K16 levers {sorted(levers)}")
@@ -772,6 +773,9 @@ def _kernel(
     )
     if k16_on and pages_per_step % (k16_chunk * k16_unroll):
         k16_on = False
+    # K16 "s<N>": override K1's split size (s64 = no split for 64-page groups).
+    if k1_split and _k16_int(precision, "s", 0):
+        k1_split = _k16_int(precision, "s", 0)
     # The least softmax sum a tile divides by: a row that saw no slot has 0
     # (and a zero output). Against a true max a seen row's sum is >= 1;
     # against max-free's 0 it is only positive.
