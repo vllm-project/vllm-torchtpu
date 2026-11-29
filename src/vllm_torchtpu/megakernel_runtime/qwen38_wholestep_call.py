@@ -236,6 +236,19 @@ def _apply_tile_overrides(t: Tiles, over: dict[str, Any]) -> Tiles:
     return t.with_blocks(blocks) if blocks else t
 
 
+def head_segment_tiles(B: int) -> Tiles:
+    """The head segment calls' tiles (layers before the first QSA layer): `segment_tiles` with
+    the two small-bucket knobs `wholestep_tiles` applies to the whole-step call, both exact
+    (VLLM_TPU_MK_AR_HIER_SMALL, BUCKET_TUNE's rel_fetch and moe.topk_lanes;
+    tests/megakernel/test_qwen38_segment.py checks the head segment bitwise)."""
+    t = segment_tiles(B)
+    if envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier == 2:
+        t = dataclasses.replace(t, hier=1)
+    if envs.VLLM_TPU_MK_BUCKET_TUNE:
+        t = _apply_tile_overrides(t, BUCKET_TUNE.get(B, {}))
+    return t
+
+
 def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     """`_wholestep_tiles`; with main-KV DCP-2 up to 32 rows the expert ring drops one more 2 MiB
     slot: the pair exchange buffers and the doubled-head union attention put b32 (f32 state)

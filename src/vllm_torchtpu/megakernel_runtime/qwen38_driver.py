@@ -427,6 +427,8 @@ class _SegmentKind:
 
     def callable_for(self, B: int) -> Any:
         if B not in self._calls:
+            from .qwen38_wholestep_call import head_segment_tiles
+
             full, in_specs, outs, donate = build_segment_call(
                 self.mesh,
                 self.g,
@@ -434,6 +436,7 @@ class _SegmentKind:
                 B,
                 self.layout,
                 self.write,
+                tiles=head_segment_tiles(B) if self.head else None,
                 head=self.head,
                 flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
             )

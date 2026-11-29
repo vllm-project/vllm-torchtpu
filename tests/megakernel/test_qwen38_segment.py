@@ -168,3 +168,32 @@ def test_qwen38_flat_segment_step_matches_make_step():
     assert len(res) == len(out_specs) == 3
     np.testing.assert_array_equal(np.asarray(res[0]), np.asarray(outs[RESIDUAL_OUT]))
     np.testing.assert_array_equal(np.asarray(res[2]), np.asarray(outs["rec_ckpt"]))
+
+
+# TINY with head / expert widths that shard 8 ways
+G8 = dataclasses.replace(G, NH=8, KH=8, VH=16, I=1024, IS=1024)
+
+
+def _head_outputs(tiles: Tiles, B: int, R: int = 8, L: int = 2):
+    """Residual and GDN checkpoints of a head segment (T = 4 rows per request)."""
+    ex = ExecSpec(R=R, B=B, T=4, ctx=128, interpret=True, tiles=tiles)
+    spec = qwen38.segment_spec(G8, R, L=L, head=True)
+    inp = random_segment_inputs(jax.random.PRNGKey(11), G8, ex, L, head=True)
+    w_mk, states, _ = pack_segment(spec, G8, ex, inp, head=True)
+    mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
+    pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(mesh, ex, inp.pos, inp.x, w_mk, states)
+    step, _ = kernel.make_step(mesh, spec, ex)
+    _, outs = step(pos_mk, hid_mk, w_mk, st_mk)
+    return [np.asarray(outs[k]) for k in (RESIDUAL_OUT, "conv_ckpt", "rec_ckpt")]
+
+
+@pytest.mark.parametrize("B", [4, 8])
+def test_head_segment_small_bucket_knobs_bit_identical(B: int):
+    """`head_segment_tiles`' knobs (hier=1, rel_fetch, moe.topk_lanes) on the head segment
+    at 1 and 2 requests on 8 ranks: residual and checkpoints byte-identical to hier=2."""
+    base = dataclasses.replace(_TILES, hier=2)
+    tuned = dataclasses.replace(_TILES, hier=1, rel_fetch=True).with_blocks(
+        {"moe": {"topk_lanes": True}}
+    )
+    for a, b in zip(_head_outputs(base, B), _head_outputs(tuned, B), strict=True):
+        np.testing.assert_array_equal(a, b)
