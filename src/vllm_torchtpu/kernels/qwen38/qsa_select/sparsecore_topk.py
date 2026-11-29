@@ -43,7 +43,7 @@ from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from .tpu_info import tpu_info as _tpu_info
+from vllm_torchtpu.kernels.qwen38.tpu_info import tpu_info as _tpu_info
 
 LANES = 16
 NUM_BUCKETS = 256
@@ -58,7 +58,7 @@ SCAN_UNROLL = 8
 # score DMA (large, small).
 BOUNDED_MAX_WORDS = 96 * 1024
 BOUNDED_CHUNK_WORDS = (8192, 1024)
-# q38jax prefilter: rows of at least this many 16-lane vectors are compacted first.
+# prefilter: rows of at least this many 16-lane vectors are compacted first.
 PREFILTER_MIN_CHUNKS = 512
 
 L0_SHIFT = 24
@@ -283,7 +283,7 @@ def _topk_body(
         return lim, plsc.cumsum(eq_classes)[LANES - 1] > 1
 
     def _prefilter(scores_vmem: _RowRef, len_slice_vmem, i_hi, walk_chunks, use):
-        """q38jax: compacts the row in place to the keys that can win, original columns
+        """Compacts the row in place to the keys that can win, original columns
         in cand_idx_vmem; returns the candidate count. L = min over the k column classes
         (column % k) of the class max, so >= k keys are >= L: keep keys > L and the
         first k keys == L (ties go to lower columns). Same winners, in the same column
@@ -1285,38 +1285,3 @@ def sparsecore_topk(
         prefilter=prefilter,
         row_floors=row_floors,
     )
-
-
-@functools.partial(
-    jax.jit,
-    static_argnames=("k", "dcp_size", "scheduling_group_id"),
-)
-def sparsecore_topk_dcp_merge(
-    scores: jax.Array,  # f32[b, dcp_size * k] or i32[b, dcp_size * k]
-    local_idxs: jax.Array,  # i32[b, k]
-    k: int,
-    *,
-    dcp_rank: jax.Array,  # i32[]
-    dcp_size: int,
-    scheduling_group_id: int | None = None,
-) -> jax.Array:  # i32[b, k]
-    """Fused global top-k threshold selection, owner filter, and prefix compact."""
-    b, n = scores.shape
-    if n != dcp_size * k or local_idxs.shape != (b, k):
-        raise ValueError(
-            f"Expected scores {(b, dcp_size * k)} and local_idxs {(b, k)}, got"
-            f" {scores.shape} and {local_idxs.shape}"
-        )
-    ranks = jnp.full((b,), jnp.reshape(dcp_rank.astype(jnp.int32), ()), jnp.int32)
-    out = _sc_topk_direct(
-        scores,
-        k,
-        ranks,
-        local_idxs=local_idxs,
-        p=1,
-        write_empty=True,
-        return_scores=False,
-        scheduling_group_id=scheduling_group_id,
-    )
-    assert isinstance(out, jax.Array)
-    return out

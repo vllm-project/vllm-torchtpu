@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Host-safe TPU device record for the copied kernels (q38jax addition)."""
+"""Host-safe TPU device record for the qwen38 kernels."""
 
 from __future__ import annotations
 

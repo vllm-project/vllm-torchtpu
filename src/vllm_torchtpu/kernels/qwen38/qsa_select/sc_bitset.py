@@ -31,7 +31,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.tpu_info import tpu_info
+from vllm_torchtpu.kernels.qwen38.tpu_info import tpu_info
 
 LANES = 16
 CW = 128  # words per chunk

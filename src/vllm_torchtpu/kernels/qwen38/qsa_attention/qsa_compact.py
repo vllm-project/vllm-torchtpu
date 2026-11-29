@@ -36,8 +36,8 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.qwen38 import config as C
-from vllm_torchtpu.kernels.qwen38.baseline_kernels import rpa_utils as utils
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.block_sparse_gqa_prefill import (
+from vllm_torchtpu.kernels.qwen38.qsa_attention import packed_kv as utils
+from vllm_torchtpu.kernels.qwen38.qsa_attention.block_sparse_gqa_prefill import (
     _row_sum,
 )
 

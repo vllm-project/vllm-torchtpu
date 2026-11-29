@@ -14,7 +14,7 @@
 """Fast prefill: one shard_map over the 8-device axis.
 
 Residual stream (HC, 4 x 2560) is sequence-parallel (T/8 tokens per device). QSA runs
-sequence-parallel with the q38mm baseline's kernels (all heads per device on its own
+sequence-parallel (qsa_select / qsa_attention: all heads per device on its own
 tokens, replicated KV; see qsa_local). GDN is context-parallel: each device runs all
 heads over its own tokens; the recurrent state of each head group passes device to
 device in a wavefront (gdn_cp_wave).
@@ -42,27 +42,7 @@ from vllm_torchtpu.kernels.qwen38 import (
     hc_kernel,
     layout,
     ple_kernel,
-    qsa_compact,
     qsa_proj,
-)
-from vllm_torchtpu.kernels.qwen38.baseline_kernels import dcp_select
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.block_sparse_gqa_prefill import (
-    block_sparse_gqa_prefill,
-)
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.fused_dcp_blocks import (
-    dcp_keep_lists,
-)
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.indexer_components import (
-    qsa_indexing,
-)
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe import layer as moe_fused
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.sparsecore_topk import BITS_NEG_INF
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.streamindex_topk import (
-    streamindex_topk as sit,
-)
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.streamindex_topk import topk_backend
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.streamindex_topk.metadata import (
-    cp_local_to_global,
 )
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32
 from vllm_torchtpu.kernels.qwen38.layout import (
@@ -73,6 +53,7 @@ from vllm_torchtpu.kernels.qwen38.layout import (
     check_ids,
     poison,
 )
+from vllm_torchtpu.kernels.qwen38.moe import layer as moe_fused
 from vllm_torchtpu.kernels.qwen38.moe_combine import SharedTail
 from vllm_torchtpu.kernels.qwen38.numerics import (
     bf16,
@@ -81,6 +62,25 @@ from vllm_torchtpu.kernels.qwen38.numerics import (
     mm,
     rope,
     to_fp8,
+)
+from vllm_torchtpu.kernels.qwen38.qsa_attention import qsa_compact
+from vllm_torchtpu.kernels.qwen38.qsa_attention.block_sparse_gqa_prefill import (
+    block_sparse_gqa_prefill,
+)
+from vllm_torchtpu.kernels.qwen38.qsa_select.dcp_merge import (
+    EMPTY,
+    dcp_keep_lists,
+)
+from vllm_torchtpu.kernels.qwen38.qsa_select.indexer_components import (
+    qsa_indexing,
+)
+from vllm_torchtpu.kernels.qwen38.qsa_select.sparsecore_topk import BITS_NEG_INF
+from vllm_torchtpu.kernels.qwen38.qsa_select.streamindex_topk import (
+    streamindex_topk as sit,
+)
+from vllm_torchtpu.kernels.qwen38.qsa_select.streamindex_topk import topk_backend
+from vllm_torchtpu.kernels.qwen38.qsa_select.streamindex_topk.metadata import (
+    cp_local_to_global,
 )
 from vllm_torchtpu.kernels.qwen38.stacked_mm import fixed_layer, wmm, wmm_many, wmv
 
@@ -1103,7 +1103,7 @@ def _select_shard(
     page_indices: jax.Array,
 ):
     """Local top-512 of this DCP rank's owned groups (kc pages page_indices) for its
-    pair's token shard (the baseline's _dcp_topk).
+    pair's token shard.
 
     qi_pair [rows, NIDX, DIDX]: queries of the shard, the request's last rows up to
     seq_len.
@@ -1143,7 +1143,7 @@ def _select_shard(
     gid = jnp.where(
         filled,
         cp_local_to_global(idx, rank, C.DCP, C.DCP_PAGE // C.COMPRESS),
-        dcp_select.EMPTY,
+        EMPTY,
     )
     if bits.dtype != jnp.int32:
         bits = jax.lax.bitcast_convert_type(bits.astype(F32), jnp.int32)
@@ -1155,8 +1155,8 @@ def _select_sp_split(
     qi: jax.Array, kc: jax.Array, seq_len, layer: int, kpages: jax.Array
 ) -> jax.Array:
     """Top-512 global group ids of this device's rows qi [rows, NIDX, DIDX] (the
-    request's last rows up to seq_len) over the indexer cache pages kpages of kc, as the
-    baseline's two DCP halves on one device: SparseCore rows over each half of the
+    request's last rows up to seq_len) over the indexer cache pages kpages of kc, as
+    two DCP halves on one device: SparseCore rows over each half of the
     groups (owned kc pages of DCP rank h via page_indices: half-length rows, no
     cooperative subcores), merged by the dcp_keep_lists rule. Returns [Tl, 1024]: each
     half's winners ascending in its own 512 columns, -1 holes."""
@@ -1318,13 +1318,13 @@ def qsa_local(
 
 
 # --------------------------------------------------------------------------------------
-# MoE: reused q38mm-baseline fused EP kernels (fp8 row all-gather, push to token owners,
+# MoE: fused EP kernels (moe/: fp8 row all-gather, push to token owners,
 # combine)
 
 
 @shared_trace
 def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array]):
-    """Routed experts: the q38mm baseline's fused EP kernel (fp8 rows all-gathered, each
+    """Routed experts: the fused EP kernel (fp8 rows all-gathered, each
     expert's rows pushed back to their token's shard, then combined); w is layer-stacked
     and the kernel indexes the layer (no weight copy). rows: quant_dense_rows(m_in)."""
     ep = jax.lax.axis_size(AX)

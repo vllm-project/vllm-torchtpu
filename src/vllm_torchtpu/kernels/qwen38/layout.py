@@ -16,8 +16,8 @@
 GDN is context-parallel (weights replicated, the recurrent state sharded by head: 6 v
 heads per device), experts are split 64 per device, everything stream-wise (HC, PLE,
 router, shared expert) is replicated. QSA is sequence-parallel: each device its own
-tokens with all 24 heads against full replicated KV / indexer caches, paged as the q38mm
-baseline's kernels read them (baseline_kernels).
+tokens with all 24 heads against full replicated KV / indexer caches, paged as the
+qsa_select / qsa_attention kernels read them.
 """
 
 from __future__ import annotations
@@ -111,8 +111,7 @@ def weight_specs(
         "norm": _s(mesh, (ng, C.DV), BF16, R),
         "wout": _s(mesh, (ng, C.VAL_DIM, C.H), BF16, R),
     }
-    # Routed experts as the q38mm baseline serves them: fp8 with per-output-channel
-    # scales.
+    # Routed experts: fp8 with per-output-channel scales.
     ex, exs = P(None, AX, None, None), P(None, AX, None)
     moe = {
         "router": _s(mesh, (layers, C.H, experts), BF16, R),

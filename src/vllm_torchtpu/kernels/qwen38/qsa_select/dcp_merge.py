@@ -11,8 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""VLLM_TPU_QSA_FUSED_DCP_BLOCKS: ``pooled_qsa.compressed_dcp_blocks`` as one
-TensorCore Pallas kernel, bit-identical.
+"""Exact global top-k of a DCP pair's local top-k lists, one TensorCore Pallas kernel.
+
+Every global winner is in its owner's local list, so the pair's 2k candidates hold
+the global top-k. Order is raw f32-bit order (-0.0 below +0.0), ties toward the lower
+group id, as the SparseCore top-k.
 
 Per row tile of TR rows (rows on lanes, the 2*k candidates on sublanes):
   1. key = monotone f32-bit key; invalid (unfilled or <= -inf key) -> INT_MIN
@@ -21,9 +24,8 @@ Per row tile of TR rows (rows on lanes, the 2*k candidates on sublanes):
   3. strict/tied counts -> quota; ambiguous rows -> binary search on pos for
      the quota-th smallest tied pos (lower group id wins), only if any row
      of the tile is ambiguous
-  4. masked = keep ? pos : EMPTY; bitonic sort along candidates; first k
-Bit-exact with pooled_qsa.compressed_dcp_blocks (SC top-k validity: a key
-<= KEY_NEG_INF is never taken).
+  4. each list's winners in list order, -1 elsewhere (a key <= KEY_NEG_INF is
+     never taken).
 """
 
 import functools
@@ -52,46 +54,7 @@ def _count(mask):
     return jnp.sum(jnp.sum(m, axis=0), axis=0, keepdims=True)
 
 
-def _sort(x):
-    """Ascending bitonic sort of x (R8, 8, L) int32 along the flattened (R8*8) axis."""
-    r8, s8, lanes = x.shape
-    n = r8 * s8
-    sub = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
-    row = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
-    gidx = row * s8 + sub
-    kk = 2
-    while kk <= n:
-        j = kk // 2
-        while j >= 1:
-            if j >= s8:
-                jj = j // s8
-                nb = r8 // (2 * jj)
-                x5 = x.reshape(nb, 2, jj, s8, lanes)
-                a, b = x5[:, 0], x5[:, 1]
-                lo, hi = jnp.minimum(a, b), jnp.maximum(a, b)
-                if kk == n:
-                    na, nb_ = lo, hi
-                else:
-                    blk = jax.lax.broadcasted_iota(jnp.int32, a.shape, 0)
-                    asc = ((blk * (2 * j)) & kk) == 0
-                    na, nb_ = jnp.where(asc, lo, hi), jnp.where(asc, hi, lo)
-                x = jnp.stack([na, nb_], axis=1).reshape(r8, s8, lanes)
-            else:
-                up = pltpu.roll(x, s8 - j, 1)  # x[i + j]
-                dn = pltpu.roll(x, j, 1)  # x[i - j]
-                is_lo = (sub & j) == 0
-                p = jnp.where(is_lo, up, dn)
-                asc = (gidx & kk) == 0
-                take_min = (
-                    jnp.bitwise_xor(is_lo.astype(jnp.int32), asc.astype(jnp.int32)) == 0
-                )
-                x = jnp.where(take_min, jnp.minimum(x, p), jnp.maximum(x, p))
-            j //= 2
-        kk *= 2
-    return x
-
-
-def _kernel(vals_ref, pos_ref, out_ref, *, k, own_local=None, keep_only=False):
+def _kernel(vals_ref, pos_ref, out_ref, *, k):
     d, tr, w = vals_ref.shape
     parts_b, parts_p = [], []
     for r in range(d):
@@ -161,60 +124,20 @@ def _kernel(vals_ref, pos_ref, out_ref, *, k, own_local=None, keep_only=False):
     keep = filled & (
         (fullb & keep_full) | (jnp.logical_not(fullb) & (key >= KEY_NEG_INF))
     )
-    if own_local is not None:
-        # q38jax: this rank's winners only (candidates of vals_ref[0]), as rank-local
-        # group ids in candidate order; no sort. own_local = (interleave, world).
-        il, world = own_local
-        own = keep.reshape(d * w, tr)[:w]
-        p0 = pos.reshape(d * w, tr)[:w]
-        local = (p0 // (il * world)) * il + p0 % il
-        out_ref[...] = jnp.where(own, local, -1).T
-        return
-    if keep_only:
-        # q38jax: the winners of every list in list order (-1 elsewhere), [tr, d * w];
-        # no sort.
-        out_ref[...] = jnp.where(keep, pos, -1).reshape(d * w, tr).T
-        return
-    masked = jnp.where(keep, pos, EMPTY)
-    srt = _sort(masked)
-    first = srt.reshape(d * w, tr)[:k]  # (k, tr)
-    first = jnp.where(first == EMPTY, -1, first)
-    out_ref[...] = first.T
-
-
-@functools.partial(jax.jit, static_argnames=("block_topk", "tr"))
-def fused_dcp_blocks(vals_pair, pos_pair, block_topk, *, tr=128):
-    d, t, w = vals_pair.shape
-    tp = -(-t // tr) * tr
-    if tp != t:
-        vals_pair = jnp.pad(vals_pair, ((0, 0), (0, tp - t), (0, 0)))
-        pos_pair = jnp.pad(
-            pos_pair, ((0, 0), (0, tp - t), (0, 0)), constant_values=EMPTY
-        )
-    out = pl.pallas_call(
-        functools.partial(_kernel, k=block_topk),
-        grid=(tp // tr,),
-        in_specs=[
-            pl.BlockSpec((d, tr, w), lambda i: (0, i, 0)),
-            pl.BlockSpec((d, tr, w), lambda i: (0, i, 0)),
-        ],
-        out_specs=pl.BlockSpec((tr, block_topk), lambda i: (i, 0)),
-        out_shape=jax.ShapeDtypeStruct((tp, block_topk), jnp.int32),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-    )(vals_pair, pos_pair)
-    return out[:t]
+    # The winners of every list in list order (-1 elsewhere), [tr, d * w].
+    out_ref[...] = jnp.where(keep, pos, -1).reshape(d * w, tr).T
 
 
 @functools.partial(jax.jit, static_argnames=("block_topk", "tr"))
 def dcp_keep_lists(vals_pair, pos_pair, block_topk, *, tr=128):
-    """q38jax: fused_dcp_blocks' selection without the sort: [t, d * w], list r's
+    """Exact top-block_topk merge of d lists: [t, d * w], list r's
     winners at columns [r * w, (r + 1) * w) in its list order, -1 elsewhere. Ascending
     lists stay ascending runs (block_sparse_gqa_prefill selection_runs=d)."""
     d, t, w = vals_pair.shape
     if t % tr:
         raise ValueError(f"rows {t} must be a multiple of {tr}")
     return pl.pallas_call(
-        functools.partial(_kernel, k=block_topk, keep_only=True),
+        functools.partial(_kernel, k=block_topk),
         grid=(t // tr,),
         in_specs=[
             pl.BlockSpec((d, tr, w), lambda i: (0, i, 0)),

@@ -25,19 +25,16 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
-from jax.sharding import PartitionSpec as P
+
+from vllm_torchtpu.kernels.qwen38.tpu_info import tpu_info as _tpu_info
 
 from ..sparsecore_topk import (
     BITS_NEG_INF,
     PREFILTER_MIN_CHUNKS,
-    sparsecore_topk,
-    sparsecore_topk_dcp_merge,
 )
-from ..tpu_info import tpu_info as _tpu_info
 from . import (
     bref_override,
     config,
-    dcp_sc_compact,
     metadata,
 )
 from . import (
@@ -54,9 +51,8 @@ MlaCase = config.MlaCase
 KVLayout = config.KVLayout
 DEFAULT_BUFFER_COUNT = config.DEFAULT_BUFFER_COUNT
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
-DCP_AXIS_NAME = "dcp"
 _DEFAULT_TOPK_BACKEND = SparseCoreTopK()
-# q38jax prefilter floors: column classes (the SparseCore top-k's k).
+# prefilter floors: column classes (the SparseCore top-k's k).
 FLOOR_CLASSES = 512
 
 cp_local_to_global = metadata.cp_local_to_global
@@ -228,7 +224,7 @@ def kernel(
 ):
     """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K.
 
-    q38jax floors: score_refs end with (scores, floors [chunk_tokens, 128] i32) outputs;
+    floors: score_refs end with (scores, floors [chunk_tokens, 128] i32) outputs;
     the blocked prefill path writes each long row's prefilter floor (lane 0) and tie
     hint (lane 1) from the class maxima (column % FLOOR_CLASSES) below its q block's
     first row length.
@@ -1115,12 +1111,6 @@ def prepare_index_weights(
     return index_weights
 
 
-def prepare_outputs(out):
-    if out.ndim == 3:
-        out = out.reshape(out.shape[0], -1)
-    return out
-
-
 # --------------------------------------------------------------------------
 # KV cache layout helpers
 # --------------------------------------------------------------------------
@@ -1185,37 +1175,6 @@ def get_kv_cache_shape(
     )
 
 
-def convert_cache_to_seq_along_lane(
-    cache_kv: jax.Array,  # uint8[pages, page_size // 4, 4, width]
-    actual_head_dim: int,
-) -> jax.Array:  # uint8[pages, head_dim // 4 + 1, 4, page_size]
-    """Repacks a HEAD_ALONG_SUBLANE index cache into the SEQ_ALONG_LANE layout.
-
-    This is a host-side (XLA) conversion intended for tests and for one-off
-    migration of an existing cache; production callers should write the cache in
-    the target layout directly.
-    """
-    total_num_pages, page_size_per_kv_packing, kv_packing, _ = cache_kv.shape
-    page_size = page_size_per_kv_packing * kv_packing
-    head_dim = align_to(actual_head_dim, 128)
-
-    # [pages, page_size, width] -> keys and the single scale byte per token.
-    flat = cache_kv.reshape(total_num_pages, page_size, -1)
-    keys = flat[:, :, :head_dim]  # [pages, page_size, head_dim]
-    scales = flat[:, :, head_dim : head_dim + 1]  # [pages, page_size, 1]
-    # Pad the scale record out to a full packed sublane group.
-    scales = jnp.pad(scales, ((0, 0), (0, 0), (0, KV_PACKING - 1)), constant_values=0)
-    rows = jnp.concatenate([keys, scales], axis=-1)
-    # [pages, page_size, head_dim + 4] -> [pages, head_dim + 4, page_size]
-    rows = rows.swapaxes(1, 2)
-    return rows.reshape(
-        total_num_pages,
-        (head_dim + KV_PACKING) // KV_PACKING,
-        KV_PACKING,
-        page_size,
-    )
-
-
 def _effective_row_lengths(
     seq_lens: jax.Array,  # i32[max_num_seqs]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
@@ -1234,7 +1193,7 @@ def _effective_row_lengths(
     Under context parallelism the score matrix is rank-local, so the row length
     is the number of globally-visible positions that *this* rank owns.
 
-    ``onehot`` (q38mm-kernidx IXR, VLLM_TPU_QSA_INDEXER_ROWLEN_ONEHOT): read each
+    ``onehot``: read each
     row's request start / end / length with masked sums over the request slots
     instead of three per-row gathers from the slot tables. TPU lowers those
     gathers to per-element loops (33-68 us per call at 768-2,048 rows in a
@@ -1344,17 +1303,17 @@ def streamindex_topk(
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """StreamIndex Top-K retrieval.
 
-    ``scheduling_group_slot`` (from the main tree's streamindex_topk): a per-call-site
+    ``scheduling_group_slot`` (from deepseek_v4 streamindex_topk): a per-call-site
     slot owning a fixed block of scheduling group ids, so jit-cached calls of later
     layers do not reuse the first layer's ids (one group across layers fails the compile
     with "annotation groups with gaps").
 
-    ``skip_empty_seqs`` (q38mm-kernidx F2): in single-chunk schedules the
+    ``skip_empty_seqs``: in single-chunk schedules the
     variable-length passes give zero-length sequences no query block instead
     of one that walks the sequence's whole context (chunked schedules already
     skip them). Zero-length sequences own no rows, so no output changes.
 
-    ``rowlen_onehot`` (q38mm-kernidx IXR): ``_effective_row_lengths`` reads the
+    ``rowlen_onehot``: ``_effective_row_lengths`` reads the
     slot tables by masked sums instead of per-row gathers (same integers).
 
     ``short_split`` (int32 scalar, with ``decode_passes``): sequences
@@ -2024,246 +1983,4 @@ def streamindex_topk(
         _fast_path,
         _common_path,
         None,
-    )
-
-
-@functools.partial(
-    jax.jit,
-    static_argnames=(
-        "mesh",
-        "k",
-        "compression_ratio",
-        "dcp_size",
-        "interleave_size",
-        "num_kv_pages_per_block",
-        "num_queries_per_block",
-        "buffer_count",
-        "vmem_limit_bytes",
-        "decode_req_batch_size",
-        "kv_layout",
-        "chunk_tokens",
-        "dcp_axis_name",
-        "a2a_merge",
-    ),
-)
-def streamindex_topk_dcp(
-    q: jax.Array,  # [padded_num_tokens, num_q_heads, head_dim], replicated
-    indexer_weights: jax.Array,  # [padded_num_tokens, num_q_heads], replicated
-    cache_kv: jax.Array,  # sharded on axis 0 over the DCP axis
-    seq_lens: jax.Array,  # i32[max_num_seqs]
-    page_indices: jax.Array,  # i32[max_num_seqs * virtual_pages_per_seq]
-    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
-    distribution: jax.Array,  # i32[3]
-    *,
-    mesh,
-    k: int,
-    compression_ratio: int,
-    dcp_size: int,
-    interleave_size: int,
-    num_kv_pages_per_block: tuple[int, int, int] | int | None = None,
-    num_queries_per_block: tuple[int, int, int] | int | None = None,
-    buffer_count: tuple[int, int, int] | int | None = DEFAULT_BUFFER_COUNT,
-    vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
-    decode_req_batch_size: int = 4,
-    kv_layout: KVLayout | str = KVLayout.HEAD_ALONG_SUBLANE,
-    chunk_tokens: int | None = None,
-    dcp_axis_name: str = DCP_AXIS_NAME,
-    a2a_merge: bool = False,
-) -> jax.Array:
-    """Exact global top-k over a DCP-sharded KV cache, delivered rank-local.
-
-    Architecture:
-      1. Local Scoring: Every rank scores the replicated query tokens against its
-         own local KV cache shard via `streamindex_topk`, producing candidate
-         indices and scores of shape `[padded_num_tokens, k]`. Because DCP
-         partitions the KV cache, a true global top-k winner is beaten by at most
-         `k - 1` positions globally, and therefore by at most `k - 1` positions
-         on its owner rank. Thus, every true global winner is guaranteed to
-         survive into its owner's local candidate list.
-      2. Candidate All-Gather: A single `all_gather` along the candidate axis
-         (axis 1) exchanges only the candidate *scores*:
-         `[T, k] -> [T, dcp_size * k]`. The local candidate indices stay home.
-      3. Fused SparseCore Merge, Owner Filter & Prefix Compaction: Each rank runs
-         `sparsecore_topk_dcp_merge` over the gathered `[T, dcp_size * k]` scores
-         and its pre-gather `idxs[T, k]`. Inside a single SparseCore pass, the
-         kernel finds the exact global top-k threshold across all `dcp_size * k`
-         scores, scans only `[dcp_rank * k, (dcp_rank + 1) * k)` during emission,
-         resolves surviving slots directly to `idxs`, and left-packs them into a
-         `-1`-padded prefix of width `k`. The ranks' outputs form an exact
-         partition of the global top-k.
-
-    By gathering candidates along axis 1 upfront rather than partitioning tokens
-    over an `all_to_all`, all communication is consolidated into a single upfront
-    collective phase, avoiding the barrier latency of a multi-phase pipeline and
-    preserving the token axis `T` unpartitioned.
-
-    `a2a_merge` makes the opposite trade for steps 2-3: an `all_to_all` hands
-    rank `j` every rank's candidate scores for token block `j`, it runs
-    `sparsecore_topk` over only that `T / dcp_size` block, and an
-    `all_gather(axis=0)` of the int32 slots restores the token axis. Each rank
-    then receives `T * k` scores plus `T * k` slots instead of
-    `T * dcp_size * k` scores, and merges `T / dcp_size` rows instead of `T`, at
-    the cost of a second, dependent collective and of the fused merge: the
-    owner filter and compaction run afterwards in
-    `dcp_sc_compact.pack_owned_winners`, since a slot still names its source
-    rank and that rank's own list, so the indices never travel on either path.
-
-    Args:
-      q: replicated query tokens, in natural request-major order
-        `[padded_num_tokens, num_q_heads, head_dim]`.
-      indexer_weights: replicated query weights `[padded_num_tokens,
-        num_q_heads]`.
-      cache_kv: this rank's shard of the compressed KV cache.
-      seq_lens: the length of each sequence in the kv cache (uncompressed).
-      page_indices: replicated *virtual* page ordinals, resolved against each
-        rank's own shard by `local = virtual % num_local_pages`.
-      cu_q_lens: the cumulative sum of the effective query lengths.
-      distribution: (i, j, k) partition indices.
-      mesh: mesh containing `dcp_axis_name`.
-      k: Number of top-K elements to retrieve.
-      compression_ratio: KV cache compression ratio.
-      dcp_size: number of context-parallel ranks.
-      interleave_size: chunk-interleave width in uncompressed tokens.
-      num_kv_pages_per_block: number of kv pages per block in pallas kernel.
-      num_queries_per_block: number of queries per block in pallas kernel.
-      buffer_count: buffer count for pallas kernel.
-      vmem_limit_bytes: vmem limit for pallas kernel.
-      decode_req_batch_size: maximum decode batch size per iteration.
-      kv_layout: physical layout of `cache_kv`, a `KVLayout` or its string value.
-      chunk_tokens: forwarded to `streamindex_topk` for the per-rank local scoring
-        pass; see there for the semantics. Chunking cuts the replicated
-        query-token axis, which is orthogonal to the KV axis DCP shards, so the
-        two compose.
-      dcp_axis_name: name of the DCP mesh axis.
-      a2a_merge: merge over the token axis with an `all_to_all` instead of over
-        the candidate axis with an `all_gather`; see above. Same result.
-
-    Returns:
-      i32[padded_num_tokens, k] of this rank's own *local* cache indices for
-      every token, packed into a prefix and `-1` padded, sharded over
-      `dcp_axis_name` (global leading dim `dcp_size * padded_num_tokens`).
-      Callers derive per-token counts from the `-1` padding; a row that is all
-      `-1` means this rank owns none of that token's top-k, which the attention
-      side must mask out of the LSE merge rather than attend over. Rows are
-      `k` wide but hold `k / dcp_size` entries on average, so a caller that
-      gathers the full width pays `dcp_size`x more than it needs to; the
-      attention side should bound its gather by the per-row count.
-    """
-    if dcp_size <= 1:
-        raise ValueError(
-            f"streamindex_topk_dcp requires dcp_size > 1, got {dcp_size}; "
-            "use streamindex_topk for the unsharded case."
-        )
-    if dcp_axis_name not in mesh.axis_names:
-        raise ValueError(f"mesh {mesh.axis_names} has no {dcp_axis_name!r} axis.")
-    if mesh.shape[dcp_axis_name] != dcp_size:
-        raise ValueError(
-            f"dcp_size={dcp_size} does not match mesh axis"
-            f" {dcp_axis_name!r}={mesh.shape[dcp_axis_name]}."
-        )
-    if q.shape[0] % dcp_size != 0:
-        raise ValueError(
-            f"padded_num_tokens={q.shape[0]} must be divisible by dcp_size={dcp_size}."
-        )
-
-    def _local(
-        q,
-        indexer_weights,
-        cache_kv,
-        seq_lens,
-        page_indices,
-        cu_q_lens,
-        distribution,
-    ):
-        dcp_rank = cp_rank_as_data(dcp_axis_name, dcp_size)
-        local_page_indices = jnp.mod(page_indices, jnp.int32(cache_kv.shape[0]))
-
-        idxs, scores = streamindex_topk(
-            q,
-            indexer_weights,
-            cache_kv,
-            seq_lens,
-            local_page_indices,
-            cu_q_lens,
-            distribution,
-            k=k,
-            compression_ratio=compression_ratio,
-            num_kv_pages_per_block=num_kv_pages_per_block,
-            num_queries_per_block=num_queries_per_block,
-            buffer_count=buffer_count,
-            vmem_limit_bytes=vmem_limit_bytes,
-            decode_req_batch_size=decode_req_batch_size,
-            enable_early_exit=False,
-            kv_layout=kv_layout,
-            chunk_tokens=chunk_tokens,
-            cp_size=dcp_size,
-            cp_rank=dcp_rank,
-            interleave_size=interleave_size,
-            return_scores=True,
-        )
-
-        if a2a_merge:
-            # Stage 1. Rank `j` collects every rank's scores for token block
-            # `j`: [T, k] -> [T / dcp, dcp * k], rank-major like the gather.
-            scores = lax.all_to_all(
-                scores, dcp_axis_name, split_axis=0, concat_axis=1, tiled=True
-            )
-            # Stage 2. This block's exact global top-k. Full width as the row
-            # length: -inf entries (unfilled local slots, padding tokens) are
-            # never selected, so they need no masking.
-            slots = sparsecore_topk(
-                scores,
-                k,
-                row_lengths=jnp.full(
-                    (scores.shape[0],), scores.shape[1], dtype=jnp.int32
-                ),
-                write_empty_rows=True,
-            )
-            # Stage 3. Every rank's merged block back, in token order: [T, k]
-            # slots. A slot names its source rank and that rank's own list, so
-            # the owner filter resolves it against this rank's `idxs` as is.
-            slots = lax.all_gather(slots, dcp_axis_name, axis=0, tiled=True)
-            return dcp_sc_compact.pack_owned_winners(slots, idxs, dcp_rank)
-
-        # Stage 1. All-gather the scores; the indices stay home.
-        scores = lax.all_gather(
-            scores,
-            dcp_axis_name,
-            axis=1,
-            tiled=True,
-        )
-
-        # Stage 2. Fused SparseCore global top-k threshold selection, owner
-        # filtering, local index resolution, and prefix compaction.
-        return sparsecore_topk_dcp_merge(
-            scores,
-            idxs,
-            k,
-            dcp_rank=dcp_rank,
-            dcp_size=dcp_size,
-        )
-
-    replicated = P()
-    return jax.shard_map(
-        _local,
-        mesh=mesh,
-        in_specs=(
-            replicated,  # q
-            replicated,  # indexer_weights
-            P(dcp_axis_name),  # cache_kv
-            replicated,  # seq_lens
-            replicated,  # page_indices
-            replicated,  # cu_q_lens
-            replicated,  # distribution
-        ),
-        out_specs=P(dcp_axis_name),
-        check_vma=False,
-    )(
-        q,
-        indexer_weights,
-        cache_kv,
-        seq_lens,
-        page_indices,
-        cu_q_lens,
-        distribution,
     )

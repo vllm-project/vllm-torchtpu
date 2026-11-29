@@ -61,8 +61,8 @@ class SparseCoreTopK:
     """The original selector, including its score/next-chunk overlap schedule.
 
     ``bounded_copy`` copies only each row's live prefix of the score buffer
-    (see ``sparsecore_topk``); same winners. q38jax ``prefilter``: compact each row to
-    its possible winners first (see ``sparsecore_topk``); same winners. q38jax floors:
+    (see ``sparsecore_topk``); same winners. ``prefilter``: compact each row to
+    its possible winners first (see ``sparsecore_topk``); same winners. Floors:
     the prefilter floors come from the scoring kernel (row_floors) instead of the
     SparseCore's class-max pass; refine: its bisection steps toward a tighter floor.
     """

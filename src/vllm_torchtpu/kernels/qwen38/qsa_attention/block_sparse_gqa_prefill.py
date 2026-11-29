@@ -22,11 +22,11 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.qwen38.sc_bitset import selection_bitset_sc
+from vllm_torchtpu.kernels.qwen38.qsa_select.sc_bitset import selection_bitset_sc
 
-from . import rpa_utils as utils
+from . import packed_kv as utils
 
-# Copied from the baseline's qwen4_exp/prefill_tiles.py.
+# From qwen4_exp's prefill_tiles.py.
 PAIRED_PAGE_VMEM_MIB = {128: 61, 256: 62}
 
 logger = logging.getLogger(__name__)
@@ -58,7 +58,7 @@ def _compact_active(active):
     size = active.shape[-1]
     lanes = jnp.arange(size, dtype=jnp.int32)
     if active.ndim == 2:
-        # q38jax: slot j holds the number of entries whose running count is <= j (one
+        # Slot j holds the number of entries whose running count is <= j (one
         # compare-sum fusion; XLA's scatter costs ~8 us per call).
         cs = jnp.cumsum(active, axis=-1, dtype=jnp.int32)
         idx = jnp.sum(cs[:, None, :] <= lanes[None, :, None], axis=-1, dtype=jnp.int32)
@@ -169,7 +169,7 @@ def _bitset_direct_kernel(
     tile_words: int = 0,
     span: int = 1,
 ):
-    """q38jax: _bitset_kernel (ranged) reading the [width, k] rank-local selection rows
+    """_bitset_kernel (ranged) reading the [width, k] rank-local selection rows
     directly: the word / bit layout is built in VMEM by one transpose, and the open tail
     group is one extra 8-row chunk (tw_ref / tb_ref, rows 1..7 empty) every word group
     visits. runs: the rows are that many ascending runs, each with its own chunk ranges.
@@ -251,7 +251,7 @@ def _selection_bitset_direct(
     runs: int = 1,
     tile_words: int = 0,
 ):
-    """q38jax: int32[blocks, words, query_block] bitset of rank-local selections blocks
+    """Int32[blocks, words, query_block] bitset of rank-local selections blocks
     [T, k] (-1 empty) plus one tail word / bit per row (-1 / 0 none); equals
     _selection_bitset's local_blocks result. Chunk ranges come from one reduction over
     blocks, no relayout. runs: each row is that many equal-width runs, ascending within
@@ -405,7 +405,7 @@ def _selection_bitset(
     """int32[blocks, words, width] selection bitset without a scatter (tile_words: plus
     the direct kernel's tile flags, see _selection_bitset_direct).
 
-    q38jax ``local_blocks`` (with ``owned``): blocks are already this rank's rank-local
+    ``local_blocks`` (with ``owned``): blocks are already this rank's rank-local
     group ids (-1 elsewhere); only the open tail group is mapped and filtered.
 
     ``owned=(rank, dcp_world, words_per_tile, live_words)``: keep only this
@@ -529,7 +529,7 @@ def scrub_fp8_nan_bytes(words):
     """Zero each FP8 E4M3FN NaN byte (0x7F or 0xFF) of packed uint32 ``words``; other
     bytes are unchanged.
 
-    q38mm LB-NAN: the lean KV tile has no value guard,
+    The lean KV tile has no value guard,
     but a tile's unwritten slots can hold NaN bytes (the FP8 pool is born uninitialized,
     and a recycled page keeps another request's or a Mamba region's stale bytes); a
     masked probability is 0 and 0 x NaN is NaN in P.V. E4M3FN has no infinity, and NaN
@@ -601,7 +601,7 @@ def _kernel(
     query_ref, bitset_ref, lengths_ref, cache_ref = refs[:4]
     gate_ref = refs[4] if gated else None
     output_ref = refs[5 if gated else 4]
-    # q38jax: nonzero where a row of the block lost its mass
+    # Nonzero where a row of the block lost its mass
     flag_ref = refs[6] if gated else None
     refs = refs[7 if gated else 5 :]
     lse_ref = refs[0] if return_lse else None
@@ -666,13 +666,13 @@ def _kernel(
         for copy in copy_tiles(tile, kv_ref, sem_ref):
             copy.wait()
 
-    # q38jax: block 0 fetches its own first tiles before the query setup; every later
+    # Block 0 fetches its own first tiles before the query setup; every later
     # block's were started by the block before it, ahead of that block's epilogue.
     pl.when(block == 0)(lambda: prefetch(block))
 
     # The model produces BF16 queries.  A BF16 call boundary can avoid a large
     # FP32 input window while preserving the existing FP32 QK accumulation.
-    if gated:  # q38jax: [query_block, heads * head_dim] rows, one lane slice per head
+    if gated:  # [query_block, heads * head_dim] rows, one lane slice per head
         q = jnp.stack(
             [
                 query_ref[:, pl.ds(h * head_dim, head_dim)]
@@ -700,7 +700,7 @@ def _kernel(
         # KERN-MM L5D: scores in log2 units, so the softmax takes one exp2 per
         # score (Mosaic lowers exp as a multiply by log2(e) and an exp2).
         score_scale = score_scale * 1.4426950408889634
-    # q38jax fp8_qk: the queries are fp8-rounded, so fp8 x fp8 QK is exact; scale the
+    # fp8_qk: the queries are fp8-rounded, so fp8 x fp8 QK is exact; scale the
     # f32 scores.
     q8 = q.astype(jnp.float8_e4m3fn) if fp8_qk else None
     if not bf16_mxu and not fp8_qk:
@@ -804,7 +804,7 @@ def _kernel(
         )
         # Decode each KV head once per tile; every query subtile reuses it.
         key_values = []
-        # q38mm LB-NAN (G2): the lean tile scrubs FP8 NaN bytes from the packed words
+        # The lean tile scrubs FP8 NaN bytes from the packed words
         # instead of the per-element guard, so an unwritten slot reaches P.V as +0
         # (finite caches are unchanged, bit for bit).
         lean_fp8 = bool(lean_tile and fp8_mxu and kv_ref.dtype == jnp.float8_e4m3fn)
@@ -851,7 +851,7 @@ def _kernel(
                 value = value.astype(jnp.bfloat16)
             key_values.append((key, value))
         if pipe:
-            # q38jax: FOS V2 with each unit's P.V issued after the next unit's QK and
+            # FOS V2 with each unit's P.V issued after the next unit's QK and
             # softmax (P through a two-slot VMEM buffer), so MXU-bound P.V overlaps
             # VALU-bound softmax.
             assert p_ref is not None and fos == 2 and bf16_softmax
@@ -1115,7 +1115,7 @@ def _kernel(
     pl.when(block + 1 < pl.num_programs(0))(lambda: prefetch(block + 1))
 
     output_tiles = []
-    # q38jax: FOS V2 broke on a row iff its mass overflowed (inf / NaN) or fully
+    # FOS V2 broke on a row iff its mass overflowed (inf / NaN) or fully
     # underflowed (0; every row has a visible key), so the flag checks the mass rows,
     # not every output element.
     bad_mass = jnp.zeros((query_tile * q_heads_per_kv,), jnp.bool_)
@@ -1222,19 +1222,19 @@ def block_sparse_gqa_prefill(
 ):
     """Run exact selected-group attention with query-block KV reuse.
 
-    q38jax exact (gated): run the FOS V2 guard's exact path directly (another kernel's
+    exact (gated): run the FOS V2 guard's exact path directly (another kernel's
     fallback).
 
-    q38jax selection_runs: each blocks row is that many equal-width ascending runs (-1
+    selection_runs: each blocks row is that many equal-width ascending runs (-1
     holes).
 
-    q38jax gate [tokens, heads * head_dim] bf16: returns bf16(bf16(o) * sigmoid(gate))
+    gate [tokens, heads * head_dim] bf16: returns bf16(bf16(o) * sigmoid(gate))
     as [tokens, heads * head_dim] (lane-dense rows, no relayout of q, gate or output);
     with out_weight [heads * head_dim, N], bf16(that @ out_weight) inside the FOS
     guard's branches (no copy of the attention output).
 
-    q38jax ``local_blocks``: under DCP, blocks hold this rank's selected groups as
-    rank-local ids (fused_dcp_blocks.dcp_own_selection), -1 elsewhere.
+    ``local_blocks``: under DCP, blocks hold this rank's selected groups as
+    rank-local ids, -1 elsewhere.
 
     ``return_lse``: also return lse [tokens, heads] (natural log of the scaled
     scores' sum, -inf for a row with no key); the output is then f32.
@@ -1329,7 +1329,7 @@ def block_sparse_gqa_prefill(
     # relayout copy and the owned-word gather drop out (bit-identical).
     if local_blocks and not dcp:
         raise ValueError("local_blocks needs DCP with the owned bitset kernel")
-    # q38jax: tile flags from the direct bitset kernel (no zero fill, no reduce over the
+    # Tile flags from the direct bitset kernel (no zero fill, no reduce over the
     # bitset).
     flagged = bool(
         not dcp and paired_pages and parts == 1 and part_width == query_block
