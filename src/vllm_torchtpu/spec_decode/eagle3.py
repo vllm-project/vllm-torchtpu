@@ -205,6 +205,7 @@ def _async_seed_inputs_impl(
     num_rows: int = 0,
     seed_override: torch.Tensor | None = None,
     seq_lens: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
 ):
     """`_async_draft_seed_impl`, the eagle3 input shift + seed scatter
     (`Eagle3Proposer._draft_seed_input_ids`) and the loop-bucket pad of the
@@ -213,7 +214,11 @@ def _async_seed_inputs_impl(
     (the chunk's request capacity) also step 0's `draft_rows` and the
     loop's padded rejected counts, so neither is padded eagerly; with
     `seq_lens` (the chunk's [num_rows] seq_lens) also the draft loop's
-    seq_lens, `seq_lens + 1 - rejected` (`_loop_step_attn_inputs`)."""
+    seq_lens, `seq_lens + 1 - rejected` (`_loop_step_attn_inputs`); with
+    `positions` (the chunk's token positions) also the next step's seq_lens
+    and positions if every request schedules this step's token count again:
+    each request's moved by its scheduled count less its rejected drafts
+    (`_advanced_seq_lens_positions`)."""
     last_token_indices, next_token_ids, num_rejected = _async_draft_seed_i32(
         next_tokens, num_draft, query_start_loc, num_reqs, seed_override
     )
@@ -234,8 +239,37 @@ def _async_seed_inputs_impl(
     if seq_lens is None:
         return draft_input_ids, gather_indices, num_rejected, rows, rejected
     loop_seq_lens = seq_lens + 1 - rejected
-    return draft_input_ids, gather_indices, num_rejected, rows, rejected, loop_seq_lens
+    out = draft_input_ids, gather_indices, num_rejected, rows, rejected, loop_seq_lens
+    if positions is None:
+        return out
+    return *out, *_advanced_seq_lens_positions(
+        seq_lens, positions, query_start_loc, rejected
+    )
 
+
+def _advanced_seq_lens_positions(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    rejected: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This step's [R] seq_lens and [T] positions moved to the next step's,
+    for the same requests scheduling the same token counts: by each
+    request's scheduled count (from `query_start_loc`, [R + 1]) less its
+    `rejected` drafts ([R], zero on padded rows). Every token of `positions`
+    must belong to a request (no padding tokens)."""
+    num_rows = seq_lens.shape[0]
+    ends = query_start_loc[1 : num_rows + 1].to(torch.int32)
+    starts = query_start_loc[:num_rows].to(torch.int32)
+    delta = ends - starts - rejected.to(torch.int32)
+    tokens = torch.arange(positions.shape[0], dtype=torch.int32, device=ends.device)
+    row = (tokens.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1, dtype=torch.int32)
+    row = row.clamp(max=num_rows - 1)
+    return seq_lens + delta, positions + delta.index_select(0, row)
+
+
+# `positions`' index in `_fused_seed_args`' tuple (after `next_tokens`).
+_SEED_POSITIONS_ARG = 8
 
 # The chunk's input_ids carry the draft forward's dynamic-dim marks; see
 # _static_shape_args.
@@ -2862,7 +2896,30 @@ class Eagle3Proposer:
             self._draft_rows_len(chunk) if extras else 0,
             seed_override,
             chunk.attn_ctx.seq_lens if extras and self._seed_loop_seq_lens else None,
+            (
+                chunk.position_ids
+                if extras and self._seed_advances_inputs(chunk)
+                else None
+            ),
         )
+
+    def _seed_advances_inputs(self, chunk: DraftChunkInputs | None = None) -> bool:
+        """VLLM_TPU_ADVANCE_STEP_INPUTS (with the loop seq_lens and the
+        candidate verify seed fold, whose output the runner reads): the fused
+        seed also returns the next step's seq_lens and positions, from this
+        chunk's 1-D positions."""
+        return bool(
+            envs.VLLM_TPU_ADVANCE_STEP_INPUTS
+            and envs.VLLM_TPU_CANDIDATE_VERIFY_SEED
+            and self._seed_loop_seq_lens
+            and (chunk is None or chunk.position_ids.ndim == 1)
+        )
+
+    @staticmethod
+    def seed_advances(seed_args: tuple) -> bool:
+        """Whether the fused seed called with `seed_args` (`_fused_seed_args`)
+        returns the advanced seq_lens and positions as its last two outputs."""
+        return seed_args[_SEED_POSITIONS_ARG] is not None
 
     @property
     def _seed_loop_seq_lens(self) -> bool:
@@ -2938,6 +2995,9 @@ class Eagle3Proposer:
                     else None,
                     torch.zeros(num_rows, dtype=torch.int32).to(runner.device)
                     if num_rows and self._seed_loop_seq_lens
+                    else None,
+                    torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
+                    if num_rows and self._seed_advances_inputs()
                     else None,
                 )
             )

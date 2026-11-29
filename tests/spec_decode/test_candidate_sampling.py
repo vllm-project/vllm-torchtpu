@@ -508,7 +508,7 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
         num_reqs = torch.tensor(2)
         args = (None,) * 13 + (2, 3)
         program = tr._candidate_verify_fused_program(100, False)
-        no_seed = (None,) * 7
+        no_seed = (None,) * 8
         out = program(got, groups, num_reqs, head, hidden, indices, *no_seed, *args)
         assert out is next_tokens
         assert torch.equal(seen[-1], hidden[indices.long()] @ weight.T)
@@ -532,6 +532,7 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
             0,
             None,
             None,
+            None,
         )
         verify_args = (local, *args[1:5], draft_lengths, *args[6:])
         out = program(*none3, *none3, *seed, *verify_args)
@@ -542,13 +543,25 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
         # VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS: with the extras and the chunk's
         # seq_lens the seed also returns the draft loop's seq_lens.
         seq_lens = torch.tensor([7, 9, 0], dtype=torch.int32)
-        seed = (*seed[:4], 3, None, seq_lens)
+        seed = (*seed[:4], 3, None, seq_lens, None)
         out = program(*none3, *none3, *seed, *verify_args)
         want_seed = _async_seed_inputs_impl(next_tokens, draft_lengths, *seed)
         assert len(want_seed) == 6 and len(out) == 7
         for a, b in zip(out[1:], want_seed):
             assert torch.equal(a, b)
         assert torch.equal(out[6], seq_lens + 1 - out[5])
+        # VLLM_TPU_ADVANCE_STEP_INPUTS: with the positions also the next
+        # step's seq_lens and positions.
+        positions = torch.arange(100, 112, dtype=torch.int32)
+        seed = (*seed[:7], positions)
+        out = program(*none3, *none3, *seed, *verify_args)
+        want_seed = _async_seed_inputs_impl(next_tokens, draft_lengths, *seed)
+        assert len(want_seed) == 8 and len(out) == 9
+        for a, b in zip(out[1:], want_seed):
+            assert torch.equal(a, b)
+        delta = 4 - out[5]
+        assert torch.equal(out[7], seq_lens + delta)
+        assert torch.equal(out[8], positions + delta.repeat_interleave(4))
     finally:
         tr._candidate_verify_fn.cache_clear()
         tr._candidate_verify_fused_program.cache_clear()
@@ -719,24 +732,34 @@ def test_candidate_chunk_stashes_the_folded_seed_for_the_drafter(monkeypatch):
         _candidate_seed_args=lambda md, so: ("seed args",),
         _verify_seed_chunk=chunk,
         _async_drafter=types.SimpleNamespace(
-            stash_verify_seed=lambda *a: stashed.append(a)
+            stash_verify_seed=lambda *a: stashed.append(a),
+            seed_advances=lambda args: False,
         ),
     )
     runner._sample_spec_verify_candidates = lambda *a: ("tokens", "ids", "gather")
     md = types.SimpleNamespace(draft_token_ids=object())
-    out = TPUModelRunner._sample_spec_verify_chunk(
-        runner,
-        VocabShardLogits(None, "H", "I"),
-        md,
-        None,
-        None,
-        0,
-        2,
-        False,
-        None,
-    )
-    assert out == "tokens"
+
+    def chunk_out():
+        return TPUModelRunner._sample_spec_verify_chunk(
+            runner,
+            VocabShardLogits(None, "H", "I"),
+            md,
+            None,
+            None,
+            0,
+            2,
+            False,
+            None,
+        )
+
+    assert chunk_out() == "tokens"
     assert stashed == [(chunk, "tokens", ("ids", "gather"))]
+    assert not hasattr(runner, "_advanced_step_inputs")
+    # VLLM_TPU_ADVANCE_STEP_INPUTS: the seed's last two outputs are the next
+    # step's seq_lens and positions.
+    runner._async_drafter.seed_advances = lambda args: True
+    assert chunk_out() == "tokens"
+    assert runner._advanced_step_inputs == ("ids", "gather")
 
 
 @pytest.mark.parametrize(

@@ -319,3 +319,79 @@ def test_get_output_attaches_spec_logprobs():
         1,
     ]
     assert out.logprobs.slice_request(2, 1).logprobs[:, 0].tolist() == [-6.0]
+
+
+def test_advanced_seq_lens_positions_match_upload_and_correction():
+    """VLLM_TPU_ADVANCE_STEP_INPUTS: over steady steps of 2 requests x 4
+    tokens (16-row capacity), the verify program's advance of each step's
+    corrected seq_lens and positions equals the next step's host values
+    corrected by `subtract_num_rejected_tokens`, with the host moving each
+    request by its count less the previous step's rejections."""
+    from vllm_torchtpu.spec_decode.eagle3 import _advanced_seq_lens_positions
+
+    rows, counts = 16, np.array([4, 4])
+    qsl = torch.tensor([0, 4, 8] + [8] * (rows - 2), dtype=torch.int32)
+    seq_idx = torch.tensor([0, 1] + [-1] * (rows - 2), dtype=torch.int32)
+    pos_idx = torch.tensor([0] * 4 + [1] * 4, dtype=torch.int32)
+    rng = np.random.default_rng(0)
+    host_computed = np.array([1000, 70000])
+    prev_rejected = np.zeros(2, dtype=np.int64)
+
+    def host_inputs():
+        seq = np.zeros(rows, dtype=np.int32)
+        seq[:2] = host_computed + counts
+        pos = np.concatenate([c + np.arange(4) for c in host_computed])
+        return torch.from_numpy(seq), torch.from_numpy(pos.astype(np.int32))
+
+    seq_lens, positions = subtract_num_rejected_tokens(
+        *host_inputs(), torch.zeros(2, dtype=torch.int32), seq_idx, pos_idx
+    )
+    for _ in range(6):
+        rejected = rng.integers(0, 4, size=2)
+        rej_rows = torch.zeros(rows, dtype=torch.int32)
+        rej_rows[:2] = torch.from_numpy(rejected.astype(np.int32))
+        got = _advanced_seq_lens_positions(seq_lens, positions, qsl, rej_rows)
+        # The host: this step's tokens computed, the previous step's
+        # rejections taken back.
+        host_computed = host_computed + counts - prev_rejected
+        want = subtract_num_rejected_tokens(
+            *host_inputs(), rej_rows[:2], seq_idx, pos_idx
+        )
+        assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+        assert got[0].dtype == got[1].dtype == torch.int32
+        seq_lens, positions = got
+        prev_rejected = rejected
+
+
+def test_advanced_inputs_hold_checks_the_host_move(monkeypatch):
+    """The advance is taken only when the previous step corrected the same
+    requests with the same counts against the results whose host rejections
+    are recorded, and each host seq_len moved by its count less them."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    monkeypatch.setenv("VLLM_TPU_ZERO_PADDED_SEQ_LENS", "1")
+    results = object()
+    counts = np.array([4, 4], dtype=np.int32)
+    runner = SimpleNamespace(
+        seq_lens_np=np.array([110, 57, 0], dtype=np.int32),
+        _host_rejected=(results, {"a": 1, "b": 3}),
+    )
+    prev = (("a", "b"), np.array([107, 56], dtype=np.int32), counts.copy(), results)
+
+    def hold(prev=prev, req_ids=("a", "b"), counts=counts):
+        return TPUModelRunner._advanced_inputs_hold(runner, prev, req_ids, counts)
+
+    assert hold()
+    assert not hold(prev=None)
+    assert not hold(prev=(*prev[:3], object()))
+    assert not hold(req_ids=("b", "a"))
+    assert not hold(counts=np.array([4, 3], dtype=np.int32))
+    runner._host_rejected = (results, {"a": 1, "b": 2})
+    assert not hold()
+    runner._host_rejected = (results, {"a": 1})
+    assert not hold()
+    runner._host_rejected = (results, {"a": 1, "b": 3})
+    monkeypatch.setenv("VLLM_TPU_ZERO_PADDED_SEQ_LENS", "0")
+    assert not hold()

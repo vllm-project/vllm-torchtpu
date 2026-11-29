@@ -806,6 +806,7 @@ def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
         seed_num_rows,
         seed_override,
         seed_seq_lens,
+        seed_positions,
         *args,
     ):
         if head is not None:
@@ -827,6 +828,7 @@ def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
             seed_num_rows,
             seed_override,
             seed_seq_lens,
+            seed_positions,
         )
         return out, *seed
 
@@ -1868,6 +1870,15 @@ class TPUModelRunner(GPUModelRunner):
         self.mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
         self.execute_model_state: ExecuteModelState | None = None
         self._pre_async_results: AsyncPreResults | None = None
+        # VLLM_TPU_ADVANCE_STEP_INPUTS: the next step's (seq_lens, positions)
+        # from this step's verify program; this step's host state for the
+        # next step's check (`_advanced_inputs_hold`); and (results object,
+        # {req_id: rejected drafts}) from `_modify_prev_results`.
+        self._advanced_step_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._advance_host_prev: tuple | None = None
+        self._host_rejected: tuple[object, dict[str, int]] | None = None
+        self._advance_checks_done = 0
+        self._advance_mismatches: torch.Tensor | None = None
         # 1 on TP rank 0, else 0; built lazily on first use by
         # _sync_replicated_drafts_across_tp (needs the TP group initialized).
         self._tp_rank0_mask: torch.Tensor | None = None
@@ -4065,6 +4076,10 @@ class TPUModelRunner(GPUModelRunner):
         for i in pre_discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
 
+        host_rejected: dict[str, int] | None = None
+        if envs.VLLM_TPU_ADVANCE_STEP_INPUTS:
+            host_rejected = {}
+            self._host_rejected = (self._pre_async_results, host_rejected)
         for pre_req_idx, req_state, seq_len, req_id in pre_request_seq_lens:
             sampled_ids = valid_sampled_token_ids[pre_req_idx]
             if not sampled_ids:
@@ -4089,6 +4104,8 @@ class TPUModelRunner(GPUModelRunner):
             )
             del req_state.output_token_ids[-n_placeholder:]
             req_state.output_token_ids.extend(sampled_ids)
+            if host_rejected is not None:
+                host_rejected[req_id] = n_placeholder - len(sampled_ids)
 
             if req_id not in self.input_batch.req_id_to_index:
                 continue
@@ -4489,6 +4506,10 @@ class TPUModelRunner(GPUModelRunner):
         assert num_reqs > 0
         assert start_index < num_reqs
         self._wait_input_staging_fence()
+        # (read through __dict__: unit tests build runners without __init__)
+        advanced = self.__dict__.get("_advanced_step_inputs")
+        advance_host_prev = self.__dict__.get("_advance_host_prev")
+        self._advanced_step_inputs = self._advance_host_prev = None
 
         # Get the number of scheduled tokens for each request.
         use_max_model_len = self.most_model_len is None
@@ -4782,57 +4803,100 @@ class TPUModelRunner(GPUModelRunner):
                 if steady is not None:
                     steady.subtract_key = subtract_key
                     steady.subtract_idx = subtract_idx
-            # The compiled program only for shapes warmup compiled (steady
-            # decode); prefill/mixed steps keep the eager ops rather than
-            # compiling mid-serve.
-            num_rejected = self._pre_async_results.spec_decode_num_rejected_tokens
-            compiled_shapes = self.__dict__.get("_subtract_compiled_shapes", ())
-            subtract_shape = (
-                num_rejected.shape[0],
-                (
-                    self.position_ids.shape[-1]
-                    if step_positions_cpu is None
-                    else step_positions_cpu.shape[0]
-                ),
-                step_seq_lens_cpu.shape[0],
-            )
             if (
-                envs.VLLM_TPU_SUBTRACT_REJECTED_PAD_ROWS
-                and subtract_shape not in compiled_shapes
+                envs.VLLM_TPU_ADVANCE_STEP_INPUTS
+                and steady is not None
+                and step_positions_cpu is not None
             ):
-                # Prefill/mixed step: the (rows, token bucket) pair follows the
-                # previous step's batch, and each new pair compiled the eager
-                # correction mid-serve (45-95 ms on every rank). Padded rows
-                # leave one shape per bucket, precompiled below.
-                num_rejected = _pad_rejected_rows_compiled(
-                    num_rejected, self.max_num_reqs
-                )
-                subtract_shape = (num_rejected.shape[0], *subtract_shape[1:])
-            compiled = (
-                envs.VLLM_TPU_SUBTRACT_REJECTED_COMPILED
-                and subtract_shape in compiled_shapes
-            )
-            if compiled and step_positions_cpu is not None:
-                seq_lens, self.position_ids = self._subtract_rejected_packed(
-                    step_seq_lens_cpu, step_positions_cpu, num_rejected, *subtract_idx
-                )
-            else:
-                seq_lens = step_seq_lens_cpu.to(self.device, non_blocking=True)
-                if step_positions_cpu is not None:
-                    self.position_ids = step_positions_cpu.to(
-                        self.device, non_blocking=True
+                if (
+                    advanced is not None
+                    and steady_hit
+                    and start_index == 0
+                    and total_num_scheduled_tokens
+                    == padded_total_num_scheduled_tokens
+                    and subtract_key is not None
+                    and subtract_key[1] == tuple(range(num_reqs))
+                    and advanced[0].shape == step_seq_lens_cpu.shape
+                    and advanced[1].shape == step_positions_cpu.shape
+                    and self._advanced_inputs_hold(
+                        advance_host_prev, steady.key[0], num_scheduled_tokens_per_req
                     )
-                subtract = (
-                    _subtract_num_rejected_tokens_compiled
-                    if compiled
-                    else subtract_num_rejected_tokens
+                ):
+                    seq_lens, self.position_ids = advanced
+                    if (
+                        self.__dict__.get("_advance_checks_done", 0)
+                        < envs.VLLM_TPU_VERIFY_FUSED_CHECK
+                    ):
+                        self._check_advanced_inputs(
+                            advanced,
+                            step_seq_lens_cpu,
+                            step_positions_cpu,
+                            self._pre_async_results.spec_decode_num_rejected_tokens,
+                            subtract_idx,
+                        )
+                self._advance_host_prev = (
+                    steady.key[0],
+                    self.seq_lens_np[:num_reqs].copy(),
+                    num_scheduled_tokens_per_req.copy(),
+                    self._pre_async_results,
                 )
-                seq_lens, self.position_ids = subtract(
-                    seq_lens,
-                    self.position_ids,
-                    num_rejected,
-                    *subtract_idx,
+            if seq_lens is None:
+                # The compiled program only for shapes warmup compiled (steady
+                # decode); prefill/mixed steps keep the eager ops rather than
+                # compiling mid-serve.
+                num_rejected = (
+                    self._pre_async_results.spec_decode_num_rejected_tokens
                 )
+                compiled_shapes = self.__dict__.get("_subtract_compiled_shapes", ())
+                subtract_shape = (
+                    num_rejected.shape[0],
+                    (
+                        self.position_ids.shape[-1]
+                        if step_positions_cpu is None
+                        else step_positions_cpu.shape[0]
+                    ),
+                    step_seq_lens_cpu.shape[0],
+                )
+                if (
+                    envs.VLLM_TPU_SUBTRACT_REJECTED_PAD_ROWS
+                    and subtract_shape not in compiled_shapes
+                ):
+                    # Prefill/mixed step: the (rows, token bucket) pair follows
+                    # the previous step's batch, and each new pair compiled the
+                    # eager correction mid-serve (45-95 ms on every rank). Padded
+                    # rows leave one shape per bucket, precompiled below.
+                    num_rejected = _pad_rejected_rows_compiled(
+                        num_rejected, self.max_num_reqs
+                    )
+                    subtract_shape = (num_rejected.shape[0], *subtract_shape[1:])
+                compiled = (
+                    envs.VLLM_TPU_SUBTRACT_REJECTED_COMPILED
+                    and subtract_shape in compiled_shapes
+                )
+                if compiled and step_positions_cpu is not None:
+                    seq_lens, self.position_ids = self._subtract_rejected_packed(
+                        step_seq_lens_cpu,
+                        step_positions_cpu,
+                        num_rejected,
+                        *subtract_idx,
+                    )
+                else:
+                    seq_lens = step_seq_lens_cpu.to(self.device, non_blocking=True)
+                    if step_positions_cpu is not None:
+                        self.position_ids = step_positions_cpu.to(
+                            self.device, non_blocking=True
+                        )
+                    subtract = (
+                        _subtract_num_rejected_tokens_compiled
+                        if compiled
+                        else subtract_num_rejected_tokens
+                    )
+                    seq_lens, self.position_ids = subtract(
+                        seq_lens,
+                        self.position_ids,
+                        num_rejected,
+                        *subtract_idx,
+                    )
         if seq_lens is None:
             seq_lens = step_seq_lens_cpu.to(self.device, non_blocking=True)
             if step_positions_cpu is not None:
@@ -5162,6 +5226,87 @@ class TPUModelRunner(GPUModelRunner):
             seq_lens_subtract_indices,
             positions_subtract_indices,
         )
+
+    def _advanced_inputs_hold(
+        self, prev: tuple | None, req_ids: tuple, counts: np.ndarray
+    ) -> bool:
+        """VLLM_TPU_ADVANCE_STEP_INPUTS: whether the previous step's verify
+        program's advanced seq_lens and positions equal what this step's
+        upload and rejected-count correction would give. The previous step
+        (`prev`: its requests, host seq_lens, token counts and the results
+        whose rejections it subtracted) corrected the same requests with the
+        same counts, and each request's host seq_len has moved by its count
+        less those rejections: then the host value less the previous step's
+        rejections (the correction) is the previous step's corrected value
+        plus the count less the previous step's rejections (the advance)."""
+        host_rejected = self.__dict__.get("_host_rejected")
+        if (
+            prev is None
+            or host_rejected is None
+            or host_rejected[0] is not prev[3]
+            or prev[0] != req_ids
+            or not np.array_equal(prev[2], counts)
+            or not envs.VLLM_TPU_ZERO_PADDED_SEQ_LENS
+        ):
+            return False
+        rejected = host_rejected[1]
+        if any(r not in rejected for r in req_ids):
+            return False
+        moved = self.seq_lens_np[: len(req_ids)] - prev[1]
+        return bool(
+            np.array_equal(moved, counts - np.array([rejected[r] for r in req_ids]))
+        )
+
+    def _check_advanced_inputs(
+        self,
+        advanced: tuple[torch.Tensor, torch.Tensor],
+        seq_lens_cpu: torch.Tensor,
+        positions_cpu: torch.Tensor,
+        num_rejected: torch.Tensor,
+        subtract_idx: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        """VLLM_TPU_VERIFY_FUSED_CHECK for VLLM_TPU_ADVANCE_STEP_INPUTS: run
+        the upload and the rejected-count correction the advance replaced,
+        and count mismatching entries on device (the first
+        VLLM_TPU_VERIFY_FUSED_CHECK_FAULT checks perturbed, as a positive
+        control)."""
+        from vllm_torchtpu.runner.tpu_runner_async_output import (
+            subtract_num_rejected_tokens,
+        )
+
+        ref = subtract_num_rejected_tokens(
+            seq_lens_cpu.clone().to(self.device),
+            positions_cpu.clone().to(self.device),
+            num_rejected,
+            *subtract_idx,
+        )
+        faulted = self._advance_checks_done < envs.VLLM_TPU_VERIFY_FUSED_CHECK_FAULT
+        got_seq = advanced[0] + 1 if faulted else advanced[0]
+        mism = ((got_seq != ref[0]).sum() + (advanced[1] != ref[1]).sum()).to(
+            torch.int64
+        )
+        delta = torch.stack(
+            [mism * (0 if faulted else 1), (mism > 0).to(torch.int64) * int(faulted)]
+        )
+        self._advance_mismatches = (
+            delta
+            if self._advance_mismatches is None
+            else self._advance_mismatches + delta
+        )
+        self._advance_checks_done += 1
+        if (
+            self._advance_checks_done % 500 == 0
+            or self._advance_checks_done == envs.VLLM_TPU_VERIFY_FUSED_CHECK
+        ):
+            clean, caught = self._advance_mismatches.tolist()
+            logger.info(
+                "ADVANCE_STEP_INPUTS_CHECK checks=%d clean_mismatched=%d "
+                "faulted_checks=%d faulted_caught=%d",
+                self._advance_checks_done,
+                clean,
+                min(self._advance_checks_done, envs.VLLM_TPU_VERIFY_FUSED_CHECK_FAULT),
+                caught,
+            )
 
     def _record_input_staging_fence(self) -> None:
         """Fence the uploads issued from the reusable host staging tensors.
@@ -6536,6 +6681,9 @@ class TPUModelRunner(GPUModelRunner):
                 self._async_drafter.stash_verify_seed(
                     self._verify_seed_chunk, out, tuple(seed_out)
                 )
+                if self._async_drafter.seed_advances(seed_args):
+                    # VLLM_TPU_ADVANCE_STEP_INPUTS: the seed's last two outputs.
+                    self._advanced_step_inputs = (seed_out[-2], seed_out[-1])
             return out
         if top_tokens:
             assert self.rejection_sampler is not None
@@ -11170,7 +11318,7 @@ class TPUModelRunner(GPUModelRunner):
             # program does not see it twice).
             assert seed_args[0] is md.draft_lengths
         return _candidate_verify_fused_program(head.org_vocab_size, synthetic)(
-            *ro_args, *logits_args, *(seed_args or (None,) * 8)[1:], *args
+            *ro_args, *logits_args, *(seed_args or (None,) * 9)[1:], *args
         )
 
     def _candidate_seed_args(
