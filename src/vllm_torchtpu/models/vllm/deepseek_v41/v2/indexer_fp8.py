@@ -554,11 +554,17 @@ def _select_fp8_indexer_jax(
     if query_start_loc.shape != (page_table.shape[0] + 1,):
         raise ValueError("query_start_loc needs one entry per page-table row, plus one")
     # Trailing padding rows belong to the last request, as in safe_requests.
-    query_offsets = jnp.minimum(query_start_loc.astype(jnp.int32), tokens)
-    query_offsets = query_offsets.at[-1].set(tokens)
+    # Element-wise selects rather than `.at[]` updates: XLA keeps an indexed
+    # update of these few words as its own dynamic-update-slice op.
+    entry = jnp.arange(query_start_loc.shape[0])
+    query_offsets = jnp.where(
+        entry == entry.size - 1,
+        tokens,
+        jnp.minimum(query_start_loc.astype(jnp.int32), tokens),
+    )
     if padded > tokens:
         # Tile padding rows own request 0, after its rows once sorted.
-        query_offsets = query_offsets.at[1:].add(padded - tokens)
+        query_offsets = query_offsets + jnp.where(entry >= 1, padded - tokens, 0)
     stream_select = (
         unordered
         and not sparse_logits
