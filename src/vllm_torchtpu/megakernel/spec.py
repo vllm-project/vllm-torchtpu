@@ -95,12 +95,19 @@ class ExtraInput:
     block declaration order after the state inputs and exposed to the block as
     `ctx.extra[name]`. HBM inputs are sharded across ranks,
     SMEM inputs replicated and counted against the SMEM budget.
+
+    `written` (HBM only): the kernel also writes the buffer by DMA, in place. On
+    TPU there is no alias (the caller donates the buffer and keeps its own
+    reference, see `experimental/fused_pool_io.py`); interpret mode copies
+    inputs, so there an output aliased to the input carries the writes back,
+    returned to `host_update_states` as `raw_outputs[name]`.
     """
 
     name: str
     memory_space: Literal["hbm", "smem"]
     shape: tuple[int, ...] = ()  # Per-rank shape (SMEM budget accounting)
     dtype: Any = None
+    written: bool = False
 
 
 @dataclass(frozen=True)

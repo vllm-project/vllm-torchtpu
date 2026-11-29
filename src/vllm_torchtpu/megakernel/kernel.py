@@ -145,6 +145,8 @@ def build(
     blocks = model_spec.all_blocks()
     extras = extra_inputs(model_spec, ex)
     x_names = [x.name for x in extras]
+    # Interpret mode: the written extras' aliased outputs (`ExtraInput.written`).
+    x_written = [x.name for x in extras if x.written] if ex.interpret else []
 
     # `tiles.hbm_io` needs the output rows == the activation rows (no zero tail to write).
     assert not tiles.hbm_io or ex.MB == ex.M, (ex.MB, ex.M)
@@ -159,8 +161,11 @@ def build(
         extra = dict(zip(x_names, refs[k_ : k_ + len(x_names)]))
         k_ += len(x_names)
         O = dict(zip(o_names, refs[k_ : k_ + len(o_names)]))  # noqa: E741
+        k_ += len(o_names)
+        extra.update(zip(x_written, refs[k_ : k_ + len(x_written)]))
+        k_ += len(x_written)
         out_ref = O["hidden"]
-        scr = dict(zip(s_names, refs[k_ + len(o_names) :]))
+        scr = dict(zip(s_names, refs[k_:]))
         pool_key = POOL_STATE_NAME
         raw_refs = (
             (O[pool_key] if bool(ex.interpret) else ST[pool_key])
@@ -425,27 +430,50 @@ def build(
                 aliases[2 + n_w_leaves + s_leaf_offset] = o_names.index(k)
             s_leaf_offset += n_s_leaves
 
-    call = pl.pallas_call(
-        kernel,
-        out_shape=out_shape,
-        in_specs=in_specs,
-        out_specs=out_specs,
-        scratch_shapes=[scratch[k] for k in s_names],
-        input_output_aliases=aliases,
-        compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID if ex.R > 1 else None,
-            vmem_limit_bytes=tiles.vmem_mib * 1024 * 1024,
-            disable_bounds_checks=not tiles.bounds_checks,
-        ),
-        interpret=(
-            ex.interpret
-            if isinstance(ex.interpret, pltpu.InterpretParams)
-            else pltpu.InterpretParams()
-            if ex.interpret
-            else False
-        ),
-        name=f"{model_spec.name}_decode_megakernel",
-    )
+    if x_written:
+        n_s_leaves = sum(len(ssh[k]) if p.state_decls[k].tupled else 1 for k in st_names)
+        n_o_leaves = sum(
+            len(osh[k]) if (k != "hidden" and p.output_decls[k].tupled) else 1
+            for k in o_names
+        )
+        for j, name in enumerate(x_written):
+            aliases[2 + n_w_leaves + n_s_leaves + x_names.index(name)] = n_o_leaves + j
+        out_specs = out_specs + [pl.BlockSpec(memory_space=pltpu.HBM)] * len(x_written)
+
+    def pallas(x_shapes: list[Any]) -> Any:
+        return pl.pallas_call(
+            kernel,
+            out_shape=out_shape + x_shapes,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            scratch_shapes=[scratch[k] for k in s_names],
+            input_output_aliases=aliases,
+            compiler_params=pltpu.CompilerParams(
+                collective_id=COLLECTIVE_ID if ex.R > 1 else None,
+                vmem_limit_bytes=tiles.vmem_mib * 1024 * 1024,
+                disable_bounds_checks=not tiles.bounds_checks,
+            ),
+            interpret=(
+                ex.interpret
+                if isinstance(ex.interpret, pltpu.InterpretParams)
+                else pltpu.InterpretParams()
+                if ex.interpret
+                else False
+            ),
+            name=f"{model_spec.name}_decode_megakernel",
+        )
+
+    if x_written:
+        # The aliased outputs take the shapes of the extras passed (the last inputs).
+
+        def call(*args: Any) -> Any:
+            xs = dict(zip(x_names, args[len(args) - len(x_names) :]))
+            return pallas([jax.ShapeDtypeStruct(xs[n].shape, xs[n].dtype) for n in x_written])(
+                *args
+            )
+
+    else:
+        call = pallas([])
 
     info = {
         "exec": ex,
@@ -462,6 +490,7 @@ def build(
             for k, (sh, dt) in (core_plan.smem_shapes or {}).items()
         },
         "s_names": s_names,
+        "written_extras": tuple(x_written),
         "wshape": wsh,
         "sshape": ssh,
         "oshape": osh,
@@ -584,7 +613,8 @@ def make_step(
         if not isinstance(out_vals, (tuple, list)):
             out_vals = (out_vals,)
         hid = out_vals[0]
-        raw_outs = dict(zip(o_names[1:], out_vals[1:]))
+        raw_outs = dict(zip(o_names[1:], out_vals[1 : len(o_names)]))
+        raw_outs.update(zip(info["written_extras"], out_vals[len(o_names) :]))
         new_states = {k: v for k, v in states.items() if _is_mutable_state(k)}
         for b in blocks:
             new_states.update(b.host_update_states(g, ex, pos, new_states, raw_outs))
