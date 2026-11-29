@@ -485,11 +485,13 @@ def flush_to_hbm(
         _mask_out_steps(step, b_idx=b_idx, schedule_smem=schedule)
 
     _compute_waits(schedule, 0, last_step // cfgs.batch_size, cfgs=cfgs)
+    # Only the filled steps: the RPA kernel executes `actual_steps` and never
+    # reads the rest, and the whole SMEM schedule is max_steps_ub steps.
     _write_schedule_to_hbm(
         schedule,
         schedule_hbm_ref,
         hbm_offset,
-        cfgs.max_steps_ub,
+        last_step // cfgs.batch_size,
         dma_sem,
         cfgs=cfgs,
     )
