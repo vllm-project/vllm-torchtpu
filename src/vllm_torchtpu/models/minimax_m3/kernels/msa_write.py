@@ -96,6 +96,7 @@ def _kernel(
     specs: tuple,
     page_size: int,
     num_tokens: int,
+    window: int,
     has_lanes: bool,
 ):
     """In (HBM): each `Rows` target's rows ``[T, W]`` as unsigned ints of its
@@ -103,9 +104,10 @@ def _kernel(
     any), then the caches; out: the caches, aliased.
 
     A run's tokens ``tok0 + i`` take slots ``lo + i`` of its page: slot ``s``
-    reads batch row ``tok0 - lo + s``. Each run copies in a window of
-    ``S + 32`` batch rows holding all of its tokens (clamped into the batch;
-    rows past its tokens are never selected), widened to 32 bits at row
+    reads batch row ``tok0 - lo + s``. Each run copies in a `window` of
+    ``S + 32`` batch rows (the whole batch, if shorter) holding all of its
+    tokens (clamped into the batch; rows past its tokens are never
+    selected), widened to 32 bits at row
     ``S`` of a ``[W / 128, 2S + window + 8, 128]`` staging buffer (Mosaic's
     strided loads need 32-bit 128-lane rows), so slot 0's row there is
     ``S + tok0 - lo - start`` >= 1."""
@@ -122,7 +124,6 @@ def _kernel(
     in_bufs = [next(it) for _ in specs]
     out_bufs = [next(it) for _ in specs]
     in_sem, out_sem = next(it), next(it)
-    window = _window(page_size)
 
     def placement(r):
         base = run_tok0_ref[r] - run_lo_ref[r]
@@ -396,8 +397,9 @@ def write_runs(
     has_lanes = lane_values is not None or bool(scale_lanes)
     if has_lanes and page_size != _LANES:
         raise ValueError(f"per-slot values need {_LANES}-slot pages, got {page_size}")
-    window = _window(page_size)
-    padded = max(-(-num_tokens // _ROW_ALIGN) * _ROW_ALIGN, window)
+    padded = max(-(-num_tokens // _ROW_ALIGN) * _ROW_ALIGN, _ROW_ALIGN)
+    # A batch shorter than a window is every run's window: no rows to pad.
+    window = min(_window(page_size), padded)
     pad = ((0, padded - num_tokens), (0, 0))
     inputs = [jnp.pad(w, pad) for w in words]
     if has_lanes:  # one elementwise fusion: no column concatenates
@@ -429,7 +431,11 @@ def write_runs(
     vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     kernel_kw = dict(
-        specs=tuple(specs), page_size=page_size, num_tokens=padded, has_lanes=has_lanes
+        specs=tuple(specs),
+        page_size=page_size,
+        num_tokens=padded,
+        window=window,
+        has_lanes=has_lanes,
     )
     if runs_in_kernel:
         kernel = functools.partial(
