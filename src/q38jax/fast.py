@@ -1464,12 +1464,11 @@ def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array]
         rows, x = jax.lax.optimization_barrier((moe_fused.quant_dense_rows(m_in), m_in))
     if rows is not None:
         wire = (moe_fused.gather_wire(rows[0], AX, ep), rows[1])
-    gate = wmm(x, w["router"], layer, BF16).astype(F32)
     sgu = wmm(x, w["sw13"], layer, hbm_out=True)
     sh = _bf(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     shared = SharedTail(sh, w["sw2"], jax.nn.sigmoid(wmv(x, w["sgate"], layer)), layer)
     return moe_fused.fused_moe_local(
-        m_in, gate, w["w13"], w["w2"], w["w13_s"], w["w2_s"], me=jax.lax.axis_index(AX),
+        x, w["router"], w["w13"], w["w2"], w["w13_s"], w["w2_s"], me=jax.lax.axis_index(AX),
         axis_name=AX, ep=ep, topk=C.TOPK, layer=layer, wire=wire, shared=shared)
 
 

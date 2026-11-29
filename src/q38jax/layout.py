@@ -39,7 +39,7 @@ def moe_replicas() -> int:
 
 
 # Q38JAX_MOE_DIAG=k: device d also holds the first k experts of d ^ DIAG_XOR (the diagonal chip's
-# same core), so their picks never cross the 2x2's diagonal (moe/layer.py nearest_slots).
+# same core), so their picks never cross the 2x2's diagonal (moe_route.slot_of).
 DIAG_XOR = 6
 
 
