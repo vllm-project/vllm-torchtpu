@@ -1542,7 +1542,7 @@ _DECODE_BKV_CSZ = 512
 
 
 def _decode_compute_block(bkv_sz: int, page_size: int) -> tuple[int, int]:
-    """(bkv_csz, bkv_sz) for decode: a page-aligned compute chunk of at most
+    """(bkv_csz, bkv_sz) for v6 decode: a page-aligned compute chunk of at most
     _DECODE_BKV_CSZ tokens (one page if a page is wider), and the fetch block
     rounded down to a multiple of it so ``bkv_sz % bkv_csz == 0``."""
     bkv_sz = align_to(bkv_sz, page_size)
@@ -1587,12 +1587,16 @@ def get_default_block_sizes(
                 bq_sz = 1
                 bkv_sz = min(min_bkv_sz_to_peak, max_kv)
                 bq_csz = 1
-                # Keep the KV fetch block large, but compute in chunks of about
-                # _DECODE_BKV_CSZ tokens: the compute loop stops at the
-                # sequence's KV length, so a chunk as wide as the fetch block
-                # (up to max-model-len) computes a short sequence as one fully
-                # masked tile.
-                bkv_csz, bkv_sz = _decode_compute_block(bkv_sz, page_size)
+                if tpu_version == 6:
+                    # Keep the KV fetch block large, but compute in chunks of
+                    # about _DECODE_BKV_CSZ tokens: the compute loop stops at
+                    # the sequence's KV length, so a chunk as wide as the fetch
+                    # block (up to max-model-len) computes a short sequence as
+                    # one fully masked tile. Measured on v6e only; v5 keeps
+                    # one chunk per fetch block until it is timed.
+                    bkv_csz, bkv_sz = _decode_compute_block(bkv_sz, page_size)
+                else:
+                    bkv_csz = bkv_sz
             else:
                 bq_sz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(1024, max_kv)
