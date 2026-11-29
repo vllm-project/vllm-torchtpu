@@ -406,6 +406,12 @@ def decode_opt() -> DecodeOpt:
 # (maxima across sublanes), a folded page with its slot scales folded into
 # the keys.
 _TRANSPOSED_MAX_ROWS = 64
+# Largest decode output `DecodeOpt.defer` keeps resident in VMEM: the 48-
+# to 160-row buckets' padded tiles at max_num_seqs 32 and 1M tokens (DCP2:
+# f32[528 .. 640, 4096], 8.6 .. 10.5 MB). Its VMEM limit is two outputs +
+# the page ring + 16 MiB (~42 MiB here, of tpu7x's 64 MiB per core). The
+# DCP4 two-head buckets' 12-13 MB outputs measured slower resident on tpu7x.
+_DEFER_MAX_OUT_BYTES = 10 << 20
 
 
 def _scores_transposed(block_q: int, rows_per_page: int, dtype) -> bool:
@@ -1410,7 +1416,7 @@ def _class_scores(
                 or dopt.quad
                 or dopt.tail
                 or dopt.token_scores
-                or out_shape.shape[0] * out_shape.shape[1] * 4 > (8 << 20)
+                or out_shape.shape[0] * out_shape.shape[1] * 4 > _DEFER_MAX_OUT_BYTES
             ):
                 dopt = dopt._replace(defer=False)
         defer_scratch = []
