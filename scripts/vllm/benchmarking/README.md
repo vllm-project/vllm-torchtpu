@@ -85,7 +85,7 @@ python3 scripts/vllm/benchmarking/check_regression.py \
   --baseline scripts/vllm/benchmarking/baselines/perf/<chip>/<config>.baseline.json
 ```
 
-#### Roofline speed gate (`--roofline-targets`)
+#### Roofline and AgentX speed gates
 
 `baselines/perf/<chip>/roofline_targets.json` (for example
 `baselines/perf/v7x/roofline_targets.json`) holds modeled output throughput per
@@ -100,8 +100,8 @@ appear in both maps. The other fields describe the model run and are not read.
 
 Pass `--roofline-targets <file>` and `--config-name <config>` in perf check mode
 to print each measured cell as a percentage of its target. `--baseline` is then
-optional, so one run can check the baseline, check roofline targets, or do both.
-The report stays advisory (`exit 0`) until `--min-roofline-ratio` is passed.
+optional, so one run can check the baseline, check speed targets, or do both.
+Speed checks stay advisory (`exit 0`) until a ratio flag is passed.
 
 - The measured value is the cell's `output_throughput` divided by the physical
   chip count (`--chips <N>`, or else the config's `num_chips`). When an explicit
@@ -132,13 +132,43 @@ The report stays advisory (`exit 0`) until `--min-roofline-ratio` is passed.
   not-modeled note instead of a table and keeps the baseline exit code. Such a
   run needs no result files unless `--baseline` is also given.
 
-The run exits `2` when the targets file is malformed, when a chip or ratio flag
-is invalid, when no chip count is known, or when a modeled config's results
-directory has no `isl*_osl*_c*.json` files. `--roofline-targets` needs
-`--config-name`, `--min-roofline-ratio` needs `--roofline-targets`,
-`--enforce-unverified-rooflines` needs `--min-roofline-ratio`, and
-`--config-name` and `--chips` need `--roofline-targets`. All five roofline and
-chip flags are usage errors outside perf check mode.
+For AgentX runs (`profile_export_aiperf.json` or top-level
+`<label>_c<N>.json`), pass `--agentx-gpu-reference <json>`
+(`[{"p90_interactivity", "out_tok_s_per_gpu"}, ...]` or `{"points": [...]}`)
+with `--chips <N>` to linearly interpolate the GPU reference at each point's
+P90 interactivity (`request_metrics.latency.intvty.p90`, `p90_interactivity`,
+or `1000.0 / p90_tpot_ms`, falling back to `inter_token_latency.p90` or
+`time_per_output_token.p90` with explicit latency unit conversion for `ms`,
+`s`, `us`/`µs`, and `ns`). Add `--min-gpu-ratio <float>` to require each
+point's output throughput per physical chip to reach that fraction of the
+interpolated GPU output throughput per GPU (`out_tok_s_per_gpu`). Points marked
+with `was_cancelled=true` or a `HARD_TIMEOUT` marker (including truncated JSON
+or missing latency units after a timeout/cancellation) fail the gate when
+`--min-gpu-ratio` is set. A point whose P90 interactivity is outside the
+reference curve's range is listed as `SKIP (out of range)` in blocking mode
+too, so the gate checks only the in-range points. The blocking gate fails when
+every point is out of range.
+
+The run exits `2` when a targets or GPU reference file is malformed, when a
+chip or ratio flag is invalid, when no chip count is known, or when a modeled
+config's results directory has no `isl*_osl*_c*.json` files. With
+`--agentx-gpu-reference` it also exits `2`:
+
+- when `--chips` is not given;
+- when the results directory has no AgentX result files;
+- when two `profile_export_aiperf.json` files give the same concurrency point;
+- when a result file is not a readable JSON object and no `HARD_TIMEOUT`
+  marker covers it;
+- when a clean result (no `HARD_TIMEOUT`, not cancelled) has a missing or
+  unknown latency unit, or lacks a non-negative output throughput or a positive
+  P90 interactivity.
+
+`--roofline-targets` needs `--config-name`;
+`--min-roofline-ratio` needs `--roofline-targets`;
+`--enforce-unverified-rooflines` needs `--min-roofline-ratio`;
+`--min-gpu-ratio` needs `--agentx-gpu-reference`; and `--config-name` and
+`--chips` need `--roofline-targets` or `--agentx-gpu-reference`. All seven
+speed and chip flags are usage errors outside perf check mode.
 
 ```bash
 python3 scripts/vllm/benchmarking/check_regression.py \
