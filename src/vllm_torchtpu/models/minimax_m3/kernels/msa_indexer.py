@@ -1094,6 +1094,101 @@ def _kernel_v3(
         pl.when(step == num_steps - 1)(flush_pending)
 
 
+# HBM -> SMEM copies of the block table move whole 512-byte rows.
+_TABLE_RUN_WORDS = 128
+
+
+def table_runs_fit(table: jax.Array, pages_per_seq: int, pages_per_step: int) -> bool:
+    """Whether every page group's table entries lie in its aligned
+    `_TABLE_RUN_WORDS`-word run(s) (`_kernel_v3_table_runs`): groups that
+    tile the rows and the aligned runs, whole runs in the table, and (packed
+    tables) groups that stay in one half."""
+    n = _TABLE_RUN_WORDS
+    return (
+        pages_per_seq % pages_per_step == 0
+        and (n % pages_per_step == 0 or pages_per_step % n == 0)
+        and table.shape[0] % n == 0
+        and page_table_lib.run_safe(table, pages_per_seq, pages_per_step)
+    )
+
+
+def _kernel_v3_table_runs(
+    # Scalar prefetch
+    work_ref,
+    tile_seq_ref,
+    seq_pages_ref,
+    # In
+    q_ref,
+    cache_ref,
+    table_hbm,  # [max_num_seqs * pages_per_seq] block table, left in HBM
+    # Out
+    o_ref,
+    # Scratch
+    buf,
+    sems,
+    table_ref,  # SMEM, the table's layout: only the runs read are filled
+    table_sems,  # DMA [2]: the first `slots` work items' runs, the rest
+    *defer_refs,
+    **kwargs,
+):
+    """`_kernel_v3` with only the block-table runs its work items read
+    copied into SMEM, at their own offsets, instead of the whole table as a
+    scalar prefetch (512 KiB at 32 requests x 1M tokens, ~7 us per call
+    before the first page copy). A work item's run is the aligned
+    `_TABLE_RUN_WORDS` words holding its group's entries (`table_runs_fit`).
+    Step 0 starts every work item's run and waits for the ones its own copies
+    read; step 1 waits for the rest."""
+    slots, pages_per_step = buf.shape[:2]
+    step, num_steps = pl.program_id(0), pl.num_programs(0)
+    pages_per_seq = page_table_lib.num_keys(table_ref) // seq_pages_ref.shape[0]
+    run = -(-pages_per_step // _TABLE_RUN_WORDS) * _TABLE_RUN_WORDS
+    first = jnp.minimum(num_steps, slots)
+
+    def copy(w, sem):
+        entry = work_ref[w]
+        seq = tile_seq_ref[entry >> _TILE_SHIFT] & _SEQ_MASK
+        key = seq * pages_per_seq + (entry & _GROUP_MASK) * pages_per_step
+        n = _TABLE_RUN_WORDS
+        word = pl.multiple_of(page_table_lib.run_start(table_ref, key)[0] // n * n, n)
+        return pltpu.make_async_copy(
+            table_hbm.at[pl.ds(word, run)], table_ref.at[pl.ds(word, run)], sem
+        )
+
+    def wait(count, sem):
+        def body(_, carry):
+            copy(0, sem).wait()
+            return carry
+
+        jax.lax.fori_loop(0, count, body, 0)
+
+    @pl.when(step == 0)
+    def _():
+        def start(w, carry):
+            copy(w, table_sems.at[jnp.where(w < first, 0, 1)]).start()
+            return carry
+
+        jax.lax.fori_loop(0, num_steps, start, 0)
+        wait(first, table_sems.at[0])
+
+    @pl.when(step == 1)
+    def _():
+        wait(num_steps - first, table_sems.at[1])
+
+    _kernel_v3(
+        work_ref,
+        tile_seq_ref,
+        table_ref,
+        seq_pages_ref,
+        q_ref,
+        cache_ref,
+        o_ref,
+        buf,
+        sems,
+        *defer_refs,
+        **kwargs,
+    )
+
+
 _KERNELS = {"v1": _kernel_v1, "v2": _kernel_v2}
 
 
@@ -1334,45 +1429,59 @@ def _class_scores(
                 + ring
                 + (16 << 20),
             )
-        scores_t = pl.pallas_call(
-            functools.partial(
-                _kernel_v3,
-                transposed=token_major,
-                # fp8 x fp8 only for fp8 / 4-bit pages (keys exact in fp8).
-                fp8_q=fp8_q and index_cache.dtype in (jnp.float8_e4m3fn, jnp.uint8),
-                fast_issue=dopt.issue,
-                quad=dopt.quad,
-                noclamp=dopt.noclamp,
-                full_bodies=dopt.full,
-                tail=dopt.tail,
-                every_count=dopt.every_count,
-                token_scores=dopt.token_scores,
-                defer=dopt.defer,
-                lane_maxima=dopt.lanes
-                and token_major
-                and not (dopt.tail or dopt.quad or dopt.token_scores or fp8_q),
-                unpaired=popt.unpair,
-                max_chunk=popt.chunk,
+        v3_options = dict(
+            transposed=token_major,
+            # fp8 x fp8 only for fp8 / 4-bit pages (keys exact in fp8).
+            fp8_q=fp8_q and index_cache.dtype in (jnp.float8_e4m3fn, jnp.uint8),
+            fast_issue=dopt.issue,
+            quad=dopt.quad,
+            noclamp=dopt.noclamp,
+            full_bodies=dopt.full,
+            tail=dopt.tail,
+            every_count=dopt.every_count,
+            token_scores=dopt.token_scores,
+            defer=dopt.defer,
+            lane_maxima=dopt.lanes
+            and token_major
+            and not (dopt.tail or dopt.quad or dopt.token_scores or fp8_q),
+            unpaired=popt.unpair,
+            max_chunk=popt.chunk,
+        )
+        ring_scratch = [
+            pltpu.VMEM(
+                (dopt.slots, pages_per_step, rows_per_page, head_dim), jnp.uint32
             ),
+            pltpu.SemaphoreType.DMA((dopt.slots,)),
+        ]
+        # Decode tiles copy their table runs; prefill tiles (many work items
+        # per run: groups of 32-64 pages, several tiles per request) and
+        # tables the runs do not fit scalar-prefetch the whole table.
+        if token_major and table_runs_fit(table, pages_per_seq, pages_per_step):
+            kernel_fn = functools.partial(_kernel_v3_table_runs, **v3_options)
+            num_prefetch, in_specs = 3, [pl.BlockSpec(memory_space=pl.ANY)] * 2
+            ring_scratch += [
+                pltpu.SMEM(table.shape, table.dtype),
+                pltpu.SemaphoreType.DMA((2,)),
+            ]
+            operands = (work, tile_info, seq_pages, q_rows, index_cache, table)
+        else:
+            kernel_fn = functools.partial(_kernel_v3, **v3_options)
+            num_prefetch, in_specs = 4, [pl.BlockSpec(memory_space=pl.ANY)]
+            operands = (work, tile_info, table, seq_pages, q_rows, index_cache)
+        scores_t = pl.pallas_call(
+            kernel_fn,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=4,
+                num_scalar_prefetch=num_prefetch,
                 grid=grid_spec.grid,
-                in_specs=[grid_spec.in_specs[0], pl.BlockSpec(memory_space=pl.ANY)],
+                in_specs=[grid_spec.in_specs[0], *in_specs],
                 out_specs=out_specs,
-                scratch_shapes=[
-                    pltpu.VMEM(
-                        (dopt.slots, pages_per_step, rows_per_page, head_dim),
-                        jnp.uint32,
-                    ),
-                    pltpu.SemaphoreType.DMA((dopt.slots,)),
-                    *defer_scratch,
-                ],
+                scratch_shapes=[*ring_scratch, *defer_scratch],
             ),
             out_shape=out_shape,
             compiler_params=params,
             interpret=interpret,
             name="minimax_m3_msa_block_scores",
-        )(work, tile_info, table, seq_pages, q_rows, index_cache)
+        )(*operands)
     else:
         kernel_fn = _KERNELS[kernel]
         if fp4:
