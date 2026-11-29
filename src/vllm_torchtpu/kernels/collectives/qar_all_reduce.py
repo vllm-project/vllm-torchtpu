@@ -40,6 +40,7 @@ L2 per call against an f64 sum (bf16 all-reduce: 0.17%).
 """
 
 import functools
+import os
 from typing import Callable, Sequence
 
 import jax
@@ -622,17 +623,28 @@ def _put_body(q_cw, s_cw, q_cc, s_cc, f_cw, f_cc):
     f_cc[...] = _deq_tile(q_cc[...], s_cc[...]).astype(BF16)
 
 
+# Row parts of the fused call (TPU_TP_QAR_PARTS, default 2). Parts are
+# interleaved through every leg, so with more parts less of the first d2d
+# reduce-scatter and of the last d2d all-gather stays exposed. With
+# TPU_TP_QAR_D2D_STAGGER=1 at most two d2d reduce-scatter parts are in flight,
+# so part 0 lands after 1/parts of the transfer instead of sharing the link
+# with every other part.
+_PARTS = int(os.environ.get("TPU_TP_QAR_PARTS", "2"))
+_D2D_STAGGER = os.environ.get("TPU_TP_QAR_D2D_STAGGER", "0") == "1"
+
+
 @functools.cache
-def _fused_call(t: int, h: int):
+def _fused_call(t: int, h: int, nh: int = 2, stagger: bool = False):
     hh = h // 2
     w = hh // 8
-    th = t // 2  # rows per half
-    nt = th // _TILE  # tiles per half
+    th = t // nh  # rows per part
+    nt = th // _TILE  # tiles per part
     sr = _TILE // QROWS
-    nbuf = 3 * 2 * 2  # (step, direction, half)
+    nbuf = 3 * 2 * nh  # (step, direction, part)
+    halves = range(nh)
 
     def slot(i, d, hf):
-        return (i * 2 + d) * 2 + hf
+        return (i * 2 + d) * nh + hf
 
     def kernel(rank_ref, tab_ref, x_ref, full, recv, sq, ss, rq, rs, fq, fs, aq, as_,
                d2d_send, d2d_recv, rs_send, rs_recv, ag_send, ag_recv, fin_send, fin_recv):
@@ -656,8 +668,9 @@ def _fused_call(t: int, h: int):
         # 1. d2d reduce-scatter of both halves (x's other column half, strided).
         other = pl.ds(pl.multiple_of((1 - core) * hh, 128), hh)
         d2d = [remote(x_ref.at[rows(hf), other], recv.at[rows(hf)], d2d_send.at[hf],
-                      d2d_recv.at[hf], sib) for hf in range(2)]
-        for c in d2d:
+                      d2d_recv.at[hf], sib) for hf in halves]
+        inflight = 2 if stagger else nh
+        for c in d2d[:inflight]:
             c.start()
 
         def kblk(d, k):  # chunk k of direction d: column block in units of w
@@ -684,9 +697,11 @@ def _fused_call(t: int, h: int):
 
         # 2. ring reduce-scatter, interleaved over the halves.
         for i in range(4):
-            for hf in range(2):
+            for hf in halves:
                 if i == 0:
                     d2d[hf].wait_recv()
+                    if hf + inflight < nh:
+                        d2d[hf + inflight].start()
                 else:
                     for d in range(2):
                         for c in rs_copies[(i - 1, d, hf)]:
@@ -712,7 +727,7 @@ def _fused_call(t: int, h: int):
                 else:
                     out_specs, outs = [], []
                     for d in range(2):
-                        j = d * 2 + hf
+                        j = d * nh + hf
                         out_specs += [pl.BlockSpec((_TILE, w), lambda r, j=j: (j * nt + r, 0)),
                                       pl.BlockSpec((sr, w), lambda r, j=j: (j * nt + r, 0))]
                         outs += [fq, fs]
@@ -729,7 +744,7 @@ def _fused_call(t: int, h: int):
                         sends += list(rs_copies[(i, d, hf)])
                 else:  # owned chunk quantized once: start the all-gather
                     for d in range(2):
-                        j = d * 2 + hf
+                        j = d * nh + hf
                         qs = pl.ds(j * th, th)
                         ssl = pl.ds(j * (th // QROWS), th // QROWS)
                         g = slot(0, d, hf)
@@ -750,7 +765,7 @@ def _fused_call(t: int, h: int):
 
         fin_sends = []
         for jstep in range(3):
-            for hf in range(2):
+            for hf in halves:
                 for d in range(2):
                     g = slot(jstep, d, hf)
                     for c in ag_pair(g, d, hf, peer[d], ag_send):
@@ -780,7 +795,7 @@ def _fused_call(t: int, h: int):
                 if jstep == 2:  # half done: 4. d2d all-gather of this half
                     mine = pl.ds(pl.multiple_of(core * hh, 128), hh)
                     c = remote(full.at[rows(hf), mine], full.at[rows(hf), mine],
-                               fin_send.at[8 + hf], fin_recv.at[hf], sib)
+                               fin_send.at[4 * nh + hf], fin_recv.at[hf], sib)
                     c.start()
                     sends.append(c)
                     fin_sends.append(c)
@@ -797,8 +812,8 @@ def _fused_call(t: int, h: int):
         jax.ShapeDtypeStruct((nbuf * th // QROWS, w), F32),      # ss
         jax.ShapeDtypeStruct((nbuf * th, w), I8),                # rq
         jax.ShapeDtypeStruct((nbuf * th // QROWS, w), F32),      # rs
-        jax.ShapeDtypeStruct((4 * th, w), I8),                   # fq (owned, per (d, hf))
-        jax.ShapeDtypeStruct((4 * th // QROWS, w), F32),         # fs
+        jax.ShapeDtypeStruct((2 * nh * th, w), I8),              # fq (owned, per (d, hf))
+        jax.ShapeDtypeStruct((2 * nh * th // QROWS, w), F32),    # fs
         jax.ShapeDtypeStruct((nbuf * th, w), I8),                # aq (all-gather slots)
         jax.ShapeDtypeStruct((nbuf * th // QROWS, w), F32),      # as
     )
@@ -810,28 +825,35 @@ def _fused_call(t: int, h: int):
             in_specs=[hbm],
             out_specs=[hbm] * len(outs),
             scratch_shapes=[
-                pltpu.SemaphoreType.DMA((2,)), pltpu.SemaphoreType.DMA((2,)),          # d2d rs
+                pltpu.SemaphoreType.DMA((nh,)), pltpu.SemaphoreType.DMA((nh,)),        # d2d rs
                 pltpu.SemaphoreType.DMA((2 * nbuf,)), pltpu.SemaphoreType.DMA((2 * nbuf,)),  # rs
                 pltpu.SemaphoreType.DMA((2 * nbuf,)), pltpu.SemaphoreType.DMA((2 * nbuf,)),  # ag
-                pltpu.SemaphoreType.DMA((10,)), pltpu.SemaphoreType.DMA((2,)),          # owned AG start + d2d ag
+                pltpu.SemaphoreType.DMA((5 * nh,)), pltpu.SemaphoreType.DMA((nh,)),    # owned AG start + d2d ag
             ],
         ),
         # No has_side_effects: under the serving shard_map (torch_tpu jax_op) the SPMD
         # partitioner refuses a side-effecting custom call without a sharding; the
         # used output keeps the call alive, like tp_all_reduce.
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
-        name=f"qar_fused-t_{t}-h_{h}",
+        name=f"qar_fused-t_{t}-h_{h}" + (f"-p_{nh}" if nh != 2 else "") + ("-st" if stagger else ""),
     )
 
 
-def all_reduce_v2(x: jax.Array, me: jax.Array, tab: np.ndarray) -> jax.Array:
-    """v2 of `all_reduce` (TPU only): one fused call, two interleaved row halves."""
+def all_reduce_v2(x: jax.Array, me: jax.Array, tab: np.ndarray, parts: int | None = None,
+                  stagger: bool | None = None) -> jax.Array:
+    """v2 of `all_reduce` (TPU only): one fused call, `parts` interleaved row
+    parts (default TPU_TP_QAR_PARTS, 2)."""
     rows, h = x.shape
     if h % (2 * 2 * 4 * 128):
         raise ValueError(f"hidden {h} must split into 16 lane-aligned chunks")
-    t = -(-rows // (2 * _TILE)) * (2 * _TILE)
+    nh = _PARTS if parts is None else parts
+    st = _D2D_STAGGER if stagger is None else stagger
+    # Fewer parts for small inputs: every part keeps at least two tiles.
+    while nh > 2 and rows < nh * 2 * _TILE:
+        nh //= 2
+    t = -(-rows // (nh * _TILE)) * (nh * _TILE)
     if t != rows:
         x = jnp.pad(x, ((0, t - rows), (0, 0)))
     rank = me.reshape(1).astype(jnp.int32)
-    full = _fused_call(t, h)(rank, jnp.asarray(tab), x)[0]
+    full = _fused_call(t, h, nh, st and nh > 2)(rank, jnp.asarray(tab), x)[0]
     return full[:rows]
