@@ -639,8 +639,9 @@ def fused_moe_local(x_l, w_router, w1, w2, w1_scale, w2_scale, *, me, axis_name,
     visit, _ = expert_visit_list(expert_rows, g_local)
     counts = shard_count_vector(routing, expert_rows, me, e_total=e_slots, ep=ep)
     kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
-    # VMEM combine: its token-major tables (and the shared gate) are made before the expert
-    # kernel, so only the row-scale gather sits between the two kernels.
+    # VMEM combine: its token-major tables and the shared expert's gate and activation are made
+    # before the expert kernel (the TensorCore waits on the wire all-gather there), so only the
+    # row-scale gather sits between the two kernels.
     vmem = (dense and combine_step_tokens(t_local) > 0
             and env_choice("Q38JAX_MOE_COMBINE", "vmem", ("vmem", "dma")) == "vmem")
     if vmem:
@@ -648,10 +649,10 @@ def fused_moe_local(x_l, w_router, w1, w2, w1_scale, w2_scale, *, me, axis_name,
         tables = (jnp.minimum(routing.pos.reshape(-1), recv_rows - 1) * words,
                   jnp.minimum(routing.mirror_pos.reshape(-1), mirror_size - 1),
                   topk_weights.astype(jnp.float32).reshape(-1))
-        gate = None if shared is None else shared.gate
-        tables, gate, token_gather = lax.optimization_barrier((tables, gate, token_gather))
-        if shared is not None:
-            shared = dataclasses.replace(shared, gate=gate)
+        side = None if shared is None else (shared.gate, shared.h)
+        tables, side, token_gather = lax.optimization_barrier((tables, side, token_gather))
+        if shared is not None and side is not None:
+            shared = dataclasses.replace(shared, gate=side[0], h=side[1])
     arrivals, arrival_scales = kfn(
         kernel_tables,
         token_gather,
