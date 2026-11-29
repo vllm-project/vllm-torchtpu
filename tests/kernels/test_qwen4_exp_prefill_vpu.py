@@ -17,6 +17,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from test_qwen4_exp_paired_pages import _dense_selected_reference, pack_rows
 
+from vllm_torchtpu.kernels.qwen4_exp import block_sparse_gqa_prefill as bsp
 from vllm_torchtpu.kernels.qwen4_exp.block_sparse_gqa_prefill import (
     block_sparse_gqa_attention,
     vpu_features,
@@ -176,4 +177,29 @@ def test_mxu_schedule_bitwise(backend, monkeypatch, extra):
     monkeypatch.setenv("VLLM_TPU_QSA_PREFILL_PAGE_COPIES", "1")
     base = _run(monkeypatch, "1", args, **common)
     actual = _run(monkeypatch, "mask,qk16,pv16," + extra, args, **common)
+    np.testing.assert_array_equal(actual, base)
+
+
+@pytest.mark.parametrize("features", ["1", "2"])
+@pytest.mark.parametrize("query_heads", [3, 6])
+def test_row_groups_bitwise(backend, monkeypatch, features, query_heads):
+    """VLLM_TPU_QSA_PREFILL_VPU_ROW_GROUPS orders a unit's rows by 16-token
+    group; every row keeps its arithmetic: bit-identical to the flag off."""
+    args, _, lengths, ratio = _case(17, query_heads, 1024, 1.0)
+    common = dict(query_heads=query_heads, kv_tile=1024, k_scale=1.0, ratio=ratio)
+    monkeypatch.setenv("VLLM_TPU_QSA_PREFILL_PAGE_COPIES", "1")
+    monkeypatch.setenv("VLLM_TPU_QSA_PREFILL_VPU_ROW_GROUPS", "0")
+    base = _run(monkeypatch, features, args, **common)
+    monkeypatch.setenv("VLLM_TPU_QSA_PREFILL_VPU_ROW_GROUPS", "1")
+    seen = []
+    original = bsp._kernel
+
+    def spy(*refs, **kwargs):
+        seen.append(kwargs.get("row_groups", False))
+        return original(*refs, **kwargs)
+
+    monkeypatch.setattr(bsp, "_kernel", spy)
+    actual = _run(monkeypatch, features, args, **common)
+    assert seen and all(seen)  # the grouped kernel ran
+    assert np.isfinite(actual).all() and np.any(actual != 0)
     np.testing.assert_array_equal(actual, base)
