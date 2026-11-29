@@ -212,11 +212,11 @@ def _kk(k_ref, r0: int, r1: int, n: int, h: int, dk: int) -> jax.Array:
 
 
 def _fs_couple_kernel(k_hbm, gl_ref, bl_ref, gr_ref, br_ref, t_ref, kk_scr, kkl_scr, tl_scr,
-                      td_scr, k_ref, ksem):
+                      td_scr, k_ref, ksem, *, kp: int, tp: int):
     """T for v head rep r = program id. _fs_block on both diagonal blocks: k [T, Hk * DK];
-    gl/bl [m, b, L]; td [L * b, m * b]: rows (problem, i), lanes (block, j), L = n * Hk
-    problems (chunk, qk head); kk rows (problem, i) go to the lanes by sublane-strided loads and
-    full-tile transposes, T rows back by strided stores. Then T21 = -T22 E21 T11,
+    gl/bl [m, b, L]; td [L * tp, m * b]: rows (problem, i), lanes (block, j), L = n * Hk
+    problems (chunk, qk head); kk rows (problem, i) (pitch kp) go to the lanes by sublane-strided
+    loads and full-tile transposes, T rows back by strided stores. Then T21 = -T22 E21 T11,
     E21 = diag(beta_hi) (kk[hi, lo] * exp(g_hi - g_lo)); t out [n, Hk, c, c] = bf16(T diag(beta)),
     the operand the recurrence feeds the MXU. gr/br [n, Hk, rep, c] the g / beta rows."""
     m, b, nh = gl_ref.shape
@@ -225,6 +225,9 @@ def _fs_couple_kernel(k_hbm, gl_ref, bl_ref, gr_ref, br_ref, t_ref, kk_scr, kkl_
     hk = nh // n
     dk = k_ref.shape[1] // hk
     r = pl.program_id(0)
+    if m != 2:
+        raise ValueError(f"fs: {m} diagonal blocks, expected 2")
+    left = jax.lax.broadcasted_iota(jnp.int32, (b, c), 1) < b
 
     @pl.when(r == 0)
     def _():
@@ -237,28 +240,31 @@ def _fs_couple_kernel(k_hbm, gl_ref, bl_ref, gr_ref, br_ref, t_ref, kk_scr, kkl_
         for p in range(nh):
             if p % hk == 0:
                 kc[p // hk].wait()
-            kk_scr[pl.ds(p * c, c)] = _kk(k_ref, (p // hk) * c, (p // hk) * c, c, p % hk, dk)
-        for i in range(c):
-            col = kk_scr[pl.ds(i, nh, stride=c), :].T  # [c, L]
-            kkl_scr[i // b, i % b] = col[(i // b) * b : (i // b + 1) * b]
+            kk = _kk(k_ref, (p // hk) * c, (p // hk) * c, c, p % hk, dk)
+            # Row i < b holds both diagonal blocks' row i: half the strided loads and transposes.
+            kk_scr[pl.ds(p * kp, b)] = jnp.where(left, kk[:b], kk[b:])
+            kk_scr[pl.ds(p * kp + b, b)] = kk[b:]
+        for i in range(b):
+            col = kk_scr[pl.ds(i, nh, stride=kp), :].T  # [c, L]
+            for blk in range(m):
+                kkl_scr[blk, i] = col[blk * b : (blk + 1) * b]
 
     for blk in range(m):
         _fs_block(kkl_scr.at[blk], gl_ref.at[blk], bl_ref.at[blk], tl_scr.at[blk])
     for i in range(b):
-        td_scr[pl.ds(i, nh, stride=b), :] = jnp.concatenate(
+        td_scr[pl.ds(i, nh, stride=tp), :] = jnp.concatenate(
             [tl_scr[blk, i] for blk in range(m)], 0).T
 
     # The MXU rounds f32 operands to bf16 (RNE): cast first, packed operands halve the pushes.
     dot = lambda x, y: jnp.dot(x.astype(BF16), y.astype(BF16), preferred_element_type=F32)
-    left = jax.lax.broadcasted_iota(jnp.int32, (b, c), 1) < b
     zero = jnp.zeros((b, b), F32)
     for p in range(nh):
         ci, h = p // hk, p % hk
-        d = td_scr[pl.ds(p * b, b), :]
+        d = td_scr[pl.ds(p * tp, b), :]
         gr = gr_ref[ci, h, pl.ds(r, 1), :]
         br = br_ref[ci, h, pl.ds(r, 1), :]
         gi = jnp.broadcast_to(gr[:, b:], (b, b)).T  # [i, j] = g_(b+i)
-        e = kk_scr[pl.ds(p * c + b, b), pl.ds(0, b)] * jnp.exp(gi - gr[:, :b])
+        e = kk_scr[pl.ds(p * kp + b, b), pl.ds(0, b)] * jnp.exp(gi - gr[:, :b])
         t21 = -dot(d[:, b:] * br[:, b:], dot(e, d[:, :b]))
         lo = jnp.where(left, d, 0.0)
         hi = jnp.where(left, jnp.concatenate([t21, zero], 1), d)
@@ -284,13 +290,16 @@ def _wy_inverse(k: jax.Array, g: jax.Array, bt: jax.Array, gl: jax.Array,
         nh = n * hk  # FS lanes: (chunk, qk head), one grid step per v head rep
         vec = pl.BlockSpec((m, None, fs, nh), lambda r: (0, r, 0, 0))
         full = lambda x: pl.BlockSpec(x.shape, lambda r: (0,) * x.ndim)
+        # Row pitches of the strided scratches: Mosaic splits a strided access with a pitch of
+        # 16k rows into 8 one-sublane ops, an odd multiple of 8 into 2.
+        kp, tp = c + 8, fs + 8
         return pl.pallas_call(
-            _fs_couple_kernel, grid=(rep,),
+            functools.partial(_fs_couple_kernel, kp=kp, tp=tp), grid=(rep,),
             in_specs=[pl.BlockSpec(memory_space=pl.ANY), vec, vec, full(g), full(bt)],
             out_specs=pl.BlockSpec((None, n, hk, c, c), lambda r: (r, 0, 0, 0, 0)),
             out_shape=jax.ShapeDtypeStruct((rep, n, hk, c, c), BF16),
-            scratch_shapes=[pltpu.VMEM((nh * c, c), F32), pltpu.VMEM((m, fs, fs, nh), F32),
-                            pltpu.VMEM((m, fs, fs, nh), F32), pltpu.VMEM((nh * fs, c), F32),
+            scratch_shapes=[pltpu.VMEM((nh * kp, c), F32), pltpu.VMEM((m, fs, fs, nh), F32),
+                            pltpu.VMEM((m, fs, fs, nh), F32), pltpu.VMEM((nh * tp, c), F32),
                             pltpu.VMEM(k2.shape, k2.dtype), pltpu.SemaphoreType.DMA((n,))],
             compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",),
                                                  vmem_limit_bytes=48 * 2**20),
@@ -587,21 +596,25 @@ def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, t_ref, gr_ref, nw_ref,
         a_copy.start()
         wz_copy(0).start()
 
+    def own_x0(j: int):
+        for h in range(wg):
+            land[j, h] = x0_ref[j * wg + h].T
+
     @pl.when(s == 0)
     def _():
         for i in range(nd):
             pl.semaphore_signal(barrier, inc=1, **dev(jnp.int32(i)))
-        for j in range(go):
-            for h in range(wg):
-                x0t[j, h] = x0_ref[j * wg + h].T
 
+        # Device 0's own groups go straight to land (no copy, no wait); group 0's first.
         @pl.when(me == 0)
         def _():
-            for j in range(go):
-                pltpu.make_async_copy(x0t.at[j], land.at[j], recv.at[j]).start()
+            own_x0(0)
 
         @pl.when(me != 0)
         def _():
+            for j in range(go):
+                for h in range(wg):
+                    x0t[j, h] = x0_ref[j * wg + h].T
             pl.semaphore_wait(barrier, nd)
             for j in range(go):
                 gid = me * go + j
@@ -650,7 +663,9 @@ def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, t_ref, gr_ref, nw_ref,
 
     @pl.when(jnp.logical_and(s >= me, s < me + ng))
     def _():
-        push(land.at[g], land.at[g], recv.at[g], me).wait_recv()
+        @pl.when(jnp.logical_or(me != 0, g >= go))
+        def _():
+            push(land.at[g], land.at[g], recv.at[g], me).wait_recv()
 
         t_of = lambda ci, h: t_ref[h, ci]
         ready = g < nf * zg
@@ -682,6 +697,11 @@ def _gdn_wave_kernel(me_ref, q_ref, k_ref, v_ref, t_ref, gr_ref, nw_ref,
         @pl.when(ready)
         def _():
             y_copy(g).start()
+
+    @pl.when(jnp.logical_and(me == 0, s == 0))
+    def _():
+        for j in range(1, go):
+            own_x0(j)
 
     @pl.when(s == pl.num_programs(0) - 1)
     def _():
