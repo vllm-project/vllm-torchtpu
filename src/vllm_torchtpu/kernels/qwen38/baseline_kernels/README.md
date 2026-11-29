@@ -1,0 +1,21 @@
+# Kernels copied from the q38mm baseline tree
+
+Source: the vllm-torchtpu development tree the q38mm baseline measurement ran,
+`src/vllm_torchtpu/kernels/`:
+
+| here | source |
+|---|---|
+| sparsecore_topk.py | deepseek_v4/sparsecore_topk.py |
+| streamindex_topk/{streamindex_topk,metadata,bref_override,config,components,topk_backend,dcp_sc_compact}.py | deepseek_v4/streamindex_topk/ |
+| indexer_components.py | qwen4_exp/indexer_components.py |
+| block_sparse_gqa_prefill.py | qwen4_exp/block_sparse_gqa_prefill.py (PAIRED_PAGE_VMEM_MIB inlined from prefill_tiles.py) |
+| fused_dcp_blocks.py, dcp_select.py, rounding.py | qwen4_exp/ |
+| rpa_utils.py | experimental/batched_rpa/utils.py |
+
+Edits: imports made package-relative (no torch / vllm / vllm_torchtpu), loggers are stdlib logging,
+the baseline's env knobs are fixed at the measurement's values (their other branches
+removed), and kernel code is otherwise unchanged apart from type-narrowing asserts.
+
+Not copied: the KV / compressed-key write kernels (kv_write_prefill.py, compressed_write.py). q38jax
+chunks start and end on DCP page pairs (c0, T multiples of 1024), so each device's writes are one
+dynamic_update_slice (fast.qsa_local).
