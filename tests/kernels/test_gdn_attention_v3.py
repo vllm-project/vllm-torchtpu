@@ -41,6 +41,7 @@ from vllm_torchtpu.kernels.gdn.v3 import (
     config,
     memory_ref,
     tiling,
+    triangular_solve,
     wrapper,
 )
 
@@ -462,7 +463,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
         rhs = jnp.ones((2, 128, 128), dtype=jnp.float32)
 
         for fork_name, mod in (
-            ("v3", compute_gdn),
+            ("v3", triangular_solve),
             ("gdn_pcp_fused", pcp_compute_gdn),
         ):
             with self.subTest(fork=fork_name):
@@ -604,10 +605,13 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
         # rounds their inputs to bf16, which is below this test's resolution.
         with jax.default_matmul_precision("highest"):
             reference = jnp.linalg.inv(t)
-            for fork_name, compute_mod, _ in _CHUNKED_IMPLS:
+            for fork_name, solve_mod in (
+                ("v3", triangular_solve),
+                ("pcp_fused", pcp_compute_gdn),
+            ):
                 for block_size in (16, 8, 5, 4, 2):
                     with self.subTest(fork=fork_name, block_size=block_size):
-                        inv = compute_mod.solve_triangular_rhs(
+                        inv = solve_mod.solve_triangular_rhs(
                             strict, eye, block_size=block_size
                         )
                         np.testing.assert_allclose(inv, reference, rtol=1e-4, atol=1e-4)
@@ -1588,8 +1592,9 @@ class GDNChunkedComputeTest(parameterized.TestCase):
         )
         rhs = jax.random.normal(k1, (num_heads, chunk, d_v), dtype=jnp.float32)
 
+        solve_mod = triangular_solve if compute_mod is compute_gdn else compute_mod
         with jax.default_matmul_precision("float32"):
-            solved = compute_mod.solve_triangular_rhs(
+            solved = solve_mod.solve_triangular_rhs(
                 strict_lower, rhs, block_size=block_size
             )
             ref = jnp.linalg.solve(t, rhs)
