@@ -14,6 +14,31 @@ chunks (48 requests × 6 verify tokens at full load), and the 2048-row bucket
 uses one chunk. Other buckets up to 512 rows use one chunk, and larger buckets
 use 128-row chunks.
 
+Match buckets to the query rows a rank commonly schedules. For example,
+48 requests verifying six tokens each fill 288 rows, while sixteen new
+128-token prompts fill 2048 rows. A smaller batch can also enter a larger
+bucket when another data-parallel rank needs it.
+
+The following four-chip v7x measurements used synthetic inputs and 64 local
+query heads. Times are median gather + attention call latency in microseconds
+over 24 interleaved rounds. Each row compares two chunk sizes at the **same
+padded bucket**. Bold marks the chunk size selected by the adapter.
+
+| Query rows per rank | Workload (active requests × new query rows) | Prior context per request | Split chunk / µs | Full chunk / µs |
+| ---: | --- | ---: | ---: | ---: |
+| 288 | 48 × 6 verify | 96K | **96 / 324** | 288 / 325 |
+| 768 | 128 × 6 verify | 8K | **128 / 546** | 768 / 466 |
+| 2048 | 1 × 2048 prefill | 96K | 128 / 1195 | **2048 / 1107** |
+| 2048 | 16 × 128 prefill | 0 | 128 / 1917 | **2048 / 1466** |
+| 2048 | 1 × 1 decode, padded to 2048 | 96K | 128 / 1912 | **2048 / 1536** |
+
+Adding 768 to `compile_sizes` selects the 128-row split shown above.
+To compare serving bucket lists, replay the same request mix with each list
+so that the comparison includes padding and the rest of the model. The 2K
+rule applies to every supported local head count. At 128 local heads, a
+full chunk increased call latency by 13.2% for one long prefill and 13.7%
+for a mixed prefill/verify batch relative to 128-row chunks.
+
 Keep topology, KV dtype, scheduling, compilation buckets and speculation in
 vLLM's standard arguments. Engram placement uses the existing typed
 `--engram-config`; TPU performs host lookups rather than CUDA UVA accesses.
