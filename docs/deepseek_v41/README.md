@@ -7,6 +7,13 @@ they are no longer a selectable serving backend.
 
 ## Serving configuration
 
+Use `--compilation-config '{"compile_sizes":[288,2048]}'` to precompile those
+query-token buckets. CSA2 selects its gather chunk size at compile time from
+the padded query shape on each rank. The 288-row bucket uses three 96-row
+chunks (48 requests × 6 verify tokens at full load), and the 2048-row bucket
+uses one chunk. Other buckets up to 512 rows use one chunk, and larger buckets
+use 128-row chunks.
+
 Keep topology, KV dtype, scheduling, compilation buckets and speculation in
 vLLM's standard arguments. Engram placement uses the existing typed
 `--engram-config`; TPU performs host lookups rather than CUDA UVA accesses.
