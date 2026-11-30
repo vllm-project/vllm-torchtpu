@@ -210,7 +210,22 @@ def combine_mix(
     lc: phase-2 lane chunk; dk: wd K chunks.
     """
     ids = jnp.stack([jnp.asarray(i, jnp.int32) for i in idx] or [jnp.int32(0)])
-    return _combine_mix(x, out, inj_prev, p, ids, emit_x, lc, dk)
+    t = x.shape[0]
+    pad = -t % 8  # the kernel takes whole 8-row sublane tiles; padded rows are dropped
+    if pad == 0:
+        return _combine_mix(x, out, inj_prev, p, ids, emit_x, lc, dk)
+
+    def grow(a: jax.Array | None) -> jax.Array | None:
+        return None if a is None else jnp.pad(a, ((0, pad), (0, 0)))
+
+    xp = jnp.pad(x, ((0, pad), (0, 0)))
+    xo, bi, inj = _combine_mix(xp, grow(out), grow(inj_prev), p, ids, emit_x, lc, dk)
+    if out is not None and emit_x:
+        assert xo is not None
+        xo = xo[:t]
+    else:
+        xo = x if emit_x else None
+    return xo, bi[:t], None if inj is None else inj[:t]
 
 
 @functools.partial(jax.jit, static_argnums=(5, 6, 7))
@@ -231,10 +246,10 @@ def _combine_mix(
         raise ValueError(f"hc_decode: lc {lc} must be a multiple of 128 dividing {C.H}")
     if dk < 1 or C.HS % dk or (C.HS // dk) % 128:
         raise ValueError(f"hc_decode: dk {dk} must split {C.HS} into 128-lane chunks")
-    if t % 8 or x.dtype != BF16:
-        raise ValueError(
-            f"hc_decode: rows {t} not a multiple of 8 or x {x.dtype} not bf16"
-        )
+    if t % 8:
+        raise ValueError(f"hc_decode: rows {t} not a multiple of 8")
+    if x.dtype != BF16:
+        raise ValueError(f"hc_decode: x {x.dtype} not bf16")
     norm = p["norm"]
     if norm.shape[-2:] != (1, C.HS):
         norm = norm.reshape(norm.shape[:-1] + (1, C.HS))
