@@ -400,8 +400,12 @@ def k17_opt() -> tuple[str, ...]:
 # (``[columns, 128]``, `msa_dcp.local_candidates`), so the picks glue gathers
 # live rows instead of relayouting the worst-case width. Probes: "probe_cg"
 # (one copy of a group's 64 pages from its first page: wrong pages),
-# "probe_lw" (wait for a group's pages after scoring them).
-_K20_ITEMS = ("fb", "fw", "sp", "sk", "cr", "pp", "probe_cg", "probe_lw")
+# "probe_lw" (wait for a group's pages after scoring them). "ds": one kernel
+# body for all ring slots (traced slot index) instead of one per slot; "oc":
+# one body per slot that scores all of a group's chunks (not one per count):
+# both shrink the kernel's code (per-slot x per-count bodies spanned several
+# instruction overlays, reloaded as grid steps rotate slots).
+_K20_ITEMS = ("fb", "fw", "sp", "sk", "cr", "pp", "ds", "oc", "probe_cg", "probe_lw")
 _K20_LOGGED = False
 
 
@@ -1368,6 +1372,26 @@ def _kernel_v3(
         counts = list(range(1, num_chunks + 1))
     live_chunks = jnp.minimum(-(-live // chunk), num_chunks)
     next_is_full = next_live >= pages_per_step
+    if "oc" in k20 and not defer and not lane_maxima:
+        # K20 "oc": one count, every chunk scored (a group's chunks past its
+        # last page score stale words at scale 0; those columns are never read).
+        counts = [num_chunks]
+    if "ds" in k20 and not defer and not lane_maxima:
+        # K20 "ds": one body for all ring slots (the slot a traced index): the
+        # per-slot bodies made the kernel span several instruction overlays,
+        # reloaded as the steps rotate through the slots.
+        dyn_slot = step % slots
+        for i, n in enumerate(counts):
+            lo = counts[i - 1] if i else 0
+            cond = (live_chunks > lo) & (live_chunks <= n)
+            if not full_bodies:
+                pl.when(cond)(functools.partial(body, dyn_slot, n))
+                continue
+            pl.when(cond & next_is_full)(functools.partial(body, dyn_slot, n, True))
+            pl.when(cond & jnp.logical_not(next_is_full))(
+                functools.partial(body, dyn_slot, n)
+            )
+        return
     for slot in range(slots):
         for i, n in enumerate(counts):
             lo = counts[i - 1] if i else 0
