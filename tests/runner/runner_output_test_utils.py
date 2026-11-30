@@ -253,6 +253,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
     num_reqs = len(req_ids)
     attributes = dict(
         _routed_experts=None,
+        _device_decode=None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
         _pp_is_first=True,

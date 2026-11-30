@@ -234,7 +234,6 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
         2,
         MagicMock(side_effect=[(out, None) for out in chunk_outputs]),
         _pp_handoff=None if pp_is_last else handoff,
-        _device_decode=None,
         _pp_is_last=pp_is_last,
         _pp_take_topk_indices=lambda *_args: None,
         _pp_outgoing_tensors=lambda tensors, _rows: tensors,

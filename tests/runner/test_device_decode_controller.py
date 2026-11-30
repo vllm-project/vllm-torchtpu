@@ -25,6 +25,7 @@ from device_decode_test_utils import (
     SimEngine,
     make_runner,
 )
+from vllm.config.aux_output import AuxOutputConfig
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
@@ -97,8 +98,16 @@ EXCLUDED = {
         setattr(r.parallel_config, "enable_expert_parallel", True),
     ),
     "VLLM_TPU_MOST_MODEL_LEN": lambda r: setattr(r, "most_model_len", 64),
-    "TPU_GREEDY_TOP_TOKENS": lambda r: setattr(r, "_greedy_head_owner", object()),
+    "greedy top tokens": lambda r: setattr(r, "_greedy_head_owner", object()),
     "TPU_DP_VOCAB_PARALLEL": lambda r: setattr(r, "_dp_vocab_logits", True),
+    "vocab-parallel sampling": lambda r: setattr(
+        r, "_distributed_sampling_owner", object()
+    ),
+    "routed experts": lambda r: setattr(
+        r.vllm_config,
+        "aux_output_config",
+        AuxOutputConfig(enable_return_routed_experts=True),
+    ),
     "enforce_eager": lambda r: setattr(r.model_config, "enforce_eager", True),
 }
 

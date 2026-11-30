@@ -28,14 +28,13 @@ from unittest.mock import MagicMock
 import numpy as np
 import torch
 from vllm import SamplingParams
+from vllm.config.aux_output import AuxOutputConfig
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     NewRequestData,
     SchedulerOutput,
 )
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
-from vllm.v1.worker import gpu_model_runner
-from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
@@ -49,6 +48,8 @@ from vllm_torchtpu.runner.tpu_runner import (
     _get_req_paddings,
 )
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUModelRunnerOutput
+from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import InputBatch
 
 FLAG = "VLLM_TPU_DEVICE_DECODE"
 MAX_NUM_REQS = 16
@@ -162,6 +163,7 @@ def make_runner(
         parallel_config=r.parallel_config,
         scheduler_config=r.scheduler_config,
         kv_transfer_config=None,
+        aux_output_config=AuxOutputConfig(),
     )
     r.sequence_layout_planner = AllSequenceLayoutPlanner()
     r.pcp_manager = None
@@ -214,6 +216,7 @@ def make_runner(
     r._hidden_states_dtype = torch.float32
     r._update_num_xla_graphs = lambda *_args, **_kwargs: None
     r._greedy_head_owner = None
+    r._distributed_sampling_owner = None
     r._dp_vocab_logits = False
     r.sample_from_logits_func = r.sample_from_logits
     r._device_decode = None

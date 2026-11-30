@@ -159,8 +159,15 @@ class DeviceDecodeController:
             ("KV transfer", r.vllm_config.kv_transfer_config is not None),
             ("DP lockstep", r._dp_lockstep_enabled()),
             ("VLLM_TPU_MOST_MODEL_LEN", r.most_model_len is not None),
-            ("TPU_GREEDY_TOP_TOKENS", r._greedy_head_owner is not None),
+            # Set by TPU_GREEDY_TOP_TOKENS, and by tpu_vocab_parallel_sampling
+            # "greedy" or "all": greedy rows sample without the full logits.
+            ("greedy top tokens", r._greedy_head_owner is not None),
             ("TPU_DP_VOCAB_PARALLEL", r._dp_vocab_logits),
+            # tpu_vocab_parallel_sampling "all": random rows too. A device step
+            # samples from the full logits.
+            ("vocab-parallel sampling", r._distributed_sampling_owner is not None),
+            # A device step returns no routed experts.
+            ("routed experts", r.vllm_config.aux_output_config.enabled),
             ("enforce_eager", r.model_config.enforce_eager),
         )
         return [name for name, unsupported in checks if unsupported]
