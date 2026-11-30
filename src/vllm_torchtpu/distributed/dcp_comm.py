@@ -27,10 +27,11 @@ def _fake_lse_rescale_head_major(
     output: torch.Tensor,
     lse: torch.Tensor,
     merged_lse: torch.Tensor,
-    *args: str,
+    out_dtype: str,
+    right_size: bool = False,
 ) -> torch.Tensor:
     tokens, heads, dim = output.shape
-    return output.new_empty((heads, tokens, dim), dtype=getattr(torch, args[0]))
+    return output.new_empty((heads, tokens, dim), dtype=getattr(torch, out_dtype))
 
 
 # Registered at import: Dynamo cannot trace a lock-guarded registration.
@@ -38,6 +39,17 @@ _lse_rescale_head_major = pallas.jax_op(
     "pallas::lse_rescale_head_major", lse_rescale_head_major
 )
 _lse_rescale_head_major.register_fake(_fake_lse_rescale_head_major)
+
+
+def _right_size_args() -> tuple[bool, ...]:
+    """The optional `right_size` argument of the lse_rescale_head_major op,
+    from TPU_LSE_RESCALE_RIGHT_SIZE, read here at the call site (the kernel
+    module reads no settings). Flag off: no argument, so the op's four-argument
+    call. It reads no tensor: the backbone traces with the token dim symbolic,
+    and the kernel checks its own static token count against its table."""
+    from vllm_torchtpu import envs
+
+    return (True,) if envs.TPU_LSE_RESCALE_RIGHT_SIZE else ()
 
 
 @overload
@@ -95,8 +107,10 @@ def cp_lse_ag_out_rs(
     if output.device.type == "tpu":
         # Head-major, so the reduce-scatter's leading axis is the heads and
         # it reads the weighted partial without a transposing copy.
-        wire = str(rs_dtype or torch.float32).removeprefix("torch.")
-        weighted = _lse_rescale_head_major(output, lse, merged_lse, wire, *_sized(lse))
+        wire_dtype = str(rs_dtype or torch.float32).removeprefix("torch.")
+        weighted = _lse_rescale_head_major(
+            output, lse, merged_lse, wire_dtype, *_right_size_args()
+        )
         merged = group.reduce_scatter(weighted, dim=0).transpose(0, 1).contiguous()
     else:
         # where, not *: a zero-weight partial may be NaN (NaN * 0 = NaN).
@@ -113,26 +127,3 @@ def cp_lse_ag_out_rs(
     heads = merged.shape[1]
     start = int(group.rank_in_group) * heads
     return merged, merged_lse[:, start : start + heads]
-
-
-# Appended after every other line so that no line above moves: the lowered
-# programs carry this file's line numbers in their stack frames, and a served
-# program must stay byte-identical where the token list leaves it unchanged.
-# The fake above takes `*args` (out_dtype, then the optional `sized`) for the
-# same reason.
-def _sized(lse: torch.Tensor) -> tuple[str, ...]:
-    """The optional `sized` argument of the lse_rescale_head_major op.
-    TPU_LSE_RESCALE_RIGHT_SIZE and its token list are read here, at the call
-    site, so the kernel module reads no settings. Flag on: every call passes
-    the whole list as one comma string, and the kernel sizes a call only if its
-    own token count (static there) is listed. Flag off: the op's four-argument
-    call as before. Nothing here reads `lse`: the backbone traces with the token
-    dim symbolic, so a branch or a str() on its size cannot trace, and a token
-    gate must not live in the traced caller. `lse` stays in the signature so
-    that the call sites' lines do not change."""
-    from vllm_torchtpu import envs
-
-    del lse
-    if not envs.TPU_LSE_RESCALE_RIGHT_SIZE:
-        return ()
-    return (",".join([str(t) for t in envs.TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS]),)

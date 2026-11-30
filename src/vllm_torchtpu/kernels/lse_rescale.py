@@ -52,7 +52,7 @@ def lse_rescale_head_major(
     lse: jax.Array,
     merged_lse: jax.Array,
     out_dtype: str,
-    sized: str = "",
+    right_size: bool = False,
 ) -> jax.Array:
     """`out[h, t] = output[t, h] * exp(lse[t, h] - merged_lse[t, h])` in
     `out_dtype`, and 0 where that weight is 0.
@@ -61,8 +61,8 @@ def lse_rescale_head_major(
       output: `[T, H, D]`, a rank's partial attention output.
       lse: `[T, H]` f32, its log-sum-exp; merged_lse: the same over every rank.
       out_dtype: dtype name of the result.
-      sized: comma list of the token counts whose scoped VMEM limit is sized to
-        the blocks instead of 3/4 of VMEM ("" = none); the caller chooses it.
+      right_size: size the scoped VMEM limit to the blocks instead of 3/4 of
+        VMEM, if the token count is in LSE_RESCALE_RIGHT_SIZE_TOKENS.
     Returns `[H, T, D]` in `out_dtype`.
     """
     tokens, heads, dim = output.shape
@@ -85,7 +85,9 @@ def lse_rescale_head_major(
         out_shape=jax.ShapeDtypeStruct((heads, tokens, dim), dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=_head_major_vmem_limit(info, block, output, dtype, sized),
+            vmem_limit_bytes=_head_major_vmem_limit(
+                info, block, output, dtype, right_size
+            ),
         ),
     )(lse, merged_lse, output)
 
@@ -174,43 +176,35 @@ def lse_rescale_quantize(
     )(lse, merged_lse, output)
 
 
-# `sized`: lse_rescale_head_major's scoped VMEM limit is sized to its blocks, as
-# lse_rescale_quantize sizes its own, instead of 3/4 of VMEM, for the token counts
-# the caller lists (TPU_LSE_RESCALE_RIGHT_SIZE with
-# TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS, read at the call site; this module reads no
-# settings). At 64 tokens the full reservation leaves no VMEM for the o_proj matmul
-# that follows, so its 12 MiB weight prefetch cannot start until this kernel ends.
-# Every other token count keeps 3/4 of VMEM. These helpers sit after the kernels
-# so that no line above them moves: with `sized` empty the lowered program is the
-# one without them, debug locations included.
-LSE_RESCALE_RIGHT_SIZE_TOKENS = (64,)  # the default list of the setting
-
-
-def _sized_tokens(sized: str) -> tuple[int, ...]:
-    """The token counts of a comma list such as "64" or "64,80"."""
-    return tuple(sorted({int(t) for t in sized.split(",") if t.strip()}))
+# The token counts at which lse_rescale_head_major sizes its scoped VMEM limit to
+# its blocks, as lse_rescale_quantize sizes its own, when the caller passes
+# right_size (TPU_LSE_RESCALE_RIGHT_SIZE, read at the call site). Every other
+# call reserves 3/4 of VMEM. In the compiled 64-token GLM-5.2 DCP decode program
+# measured, XLA did not prefetch o_proj's weight across this kernel with the 3/4
+# reservation and did with the sized one; 64 is the count measured faster.
+LSE_RESCALE_RIGHT_SIZE_TOKENS = (64,)
 
 
 def _head_major_vmem_limit(
-    info, block: int, output: jax.Array, dtype, sized: str = ""
+    info, block: int, output: jax.Array, dtype, right_size: bool = False
 ) -> int:
     """Scoped VMEM limit of lse_rescale_head_major. Read at trace time."""
     tokens, heads, dim = output.shape
     full = info.vmem_capacity_bytes * 3 // 4
-    if tokens not in _sized_tokens(sized):
+    if not right_size or tokens not in LSE_RESCALE_RIGHT_SIZE_TOKENS:
         return full
 
     def padded(rows, cols, itemsize):
-        """Bytes of a [rows, cols] buffer in VMEM: Mosaic pads the last dim to
-        128 lanes and the second-minor dim to the dtype's sublane tile."""
+        """Bytes of a [rows, cols] buffer in VMEM, padded to whole tiles: 128
+        lanes by the dtype's sublane tile (get_tpu_info().num_sublanes x 4 /
+        itemsize)."""
         sublanes = info.num_sublanes * 4 // itemsize
         return pl.cdiv(rows, sublanes) * sublanes * pl.cdiv(cols, 128) * 128 * itemsize
 
-    # One step's partial and result blocks as Mosaic lays them out.
+    # One grid step's partial and result blocks.
     block_bytes = block * padded(heads, dim, output.dtype.itemsize) + heads * padded(
         block, dim, dtype.itemsize
     )
     # Two buffers of each, the whole-block relayout and as much again (which
-    # also holds the two lane-padded lse blocks), plus 4 MiB for Mosaic's own
-    # scratch.
+    # also holds the two lane-padded lse blocks), plus 4 MiB of headroom.
     return min(4 * block_bytes + (4 << 20), full)

@@ -21,7 +21,6 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_VSPACE_FUSED: bool = False
     TPU_DCP_MLA_OPROJ_ALL_REDUCE: bool = False
     TPU_LSE_RESCALE_RIGHT_SIZE: bool = False
-    TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS: list[int] = [64]
     TPU_DCP_MLA_TOKEN_SPLIT: bool = False
     TPU_DCP_MLA_TOKEN_SPLIT_MIN_TOKENS: int = 1024
     TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS: int = 512
@@ -926,21 +925,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Size lse_rescale_head_major's scoped VMEM limit to its blocks (4 x the
     # tile-padded partial + result block + 4 MiB, at most 3/4 of VMEM) at the
-    # decode token counts in TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS instead of
-    # reserving 3/4 of VMEM, so the o_proj weight prefetch that follows can start
-    # while it runs. Read at trace time, at the call site (dcp_comm). Off by
-    # default: measured faster only at 64 tokens, on GLM-5.2 NVFP4 DCP8 decode with
-    # the 64-token MLA output in VMEM (TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS=64); other
-    # models, DCP sizes and token counts are unmeasured (80 tokens gave a smaller
-    # gain and is not in the default list). A serving A/B in another configuration
-    # decides whether it defaults on there. Turn on with TPU_LSE_RESCALE_RIGHT_SIZE=1.
+    # decode token counts in lse_rescale.LSE_RESCALE_RIGHT_SIZE_TOKENS (64)
+    # instead of reserving 3/4 of VMEM, so the o_proj weight prefetch that follows
+    # can start while it runs. Read at trace time, at the call site (dcp_comm).
+    # Off by default: measured faster only at 64 tokens, on GLM-5.2 NVFP4 DCP8
+    # decode with the 64-token MLA output in VMEM (TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS
+    # = 64) and a bf16 merge wire (TPU_DCP_MERGE_RS_BF16=1); other models, DCP
+    # sizes and token counts are unmeasured (80 tokens gave a smaller gain and is
+    # not in the table). A serving A/B in another configuration decides whether
+    # it defaults on there.
     "TPU_LSE_RESCALE_RIGHT_SIZE": env_bool("TPU_LSE_RESCALE_RIGHT_SIZE", default=False),
-    # The token counts TPU_LSE_RESCALE_RIGHT_SIZE applies to, as a comma list;
-    # unset or empty = 64, the measured count
-    # (lse_rescale.LSE_RESCALE_RIGHT_SIZE_TOKENS). Read only when that flag is on.
-    "TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS": lambda: (
-        _positive_int_list("TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS") or [64]
-    ),
     # Prototype. Backbone prefill buckets of at least
     # TPU_DCP_MLA_TOKEN_SPLIT_MIN_TOKENS split their query tokens over the DCP
     # lanes (tp // dcp > 1) instead of the heads: each lane attends its half of
