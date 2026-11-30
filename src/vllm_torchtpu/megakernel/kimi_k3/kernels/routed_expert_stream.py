@@ -101,6 +101,9 @@ STAGE_NEXT_ROWS = True  # gathered path: the next visit's first pass operands ar
 EARLY_START_ROWS = 1  # the M whose first expert loads the caller starts early (see :func:`_stream_single`)
 COMPACT_ORDER_ROW = 6  # the compact tables' rows 6 and 7 (spare) hold final_groups' order (see :func:`_group_order`)
 LEAD_LOADS = 1  # early setup: ring loads started from the count row, before the expert tables are built; the others after the visit order
+NARROW_ROWS = 2  # largest visit of the narrow pass (``KernelConfig.routed_expert_narrow_shapes``, :func:`_narrow_block_dot`)
+NARROW_TILE = 256  # contraction width of one narrow dot
+NARROW_GROUPS = NARROW_TILE // 32  # blocks of a narrow dot: one per sublane of a row's partial
 
 
 def _phase(name):
@@ -197,6 +200,66 @@ def _block_dot(act, packed, scales, k, n, *, dot_tile, adt, first_block=0):
     return acc
 
 
+def _narrow_masked(a, off, width):
+    """Row-major masked activation rows ``[rows * GROUPS, width]``: row ``GROUPS * r + b`` keeps row ``r``'s 32 lanes of block ``b``
+    and is zero elsewhere (rows of blocks past ``width`` are zero), so one dot puts each block of each row on its own sublane."""
+    rows = a.shape[0]
+    lane = lax.broadcasted_iota(I32, (NARROW_GROUPS, width), 1) // BLOCK
+    block = lax.broadcasted_iota(I32, (NARROW_GROUPS, width), 0)
+    out = [
+        jnp.where(lane == block, jnp.broadcast_to(a[r : r + 1, off : off + width].astype(F32), (NARROW_GROUPS, width)), 0.0)
+        for r in range(rows)
+    ]
+    return jnp.concatenate(out, axis=0).astype(_ADT)
+
+
+def _narrow_block_dot(act, packed, scales, k, n, *, first_block=0, scale_words=None):
+    """:func:`_block_dot` for a visit of at most ``NARROW_ROWS`` rows (``KernelConfig.routed_expert_narrow_shapes``).
+
+    Each ``NARROW_TILE``-wide dot gives every row its ``NARROW_GROUPS`` blocks on the sublanes of one f32 tile (row-major masked rows),
+    so one multiply by an aligned load of the blocks' scale rows and one add serve all of them: the accumulator holds per row
+    ``NARROW_GROUPS`` running sums (sublane ``g``: the blocks ``g`` mod ``NARROW_GROUPS`` in order), combined at the end by a fixed tree.
+    The products and scales are :func:`_block_dot`'s; the f32 block sum is reassociated (not bit-exact with it), and the pops and
+    epilogue fall by the four row groups of a ``TILE``-row pass that a one- or two-row visit leaves empty.
+
+    ``scale_words`` (a gate/up entry's ``GU_SCALE_ROWS`` repacked scale rows, ``scales`` unused): each dot's multipliers straight from
+    the bytes (its blocks are eight rows of one byte plane), so the visit need not expand the entry's scales first.
+    """
+    rows = act.shape[0]
+    acc = jnp.zeros((rows * NARROW_GROUPS, n), F32)
+    parts = packed if isinstance(packed, tuple) else (packed,)
+    start = 0
+    while start < k:
+        size = min(DOT_BLOCK, k - start)
+        values = jnp.concatenate(
+            [pltpu.bitcast(part[start // 8 : (start + size) // 8, :], jnp.float4_e2m1fn) for part in parts], axis=1
+        ).astype(FP8)
+        a = act[:, start : start + size]
+        for off in range(0, size, NARROW_TILE):
+            width = min(NARROW_TILE, size - off)
+            blocks = width // BLOCK
+            part = lax.dot_general(
+                _narrow_masked(a, off, width), values[off : off + width], (((1,), (0,)), ((), ())), preferred_element_type=F32,
+            )
+            row = first_block + (start + off) // BLOCK
+            if scale_words is None:
+                scale = scales[pl.ds(row, blocks), :]
+            else:
+                assert blocks == NARROW_GROUPS and row % NARROW_GROUPS == 0, (row, blocks)
+                word = scale_words[pl.ds(row % GU_SCALE_ROWS, blocks), :]
+                scale = lax.bitcast_convert_type(_byte_to_f32_bits(word, row // GU_SCALE_ROWS), F32)
+            if blocks < NARROW_GROUPS:  # the empty groups' partials are zero: scale them by zero, not by rows past the blocks
+                scale = jnp.concatenate([scale, jnp.zeros((NARROW_GROUPS - blocks, n), F32)], axis=0)
+            acc = acc + part * jnp.concatenate([scale] * rows, axis=0)
+        start += size
+    acc = acc.reshape(rows, NARROW_GROUPS, n)
+    width = NARROW_GROUPS
+    while width > 1:  # fixed pairwise tree over the groups: g + g + width / 2
+        width //= 2
+        acc = acc[:, :width] + acc[:, width : 2 * width]
+    return acc[:, 0]
+
+
 _ADT = FP8
 
 
@@ -204,10 +267,11 @@ GATE_UP_SCALE_ROWS = GU_BLOCKS  # expanded gate/up multipliers of an entry, one 
 DOWN_SCALE_ROWS = 3 * DN_SCALE_ROWS  # expanded down multipliers of both entries: row 12 h + b, block b of entry h
 
 
-def _expand_scales(gate_up_ring, down_ring, gate_up_scales, down_scales, slot):
+def _expand_scales(gate_up_ring, down_ring, gate_up_scales, down_scales, slot, gate_up=True):
     """The repacked layout's scale rows of ``slot`` -> f32 multipliers: gate/up row ``b`` of an entry, natural block ``b``; down rows as
     ``DOWN_SCALE_ROWS`` (see :mod:`routed_expert_layout` for the encodings). Native rings: the same multipliers from Kimi's E8M0 bytes
-    (an E8M0 exponent is the f32 exponent field), entry ``h`` taking the gate and up columns ``[h * WS, (h + 1) * WS)`` of their halves."""
+    (an E8M0 exponent is the f32 exponent field), entry ``h`` taking the gate and up columns ``[h * WS, (h + 1) * WS)`` of their halves.
+    ``gate_up`` False (repacked): the down multipliers only (a narrow visit reads the gate/up bytes itself)."""
     if not REPACKED:
         gate_up_bytes, down_bytes = gate_up_ring[1], down_ring[1]
         for entry in range(NSL):
@@ -216,7 +280,7 @@ def _expand_scales(gate_up_ring, down_ring, gate_up_scales, down_scales, slot):
                 gate_up_scales[entry, :, pl.ds(half * WS, WS)] = lax.bitcast_convert_type(exponents << 23, F32)
         down_scales[...] = lax.bitcast_convert_type(down_bytes[slot].astype(jnp.uint32) << 23, F32)
         return
-    for entry in range(NSL):
+    for entry in range(NSL if gate_up else 0):
         word = gate_up_ring[slot, entry, pl.ds(K // 8, GU_SCALE_ROWS), :]
         for j in range(4):
             rows = min(GU_SCALE_ROWS, GU_BLOCKS - j * GU_SCALE_ROWS)
@@ -237,22 +301,28 @@ class _SplitEntries:
         self.at[index[0]][index[1:]] = value
 
 
-def _gate_up_activation(lhs, row_scale, gate_up_ring, gate_up_scales, slot, entry):
-    """Gate/up dot of one entry and the gated activation: ``[rows, WS]`` f32 (bf16 rounded, as Kimi's loop does)."""
+def _gate_up_activation(lhs, row_scale, gate_up_ring, gate_up_scales, slot, entry, narrow=False):
+    """Gate/up dot of one entry and the gated activation: ``[rows, WS]`` f32 (bf16 rounded, as Kimi's loop does). ``narrow``: the dot
+    of :func:`_narrow_block_dot`, over the repacked layout with the multipliers read from the ring's scale rows (no expansion)."""
     if REPACKED:
         packed = gate_up_ring.at[slot, entry, pl.ds(0, K // 8), :]
-        r = _block_dot(lhs, packed, gate_up_scales.at[entry], K, 2 * WS, dot_tile=GATE_UP_DOT_TILE, adt=_ADT)
     else:  # the entry's gate and up columns of the native array as one operand (the same dot)
         packed = tuple(gate_up_ring[0].at[slot, :, pl.ds(half * NSL * WS + entry * WS, WS)] for half in range(2))
+    if narrow:
+        words = gate_up_ring.at[slot, entry, pl.ds(K // 8, GU_SCALE_ROWS), :] if REPACKED else None
+        r = _narrow_block_dot(lhs, packed, gate_up_scales.at[entry], K, 2 * WS, scale_words=words)
+    else:
         r = _block_dot(lhs, packed, gate_up_scales.at[entry], K, 2 * WS, dot_tile=GATE_UP_DOT_TILE, adt=_ADT)
     r = (r * row_scale).astype(BF16).astype(F32)
     return _gated_activation(r[:, :WS], r[:, WS:]).astype(BF16).astype(F32)
 
 
-def _down(act, down_ring, down_scales, slot, entry):
-    """Down dot of one entry: ``[rows, K]`` f32."""
+def _down(act, down_ring, down_scales, slot, entry, narrow=False):
+    """Down dot of one entry: ``[rows, K]`` f32. ``narrow``: the dot of :func:`_narrow_block_dot`."""
     q, s = _quantize(act)
     packed = (down_ring if REPACKED else down_ring[0]).at[slot, pl.ds(entry * (WS // 8), WS // 8), :]
+    if narrow:
+        return _narrow_block_dot(q, packed, down_scales, WS, K, first_block=entry * DN_BLOCKS) * s
     return _block_dot(q, packed, down_scales, WS, K, dot_tile=256, adt=_ADT, first_block=entry * DN_BLOCKS) * s
 
 
@@ -474,7 +544,7 @@ def _stream(
     latent_vmem, selected_experts, selected_probabilities, local_route_counts, probability_totals,
     gate_up_ring, down_ring, expert_output, copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None,
     before_latent=None, advance_latent=None, under_latent=None, after_latent=None, router_scores=None, sixteen_rows=False, early_setup=False,
-    final_groups=None, hot_routes=0, before_visit=None, advance_latent_ready=None,
+    final_groups=None, hot_routes=0, narrow_rows=0, before_visit=None, advance_latent_ready=None,
 ):
     """One layer of the routed-expert stream; see the module docstring. ``compact`` (a trace-time constant of ``m``) picks between the
     two row paths at the four places they differ: the compact row buffers, a pass's row fetch, the accumulator and
@@ -514,7 +584,9 @@ def _stream(
     experts stream; every group is sent by the time the stream returns (order: :func:`_group_order`).
 
     ``hot_routes`` (replica slots, 0: off): the hot routes come from ``router_scores``' lanes ``expert_replicas.ROUTES_LANE``.. and the
-    tables cover ``EXPERTS + hot_routes`` local experts, so the replica slots are visited last (and count in a group's last expert)."""
+    tables cover ``EXPERTS + hot_routes`` local experts, so the replica slots are visited last (and count in a group's last expert).
+    ``narrow_rows`` (``NARROW_ROWS`` or 0: off; with ``sixteen_rows``): a visit of at most that many rows runs one pass of exactly its
+    rows with :func:`_narrow_block_dot` (reassociated block sums) instead of a ``TILE``-row pass."""
     m, _ = selected_experts.shape
     experts = EXPERTS + hot_routes
     hot = router_scores.at[:, pl.ds(expert_replicas.ROUTES_LANE, 128)] if hot_routes else None
@@ -537,6 +609,7 @@ def _stream(
     direct = (not compact) and DIRECT_TOKENS  # rows are read as ``tokens_smem[k, expert]``: ``k`` counts from the expert's first row
     table_width = experts + 8 * SLOTS if direct else -(-m * selected_experts.shape[1] // 128) * 128 + 128
     capacity = PAIR if sixteen_rows else TILE  # rows of the largest pass
+    assert not narrow_rows or (sixteen_rows and not sequential and narrow_rows < TILE), "narrow passes ride the paired visit body"
 
     # scoped scratch in allocation order: name -> spec
     specs = {
@@ -805,8 +878,8 @@ def _stream(
             rows = token_of_row.shape[0]
             return jnp.sum(jnp.where(lax.broadcasted_iota(I32, (rows, row.shape[1]), 1) == token_of_row, row, 0.0), axis=1, keepdims=True)
 
-        def expand_slot(s_):
-            _expand_scales(gate_up_ring, down_ring, gate_up_scales, b.down_scales, s_)
+        def expand_slot(s_, gate_up=True):
+            _expand_scales(gate_up_ring, down_ring, gate_up_scales, b.down_scales, s_, gate_up=gate_up)
 
         def wait_visit(visit, s_):
             for cp in _ring_copies(copy_expert(b.table_smem[3, visit], s_)):
@@ -856,7 +929,7 @@ def _stream(
                 first = b.table_smem[4, j]
                 count = b.table_smem[4, j + 1] - first
             next_expert = b.table_smem[3, j + SLOTS]  # read here, in the compute block: only the DMA starts are left for the tail
-            if expand_at_top:
+            if expand_at_top and not narrow_rows:
                 with _phase("expert_stream_expand"):
                     expand_slot(slot)
 
@@ -868,10 +941,12 @@ def _stream(
                 else:
                     stage_rows(b.table_smem[4, following], 0)
 
-            def compute_pass(p, staged_rows=False, rows=TILE):
+            def compute_pass(p, staged_rows=False, rows=TILE, narrow=False):
                 row0 = first + p * rows
                 # the previous visit (or the prologue) staged the rows of a visit's first pass
                 lhs = b.lhs_ref[...] if staged_rows else pass_rows(row0, expert_id, rows)
+                if staged_rows and rows < TILE:
+                    lhs = lhs[:rows]
                 # after the rows: the compact path's overflow branch in pass_rows ends a block, and the scalar token lookups
                 # overlap the dots only in the block that runs them
                 token_of_row = jnp.zeros((rows, 1), I32)
@@ -886,8 +961,8 @@ def _stream(
                         for u in range(NSL)
                     ]
                 else:
-                    acts = [_gate_up_activation(lhs, sc, gate_up_ring, gate_up_scales, slot, u) for u in range(NSL)]
-                    parts = [_down(acts[u], down_ring, b.down_scales, slot, u) for u in range(NSL)]
+                    acts = [_gate_up_activation(lhs, sc, gate_up_ring, gate_up_scales, slot, u, narrow=narrow) for u in range(NSL)]
+                    parts = [_down(acts[u], down_ring, b.down_scales, slot, u, narrow=narrow) for u in range(NSL)]
                 if staged_rows:
                     # Unconditional, so it is in the same block as the dots and can fill the idle slots while the last matmul results
                     # are on their way back, which the pops below wait for.
@@ -932,7 +1007,8 @@ def _stream(
                     for cp in _ring_copies(copy_expert(next_expert, slot)):
                         cp.start()
 
-            if sixteen_rows:
+            def paired_passes():
+                """One ``TILE``-row pass, or paired passes (an odd last pass alone)."""
 
                 @pl.when(count <= TILE)
                 def _():
@@ -962,6 +1038,31 @@ def _stream(
                         if staged:
                             stage_following()
                         refill(True)
+
+            def wide_visit():
+                """A visit of more than ``narrow_rows`` rows: its scale expansion and passes as without narrow passes."""
+                with _phase("expert_stream_expand"):
+                    expand_slot(slot)
+                paired_passes()
+
+            def narrow_visit():
+                """A visit of at most ``narrow_rows`` rows: one narrow pass of exactly its rows; only the down scales are expanded."""
+                with _phase("expert_stream_expand"):
+                    expand_slot(slot, gate_up=not REPACKED)
+                for rows in range(1, narrow_rows + 1):
+
+                    @pl.when(count == rows)
+                    def _(rows=rows):
+                        with _phase("expert_stream_compute"):
+                            compute_pass(0, staged_rows=staged, rows=rows, narrow=True)
+                            refill(True)
+                        with _phase("expert_stream_accumulate"):
+                            accumulate_pass(0)
+
+            if sixteen_rows and narrow_rows:  # the wider visits' path last: it falls through to the visit's tail
+                lax.cond(count <= narrow_rows, narrow_visit, wide_visit)
+            elif sixteen_rows:
+                paired_passes()
             else:
                 with _phase("expert_stream_compute"):
                     compute_pass(0, staged_rows=staged)
@@ -1238,13 +1339,13 @@ def run_routed_expert_stream(
     gate_up_accumulator, down_accumulator, processed_routes_vmem, first_compact_source_vmem, second_compact_source_vmem,
     copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None, before_latent=None, advance_latent=None,
     under_latent=None, after_latent=None, router_scores=None, sixteen_row_passes=False, early_setup=False, final_groups=None, hot_routes=0,
-    before_visit=None, advance_latent_ready=None, **unused,
+    narrow_rows=0, before_visit=None, advance_latent_ready=None, **unused,
 ):
     """``decode_megakernel._run_routed_expert_stream``'s signature; the scale rings, accumulators and compact sources are Kimi's loop's and
     unused here (the repacked arrays carry the scales; ``unused`` absorbs Kimi's scheduling options). ``before_latent``: the wait for the
     latent all-gather, which only the gathered and compact paths overlap with their routing-only work; the one-row and dense feeds wait
     first, as the caller used to (after ``under_latent``, see ``_stream``). ``sixteen_row_passes``: the gathered and compact paths' paired passes (``_stream``'s ``sixteen_rows``);
-    ``early_setup``, ``final_groups``, ``hot_routes``, ``before_visit``, ``advance_latent_ready``: ``_stream``'s."""
+    ``early_setup``, ``final_groups``, ``hot_routes``, ``narrow_rows``, ``before_visit``, ``advance_latent_ready``: ``_stream``'s."""
     m = selected_experts.shape[0]
     gate_up_ring, down_ring = _native_rings(gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring)
     args = (
@@ -1256,6 +1357,7 @@ def run_routed_expert_stream(
         assert final_groups is None, "final_groups needs the gathered or compact stream"
         assert advance_latent is None, "the staged latent gather needs the gathered or compact stream's progress point"
         assert not hot_routes, "expert replicas need the gathered or compact stream"
+        assert not narrow_rows, "narrow passes need the gathered or compact stream"
         assert before_visit is None, "before_visit needs the gathered stream"
         if under_latent is not None:
             under_latent()
@@ -1267,4 +1369,4 @@ def run_routed_expert_stream(
     else:
         _stream(*args, **sizes, before_latent=before_latent, advance_latent=advance_latent, under_latent=under_latent, after_latent=after_latent,
                 router_scores=router_scores, sixteen_rows=sixteen_row_passes, early_setup=early_setup, final_groups=final_groups,
-                hot_routes=hot_routes, before_visit=before_visit, advance_latent_ready=advance_latent_ready)
+                hot_routes=hot_routes, narrow_rows=narrow_rows, before_visit=before_visit, advance_latent_ready=advance_latent_ready)

@@ -1059,6 +1059,10 @@ class KernelConfig:
     # Hot-expert replicas at these DP2 verify shapes (kernels/expert_replicas.py; empty:
     # off). On, every shape's program reads routed expert arrays with 16 more experts.
     routed_expert_replica_shapes: tuple[tuple[int, int], ...] = ()
+    # Narrow passes at these DP2 verify shapes (empty: off): the routed expert stream
+    # runs a visit of one or two rows as one pass of its rows (_narrow_block_dot); its
+    # f32 block sums are reassociated, so it is not bit-exact with the eight-row pass.
+    routed_expert_narrow_shapes: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if self.dsa_select_count_unroll not in (1, 2, 4):
@@ -1078,6 +1082,8 @@ class KernelConfig:
             raise ValueError("routed_expert_slots is 3 or 4")
         if self.routed_expert_replica_shapes and not self.routed_expert_repacked:
             raise ValueError("routed_expert_replica_shapes needs the repacked stream")
+        if self.routed_expert_narrow_shapes and not self.routed_expert_stream:
+            raise ValueError("routed_expert_narrow_shapes needs the routed stream")
         if self.mla_sparse_prefill not in ("off", "rows"):
             raise ValueError("mla_sparse_prefill is off or rows")
         if self.dsa_prefill_exchange not in ("off", "on", "auto"):
@@ -1163,6 +1169,8 @@ class KernelConfig:
                 del fields[name]
         if not fields["routed_expert_replica_shapes"]:
             del fields["routed_expert_replica_shapes"]  # the digests from before it
+        if not fields["routed_expert_narrow_shapes"]:
+            del fields["routed_expert_narrow_shapes"]  # the digests from before it
         blob = json.dumps(fields, sort_keys=True, default=list)
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 

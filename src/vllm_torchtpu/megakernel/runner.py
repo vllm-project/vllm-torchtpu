@@ -181,6 +181,7 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
                 routed_expert_replica_shapes=config.routed_expert_replica_shapes,
                 # The replicas' larger expert_gu join runs right after its parts.
                 load_sync_joins=bool(config.routed_expert_replica_shapes),
+                routed_expert_narrow_shapes=config.routed_expert_narrow_shapes,
                 **(kernel_config.AGGREGATE_PREFILL if aggregate else {}),
             )
         )

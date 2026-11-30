@@ -47,6 +47,7 @@ _LOADER_KEYS = {
         "shared_blocks",
         "routed_expert_fp8_activations",
         "routed_expert_replica_shapes",
+        "routed_expert_narrow_shapes",
         "synthetic_acceptance_lengths",
         "synthetic_indexer",
         "indexer_seed",
@@ -220,6 +221,21 @@ def routed_expert_replica_shapes(vllm_config: Any) -> tuple[tuple[int, int], ...
     shapes = tuple((int(requests), int(rows)) for requests, rows in value)
     if shapes and attention_dp(vllm_config) != 2:
         raise ValueError("routed_expert_replica_shapes needs attention_dp 2")
+    return shapes
+
+
+def routed_expert_narrow_shapes(vllm_config: Any) -> tuple[tuple[int, int], ...]:
+    """The attention DP2 verify shapes (requests, rows per sequence) at which the
+    routed expert stream runs a visit of one or two rows as one narrow pass
+    (``routed_expert_narrow_shapes`` in the decode role's loader config, e.g.
+    ``[[32, 4], [16, 4]]``; default none; ``kimi_k3.kernels.routed_expert_stream``).
+    Its f32 block sums are reassociated."""
+    if role(vllm_config) != "decode":
+        return ()
+    value = _loader_config(vllm_config, "decode").get("routed_expert_narrow_shapes", ())
+    shapes = tuple((int(requests), int(rows)) for requests, rows in value)
+    if shapes and attention_dp(vllm_config) != 2:
+        raise ValueError("routed_expert_narrow_shapes needs attention_dp 2")
     return shapes
 
 

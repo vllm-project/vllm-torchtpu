@@ -3153,6 +3153,7 @@ def moe(
     routed_tail_by_groups: bool = False,
     poll_latent_stage_three: bool = False,
     hot_expert_replicas: bool = False,
+    narrow_visits: bool = False,
 ) -> None:
     """Execute one mixture-of-experts layer inside a Pallas program.
 
@@ -3228,6 +3229,8 @@ def moe(
     ``hot_expert_replicas`` (KernelConfig.routed_expert_replica_shapes): the
     hot experts' visits go to the copy each step's choice picks; the router
     leaves this core's hot routes in the score workspace for the stream.
+    ``narrow_visits`` (KernelConfig.routed_expert_narrow_shapes): the stream's
+    visits of at most routed_expert_stream.NARROW_ROWS rows run its narrow pass.
     """
     batch_size, hidden_size = hidden_ref.shape
     if routed_stream is None:
@@ -5351,6 +5354,7 @@ def moe(
             "early_setup": expert_early_setup,
             "final_groups": (ROUTED_SEND_GROUP_TOKENS, send_routed_group) if early_routed_sends else None,
             "hot_routes": EXPERT_REPLICA_SLOTS if hot_expert_replicas else 0,
+            **({"narrow_rows": routed_expert_stream.NARROW_ROWS} if narrow_visits else {}),
         }
         if routed_stream
         else {}
@@ -12097,6 +12101,9 @@ def stack(
         if dp2_shape in _config().kda_projection_ahead_shapes and stream_kda_state and sequence_rows == 1 else ()
     )
     kda_deferred_writes = KDA_DEFERRED_STATE_WRITES.get(dp2_shape, 0) if "kda" not in DEBUG_SKIP else 0
+    # With narrow passes, two deferred KDA state writes overflow VMEM at the B24x4 verify (64.76M of 63.94M).
+    if dp2_shape in _config().routed_expert_narrow_shapes:
+        kda_deferred_writes = min(kda_deferred_writes, 1)
     # A streamed KDA state's row-chunk buffers and their read and write semaphores (KdaStateStream).
     kda_state_deep_ring = dp2_request_shape in KDA_STATE_DEEP_RING_SHAPES
     # KDA_NULL_CHUNK_SKIP_SHAPES: the null slot's entry period in the held shards' banks (pools.group_slots); only
@@ -15555,6 +15562,7 @@ def stack(
                     live_rows=active_rows,
                     routed_stream=routed_stream,
                     hot_expert_replicas=dp2_shape in _config().routed_expert_replica_shapes,
+                    narrow_visits=routed_stream and dp2_shape in _config().routed_expert_narrow_shapes,
                 )
 
             def run_dense_mlp():

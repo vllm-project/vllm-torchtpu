@@ -13,7 +13,8 @@
 # limitations under the License.
 """The routed MoE with hot-expert replicas on 8 interpreted ranks, one EP group each:
 the router, moe()'s write of the hot routes, each rank's stream and the BF16 sum give
-the output without replicas up to roundings; dropping a moved visit fails its row."""
+the output without replicas up to roundings; dropping a moved visit fails its row.
+At the B24x4 verify (96 rows) the stream also runs narrow passes."""
 
 import functools
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ pytestmark = pytest.mark.cpu_test
 
 GROUPS = 8  # EP groups, one rank each (the router's expert_tensor_parallel 1)
 HOME = 112  # own experts a group
+NARROW = (96,)  # the B24x4 verify's rows: also keyed with routed_expert_narrow_shapes
 
 
 @functools.cache
@@ -92,7 +94,7 @@ def _route(hidden, weight, bias, live, replicas, lane_order=False):
 
 @functools.cache
 def _stream_call(m, replicas):
-    """The stream with moe()'s DP2 B16x4 / B32x4 options: the rows it hands over."""
+    """The stream with moe()'s DP2 B16x4-B32x4 options: the rows it hands over."""
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -119,6 +121,7 @@ def _stream_call(m, replicas):
             expert_input_size=rel.K, expert_output_size=rel.K, hot_routes=replicas,
             expert_width=rel.NSL * rel.WS, sixteen_row_passes=True, early_setup=True,
             final_groups=(4, hand_over),
+            narrow_rows=stream.NARROW_ROWS if m in NARROW else 0,
         )  # fmt: skip
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
@@ -190,7 +193,7 @@ def test_lane_order_picks_give_the_same_hot_routes():
     assert (np.stack([route[0][:, 896:] for route in argmax]) >= 0).any()
 
 
-@pytest.mark.parametrize("m", [64, 128], ids=["b16x4", "b32x4"])
+@pytest.mark.parametrize("m", [64, 96, 128], ids=["b16x4", "b24x4", "b32x4"])
 def test_routed_moe_with_expert_replicas(monkeypatch, m):
     from jax.experimental import pallas as pl
 
