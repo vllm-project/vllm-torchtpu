@@ -3072,6 +3072,23 @@ class TestInputStagingFence:
             (16, torch.int32): [b3],
         }
 
+    def test_dummy_run_forward_runs_with_the_megakernel_suppressed(self, monkeypatch):
+        """A dummy run (warmup, idle DP) runs the stock forward: the megakernel
+        is suppressed inside `forward_model` and released after `_dummy_run`."""
+        from vllm_torchtpu.megakernel import adapter as megakernel_adapter
+
+        seen = []
+
+        def forward_model(**kw):
+            seen.append(megakernel_adapter.is_suppressed(runner))
+            return torch.zeros((4, 8), dtype=torch.float32), None
+
+        runner = _dummy_run_stand_in(monkeypatch, forward_model)
+        assert not megakernel_adapter.is_suppressed(runner)
+        TPUModelRunner._dummy_run(runner, num_tokens=16, num_reqs=4, num_blocks=4)
+        assert seen == [True]
+        assert not megakernel_adapter.is_suppressed(runner)
+
     def test_dummy_run_fences_its_uploads_before_the_forward(self, monkeypatch):
         """Warmup and idle-DP dummy runs stage block tables too: each run must
         release the previous run's host sources and fence its own before the
@@ -4341,3 +4358,21 @@ class TestLogitsAtDpVocabRows:
             TPUModelRunner._logits_at_dp_vocab_rows(
                 runner, torch.zeros(9, 2), torch.arange(9)
             )
+
+
+def test_omni_ar_runner_declines_the_megakernel_at_startup():
+    """`TPUModelRunner.forward_model` hands steps to the megakernel; the Omni AR
+    runner overrides it without, so the startup guard declines it before
+    anything is built (and `sync_weights` stays allowed)."""
+    from vllm_torchtpu.megakernel.adapter import guards, testing
+
+    omni = pytest.importorskip(
+        "vllm_torchtpu.omni.worker.tpu_ar_model_runner",
+        reason="the Omni runner needs the optional vllm-omni package",
+    )
+    assert TPUModelRunner.megakernel_forward is True
+    ar = omni.TPUARModelRunner.megakernel_forward
+    assert ar is False
+    runner = testing.fake_runner(megakernel_forward=ar)
+    res = guards.check_runner_features(runner, frozenset())
+    assert res is not None and res.code == "runner_forward_unsupported"

@@ -108,6 +108,10 @@ _VLLM_STARTUP_MESSAGES: dict[str, str] = {
         "Megakernel plugin does not declare sleep mode "
         "(capability 'sleep_mode'); skipping."
     ),
+    "routed_experts_unsupported": (
+        "Megakernel plugin does not declare routed-expert output (capability "
+        "'routed_experts'), which --enable-return-routed-experts needs; skipping."
+    ),
 }
 
 
@@ -534,12 +538,14 @@ class ProgramDriver(StepRouting):
     def on_warmup_done(self, runner: Any) -> None:
         """The worker's warmup is over (after `capture_model`, i.e. after the
         stock precompile too); calls the program's optional `on_warmup_done()`
-        once per bind."""
+        once per bind, and resets the stats: the MTP and spec-decode warmups
+        run synthetic steps after the megakernel's own warmup."""
         del runner
         done = getattr(self.program, "on_warmup_done", None)
         if self._bound and not self._warmup_done and callable(done):
             done()
         self._warmup_done = self._bound
+        self.reset_stats()
 
     @torch.no_grad()
     def warmup(self, runner: Any = None) -> None:

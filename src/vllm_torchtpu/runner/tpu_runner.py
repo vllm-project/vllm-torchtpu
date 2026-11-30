@@ -717,6 +717,10 @@ class TPUModelRunner(GPUModelRunner):
     # Default for a runner built without __init__.
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
+    # `forward_model` hands steps to the megakernel (`try_forward`). A subclass
+    # that overrides it without doing so sets False: the megakernel then
+    # declines at startup instead of building, binding and never serving.
+    megakernel_forward: bool = True
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
