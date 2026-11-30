@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
     TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS: list[int] = []
+    TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT: bool = False
     TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_EARLY_PREP: bool = True
     TPU_DEEPSEEK_V41_MHC_SHIFTED_T16: bool = True
@@ -609,6 +610,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (300K-token, ratio 2) context over 196,608 records instead of 524,288.
     # Selected ids are unchanged: records past a query's length score -inf.
     # Empty (default): one key tile or the full width.
+    # Chunked prefill FP8 indexer: when the scores span several 65,536-record
+    # key tiles, score one key tile per kernel call in the kernel's
+    # resident-key mode, so each K tile is read from HBM once per chunk instead
+    # of once per 6-query tile. Bit-identical scores. Default off until measured.
+    "TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT", default=False
+    ),
     "TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS": lambda: [
         int(v)
         for v in os.getenv("TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS", "").split(",")

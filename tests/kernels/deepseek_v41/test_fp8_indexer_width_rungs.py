@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Chunked prefill FP8 indexer: narrowed score widths select the same records.
+"""Chunked prefill FP8 indexer: narrowed widths and per-tile scoring select the same records.
 
 `TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS` lets a prefill chunk score only the
 smallest listed number of key tiles that holds its longest context. Records past
@@ -9,6 +9,11 @@ change. The chunk below is one request of 1,024 queries whose compressed
 contexts run from 150,000 to 150,511 records, against a full width of 524,288
 records (1M tokens at compress ratio 2): with rungs "1,2,3,4,6,8" it scores
 196,608 records (3 key tiles) instead of 524,288.
+
+`TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT=1` scores such a multi-tile chunk one
+65,536-record key tile per kernel call and concatenates the scores. Each call
+runs the same arithmetic on its tile, so the selected records must not change
+either, at the full width (8 tiles) or at a narrowed width (3 tiles).
 """
 
 import jax
@@ -46,8 +51,9 @@ def _pack(keys, layout):
     return jnp.asarray(pool.reshape(-1, 128))
 
 
-def _select(monkeypatch, rungs):
+def _select(monkeypatch, rungs, tile_split=False):
     monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS", rungs)
+    monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT", "1" if tile_split else "0")
     rng = np.random.default_rng(5)
     layout = PackedFP8Layout(640, page_size=PAGE)
     keys = jax.random.normal(jax.random.key(7), (layout.pages * PAGE, 128), jnp.bfloat16)
@@ -82,13 +88,26 @@ def _select(monkeypatch, rungs):
     return np.asarray(select(q, weights, lengths)), np.asarray(lengths)
 
 
+def _assert_same_records(full, other, lengths):
+    for row in range(TOKENS):
+        a = np.sort(full[row][full[row] >= 0])
+        b = np.sort(other[row][other[row] >= 0])
+        assert a.size == TOPK and (a < lengths[row]).all()
+        np.testing.assert_array_equal(a, b)
+
+
 def test_narrowed_width_selects_the_same_records(monkeypatch):
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 selection requires TPU")
     full, lengths = _select(monkeypatch, "")
     narrow, _ = _select(monkeypatch, "1,2,3,4,6,8")
-    for row in range(TOKENS):
-        a = np.sort(full[row][full[row] >= 0])
-        b = np.sort(narrow[row][narrow[row] >= 0])
-        assert a.size == TOPK and (a < lengths[row]).all()
-        np.testing.assert_array_equal(a, b)
+    _assert_same_records(full, narrow, lengths)
+
+
+@pytest.mark.parametrize("rungs", ["", "1,2,3,4,6,8"])
+def test_per_tile_scoring_selects_the_same_records(monkeypatch, rungs):
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 selection requires TPU")
+    full, lengths = _select(monkeypatch, "")
+    split, _ = _select(monkeypatch, rungs, tile_split=True)
+    _assert_same_records(full, split, lengths)

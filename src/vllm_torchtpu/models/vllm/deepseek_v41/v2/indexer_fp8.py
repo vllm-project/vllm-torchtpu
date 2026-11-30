@@ -595,6 +595,46 @@ def _select_fp8_indexer_jax(
     )
     pool = banks[0] if len(banks) == 1 else banks
 
+    # A chunk whose scores span several key tiles re-streams every K tile for
+    # each 6-query tile. Scoring one key tile per call instead keeps that tile
+    # resident across all query tiles of the request (the kernel's reuse_keys
+    # mode), so K is read once per chunk. The scores, and so the selection,
+    # are bit-identical: each call runs the same per-fragment arithmetic on
+    # its tile, with the lengths shifted to the tile's first record.
+    tile_count = capacity // key_tile
+    split_key_tiles = (
+        envs.TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT
+        and stream_select
+        and prefill_chunk_rows is not None
+        and tile_count > 1
+        and capacity % key_tile == 0
+    )
+
+    def _score_key_tiles(
+        scorer, queries, row_weights, row_lengths, offsets, first, rows
+    ):
+        tile_pages = key_tile // layout.page_size
+        parts = []
+        for t in range(tile_count):
+            parts.append(
+                scorer(
+                    queries,
+                    pool,
+                    row_weights.astype(jnp.float32),
+                    jnp.clip(row_lengths - t * key_tile, 0, key_tile),
+                    pages[:, t * tile_pages : (t + 1) * tile_pages],
+                    query_start_loc=offsets,
+                    max_model_len=key_tile,
+                    q_scale=jnp.ones_like(row_weights, dtype=jnp.float32),
+                    query_size=query_tile,
+                    cache_layout=layout,
+                    query_start=first,
+                    query_count=rows,
+                    reuse_keys=True,
+                )
+            )
+        return jnp.concatenate(parts, axis=1)
+
     def score(start, rows, inputs, *, pipelined, group=None):
         """Scores of `rows` queries from `start`; decode tiles share the inputs."""
         shared = pipelined and prefill_chunk_rows is None
@@ -606,23 +646,34 @@ def _select_fp8_indexer_jax(
         # Pipelined tiles inline inside the outer model jit so scheduling
         # metadata reaches the Pallas call instead of the inner jit boundary.
         scorer = fp8_paged_mqa_logits.__wrapped__ if pipelined else fp8_paged_mqa_logits
-        scores = scorer(
-            queries,
-            pool,
-            row_weights.astype(jnp.float32),
-            row_lengths,
-            pages,
-            query_start_loc=(
-                query_offsets if shared else jnp.clip(query_offsets - start, 0, rows)
-            ),
-            max_model_len=capacity if stream_select else width,
-            q_scale=jnp.ones_like(row_weights, dtype=jnp.float32),
-            query_size=query_tile,
-            cache_layout=layout,
-            query_start=start if shared else 0,
-            query_count=rows,
-            reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
-        )
+        if split_key_tiles:
+            scores = _score_key_tiles(
+                scorer,
+                queries,
+                row_weights,
+                row_lengths,
+                query_offsets if shared else jnp.clip(query_offsets - start, 0, rows),
+                start if shared else 0,
+                rows,
+            )
+        else:
+            scores = scorer(
+                queries,
+                pool,
+                row_weights.astype(jnp.float32),
+                row_lengths,
+                pages,
+                query_start_loc=(
+                    query_offsets if shared else jnp.clip(query_offsets - start, 0, rows)
+                ),
+                max_model_len=capacity if stream_select else width,
+                q_scale=jnp.ones_like(row_weights, dtype=jnp.float32),
+                query_size=query_tile,
+                cache_layout=layout,
+                query_start=start if shared else 0,
+                query_count=rows,
+                reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
+            )
         if group is None:
             return scores
         tag = functools.partial(
