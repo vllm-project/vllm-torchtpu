@@ -28,8 +28,6 @@ from runner_input_test_utils import _make_runner
 from vllm import SamplingParams
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
-from vllm.v1.worker.block_table import SlotMappingMode
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
@@ -50,6 +48,11 @@ from vllm_torchtpu.runner.device_decode.slots import (
 )
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.vllm_v1.worker.block_table import SlotMappingMode
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
+    CachedRequestState,
+    InputBatch,
+)
 
 MAX_NUM_REQS = 256
 TOKEN_PADDINGS = (16, 32, 64, 128, 256)

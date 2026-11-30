@@ -25,9 +25,6 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.worker import gpu_model_runner
-from vllm.v1.worker.block_table import SlotMappingMode
-from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.device_decode import slots as slots_mod
@@ -47,6 +44,9 @@ from vllm_torchtpu.runner.device_decode.slots import (
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.min_tokens import MinTokensTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
+from vllm_torchtpu.runner.vllm_v1.worker.block_table import SlotMappingMode
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import InputBatch
 
 VOCAB = 1000
 BLOCK = 16
