@@ -280,6 +280,10 @@ MAX_FREE = False
 # one-hot of their token there. Needs max-free: against a running max a row
 # that sees nothing would exponentiate -_MASK_BIAS - _MASK_VALUE.
 MXU_MASK = False
+# Max-free softmax for kernels whose queries stay bf16 (`msa_prefill_pairs`):
+# the bound without the "qk8" queries' rounding, so a model whose fp8-query
+# tiles keep the running max can still run them max-free.
+MAX_FREE_BF16_QUERIES = False
 _MASK_BIAS = 1e30
 # Key norm of the cached keys over the exact ones', per KV cache dtype
 # (`key_rounding`): e4m3 rounds at most 1/16; int4 rows of a Hadamard-rotated
@@ -308,14 +312,19 @@ def score_bound(
 
 
 def configure_max_free(
-    bound: float, enabled: bool | None = None, mxu_mask: bool | None = None
+    bound: float,
+    enabled: bool | None = None,
+    mxu_mask: bool | None = None,
+    bf16_query_bound: float | None = None,
 ) -> bool:
     """Sets `MAX_FREE` (and `MXU_MASK`) for a loaded model whose largest score
     bound (natural log units, every layer, after its keys' cache rounding) is
     `bound`, and returns `MAX_FREE`. `enabled` / `mxu_mask` default to
     ``envs.TPU_MINIMAX_M3_MSA_MAX_FREE`` / ``..._MXU_MASK``; a bound past
-    `_MAX_FREE_SCORE_BOUND` refuses (keeps the running max)."""
-    global MAX_FREE, MXU_MASK
+    `_MAX_FREE_SCORE_BOUND` refuses (keeps the running max).
+    `MAX_FREE_BF16_QUERIES` takes `bf16_query_bound` (the bound without any
+    fp8 query rounding; default `bound`)."""
+    global MAX_FREE, MXU_MASK, MAX_FREE_BF16_QUERIES
     if enabled is None or mxu_mask is None:
         from vllm_torchtpu import envs
 
@@ -325,6 +334,9 @@ def configure_max_free(
             mxu_mask = envs.TPU_MINIMAX_M3_MSA_MXU_MASK
     MAX_FREE = bool(enabled) and bound <= _MAX_FREE_SCORE_BOUND
     MXU_MASK = MAX_FREE and bool(mxu_mask)
+    if bf16_query_bound is None:
+        bf16_query_bound = bound
+    MAX_FREE_BF16_QUERIES = bool(enabled) and bf16_query_bound <= _MAX_FREE_SCORE_BOUND
     if enabled:
         if MAX_FREE:
             msg = (
@@ -335,6 +347,11 @@ def configure_max_free(
             msg = (
                 f"{MAX_FREE_ENV}=1 refused: MSA score bound {bound:.1f} > "
                 f"{_MAX_FREE_SCORE_BOUND:.1f}; keeping the running max."
+            )
+        if MAX_FREE_BF16_QUERIES != MAX_FREE:
+            msg += (
+                f" bf16-query kernels: bound {bf16_query_bound:.1f}, max-free "
+                f"{'on' if MAX_FREE_BF16_QUERIES else 'refused'}."
             )
         logger.warning(msg)
         print(msg, flush=True)  # workers may log nowhere
