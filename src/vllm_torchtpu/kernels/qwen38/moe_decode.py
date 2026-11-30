@@ -133,7 +133,7 @@ def _expert_kernel(
         for i in range(min(NSLOT - 1, e_loc)):
 
             @pl.when(i < live)
-            def _():
+            def _(i: int = i) -> None:
                 for c in copies(i):
                     c.start()
 
