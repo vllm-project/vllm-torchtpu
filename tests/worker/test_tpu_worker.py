@@ -515,6 +515,8 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
         kv_connector=0, lora_slot_write=0, pp_handoff=0, routed_experts=0
     )
+    # No ring hand-off, so nothing is reserved for it.
+    worker.model_runner.pp_handoff_hbm_reserve_bytes.return_value = 0
     return worker
 
 
@@ -783,6 +785,39 @@ def test_determine_available_memory_profiles_when_a_peer_is_not_pinned(
         worker.model_runner.max_num_tokens
     )
     assert reduced == ["world"]
+def test_determine_available_memory_reserves_the_pp_ring_buffers(monkeypatch):
+    """The ring hand-off allocates its buffers after profile_run, so the KV
+    cache leaves room for them."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+    worker.model_runner.pp_handoff_hbm_reserve_bytes.return_value = utils.GBYTES
+
+    assert worker.determine_available_memory() == 6 * utils.GBYTES
+
+
+def test_out_of_memory_error_shows_the_pp_hand_off_reserve(monkeypatch):
+    """The used HBM is under the cap and only the ring's buffers push the
+    budget below zero, so the error must show that reserve."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
+    )
+    budget = utils.HbmBudget(
+        total_limit=32 * utils.GBYTES,
+        total_used=18 * utils.GBYTES,
+        cap=19 * utils.GBYTES,
+        available=utils.GBYTES,
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    worker.model_runner.pp_handoff_hbm_reserve_bytes.return_value = 2 * utils.GBYTES
+
+    with pytest.raises(ValueError) as error:
+        worker.determine_available_memory()
+
+    message = str(error.value)
+    assert "total_hbm_used_gb=18.0GiB" in message
+    assert "pp_handoff_hbm_reserve_gb=2.0GiB" in message
+    assert "by 1.0GiB" in message
 
 
 @patch("vllm_torchtpu.worker.tpu_worker.get_pp_group")
@@ -1059,3 +1094,38 @@ def _run_spawn_probes():
 
 if __name__ == "__main__":
     _run_spawn_probes()
+
+
+# q38: the ring's reserve against a model adapter that sizes its own pool from
+# HBM (Qwen4Exp's unified pool in the benches): a capped pool keeps its size.
+
+
+def _sized_worker(monkeypatch, available, sized, ring):
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=available, peer=available
+    )
+    worker.model_runner.model_adapter = SimpleNamespace(
+        kv_cache_memory_budget=lambda: sized
+    )
+    worker.model_runner.pp_handoff_hbm_reserve_bytes.return_value = ring
+    return worker
+
+
+def test_q38_a_capped_pool_keeps_its_size_under_the_ring(monkeypatch):
+    # aa2: the pool is capped at 34,078,720,000 B while ~70 GiB of HBM is left.
+    pool = 34_078_720_000
+    worker = _sized_worker(monkeypatch, 70 * utils.GBYTES, pool, int(2.47 * utils.GBYTES))
+    assert worker.determine_available_memory() == pool
+
+
+def test_q38_an_uncapped_pool_leaves_room_for_the_ring(monkeypatch):
+    worker = _sized_worker(monkeypatch, 10 * utils.GBYTES, int(9.5 * utils.GBYTES), 2 * utils.GBYTES)
+    assert worker.determine_available_memory() == 8 * utils.GBYTES
+
+
+def test_q38_the_wave_keeps_the_adapters_pool_exactly(monkeypatch):
+    # No ring: the adapter's figure stands even above the measured headroom
+    # (it counts the scratch pool it frees), as before the port.
+    sized = int(10.3 * utils.GBYTES)
+    worker = _sized_worker(monkeypatch, 10 * utils.GBYTES, sized, 0)
+    assert worker.determine_available_memory() == sized

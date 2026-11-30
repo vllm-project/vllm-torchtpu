@@ -55,6 +55,7 @@ from vllm_torchtpu import envs, profiler_trace, utils
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.parallel_requirements import requires_dp_collectives
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
@@ -160,6 +161,15 @@ class TPUWorker(WorkerBase):
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
 
         widen_message_rings(vllm_config)
+        if (
+            envs.VLLM_TPU_PP_LAST_ASYNC_OUTPUT
+            and vllm_config.parallel_config.pipeline_parallel_size > 1
+        ):
+            from vllm_torchtpu.runner.pp_last_async_output import (
+                install_worker_output_thread,
+            )
+
+            install_worker_output_thread()
 
         super().__init__(
             vllm_config=vllm_config,
@@ -259,12 +269,14 @@ class TPUWorker(WorkerBase):
         pc = self.parallel_config
         dp_size = utils.get_dp_size(pc)
         pcp_size = pc.prefill_context_parallel_size
+        dp_collectives = requires_dp_collectives(self.vllm_config)
         binding = get_tpu_worker_binding(
             pc,
             self.rank,
             self.local_rank,
             env=os.environ,
             use_spawned_pcp_local_rank=True,
+            dp_collectives=dp_collectives,
         )
         # Slice-global rank: unique per worker process across DP replicas and
         # TP/PP ranks, which is what trace filenames must be keyed on. Set
@@ -276,9 +288,9 @@ class TPUWorker(WorkerBase):
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank
 
-            # TorchTPU uses independent per-engine tpu_dist worlds unless EP
-            # needs a unified DP*TP world for expert collectives.
-            if pc.enable_expert_parallel:
+            # Cross-DP model collectives (EP or resident PLE) need one
+            # unified world; independent replicas retain isolated worlds.
+            if dp_collectives:
                 pc.data_parallel_size = dp_size
                 pc.data_parallel_rank = dp_rank
                 if pc.data_parallel_rank_local is None:
@@ -300,7 +312,7 @@ class TPUWorker(WorkerBase):
             os.environ["MASTER_ADDR"] = str(master_addr)
             os.environ["MASTER_PORT"] = str(master_port)
 
-            if pc.enable_expert_parallel:
+            if dp_collectives:
                 # Setting data_parallel_size above puts
                 # init_distributed_environment() on its DP path, where it
                 # discards the rank and the init method it was handed and
@@ -627,14 +639,32 @@ class TPUWorker(WorkerBase):
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
-        # holds HBM only while it runs, and the buffered pipeline hand-off
-        # allocates its buffers after profile_run too. vLLM's normal
+        # holds HBM only while it runs, and the pipeline hand-off (buffered or
+        # ring) allocates its buffers after profile_run too. vLLM's normal
         # accounting misses those bytes, so subtract them from the KV-cache
         # budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
-        available = utils.min_across_ep_dp(
-            self.parallel_config, budget.available - sum(reserves)
+        pp_handoff_hbm_reserve = reserves.pp_handoff
+        local_available = (
+            budget.available - sum(reserves)
         )
+        # A model adapter that owns its cache (Qwen4Exp's unified pool) can
+        # report the bytes its cache may take, e.g. after profiling on a
+        # scratch pool and with graph-time pool copies reserved.
+        adapter = getattr(self.model_runner, "model_adapter", None)
+        adapter_budget = getattr(adapter, "kv_cache_memory_budget", None)
+        sized = adapter_budget() if callable(adapter_budget) else None
+        if isinstance(sized, int):
+            local_available = sized
+            if pp_handoff_hbm_reserve:
+                # The adapter sized its pool from HBM before the ring's buffers
+                # exist. The pool may take at most what is left once they are
+                # reserved; a pool already capped below that (for example by
+                # QWEN4_EXP_MAX_POOL_BYTES) keeps its size, so the ring does not
+                # change the pool, and with it the compiled programs, of a
+                # capped configuration.
+                local_available = min(sized, budget.available - sum(reserves))
+        available = utils.min_across_ep_dp(self.parallel_config, local_available)
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
         total_hbm_limit_cap_gb = round(budget.cap / utils.GBYTES, 2)
@@ -921,6 +951,26 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
+        from vllm_torchtpu.runner.compile_watch import (
+            install_post_warmup_compile_log,
+        )
+
+        install_post_warmup_compile_log()
+        # Warmup (dummy runs, spec-decode warmup requests) is over: steps from here
+        # on serve real requests (read by the megakernel check mode).
+        self.model_runner.warmup_done = True
+        from vllm_torchtpu import stall_watchdog
+
+        stall_watchdog.arm()
+        if os.environ.get("VLLM_TPU_PY_SAMPLER_S"):
+            from vllm_torchtpu.runner import py_sampler
+
+            # Called on the step thread, which the sampler then watches.
+            py_sampler.start(self.rank)
+        if envs.VLLM_TPU_CPU_PIN != "off" or envs.VLLM_TPU_CPU_PROBE_S > 0:
+            from vllm_torchtpu.worker import cpu_pinning
+
+            cpu_pinning.apply(self.rank, self.local_rank)
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
@@ -1013,3 +1063,8 @@ class TPUWorker(WorkerBase):
         if self.model_runner is not None:
             self.model_runner.close_routed_experts()
         super().shutdown()
+
+# VLLM_TPU_STARTUP_TRACE=1: Perfetto slices for the startup path (see startup_trace).
+from vllm_torchtpu import startup_trace as _startup_trace  # noqa: E402
+
+_startup_trace.install_worker(TPUWorker)
