@@ -39,6 +39,9 @@ PACKED_FP8_PREPARED_PAIRS = 2
 # A 4K step bounds inactive computation while retaining a long scheduling window.
 PACKED_FP8_PREPARED_PREFIX_TOKENS = 4096
 
+# Round the work for each request within a dense K tile to this many keys.
+PACKED_FP8_DENSE_SHORT_KEY_TILE = 16384
+
 # Bound short-output padding to one tile; 4K is the smallest measured choice.
 PACKED_FP8_DENSE_MIN_KEY_TILE = 4096
 

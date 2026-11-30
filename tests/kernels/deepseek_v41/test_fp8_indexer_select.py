@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Packed FP8 decode selection: ragged groups, padding rows, short batches."""
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PAGE_ROWS,
@@ -15,8 +18,8 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
     fp8_paged_mqa_logits,
 )
-from vllm_torchtpu.models.vllm.deepseek_v41.v2.indexer_fp8 import (
-    select_fp8_indexer_jax,
+from vllm_torchtpu.models.vllm.deepseek_v41.v2.index_candidates import (
+    select_indices_and_blocks,
 )
 
 TOKENS, WIDTH, TOPK, PAGE = 288, 16384, 512, 256
@@ -60,7 +63,7 @@ def _select(rng, counts, padding, short):
     offsets = jnp.asarray(np.concatenate(([0], np.cumsum(counts))), jnp.int32)
     layout_args = (layout.pages, layout.page_stride, layout.page_offset, PAGE)
     select = jax.jit(
-        lambda q, w, n: select_fp8_indexer_jax(
+        lambda q, w, n: select_indices_and_blocks(
             q,
             (pool,),
             jnp.asarray(table),
@@ -125,3 +128,74 @@ def test_ragged_requests_select_top_scores(short):
         kth = np.sort(scores[row, : lengths[row]])[-TOPK]
         tolerance = 2e-2 * np.abs(scores[row, : lengths[row]]).max()
         assert scores[row, ids].min() >= kth - tolerance
+
+
+@pytest.mark.parametrize(
+    "requests,width,publish",
+    [
+        (48, 1 << 20, True),
+        (32, 1 << 20, True),
+        (48, 1 << 19, False),
+        (64, 1 << 19, True),
+        (48, 98816, True),
+    ],
+)
+def test_decode_pipeline_with_serial_padding(requests, width, publish):
+    """K5 decode tiles use block top-k for compressed and publishing layers."""
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("C48 folded block selection requires TPU v7")
+    queries, count, block = 6, 2048 if publish else 0, 8
+    rows = requests * queries
+    layout = PackedFP8Layout(1, page_size=PAGE)
+    layout_args = (layout.pages, layout.page_stride, layout.page_offset, PAGE)
+    pool = _pack(jnp.ones((PAGE, 128), jnp.bfloat16), layout)
+    table = jnp.zeros((requests, width // PAGE), jnp.int32)
+    q = jnp.ones((rows, 32, 128), jnp.float8_e4m3fn)
+    weights = jnp.ones((rows, 32), jnp.float32)
+    lengths = jnp.tile(
+        jnp.array([0, 1, 511, 512, 98304, width - 1], jnp.int32), requests
+    )
+    request_ids = jnp.repeat(jnp.arange(requests, dtype=jnp.int32), queries)
+    offsets = jnp.arange(requests + 1, dtype=jnp.int32) * queries
+    candidate_ids = jnp.full((rows, count), -1, jnp.int32)
+    select = jax.jit(
+        partial(
+            select_indices_and_blocks,
+            layout_args=layout_args,
+            topk=TOPK,
+            block_size=block,
+            candidate_write=publish,
+            sparse_logits=False,
+            unordered=True,
+            score_width=width,
+        )
+    )
+    args = (
+        q,
+        (pool,),
+        table,
+        weights,
+        lengths,
+        candidate_ids,
+        request_ids,
+        lengths.max().reshape(1),
+        offsets,
+    )
+    lowered = select.lower(*args)
+    assert 'kernel_name = "block_topk"' in lowered.as_text()
+    selected, published = map(np.asarray, lowered.compile()(*args))
+    for length, selected_row, published_row in zip(
+        lengths.tolist(), selected, published
+    ):
+        valid = selected_row[selected_row >= 0]
+        assert valid.size == np.unique(valid).size == min(TOPK, length)
+        assert np.all(valid < length)
+        if not publish:
+            assert published_row.size == 0
+            continue
+        blocks = -(-length // block)
+        winners = np.arange(min(count, blocks))
+        if blocks > count:
+            winners[-1] = blocks - 1
+        np.testing.assert_array_equal(published_row[: winners.size], winners)
+        assert np.all(published_row[winners.size :] == -1)
