@@ -178,6 +178,8 @@ class DeviceDecodeState:
     shape: DecodeShape
     variant: SamplerVariant
     idx_mapping: torch.Tensor
+    # The host copy of `idx_mapping`, which verify mode reads.
+    idx_np: np.ndarray
     logits: torch.Tensor
     # int32 [num_reqs]: the input position of each request, before the step.
     expected_positions: np.ndarray
@@ -395,6 +397,7 @@ class DeviceDecodeController:
             shape=shape,
             variant=variant,
             idx_mapping=idx_mapping,
+            idx_np=idx_np,
             logits=logits,
             expected_positions=expected_positions,
             verify=verify,
