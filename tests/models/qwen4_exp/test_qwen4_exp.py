@@ -39,6 +39,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
 )
 
 import vllm_torchtpu.models.qwen4_exp.model as qwen4_model
+from vllm_torchtpu import envs
 from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
 from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
@@ -63,6 +64,12 @@ LAYER_TYPES = ["linear_attention", "full_attention"]
 
 
 pytestmark = pytest.mark.usefixtures("cpu_model_tests")
+
+
+@pytest.fixture(autouse=True)
+def _unset_sequence_parallel_moe(monkeypatch):
+    """Keeps an exported TPU_MOE_SEQUENCE_PARALLEL=1 out of the config checks."""
+    monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", False)
 
 
 def _text_config(**overrides) -> Qwen4ExpTextConfig:
@@ -120,7 +127,6 @@ def _vllm_config_for_checks(
     max_model_len: int = 2048,
     speculative_config: object | None = None,
     pipeline_parallel_size: int = 1,
-    use_sequence_parallel_moe: bool = False,
     prefill_context_parallel_size: int = 1,
     decode_context_parallel_size: int = 1,
 ) -> SimpleNamespace:
@@ -138,7 +144,6 @@ def _vllm_config_for_checks(
             enable_dbo=False,
             ubatch_size=1,
             pipeline_parallel_size=pipeline_parallel_size,
-            use_sequence_parallel_moe=use_sequence_parallel_moe,
             prefill_context_parallel_size=prefill_context_parallel_size,
             decode_context_parallel_size=decode_context_parallel_size,
         ),
@@ -193,12 +198,11 @@ def test_config_rejects_unknown_layer_type() -> None:
             {"speculative_config": SimpleNamespace(method="mtp")},
             "speculative decoding",
         ),
-        ({}, {"pipeline_parallel_size": 2}, "pipeline_parallel_size=1"),
-        ({}, {"use_sequence_parallel_moe": True}, "sequence-parallel MoE"),
+        ({}, {"pipeline_parallel_size": 2}, "--pipeline-parallel-size 1"),
         ({}, {"prefill_context_parallel_size": 2}, "context parallelism"),
         ({}, {"decode_context_parallel_size": 2}, "context parallelism"),
     ],
-    ids=["mtp", "pp", "sp_moe", "pcp", "dcp"],
+    ids=["mtp", "pp", "pcp", "dcp"],
 )
 def test_config_rejects_unsupported_features(
     text_overrides, config_overrides, match
@@ -208,6 +212,22 @@ def test_config_rejects_unsupported_features(
     )
     with pytest.raises(NotImplementedError, match=match):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def test_config_rejects_sequence_parallel_moe(monkeypatch) -> None:
+    monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", True)
+    with pytest.raises(NotImplementedError, match="unset TPU_MOE_SEQUENCE_PARALLEL"):
+        TPUQwen4ExpConfig.verify_and_update_config(
+            _vllm_config_for_checks(_text_config())
+        )
+
+
+def test_config_accepts_unpatched_sequence_parallel_moe_property() -> None:
+    """Before the platform patch, upstream's use_sequence_parallel_moe is True
+    for EP with TP > 1 and DP > 1; only the TPU flag is rejected."""
+    vllm_config = _vllm_config_for_checks(_text_config())
+    vllm_config.parallel_config.use_sequence_parallel_moe = True
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
 
 
 def test_config_accepts_ple_on_a_gdn_layer() -> None:

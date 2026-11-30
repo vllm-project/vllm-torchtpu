@@ -21,6 +21,7 @@ from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
 
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
+from vllm_torchtpu.models.config_checks import reject_common_unsupported
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -34,7 +35,6 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
         Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
         model_config = vllm_config.model_config
         text_config = model_config.hf_text_config
-        parallel_config = vllm_config.parallel_config
         # Each PLE layer keeps its state in a unified-pool block of its GDN
         # layer's spec (see Qwen4ExpPLELayer; transformers admits PLE only on
         # linear_attention layers).
@@ -67,23 +67,5 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
                 f"Qwen4Exp layer types {unsupported_layer_types} are not "
                 "supported on TPU yet."
             )
-        if vllm_config.speculative_config is not None:
-            raise NotImplementedError(
-                "Qwen4Exp on TPU does not support speculative decoding yet."
-            )
-        if parallel_config.pipeline_parallel_size > 1:
-            raise NotImplementedError(
-                "Qwen4Exp on TPU requires pipeline_parallel_size=1."
-            )
-        if parallel_config.use_sequence_parallel_moe:
-            raise NotImplementedError(
-                "Qwen4Exp hyper-connections do not support sequence-parallel "
-                "MoE; unset TPU_MOE_SEQUENCE_PARALLEL."
-            )
-        if (
-            parallel_config.prefill_context_parallel_size > 1
-            or parallel_config.decode_context_parallel_size > 1
-        ):
-            raise NotImplementedError(
-                "Qwen4Exp on TPU does not support context parallelism yet."
-            )
+        # Includes sequence-parallel MoE, which the hyper-connections do not support.
+        reject_common_unsupported(vllm_config, "Qwen4Exp")
