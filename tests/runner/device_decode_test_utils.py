@@ -40,6 +40,7 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilde
 from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.device_decode import controller as controller_mod
+from vllm_torchtpu.runner.device_decode import head as head_mod
 from vllm_torchtpu.runner.min_tokens import MinTokensTracker
 from vllm_torchtpu.runner.repetition_penalty import RepetitionPenaltyTracker
 from vllm_torchtpu.runner.tpu_runner import (
@@ -110,6 +111,9 @@ def make_runner(
     for module in (tpu_runner, controller_mod):
         monkeypatch.setattr(module, "set_forward_context", _no_context)
         monkeypatch.setattr(module, "set_vllm_model_wrapper_context", _no_context)
+    # CPU tensors are ready when computed; nothing to sync.
+    for module in (tpu_runner, controller_mod, head_mod):
+        monkeypatch.setattr(module, "synchronize_tensors", lambda *_a, **_k: None)
 
     r = object.__new__(TPUModelRunner)
     r.device = torch.device("cpu")
@@ -285,10 +289,28 @@ def enable_device_decode(monkeypatch, runner):
     profile_run and capture_model do."""
     monkeypatch.setenv(FLAG, "1")
     runner._device_decode = controller_mod.DeviceDecodeController.maybe_create(runner)
-    runner._device_decode.precompile_heads()
-    runner._device_decode.initialize_and_precompile()
+    # Eager, as SimEngine.step runs the programs: the warmups call the
+    # backend="tpu" programs too.
+    with torch.compiler.set_stance("force_eager"):
+        runner._device_decode.precompile_heads()
+        runner._device_decode.initialize_and_precompile()
     assert runner._device_decode.enabled, runner._device_decode.disabled_reason
     return runner._device_decode
+
+
+def spy_token_substitutions(monkeypatch) -> list[tuple]:
+    """Records every async placeholder substitution, warmup included, as
+    (input tokens, dtype and shape of the previous step's tokens): what the
+    compiled program specializes on."""
+    seen: list[tuple] = []
+    substitute = tpu_runner._substitute_placeholder_token
+
+    def spy(input_ids, cur_indices, next_indices, next_tokens):
+        seen.append((len(input_ids), next_tokens.dtype, tuple(next_tokens.shape)))
+        return substitute(input_ids, cur_indices, next_indices, next_tokens)
+
+    monkeypatch.setattr(tpu_runner, "_substitute_placeholder_token", spy)
+    return seen
 
 
 @dataclass

@@ -178,7 +178,6 @@ class DeviceDecodeState:
     shape: DecodeShape
     variant: SamplerVariant
     idx_mapping: torch.Tensor
-    idx_np: np.ndarray
     logits: torch.Tensor
     # int32 [num_reqs]: the input position of each request, before the step.
     expected_positions: np.ndarray
@@ -295,7 +294,7 @@ class DeviceDecodeController:
         failures = self.static_gate_failures()
         if failures:
             self.disabled_reason = "unsupported configuration: " + ", ".join(failures)
-            logger.info(
+            logger.warning(
                 "VLLM_TPU_DEVICE_DECODE is set, but every step runs on the "
                 "stock decode path: %s.",
                 self.disabled_reason,
@@ -306,8 +305,6 @@ class DeviceDecodeController:
         self.geometry = WalkGeometry.from_runner(r)
         self._ones = np.ones(r.max_num_reqs, dtype=np.int32)
         shapes = DecodeShape.all_decode_shapes(r)
-        if not any(key[0] == "decode_head" for key in self.registry):
-            self.precompile_heads()
         with r._precompile_timed("device_decode_prepare"):
             self.registry.update(
                 precompile_prepare(r, self.slots, self.geometry, shapes)
@@ -398,7 +395,6 @@ class DeviceDecodeController:
             shape=shape,
             variant=variant,
             idx_mapping=idx_mapping,
-            idx_np=idx_np,
             logits=logits,
             expected_positions=expected_positions,
             verify=verify,
