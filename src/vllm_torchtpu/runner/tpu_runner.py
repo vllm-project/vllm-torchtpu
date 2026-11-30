@@ -7815,12 +7815,12 @@ class TPUModelRunner(GPUModelRunner):
         # the bounded 1D stride-(1+K) span async eagle3 parks
         # (max_num_reqs*(1+K); see sample_tokens) so spec substitute doesn't
         # recompile per real num_reqs.
+        # The stock samplers leave int64 [num_reqs, 1] tokens, a device-decode
+        # step 1D int32 [num_reqs] ones (decode_head).
         next_shapes: list[tuple[int, ...]] = [
-            (nlen, 1) for nlen in self.num_reqs_paddings
+            (nlen,) if next_tokens_dtype == torch.int32 else (nlen, 1)
+            for nlen in self.num_reqs_paddings
         ]
-        if next_tokens_dtype == torch.int32:
-            # A device-decode step leaves 1D int32 [num_reqs] tokens (decode_head).
-            next_shapes = [(nlen,) for nlen in self.num_reqs_paddings]
         if self._is_async_drafter:
             assert self.speculative_config is not None
             next_shapes.append(
