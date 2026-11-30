@@ -192,11 +192,15 @@ def index_scores(
     over flat_pages kc (base [Bl] each sequence's first page, kpps pages per sequence;
     ctx [Bl]). Row t of a sequence holds scores below its visible groups (ctx + t + 1)
     // COMPRESS."""
-    bl = ctx.shape[0]
+    rows = ctx.shape[0] * VERIFY
     nk = kpps * C.KC_PAGE
     n = -(-nk // 1024) * 1024
-    if bl % 2 or nk < KB or nk % 128:
-        raise ValueError(f"index_scores: {bl} sequences, {nk} keys per sequence")
+    if nk < KB or nk % 128:
+        raise ValueError(f"index_scores: {nk} keys per sequence")
+    if ctx.shape[0] % 2:  # the kernel scores sequence pairs: repeat the last sequence
+        qi = jnp.concatenate([qi, qi[-VERIFY:]])
+        base, ctx = (jnp.concatenate([x, x[-1:]]) for x in (base, ctx))
+    bl = ctx.shape[0]
     q = qi.reshape(bl, VERIFY, C.NIDX, C.DIDX).transpose(0, 2, 1, 3)
     q = q.reshape(bl, C.NIDX * VERIFY, C.DIDX)
     last = jnp.max(ctx.reshape(-1, 2), 1) + VERIFY  # tokens of the pair's longest row
@@ -223,7 +227,7 @@ def index_scores(
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
         name="qsa_decode_index_scores",
     )(base, ctx, nb, tot, q, kc)
-    return scores.reshape(bl * VERIFY, n)
+    return scores.reshape(bl * VERIFY, n)[:rows]
 
 
 def select(
@@ -438,8 +442,12 @@ def sparse_attention(
         raise ValueError(f"sparse_attention: lists {first.shape} / {counts.shape}")
     if kv.shape[2:] != (1, C.KV_SLOTS, C.HD):
         raise ValueError(f"sparse_attention: kv {kv.shape}")
-    if rows % RB:
-        raise ValueError(f"sparse_attention: {rows} rows, not a multiple of {RB}")
+    if rows % RB:  # whole steps: repeat the last row
+        pad = RB - rows % RB
+        q8, gate, first, counts = (
+            jnp.concatenate([x, jnp.repeat(x[-1:], pad, 0)])
+            for x in (q8, gate, first, counts)
+        )
     kv_rows = kv.reshape((-1,) + kv.shape[2:])  # leading merge: a bitcast
     blk = pl.BlockSpec((RB, C.NQ, C.HD), lambda i, *_: (i, 0, 0))
     chunk = pltpu.VMEM((GCH * C.COMPRESS,) + kv.shape[2:], kv.dtype)
@@ -448,20 +456,20 @@ def sparse_attention(
         _attn_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            grid=(rows // RB,),
+            grid=(q8.shape[0] // RB,),
             in_specs=[blk, blk, pl.BlockSpec(memory_space=pl.ANY)],
             out_specs=blk,
             scratch_shapes=([chunk] * NCH + [mini]) * RB
             + [pltpu.SemaphoreType.DMA((RB, NCH + 1))],
         ),
-        out_shape=jax.ShapeDtypeStruct((rows, C.NQ, C.HD), BF16),
+        out_shape=jax.ShapeDtypeStruct(q8.shape, BF16),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             disable_bounds_checks=True,
             vmem_limit_bytes=48 * 2**20,
         ),
         name="qsa_decode_attention",
-    )(first.reshape(-1), counts.reshape(-1), q8, gate, kv_rows)
+    )(first.reshape(-1), counts.reshape(-1), q8, gate, kv_rows)[:rows]
 
 
 def _kv_write_kernel(dst, rows, kv_in, kv, sem):
