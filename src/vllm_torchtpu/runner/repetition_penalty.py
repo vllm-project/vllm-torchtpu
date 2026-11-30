@@ -128,7 +128,7 @@ class RepetitionPenaltyTracker:
         speculative_decoding: bool,
     ) -> None:
         self.vocab_size = vocab_size
-        # TODO(#2862): apply in speculative decoding. There each verify row
+        # TODO(#3902): apply in speculative decoding. There each verify row
         # needs the bitmask plus its draft prefix.
         self.supported = not speculative_decoding
         self._seen: dict[str, SeenTokenBitmask] = {}
