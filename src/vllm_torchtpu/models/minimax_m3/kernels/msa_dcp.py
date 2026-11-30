@@ -727,7 +727,7 @@ def _class_candidates(
             # [columns, 128] packed rows (or a pair if the kernel cannot).
             out = candidates(
                 scored.scores, col_pos, live_rows=scored.num_tiles * block_q,
-                packed=True, extra_rows=picks[0].shape[0] if picks else 0,
+                packed=True,
             )  # fmt: skip
         else:
             out = candidates(
@@ -751,20 +751,22 @@ def _class_candidates(
         cols[0],
     )
     if pp and picks[1].shape[1] == 128 and picks[0].shape[1] != 128:
-        # K20 "pp": the large class's packed rows come with the small class's
-        # rows appended in place (its extra rows), then one row gather of the
-        # live columns; nothing relayouts the large class's worst-case width.
+        # K20 "pp": each class's live rows gathered by its own column (whole
+        # rows: a row gather the SparseCore offloads; a [:, :32] slice in the
+        # gather made it a serial loop of dynamic slices), kept apart from the
+        # select by an optimization barrier (fused, the two gathers ran as one
+        # slow TensorCore gather fusion), then selected. Nothing relayouts the
+        # large class's worst-case width.
         width = picks[0].shape[1]
-        num_large = picks[1].shape[0] - picks[0].shape[0]
-        buf = jax.lax.dynamic_update_slice(
-            picks[1], jnp.pad(picks[0], ((0, 0), (0, 128 - width))), (num_large, 0)
+        large_rows = picks[1][cols[1].reshape(-1)]  # [G * T, 128]
+        small_rows = picks[0][cols[0].reshape(-1)]  # [G * T, 2 * topk]
+        large_rows, small_rows = jax.lax.optimization_barrier((large_rows, small_rows))
+        large = msa_indexer.lookup(plan.is_large, seq_of_token)[None]
+        packed = jnp.where(
+            jnp.broadcast_to(large, col.shape).reshape(-1)[:, None],
+            large_rows[:, :width],
+            small_rows,
         )
-        col = jnp.where(
-            msa_indexer.lookup(plan.is_large, seq_of_token)[None],
-            cols[1],
-            num_large + cols[0],
-        )
-        packed = buf[col.reshape(-1), :width]
     elif "pk" in msa_indexer.k17_opt():
         # K17 "pk": gather each class's picks by its own column and select,
         # instead of concatenating both classes' worst-case-width picks first
