@@ -687,6 +687,63 @@ def test_chunk_loop_inputs_slices_async_rejected_to_kernel_width():
     assert query_start_loc.tolist() == [0, 1, 2, 2, 2]
 
 
+def test_precompile_draft_gather_carries_covers_every_token_and_loop_bucket(
+    monkeypatch,
+):
+    """Step 0's carry gather is warmed at every (token bucket, loop bucket)
+    pair with p <= T, in both the aliased form (a draft returning one tensor)
+    and the distinct one, since the real spec warmup batches only the
+    request-padding buckets."""
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[4, 8, 16, 32, 64],
+        max_num_reqs=24,
+        uses_mrope=False,
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.bfloat16,
+        _precompile_timed=mock.MagicMock(
+            return_value=mock.MagicMock(
+                __enter__=mock.MagicMock(return_value=None),
+                __exit__=mock.MagicMock(return_value=False),
+            )
+        ),
+    )
+    proposer._draft_hidden_size = lambda: 16
+    calls = []
+
+    def record(hidden, positions, last_hidden, indices):
+        calls.append(
+            (
+                hidden.shape[0],
+                indices.shape[0],
+                last_hidden is hidden,
+                positions.dtype,
+                indices.dtype,
+                hidden.dtype,
+            )
+        )
+        return hidden[indices], positions[indices], last_hidden[indices]
+
+    proposer._draft_gather_carries = record
+    # Only the shapes are under test; the device sync is TPU-only.
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.synchronize_tensors", lambda *_, **__: None
+    )
+    proposer._precompile_draft_gather_carries()
+
+    # The largest loop bucket for 24 requests is 32.
+    expected = {
+        (t, p, aliased)
+        for t in (4, 8, 16, 32, 64)
+        for p in (4, 8, 16, 32)
+        if p <= t
+        for aliased in (True, False)
+    }
+    assert {c[:3] for c in calls} == expected
+    assert len(calls) == len(expected)
+    assert {c[3:] for c in calls} == {(torch.int32, torch.int64, torch.bfloat16)}
+
+
 def test_propose_delegates_carry_aggregation_after_gather():
     device = torch.device("cpu")
     proposer = _make_proposer(draft_tp=1, method="mtp")

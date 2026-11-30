@@ -2653,8 +2653,9 @@ class Eagle3Proposer:
 
         Warms the wrappers across their bucket shapes so they don't recompile on
         the first real propose(): combine_hidden_states (token-count buckets),
-        seed_input_ids ((token, index) buckets), and the lm-head/argmax
-        compute_logits (num_reqs buckets). The draft forward and the per-step
+        seed_input_ids ((token, index) buckets), the step-0 carry gather
+        ((token, loop) buckets), and the lm-head/argmax compute_logits
+        (num_reqs buckets). The draft forward and the per-step
         fused propose/verify programs are warmed by a real-path lifecycle
         warmup, not here (a zeros-precompile of those emits programs that never
         match the runtime eager fusion).
@@ -2666,6 +2667,7 @@ class Eagle3Proposer:
         self._precompile_compute_logits()
         self._precompile_topk_restore()
         self._precompile_draft_gather_rows()
+        self._precompile_draft_gather_carries()
 
     def _draft_hidden_size(self) -> int:
         """Width of the hidden state the draft's lm_head consumes.
@@ -2834,6 +2836,39 @@ class Eagle3Proposer:
                         continue
                     idx = torch.zeros(p, dtype=torch.int64).to(runner.device)
                     synchronize_tensors(self._draft_gather_rows(ids, pos, hidden, idx))
+
+    def _precompile_draft_gather_carries(self) -> None:
+        """Warm step 0's carry gather on every (T, p) it can take: T a token
+        bucket, p a loop bucket no larger than T.
+
+        Nothing else reaches every pair: the real spec warmup batches only the
+        request-padding buckets, so a step with, say, 3 requests (p = 4)
+        compiled this gather while serving. A draft model that returns one
+        tensor passes it as both `hidden` and `last_hidden`, and the compiled
+        region is keyed on that aliasing, so both forms are warmed.
+        """
+        runner = self.runner
+        max_loop_bucket = self._max_loop_bucket()
+        idx_sizes = [t for t in runner.num_tokens_paddings if t <= max_loop_bucket]
+        hidden_size = self._draft_hidden_size()
+        with runner._precompile_timed("drafter gather_carries"):
+            for num_tokens in runner.num_tokens_paddings:
+                pos = torch.zeros(
+                    (3, num_tokens) if runner.uses_mrope else (num_tokens,),
+                    dtype=torch.int32,
+                ).to(runner.device)
+                hidden = torch.zeros(
+                    (num_tokens, hidden_size), dtype=runner._hidden_states_dtype
+                ).to(runner.device)
+                last_hidden = torch.zeros_like(hidden)
+                for p in idx_sizes:
+                    if p > num_tokens:
+                        continue
+                    idx = torch.zeros(p, dtype=torch.int64).to(runner.device)
+                    for second in (hidden, last_hidden):
+                        synchronize_tensors(
+                            self._draft_gather_carries(hidden, pos, second, idx)
+                        )
 
     def _precompile_compute_logits(self) -> None:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
