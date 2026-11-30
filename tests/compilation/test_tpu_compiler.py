@@ -28,6 +28,8 @@ from tests.compilation.test_graph_fingerprint import (
     _trace_all_reduce_graph,
     install_group_stand_ins,
 )
+from vllm_torchtpu.compilation import tpu_compiler as tpu_compiler_module
+from vllm_torchtpu.compilation.tpu_compiler import _iter_runtime_cache_key_files
 from vllm_torchtpu.env_override import _TPU_VMEM_BYTES_PER_TENSOR_CORE
 
 
@@ -203,6 +205,61 @@ class TestTpuCompilerCache:
 
         assert first_pod == second_pod
 
+    def test_tpu_hash_covers_the_ep_device_placement(self):
+        """A fused EP MoE program has the EP placement compiled in, so a start
+        whose EP ranks sit on other devices must not load it."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.distributed import ep_mesh
+
+        ranks = tuple(range(16))
+        # Two 8-chip hosts; local ranks 0-7 sit on devices 0, 1, 4, 5, 6, 7, 2, 3.
+        host = (0, 1, 4, 5, 6, 7, 2, 3)
+        upper = tuple(d + 8 for d in host)
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            with patch.dict(
+                ep_mesh._GATHERED_DEVICE_IDS, {ranks: host + upper}, clear=True
+            ):
+                first = compute_tpu_compilation_hash(self._config())
+                first_again = compute_tpu_compilation_hash(self._config())
+            with patch.dict(
+                ep_mesh._GATHERED_DEVICE_IDS, {ranks: upper + host}, clear=True
+            ):
+                hosts_swapped = compute_tpu_compilation_hash(self._config())
+
+        assert first == first_again
+        assert first != hosts_swapped
+
+    def test_tpu_hash_ignores_reload_and_tier2_cache_switches(self):
+        """Reloading newly compiled executables or changing the Tier-2 cache
+        name does not alter the serialized executable bytes or disk cache key."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            with patch.dict(
+                os.environ,
+                {
+                    "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE": "0",
+                    "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+                },
+            ):
+                base = compute_tpu_compilation_hash(self._config())
+            with patch.dict(
+                os.environ,
+                {
+                    "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE": "1",
+                    "TORCH_TPU_TIER2_COMPILATION_CACHE": "tpu_tier2_cache",
+                },
+            ):
+                toggled = compute_tpu_compilation_hash(self._config())
+
+        assert base == toggled
+
     def test_tpu_hash_covers_native_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
@@ -365,6 +422,18 @@ class TestTpuCompilerCache:
             "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
         } <= hashed
 
+    def test_runtime_hash_covers_trace2_overlap_helpers(self) -> None:
+        """Hash modules only inlined on Trace 2 of Qwen3.5 overlap warmup."""
+        source_root = Path(tpu_compiler_module.__file__).resolve().parents[2]
+        hashed = {
+            path.relative_to(source_root).as_posix()
+            for path in _iter_runtime_cache_key_files(source_root)
+        }
+        assert {
+            "vllm_torchtpu/distributed/collectives.py",
+            "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
+        } <= hashed
+
     def test_runtime_hash_excluded_kernels_stay_omni_only(self):
         """Excluded diffusion kernels must have no caller in hashed code.
 
@@ -406,19 +475,8 @@ class TestTpuCompilerCache:
         )
 
         serving_only = {
-            "TPU_IPC_SOCKET_DIR",
-            "TPU_KV_CHANNEL_EXECUTOR_MAX_WORKERS",
-            "TPU_KV_COORD_EXECUTOR_MAX_WORKERS",
-            "TPU_KV_LATENCY_LOG_INTERVAL",
-            "TPU_KV_PIN_SHM",
-            "TPU_KV_SHM_POOL_GB",
-            "TPU_KV_STAGE_WAITER_POOL_SIZE",
-            "TPU_KV_STAGE_WAIT_TIMEOUT_SECS",
-            "TPU_KV_TRANSFER_CHANNEL_NUMBER",
-            "TPU_KV_TRANSFER_NAMESPACE",
+            "TPU_KV_RESHARD_TRANSPORT",
             "TPU_KV_TRANSFER_PORT",
-            "TPU_KV_WARMUP_ENABLED",
-            "TPU_NODE_ID",
             "TPU_P2P_WAIT_PULL_TIMEOUT",
             "TPU_RAIDEN_INLINE_LOAD",
             "TPU_RAIDEN_POOL_STAGING_LEASES",
@@ -426,13 +484,10 @@ class TestTpuCompilerCache:
             "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
             "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
             "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S",
-            "TPU_RAIDEN_TRANSFER_NUM_SLOTS",
             "TPU_RAIDEN_TRANSFER_STREAMS",
             "TPU_RAIDEN_ADVERTISE_HOST",
             "TPU_RAIDEN_RESHARD_PORT_BASE",
             "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
-            "TPU_SIDE_CHANNEL_PORT",
-            "TPU_USE_RAIDEN_CONNECTOR",
             "DEBUG_TPU_LOCAL_RANK_OFFSET",
             "EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK",
             "RAIDEN_DISABLE_SINGLETON_WORKER",
@@ -446,7 +501,6 @@ class TestTpuCompilerCache:
             "TORCH_TPU_MP_RENDEZVOUS_PORT",
             "TPU_LOCAL_RANK_OFFSET",
             "TPU_SHARDED_LOAD_SYNC_EVERY",
-            "VLLM_TORCHTPU_IPC_KEY",
             "VLLM_TPU_DEBUG_PCP_LAYOUT",
             "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
             "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
