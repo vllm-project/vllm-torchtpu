@@ -103,11 +103,13 @@ def _reject_json_constant(token: str) -> Any:
 def _translate_ecma_pattern(pattern: str) -> str:
     """Translate ECMA-262 regex constructs that differ from Python ``re``.
 
-    Applies two ECMA-262 rules without ``re.ASCII`` (so ``\\s`` keeps its
+    Applies three ECMA-262 rules without ``re.ASCII`` (so ``\\s`` keeps its
     ECMA-262 Unicode whitespace meaning):
 
     - Unescaped ``$`` outside character classes becomes ``\\Z`` so a trailing
       newline never satisfies end-of-string.
+    - Unescaped ``.`` outside character classes excludes every ECMA-262 line
+      terminator (``\\n``, ``\\r``, U+2028, U+2029), not only ``\\n``.
     - Unescaped ``\\d``/``\\w`` (inside and outside character classes) and
       ``\\D``/``\\W`` (outside character classes) become their ECMA-262 ASCII
       equivalents. ``\\D`` or ``\\W`` inside a character class raises
@@ -146,6 +148,8 @@ def _translate_ecma_pattern(pattern: str) -> str:
             out.append(ch)
         elif ch == "$":
             out.append(r"\Z")
+        elif ch == ".":
+            out.append(r"[^\n\r\u2028\u2029]")
         else:
             out.append(ch)
         i += 1
@@ -287,11 +291,15 @@ class SchemaValidator:
             return "Completion hit max_tokens (finish_reason=length)"
         try:
             value = json.loads(content, parse_constant=_reject_json_constant)
+            return self._mismatch(value, self.schema)
         except json.JSONDecodeError as err:
             return f"JSONDecodeError: {err}"
         except ValueError as err:
             return str(err)
-        return self._mismatch(value, self.schema)
+        except RecursionError:
+            # Parsing or checking a deeply nested reply exhausts the stack.
+            # That is an invalid response, not a broken run.
+            return "Completion nests too deeply to check (RecursionError)"
 
     def _mismatch(self, value: Any, schema: dict[str, Any]) -> str | None:
         """Return the first way ``value`` violates ``schema``, or None."""

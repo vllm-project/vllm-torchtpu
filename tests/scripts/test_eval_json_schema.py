@@ -452,6 +452,48 @@ def test_validator_enforces_ecma_ascii_word_and_digit_classes(
         assert error == f"String {value!r} failed pattern {pattern!r}"
 
 
+@pytest.mark.parametrize(
+    ("pattern", "passing", "failing"),
+    [
+        pytest.param(
+            "^a.b$",
+            ("a-b", "a b", "a\u00e9b"),
+            ("a\nb", "a\rb", "a\u2028b", "a\u2029b"),
+            id="dot_excludes_ecma_line_terminators",
+        ),
+        pytest.param("^[.]$", (".",), ("x", "\r"), id="dot_in_char_class_is_literal"),
+        pytest.param(r"^a\.b$", ("a.b",), ("a-b",), id="escaped_dot_is_literal"),
+    ],
+)
+def test_validator_enforces_ecma_dot(pattern, passing, failing):
+    validator = eval_json_schema.SchemaValidator({"type": "string", "pattern": pattern})
+
+    for value in passing:
+        assert validator.check(json.dumps(value), "stop") is None
+    for value in failing:
+        error = validator.check(json.dumps(value), "stop")
+        assert error == f"String {value!r} failed pattern {pattern!r}"
+
+
+@pytest.mark.parametrize(
+    ("schema", "content"),
+    [
+        pytest.param(
+            {"type": "array"}, "[" * 100_000 + "]" * 100_000, id="parser_overflow"
+        ),
+        pytest.param(
+            _TREE_SCHEMA, '{"left": ' * 900 + "1" + "}" * 900, id="validator_overflow"
+        ),
+    ],
+)
+def test_validator_counts_a_too_deeply_nested_reply_invalid(schema, content):
+    validator = eval_json_schema.SchemaValidator(schema)
+
+    assert validator.check(content, "stop") == (
+        "Completion nests too deeply to check (RecursionError)"
+    )
+
+
 def _write_task_config(tmp_path: pathlib.Path, config: Any) -> pathlib.Path:
     path = tmp_path / "task.yaml"
     path.write_text(json.dumps(config))
@@ -837,6 +879,50 @@ def test_evaluate_rejects_non_string_message_content():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_evaluate_counts_a_too_deeply_nested_reply_invalid_and_continues(
+    monkeypatch,
+):
+    monkeypatch.setattr(eval_json_schema, "_CONCURRENCY", 1)
+    contents = iter(["[" * 100_000 + "]" * 100_000, "[]"])
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            choice = {"message": {"content": next(contents)}, "finish_reason": "stop"}
+            body = json.dumps({"choices": [choice]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = _start_stub_server(Handler)
+    try:
+        case = eval_json_schema.SchemaCase(
+            "case",
+            eval_json_schema.SchemaValidator({"type": "array"}),
+            32,
+            (eval_json_schema.Sample("0", "p0"), eval_json_schema.Sample("1", "p1")),
+        )
+        trials = eval_json_schema.evaluate(
+            f"http://127.0.0.1:{server.server_address[1]}",
+            "any-model",
+            [case],
+            api_key=None,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert [t.error for t in trials] == [
+        "Completion nests too deeply to check (RecursionError)",
+        None,
+    ]
 
 
 def test_evaluate_aborts_queued_trials_immediately_on_first_fatal_error(monkeypatch):
