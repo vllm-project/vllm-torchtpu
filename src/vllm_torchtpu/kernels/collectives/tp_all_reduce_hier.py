@@ -64,6 +64,10 @@ _LANES = 128
 # Most column parts an owned chunk is pipelined in (reduce-scatter -> sum ->
 # all-gather -> forward per part).
 _PARTS = 2
+# The 3 other chips as XOR masks of the chip position (chips in sorted (x, y)
+# order): the diagonal chip first, then the two neighbours. Starting the
+# diagonal transfers first measured 0.3 us faster per call than pos + 1, 2, 3.
+_PEERS = (3, 1, 2)
 # The call's duration as XLA should see it, fitted on served tpu7x decode
 # captures of bf16[m, 6144] in mode full (fastest core: 15.2 us at 48 rows,
 # 22.8 us at 96); a scheduling hint for other shapes and mode ag.
@@ -153,8 +157,8 @@ def _call(m: int, h: int, full: bool):
         pos = tab_ref[POS, me]
         core = tab_ref[CORE, me]
 
-        def peer(step):  # same core index, chip position pos + step
-            return tab_ref[AT + lax.rem(pos + step, _CHIPS), me]
+        def peer(mask):  # same core index, chip position pos ^ mask
+            return tab_ref[AT + jnp.bitwise_xor(pos, mask), me]
 
         def col(ref, k, p=None):  # chunk k, or its column part p
             if p is None:
@@ -167,10 +171,13 @@ def _call(m: int, h: int, full: bool):
         barrier = pltpu.get_barrier_semaphore()
         if full:
             # Barrier with the 4 cores this one writes to (the relation is
-            # symmetric, so 4 signals arrive).
-            pl.semaphore_signal(barrier, inc=1, device_id=(sib,), device_id_type=_MESH)
-            for step in range(1, _CHIPS):
-                pl.semaphore_signal(barrier, inc=1, device_id=(peer(step),),
+            # symmetric). The sibling signals _CHIPS and each peer 1, so a
+            # count of _CHIPS means the sibling is here: step 1 starts before
+            # the peers have arrived, and the peers are waited for after it.
+            pl.semaphore_signal(barrier, inc=_CHIPS, device_id=(sib,),
+                                device_id_type=_MESH)
+            for mask in _PEERS:
+                pl.semaphore_signal(barrier, inc=1, device_id=(peer(mask),),
                                     device_id_type=_MESH)
             pl.semaphore_wait(barrier, _CHIPS)
         else:
@@ -184,10 +191,10 @@ def _call(m: int, h: int, full: bool):
         def all_gather(p):
             # 3. ICI all-gather of part p of the owned chunk to the same-index
             # cores, plus its copy to the sibling.
-            for step in range(1, _CHIPS):
+            for mask in _PEERS:
                 c = pltpu.make_async_remote_copy(
-                    part(red, p), part(mine, p), ag_send.at[p, step],
-                    ag_recv.at[p, pos], device_id=(peer(step),), device_id_type=_MESH,
+                    part(red, p), part(mine, p), ag_send.at[p, mask],
+                    ag_recv.at[p, pos], device_id=(peer(mask),), device_id_type=_MESH,
                 )
                 c.start()
                 sends.append(c)
@@ -203,22 +210,23 @@ def _call(m: int, h: int, full: bool):
             # 1. d2d reduce-scatter of the column halves, quarter by quarter in
             # the order step 2 sends them (the sibling has the same chip
             # position, so the same order).
-            order = (*range(1, _CHIPS), 0)
-            for i, step in enumerate(order):
-                t = lax.rem(pos + step, _CHIPS)
+            order = (*_PEERS, 0)
+            for i, mask in enumerate(order):
+                t = jnp.bitwise_xor(pos, mask)
                 c = pltpu.make_async_remote_copy(
                     col(x_ref, other * _CHIPS + t), sib_in.at[t], d2d_send.at[i],
                     d2d_recv.at[t], device_id=(sib,), device_id_type=_MESH,
                 )
                 c.start()
                 sends.append(c)
+            pl.semaphore_wait(barrier, _CHIPS - 1)
             # 2. ICI reduce-scatter among the same-index cores: each quarter's
             # pair sum (f32, rounded to bf16) goes to its owner as soon as the
             # sibling's quarter lands. It is staged in out_ref: a peer's
             # step-3 chunk lands on the quarter this core sent to that peer,
             # which the peer has received before it sends.
-            for step in order:
-                t = lax.rem(pos + step, _CHIPS)
+            for mask in order:
+                t = jnp.bitwise_xor(pos, mask)
                 got = sib_in.at[t]
                 pltpu.make_async_copy(got, got, d2d_recv.at[t]).wait_recv()
                 k = core * _CHIPS + t
@@ -226,18 +234,18 @@ def _call(m: int, h: int, full: bool):
                     x_ref[:, pl.ds(pl.multiple_of(k * w, w), w)].astype(F32)
                     + sib_in[t].astype(F32)
                 ).astype(BF16)
-                if step == 0:
+                if mask == 0:
                     rs_in[pos] = pair
                     continue
                 col(out_ref, k)[...] = pair
                 c = pltpu.make_async_remote_copy(
-                    col(out_ref, k), rs_in.at[pos], rs_send.at[0, step],
-                    rs_recv.at[0, pos], device_id=(peer(step),), device_id_type=_MESH,
+                    col(out_ref, k), rs_in.at[pos], rs_send.at[0, mask],
+                    rs_recv.at[0, pos], device_id=(peer(mask),), device_id_type=_MESH,
                 )
                 c.start()
                 sends.append(c)
-            for step in range(1, _CHIPS):
-                s = lax.rem(pos + _CHIPS - step, _CHIPS)
+            for mask in _PEERS:
+                s = jnp.bitwise_xor(pos, mask)
                 got = rs_in.at[s]
                 pltpu.make_async_copy(got, got, rs_recv.at[0, s]).wait_recv()
             # Sum of the 4 pair sums in chip order (f32, one rounding).
@@ -276,13 +284,13 @@ def _call(m: int, h: int, full: bool):
                 all_gather(p)
 
         # 4. Forward each chunk part received in step 3 to the sibling.
-        for step in range(1, _CHIPS):
-            s = lax.rem(pos + _CHIPS - step, _CHIPS)
+        for mask in _PEERS:
+            s = jnp.bitwise_xor(pos, mask)
             for p in range(parts):
                 got = col(out_ref, _owner_chunk(tab_ref, tab_ref[AT + s, me], full), p)
                 pltpu.make_async_copy(got, got, ag_recv.at[p, s]).wait_recv()
                 c = pltpu.make_async_remote_copy(
-                    got, got, fwd_send.at[p, step], fwd_recv.at[p, s], device_id=(sib,),
+                    got, got, fwd_send.at[p, mask], fwd_recv.at[p, s], device_id=(sib,),
                     device_id_type=_MESH,
                 )
                 c.start()
