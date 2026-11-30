@@ -37,6 +37,7 @@ from .constants import (
     FUSED_ELIGIBLE_PHASES,
     GROUPED_MOE_MODES,
     MIN_VMEM_MIB,
+    MULTI_LAYER_FUSED_SCOPES,
     STRUCTURAL_LAYER_TAGS,
     SUBLAYER_BOUNDARIES_PER_LAYER,
     SUPPORTED_ONCHIP_FAMILIES,
@@ -596,6 +597,15 @@ def _mesh_issue_pairs(
     return pairs
 
 
+def _mesh_divisibility_reasons(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    chip_spec: ChipSpec | None = None,
+) -> list[str]:
+    """Return non-raising sharding divisibility and topology violation codes."""
+    return [tag for tag, _ in _mesh_issue_pairs(profile, workload, chip_spec)]
+
+
 def collect_validation_reasons(
     profile: ModelProfile,
     workload: WorkloadSpec,
@@ -903,7 +913,7 @@ def _scope_vmem_and_ops(
         if min_static_bytes + per_token_bytes > scope_context.vmem_budget
         else max(1, (scope_context.vmem_budget - min_static_bytes) // per_token_bytes)
     )
-    if scope == "whole_step" and scope_context.single_call_rows:
+    if scope in MULTI_LAYER_FUSED_SCOPES and scope_context.single_call_rows:
         max_vmem_tokens = min(max_vmem_tokens, scope_context.single_call_rows)
     num_vmem_splits = (
         scope_context.active_tokens
