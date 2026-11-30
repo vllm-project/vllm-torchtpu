@@ -1372,6 +1372,11 @@ def _get_msa_dcp_fp4_op(
             suffix,
             scale_row0=scale_row0,
         )
+        logger.info_once(
+            "MiniMax M3 DCP: head-parallel steps run the indexer under the "
+            "page exchange (%s)",
+            msa_dcp_heads.OVERLAP_INDEXER_ENV,
+        )
     if reuse or indexed_op is not None:
         write_op = _get_msa_dcp_write_op(
             dcp, suffix, True, **({"scale_row0": scale_row0} if scale_row0 else {})
@@ -1568,11 +1573,6 @@ def _get_msa_dcp_fp4_op(
             kv_cache.copy_(new_kv_cache)
             index_cache.copy_(new_index_cache)
             scale_cache.copy_(new_scale_cache)
-            logger.info_once(
-                "MiniMax M3 DCP: head-parallel steps run the indexer under the "
-                "page exchange (%s)",
-                msa_dcp_heads.OVERLAP_INDEXER_ENV,
-            )
             return indexed_op(
                 dcp_rank,
                 q,
