@@ -31,6 +31,8 @@ os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
 os.environ.setdefault("VLLM_DO_NOT_TRACK", "1")
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -85,6 +87,85 @@ def _reset_warning_once():
     vllm.logger._print_warning_once.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _empty_shared_mamba_ops():
+    """Isolate the shared recurrent `pallas.jax_op` cache across tests."""
+    mod_name = "vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils"
+    mod = sys.modules.get(mod_name)
+    if mod is not None:
+        mod._shared_mamba_ops.clear()
+    yield
+    mod_after = sys.modules.get(mod_name)
+    if mod_after is not None:
+        mod_after._shared_mamba_ops.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_ep_device_placement():
+    """Any compile hash marks the EP placement key as read for the rest of the
+    process, and `ep_device_ids` then raises on a placement it has not seen.
+    Start every test with no placement recorded and the key unread.
+
+    Resets directly instead of through `monkeypatch`: an autouse fixture that
+    requests `monkeypatch` sets it up before every module fixture, so its undo
+    would run after their teardown, while their patches are still in place."""
+
+    def reset():
+        ep_mesh = sys.modules.get("vllm_torchtpu.distributed.ep_mesh")
+        if ep_mesh is not None:
+            ep_mesh._GATHERED_DEVICE_IDS.clear()
+            ep_mesh._PLACEMENT_KEY_READ = False
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture
+def raiden_pd_env(monkeypatch):
+    """Isolate Raiden P/D env vars and enable GLM admission by default.
+
+    Defaults to ``TPU_RAIDEN_GLM_ADMISSION="1"`` so minimal single-chip unit
+    tests pass startup validation without needing a multi-chip Qwen3.5
+    topology. Returns a helper ``configure(**overrides)`` that clears all
+    Raiden P/D and removed legacy KV env vars (plus cached ``envs``
+    attributes) and applies ``overrides`` on top of
+    ``TPU_USE_RAIDEN_KV_CACHE_MANAGER="1"``. Pass ``None`` as a value to leave
+    a variable unset.
+    """
+    from vllm_torchtpu import envs as tpu_envs
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+        _REMOVED_KV_TRANSFER_ENVS,
+        RAIDEN_PD_ADMISSION_FLAGS,
+    )
+
+    managed = (
+        "TPU_KV_RESHARD_TRANSPORT",
+        "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
+        "TPU_RAIDEN_POOL_TAGS_PER_LAYER",
+        *RAIDEN_PD_ADMISSION_FLAGS,
+        *_REMOVED_KV_TRANSFER_ENVS,
+    )
+
+    def _configure(**overrides: str | None) -> None:
+        for name in managed:
+            monkeypatch.delenv(name, raising=False)
+            monkeypatch.delitem(vars(tpu_envs), name, raising=False)
+        env: dict[str, str | None] = {
+            "TPU_USE_RAIDEN_KV_CACHE_MANAGER": "1",
+            **overrides,
+        }
+        for name, value in env.items():
+            monkeypatch.delitem(vars(tpu_envs), name, raising=False)
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+
+    _configure(TPU_RAIDEN_GLM_ADMISSION="1")
+    return _configure
+
+
 @pytest.fixture
 def vllm_config_context():
     """Run backend helpers with the same resolved layout as worker startup."""
@@ -95,6 +176,25 @@ def vllm_config_context():
     resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
     with set_current_vllm_config(config):
         yield
+
+
+@pytest.fixture
+def tensor_parallel_group(monkeypatch):
+    """A one-rank tensor-parallel group for building vLLM layers on the host."""
+    from vllm.distributed import parallel_state
+
+    group = SimpleNamespace(rank_in_group=0, world_size=1)
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        "vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_rank", lambda: 0)
+    return group
 
 
 @pytest.fixture(scope="module")
@@ -144,6 +244,29 @@ def dist_ctx():
             destroy_model_parallel()
         if owns_world:
             destroy_distributed_environment()
+
+
+@pytest.fixture
+def cpu_model_tests(monkeypatch):
+    """Keep CPU-only model tests from opening the TPU.
+
+    `import torch` loads torch_tpu through its backend entry point, so
+    `torch.tpu` can be registered even on a host without chips. Each stub
+    guards one way these tests would otherwise open the TPU:
+
+    - `torch.accelerator`: Dynamo queries the current device while it traces
+      CPU code; report no accelerator so it does not open a TPU client.
+    - `torch.tpu.manual_seed_all`: `torch.manual_seed` also seeds every
+      registered device backend, and torch_tpu's `manual_seed_all` opens the
+      TPU.
+    """
+    tpu = getattr(torch, "tpu", None)
+    if tpu is not None:
+        monkeypatch.setattr(tpu, "manual_seed_all", lambda seed: None)
+    if hasattr(torch, "accelerator"):
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+        monkeypatch.setattr(torch.accelerator, "device_count", lambda: 0)
 
 
 @pytest.fixture
