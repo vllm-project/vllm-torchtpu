@@ -23,6 +23,7 @@ which is what drives the split intra-chunk solve in
 import jax
 import jax.numpy as jnp
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.gdn.v3 import compute_gdn, config
 
 
@@ -460,6 +461,51 @@ def recurrent_kda(
     # Invalid ragged tail tokens must leave the state untouched.
     gating_log = jnp.where(mask, gating_log, 0.0)
     gating_decay = jnp.exp(gating_log)[:, :, :, 0, :]
+
+    if envs.VLLM_TPU_GDN_RECURRENT_BATCH_DOT:
+        out_list = []
+        state_list = []
+        state = state_prev
+        b_size, n_v_heads = cfg.seq_tile_size, cfg.num_v_heads
+        for c_idx in range(cfg.chunk_size):
+            q_c = q[:, :, c_idx]
+            k_c = k[:, :, c_idx]
+            v_heads = v[:, :, c_idx]
+            beta_heads = beta[:, :, c_idx : c_idx + 1]
+            decay = gating_decay[:, :, c_idx, :, None]
+            state_updated = state * decay
+            kq_merged = jnp.repeat(
+                jnp.concat([k_c, q_c], axis=2), cfg.v_per_kq_head, axis=1
+            )
+            kq_proj = jax.lax.dot_general(
+                kq_merged.reshape(-1, 2, cfg.kq_head_dim),
+                state_updated.reshape(-1, cfg.kq_head_dim, cfg.v_head_dim),
+                dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            ).astype(cfg.dtypes.compute).reshape(b_size, n_v_heads, 2, cfg.v_head_dim)
+            v_updated = kq_proj[:, :, :1, :]
+            out_decayed = kq_proj[:, :, 1:, :]
+            v_new = beta_heads * (v_heads - v_updated)
+            qk_dot = jnp.repeat(
+                jnp.sum(
+                    q_c.astype(jnp.float32) * k_c.astype(jnp.float32),
+                    axis=-1,
+                    keepdims=True,
+                ),
+                cfg.v_per_kq_head,
+                axis=1,
+            )
+            out_c = (out_decayed + qk_dot * v_new).astype(cfg.dtypes.compute)
+            k_heads_t = jnp.repeat(
+                compute_gdn.fused_transpose_broadcast(k_c, src_dim=3, dst_dim=2),
+                cfg.v_per_kq_head,
+                axis=1,
+            )
+            state = state_updated + k_heads_t * v_new
+            out_list.append(out_c[:, :, 0, :])
+            if c_idx >= cfg.chunk_size - cfg.window_size:
+                state_list.append(state)
+        return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
 
     # Drop the compact layout's singleton dimension before the token scan.
     q = q[:, :, :, 0, :]

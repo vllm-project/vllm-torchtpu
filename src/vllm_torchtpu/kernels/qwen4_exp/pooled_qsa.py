@@ -44,7 +44,10 @@ from vllm_torchtpu.kernels.qwen4_exp.qsa_state import (
     read_ring_and_tags,
     write_ring_and_tags,
 )
-from vllm_torchtpu.kernels.qwen4_exp.request_types import decode_prefix
+from vllm_torchtpu.kernels.qwen4_exp.request_types import (
+    decode_prefix,
+    short_request_prefix_count,
+)
 from vllm_torchtpu.kernels.qwen4_exp.tuned_block_sizes import (
     get_main_kv_dma_batch,
 )
@@ -1149,15 +1152,16 @@ def token_shard_selection(select, iq, lengths, req, starts, context, max_query_l
     keeps the shard's rows.
     """
     index, size = token_shard
-    width = len(iq) // size
+    width = len(lengths) // size
     base, sub_starts, sub_context = token_shard_step(starts, context, index, width)
 
     def own(x):
         return jax.lax.dynamic_slice_in_dim(x, base, width)
 
     def sharded(_):
+        iq_own = iq if len(iq) == width else own(iq)
         return select(
-            own(iq), lengths=own(lengths), req=own(req), starts=sub_starts,
+            iq_own, lengths=own(lengths), req=own(req), starts=sub_starts,
             context=sub_context, max_query_len=1,
         )
 
@@ -1411,6 +1415,35 @@ def _select_blocks(
             expansion = (logical_pages, physical_pages, slot * logical_pages)
         else:
             pages = expand_pages(table).reshape(len(table), -1)
+        short_bq = envs.VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ
+        short_kw = {}
+        if short_bq > 0:
+            if short_bq % 4 != 0:
+                raise ValueError(
+                    "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ must be a positive "
+                    f"multiple of 4, got {short_bq}"
+                )
+            short_bkv = max(prefill_bkv, 2048)
+            short_end = jnp.minimum(
+                num_seqs,
+                jnp.maximum(
+                    num_decodes,
+                    short_request_prefix_count(starts, max_request_tokens=short_bq),
+                ),
+            )
+            short_kw = {
+                "short_seq_end": short_end,
+                "short_num_queries_per_block": short_bq,
+                "short_num_kv_pages_per_block": short_bkv // rows,
+                "short_components": qsa_indexing(
+                    ratio - 1,
+                    per_token_scores=True,
+                    table_expansion=expansion,
+                    coalesce_entries=envs.VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA,
+                    dense_step=envs.VLLM_TPU_QSA_INDEXER_DENSE_STEP,
+                    tail_skip=envs.VLLM_TPU_QSA_INDEXER_TAIL_SKIP,
+                ),
+            }
         return topk(
             jnp.pad(query, ((0, 0), (0, 0), (0, width - query.shape[-1]))),
             jnp.full(query.shape[:2], query.shape[-1] ** -0.5, jnp.float32),
@@ -1426,7 +1459,22 @@ def _select_blocks(
             decode_req_batch_size=8,
             enable_early_exit=True,
             chunk_tokens=chunk_tokens,
-            components=qsa_indexing(ratio - 1, table_expansion=expansion),
+            components=(
+                qsa_indexing(
+                    ratio - 1,
+                    table_expansion=expansion,
+                    coalesce_entries=envs.VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA,
+                    tail_skip=envs.VLLM_TPU_QSA_INDEXER_TAIL_SKIP,
+                )
+                if envs.VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS
+                else qsa_indexing(ratio - 1, table_expansion=expansion)
+            ),
+            tile_aligned_scores=(
+                envs.VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES
+                if envs.VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS
+                else False
+            ),
+            **short_kw,
             # VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY: as the decode flag, for
             # the prefill chunks' rows (short contexts early in a prompt).
             **(
@@ -1806,8 +1854,21 @@ def _pooled_qsa(
         # rank-major ([pair, T, C], a dim-0 all-gather); join each token's
         # ranks here, where XLA fuses the transpose into its consumers.
         qgate = jnp.moveaxis(qgate, 0, 1).reshape(qgate.shape[1], -1)
+    iq_shard = None
+    if (
+        envs.VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE
+        and token_shard is not None
+        and rows is None
+        and shared is None
+        and (len(index_qk) % token_shard[1] == 0)
+        and (len(index_qk) // token_shard[1]) > len(context)
+    ):
+        iq_width = len(index_qk) // token_shard[1]
+        iq_base = token_shard[0].reshape(()).astype(jnp.int32) * iq_width
+        iq_shard = (iq_base, iq_width)
     q, k, v, gate, iq, raw = produce(
-        qgate, key, value, index_qk, nq, nk, niq, positions, trig, norm_eps, rotary_dim
+        qgate, key, value, index_qk, nq, nk, niq, positions, trig, norm_eps, rotary_dim,
+        iq_shard=iq_shard,
     )
     pool, req, logical, valid = qsa_cache_writes(
         pool,

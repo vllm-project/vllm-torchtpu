@@ -239,8 +239,22 @@ class GatherPlan:
         return self.part_ranks // self.chunk
 
 
-def gather_plan(ngroups, cap_ranks, *, workers, lanes, streams, bubble_steps=1.5):
-    """Parts per group (a power of two): fewest items-per-worker x (steps + bubble)."""
+def gather_plan(
+    ngroups,
+    cap_ranks,
+    *,
+    workers,
+    lanes,
+    streams,
+    bubble_steps=1.5,
+    max_part_ranks=None,
+):
+    """Parts per group (a power of two): fewest items-per-worker x (steps + bubble).
+
+    ``max_part_ranks`` (optional): skip plans with ``part_ranks > max_part_ranks``
+    so staged rows/ids stay inside ``_GATHER_VMEM_BUDGET`` (returns None if no
+    valid power-of-two split fits).
+    """
     chunk = lanes * streams
     if cap_ranks % chunk:
         raise ValueError(f"cap_ranks={cap_ranks} must be a multiple of {chunk}")
@@ -248,10 +262,11 @@ def gather_plan(ngroups, cap_ranks, *, workers, lanes, streams, bubble_steps=1.5
     best, best_cost = None, None
     parts = 1
     while quanta % parts == 0:
-        plan = GatherPlan(ngroups, cap_ranks, workers, lanes, streams, parts)
-        cost = plan.items_per_worker * (plan.steps_per_part + bubble_steps)
-        if best_cost is None or cost < best_cost:
-            best, best_cost = plan, cost
+        if max_part_ranks is None or (cap_ranks // parts) <= max_part_ranks:
+            plan = GatherPlan(ngroups, cap_ranks, workers, lanes, streams, parts)
+            cost = plan.items_per_worker * (plan.steps_per_part + bubble_steps)
+            if best_cost is None or cost < best_cost:
+                best, best_cost = plan, cost
         parts *= 2
     return best
 
@@ -637,8 +652,12 @@ def choose_gather_plan(
     repeat,
     streams=None,
     lanes=LANES,
+    vmem_fit=None,
 ):
     """The gather's plan: 2 streams when cap_ranks and the VMEM budget allow, else 1."""
+    from vllm_torchtpu import envs
+
+    fit = envs.VLLM_TPU_QSA_SC_GATHER_VMEM_FIT if vmem_fit is None else bool(vmem_fit)
     vmem = functools.partial(
         gather_vmem_bytes,
         group_bytes=group_bytes,
@@ -649,13 +668,23 @@ def choose_gather_plan(
     plan_for = functools.partial(
         gather_plan, ngroups, cap_ranks, workers=workers, lanes=lanes
     )
+
+    def _max_part_ranks(s: int) -> int | None:
+        if not fit:
+            return None
+        rem = _GATHER_VMEM_BUDGET - vmem(s, 0)
+        return rem // 16 if rem > 0 else 0
+
     if streams is None:
         streams = 1
         if cap_ranks % (2 * lanes) == 0:
-            trial = plan_for(streams=2)
-            if vmem(2, trial.part_ranks) <= _GATHER_VMEM_BUDGET:
+            trial = plan_for(streams=2, max_part_ranks=_max_part_ranks(2))
+            if trial is not None and vmem(2, trial.part_ranks) <= _GATHER_VMEM_BUDGET:
                 streams = 2
-    plan = plan_for(streams=streams)
+    plan = plan_for(streams=streams, max_part_ranks=_max_part_ranks(streams))
+    if plan is None:
+        # Preserve exact diagnostic when even the finest split cannot fit.
+        plan = plan_for(streams=streams)
     need = vmem(streams, plan.part_ranks)
     if need > _GATHER_VMEM_BUDGET:
         raise ValueError(f"gather buffers need {need} bytes of VMEM per subcore")

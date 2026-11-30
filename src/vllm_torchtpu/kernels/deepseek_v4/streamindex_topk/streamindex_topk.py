@@ -166,7 +166,15 @@ class _BlockedPrefillConfig:
         # register, which halves the VPU work of the reduction; see
         # `reduce_token_block`. It needs whole packed (16, 128) tiles per token
         # block.
-        bf16_reduce = get_dtype_bitwidth(q_dtype) == 8 and tok_blk % 16 == 0
+        from vllm_torchtpu import envs
+
+        bf16_reduce = (
+            get_dtype_bitwidth(q_dtype) == 8
+            or (
+                q_dtype == jnp.bfloat16
+                and envs.VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE
+            )
+        ) and tok_blk % 16 == 0
         wb_dtype = jnp.bfloat16 if bf16_reduce else jnp.float32
 
         return cls(
@@ -1335,6 +1343,10 @@ def _effective_row_lengths(
         "decode_passes",
         "hoist_step_metadata",
         "tile_aligned_scores",
+        "short_num_queries_per_block",
+        "short_num_kv_pages_per_block",
+        "short_components",
+        "sc2_overlap",
     ),
 )
 def streamindex_topk(
@@ -1368,6 +1380,11 @@ def streamindex_topk(
     decode_passes: bool = True,
     hoist_step_metadata: bool = False,
     tile_aligned_scores: bool = False,
+    short_seq_end: jax.Array | None = None,
+    short_num_queries_per_block: int | None = None,
+    short_num_kv_pages_per_block: int | None = None,
+    short_components: indexing.StreamIndexComponents | None = None,
+    sc2_overlap: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """StreamIndex Top-K retrieval.
 
@@ -1596,6 +1613,7 @@ def streamindex_topk(
         chunk_tokens=None,
         scheduling_group_id=None,
         chunk_idx=0,
+        pass_components=None,
     ):
         max_num_tokens, num_q_heads, head_dim = q.shape
         # Only support batching for decode sequences.
@@ -1643,7 +1661,11 @@ def streamindex_topk(
         input_output_aliases = {num_flat_prefetches + 3: 0} if aliased else {}
 
         layout_tag = "" if kv_layout == KVLayout.HEAD_ALONG_SUBLANE else "-sal"
-        scope_name = f"StreamIdxTC-{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}{layout_tag}"
+        eff_components = components if pass_components is None else pass_components
+        short_tag = "-short" if pass_components is not None else ""
+        scope_name = (
+            f"StreamIdxTC-{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}{layout_tag}{short_tag}"
+        )
         if chunked:
             # The chunk count is part of the kernel's identity, so a sweep over chunk
             # sizes shows up in the profile instead of silently reusing one shape.
@@ -1663,7 +1685,7 @@ def streamindex_topk(
                     cp_size=cp_size,
                     interleave_c=interleave_c,
                     chunk_idx=chunk_idx,
-                    components=components,
+                    components=eff_components,
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
                     num_scalar_prefetch=num_scalar_prefetch,
@@ -1700,18 +1722,40 @@ def streamindex_topk(
 
     def _pass_specs(decode_batch_end):
         """`run_scores_kernel` kwargs for the passes over the batch."""
+        mixed_start = distribution[1] if short_seq_end is None else short_seq_end
         mixed = dict(
             num_kv_pages_per_block=num_kv_pages_per_blocks[2],
             num_queries_per_block=num_queries_per_blocks[2],
             buffer_count=buffer_counts[2],
-            start_seq_idx=distribution[1],
+            start_seq_idx=mixed_start,
             end_seq_idx=distribution[2],
             static_q_len=None,
             seq_batch_size=1,
             case=MlaCase.MIXED,
         )
+        short_mixed = (
+            ()
+            if short_seq_end is None
+            else (
+                dict(
+                    num_kv_pages_per_block=(
+                        num_kv_pages_per_blocks[2]
+                        if short_num_kv_pages_per_block is None
+                        else short_num_kv_pages_per_block
+                    ),
+                    num_queries_per_block=short_num_queries_per_block,
+                    buffer_count=buffer_counts[2],
+                    start_seq_idx=distribution[1],
+                    end_seq_idx=short_seq_end,
+                    static_q_len=short_num_queries_per_block,
+                    seq_batch_size=1,
+                    case=MlaCase.MIXED,
+                    pass_components=short_components,
+                ),
+            )
+        )
         if not decode_passes:
-            return (mixed,)
+            return (*short_mixed, mixed)
         decode_cfg = dict(
             num_kv_pages_per_block=num_kv_pages_per_blocks[0],
             num_queries_per_block=num_queries_per_blocks[0],
@@ -1740,6 +1784,7 @@ def streamindex_topk(
                 seq_batch_size=1,
                 **decode_cfg,
             ),
+            *short_mixed,
             mixed,
         )
 
@@ -1785,6 +1830,7 @@ def streamindex_topk(
         # it back out (~370us on 1GB of scores). `row_lengths` bounds the reads.
         scores = None
         for spec, pass_meta in passes:
+            eff_comp = spec.get("pass_components") or components
             scores = run_scores_kernel(
                 q,
                 prepared_indexer_weights,
@@ -1795,10 +1841,10 @@ def streamindex_topk(
                 cu_q_lens,
                 pass_meta=(
                     pass_meta
-                    if components is None
-                    else components.schedule.chunk_metadata(pass_meta, chunk_idx)
+                    if eff_comp is None
+                    else eff_comp.schedule.chunk_metadata(pass_meta, chunk_idx)
                 ),
-                chunk_idx=chunk_idx if components is None else 0,
+                chunk_idx=chunk_idx if eff_comp is None else 0,
                 chunk_token_start=chunk_token_start,
                 chunk_tokens=chunk_tokens,
                 out_dtype=out_dtype,
@@ -1876,6 +1922,13 @@ def streamindex_topk(
         if num_chunks > 1 and topk_backend.overlaps_scoring:
             group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
+        from vllm_torchtpu import envs as _si_envs
+
+        use_sc2_overlap = (
+            _si_envs.TPU_STREAMIDX_SC2_OVERLAP
+            if sc2_overlap is None
+            else bool(sc2_overlap)
+        )
         topk_idxs = []
         topk_scores_list = []
         for m in range(num_chunks):
@@ -1900,6 +1953,26 @@ def streamindex_topk(
                 out_dtype,
                 tc_group,
             )
+            if use_sc2_overlap and m >= 2:
+                # Tie chunk m-2's stage-2 outputs ahead of chunk m's stage-1
+                # top-k so SC stage 2 overlaps TC scoring instead of trailing
+                # serially after the last chunk (bit-identical; flat scores
+                # avoid SparseCore relayouts).
+                if return_scores:
+                    flat_s, topk_idxs[m - 2], topk_scores_list[m - 2] = (
+                        jax.lax.optimization_barrier(
+                            (
+                                scores.reshape(-1),
+                                topk_idxs[m - 2],
+                                topk_scores_list[m - 2],
+                            )
+                        )
+                    )
+                else:
+                    flat_s, topk_idxs[m - 2] = jax.lax.optimization_barrier(
+                        (scores.reshape(-1), topk_idxs[m - 2])
+                    )
+                scores = flat_s.reshape(scores.shape)
             scores = scores.reshape(chunk_len, -1)
             if scores.shape[1] < k:
                 scores = jnp.pad(

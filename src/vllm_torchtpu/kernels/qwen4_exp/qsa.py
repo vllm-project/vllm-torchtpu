@@ -88,7 +88,19 @@ def produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim):
 
 
 def produce(
-    qgate, key, value, index_qk, nq, nk, niq, positions, trig, norm_eps, rotary_dim
+    qgate,
+    key,
+    value,
+    index_qk,
+    nq,
+    nk,
+    niq,
+    positions,
+    trig,
+    norm_eps,
+    rotary_dim,
+    *,
+    iq_shard: tuple[jax.Array, int] | None = None,
 ):
     head_dim, index_dim = nq.shape[0], niq.shape[0]
     qgate = qgate.reshape(len(qgate), qgate.shape[1] // (2 * head_dim), 2 * head_dim)
@@ -97,13 +109,22 @@ def produce(
     )
     key, value = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
     index_heads = index_qk.shape[1] // index_dim - 1
+    if iq_shard is not None:
+        iq_base, iq_rows = iq_shard
+        iq_raw = jax.lax.dynamic_slice_in_dim(
+            index_qk[:, :-index_dim], iq_base, iq_rows, 0
+        )
+        iq_pos = jax.lax.dynamic_slice_in_dim(positions, iq_base, iq_rows, 0)
+    else:
+        iq_raw = index_qk[:, :-index_dim]
+        iq_pos = positions
     iq = index_rope(
         gemma_norm(
-            index_qk[:, :-index_dim].reshape(len(index_qk), index_heads, index_dim),
+            iq_raw.reshape(len(iq_raw), index_heads, index_dim),
             niq,
             norm_eps,
         ),
-        positions,
+        iq_pos,
         trig,
         rotary_dim,
     )

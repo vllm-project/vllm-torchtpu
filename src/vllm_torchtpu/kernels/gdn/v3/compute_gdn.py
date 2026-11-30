@@ -850,6 +850,77 @@ def recurrent_gdn(
     )
     mask = iota < real_sizes.reshape(-1, 1, 1, 1, 1).astype(mask_dtype)
 
+    if envs.VLLM_TPU_GDN_RECURRENT_BATCH_DOT:
+        a_log_b = a_log.reshape(1, 1, 1, -1).astype(cfg.dtypes.compute)
+        dt_bias_b = dt_bias.reshape(1, 1, 1, -1).astype(cfg.dtypes.compute)
+        q_scale = cfg.kq_head_dim**-0.5
+        out_list = []
+        state_list = []
+        state = state_prev
+        b_size, n_v_heads = cfg.seq_tile_size, cfg.num_v_heads
+        for c_idx in range(cfg.chunk_size):
+            mask_c = mask[:, :, c_idx]
+            q_c = jnp.where(mask_c, q_compact[:, :, c_idx].astype(cfg.dtypes.compute), 0)
+            k_c = jnp.where(mask_c, k_compact[:, :, c_idx].astype(cfg.dtypes.compute), 0)
+            v_curr = jnp.where(
+                mask_c, v_compact[:, :, c_idx].astype(cfg.dtypes.compute), 0
+            )
+            q_c = l2_norm(q_c) * q_scale
+            k_c = l2_norm(k_c)
+
+            b_c = b_compact[:, :, c_idx].astype(cfg.dtypes.compute)
+            a_c = a_compact[:, :, c_idx].astype(cfg.dtypes.compute)
+            beta_c = jnp.where(mask_c, jax.nn.sigmoid(b_c), 0)
+            gating_c = jnp.where(
+                mask_c, -jnp.exp(a_log_b) * jax.nn.softplus(a_c + dt_bias_b), 0
+            )
+            gating_c = jnp.exp(gating_c)
+
+            beta_curr = fused_transpose_broadcast(beta_c, src_dim=3, dst_dim=1)[
+                :, :n_v_heads
+            ]
+            gating_curr = fused_transpose_broadcast(gating_c, src_dim=3, dst_dim=1)[
+                :, :n_v_heads
+            ]
+
+            state_updated = state * gating_curr
+            kq_merged = jnp.repeat(
+                jnp.concat([k_c, q_c], axis=2), cfg.v_per_kq_head, axis=1
+            )
+            kq_proj = jax.lax.dot_general(
+                kq_merged.reshape(-1, 2, cfg.kq_head_dim),
+                state_updated.reshape(-1, cfg.kq_head_dim, cfg.v_head_dim),
+                dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            ).astype(cfg.dtypes.compute).reshape(b_size, n_v_heads, 2, cfg.v_head_dim)
+            v_updated = kq_proj[:, :, :1, :]
+            out_decayed = kq_proj[:, :, 1:, :]
+
+            v_new = beta_curr * (v_curr - v_updated)
+            qk_dot = jnp.repeat(
+                jnp.sum(
+                    q_c.astype(jnp.float32) * k_c.astype(jnp.float32),
+                    axis=-1,
+                    keepdims=True,
+                ),
+                cfg.v_per_kq_head,
+                axis=1,
+            )
+            out_c = (out_decayed + qk_dot * v_new).astype(cfg.dtypes.compute)
+
+            k_curr_t = jnp.repeat(
+                fused_transpose_broadcast(k_c, src_dim=3, dst_dim=2),
+                cfg.v_per_kq_head,
+                axis=1,
+            )
+            state = state_updated + k_curr_t * v_new
+
+            out_list.append(out_c[:, :, 0, :])
+            if c_idx >= cfg.chunk_size - cfg.window_size:
+                state_list.append(state)
+
+        return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
+
     # [seqs, num_kq_heads, chunk, 1, kq_head_dim]
     q_compact = jnp.where(mask, q_compact.astype(cfg.dtypes.compute), 0)
     k_compact = jnp.where(mask, k_compact.astype(cfg.dtypes.compute), 0)

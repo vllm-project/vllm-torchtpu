@@ -535,6 +535,13 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_PREFILL_VHEAD_TILE: int = 0
     VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16: bool = False
     VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8: bool = False
+    VLLM_TPU_QSA_SC_GATHER_VMEM_FIT: bool = False
+    VLLM_TPU_GDN_RECURRENT_BATCH_DOT: bool = False
+    TPU_STREAMIDX_SC2_OVERLAP: bool = False
+    VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS: bool = False
+    VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ: int = 0
+    VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE: bool = False
+    VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE: bool = False
 
 
 def env_with_choices(
@@ -3273,6 +3280,37 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Load-time per-channel FP8 quantization for GDN (in_proj_qkvz, out_proj; keeps in_proj_ba BF16)
     # and Shared MoE (shared_expert + shared_expert_local gate_up_proj/down_proj) projections.
     "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8": env_bool("VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8", default=False),
+    # Cap SparseCore union gather part_ranks to _GATHER_VMEM_BUDGET inside
+    # gather_plan/choose_gather_plan so no chunk hits VMEM OOM (bitwise).
+    "VLLM_TPU_QSA_SC_GATHER_VMEM_FIT": env_bool("VLLM_TPU_QSA_SC_GATHER_VMEM_FIT", False),
+    # GDN/KDA v3 batched rank-3 [B*n_v, 2, d_k] x [B*n_v, d_k, d_v] fused
+    # [k, q] state contraction in recurrent_gdn/recurrent_kda (default off).
+    "VLLM_TPU_GDN_RECURRENT_BATCH_DOT": env_bool(
+        "VLLM_TPU_GDN_RECURRENT_BATCH_DOT", default=False
+    ),
+    # With chunking on (>= 3 chunks), order each chunk's SparseCore top-k
+    # stage 1 behind stage 2 of chunk m-2 (bit-identical).
+    "TPU_STREAMIDX_SC2_OVERLAP": env_bool("TPU_STREAMIDX_SC2_OVERLAP", default=False),
+    # Prefill QSA StreamIndex indexer: share decode DMA coalescing, tail_skip,
+    # and tile_aligned_scores opts with prefill (exact, default off).
+    "VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS": env_bool(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS"
+    ),
+    # Prefill QSA StreamIndex indexer: separate short-request mixed pass with
+    # small query-block tiling (positive multiple of 4; 0 = off, exact).
+    "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ", 0
+    ),
+    # Token-sharded QSA: slice indexer query `iq` to the token shard before
+    # norm/RoPE (exact, default off).
+    "VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE": env_bool(
+        "VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE"
+    ),
+    # CAUTION (approximate/lossy vs FP32): packed BF16 head-score reduction for
+    # BF16 prefill indexer queries. Keep default off; quality-gate before use.
+    "VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE"
+    ),
 }
 
 
