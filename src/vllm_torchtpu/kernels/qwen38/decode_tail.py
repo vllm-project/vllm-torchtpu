@@ -37,7 +37,11 @@ from vllm_torchtpu.kernels.qwen38 import decode_layout as D
 from vllm_torchtpu.kernels.qwen38 import fast_decode, hc_decode, layout
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
 from vllm_torchtpu.kernels.qwen38.decode_layout import VERIFY, Geom
-from vllm_torchtpu.kernels.qwen38.gdn_decode import stream_mm
+from vllm_torchtpu.kernels.qwen38.gdn_decode import (
+    TP_MAX_ROWS,
+    stream_mm,
+    stream_mm_tp,
+)
 from vllm_torchtpu.kernels.qwen38.layout import AX, SP_PAGE
 from vllm_torchtpu.kernels.qwen38.lm_head_top1 import shard_top1
 from vllm_torchtpu.kernels.qwen38.moe_decode import moe_decode
@@ -199,12 +203,16 @@ def _attend(
     geom: Geom,
     pos: jax.Array,
     sel: jax.Array,
+    dev: jax.Array,
 ) -> jax.Array:
     """One row per local sequence a_in [Bl, H] at pos [Bl] over the groups sel [Bl,
-    512] (valid first, then -1) plus its open group."""
+    512] (valid first, then -1) plus its open group; dev: this device's index."""
     bl = a_in.shape[0]
-    # weight stream: for one row per device XLA relayouts wq first
-    (q_all,) = stream_mm(a_in, (w["wq"],), 0, F32)
+    # wq (63 MB) as a weight stream; at few rows each device streams 1 / NDEV of it
+    if bl > TP_MAX_ROWS:
+        (q_all,) = stream_mm(a_in, (w["wq"],), 0, F32)
+    else:
+        (q_all,) = stream_mm_tp(a_in, (w["wq"],), 0, dev, C.NDEV, F32)
     q_all = q_all.reshape(bl, C.NQ, 2, C.HD)
     q8 = to_fp8(rope(bf16(gemma_rms(bf16(q_all[:, :, 0]), w["q_norm"][0])), pos))
     gate = bf16(q_all[:, :, 1])
@@ -241,7 +249,7 @@ def mtp_layer(
     if rows is not None:
         x, a_in, kv_pos = x[rows], a_in[rows], kv_pos[rows]
         inj = None if inj is None else inj[rows]
-    out = _attend(a_in, w["qsa"], kv, geom, kv_pos, sel)
+    out = _attend(a_in, w["qsa"], kv, geom, kv_pos, sel, dev)
     x, m_in, inj_m = hc_decode.combine_mix(x, out, inj, w["hc"], (0, 1))
     moe = moe_decode(m_in, w["moe"], 0, dev, live)
     x, h, _ = hc_decode.combine_mix(x, moe, inj_m, w["final"])
