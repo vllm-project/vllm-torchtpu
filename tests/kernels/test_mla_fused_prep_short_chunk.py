@@ -87,48 +87,26 @@ def test_served_short_buckets_need_the_flag():
         )
 
 
-SIZES_FLAG = "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES"
 BUCKETS = (4, 8, 16, 32, 48, 64, 80, 96, 128, 256)
 
 
-def _applies(env):
+def _applies(flag):
     from vllm_torchtpu.layers.core import attention_interface
 
-    with mock.patch.dict(os.environ, env):
-        for name in (FLAG, SIZES_FLAG):
-            if name not in env:
-                os.environ.pop(name, None)
+    with mock.patch.dict(os.environ, {FLAG: flag}):
         return {
             n: attention_interface.fused_prep_short_chunk_applies(n) for n in BUCKETS
         }
 
 
-def test_sizes_flag_registered_empty_by_default_and_in_the_compile_key():
-    with mock.patch.dict(os.environ, {}, clear=False):
-        os.environ.pop(SIZES_FLAG, None)
-        assert envs.TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES == []
-    with mock.patch.dict(os.environ, {SIZES_FLAG: "96, 48,64"}):
-        assert envs.TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES == [48, 64, 96]
-    assert SIZES_FLAG not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+def test_call_site_takes_only_the_table_token_counts():
+    from vllm_torchtpu.layers.core import attention_interface
 
-
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_sizes_unset_keeps_the_flag_alone_at_every_bucket(flag):
-    # Today's behaviour: the call site passes the flag itself.
-    assert _applies({FLAG: flag}) == {n: flag == "1" for n in BUCKETS}
-
-
-def test_sizes_list_excludes_the_unlisted_buckets():
-    got = _applies({FLAG: "1", SIZES_FLAG: "48,64,96"})
+    assert attention_interface.FUSED_PREP_SHORT_CHUNK_TOKENS == (48, 64, 96)
+    got = _applies("1")
     assert got == {n: n in (48, 64, 96) for n in BUCKETS}
     assert got[80] is False
 
 
-def test_sizes_list_does_nothing_with_the_flag_off():
-    assert _applies({FLAG: "0", SIZES_FLAG: "48,64,96"}) == {n: False for n in BUCKETS}
-
-
-@pytest.mark.parametrize("bad", ["48,x", "0", "-16"])
-def test_bad_sizes_value_raises(bad):
-    with mock.patch.dict(os.environ, {SIZES_FLAG: bad}), pytest.raises(ValueError):
-        envs.TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES  # noqa: B018
+def test_call_site_does_nothing_with_the_flag_off():
+    assert _applies("0") == {n: False for n in BUCKETS}

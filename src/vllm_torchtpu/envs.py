@@ -45,7 +45,6 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_MIXED_MASK_IN_KERNEL: bool = False
     TPU_DCP_MLA_MIXED_FUSED_PREP: bool = False
     TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK: bool = False
-    TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES: list[int] = []
     TPU_MTP_DCP_MERGE_SMALL_A2A: bool = True
     TPU_MTP_DCP_MERGE_SMALL_A2A_MAX_TOKENS: int = 8
     TPU_VOCAB_EMBED_I32_BOUNDS: bool = True
@@ -1068,19 +1067,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_DCP_MLA_MIXED_FUSED_PREP", default=False
     ),
     # With TPU_DCP_MLA_MIXED_FUSED_PREP: the fused live window prep also serves
-    # a live-group call that is one chunk of fewer than 128 tokens (the 48 /
-    # 64 / 80 / 96-token decode buckets), whose kv_lens is the leading lanes of
-    # one 128-lane row. Off: those calls keep the unfused prep and its plain
-    # gather, as before. Same rows, kv_lens and table either way.
+    # the decode calls that are one chunk of 48, 64 or 96 tokens
+    # (attention_interface.FUSED_PREP_SHORT_CHUNK_TOKENS), whose kv_lens is the
+    # leading lanes of one 128-lane row. Off: those calls keep the unfused prep
+    # and its plain gather, as before. Same rows, kv_lens and table either way.
     "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK": env_bool(
         "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK", default=False
-    ),
-    # With TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK: the token counts (comma-separated)
-    # whose one-chunk call takes the fused prep, e.g. "48,64,96". Empty: every
-    # short one-chunk call does (the flag alone). Lets a bucket where the
-    # fused prep loses keep the unfused prep while the others keep the gain.
-    "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES": lambda: _positive_int_list(
-        "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES"
     ),
     # QK pair-blocked pooled GDN conv layout: full-width states interleave
     # Q and K row-pairs per tap so a TP-rank shard's first conv token maps
