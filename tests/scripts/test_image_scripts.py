@@ -305,7 +305,10 @@ def test_nothing_is_built_when_the_commit_is_unknown(nightly):
     assert calls == []
 
 
-def test_dockerhub_nightly_tag_names_the_checked_out_commit(nightly):
+@pytest.mark.parametrize("buildkite_commit", ["HEAD", _OTHER_COMMIT])
+def test_dockerhub_nightly_is_the_labeled_dev_build_and_its_tag_names_that_commit(
+    nightly, buildkite_commit
+):
     # bootstrap.py imports sibling CI modules; only its vllm-pin output matters.
     (nightly.repo / ".buildkite/scripts/bootstrap.py").write_text(
         f'print("{_OTHER_COMMIT}")\n'
@@ -313,7 +316,7 @@ def test_dockerhub_nightly_tag_names_the_checked_out_commit(nightly):
 
     completed, calls = nightly.run(
         _NIGHTLY_SCRIPT,
-        BUILDKITE_COMMIT="HEAD",
+        BUILDKITE_COMMIT=buildkite_commit,
         PUBLISH_DOCKERHUB="1",
         DOCKERHUB_REPO="vllm/vllm-torchtpu",
         DOCKERHUB_USERNAME="u",
@@ -321,10 +324,31 @@ def test_dockerhub_nightly_tag_names_the_checked_out_commit(nightly):
     )
 
     assert completed.returncode == 0, completed.stderr
+    (dev_build,) = [
+        build for build in _builds(calls) if _option(build, "--target") == "dev"
+    ]
+    (label,) = _labels(dev_build)
+    revision = label.removeprefix(f"{_REVISION_LABEL}=")
+    dockerhub_tags = [
+        call[1:]
+        for call in calls
+        if call[0] == "tag" and call[2].startswith("vllm/vllm-torchtpu:")
+    ]
+    # The label names the checkout's commit, whatever Buildkite reports.
+    assert revision == nightly.head
+    # Docker Hub gets the labeled dev image itself, not a rebuild, under a tag
+    # that names the commit on its label.
+    assert dockerhub_tags == [
+        [
+            _option(dev_build, "-t"),
+            f"vllm/vllm-torchtpu:nightly-20261118-{revision[:7]}-0123456",
+        ],
+        [_option(dev_build, "-t"), "vllm/vllm-torchtpu:nightly"],
+    ]
     pushes = [call[1] for call in calls if call[0] == "push"]
-    assert (
-        f"vllm/vllm-torchtpu:nightly-20261118-{nightly.head[:7]}-0123456" in pushes
-    ), pushes
+    assert [tag for _, tag in dockerhub_tags] == [
+        push for push in pushes if push.startswith("vllm/vllm-torchtpu:")
+    ]
 
 
 def test_each_release_image_is_labeled_with_the_commit_it_was_built_from(release):
@@ -356,7 +380,7 @@ def test_no_release_image_is_built_when_the_commit_is_unknown(release):
 
     assert completed.returncode == 1
     assert "cannot tell which commit the images are built from" in completed.stderr
-    assert _builds(calls) == []
+    assert calls == []
 
 
 def test_preflight_gates_and_stores_the_checked_out_commit(release):
@@ -373,6 +397,25 @@ def test_preflight_gates_and_stores_the_checked_out_commit(release):
         "release-revision": release.head,
         "release-prerelease": "no",
     }
+
+
+def test_release_images_take_the_version_preflight_stored(release):
+    # What preflight.sh stores for a pre-release: RELEASE_VERSION, not the
+    # branch's 0.29.0.
+    release.set_meta("release-version", "0.29.0rc1")
+
+    completed, calls = release.run(_RELEASE_SCRIPT, BUILDKITE_COMMIT="HEAD")
+
+    assert completed.returncode == 0, completed.stderr
+    assert [_option(build, "-t") for build in _builds(calls)] == [
+        f"{_REGISTRY}/vllm-torchtpu-{target}:0.29.0rc1"
+        for target in ("ci", "dev", "prod")
+    ]
+    assert [call[1] for call in calls if call[0] == "push"] == [
+        f"{_REGISTRY}/vllm-torchtpu-{target}:{tag}"
+        for target in ("ci", "dev", "prod")
+        for tag in ("0.29.0rc1", "20261118-0.29.0rc1")
+    ]
 
 
 def test_release_images_are_built_from_the_commit_preflight_gated(release):

@@ -125,11 +125,11 @@ resolve_release_version() {
 # (or resolved on the spot when running a step standalone).
 release_version() {
     local rc=0
+    # Any other failure has already exited in _read_release_metadata.
     _read_release_metadata release-version || rc=$?
     case "${rc}" in
         0) ;;
         100) resolve_release_version ;;
-        *) exit "${rc}" ;;
     esac
 }
 
