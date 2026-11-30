@@ -915,14 +915,16 @@ class DeviceDecodeController:
 
 def _next_tokens_cpu(previous: AsyncPreResults) -> np.ndarray:
     """The host copy of `previous.next_tokens_tpu`, which the stock token
-    substitution indexes with `req_id_to_index_copy`: a device step's token
-    column, or a stock step's chunks at their padded lengths, back to back
-    (unlike the trimmed `sampled_token_ids_cpu`). Waits for the copy."""
+    substitution indexes with `req_id_to_index_copy`: a device step's tokens,
+    as `wait()` unpacked them through the buffer's layout (one per request,
+    in batch order), or a stock step's chunks at their padded lengths, back
+    to back (unlike the trimmed `sampled_token_ids_cpu`). Waits for the
+    copy."""
     copy_state = previous.copy_state
     assert copy_state is not None
     copy_state.wait()
-    if copy_state.packed_cpu is not None:
-        return copy_state.packed_cpu[:, 0].numpy()
+    if copy_state.packed_layout is not None:
+        return copy_state.sampled_token_ids_cpu.reshape(-1).numpy()
     return torch.cat([chunk.reshape(-1) for chunk in copy_state.chunks_cpu]).numpy()
 
 
