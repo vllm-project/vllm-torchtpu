@@ -1289,6 +1289,7 @@ def _kernel(
             local_page = local_page_ref[...]
             local_limit = local_limit_ref[...]
             keys, values, masks, k_scales, v_scales = [], [], [], [], []
+            limits = []
             for g in range(width):
                 if from_bf16:
                     entry = work_page_ref[msa_attention._slot(meta, pages_per_step, g)]
@@ -1358,9 +1359,23 @@ def _kernel(
                 if not fp4:
                     keys.append(rows[:, :head_dim])
                 masks.append(slots < limit)  # [Bq, S]
+                limits.append(limit)
             k = jnp.concatenate(keys, axis=0)
             v = jnp.concatenate(values, axis=0)
             token_mask = jnp.concatenate(masks, axis=1)
+
+            def row_mask(g0, g1, reps):
+                """``token_mask``'s pages ``g0 .. g1 - 1`` for `reps` heads of
+                rows (``h * Bq + t``). Tiles of fewer than 8 rows (K19 block_q
+                4) repeat the int32 limits, not the [Bq, S] masks (an i1
+                sublane concat does not lower); same values."""
+                if block_q % 8 == 0:
+                    cols = slice(g0 * page_size, g1 * page_size)
+                    return jnp.concatenate([token_mask[:, cols]] * reps, axis=0)
+                return jnp.concatenate(
+                    [slots < jnp.tile(limits[g], (reps, 1)) for g in range(g0, g1)],
+                    axis=1,
+                )
             scale = sm_scale * _LOG2_E
             if fp4:
                 k_scale = jnp.concatenate(k_scales, axis=1) * scale
@@ -1401,9 +1416,7 @@ def _kernel(
                                     preferred_element_type=jnp.float32,
                                 )
                                 s_j = s_j * k_scale[:, pc]
-                                tm_j = jnp.concatenate(
-                                    [token_mask[:, pc]] * part_heads, axis=0
-                                )
+                                tm_j = row_mask(j, j + 1, part_heads)
                                 p_j = jnp.exp2(jnp.where(tm_j, s_j, -jnp.inf))
                                 p_sum = p_j if p_sum is None else p_sum + p_j
                                 pv_ins.append((p_j * v_scale[:, pc]).astype(v_c.dtype))
@@ -1420,7 +1433,7 @@ def _kernel(
                             preferred_element_type=jnp.float32,
                         )
                         s_c = s_c * k_scale[:, cols]
-                        tm = jnp.concatenate([token_mask[:, cols]] * part_heads, axis=0)
+                        tm = row_mask(g0, g1, part_heads)
                         p_c = jnp.exp2(jnp.where(tm, s_c, -jnp.inf))
                         for j in range(g1 - g0):
                             piece = p_c[:, j * page_size : (j + 1) * page_size]
@@ -1473,7 +1486,7 @@ def _kernel(
 
                     pl.when(jnp.logical_not(last))(_carry_k1)
                     continue
-                mask = jnp.concatenate([token_mask] * part_heads, axis=0)
+                mask = row_mask(0, width, part_heads)
                 q = q_ref[heads].reshape(part_rows, head_dim)
                 if not fp4:
                     q = (q.astype(jnp.float32) * scale).astype(q.dtype)
@@ -1872,7 +1885,9 @@ def _merged_store_rows(block_q: int, num_heads: int, dtype) -> int:
     sublane tile (16 rows for bf16). Blocks of 16 heads lower their 8-row
     stores (decode tiles); 8 heads did not (c64 head-parallel, j-d318070b)."""
     rows = 8 * 4 // jnp.dtype(dtype).itemsize
-    return rows if block_q % rows and num_heads % rows else 1
+    # Tiles of fewer than 8 rows (K19 head-parallel block_q 4 / 2) store at
+    # run-time offsets that are not sublane aligned: merged too.
+    return rows if block_q % rows and (num_heads % rows or block_q < 8) else 1
 
 
 def _store_unaligned_rows(o_ref, start, rows, packed, out):
@@ -1956,6 +1971,10 @@ def _attention_call(
         if len(work) > 3
         else (0, union_len, union_len + max_groups, union_len + 2 * max_groups)
     )
+    # K19 "pk" (`_packed_plan`): a fifth offset places the cache table.
+    cache_at = (
+        offsets[4] if len(offsets) > 4 else union_len + 2 * max_groups + num_steps + 1
+    )
 
     def kernel(packed_ref, *refs, **kwargs):
         return _kernel(
@@ -1965,11 +1984,7 @@ def _attention_call(
             *refs,
             block_start_ref=packed_ref.at[pl.ds(offsets[3], num_steps + 1)],
             cache_ref=(
-                packed_ref.at[
-                    pl.ds(union_len + 2 * max_groups + num_steps + 1, cache_size + 2)
-                ]
-                if cache_size
-                else None
+                packed_ref.at[pl.ds(cache_at, cache_size + 2)] if cache_size else None
             ),
             pages_per_step=pages_per_step,
             **kwargs,
@@ -2151,9 +2166,11 @@ def _tiles_per_step(num_tiles: int, rows: int = 1, align: int = 1) -> int:
     """The most tiles (up to `TILES_PER_STEP`) a grid step can take evenly;
     with `align`, only counts whose `rows`-row tiles fill whole `align`-row
     output windows (`_store_unaligned_rows`), or one tile."""
+    # Tiles of 2 rows (K19 block_q 2) need 8 a step for 16-row windows.
+    most = max(TILES_PER_STEP, align // rows) if rows < 4 else TILES_PER_STEP
     return next(
         n
-        for n in range(TILES_PER_STEP, 0, -1)
+        for n in range(most, 0, -1)
         if num_tiles % n == 0 and (n == 1 or n * rows % align == 0)
     )
 
@@ -2385,6 +2402,317 @@ def _packed_work_kernel(
         name="minimax_m3_msa_decode_work_list",
     )(rows)
     return packed.reshape(num_calls, length), tiles_per_step, offsets
+
+
+K19_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K19"
+# K19 levers ("+"-separated), default off, of the 4-bit head-parallel
+# prefill calls with a page cache:
+#   pk: the call's work list and page cache table (`_packed_work` +
+#     `_page_cache_tables`: ~345 us of XLA sorts a 4096-row call, bench K16
+#     mb4 "pro") come from one Pallas kernel (`_plan_kernel`): bitonic sorts
+#     on the VPU. The same table entries, so the same outputs bit for bit.
+#   bq<N>: head-parallel calls run block_q N (4 or 2) instead of the
+#     configured one (`msa_dcp_heads.hp_prefill_kernel_kwargs`): a tile's
+#     page union over fewer tokens, so less masked score work per token
+#     (union of 8 tokens ~3.5x a token's 16 pages). f32 rounding apart
+#     (other unions / groups add the same terms in another order).
+_K19_DEFAULT = "pk"
+
+
+def k19_levers(spec: str | None = None) -> frozenset:
+    """TPU_MINIMAX_M3_MSA_PREFILL_K19 (or `spec`; read when a program is
+    traced): empty when unset or "0", else ``{"k19", "k19:<lever>"...}``."""
+    if spec is None:
+        spec = os.environ.get(K19_ENV, "0")
+    spec = spec.strip()
+    if spec in ("", "0"):
+        return frozenset()
+    if spec == "1":
+        spec = _K19_DEFAULT
+    levers = {x.strip() for x in spec.split("+") if x.strip()}
+    for x in levers:
+        if x not in ("pk",) and not re.fullmatch(r"bq[124]", x):
+            raise ValueError(f"{K19_ENV}={spec!r}: unknown lever {x!r}")
+    _proof(K19_ENV, f"MSA prefill attention K19 levers {sorted(levers)}")
+    return frozenset({"k19"} | {"k19:" + x for x in levers})
+
+
+def _bitonic_sort_flat(x, payload=None):
+    """``x [R, 128]`` sorted ascending in row-major order (``R * 128`` a power
+    of two) by a bitonic network: lane rolls for partners under 128 apart,
+    sublane / vreg rolls past that. With `payload` (same shape), it moves
+    with its key (ties: neither element moves). Returns ``x`` or ``(x,
+    payload)``."""
+    rows, lanes = x.shape
+    n = rows * lanes
+    lane = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    row = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+
+    def clear(m):  # (flat index & m) == 0
+        if m >= n:
+            return None
+        if m < lanes:
+            return (lane & m) == 0
+        return (row & (m // lanes)) == 0
+
+    def partner(v, j, lower):
+        if j < lanes:
+            return jnp.where(
+                lower, pltpu.roll(v, lanes - j, axis=1), pltpu.roll(v, j, axis=1)
+            )
+        r = j // lanes
+        return jnp.where(lower, pltpu.roll(v, rows - r, axis=0), pltpu.roll(v, r, axis=0))
+
+    k = 2
+    while k <= n:
+        j = k // 2
+        asc = clear(k)
+        while j >= 1:
+            lower = clear(j)
+            keep_min = lower if asc is None else lower == asc
+            px = partner(x, j, lower)
+            if payload is None:
+                x = jnp.where(keep_min, jnp.minimum(x, px), jnp.maximum(x, px))
+            else:
+                pp = partner(payload, j, lower)
+                take = jnp.where(keep_min, px < x, px > x)
+                x = jnp.where(take, px, x)
+                payload = jnp.where(take, pp, payload)
+            j //= 2
+        k *= 2
+    return x if payload is None else (x, payload)
+
+
+def _prefix_sum_flat(x):
+    """Inclusive prefix sums of ``x [R, 128]`` int32 in row-major order."""
+    rows, lanes = x.shape
+    lane = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    row = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    d = 1
+    while d < lanes:
+        x = x + jnp.where(lane >= d, pltpu.roll(x, d, axis=1), 0)
+        d *= 2
+    tot = jnp.broadcast_to(x[:, lanes - 1 : lanes], x.shape)
+    s = tot
+    d = 1
+    while d < rows:
+        s = s + jnp.where(row >= d, pltpu.roll(s, d, axis=0), 0)
+        d *= 2
+    return x + s - tot
+
+
+def _plan_layout(num_tiles, block_q, topk, pages_per_step, tiles_per_step, cache_size):
+    """`_plan_kernel`'s row (all segments 128-aligned): ``(offsets
+    (unions, meta, counts, step starts, cache table), length)``."""
+    groups_per_tile = msa_attention._groups_per_tile(block_q, topk, pages_per_step)
+    union_len = num_tiles * groups_per_tile * pages_per_step
+    max_groups = num_tiles * groups_per_tile
+    num_steps = num_tiles // tiles_per_step
+    o1 = _round_up(union_len, 128)
+    o2 = o1 + _round_up(max_groups, 128)
+    o3 = o2 + _round_up(max_groups, 128)
+    o4 = o3 + _round_up(num_steps + 1, 128)
+    return (0, o1, o2, o3, o4), o4 + _round_up(cache_size + 2, 128)
+
+
+def _plan_fits(num_tiles, block_q, topk, pages_per_step, cache_size, tile_pages):
+    """Whether `_plan_kernel` serves a call: every union entry in the cache
+    sorts (`tile_pages` past the union row), 128-lane union rows of whole
+    tiles, a 128-multiple cache."""
+    gpt = msa_attention._groups_per_tile(block_q, topk, pages_per_step)
+    row = gpt * pages_per_step
+    n = block_q * topk
+    return (
+        n <= 128
+        and row in (64, 128)
+        and n <= row
+        and (num_tiles * row) % 128 == 0
+        and (tile_pages or PAGE_CACHE_TILE_PAGES) >= row
+        and cache_size % 128 == 0
+        and 0 < cache_size
+    )
+
+
+def _plan_kernel(
+    rows_ref, o_ref, scratch_ref, *, block_q, topk, pages_per_step,
+    tiles_per_step, cache_size, key_bound, offsets
+):
+    """One call's packed work list and page cache table (`_packed_work`, then
+    `_page_cache_tables` of its unions) in VMEM: ``rows_ref [tiles, 128]``
+    each tile's page keys (``-1`` none / padding) -> ``o_ref [L / 128,
+    128]`` (row-major the `_plan_layout` row).
+
+    Unions: each row bitonic-sorted, duplicates to `_NO_PAGE`, sorted again
+    (`_work_list_kernel`); group words by [tiles, 128-group] compares.
+    Cache table (`_page_cache`): the unions' entries sorted by (key,
+    position), distinct keys counted by a prefix sum, the distinct keys
+    sorted to the front, entries' slots sorted back to position order. The
+    same entries as the XLA sorts (unstable sorts there too: a slot depends
+    only on its key)."""
+    i32 = jnp.int32
+    no_page = msa_attention._NO_PAGE
+    num_tiles = rows_ref.shape[0]
+    gpt = msa_attention._groups_per_tile(block_q, topk, pages_per_step)
+    row_len = gpt * pages_per_step  # union entries a tile
+    lanes = 128
+    o_ref[...] = jnp.full(o_ref.shape, -1, i32)
+
+    # Unions, one tile a row (pads past Bq * K lanes are -1).
+    x = rows_ref[...]
+    x = _bitonic_sort_rows(jnp.where(x < 0, no_page, x))
+    lane = jax.lax.broadcasted_iota(i32, x.shape, 1)
+    dup = (lane > 0) & (x == pltpu.roll(x, 1, axis=1))
+    union = _bitonic_sort_rows(jnp.where(dup, no_page, x))
+    pages_col = jnp.sum((union != no_page).astype(i32), axis=1, keepdims=True)
+    union = jnp.where(union == no_page, -1, union)
+    # The unions row-major as [U / 128, 128] (two 64-entry tiles a row).
+    if row_len == lanes:
+        flat = union
+    else:
+        scratch_ref[...] = union
+        half = num_tiles // 2
+        even = scratch_ref[pl.ds(0, half, stride=2), :]
+        odd = scratch_ref[pl.ds(1, half, stride=2), :]
+        lane_h = jax.lax.broadcasted_iota(i32, even.shape, 1)
+        flat = jnp.where(lane_h < row_len, even, pltpu.roll(odd, row_len, axis=1))
+    u_rows = flat.shape[0]
+
+    # Page cache table over every union entry.
+    pad_rows = max(8, 1 << (u_rows - 1).bit_length())
+    n = pad_rows * lanes
+    pos_bits = max(1, (n - 1).bit_length())
+    slot_bits = (cache_size + 1).bit_length()
+    packed_key = (key_bound + 1) << pos_bits < 1 << 31
+    big = key_bound if packed_key else no_page
+    key = jnp.where(flat < 0, big, flat)
+    if pad_rows > u_rows:
+        key = jnp.concatenate(
+            [key, jnp.full((pad_rows - u_rows, lanes), big, i32)], axis=0
+        )
+    shape = (pad_rows, lanes)
+    plane = jax.lax.broadcasted_iota(i32, shape, 1)
+    prow = jax.lax.broadcasted_iota(i32, shape, 0)
+    position = prow * lanes + plane
+    if packed_key:
+        v = _bitonic_sort_flat((key << pos_bits) | position)
+        sk, sp = v >> pos_bits, v & ((1 << pos_bits) - 1)
+    else:
+        sk, sp = _bitonic_sort_flat(key, position)
+    prev = pltpu.roll(sk, 1, axis=1)
+    prev = jnp.where(plane == 0, pltpu.roll(prev, 1, axis=0), prev)
+    new = (sk != big) & ((position == 0) | (sk != prev))
+    slot = _prefix_sum_flat(new.astype(i32)) - 1
+    num_distinct = jnp.max(slot, axis=(0, 1), keepdims=True) + 1  # [1, 1]
+    fits = num_distinct <= cache_size
+    distinct = _bitonic_sort_flat(jnp.where(new, sk, big))
+    by_position = _bitonic_sort_flat(
+        (sp << slot_bits) | jnp.minimum(slot + 1, cache_size + 1)
+    )
+    slot = (by_position & ((1 << slot_bits) - 1)) - 1
+    slot = slot[:u_rows]
+    table = jnp.where(fits, jnp.where(flat < 0, -1, slot), flat)
+    r0 = offsets[0] // lanes
+    o_ref[r0 : r0 + u_rows, :] = table
+    c_rows = cache_size // lanes
+    r4 = offsets[4] // lanes
+    o_ref[r4 : r4 + c_rows, :] = jnp.where(
+        distinct[:c_rows] == big, 0, distinct[:c_rows]
+    )
+    tail_lane = jax.lax.broadcasted_iota(i32, (1, lanes), 1)
+    o_ref[r4 + c_rows : r4 + c_rows + 1, :] = jnp.where(
+        tail_lane == 0,
+        jnp.minimum(num_distinct, cache_size),
+        jnp.where(tail_lane == 1, fits.astype(i32), -1),
+    )
+
+    # Group words (`msa_attention._work_list`), tiles on sublanes.
+    tile_sub = jax.lax.broadcasted_iota(i32, (num_tiles, lanes), 0)
+    groups_col = jnp.maximum(-(-pages_col // pages_per_step), 1)  # [tiles, 1]
+    groups_b = jnp.broadcast_to(groups_col, (num_tiles, lanes))
+    ends = groups_b
+    d = 1
+    while d < num_tiles:
+        ends = ends + jnp.where(tile_sub >= d, pltpu.roll(ends, d, axis=0), 0)
+        d *= 2
+    starts = ends - groups_b
+    total = jnp.max(ends, axis=0, keepdims=True)  # [1, 128]
+    pages_b = jnp.broadcast_to(pages_col, (num_tiles, lanes))
+    max_groups = num_tiles * gpt
+    for blk in range(-(-max_groups // lanes)):
+        w = blk * lanes + jax.lax.broadcasted_iota(i32, (num_tiles, lanes), 1)
+        in_start = starts <= w
+        tile = jnp.sum(
+            jnp.where(in_start & (tile_sub >= 1), 1, 0), axis=0, keepdims=True
+        )
+        start = jnp.max(jnp.where(in_start, starts, 0), axis=0, keepdims=True)
+        end = jnp.min(jnp.where(ends > w, ends, total), axis=0, keepdims=True)
+        tile_pages = jnp.max(
+            jnp.where(in_start & (ends > w), pages_b, 0), axis=0, keepdims=True
+        )
+        w = w[0:1]
+        group = jnp.clip(w - start, 0, gpt - 1)
+        count = jnp.clip(tile_pages - group * pages_per_step, 0, pages_per_step)
+        meta = (
+            ((tile * gpt + group) << msa_attention._ROW_SHIFT)
+            | jnp.where(w == start, msa_attention._FIRST_BIT, 0)
+            | jnp.where(w + 1 == end, msa_attention._LAST_BIT, 0)
+        )
+        r1 = offsets[1] // lanes + blk
+        r2 = offsets[2] // lanes + blk
+        o_ref[r1 : r1 + 1, :] = meta
+        o_ref[r2 : r2 + 1, :] = count
+    # Step b's first group: the groups of the tiles before b * tiles_per_step.
+    num_steps = num_tiles // tiles_per_step
+    for blk in range(-(-(num_steps + 1) // lanes)):
+        bound = (
+            blk * lanes + jax.lax.broadcasted_iota(i32, (num_tiles, lanes), 1)
+        ) * tiles_per_step
+        r3 = offsets[3] // lanes + blk
+        o_ref[r3 : r3 + 1, :] = jnp.sum(
+            jnp.where(tile_sub < bound, groups_b, 0), axis=0, keepdims=True
+        )
+
+
+def _packed_plan(
+    selected, block_q, pages_per_step, tiles_per_step, cache_size, key_bound,
+    interpret=False,
+):
+    """`_plan_kernel` of each call's ``selected [C, T, K]``: ``(packed [C, L],
+    offsets)`` with `_attention_call`'s 5-entry offsets (cache table last)."""
+    num_calls, num_tokens, topk = selected.shape
+    num_tiles = num_tokens // block_q
+    offsets, length = _plan_layout(
+        num_tiles, block_q, topk, pages_per_step, tiles_per_step, cache_size
+    )
+    rows = selected.reshape(num_calls, num_tiles, block_q * topk)
+    if block_q * topk < 128:
+        rows = jnp.pad(
+            rows, ((0, 0), (0, 0), (0, 128 - block_q * topk)), constant_values=-1
+        )
+    packed = pl.pallas_call(
+        functools.partial(
+            _plan_kernel,
+            block_q=block_q,
+            topk=topk,
+            pages_per_step=pages_per_step,
+            tiles_per_step=tiles_per_step,
+            cache_size=cache_size,
+            key_bound=key_bound,
+            offsets=offsets,
+        ),
+        grid=(num_calls,),
+        in_specs=[pl.BlockSpec((None, num_tiles, 128), lambda c: (c, 0, 0))],
+        out_specs=pl.BlockSpec((None, length // 128, 128), lambda c: (c, 0, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_calls, length // 128, 128), jnp.int32),
+        scratch_shapes=[pltpu.VMEM((num_tiles, 128), jnp.int32)],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=msa_attention._VMEM_LIMIT_BYTES,
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_prefill_plan",
+    )(rows)
+    return packed.reshape(num_calls, length), offsets
 
 
 def _env_flag(name: str) -> bool:
@@ -2662,7 +2990,23 @@ def _chunked_call(
         )
     keys = selected.reshape(num_heads * num_chunks, step, selected.shape[2])
     offsets = None
-    if (
+    use_plan = (
+        cache_size
+        and not decode
+        and "k19:pk" in k19_levers()
+        and num_tiles % 16 == 0
+        and _plan_fits(
+            num_tiles, block_q, selected.shape[2], pages_per_step, cache_size,
+            page_cache_tile_pages,
+        )
+    )
+    if use_plan:
+        # K19 "pk": work list and page cache table from one Pallas kernel.
+        packed, offsets = _packed_plan(
+            keys, block_q, pages_per_step, tiles_per_step, cache_size,
+            page_table_lib.num_keys(page_table), interpret=interpret,
+        )
+    elif (
         decode
         and num_tiles <= _DENSE_UNION_MAX_TILES
         and _env_flag(WORK_LIST_KERNEL_ENV)
@@ -2680,7 +3024,9 @@ def _chunked_call(
         packed, _ = _packed_work(
             keys, block_q, pages_per_step, tiles_per_step=tiles_per_step
         )
-    if cache_size:
+    if use_plan:
+        pass
+    elif cache_size:
         union_len = (step // block_q) * msa_attention._groups_per_tile(
             block_q, selected.shape[2], pages_per_step
         ) * pages_per_step
