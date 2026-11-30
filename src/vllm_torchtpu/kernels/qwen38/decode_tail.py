@@ -34,7 +34,7 @@ from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.qwen38 import config as C
 from vllm_torchtpu.kernels.qwen38 import decode_layout as D
-from vllm_torchtpu.kernels.qwen38 import fast_decode, hc_kernel, layout
+from vllm_torchtpu.kernels.qwen38 import fast_decode, hc_decode, layout
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
 from vllm_torchtpu.kernels.qwen38.decode_layout import VERIFY, Geom
 from vllm_torchtpu.kernels.qwen38.layout import AX, SP_PAGE
@@ -215,16 +215,16 @@ def mtp_layer(
     n = x_hid.shape[0] // bl
     geom = Geom(bl, kv.shape[0] // bl, 0)
     x = _fuse(_embed_rows(embed, ids), x_hid, w)
-    _, a_in, inj = hc_kernel.combine_mix(x, None, None, w["hc"], (0, 0))
+    _, a_in, inj = hc_decode.combine_mix(x, None, None, w["hc"], (0, 0))
     slot = jnp.repeat(jnp.arange(bl, dtype=jnp.int32), n)
     kv = _write_kv(a_in, w["qsa"], kv, geom, slot, kv_pos)
     if rows is not None:
         x, a_in, kv_pos = x[rows], a_in[rows], kv_pos[rows]
         inj = None if inj is None else inj[rows]
     out = _attend(a_in, w["qsa"], kv, geom, kv_pos, sel)
-    x, m_in, inj_m = hc_kernel.combine_mix(x, out, inj, w["hc"], (0, 1))
+    x, m_in, inj_m = hc_decode.combine_mix(x, out, inj, w["hc"], (0, 1))
     moe = moe_decode(m_in, w["moe"], 0)
-    x, h, _ = hc_kernel.combine_mix(x, moe, inj_m, w["final"])
+    x, h, _ = hc_decode.combine_mix(x, moe, inj_m, w["final"])
     if x is None:
         raise ValueError("mtp_layer: final combine returned no hidden")
     return x, h, kv
