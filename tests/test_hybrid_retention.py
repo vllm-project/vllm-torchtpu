@@ -1058,7 +1058,7 @@ def test_after_shutdown_the_hooks_call_vllms_methods_unchanged():
 _REAL_BS = 16
 
 
-def _real_manager(num_blocks: int):
+def _real_manager(num_blocks: int, hash_block_size: int = _REAL_BS):
     cfg = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
@@ -1071,12 +1071,12 @@ def _real_manager(num_blocks: int):
         cfg,
         max_model_len=4096,
         scheduler_block_size=_REAL_BS,
-        hash_block_size=_REAL_BS,
+        hash_block_size=hash_block_size,
         enable_caching=True,
     )
 
 
-def _real_request(request_id: str, token_ids):
+def _real_request(request_id: str, token_ids, hash_block_size: int = _REAL_BS):
     init_none_hash(sha256)
     sampling_params = SamplingParams(max_tokens=64)
     sampling_params.update_from_generation_config({}, eos_token_id=100_000)
@@ -1085,7 +1085,7 @@ def _real_request(request_id: str, token_ids):
         prompt_token_ids=list(token_ids),
         sampling_params=sampling_params,
         pooling_params=None,
-        block_hasher=get_request_block_hasher(_REAL_BS, sha256),
+        block_hasher=get_request_block_hasher(hash_block_size, sha256),
     )
 
 
@@ -1146,6 +1146,41 @@ def _evict_one_and_look_up(mgr, prompt):
     nxt = _real_request("next", prompt + list(range(7000, 7020)))
     mgr.new_step_starts()
     return victim, nxt, mgr.get_computed_blocks(nxt)
+
+
+def test_a_partial_tail_copy_moves_the_tracked_block_on_vllms_manager():
+    """With prefix hashes finer than the block, as vLLM's align mode runs
+    Qwen3.5 (128-token hashes in 2,176-token blocks), vLLM's MambaManager
+    caches a prompt's partial tail state in the request's running block. On
+    the request's next allocation it moves that cache entry to a copy
+    (copy-on-write, filled by the worker) while the request keeps writing
+    the source block. Retention tracks the partial tail by block, so the
+    tracked block must follow the entry to the copy."""
+    hash_block = 8
+    mgr = _real_manager(48, hash_block_size=hash_block)
+    ret = HybridStateRetention(mgr)
+    assert ret.enabled
+    mamba = mgr.coordinator.single_type_managers[1]
+    # 45 prompt tokens: the last prefix hash before the last token ends at 40,
+    # inside the third 16-token block.
+    req = _real_request("r", list(range(1000, 1045)), hash_block_size=hash_block)
+    for chunk in (32, 8):
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(req, chunk) is not None
+        req.num_computed_tokens += chunk
+    _, source = mamba._partial_hit_reqs["r"]
+    assert mamba.req_to_blocks["r"][2] is source
+    gid = mamba.kv_cache_group_id
+    assert ret._tracked_blocks["r"] == {(gid, 40): (source, 40)}
+    partial_hash = source.block_hash
+    assert partial_hash is not None
+    # The next step's allocation copies the partial tail.
+    mgr.new_step_starts()
+    assert mgr.allocate_slots(req, 5) is not None
+    ((copied_from, cow),) = mamba._pending_cow_copies
+    assert copied_from is source and cow is not source
+    assert cow.block_hash == partial_hash and mamba.req_to_blocks["r"][2] is source
+    assert ret._tracked_blocks["r"] == {(gid, 40): (cow, 40)}
 
 
 def test_retention_on_the_pinned_vllm_kv_cache_manager():
