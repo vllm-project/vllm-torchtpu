@@ -825,10 +825,17 @@ def _async_seed_inputs(req_ids, width, num_reqs, discard, draft_lengths, device)
 
 
 def test_async_draft_seed_region_flag_off_and_on_give_the_same_inputs():
-    """VLLM_TPU_ASYNC_DRAFT_SEED_REGION off (the eager chain, today's default)
-    and on (the compiled region) build the same draft inputs, gather index and
-    rejected counts for every request count at the served widths, with and
-    without spec metadata or a partial-prefill request."""
+    """VLLM_TPU_ASYNC_DRAFT_SEED_REGION off and on build the same draft inputs,
+    gather index and rejected counts for every request count at the served
+    widths, with and without spec metadata or a partial-prefill request.
+
+    Scope: both run eagerly on CPU. Off runs the eager chain verbatim and the
+    seed scatter's eager body; on runs the region's eager body
+    (_async_draft_seed_body) after the on path's host prep (the uploads and
+    the num_draft form). So this proves the on path's inputs, call order and
+    math equal today's; it does not run the compiled region itself
+    (torch.compile with the tpu backend), whose bits on TPU rest on a TPU
+    run."""
     device = torch.device("cpu")
     req_ids = [f"r{i}" for i in range(24)]
     proposers = {}
