@@ -346,13 +346,26 @@ def prefill_opt() -> PrefillOpt:
     return opt
 
 
-# TPU_MINIMAX_M3_INDEXER_K17 items. "cb": the unpaired chunk dot as one dot
+# TPU_MINIMAX_M3_INDEXER_K17 items. "sub<N>" (N a multiple of 128; with a
+# TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q tile of a multiple of N rows): each
+# page group is fetched once per tile and scored against the tile's N-row
+# sub-tiles in a loop, the same dots as N-row tiles (bitwise): fewer page DMAs,
+# which (not the MXU) bound the served tiles. "cb": the unpaired chunk dot as one dot
 # per 256-column block of the query tile (`_chunk_maxima_cb`), same products
 # and f32 sums per score. "probe_*": timing probes, wrong scores (bench only):
 # nomm (no matmul), half (half the query columns), k256 (contraction 2 D, same
 # matmul count), rowmax (one max over the chunk's rows), nowait (no page DMA).
 _K17_ITEMS = ("cb", "probe_nomm", "probe_half", "probe_k256", "probe_rowmax", "probe_nowait")
 _K17_LOGGED = False
+
+
+def _k17_sub_rows(items) -> int:
+    """K17 "sub<N>": a tile's query rows scored as N-row sub-tiles against
+    each fetched page group (0: off)."""
+    for item in items:
+        if item.startswith("sub"):
+            return int(item[3:])
+    return 0
 
 
 def k17_opt() -> tuple[str, ...]:
@@ -363,7 +376,8 @@ def k17_opt() -> tuple[str, ...]:
     spec = envs.TPU_MINIMAX_M3_INDEXER_K17
     items = tuple(filter(None, (x.strip() for x in spec.replace("+", ",").split(","))))
     for item in items:
-        if item not in _K17_ITEMS:
+        sub = item[3:] if item.startswith("sub") else ""
+        if item not in _K17_ITEMS and not (sub.isdigit() and int(sub) % 128 == 0):
             raise ValueError(f"TPU_MINIMAX_M3_INDEXER_K17: unknown item {item!r} in {spec!r}")
     if items and not _K17_LOGGED:
         _K17_LOGGED = True
@@ -941,6 +955,14 @@ def _kernel_v3(
         q_pair = _paired_query(q_ref[...].astype(jnp.bfloat16))
         row_scale = None
     num_chunks = pages_per_step // chunk
+    sub_rows = _k17_sub_rows(k17)
+    if sub_rows and (
+        not unpaired or block_q <= sub_rows or block_q % sub_rows or defer
+        or lane_maxima or transposed or quad or token_scores or row_scale is not None
+    ):
+        sub_rows = 0
+    if sub_rows:
+        tail = 0
     # The ahead group's descriptors, spread over the first chunks' page pairs
     # (in one chunk they crowd its scalar slots, in all chunks they issue
     # late: both slower, benches j-9956cd34 / j-2e0b290e).
@@ -956,6 +978,9 @@ def _kernel_v3(
         pair_off=0,
         deferred=False,
         acc=None,
+        q_sub=None,
+        col0=None,
+        issue_when=None,
     ):
         """Score pages ``[first, first + size)`` (default a chunk), issuing
         the ahead group's descriptors `share` among the first page pairs of
@@ -966,13 +991,18 @@ def _kernel_v3(
         def issue(j):
             j += pair_off
             if j < chunk // 2:
-                start(
+                go = functools.partial(
+                    start,
                     next_base,
                     next_live,
                     share[j * per_pair : (j + 1) * per_pair],
                     (slot + ahead) % slots,
                     next_full,
                 )
+                if issue_when is None:
+                    go()
+                else:
+                    pl.when(issue_when)(go)
 
         if quad:
             m = _chunk_maxima_t4(q_pair, buf.at[slot], first, chunk, live, issue)
@@ -1050,7 +1080,7 @@ def _kernel_v3(
             return k if fp8_q else k.astype(jnp.bfloat16)
 
         if unpaired and k17 and not (folded and (fp8_q or token_scores)):
-            m = _k17_probe(k17, q_pair, page_keys, chunk)
+            m = _k17_probe(k17, q_pair if q_sub is None else q_sub, page_keys, chunk)
         else:
             m = (_chunk_maxima_unpaired if unpaired else _chunk_maxima)(
                 q_pair,
@@ -1060,7 +1090,9 @@ def _kernel_v3(
             )
         if row_scale is not None:
             m = m * row_scale.T
-        if transposed:
+        if col0 is not None:
+            o_ref[pl.ds(first, chunk), pl.ds(col0, q_sub.shape[0])] = m
+        elif transposed:
             o_ref[:, pl.ds(first, chunk)] = m.T
         else:
             o_ref[pl.ds(first, chunk), :] = m
@@ -1111,6 +1143,34 @@ def _kernel_v3(
             # The previous step's last chunk (a dummy at step 0: chunk 0's
             # own maxima overwrite it below).
             flush_pending()
+        if sub_rows:
+            # K17 "sub": the group's pages, fetched once, scored against each
+            # `sub_rows`-row sub-tile of the tile in turn (a loop: one body).
+            # Each score is the same dot as with `sub_rows`-row tiles.
+            def sub_tile(r, carry):
+                row = pl.multiple_of(r * sub_rows, sub_rows)
+                q_r = q_ref[pl.ds(row, sub_rows), :].astype(jnp.bfloat16)
+                for c in range(num_chunks):
+                    pages = range(
+                        min(c * share, pages_per_step),
+                        min((c + 1) * share, pages_per_step),
+                    )
+                    if c < scored:
+                        score_chunk(
+                            slot, c * chunk, pages, next_full,
+                            q_sub=q_r, col0=row, issue_when=r == 0,
+                        )  # fmt: skip
+                    else:
+                        pl.when(r == 0)(
+                            functools.partial(
+                                start, next_base, next_live, pages,
+                                (slot + ahead) % slots, next_full,
+                            )
+                        )  # fmt: skip
+                return carry
+
+            jax.lax.fori_loop(0, block_q // sub_rows, sub_tile, 0)
+            return
         for c in range(num_chunks):
             pages = range(
                 min(c * share, pages_per_step), min((c + 1) * share, pages_per_step)
