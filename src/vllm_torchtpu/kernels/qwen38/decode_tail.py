@@ -38,12 +38,13 @@ from vllm_torchtpu.kernels.qwen38 import fast_decode, hc_kernel, layout
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
 from vllm_torchtpu.kernels.qwen38.decode_layout import VERIFY, Geom
 from vllm_torchtpu.kernels.qwen38.layout import AX, SP_PAGE
+from vllm_torchtpu.kernels.qwen38.lm_head_top1 import shard_top1
 from vllm_torchtpu.kernels.qwen38.moe_decode import moe_decode
 from vllm_torchtpu.kernels.qwen38.numerics import bf16, gemma_rms, mm, rope, to_fp8
 from vllm_torchtpu.kernels.qwen38.qsa_decode import chunk_lists, sparse_attention
 
 K = VERIFY - 1  # draft tokens per step
-VOCAB_PAD = C.NDEV * 243 * 128  # 248832: 128-lane vocab shards
+VOCAB_PAD = C.NDEV * 27 * 1152  # 248832: whole lm_head_top1 tiles per shard
 
 
 def _s(
@@ -121,17 +122,8 @@ def top1(
     (f32: ties from accumulation order vanish). Returns (ids int32 [T], max logit f32
     [T]), replicated."""
     hg = jax.lax.all_gather(h, AX, tiled=True)
-    vl = lm_head.shape[0]
-    lg = jax.lax.dot_general(
-        hg, lm_head, (((1,), (1,)), ((), ())), preferred_element_type=F32
-    )
-    if bf16_logits:
-        lg = bf16(lg).astype(F32)
-    base = jax.lax.axis_index(AX).astype(jnp.int32) * vl
-    col = base + jax.lax.iota(jnp.int32, vl)
-    lg = jnp.where(col[None] < C.VOCAB, lg, -jnp.inf)
-    m = jnp.max(lg, -1)
-    i = jnp.argmax(lg, -1).astype(jnp.int32) + base
+    base = jax.lax.axis_index(AX).astype(jnp.int32) * lm_head.shape[0]
+    m, i = shard_top1(hg, lm_head, base, C.VOCAB, bf16_logits)
     words = jnp.stack([jax.lax.bitcast_convert_type(m, jnp.int32), i], -1)
     words = jax.lax.all_gather(words, AX)  # [NDEV, T, 2]
     vals = jax.lax.bitcast_convert_type(words[..., 0], F32)
@@ -259,6 +251,62 @@ class StepOut(NamedTuple):
     draft_top: jax.Array  # [K, B] drafter max logits
 
 
+def tail_body(
+    embed: jax.Array,
+    tail: dict,
+    h_v: jax.Array,
+    x_v: jax.Array,
+    sel_v: jax.Array,
+    mtp_kv: jax.Array,
+    ids: jax.Array,
+    ctx: jax.Array,
+    accept_u: jax.Array,
+    rates: jax.Array | None,
+    bad: jax.Array,
+    bf16_logits: bool,
+) -> tuple[StepOut, jax.Array, jax.Array]:
+    """Everything after the backbone, inside the shard_map: h_v / x_v / sel_v the
+    backbone's lm_head input, pre-mixer streams and last QSA selection [Bl * VERIFY,
+    ...]. Returns (outputs, new mtp_kv, drafter lm_head inputs [K, Bl, H])."""
+    bl = ctx.shape[0]
+    with jax.named_scope("logits"):
+        g, top = top1(h_v, tail["lm_head"], bf16_logits)
+    g = g.reshape(-1, VERIFY)
+    with jax.named_scope("accept"):
+        acc, nxt = accept(ids[:, 1:], g, accept_u, rates)
+        n = acc - 1
+        col = jnp.arange(VERIFY, dtype=jnp.int32)[None]
+        shifted = jnp.concatenate([ids[:, 1:], g[:, K:]], 1)
+        shifted = jnp.where(col == n[:, None], g, shifted)
+        d = jax.lax.axis_index(AX).astype(jnp.int32)
+        n_loc = jax.lax.dynamic_slice_in_dim(n, d * bl, bl)
+        rows = jnp.arange(bl, dtype=jnp.int32) * VERIFY + n_loc
+        sel = sel_v[rows]
+        sel = jnp.where(sel >= 0, sel, -1)
+        pos = (ctx[:, None] + col).reshape(-1)
+    w = dict(tail["mtp"], moe=_decode_moe(tail["mtp"]["moe"]))
+    kv = D.flat_pages(mtp_kv)
+    with jax.named_scope("mtp1"):
+        x, h1, kv = mtp_layer(x_v, shifted.reshape(-1), pos, rows, sel, kv, w, embed)
+        d1, t1 = top1(h1, tail["lm_head"], bf16_logits)
+    p2 = ctx + n_loc + 1
+    with jax.named_scope("mtp2"):
+        x, h2, kv = mtp_layer(x, d1, p2, None, sel, kv, w, embed)
+        d2, t2 = top1(h2, tail["lm_head"], bf16_logits)
+    with jax.named_scope("mtp3"):
+        _, h3, kv = mtp_layer(x, d2, p2 + 1, None, sel, kv, w, embed)
+        d3, t3 = top1(h3, tail["lm_head"], bf16_logits)
+    tokens = jnp.where(bad, -1, jnp.stack([nxt, d1, d2, d3], 1))
+    out = StepOut(
+        layout.poison(h_v, bad),
+        layout.poison(top, bad),
+        tokens,
+        jnp.where(bad, -1, acc),
+        layout.poison(jnp.stack([t1, t2, t3]), bad),
+    )
+    return out, kv.reshape(mtp_kv.shape), jnp.stack([h1, h2, h3])
+
+
 def _body(
     weights: dict,
     tail: dict,
@@ -272,47 +320,24 @@ def _body(
     bad: jax.Array,
     bf16_logits: bool,
 ) -> tuple[StepOut, dict[str, jax.Array]]:
-    bl = ctx.shape[0]
     bb = fast_decode.backbone(weights, state, ids, ple_e, ctx, n_acc, bad, full=True)
     if bb.x is None or bb.sel is None:
         raise ValueError("backbone(full=True) returned no hidden / selection")
-    with jax.named_scope("logits"):
-        g, top = top1(bb.h, tail["lm_head"], bf16_logits)
-    g = g.reshape(-1, VERIFY)
-    with jax.named_scope("accept"):
-        acc, nxt = accept(ids[:, 1:], g, accept_u, rates)
-        n = acc - 1
-        col = jnp.arange(VERIFY, dtype=jnp.int32)[None]
-        shifted = jnp.concatenate([ids[:, 1:], g[:, K:]], 1)
-        shifted = jnp.where(col == n[:, None], g, shifted)
-        d = jax.lax.axis_index(AX).astype(jnp.int32)
-        n_loc = jax.lax.dynamic_slice_in_dim(n, d * bl, bl)
-        rows = jnp.arange(bl, dtype=jnp.int32) * VERIFY + n_loc
-        sel = bb.sel[rows]
-        sel = jnp.where(sel >= 0, sel, -1)
-        pos = (ctx[:, None] + col).reshape(-1)
-    w = dict(tail["mtp"], moe=_decode_moe(tail["mtp"]["moe"]))
-    kv = D.flat_pages(state["mtp_kv"])
-    embed = weights["embed"]
-    with jax.named_scope("mtp1"):
-        x, h, kv = mtp_layer(bb.x, shifted.reshape(-1), pos, rows, sel, kv, w, embed)
-        d1, t1 = top1(h, tail["lm_head"], bf16_logits)
-    p2 = ctx + n_loc + 1
-    with jax.named_scope("mtp2"):
-        x, h, kv = mtp_layer(x, d1, p2, None, sel, kv, w, embed)
-        d2, t2 = top1(h, tail["lm_head"], bf16_logits)
-    with jax.named_scope("mtp3"):
-        _, h, kv = mtp_layer(x, d2, p2 + 1, None, sel, kv, w, embed)
-        d3, t3 = top1(h, tail["lm_head"], bf16_logits)
-    tokens = jnp.where(bad, -1, jnp.stack([nxt, d1, d2, d3], 1))
-    out = StepOut(
-        layout.poison(bb.h, bad),
-        layout.poison(top, bad),
-        tokens,
-        jnp.where(bad, -1, acc),
-        layout.poison(jnp.stack([t1, t2, t3]), bad),
+    out, kv, _ = tail_body(
+        weights["embed"],
+        tail,
+        bb.h,
+        bb.x,
+        bb.sel,
+        state["mtp_kv"],
+        ids,
+        ctx,
+        accept_u,
+        rates,
+        bad,
+        bf16_logits,
     )
-    return out, dict(bb.state, mtp_kv=kv.reshape(state["mtp_kv"].shape))
+    return out, dict(bb.state, mtp_kv=kv)
 
 
 def full_step(
