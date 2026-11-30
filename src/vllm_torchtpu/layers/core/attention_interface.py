@@ -1084,6 +1084,17 @@ def dcp_small_chunk_gather_atoms(num_tokens: int) -> int:
     return 1
 
 
+def fused_prep_short_chunk_applies(num_tokens: int) -> bool:
+    """TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK for a call of `num_tokens` tokens (a
+    static shape: decided at trace time). With TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES
+    set, only the listed token counts take the short-chunk fused prep; the
+    kernel's own gate still decides whether the call is a short one-chunk call."""
+    if not envs.TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK:
+        return False
+    sizes = envs.TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES
+    return not sizes or num_tokens in sizes
+
+
 def _mixed_body_levers(value: str, kernel_v2: bool = False) -> tuple[str, ...]:
     """TPU_DCP_MLA_MIXED_BODY -> the live body's lever tuple ("1" = default set),
     plus the stage-A levers with TPU_DCP_MLA_MIXED_KERNEL_V2."""
@@ -1709,6 +1720,7 @@ def sparse_mla_attention_dcp(
             kv_write=kv_write,
             kv_write_fault=None if kv_write_fault == "wrong_owner" else kv_write_fault,
             mixed_fused_prep=envs.TPU_DCP_MLA_MIXED_FUSED_PREP,
+            fused_prep_short_chunk=fused_prep_short_chunk_applies(topk_idx.shape[0]),
             decode_row_widths=(
                 tuple(int(w) for w in envs.TPU_MLA_DECODE_ROW_WIDTHS.split(",") if w)
                 if topk_cap
