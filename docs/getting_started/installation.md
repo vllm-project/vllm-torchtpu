@@ -216,7 +216,7 @@ For audio inputs, add the multimodal extra. It belongs to `vllm-torchtpu-core`, 
 
 ```bash
 # Source checkout (Option 2)
-VLLM_TARGET_DEVICE=empty uv sync --group vllm --extra multimodal
+VLLM_TARGET_DEVICE=empty uv pip install -e '.[multimodal]' --group vllm
 VLLM_TARGET_DEVICE=empty pip install -e '.[multimodal]' --group vllm \
   --extra-index-url https://download.pytorch.org/whl/cpu
 
