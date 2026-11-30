@@ -202,8 +202,6 @@ class DeviceDecodeController:
         self.geometry = WalkGeometry.from_runner(r)
         self._ones = np.ones(r.max_num_reqs, dtype=np.int32)
         shapes = DecodeShape.all_decode_shapes(r)
-        if not any(key[0] == "decode_head" for key in self.registry):
-            self.precompile_heads()
         with r._precompile_timed("device_decode_prepare"):
             self.registry.update(
                 precompile_prepare(r, self.slots, self.geometry, shapes)
