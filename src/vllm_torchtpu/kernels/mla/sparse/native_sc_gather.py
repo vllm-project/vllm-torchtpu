@@ -22,6 +22,7 @@ it every row is gathered.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from typing import Any
 
 import jax
@@ -72,6 +73,48 @@ def transpose_quad(data: list[Any]) -> list[Any]:
     return data
 
 
+def _load_live_counts(live_hbm_ref: Any, live_vmem_ref: Any, live_sem_ref: Any):
+    """Returns `(live_batches, owner_batches)` read from `live_hbm_ref`.
+
+    The counts arrive as a broadcast i32[2 * NUM_LANES] vector: lanes [0, 16)
+    hold the live logical-batch count and lanes [16, 32) the per-owner trip
+    count. On SparseCore a scalar load is legal only from SMEM and SMEM only
+    at rank 0 (jax/_src/pallas/mosaic/sc_lowering.py), so the vector is DMA'd
+    into VMEM and lane 0 of each half extracted -- the same shape as the
+    in-repo dsa_gather.py:90 (`valid_ref[pl.ds(0, 16)][0]`).
+    """
+    cp = pltpu.make_async_copy(live_hbm_ref, live_vmem_ref, live_sem_ref.at[0])
+    cp.start()
+    cp.wait()
+    live_batches = live_vmem_ref[pl.ds(0, NUM_LANES)][0]
+    owner_batches = live_vmem_ref[pl.ds(NUM_LANES, NUM_LANES)][0]
+    return live_batches, owner_batches
+
+
+def _rope_transpose_atom(
+    load_row: Callable[[int], Any], rope_dst: Any, rope_words: int, *, zero_tail: bool
+):
+    """Writes one atom's 64 gathered ROPE rows into its (16, 128) tile.
+
+    `load_row(rank)` returns gathered row `rank` as a (1, rope_words) vector.
+    Rows fill bands 0..3. With `zero_tail`, bands >= 4 are zeroed as well:
+    packed rope fills only the first ROPE_PACKING * rope_words lanes, and the
+    consumer reads the rest as the (zero-padded) rope tail, as the padded
+    cache stores it. Garbage there could decode to fp8 NaN, and NaN * 0
+    poisons the score against q's zero pad.
+    """
+    for row in range(QUADS_PER_ATOM):
+        data = [load_row(row * ROPE_PACKING + slot) for slot in range(ROPE_PACKING)]
+        data = transpose_quad(data)
+        for band in range(ROPE_PACKING):
+            rope_dst[pl.ds(row, 1), pl.ds(band * rope_words, rope_words)] = data[band]
+        if zero_tail:
+            for band in range(ROPE_PACKING, 128 // rope_words):
+                rope_dst[pl.ds(row, 1), pl.ds(band * rope_words, rope_words)] = (
+                    jnp.zeros((1, rope_words), jnp.uint32)
+                )
+
+
 def _kernel(
     nope_hbm_ref: Any,
     rope_hbm_ref: Any,
@@ -94,19 +137,11 @@ def _kernel(
     rope_words: int = ROPE_WORDS,
 ):
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
-    live_batches = None
+    live_batches = owner_batches = None
     if live_hbm_ref is not None:
-        # The live logical-batch count arrives as a broadcast i32[NUM_LANES]
-        # vector. On SparseCore a scalar load is legal only from SMEM and SMEM
-        # only at rank 0 (jax/_src/pallas/mosaic/sc_lowering.py), so the count is
-        # DMA'd into a VMEM vector and lane 0 extracted -- the same shape as the
-        # in-repo dsa_gather.py:90 (`valid_ref[pl.ds(0, 16)][0]`).
-        cp = pltpu.make_async_copy(live_hbm_ref, live_vmem_ref, live_sem_ref.at[0])
-        cp.start()
-        cp.wait()
-        # Lanes [0,16) broadcast the live logical-batch count, lanes [16,32)
-        # the per-owner trip count; only lane 0 of a vector is ever extracted.
-        live_batches = live_vmem_ref[pl.ds(0, NUM_LANES)][0]
+        live_batches, owner_batches = _load_live_counts(
+            live_hbm_ref, live_vmem_ref, live_sem_ref
+        )
 
     def serve_batch(indices_ref):
         owner_batch = pl.program_id(0)
@@ -141,32 +176,13 @@ def _kernel(
                 for copy in nope_copies:
                     copy.wait()
 
-            for row in range(QUADS_PER_ATOM):
-                data = []
-                for token_slot in range(ROPE_PACKING):
-                    logical_rank = row * ROPE_PACKING + token_slot
-                    input_stream = logical_rank // NUM_LANES
-                    input_lane = logical_rank % NUM_LANES
-                    data.append(
-                        rope_inputs[input_stream][
-                            pl.ds(input_lane, 1), pl.ds(0, rope_words)
-                        ]
-                    )
+            def load_row(rank):
+                # Row `rank` is lane `rank % NUM_LANES` of its 16-row stream.
+                return rope_inputs[rank // NUM_LANES][
+                    pl.ds(rank % NUM_LANES, 1), pl.ds(0, rope_words)
+                ]
 
-                data = transpose_quad(data)
-                for band in range(ROPE_PACKING):
-                    rope_output[pl.ds(row, 1), pl.ds(band * rope_words, rope_words)] = (
-                        data[band]
-                    )
-                # Packed rope fills only the first ROPE_PACKING * rope_words
-                # lanes; zero the rest, which the consumer reads as the
-                # (zero-padded) rope tail, as the padded cache stores it.
-                # Garbage there could decode to fp8 NaN, and NaN * 0 poisons
-                # the score against q's zero pad.
-                for band in range(ROPE_PACKING, 128 // rope_words):
-                    rope_output[pl.ds(row, 1), pl.ds(band * rope_words, rope_words)] = (
-                        jnp.zeros((1, rope_words), jnp.uint32)
-                    )
+            _rope_transpose_atom(load_row, rope_output, rope_words, zero_tail=True)
 
             if wait_mode == "overlap_rope":
                 for copy in nope_copies:
@@ -230,7 +246,7 @@ def _kernel(
         # @ce57049, is a TensorCore test. This SC form is measured in-repo.
         # Uniform per-owner trip count; no scalar division on SC: the wrapper
         # sends live_batches as a multiple-of-num_owners-rounded pair.
-        owner_batches = live_vmem_ref[pl.ds(NUM_LANES, NUM_LANES)][0]
+        assert owner_batches is not None  # Loaded together with live_batches.
 
         @pl.when(owner_batches > 0)
         def _serve_live():
@@ -239,19 +255,6 @@ def _kernel(
                 grid=(owner_batches,),
                 in_specs=(indices_spec,),
             )(indices_hbm_ref)
-
-
-def _rope_transpose_atom(rope_src: Any, rope_dst: Any, rope_words: int):
-    """Writes one atom's (64, rope_words) gathered ROPE rows into bands 0..3
-    of its (16, 128) tile; any tail bands >= 4 are pre-zeroed on `rope_dst`."""
-    for row in range(QUADS_PER_ATOM):
-        data = [
-            rope_src[pl.ds(row * ROPE_PACKING + slot, 1), pl.ds(0, rope_words)]
-            for slot in range(ROPE_PACKING)
-        ]
-        data = transpose_quad(data)
-        for band in range(ROPE_PACKING):
-            rope_dst[pl.ds(row, 1), pl.ds(band * rope_words, rope_words)] = data[band]
 
 
 def _ring_kernel(
@@ -295,11 +298,9 @@ def _ring_kernel(
     log_atoms = atoms_per_batch.bit_length() - 1
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     if live_hbm_ref is not None:
-        cp = pltpu.make_async_copy(live_hbm_ref, live_vmem_ref, live_sem_ref.at[0])
-        cp.start()
-        cp.wait()
-        live_batches = live_vmem_ref[pl.ds(0, NUM_LANES)][0]
-        owner_batches = live_vmem_ref[pl.ds(NUM_LANES, NUM_LANES)][0]
+        live_batches, owner_batches = _load_live_counts(
+            live_hbm_ref, live_vmem_ref, live_sem_ref
+        )
         if guard_tail:
             # Drop this owner's ragged last round (see `_kernel`).
             last = owner + (owner_batches - 1) * num_owners
@@ -399,10 +400,13 @@ def _ring_kernel(
             def _():
                 rope_write(j - 2).wait()
 
+            rope_src = rope_buf.at[slot(j)]
+            # The tail bands of `rope_out_buf` are zeroed once, above.
             _rope_transpose_atom(
-                rope_buf.at[slot(j)],
+                lambda rank: rope_src[pl.ds(rank, 1), pl.ds(0, rope_words)],
                 rope_out_buf.at[jnp.bitwise_and(j, 1)],
                 rope_words,
+                zero_tail=False,
             )
             rope_write(j).start()
 

@@ -156,6 +156,34 @@ TPU_STR_DTYPE_TO_TORCH_DTYPE = {
 }
 
 
+# `--additional-config` key (bool, default true): serve the sparse MLA
+# SparseCore KV gather with the DMA ring. False stands it down to the nested
+# emit_pipeline gather; outputs are bit-identical either way. A debug escape
+# hatch for the ring kernel: delete once the ring has shipped a release
+# without needing it.
+SPARSE_MLA_SC_GATHER_RING_KEY = "tpu_sparse_mla_sc_gather_ring"
+
+
+def sparse_mla_sc_gather_ring(vllm_config: VllmConfig | None) -> bool:
+    """Returns the `tpu_sparse_mla_sc_gather_ring` setting; a non-bool raises."""
+    if vllm_config is None:
+        return True
+    additional_config = cast("dict[str, Any]", vllm_config.additional_config)
+    value = additional_config.get(SPARSE_MLA_SC_GATHER_RING_KEY, True)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"additional_config[{SPARSE_MLA_SC_GATHER_RING_KEY!r}] must be a bool, "
+            f"got {value!r}"
+        )
+    if not value:
+        logger.info_once(
+            "additional_config[%r]=false: sparse MLA SparseCore KV gather uses "
+            "emit_pipeline instead of the DMA ring.",
+            SPARSE_MLA_SC_GATHER_RING_KEY,
+        )
+    return value
+
+
 def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
     return cache_dtype_str.lower().strip() in frozenset(("fp8", "fp8_e4m3", "fp8_e5m2"))
 
@@ -2280,6 +2308,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
 
         vllm_context = get_vllm_model_wrapper_context()
+        gather_ring = sparse_mla_sc_gather_ring(
+            cast("VllmConfig | None", vllm_context.vllm_config)
+        )
 
         # Per-tensor fp8 dequant scale for the packed nope cache -- the
         # same checkpoint k_scale the dense path uses.
@@ -2321,6 +2352,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 sm_scale=layer.scale,
                 k_scale=k_scale,
                 allow_masked_dense=allow_masked_dense,
+                sparsecore_gather_ring=gather_ring,
             )
 
         op_name = f"pallas::sparse_mla_attention_{layer.layer_name.replace('.', '_')}"
@@ -2401,6 +2433,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         mesh = self._dcp_mesh
         # Set in __init__ when dcp_size > 1, the only case that builds this op.
         assert mesh is not None
+        gather_ring = sparse_mla_sc_gather_ring(
+            cast("VllmConfig | None", get_vllm_model_wrapper_context().vllm_config)
+        )
 
         k_scale = None
         if layer.kv_cache_quantized_dtype is not None:
@@ -2439,6 +2474,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 k_scale=k_scale,
                 dcp_size=dcp_size,
                 interleave_size=interleave_size,
+                sparsecore_gather_ring=gather_ring,
             )
 
         op_name = (
@@ -2589,6 +2625,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         dcp_size = self.dcp_size
         interleave_size = self.dcp_interleave_size
         chunk_tokens = envs.TPU_PCP_KV_CHUNK_TOKENS
+        gather_ring = sparse_mla_sc_gather_ring(
+            cast("VllmConfig | None", get_vllm_model_wrapper_context().vllm_config)
+        )
         k_scale = None
         if layer.kv_cache_quantized_dtype is not None:
             _, k_scale, _ = self._get_kv_scales(layer)
@@ -2633,6 +2672,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 chunk_pages=pcp_chunk_pages(
                     chunk_tokens, nope_spec.page_size, dcp_size
                 ),
+                sparsecore_gather_ring=gather_ring,
             )
 
         sharded = P(DCP_AXIS_NAME)

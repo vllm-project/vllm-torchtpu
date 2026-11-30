@@ -121,6 +121,10 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
 
+### Sparse MLA SparseCore gather ring
+
+`--additional-config '{"tpu_sparse_mla_sc_gather_ring": false}'` (default `true`) serves the Sparse MLA SparseCore KV gather with the nested `emit_pipeline` gather instead of the DMA ring. Both produce the same bytes. It is a debug switch for the ring kernel and applies to every sparse MLA path (unsharded, DCP, and PCP split prefill). A non-bool value raises when the attention op is built.
+
 ### In-graph RoPE
 
 `--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. DeepSeek-V4 Pallas rotary kernels keep the precomputed table until migrated. A non-bool value fails at startup.

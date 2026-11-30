@@ -465,21 +465,30 @@ class NativeScGatherCpuTest(absltest.TestCase):
 
         # 2. Clamped non-power-of-two atoms_per_batch (6 = 12288 // (32 * 64) > 4),
         #    excessive VMEM scratch (ring_slots=16, atoms=32), and non-gen7 16-lane
-        #    SparseCore chips warn and fall back to emit_pipeline.
+        #    SparseCore chips warn and fall back to emit_pipeline. A batch of at
+        #    most ring_slots atoms (the decode bucket: 4 = 8192 // (32 * 64))
+        #    falls back without a warning.
         v7x_info = src_tpu_info.get_tpu_info_for_chip(
             src_tpu_info.ChipVersion.TPU_7X, 1
         )
+        tpu8i_info = src_tpu_info.get_tpu_info_for_chip(
+            src_tpu_info.ChipVersion.TPU_8I, 1
+        )
         fallback_cases = [
-            ("non_pow2_atoms", v7x_info, 6 * 32 * 64, 16, 4),
-            ("vmem_budget", v7x_info, 32 * 32 * 64, 32, 16),
+            ("non_pow2_atoms", v7x_info, 6 * 32 * 64, 16, 4, "not a power of two"),
+            ("vmem_budget", v7x_info, 32 * 32 * 64, 32, 16, "subcore VMEM budget"),
+            (
+                "unvalidated_gen",
+                tpu8i_info,
+                16 * 4 * 64,
+                16,
+                4,
+                "only validated on generation-7",
+            ),
+            ("atoms_within_ring", v7x_info, 4 * 32 * 64, 16, 4, None),
         ]
-        if hasattr(src_tpu_info.ChipVersion, "TPU_8I"):
-            tpu8i_info = src_tpu_info.get_tpu_info_for_chip(
-                src_tpu_info.ChipVersion.TPU_8I, 1
-            )
-            fallback_cases.append(("unvalidated_gen", tpu8i_info, 16 * 4 * 64, 16, 4))
 
-        for label, chip_info, out_rows, atoms, slots in fallback_cases:
+        for label, chip_info, out_rows, atoms, slots, warning in fallback_cases:
             idx = jax.ShapeDtypeStruct((out_rows // 64, 64), jnp.int32)
 
             def fn(n, r, i, _o=out_rows, _a=atoms, _s=slots):
@@ -501,7 +510,11 @@ class NativeScGatherCpuTest(absltest.TestCase):
                     nope, rope, idx
                 )
                 mlir_str = str(exported.mlir_module())
-            warn_mock.assert_called_once()
+            if warning is None:
+                warn_mock.assert_not_called()
+            else:
+                warn_mock.assert_called_once()
+                self.assertIn(warning, warn_mock.call_args.args[0])
             self.assertIn("_overlap_rope_pipe", mlir_str)
             self.assertNotIn(f"_ring{slots}", mlir_str)
 

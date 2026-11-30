@@ -303,7 +303,7 @@ class SparseMlaSupportsSplitQTest(parameterized.TestCase):
         )
 
 
-def _call_sparse_mla(dcp: bool, ql_nope, q_pe):
+def _call_sparse_mla(dcp: bool, ql_nope, q_pe, **kwargs):
     """Runs the non-DCP or DCP entry point on minimal inputs; returns (out, lse)."""
     tokens = ql_nope.shape[0]
     common = (
@@ -329,6 +329,7 @@ def _call_sparse_mla(dcp: bool, ql_nope, q_pe):
             mesh,
             NOPE_SPEC,
             ROPE_SPEC,
+            **kwargs,
         )
         return out, None
     dcp_size = 2
@@ -354,6 +355,7 @@ def _call_sparse_mla(dcp: bool, ql_nope, q_pe):
         dcp_axis_name="dcp",
         dcp_size=dcp_size,
         interleave_size=1,
+        **kwargs,
     )
     return out, lse
 
@@ -431,3 +433,94 @@ def test_split_q_plumbing(dcp: bool, split_q: bool, num_heads: int, expect_split
         assert mock_warn.call_args.args[3] == (num_heads, ROPE_DIM)
     else:
         mock_warn.assert_not_called()
+
+
+def _call_sparse_mla_pcp_prefill(sparsecore_gather_ring: bool):
+    """Runs the split-prefill entry point on minimal inputs (2 DCP ranks)."""
+    dcp_size, tokens, heads = 2, 4, 2
+    devices = jax.local_devices()
+    if len(devices) < dcp_size:
+        pytest.skip(f"needs {dcp_size} local devices, got {len(devices)}")
+    mesh = jax.sharding.Mesh(np.array(devices[:dcp_size]), ("dcp",))
+    ws_pages = 2
+
+    def per_rank(shape, dtype=jnp.int32):
+        return jnp.zeros((dcp_size * shape[0], *shape[1:]), dtype)
+
+    return attention_interface.sparse_mla_attention_pcp_prefill(
+        per_rank(NOPE_SPEC.shape, NOPE_SPEC.jax_dtype),
+        per_rank(ROPE_SPEC.shape, ROPE_SPEC.jax_dtype),
+        per_rank((tokens, heads, LKV_DIM), jnp.bfloat16),
+        per_rank((tokens, heads, ROPE_DIM), jnp.bfloat16),
+        per_rank((tokens, 1)),
+        jnp.zeros((1, NOPE_SPEC.num_pages), jnp.int32),
+        jnp.zeros((ws_pages,), jnp.int32),
+        jnp.zeros((ws_pages,), jnp.int32),
+        per_rank((2,)),
+        per_rank((2,)),
+        per_rank((3,)),
+        jnp.ones((1,), jnp.int32),
+        jnp.ones((1,), jnp.int32),
+        mesh,
+        NOPE_SPEC,
+        ROPE_SPEC,
+        dcp_axis_name="dcp",
+        dcp_size=dcp_size,
+        interleave_size=1,
+        chunk_pages=1,
+        sparsecore_gather_ring=sparsecore_gather_ring,
+    )
+
+
+@pytest.mark.parametrize(
+    "entry_point",
+    [
+        pytest.param("non_dcp", id="non_dcp"),
+        pytest.param("dcp", marks=pytest.mark.tpu_test, id="dcp"),
+        pytest.param("pcp_prefill", marks=pytest.mark.tpu_test, id="pcp_prefill"),
+    ],
+)
+@pytest.mark.parametrize("ring", [True, False])
+def test_sparsecore_gather_ring_plumbing(entry_point: str, ring: bool):
+    """Every sparse MLA entry point hands the kernel the DMA-ring depth: the
+    kernel default when `sparsecore_gather_ring` is on, and 0 when it is off."""
+    tokens, heads = 4, 2
+    ql_nope = jnp.ones((tokens, heads, LKV_DIM), jnp.bfloat16)
+    q_pe = jnp.ones((tokens, heads, ROPE_DIM), jnp.bfloat16)
+    ring_slots: list[int] = []
+
+    def fake_kernel(q, kv_nope, kv_rope, *args, **kwargs):
+        del kv_nope, kv_rope, args
+        ring_slots.append(kwargs["sparsecore_gather_ring_slots"])
+        if entry_point == "dcp":
+            return q, jnp.zeros((q.shape[0], heads), jnp.float32)
+        return q
+
+    kernel_target = (
+        (attention_interface, "sparse_mla_ragged_paged_attention")
+        if entry_point == "non_dcp"
+        else (attention_interface.sparse_mla_kernel, "sparse_ragged_paged_attention")
+    )
+    with (
+        mock.patch.object(*kernel_target, side_effect=fake_kernel),
+        mock.patch.object(
+            attention_interface,
+            "update_sparse_mla_kv_cache",
+            side_effect=lambda nope, rope, *a, **kw: (nope, rope),
+        ),
+        mock.patch.object(
+            attention_interface,
+            "update_sparse_mla_kv_cache_dcp",
+            side_effect=lambda nope, rope, *a, **kw: (nope, rope),
+        ),
+    ):
+        if entry_point == "pcp_prefill":
+            _call_sparse_mla_pcp_prefill(ring)
+        else:
+            _call_sparse_mla(
+                entry_point == "dcp", ql_nope, q_pe, sparsecore_gather_ring=ring
+            )
+
+    expected = sparse_mla_kernel.DEFAULT_SPARSECORE_GATHER_RING_SLOTS if ring else 0
+    assert ring_slots
+    assert set(ring_slots) == {expected}

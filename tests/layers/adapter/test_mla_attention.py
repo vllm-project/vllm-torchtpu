@@ -657,7 +657,7 @@ def test_sparse_mla_op_reads_admission_when_traced(allowed):
         patch.object(
             attention_adapter,
             "get_vllm_model_wrapper_context",
-            return_value=SimpleNamespace(mesh="mesh"),
+            return_value=SimpleNamespace(mesh="mesh", vllm_config=None),
         ),
         patch(
             "vllm_torchtpu.layers.core.attention_interface.sparse_mla_attention"
@@ -669,6 +669,49 @@ def test_sparse_mla_op_reads_admission_when_traced(allowed):
             layer.allow_masked_dense = allowed
         captured["core"](*range(11))
     assert core.call_args.kwargs["allow_masked_dense"] is bool(allowed)
+
+
+@pytest.mark.parametrize(
+    "additional_config, expected",
+    [({}, True), ({"tpu_sparse_mla_sc_gather_ring": False}, False)],
+)
+def test_sparse_mla_op_passes_the_gather_ring_setting(additional_config, expected):
+    """`tpu_sparse_mla_sc_gather_ring` in `--additional-config` reaches the
+    interface as `sparsecore_gather_ring`; unset keeps the ring."""
+    impl, layer, _, _ = _make_impl_and_layer()
+    layer.layer_name = "model.layers.0.self_attn.attn"
+    layer.scale = 0.125
+    layer.kv_cache_quantized_dtype = None
+    captured = {}
+
+    def jax_op(name, fn, **kwargs):
+        captured["core"] = fn
+        return MagicMock()
+
+    vllm_config = SimpleNamespace(additional_config=additional_config)
+    with (
+        patch.object(attention_adapter.pallas, "jax_op", side_effect=jax_op),
+        patch.object(
+            attention_adapter,
+            "get_vllm_model_wrapper_context",
+            return_value=SimpleNamespace(mesh="mesh", vllm_config=vllm_config),
+        ),
+        patch(
+            "vllm_torchtpu.layers.core.attention_interface.sparse_mla_attention"
+        ) as core,
+    ):
+        impl._build_sparse_mla_op(layer)
+        layer.mla_kv_spec = ("nope_spec", "rope_spec")
+        captured["core"](*range(11))
+    assert core.call_args.kwargs["sparsecore_gather_ring"] is expected
+
+
+def test_gather_ring_setting_defaults_on_and_rejects_non_bool():
+    assert attention_adapter.sparse_mla_sc_gather_ring(None) is True
+    with pytest.raises(ValueError, match="tpu_sparse_mla_sc_gather_ring"):
+        attention_adapter.sparse_mla_sc_gather_ring(
+            SimpleNamespace(additional_config={"tpu_sparse_mla_sc_gather_ring": "0"})
+        )
 
 
 @pytest.mark.parametrize(
