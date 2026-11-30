@@ -2585,7 +2585,7 @@ def _packed_work_kernel(
 K19_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K19"
 # K19 levers ("+"-separated), default off, of the 4-bit head-parallel
 # prefill calls with a page cache:
-#   pk: the call's work list and page cache table (`_packed_work` +
+#   pk: (neutral in bench mb1) the call's work list and page cache table (`_packed_work` +
 #     `_page_cache_tables`: ~345 us of XLA sorts a 4096-row call, bench K16
 #     mb4 "pro") come from one Pallas kernel (`_plan_kernel`): bitonic sorts
 #     on the VPU. The same table entries, so the same outputs bit for bit.
@@ -2597,7 +2597,9 @@ K19_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K19"
 #   pr: with bq4 (one group a tile), cached calls run tiles two at a time in
 #     one body at the wider tile's width (interleaved dependency chains);
 #     pq: four at a time.
-_K19_DEFAULT = "pk"
+# "1": bench mb4 (j-8bb8c992): 4096-row call 1739 -> 1425 us (-18%), 8192-row
+# 3068 -> 2445 (-20%), 1 bf16 ulp (rel L2 1.6e-5); "pk" is neutral there.
+_K19_DEFAULT = "bq4+pq"
 
 
 def k19_levers(spec: str | None = None) -> frozenset:

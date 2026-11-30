@@ -61,7 +61,7 @@ def test_levers_parse(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     assert L.k19_levers() == frozenset()
     assert L.k19_levers("0") == frozenset()
-    assert L.k19_levers("1") == {"k19", "k19:pk"}
+    assert L.k19_levers("1") == {"k19", "k19:bq4", "k19:pq"}
     assert L.k19_levers("pk+bq4") == {"k19", "k19:pk", "k19:bq4"}
     with pytest.raises(ValueError):
         L.k19_levers("pk+bogus")
@@ -159,8 +159,9 @@ def test_bq4_close(served):
     ok = np.isfinite(base[0])
     np.testing.assert_allclose(new[0][ok], base[0][ok], rtol=2e-2, atol=2e-2)
     np.testing.assert_allclose(new[1][fin], base[1][fin], rtol=1e-4, atol=1e-4)
-    served("pk+pr")  # tiles two at a time
-    pair = run(args, sc, block_q=4)
-    assert np.array_equal(fin, np.isfinite(pair[1]))
-    np.testing.assert_allclose(pair[0][ok], new[0][ok], rtol=2e-2, atol=2e-2)
-    np.testing.assert_allclose(pair[1][fin], new[1][fin], rtol=1e-4, atol=1e-4)
+    for spec in ("pk+pr", "pq"):  # tiles two / four at a time
+        served(spec)
+        pair = run(args, sc, block_q=4)
+        assert np.array_equal(fin, np.isfinite(pair[1]))
+        np.testing.assert_allclose(pair[0][ok], new[0][ok], rtol=2e-2, atol=2e-2)
+        np.testing.assert_allclose(pair[1][fin], new[1][fin], rtol=1e-4, atol=1e-4)
