@@ -2988,12 +2988,12 @@ DECODE_OPT_ENV = "TPU_MINIMAX_M3_MSA_DECODE_OPT"
 
 def decode_opt() -> dict:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` (read when the program is traced) for
-    decode batches of 8-token tiles with wide groups (`msa_dcp`, more than
-    128 tokens), items separated by "," or "+" (inside comma-separated env
-    lists): ``widths=<w/w/...>`` the step widths below
-    the full group; ``pps=<n>`` pages per group; ``pair``: every decode call
-    (`_chunked_call`, any batch) runs its one-group tiles two at a time
-    (`_pair_loop`). Empty = off (the defaults)."""
+    decode batches of 8-token tiles of more than 128 tokens (`msa_dcp`),
+    items separated by "," or "+" (inside comma-separated env lists):
+    ``widths=<w/w/...>`` the step widths below the full group (default
+    `msa_dcp.DECODE_STEP_WIDTHS`, also with ``pps``); ``pps=<n>`` pages per
+    group; ``pair``: every decode call (`_chunked_call`, any batch) runs its
+    one-group tiles two at a time (`_pair_loop`). Empty = off (the defaults)."""
     spec = os.environ.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
