@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import contextlib
+import functools
 from types import SimpleNamespace
 from unittest import mock
 
@@ -30,8 +31,10 @@ from vllm_torchtpu.layers.core.sequence_layout import (
 )
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
+    INVALID_TOKEN_ID,
     DraftChunkInputs,
     Eagle3Proposer,
+    _async_draft_seed_body,
     _force_draft_tp1,
     _maybe_pad_dim0,
     _static_shape_args,
@@ -601,8 +604,11 @@ class _RecordOpShapes(TorchDispatchMode):
         return out
 
 
+@pytest.mark.parametrize("seed_region", [False, True])
 @pytest.mark.parametrize("seed_source", ["device_seed", "next_tokens_device"])
-def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
+def test_draft_seed_ops_ignore_request_count_and_partial_prefill(
+    seed_source, seed_region
+):
     """torch-tpu compiles its deferred eager ops per op sequence and shapes,
     so on the device-seeded paths the seed ops are the same for any request
     count within a bucket and whether or not a request is in partial
@@ -621,6 +627,11 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
         _dp_lockstep_enabled=lambda: False,
     )
     proposer._draft_seed_input_ids = lambda input_ids, *_: input_ids
+    # With VLLM_TPU_ASYNC_DRAFT_SEED_REGION the async path's seed chain runs in
+    # one compiled region, which dynamo will not trace under the recording
+    # dispatch mode: run its eager body so the chain's ops are recorded too.
+    proposer._async_draft_seed_region = seed_region
+    proposer._async_draft_seed = lambda *args: _async_draft_seed_body(*args)
 
     def seed_ops(num_reqs, discard):
         # Requests 1.. of the batch, two tokens each: start_index offsets
@@ -665,6 +676,290 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
     assert seed_ops(6, [6]) == baseline
     # A chunk that fills the sampler width runs the same ops as a padded one.
     assert seed_ops(8, []) == baseline
+
+
+def _eager_async_seed_reference(
+    input_ids, next_tokens, num_draft, query_start_loc, overrides, num_reqs
+):
+    """The async draft seed chain and its seed scatter as eager ops, verbatim
+    from _prepare_draft_inputs before they became one compiled region: the
+    reference _async_draft_seed_body must match bit for bit."""
+    width = next_tokens.shape[0]
+    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
+    last_valid_col = num_valid - 1
+    next_token_ids = (
+        next_tokens.gather(1, last_valid_col.unsqueeze(1)).squeeze(1).to(torch.int32)
+    )
+    num_draft_dev = num_draft[:width].to(torch.int64)
+    accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft_dev)
+    num_rejected_out = (num_draft_dev - accepted_drafts).to(torch.int32)
+    qsl_end = query_start_loc[1 : width + 1].to(torch.int64)
+    if qsl_end.shape[0] < width:
+        qsl_end = torch.cat([qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])])
+    last_token_indices = qsl_end - 1 - num_rejected_out.to(torch.int64)
+    next_token_ids = torch.where(
+        overrides != INVALID_TOKEN_ID, overrides, next_token_ids
+    )
+    n_dev = torch.tensor(num_reqs, dtype=torch.int64)
+    valid = torch.arange(width) < n_dev
+    last = (n_dev - 1).view(1)
+    last_token_indices = torch.where(
+        valid, last_token_indices, last_token_indices.index_select(0, last)
+    )
+    next_token_ids = torch.where(
+        valid, next_token_ids, next_token_ids.index_select(0, last)
+    )
+    num_rejected_out = torch.where(
+        valid, num_rejected_out, torch.zeros_like(num_rejected_out)
+    )
+    shifted = input_ids
+    if input_ids.shape[0] > 1:
+        shifted = torch.cat((input_ids[1:], input_ids[-1:]), dim=0)
+    draft_input_ids = shifted.index_put(
+        (last_token_indices,), next_token_ids.to(input_ids.dtype)
+    )
+    return draft_input_ids, last_token_indices, num_rejected_out
+
+
+def _async_seed_case(gen, width, num_reqs, k, short_qsl, override_last):
+    """One chunk's async seed inputs: per real request d drafts of which a
+    were accepted (next_tokens holds a drafts + the bonus, then
+    INVALID_TOKEN_ID); padding rows hold garbage, which the masks drop."""
+    drafts = torch.randint(0, k + 1, (num_reqs,), generator=gen)
+    accepted = (torch.rand(num_reqs, generator=gen) * (drafts + 1)).long()
+    next_tokens = torch.randint(0, 1000, (width, k + 1), generator=gen).to(torch.int32)
+    for i in range(num_reqs):
+        next_tokens[i, int(accepted[i]) + 1 :] = INVALID_TOKEN_ID
+    draft_lengths = torch.zeros(width, dtype=torch.int32)
+    draft_lengths[:num_reqs] = drafts.to(torch.int32)
+    ends = torch.cumsum(drafts + 1, 0)
+    cap = max(num_reqs, width - 3) if short_qsl else width
+    qsl = torch.zeros(cap + 1, dtype=torch.int32)
+    qsl[1 : num_reqs + 1] = ends.to(torch.int32)
+    qsl[num_reqs + 1 :] = int(ends[-1])
+    tokens = max(16, 1 << (int(ends[-1]) - 1).bit_length())
+    input_ids = torch.randint(0, 1000, (tokens,), generator=gen).to(torch.int32)
+    rows = torch.clamp(torch.arange(width), max=num_reqs - 1)
+    marked = torch.rand(num_reqs, generator=gen) < 0.2
+    if override_last:
+        marked[-1] = True
+    host = torch.where(
+        marked, torch.randint(1000, 2000, (num_reqs,), generator=gen), INVALID_TOKEN_ID
+    )
+    overrides = host[rows].to(torch.int32)
+    return input_ids, next_tokens, draft_lengths, qsl, overrides
+
+
+@pytest.mark.parametrize("short_qsl", [False, True])
+@pytest.mark.parametrize("width", [8, 16, 24])
+def test_async_draft_seed_body_matches_the_eager_chain(width, short_qsl):
+    """The one-region async seed equals the eager chain it replaces, bit for
+    bit (integer ops), at the served request buckets (8 / 16 / 24 at
+    max-num-seqs 24) for every request count, with draft counts 0..K, a
+    query_start_loc upload shorter than the width, partial-prefill overrides
+    (also on the last real request, which the padding rows repeat), and a
+    chunk without spec metadata (host draft counts: int64 before, the
+    draft_lengths dtype now)."""
+    gen = torch.Generator().manual_seed(width + short_qsl)
+    k = 3
+    for num_reqs in range(1, width + 1):
+        for override_last in (False, True):
+            ids, nt, dl, qsl, ov = _async_seed_case(
+                gen, width, num_reqs, k, short_qsl, override_last
+            )
+            for num_draft_ref, num_draft_new in ((dl, dl), (dl.to(torch.int64), dl)):
+                ref = _eager_async_seed_reference(
+                    ids, nt, num_draft_ref, qsl, ov, num_reqs
+                )
+                new = _async_draft_seed_body(
+                    ids, nt, num_draft_new, qsl, ov, torch.tensor([num_reqs])
+                )
+                for r, n in zip(ref, new):
+                    assert r.dtype == n.dtype, (width, num_reqs)
+                    assert torch.equal(r, n), (width, num_reqs, override_last)
+
+
+def _async_seed_proposer(req_ids, device, seed_region=True):
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer._async_draft_seed_region = seed_region
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=req_ids),
+        device=device,
+        requests={
+            rid: SimpleNamespace(num_computed_tokens=0, get_token_id=lambda i: 300 + i)
+            for rid in req_ids
+        },
+        num_tokens_paddings=[16, 32, 64, 128],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    return proposer
+
+
+def _async_seed_inputs(req_ids, width, num_reqs, discard, draft_lengths, device):
+    """A chunk at the sampler's padded width plus _prepare_draft_inputs'
+    keyword arguments for its async path."""
+    qsl = np.arange(0, 4 * num_reqs + 1, 4, dtype=np.int32)
+    chunk = _make_chunk(
+        input_ids=torch.arange(128, dtype=torch.int32),
+        position_ids=torch.arange(128, dtype=torch.int32),
+        query_start_loc_np=qsl,
+        start_index=0,
+        num_reqs=num_reqs,
+        device=device,
+        draft_lengths=draft_lengths,
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.from_numpy(np.pad(qsl, (0, width - num_reqs), "edge"))
+        ),
+    )
+    kwargs = dict(
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=discard,
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(
+            num_scheduled_tokens=dict.fromkeys(req_ids, 4),
+            scheduled_spec_decode_tokens=dict.fromkeys(req_ids, [1, 2, 3]),
+        ),
+        next_tokens_device=torch.full((width, 4), 7, dtype=torch.int32),
+    )
+    return chunk, kwargs
+
+
+def test_async_draft_seed_region_flag_off_and_on_give_the_same_inputs():
+    """VLLM_TPU_ASYNC_DRAFT_SEED_REGION off (the eager chain, today's default)
+    and on (the compiled region) build the same draft inputs, gather index and
+    rejected counts for every request count at the served widths, with and
+    without spec metadata or a partial-prefill request."""
+    device = torch.device("cpu")
+    req_ids = [f"r{i}" for i in range(24)]
+    proposers = {}
+    for flag in (False, True):
+        proposers[flag] = _async_seed_proposer(req_ids, device, seed_region=flag)
+        proposers[flag]._async_draft_seed = lambda *args: _async_draft_seed_body(*args)
+        # The seed scatter's eager body (the compiled tpu-backend region does
+        # not run on CPU tensors here), as test_mtp_kv_only runs it.
+        scatter = Eagle3Proposer._draft_seed_input_ids.__wrapped__
+        scatter = getattr(scatter, "_torchdynamo_orig_callable", scatter)
+        proposers[flag]._draft_seed_input_ids = functools.partial(
+            scatter, proposers[flag]
+        )
+    assert not _make_proposer(draft_tp=1, method="mtp")._async_draft_seed_region
+    for width, counts in ((8, range(1, 9)), (16, range(9, 17)), (24, range(17, 25))):
+        for num_reqs in counts:
+            for discard in ([], [num_reqs - 1]):
+                for meta in (True, False):
+                    outs = []
+                    for flag in (False, True):
+                        dl = (
+                            torch.full((width,), 3, dtype=torch.int32) if meta else None
+                        )
+                        chunk, kwargs = _async_seed_inputs(
+                            req_ids, width, num_reqs, discard, dl, device
+                        )
+                        outs.append(
+                            proposers[flag]._prepare_draft_inputs(chunk, **kwargs)
+                        )
+                    for off, on in zip(*outs):
+                        assert torch.equal(torch.as_tensor(off), torch.as_tensor(on)), (
+                            width,
+                            num_reqs,
+                            discard,
+                            meta,
+                        )
+
+
+class _RecordOpsOutsideRegion(TorchDispatchMode):
+    """Records aten op names dispatched while active, except while `paused`."""
+
+    def __init__(self):
+        super().__init__()
+        self.ops = []
+        self.paused = False
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if not self.paused:
+            self.ops.append(str(func.overloadpacket))
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("with_metadata", [True, False])
+def test_async_draft_seed_runs_as_one_region(with_metadata):
+    """The async path runs the whole seed chain and its scatter in ONE call
+    of the compiled region: outside it, no arithmetic, mask or gather op is
+    dispatched on the way from the sampler output to the draft inputs (only
+    host-input uploads and the gather-index pad remain), so torch-tpu's
+    deferred fusion cannot split the chain into per-op programs."""
+    device = torch.device("cpu")
+    req_ids = [f"r{i}" for i in range(16)]
+    proposer = _async_seed_proposer(req_ids, device)
+    rec = _RecordOpsOutsideRegion()
+    calls = []
+
+    def region(*args):
+        calls.append(1)
+        rec.paused = True
+        try:
+            return _async_draft_seed_body(*args)
+        finally:
+            rec.paused = False
+
+    proposer._async_draft_seed = region
+    width = 16
+    draft_lengths = (
+        torch.full((width,), 3, dtype=torch.int32) if with_metadata else None
+    )
+    chunk, kwargs = _async_seed_inputs(req_ids, width, 11, [10], draft_lengths, device)
+    with rec:
+        proposer._prepare_draft_inputs(chunk, **kwargs)
+    assert calls == [1]
+    chain_ops = {
+        "aten.where",
+        "aten.lt",
+        "aten.sub",
+        "aten.rsub",
+        "aten.minimum",
+        "aten.clamp",
+        "aten.gather",
+        "aten.ne",
+        "aten.sum",
+        "aten.index_select",
+        "aten.index_put",
+        "aten.cat",
+        "aten.zeros_like",
+        "aten.arange",
+    }
+    assert not chain_ops & set(rec.ops), rec.ops
+
+
+def test_async_draft_seed_signature_depends_only_on_the_bucket():
+    """Every request count in a width bucket, with or without spec metadata
+    and with or without a partial-prefill request, reaches the compiled
+    region with ONE input signature per (input length, width,
+    query_start_loc length): the same bucket keys as the seed scatter's own
+    signature before the fold, which the real-dispatch warmup compiles. So
+    the fold adds no post-warmup compile."""
+    device = torch.device("cpu")
+    req_ids = [f"r{i}" for i in range(24)]
+    proposer = _async_seed_proposer(req_ids, device)
+    seen = {}
+
+    def region(*args):
+        sig = tuple((tuple(t.shape), t.dtype) for t in args)
+        key = (sig[0][0], sig[1][0][0], sig[3][0])  # input length, width, qsl length
+        seen.setdefault(key, set()).add(sig)
+        return _async_draft_seed_body(*args)
+
+    proposer._async_draft_seed = region
+    for width, counts in ((8, range(1, 9)), (16, range(9, 17)), (24, range(17, 25))):
+        for num_reqs in counts:
+            for discard in ([], [num_reqs - 1]):
+                for meta in (True, False):
+                    dl = torch.full((width,), 3, dtype=torch.int32) if meta else None
+                    chunk, kwargs = _async_seed_inputs(
+                        req_ids, width, num_reqs, discard, dl, device
+                    )
+                    proposer._prepare_draft_inputs(chunk, **kwargs)
+    assert {k[1] for k in seen} == {8, 16, 24}
+    assert all(len(sigs) == 1 for sigs in seen.values()), seen
 
 
 def test_chunk_loop_inputs_slices_async_rejected_to_kernel_width():
