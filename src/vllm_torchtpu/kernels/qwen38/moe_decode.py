@@ -88,8 +88,9 @@ def _expert_kernel(
     this device once its last local pick is added; the last step sums the owner's slots
     in device order."""
     it = iter(refs)
-    r_ref = next(it) if fused else None
-    x_hbm = None if fused else next(it)
+    # Any: the fused / unfused refs are None on the other path, never read there.
+    r_ref: Any = next(it) if fused else None
+    x_hbm: Any = None if fused else next(it)
     w13_hbm, w13s_hbm, w2_hbm, w2s_hbm, m_ref, y_ref, sg_hbm, o_ref = (
         next(it) for _ in range(8)
     )
@@ -99,9 +100,10 @@ def _expert_kernel(
     (xt_scr, y_scr, wd, sg_v, wv, key_v, meta_v, key_s, meta_s, plan_sems) = (
         next(it) for _ in range(10)
     )
-    loc, s_scr, gsems, xpad, ppad = (
-        (next(it) for _ in range(5)) if fused else (None,) * 5
+    fused_refs: tuple[Any, ...] = (
+        tuple(next(it) for _ in range(5)) if fused else (None,) * 5
     )
+    loc, s_scr, gsems, xpad, ppad = fused_refs
     j = pl.program_id(0)
     layer = li_ref[0]
     me = d_ref[0]
