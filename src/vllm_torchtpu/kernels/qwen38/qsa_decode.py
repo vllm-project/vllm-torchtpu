@@ -35,9 +35,9 @@ from vllm_torchtpu.kernels.qwen38 import layout
 from vllm_torchtpu.kernels.qwen38.baseline_kernels.streamindex_topk import topk_backend
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
 from vllm_torchtpu.kernels.qwen38.decode_layout import VERIFY, Geom
+from vllm_torchtpu.kernels.qwen38.gdn_decode import stream_mm, stream_mm_rows
 from vllm_torchtpu.kernels.qwen38.layout import SP_PAGE
 from vllm_torchtpu.kernels.qwen38.numerics import bf16, gemma_rms, rope, to_fp8
-from vllm_torchtpu.kernels.qwen38.stacked_mm import wmm
 
 GCH = 32  # selected groups per KV chunk (128 tokens)
 NCH = (
@@ -491,14 +491,15 @@ def qsa_decode(
     pos = (ctx[:, None] + jnp.arange(VERIFY, dtype=jnp.int32)).reshape(-1)
     slot = jnp.repeat(jnp.arange(bl, dtype=jnp.int32), VERIFY)
     w = {k: wq[k][li] for k in ("q_norm", "k_norm", "iq_norm", "ik_norm")}
-    q_all = wmm(a_in, wq["wq"], li, F32).reshape(rows, C.NQ, 2, C.HD)
+    # The indexer projection alone first: q / k / v then run under the SparseCore top-k.
+    (idx,) = stream_mm(a_in, (wq["widx"],), li, F32)
+    q_all, k, v = stream_mm(a_in, (wq["wq"], wq["wk"], wq["wv"]), li, F32)
+    q_all = q_all.reshape(rows, C.NQ, 2, C.HD)
     q8 = to_fp8(rope(bf16(gemma_rms(bf16(q_all[:, :, 0]), w["q_norm"])), pos))
     q8 = q8.astype(BF16)
     gate = bf16(q_all[:, :, 1])
-    k = wmm(a_in, wq["wk"], li, F32).reshape(rows, C.NKV, C.HD)
-    k = rope(bf16(gemma_rms(bf16(k), w["k_norm"])), pos)
-    v = wmm(a_in, wq["wv"], li, BF16).reshape(rows, C.NKV, C.HD)
-    idx = wmm(a_in, wq["widx"], li, F32)
+    k = rope(bf16(gemma_rms(bf16(k.reshape(rows, C.NKV, C.HD)), w["k_norm"])), pos)
+    v = bf16(v).reshape(rows, C.NKV, C.HD)
     qi_raw = bf16(idx[:, : C.NIDX * C.DIDX].reshape(rows, C.NIDX, C.DIDX))
     qi = bf16(rope(bf16(gemma_rms(qi_raw, w["iq_norm"])), pos))
     k_raw = bf16(idx[:, C.NIDX * C.DIDX :]).reshape(bl, VERIFY, C.DIDX)
@@ -515,5 +516,5 @@ def qsa_decode(
         jnp.where(sel >= 0, sel, -1), pos, base, kv.shape[0] * SP_PAGE
     )
     o = sparse_attention(q8, gate, first, counts, kv)
-    out = wmm(o.reshape(rows, C.NQ * C.HD), wq["wo"], li, BF16)
+    (out,) = stream_mm_rows(o.reshape(rows, C.NQ * C.HD), (wq["wo"],), li)
     return out, kv, kc, new_kr
