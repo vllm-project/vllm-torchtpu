@@ -318,6 +318,7 @@ def _body(
         tiles_per_step=tiles,
         groups_per_tile=groups_per_tile,
         transposed=False,
+        carry_full_width=True,
         pages_per_step=pages_per_step,
         precision=msa_attention_lse.max_free_levers(),
     )
