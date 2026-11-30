@@ -1917,6 +1917,46 @@ class StagedConsumer:
     # QWEN4_EXP_PD_REPACK_L2 (q38 L2 D74), set by __init__; off for shells unless a test sets it.
     _repack_l2 = False
     _op_l2 = None
+    # QWEN4_EXP_PACK_MAIN_KV=1 (q38 PAIRKV): paired main-KV owner -> its members in head-slot order (pd_paired), set by
+    # __init__; empty (unpaired: today's landing, byte for byte) for a consumer assembled without it. Never mutated.
+    _main_pairs: dict = {}
+    _paired_modules: dict = {}
+
+    @staticmethod
+    def _paired():
+        """(pd_paired, st): the paired main-KV landing module and this module, which pd_paired's functions take as
+        ``st`` (both also work loaded by path, as pd_route does)."""
+        got = StagedConsumer._paired_modules.get("m")
+        if got is None:
+            import sys
+            import types
+
+            try:
+                from . import pd_paired
+            except ImportError:  # loaded by path (tests, CPU proofs): no package
+                import importlib.util as ilu
+                import pathlib
+
+                spec = ilu.spec_from_file_location(
+                    "qwen4_exp_pd_paired", pathlib.Path(__file__).with_name("pd_paired.py")
+                )
+                pd_paired = ilu.module_from_spec(spec)
+                spec.loader.exec_module(pd_paired)
+            st = sys.modules.get(__name__)
+            if getattr(st, "StagedConsumer", None) is not StagedConsumer:
+                st = types.SimpleNamespace(**globals())
+            got = StagedConsumer._paired_modules["m"] = (pd_paired, st)
+        return got
+
+    def _main_members(self, name: str) -> tuple:
+        """The producer main-KV owners a destination main owner lands, in head-slot order: both paired members
+        (``_main_pairs``), else itself (b3 ``_main_members``)."""
+        return self._main_pairs.get(name, (name,))
+
+    def _main_columns(self) -> int:
+        """Source columns of the repack's ``main_src`` (``pd_paired.main_sources``): 2 when this decode pairs main
+        KV, so every program of every load has one shape; else 1 (today's ``[n]``)."""
+        return 2 if self._main_pairs else 1
 
     def __init__(self, cfg, decode_layout, decode_groups, pool, rank: RankSlice, staging_bytes: int):
         from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
@@ -1929,13 +1969,11 @@ class StagedConsumer:
         )
 
         from .pd import TransferExtent, build_transfer_groups
-        from .pool_layout import pack_main_kv_enabled, pooled_cache_specs
+        from .pool_layout import pooled_cache_specs
 
-        if pack_main_kv_enabled():
-            raise ValueError(
-                "A staged Qwen PD decode needs QWEN4_EXP_PACK_MAIN_KV=0 (the "
-                "pipeline producer's layout)"
-            )
+        # QWEN4_EXP_PACK_MAIN_KV=1 (q38 PAIRKV): this decode's layout may pair main KV (two target layers per row,
+        # pd_paired); the TP1 producer's never does (pack_main=False below), so each member lands from its own pages.
+        pd_paired, st = self._paired()
         # Packed compressed keys (QWEN4_EXP_PACK_COMPRESSED_K=1) are this
         # decode's own layout: the repack writes each layer's pairs at its
         # slot of the owner group's page. The producer never packs.
@@ -1952,7 +1990,7 @@ class StagedConsumer:
         # Option (a)'s range zero-fill (draft_zero_end) runs only with it on.
         self.draft_kv = draft_kv
         layout_cfg, src_tp, src_dcp, src_pack, src_draft_cacheable = producer_geometry(cfg)
-        layout_kwargs = dict(tp=src_tp, main_dcp=src_dcp, pack_compressed=src_pack)
+        layout_kwargs = dict(tp=src_tp, main_dcp=src_dcp, pack_compressed=src_pack, pack_main=False)
         if not src_draft_cacheable:
             layout_kwargs["draft_prefix_cacheable"] = False
         self.src_layout, src_specs = pooled_cache_specs(layout_cfg, **layout_kwargs)
@@ -2034,6 +2072,9 @@ class StagedConsumer:
         )
         self._src_owner = {n: g.group_index for g in self.src_groups for n in g.layer_names}
         self._dst_owner = {n: g.group_index for g in self.dst_groups for n in g.layer_names}
+        # Paired main KV: owner -> members in head-slot order ({} when this decode's layout does not pair). A
+        # paired-away member has no destination group, so it lands only through its owner (indices, _l2_plan).
+        self._main_pairs = pd_paired.main_pairs(decode_layout)
         # Compressed-key owner -> (destination group, row offset in its page):
         # a packed member sits in its owner's group at slot * member rows.
         self._dst_compressed = compressed_destinations(
@@ -2045,6 +2086,9 @@ class StagedConsumer:
         # ships them, so no owner may be missing, and each lands like a
         # target QSA layer's (the draft's main KV DCP-split on a DCP decode).
         missing = (set(self._dst_owner) | set(self._dst_compressed)) - set(self._src_owner)
+        unshipped = {m for p in self._main_pairs.values() for m in p} - set(self._src_owner)
+        if unshipped:
+            raise ValueError(f"Qwen PD staging lacks producer pages for paired main KV layers {sorted(unshipped)}")
         if draft_kv:
             check_draft_kv(
                 missing, self._dst_owner, rank.main_dcp,
@@ -2082,7 +2126,7 @@ class StagedConsumer:
         src_gdn = gdn_geometry(cfg, 1, self.src_layout.token_bytes) if self._gdn_names else None
         dst_gdn = gdn_geometry(cfg, tp, decode_layout.token_bytes) if self._gdn_names else None
         channels = conv_channels(src_gdn, dst_gdn, rank) if src_gdn else [0]
-        self._fn = make_repack(
+        repack_kwargs = dict(
             src_block=self.src_block,
             dst_block=self.dst_block,
             src_gdn=src_gdn,
@@ -2096,9 +2140,19 @@ class StagedConsumer:
                 else None
             ),
         )
+        self._fn = (
+            pd_paired.make_repack_paired(st, **repack_kwargs) if self._main_pairs else make_repack(**repack_kwargs)
+        )
         self._op = None
         # QWEN4_EXP_PD_REPACK_V2 (q38 XFER-4): GDN owners per GDN program; 0 = today's chunks.
         self._v2_gdn_pages = repack_v2_gdn_pages()
+        if self._main_pairs:
+            # Paired programs take [n, 2] main sources and mark with main_src[0, 0]: their op is set here, so
+            # _build_op / _v2_jax_op (which build only when it is unset) stay today's for an unpaired decode.
+            if self._v2_gdn_pages:
+                self._jop_v2 = pd_paired.paired_jax_op(self._fn, "pallas::qwen4_pd_staged_repack_v2p")
+            else:
+                self._op = pd_paired.paired_chunk_run(self._fn)
         # QWEN4_EXP_PD_REPACK_L2 (q38 L2 D74): one descriptor-driven program per landing (routed staging only).
         self._l2_gdn = l2_gdn_template(src_gdn, dst_gdn, channels) if self.route is not None else None
         self._repack_l2 = False
@@ -2109,9 +2163,17 @@ class StagedConsumer:
                                rank.tp_rank, "; ".join(why), "v2" if self._v2_gdn_pages else "repack_chunks")
             else:
                 self._repack_l2 = True
-                self._l2_fn = make_repack_l2()
+                if self._main_pairs:  # PAIR0 / PAIR1 descriptors: the paired copy of make_repack_l2 (pd_paired)
+                    self._l2_fn = pd_paired.make_repack_l2_paired(st)
+                    self._l2_op_name = "pallas::qwen4_pd_staged_repack_l2p"
+                else:
+                    self._l2_fn = make_repack_l2()
                 logger.info("Qwen PD repack L2 rank%d: on (GDN template %d runs per owner, kernel page %d rows)",
                             rank.tp_rank, len(self._l2_gdn), int(pool.shape[1]))
+        if self._main_pairs:
+            logger.info("Qwen PD paired main KV rank%d: on, %d owners %s, landing %s", rank.tp_rank,
+                        len(self._main_pairs), " ".join("+".join(p) for p in self._main_pairs.values()),
+                        "l2" if self._repack_l2 else ("v2" if self._v2_gdn_pages else "chunks"))
 
     # --- allocation (identical on every rank of the engine) ---
 
@@ -2382,6 +2444,12 @@ class StagedConsumer:
             if kind == "main":
                 s, d = main_rows_np(num_tokens, src, self.src_block, dst, self.dst_block,
                                     self.rank, start=skip_tokens, src_first=src_first)
+                if self._main_pairs:  # one source column per member, each from its own staging pages
+                    s = self._paired()[0].main_sources([s] + [
+                        main_rows_np(num_tokens, src_pages[m], self.src_block, dst, self.dst_block, self.rank,
+                                     start=skip_tokens, src_first=first[self._src_owner[m]])[0]
+                        for m in self._main_members(name)[1:]
+                    ], self._main_columns())
                 s, d = gap.split(
                     name, s, d,
                     lambda: main_tokens_np(num_tokens, self.dst_block, self.rank, skip_tokens),
@@ -2422,8 +2490,9 @@ class StagedConsumer:
             parts = [align_rows(p) for p in parts if len(p)]
             return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
 
+        cat_main = (lambda parts: self._paired()[0].cat_main(parts, 2, REPACK_TILE)) if self._main_pairs else cat
         return (
-            cat(main_s), cat(main_d), cat(copy_s), cat(copy_d),
+            cat_main(main_s), cat(main_d), cat(copy_s), cat(copy_d),
             np.asarray(gdn_s, dtype=np.int64), np.asarray(gdn_d, dtype=np.int64),
         )
 
@@ -2459,9 +2528,15 @@ class StagedConsumer:
                 continue
             dst = dst_tables[gi]
             if kind == "main":
+                s = pd_route.main_src_rows(num_tokens, skip_tokens, rank.tp_rank, src_pages[name], g)
+                if self._main_pairs:  # one source column per member (both are routed alike, pd_route)
+                    s = self._paired()[0].main_sources([s] + [
+                        pd_route.main_src_rows(num_tokens, skip_tokens, rank.tp_rank, src_pages[m], g)
+                        for m in self._main_members(name)[1:]
+                    ], self._main_columns())
                 s, d = gap.split(
                     name,
-                    pd_route.main_src_rows(num_tokens, skip_tokens, rank.tp_rank, src_pages[name], g),
+                    s,
                     main_dst_np(num_tokens, dst, self.dst_block, rank, skip_tokens),
                     lambda: main_tokens_np(num_tokens, self.dst_block, rank, skip_tokens),
                 )
@@ -2483,8 +2558,9 @@ class StagedConsumer:
             parts = [align_rows(p) for p in parts if len(p)]
             return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
 
+        cat_main = (lambda parts: self._paired()[0].cat_main(parts, 2, REPACK_TILE)) if self._main_pairs else cat
         return (
-            cat(main_s), cat(main_d), cat(copy_s), cat(copy_d),
+            cat_main(main_s), cat(main_d), cat(copy_s), cat(copy_d),
             np.asarray(gdn_s, dtype=np.int64).reshape(-1, n_gdn),
             np.asarray(gdn_d, dtype=np.int64),
         )
@@ -2725,16 +2801,21 @@ class StagedConsumer:
                     )
                 cols = self.route.gdn_rows // self.route.stage_rows
         empty = np.zeros(0, dtype=np.int64)
+        # Paired main KV: main sources are [n, 2] in every program (pd_paired.main_sources), so are the null ones.
+        main_cols = (2,) if self._main_pairs else ()
         gdn_s = np.zeros((n_gdn, cols), dtype=np.int64) if cols else np.zeros(n_gdn, dtype=np.int64)
         gdn_d = np.zeros(n_gdn, dtype=np.int64)
-        programs = repack_programs_v2(empty, empty, empty, empty, gdn_s, gdn_d, self._v2_gdn_pages)
+        programs = repack_programs_v2(
+            np.zeros((0,) + main_cols, dtype=np.int64), empty, empty, empty, gdn_s, gdn_d, self._v2_gdn_pages
+        )
         null_gdn_s, null_gdn_d = _pad(gdn_s[0:0], 1), _pad(gdn_d[0:0], 1)
         for b in REPACK_V2_BUCKETS:
             z = np.zeros(b, dtype=np.int64)
-            programs.append((z, z, z, z, null_gdn_s, null_gdn_d))
+            programs.append((np.zeros((b,) + main_cols, dtype=np.int64), z, z, z, null_gdn_s, null_gdn_d))
         # A cold miss's programs are repack_chunks' (prefer_fewer).
         z = np.zeros(REPACK_CHUNK_ROWS, dtype=np.int64)
-        programs.append((z, z, z, z, _pad(gdn_s[0:0], REPACK_GDN_PAGES), _pad(gdn_d[0:0], REPACK_GDN_PAGES)))
+        programs.append((np.zeros((REPACK_CHUNK_ROWS,) + main_cols, dtype=np.int64), z, z, z,
+                         _pad(gdn_s[0:0], REPACK_GDN_PAGES), _pad(gdn_d[0:0], REPACK_GDN_PAGES)))
         seen, out = set(), []
         for program in programs:
             key = self._v2_layout(program)
@@ -2779,14 +2860,28 @@ class StagedConsumer:
         stats = self.__dict__.setdefault("l2_stats", dict(loads=0, fallbacks=0, descriptors=0, tables=0))
         skip, _ = self.skips.get(uuid, (0, None))
         zero_end = self.draft_zero_end(uuid, num_tokens)
+        pairs = self._main_pairs
         try:
             runs, landed, zeroed, rows = l2_routed_runs(
                 g=self.route, rank=self.rank, src_pages=self.reservations[uuid], dst_tables=dst_tables,
                 num_tokens=num_tokens, skip=skip, draft_end=zero_end, dst_compressed=self._dst_compressed,
-                dst_owner=self._dst_owner, gdn_names=self._gdn_names, state_entry=self._state_entry,
+                # paired owners land as PAIR runs (below), every other owner as today
+                dst_owner={n: gi for n, gi in self._dst_owner.items() if n not in pairs} if pairs else self._dst_owner,
+                gdn_names=self._gdn_names, state_entry=self._state_entry,
                 dst_block=self.dst_block, ratio=self.ratio, template=self._l2_gdn,
             )
             desc = l2_pieces(runs, int(self.pool.shape[1]))
+            if pairs:
+                pd_paired, st = self._paired()
+                pair_runs, n_paired = pd_paired.l2_paired_main_runs(
+                    st, g=self.route, rank=self.rank, src_pages=self.reservations[uuid], dst_tables=dst_tables,
+                    num_tokens=num_tokens, skip=skip, pairs=pairs, dst_owner=self._dst_owner,
+                    dst_block=self.dst_block,
+                )
+                desc = pd_paired.l2_with_pairs(
+                    st, desc, pd_paired.l2_pieces_paired(st, pair_runs, int(self.pool.shape[1]))
+                )
+                rows = (rows[0] + n_paired, rows[1], rows[2])
             if not l2_check_disjoint(desc):
                 raise ValueError("overlapping destination runs")
         except (ValueError, IndexError) as e:
