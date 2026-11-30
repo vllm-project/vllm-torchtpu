@@ -24,6 +24,7 @@ input in place is fine: the compiled callable writes it back.
 """
 
 import functools
+import inspect
 import types
 from collections.abc import Callable
 from typing import Any
@@ -119,3 +120,89 @@ def direct_compile(fn: Callable | None = None, **compile_kwargs: Any) -> Any:
     if fn is None:
         return functools.partial(direct_compile, **compile_kwargs)
     return DirectCompiled(fn, **compile_kwargs)
+
+
+class GuardSelectedCompiled:
+    """``torch.compile(fn, fullgraph=True, dynamic=False, **kwargs)`` whose
+    compiled entries are selected by Dynamo's own guards and then run without
+    Dynamo's per-call wrapper.
+
+    For a function that reads more than its arguments (module attributes, the
+    forward context), where ``DirectCompiled``'s argument key cannot tell its
+    specializations apart. Each call checks the cached entries' guards, most
+    recently used first, against the call's frame locals (arguments and
+    closure cells), as Dynamo does before running an entry; a call no entry
+    accepts goes through ``torch.compile``.
+
+    Unlike Dynamo's own lookup, the entries are not re-read on every call: an
+    entry Dynamo invalidates (an object it guards on by id dies) stays
+    selectable until the next miss, and an entry another ``torch.compile`` of
+    the same code compiled for a different backend is not told apart, and the
+    entries survive ``torch._dynamo.reset()``. Use it for functions compiled
+    once, after any reset, over objects that live as long as it does.
+    """
+
+    def __init__(self, fn: Callable, **compile_kwargs: Any) -> None:
+        code = fn.__code__
+        if code.co_kwonlyargcount or code.co_flags & inspect.CO_VARKEYWORDS:
+            raise TypeError("only positional parameters are supported")
+        self._fn = fn
+        self._compiled = torch.compile(
+            fn, fullgraph=True, dynamic=False, **compile_kwargs
+        )
+        self._params = code.co_varnames[: code.co_argcount]
+        self._varargs = (
+            code.co_varnames[code.co_argcount]
+            if code.co_flags & inspect.CO_VARARGS
+            else None
+        )
+        self._cells = tuple(zip(code.co_freevars, fn.__closure__ or ()))
+        # (guard check, entry bytecode as a function), most recent first.
+        self._entries: list[tuple[Callable[[dict], bool], Callable]] = []
+        functools.update_wrapper(self, fn)
+        # `torch._dynamo.disable` and `innermost_fn` unwrap to `fn`, as they
+        # do for a function torch.compile returns.
+        self._torchdynamo_orig_callable = fn
+        self._torchdynamo_wrapper_id = id(self)
+
+    def __get__(self, obj: Any, objtype: type | None = None) -> Any:
+        """Bind as a method, like the function it compiles."""
+        return self if obj is None else types.MethodType(self, obj)
+
+    def _frame_locals(self, args: tuple[Any, ...]) -> dict[str, Any]:
+        n = len(self._params)
+        f_locals = {name: cell.cell_contents for name, cell in self._cells}
+        f_locals.update(zip(self._params, args))
+        if self._varargs is not None:
+            f_locals[self._varargs] = args[n:]
+        return f_locals
+
+    def __call__(self, *args: Any) -> Any:
+        if self._varargs is None and len(args) != len(self._params):
+            return self._compiled(*args)
+        f_locals = self._frame_locals(args)
+        for i, (check, direct) in enumerate(self._entries):
+            if check(f_locals):
+                if i:
+                    self._entries.insert(0, self._entries.pop(i))
+                return direct(*args)
+        out = self._compiled(*args)
+        from torch._C._dynamo.eval_frame import _debug_get_cache_entry_list
+
+        fn = self._fn
+        # Every entry of the code object, in Dynamo's order; entries of
+        # other closures over the same code fail their closure guards.
+        self._entries = [
+            (
+                entry.guard_manager.root.check,
+                types.FunctionType(
+                    entry.code,
+                    fn.__globals__,
+                    fn.__name__,
+                    fn.__defaults__,
+                    fn.__closure__,
+                ),
+            )
+            for entry in _debug_get_cache_entry_list(fn.__code__)
+        ]
+        return out
