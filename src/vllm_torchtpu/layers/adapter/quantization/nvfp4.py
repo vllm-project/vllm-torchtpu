@@ -514,12 +514,14 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 topk=layer.moe_config.experts_per_token,
                 activation=activation_str,
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                native_experts=moe_redundant.native_experts(layer),
             )
             if envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE:
                 prebuild_fused_moe_shared_kernel(
                     topk=layer.moe_config.experts_per_token,
                     activation=activation_str,
                     use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                    native_experts=moe_redundant.native_experts(layer),
                 )
 
         if self._use_adaptive_fused_moe:
@@ -593,7 +595,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         if enable_pipelined_collective_and_compute():
             return pipelined_fused_moe_gmm(**kwargs)
 
-        return fused_moe_gmm(**kwargs)
+        native = moe_redundant.native_experts(layer)
+        return fused_moe_gmm(**kwargs, native_experts=native)
 
     def _gmm_route(
         self, layer: TpuRoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
@@ -665,6 +668,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             shared_scale=shared_scale,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
+            native_experts=moe_redundant.native_experts(layer),
         )
 
 

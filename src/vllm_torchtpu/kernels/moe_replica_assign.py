@@ -531,7 +531,9 @@ def replica_assign(
     ``copies[e]`` lists the physical slot ids holding logical expert ``e``:
     column 0 is the native copy, further columns replicas, ``-1`` for none.
     Physical id ``p`` lives on rank ``p // slots``. Above ``MAX_ROUTES``
-    routes the native copies are used (no replicas).
+    routes the native copies are used (no replicas), computed as
+    ``moe_redundant``'s linear layout places them (``E // ep`` native experts
+    per rank, rank-major), not read from ``copies``.
 
     refine > 0: after the greedy pass, up to that many rounds of moves that
     lower the busiest rank's load (`_refine`; TPU kernel only, the jnp
@@ -543,7 +545,9 @@ def replica_assign(
     copies = copies.astype(jnp.int32)
     n = num_tokens * topk
     if n > MAX_ROUTES or c < 2:
-        return jnp.where(ids >= 0, copies[:, 0][jnp.maximum(ids, 0)], -1)
+        # Native copies by arithmetic: a table gather over every route of a
+        # prefill step costs more than the remap itself.
+        return _native(ids, local=num_experts // ep, slots=slots)
     if jax.default_backend() != "tpu" and not interpret:
         return _reference(ids.reshape(-1), copies, ep=ep, slots=slots).reshape(
             num_tokens, topk
@@ -573,3 +577,9 @@ def replica_assign(
         interpret=interpret,
     )(ids.reshape(-1), copies.reshape(-1), jnp.full((num_experts,), _UNHIT, jnp.int32))
     return out.reshape(num_tokens, topk)
+
+
+def _native(ids: jax.Array, *, local: int, slots: int) -> jax.Array:
+    """Native physical slots of logical ids (rank ``id // local``, ``slots``
+    physical slots per rank); negative ids stay ``-1``."""
+    return jnp.where(ids >= 0, ids // local * slots + ids % local, -1)
