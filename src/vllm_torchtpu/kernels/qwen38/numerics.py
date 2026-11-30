@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Rounding-exact jnp primitives of the fast path: bf16 / fp8 casts, Gemma RMSNorm,
-f32-accumulating matmul, the hyper-connection combine and NeoX RoPE."""
+L2 norm, f32-accumulating matmul, the hyper-connection combine and NeoX RoPE."""
 
 from __future__ import annotations
 
@@ -41,6 +41,11 @@ def gemma_rms(x: jax.Array, w: jax.Array) -> jax.Array:
         * jax.lax.rsqrt(jnp.mean(xf * xf, -1, keepdims=True) + C.EPS)
         * (1.0 + w.astype(F32))
     )
+
+
+def l2n(x: jax.Array) -> jax.Array:
+    xf = x.astype(F32)
+    return bf16(xf * jax.lax.rsqrt(jnp.sum(xf * xf, -1, keepdims=True) + 1e-6))
 
 
 def mm(x: jax.Array, w: jax.Array) -> jax.Array:
