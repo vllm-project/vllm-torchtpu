@@ -235,6 +235,7 @@ class HbmReserves(NamedTuple):
                        H2D staging pool.
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
+      routed_experts:  what the routed-experts capture tables take.
       device_decode:   what the device-decode path (VLLM_TPU_DEVICE_DECODE)
                        allocates and compiles at the end of capture_model.
     """
@@ -242,6 +243,7 @@ class HbmReserves(NamedTuple):
     kv_connector: int
     lora_slot_write: int
     pp_handoff: int
+    routed_experts: int
     device_decode: int
 
 
