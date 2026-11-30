@@ -99,6 +99,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner import s3_marks  # q38 B1L1 S3-MARKS (VLLM_TPU_S3_MARKS, default off)
 from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
@@ -6156,13 +6157,20 @@ class TPURaidenConnectorWorker:
                 from vllm_torchtpu.distributed.kv_transfer import stage3_admission as adm
 
                 pending.task = self._stage_stage3_submit_task(pending, synchronous)
+                if s3_marks.ON:
+                    s3_marks.mark("s3_local")
                 if not adm.all_staged(
                     pending.task is not None,
                     tp_group,
                     bool(tpu_envs.QWEN4_EXP_PD_FAST_ADMIT),
                 ):
+                    if s3_marks.ON:
+                        s3_marks.mark("s3_staged_ar")
                     self._record_stage3_load_failure(destination_req_id, local_blocks)
                     continue
+                if s3_marks.ON:
+                    s3_marks.mark("s3_staged_ar")
+                    s3_marks.note_admit()
             with TraceAnnotation(
                 "KV_Cache_Decode_Submit_Load",
                 uuid=uuid,
@@ -6176,6 +6184,8 @@ class TPURaidenConnectorWorker:
         self._stage3_admission_after_pass(admission)
         if tp_group is not None and synchronous:
             self._drain_stage3_submit_outcomes()
+        if s3_marks.ON:
+            s3_marks.mark("s3_post")
 
     def _stage3_dst_skip_bytes(
         self, req_meta: Any, skip_tokens: int, num_tags: int, fa_tag_count: int
@@ -6653,7 +6663,12 @@ class TPURaidenConnectorWorker:
                     states[req_id] = "uncertain"
                 elif req_id in self._stage3_controller_accepted:
                     states[req_id] = "accepted"
+        if s3_marks.ON:
+            s3_marks.note_sync()
+            s3_marks.mark("poll_pre")
         states = cast(dict[str, str], get_tp_group().broadcast_object(states, src=0))
+        if s3_marks.ON:
+            s3_marks.mark("poll_sync")
         for req_id, state in states.items():
             self._stage3_tp_submits.remove(req_id)
             if self.tp_rank == 0:
@@ -6725,6 +6740,9 @@ class TPURaidenConnectorWorker:
             if self._stage3_admission_checks_left > 0
             else None
         )
+        if s3_marks.ON:
+            s3_marks.note_pass(len(candidates))
+            s3_marks.mark("s3_pre")
         admission = adm.prepare(
             candidates,
             self._stage3_admission_free_map(),
@@ -6734,6 +6752,9 @@ class TPURaidenConnectorWorker:
             tp_group,
             wait_hook=self._stage3_admission_wait_hook(),
         )
+        if s3_marks.ON:
+            s3_marks.mark("s3_adm_wait")
+            s3_marks.admission_done()
         if reference is not None:
             admission.reference = reference
         self._stage3_last_admission = admission

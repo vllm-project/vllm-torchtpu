@@ -64,6 +64,18 @@ except ImportError:  # loaded by path: no package
     _sys.modules[_spec.name] = pd_shared_compressed  # its dataclasses look it up
     _spec.loader.exec_module(pd_shared_compressed)
 
+try:  # q38 SVGAP-3 VERIFY-ASYNC (VLLM_TPU_VERIFY_ASYNC, default off)
+    from . import verify_async
+except ImportError:  # loaded by path: no package
+    import importlib.util as _ilu
+    import pathlib as _pl
+
+    _spec = _ilu.spec_from_file_location(
+        "qwen4_exp_verify_async", _pl.Path(__file__).with_name("verify_async.py")
+    )
+    verify_async = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(verify_async)
+
 try:
     from vllm_torchtpu.logger import init_logger
 
@@ -72,6 +84,14 @@ except ImportError:  # loaded by path without the package
     import logging
 
     logger = logging.getLogger(__name__)
+
+try:  # q38 B1L1 S3-MARKS: log-only repack sub-marks (VLLM_TPU_S3_MARKS, default off)
+    from vllm_torchtpu.runner import s3_marks
+
+    if s3_marks.ON:
+        s3_marks.PD_STAGING = "real"
+except ImportError:  # loaded by path without the package: the marks stay off
+    s3_marks = types.SimpleNamespace(ON=False)
 
 ROW_SUBLANES = 4
 ROW_LANES = 256
@@ -1979,6 +1999,9 @@ class StagedConsumer:
     # a consumer assembled without it.
     _repack_shape = (REPACK_CHUNK_ROWS, REPACK_CHUNK_ROWS, REPACK_GDN_PAGES)
     _split_gdn = False
+    # q38 SVGAP-3 VERIFY-ASYNC (VLLM_TPU_VERIFY_ASYNC), set by __init__; off for a
+    # consumer assembled without it.
+    _verify_async = False
     # (staging, pool) rows per page, whose page-0 rows pad repack chunks
     # (repack_chunks null_rows); set by __init__, the last pair repeated for a
     # consumer assembled without it.
@@ -2284,6 +2307,13 @@ class StagedConsumer:
         self._staging_fold = staging_fold_enabled()
         # FOLD-LINE: one line per rank at every engine start, warm compile cache included.
         staging_fold_bind_line(rank, self._staging_fold)
+        # q38 SVGAP-3 VERIFY-ASYNC: the landing verify's read-back and comparison
+        # leave the host chain (verify_async); one line per rank when the key is set.
+        self._verify_async = verify_async.enabled() and verify_split_keys_enabled()
+        if verify_async.key_set():
+            verify_async.bind_line(
+                _gbulk_rank(rank), verify_async.enabled(), verify_split_keys_enabled()
+            )
         repack_kwargs = dict(
             gather_bulk=self._gather_bulk,
             staging_fold=self._staging_fold,
@@ -3111,34 +3141,138 @@ class StagedConsumer:
         self.run_repack(planned.plan)
         skip, _ = self.skips.get(uuid, (0, None))
         if self._verify_due(skip):
-            for check in (self.verify_split_keys, self.verify_main_pairs):
-                try:
-                    check(uuid, dst_tables, num_tokens)
-                except Exception:  # a diagnostic never fails the load
-                    logger.exception(
-                        "Qwen PD landing verify rank%d: %s failed to run",
-                        self.rank.tp_rank, check.__name__,
-                    )
+            self._run_verify(uuid, dst_tables, num_tokens)
+        if s3_marks.ON:
+            s3_marks.mark("rp_verify")
 
     def run_repack(self, plan: RepackPlan) -> None:
+        if s3_marks.ON:
+            s3_marks.mark("rp_plan")
+            s3_marks.note_chunks(len(plan.chunks))
         if plan.passes:
             if getattr(self, "landing", None) is None:
                 raise RuntimeError("a shared load landed before enable_shared")
             self.landing.run(plan.passes)
         self._run_chunks(plan.chunks)
+        if s3_marks.ON:
+            s3_marks.mark("rp_run")
 
     def repack(self, uuid: int, dst_tables, num_tokens: int) -> None:
         self.run_repack(self.plan_repack(uuid, dst_tables, num_tokens))
         skip, _ = self.skips.get(uuid, (0, None))
         if self._verify_due(skip):
-            for check in (self.verify_split_keys, self.verify_main_pairs):
-                try:
-                    check(uuid, dst_tables, num_tokens)
-                except Exception:  # a diagnostic never fails the load
-                    logger.exception(
-                        "Qwen PD landing verify rank%d: %s failed to run",
-                        self.rank.tp_rank, check.__name__,
+            self._run_verify(uuid, dst_tables, num_tokens)
+        if s3_marks.ON:
+            s3_marks.mark("rp_verify")
+
+    def _run_verify(self, uuid: int, dst_tables, num_tokens: int) -> None:
+        """The landing verify of one repacked load, both checks, before its
+        staging pages are released. With VLLM_TPU_VERIFY_ASYNC the read-back is
+        launched here and compared on the verify thread (``_verify_launch``)."""
+        if self._verify_async:
+            self._verify_launch(uuid, dst_tables, num_tokens)
+            return
+        for check in (self.verify_split_keys, self.verify_main_pairs):
+            try:
+                check(uuid, dst_tables, num_tokens)
+            except Exception:  # a diagnostic never fails the load
+                logger.exception(
+                    "Qwen PD landing verify rank%d: %s failed to run",
+                    self.rank.tp_rank, check.__name__,
+                )
+
+    # --- q38 SVGAP-3 VERIFY-ASYNC (VLLM_TPU_VERIFY_ASYNC) ---
+
+    def _verify_runner(self):
+        runner = self.__dict__.get("_verify_runner_obj")
+        if runner is None:
+            runner = self._verify_runner_obj = verify_async.VerifyRunner(
+                _gbulk_rank(self.rank), self._verify_finish
+            )
+        return runner
+
+    def _verify_launch(self, uuid: int, dst_tables, num_tokens: int) -> None:
+        """Main thread, at today's verify point: the same check rows (the main-KV
+        owner rotation counted at launch) and the same read-back programs on the
+        same rows, without waiting for them; the verify thread finishes them."""
+        runner = self._verify_runner()
+        skip, _ = self.skips.get(uuid, (0, None))
+        items = []
+        for name in verify_async.CHECKS:
+            try:
+                if name == "verify_split_keys":
+                    rows = self.split_key_check_rows(uuid, dst_tables, num_tokens)
+                    cols = (1, 2)
+                else:
+                    rows = self.main_pair_check_rows(
+                        uuid, dst_tables, num_tokens, done=runner.main_launched
                     )
+                    cols = (2, 3)
+                if not rows:
+                    continue
+                src = np.concatenate([r[cols[0]] for r in rows])
+                dst = np.concatenate([r[cols[1]] for r in rows])
+                read = self._read_rows_launch(src, dst) if len(src) else None
+                if name == "verify_main_pairs":
+                    runner.main_launched += 1
+                items.append((name, rows, read))
+            except Exception:  # a diagnostic never fails the load
+                logger.exception(
+                    "Qwen PD landing verify rank%d: %s failed to run", self.rank.tp_rank, name
+                )
+        if items:
+            runner.submit((time.perf_counter_ns(), uuid, num_tokens, skip, items))
+
+    def _verify_finish(self, job) -> int:
+        """Verify thread: wait for each read-back, then today's comparison and
+        line (``_split_keys_result`` / ``_main_pairs_result``). Returns the
+        checks that failed to run."""
+        _, uuid, num_tokens, skip, items = job
+        failed = 0
+        for name, rows, read in items:
+            try:
+                if read is None:
+                    stage = pool = np.zeros((0, ROW_SUBLANES, ROW_LANES), np.uint8)
+                else:
+                    stage, pool = read.result()
+                if name == "verify_split_keys":
+                    self._split_keys_result(uuid, num_tokens, skip, rows, stage, pool)
+                else:
+                    self._main_pairs_result(uuid, num_tokens, skip, rows, stage, pool)
+            except Exception:  # a diagnostic never fails the load
+                failed += 1
+                logger.exception(
+                    "Qwen PD landing verify rank%d: %s failed to run", self.rank.tp_rank, name
+                )
+        return failed
+
+    def _read_rows_launch(self, src, dst):
+        """``_read_rows_device`` without the blocking read-back: the same
+        programs on the same rows, each output copied to the host non-blocking,
+        one ``torch.tpu.Event`` behind them (``verify_async.DeviceRowRead``)."""
+        if getattr(self, "_verify_op", None) is None:
+            self._verify_op = self._build_verify_op()
+        device = self.pool.device
+        parts = []
+        for i in range(0, len(src), VERIFY_CHUNK_ROWS):
+            k = min(VERIFY_CHUNK_ROWS, len(src) - i)
+            s, d = (
+                torch.from_numpy(
+                    np.ascontiguousarray(_pad(v[i : i + k], VERIFY_CHUNK_ROWS), dtype=np.int32)
+                ).to(device)
+                for v in (src, dst)
+            )
+            stage_rows, pool_rows = self._verify_op(self.pool, self.staging, s, d)
+            parts.append((
+                stage_rows,
+                pool_rows,
+                stage_rows.to("cpu", non_blocking=True),
+                pool_rows.to("cpu", non_blocking=True),
+                k,
+            ))
+        event = torch.tpu.Event()
+        event.record()
+        return verify_async.DeviceRowRead(parts, event)
 
     # --- QWEN4_EXP_PD_VERIFY_SPLIT_KEYS: read-back of split compressed keys
     # and of paired main KV (QWEN4_EXP_PACK_MAIN_KV) ---
@@ -3203,8 +3337,6 @@ class StagedConsumer:
         device (an XLA gather or FP8 bitcast canonicalises NaN bytes). The
         control compares each pool row with the next pair's staging row: equal
         counts near zero show the rows hold distinct keys, not zeros."""
-        import hashlib
-
         rows = self.split_key_check_rows(uuid, dst_tables, num_tokens)
         if not rows:
             return {}
@@ -3215,6 +3347,16 @@ class StagedConsumer:
             stage = pool = np.zeros((0, ROW_SUBLANES, ROW_LANES), np.uint8)
         else:
             stage, pool = (read_rows or self._read_rows_device)(src, dst)
+        skip, _ = self.skips.get(uuid, (0, None))
+        return self._split_keys_result(uuid, num_tokens, skip, rows, stage, pool)
+
+    def _split_keys_result(self, uuid: int, num_tokens: int, skip: int, rows, stage, pool) -> dict:
+        """``verify_split_keys``' comparison, digests, totals and line, from the
+        check ``rows`` and their read-back ``stage`` / ``pool`` (q38 SVGAP-3:
+        shared by the inline check and VERIFY-ASYNC's verify thread)."""
+        import hashlib
+
+        n = int(sum(len(r[1]) for r in rows))  # = len(src)
         row = ROW_SUBLANES * ROW_LANES
         flat_p, flat_s = pool.reshape(n, row), stage.reshape(n, row)
         bad = (flat_p != flat_s).any(axis=1)
@@ -3237,7 +3379,6 @@ class StagedConsumer:
         total["checks"] += 1
         total["pairs"] += n
         total["mismatched"] += result["mismatched"]
-        skip, _ = self.skips.get(uuid, (0, None))
         (logger.warning if result["mismatched"] else logger.info)(
             "Qwen PD split-key verify rank%d uuid %d tokens %d skip %d: pairs %d mismatched %d "
             "%s nonzero %d control_equal %d digest pool %s staging %s | cumulative %s",
@@ -3247,7 +3388,7 @@ class StagedConsumer:
         )
         return result
 
-    def main_pair_check_rows(self, uuid: int, dst_tables, num_tokens: int):
+    def main_pair_check_rows(self, uuid: int, dst_tables, num_tokens: int, done=None):
         """``[(member, head slot, staging rows, pool rows)]`` of one load's
         paired main-KV check: both members of one paired owner (the next owner
         in turn after each completed check, the same on every rank), every
@@ -3259,11 +3400,13 @@ class StagedConsumer:
         and ``2s + 1`` of that row (``pooled_qsa._write_main_cache_paired``);
         the staging row is the producer's whole row, whose head ``h`` pair is
         at slots ``2h`` and ``2h + 1``. A PCP producer's split main KV is not
-        covered (no rows)."""
+        covered (no rows). ``done`` (q38 SVGAP-3 VERIFY-ASYNC): the checks the
+        rotation counts, launched rather than completed (None: completed)."""
         owners = [o for o, m in self._main_pairs.items() if len(m) == 2 and o in self._dst_owner]
         if not owners or self._src_split:
             return []
-        done = self.__dict__.get("_verify_main_total", {}).get("checks", 0)
+        if done is None:
+            done = self.__dict__.get("_verify_main_total", {}).get("checks", 0)
         owner = owners[done % len(owners)]
         pages = self.reservations[uuid]
         skip, first = self.skips.get(uuid, (0, None))
@@ -3295,8 +3438,6 @@ class StagedConsumer:
         ``read_rows`` as in ``verify_split_keys``. The control compares each
         member's pool slot with the other member's staging pair: equal counts
         near zero show the two slots hold different layers' bytes."""
-        import hashlib
-
         rows = self.main_pair_check_rows(uuid, dst_tables, num_tokens)
         if not rows:
             return {}
@@ -3306,6 +3447,14 @@ class StagedConsumer:
             stage = pool = np.zeros((0, ROW_SUBLANES, ROW_LANES), np.uint8)
         else:
             stage, pool = (read_rows or self._read_rows_device)(src, dst)
+        skip, _ = self.skips.get(uuid, (0, None))
+        return self._main_pairs_result(uuid, num_tokens, skip, rows, stage, pool)
+
+    def _main_pairs_result(self, uuid: int, num_tokens: int, skip: int, rows, stage, pool) -> dict:
+        """``verify_main_pairs``' comparison, digests, totals and line (q38
+        SVGAP-3: shared by the inline check and VERIFY-ASYNC's verify thread)."""
+        import hashlib
+
         h = self.rank.kv_head
         bounds = np.cumsum([0] + [len(r[2]) for r in rows])
         want = [stage[lo:hi, 2 * h : 2 * h + 2] for lo, hi in zip(bounds, bounds[1:])]
@@ -3318,7 +3467,7 @@ class StagedConsumer:
         g_all, w_all = np.concatenate(got), np.concatenate(want)
         result = dict(
             owner=rows[0][0],
-            rows=int(len(src)),
+            rows=int(sum(len(r[2]) for r in rows)),  # = len(src)
             mismatched=int(sum(x.sum() for x in bad)),
             by_member={name: int(x.sum()) for (name, _, _, _), x in zip(rows, bad)},
             nonzero=int(w_all.reshape(len(w_all), 2 * ROW_LANES).any(axis=1).sum()),
@@ -3332,7 +3481,6 @@ class StagedConsumer:
         total["checks"] += 1
         total["rows"] += result["rows"]
         total["mismatched"] += result["mismatched"]
-        skip, _ = self.skips.get(uuid, (0, None))
         (logger.warning if result["mismatched"] else logger.info)(
             "Qwen PD packed-main verify rank%d uuid %d tokens %d skip %d owner %s: rows %d "
             "mismatched %d %s nonzero %d partner_equal %d digest pool %s staging %s "

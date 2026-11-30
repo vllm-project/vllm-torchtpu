@@ -53,6 +53,7 @@ compares a signature across the EP group and raises on any mismatch.
 """
 
 import functools
+import os
 from typing import Any, cast
 
 import jax
@@ -74,15 +75,19 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 from vllm_torchtpu.kernels.experimental.fused_moe_decode.fused_moe_decode_kernel import (
     ROUTED_BLOCK,
     ar2d_applies,
+    ar2d_pad_rows,
+    ar2d_split_qlo,
     routed_tile_rows,
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
+    quantize_to_native_fp4_kmajor,
     resolve_onehot_permute_threshold,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -103,6 +108,137 @@ _SHARED_BUFFERS = (
 # One exported program per distinct closure; the mesh never enters a traced
 # frame (ops are built at arming time and only looked up in forward).
 _OPS: dict[tuple, Any] = {}
+# q38 FP4D: VLLM_TPU_FP4_DECODE_EXPERTS=1 requantizes the TARGET model's armed
+# experts at arming from FP8 to FP4 e2m1 (one f32 scale per output channel =
+# absmax / 6 of the FP8 dequantization, round to nearest). The kernel streams
+# the fp4 weights at half the bytes and widens them to e4m3 at the MXU feed
+# (W4A8); above the token cap the GMM path runs them widened to e4m3. Unset or
+# '0': off, every program unchanged. The draft (MTP) model's experts stay FP8.
+# Readers must require the FP4_ENGAGED log line (the key is a no-op without
+# FUSED_MOE_DECODE_KERNEL). Dash use needs the exact-form gates + the IX ruling.
+FP4_EXPERTS_ENV = "VLLM_TPU_FP4_DECODE_EXPERTS"
+FP4_ENGAGED = "q38 FP4D FP4_DECODE_EXPERTS engaged"
+# The requantization ops, one per (mesh, weight), built at arming.
+_FP4_OPS: dict[tuple, Any] = {}
+
+
+def fp4_experts_requested() -> bool:
+    """VLLM_TPU_FP4_DECODE_EXPERTS: unset / '' / '0' -> False, '1' -> True, else ValueError."""
+    value = os.environ.get(FP4_EXPERTS_ENV, "").strip()
+    if value in ("", "0"):
+        return False
+    if value == "1":
+        return True
+    raise ValueError(f"{FP4_EXPERTS_ENV}={value!r}: must be unset, 0 or 1")
+# q38 MOE1P PRIME-EARLY (fused_moe_decode_kernel.py `_kernel` prime_early): not in
+# envs.py, so an unset key leaves the compile-cache factors unchanged; the
+# compiler keys it only when set (compilation/tpu_compiler.py).
+PRIME_EARLY_ENV = "FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"
+
+
+def prime_early_enabled() -> bool:
+    """FUSED_MOE_DECODE_KERNEL_PRIME_EARLY: unset, "" or "0" off; "1" on; any
+    other value raises (fail-closed)."""
+    v = os.environ.get(PRIME_EARLY_ENV, "").strip()
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"{PRIME_EARLY_ENV}={v!r}: want unset, 0 or 1")
+
+
+# q38 BFMOE AR2D-PAD (fused_moe_decode_kernel.py ar2d_pad_rows): not in envs.py,
+# so an unset key leaves the compile-cache factors unchanged; the compiler keys
+# it only when set (compilation/tpu_compiler.py).
+AR2D_PAD_ENV = "FUSED_MOE_DECODE_KERNEL_AR2D_PAD"
+
+
+def ar2d_pad_enabled() -> bool:
+    """FUSED_MOE_DECODE_KERNEL_AR2D_PAD: unset, "" or "0" off; "1" on; any other
+    value raises (fail-closed)."""
+    v = os.environ.get(AR2D_PAD_ENV, "").strip()
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"{AR2D_PAD_ENV}={v!r}: want unset, 0 or 1")
+
+
+# q38 BFMOE AR2D-SPLIT (fused_moe_decode_kernel.py ar2d_split_qlo / _ar2d_exchange_split):
+# same pattern as AR2D-PAD (unregistered; keyed only when set).
+AR2D_SPLIT_ENV = "FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT"
+
+
+def ar2d_split_enabled() -> bool:
+    """FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT: unset, "" or "0" off; "1" on; any
+    other value raises (fail-closed)."""
+    v = os.environ.get(AR2D_SPLIT_ENV, "").strip()
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"{AR2D_SPLIT_ENV}={v!r}: want unset, 0 or 1")
+
+
+# q38 BFMOE AR2D-RS (fused_moe_decode_kernel.py _row_rs_2d_exchange): the row_rs
+# exit (D1a, HC-1 SP decode) by a two-level row reduce-scatter. Same pattern
+# (unregistered; keyed only when set); acts only on calls that take row_rs.
+ROW_RS_2D_ENV = "FUSED_MOE_DECODE_KERNEL_ROW_RS_2D"
+
+
+def row_rs_2d_enabled() -> bool:
+    """FUSED_MOE_DECODE_KERNEL_ROW_RS_2D: unset, "" or "0" off; "1" on; any other
+    value raises (fail-closed)."""
+    v = os.environ.get(ROW_RS_2D_ENV, "").strip()
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"{ROW_RS_2D_ENV}={v!r}: want unset, 0 or 1")
+
+
+# q38 MOED-2 ROW-EXIT (DMOE-M D1a as a served exchange form): kernel calls at the
+# all-to-all buckets take the kernel's row reduce-scatter exit (row_rs, this
+# rank's rows of the TP all-reduce) and an XLA all-gather of the rows replaces
+# the kernel's own all-gather, so the op's output ([tokens, H] on every rank) is
+# unchanged. Same pattern as the keys above (unregistered; keyed only when set).
+ROW_EXIT_ENV = "FUSED_MOE_DECODE_ROW_EXIT"
+
+
+def row_exit_mode() -> str:
+    """FUSED_MOE_DECODE_ROW_EXIT: unset, "" or "0" off (returns ""); "xla" on
+    (row_rs exit + XLA row all-gather); any other value raises (fail-closed)."""
+    v = os.environ.get(ROW_EXIT_ENV, "").strip()
+    if v in ("", "0"):
+        return ""
+    if v == "xla":
+        return "xla"
+    raise ValueError(f"{ROW_EXIT_ENV}={v!r}: want unset, 0 or xla")
+
+
+def row_exit_applies(tokens, h, i, i_s, experts, n_ranks, weight_dtype, max_tokens, ar2d_min) -> bool:
+    """Whether a `tokens`-row call takes the ROW-EXIT form: a kernel call
+    (tokens <= max_tokens) of whole 16-row tiles at which every one of the 8
+    ranks owns rows of the rows table (tokens // 8 >= 8) and the base exchange
+    is the all-to-all (not AR2D)."""
+    if not (tokens <= max_tokens and tokens % 16 == 0 and tokens // 8 >= n_ranks == 8):
+        return False
+    ib, _ = plan_weight_ring(tokens, h, i, i_s, experts, n_ranks, weight_dtype)
+    return not ar2d_applies(tokens, h, n_ranks, ar2d_min, whole_experts=ib is None)
+
+
+def row_exit_gather(y, tokens, axis):
+    """The [tokens, H] rows on every rank from each rank's row_rs block y
+    ([h_rows, H], rows len_r..h_rows zero): an XLA all-gather over `axis`, then
+    each rank's len_r rows in mesh-index order (static slices). = MOEDX
+    gather_rows_xla (scratch/moed1/wt_moedx/tests/q38_moed/moedx_rowrs.py)."""
+    from vllm_torchtpu.kernels.collectives import tp8_row_rs_ag
+
+    table = tp8_row_rs_ag.check_rows_table(tp8_row_rs_ag.make_rows_table(tokens), tokens)
+    g = jax.lax.all_gather(y, axis)
+    return jnp.concatenate([g[r, :ln] for r, (_, ln) in enumerate(table)], 0)
+
+
 # Per rank [[mesh index, first global expert]]: the kernel addresses peers by
 # mesh index, and the expert range follows vLLM's EP placement, which is not
 # tied to mesh order.
@@ -225,20 +361,98 @@ def _layer(
     ar2d_min=0,
     exact_width=False,
     padding_mask=False,
+    prime_early=False,
+    ar2d_pad=False,
+    ar2d_split=False,
+    row_rs=False,
+    row_rs_2d=False,
+    row_exit="",
+    row_exit_axis=EP_AXIS_NAME,
+    ar_h8=None,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
     (fixed op arity); shared_gated=False ignores it. With fold, kernel calls of
     at least routed_min padded rows (0: none) run the kernel's routed mode.
     padding_mask (needs fold): rank is [1, 3], rank[0, 2] the real-row count;
-    rows from it on are computed as zero hidden states with zero route weights."""
+    rows from it on are computed as zero hidden states with zero route weights.
+    row_rs (HC-1 SP decode, off by default; no env key, since the output shape
+    changes): the kernel's row reduce-scatter exit, this rank's rows only, in
+    the shared rows table's layout (tp8_row_rs_ag.make_rows_table; [rw, H], rw =
+    hcrs_row.h_rows, the largest block rounded up to 16); refused above
+    max_tokens and on AR2D calls.
+    row_exit (q38 MOED-2 ROW-EXIT, FUSED_MOE_DECODE_ROW_EXIT=xla): calls that
+    row_exit_applies to run this body with row_rs (AR2D-PAD / AR2D-SPLIT off;
+    AR2D-RS's two-level exit if row_rs_2d) and row_exit_gather the rows over
+    row_exit_axis; the output is [tokens, H] as without it. Other calls are
+    unchanged.
+    ar_h8 (q38 L3 D62(b) MFC-AR, VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS; None =
+    off) is moe_ar_h8.config(): kernel buckets it engages emit the kernel's
+    partial (partial_sum; AR2D / AR2D-PAD / AR2D-SPLIT / ROW-EXIT off there)
+    and H8 or an XLA psum (VLLM_TPU_MOE_DECODE_AR_REDUCE) reduces it in the
+    same program; other buckets are unchanged."""
+    # q38 MFC-AR: static per bucket; off (ar_h8 None) touches no MFC-AR name.
+    ps = False
+    if ar_h8 is not None and not row_rs and x.shape[0] <= max_tokens:
+        from vllm_torchtpu.kernels.collectives import moe_ar_h8
+
+        ps = moe_ar_h8.engaged(x.shape[0], x.shape[1], x.dtype, ar_h8)
+    if row_exit and not row_rs and not ps:
+        if row_exit_applies(
+            x.shape[0],
+            x.shape[1],
+            w2.shape[1],
+            shared_w2.shape[0],
+            w2.shape[0],
+            n_ranks,
+            w1.dtype,
+            max_tokens,
+            ar2d_min,
+        ):
+            logger.info("q38 MOED-2 ROW-EXIT engaged for %d tokens", x.shape[0])
+            y = _layer(
+                rank,
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                shared_gate_weight,
+                tw,
+                ti,
+                n_ranks=n_ranks,
+                topk=topk,
+                expert_parallel=expert_parallel,
+                max_tokens=max_tokens,
+                shared_gated=shared_gated,
+                routed_scale=routed_scale,
+                fold=fold,
+                routed_min=routed_min,
+                ar2d_min=ar2d_min,
+                exact_width=exact_width,
+                padding_mask=padding_mask,
+                prime_early=prime_early,
+                row_rs=True,
+                row_rs_2d=row_rs_2d,
+            )
+            return row_exit_gather(y, x.shape[0], row_exit_axis)
     start = rank[0, 1] if expert_parallel else None
+    if row_rs and x.shape[0] > max_tokens:
+        raise ValueError(f"row_rs needs the kernel (tokens {x.shape[0]} > max_tokens {max_tokens})")
     if x.shape[0] > max_tokens:
         if padding_mask:
             # The decoder layer's mask and zero_routing_weights_for_padding.
             keep = (jnp.arange(x.shape[0]) < rank[0, 2])[:, None]
             x = jnp.where(keep, x, jnp.zeros_like(x))
             tw = jnp.where(keep, tw, jnp.zeros_like(tw))
+        if w1.dtype == jnp.float4_e2m1fn:
+            # q38 FP4D: the GMM path runs the fp4 values widened to e4m3
+            # (exact: every e2m1 value is an e4m3 value) with the same scales.
+            w1, w2 = w1.astype(jnp.float8_e4m3fn), w2.astype(jnp.float8_e4m3fn)
         return _gmm_layer(
             x,
             w1,
@@ -275,17 +489,68 @@ def _layer(
         else None
     )
     ar2d = ar2d_applies(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
+    pe = {"prime_early": True} if prime_early else {}
+    qlo = None
+    if ps:
+        # q38 MFC-AR: the kernel call runs no exchange; the reduce follows it.
+        ar2d = ar2d_split = ar2d_pad = False
+        pe["partial_sum"] = True
+        logger.info(
+            "q38 MFC-AR engaged for %d tokens: fused MoE decode emits its partial "
+            "(partial_sum, no in-kernel all-reduce); %s reduces it (wire %s, %s=%d)",
+            x.shape[0],
+            "XLA psum" if ar_h8[1] == "xla" else "H8",
+            ar_h8[1],
+            "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS",
+            ar_h8[0],
+        )
+    if row_rs:
+        ar2d_split = ar2d_pad = False  # the row exit runs the all-to-all (flat or two-level), never AR2D
+        if row_rs_2d:
+            logger.info(
+                "q38 BFMOE AR2D-RS engaged for %d tokens (two-level row reduce-scatter exit)", x.shape[0]
+            )
+    if ar2d_split:
+        if fold == "off":
+            raise ValueError(f"{AR2D_SPLIT_ENV}=1 needs FUSED_MOE_DECODE_KERNEL_FOLD")
+        pe["ar2d_split"] = True
+        qlo = None if ar2d else ar2d_split_qlo(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
+        if qlo is not None:
+            ar2d = True
+            logger.info(
+                "q38 BFMOE AR2D-SPLIT engaged for %d tokens (row quarters %d + %d, AR2D exchange)",
+                x.shape[0],
+                qlo,
+                m // 2 - qlo,
+            )
+    if ar2d_pad:
+        if fold == "off":
+            raise ValueError(f"{AR2D_PAD_ENV}=1 needs FUSED_MOE_DECODE_KERNEL_FOLD")
+        pe["ar2d_pad"] = True
+        m_ap = None if qlo is not None else ar2d_pad_rows(x.shape[0], x.shape[1], n_ranks, ar2d_min, ib is None)
+        if m_ap is not None:
+            ar2d = True
+            logger.info(
+                "q38 BFMOE AR2D-PAD engaged for %d tokens (padded to %d rows, AR2D exchange)",
+                x.shape[0],
+                m_ap,
+            )
+    if prime_early:
+        logger.info("q38 MOE1P PRIME-EARLY engaged for %d tokens", x.shape[0])
     logger.info(
-        "Fused MoE decode kernel traced for %d tokens (%s, ring %d, %s, %s)",
+        "Fused MoE decode kernel traced for %d tokens (%s, ring %d, %s, %s%s)",
         x.shape[0],
         "whole experts" if ib is None else f"blocked ib={ib}",
         nb,
         "dense" if routed is None else f"routed block {routed[0]} tile {routed[1]}",
-        "AR2D exchange" if ar2d else "all-to-all exchange",
+        "partial exit (MFC-AR)" if ps else ("AR2D exchange" if ar2d else "all-to-all exchange"),
+        (", row-RS exit (two-level)" if row_rs_2d else ", row-RS exit") if row_rs else "",
     )
+    if row_rs and ar2d:
+        raise ValueError(f"row_rs is not built for AR2D calls ({m} rows)")
     if fold != "off":
         # Operands as stored: per-call reshapes are XLA ops of their own.
-        return _kernel_body(
+        out = _kernel_body(
             rank,
             x,
             w1,
@@ -308,9 +573,13 @@ def _layer(
             ar2d_min_tokens=ar2d_min,
             exact_width=exact_width,
             valid_rows=padding_mask,
+            **pe,
+            **({"row_rs": True} if row_rs else {}),
+            **({"row_rs_2d": True} if row_rs and row_rs_2d else {}),
         )
+        return _mfcar_reduce(out, ar_h8) if ps else out
     assert not padding_mask, "padding_mask needs fold"
-    return _kernel_body(
+    out = _kernel_body(
         rank[0, :1],
         x,
         w1,
@@ -329,7 +598,18 @@ def _layer(
         routed_scale=routed_scale,
         ar2d_min_tokens=ar2d_min,
         exact_width=exact_width,
+        **pe,
+        **({"row_rs": True} if row_rs else {}),
     )
+    return _mfcar_reduce(out, ar_h8) if ps else out
+
+
+def _mfcar_reduce(out, ar_h8):
+    """q38 MFC-AR: this rank's all-reduce of the kernel's [tokens, H] bf16
+    partial (H8 or XLA psum per ar_h8), over the EP axis."""
+    from vllm_torchtpu.kernels.collectives import moe_ar_h8
+
+    return moe_ar_h8.reduce_partial(out, axis=EP_AXIS_NAME, cfg=ar_h8)
 
 
 def _build_op(
@@ -341,11 +621,21 @@ def _build_op(
     shared_gated: bool = True,
     routed_scale: float = 1.0,
     padding_mask: bool = False,
+    fp4: bool = False,
+    ar_h8: tuple | None = None,
 ):
+    """The op for one closure. ``ar_h8`` (q38 L3 D62(b) MFC-AR) is
+    _mfcar_config(mesh), computed once at arming; None (the default, flag
+    unset) leaves the key and the closure exactly as without MFC-AR."""
     fold = envs.FUSED_MOE_DECODE_KERNEL_FOLD
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
     ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
     exact_width = envs.FUSED_MOE_DECODE_EXACT_WIDTH
+    prime_early = prime_early_enabled()
+    ar2d_pad = ar2d_pad_enabled()
+    ar2d_split = ar2d_split_enabled()
+    row_rs_2d = row_rs_2d_enabled()
+    row_exit = row_exit_mode()
     key = (
         id(mesh),
         n_ranks,
@@ -359,7 +649,14 @@ def _build_op(
         ar2d_min,
         exact_width,
         padding_mask,
-    )
+        fp4,
+    ) + (("prime_early",) if prime_early else ()) + (("ar2d_pad",) if ar2d_pad else ()) + (
+        ("ar2d_split",) if ar2d_split else ()
+    ) + (("row_rs_2d",) if row_rs_2d else ()) + ((("row_exit", row_exit),) if row_exit else ())
+    # q38 L3 D62(b) MFC-AR (VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS): joins the key
+    # and the closure only when set, so with it unset both are unchanged.
+    if ar_h8 is not None:
+        key = key + (("q38_mfcar",) + ar_h8,)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -377,7 +674,35 @@ def _build_op(
         ar2d_min=ar2d_min,
         exact_width=exact_width,
         padding_mask=padding_mask,
+        **({"prime_early": True} if prime_early else {}),
+        **({"ar2d_pad": True} if ar2d_pad else {}),
+        **({"ar2d_split": True} if ar2d_split else {}),
+        **({"row_rs_2d": True} if row_rs_2d else {}),
+        **({"row_exit": row_exit} if row_exit else {}),
+        **({} if ar_h8 is None else {"ar_h8": ar_h8}),
     )
+    if prime_early:
+        logger.info("q38 MOE1P PRIME-EARLY ARMED: %s=1 (weight ring primed before the prologue)", PRIME_EARLY_ENV)
+    if row_exit:
+        logger.info(
+            "q38 MOED-2 ROW-EXIT ARMED: %s=%s (all-to-all kernel calls of >= 64 rows, whole 16-row tiles: row reduce-scatter exit + XLA row all-gather)",
+            ROW_EXIT_ENV,
+            row_exit,
+        )
+    if row_rs_2d:
+        logger.info("q38 BFMOE AR2D-RS ARMED: %s=1 (row_rs calls use the two-level row reduce-scatter exit)", ROW_RS_2D_ENV)
+    if ar2d_split:
+        logger.info(
+            "q38 BFMOE AR2D-SPLIT ARMED: %s=1 (calls with m %% 64 == 32 at or above AR2D_MIN %d run AR2D with unequal row quarters)",
+            AR2D_SPLIT_ENV,
+            ar2d_min,
+        )
+    if ar2d_pad:
+        logger.info(
+            "q38 BFMOE AR2D-PAD ARMED: %s=1 (calls with m %% 64 != 0 at or above AR2D_MIN %d pad to 64 rows, AR2D exchange)",
+            AR2D_PAD_ENV,
+            ar2d_min,
+        )
 
     # torch_tpu infers static arguments from annotations: every operand is a
     # jax.Array. Per-rank operands are sharded on axis 0; the gate is replicated.
@@ -437,6 +762,34 @@ def _build_op(
     op.register_fake(_fake)
     _OPS[key] = op
     return op
+
+
+def _mfcar_config(mesh) -> tuple | None:
+    """q38 MFC-AR's static config for this EP mesh (moe_ar_h8.config: N, wire,
+    H8 pairs, H8 row cap), or None when VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS is
+    unset (then nothing is imported). Raises when it is set but cannot apply
+    (reducer h8 without VLLM_TPU_DECODE_TP_AR)."""
+    if not os.environ.get("VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS", "").strip():
+        return None
+    from vllm_torchtpu.kernels.collectives import moe_ar_h8
+
+    return moe_ar_h8.config(_mesh_device_ids(mesh)) if moe_ar_h8.reducer() == "h8" else moe_ar_h8.config(())
+
+
+def _mesh_device_ids(mesh) -> tuple[int, ...]:
+    """q38 MFC-AR: the EP mesh's TPU device ids in mesh order (H8's chip pairs),
+    from the mesh's devices, or, for devices without an id, as the decode
+    all-reduce op takes them (tp_ar_decode.arm: ep_device_ids in
+    _ep_mesh_order)."""
+    seen = tuple(getattr(d, "id", None) for d in mesh.devices.flat)
+    if all(i is not None for i in seen):
+        return tuple(int(i) for i in seen)
+    from vllm_torchtpu.distributed.ep_mesh import _ep_mesh_order, ep_device_ids
+
+    unordered = ep_device_ids()
+    if unordered is None:
+        raise RuntimeError("VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS set but EP is off (no EP device ids)")
+    return tuple(int(unordered[e]) for e in _ep_mesh_order(unordered))
 
 
 def _shared_mlp_is_ungated_silu(mlp) -> bool:
@@ -749,12 +1102,79 @@ def _padding_mask_declined() -> str | None:
     return None
 
 
+def _fp4_requant_local(w, s):
+    """q38 FP4D: one rank's FP8 experts [e, K, N] with per-output-channel f32
+    scales [e, 1, 1, N] -> FP4 e2m1 [e, K, N] (round to nearest, clipped to
+    +-6) and fresh per-output-channel scales [e, 1, 1, N] = absmax / 6 of the
+    float32 dequantization (quantize_to_native_fp4_kmajor, one block = all K)."""
+    f = w.astype(jnp.float32) * s.astype(jnp.float32).reshape(s.shape[0], 1, s.shape[-1])
+    return quantize_to_native_fp4_kmajor(f, block=w.shape[1], pack=False)
+
+
+def _fp4_requant_fn(mesh):
+    """The requantization over the EP mesh: every rank converts its own experts."""
+    spec = PartitionSpec(EP_AXIS_NAME)
+
+    def fn(w: jax.Array, s: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return jax.shard_map(
+            _fp4_requant_local,
+            mesh=mesh,
+            in_specs=(spec, spec),
+            out_specs=(spec, spec),
+            check_vma=False,
+        )(w, s)
+
+    return fn
+
+
+def _requantize_fp4(layer, mesh) -> None:
+    """q38 FP4D: replace an armed layer's FP8 experts and scales by FP4 ones
+    (torch receives fp4 as float4_e2m1fn_x2, two values per byte)."""
+    spec = PartitionSpec(EP_AXIS_NAME)
+    out = {}
+    for name in ("w13", "w2"):
+        key = (id(mesh), name)
+        op = _FP4_OPS.get(key)
+        if op is None:
+            # pyrefly: ignore[no-matching-overload]
+            op = jax_op(
+                f"pallas::q38_fp4d_requant_{name}" + (f"_{len(_FP4_OPS)}" if _FP4_OPS else ""),
+                _fp4_requant_fn(mesh),
+                mesh=mesh,
+                input_partition_specs=(spec, spec),
+                output_partition_specs=(spec, spec),
+            )
+            _FP4_OPS[key] = op
+        out[name] = op(
+            getattr(layer, f"{name}_weight"), getattr(layer, f"{name}_weight_scale_inv")
+        )
+    layer.w13_weight = torch.nn.Parameter(out["w13"][0], requires_grad=False)
+    layer.w13_weight_scale_inv = torch.nn.Parameter(out["w13"][1], requires_grad=False)
+    layer.w2_weight = torch.nn.Parameter(out["w2"][0], requires_grad=False)
+    layer.w2_weight_scale_inv = torch.nn.Parameter(out["w2"][1], requires_grad=False)
+    if layer.w13_weight.device.type == "tpu":
+        synchronize_tensors(
+            [
+                layer.w13_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight,
+                layer.w2_weight_scale_inv,
+            ]
+        )
+
+
 def arm_fused_moe_decode(
-    model: torch.nn.Module, what: str = "model", padding_mask: bool = False
+    model: torch.nn.Module,
+    what: str = "model",
+    padding_mask: bool = False,
+    fp4_experts: bool = False,
 ) -> int:
     """Arm every eligible MoE layer of `model`; returns how many were armed.
     padding_mask: the layers also mask padded rows themselves
     (FUSED_MOE_DECODE_KERNEL_PADDING_MASK), where _padding_mask_declined allows.
+    fp4_experts (q38 FP4D; arm_runner_models passes it for the target model
+    only): each armed layer's experts are requantized FP8 -> FP4 e2m1 after
+    admission and the VMEM check (_requantize_fp4).
 
     Collective over the EP group when EP is on: every rank must call it."""
     if not envs.FUSED_MOE_DECODE_KERNEL:
@@ -817,11 +1237,18 @@ def arm_fused_moe_decode(
                 declined,
             )
             padding_mask = False
+    # q38 MFC-AR: once per arming (fail-closed: a set flag that cannot apply raises here, on every rank).
+    ar_h8 = _mfcar_config(mesh) if mesh is not None else None
     armed = 0
+    fp4_layers = 0
     for runner, shared, expert_parallel, routed_scale in plan:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
         _check_vmem(max_tokens, layer, shared[2].shape[0], n_ranks)
+        if fp4_experts:
+            _requantize_fp4(layer, mesh)
+            w13_weight = cast(torch.Tensor, layer.w13_weight)
+            fp4_layers += 1
         start = get_experts_start(layer) or 0
         if _RANK_BUFFER is None:
             _RANK_BUFFER_INDEX = ep_mesh_index()
@@ -860,6 +1287,8 @@ def arm_fused_moe_decode(
                 shared_gated,
                 routed_scale,
                 padding_mask,
+                fp4=fp4_experts,
+                **({} if ar_h8 is None else {"ar_h8": ar_h8}),
             ),
         )
         setattr(runner._quant_method, _PADDING_MASK_ATTR, padding_mask)
@@ -889,6 +1318,29 @@ def arm_fused_moe_decode(
         max_tokens,
         "in the op" if padding_mask and armed else "outside",
     )
+    if fp4_experts:
+        logger.info(
+            "%s: %d of %d armed MoE layers of the %s requantized FP8 -> FP4 e2m1 "
+            "(per-output-channel f32 scales; W4A8 in the kernel; pid %d)",
+            FP4_ENGAGED,
+            fp4_layers,
+            armed,
+            what,
+            os.getpid(),
+        )
+    if armed and ar_h8 is not None:
+        logger.info(
+            "q38 MFC-AR ARMED (%s): VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS=%d: fused MoE decode buckets of at least "
+            "%d tokens (%s) emit the kernel's partial and %s reduces it in the same op (wire %s, pairs %s); "
+            "smaller buckets keep the in-kernel all-reduce",
+            what,
+            ar_h8[0],
+            ar_h8[0],
+            "any row count" if ar_h8[1] == "xla" else f"that H8 takes: a multiple of 16, at most {ar_h8[3]}",
+            "an XLA psum" if ar_h8[1] == "xla" else "H8",
+            ar_h8[1],
+            ar_h8[2],
+        )
     return armed
 
 
@@ -937,7 +1389,9 @@ def arm_runner_models(model_runner: Any) -> int:
         model_runner.model,
         "target model",
         padding_mask=envs.FUSED_MOE_DECODE_KERNEL_PADDING_MASK,
+        fp4_experts=fp4_experts_requested(),
     )
+    # q38 FP4D: the drafter's experts stay FP8 (no fp4_experts below).
     # Read the attribute, not the runner's `_async_drafter` property: that
     # property asserts a drafter exists, so it raises for runs without
     # speculative decoding instead of returning a default.

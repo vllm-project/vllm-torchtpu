@@ -507,6 +507,12 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             self.row_shard_min_rows = int(
                 envs.VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD_MIN_ROWS
             )
+            # q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN, default off): the backbone
+            # builds one step plan for the row-shard graphs (qsa_step_plan);
+            # read once here, never in forward.
+            from vllm_torchtpu.kernels.qwen4_exp import qsa_glue_keys
+
+            self.step_plan_enabled = qsa_glue_keys.step_plan()
         with torch.device(device or "cpu"):
             set_default_quant_scales(self, register_buffer=True)
         self.cache_owners: tuple[torch.Tensor, ...] = ()
@@ -828,6 +834,27 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     kv_heads=self.num_kv_heads,
                     **keywords,
                 )
+                if getattr(self, "step_plan_enabled", False):
+                    from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import (
+                        build_qsa_step_plan_op,
+                        build_qsa_step_plan_select_op,
+                    )
+
+                    # q38 QSAGLUE-2: the plan op (used by the backbone through
+                    # qsa_step_plan on one layer per step).
+                    self._step_plan_op = build_qsa_step_plan_op()
+                    # q38 QSAGLUE-8 (U3): the row-shard op again, holding the
+                    # plan's select op built here (bind, eager), so its run never
+                    # builds an op inside the compiled forward. Same group, pair,
+                    # DCP size and keywords as above (step_plan_key unchanged).
+                    self._row_shard_dcp_op = partial(
+                        build_pooled_qsa_token_shard_compressed_dcp_op(
+                            group, pair, self.main_kv_dcp, decode_rows=True,
+                            plan_select=build_qsa_step_plan_select_op(),
+                        ),
+                        kv_heads=self.num_kv_heads,
+                        **keywords,
+                    )
                 _log_row_shard_bind(
                     self.tp_rank,
                     self.tp_size,
@@ -1019,8 +1046,13 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         replicated_indexer=False,
         token_shard=False,
         shared=None,
+        qsa_plan=None,
     ):
         """Attention output and selected tokens.
+
+        ``qsa_plan`` (q38 QSAGLUE-2, VLLM_TPU_QSA_STEP_PLAN): the backbone's
+        ``qsa_step_plan`` result; the row-shard op consumes it when the keys
+        match.
 
         ``reduce=False`` returns this TP rank's partial output projection;
         the caller sums it across TP.
@@ -1043,6 +1075,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             token_shard,
             shared,
             project_shares=getattr(self, "_proj_merge", False),
+            **({"qsa_plan": qsa_plan} if qsa_plan is not None else {}),
         )
         if getattr(self, "_proj_merge", False):
             # This rank's share of every group head; the TP sum below (or the
@@ -1074,6 +1107,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         token_shard=False,
         shared=None,
         project_shares=False,
+        qsa_plan=None,
     ):
         """``forward_with_indices`` without the output projection and all-reduce.
 
@@ -1146,6 +1180,13 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     shard_index=self.row_shard_index,
                     dcp_rank=self.dcp_rank,
                 )
+                if (
+                    qsa_plan is not None
+                    and self._row_shard_applies(hidden, metadata)
+                    and qsa_plan[0] == self.step_plan_key()
+                ):
+                    # q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN): the step plan.
+                    op = partial(op, qsa_plan=qsa_plan[1])
             else:
                 op = partial(self._dcp_op, dcp_rank=self.dcp_rank)
             if getattr(self, "_compressed_dcp", False) and (
@@ -1263,6 +1304,82 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             # runner to save on sampled steps (selection_dump.py).
             update_rows_(dump, selected[: dump.shape[0]])
         return output, selected
+
+    def step_plan_key(self) -> tuple:
+        """q38 QSAGLUE-2: the statics a step plan depends on. A layer consumes
+        a plan only when its key equals the building layer's (compressed /
+        main slots differ between layers and are not in it: the plan's fields
+        do not depend on them, which the CPU proof checks per slot)."""
+        kw = self._row_shard_dcp_op.keywords
+        return (
+            int(kw["compress_ratio"]),
+            int(kw["token_topk"]),
+            int(kw.get("max_query_len", 1)),
+            int(self.tp_size),
+            int(self.main_kv_dcp),
+            int(self.index_n_heads),
+            int(self.index_head_dim),
+        )
+
+    def step_plan_touch(self, positions, metadata: "QSAMetadata") -> None:
+        """q38 QSAGLUE-6 (U2, VLLM_TPU_QSA_STEP_PLAN): read the plan op's tensor
+        operands in its operand order before ``qsa_step_plan`` decides whether
+        this graph takes the plan. Dynamo lifts a tensor to a graph input when it
+        first reads it, so the row-shard traces (the plan op reads these before
+        the layers) and the row-plain traces (the layer reads them after its
+        projections) would otherwise number their placeholders differently and
+        shape_variants could not hand a bucket between them. Shapes only: no
+        graph op, no value read, no import, no logging."""
+        per_layer = cast(dict[str, AttentionMetadata], get_forward_context().attn_metadata)
+        for tensor in (
+            metadata.query_start_loc,
+            metadata.context_lens,
+            positions,
+            self.cache_owners[0],
+            per_layer[self.compressed_cache_name].block_tables,
+            self.row_shard_index,
+            self.dcp_rank,
+        ):
+            tensor.shape  # noqa: B018 - the read is the point (see above)
+
+    def qsa_step_plan(self, tokens: int, positions, metadata: "QSAMetadata"):
+        """q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN): ``(key, plan tensors)`` for a
+        graph of ``tokens`` rows that takes the row-sharded owned-group indexer,
+        else None. One ``qwen4_exp::qsa_step_plan`` op; the backbone passes the
+        result to every QSA layer (``qsa_plan``). No import and no logging here
+        (inside the fullgraph Dynamo capture)."""
+        op = getattr(self, "_step_plan_op", None)
+        row_op = getattr(self, "_row_shard_dcp_op", None)
+        if op is None or row_op is None or not compressed_row_shard_applies(
+            int(tokens),
+            int(metadata.context_lens.shape[0]),
+            self.tp_size // self.main_kv_dcp,
+            self.max_query_len,
+            int(getattr(self, "row_shard_min_rows", 0)),
+        ):
+            return None
+        per_layer = cast(dict[str, AttentionMetadata], get_forward_context().attn_metadata)
+        table = cast(torch.Tensor, per_layer[self.compressed_cache_name].block_tables)
+        kw = row_op.keywords
+        tensors = op(
+            metadata.query_start_loc,
+            metadata.context_lens,
+            positions,
+            self.cache_owners[0],
+            table,
+            torch.div(self.row_shard_index, self.main_kv_dcp, rounding_mode="floor"),
+            self.dcp_rank,
+            compress_ratio=int(kw["compress_ratio"]),
+            token_topk=int(kw["token_topk"]),
+            shard_size=self.tp_size // self.main_kv_dcp,
+            dcp_size=int(self.main_kv_dcp),
+            compressed_slot=int(kw.get("compressed_slot", 0)),
+            main_slot=int(kw.get("main_slot", -1)),
+            max_query_len=int(kw.get("max_query_len", 1)),
+            index_heads=int(self.index_n_heads),
+            index_dim=int(self.index_head_dim),
+        )
+        return self.step_plan_key(), tuple(tensors)
 
     def _row_shard_applies(self, hidden, metadata: QSAMetadata) -> bool:
         """q38 BLSTACK-IDX: whether this graph takes the row-sharded owned-group

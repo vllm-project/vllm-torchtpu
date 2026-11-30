@@ -365,6 +365,14 @@ def write_main_cache(
     if slot is not None:
         return _write_main_cache_paired(pool, rows, page, logical, valid, slot)
     tile = 128
+    if envs.VLLM_TPU_QSA_MAIN_PAD_TILE and pool.shape[1] % tile == 0:
+        # q38 MTPD-3 DRAFT-MK-H H0a (default off): pad to whole 128-row tiles
+        # (padded rows invalid, page len(pool)) as the paired writer does, so a
+        # 96- or 32-row MTP draft write takes the tiled kernels below instead of
+        # the XLA scatter fallback in _write_main_cache_universal.
+        rows, page, logical, valid = pad_rows_to_tile(
+            rows, page, logical, valid, tile, len(pool)
+        )
     batch = get_main_kv_dma_batch(pool, rows)
     if batch == 1:
         return _write_main_cache_universal(pool, rows, page, logical, valid)
