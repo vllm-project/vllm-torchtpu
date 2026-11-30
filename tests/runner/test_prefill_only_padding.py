@@ -49,7 +49,8 @@ from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.runner import tpu_runner
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _strip_prefill_only_padding
+from vllm_torchtpu.runner.prefill_only_padding import _strip_prefill_only_padding
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
 def _so(num_sched, spec, new=(), cached=None):
