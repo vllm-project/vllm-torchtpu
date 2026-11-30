@@ -22,11 +22,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from runner_output_test_utils import (
-    _host_copy_state,
-    plain_step_runner,
-    run_sample_tokens,
-)
+from runner_output_test_utils import plain_step_runner, run_sample_tokens
 from vllm import SamplingParams
 from vllm.utils.math_utils import cdiv
 from vllm.v1.outputs import LogprobsTensors
@@ -280,6 +276,30 @@ def _penalized_runner(logits: torch.Tensor, penalty: float = 1.5):
     return runner
 
 
+def _async_penalized_runner(logits: torch.Tensor):
+    """`_penalized_runner` with async scheduling, the runner's own
+    `_modify_prev_results`, and sampled tokens of shape `[num_reqs, 1]`, which
+    is the shape that `TPUModelRunner.sample_from_logits` returns and
+    `_modify_prev_results` reads."""
+    runner = _penalized_runner(logits)
+    runner.scheduler_config.async_scheduling = True
+    runner._greedy_sample = lambda x: torch.argmax(x, dim=-1, keepdim=True)
+    runner._modify_prev_results = TPUModelRunner._modify_prev_results.__get__(runner)
+    return runner
+
+
+def _run_next_async_step(runner, state, logits: torch.Tensor):
+    """`run_sample_tokens` for the step after the one that `runner` ran with
+    `state`. Each request has computed its scheduled token. A request that got
+    a placeholder has one more token."""
+    for request in runner.requests.values():
+        request.num_computed_tokens += 1
+        request.num_tokens = max(request.num_tokens, request.num_computed_tokens + 1)
+    state.logits_list = [logits]
+    runner.execute_model_state = state
+    return run_sample_tokens(runner)
+
+
 @pytest.mark.usefixtures("eager")
 class TestRunnerIntegration:
     def test_plain_step_penalizes_seen_tokens_and_preserves_raw_logprobs(self):
@@ -443,16 +463,22 @@ class TestRunnerIntegration:
         assert out[1, 0].item() == pytest.approx(2.0)
 
     def test_async_step_reads_the_previous_token_not_its_placeholder(self):
-        """Async scheduling: when this step samples, the last output id of
-        `r0` is still the placeholder (0) of the previous step, whose token (5)
-        is in `_pre_async_results`. The runner puts that token in first, so
-        token 5 (3.0) is seen and drops to 2.0, and token 0 (2.8) is not seen
-        and wins. Reading the placeholder would scale token 0 and pick 5."""
+        """Async scheduling, two steps of `r0`. Step 1 samples token 5 and
+        leaves the placeholder (0) in the output. When step 2 samples, the
+        runner puts token 5 in first, so token 5 (3.0) is seen and drops to
+        2.0, and token 0 (2.8) is not seen and wins. Reading the placeholder
+        would scale token 0 and pick 5."""
         logits = torch.zeros(1, 8)
         logits[0, 5], logits[0, 0], logits[0, 2] = 3.0, 2.8, 2.5
-        runner = _penalized_runner(logits)
-        runner.scheduler_config.async_scheduling = True
-        modify_prev_results = TPUModelRunner._modify_prev_results.__get__(runner)
+        runner = _async_penalized_runner(logits)
+        state = runner.execute_model_state
+        request = runner.requests["r0"]
+        run_sample_tokens(runner)
+        assert request.output_token_ids == [0]
+        previous = runner._pre_async_results
+        assert previous.req_id_to_index_copy == {"r0": 0}
+
+        modify_prev_results = runner._modify_prev_results
         rollbacks: list[AsyncPreResults] = []
 
         def counting_modify_prev_results():
@@ -461,20 +487,9 @@ class TestRunnerIntegration:
             modify_prev_results()
 
         runner._modify_prev_results = counting_modify_prev_results
-        request = runner.requests["r0"]
-        request.output_token_ids.append(0)
-        runner._pre_async_results = AsyncPreResults(
-            req_ids=["r0"],
-            next_tokens_tpu=torch.tensor([5]),
-            request_seq_lens=[(0, request, 1, "r0")],
-            discard_sampled_tokens_req_indices=[],
-            req_id_to_index_copy={"r0": 0},
-            copy_state=_host_copy_state([torch.tensor([[5]])], [1]),
-        )
-        previous = runner._pre_async_results
-        out = run_sample_tokens(runner).get_output()
+        out = _run_next_async_step(runner, state, logits.clone()).get_output()
         assert out.sampled_token_ids == [[0]]
-        # The previous step's token, then this step's placeholder.
+        # The token of step 1, then the placeholder of step 2.
         assert request.output_token_ids == [5, 0]
         # The step's later _modify_prev_results call does not roll back again.
         assert rollbacks == [previous]
@@ -482,29 +497,40 @@ class TestRunnerIntegration:
     def test_async_step_samples_before_the_wait_when_no_penalized_token_is_in_flight(
         self,
     ):
-        """Async scheduling: the previous step sampled only `other`, which has
-        no penalty, so the output of the penalized `r0` holds no placeholder.
-        The step applies the penalty before it waits for the previous step's
-        copy."""
-        logits = torch.zeros(1, 8)
+        """Async scheduling, two steps of `r0` (penalty) and `r1` (no
+        penalty). Step 1 samples `r1` and discards the token of `r0`, whose
+        prefill is not complete. Thus `r1` gets a placeholder and `r0` gets
+        none. Step 2 applies the penalty to `r0` before it waits for the copy
+        of step 1."""
+        logits = torch.zeros(2, 8)
         logits[0, 4], logits[0, 2] = 3.0, 2.5
-        runner = _penalized_runner(logits)
-        runner.scheduler_config.async_scheduling = True
-        runner._modify_prev_results = TPUModelRunner._modify_prev_results.__get__(
-            runner
+        logits[1, 5] = 3.0
+        runner = _async_penalized_runner(logits)
+        state = runner.execute_model_state
+        r0 = runner.requests["r0"]
+        r0.num_tokens = 2  # Step 1 does not schedule the second prompt token.
+        r1 = SimpleNamespace(
+            req_id="r1", num_computed_tokens=0, num_tokens=1, output_token_ids=[]
         )
-        other = SimpleNamespace(req_id="other", output_token_ids=[0])
-        previous_copy = _host_copy_state([torch.tensor([[5]])], [1])
-        runner._pre_async_results = AsyncPreResults(
-            req_ids=["other"],
-            next_tokens_tpu=torch.tensor([5]),
-            request_seq_lens=[(0, other, 1, "other")],
-            discard_sampled_tokens_req_indices=[],
-            req_id_to_index_copy={"other": 0},
-            copy_state=previous_copy,
-        )
+        runner.requests["r1"] = r1
+        state.num_reqs_list = [2]
+        state.scheduler_output.num_scheduled_tokens["r1"] = 1
+        batch = runner.input_batch
+        batch.num_reqs, batch.req_ids = 2, ["r0", "r1"]
+        batch.req_id_to_index = {"r0": 0, "r1": 1}
+        batch.num_tokens_no_spec = [1, 1]
+        batch.token_ids_cpu = np.zeros((2, 8), dtype=np.int32)
+        batch.repetition_penalties_cpu = np.array([1.5, 1.0], dtype=np.float32)
+        batch.req_output_token_ids = [r0.output_token_ids, r1.output_token_ids]
+
+        run_sample_tokens(runner)
+        previous = runner._pre_async_results
+        assert previous.req_ids == ["r0", "r1"]
+        assert list(previous.req_id_to_index_copy) == ["r1"]
+        assert (r0.output_token_ids, r1.output_token_ids) == ([], [0])
+
         events: list[str] = []
-        previous_copy.copy_ready_event.synchronize.side_effect = lambda: (
+        previous.copy_state.copy_ready_event.synchronize.side_effect = lambda: (
             events.append("wait")
         )
         apply_penalty = runner._repetition_penalty.apply
@@ -514,10 +540,10 @@ class TestRunnerIntegration:
             return apply_penalty(*args, **kwargs)
 
         runner._repetition_penalty.apply = recording_apply
-        out = run_sample_tokens(runner).get_output()
-        assert out.sampled_token_ids == [[2]]
+        out = _run_next_async_step(runner, state, logits.clone()).get_output()
+        assert out.sampled_token_ids == [[2], [5]]
         assert events == ["penalty", "wait"]
-        assert other.output_token_ids == [5]
+        assert (r0.output_token_ids, r1.output_token_ids) == ([0], [5, 0])
 
     def test_speculative_decoding_skips_penalty_with_warning(self):
         """Speculative decoding logs warning_once, applies nothing and keeps
