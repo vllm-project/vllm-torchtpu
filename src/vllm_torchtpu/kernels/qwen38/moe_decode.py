@@ -48,7 +48,10 @@ NSLOT = (
 )
 TM = 16  # rows per expert tile (32 measured slower at B=128 too)
 PACK = 4  # fp8 token rows per int32 payload row
-PICK_BITS = 13  # sort key = local expert << PICK_BITS | flat pick index
+PICK_BITS = 14  # sort key = local expert << PICK_BITS | LAST | flat pick index
+LAST = 1 << (PICK_BITS - 1)  # the token's last local pick: its partial sum is complete
+RW = C.H // 128  # sublanes of an f32 token row in the [T * RW, 128] accumulator
+COLLECTIVE_ID = 6  # barrier semaphore id (MoE kernels 0, GDN 3, moe_xchg 4, KV push 5)
 _VMEM_LIMIT = 60 * 2**20
 
 
@@ -64,6 +67,7 @@ def _expert_kernel(
     w2s_hbm,
     o_ref,
     acc_ref,
+    recv_ref,
     xb,
     x32,
     w13_v,
@@ -71,20 +75,29 @@ def _expert_kernel(
     w2_v,
     w2s_v,
     sems,
+    psems,
+    nsend,
     xt_scr,
     y_scr,
     *,
     e_loc: int,
     topk: int,
     tm: int,
+    nd: int,
 ) -> None:
-    """Grid step e: local expert e. meta: [layer, counts (e_loc), offsets (e_loc)]; key:
-    picks sorted by local expert (low PICK_BITS: flat pick index); tw: router weights,
-    flat [T * topk]; xs: row scales [T]; x_hbm: the gathered route payloads, fp8 tokens
-    packed PACK rows per int32 row in lanes [0, H)."""
+    """Grid step e: local expert e. meta: [layer, counts (e_loc), offsets (e_loc), rows
+    to receive, device]; key: picks sorted by local expert (low bits: flat pick index);
+    tw: router weights, flat [T * topk]; xs: row scales [T]; x_hbm: the gathered route
+    payloads, fp8 tokens packed PACK rows per int32 row in lanes [0, H).
+
+    A token's f32 partial sum (RW rows of acc_ref) goes to its owner's recv_ref slot of
+    this device once its last local pick is added; the last step sums the owner's slots
+    in device order."""
     e = pl.program_id(0)
     layer = meta_ref[0]
-    mask = (1 << PICK_BITS) - 1
+    me = meta_ref[2 + 2 * e_loc]
+    tl = o_ref.shape[0]
+    mask = LAST - 1
 
     def copies(i: jax.Array | int) -> list:
         s = i % NSLOT
@@ -95,6 +108,16 @@ def _expert_kernel(
             )
         ]
 
+    def push(t: jax.Array, o: jax.Array) -> pltpu.AsyncCopyDescriptor:
+        return pltpu.make_async_remote_copy(
+            acc_ref.at[pl.ds(t * RW, RW)],
+            recv_ref.at[pl.ds((me * tl + t - o * tl) * RW, RW)],
+            psems.at[0],
+            psems.at[1],
+            device_id=(o,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
     @pl.when(e == 0)
     def _():
         xc = pltpu.make_async_copy(x_hbm.at[:, pl.ds(0, C.H)], xb, sems.at[4, 0])
@@ -102,7 +125,25 @@ def _expert_kernel(
         for i in range(min(NSLOT - 1, e_loc)):
             for c in copies(i):
                 c.start()
-        acc_ref[...] = jnp.zeros(acc_ref.shape, F32)
+        nsend[0] = 0
+
+        def zero(r, c):
+            acc_ref[pl.ds(r * 64, 64)] = jnp.zeros((64, 128), F32)
+            return c
+
+        jax.lax.fori_loop(0, acc_ref.shape[0] // 64, zero, 0)
+
+        def zero_recv(r, c):
+            recv_ref[pl.ds(r * 64, 64)] = jnp.zeros((64, 128), F32)
+            return c
+
+        jax.lax.fori_loop(0, recv_ref.shape[0] // 64, zero_recv, 0)
+        barrier = pltpu.get_barrier_semaphore()  # peers push only into zeroed slots
+        for i in range(nd):
+            pl.semaphore_signal(
+                barrier, inc=1, device_id=(jnp.int32(i),), device_id_type=pl.DeviceIdType.MESH
+            )
+        pl.semaphore_wait(barrier, nd)
         xc.wait()
 
         def widen(r, c):
@@ -135,11 +176,23 @@ def _expert_kernel(
         xq = xt_scr[...].astype(FP8)  # fp8 values: exact through f32
         acc2, mid_scale = expert_ffn_fp8(xq, scol, w13_v[s], lambda: w2_v[s], w13s_v[s])
         yq, ys = wire_row_and_scale(acc2, mid_scale, w2s=w2s_v[s])
-        y_scr[...] = yq.astype(F32) * (ys * wcol)
+        y = yq.astype(F32) * (ys * wcol)
+        for m in range(RW):  # row r -> y_scr rows r * RW .. r * RW + RW - 1
+            y_scr[pl.ds(m, tm, stride=RW)] = y[:, m * 128 : (m + 1) * 128]
 
         def add(r, c):
-            t = (key_ref[off + i * tm + r] & mask) // topk
-            acc_ref[pl.ds(t, 1)] = acc_ref[pl.ds(t, 1)] + y_scr[pl.ds(r, 1)]
+            kv = key_ref[off + i * tm + r]
+            t = (kv & mask) // topk
+            acc_ref[pl.ds(t * RW, RW)] = (
+                acc_ref[pl.ds(t * RW, RW)] + y_scr[pl.ds(r * RW, RW)]
+            )
+            o = t // tl
+
+            @pl.when(((kv & LAST) != 0) & (o != me))
+            def _():
+                push(t, o).start()
+                nsend[0] = nsend[0] + 1
+
             return c
 
         jax.lax.fori_loop(0, jnp.minimum(n - i * tm, tm), add, 0)
@@ -156,11 +209,38 @@ def _expert_kernel(
 
     @pl.when(e == e_loc - 1)
     def _():
-        def narrow(r, c):
-            o_ref[pl.ds(r * 16, 16)] = acc_ref[pl.ds(r * 16, 16)].astype(BF16)
+        blk = tl * RW
+        def own(r, c):
+            rows = pl.ds(pl.multiple_of(me * blk + r * 64, 64), 64)
+            recv_ref[rows] = acc_ref[rows]
             return c
 
-        jax.lax.fori_loop(0, acc_ref.shape[0] // 16, narrow, 0)
+        jax.lax.fori_loop(0, blk // 64, own, 0)
+        done = push(jnp.int32(0), me)
+
+        def wait_send(i, c):
+            done.wait_send()
+            return c
+
+        jax.lax.fori_loop(0, nsend[0], wait_send, 0)
+
+        def wait_recv(i, c):
+            done.wait_recv()
+            return c
+
+        jax.lax.fori_loop(0, meta_ref[1 + 2 * e_loc], wait_recv, 0)
+        def combine(r, c):
+            rows = pl.ds(pl.multiple_of(r * 64, 64), 64)
+            sm = recv_ref[rows]
+            for d in range(1, nd):
+                sm = sm + recv_ref[pl.ds(pl.multiple_of(d * blk + r * 64, 64), 64)]
+            recv_ref[rows] = sm
+            return c
+
+        jax.lax.fori_loop(0, blk // 64, combine, 0)
+        for m in range(RW):
+            rows = recv_ref[pl.ds(m, tl, stride=RW)]
+            o_ref[:, m * 128 : (m + 1) * 128] = rows.astype(BF16)
 
 
 def expert_pass(
@@ -171,15 +251,17 @@ def expert_pass(
     x: jax.Array,
     w: dict[str, jax.Array],
     e_loc: int,
+    nd: int,
 ) -> jax.Array:
-    """Weighted outputs of this device's experts per token, bf16 [T, H] (local partial
-    sums, accumulated in f32). meta int32 [layer, counts, offsets]; key int32 [T * topk] sorted picks; tw
-    f32 [T, topk] router weights; xs f32 [T] row scales of x; x int32 [T / PACK, H + 128]
-    the gathered route payloads; w: layer-stacked moe weights (scales as [L, slots, 1, N])."""
+    """Routed output of this device's tokens, bf16 [T / nd, H]: every device's experts
+    weighted and summed (f32). meta int32 [layer, counts, offsets, rows to receive,
+    device]; key int32 [T * topk] sorted picks; tw f32 [T, topk] router weights; xs f32
+    [T] row scales of x; x int32 [T / PACK, H + 128] the gathered route payloads; w:
+    layer-stacked moe weights (scales as [L, slots, 1, N])."""
     t, topk = tw.shape
-    if x.shape != (t // PACK, C.H + 128):
-        raise ValueError(f"payload {x.shape} does not match {t} tokens")
-    if t * topk > 1 << PICK_BITS:
+    if x.shape != (t // PACK, C.H + 128) or t % (8 * nd):
+        raise ValueError(f"payload {x.shape} does not match {t} tokens on {nd} devices")
+    if t * topk > LAST:
         raise ValueError(f"{t} tokens x {topk} picks do not fit {PICK_BITS} key bits")
     anyb = pl.BlockSpec(memory_space=pl.ANY)
 
@@ -187,14 +269,15 @@ def expert_pass(
         return pltpu.VMEM((NSLOT,) + a.shape[2:], a.dtype)
 
     return pl.pallas_call(
-        functools.partial(_expert_kernel, e_loc=e_loc, topk=topk, tm=TM),
+        functools.partial(_expert_kernel, e_loc=e_loc, topk=topk, tm=TM, nd=nd),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(e_loc,),
             in_specs=[anyb] * 5,
-            out_specs=pl.BlockSpec((t, C.H), lambda e, *_: (0, 0)),
+            out_specs=pl.BlockSpec((t // nd, C.H), lambda e, *_: (0, 0)),
             scratch_shapes=[
-                pltpu.VMEM((t, C.H), F32),
+                pltpu.VMEM((t * RW, 128), F32),
+                pltpu.VMEM((t * RW, 128), F32),
                 pltpu.VMEM((t // PACK, C.H), jnp.int32),
                 pltpu.VMEM((t, C.H), F32),
                 ring(w["w13"]),
@@ -202,15 +285,18 @@ def expert_pass(
                 ring(w["w2"]),
                 ring(w["w2_s"]),
                 pltpu.SemaphoreType.DMA((5, NSLOT)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SMEM((1,), jnp.int32),
                 pltpu.VMEM((TM, C.H), F32),
-                pltpu.VMEM((TM, C.H), F32),
+                pltpu.VMEM((TM * RW, 128), F32),
             ],
         ),
-        out_shape=jax.ShapeDtypeStruct((t, C.H), BF16),
+        out_shape=jax.ShapeDtypeStruct((t // nd, C.H), BF16),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_VMEM_LIMIT,
             disable_bounds_checks=True,
+            collective_id=COLLECTIVE_ID,
         ),
         name="moe_decode_experts",
     )(meta, key, tw.reshape(-1), xs, x, w["w13"], w["w13_s"], w["w2"], w["w2_s"])
@@ -297,21 +383,42 @@ def _bitonic(x: jax.Array) -> jax.Array:
     return x
 
 
-def _plan_kernel(s_ref, w_ref, key_ref, meta_ref, *, k: int, e_loc: int) -> None:
+def _plan_kernel(s_ref, w_ref, key_ref, meta_ref, *, k: int, e_loc: int, tl: int) -> None:
     """s: [layer, device]; w: gathered payload words. key: picks sorted by local expert
-    (others after), low PICK_BITS the flat pick index; meta [layer, counts, offsets]."""
+    (others after), low bits the flat pick index, LAST on a token's last local pick;
+    meta [layer, counts, offsets, rows this device receives, device]."""
+    me = s_ref[1]
     w = w_ref[...]
     r = jax.lax.broadcasted_iota(jnp.int32, w.shape, 0)
     c = jax.lax.broadcasted_iota(jnp.int32, w.shape, 1)
-    le = w - s_ref[1] * e_loc
     pick = c < PACK * k
-    le = jnp.where(pick & (le >= 0) & (le < e_loc), le, e_loc)
+    le = w - me * e_loc
+    local = pick & (le >= 0) & (le < e_loc)
+    le = jnp.where(local, le, e_loc)
+    lm = jnp.where(local, le, -1)
+    gmax = jnp.zeros_like(w)
+    for q in range(PACK):  # per token: its highest local expert
+        g = (c >= q * k) & (c < (q + 1) * k)
+        gmax = jnp.where(g, jnp.max(jnp.where(g, lm, -1), axis=1, keepdims=True), gmax)
     flat = r * (PACK * k) + c  # token PACK * r + c // k, pick c % k
+    last = jnp.where(local & (lm == gmax), LAST, 0)
     key_ref[...] = _bitonic(
-        jnp.where(pick, (le << PICK_BITS) | flat, jnp.iinfo(jnp.int32).max)
+        jnp.where(pick, (le << PICK_BITS) | last | flat, jnp.iinfo(jnp.int32).max)
     )
+    # rows to receive: (token of mine, other device it picks an expert of)
+    mw = w_ref[pl.ds(pl.multiple_of(me * (tl // PACK), 8), tl // PACK)]
+    mc = jax.lax.broadcasted_iota(jnp.int32, mw.shape, 1)
+    dev = mw // e_loc
+    nrecv = jnp.int32(0)
+    for q in range(PACK):
+        g = (mc >= q * k) & (mc < (q + 1) * k)
+        for d in range(C.NDEV):
+            hit = jnp.max(jnp.where(g & (dev == d), 1, 0), axis=1, keepdims=True)
+            nrecv = nrecv + jnp.where(me == d, 0, jnp.sum(hit))
     lane = jax.lax.broadcasted_iota(jnp.int32, meta_ref.shape, 1)
     meta = jnp.where(lane == 0, s_ref[0], 0)
+    meta = jnp.where(lane == 1 + 2 * e_loc, nrecv, meta)
+    meta = jnp.where(lane == 2 + 2 * e_loc, me, meta)
     off = jnp.int32(0)
     for e in range(e_loc):
         n = jnp.sum((le == e).astype(jnp.int32))
@@ -325,13 +432,15 @@ def expert_plan(
     pay: jax.Array, li: int | jax.Array, d: jax.Array, e_loc: int, k: int
 ) -> tuple[jax.Array, jax.Array]:
     """Expert kernel inputs from the gathered payloads: meta int32 [layer, counts (e_loc),
-    offsets (e_loc), pad] and the picks sorted by local expert, int32 [T * k]."""
+    offsets (e_loc), rows to receive, device, pad] and the picks sorted by local expert,
+    int32 [T * k]."""
     rows = pay.shape[0]
-    if rows & (rows - 1) or (rows * PACK * k) >> PICK_BITS or 1 + 2 * e_loc > 256:
+    tl = rows * PACK // C.NDEV
+    if rows & (rows - 1) or rows * PACK * k > LAST or 3 + 2 * e_loc > 256 or tl % 32:
         raise ValueError(f"{rows} payload rows x top-{k} do not fit the expert plan")
     s = jnp.stack([jnp.asarray(li, jnp.int32), d])
     key, meta = pl.pallas_call(
-        functools.partial(_plan_kernel, k=k, e_loc=e_loc),
+        functools.partial(_plan_kernel, k=k, e_loc=e_loc, tl=tl),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(1,),
@@ -364,9 +473,7 @@ def moe_decode(
     meta, key = expert_plan(pay, li, d, e_loc, C.TOPK)
     tw, xs = unpack_words(pay, C.TOPK)
     tw = tw / jnp.sum(tw, -1, keepdims=True)  # on [T, TOPK], as the reference rounds it
-    part = expert_pass(meta, key, tw, xs, pay, w, e_loc)
-    # bf16 wire: the summed rows are fp8 wire rows already (3 mantissa bits)
-    routed = jax.lax.psum_scatter(part, AX, scatter_dimension=0, tiled=True)
+    routed = expert_pass(meta, key, tw, xs, pay, w, e_loc, nd)
     sgu = wmm(m_in, w["sw13"], li, F32)
     sh = bf16(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     gate = jax.nn.sigmoid(wmv(m_in, w["sgate"], li))[:, None]
