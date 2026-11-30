@@ -200,6 +200,7 @@ if TYPE_CHECKING:
     TPU_GC_POLICY: str = "freeze"
     TPU_GC_COLLECT_EVERY: int = 500
     TPU_GC_TRACE: bool = False
+    VLLM_TPU_STAGE_FAST_CALL: bool = False
 
 
 def env_with_choices(
@@ -1261,6 +1262,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # engine core (generation, duration, wall-clock ns), to line stalls up
     # with collections in the step records. Independent of TPU_GC_POLICY.
     "TPU_GC_TRACE": env_bool("TPU_GC_TRACE", default=False),
+    # Workers: call a compiled stage's program with its parameters and buffers read
+    # once instead of re-gathering every graph input through Dynamo's bytecode on
+    # each call (compilation/stage_fast_call.py). Same program, same inputs.
+    "VLLM_TPU_STAGE_FAST_CALL": env_bool("VLLM_TPU_STAGE_FAST_CALL"),
 }
 
 
