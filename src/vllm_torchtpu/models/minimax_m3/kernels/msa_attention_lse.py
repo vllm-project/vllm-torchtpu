@@ -2341,6 +2341,29 @@ def wide_selection(
     return distinct > threshold * tiles
 
 
+def union_inflation(
+    selected: jax.Array, block_q: int, threshold: float, max_tiles: int = 64
+) -> jax.Array:
+    """Whether the `block_q`-token tiles of ``selected [T, G, K]`` (page
+    keys, ``-1`` padded) hold more than `threshold` times as many distinct
+    pages as their tokens select on average: ``distinct pages per tile >
+    threshold * selected pages per token``, a bool scalar. Tiles sampled as
+    `wide_selection`. A tile kernel pays per page of a tile's union, a
+    page-major one per selected (token, page) pair, so the ratio and not the
+    union alone says which costs less."""
+    num_tokens, num_heads, topk = selected.shape
+    pad = -num_tokens % block_q
+    keys = jnp.pad(selected, ((0, pad), (0, 0), (0, 0)), constant_values=-1)
+    keys = keys.transpose(1, 0, 2).reshape(num_heads, -1, block_q * topk)
+    keys = keys[:, :: max(1, keys.shape[1] // max_tiles)]
+    width = keys.shape[-1]
+    earlier = jnp.arange(width)[None, :] < jnp.arange(width)[:, None]
+    seen = jnp.any((keys[..., :, None] == keys[..., None, :]) & earlier, axis=-1)
+    distinct = jnp.sum((keys >= 0) & ~seen, dtype=jnp.float32)
+    entries = jnp.sum(keys >= 0, dtype=jnp.float32)
+    return distinct * block_q > threshold * entries
+
+
 # Decode work list by `_packed_work_kernel` instead of XLA (8-token tiles).
 WORK_LIST_KERNEL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL"
 # Every KV head of a decode batch in one kernel call (`_one_call_heads`).
