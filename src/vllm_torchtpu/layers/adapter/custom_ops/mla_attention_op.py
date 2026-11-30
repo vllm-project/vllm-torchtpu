@@ -555,7 +555,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             if (
                 glm52_prefill
                 and topk == 2048
-                and q.shape[0] in (256, 1024)
+                and q.shape[0] in (256, 512, 1024)
                 and kv_layout == KVLayout.SEQ_ALONG_LANE
                 and cache_kv.shape[-1] == 1024
                 and kv_pages_per_block == STREAMIDX_KV_PAGES_PER_BLOCK
