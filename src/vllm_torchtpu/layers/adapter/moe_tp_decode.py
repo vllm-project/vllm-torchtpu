@@ -1093,12 +1093,14 @@ def _selftest(
     n_ranks = int(topo.mesh.size)
     rank = _rank_tensor(device, topo.mesh_index)
     failures = []
+    small_used = False
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
         for m, h in buckets:
             spec = all_reduce.make_spec(
                 n_ranks, m, h, ag_pairs, pieces, small_ar=small_ar
             )
+            small_used |= spec.small_rows > 0
             op = _selftest_op(topo.mesh, spec)
             x = all_reduce.selftest_inputs(spec)
             mine = torch.from_numpy(x[topo.mesh_index]).to(torch.bfloat16).to(device)
@@ -1109,6 +1111,13 @@ def _selftest(
                     failures.append((m, h, nv))
     finally:
         faulthandler.cancel_dump_traceback_later()
+    if small_ar and not small_used:
+        logger.info_once(
+            "moe_tp_decode: TPU_MOE_TP_DECODE_SMALL_AR is set but has no effect at "
+            "%d ranks: the all-reduce's fold already takes 4 rows in every armed "
+            "bucket",
+            n_ranks,
+        )
     return failures
 
 

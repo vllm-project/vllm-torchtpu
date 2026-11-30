@@ -799,3 +799,13 @@ def test_selftest_runs_the_small_one_shot_row_count_when_asked(monkeypatch):
         assert got == []
         assert [nv for _, nv in runs] == want
         assert {rows for rows, _ in runs} == {4 if small_ar else 0}
+
+    # 16 ranks at hidden 6144: the fold already takes 5 rows, so the switch has
+    # no effect there, and arming says so once.
+    logged = []
+    monkeypatch.setattr(moe_tp_decode.logger, "info_once", lambda *a: logged.append(a))
+    runs.clear()
+    topo16 = moe_tp_decode._Topology(mesh=SimpleNamespace(size=16), mesh_index=0)
+    assert moe_tp_decode._selftest(topo16, [(16, 6144)], "cpu", small_ar=True) == []
+    assert {rows for rows, _ in runs} == {0}
+    assert len(logged) == 1 and "no effect" in logged[0][0] and logged[0][1] == 16
