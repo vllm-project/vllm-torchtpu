@@ -55,7 +55,8 @@ class TpuGeneration:
 
     def upload_env(self) -> dict[str, str]:
         """The variables a step file reads: SHAPE (either shape), the chip type,
-        and TPU_GENERATION for the `if` of a step only some generations run."""
+        and TPU_GENERATION, for the `if` of a step only some generations run
+        and for the tests lane's Test Engine `location-prefix`."""
         return {
             "TPU_GENERATION": self.name,
             "KUBE_SHAPE_SINGLE": self.shape_single,

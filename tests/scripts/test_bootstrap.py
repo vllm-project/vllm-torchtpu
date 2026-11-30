@@ -2950,6 +2950,22 @@ class TestBootstrapUnits(unittest.TestCase):
                         own = step.get(field, "").removeprefix(prefix).lower()
                         for name in gens.TPU_GENERATIONS_BY_NAME:
                             self.assertNotIn(name, own, (lane, gen.name, field))
+                # A step only v7x runs says so in its `if`, which the upload
+                # fills in: `"<this generation>" == "v7x"`. The agent of these
+                # tests keeps every step, so the condition itself is read: a
+                # wrong variable or anchor would run the step on v6e, or drop
+                # it from v7x. Apart from that comparison an `if` names no
+                # generation, and a run_multihost.sh step always has it.
+                v7x_only = f'"{gen.name}" == "{gens.TPU_V7X.name}"'
+                for step in uploaded[f"{lane}:{gen.name}"]:
+                    cond = step.get("if", "")
+                    where = (lane, step.get("label") or step.get("group"), cond)
+                    rest = cond.replace(v7x_only, "")
+                    for name in gens.TPU_GENERATIONS_BY_NAME:
+                        self.assertNotIn(name, rest, where)
+                    commands = " ".join(map(str, step.get("commands", [])))
+                    if "run_multihost.sh" in commands:
+                        self.assertIn(v7x_only, cond, where)
                 # A lane bktec shards plans and uploads under the generation's
                 # prefix, which keeps its recorded durations from the others'.
                 prefixes = {
@@ -2960,6 +2976,8 @@ class TestBootstrapUnits(unittest.TestCase):
                     for name, config in plugin.items()
                     if name.startswith("tests#")
                 }
+                if lane == "tests":
+                    self.assertTrue(prefixes, "the tests lane has no tests# plugin")
                 if prefixes:
                     self.assertEqual(prefixes, {f"{gen.name}/"}, (lane, gen.name))
 
