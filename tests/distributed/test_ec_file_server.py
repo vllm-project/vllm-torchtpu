@@ -15,6 +15,7 @@
 
 import http.client
 import os
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -74,6 +75,57 @@ def test_one_connection_serves_several_embeddings(served_root):
     connection.close()
 
     assert replies == [(200, b"first"), (200, b""), (200, b"first"), (200, b"ok\n")]
+
+
+def test_burst_of_connections_waits_in_the_listen_queue(tmp_path):
+    """The fetch threads of all consumer hosts can connect at one time.
+
+    With a short listen queue, the kernel drops the connection requests of
+    such a burst, and each consumer then waits 1 s before it tries again.
+    """
+    # The server does not accept: each connection must wait in the queue.
+    server = ec_file_server.make_server(str(tmp_path), "127.0.0.1", 0)
+    consumers = []
+    try:
+        for _ in range(64):
+            consumer = socket.socket()
+            consumer.settimeout(0.5)
+            consumers.append(consumer)
+            consumer.connect(server.server_address)
+    finally:
+        for consumer in consumers:
+            consumer.close()
+        server.server_close()
+
+
+def test_server_sends_each_part_of_a_reply_at_once(tmp_path):
+    """The header and the body of a reply are two writes.
+
+    With Nagle's algorithm, the second write of a reply on a kept connection
+    can wait for the acknowledgment of the first one.
+    """
+    server = ec_file_server.make_server(str(tmp_path), "127.0.0.1", 0)
+    accepted = []
+    get_request = server.get_request
+
+    def record_request():
+        connection, address = get_request()
+        accepted.append(connection)
+        return connection, address
+
+    server.get_request = record_request
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    consumer = http.client.HTTPConnection(*server.server_address)
+    try:
+        consumer.request("GET", "/health")
+        assert consumer.getresponse().read() == b"ok\n"
+
+        (connection,) = accepted
+        assert connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+    finally:
+        consumer.close()
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.mark.parametrize(

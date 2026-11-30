@@ -31,17 +31,21 @@ on the same folder. Consumer host:
 
 Optional keys of `ec_connector_extra_config`:
     fetch_timeout_s   Socket timeout of a fetch in seconds. Default: 30.
-    fetch_workers     Fetches that run at one time. Default: 8.
+    fetch_workers     Fetches that run at one time. Each fetch thread keeps
+                      one connection to each producer host. Default: 8.
     publish_wait_s    Seconds that a fetch waits for an embedding that no
                       producer host has yet. Default: 10.
 """
 
 import contextlib
+import dataclasses
 import http.client
 import os
 import shutil
+import socket
+import threading
 import time
-import urllib.request
+import urllib.parse
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -69,7 +73,23 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _COPY_CHUNK_BYTES = 4 << 20
-_RETRY_INTERVAL_S = 0.05
+_RETRY_INTERVAL_S = 0.005
+# A fetch thread does not use a connection that was idle for longer. A network
+# can drop an idle connection without notice, and a request on it would then
+# wait for the timeout.
+_MAX_IDLE_S = 60.0
+
+
+class _StatusError(Exception):
+    """A producer host replied with a status other than 200."""
+
+
+@dataclasses.dataclass
+class _KeptConnection:
+    """The connection of one fetch thread to one producer host."""
+
+    connection: http.client.HTTPConnection
+    used_at: float
 
 
 class TPUECRemoteConnector(TPUECExampleConnector):
@@ -123,6 +143,11 @@ class TPUECRemoteConnector(TPUECExampleConnector):
             self._executor = ThreadPoolExecutor(
                 max_workers=fetch_workers, thread_name_prefix="ec-fetch"
             )
+        # Fetch threads. `connections` of a thread maps the URL of a producer
+        # host to the connection that the thread keeps.
+        self._thread_state = threading.local()
+        self._connections_lock = threading.Lock()
+        self._all_connections: set[http.client.HTTPConnection] = set()
         # Scheduler side. This state belongs to the scheduler thread; a fetch
         # thread only writes its file.
         self._fetches: dict[str, Future[None]] = {}
@@ -141,6 +166,10 @@ class TPUECRemoteConnector(TPUECExampleConnector):
     def shutdown(self) -> None:
         if self._executor is not None:
             self._executor.shutdown(wait=False, cancel_futures=True)
+        with self._connections_lock:
+            connections, self._all_connections = self._all_connections, set()
+        for connection in connections:
+            connection.close()
         super().shutdown()
 
     # ==============================
@@ -324,21 +353,8 @@ class TPUECRemoteConnector(TPUECExampleConnector):
         for base_url in self._remote_urls:
             start = time.perf_counter()
             try:
-                with (
-                    urllib.request.urlopen(
-                        f"{base_url}/ec/{mm_hash}", timeout=self._fetch_timeout_s
-                    ) as response,
-                    open(partial, "wb") as out,
-                ):
-                    shutil.copyfileobj(response, out, _COPY_CHUNK_BYTES)
-                    num_bytes = out.tell()
-                    expected = response.headers.get("Content-Length")
-                    if expected is None or int(expected) != num_bytes:
-                        # http.client does not report a body that ends early.
-                        raise OSError(
-                            f"{base_url} sent {num_bytes} of {expected} bytes"
-                        )
-            except (OSError, http.client.HTTPException) as e:
+                num_bytes = self._download(base_url, mm_hash, partial)
+            except (OSError, http.client.HTTPException, _StatusError) as e:
                 error = e
                 continue
             logger.debug(
@@ -350,6 +366,91 @@ class TPUECRemoteConnector(TPUECExampleConnector):
             )
             return None
         return error
+
+    def _download(self, base_url: str, mm_hash: str, partial: str) -> int:
+        """Copies one embedding from a producer host to `partial`.
+
+        The fetch thread keeps its connection to the host for the next fetch.
+        A kept connection can be dead, for example after a restart of the
+        file server, so a request that fails on a kept connection runs one
+        more time on a new connection.
+
+        Returns the number of bytes. Raises `_StatusError` if the host does
+        not have the embedding.
+        """
+        connections: dict[str, _KeptConnection] | None
+        connections = getattr(self._thread_state, "connections", None)
+        if connections is None:
+            connections = self._thread_state.connections = {}
+        kept = connections.get(base_url)
+        if kept is not None and time.monotonic() - kept.used_at > _MAX_IDLE_S:
+            self._close(connections.pop(base_url).connection)
+            kept = None
+        while True:
+            reused = kept is not None
+            if kept is None:
+                kept = _KeptConnection(self._connect(base_url), time.monotonic())
+                connections[base_url] = kept
+            try:
+                num_bytes = _get_to_file(kept.connection, f"/ec/{mm_hash}", partial)
+            except _StatusError:
+                kept.used_at = time.monotonic()
+                raise
+            except (OSError, http.client.HTTPException):
+                # A part of a reply can be in the connection: do not keep it.
+                self._close(connections.pop(base_url).connection)
+                kept = None
+                if not reused:
+                    raise
+                continue
+            kept.used_at = time.monotonic()
+            return num_bytes
+
+    def _close(self, connection: http.client.HTTPConnection) -> None:
+        connection.close()
+        with self._connections_lock:
+            self._all_connections.discard(connection)
+
+    def _connect(self, base_url: str) -> http.client.HTTPConnection:
+        """Returns a new connection to the file server of a producer host."""
+        url = urllib.parse.urlsplit(base_url)
+        if url.hostname is None:
+            raise ValueError(f"remote_urls has a URL without a host: {base_url!r}")
+        connection_class = (
+            http.client.HTTPSConnection
+            if url.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        connection = connection_class(
+            url.hostname, url.port, timeout=self._fetch_timeout_s
+        )
+        connection.connect()
+        # A request is one small packet: send it at once.
+        connection.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        with self._connections_lock:
+            self._all_connections.add(connection)
+        return connection
+
+
+def _get_to_file(connection: http.client.HTTPConnection, route: str, path: str) -> int:
+    """Writes the body of `GET route` to `path` and returns its length.
+
+    Raises `_StatusError` for a status other than 200. The connection can then
+    serve the next request. After any other error, its state is not known.
+    """
+    connection.request("GET", route)
+    response = connection.getresponse()
+    if response.status != 200:
+        response.read()
+        raise _StatusError(f"{connection.host} replied {response.status} for {route}")
+    with open(path, "wb") as out:
+        shutil.copyfileobj(response, out, _COPY_CHUNK_BYTES)
+        num_bytes = out.tell()
+    expected = response.headers.get("Content-Length")
+    if expected is None or int(expected) != num_bytes:
+        # http.client does not report a body that ends early.
+        raise OSError(f"{connection.host} sent {num_bytes} of {expected} bytes")
+    return num_bytes
 
 
 def _remove_file_and_empty_folder(path: str) -> None:

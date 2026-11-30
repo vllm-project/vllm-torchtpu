@@ -92,6 +92,10 @@ def delete_expired(root: str, retention_s: float, now: float) -> int:
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # A consumer keeps its connection. With Nagle's algorithm, the header of
+    # a reply on a kept connection can wait for the acknowledgment of the
+    # consumer.
+    disable_nagle_algorithm = True
     # Set by `make_server`.
     root = ""
 
@@ -145,12 +149,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         logger.debug("%s %s", self.address_string(), format % args)
 
 
+class _Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    # The fetch threads of all consumer hosts can connect at one time. The
+    # default queue of 5 drops connection requests of such a burst, and a
+    # consumer then waits 1 s before it sends the next one.
+    request_queue_size = 256
+
+
 def make_server(root: str, host: str, port: int) -> http.server.ThreadingHTTPServer:
     """Returns a server for the embeddings under `root`; port 0 picks a port."""
     handler = type("ECFileHandler", (_Handler,), {"root": root})
-    server = http.server.ThreadingHTTPServer((host, port), handler)
-    server.daemon_threads = True
-    return server
+    return _Server((host, port), handler)
 
 
 def _sweep_forever(root: str, retention_s: float, interval_s: float) -> None:

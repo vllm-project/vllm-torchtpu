@@ -36,6 +36,7 @@ from vllm.v1.outputs import ECConnectorOutput
 from vllm_torchtpu.distributed.ec_transfer import (
     ec_file_server,
     tpu_example_connector,
+    tpu_remote_connector,
 )
 from vllm_torchtpu.distributed.ec_transfer.tpu_example_connector import (
     TPUECExampleConnector,
@@ -115,6 +116,67 @@ def producer_host(tmp_path):
     yield root, f"http://127.0.0.1:{server.server_address[1]}"
     server.shutdown()
     server.server_close()
+
+
+@pytest.fixture
+def counted_host(tmp_path):
+    """Yields the folder of a producer host, the URL of its file server, and
+    the list of the connections that the server accepted."""
+    root = tmp_path / "producer"
+    root.mkdir()
+    server = ec_file_server.make_server(str(root), "127.0.0.1", 0)
+    accepted = []
+    get_request = server.get_request
+
+    def record_request():
+        connection, address = get_request()
+        accepted.append(address)
+        return connection, address
+
+    server.get_request = record_request
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield root, f"http://127.0.0.1:{server.server_address[1]}", accepted
+    server.shutdown()
+    server.server_close()
+
+
+class _ClosingServer:
+    """A producer host that ends each connection after one reply.
+
+    It does not announce the end, so a consumer keeps the dead connection.
+    """
+
+    def __init__(self, root):
+        self.connections = 0
+        owner = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                super().setup()
+                owner.connections += 1
+
+            def do_GET(self):
+                name = self.path.removeprefix("/ec/")
+                body = (root / name / ec_file_server.EC_FILE_NAME).read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = True
+
+            def log_message(self, format, *args):
+                pass
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
 
 
 class _ScriptedServer:
@@ -311,6 +373,86 @@ def test_fetch_gives_up_after_the_publish_wait(tmp_path, producer_host):
     assert _wait_unavailable(consumer, _request("r1", "image")) == {"r1"}
 
     assert 0.3 <= time.monotonic() - start < _WAIT_S
+
+
+def test_fetch_thread_keeps_its_connection_to_a_host(tmp_path, counted_host):
+    """A new connection for each fetch costs time, and a burst of them can
+    overflow the listen queue of the file server."""
+    root, url, accepted = counted_host
+    consumer = _consumer(tmp_path / "consumer", [url], fetch_workers=1)
+
+    for name in ("a", "b", "c"):
+        _publish(root, name, torch.zeros(4, 8))
+        request = _request(f"r-{name}", name)
+        _wait_until(lambda request=request: consumer.ensure_cache_available(request, 0))
+
+    assert len(accepted) == 1
+    assert consumer.take_unavailable_requests() == set()
+
+
+def test_missing_embedding_does_not_end_the_connection(tmp_path, counted_host):
+    """A fetch asks many times for an embedding that a producer publishes late."""
+    root, url, accepted = counted_host
+    consumer = _consumer(
+        tmp_path / "consumer", [url], fetch_workers=1, publish_wait_s=0.1
+    )
+    assert _wait_unavailable(consumer, _request("r1", "missing")) == {"r1"}
+    _publish(root, "image", torch.zeros(4, 8))
+    request = _request("r2", "image")
+
+    _wait_until(lambda: consumer.ensure_cache_available(request, 0))
+
+    assert len(accepted) == 1
+
+
+def test_fetch_uses_a_new_connection_when_the_kept_one_is_dead(tmp_path):
+    """A file server that started again has none of the old connections."""
+    root = tmp_path / "producer"
+    host = _ClosingServer(root)
+    try:
+        consumer = _consumer(tmp_path / "consumer", [host.url], fetch_workers=1)
+        for name in ("a", "b"):
+            _publish(root, name, torch.zeros(4, 8))
+            request = _request(f"r-{name}", name)
+            _wait_until(
+                lambda request=request: consumer.ensure_cache_available(request, 0)
+            )
+
+        assert consumer.take_unavailable_requests() == set()
+        assert consumer.has_cache_item("a") and consumer.has_cache_item("b")
+        assert host.connections == 2
+    finally:
+        host.close()
+
+
+def test_fetch_does_not_use_a_connection_that_was_idle_for_long(tmp_path, counted_host):
+    """A network can drop an idle connection without notice."""
+    root, url, accepted = counted_host
+    consumer = _consumer(tmp_path / "consumer", [url], fetch_workers=1)
+
+    with patch.object(tpu_remote_connector, "_MAX_IDLE_S", -1.0):
+        for name in ("a", "b"):
+            _publish(root, name, torch.zeros(4, 8))
+            request = _request(f"r-{name}", name)
+            _wait_until(
+                lambda request=request: consumer.ensure_cache_available(request, 0)
+            )
+
+    assert len(accepted) == 2
+
+
+def test_shutdown_closes_the_kept_connections(tmp_path, counted_host):
+    root, url, _ = counted_host
+    _publish(root, "image", torch.zeros(4, 8))
+    consumer = _consumer(tmp_path / "consumer", [url])
+    request = _request("r1", "image")
+    _wait_until(lambda: consumer.ensure_cache_available(request, 0))
+    (connection,) = consumer._all_connections
+
+    consumer.shutdown()
+
+    assert connection.sock is None
+    assert consumer._all_connections == set()
 
 
 def test_consumer_tries_each_host(tmp_path, producer_host):
