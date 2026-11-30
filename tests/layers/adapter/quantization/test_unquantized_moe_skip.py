@@ -260,7 +260,7 @@ def test_process_weights_after_loading_prebuilds_expected_kernels(
     )
 
     method = _method(skip_padded_tokens=skip)
-    method.moe = SimpleNamespace(has_bias=False)
+    method.moe = SimpleNamespace(has_bias=False, is_act_and_mul=True)
     method._set_tpu_activation = lambda layer: "silu"
 
     layer = _Experts(
