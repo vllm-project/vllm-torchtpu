@@ -103,7 +103,9 @@ class _FakeMooncakeStore:
         self.objects: dict[str, list[tuple[int, int]]] = {}
         self.put_calls: list[tuple[list[str], list[list[int]], list[list[int]]]] = []
         self.get_calls: list[tuple[list[str], list[list[int]], list[list[int]]]] = []
+        self.exist_calls: list[list[str]] = []
         self.fail_put = False
+        self.already_exists_put = False
         self.fail_get = False
         self.fail_exist = False
         self.closed = False
@@ -122,6 +124,7 @@ class _FakeMooncakeStore:
         return 0
 
     def batch_is_exist(self, keys: list[str]) -> list[int]:
+        self.exist_calls.append(list(keys))
         if self.fail_exist:
             raise RuntimeError("master unreachable")
         return [1 if k in self.objects else 0 for k in keys]
@@ -137,6 +140,8 @@ class _FakeMooncakeStore:
             return [-1 for _ in keys]
         for k, ptrs, sizes in zip(keys, all_ptrs, all_sizes):
             self.objects[k] = list(zip(ptrs, sizes))
+        if self.already_exists_put:
+            return [-705 for _ in keys]
         return [0 for _ in keys]
 
     def batch_get_into_multi_buffers(
@@ -237,10 +242,14 @@ def test_manager_lookup_requires_all_ranks_and_dedups_stores():
     assert mgr.lookup(k0, ctx) == LookupResult.HIT_PENDING
     assert mgr.prepare_store([k0, k1], ctx) is None
 
-    # Only rank 0 persisted -> still MISS until all ranks exist.
+    # Only rank 0 persisted -> still MISS and prepare_store MUST re-offer k0.
     store.objects[format_mooncake_block_key("mc_test", 0, k0)] = [(0, 64)]
     mgr.complete_store([k0, k1], ctx, success=True)
     assert mgr.lookup(k0, ctx) == LookupResult.MISS
+    prep_partial = mgr.prepare_store([k0, k1], ctx)
+    assert prep_partial is not None
+    assert prep_partial.keys_to_store == [k0, k1]
+    mgr.complete_store([k0, k1], ctx, success=True)
 
     # Both ranks present -> HIT; k0 skipped on next prepare_store, k1 offered.
     store.objects[format_mooncake_block_key("mc_test", 1, k0)] = [(0, 64)]
@@ -249,9 +258,18 @@ def test_manager_lookup_requires_all_ranks_and_dedups_stores():
     assert prep2 is not None
     assert prep2.keys_to_store == [k1]
 
+    # Prefetch lookup scope batches multi-block lookups into ONE batch_is_exist RPC.
+    mgr.complete_store([k1], ctx, success=True)
+    store.exist_calls.clear()
+    with mgr.prefetch_lookup_scope([k0, k1]):
+        assert mgr.lookup(k0, ctx) == LookupResult.HIT
+        assert mgr.lookup(k1, ctx) == LookupResult.MISS
+    assert len(store.exist_calls) == 1
+    assert len(store.exist_calls[0]) == 4  # 2 keys x 2 ranks
+
     # KV cache events emitted on complete_store.
     events = list(mgr.take_events())
-    assert len(events) == 1
+    assert len(events) == 3
     assert events[0].keys == [k0, k1]
     assert events[0].removed is False
 
@@ -355,6 +373,31 @@ def test_worker_save_fence_async_put_get_wait_and_shutdown(monkeypatch):
     assert events_created[-1].synced is True
     drained = worker.get_finished()
     assert len(drained) == 1 and drained[0].job_id == 12 and drained[0].success
+
+    # Concurrent writer OBJECT_ALREADY_EXISTS (-705) counts as store success.
+    store.already_exists_put = True
+    k_dup = make_offload_key(b"blk_dup", 0)
+    assert (
+        worker.submit_store(
+            13,
+            GPULoadStoreSpec([1], group_sizes=[1], block_indices=[0]),
+            MooncakeLoadStoreSpec([k_dup]),
+        )
+        is True
+    )
+    events_created[-1].retired = True
+    dup_res = _wait_for_results(worker, expected=1)
+    assert dup_res[0].job_id == 13
+    assert dup_res[0].success is True
+    store.already_exists_put = False
+
+    stats = worker.get_transfer_stats()
+    assert stats["stores_ok"] == 3
+    assert stats["stores_fail"] == 0
+    assert stats["store_already_exists_keys"] == 1
+    assert stats["loads_ok"] == 1
+    assert stats["load_blocks"] == 2
+    assert stats["load_bytes"] == 2 * (64 + 128)
 
     # Shutdown unregisters buffers from store and shards from mooncake.tpu.
     worker.shutdown()

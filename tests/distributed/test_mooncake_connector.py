@@ -24,6 +24,7 @@ import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+import pytest
 import torch
 from vllm.v1.request import RequestStatus
 
@@ -161,6 +162,10 @@ def _fake_blocks(block_ids: list[int]):
 
 def test_scheduler_p2p_handshake_and_partial_prefix_hit():
     p_vllm_cfg = _make_vllm_config(is_producer=True, tp_size=2, block_size=64)
+    with pytest.raises(ValueError, match="ctrl_port must be in"):
+        parse_mooncake_p2p_config(
+            p_vllm_cfg, {"local_hostname": "10.0.0.1", "ctrl_port": 0}
+        )
     p_cfg = parse_mooncake_p2p_config(
         p_vllm_cfg,
         {"local_hostname": "10.0.0.1", "ctrl_port": 27600},
@@ -351,6 +356,18 @@ def test_worker_p2p_fenced_pull_coalescing_and_release(monkeypatch):
         assert local_ptrs == [0x5000_0000 + 2 * 128, 0x5000_0000 + 7 * 128]
         assert remote_ptrs == [0x1000_0000 + 0 * 128, 0x1000_0000 + 5 * 128]
         assert lengths == [3 * 128, 128]
+
+        d_stats = d_worker.get_transfer_stats()
+        assert d_stats["pulls_attempted"] == 1
+        assert d_stats["pulls_succeeded"] == 1
+        assert d_stats["pulls_failed"] == 0
+        assert d_stats["pull_blocks"] == 4
+        assert d_stats["pull_bytes"] == 4 * 128
+        assert d_stats["pull_spans"] == 2
+        p_stats = p_worker.get_transfer_stats()
+        assert p_stats["sends_registered"] == 1
+        assert p_stats["sends_completed"] == 1
+        assert p_stats["sends_expired"] == 0
     finally:
         d_worker.shutdown()
         p_worker.shutdown()
@@ -446,6 +463,8 @@ def test_worker_p2p_transfer_failure_and_producer_ttl_expiry(monkeypatch):
         )
         exp_res = p_worker.get_transfer_results(set())
         assert exp_res.finished_sending == {"req-expire"}
+        assert d_worker.get_transfer_stats()["pulls_failed"] == 1
+        assert p_worker.get_transfer_stats()["sends_expired"] == 1
     finally:
         d_worker.shutdown()
         p_worker.shutdown()

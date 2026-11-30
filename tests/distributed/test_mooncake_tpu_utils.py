@@ -156,21 +156,57 @@ def test_tent_env_and_protocol_mapping(monkeypatch):
     monkeypatch.delenv("MC_TENT_CONF", raising=False)
     monkeypatch.delenv("MC_USE_TENT", raising=False)
     monkeypatch.delenv("MC_STORE_MEMCPY", raising=False)
+    monkeypatch.setattr(mc_utils, "_AUTO_CONFIGURED_TENT_CONF", None)
 
     assert mc_utils.store_protocol_for_tent("hp_tcp") == "tcp"
     assert mc_utils.store_protocol_for_tent("tcp") == "tcp"
     assert mc_utils.store_protocol_for_tent("rdma") == "rdma"
 
-    conf_str = mc_utils.configure_tent_tpu_env(protocol="hp_tcp", connections=16)
+    # Metadata-only scheduler disables TPU transport and conflicting transports.
+    sched_conf = mc_utils.configure_tent_tpu_env(
+        protocol="hp_tcp", connections=16, host_ip="10.0.0.5", tpu_enable=False
+    )
     assert os.environ["MC_USE_TENT"] == "1"
     assert os.environ["MC_STORE_MEMCPY"] == "0"
-    parsed = json.loads(conf_str)
-    assert parsed["transports"]["tpu"] == {"enable": True}
-    assert parsed["transports"]["hp_tcp"] == {"enable": True, "connections": 16}
+    parsed_sched = json.loads(sched_conf)
+    assert parsed_sched["rpc_server_hostname"] == "10.0.0.5"
+    assert parsed_sched["transports"]["tpu"] == {"enable": False}
+    assert parsed_sched["transports"]["tcp"] == {"enable": False}
+    assert parsed_sched["transports"]["hp_tcp"] == {
+        "enable": True,
+        "connections_per_peer": 16,
+    }
+    assert parsed_sched["transports"]["rdma"] == {"enable": False}
+    assert parsed_sched["transports"]["shm"] == {"enable": False}
+    assert parsed_sched["transports"]["io_uring"] == {"enable": False}
 
-    # Operator-supplied MC_TENT_CONF is preserved.
+    # In-process worker call upgrades auto-configured scheduler config to TPU=True.
+    worker_conf = mc_utils.configure_tent_tpu_env(
+        protocol="hp_tcp", connections=16, host_ip="10.0.0.5", tpu_enable=True
+    )
+    parsed_worker = json.loads(worker_conf)
+    assert parsed_worker["transports"]["tpu"] == {"enable": True}
+    assert parsed_worker["transports"]["tcp"] == {"enable": False}
+    assert parsed_worker["transports"]["hp_tcp"] == {
+        "enable": True,
+        "connections_per_peer": 16,
+    }
+
+    # Plain TCP mode disables hp_tcp explicitly.
+    tcp_cfg = mc_utils.build_tent_tpu_config(protocol="tcp", host_ip="10.0.0.6")
+    assert tcp_cfg["rpc_server_hostname"] == "10.0.0.6"
+    assert tcp_cfg["transports"]["tcp"] == {"enable": True}
+    assert tcp_cfg["transports"]["hp_tcp"] == {"enable": False}
+
+    # Operator-supplied MC_TENT_CONF is preserved unconditionally.
     monkeypatch.setenv("MC_TENT_CONF", '{"custom": true}')
     assert mc_utils.configure_tent_tpu_env(protocol="tcp") == '{"custom": true}'
+
+
+def test_resolve_local_host_ip():
+    assert mc_utils.resolve_local_host_ip(" 10.1.2.3 ") == "10.1.2.3"
+    resolved = mc_utils.resolve_local_host_ip("")
+    assert isinstance(resolved, str) and len(resolved) > 0
 
 
 def test_export_and_unregister_tpu_kv_pools_and_error_cleanup():

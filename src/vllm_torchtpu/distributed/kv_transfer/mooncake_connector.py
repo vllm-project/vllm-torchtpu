@@ -100,6 +100,9 @@ ReqId = str
 _KV_PARAMS_ADMITTED = "_tpu_mooncake_kv_params_admitted"
 _KV_PARAMS_REJECTED = "_tpu_mooncake_kv_params_rejected"
 _KV_PARAMS_PROCESSED = "_tpu_mooncake_kv_params_processed"
+_MIB = 1024 * 1024
+_STATS_LOG_INTERVAL_S = 10.0
+_STATS_LOG_EVERY_OPS = 16
 
 
 def _new_uuid() -> int:
@@ -169,13 +172,13 @@ def parse_mooncake_p2p_config(
         extra_config.get("device_name") or tpu_envs.TPU_MOONCAKE_DEVICE_NAME
     ).strip()
 
-    host_ip = str(extra_config.get("local_hostname") or "").strip()
-    if not host_ip:
-        host_ip = dist_utils.get_host_ip()
+    host_ip = mc_utils.resolve_local_host_ip(
+        str(extra_config.get("local_hostname") or "")
+    )
 
     ctrl_port_base = int(extra_config.get("ctrl_port", tpu_envs.TPU_MOONCAKE_CTRL_PORT))
-    if ctrl_port_base < 0 or ctrl_port_base > 65535:
-        raise ValueError(f"ctrl_port must be in [0, 65535], got {ctrl_port_base}")
+    if ctrl_port_base < 1 or ctrl_port_base > 65535:
+        raise ValueError(f"ctrl_port must be in [1, 65535], got {ctrl_port_base}")
     ctrl_bind_host = str(extra_config.get("ctrl_bind_host") or "*").strip()
 
     wait_pull_timeout_s = float(
@@ -222,18 +225,7 @@ def parse_mooncake_p2p_config(
                 f"remote_hosts length ({len(hosts)}) must be 1 or tp_size ({tp_size})"
             )
     else:
-        kv_ips = dist_utils.get_kv_ips()
-        if isinstance(kv_ips, list) and len(kv_ips) == tp_size:
-            remote_hosts = tuple(str(ip) for ip in kv_ips)
-        elif isinstance(kv_ips, list) and kv_ips:
-            # Spread TP ranks evenly across hosts in multi-host slices.
-            ranks_per_host = max(1, tp_size // len(kv_ips))
-            remote_hosts = tuple(
-                str(kv_ips[min(r // ranks_per_host, len(kv_ips) - 1)])
-                for r in range(tp_size)
-            )
-        else:
-            remote_hosts = tuple([host_ip] * tp_size)
+        remote_hosts = tuple([host_ip] * tp_size)
 
     tent_extra = extra_config.get("tent_config")
     if tent_extra is not None and not isinstance(tent_extra, Mapping):
@@ -595,7 +587,86 @@ class TPUMooncakeConnectorWorker:
             max_workers=config.transfer_threads,
             thread_name_prefix=f"mc-p2p-r{self.tp_rank}",
         )
+        self._pulls_attempted = 0
+        self._pulls_succeeded = 0
+        self._pulls_failed = 0
+        self._pull_blocks = 0
+        self._pull_bytes = 0
+        self._pull_spans = 0
+        self._pull_time_s = 0.0
+        self._release_only_count = 0
+        self._sends_registered = 0
+        self._sends_completed = 0
+        self._sends_expired = 0
+        self._last_stats_log = time.monotonic()
         self._closed = False
+
+    def get_transfer_stats(self) -> dict[str, int | float]:
+        """Return cumulative per-rank P2P transfer counters for auditing."""
+        with self._lock:
+            return {
+                "rank": self.tp_rank,
+                "is_producer": int(self.is_producer),
+                "pulls_attempted": self._pulls_attempted,
+                "pulls_succeeded": self._pulls_succeeded,
+                "pulls_failed": self._pulls_failed,
+                "pull_blocks": self._pull_blocks,
+                "pull_bytes": self._pull_bytes,
+                "pull_spans": self._pull_spans,
+                "pull_time_s": self._pull_time_s,
+                "release_only_count": self._release_only_count,
+                "sends_registered": self._sends_registered,
+                "sends_completed": self._sends_completed,
+                "sends_expired": self._sends_expired,
+            }
+
+    def _format_stats_line(self, stats: dict[str, int | float]) -> str:
+        bw_gbs = (
+            (stats["pull_bytes"] / (1024**3)) / stats["pull_time_s"]
+            if stats["pull_time_s"] > 0
+            else 0.0
+        )
+        avg_ms = (
+            (stats["pull_time_s"] * 1000.0) / stats["pulls_succeeded"]
+            if stats["pulls_succeeded"] > 0
+            else 0.0
+        )
+        role = "producer" if stats["is_producer"] else "consumer"
+        return (
+            f"[TPUMooncakeConnector] rank={stats['rank']} role={role} stats: "
+            f"pulls_attempted={stats['pulls_attempted']} "
+            f"pulls_ok={stats['pulls_succeeded']} "
+            f"pulls_fail={stats['pulls_failed']} "
+            f"release_only={stats['release_only_count']} "
+            f"pull_blocks={stats['pull_blocks']} "
+            f"pull_mib={stats['pull_bytes'] / _MIB:.2f} "
+            f"pull_spans={stats['pull_spans']} "
+            f"avg_pull_ms={avg_ms:.2f} "
+            f"pull_bw_gbs={bw_gbs:.2f} "
+            f"sends_reg={stats['sends_registered']} "
+            f"sends_done={stats['sends_completed']} "
+            f"sends_expired={stats['sends_expired']}"
+        )
+
+    def _maybe_log_stats(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        should_log = False
+        with self._lock:
+            total_ops = (
+                self._pulls_attempted
+                + self._release_only_count
+                + self._sends_completed
+                + self._sends_expired
+            )
+            if (
+                force
+                or (total_ops > 0 and total_ops % _STATS_LOG_EVERY_OPS == 0)
+                or now - self._last_stats_log >= _STATS_LOG_INTERVAL_S
+            ):
+                self._last_stats_log = now
+                should_log = True
+        if should_log:
+            logger.info("%s", self._format_stats_line(self.get_transfer_stats()))
 
     def register_kv_caches(
         self, kv_caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor]]
@@ -608,6 +679,8 @@ class TPUMooncakeConnectorWorker:
         mc_utils.configure_tent_tpu_env(
             protocol=self.config.protocol,
             connections=self.config.tent_connections,
+            host_ip=self.config.host_ip,
+            tpu_enable=True,
             extra_tent_config=self.config.tent_extra_config,
         )
         # Export TPU buffers BEFORE initializing TransferEngine.
@@ -750,13 +823,18 @@ class TPUMooncakeConnectorWorker:
                 deadline = time.monotonic() + self.config.ready_timeout_s
                 waiters.setdefault(uuid, []).append((ident, deadline))
         elif op == "done":
+            first_send = False
             with self._lock:
                 entry = self._sends.pop(uuid, None)
                 if entry is not None:
                     self._done_sending.add(entry.req_id)
+                    first_send = self._sends_completed == 0
+                    self._sends_completed += 1
             for waiter_ident, _ in waiters.pop(uuid, []):
                 self._send_router_reply(sock, waiter_ident, {"status": "released"})
             self._send_router_reply(sock, ident, {"status": "ok"})
+            if entry is not None:
+                self._maybe_log_stats(force=first_send)
         else:
             self._send_router_reply(sock, ident, {"status": "unknown_op"})
 
@@ -850,6 +928,7 @@ class TPUMooncakeConnectorWorker:
                         uuid,
                     )
                     self._done_sending.add(entry.req_id)
+                    self._sends_expired += 1
 
     def _run_pull(
         self, req_id: ReqId, meta: MooncakeP2PLoadMeta, report_completion: bool
@@ -870,13 +949,19 @@ class TPUMooncakeConnectorWorker:
                     req_id,
                     exc,
                 )
-            if report_completion and meta.report_completion:
-                with self._lock:
+            with self._lock:
+                self._release_only_count += 1
+                if report_completion and meta.report_completion:
                     self._done_recving.add(req_id)
+            self._maybe_log_stats()
             return
 
+        t0 = time.monotonic()
         success = False
         ready_ok = False
+        pulled_blocks = 0
+        pulled_bytes = 0
+        pulled_spans = 0
         try:
             resp = self._control_rpc(
                 endpoint,
@@ -905,6 +990,9 @@ class TPUMooncakeConnectorWorker:
                 meta.local_block_ids,
                 meta.remote_block_ids,
             )
+            pulled_blocks = len(meta.local_block_ids)
+            pulled_spans = len(local_ptrs)
+            pulled_bytes = sum(lengths)
             if local_ptrs:
                 rc = self._engine.batch_transfer_sync_read(
                     remote_session_id,
@@ -928,6 +1016,7 @@ class TPUMooncakeConnectorWorker:
                 exc,
             )
         finally:
+            elapsed = time.monotonic() - t0
             if ready_ok:
                 try:
                     self._control_rpc(
@@ -944,11 +1033,23 @@ class TPUMooncakeConnectorWorker:
                         meta.uuid,
                         exc,
                     )
-            if report_completion and meta.report_completion:
-                with self._lock:
+            first_pull = False
+            with self._lock:
+                self._pulls_attempted += 1
+                if success:
+                    first_pull = self._pulls_succeeded == 0
+                    self._pulls_succeeded += 1
+                    self._pull_blocks += pulled_blocks
+                    self._pull_bytes += pulled_bytes
+                    self._pull_spans += pulled_spans
+                    self._pull_time_s += elapsed
+                else:
+                    self._pulls_failed += 1
+                if report_completion and meta.report_completion:
                     self._done_recving.add(req_id)
                     if not success:
                         self._failed_recving.add(req_id)
+            self._maybe_log_stats(force=first_pull)
 
     def process_send_load(
         self,
@@ -973,6 +1074,7 @@ class TPUMooncakeConnectorWorker:
                         event=event,
                         fenced=already_retired,
                     )
+                    self._sends_registered += 1
 
         futures: list[Future[None]] = []
         for req_id, load_meta in metadata.reqs_to_load.items():
@@ -1013,6 +1115,7 @@ class TPUMooncakeConnectorWorker:
             self._ctrl_thread.join(timeout=2.0)
             self._ctrl_thread = None
         self._executor.shutdown(wait=True)
+        logger.info("%s (shutdown)", self._format_stats_line(self.get_transfer_stats()))
 
         if self._engine is not None and self._registered_with_engine:
             try:

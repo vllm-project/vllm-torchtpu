@@ -47,6 +47,21 @@ logger = init_logger(__name__)
 # TPU DMA requires 32-byte-aligned device offsets (see tpu-sync mooncake_provider.h).
 TPU_DMA_ALIGN_BYTES = 32
 
+# Tracks the last MC_TENT_CONF written by configure_tent_tpu_env() so we can
+# preserve operator-supplied configs while still allowing an in-process worker
+# to upgrade a metadata-only scheduler config (`tpu.enable=False`) to TPU mode.
+_AUTO_CONFIGURED_TENT_CONF: str | None = None
+
+
+def resolve_local_host_ip(explicit_host: str = "") -> str:
+    """Return an explicit local host/IP or resolve this node's reachable IP."""
+    cleaned = explicit_host.strip()
+    if cleaned:
+        return cleaned
+    from vllm.utils.network_utils import get_ip
+
+    return str(get_ip())
+
 
 @dataclass(frozen=True)
 class TpuKvPool:
@@ -212,19 +227,38 @@ def store_protocol_for_tent(tent_protocol: str) -> str:
 def build_tent_tpu_config(
     protocol: str = "hp_tcp",
     connections: int = 0,
+    host_ip: str = "",
+    *,
+    tpu_enable: bool = True,
     extra_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Construct the JSON object for `MC_TENT_CONF` enabling TENT TPU transport."""
+    """Construct the JSON object for `MC_TENT_CONF` for Mooncake TENT.
+
+    Explicitly disables conflicting transports (`tcp` vs `hp_tcp`, plus unused
+    `rdma`/`shm`/`io_uring`) because TENT enables `tcp` by default and rejects
+    configurations where both `tcp` and `hp_tcp` are enabled simultaneously.
+    """
     proto = protocol.strip().lower() or "hp_tcp"
-    transport_cfg: dict[str, Any] = {"enable": True}
-    if connections > 0:
-        transport_cfg["connections"] = int(connections)
+    hp_tcp_cfg: dict[str, Any] = {"enable": proto == "hp_tcp"}
+    if proto == "hp_tcp" and connections > 0:
+        hp_tcp_cfg["connections_per_peer"] = int(connections)
 
     transports: dict[str, Any] = {
-        "tpu": {"enable": True},
-        proto: transport_cfg,
+        "tpu": {"enable": bool(tpu_enable)},
+        "tcp": {"enable": proto == "tcp"},
+        "hp_tcp": hp_tcp_cfg,
+        "rdma": {"enable": proto == "rdma"},
+        "shm": {"enable": False},
+        "io_uring": {"enable": False},
     }
+    if proto not in ("tcp", "hp_tcp", "rdma"):
+        transports[proto] = {"enable": True}
+
     config: dict[str, Any] = {"transports": transports}
+    cleaned_host = host_ip.strip()
+    if cleaned_host:
+        config["rpc_server_hostname"] = cleaned_host
+
     if extra_config:
         for key, value in extra_config.items():
             if key == "transports" and isinstance(value, Mapping):
@@ -243,27 +277,40 @@ def build_tent_tpu_config(
 def configure_tent_tpu_env(
     protocol: str = "hp_tcp",
     connections: int = 0,
+    host_ip: str = "",
+    *,
+    tpu_enable: bool = True,
     extra_tent_config: Mapping[str, Any] | None = None,
 ) -> str:
     """Export Mooncake TENT TPU environment variables before engine/store init.
 
-    Preserves an operator-supplied `MC_TENT_CONF` when already set.
+    Preserves an operator-supplied `MC_TENT_CONF` when already set. If a prior
+    in-process call configured a metadata-only scheduler (`tpu_enable=False`),
+    a subsequent worker call with `tpu_enable=True` upgrades the generated
+    config to enable the TPU transport.
     """
+    global _AUTO_CONFIGURED_TENT_CONF
     os.environ["MC_USE_TENT"] = "1"
     os.environ["MC_STORE_MEMCPY"] = "1" if tpu_envs.TPU_MOONCAKE_STORE_MEMCPY else "0"
 
     existing_conf = tpu_envs.MC_TENT_CONF
     if existing_conf:
-        return existing_conf
+        if existing_conf != _AUTO_CONFIGURED_TENT_CONF:
+            return existing_conf
+        if not tpu_enable:
+            return existing_conf
 
     conf_json = json.dumps(
         build_tent_tpu_config(
             protocol=protocol,
             connections=connections,
+            host_ip=host_ip,
+            tpu_enable=tpu_enable,
             extra_config=extra_tent_config,
         )
     )
     os.environ["MC_TENT_CONF"] = conf_json
+    _AUTO_CONFIGURED_TENT_CONF = conf_json
     return conf_json
 
 

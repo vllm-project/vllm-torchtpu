@@ -33,8 +33,9 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -62,7 +63,6 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig
 
 from vllm_torchtpu import envs as tpu_envs
-from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer import mooncake_tpu_utils as mc_utils
 from vllm_torchtpu.logger import init_logger
 
@@ -70,6 +70,10 @@ logger = init_logger(__name__)
 
 _MIB = 1024 * 1024
 _REMOTE_MEDIUM = "MOONCAKE"
+# Mooncake Store ErrorCode::OBJECT_ALREADY_EXISTS (mooncake-store/include/types.h).
+_MC_OBJECT_ALREADY_EXISTS = -705
+_STATS_LOG_INTERVAL_S = 10.0
+_STATS_LOG_EVERY_OPS = 16
 
 
 def _parse_size_bytes(raw: Any, default_bytes: int) -> int:
@@ -177,9 +181,9 @@ def parse_mooncake_offload_config(
         ),
     )
     namespace = str(extra_config.get("namespace", "")).strip()
-    host_ip = str(extra_config.get("local_hostname") or "").strip()
-    if not host_ip:
-        host_ip = dist_utils.get_host_ip()
+    host_ip = mc_utils.resolve_local_host_ip(
+        str(extra_config.get("local_hostname") or "")
+    )
     tent_extra = extra_config.get("tent_config")
     if tent_extra is not None and not isinstance(tent_extra, Mapping):
         raise ValueError("kv_connector_extra_config['tent_config'] must be a mapping")
@@ -306,6 +310,11 @@ class MooncakeOffloadingManager(OffloadingManager):
         self._enable_kv_cache_events = enable_kv_cache_events
         self._inflight_stores: set[OffloadKey] = set()
         self._pending_events: list[OffloadingEvent] = []
+        self._prefetched_exists: dict[OffloadKey, bool] | None = None
+        self._lookup_hits = 0
+        self._lookup_misses = 0
+        self._lookup_pending = 0
+        self._store_prepared_keys = 0
         self._closed = False
 
         if store is not None:
@@ -314,6 +323,8 @@ class MooncakeOffloadingManager(OffloadingManager):
             mc_utils.configure_tent_tpu_env(
                 protocol=config.protocol,
                 connections=config.tent_connections,
+                host_ip=config.host_ip,
+                tpu_enable=False,
                 extra_tent_config=config.tent_extra_config,
             )
             factory = store_factory or _create_default_store
@@ -365,6 +376,38 @@ class MooncakeOffloadingManager(OffloadingManager):
             return [False] * len(store_keys)
         return [int(val) == 1 for val in results]
 
+    def _all_ranks_exist_batch(
+        self, keys: Sequence[OffloadKey]
+    ) -> dict[OffloadKey, bool]:
+        """Probe all `num_workers` rank keys for `keys` in a single RPC."""
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+        flat_store_keys = [
+            format_mooncake_block_key(self._key_prefix, rank, key)
+            for key in unique_keys
+            for rank in range(self._num_workers)
+        ]
+        flat_exists = self._batch_exists(flat_store_keys)
+        out: dict[OffloadKey, bool] = {}
+        stride = self._num_workers
+        for idx, key in enumerate(unique_keys):
+            rank_flags = flat_exists[idx * stride : (idx + 1) * stride]
+            out[key] = len(rank_flags) == stride and all(rank_flags)
+        return out
+
+    @contextmanager
+    def prefetch_lookup_scope(self, keys: Sequence[OffloadKey]) -> Iterator[None]:
+        """Prefetch existence for `keys` in one `batch_is_exist` RPC for the
+        duration of a prefix/window lookup call."""
+        to_probe = [k for k in keys if k not in self._inflight_stores]
+        prev = self._prefetched_exists
+        self._prefetched_exists = self._all_ranks_exist_batch(to_probe)
+        try:
+            yield
+        finally:
+            self._prefetched_exists = prev
+
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         del req_context
         return RequestOffloadingContext()
@@ -372,10 +415,19 @@ class MooncakeOffloadingManager(OffloadingManager):
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         del req_context
         if key in self._inflight_stores:
+            self._lookup_pending += 1
             return LookupResult.HIT_PENDING
+        if self._prefetched_exists is not None and key in self._prefetched_exists:
+            if self._prefetched_exists[key]:
+                self._lookup_hits += 1
+                return LookupResult.HIT
+            self._lookup_misses += 1
+            return LookupResult.MISS
         exists = self._batch_exists(self._all_rank_keys(key))
         if exists and all(exists):
+            self._lookup_hits += 1
             return LookupResult.HIT
+        self._lookup_misses += 1
         return LookupResult.MISS
 
     def prepare_load(
@@ -396,22 +448,28 @@ class MooncakeOffloadingManager(OffloadingManager):
         if not candidates:
             return None
 
-        # Check rank 0 to skip blocks already persisted by earlier requests or
-        # peer instances sharing the same Mooncake master.
-        rank0_keys = [
-            format_mooncake_block_key(self._key_prefix, 0, k) for k in candidates
-        ]
-        present = self._batch_exists(rank0_keys)
-        to_store = [k for k, exists in zip(candidates, present) if not exists]
+        # Probe all worker ranks in one batched RPC so a block is skipped only
+        # when every rank's shard is already present in Mooncake Store.
+        present_by_key = self._all_ranks_exist_batch(candidates)
+        to_store = [k for k in candidates if not present_by_key.get(k, False)]
         if not to_store:
             return None
 
         self._inflight_stores.update(to_store)
+        self._store_prepared_keys += len(to_store)
         return PrepareStoreOutput(
             keys_to_store=to_store,
             store_spec=MooncakeLoadStoreSpec(to_store),
             evicted_keys=[],
         )
+
+    def get_lookup_stats(self) -> dict[str, int]:
+        return {
+            "lookup_hits": self._lookup_hits,
+            "lookup_misses": self._lookup_misses,
+            "lookup_pending": self._lookup_pending,
+            "store_prepared_keys": self._store_prepared_keys,
+        }
 
     def complete_store(
         self,
@@ -452,6 +510,14 @@ class MooncakeOffloadingManager(OffloadingManager):
         if self._closed:
             return
         self._closed = True
+        logger.info(
+            "[TPUMooncakeOffloadingManager] shutdown stats: "
+            "lookup_hits=%d lookup_misses=%d lookup_pending=%d store_prepared_keys=%d",
+            self._lookup_hits,
+            self._lookup_misses,
+            self._lookup_pending,
+            self._store_prepared_keys,
+        )
         self._inflight_stores.clear()
         close_fn = getattr(self._store, "close", None)
         if callable(close_fn):
@@ -511,6 +577,8 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
         mc_utils.configure_tent_tpu_env(
             protocol=config.protocol,
             connections=config.tent_connections,
+            host_ip=config.host_ip,
+            tpu_enable=True,
             extra_tent_config=config.tent_extra_config,
         )
         self._shards = mc_utils.export_tpu_kv_pools(
@@ -567,6 +635,128 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
         self._inflight: dict[int, Future[TransferResult]] = {}
         self._completed: list[TransferResult] = []
         self._prerecorded_fences: dict[int, Any] = {}
+        self._stores_ok = 0
+        self._stores_fail = 0
+        self._store_blocks = 0
+        self._store_bytes = 0
+        self._store_time_s = 0.0
+        self._store_already_exists_keys = 0
+        self._loads_ok = 0
+        self._loads_fail = 0
+        self._load_blocks = 0
+        self._load_bytes = 0
+        self._load_time_s = 0.0
+        self._last_stats_log = time.monotonic()
+
+    def get_transfer_stats(self) -> dict[str, int | float]:
+        """Return cumulative per-rank load/store transfer counters."""
+        with self._lock:
+            return {
+                "rank": self._rank,
+                "stores_ok": self._stores_ok,
+                "stores_fail": self._stores_fail,
+                "store_blocks": self._store_blocks,
+                "store_bytes": self._store_bytes,
+                "store_time_s": self._store_time_s,
+                "store_already_exists_keys": self._store_already_exists_keys,
+                "loads_ok": self._loads_ok,
+                "loads_fail": self._loads_fail,
+                "load_blocks": self._load_blocks,
+                "load_bytes": self._load_bytes,
+                "load_time_s": self._load_time_s,
+            }
+
+    def _format_stats_line(self, stats: dict[str, int | float]) -> str:
+        load_bw = (
+            (stats["load_bytes"] / (1024**3)) / stats["load_time_s"]
+            if stats["load_time_s"] > 0
+            else 0.0
+        )
+        store_bw = (
+            (stats["store_bytes"] / (1024**3)) / stats["store_time_s"]
+            if stats["store_time_s"] > 0
+            else 0.0
+        )
+        return (
+            f"[TPUMooncakeOffloadingConnector] rank={stats['rank']} stats: "
+            f"loads_ok={stats['loads_ok']} loads_fail={stats['loads_fail']} "
+            f"load_blocks={stats['load_blocks']} "
+            f"load_mib={stats['load_bytes'] / _MIB:.2f} "
+            f"load_bw_gbs={load_bw:.2f} "
+            f"stores_ok={stats['stores_ok']} stores_fail={stats['stores_fail']} "
+            f"store_blocks={stats['store_blocks']} "
+            f"store_mib={stats['store_bytes'] / _MIB:.2f} "
+            f"store_bw_gbs={store_bw:.2f} "
+            f"already_exists={stats['store_already_exists_keys']}"
+        )
+
+    def _record_store_stats(
+        self,
+        *,
+        ok: bool,
+        num_blocks: int,
+        num_bytes: int,
+        elapsed_s: float,
+        already_exists_keys: int = 0,
+    ) -> None:
+        now = time.monotonic()
+        should_log = False
+        with self._lock:
+            if ok:
+                first = self._stores_ok == 0
+                self._stores_ok += 1
+                self._store_blocks += num_blocks
+                self._store_bytes += num_bytes
+                self._store_time_s += elapsed_s
+                self._store_already_exists_keys += already_exists_keys
+            else:
+                first = False
+                self._stores_fail += 1
+            total_ops = (
+                self._stores_ok + self._stores_fail + self._loads_ok + self._loads_fail
+            )
+            if (
+                first
+                or total_ops % _STATS_LOG_EVERY_OPS == 0
+                or now - self._last_stats_log >= _STATS_LOG_INTERVAL_S
+            ):
+                self._last_stats_log = now
+                should_log = True
+        if should_log:
+            logger.info("%s", self._format_stats_line(self.get_transfer_stats()))
+
+    def _record_load_stats(
+        self,
+        *,
+        ok: bool,
+        num_blocks: int,
+        num_bytes: int,
+        elapsed_s: float,
+    ) -> None:
+        now = time.monotonic()
+        should_log = False
+        with self._lock:
+            if ok:
+                first = self._loads_ok == 0
+                self._loads_ok += 1
+                self._load_blocks += num_blocks
+                self._load_bytes += num_bytes
+                self._load_time_s += elapsed_s
+            else:
+                first = False
+                self._loads_fail += 1
+            total_ops = (
+                self._stores_ok + self._stores_fail + self._loads_ok + self._loads_fail
+            )
+            if (
+                first
+                or total_ops % _STATS_LOG_EVERY_OPS == 0
+                or now - self._last_stats_log >= _STATS_LOG_INTERVAL_S
+            ):
+                self._last_stats_log = now
+                should_log = True
+        if should_log:
+            logger.info("%s", self._format_stats_line(self.get_transfer_stats()))
 
     def record_step_store_fence(self, job_ids: Collection[int]) -> None:
         """Record one shared TPU stream event for store jobs created in the
@@ -629,32 +819,48 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
             rcs = self._store.batch_put_from_multi_buffers(
                 store_keys, all_ptrs, all_sizes
             )
-            ok = len(rcs) == len(store_keys) and all(int(rc) == 0 for rc in rcs)
+            int_rcs = [int(rc) for rc in rcs]
+            already_exists = sum(1 for rc in int_rcs if rc == _MC_OBJECT_ALREADY_EXISTS)
+            ok = len(int_rcs) == len(store_keys) and all(
+                rc in (0, _MC_OBJECT_ALREADY_EXISTS) for rc in int_rcs
+            )
+            elapsed = time.monotonic() - t0
             if not ok:
                 logger.warning(
                     "MooncakeStoreOffloadingWorker rank %d store job %d failed: rcs=%s",
                     self._rank,
                     job_id,
-                    rcs,
+                    int_rcs,
                 )
+            self._record_store_stats(
+                ok=ok,
+                num_blocks=len(block_ids) if ok else 0,
+                num_bytes=total_bytes if ok else 0,
+                elapsed_s=elapsed,
+                already_exists_keys=already_exists,
+            )
             return TransferResult(
                 job_id=job_id,
                 success=ok,
                 transfer_size=total_bytes if ok else 0,
-                transfer_time=time.monotonic() - t0,
+                transfer_time=elapsed,
             )
         except Exception as exc:
+            elapsed = time.monotonic() - t0
             logger.warning(
                 "MooncakeStoreOffloadingWorker rank %d store job %d raised %s",
                 self._rank,
                 job_id,
                 exc,
             )
+            self._record_store_stats(
+                ok=False, num_blocks=0, num_bytes=0, elapsed_s=elapsed
+            )
             return TransferResult(
                 job_id=job_id,
                 success=False,
                 transfer_size=0,
-                transfer_time=time.monotonic() - t0,
+                transfer_time=elapsed,
             )
 
     def _run_load(
@@ -675,32 +881,44 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
             rcs = self._store.batch_get_into_multi_buffers(
                 store_keys, all_ptrs, all_sizes
             )
-            ok = len(rcs) == len(store_keys) and all(int(rc) >= 0 for rc in rcs)
+            int_rcs = [int(rc) for rc in rcs]
+            ok = len(int_rcs) == len(store_keys) and all(rc >= 0 for rc in int_rcs)
+            elapsed = time.monotonic() - t0
             if not ok:
                 logger.warning(
                     "MooncakeStoreOffloadingWorker rank %d load job %d failed: rcs=%s",
                     self._rank,
                     job_id,
-                    rcs,
+                    int_rcs,
                 )
+            self._record_load_stats(
+                ok=ok,
+                num_blocks=len(block_ids) if ok else 0,
+                num_bytes=total_bytes if ok else 0,
+                elapsed_s=elapsed,
+            )
             return TransferResult(
                 job_id=job_id,
                 success=ok,
                 transfer_size=total_bytes if ok else 0,
-                transfer_time=time.monotonic() - t0,
+                transfer_time=elapsed,
             )
         except Exception as exc:
+            elapsed = time.monotonic() - t0
             logger.warning(
                 "MooncakeStoreOffloadingWorker rank %d load job %d raised %s",
                 self._rank,
                 job_id,
                 exc,
             )
+            self._record_load_stats(
+                ok=False, num_blocks=0, num_bytes=0, elapsed_s=elapsed
+            )
             return TransferResult(
                 job_id=job_id,
                 success=False,
                 transfer_size=0,
-                transfer_time=time.monotonic() - t0,
+                transfer_time=elapsed,
             )
 
     def _launch_fenced_store(self, entry: _PendingFenceStore) -> None:
@@ -853,6 +1071,7 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
             except Exception as exc:
                 logger.warning("Mooncake transfer failed during shutdown: %s", exc)
         self._executor.shutdown(wait=True)
+        logger.info("%s (shutdown)", self._format_stats_line(self.get_transfer_stats()))
         self._cleanup_resources()
 
 

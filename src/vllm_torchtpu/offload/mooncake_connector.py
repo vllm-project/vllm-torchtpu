@@ -43,7 +43,8 @@ Architecture:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 
 import torch
 from vllm.config import VllmConfig
@@ -72,6 +73,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    OffloadKey,
 )
 
 from vllm_torchtpu import envs as tpu_envs
@@ -80,11 +82,45 @@ from vllm_torchtpu.distributed.kv_transfer.mooncake_tpu_utils import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.mooncake_store import (
+    MooncakeOffloadingManager,
     MooncakeStoreOffloadingWorker,
     TPUMooncakeStoreOffloadingSpec,
 )
 
 logger = init_logger(__name__)
+
+
+class TPUMooncakeOffloadingScheduler(OffloadingConnectorScheduler):
+    """OffloadingConnectorScheduler that batches Mooncake existence probes into
+    a single `batch_is_exist` RPC per prefix or sliding-window lookup."""
+
+    def _maximal_prefix_lookup(
+        self,
+        keys: Iterable[OffloadKey],
+        *args: Any,
+        **kwargs: Any,
+    ) -> int | None:
+        key_list = list(keys)
+        if not key_list:
+            return 0
+        if isinstance(self.manager, MooncakeOffloadingManager):
+            with self.manager.prefetch_lookup_scope(key_list):
+                return super()._maximal_prefix_lookup(key_list, *args, **kwargs)
+        return super()._maximal_prefix_lookup(key_list, *args, **kwargs)
+
+    def _sliding_window_lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        *args: Any,
+        **kwargs: Any,
+    ) -> int | None:
+        key_list = list(keys)
+        if not key_list:
+            return 0
+        if isinstance(self.manager, MooncakeOffloadingManager):
+            with self.manager.prefetch_lookup_scope(key_list):
+                return super()._sliding_window_lookup(key_list, *args, **kwargs)
+        return super()._sliding_window_lookup(key_list, *args, **kwargs)
 
 
 class TPUMooncakeOffloadingConnector(OffloadingConnector):
@@ -119,7 +155,7 @@ class TPUMooncakeOffloadingConnector(OffloadingConnector):
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
         self.connector_worker: OffloadingConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = OffloadingConnectorScheduler(
+            self.connector_scheduler = TPUMooncakeOffloadingScheduler(
                 spec, vllm_config, kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
