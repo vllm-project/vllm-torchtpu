@@ -2847,15 +2847,16 @@ class Eagle3Proposer:
         the batch maximum and can exceed T; those pairs are not warmed.)
 
         The compiled region is keyed on whether `hidden` and `last_hidden` are
-        one tensor. An MTP draft returns one tensor and passes it as both
-        (`_unwrap_model_out`), so for MTP only the aliased form is warmed, with
-        one buffer per bucket; other drafts return two tensors.
+        one tensor, and both forms occur: a draft that returns a bare tensor
+        passes it as both (`_unwrap_model_out`), while one that returns a
+        2-tuple passes two tensors. vLLM's DeepSeekMTP, which serves GLM-5.2's
+        MTP, returns `(hidden_states, shared_head(hidden_states))`. So both
+        forms are warmed for every draft.
         """
         runner = self.runner
         max_loop_bucket = self._max_loop_bucket()
         idx_sizes = [t for t in runner.num_tokens_paddings if t <= max_loop_bucket]
         hidden_size = self._draft_hidden_size()
-        aliased = self.speculative_config.method == "mtp"
         with runner._precompile_timed("drafter gather_carries"):
             for num_tokens in runner.num_tokens_paddings:
                 pos = torch.zeros(
@@ -2865,14 +2866,15 @@ class Eagle3Proposer:
                 hidden = torch.zeros(
                     (num_tokens, hidden_size), dtype=runner._hidden_states_dtype
                 ).to(runner.device)
-                last_hidden = hidden if aliased else torch.zeros_like(hidden)
+                last_hidden = torch.zeros_like(hidden)
                 for p in idx_sizes:
                     if p > num_tokens:
                         continue
                     idx = torch.zeros(p, dtype=torch.int64).to(runner.device)
-                    synchronize_tensors(
-                        self._draft_gather_carries(hidden, pos, last_hidden, idx)
-                    )
+                    for second in (last_hidden, hidden):
+                        synchronize_tensors(
+                            self._draft_gather_carries(hidden, pos, second, idx)
+                        )
 
     def _precompile_compute_logits(self) -> None:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len

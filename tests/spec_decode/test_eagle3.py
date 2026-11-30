@@ -693,9 +693,10 @@ def test_precompile_draft_gather_carries_covers_every_token_and_loop_bucket(
 ):
     """Step 0's carry gather is warmed at every (token bucket, loop bucket)
     pair with p <= T, since the real spec warmup batches only the
-    request-padding buckets. An MTP draft passes one tensor as both hidden
-    inputs, so only that aliased form is warmed for it; other drafts get the
-    distinct form."""
+    request-padding buckets. Both input forms are warmed for every draft: two
+    distinct tensors (a draft returning a 2-tuple, as vLLM's DeepSeekMTP does
+    for GLM-5.2) and one tensor passed twice (a draft returning a bare
+    tensor)."""
     proposer = _make_proposer(draft_tp=1, method=method)
     proposer.runner = SimpleNamespace(
         num_tokens_paddings=[4, 8, 16, 32, 64],
@@ -734,14 +735,28 @@ def test_precompile_draft_gather_carries_covers_every_token_and_loop_bucket(
     proposer._precompile_draft_gather_carries()
 
     # The largest loop bucket for 24 requests is 32.
-    expected = {
-        (t, p, method == "mtp")
+    expected = [
+        (t, p, aliased)
         for t in (4, 8, 16, 32, 64)
         for p in (4, 8, 16, 32)
         if p <= t
-    }
-    assert [c[:3] for c in calls] == sorted(expected, key=lambda c: (c[0], c[1]))
+        for aliased in (False, True)
+    ]
+    assert [c[:3] for c in calls] == expected
     assert {c[3:] for c in calls} == {(torch.int32, torch.int64, torch.bfloat16)}
+
+
+@pytest.mark.parametrize(
+    "out, aliased",
+    [((torch.ones(2, 3), torch.zeros(2, 3)), False), (torch.ones(2, 3), True)],
+)
+def test_unwrap_model_out_gives_both_carry_gather_forms(out, aliased):
+    """The two input forms the carry-gather precompile warms are the two forms
+    `_unwrap_model_out` produces: a 2-tuple draft output (vLLM's DeepSeekMTP
+    returns `(hidden_states, shared_head(hidden_states))`) gives two distinct
+    tensors; a bare tensor is passed as both."""
+    last_hidden, hidden = Eagle3Proposer._unwrap_model_out(out)
+    assert (last_hidden is hidden) is aliased
 
 
 def test_prepare_draft_inputs_device_seed_padded_matches_exact():
