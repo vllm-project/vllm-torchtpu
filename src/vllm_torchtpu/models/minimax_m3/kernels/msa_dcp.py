@@ -57,6 +57,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_attention_lse,
     msa_fp4,
     msa_indexer,
+    msa_prefill_pairs,
     msa_select,
     msa_write,
 )
@@ -65,6 +66,8 @@ from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 _NEG_INF = float("-inf")
 # The fewest tokens for which `local_candidates` picks a width per row block.
 _MIN_CANDIDATE_TOKENS = 1024
+# Tiles of TPU_MINIMAX_M3_MSA_PREFILL_PAIRS's union-inflation threshold.
+_PAIRS_TILE = 16
 
 # Up to this many tokens (`msa_attention.SMALL_BATCH_TOKENS` is the non-DCP
 # limit; every decode bucket) an 8-token verify group fills an attention tile
@@ -1250,10 +1253,75 @@ def _attend_selected(
             common["prefill_precision"] = _fp8_opt()
     table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
     args = (local_key, pos % block_size + 1, table)
+    tiles = functools.partial(
+        _attend_tiles,
+        common=common,
+        num_heads=num_heads,
+        prefill=num_tokens >= _MIN_CANDIDATE_TOKENS,
+    )
+    threshold = envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
+    if scale_cache is None or num_tokens < _MIN_CANDIDATE_TOKENS or not threshold:
+        return tiles(q, kv_cache, keys, scale_cache, args)
+    msa_attention_lse._proof(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
+        "MSA prefill attention page-major in steps whose 16-token tiles hold "
+        f"more than {threshold}x the pages their tokens select",
+    )
+    pairs = functools.partial(
+        _attend_pairs,
+        num_heads=num_heads,
+        sm_scale=sm_scale,
+        q_head_major=q_head_major,
+        interpret=interpret,
+    )
+    # Page-major attention costs per selected pair, the tiles per page of
+    # each tile's union: steps whose tokens share most pages keep the tiles.
+    return jax.lax.cond(
+        msa_attention_lse.union_inflation(keys, _PAIRS_TILE, threshold),
+        lambda ops: pairs(*ops),
+        lambda ops: tiles(*ops),
+        (q, kv_cache, keys, scale_cache, args),
+    )
+
+
+def _attend_pairs(
+    q, kv_cache, keys, scale_cache, args, *, num_heads, sm_scale, q_head_major,
+    interpret,
+):
+    """`_attend_selected` page-major (`msa_prefill_pairs`), KV head by KV head."""
+    q_per_head = q.shape[0 if q_head_major else 1] // num_heads
+    outs = []
+    for h in range(num_heads):  # KV head h owns query heads [h * Hg, (h + 1) * Hg)
+        heads = slice(h * q_per_head, (h + 1) * q_per_head)
+        outs.append(
+            msa_prefill_pairs.msa_sparse_attention_lse_pairs(
+                q[heads] if q_head_major else q[:, heads],
+                kv_cache,
+                keys[:, h],
+                *args,
+                sm_scale=sm_scale,
+                scale_cache=scale_cache,
+                head=h,
+                k_scale_row=2 * h,
+                v_scale_row=2 * h + 1,
+                q_head_major=q_head_major,
+                interpret=interpret,
+            )
+        )
+    if num_heads == 1:
+        return outs[0]
+    return tuple(jnp.concatenate(x, axis=0) for x in zip(*outs))
+
+
+def _attend_tiles(
+    q, kv_cache, keys, scale_cache, args, *, common, num_heads, prefill
+):
+    """`_attend_selected` by query tiles over their pages' unions
+    (`msa_attention_lse`)."""
     tiers = (
         msa_attention_lse.adaptive_tiers()
         if scale_cache is not None
-        and num_tokens >= _MIN_CANDIDATE_TOKENS
+        and prefill
         and common.get("page_cache_slots")
         else []
     )
