@@ -40,9 +40,10 @@ from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe.kernel import (
     wire_row_and_scale,
 )
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
+from vllm_torchtpu.kernels.qwen38.gdn_decode import stream_mm
 from vllm_torchtpu.kernels.qwen38.layout import AX
 from vllm_torchtpu.kernels.qwen38.numerics import bf16
-from vllm_torchtpu.kernels.qwen38.stacked_mm import wmm, wmv
+from vllm_torchtpu.kernels.qwen38.stacked_mm import wmv
 
 NSLOT = (
     3  # weight ring slots: the blockspec double buffer does not overlap DMA with MXU
@@ -237,12 +238,12 @@ def _expert_kernel(
     def _():
         blk = tl * RW
 
-        def own(r, c):
-            rows = pl.ds(pl.multiple_of(me * blk + r * 64, 64), 64)
+        def own(r, c):  # blk = TOK_PAD * RW * n: whole 32-row chunks
+            rows = pl.ds(pl.multiple_of(me * blk + r * 32, 32), 32)
             recv_ref[rows] = acc_ref[rows]
             return c
 
-        jax.lax.fori_loop(0, blk // 64, own, 0)
+        jax.lax.fori_loop(0, blk // 32, own, 0)
         done = push(jnp.int32(0), me)
 
         def wait_send(i, c):
@@ -258,14 +259,14 @@ def _expert_kernel(
         jax.lax.fori_loop(0, meta_ref[META + 1], wait_recv, 0)
 
         def combine(r, c):
-            rows = pl.ds(pl.multiple_of(r * 64, 64), 64)
+            rows = pl.ds(pl.multiple_of(r * 32, 32), 32)
             sm = recv_ref[rows]
             for d in range(1, nd):
-                sm = sm + recv_ref[pl.ds(pl.multiple_of(d * blk + r * 64, 64), 64)]
+                sm = sm + recv_ref[pl.ds(pl.multiple_of(d * blk + r * 32, 32), 32)]
             recv_ref[rows] = sm
             return c
 
-        jax.lax.fori_loop(0, blk // 64, combine, 0)
+        jax.lax.fori_loop(0, blk // 32, combine, 0)
         for m in range(RW):
             rows = recv_ref[pl.ds(m, tl, stride=RW)]
             o_ref[:, m * 128 : (m + 1) * 128] = rows.astype(BF16)
@@ -431,14 +432,20 @@ def _fold3(x: jax.Array, width: int, out_rows: int, fill: int) -> jax.Array:
     rows; the rest is fill."""
     rows = x.shape[0]
     n, _ = _fold3_rows(rows)
-    x = jnp.concatenate([x, jnp.full((3 * n - rows, 128), fill, x.dtype)])
+    x = _pad_rows(x, 3 * n, fill)
     c = jax.lax.broadcasted_iota(jnp.int32, (n, 128), 1)
     y = jnp.where(c < width, x[:n], fill)
     y = jnp.where((c >= width) & (c < 2 * width), pltpu.roll(x[n : 2 * n], width, 1), y)
     y = jnp.where(
         (c >= 2 * width) & (c < 3 * width), pltpu.roll(x[2 * n :], 2 * width, 1), y
     )
-    return jnp.concatenate([y, jnp.full((out_rows - n, 128), fill, x.dtype)])
+    return _pad_rows(y, out_rows, fill)
+
+
+def _pad_rows(x: jax.Array, rows: int, fill: int) -> jax.Array:
+    if rows == x.shape[0]:  # Mosaic rejects zero-row arrays
+        return x
+    return jnp.concatenate([x, jnp.full((rows - x.shape[0], 128), fill, x.dtype)])
 
 
 def _plan_kernel(
@@ -467,13 +474,13 @@ def _plan_kernel(
     keys = jnp.where(pick, (le << PICK_BITS) | last | flat, big)
     key_ref[...] = _bitonic(_fold3(keys, PACK * k, key_ref.shape[0], big))
     # rows to receive: (token of mine, other device it picks first in its picks)
-    mw = w_ref[pl.ds(pl.multiple_of(me * (tl // PACK), 8), tl // PACK)]
-    mc = jax.lax.broadcasted_iota(jnp.int32, mw.shape, 1)
-    dev = mw // e_loc
-    dup = jnp.zeros(mw.shape, jnp.bool_)
+    # (my rows are tl / PACK payload rows, not sublane aligned: mask, don't slice)
+    mine = r // (tl // PACK) == me
+    dev = w // e_loc
+    dup = jnp.zeros(w.shape, jnp.bool_)
     for sh in range(1, k):
-        dup = dup | ((pltpu.roll(dev, sh, 1) == dev) & (mc % k >= sh))
-    first = (mc < PACK * k) & jnp.logical_not(dup) & (dev != me) & (dev < C.NDEV)
+        dup = dup | ((pltpu.roll(dev, sh, 1) == dev) & (c % k >= sh))
+    first = mine & pick & jnp.logical_not(dup) & (dev != me) & (dev < C.NDEV)
     nrecv = jnp.sum(first.astype(jnp.int32))
     # counts: per-expert sublane sums, then one lane reduction over [e_loc, 128]
     part = jnp.concatenate(
@@ -511,7 +518,7 @@ def expert_plan(
     by local expert, int32 [>= T * k]."""
     rows = pay.shape[0]
     tl = rows * PACK // C.NDEV
-    if rows * PACK * k > LAST or 3 * PACK * k > 128 or 2 * e_loc > META or tl % 32:
+    if rows * PACK * k > LAST or 3 * PACK * k > 128 or 2 * e_loc > META or tl % 8:
         raise ValueError(f"{rows} payload rows x top-{k} do not fit the expert plan")
     if LIST + e_loc > 2 * META:
         raise ValueError(f"{e_loc} local experts do not fit the plan's expert list")
@@ -550,13 +557,15 @@ def moe_decode(
     Returns bf16 [Tl, H]: routed + shared."""
     nd = jax.lax.axis_size(AX)
     e_loc = w["router"].shape[-1] // nd
-    r = wmm(m_in, w["router"], li, BF16).astype(F32)
+    # router and shared gate-up in one weight stream (an N=1 sgate does not lower there)
+    r, sgu = stream_mm(m_in, (w["router"], w["sw13"]), li, F32)
+    r = r.astype(BF16).astype(F32)
     p = jnp.where(live[:, None], jax.nn.softmax(r, -1), -1.0)
     pay = route_payload(m_in, p, C.TOPK)
     pay = jax.lax.all_gather(pay, AX, tiled=True)
     meta, key = expert_plan(pay, li, dev, e_loc, C.TOPK)
     routed = expert_pass(meta, key, pay, w, e_loc, nd, C.TOPK)[: m_in.shape[0]]
-    sgu = wmm(m_in, w["sw13"], li, F32)
     sh = bf16(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
+    (y,) = stream_mm(sh, (w["sw2"],), li, F32)
     gate = jax.nn.sigmoid(wmv(m_in, w["sgate"], li))[:, None]
-    return bf16(routed.astype(F32) + wmm(sh, w["sw2"], li, F32) * gate)
+    return bf16(routed.astype(F32) + y * gate)
