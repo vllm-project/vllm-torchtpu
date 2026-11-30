@@ -39,6 +39,15 @@ rule applies to every supported local head count. At 128 local heads, a
 full chunk increased call latency by 13.2% for one long prefill and 13.7%
 for a mixed prefill/verify batch relative to 128-row chunks.
 
+For serving prefill throughput, profile the seven complete encoder middle
+chunks of the DP8 cached-extend case (96K cached prefix, 16K new tokens,
+one request per rank). Measure the time between consecutive chunk starts
+on each logical TPU core in XPlane. Take the slowest of the eight cores
+for each chunk, then the median across the seven chunks. Report that device
+step time in milliseconds and effective new input tokens per second per
+physical chip. Each chip serves two ranks with 2044 valid rows each, so the
+rate is `4088 / device_step_seconds`. Report host output cadence separately.
+
 Keep topology, KV dtype, scheduling, compilation buckets and speculation in
 vLLM's standard arguments. Engram placement uses the existing typed
 `--engram-config`; TPU performs host lookups rather than CUDA UVA accesses.
