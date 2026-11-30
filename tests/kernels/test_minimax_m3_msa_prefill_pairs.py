@@ -17,13 +17,20 @@ The page-major kernel must give each token the softmax over exactly the slots
 of its selected pages it may see (its local page up to its position), against
 a float64 reference and against the tile kernel it replaces."""
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse as lse_mod
-from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4, msa_prefill_pairs
+from vllm_torchtpu.models.minimax_m3.kernels import (
+    msa_dcp,
+    msa_dcp_heads,
+    msa_fp4,
+    msa_prefill_pairs,
+)
 
 S, D, HG, TOPK = 128, 128, 16, 16
 PAGES = 40  # pages per sequence
@@ -170,6 +177,40 @@ def test_narrow_steps_keep_the_tiles(prefill_config):
     out, lse = _attend(x)
     np.testing.assert_array_equal(out, tile_out)
     np.testing.assert_array_equal(lse, tile_lse)
+
+
+@pytest.mark.parametrize("threshold", ["1", "1000"])
+def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
+    """The head-parallel calls' dispatch: page-major past the threshold, the
+    tile kernel it wraps (bit for bit) below it."""
+    x = _inputs(1, 200, seed=5)
+    keys = x["sel"][:, 0]
+    attend = functools.partial(
+        lse_mod.msa_sparse_attention_lse,
+        sm_scale=D**-0.5, block_q=8, pages_per_step=64, page_cache_slots=512,
+        head=0, scale_cache=x["sc"], k_scale_row=0, v_scale_row=1,
+        head_major=True, interpret=True,
+    )
+    args = (
+        x["q"], x["kv"], keys, jnp.asarray(x["pos"] // S, jnp.int32),
+        jnp.asarray(x["pos"] % S + 1, jnp.int32), x["block_tables"][0],
+    )
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", threshold)
+    jax.clear_caches()
+    out, lse = msa_dcp_heads.pairs_or_tiles(
+        attend, *args, sm_scale=D**-0.5, scale_cache=x["sc"], interpret=True
+    )
+    tile_out, tile_lse = attend(*args)
+    out, tile_out = (np.asarray(o.astype(jnp.float32)) for o in (out, tile_out))
+    if threshold == "1000":
+        np.testing.assert_array_equal(out, tile_out)
+        np.testing.assert_array_equal(np.asarray(lse), np.asarray(tile_lse))
+        return
+    ref_out, ref_lse = _reference(x)
+    np.testing.assert_allclose(out, ref_out, atol=1e-2 * np.abs(ref_out).max())
+    seen = np.isfinite(ref_lse)
+    np.testing.assert_array_equal(np.isfinite(np.asarray(lse)), seen)
+    np.testing.assert_allclose(np.asarray(lse)[seen], ref_lse[seen], atol=2e-3)
 
 
 def test_pair_plan_orders_pages_and_local_pairs():

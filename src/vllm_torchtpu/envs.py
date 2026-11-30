@@ -2406,10 +2406,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MiniMax M3 MSA prefill attention over 4-bit caches page-major
     # (`msa_prefill_pairs`: each selected (page, token) pair scored once, not
     # every token of a query tile over its tile's page union) in prefill-sized
-    # `msa_dcp.msa_attend_dcp` steps whose 16-token tiles hold more than this
-    # many times the pages their tokens select
+    # `msa_dcp.msa_attend_dcp` steps and head-parallel calls whose 16-token
+    # tiles hold more than this many times the pages their tokens select
     # (`msa_attention_lse.union_inflation`); the others keep the tiles
-    # (TPU_MINIMAX_M3_MSA_PREFILL_*).
+    # (TPU_MINIMAX_M3_MSA_PREFILL_* / TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG).
     # Needs TPU_MINIMAX_M3_MSA_MAX_FREE. 0: off.
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS": env_nonnegative_float(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", 0.0
