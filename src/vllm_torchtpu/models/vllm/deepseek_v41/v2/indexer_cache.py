@@ -13,13 +13,13 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PackedFP8Layout,
 )
 
-from . import indexer_fp8
 from .cache import (
     NativeCacheView,
     PagedCacheRows,
     RawCachePool,
     block_stride_alignment,
 )
+from .sparse_mqa_indexer import register_indexer_ops
 
 logger = init_logger(__name__)
 
@@ -84,8 +84,7 @@ class PackedFP8IndexCacheRows(PagedCacheRows):
     def __getitem__(self, indices: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         blocks, rows = indices
         records = (blocks * self.layout.page_size + rows).int()
-        assert indexer_fp8._read_op is not None
-        values = indexer_fp8._read_op(
+        values = torch.ops.pallas.dsv41_packed_fp8_read(
             self.banks, records.flatten(), self._layout_args()
         )
         return values.reshape(*records.shape, 128)
@@ -109,8 +108,7 @@ class PackedFP8IndexCacheRows(PagedCacheRows):
         after: torch.Tensor | None = None,
     ) -> None:
         after = values.new_empty((0,)) if after is None else after
-        assert indexer_fp8._write_op is not None
-        updated = indexer_fp8._write_op(
+        updated = torch.ops.pallas.dsv41_packed_fp8_write(
             self.banks, slots.int(), values, after, self._layout_args()
         )
         for bank, value in zip(self.banks, updated):
@@ -130,7 +128,7 @@ class IndexerCache(NativeCacheView, upstream.DeepseekV4IndexerCache):
         if config.model_config.hf_config.index_head_dim != 128:
             raise ValueError("Packed FP8 indexer requires index_head_dim=128")
         super().__init__(*args, **kwargs)
-        indexer_fp8.initialize_fp8_indexer()
+        register_indexer_ops()
 
     def get_kv_cache_spec(self, vllm_config):
         # Upstream's spec with whole 8-row (4 KiB) pages: `PackedFP8Layout`

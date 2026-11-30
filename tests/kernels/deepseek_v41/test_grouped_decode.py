@@ -7,8 +7,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.deepseek_v41.index_selection import grouped_decode
-from vllm_torchtpu.models.vllm.deepseek_v41.v2 import indexer_fp8
+from vllm_torchtpu.kernels.deepseek_v41.index_selection import grouped_decode, selection
+from vllm_torchtpu.models.vllm.deepseek_v41.v2 import index_candidates
 
 
 @pytest.mark.parametrize("publish", [0, 16])
@@ -49,9 +49,9 @@ def test_ragged_empty_slots_reuse_executable(monkeypatch, publish, n, slots):
         token = jnp.broadcast_to((scores + lengths)[:, None], (scores.size, k))
         return (token, token[:, :publish]) if publish else token
 
-    monkeypatch.setattr(indexer_fp8, "paged_mqa_key_tile", lambda *args: 65536)
-    monkeypatch.setattr(indexer_fp8.fp8_paged_mqa_logits, "__wrapped__", score)
-    monkeypatch.setattr(indexer_fp8.block_topk, "block_topk", select)
+    monkeypatch.setattr(selection, "paged_mqa_key_tile", lambda *args: 65536)
+    monkeypatch.setattr(selection.fp8_paged_mqa_logits, "__wrapped__", score)
+    monkeypatch.setattr(selection.block_topk, "block_topk", select)
     counts = np.pad(np.resize([1, 6, 3, 2], n), (0, slots - n))
     if n == 48:
         counts[:n] = 6
@@ -65,7 +65,7 @@ def test_ragged_empty_slots_reuse_executable(monkeypatch, publish, n, slots):
     lengths = rows + 512
 
     def run(bounds):
-        return indexer_fp8.select_fp8_indexer_jax(
+        return index_candidates.select_indices_and_blocks(
             jnp.broadcast_to(jnp.asarray(rows)[:, None, None], (len(rows), 32, 128)),
             (jnp.empty((257, 128), jnp.int32),),
             jnp.arange(slots)[:, None],

@@ -18,8 +18,8 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
     fp8_paged_mqa_logits,
 )
-from vllm_torchtpu.models.vllm.deepseek_v41.v2.indexer_fp8 import (
-    select_fp8_indexer_jax,
+from vllm_torchtpu.models.vllm.deepseek_v41.v2.index_candidates import (
+    select_indices_and_blocks,
 )
 
 TOKENS, WIDTH, TOPK, PAGE = 288, 16384, 512, 256
@@ -63,7 +63,7 @@ def _select(rng, counts, padding, short):
     offsets = jnp.asarray(np.concatenate(([0], np.cumsum(counts))), jnp.int32)
     layout_args = (layout.pages, layout.page_stride, layout.page_offset, PAGE)
     select = jax.jit(
-        lambda q, w, n: select_fp8_indexer_jax(
+        lambda q, w, n: select_indices_and_blocks(
             q,
             (pool,),
             jnp.asarray(table),
@@ -150,7 +150,7 @@ def test_1m_publisher_uses_folded_block_topk():
     candidate_ids = jnp.full((rows, count), -1, jnp.int32)
     select = jax.jit(
         partial(
-            select_fp8_indexer_jax,
+            select_indices_and_blocks,
             layout_args=layout_args,
             topk=TOPK,
             block_size=block,

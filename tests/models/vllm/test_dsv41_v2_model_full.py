@@ -28,6 +28,7 @@ os.environ.setdefault("TPU_SKIP_MDS_QUERY", "true")
 from vllm.config import CompilationMode
 from vllm.models.deepseek_v41.nvidia import vl_model as upstream_vl
 
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.models.vllm import register_models
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.ced import DecoderReplayPlan
@@ -967,8 +968,10 @@ class TestModelForward:
 
         model = self._create_model(ced_enabled=False)
         model._indexer_scheduler = IndexerScheduler()
-        bounds = tuple(range(0, 97, 6))
-        meta = SimpleNamespace(seq_lens_cpu=(4096,) * 16, query_start_loc_cpu=bounds)
+        positions = torch.arange(96)
+        meta = AttentionMetadata(input_positions=positions)
+        meta.seq_lens_cpu = (4096,) * 16
+        meta.query_start_loc_cpu = tuple(range(0, 97, 6))
         context = _FakeForwardCtx(attn_metadata={"layer_0": meta})
 
         def stage(*args, **kwargs):
@@ -977,7 +980,6 @@ class TestModelForward:
             return args[1]
 
         model.full_stage = stage
-        positions = torch.arange(96)
         with override_forward_context(context):
             assert model.forward(positions, positions) is positions
             assert "indexer_group_plans" not in get_forward_context().additional_kwargs

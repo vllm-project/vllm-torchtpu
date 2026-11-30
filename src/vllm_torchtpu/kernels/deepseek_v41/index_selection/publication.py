@@ -1,22 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Google LLC
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Publish exact candidate block IDs from resident FP32 block scores.
-
-Cutoff refinement follows deepseek_v4/sparsecore_topk.py. This specialization
-reads flat score rows directly and fuses the last-visible-block publication rule.
-"""
+"""Radix selection for block_topk and scoring rules for candidate publication."""
 
 import functools
-import math
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from vllm_torchtpu.kernels.deepseek_v41.index_selection import tuned_block_sizes
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.streaming_topk import (
     FP32_BITS,
     ORDERED_NEG_INF,
@@ -113,9 +106,16 @@ class Radix:
         gate = jnp.where(keep_all, floor, jnp.maximum(lower, floor))
         return total, lower, gate, remaining, done
 
-    def select(self, values, chunks, destination, ids=None):
+    def select(
+        self, values, chunks, destination, ids=None, *, preserve_histogram=False
+    ):
         quota = destination.shape[0]
+        # Two quotas over the same keys share the original top-byte counts.
+        offsets = range(0, RADIX_BUCKETS if preserve_histogram else 0, self.lanes)
+        counts = [self.histogram[pl.ds(i, self.lanes)] for i in offsets]
         cutoff = self.threshold(values, chunks, quota)
+        for i, count in zip(offsets, counts):
+            self.histogram[pl.ds(i, self.lanes)] = count
         self.emit(values, chunks, quota, cutoff, destination, ids)
         return jnp.minimum(cutoff[0], quota)
 
@@ -165,20 +165,14 @@ def candidate_block_scores(
 ) -> jax.Array:
     """Reduce visible token scores by block and force the newest block to win."""
     rows, width = scores.shape
-    blocks = pl.cdiv(width, block_size)
-    lengths = jnp.clip(lengths, 0, width)
-    masked = jnp.where(jnp.arange(width)[None, :] < lengths[:, None], scores, -jnp.inf)
-    reduced = (
-        jnp.pad(
-            masked,
-            ((0, 0), (0, blocks * block_size - width)),
-            constant_values=-jnp.inf,
-        )
-        .reshape(rows, blocks, block_size)
-        .max(-1)
+    # Only the newest visible block can be partial, and it always wins.
+    padded = jnp.pad(
+        scores, ((0, 0), (0, -width % block_size)), constant_values=-jnp.inf
     )
-    last = (lengths - 1) // block_size
-    return jnp.where(jnp.arange(blocks)[None, :] == last[:, None], jnp.inf, reduced)
+    maxima = padded.reshape(rows, pl.cdiv(width, block_size), block_size).max(-1)
+    return visible_block_scores(
+        maxima, jnp.clip(lengths, 0, width), block_size=block_size
+    )
 
 
 def visible_block_scores(
@@ -194,147 +188,3 @@ def visible_block_scores(
     live = pl.cdiv(lengths, block_size)[:, None]
     visible = jnp.where(blocks < live, maxima, -jnp.inf)
     return jnp.where(blocks == live - 1, jnp.inf, visible)
-
-
-def is_tuned_for_publish_candidates(scores: jax.Array, k: int, block_size: int) -> bool:
-    """Measured dispatch shape, narrower than the kernel's valid input shapes."""
-    return (
-        scores.ndim == 2
-        and scores.shape[0] > 0
-        and scores.dtype == jnp.float32
-        and jax.default_backend() == "tpu"
-        and (pltpu.get_tpu_info().generation, scores.shape[1], k, block_size)
-        in tuned_block_sizes.PUBLISH_CANDIDATE_SHAPES
-    )
-
-
-@functools.partial(jax.jit, static_argnames=("k", "block_size"))
-def publish_candidates(
-    scores: jax.Array,
-    lengths: jax.Array,
-    *,
-    k: int = 2048,
-    block_size: int = 8,
-) -> jax.Array:
-    """Return ascending block IDs, forcing the last visible block into Top-K.
-
-    Scores are FP32 [request * query, block]. Lengths count visible tokens.
-    Exact FP32 radix order prefers +0 over -0 and lower IDs for equal bits.
-    Negative infinity is excluded and short selections end with -1 padding.
-    NaNs are unsupported. Lengths are clipped to the score capacity.
-    """
-    info = plsc.get_sparse_core_info()
-    lanes = info.num_lanes
-    hbm_alignment = pltpu.get_tpu_info().num_lanes
-    rows, width = scores.shape
-    if (
-        scores.dtype != jnp.float32
-        or lengths.dtype != jnp.int32
-        or lengths.shape != (rows,)
-        or block_size < 1
-        or not 0 < k <= width
-        or width % hbm_alignment
-        or k % hbm_alignment
-        or rows < 1
-    ):
-        raise ValueError("Publication requires FP32 rows and HBM-aligned width/Top-K")
-    mesh = plsc.VectorSubcoreMesh(
-        core_axis_name="core",
-        subcore_axis_name="subcore",
-        num_cores=min(info.num_cores, math.ceil(rows / info.num_subcores)),
-    )
-    token_lengths = jnp.broadcast_to(lengths[:, None], (rows, lanes))
-
-    @pl.kernel(
-        out_type=jax.ShapeDtypeStruct((rows, k), jnp.int32),
-        mesh=mesh,
-        scratch_types=(
-            pltpu.VMEM((2 * width,), jnp.float32),
-            pltpu.VMEM((RADIX_BUCKETS,), jnp.int32),
-            pltpu.VMEM((k,), jnp.int32),
-            pltpu.VMEM((rows, lanes), jnp.int32),
-            pltpu.SemaphoreType.DMA((2,)),
-            pltpu.SemaphoreType.DMA,
-            pltpu.SemaphoreType.DMA,
-        ),
-        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
-        name="publish_candidate_blocks",
-    )
-    def kernel(
-        score_ref,
-        length_ref,
-        out_ref,
-        key_buffers,
-        histogram,
-        output,
-        limits,
-        input_sems,
-        output_sem,
-        length_sem,
-    ):
-        radix = Radix(histogram, lanes)
-        first = jax.lax.axis_index("core") * mesh.num_subcores
-        first += jax.lax.axis_index("subcore")
-        stride = mesh.num_cores * mesh.num_subcores
-
-        def copy_scores(row_id, slot):
-            return pltpu.make_async_copy(
-                score_ref.at[row_id],
-                key_buffers.at[pl.ds(slot * width, width)],
-                input_sems.at[slot],
-            )
-
-        length_copy = pltpu.async_copy(length_ref, limits, length_sem)
-
-        @pl.when(first < rows)
-        def prefetch():
-            copy_scores(first, 0).start()
-
-        length_copy.wait()
-
-        @pl.loop(first, rows, step=stride)
-        def row(row_id):
-            slot = ((row_id - first) // stride) % 2
-            copy_scores(row_id, slot).wait()
-            keys = key_buffers.at[pl.ds(slot * width, width)]
-
-            @pl.when(row_id + stride < rows)
-            def next_row():
-                copy_scores(row_id + stride, 1 - slot).start()
-
-            tokens = plsc.load_gather(
-                limits,
-                [
-                    jnp.full(lanes, row_id, jnp.int32),
-                    jnp.arange(lanes, dtype=jnp.int32),
-                ],
-            )[0]
-            length = jnp.clip(pl.cdiv(tokens, block_size), 0, width)
-            last = (tokens - 1) // block_size
-            chunks = pl.cdiv(length, lanes)
-
-            def block_values(i):
-                positions = radix.positions(i)
-                values = jnp.where(
-                    positions == last, jnp.inf, keys[pl.ds(i * lanes, lanes)]
-                )
-                return jnp.where(positions < length, values, -jnp.inf)
-
-            radix.prepare(keys, chunks, block_values, unroll=8)
-            selection = radix.threshold(keys, chunks, k)
-
-            @pl.when(row_id > first)
-            def wait_previous_output():
-                pltpu.make_async_copy(
-                    output, out_ref.at[row_id - stride], output_sem
-                ).wait()
-
-            radix.emit(keys, chunks, k, selection, output)
-            pltpu.async_copy(output, out_ref.at[row_id], output_sem)
-
-        @pl.when(first < rows)
-        def drain():
-            last_row = first + ((rows - 1 - first) // stride) * stride
-            pltpu.make_async_copy(output, out_ref.at[last_row], output_sem).wait()
-
-    return kernel(scores, token_lengths)

@@ -12,7 +12,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PackedFP8Layout,
     quantize_index_rows,
 )
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits_v2 import (
     fp8_paged_mqa_logits,
 )
 

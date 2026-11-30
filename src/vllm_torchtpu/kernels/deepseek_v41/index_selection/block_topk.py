@@ -82,7 +82,8 @@ def _selection_plan(
     ):
         return None
     block_width = pl.cdiv(pl.cdiv(width, block_size), alignment) * alignment
-    blocks, fetch_block = default_blocks(k, sc.num_lanes, forced), block_size
+    fetch_limit = default_blocks(k, sc.num_lanes, forced)
+    blocks, fetch_block = fetch_limit, block_size
     chunk = _chunk_size(width)
     if maxima_block is not None:
         fold = block_size // maxima_block
@@ -95,18 +96,23 @@ def _selection_plan(
                 if publish_fine <= k or fold > maxima_block:
                     return None
                 blocks, fetch_block = publish_fine, maxima_block
-    candidates = blocks * fetch_block
-    if candidates >= width:
+    if blocks * fetch_block >= width:
         return None
-    fixed_words = RADIX_BUCKETS + blocks + candidates + k + _length_words(rows)
+    candidates = fetch_limit * fetch_block
+    # Fine selection stages all children of the winning parents, then reuses
+    # that buffer for the scores of the shortlisted children.
+    fetched = max(candidates, blocks * (block_size // fetch_block))
+    fixed_words = (
+        RADIX_BUCKETS + blocks + max(blocks, candidates) + k + _length_words(rows)
+    )
     for resident in (True, False) if maxima_block is None else (False,):
         if not resident and chunk % (sc.num_lanes * block_size):
             continue
         for buffers in (2, 1):
-            score_words = buffers * width if resident else 2 * chunk + candidates
+            score_words = buffers * width if resident else 2 * chunk + fetched
             words = fixed_words + buffers * block_width + score_words
             if 4 * words <= sc.vmem_capacity_bytes:
-                return block_width, blocks, fetch_block, resident, buffers
+                return block_width, blocks, fetch_limit, fetch_block, resident, buffers
     return None
 
 
@@ -168,10 +174,10 @@ def block_topk(
         or publish % lanes
     ):
         raise ValueError("Unsupported block top-k shapes or dtypes")
-    block_width, blocks, fetch_block, resident, buffers = plan
+    block_width, blocks, fetch_limit, fetch_block, resident, buffers = plan
     fold = block_size // maxima_block
     fine = fetch_block != block_size
-    candidates = blocks * fetch_block
+    candidates = fetch_limit * fetch_block
     if given and (
         maxima.dtype != jnp.float32
         or maxima.shape[0] != rows
@@ -222,7 +228,10 @@ def block_topk(
             output=pltpu.VMEM((k,), jnp.int32),
             limits=pltpu.VMEM((limit_words,), jnp.int32),
             # Streamed rows: the chosen blocks' keys, fetched from HBM.
-            fetched=pltpu.VMEM((lanes if resident else candidates,), jnp.float32),
+            fetched=pltpu.VMEM(
+                (lanes if resident else max(candidates, blocks * fold),),
+                jnp.float32,
+            ),
             score_sems=pltpu.SemaphoreType.DMA((2,)),
             maxima_sem=pltpu.SemaphoreType.DMA,
             output_sem=pltpu.SemaphoreType.DMA,
@@ -387,10 +396,28 @@ def block_topk(
             radix.prepare(
                 fetched, child_chunks, lambda i: fetched[pl.ds(i * lanes, lanes)]
             )
-            count = radix.select(fetched, child_chunks, block_ids, child_ids)
+            count = radix.select(
+                fetched,
+                child_chunks,
+                block_ids,
+                child_ids,
+                preserve_histogram=fetch_limit < publish,
+            )
             (publish_ref,) = publish_refs
             pltpu.async_copy(block_ids, publish_ref.at[row_id], publish_sem).wait()
-            return count
+            if fetch_limit < publish:
+                # One winner may be forced. The other blocks each contribute
+                # a true maximum, so these winners contain the exact token top-k.
+                @pl.when(count > fetch_limit)
+                def prune_fetches():
+                    radix.select(
+                        fetched,
+                        child_chunks,
+                        block_ids.at[pl.ds(0, fetch_limit)],
+                        child_ids,
+                    )
+
+            return jnp.minimum(count, fetch_limit)
 
         length_copy = pltpu.async_copy(length_ref, limits, length_sem)
         if dynamic_rows:
@@ -441,16 +468,10 @@ def block_topk(
                 (publish_ref,) = publish_refs
                 # Staged in `keys`, which stage 2 overwrites after the copy.
                 published = keys.at[pl.ds(0, publish)]
-                radix.select(maxima, block_chunks, published)
+                radix.select(maxima, block_chunks, published, preserve_histogram=True)
                 publish_copy = pltpu.async_copy(
                     published, publish_ref.at[row_id], publish_sem
                 )
-                # The selection consumed the histogram; refill its top byte.
-                radix.clear()
-
-                @plsc.parallel_loop(0, block_chunks, unroll=8)
-                def refill(i):
-                    radix.add(maxima[pl.ds(i * lanes, lanes)].view(jnp.uint32))
 
             parents = keys.at[pl.ds(0, blocks)] if fine else block_ids
             chosen_blocks = radix.select(maxima, block_chunks, parents)

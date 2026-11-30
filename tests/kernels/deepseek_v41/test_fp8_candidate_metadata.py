@@ -13,7 +13,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PackedFP8Layout,
 )
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.indexer_select import (
-    _publish_candidate_blocks,
+    publish_candidate_blocks,
 )
 
 BLOCK, PER_QUERY = 8, 2048
@@ -150,7 +150,7 @@ def test_publication_ascends(rows, width, count):
     rng = np.random.default_rng(11)
     scores = jnp.asarray(rng.normal(size=(rows, width)), jnp.float32)
     lengths = jnp.asarray(rng.integers(0, width + 1, rows), jnp.int32)
-    published = _publish_candidate_blocks(scores, lengths, count, BLOCK, True)
+    published = publish_candidate_blocks(scores, lengths, count, BLOCK, True)
     for row in np.asarray(published):
         live = row[row >= 0]
         assert np.all(row[live.size :] == -1) and np.all(np.diff(live) > 0)

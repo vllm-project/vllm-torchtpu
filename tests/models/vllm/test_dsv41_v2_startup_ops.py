@@ -24,7 +24,7 @@ def test_model_startup_registers_real_jax_ops_on_cpu(monkeypatch):
     from vllm_torchtpu.models.vllm.deepseek_v41.v2 import (
         attention_kernels,
         cache,
-        indexer_fp8,
+        sparse_mqa_indexer,
     )
     from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
         set_vllm_model_wrapper_context,
@@ -50,24 +50,26 @@ def test_model_startup_registers_real_jax_ops_on_cpu(monkeypatch):
         deepseek_v41_mhc_op.initialize_shifted_mhc()
         initialize_mhc_post()
         attention_kernels.initialize_paged_attention()
-        indexer_fp8.initialize_fp8_indexer()
+        sparse_mqa_indexer.register_indexer_ops()
         assert all(
             operation is not None
             for operation in (
                 cache._read_values_op,
                 cache._read_values_2bank_op,
-                indexer_fp8._query_op,
-                indexer_fp8._write_op,
-                indexer_fp8._read_op,
-                indexer_fp8._select_op,
-                indexer_fp8._prepare_op,
-                indexer_fp8._prepared_select_op,
             )
         )
         # Re-entering initialization must retain the already registered ops.
         read = cache._read_values_op
-        select = indexer_fp8._select_op
+        assert set(sparse_mqa_indexer._ops) == {
+            "quantize_query",
+            "write",
+            "read",
+            "select",
+            "prepare_candidates",
+            "select_prepared",
+        }
+        select = sparse_mqa_indexer._ops["select"]
         cache.initialize_cache_ops()
-        indexer_fp8.initialize_fp8_indexer()
+        sparse_mqa_indexer.register_indexer_ops()
         assert cache._read_values_op is read
-        assert indexer_fp8._select_op is select
+        assert sparse_mqa_indexer._ops["select"] is select

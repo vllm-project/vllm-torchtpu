@@ -41,46 +41,28 @@ class CandidateMetadata(NamedTuple):
     block_spans: jax.Array
 
 
-def prepare_candidates(
+def prepare_candidate_keys(
     banks: tuple[jax.Array, ...],
-    pages: jax.Array,
+    page_table: jax.Array,
     candidates: jax.Array,
-    requests_ids: jax.Array,
-    layout: PackedFP8Layout,
+    requests: jax.Array,
+    layout: tuple[int, ...],
     block: int,
     width: int,
-    *,
-    ascending: bool = False,
-) -> PreparedCandidates:
-    """Gather packed FP8 K for candidate unions shared by query groups.
-
-    Args:
-        banks: Physical packed FP8 cache banks.
-        pages: Dense [requests, max_pages_per_request] physical page table;
-            valid page counts vary by request, bounded by sequence lengths.
-        candidates: [queries, candidate_count] logical block IDs; -1 is padding.
-        requests_ids: [queries] request IDs; each request's queries are contiguous.
-        layout: Packed cache storage layout.
-        block: Tokens per candidate block.
-        width: Logical token range upper bound.
-        ascending: Whether candidate rows already ascend with -1 suffix
-            padding, as candidate publication emits them; others are sorted.
-
-    Returns:
-        PreparedCandidates with gathered K, logical block mappings, query group
-        offsets, validity and the start/split of each query window.
-    """
+) -> tuple[jax.Array, ...]:
+    """Gather each query group's union of published, ascending candidate blocks."""
+    cache_layout = PackedFP8Layout(*layout)
     metadata = prepare_candidate_metadata(
-        pages, candidates, requests_ids, layout, block, width, ascending=ascending
+        page_table, candidates, requests, cache_layout, block, width, ascending=True
     )
     keys = gather_candidate_keys(
         banks,
         metadata.physical_block_ids,
         metadata.offsets,
-        block=min(block, layout.page_size),
-        layout=layout,
+        block=min(block, cache_layout.page_size),
+        layout=cache_layout,
     )
-    return PreparedCandidates(keys, *metadata[1:])
+    return (keys, *metadata[1:])
 
 
 def prepare_candidate_metadata(

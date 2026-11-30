@@ -20,7 +20,6 @@ from .common import (
     _next_query_tile,
     _reduce_heads,
     _reduce_on_mxu,
-    _weighted_selector,
 )
 from .tuned import (
     PACKED_FP8_PREPARED_MQA_CONFIG,
@@ -224,9 +223,7 @@ def _kernel(
             query_rows = rows(query)
             weight = jnp.concatenate([weights[r][:, None] for r in query_rows])
             head_weights = _head_order(weight, q_tile, sublanes)
-            mxu_selector = _weighted_selector(
-                selector, weights, query_rows, sublanes=sublanes
-            )
+            mxu_selector = selector * head_weights.T
             # A short group's resident second row is the next group's query;
             # its scores are never published and K limits ignore it.
             source = (

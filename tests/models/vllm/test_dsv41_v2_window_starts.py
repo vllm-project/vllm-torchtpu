@@ -2,11 +2,11 @@
 """CPU contract: reused window starts equal a fresh upload."""
 
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import _with_window_starts
 
 pytestmark = pytest.mark.cpu_test
@@ -18,9 +18,12 @@ class _Context:
 
 
 def _first(starts, requests):
-    return SimpleNamespace(
-        seq_lens=torch.zeros(requests, dtype=torch.int32), replay_starts_cpu=starts
+    metadata = AttentionMetadata(
+        input_positions=torch.empty(0, dtype=torch.int32),
+        seq_lens=torch.zeros(requests, dtype=torch.int32),
     )
+    metadata.replay_starts_cpu = starts
+    return metadata
 
 
 def _starts(context):

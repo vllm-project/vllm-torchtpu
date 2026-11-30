@@ -99,10 +99,10 @@ def test_skip_unsupported_decode(bounds, rows):
     "n,slots,rows",
     [(16, 16, 96), (16, 48, 192), (32, 48, 192), (48, 64, 288), (64, 64, 384)],
 )
-def test_paged_fp8_indexer_uses_runner_bucket(monkeypatch, n, slots, rows, publish):
+def test_indexer_uses_runner_bucket(monkeypatch, n, slots, rows, publish):
     from types import SimpleNamespace
 
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import indexer_fp8
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import sparse_mqa_indexer
 
     counts = [1 + i % 6 for i in range(n)]
     offsets = torch.tensor(
@@ -154,25 +154,27 @@ def test_paged_fp8_indexer_uses_runner_bucket(monkeypatch, n, slots, rows, publi
         assert plan[-1].item() == sum(counts)
         return q[:, None].expand(-1, 512), torch.zeros_like(candidates)
 
-    monkeypatch.setattr(indexer_fp8, "_select_op", capture)
-    selected, published = indexer_fp8.paged_fp8_indexer(
+    monkeypatch.setitem(sparse_mqa_indexer._ops, "select", capture)
+    op = sparse_mqa_indexer.SparseMQAIndexer(
+        SimpleNamespace(prefix=""),
+        512,
+        candidates if publish else None,
+        8,
+        candidate_source_layer=None,
+        candidate_write=bool(publish),
+    )
+    selected, published = op(
+        query,
         query,
         SimpleNamespace(banks=(), _layout_args=lambda: (48, 257, 0, 256)),
         page_table,
-        query,
         lengths,
-        candidates,
         requests,
-        topk=512,
-        block_size=8,
-        candidate_write=bool(publish),
-        sparse_logits=False,
+        candidates=candidates,
         unordered=True,
         batch_max=torch.tensor(4096),
         score_width=(1 << 20) if publish else (1 << 19),
         stage_cache={"indexer_group_plans": plans},
-        source_prefix="",
-        candidate_source=None,
         query_start_loc=offsets,
     )
     assert selected.shape == (rows, 512) and torch.equal(selected[:, 0], query)

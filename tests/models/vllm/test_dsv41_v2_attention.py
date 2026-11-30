@@ -497,7 +497,9 @@ def test_indexer_forward_q_projects_then_runs_the_query_op(monkeypatch):
         calls.append((q.shape, positions, table, weights))
         return q + 1, weights * 2
 
-    monkeypatch.setattr(v2_attn.indexer_fp8, "_query_op", query_op)
+    monkeypatch.setattr(
+        torch.ops.pallas, "dsv41_packed_fp8_quantize_query", query_op, raising=False
+    )
     qr = torch.arange(12.0).reshape(3, 4)
     positions = torch.tensor([0, 1, 2])
     table = torch.ones(8, 4)

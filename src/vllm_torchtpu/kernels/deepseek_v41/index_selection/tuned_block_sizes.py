@@ -3,9 +3,6 @@
 
 from dataclasses import dataclass
 
-# (TPU generation, score width, candidate count, records per candidate block).
-PUBLISH_CANDIDATE_SHAPES = frozenset({(7, 16384, 2048, 8)})
-
 
 @dataclass(frozen=True)
 class StreamingTopKConfig:

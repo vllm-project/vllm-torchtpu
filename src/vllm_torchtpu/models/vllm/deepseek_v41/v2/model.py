@@ -24,6 +24,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op im
     initialize_shifted_mhc,
 )
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41MoE
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import get_device_name, synchronize_tensors
 
@@ -103,10 +104,6 @@ def _ced_config(
     return ced_enabled, ced_boundary
 
 
-def _first_attention_metadata(metadata):
-    return next(iter(metadata.values()), None) if isinstance(metadata, dict) else None
-
-
 def _with_window_starts(context, first, positions, reuse=None):
     """Publish each request's SWA bounded replay start to the attention layers.
 
@@ -114,7 +111,8 @@ def _with_window_starts(context, first, positions, reuse=None):
     whose replay starts did not change skips the host tensor and its H2D copy.
     """
     requests = first.seq_lens.shape[0] if first is not None else 1
-    hits = tuple(getattr(first, "replay_starts_cpu", None) or ())[:requests]
+    starts = first.replay_starts_cpu if isinstance(first, AttentionMetadata) else None
+    hits = (starts or ())[:requests]
     values = hits + (0,) * (requests - len(hits))
     key = (values, positions.dtype, positions.device)
     if reuse is not None and reuse.get("key") == key:
@@ -751,12 +749,15 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         scope = nullcontext()
         if self._indexer_scheduler is not None:
             context = upstream.get_forward_context()
-            first = _first_attention_metadata(context.attn_metadata)
+            metadata = context.attn_metadata
+            lengths = bounds = None
+            if isinstance(metadata, dict):
+                first = next(iter(metadata.values()), None)
+                if isinstance(first, AttentionMetadata):
+                    lengths = first.seq_lens_cpu
+                    bounds = first.query_start_loc_cpu
             plans = self._indexer_scheduler.advance(
-                getattr(first, "seq_lens_cpu", None),
-                getattr(first, "query_start_loc_cpu", None),
-                positions.shape[0],
-                positions.device,
+                lengths, bounds, positions.shape[0], positions.device
             )
             scope = override_forward_context(
                 replace(
@@ -864,7 +865,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         if self._ced_enabled or getattr(self, "_prefix_replay", False):
             context = upstream.get_forward_context()
             metadata = context.attn_metadata
-            first = _first_attention_metadata(metadata)
+            first = None
+            if isinstance(metadata, dict):
+                first = next(iter(metadata.values()), None)
             # Upload window bounds before Engram's blocking hash D2H.
             encoder_context = _with_window_starts(
                 context,

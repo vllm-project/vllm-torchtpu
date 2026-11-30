@@ -138,7 +138,8 @@ def test_folded_publication_selects_tokens_from_fine_blocks():
         pytest.skip("SparseCore top-k requires TPU")
     width = 1 << 20
     lengths = np.array(
-        [0, 1, 513, 16385, width // 2 - 1, width // 2 + 9, width], np.int32
+        [0, 1, 513, 4224, 4225, 16385, width // 2 - 1, width // 2 + 9, width],
+        np.int32,
     )
     rows = len(lengths)
     if not is_supported(rows, width, K, 16, True, BLOCK, PUBLISH):
@@ -148,8 +149,12 @@ def test_folded_publication_selects_tokens_from_fine_blocks():
     # Spread the top blocks across both slices and both halves of each parent.
     scores[-1] = rng.normal(size=width)
     scores[-1, -BLOCK:] = -np.inf
+    # At 529 visible blocks the weakest (newest) block is forced. Of the
+    # other 528 blocks, the largest IDs have the winning token scores.
     scores[4] = -np.inf
-    scores[5, ::3] = -0.0
+    scores[4, :4224:BLOCK] = np.arange(528)
+    scores[-3] = -np.inf
+    scores[-2, ::3] = -0.0
     scores[np.arange(width)[None, :] >= lengths[:, None]] = -np.inf
     maxima = _block_maxima(scores)
     live = (lengths + BLOCK - 1) // BLOCK

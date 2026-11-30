@@ -14,13 +14,13 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
 
 def pipeline_score_topk(
     num_tiles: int,
-    prepare: Callable[[jax.Array], Any],
+    tile_rows: int,
     score: Callable[[Any, int | None], Any],
     select: Callable[[jax.Array, Any, int | None], Any],
-    write: Callable[[jax.Array, Any, Any], Any],
     output: Any,
     *,
     bounded: bool,
+    serial: bool = False,
 ) -> Any:
     """Score and select each fixed tile, optionally limiting score lifetimes.
 
@@ -29,9 +29,24 @@ def pipeline_score_topk(
     """
     if num_tiles < 1:
         raise ValueError("The score/top-k pipeline requires at least one tile")
+
+    def prepare(tile):
+        return tile * tile_rows
+
+    def write(tile, selected, output):
+        start = prepare(tile)
+        return jax.tree.map(
+            lambda dst, src: lax.dynamic_update_slice_in_dim(dst, src, start, axis=0),
+            output,
+            selected,
+        )
+
     if not bounded:
         for tile in range(num_tiles):
             index = jnp.int32(tile)
+            if serial:
+                # Bound score lifetime and keep SparseCore calls unrolled.
+                index, output = lax.optimization_barrier((index, output))
             scores = score(prepare(index), None)
             output = write(index, select(index, scores, None), output)
         return output
