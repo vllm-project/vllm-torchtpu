@@ -905,7 +905,9 @@ class DeviceDecodeController:
         self.slots.write_back_stock_chunk(r, plan, stock_tokens, chunk.plan_dev)
         stock_copy = AsyncTPUCopyState.from_device_chunks([stock_tokens], [num_reqs])
         self._disable(f"verified sampling: {mismatch}")
-        return stock_copy, stock_tokens.view(-1), logprobs
+        # The int64 [P, 1] tokens a stock step parks for the next step's
+        # substitution, in the shape its warmup compiled.
+        return stock_copy, stock_tokens, logprobs
 
 
 def _next_tokens_cpu(previous: AsyncPreResults) -> np.ndarray:

@@ -789,6 +789,43 @@ def test_verify_mode_returns_the_stock_tokens_after_a_wrong_sample(monkeypatch):
     assert "sampled token" in engine.controller.disabled_reason
 
 
+def _sample_a_wrong_first_token(monkeypatch, engine):
+    """Makes every device step sample a wrong token for its first row, kept
+    wherever a device step keeps its tokens: the copied buffer, the tokens
+    the next step substitutes and the slot."""
+    decode_head = controller_mod.decode_head
+
+    def wrong_first_token(*args, **kwargs):
+        tokens, packed = decode_head(*args, **kwargs)
+        wrong = (int(packed[0, 0]) + 1) % engine.runner.vocab_size
+        packed[0, 0] = wrong
+        tokens[0] = wrong
+        engine.controller.slots.last_token[int(args[1][0])] = wrong
+        return tokens, packed
+
+    monkeypatch.setattr(controller_mod, "decode_head", wrong_first_token)
+
+
+def test_a_verify_mismatch_parks_the_stock_tokens_in_a_warmed_shape(monkeypatch):
+    """Under async scheduling, the step after a verify mismatch substitutes
+    the stock tokens the mismatch step returned. They keep the stock
+    sampler's int64 [P, 1] shape, which warmup compiled."""
+    seen = spy_token_substitutions(monkeypatch)
+    engine, _ = _verify_engine(monkeypatch, async_scheduling=True)
+    seen.clear()
+    with torch.compiler.set_stance("force_eager"):
+        # The stock warmup, as initialize_kv_cache runs it, and the
+        # controller's.
+        engine.runner._precompile_substitute_placeholder_token()
+        engine.runner._precompile_substitute_placeholder_token(torch.int32)
+    warmed = set(seen)
+    seen.clear()
+    _sample_a_wrong_first_token(monkeypatch, engine)
+    engine.run_until_done()
+    assert engine.controller.counters()["verify_mismatches"] == 1
+    assert seen and set(seen) <= warmed, set(seen) - warmed
+
+
 def test_verify_mode_stops_a_tensor_parallel_engine(monkeypatch):
     engine, _ = _verify_engine(monkeypatch)
     engine.runner.parallel_config.tensor_parallel_size = 2
