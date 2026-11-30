@@ -603,8 +603,13 @@ def route_payload(x: jax.Array, p: jax.Array, k: int) -> jax.Array:
 
 
 def padded_tokens(n: int) -> int:
-    """Per-device token rows of the MoE layouts: n rounded up to TOK_PAD."""
-    return -(-n // TOK_PAD) * TOK_PAD
+    """Per-device token rows of the MoE layouts: n rounded up to TOK_PAD and, up to
+    FUSE_MAX_ROWS, to TOK_PAD times a power of two: the fused gather's slices at
+    me * (rows / PACK) must not straddle an 8-row tile (24 rows: 6 did)."""
+    t = -(-n // TOK_PAD) * TOK_PAD
+    if t > FUSE_MAX_ROWS:
+        return t
+    return TOK_PAD * (1 << (t // TOK_PAD - 1).bit_length())
 
 
 def _bitonic(x: jax.Array) -> jax.Array:
