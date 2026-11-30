@@ -264,14 +264,90 @@ def route_payload(x: jax.Array, p: jax.Array, k: int) -> jax.Array:
     )(x, p)
 
 
-def unpack_words(pay: jax.Array, k: int) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Gathered payload -> picks int32 [T, k], top-k values f32 [T, k], row scales f32 [T]."""
+def unpack_words(pay: jax.Array, k: int) -> tuple[jax.Array, jax.Array]:
+    """Gathered payload -> top-k values f32 [T, k], row scales f32 [T]."""
     w = pay[:, C.H :]
     t = w.shape[0] * PACK
-    ti = w[:, : PACK * k].reshape(t, k)
     tv = jax.lax.bitcast_convert_type(w[:, PACK * k : 2 * PACK * k], F32).reshape(t, k)
     xs = jax.lax.bitcast_convert_type(w[:, 2 * PACK * k : 2 * PACK * k + PACK], F32)
-    return ti, tv, xs.reshape(t)
+    return tv, xs.reshape(t)
+
+
+def _bitonic(x: jax.Array) -> jax.Array:
+    """Ascending sort of int32 x [R, 128] in row-major order; R a power of 2."""
+    rows, lanes = x.shape
+    r = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    c = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    i = r * lanes + c
+    k = 2
+    while k <= x.size:
+        j = k // 2
+        while j >= 1:
+            if j < lanes:
+                hi = (c & j) != 0
+                other = jnp.where(hi, pltpu.roll(x, j, 1), pltpu.roll(x, lanes - j, 1))
+            else:
+                hi = (r & (j // lanes)) != 0
+                up = pltpu.roll(x, rows - j // lanes, 0)
+                other = jnp.where(hi, pltpu.roll(x, j // lanes, 0), up)
+            keep_min = jnp.logical_not(hi) == ((i & k) == 0)
+            x = jnp.where(keep_min, jnp.minimum(x, other), jnp.maximum(x, other))
+            j //= 2
+        k *= 2
+    return x
+
+
+def _plan_kernel(s_ref, w_ref, key_ref, meta_ref, *, k: int, e_loc: int) -> None:
+    """s: [layer, device]; w: gathered payload words. key: picks sorted by local expert
+    (others after), low PICK_BITS the flat pick index; meta [layer, counts, offsets]."""
+    w = w_ref[...]
+    r = jax.lax.broadcasted_iota(jnp.int32, w.shape, 0)
+    c = jax.lax.broadcasted_iota(jnp.int32, w.shape, 1)
+    le = w - s_ref[1] * e_loc
+    pick = c < PACK * k
+    le = jnp.where(pick & (le >= 0) & (le < e_loc), le, e_loc)
+    flat = r * (PACK * k) + c  # token PACK * r + c // k, pick c % k
+    key_ref[...] = _bitonic(
+        jnp.where(pick, (le << PICK_BITS) | flat, jnp.iinfo(jnp.int32).max)
+    )
+    lane = jax.lax.broadcasted_iota(jnp.int32, meta_ref.shape, 1)
+    meta = jnp.where(lane == 0, s_ref[0], 0)
+    off = jnp.int32(0)
+    for e in range(e_loc):
+        n = jnp.sum((le == e).astype(jnp.int32))
+        meta = jnp.where(lane == 1 + e, n, meta)
+        meta = jnp.where(lane == 1 + e_loc + e, off, meta)
+        off = off + n
+    meta_ref[...] = meta
+
+
+def expert_plan(
+    pay: jax.Array, li: int | jax.Array, d: jax.Array, e_loc: int, k: int
+) -> tuple[jax.Array, jax.Array]:
+    """Expert kernel inputs from the gathered payloads: meta int32 [layer, counts (e_loc),
+    offsets (e_loc), pad] and the picks sorted by local expert, int32 [T * k]."""
+    rows = pay.shape[0]
+    if rows & (rows - 1) or (rows * PACK * k) >> PICK_BITS or 1 + 2 * e_loc > 256:
+        raise ValueError(f"{rows} payload rows x top-{k} do not fit the expert plan")
+    s = jnp.stack([jnp.asarray(li, jnp.int32), d])
+    key, meta = pl.pallas_call(
+        functools.partial(_plan_kernel, k=k, e_loc=e_loc),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=[pl.BlockSpec((rows, 128), lambda i, s: (0, C.H // 128))],
+            out_specs=[
+                pl.BlockSpec((rows, 128), lambda i, s: (0, 0)),
+                pl.BlockSpec((1, 256), lambda i, s: (0, 0)),
+            ],
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, 128), jnp.int32),
+            jax.ShapeDtypeStruct((1, 256), jnp.int32),
+        ],
+        name="moe_decode_plan",
+    )(s, pay)
+    return meta.reshape(-1), key.reshape(-1)[: rows * PACK * k]
 
 
 def moe_decode(
@@ -285,18 +361,9 @@ def moe_decode(
     pay = route_payload(m_in, jax.nn.softmax(r, -1), C.TOPK)
     pay = jax.lax.all_gather(pay, AX, tiled=True)
     d = jax.lax.axis_index(AX).astype(jnp.int32)
-    ti, tw, xs = unpack_words(pay, C.TOPK)
+    meta, key = expert_plan(pay, li, d, e_loc, C.TOPK)
+    tw, xs = unpack_words(pay, C.TOPK)
     tw = tw / jnp.sum(tw, -1, keepdims=True)  # on [T, TOPK], as the reference rounds it
-    le = ti - d * e_loc
-    local = jnp.logical_and(le >= 0, le < e_loc)
-    flat = jax.lax.iota(jnp.int32, ti.size)
-    keys = (jnp.where(local, le, e_loc).reshape(-1) << PICK_BITS) | flat
-    key = jax.lax.sort(keys, is_stable=False)  # keys are distinct
-    hit = (le[:, :, None] == jnp.arange(e_loc, dtype=jnp.int32)).astype(jnp.int32)
-    counts = jnp.sum(hit, (0, 1))
-    meta = jnp.concatenate(
-        [jnp.asarray(li, jnp.int32)[None], counts, jnp.cumsum(counts) - counts]
-    )
     part = expert_pass(meta, key, tw, xs, pay, w, e_loc)
     # bf16 wire: the summed rows are fp8 wire rows already (3 mantissa bits)
     routed = jax.lax.psum_scatter(part, AX, scatter_dimension=0, tiled=True)
