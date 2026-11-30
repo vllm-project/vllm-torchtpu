@@ -147,6 +147,11 @@ def test_parse_reads_every_option():
     assert opts.quadratic_cost and opts.prefix_aware
     assert opts.paw_aging_tok_per_s == 3000
     assert type(opts.paw_aging_tok_per_s) is int
+    # Every field away from its default.
+    section = {**_ENTRY_PREFILL, "paw_aging_tok_per_s": 1234}
+    section["hybrid_state_retention"] = True
+    opts = pp_scheduler_options.parse(section)
+    assert opts.paw_aging_tok_per_s == 1234 and opts.hybrid_state_retention
 
 
 @pytest.mark.parametrize(
