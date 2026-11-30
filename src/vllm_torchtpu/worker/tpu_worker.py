@@ -52,6 +52,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu.compilation import helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
@@ -904,6 +905,7 @@ class TPUWorker(WorkerBase):
         set_torch_threads_for_runtime()
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        helper_cache.configure_if_enabled(self.vllm_config)
         start = time.perf_counter()
         self.model_runner.capture_model()
         compilation_time = time.perf_counter() - start

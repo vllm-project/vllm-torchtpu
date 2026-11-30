@@ -58,8 +58,10 @@ VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 PEER_REPLAY_SCHEDULER_KEY = "peer_replay_scheduler"
 PEER_REPLAY_RUN_ID_KEY = "_peer_replay_run_id"
 
-# Keys that steer profiling, telemetry, scheduling, or standalone sampling
-# subgraphs and never change the compiled backbone graph, so
+HELPER_COMPILE_CACHE_KEY = "helper_compile_cache"
+
+# Keys that steer profiling, telemetry, scheduling, caching, or standalone
+# sampling subgraphs and never change the compiled backbone graph, so
 # `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
@@ -70,6 +72,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         VOCAB_PARALLEL_SAMPLING_KEY,
         PEER_REPLAY_SCHEDULER_KEY,
         PEER_REPLAY_RUN_ID_KEY,
+        HELPER_COMPILE_CACHE_KEY,
     }
 )
 
