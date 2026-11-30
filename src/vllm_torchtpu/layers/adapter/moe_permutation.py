@@ -29,6 +29,8 @@ wins, top-k breaking ties by index).
 
 Table: ``{"L<layer index>": [slot of expert 0, slot of expert 1, ...], ...}``;
 keys starting with ``_`` are comments. Layers without an entry keep identity.
+Redundant-expert placements (VLLM_TPU_MOE_REDUNDANT_PLACEMENT) name the ids
+the router emits, so under a table they name slots.
 """
 
 from __future__ import annotations
@@ -104,13 +106,6 @@ def table() -> dict[int, tuple[int, ...]]:
         raise ValueError(
             "TPU_MOE_EXPERT_PERMUTATION is set, but this model does not apply "
             "it when loading weights (supported: MiniMax-M3); unset it"
-        )
-    if envs.VLLM_TPU_MOE_REDUNDANT_EXPERTS:
-        # Redundant-expert placements name checkpoint experts; under a
-        # permutation the router emits slots instead.
-        raise ValueError(
-            "TPU_MOE_EXPERT_PERMUTATION and VLLM_TPU_MOE_REDUNDANT_EXPERTS "
-            "cannot be combined"
         )
     if envs.VLLM_TPU_MOE_EXPERT_PERMUTATION.strip():
         # The GMM EP path's own permutation (layers/adapter/moe_permute.py)
