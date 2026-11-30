@@ -89,6 +89,7 @@ def _selection_plan(
         width % alignment
         or k % alignment
         or not 0 < k < width
+        or publish % sc.num_lanes
         or publish_fine % sc.num_lanes
     ):
         return None
@@ -180,12 +181,7 @@ def block_topk(
         forced=bool(publish),
         publish=publish,
     )
-    if (
-        plan is None
-        or scores.dtype != jnp.float32
-        or lengths.shape != (rows,)
-        or publish % lanes
-    ):
+    if plan is None or scores.dtype != jnp.float32 or lengths.shape != (rows,):
         raise ValueError("Unsupported block top-k shapes or dtypes")
     block_width, blocks, fetch_limit, fetch_block, resident, buffers = plan
     fold = block_size // maxima_block

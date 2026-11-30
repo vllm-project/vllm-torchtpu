@@ -132,6 +132,12 @@ def test_given_maxima_match_reduced(
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
+def test_unaligned_publish_uses_fallback():
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    assert not is_supported(96, 49408, K, BLOCK, publish=17)
+
+
 def test_folded_publication_selects_tokens_from_fine_blocks():
     """Folded 1M selection uses the 8-key IDs and stable FP32 cutoff ties."""
     if jax.default_backend() != "tpu":
