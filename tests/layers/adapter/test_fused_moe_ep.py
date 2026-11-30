@@ -1379,3 +1379,195 @@ def test_the_built_op_lets_the_kernel_pick_the_tile(monkeypatch):
     rank = jnp.zeros((1, 1), dtype=jnp.int32)
     closures[0](x, None, None, None, None, jnp.zeros((8, 4)), rank)
     assert kernel.call_args.kwargs["capacity"] is None
+
+
+@pytest.mark.parametrize(
+    "activation,expected",
+    [
+        ("situ:4.0:25.0", (4.0, 25.0)),
+        ("situ:4.0:none", (4.0, None)),
+        ("situ", None),
+        ("situ:4.0", None),
+        ("situ:0.0:25.0", None),
+        ("situ:-1.0:25.0", None),
+        ("situ:4.0:0.0", None),
+        ("situ:nan:25.0", None),
+        ("situ:4.0:inf", None),
+        ("gelu", None),
+    ],
+)
+def test_situ_activation_parsing_and_admission(activation, expected):
+    from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
+        _apply_act,
+        is_supported_act_fn,
+        parse_situ_act_fn,
+    )
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import situ_and_mul
+
+    assert parse_situ_act_fn(activation) == expected
+    assert is_supported_act_fn(activation) == (expected is not None)
+    seen = []
+    op = _prebuild(
+        _layer(),
+        activation=activation,
+        build_op=lambda *args, **_kw: seen.append(args) or "op",
+    )
+    if expected is None:
+        assert op is None
+        assert seen == []
+    else:
+        assert op == "op"
+        assert seen[0][3] == activation
+        gate = jnp.asarray([[-3.0, 0.5, 7.0]], dtype=jnp.float32)
+        up = jnp.asarray([[-30.0, 2.0, 40.0]], dtype=jnp.float32)
+        np.testing.assert_allclose(
+            np.asarray(_apply_act(gate, up, activation)),
+            np.asarray(situ_and_mul(gate, up, *expected)),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+
+def _compressed_tensors_mxfp4_layer(
+    hidden=3584, inter=3072, experts=14, use_ep=True, activation="situ"
+):
+    """Kimi-K3 shaped compressed-tensors MXFP4 checkpoint layer."""
+    layer = torch.nn.Module()
+    layer.w13_weight_packed = torch.nn.Parameter(
+        torch.zeros(experts, 2 * inter, hidden // 2, dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.w2_weight_packed = torch.nn.Parameter(
+        torch.zeros(experts, hidden, inter // 2, dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.w13_weight_scale = torch.nn.Parameter(
+        torch.full((experts, 2 * inter, hidden // 32), 127, dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale = torch.nn.Parameter(
+        torch.full((experts, hidden, inter // 32), 127, dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.activation = activation
+    layer.renormalize = True
+    layer.custom_routing_function = None
+    layer.scoring_func = "sigmoid"
+    layer.e_score_correction_bias = torch.zeros(experts * _STUB_EP, dtype=torch.float32)
+    layer.use_grouped_topk = True
+    layer.num_expert_group = 1
+    layer.topk_group = 1
+    layer.routed_scaling_factor = 1.0
+    layer.global_num_experts = experts * _STUB_EP
+    layer.moe_config = SimpleNamespace(
+        experts_per_token=16,
+        is_sequence_parallel=False,
+        activation_situ_beta=4.0,
+        activation_situ_linear_beta=25.0,
+        moe_parallel_config=SimpleNamespace(
+            use_ep=use_ep, pcp_size=1, is_sequence_parallel=False
+        ),
+    )
+    return layer
+
+
+@pytest.mark.parametrize(
+    "fused_enabled,w4a8_enabled,use_ep,configured_block,hidden,inter,expected_block,armed",
+    [
+        (True, True, True, None, 3584, 3072, 64, True),
+        (True, True, True, 128, 3584, 3072, 128, True),
+        (True, True, True, 512, 3584, 3072, 512, True),
+        (True, True, True, 0, 3584, 3072, 0, False),
+        (True, True, True, None, 3584, 3040, None, False),
+        (True, True, True, None, 3552, 3072, None, False),
+        (False, True, True, None, 3584, 3072, None, False),
+        (True, False, True, None, 3584, 3072, None, False),
+        (True, True, False, None, 3584, 3072, None, False),
+    ],
+)
+def test_compressed_tensors_mxfp4_prebuild_w4a8_admission(
+    monkeypatch,
+    fused_enabled,
+    w4a8_enabled,
+    use_ep,
+    configured_block,
+    hidden,
+    inter,
+    expected_block,
+    armed,
+):
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4an_mxfp4 as mod,
+    )
+
+    layer = _compressed_tensors_mxfp4_layer(hidden=hidden, inter=inter, use_ep=use_ep)
+    original_prebuild = bridge.prebuild_fused_moe_ep
+    seen_kwargs = []
+
+    def prebuild(candidate, **kwargs):
+        seen_kwargs.append(kwargs)
+        assert all(w.device.type == "meta" for w in kwargs["weights"])
+        with patch.object(bridge, "prebuild_fused_moe_ep", original_prebuild):
+            return _prebuild(candidate, **kwargs)
+
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", fused_enabled)
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_ENABLE_W4A8", w4a8_enabled)
+    monkeypatch.setattr(bridge, "prebuild_fused_moe_ep", prebuild)
+
+    op, block = mod._prebuild_w4a8(
+        layer,
+        "situ:4.0:25.0",
+        configured_block,
+        device=torch.device("cpu"),
+    )
+    assert (op is not None) == armed
+    assert block == expected_block
+    if armed:
+        assert seen_kwargs[0]["weight_format"] == "fp4"
+        assert seen_kwargs[0]["rhs_qb"] == expected_block
+        assert seen_kwargs[0]["activation"] == "situ:4.0:25.0"
+        assert seen_kwargs[0]["device"] == torch.device("cpu")
+
+
+def test_compressed_tensors_mxfp4_armed_dispatch_and_internal_mk(monkeypatch):
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4an_mxfp4 as mod,
+    )
+
+    method = object.__new__(mod.VllmCompressedTensorsW4ANMxfp4MoEMethod)
+    layer = _compressed_tensors_mxfp4_layer(hidden=128, inter=128, experts=2)
+    layer.w13_weight = torch.nn.Parameter(
+        torch.empty((2, 128, 128), dtype=torch.float4_e2m1fn_x2), requires_grad=False
+    )
+    layer.w2_weight = torch.nn.Parameter(
+        torch.empty((2, 128, 64), dtype=torch.float4_e2m1fn_x2), requires_grad=False
+    )
+    layer.w13_weight_scale = torch.nn.Parameter(
+        torch.ones((2, 2, 1, 256), dtype=torch.float32), requires_grad=False
+    )
+    layer.w2_weight_scale = torch.nn.Parameter(
+        torch.ones((2, 2, 1, 128), dtype=torch.float32), requires_grad=False
+    )
+    bridge.register_fused_scale_buffers(layer)
+    bridge.register_score_bias_buffer(layer)
+
+    monkeypatch.setattr(mod, "enable_pipelined_collective_and_compute", lambda: False)
+    assert not method.supports_internal_mk
+
+    seen = []
+    setattr(
+        method,
+        bridge.FUSED_MOE_EP_OP_ATTR,
+        lambda *args: seen.append(args) or args[0],
+    )
+    monkeypatch.setattr(bridge, "_RANK_BUFFER", torch.zeros((1, 1), dtype=torch.int32))
+    assert method.supports_internal_mk
+
+    x = torch.ones(4, 128, dtype=torch.bfloat16)
+    logits = torch.zeros(4, 4, dtype=torch.float32)
+    out = method.apply_monolithic(layer, x, logits)
+    assert out is x
+    assert len(seen) == 1
+    assert seen[0][3].shape == (2, 2, 256)
+    assert seen[0][4].shape == (2, 2, 128)
+    assert seen[0][7].shape == (4,)

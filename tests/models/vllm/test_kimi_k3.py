@@ -1927,6 +1927,55 @@ def test_sp_moe_reduces_latent_before_norm_and_up_projection(monkeypatch, gather
     assert all(entry[1][-1] == 2 for entry in calls)
 
 
+@pytest.mark.parametrize("fused_ep_armed", [False, True])
+def test_forward_expert_parallel_skips_all_reduce_when_fused_ep_armed(
+    fused_ep_armed: bool,
+) -> None:
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import FUSED_MOE_EP_OP_ATTR
+    from vllm_torchtpu.models.vllm.kimi_k3 import moe as module
+
+    all_reduce_calls: list[torch.Tensor] = []
+
+    class Projection:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __call__(self, x):
+            return self.fn(x), None
+
+    class Group:
+        def all_reduce(self, x):
+            all_reduce_calls.append(x)
+            return x * 2
+
+    quant_method = SimpleNamespace(
+        apply_monolithic=lambda _routed, latent, _logits: latent
+    )
+    if fused_ep_armed:
+        setattr(quant_method, FUSED_MOE_EP_OP_ATTR, "op")
+
+    model = module.KimiMoE.__new__(module.KimiMoE)
+    nn.Module.__init__(model)
+    model.prefill_group = Group()
+    model.gate = Projection(lambda x: torch.zeros(x.shape[0], 896))
+    model.routed_expert_down_proj = None
+    model.routed_expert_norm = None
+    model.routed_expert_up_proj = None
+    model.shared_experts = None
+    model.experts = SimpleNamespace(
+        routed_experts=SimpleNamespace(quant_method=quant_method)
+    )
+
+    x = torch.tensor([[1.0, 2.0]])
+    actual = model._forward_expert_parallel(x, sequence_parallel=False)
+    if fused_ep_armed:
+        assert all_reduce_calls == []
+        torch.testing.assert_close(actual, x)
+    else:
+        assert len(all_reduce_calls) == 1
+        torch.testing.assert_close(actual, x * 2)
+
+
 def test_sp_prefill_trace_accepts_dynamic_token_dimension():
     from vllm_torchtpu.models.vllm.kimi_k3.collective_ops import FusedPrefillCollectives
     from vllm_torchtpu.models.vllm.kimi_k3.model import KimiModel

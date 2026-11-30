@@ -835,6 +835,7 @@ def prebuild_fused_moe_ep(
     rhs_qb=None,
     weights=None,
     supplies_hash_ids=False,
+    device: torch.device | None = None,
 ) -> Any | None:
     """Resolve the mesh and build the fused-EP op for one layer.
 
@@ -951,8 +952,9 @@ def prebuild_fused_moe_ep(
     # The kernel's index is this rank's position in the mesh, which is ordered
     # by device id unless PCP or DCP is on, so it is not necessarily the EP rank;
     # `ep_rank_order` has the mapping.
+    rank_device = layer.w13_weight.device if device is None else device
     _RANK_BUFFER = torch.tensor(
-        [[ep_mesh_index()]], dtype=torch.int32, device=layer.w13_weight.device
+        [[ep_mesh_index()]], dtype=torch.int32, device=rank_device
     )
     mesh_expert_order = _mesh_expert_order(ep)
 
@@ -1085,11 +1087,15 @@ def fused_moe_ep_unsupported_reason(
     packing = 2 if weight_format == "fp4" else 1
     if w2.shape[1] != inter or w2.shape[2] * packing != hidden:
         return f"w2 {tuple(w2.shape)} is not [E, {inter}, {hidden}]"
-    from vllm_torchtpu.kernels.fused_moe.v2.kernel import ACT_FNS
+    from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
+        ACT_FNS,
+        is_supported_act_fn,
+    )
 
-    if activation not in ACT_FNS:
+    if not is_supported_act_fn(activation):
         return (
-            f"activation {activation!r} is not wired to the kernel's ACT_FNS {ACT_FNS}"
+            f"activation {activation!r} is not wired to the kernel's "
+            f"ACT_FNS {ACT_FNS} or situ:<beta>:<linear_beta|none>"
         )
     if weight_format == "fp4":
         if w1.dtype != torch.float4_e2m1fn_x2 or w2.dtype != w1.dtype:
