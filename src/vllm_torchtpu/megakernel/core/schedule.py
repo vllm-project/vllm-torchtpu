@@ -32,6 +32,7 @@ from .errors import MegakernelConfigError
 from .spec import Module
 
 ModuleOrBinding = ModuleBinding | Module
+_NORM_SLOTS = frozenset({"pre_norm", "post_norm"})
 _VALID_OVERRIDE_SLOTS = frozenset({"mixer", "ffn", "pre_norm", "post_norm"})
 
 
@@ -300,10 +301,11 @@ class Schedule:
     overrides: Mapping[int, Mapping[str, Any]] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        _validate_slot_spec(self.mixer, "mixer", allow_none=False)
-        _validate_slot_spec(self.ffn, "ffn", allow_none=False)
-        _validate_slot_spec(self.pre_norm, "pre_norm", allow_none=True)
-        _validate_slot_spec(self.post_norm, "post_norm", allow_none=True)
+        for s_name in ("mixer", "ffn", "pre_norm", "post_norm"):
+            val = getattr(self, s_name)
+            _validate_slot_spec(val, s_name, allow_none=s_name in _NORM_SLOTS)
+            if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                object.__setattr__(self, s_name, tuple(val))
         if not isinstance(self.overrides, Mapping):
             raise MegakernelConfigError(
                 f"Schedule.overrides must be a mapping, got {self.overrides!r}"
@@ -323,7 +325,7 @@ class Schedule:
                     raise MegakernelConfigError(
                         f"Schedule.overrides[{lyr}]: unknown {slot_k!r} ({slot_v!r})"
                     )
-                allow_none = slot_k in ("pre_norm", "post_norm")
+                allow_none = slot_k in _NORM_SLOTS
                 if (not allow_none and not _is_module_or_binding(slot_v)) or (
                     allow_none
                     and slot_v is not None

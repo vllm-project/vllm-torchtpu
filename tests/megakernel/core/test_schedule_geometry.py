@@ -274,7 +274,9 @@ def test_model_geometry_properties_shrink_check_and_pool_backend():
         )
     )
     for bad_cache, bad_ctx in (
+        (CacheExec(paged_kv=True, page_size=0, num_pages=8), 256),
         (CacheExec(paged_kv=True, page_size=64, num_pages=8), 256),
+        (CacheExec(paged_kv=True, page_size=128, num_pages=8), 0),
         (CacheExec(paged_kv=True, page_size=128, num_pages=8), 200),
         (CacheExec(paged_kv=True, page_size=128, num_pages=0), 256),
         (
@@ -285,9 +287,17 @@ def test_model_geometry_properties_shrink_check_and_pool_backend():
         with pytest.raises(MegakernelConfigError, match="Invalid paged_kv config"):
             mg.check(ExecSpec(R=2, B=2, T=1, ctx=bad_ctx, cache=bad_cache))
 
-    # `check()` validation errors (MoE divisibility/bounds, `% 128` > 0, and GDN).
+    # `check()` validation errors (ROT bounds, MoE divisibility/bounds, `% 128`, GDN).
     with pytest.raises(MegakernelConfigError, match="divisible by att_every"):
         dataclasses.replace(mg, L=5).check(ExecSpec(R=2, B=2, T=1, ctx=128))
+    for bad_rot in (0, 63, mg.HD + 2):
+        with pytest.raises(
+            MegakernelConfigError,
+            match=rf"ROT={bad_rot} must be a positive even integer <= HD \({mg.HD}\)",
+        ):
+            dataclasses.replace(mg, ROT=bad_rot).check(ExecSpec(R=2, B=2, T=1, ctx=128))
+    with pytest.raises(MegakernelConfigError, match="Invalid E=64, nh=4"):
+        dataclasses.replace(mg, E=64).check(ExecSpec(R=2, B=2, T=1, ctx=128))
     with pytest.raises(MegakernelConfigError, match="Invalid B=3, T=2"):
         mg.check(ExecSpec(R=2, B=3, T=2, ctx=128))
     with pytest.raises(MegakernelConfigError, match="divisible by R=8"):
@@ -480,12 +490,26 @@ def test_schedule_every_and_from_hf_layer_types_resolution_and_errors():
         ffn=moe,
         overrides={6: {"ffn": moe}},
     )
-    sched_seq_norms = Schedule(
-        mixer=[gdn, attn],
-        ffn=[moe, alt_moe],
-        pre_norm=[in_norm, None],
-        post_norm=[None, post_norm],
-    ).resolve({}, 2)
+    mixer_list = [gdn, attn]
+    ffn_list = [moe, alt_moe]
+    pre_list: list[Any] = [in_norm, None]
+    post_list: list[Any] = [None, post_norm]
+    sched_seq = Schedule(
+        mixer=mixer_list,
+        ffn=ffn_list,
+        pre_norm=pre_list,
+        post_norm=post_list,
+    )
+    mixer_list.clear()
+    ffn_list.clear()
+    pre_list.clear()
+    post_list.clear()
+    assert isinstance(sched_seq.mixer, tuple) and isinstance(sched_seq.ffn, tuple)
+    assert isinstance(sched_seq.pre_norm, tuple) and isinstance(
+        sched_seq.post_norm, tuple
+    )
+    assert isinstance(hash(sched_seq), int)
+    sched_seq_norms = sched_seq.resolve({}, 2)
     assert sched_seq_norms.pre_norm == (in_norm, None)
     assert sched_seq_norms.post_norm == (None, post_norm)
 
