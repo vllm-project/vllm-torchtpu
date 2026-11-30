@@ -350,7 +350,10 @@ class _QueryBlock(common.DenseQueryBlock):
         rows = k.row_ids(query)
         weight = jnp.concatenate([k.weights[r][:, None] for r in rows])
         weight = _head_order(weight, k.q_tile, k.sublanes)
-        self.reduction = weight, k.selector * weight.T
+        self.reduction = (
+            weight,
+            common._weighted_selector(k.selector, k.weights, rows, sublanes=k.sublanes),
+        )
         queries = k.queries[pl.ds(q_slot * k.q_tile, k.q_tile)]
         queries = queries.reshape(k.q_tile * k.heads, k.dim)
         self.lhs = _head_order(queries, k.q_tile, k.sublanes)
@@ -426,7 +429,7 @@ def fp8_paged_mqa_logits(
         config,
         query_tile=tile,
         key_tile=key_tile,
-        issue_depth=depth or config.issue_depth,
+        issue_depth=depth or 8,
     )
     block = block_maxima
     output = common.DenseOutput(tokens, max_model_len, block)

@@ -51,17 +51,55 @@ def _head_groups(queries, heads, sublanes):
 
 def _head_order(x, queries, sublanes):
     heads, width = x.shape[0] // queries, x.shape[-1]
-    x = x.reshape(queries, 2, heads // 2, width)
+    x = x.reshape(queries, heads, width)
     parts = []
-    for start, count, _, _ in _head_groups(queries, heads, sublanes):
-        rows = x[start : start + count].transpose(2, 0, 1, 3)
+    for start, count, groups, copies in _head_groups(queries, heads, sublanes):
+        part = x[start : start + count]
         if x.dtype == jnp.float32:
-            rows = pltpu.pack_elementwise(
-                (rows[:, :, 0], rows[:, :, 1]), packed_dtype=jnp.bfloat16
-            )
-        parts.append(rows.reshape(-1, width))
+            low = part[:, : heads // 2].transpose(1, 0, 2)
+            high = part[:, heads // 2 :].transpose(1, 0, 2)
+            part = pltpu.pack_elementwise((low, high), packed_dtype=jnp.bfloat16)
+        else:
+            part = part.reshape(count, 2, groups, copies, width)
+            part = part.transpose(2, 3, 0, 1, 4)
+        parts.append(part.reshape(-1, width))
     ordered = jnp.concatenate(parts)
     return pltpu.bitcast(ordered, jnp.bfloat16) if x.dtype == jnp.float32 else ordered
+
+
+def _head_columns(queries, heads, sublanes):
+    """Head index of each head-ordered row, matching `_head_order`.
+
+    Built from iota arithmetic so Pallas kernels capture no constants.
+    """
+    j = lax.broadcasted_iota(jnp.int32, (1, queries * heads), 1)
+    columns = jnp.zeros_like(j)
+    for start, count, groups, copies in _head_groups(queries, heads, sublanes):
+        # Part rows follow (group, copy, query, half) of a [count, 2, groups,
+        # copies] block; the head is half * groups * copies + group * copies + copy.
+        local = j - start * heads
+        half, copy = local % 2, local // (2 * count) % copies
+        group = local // (2 * count * copies)
+        inside = (local >= 0) & (local < count * heads)
+        head = half * (groups * copies) + group * copies + copy
+        columns = jnp.where(inside, head, columns)
+    return columns
+
+
+def _weighted_selector(selector, weights, rows, *, sublanes):
+    """Fold per-query head weights into the MXU head-reduction selector."""
+    queries, heads = selector.shape[0], weights.shape[-1]
+    columns = _head_columns(queries, heads, sublanes)
+    spread = lax.broadcasted_iota(jnp.int32, (heads, queries * heads), 0) == columns
+    # Row i holds query i's weights at its head-ordered product columns. The
+    # one-hot BF16 pass is exact for the BF16 weights the selector keeps.
+    rows = jnp.concatenate([weights[r][None, :] for r in rows])
+    expanded = lax.dot(
+        rows.astype(jnp.bfloat16),
+        spread.astype(jnp.bfloat16),
+        preferred_element_type=jnp.float32,
+    )
+    return (selector.astype(jnp.float32) * expanded).astype(jnp.bfloat16)
 
 
 def _paired_operands(x, plan, heads, *, features=False):

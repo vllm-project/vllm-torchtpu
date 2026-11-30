@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Paged FP8 MQA logits v2, based on c4f8de3624 with grouped decode support."""
+"""Paged FP8 MQA logits with packed multi-fragment scoring on TPU."""
 
 from dataclasses import replace
 from functools import partial, reduce
+from inspect import unwrap
 from itertools import accumulate
 from typing import cast
 
@@ -18,6 +19,7 @@ from vllm_torchtpu import envs
 from . import common, tuned
 from .cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout
 from .common import _dma_rows, _paired_scores, _reduce_heads
+from .dense_logits import fp8_paged_mqa_logits as score_generic_tiles
 from .tuned import PACKED_FP8_MQA_CONFIG
 
 
@@ -347,7 +349,7 @@ class _QueryBlock(common.DenseQueryBlock):
             self.future_table = self.page_slot(jnp.where(active, future, tile))
             pl.when(active)(partial(self.load_table, future, wait=True))
             fetch = partial(self.prefill, future, pages, wait=False)
-            pl.when(active & ~clean)(fetch)
+            pl.when(active & jnp.logical_not(clean))(fetch)
 
             sizes = (*range(step, k.fragments, step), k.fragments)
             branches = tuple(partial(emit, n, prefetch=True) for n in sizes)
@@ -399,8 +401,12 @@ class _QueryBlock(common.DenseQueryBlock):
             self.lhs, self.weights = pack(q, features=True), pack(weight)
         else:
             order = partial(common._head_order, queries=k.q_tile, sublanes=k.sublanes)
-            self.lhs, weight = order(q), order(jnp.concatenate(weights)[:, None])
-            self.reduction = weight, k.selector * weight.T
+            self.lhs = order(q)
+            weight = order(jnp.concatenate([w[:, None] for w in weights]))
+            selector = common._weighted_selector(
+                k.selector, k.weights, rows, sublanes=k.sublanes
+            )
+            self.reduction = weight, selector
         if k.tiles == 1:
             pl.when(scored)(partial(self.step_tile, jnp.int32(0), None))
         else:
@@ -456,6 +462,25 @@ def fp8_paged_mqa_logits(
     key_tile = tuned.paged_mqa_key_tile(
         max_model_len, layout.page_size, config.key_tile
     )
+    # A balanced K tile can end partway through a packed fragment group.
+    # The generic pipeline handles this layout without unrolling v2's tail.
+    if key_tile % (_GROUP * info.mxu_column_size):
+        return unwrap(score_generic_tiles)(
+            q,
+            kv_cache,
+            weights,
+            context_lens,
+            block_table,
+            query_start_loc=query_start_loc,
+            max_model_len=max_model_len,
+            q_scale=q_scale,
+            query_size=query_size,
+            cache_layout=layout,
+            query_start=query_start,
+            query_count=query_count,
+            reuse_keys=reuse_keys,
+            block_maxima=block_maxima,
+        )
     # Allow the largest banks to use 29-bit row addresses.
     row_shift = 4 if max(bank.shape[0] for bank in banks) <= 1 << 27 else 2
     table, valid_pages = common._dense_page_table(
