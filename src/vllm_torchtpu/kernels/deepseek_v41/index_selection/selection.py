@@ -15,6 +15,7 @@ from vllm_torchtpu.kernels.deepseek_v41.indexer import pipeline_score_topk
 
 from . import block_topk, streaming_topk
 from .fp8.cache import PackedFP8Layout
+from .fp8.dense_logits import fp8_paged_mqa_logits as score_resident_keys
 from .fp8.dense_logits_v2 import fp8_paged_mqa_logits
 from .fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
@@ -166,11 +167,13 @@ def select_topk_indices(
                 )
             # Pipelined tiles inline inside the outer model jit so scheduling
             # metadata reaches the Pallas call instead of the inner jit boundary.
-            scorer = (
-                inspect.unwrap(fp8_paged_mqa_logits)
-                if use_pipeline
-                else fp8_paged_mqa_logits
-            )
+            reuse_keys = prefill_chunk_rows is not None and capacity == key_tile
+            # A single resident K tile serves successive prefill query chunks.
+            scorer = score_resident_keys if reuse_keys else fp8_paged_mqa_logits
+            if use_pipeline:
+                scorer = inspect.unwrap(scorer)
+            if not reuse_keys:
+                scorer = functools.partial(scorer, visible_only=True)
             scores = scorer(
                 queries,
                 banks,
@@ -188,13 +191,12 @@ def select_topk_indices(
                 cache_layout=layout,
                 query_start=start if shared else 0,
                 query_count=rows,
-                reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
+                reuse_keys=reuse_keys,
                 # The scorer holds every score; reducing them there saves block
                 # top-k a SparseCore pass over the whole visible row.
                 block_maxima=maxima_block
                 if selection_block is not None and not resident
                 else 0,
-                visible_only=True,
             )
             if group is None:
                 return scores
