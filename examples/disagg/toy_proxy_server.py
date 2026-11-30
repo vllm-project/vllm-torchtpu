@@ -1,26 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 
 import argparse
 import asyncio
 import codecs
+import hashlib
 import itertools
+import json
 import logging
 import os
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -29,8 +21,151 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
+# q38 proxy form gate (q38 MERGE-1124, 2026-11-24). Q38_PROXY_FORM unset or
+# empty: this file runs exactly as before. Q38_PROXY_FORM=<name>: the proxy a
+# q38 dash point ran, stored byte for byte in
+# _q38_proxy_forms/toy_proxy_server_<name>.py next to this file, runs in its
+# place as __main__ with this process's argv, and this file stops there.
+# Names: w3 (q38 w3 2bc75911f5), k (q38 K line 9f0c924d16), opener (q38
+# 139d15a14e, PROXY_AFFINITY_KEY=opener). Table: q38_bands/merge_1124/README.md.
+_q38_proxy_form = os.environ.get("Q38_PROXY_FORM", "").strip()
+if _q38_proxy_form:
+    if _q38_proxy_form not in ("w3", "k", "opener"):
+        raise RuntimeError(
+            "Q38_PROXY_FORM must be unset or one of w3, k, opener "
+            f"(got {_q38_proxy_form!r})"
+        )
+    if __name__ != "__main__":
+        raise ImportError(
+            "Q38_PROXY_FORM selects the proxy entry point; run this file, "
+            "do not import it"
+        )
+    import runpy as _q38_runpy
+    import sys as _q38_sys
+
+    _q38_proxy_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "_q38_proxy_forms",
+        f"toy_proxy_server_{_q38_proxy_form}.py",
+    )
+    print(
+        f"q38 proxy form gate: Q38_PROXY_FORM={_q38_proxy_form} "
+        f"runs {_q38_proxy_path}",
+        file=_q38_sys.stderr,
+        flush=True,
+    )
+    _q38_runpy.run_path(_q38_proxy_path, run_name="__main__")
+    raise SystemExit(0)
+del _q38_proxy_form
+
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
+
+_ROUTING_POLICIES = ("round_robin", "least_loaded", "sticky")
+# Decode-only PROXY_DECODE_ROUTING values served by _DecodeSessionAffinity.
+_DECODE_AFFINITY_POLICIES = ("session_affinity", "prefix_affinity")
+
+
+class _LegRouter:
+    """Picks the instance of one leg (prefill or decode) for each request.
+
+    round_robin cycles through the instances. least_loaded takes the one with
+    the fewest requests in flight through this proxy. sticky keeps a
+    conversation (the request's affinity header) on the instance that served
+    its previous turn, which holds that turn's KV: the key's instance is kept
+    while it has fewer than ``max_inflight`` requests in flight (0 is no cap).
+    A key seen for the first time, or one whose instance is at the cap, goes to
+    the least loaded instance and the key moves there; when that one is at the
+    cap too, the key stays where it is. A request without the header goes to
+    the least loaded instance and pins nothing. Least loaded ties go to the
+    instance owning fewer conversations, then to the one sent fewer requests.
+
+    acquire and release run on the event loop only (never in a threadpool), so
+    the counts need no lock.
+    """
+
+    def __init__(
+        self,
+        leg: str,
+        num_instances: int,
+        policy: str,
+        max_inflight: int,
+        log_interval_s: float,
+    ):
+        if policy not in _ROUTING_POLICIES:
+            raise ValueError(
+                f"{leg} routing must be one of {', '.join(_ROUTING_POLICIES)}, "
+                f"got {policy!r}"
+            )
+        self.leg = leg
+        self.policy = policy
+        self.max_inflight = max(0, max_inflight)
+        self.inflight = [0] * num_instances
+        self.dispatched = [0] * num_instances
+        self.owned = [0] * num_instances
+        self.owner: dict[str, int] = {}
+        self.routes = {"sticky": 0, "new": 0, "spill": 0, "full": 0, "nokey": 0}
+        self._cycle = itertools.cycle(range(num_instances))
+        self._log_interval_s = log_interval_s
+        self._next_log = time.monotonic() + log_interval_s
+
+    def _least_loaded(self) -> int:
+        return min(
+            range(len(self.inflight)),
+            key=lambda i: (self.inflight[i], self.owned[i], self.dispatched[i], i),
+        )
+
+    def acquire(self, key: str | None) -> tuple[int, str]:
+        """Returns the instance index and how it was chosen."""
+        if self.policy == "round_robin":
+            idx, route = next(self._cycle), "rr"
+        elif self.policy == "least_loaded":
+            idx, route = self._least_loaded(), "least"
+        elif not key:
+            idx, route = self._least_loaded(), "nokey"
+        else:
+            prev = self.owner.get(key)
+            if prev is not None and (
+                self.max_inflight == 0 or self.inflight[prev] < self.max_inflight
+            ):
+                idx, route = prev, "sticky"
+            else:
+                idx = self._least_loaded()
+                if prev is None:
+                    route = "new"
+                elif self.inflight[idx] >= self.max_inflight:
+                    idx, route = prev, "full"
+                else:
+                    route = "spill"
+                if idx != prev:
+                    if prev is not None:
+                        self.owned[prev] -= 1
+                    self.owned[idx] += 1
+                    self.owner[key] = idx
+        if route in self.routes:
+            self.routes[route] += 1
+        self.inflight[idx] += 1
+        self.dispatched[idx] += 1
+        self._maybe_log()
+        return idx, route
+
+    def release(self, idx: int) -> None:
+        self.inflight[idx] -= 1
+
+    def _maybe_log(self) -> None:
+        if self._log_interval_s <= 0:
+            return
+        now = time.monotonic()
+        if now >= self._next_log:
+            self._next_log = now + self._log_interval_s
+            routes = " ".join(f"{k}={v}" for k, v in self.routes.items())
+            print(
+                f"PERF PROXY routing leg={self.leg} policy={self.policy} "
+                f"max_inflight={self.max_inflight} inflight={self.inflight} "
+                f"dispatched={self.dispatched} owned={self.owned} "
+                f"keys={len(self.owner)} {routes}",
+                flush=True,
+            )
 
 
 class _ProxyLatencyTracker:
@@ -80,53 +215,6 @@ def _proxy_latency_interval() -> float:
 _PROXY_LATENCY = _ProxyLatencyTracker(_proxy_latency_interval())
 
 
-class _DecodeRouter:
-    """Picks a decode instance once a request's prefill returns.
-
-    round_robin cycles through the instances. least_loaded picks the one with
-    the fewest requests in flight through this proxy, ties round robin. The
-    counts change only on the event loop, so no lock is needed.
-    """
-
-    def __init__(self, num_decodes: int, policy: str, log_interval_s: float):
-        self.policy = policy
-        self.inflight = [0] * num_decodes
-        self.dispatched = [0] * num_decodes
-        self._cycle = itertools.cycle(range(num_decodes))
-        self._log_interval_s = log_interval_s
-        self._next_log = time.monotonic() + log_interval_s
-
-    def acquire(self) -> int:
-        if self.policy == "least_loaded":
-            low = min(self.inflight)
-            # Some index holds the minimum, so this stops within one lap.
-            for _ in range(len(self.inflight)):
-                idx = next(self._cycle)
-                if self.inflight[idx] == low:
-                    break
-        else:
-            idx = next(self._cycle)
-        self.inflight[idx] += 1
-        self.dispatched[idx] += 1
-        self._maybe_log()
-        return idx
-
-    def release(self, idx: int) -> None:
-        self.inflight[idx] -= 1
-
-    def _maybe_log(self) -> None:
-        if self._log_interval_s <= 0:
-            return
-        now = time.monotonic()
-        if now >= self._next_log:
-            self._next_log = now + self._log_interval_s
-            print(
-                f"PERF PROXY decode_routing policy={self.policy} "
-                f"dispatched={self.dispatched} inflight={self.inflight}",
-                flush=True,
-            )
-
-
 def _env_int(name: str, default: int) -> int:
     try:
         return int(os.getenv(name, str(default)))
@@ -165,6 +253,13 @@ def _env_float(name: str, default: float) -> float:
 _PRE_SEND_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _MAX_ATTEMPTS = max(1, _env_int("PROXY_MAX_ATTEMPTS", 5))
 _RETRY_BASE_DELAY_S = _env_float("PROXY_RETRY_BASE_DELAY_S", 0.5)
+
+# A prefill reply without kv_transfer_params fails the request instead of going
+# to decode, which would prefill the whole prompt itself inside a token budget
+# sized for decode rows (4 x max_num_seqs) and make no progress on it.
+# PROXY_FORWARD_WITHOUT_KV_PARAMS=1 forwards it anyway, for producers that skip
+# short prompts on purpose (the PCP short-prefix bypass in tpu_connector.py).
+_FORWARD_WITHOUT_KV_PARAMS = _env_int("PROXY_FORWARD_WITHOUT_KV_PARAMS", 0) == 1
 
 
 def _log_unsafe_transport_failure(
@@ -345,19 +440,59 @@ async def lifespan(app: FastAPI):
             }
         )
 
-    # Initialize round-robin iterators
-    app.state.prefill_iterator = itertools.cycle(range(len(app.state.prefill_clients)))
-    app.state.decode_router = _DecodeRouter(
+    # PROXY_<LEG>_ROUTING picks each leg's instance: round_robin (default),
+    # least_loaded, or sticky by the PROXY_AFFINITY_HEADER request header
+    # (aiperf sends one X-Correlation-ID per conversation), with
+    # PROXY_<LEG>_STICKY_MAX_INFLIGHT as sticky's per-instance cap.
+    log_interval_s = _proxy_latency_interval()
+    app.state.affinity_header = os.getenv("PROXY_AFFINITY_HEADER", "X-Correlation-ID")
+    app.state.prefill_router = _LegRouter(
+        "prefill",
+        len(app.state.prefill_clients),
+        os.getenv("PROXY_PREFILL_ROUTING", "round_robin").strip().lower(),
+        _env_int("PROXY_PREFILL_STICKY_MAX_INFLIGHT", 0),
+        log_interval_s,
+    )
+    # PROXY_DECODE_ROUTING=session_affinity|prefix_affinity (form-ox) selects the
+    # prompt-digest decode router below instead of _LegRouter's decode policy;
+    # _LegRouter then stays at round_robin and is not used for decode.
+    decode_policy = os.getenv("PROXY_DECODE_ROUTING", "round_robin").strip().lower()
+    if decode_policy in _DECODE_AFFINITY_POLICIES:
+        decode_policy = "round_robin"
+    app.state.decode_router = _LegRouter(
+        "decode",
         len(app.state.decode_clients),
-        global_args.decode_routing,
-        _proxy_latency_interval(),
+        decode_policy,
+        _env_int("PROXY_DECODE_STICKY_MAX_INFLIGHT", 0),
+        log_interval_s,
     )
 
     print(
         f"Initialized {len(app.state.prefill_clients)} prefill clients "
-        f"and {len(app.state.decode_clients)} decode clients "
-        f"(decode routing: {global_args.decode_routing})."
+        f"and {len(app.state.decode_clients)} decode clients."
     )
+    print(
+        "Routing: "
+        + " ".join(
+            f"{r.leg}={r.policy}(max_inflight={r.max_inflight or 'none'})"
+            for r in (app.state.prefill_router, app.state.decode_router)
+        )
+        + f" affinity_header={app.state.affinity_header}",
+        flush=True,
+    )
+    app.state.decode_affinity = _make_decode_affinity(len(app.state.decode_clients))
+    if app.state.decode_affinity is not None:
+        print(f"Decode routing: {app.state.decode_affinity.describe()}", flush=True)
+
+    # PROXY_Q38_DECPC_IDENTITY=1: the decode prefix-cache identity driver
+    # (q38_decpc_identity.py); /healthcheck answers 503 until it finishes.
+    if os.getenv("PROXY_Q38_DECPC_IDENTITY", "0") == "1":
+        import q38_decpc_identity
+
+        _Q38_IDENTITY["done"] = False
+        app.state.q38_identity = asyncio.create_task(
+            q38_decpc_identity.start(app, global_args.port, _Q38_IDENTITY)
+        )
 
     yield
 
@@ -398,13 +533,6 @@ def parse_args():
     parser.add_argument(
         "--decoder-ports", "--decoder-port", type=int, nargs="+", default=[9400]
     )
-    parser.add_argument(
-        "--decode-routing",
-        choices=["round_robin", "least_loaded"],
-        default=os.getenv("PROXY_DECODE_ROUTING", "round_robin"),
-        help="How a request picks its decode instance once prefill returns: "
-        "round_robin, or least_loaded (fewest requests in flight here).",
-    )
 
     args = parser.parse_args()
 
@@ -424,22 +552,175 @@ def parse_args():
     return args
 
 
-def get_next_client(app, service_type: str):
-    """
-    Get the next client in round-robin fashion.
+class _DecodeSessionAffinity:
+    """Decode-session affinity (PROXY_DECODE_ROUTING=session_affinity; any other
+    value, or unset, keeps the round robin).
 
-    Args:
-        app: The FastAPI app instance
-        service_type: 'prefill'
+    With a decode prefix cache, a returning conversation turn only hits if it
+    reaches the decode instance that holds its earlier KV; a round robin over D
+    decodes finds it about 1 time in D. This router sends a returning turn back
+    to the decode that served the conversation's previous request.
 
-    Returns:
-        The next client to use
+    * Key: the request's prompt as bytes, prefix-stable across turns. Chat: the
+      tools, then each message as sorted-key JSON, one per line, so turn k's key
+      is a byte prefix of turn k+1's. Completions: the prompt text, or its token
+      ids joined by commas. Batched prompts get no key (routed cold).
+    * Digests: cumulative blake2b over fixed-size chunks of the key. For each
+      digest the router keeps the decode that last served it and the first
+      digest that ever followed it ("next").
+    * Returning turn ("sticky"): the request's deepest known digest was the END
+      of an earlier request (no next recorded). Its decode is the target.
+    * A request that only shares a head with other conversations (a common
+      system prompt) matches a digest that an earlier chain continued past
+      ("branch"): it is not a returning turn and goes to the least-loaded
+      decode, as does a request with no known digest ("cold"). Limitation: a
+      conversation whose first request ends less than one chunk past a shared
+      head is indistinguishable from that head, so its second turn routes as
+      a branch; from the turn after, it is sticky.
+    * Guard: with max_skew > 0, a sticky target holding more than max_skew
+      in-flight requests above the least-loaded decode is overridden ("guard").
+    * Load: in-flight requests per decode, from the decode choice until the
+      decode stream ends. Ties go round robin.
+    * PROXY_DECODE_ROUTING=prefix_affinity (q38 CACHE-3; rule "longest") routes
+      to the decode that last served the request's LONGEST known prefix, shared
+      heads included ("prefix" when it is not a returning turn), with
+      LEV-CACHE's bounded load instead of max_skew: a target whose in-flight
+      count exceeds (1 + slack) x the mean over decodes + 1 is overridden
+      ("guard"; the rule of vllm_torchtpu/core/dp_affinity.py within_bound on
+      q38-o4-affine). Decodes are the (host, port) endpoints in the order given,
+      so two decode servers on one host are two targets.
     """
-    if service_type == "prefill":
-        client_idx = next(app.state.prefill_iterator)
-        return app.state.prefill_clients[client_idx]
-    else:
-        raise ValueError(f"Unknown service type: {service_type}")
+
+    def __init__(self, n_decodes: int, chunk: int = 2048, max_skew: int = 16,
+                 max_entries: int = 2_000_000, rule: str = "sticky",
+                 slack: float | None = None) -> None:
+        if n_decodes < 1:
+            raise ValueError(f"n_decodes must be >= 1, got {n_decodes}")
+        if rule not in ("sticky", "longest"):
+            raise ValueError(f"rule must be 'sticky' or 'longest', got {rule!r}")
+        self.rule = rule
+        self.slack = None if slack is None else max(0.0, float(slack))
+        self.n = n_decodes
+        self.chunk = max(64, int(chunk))
+        self.max_skew = max(0, int(max_skew))
+        self.max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        # digest -> [decode that last served it, first digest that followed it or None]
+        self.entries: OrderedDict[bytes, list] = OrderedDict()
+        self.inflight = [0] * n_decodes
+        self._reqs: dict[str, int] = {}
+        self._tie = 0
+        self.counts = {"sticky": 0, "cold": 0, "branch": 0, "prefix": 0, "guard": 0}
+
+    @staticmethod
+    def key(req_data: dict) -> bytes:
+        messages = req_data.get("messages")
+        if isinstance(messages, list):
+            parts = []
+            if req_data.get("tools") is not None:
+                parts.append(json.dumps(req_data["tools"], sort_keys=True, ensure_ascii=False,
+                                        separators=(",", ":")))
+            for m in messages:
+                parts.append(json.dumps(m, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+            return ("\n".join(parts) + "\n").encode("utf-8", errors="ignore")
+        prompt = req_data.get("prompt")
+        if isinstance(prompt, str):
+            return prompt.encode("utf-8", errors="ignore")
+        if isinstance(prompt, list) and prompt and all(type(t) is int for t in prompt):
+            return (",".join(map(str, prompt)) + ",").encode()
+        return b""
+
+    def hashes(self, raw: bytes) -> list[bytes]:
+        out: list[bytes] = []
+        h = hashlib.blake2b(digest_size=16)
+        for i in range(0, len(raw) - self.chunk + 1, self.chunk):
+            h.update(raw[i : i + self.chunk])
+            out.append(h.digest())
+        return out
+
+    def _least(self) -> int:
+        lo = min(self.inflight)
+        for k in range(self.n):
+            d = (self._tie + k) % self.n
+            if self.inflight[d] == lo:
+                self._tie = (d + 1) % self.n
+                return d
+        raise AssertionError("unreachable")
+
+    def choose(self, hs: list[bytes], req_id: str) -> tuple[int, str, int]:
+        """(decode index, reason, matched chunks) for a request with digests hs."""
+        with self._lock:
+            depth, target, reason = 0, None, "cold"
+            for i in range(len(hs) - 1, -1, -1):
+                ent = self.entries.get(hs[i])
+                if ent is None:
+                    continue
+                depth = i + 1
+                nxt = hs[i + 1] if i + 1 < len(hs) else None
+                if ent[1] is None or ent[1] == nxt:
+                    target, reason = ent[0], "sticky"
+                elif self.rule == "longest":
+                    target, reason = ent[0], "prefix"
+                else:
+                    reason = "branch"
+                break
+            if target is not None and self.max_skew and self.inflight[target] > min(self.inflight) + self.max_skew:
+                target, reason = None, "guard"
+            if (target is not None and self.slack is not None
+                    and self.inflight[target] > (1.0 + self.slack) * sum(self.inflight) / self.n + 1.0):
+                target, reason = None, "guard"
+            pick = target if target is not None else self._least()
+            self.inflight[pick] += 1
+            self._reqs[req_id] = pick
+            for i, d in enumerate(hs):
+                ent = self.entries.get(d)
+                nxt = hs[i + 1] if i + 1 < len(hs) else None
+                if ent is None:
+                    self.entries[d] = [pick, nxt]
+                else:
+                    ent[0] = pick
+                    if ent[1] is None:
+                        ent[1] = nxt
+                    self.entries.move_to_end(d)
+            while len(self.entries) > self.max_entries:
+                self.entries.popitem(last=False)
+            self.counts[reason] += 1
+            return pick, reason, depth
+
+    def done(self, req_id: str) -> None:
+        with self._lock:
+            d = self._reqs.pop(req_id, None)
+            if d is not None:
+                self.inflight[d] = max(0, self.inflight[d] - 1)
+
+    def describe(self) -> str:
+        mode = "session_affinity" if self.rule == "sticky" else "prefix_affinity"
+        return (f"{mode} decodes={self.n} chunk={self.chunk} max_skew={self.max_skew} "
+                f"max_entries={self.max_entries} rule={self.rule} slack={self.slack}")
+
+
+def _make_decode_affinity(n_decodes: int) -> "_DecodeSessionAffinity | None":
+    """The decode affinity router for PROXY_DECODE_ROUTING=session_affinity (DECPC: sticky
+    returning turns, max_skew guard) or prefix_affinity (q38 CACHE-3: longest prefix incl.
+    shared heads, bounded load (1 + slack) x mean + 1, max_skew off); else None (round robin)."""
+    mode = os.getenv("PROXY_DECODE_ROUTING", "round_robin").strip().lower()
+    if mode == "session_affinity":
+        return _DecodeSessionAffinity(
+            n_decodes,
+            chunk=_env_int("PROXY_DECODE_AFFINITY_CHUNK", 2048),
+            max_skew=_env_int("PROXY_DECODE_AFFINITY_MAX_SKEW", 16),
+            max_entries=_env_int("PROXY_DECODE_AFFINITY_MAX_ENTRIES", 2_000_000),
+        )
+    if mode == "prefix_affinity":
+        return _DecodeSessionAffinity(
+            n_decodes,
+            chunk=_env_int("PROXY_DECODE_AFFINITY_CHUNK", 2048),
+            max_skew=_env_int("PROXY_DECODE_AFFINITY_MAX_SKEW", 0),
+            max_entries=_env_int("PROXY_DECODE_AFFINITY_MAX_ENTRIES", 2_000_000),
+            rule="longest",
+            slack=_env_float("PROXY_DECODE_AFFINITY_SLACK", 0.25),
+        )
+    return None
 
 
 async def send_request_to_prefill(
@@ -557,10 +838,66 @@ async def stream_from_decode(
             raise
 
 
+def _prefill_usage_log(response_json: Any) -> str:
+    """`` prompt_tokens=P cached_tokens=C`` from the prefill's usage, if any.
+
+    With --enable-prompt-tokens-details the prefill reports how many prompt
+    tokens its own prefix cache supplied; joined by kv_uuid with the decode's
+    Stage-3 load line (skip_tokens), it shows per request where the decode's
+    local hit reaches beyond the prefill's (decode_prefix_cache.md §13)."""
+    usage = response_json.get("usage") if isinstance(response_json, dict) else None
+    if not isinstance(usage, dict):
+        return ""
+    out = ""
+    if isinstance(usage.get("prompt_tokens"), int):
+        out += f" prompt_tokens={usage['prompt_tokens']}"
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+        out += f" cached_tokens={details['cached_tokens']}"
+    return out
+
+
+_Q38_PREAMBLE_BLOCK = (
+    "[Padding block {i}] This block is neutral padding and carries no "
+    "information about the task. Ignore every padding block and answer only "
+    "the request that follows the padding.\n"
+)
+
+
+def _q38_apply_preamble(req_data: dict) -> dict:
+    """PROXY_Q38_PREAMBLE_REPEATS=N (> 0): prepend the same N-block text
+    preamble to every completion prompt or chat conversation, so every request
+    shares a long common prefix. An accuracy gate for the decode prefix cache
+    sets it in BOTH arms: identical prompts, and with decode caching on every
+    request after the first adopts the shared prefix the decode already holds
+    (a cross-request hit, like a returning turn). Token-id prompts are left
+    unchanged."""
+    repeats = _env_int("PROXY_Q38_PREAMBLE_REPEATS", 0)
+    if repeats <= 0:
+        return req_data
+    text = "".join(_Q38_PREAMBLE_BLOCK.format(i=i + 1) for i in range(repeats))
+    out = dict(req_data)
+    prompt = out.get("prompt")
+    if isinstance(prompt, str):
+        out["prompt"] = text + prompt
+    elif isinstance(prompt, list) and prompt and all(isinstance(p, str) for p in prompt):
+        out["prompt"] = [text + p for p in prompt]
+    messages = out.get("messages")
+    if isinstance(messages, list) and messages:
+        messages = [dict(m) for m in messages]
+        first = messages[0]
+        if first.get("role") == "system" and isinstance(first.get("content"), str):
+            first["content"] = text + first["content"]
+        else:
+            messages.insert(0, {"role": "system", "content": text.rstrip("\n")})
+        out["messages"] = messages
+    return out
+
+
 async def _handle_completions(api: str, request: Request):
     try:
         t_request_recv_perf = time.perf_counter()
-        req_data = await request.json()
+        req_data = _q38_apply_preamble(await request.json())
         request_id = str(uuid.uuid4())
         # vLLM sends a request carrying X-data-parallel-rank to that DP rank of
         # the engine. Passed to both hops, so that a client can hold a request
@@ -568,32 +905,47 @@ async def _handle_completions(api: str, request: Request):
         forwarded = {}
         if (dp_rank := request.headers.get("X-data-parallel-rank")) is not None:
             forwarded["X-data-parallel-rank"] = dp_rank
+        # The conversation key and the client's own request id are quoted so
+        # that parsers reading numeric key=value pairs skip them.
+        affinity_key = request.headers.get(request.app.state.affinity_header)
+        client_request_id = request.headers.get("X-Request-ID", "")
         print(
-            f"PERF PROXY req_received req_id={request_id} ts={time.time():.6f}",
+            f"PERF PROXY req_received req_id={request_id} ts={time.time():.6f} "
+            f'conv="{affinity_key or ""}" client_req_id="{client_request_id}"',
             flush=True,
         )
 
-        # Get the next prefill client in round-robin fashion
-        prefill_client_info = get_next_client(request.app, "prefill")
-        render_endpoint = _render_endpoint_for_api(api)
-        if render_endpoint is not None:
-            render_response = await render_completion_prompt(
-                prefill_client_info, render_endpoint, req_data, request_id, forwarded
-            )
-            req_data = _replace_prompt_with_rendered_token_ids(
-                req_data, render_response.json()
-            )
+        prefill_router = request.app.state.prefill_router
+        prefill_idx, prefill_route = prefill_router.acquire(affinity_key)
+        prefill_client_info = request.app.state.prefill_clients[prefill_idx]
+        try:
+            render_endpoint = _render_endpoint_for_api(api)
+            if render_endpoint is not None:
+                render_response = await render_completion_prompt(
+                    prefill_client_info,
+                    render_endpoint,
+                    req_data,
+                    request_id,
+                    forwarded,
+                )
+                req_data = _replace_prompt_with_rendered_token_ids(
+                    req_data, render_response.json()
+                )
 
-        # Send request to prefill service
-        t_prefill_send = time.time()
-        t_prefill_send_perf = time.perf_counter()
-        print(
-            f"PERF PROXY prefill_send req_id={request_id} ts={t_prefill_send:.6f}",
-            flush=True,
-        )
-        response = await send_request_to_prefill(
-            prefill_client_info, api, req_data, request_id, forwarded
-        )
+            # Send request to prefill service
+            t_prefill_send = time.time()
+            t_prefill_send_perf = time.perf_counter()
+            print(
+                f"PERF PROXY prefill_send req_id={request_id} "
+                f"ts={t_prefill_send:.6f} prefill={prefill_idx} "
+                f"route={prefill_route}",
+                flush=True,
+            )
+            response = await send_request_to_prefill(
+                prefill_client_info, api, req_data, request_id, forwarded
+            )
+        finally:
+            prefill_router.release(prefill_idx)
         t_prefill_recv = time.time()
         t_prefill_recv_perf = time.perf_counter()
         prefill_ms = (t_prefill_recv_perf - t_prefill_send_perf) * 1000.0
@@ -609,42 +961,91 @@ async def _handle_completions(api: str, request: Request):
         kv_uuid_log = f" kv_uuid={kv_uuid}" if kv_uuid is not None else ""
         print(
             f"PERF PROXY prefill_recv req_id={request_id} ts={t_prefill_recv:.6f} "
-            f"dur_ms={prefill_ms:.2f}{kv_uuid_log}",
+            f"dur_ms={prefill_ms:.2f}{kv_uuid_log}{_prefill_usage_log(response_json)}",
             flush=True,
         )
 
         if kv_transfer_params:
             req_data["kv_transfer_params"] = kv_transfer_params
+        elif not _FORWARD_WITHOUT_KV_PARAMS:
+            message = (
+                "the prefill reply carries no kv_transfer_params; the request "
+                "is not forwarded to decode"
+            )
+            print(
+                f"PROXY missing_kv_transfer_params req_id={request_id} "
+                f'prefill={prefill_idx} conv="{affinity_key or ""}": {message}',
+                flush=True,
+            )
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": message,
+                        "type": "BadGateway",
+                        "code": 502,
+                    }
+                },
+            )
 
-        # Pick the decode instance: the next in turn, or the least loaded.
-        router = request.app.state.decode_router
-        decode_idx = router.acquire()
-        decode_client_info = request.app.state.decode_clients[decode_idx]
+        # The decode: _LegRouter (PROXY_DECODE_ROUTING=round_robin|least_loaded|
+        # sticky), chosen now; or, with PROXY_DECODE_ROUTING=session_affinity|
+        # prefix_affinity (form-ox), _DecodeSessionAffinity, chosen when the
+        # stream starts so its in-flight count is released in the same finally
+        # that ends the stream.
+        affinity = getattr(request.app.state, "decode_affinity", None)
+        decode_router = request.app.state.decode_router
         released = False
+        if affinity is None:
+            decode_idx, decode_route = decode_router.acquire(affinity_key)
+            decode_client_info = request.app.state.decode_clients[decode_idx]
+            logger.debug("Using %s %s", prefill_client_info, decode_client_info)
+            route_key = None
+        else:
+            decode_idx, decode_route, decode_client_info = None, None, None
+            route_key = affinity.key(req_data)
 
         def release_decode() -> None:
-            # Called from the stream's finally and again as the response's
+            # From the stream's finally, and again from the response's
             # background task, which also covers a stream that never started.
             nonlocal released
             if not released:
                 released = True
-                router.release(decode_idx)
+                if decode_idx is not None:
+                    decode_router.release(decode_idx)
 
-        logger.debug("Using %s %s", prefill_client_info, decode_client_info)
+        async def release_decode_task() -> None:
+            # Async so that Starlette runs it on the event loop: a sync
+            # background task runs in a threadpool, racing acquire().
+            release_decode()
 
         # Stream response from decode service
         async def generate_stream():
+            if affinity is not None:
+                hs = affinity.hashes(route_key)
+                idx, reason, depth = affinity.choose(hs, request_id)
+                client_info = request.app.state.decode_clients[idx]
+                route = f"{affinity.rule}:{reason}"
+                print(
+                    f"PERF PROXY decode_route req_id={request_id} decode={idx} "
+                    f"reason={reason} matched={depth}/{len(hs)} "
+                    f"inflight={','.join(map(str, affinity.inflight))}{kv_uuid_log}",
+                    flush=True,
+                )
+            else:
+                client_info, idx, route = decode_client_info, decode_idx, decode_route
             try:
                 t_decode_send = time.time()
                 t_decode_send_perf = time.perf_counter()
                 print(
                     f"PERF PROXY decode_send req_id={request_id} "
-                    f"decode={decode_idx} ts={t_decode_send:.6f}{kv_uuid_log}",
+                    f"ts={t_decode_send:.6f}{kv_uuid_log} decode={idx} "
+                    f"route={route}",
                     flush=True,
                 )
                 first = True
                 async for chunk in stream_from_decode(
-                    decode_client_info, api, req_data, request_id, forwarded
+                    client_info, api, req_data, request_id, forwarded
                 ):
                     if first:
                         t_first = time.time()
@@ -657,12 +1058,14 @@ async def _handle_completions(api: str, request: Request):
                             f"PERF PROXY first_chunk req_id={request_id} "
                             f"ts={t_first:.6f} "
                             f"dur_from_decode_send_ms={decode_first_ms:.2f} "
-                            f"ttft_ms={ttft_ms:.2f}{kv_uuid_log}",
+                            f"ttft_ms={ttft_ms:.2f}{kv_uuid_log} decode={idx}",
                             flush=True,
                         )
                         first = False
                     yield chunk
             finally:
+                if affinity is not None:
+                    affinity.done(request_id)
                 release_decode()
 
         # text/event-stream when the caller asked for a stream, which is what
@@ -677,7 +1080,7 @@ async def _handle_completions(api: str, request: Request):
         return StreamingResponse(
             generate_stream(),
             media_type=media_type,
-            background=BackgroundTask(release_decode),
+            background=BackgroundTask(release_decode_task),
         )
 
     except Exception as e:
@@ -715,17 +1118,18 @@ async def models():
     return JSONResponse(status_code=response.status_code, content=response.json())
 
 
+_Q38_IDENTITY = {"done": True}
+
+
 @app.get("/healthcheck")
 async def healthcheck():
     """Simple endpoint to check if the server is running."""
-    router = app.state.decode_router
+    if not _Q38_IDENTITY["done"]:
+        return JSONResponse(status_code=503, content={"status": "identity driver running"})
     return {
         "status": "ok",
         "prefill_instances": len(app.state.prefill_clients),
         "decode_instances": len(app.state.decode_clients),
-        "decode_routing": router.policy,
-        "decode_inflight": router.inflight,
-        "decode_dispatched": router.dispatched,
     }
 
 
@@ -735,9 +1139,4 @@ if __name__ == "__main__":
 
     import uvicorn
 
-    uvicorn.run(
-        app,
-        host=global_args.host,
-        port=global_args.port,
-        timeout_keep_alive=_env_int("PROXY_TIMEOUT_KEEP_ALIVE_S", 60),
-    )
+    uvicorn.run(app, host=global_args.host, port=global_args.port)
