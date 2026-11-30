@@ -49,10 +49,6 @@ the PCP group's rank order, not here.
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from vllm_torchtpu.logger import init_logger
-
-logger = init_logger(__name__)
-
 # Multihost DP: the Ray executor owns the placement group, so it is the only
 # component that knows which host each slice-global rank landed on. It hands
 # every worker its own placement through these env vars instead of letting the
@@ -211,28 +207,6 @@ def _slice_binding_from_env(
     )
 
 
-def uses_unified_dp_slice(parallel_config) -> bool:
-    """Return True when DP workers must bootstrap a single shared TPU slice.
-
-    Expert-parallel DP always needs a shared slice for cross-replica expert
-    collectives. Dense DP normally isolates each replica to its own sub-slice
-    of size ``parallel_config.world_size``, unless that sub-slice size has no
-    standalone TPU topology (e.g. TP=1 on dual-core TPU v7x).
-    """
-    if parallel_config.enable_expert_parallel:
-        return True
-    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-
-    if not TpuPlatform._has_tpu_topology(parallel_config.world_size):
-        logger.info_once(
-            "Dense DP per-engine world_size=%d has no standalone TPU "
-            "topology; bootstrapping workers on the shared DP*TP slice.",
-            parallel_config.world_size,
-        )
-        return True
-    return False
-
-
 def get_tpu_worker_binding(
     parallel_config,
     rank: int,
@@ -240,6 +214,7 @@ def get_tpu_worker_binding(
     *,
     env: Mapping[str, str],
     use_spawned_pcp_local_rank: bool = False,
+    unified_dp_slice: bool | None = None,
 ) -> TpuWorkerBinding:
     world_size = parallel_config.world_size
     pcp_size = parallel_config.prefill_context_parallel_size
@@ -250,7 +225,12 @@ def get_tpu_worker_binding(
 
     rank = int(rank)
     local_rank = int(local_rank)
-    if dp_size > 1 and uses_unified_dp_slice(parallel_config):
+    use_unified_slice = (
+        bool(parallel_config.enable_expert_parallel)
+        if unified_dp_slice is None
+        else bool(unified_dp_slice)
+    )
+    if dp_size > 1 and use_unified_slice:
         dp_rank = parallel_config.data_parallel_index
         assert dp_rank is not None, (
             "ParallelConfig.data_parallel_index must be resolved when "

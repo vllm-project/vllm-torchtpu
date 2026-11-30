@@ -701,6 +701,26 @@ class TpuPlatform(Platform):
         return True
 
     @classmethod
+    def uses_unified_dp_slice(cls, parallel_config) -> bool:
+        """Return True when DP workers must bootstrap a single shared TPU slice.
+
+        Expert-parallel DP always needs a shared slice for cross-replica expert
+        collectives. Dense DP normally isolates each replica to its own
+        sub-slice of size ``parallel_config.world_size``, unless that sub-slice
+        size has no standalone TPU topology (e.g. TP=1 on dual-core TPU v7x).
+        """
+        if parallel_config.enable_expert_parallel:
+            return True
+        if not cls._has_tpu_topology(parallel_config.world_size):
+            logger.info_once(
+                "Dense DP per-engine world_size=%d has no standalone TPU "
+                "topology; bootstrapping workers on the shared DP*TP slice.",
+                parallel_config.world_size,
+            )
+            return True
+        return False
+
+    @classmethod
     def _get_tpu_topology(cls, world_size: int) -> str:
         """Return the torch_tpu-reported topology for the requested world size."""
         topology = hardware.get_tpu_topology(world_size)
@@ -1188,6 +1208,20 @@ class TpuPlatform(Platform):
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "vllm_torchtpu.worker.tpu_worker.TPUWorker"
 
+        if (
+            parallel_config.data_parallel_size > 1
+            and not parallel_config.enable_expert_parallel
+            and parallel_config.is_moe_model is True
+            and cls.uses_unified_dp_slice(parallel_config)
+        ):
+            raise NotImplementedError(
+                "MoE models with data_parallel_size > 1 and per-engine "
+                f"world_size={parallel_config.world_size} require "
+                "--enable-expert-parallel when bootstrapping on a shared TPU "
+                "slice (non-EP engines do not run in lockstep for DP-wide MoE "
+                "collectives)."
+            )
+
         multihost_backend = envs.TPU_MULTIHOST_BACKEND
         if multihost_backend != "ray" and parallel_config.nnodes > 1:
             # Genuine multi-host run without Ray: each host runs its own
@@ -1237,11 +1271,7 @@ class TpuPlatform(Platform):
                 os.environ.setdefault(
                     "TORCH_TPU_DP_MASTER_PORT", str(portpicker.pick_unused_port())
                 )
-                from vllm_torchtpu.worker.tpu_rank_binding import (
-                    uses_unified_dp_slice,
-                )
-
-                if uses_unified_dp_slice(parallel_config):
+                if cls.uses_unified_dp_slice(parallel_config):
                     # EP's expert-combine collective spans every DP*TP worker,
                     # and dense DP whose per-engine world_size lacks a
                     # standalone TPU topology (e.g. TP=1 on dual-core TPU v7x)

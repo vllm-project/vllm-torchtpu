@@ -211,23 +211,45 @@ def test_has_tpu_topology_handles_runtime_error_and_cpu_none(monkeypatch):
         TpuPlatform._has_tpu_topology(1)
 
 
+def test_uses_unified_dp_slice(monkeypatch):
+    """uses_unified_dp_slice returns True for EP or missing standalone topology."""
+    ep_pc = SimpleNamespace(enable_expert_parallel=True, world_size=1)
+    monkeypatch.setattr(
+        TpuPlatform,
+        "_has_tpu_topology",
+        classmethod(
+            lambda cls, ws: (_ for _ in ()).throw(
+                AssertionError("EP should not probe TPU topology")
+            )
+        ),
+    )
+    assert TpuPlatform.uses_unified_dp_slice(ep_pc) is True
+
+    dense_pc = SimpleNamespace(enable_expert_parallel=False, world_size=1)
+    monkeypatch.setattr(
+        TpuPlatform, "_has_tpu_topology", classmethod(lambda cls, ws: False)
+    )
+    assert TpuPlatform.uses_unified_dp_slice(dense_pc) is True
+
+    monkeypatch.setattr(
+        TpuPlatform, "_has_tpu_topology", classmethod(lambda cls, ws: True)
+    )
+    assert TpuPlatform.uses_unified_dp_slice(dense_pc) is False
+
+
 @pytest.mark.tpu_test
 def test_has_tpu_topology_on_tpu_hardware():
     """Verify _has_tpu_topology against the real torch_tpu hardware probe."""
-    from jax.experimental.pallas import tpu as pltpu
-
-    from vllm_torchtpu.tpu_info import get_chip_version
-
     device_count = tpu_platform.hardware.get_tpu_device_count()
     assert device_count > 0
     assert TpuPlatform._has_tpu_topology(device_count) is True
 
-    chip = get_chip_version()
-    if chip == pltpu.ChipVersion.TPU_7X:
+    device_name = TpuPlatform.get_device_name().lower()
+    if any(gen in device_name for gen in tpu_platform._TPU_DUAL_DEVICE_GENERATIONS):
         assert TpuPlatform._has_tpu_topology(1) is False
         if device_count >= 2:
             assert TpuPlatform._has_tpu_topology(2) is True
-    elif chip == pltpu.ChipVersion.TPU_V6E:
+    elif any(gen in device_name for gen in tpu_platform._TPU_2D_TORUS_GENERATIONS):
         assert TpuPlatform._has_tpu_topology(1) is True
 
 
@@ -368,6 +390,7 @@ class TestTpuPlatform:
         vllm_config.parallel_config.data_parallel_size = 1
         vllm_config.parallel_config.data_parallel_size_local = 1
         vllm_config.parallel_config.enable_expert_parallel = False
+        vllm_config.parallel_config.is_moe_model = False
         vllm_config.parallel_config.pipeline_parallel_size = 1
         vllm_config.parallel_config.tensor_parallel_size = 1
         vllm_config.parallel_config.prefill_context_parallel_size = 1
@@ -1437,6 +1460,58 @@ def test_check_and_update_config_rejects_pcp_moe_without_expert_parallel(
                 prefill_context_parallel_size=2, is_moe_model=True
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("is_moe_model", "enable_ep", "has_topology", "should_reject"),
+    [
+        (True, False, False, True),
+        (True, True, False, False),
+        (False, False, False, False),
+        (True, False, True, False),
+    ],
+)
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_rejects_moe_dp_without_ep_on_unified_slice(
+    mock_prepare_env,
+    mock_apply_patches,
+    monkeypatch,
+    is_moe_model,
+    enable_ep,
+    has_topology,
+    should_reject,
+):
+    """MoE models without EP must be rejected when DP falls back to a shared
+    TPU slice, because uncoupled DP engines do not pad to equal token buckets
+    for DP-wide MoE collectives."""
+    monkeypatch.setattr(TpuPlatform, "device_control_env_var", "TPU_VISIBLE_CHIPS")
+    monkeypatch.setattr(
+        TpuPlatform,
+        "_has_tpu_topology",
+        classmethod(lambda cls, ws: has_topology),
+    )
+    with (
+        patch.dict(os.environ),
+        patch(
+            "vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_dp_env",
+            return_value=False,
+        ),
+        _device_left_unset(),
+    ):
+        pc = ParallelConfig(
+            tensor_parallel_size=1,
+            data_parallel_size=8,
+            enable_expert_parallel=enable_ep,
+            is_moe_model=is_moe_model,
+        )
+        if should_reject:
+            with pytest.raises(
+                NotImplementedError, match="require --enable-expert-parallel"
+            ):
+                VllmConfig(parallel_config=pc)
+        else:
+            VllmConfig(parallel_config=pc)
 
 
 @pytest.fixture

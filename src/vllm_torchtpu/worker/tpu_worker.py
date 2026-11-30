@@ -216,12 +216,18 @@ class TPUWorker(WorkerBase):
         pc = self.parallel_config
         dp_size = utils.get_dp_size(pc)
         pcp_size = pc.prefill_context_parallel_size
+        unified_dp_slice = False
+        if dp_size > 1:
+            from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+            unified_dp_slice = TpuPlatform.uses_unified_dp_slice(pc)
         binding = get_tpu_worker_binding(
             pc,
             self.rank,
             self.local_rank,
             env=os.environ,
             use_spawned_pcp_local_rank=True,
+            unified_dp_slice=unified_dp_slice,
         )
         # Slice-global rank: unique per worker process across DP replicas and
         # TP/PP ranks, which is what trace filenames must be keyed on. Set
@@ -521,10 +527,12 @@ class TPUWorker(WorkerBase):
         determine_available_memory. Compact-mamba sizing does not set it until
         after the profile run (KVCacheManager.size_compact_mamba_kv_cache).
 
-        Agreed (MIN) across the world group, which is exactly the ranks that
-        share the profile run's collectives: this engine's TP x PCP x PP ranks,
-        plus the other DP engines only when EP couples them -- dense DP engines
-        each get their own tpu_dist world (see init_device).
+        Agreed (MIN) across the world group, which spans this engine's
+        TP x PCP x PP ranks, plus the other DP engines when they share a
+        unified TPU slice (EP-coupled DP, or dense DP whose per-engine
+        world_size lacks a standalone topology such as TP=1 on dual-core TPU
+        v7x; see init_device). Dense DP engines whose per-engine world_size has
+        a standalone topology each get their own tpu_dist world.
         """
         pinned = int(self.cache_config.num_gpu_blocks_override is not None)
         dist = torch.distributed

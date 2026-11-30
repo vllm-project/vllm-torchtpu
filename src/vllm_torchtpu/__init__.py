@@ -438,30 +438,53 @@ def _patch_vllm_compile_all_ranges() -> None:
         """(ranks splitting the ranges on this host, this rank's slot among
         them), or None to opt out: compile every range here, waiting on no one.
 
-        With DP > 1 (or several nodes) vLLM's world group spans every DP rank
-        (world_size_across_dp), so world_size // nodes counts all the ranks of
-        the host, whatever the TP size; dense DP replicas and elastic EP keep a
-        world group per engine and so split only within it. The slot is the
-        host-local rank, LOCAL_RANK less the TPU_LOCAL_RANK_OFFSET the worker
-        binding adds to it. Owners are dealt to slots 0..count-1 and a rank
-        waits for every owner, so a slot outside that range opts out rather
-        than leave a range owned by a slot no process holds.
+        With lockstep DP > 1 (EP-coupled) or several nodes, vLLM's world group
+        spans every DP rank (world_size_across_dp), so world_size // nodes
+        counts all the ranks of the host, whatever the TP size. When DP engines
+        are not in lockstep (including dense DP sharing one TPU slice when
+        per-engine world_size has no standalone topology, e.g. TP=1 on
+        dual-core TPU v7x), each engine sizes its own KV cache and can produce
+        a different compile hash; count only this engine's ranks on this host
+        so an engine never waits on another engine's cache artifact. The slot
+        is the host-local rank, LOCAL_RANK less the TPU_LOCAL_RANK_OFFSET the
+        worker binding adds to it (reduced modulo this engine's host rank count
+        when engines share a host world group). Owners are dealt to slots
+        0..count-1 and a rank waits for every owner, so a slot outside that
+        range opts out rather than leave a range owned by a slot no process
+        holds.
         """
         try:
+            from vllm.config import get_current_vllm_config_or_none
             from vllm.distributed.parallel_state import (
                 get_node_count,
                 get_world_group,
             )
 
+            from vllm_torchtpu import utils
+
             world_size = get_world_group().world_size
             nodes = get_node_count()
             slot = int(os.environ["LOCAL_RANK"]) - envs.TPU_LOCAL_RANK_OFFSET
+            vllm_config = get_current_vllm_config_or_none()
         except Exception:
             return None
         if nodes <= 0 or world_size % nodes:
             return None
         count = world_size // nodes
-        if count <= 1 or not 0 <= slot < count:
+        if not 0 <= slot < count:
+            return None
+        pc = getattr(vllm_config, "parallel_config", None)
+        if (
+            pc is not None
+            and utils.get_dp_size(pc) > 1
+            and not utils.dp_engines_in_lockstep(pc)
+        ):
+            engine_ranks = pc.local_world_size
+            if engine_ranks <= 1 or engine_ranks > count or count % engine_ranks:
+                return None
+            slot %= engine_ranks
+            count = engine_ranks
+        if count <= 1:
             return None
         return count, slot
 
@@ -703,7 +726,21 @@ def _patch_multiproc_worker_global_rank_env() -> None:
         # thread MultiprocExecutor starts it from. Large pipes let the start
         # return before the child has imported.
         with exclusive_spawn(pc.local_world_size):
-            binding = get_tpu_worker_binding(pc, rank, local_rank, env=_os.environ)
+            dp_size = int(_os.environ.get("TORCH_TPU_DP_SIZE") or 0) or getattr(
+                pc, "data_parallel_size", 1
+            )
+            if dp_size > 1:
+                from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+                binding = get_tpu_worker_binding(
+                    pc,
+                    rank,
+                    local_rank,
+                    env=_os.environ,
+                    unified_dp_slice=TpuPlatform.uses_unified_dp_slice(pc),
+                )
+            else:
+                binding = get_tpu_worker_binding(pc, rank, local_rank, env=_os.environ)
             env = binding.as_env()
             # VLLM_TPU_DEVICE_ORDER lists a physical device per local rank,
             # so consecutive ranks (a two-device pipeline stage) can sit on

@@ -956,6 +956,161 @@ def test_init_device_dense_dp_unified_slice_without_standalone_topology(monkeypa
     )
 
 
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_dense_dp_tp1_unified_slice_serves_requests():
+    """Serve a small dense model with TP=1, DP=2 (EP off) on a dual-core TPU.
+
+    Exercises the real unified-slice bootstrap path on a 2-device single-chip
+    v7x host without mocking distributed initialization.
+    """
+    import contextlib
+    import json
+    import signal
+    import socket
+    import subprocess
+    import sys
+    import tempfile
+    import time
+    import urllib.error
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.tpu_release import wait_for_tpu_release
+    from vllm_torchtpu.platforms import tpu_platform
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    device_count = tpu_platform.hardware.get_tpu_device_count()
+    if device_count < 2:
+        pytest.skip(f"Dense DP TP=1 test needs >= 2 devices, found {device_count}")
+    if TpuPlatform._has_tpu_topology(1):
+        pytest.skip(
+            "Host supports standalone world_size=1 topology; "
+            "unified-slice fallback not exercised"
+        )
+
+    model_name = "Qwen/Qwen3-0.6B"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    base_url = f"http://127.0.0.1:{port}"
+    cmd = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "serve",
+        model_name,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--tensor-parallel-size",
+        "1",
+        "--data-parallel-size",
+        "2",
+        "--max-model-len",
+        "128",
+        "--max-num-batched-tokens",
+        "32",
+        "--max-num-seqs",
+        "8",
+        "--gpu-memory-utilization",
+        "0.6",
+    ]
+    env = dict(
+        os.environ,
+        VLLM_ENGINE_READY_TIMEOUT_S="420",
+        VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="300",
+    )
+
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".log", prefix="vllm_serve_dense_dp_", delete=False
+    ) as log_file:
+        log_path = log_file.name
+        server = subprocess.Popen(
+            cmd,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            env=env,
+            text=True,
+            start_new_session=True,
+        )
+
+    def _log_tail() -> str:
+        with open(log_path, errors="replace") as fh:
+            return "\n".join(fh.read().splitlines()[-60:])
+
+    try:
+        deadline = time.monotonic() + 480.0
+        ready = False
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                pytest.fail(
+                    f"vllm serve exited with {server.returncode} during startup:\n"
+                    f"{_log_tail()}"
+                )
+            with (
+                contextlib.suppress(urllib.error.URLError, OSError),
+                urllib.request.urlopen(f"{base_url}/health", timeout=5) as resp,
+            ):
+                if resp.status == 200:
+                    ready = True
+                    break
+            with open(log_path, errors="replace") as fh:
+                if "EngineCore failed to start" in fh.read():
+                    pytest.fail(f"vllm serve worker failed to start:\n{_log_tail()}")
+            time.sleep(5)
+        assert ready, f"vllm serve did not become healthy:\n{_log_tail()}"
+
+        prompts = [
+            "The capital of France is",
+            "2 + 2 equals",
+            "Water freezes at",
+            "The largest planet in the solar system is",
+        ]
+
+        def _complete(prompt: str) -> str:
+            payload = json.dumps(
+                {
+                    "model": model_name,
+                    "prompt": prompt,
+                    "max_tokens": 8,
+                    "temperature": 0.0,
+                }
+            ).encode()
+            req = urllib.request.Request(
+                f"{base_url}/v1/completions",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read().decode())
+            return body["choices"][0]["text"]
+
+        with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+            outputs = list(pool.map(_complete, prompts))
+
+        assert len(outputs) == len(prompts)
+        assert all(text.strip() for text in outputs), outputs
+
+        with urllib.request.urlopen(f"{base_url}/metrics", timeout=30) as resp:
+            metrics = resp.read().decode()
+        assert 'engine="0"' in metrics
+        assert 'engine="1"' in metrics
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(server.pid, signal.SIGKILL)
+            server.wait(timeout=60)
+        wait_for_tpu_release()
+        with contextlib.suppress(OSError):
+            os.unlink(log_path)
+
+
 if __name__ == "__mp_main__":
     # The constructor is the boundary preceding executor and TPU initialization.
     EngineCoreProc.__init__ = _engine_init

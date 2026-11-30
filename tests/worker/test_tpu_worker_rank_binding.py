@@ -347,6 +347,7 @@ def test_executor_slice_binding_overrides_single_host_dp_layout():
     assert b.init_local_rank == 1
     assert b.dp_rank == 2
     assert b.dp_size == 4
+    assert b.unified_dp_slice is True
 
 
 def test_executor_slice_binding_applies_local_rank_offset():
@@ -455,16 +456,10 @@ def test_executor_slice_binding_rejects_pcp():
         binding.get_tpu_worker_binding(pc, rank=1, local_rank=1, env=env)
 
 
-def test_dense_dp_without_standalone_topology_uses_unified_slice(monkeypatch):
+def test_dense_dp_without_standalone_topology_uses_unified_slice():
     """Dense DP (e.g. TP=1 x DP=8 on dual-core TPU v7x) must use the unified
-    DP*TP slice binding when per-engine world_size lacks a standalone topology.
+    DP*TP slice binding when unified_dp_slice=True.
     """
-    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-
-    monkeypatch.setattr(
-        TpuPlatform, "_has_tpu_topology", classmethod(lambda cls, ws: ws != 1)
-    )
-
     bindings = {}
     for dp_rank in range(8):
         pc = _parallel_config(
@@ -476,9 +471,12 @@ def test_dense_dp_without_standalone_topology_uses_unified_slice(monkeypatch):
             enable_expert_parallel=False,
             prefill_context_parallel_size=1,
         )
-        assert binding.uses_unified_dp_slice(pc) is True
         bindings[dp_rank] = binding.get_tpu_worker_binding(
-            pc, rank=0, local_rank=0, env={"TORCH_TPU_DP_SIZE": "8"}
+            pc,
+            rank=0,
+            local_rank=0,
+            env={"TORCH_TPU_DP_SIZE": "8"},
+            unified_dp_slice=True,
         )
 
     for dp_rank, b in bindings.items():
@@ -494,18 +492,13 @@ def test_dense_dp_without_standalone_topology_uses_unified_slice(monkeypatch):
         assert b.native_local_rank == dp_rank
         assert b.dp_rank == dp_rank
         assert b.dp_size == 8
+        assert b.unified_dp_slice is True
 
 
-def test_dense_dp_with_standalone_topology_stays_replica_local(monkeypatch):
+def test_dense_dp_with_standalone_topology_stays_replica_local():
     """Dense DP on hardware that supports a standalone world_size=1 topology
-    (e.g. single-core TPU v6e) stays replica-local.
+    (e.g. single-core TPU v6e) stays replica-local when unified_dp_slice=False.
     """
-    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-
-    monkeypatch.setattr(
-        TpuPlatform, "_has_tpu_topology", classmethod(lambda cls, ws: True)
-    )
-
     pc = _parallel_config(
         world_size=1,
         data_parallel_size=4,
@@ -513,8 +506,10 @@ def test_dense_dp_with_standalone_topology_stays_replica_local(monkeypatch):
         enable_expert_parallel=False,
         prefill_context_parallel_size=1,
     )
-    assert binding.uses_unified_dp_slice(pc) is False
-    b = binding.get_tpu_worker_binding(pc, rank=0, local_rank=0, env={})
+    b = binding.get_tpu_worker_binding(
+        pc, rank=0, local_rank=0, env={}, unified_dp_slice=False
+    )
     assert b.rank == 0
     assert b.world_size == 1
     assert b.native_local_rank == 2
+    assert b.unified_dp_slice is False

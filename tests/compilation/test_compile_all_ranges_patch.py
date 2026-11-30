@@ -406,3 +406,76 @@ def test_deferred_falls_back_when_cache_disabled_or_host_unknown(
     calls_nocache, _, _ = _compile_deferred(monkeypatch, 1, disable_cache=True)
     assert all(wait == 0.0 for _, wait in calls_nocache[:9])
     assert sorted(end for end, _ in calls_nocache[:9]) == SIZES
+
+
+def test_non_lockstep_tp1_dp_on_shared_world_opts_out_of_peer_replay(
+    compile_all_ranges, monkeypatch
+):
+    """Dense TP=1 DP engines sharing one TPU slice are not in lockstep and can
+    size their KV caches differently; host_slot() must opt out instead of
+    splitting buckets across engines."""
+    import vllm.config
+
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=8,
+            enable_expert_parallel=False,
+            local_world_size=1,
+        )
+    )
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+
+    for r in range(8):
+        calls = _compile(compile_all_ranges, monkeypatch, r, ranks_per_host=8)
+        assert all(wait == 0.0 for _, wait in calls)
+        assert sorted(end for end, _ in calls) == SIZES
+
+
+def test_non_lockstep_multi_rank_dp_splits_within_engine_only(
+    compile_all_ranges, monkeypatch
+):
+    """Uncoupled DP engines with >1 rank per engine share compile buckets only
+    across the ranks of the same engine, whereas lockstep EP engines still
+    split across the whole host."""
+    import vllm.config
+
+    dense_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=4,
+            enable_expert_parallel=False,
+            local_world_size=2,
+        )
+    )
+    monkeypatch.setattr(
+        vllm.config, "get_current_vllm_config_or_none", lambda: dense_cfg
+    )
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+
+    for dp_rank in range(4):
+        owned = [
+            _owned(
+                _compile(
+                    compile_all_ranges,
+                    monkeypatch,
+                    dp_rank * 2 + tp_rank,
+                    ranks_per_host=8,
+                )
+            )
+            for tp_rank in range(2)
+        ]
+        assert owned == [[4096, 512, 256, 32, 16], [2048, 1024, 128, 64]]
+
+    ep_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=8,
+            enable_expert_parallel=True,
+            local_world_size=1,
+        )
+    )
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: ep_cfg)
+    ep_owned = [
+        _owned(_compile(compile_all_ranges, monkeypatch, r, ranks_per_host=8))
+        for r in range(8)
+    ]
+    assert ep_owned == [[4096], [2048], [1024], [512], [256], [128], [64], [32, 16]]
