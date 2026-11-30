@@ -36,7 +36,7 @@ from vllm_torchtpu.layers.adapter.sample.sampler_math import (
     sample_from_logits_impl,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import random_sampler_variants
-from vllm_torchtpu.runner.device_decode.rng import counter_uniform_impl
+from vllm_torchtpu.runner.device_decode.rng import counter_uniform_for_rows_impl
 from vllm_torchtpu.utils import synchronize_tensors
 
 NO_LOGPROBS = -1
@@ -186,12 +186,7 @@ def decode_head_impl(
     if all_greedy:
         u = torch.empty((1, 1), dtype=torch.float32, device=logits.device)
     else:
-        u = counter_uniform_impl(
-            torch.index_select(seed_lo, 0, idx),
-            torch.index_select(seed_hi, 0, idx),
-            pos,
-            vocab_size,
-        )
+        u = counter_uniform_for_rows_impl(seed_lo, seed_hi, idx, pos, vocab_size)
     tokens = sample_from_logits_impl(
         logits,
         temperatures.unsqueeze(1),
@@ -287,10 +282,10 @@ def precompile_head(
     runner: Any, variants: Iterable[SamplerVariant], row_paddings: Iterable[int]
 ) -> list[tuple]:
     """Compile the head for every (rows, variant) and return their registry
-    keys. Called from `_precompile_sampling_subgraphs`, as the stock sampler
-    programs are: in the profile run, when there is one, the memory probe
-    sees the programs' HBM before the KV cache is sized. Dummy slot tensors
-    have the slots' shapes and dtypes; idx_mapping is all null slots."""
+    keys. Run it where the stock sampler programs compile, so that in the
+    profile run the memory probe sees the programs' HBM before the KV cache
+    is sized. Dummy slot tensors have the slots' shapes and dtypes;
+    idx_mapping is all null slots."""
     variants = list(variants)
     null_slot = runner.max_num_reqs
     keys = []
