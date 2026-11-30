@@ -16,6 +16,7 @@ sample_tokens path. Each lever leaves token ids and RNG streams unchanged.
 """
 
 import functools
+import re
 import os
 
 # "1" / "all" turn these on.
@@ -31,7 +32,9 @@ def _parse(raw: str) -> frozenset[str]:
     if raw in ("", "0", "false", "off", "no"):
         return frozenset()
     levers: set[str] = set()
-    for x in raw.split(","):
+    # "+" also separates, so the value can ride in a comma-joined env list
+    # such as the recipe's EXTRA_SERVER_ENV ("1+gluefold+kvfold").
+    for x in re.split(r"[,+]", raw):
         x = x.strip()
         if x in ("1", "true", "on", "yes", "all"):
             levers.update(BASE_LEVERS)
