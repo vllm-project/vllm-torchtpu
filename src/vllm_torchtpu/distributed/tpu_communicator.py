@@ -32,7 +32,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
-    _agreed_reason,
+    agreed_refusal_reason,
     moe_combine_reduce_scatter,
 )
 from vllm_torchtpu.logger import init_logger
@@ -111,7 +111,7 @@ def install_model_all_reduce(
     if impl is None:
         return False
     ranks = impl.setup(model, vllm_config, device)
-    reason = _agreed_reason(None if ranks is not None else "setup() declined")
+    reason = agreed_refusal_reason(None if ranks is not None else "setup() declined")
     if reason is not None:
         logger.warning_once(
             "The model's own all-reduce is not installed; vLLM's all-reduce "
