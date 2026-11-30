@@ -75,6 +75,7 @@ def _parse():
     p.add_argument("--pool", type=int, default=20)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--smoke", action="store_true", help="CPU interpret, tiny shapes")
+    p.add_argument("--probe", action="store_true", help="only the ref-view probes")
     return p.parse_args()
 
 
@@ -203,9 +204,130 @@ def program(mesh, num_layers, variant, interpret):
     )
 
 
+def probes(interpret=False):
+    """Mosaic checks of the ref views the first fused kernel fed the attention
+    body: a dynamic 8-row read / write through a view of a larger buffer
+    (squeezed index, static leading slice; i32, bf16, f32) and an SMEM row
+    of a 2-D work-list buffer. Prints the mismatching element count each."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    rng = np.random.default_rng(1)
+    n8 = 8  # 8-row tiles
+
+    def run(kernel, ins, out_shape, scratch=()):
+        return pl.pallas_call(
+            kernel,
+            out_shape=out_shape,
+            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * len(ins),
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+            scratch_shapes=list(scratch),
+            interpret=interpret,
+        )(*ins)
+
+    res = {}
+    # 1. squeezed index then dynamic rows (keys.at[h] -> .at[rows, :]), i32
+    x = jnp.asarray(rng.integers(0, 1 << 20, (2, 64, 16)), jnp.int32)
+
+    def k1(x_ref, o_ref):
+        view = x_ref.at[1]
+
+        def body(i, c):
+            rows = pl.ds(pl.multiple_of(i * n8, n8), n8)
+            o_ref[rows, :] = view.at[rows, :][...]
+            return c
+
+        jax.lax.fori_loop(0, 8, body, 0)
+
+    got = run(k1, [x], jax.ShapeDtypeStruct((64, 16), jnp.int32))
+    res["squeeze_i32_read"] = int(np.sum(np.asarray(got) != np.asarray(x[1])))
+    # 2. static leading slice then dynamic rows (q.at[heads] -> .at[:, rows]), bf16
+    y = jnp.asarray(rng.standard_normal((32, 64, 128)), jnp.bfloat16)
+
+    def k2(y_ref, o_ref):
+        view = y_ref.at[pl.ds(16, 16)]
+
+        def body(i, c):
+            rows = pl.ds(pl.multiple_of(i * n8, n8), n8)
+            o_ref[:, rows, :] = view.at[:, rows, :][...].astype(jnp.float32)
+            return c
+
+        jax.lax.fori_loop(0, 8, body, 0)
+
+    got = run(k2, [y], jax.ShapeDtypeStruct((16, 64, 128), jnp.float32))
+    want = np.asarray(y[16:].astype(jnp.float32))
+    res["slice_bf16_read"] = int(np.sum(np.asarray(got) != want))
+    # 3. static leading slice then dynamic rows, f32 store (part_o.at[heads])
+    z = jnp.asarray(rng.standard_normal((16, 64, 128)), jnp.float32)
+
+    def k3(z_ref, o_ref):
+        o_ref[...] = jnp.zeros(o_ref.shape, o_ref.dtype)
+        view = o_ref.at[pl.ds(16, 16)]
+
+        def body(i, c):
+            rows = pl.ds(pl.multiple_of(i * n8, n8), n8)
+            view.at[:, rows, :][...] = z_ref[:, rows, :]
+            return c
+
+        jax.lax.fori_loop(0, 8, body, 0)
+
+    got = np.asarray(run(k3, [z], jax.ShapeDtypeStruct((32, 64, 128), jnp.float32)))
+    res["slice_f32_write"] = int(np.sum(got[16:] != np.asarray(z))) + int(
+        np.sum(got[:16] != 0)
+    )
+    # 4. squeezed index then dynamic rows, f32 [1, tiles, 1, R] lse-like store
+    w = jnp.asarray(rng.standard_normal((4, 1, 128)), jnp.float32)
+
+    def k4(w_ref, o_ref):
+        o_ref[...] = jnp.zeros(o_ref.shape, o_ref.dtype)
+        view = o_ref.at[pl.ds(1, 1)]
+
+        def body(i, c):
+            view.at[:, pl.ds(i, 1)][...] = w_ref[pl.ds(i, 1)][None]
+            return c
+
+        jax.lax.fori_loop(0, 4, body, 0)
+
+    got = np.asarray(run(k4, [w], jax.ShapeDtypeStruct((2, 4, 1, 128), jnp.float32)))
+    res["slice_lse_write"] = int(np.sum(got[1] != np.asarray(w))) + int(
+        np.sum(got[0] != 0)
+    )
+    # 5. SMEM [G, L] work list rows filled by DMA, read through row views
+    L = 896
+    v = jnp.asarray(rng.integers(0, 1 << 20, (2, 1, L)), jnp.int32)
+
+    def k5(v_ref, o_ref, s_ref, sem):
+        for h in range(2):
+            c = pltpu.make_async_copy(v_ref.at[h], s_ref.at[pl.ds(h, 1)], sem.at[0])
+            c.start()
+            c.wait()
+        for h in range(2):
+            row = s_ref.at[h].at[pl.ds(512, 256)]
+
+            def body(j, c, row=row, h=h):
+                o_ref[h, j] = row[j]
+                return c
+
+            jax.lax.fori_loop(0, 256, body, 0)
+
+    got = pl.pallas_call(
+        k5,
+        out_shape=jax.ShapeDtypeStruct((2, 256), jnp.int32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
+        scratch_shapes=[pltpu.SMEM((2, L), jnp.int32), pltpu.SemaphoreType.DMA((1,))],
+        interpret=interpret,
+    )(v)
+    res["smem_rows"] = int(np.sum(np.asarray(got) != np.asarray(v[:, 0, 512:768])))
+    print("DATTN4_PROBE " + json.dumps(res), flush=True)
+
+
 def main():
     global BOTH, LANES
     args = _parse()
+    if args.probe:
+        probes(interpret=args.smoke)
+        return
     if args.smoke:
         args.layers, args.iters, args.ctx = 2, 1, "6000:9000"
         BOTH, LANES = AXIS, 1
@@ -253,6 +375,9 @@ def main():
             row["finite"] = bool(np.isfinite(f).all())
             if "a2a" in outs:
                 row["fused_vs_a2a_differ"] = int(np.sum(f != outs["a2a"]))
+                # [L, T, heads, D]: differing elements per 8-row tile
+                bad = (f != outs["a2a"]).reshape(f.shape[0], T // ROWS, -1)
+                row["differ_per_tile"] = bad.sum(axis=(0, 2)).tolist()
                 row["size"] = int(f.size)
             if "rs" in outs:
                 a = outs["rs"].astype(np.float64)

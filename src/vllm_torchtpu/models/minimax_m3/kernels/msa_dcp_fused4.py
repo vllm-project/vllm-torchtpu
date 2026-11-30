@@ -72,7 +72,7 @@ _COLLECTIVE_ID = msa_dcp_fused._COLLECTIVE_ID
 _BLOCK_Q = msa_dcp_fused._BLOCK_Q
 DCP = 4
 MAX_TOKENS = 256
-# The call's VMEM is ~16 MB at 256 rows (`vmem_bytes`).
+# The call's VMEM is ~24 MB at 256 rows (`vmem_bytes`).
 _VMEM_LIMIT_BYTES = 32 * 1024 * 1024
 # The kinds of exchanged buffers (rows of the DMA semaphores).
 _Q, _CAND, _PART, _LSE = range(4)
@@ -103,59 +103,63 @@ def _merge_kernel(num_tokens: int):
     return msa_dcp._merge_kernel
 
 
-def _body(
-    # scalar prefetch
-    rank_ref,  # [1] this rank
-    page_table_ref,  # page key -> physical page
-    head_ref,  # [2 G] (h, h) per KV head h: cache-row KV head, query block
-    tile_offset_ref,  # [1] zero (read by no index map here)
-    # in
-    q_ref,  # [Hl, T, D] this rank's rotated query heads ([dcp Hl, T, D] gathered)
-    cand_ref,  # [T, G * 2 * topk] f32 this rank's packed candidates
-    local_page_ref,  # [T, 1] page key of each token's own block here, -1 none
-    local_limit_ref,  # [T, 1] visible slots of that page
-    base_ref,  # [T, 1] seq_id * pages_per_seq, -1 for padding tokens
-    kv_hbm_ref,  # the KV cache, HBM
-    scale_hbm_ref,  # its scale pages, HBM
-    hadamard_ref,  # [D, D] bf16
-    # out
-    o_ref,  # [T, Hl * D]
-    # scratch
-    q_all,  # [dcp Hl, T, D] (unused when gathered)
-    cand_all,  # [dcp, T, G * 2 * topk] f32
-    sel_ref,  # [T, G * topk] i32 merged selection
-    keys_ref,  # [G, T, topk] i32 this rank's page keys
-    rows_ref,  # [G, tiles, Bq * topk] i32 the keys per tile
-    work_v,  # [G, 1, L] i32
-    work_s,  # SMEM [G, L] i32
-    part_o,  # [dcp Hl, T, D] f32 partial of every group head (unrounded)
-    part_lse,  # [G, tiles, 1, Hg * Bq] f32
-    recv_o,  # [dcp, Hl, T, D] f32 rank r's partial of this rank's heads
-    recv_lse,  # [dcp, G, tiles, 1, Hg * Bq] f32 rank r's lse (all heads)
-    m_ref,
-    l_ref,
-    acc_ref,
-    buf_ref,
-    sem_ref,
-    scale_buf_ref,
-    scale_sem_ref,
-    send_sem,  # DMA [4, dcp]: kind, peer offset
-    recv_sem,  # DMA [4, dcp]
-    local_sem,  # DMA [3]
-    *,
-    axis: str,
-    dcp: int,
-    sm_scale: float,
-    topk: int,
-    gathered: bool,
-    interpret: bool,
-    scale_row0: int = 0,
-):
+# Every ref the attention body (`msa_attention_lse._kernel`) indexes per tile
+# is a whole scratch buffer of its own, as in `msa_dcp_fused`: a view of a
+# larger buffer (``keys.at[h]``, ``q.at[heads]``) fed to it compiled to wrong
+# per-tile reads past the first 8-row tile under Mosaic (j-05ec1cd9: T >= 32
+# wrong, T = 8 right; the CPU interpreter applies the views correctly).
+def _body(*refs, axis, dcp, sm_scale, topk, num_kv, gathered, interpret, scale_row0=0):
+    g_ = num_kv
+    (rank_ref, page_table_ref, tile_offset_ref), refs = refs[:3], refs[3:]
+    head_refs, refs = refs[:g_], refs[g_:]  # [2] (h, h): cache-row KV head, block
+    (
+        (
+            q_ref,  # [Hl, T, D] rotated query heads ([dcp Hl, T, D] when gathered)
+            cand_ref,  # [T, G * 2 * topk] f32 this rank's packed candidates
+            local_page_ref,  # [T, 1] page key of each token's own block here, -1 none
+            local_limit_ref,  # [T, 1] visible slots of that page
+            base_ref,  # [T, 1] seq_id * pages_per_seq, -1 for padding tokens
+            kv_hbm_ref,  # the KV cache, HBM
+            scale_hbm_ref,  # its scale pages, HBM
+            hadamard_ref,  # [D, D] bf16
+            o_ref,  # out [T, Hl * D]
+            q_all,  # [dcp Hl, T, D] (unused when gathered)
+            cand_all,  # [dcp, T, G * 2 * topk] f32
+            sel_ref,  # [T, G * topk] i32 merged selection
+        ),
+        refs,
+    ) = refs[:12], refs[12:]
+
+    def take():
+        nonlocal refs
+        out, refs = refs[:g_], refs[g_:]
+        return out
+
+    keys_h = take()  # [T, topk] i32 this rank's page keys of KV head h
+    rows_h = take()  # [tiles, Bq * topk] i32 the keys per tile
+    work_v_h = take()  # [1, L] i32
+    work_s_h = take()  # SMEM [1, L] i32
+    q_h = take()  # [Hg, T, D] KV head h's query heads
+    part_h = take()  # [Hg, T, D] f32 their partials (unrounded)
+    lse_h = take()  # [1, tiles, 1, Hg * Bq] f32 their lse
+    recv_lse_h = take()  # [dcp, 1, tiles, 1, Hg * Bq] f32 rank r's lse of head h
+    (
+        part_o,  # [dcp Hl, T, D] f32 every group head's partial
+        recv_o,  # [dcp, Hl, T, D] f32 rank r's partial of this rank's heads
+        m_ref,
+        l_ref,
+        acc_ref,
+        buf_ref,
+        sem_ref,
+        scale_buf_ref,
+        scale_sem_ref,
+        send_sem,  # DMA [4, dcp]: kind, peer offset
+        recv_sem,  # DMA [4, dcp]
+        local_sem,  # DMA [3 G + 1]: head copies, work lists, own blocks
+    ) = refs
     num_tokens, head_dim = q_ref.shape[1:]
     num_heads = o_ref.shape[1] // head_dim  # Hl
-    group_heads = dcp * num_heads
-    num_kv = sel_ref.shape[1] // topk  # G
-    q_per_kv = group_heads // num_kv  # Hg
+    q_per_kv = dcp * num_heads // g_  # Hg
     tiles, groups_per_tile, offsets, _ = msa_dcp_fused._layout(num_tokens, topk)
     pages_per_step = msa_dcp_fused._pages_per_step(num_tokens)
     max_groups = tiles * groups_per_tile
@@ -177,6 +181,15 @@ def _body(
             peer(k),
             interpret,
         )
+
+    def local_copies(pairs, first_sem):
+        copies = [
+            pltpu.make_async_copy(src, dst, local_sem.at[first_sem + i])
+            for i, (src, dst) in enumerate(pairs)
+        ]
+        for c in copies:
+            c.start()
+        return copies
 
     # 1. Every rank is in the call (its scratch is live); exchange the query
     # heads and the candidates.
@@ -203,61 +216,60 @@ def _body(
         if not gathered:
             msa_dcp_fused._wait(q_all.at[pl.ds(0, num_heads)], recv_sem.at[_Q, k])
         msa_dcp_fused._wait(cand_all.at[0], recv_sem.at[_CAND, k])
+    # KV head h's query heads into a buffer of their own (local DMAs).
     q_src = q_ref if gathered else q_all
+    q_copies = local_copies(
+        [(q_src.at[pl.ds(h * q_per_kv, q_per_kv)], q_h[h]) for h in range(g_)], 0
+    )
 
     # 2. Each KV head's global selection, this rank's page keys of it (as
     # `msa_dcp._attend_selected`), and its work list.
     _merge_kernel(num_tokens)(cand_all, sel_ref, topk=topk)
     base = base_ref[...]
-    copies = []
-    for h in range(num_kv):
+    for h in range(g_):
         sel = sel_ref[:, h * topk : (h + 1) * topk]
         mine = (sel >= 0) & ((sel & (dcp - 1)) == me) & (base >= 0)
-        keys_ref[h] = jnp.where(mine, base + (sel >> shift), -1)
+        keys_h[h][...] = jnp.where(mine, base + (sel >> shift), -1)
         for t in range(num_tokens):
             tile, slot = divmod(t, _BLOCK_Q)
-            rows_ref[h, tile : tile + 1, slot * topk : (slot + 1) * topk] = keys_ref[
-                h, t : t + 1, :
+            rows_h[h][tile : tile + 1, slot * topk : (slot + 1) * topk] = keys_h[h][
+                t : t + 1, :
             ]
         msa_attention_lse._work_list_kernel(
-            rows_ref.at[h],
-            work_v.at[h],
+            rows_h[h],
+            work_v_h[h],
             block_q=_BLOCK_Q,
             pages_per_step=pages_per_step,
             tiles_per_step=tiles,
             offsets=offsets,
         )
-        copy = pltpu.make_async_copy(
-            work_v.at[h], work_s.at[pl.ds(h, 1)], local_sem.at[0]
-        )
-        copy.start()
-        copies.append(copy)
-    for copy in copies:
-        copy.wait()
+    for c in local_copies([(work_v_h[h], work_s_h[h]) for h in range(g_)], g_):
+        c.wait()
+    for c in q_copies:
+        c.wait()
 
     # 3. The served attention body per KV head, over all the step's tiles in
     # one grid step (`msa_attention_lse.msa_sparse_attention_lse_heads`: KV
     # head h attends query heads [h * Hg, (h + 1) * Hg) with scale-page rows
     # row0 + 2h, row0 + 2h + 1).
     precision = msa_attention_lse.max_free_levers() | msa_attention_lse.k1_levers()
-    for h in range(num_kv):
-        work = work_s.at[h]
-        heads = pl.ds(h * q_per_kv, q_per_kv)
+    for h in range(g_):
+        work = work_s_h[h].at[0]
         msa_attention_lse._kernel(
             work.at[pl.ds(offsets[0], union_len)],
             work.at[pl.ds(offsets[1], max_groups)],
             work.at[pl.ds(offsets[2], max_groups)],
             page_table_ref,
-            head_ref.at[pl.ds(2 * h, 2)],
+            head_refs[h],
             tile_offset_ref,
-            q_src.at[heads],
-            keys_ref.at[h],
+            q_h[h],
+            keys_h[h],
             local_page_ref,
             local_limit_ref,
             kv_hbm_ref,
             scale_hbm_ref,
-            part_o.at[heads],
-            part_lse.at[pl.ds(h, 1)],
+            part_h[h],
+            lse_h[h],
             m_ref,
             l_ref,
             acc_ref,
@@ -275,20 +287,29 @@ def _body(
             precision=precision,
         )
 
-    # 4. Head block d of the partial and every LSE go to rank d's slot [me].
+    # 4. The group's partials in one buffer (local DMAs), then head block d of
+    # them and every LSE to rank d's slot [me].
+    for c in local_copies(
+        [(part_h[h], part_o.at[pl.ds(h * q_per_kv, q_per_kv)]) for h in range(g_)],
+        0,
+    ):
+        c.wait()
     for k in peers:
         theirs = pl.ds(pl.multiple_of(peer(k) * num_heads, num_heads), num_heads)
         remote(part_o.at[theirs], recv_o.at[me], _PART, k).start()
-        remote(part_lse, recv_lse.at[me], _LSE, k).start()
-    own_o = pltpu.make_async_copy(part_o.at[mine_heads], recv_o.at[me], local_sem.at[1])
-    own_lse = pltpu.make_async_copy(part_lse, recv_lse.at[me], local_sem.at[2])
-    own_o.start()
-    own_lse.start()
-    own_o.wait()
-    own_lse.wait()
+        for h in range(g_):
+            remote(lse_h[h], recv_lse_h[h].at[me], _LSE, k).start()
+    own = local_copies(
+        [(part_o.at[mine_heads], recv_o.at[me])]
+        + [(lse_h[h], recv_lse_h[h].at[me]) for h in range(g_)],
+        2 * g_,
+    )
+    for c in own:
+        c.wait()
     for k in peers:
         msa_dcp_fused._wait(recv_o.at[0], recv_sem.at[_PART, k])
-        msa_dcp_fused._wait(recv_lse.at[0], recv_sem.at[_LSE, k])
+        for h in range(g_):
+            msa_dcp_fused._wait(recv_lse_h[h].at[0], recv_sem.at[_LSE, k])
 
     # The LSE merge (`msa_dcp._merge_partials_kernel`), ranks in order. A
     # tile's lse row is lane-dense over its KV head's query heads (lane
@@ -299,11 +320,15 @@ def _body(
     block = me * num_heads % q_per_kv // num_heads
     lse_rows = []
     for r in range(dcp):
-        full = recv_lse[r, kv_head, :, 0, :]  # [tiles, Hg Bq]
-        own = full[:, :lanes]
+        full = recv_lse_h[0][r, 0, :, 0, :]  # [tiles, Hg Bq]
+        for h in range(1, g_):
+            full = jnp.where(kv_head == h, recv_lse_h[h][r, 0, :, 0, :], full)
+        own_lse = full[:, :lanes]
         for j in range(1, q_per_kv // num_heads):
-            own = jnp.where(block == j, full[:, j * lanes : (j + 1) * lanes], own)
-        lse_rows.append(own)  # [tiles, Hl Bq]
+            own_lse = jnp.where(
+                block == j, full[:, j * lanes : (j + 1) * lanes], own_lse
+            )
+        lse_rows.append(own_lse)  # [tiles, Hl Bq]
     lse = jnp.stack(lse_rows)  # [dcp, tiles, Hl Bq]
     peak = jnp.max(lse, axis=0)
     peak = jnp.where(jnp.isinf(peak), 0.0, peak)
@@ -341,7 +366,8 @@ def _body(
             msa_dcp_fused._wait(q_ref, send_sem.at[_Q, k])
         msa_dcp_fused._wait(cand_ref, send_sem.at[_CAND, k])
         msa_dcp_fused._wait(recv_o.at[0], send_sem.at[_PART, k])
-        msa_dcp_fused._wait(part_lse, send_sem.at[_LSE, k])
+        for h in range(g_):
+            msa_dcp_fused._wait(lse_h[h], send_sem.at[_LSE, k])
 
 
 def vmem_bytes(
@@ -382,13 +408,13 @@ def vmem_bytes(
             3 * tile(t, 1),  # local page, limit, base
             tile(d, d, itemsize=2),  # hadamard
             tile(t, hl * d, itemsize=2),  # out
-            tile(gh, t, d, itemsize=2),  # q_all
+            2 * tile(gh, t, d, itemsize=2),  # q_all, per-head query heads
             tile(dcp, t, width),
             tile(t, kv_heads * topk),
             tile(kv_heads, t, topk),
             tile(kv_heads, tiles, _BLOCK_Q * topk),
             tile(kv_heads, 1, length),
-            tile(gh, t, d),  # part_o
+            2 * tile(gh, t, d),  # part_o, per-head partials
             tile(kv_heads, tiles, 1, rows),
             tile(dcp, hl, t, d),  # recv_o
             tile(dcp, kv_heads, tiles, 1, rows),
@@ -475,8 +501,10 @@ def fused_attend_and_merge(
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     q_all_shape = (8, 128) if q_gathered else (group_heads, num_tokens, head_dim)
+    per_head = lambda shape: [pltpu.VMEM(shape, jnp.int32)] * num_kv  # noqa: E731
+    local_sems = 3 * num_kv + 1
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=4,
+        num_scalar_prefetch=3 + num_kv,
         grid=(1,),
         in_specs=[vmem] * 5 + [hbm, hbm, vmem],
         out_specs=vmem,
@@ -484,16 +512,19 @@ def fused_attend_and_merge(
             pltpu.VMEM(q_all_shape, q.dtype),
             pltpu.VMEM((dcp, num_tokens, width), jnp.float32),
             pltpu.VMEM((num_tokens, num_kv * topk), jnp.int32),
-            pltpu.VMEM((num_kv, num_tokens, topk), jnp.int32),
-            pltpu.VMEM((num_kv, tiles, _BLOCK_Q * topk), jnp.int32),
-            pltpu.VMEM((num_kv, 1, length), jnp.int32),
-            pltpu.SMEM((num_kv, length), jnp.int32),
-            # f32 partials, as `msa_dcp_fused` (rounded where the unfused
-            # path stores them)
+            # per KV head: keys, keys per tile, work list (VMEM, SMEM),
+            # query heads, f32 partials (rounded where the unfused path
+            # stores them), lse, every rank's lse
+            *per_head((num_tokens, topk)),
+            *per_head((tiles, _BLOCK_Q * topk)),
+            *per_head((1, length)),
+            *[pltpu.SMEM((1, length), jnp.int32)] * num_kv,
+            *[pltpu.VMEM((q_per_kv, num_tokens, head_dim), q.dtype)] * num_kv,
+            *[pltpu.VMEM((q_per_kv, num_tokens, head_dim), jnp.float32)] * num_kv,
+            *[pltpu.VMEM((1, tiles, 1, rows), jnp.float32)] * num_kv,
+            *[pltpu.VMEM((dcp, 1, tiles, 1, rows), jnp.float32)] * num_kv,
             pltpu.VMEM((group_heads, num_tokens, head_dim), jnp.float32),
-            pltpu.VMEM((num_kv, tiles, 1, rows), jnp.float32),
             pltpu.VMEM((dcp, num_heads, num_tokens, head_dim), jnp.float32),
-            pltpu.VMEM((dcp, num_kv, tiles, 1, rows), jnp.float32),
             # m, l, acc and the page ring of `msa_attention_lse._attention_call`
             pltpu.VMEM((rows, 1), jnp.float32),
             pltpu.VMEM((rows, 1), jnp.float32),
@@ -507,10 +538,9 @@ def fused_attend_and_merge(
             pltpu.SemaphoreType.DMA((ring, 1)),
             pltpu.SemaphoreType.DMA((4, dcp)),
             pltpu.SemaphoreType.DMA((4, dcp)),
-            pltpu.SemaphoreType.DMA((3,)),
+            pltpu.SemaphoreType.DMA((local_sems,)),
         ],
     )
-    heads = jnp.repeat(jnp.arange(num_kv, dtype=jnp.int32), 2)
     hadamard = jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16)
     out = tight_vmem.pallas_call(
         functools.partial(
@@ -519,6 +549,7 @@ def fused_attend_and_merge(
             dcp=dcp,
             sm_scale=sm_scale,
             topk=topk,
+            num_kv=num_kv,
             gathered=q_gathered,
             interpret=interpret,
             **({"scale_row0": scale_row0} if scale_row0 else {}),
@@ -535,8 +566,8 @@ def fused_attend_and_merge(
     )(
         rank,
         page_table_lib.prefetch(block_tables, kv_cache.shape[0]),
-        heads,
         jnp.zeros((1,), jnp.int32),
+        *(jnp.full((2,), h, jnp.int32) for h in range(num_kv)),
         q_in,
         candidates.astype(jnp.float32),
         local_page[:, None],
