@@ -44,8 +44,9 @@ class StateWrite(enum.StrEnum):
     # One checkpoint per valid window position: vLLM's checkpoint-selection
     # rollback scheme.
     ALL = enum.auto()
-    # Nothing: a side-effect-free verify that streams the committed state in
-    # and leaves the pool bytes untouched.
+    # Skip writing state back to the pool (leaves pool bytes untouched). Only
+    # valid when the caller runs a matching `LAST` commit on the same window in
+    # the same step; the kernel cannot enforce this.
     NONE = enum.auto()
     # Only window position `window_size - 1`, written to the sequence's own
     # state block (checkpoint 0). With ragged real sizes the masked tail
@@ -241,10 +242,6 @@ class GDNConfig:
         ret = {}
         for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
             key = jax.tree_util.keystr(path, simple=True, separator=".")
-            if key == "state_write":
-                if val == StateWrite.ALL:
-                    continue
-                val = str(val)
             if not isinstance(val, str | int | float):
                 val = str(val)
             ret[key] = val
