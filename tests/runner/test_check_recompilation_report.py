@@ -156,6 +156,66 @@ def test_a_reread_boot_graph_is_not_reported_as_fresh(monkeypatch):
     assert "graph 1/" not in text
 
 
+class _CountedEntry:
+    """A cache entry that counts how often a report reads its time stamp."""
+
+    reads = 0
+
+    def __init__(self, seconds_after_t0, read_count=1):
+        self._last_read = T0 + dt.timedelta(seconds=seconds_after_t0)
+        self.read_count = read_count
+        self.compilation_duration = dt.timedelta(0)
+
+    @property
+    def last_read(self):
+        type(self).reads += 1
+        return self._last_read
+
+
+def test_a_step_with_no_new_cache_miss_does_not_scan_the_entries(monkeypatch):
+    """The report runs in each step of each worker, so it must stay cheap.
+
+    The runtime converts the time stamp of an entry for each read, at about
+    50 us for each one: a scan of the 400 programs of a multimodal model added
+    20 ms to each decode step. A new entry needs a cache request that missed.
+    """
+    monkeypatch.setattr(_CountedEntry, "reads", 0)
+    runner = make_runner()
+    boot = [_CountedEntry(i, read_count=3) for i in range(400)]
+    set_cache(monkeypatch, boot)
+    capture(runner, "init")
+    assert _CountedEntry.reads == 400
+
+    # The step reads programs that the cache already has.
+    for e in boot:
+        e.read_count += 1
+    set_cache(monkeypatch, boot)
+    text = capture(runner, "decoding_step")
+
+    assert _CountedEntry.reads == 400
+    assert "No new compiled graphs for case: decoding_step" in text
+
+
+def test_a_cache_miss_after_quiet_steps_is_still_described(monkeypatch):
+    """The steps that skip the scan must not hide a later compile."""
+    runner = make_runner()
+    boot = [entry(0, read_count=9), entry(1, read_count=4)]
+    set_cache(monkeypatch, boot)
+    capture(runner, "init")
+    for _ in range(3):
+        boot[0].read_count += 1
+        boot[0].last_read += dt.timedelta(seconds=30)
+        set_cache(monkeypatch, boot)
+        assert "No new compiled graphs" in capture(runner, "decoding_step")
+
+    set_cache(monkeypatch, boot + [entry(200, compile_secs=0.5)])
+    text = capture(runner, "decoding_step")
+
+    assert "new: 1" in text
+    assert "1 first read since the last check, 0.500s compiling" in text
+    assert runner.num_xla_graphs == 3
+
+
 def test_a_cache_hit_is_counted_but_costs_no_compile_time(monkeypatch):
     """An entry with a zero duration was loaded, not compiled here."""
     runner = make_runner()

@@ -1695,6 +1695,11 @@ class TPUModelRunner(GPUModelRunner):
     # same reason as _xla_graphs_checked_at.
     _num_dynamo_graphs = 0
 
+    # XLA cache requests that missed, as counted by the previous report. No
+    # count is negative, so the first report always scans the entries. A class
+    # attribute for the same reason as _xla_graphs_checked_at.
+    _num_xla_cache_misses = -1
+
     @staticmethod
     def _describe_xla_graph(entry) -> str:
         """One line describing a cache entry, from whatever fields it carries.
@@ -1782,6 +1787,16 @@ class TPUModelRunner(GPUModelRunner):
         self._report_new_dynamo_graphs(case_str)
 
         stats = torch.tpu._get_cache_stats()
+        # Each entry came into the cache through one request that missed, so
+        # no entry is new while the number of misses stays. The scan below
+        # must not run in that case: it reads a time stamp from each entry,
+        # which costs about 50 us for each one. That is 20 ms for the 400
+        # programs of a multimodal model, in each step of each worker.
+        misses = stats.num_cache_reqs - stats.num_cache_hits
+        if misses == self._num_xla_cache_misses:
+            logger.info("No new compiled graphs for case: %s", case_str)
+            return
+        self._num_xla_cache_misses = misses
         entries = stats.per_entry_stats
         total_graphs = len(entries)
         if total_graphs < self.num_xla_graphs:
