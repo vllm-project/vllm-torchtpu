@@ -19,8 +19,11 @@ once, when ``vllm_torchtpu`` is first imported, from ``Q38_OXPD_FORM``:
 * unset or ``0`` (the default): Benliang Wang's form. Its original ``__init__``
   body is stored byte for byte in ``_bl_init.py`` and executes here, in this
   module's namespace; every submodule loads from this directory as before.
-* ``1``: the q38 oxpd form, the ``src/vllm_torchtpu`` tree of q38 commit
-  2bc75911f5 ("w3"), stored byte for byte in ``_forms/oxpd/vllm_torchtpu/``.
+* ``1``: the q38 oxpd form, ``_forms/oxpd/vllm_torchtpu/``. Until
+  caojx/qwen38-flash-1125-2 this was the ``src/vllm_torchtpu`` tree of q38 commit
+  2bc75911f5 ("w3") byte for byte; 1125-2 (54e26bac92) ported 36 files of
+  shagarw/q38f-1124-opt into it, so it now equals the ``q38f`` package of 7af8e6ca0b.
+  The w3 package itself is kept byte for byte as the named form ``w3`` (below).
   The package ``__path__`` is pointed there, so every ``vllm_torchtpu.*``
   submodule loads from it, and that tree's ``__init__`` executes here. The
   extra ``_forms/oxpd/`` level keeps w3's own path logic exact: its
@@ -37,7 +40,8 @@ exactly the way ``Q38_OXPD_FORM=1`` runs the oxpd form. Each is the
 ``vllm_torchtpu`` package of the tree a q38 dash point ran, byte for byte
 (``_forms/<name>/__init__.py`` names the commit; the point table is
 ``q38_bands/merge_1124/README.md``): ``k_cut1``, ``k_pkg``, ``k_sup``, ``oxk``,
-``d1121``, ``k_sb11``; and the LIVING forms ``b1``, ``hix`` and ``b3``, where new q38 levers land env-keyed
+``d1121``, ``k_sb11``, ``w3`` (the old ``Q38_OXPD_FORM=1`` package, ``_forms/w3`` =
+``_forms/oxpd`` of 892c501154 byte for byte; q38 curve branches, 2026-11-30); and the LIVING forms ``b1``, ``hix`` and ``b3``, where new q38 levers land env-keyed
 and default-off (``_forms/<form>/__init__.py`` names the lineage). ``q38f`` (Phase 3, 2026-11-25) is the oxpd
 package of shagarw/q38f-1124-opt 022524d309 (the q38f-1124-final c4-c64 points), byte for byte
 (``_forms/q38f/__init__.py``). Any other name is refused, and so is ``Q38_FORM`` together with
@@ -53,9 +57,9 @@ if _q38_form not in ("", "0", "1"):
     )
 _q38_named = _q38_os.environ.get("Q38_FORM", "").strip()
 if _q38_named:
-    if _q38_named not in ("k_cut1", "k_pkg", "k_sup", "oxk", "d1121", "k_sb11", "b1", "hix", "b3", "q38f"):
+    if _q38_named not in ("k_cut1", "k_pkg", "k_sup", "oxk", "d1121", "k_sb11", "b1", "hix", "b3", "q38f", "w3"):
         raise RuntimeError(
-            f"Q38_FORM must be unset or one of k_cut1, k_pkg, k_sup, oxk, d1121, k_sb11, b1, hix, b3, q38f (got {_q38_named!r});"
+            f"Q38_FORM must be unset or one of k_cut1, k_pkg, k_sup, oxk, d1121, k_sb11, b1, hix, b3, q38f, w3 (got {_q38_named!r});"
             " refusing to guess a form"
         )
     if _q38_form == "1":
