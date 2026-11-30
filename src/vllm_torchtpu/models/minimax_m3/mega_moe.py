@@ -1,0 +1,250 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: Kernel A on MiniMax-M3 decode steps.
+
+A MoE decoder layer whose routed experts carry the TP-dense copy
+(TPU_MOE_TP_DENSE_FP4_MAX_TOKENS) runs, on steps of up to ``n`` (<= 32)
+tokens, everything after its attention as one Pallas call per rank
+(kernels/experimental/mega_moe): the o_proj all-reduce, the residual add +
+post-attention RMSNorm, the router, the shared expert's TP slice, the routed
+experts on the TP slices and the final all-reduce. o_proj then returns its
+partial (reduce_results off for those steps only). Larger steps keep the
+served path unchanged.
+
+Arming (`arm`, once after the Pallas all-reduce is armed, whose mesh and rank
+the kernel uses) checks every layer the same way on every rank. The branch on
+the token count is a shape guard (compilation.shape_variants hands buckets
+between the traces), so both branches pass the module tensors the served path
+reads in the order it first reads them: the op takes the served path's EP
+expert weights and replica table too and ignores them. A warmup that still
+refuses the hand-over (ShapeSpecializationError) means that order changed.
+
+Numerics: both all-reduces and the residual are bitwise; the routed experts
+are the TP-dense body; the RMSNorm, router and shared expert follow the served
+math (f32 norm, f32 logits, top-k ties to the lowest id, bf16 weights,
+per-op bf16 rounding in the shared activation) but are not bit-identical to
+XLA's fusions (tests/kernels/experimental/test_mega_moe_kernel.py).
+"""
+
+import contextlib
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import torch
+from jax.sharding import PartitionSpec as P
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+MAX_TOKENS: int = min(int(envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS), 32)
+OP_ATTR = "_mega_moe_op"
+_OPS: dict = {}
+_N_IN = 18
+_START = 16  # operand index of the EP experts_start
+
+
+def _layer_parts(layer: Any):
+    moe = layer.block_sparse_moe
+    runner = moe.experts
+    return moe, runner, runner.routed_experts, moe.shared_experts
+
+
+def _refusal(layer: Any, tp_size: int) -> str | None:
+    from vllm_torchtpu.kernels.experimental.mega_moe import kernel as K
+    from vllm_torchtpu.layers.adapter import moe_routing, moe_tp_dense
+
+    if not getattr(layer, "is_moe_layer", False):
+        return "dense layer"
+    moe, runner, routed, shared = _layer_parts(layer)
+    if not moe_tp_dense.active(routed):
+        return "no TP-dense copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS)"
+    if envs.TPU_MOE_TOPK_WEIGHTS_FLOAT32 or moe_routing._ROUTER_TOPK != "rowmax":
+        return "routing weights in f32 or sort top-k"
+    if moe_routing._SIMULATION_STRATEGY is not None or routed.custom_routing_function is not None:
+        return "custom or simulated routing"
+    if routed.scoring_func != "sigmoid" or not routed.renormalize or routed.use_grouped_topk:
+        return "router is not sigmoid + renormalize"
+    if runner.routed_scaling_factor != 1.0:
+        return "runner-side routed scale"
+    if moe.e_score_correction_bias is None:
+        return "no correction bias"
+    if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED:
+        return "TPU_MINIMAX_M3_SP_E4M3_SHARED"
+    gu, dn = shared.gate_up_proj, shared.down_proj
+    for lin in (gu, dn):
+        w, s = lin.weight, getattr(lin, "weight_scale", None)
+        if w.dtype != torch.float8_e4m3fn or s is None or s.dim() != 1 or getattr(lin, "bias", None) is not None:
+            return "shared expert linears are not e4m3 per-channel"
+    if envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS or envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS:
+        return "shared expert W8A8 / split-e4m3 at small rows"
+    g = moe.gate.weight
+    if g.dtype != torch.float32 or g.dim() != 2:
+        return "router weight is not f32"
+    h = int(layer.post_attention_layernorm.weight.shape[0])
+    if not K.supported(MAX_TOKENS, h, tp_size):
+        return f"hidden {h} over {tp_size} ranks"
+    return None
+
+
+def _jax_body(n, statics):
+    from vllm_torchtpu.kernels.experimental.mega_moe import mega_moe
+
+    plus_one, gate_ek, topk, routed_scale, eps, bd2 = statics
+
+    def body(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
+             rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s):
+        del rx_table, w13, w2, w13s, w2s, start  # the served path's EP operands (graph input order)
+        nw = norm_w.astype(jnp.float32) + (1.0 if plus_one else 0.0)
+        return mega_moe(x_attn, residual, nw, gate_w, bias, gu_w, gu_s, dn_w, dn_s, tpd_w, tpd_s, rank,
+                        jnp.logical_not(is_padding.reshape(-1)), n=n, topk=topk, routed_scale=routed_scale,
+                        eps=eps, bd2=bd2, gate_ek=gate_ek)
+
+    return body
+
+
+def _build_op(mesh, n: int, statics: tuple):
+    key = (id(mesh), n, statics)
+    op = _OPS.get(key)
+    if op is not None:
+        return op
+    from torch_tpu._internal import pallas
+
+    axis = mesh.axis_names[0]
+    spec = P(axis)
+    # Every operand is this rank's tensor (sharded on axis 0) except the EP
+    # start, a 0-d per-rank value the kernel never reads.
+    specs = tuple(P() if i == _START else spec for i in range(_N_IN + 1))
+    body = _jax_body(n, statics)
+    sharded = jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=(spec, spec), check_vma=False)
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(x_attn: jax.Array, residual: jax.Array, rank: jax.Array, norm_w: jax.Array, gate_w: jax.Array,
+           gu_w: jax.Array, gu_s: jax.Array, dn_w: jax.Array, dn_s: jax.Array, bias: jax.Array,
+           is_padding: jax.Array, rx_table: jax.Array, w13: jax.Array, w2: jax.Array, w13s: jax.Array,
+           w2s: jax.Array, start: jax.Array, tpd_w: jax.Array, tpd_s: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return sharded(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
+                       rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s)
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(f"pallas::minimax_m3_mega_moe_{len(_OPS)}", fn, mesh=mesh,
+                       input_partition_specs=specs, output_partition_specs=(spec, spec))
+    op.register_fake(lambda x, r, *a: (torch.empty_like(x), torch.empty_like(r)))
+    _OPS[key] = op
+    return op
+
+
+def arm(model: torch.nn.Module) -> int:
+    """Arm every qualifying MoE decoder layer; returns the count. Needs the
+    Pallas all-reduce armed on a rank-ordered mesh (its mesh and rank)."""
+    if MAX_TOKENS <= 0:
+        return 0
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+    from vllm_torchtpu.layers.adapter import moe_tp_dense
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+    from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3DecoderLayer
+
+    tp = get_tp_group()
+    armed = pallas_all_reduce.armed_for(tp.ranks)
+    if armed is None or not armed.rank_ordered:
+        logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS ignored: the Pallas TP all-reduce is not "
+                       "armed on a rank-ordered mesh (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES)")
+        return 0
+    count, reasons = 0, {}
+    for layer in model.modules():
+        if not isinstance(layer, MiniMaxM3DecoderLayer):
+            continue
+        why = _refusal(layer, tp.world_size)
+        if why is not None:
+            reasons[why] = reasons.get(why, 0) + 1
+            continue
+        moe, runner, routed, _ = _layer_parts(layer)
+        norm = layer.post_attention_layernorm
+        g = moe.gate.weight
+        h = int(norm.weight.shape[0])
+        statics = (getattr(norm, norm_hoist._WEIGHT, None) is None, int(g.shape[1]) == h,
+                   int(routed.top_k if hasattr(routed, "top_k") else runner.moe_config.experts_per_token),
+                   float(routed.routed_scaling_factor), float(norm.variance_epsilon), bool(moe_tp_dense.BD2))
+        layer.__dict__[OP_ATTR] = _build_op(armed.mesh, tp.world_size, statics)
+        count += 1
+    logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s", MAX_TOKENS,
+                   count, f" (not armed: {reasons})" if reasons else "")
+    return count
+
+
+def applies(layer: Any, num_tokens: int) -> bool:
+    """Whether this layer runs Kernel A on a step of `num_tokens` tokens (a
+    shape guard in the trace)."""
+    return OP_ATTR in layer.__dict__ and 0 < num_tokens <= MAX_TOKENS
+
+
+@contextlib.contextmanager
+def _o_proj_partial(layer: Any):
+    o_proj = layer.self_attn.o_proj
+    saved = o_proj.reduce_results
+    o_proj.reduce_results = False
+    try:
+        yield
+    finally:
+        o_proj.reduce_results = saved
+
+
+def _padding(num_tokens: int, device) -> torch.Tensor:
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    state = token_padding._padding_state
+    if state is not None and envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        return state.get_local_padding_mask(num_tokens)
+    return torch.zeros((num_tokens,), dtype=torch.bool, device=device)
+
+
+def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, residual: torch.Tensor,
+            index_reuse: dict | None) -> tuple[torch.Tensor, torch.Tensor]:
+    """The decoder layer after its input norm, on a Kernel A step: attention
+    with the o_proj partial, then the op. Returns (MoE output, residual)."""
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    with _o_proj_partial(layer):
+        if index_reuse is None:
+            partial = layer.self_attn(positions, hidden_states)
+        else:
+            partial = layer.self_attn(positions, hidden_states, index_reuse)
+    moe, runner, routed, shared = _layer_parts(layer)
+    norm = layer.post_attention_layernorm
+    # Operands in the order the served path first reads them (module docstring).
+    rank = pallas_all_reduce.armed_rank(get_tp_group().ranks)
+    norm_w = getattr(norm, norm_hoist._WEIGHT, None)
+    if norm_w is None:
+        norm_w = norm.weight
+    gu, dn = shared.gate_up_proj, shared.down_proj
+    is_padding = _padding(partial.shape[0], partial.device)
+    rx = getattr(routed, "_rx_copies_flat", None)
+    if rx is None:
+        rx = getattr(routed, "_rx_copies", None)
+    if rx is None:
+        rx = torch.zeros((1,), dtype=torch.int32, device=partial.device)
+    start = routed._experts_start
+    if start is None:
+        start = torch.zeros((), dtype=torch.int32, device=partial.device)
+    return layer.__dict__[OP_ATTR](
+        partial, residual, rank, norm_w, moe.gate.weight, gu.weight, gu.weight_scale, dn.weight, dn.weight_scale,
+        moe.e_score_correction_bias, is_padding, rx, routed.w13_weight, routed.w2_weight,
+        routed.w13_weight_scale, routed.w2_weight_scale, start, routed._tpd_w, routed._tpd_s)

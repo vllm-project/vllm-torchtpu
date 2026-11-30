@@ -150,6 +150,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: int = 0
     TPU_MOE_TP_DENSE_FP4_BD2: bool = False
     TPU_MOE_TP_DENSE_FUSED_PROLOGUE: bool = False
+    TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: int = 0
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
@@ -1476,6 +1477,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scan + in-kernel one-hot) instead of the XLA one-hot, broadcast, sort
     # and count that ran before it. Same output bits.
     "TPU_MOE_TP_DENSE_FUSED_PROLOGUE": env_bool("TPU_MOE_TP_DENSE_FUSED_PROLOGUE"),
+    # MiniMax-M3 MoE layers with the TP-dense copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS):
+    # steps of up to this many tokens (<= 32) run the post-attention block
+    # (o_proj all-reduce, residual add + RMSNorm, router, shared expert, routed
+    # experts, all-reduce) as one Pallas call per rank
+    # (kernels/experimental/mega_moe, models/minimax_m3/mega_moe.py). 0 = off.
+    "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS", 0
+    ),
     # With redundant experts: the same copy assignment from a leaner kernel
     # (copy table flattened with each copy's rank at load, no per-step init
     # input or table reshape, branch-free scalar loops). Same output.
