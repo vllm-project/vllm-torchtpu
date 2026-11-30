@@ -64,6 +64,27 @@ This server needs #117 merged. It is the 3D c300 DSpark server with these change
 - Each decode runs the PP4 recipe's c64 decode command: DSpark at `--max-num-seqs 32`, 7 drafts at 1 or 2 requests and 3 at 3 to 32 (`[[1,2,7],[3,32,3]]` in `SPEC_CFG`).
 - The benchmark runs at concurrency 240.
 
+## Serve-path switches
+
+Four decode switches, off by default, take host work off the decode's step loop at high P/D concurrency. Each decode adds them to its environment; the prefill and the store nodes ignore them:
+
+```bash
+export K3_KVSETUP_ASYNC=1 K3_JOIN_FUSED=1 K3_ENGINE_SWITCH_INTERVAL_US=200 K3_PREPROCESS_YIELD_BLOCKS=64
+```
+
+- `K3_KVSETUP_ASYNC=1` runs the KV load-submit consensus on its own thread instead of the step thread.
+- `K3_JOIN_FUSED=1` imports a joining request's KDA states and ring rows in one op.
+- `K3_ENGINE_SWITCH_INTERVAL_US=200` and `K3_PREPROCESS_YIELD_BLOCKS=64` keep request arrivals from holding the engine core's step loop.
+
+Measured with one-hour AgentX runs of a 3D DSpark build with decodes at 32 requests, the same configuration with the switches off and on:
+
+| Concurrency | Total tok/s per chip | P90 interactivity (tok/s/user) | P90 TTFT (s) |
+|---|---|---|---|
+| 200 | 13,564.2 -> 13,745.4 (+1.3%) | 112.20 -> 116.69 | 5.25 -> 5.10 |
+| 260 | 15,596.8 -> 15,925.1 (+2.1%) | 107.30 -> 113.20 | 13.38 -> 12.80 |
+
+That build is not one of the servers above (a different decode build, no v2 prefill MoE): their commands stay without the switches, and their reference numbers were measured without them.
+
 ## Reference numbers
 
 Measured results of the one-hour AgentX benchmark with each server. Columns are defined in the [README](README.md); per chip divides by all chips of the prefill and decode slices.

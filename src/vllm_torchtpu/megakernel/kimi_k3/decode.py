@@ -65,6 +65,7 @@ from vllm_torchtpu.megakernel.kimi_k3.pools import (
     SlotMap,
     draft_raw_pools,
     index_raw_cache,
+    join_fused,
     kda_blocks_at_length,
     pool_ring_sites,
     tp_rank_permutation,
@@ -143,8 +144,10 @@ class KimiDecoder:
         self.draft_state = None
         self.next_ids: torch.Tensor | None = None
         self.next_packets: list[torch.Tensor] = []
-        # Rings the prefill computed, per request, for its first speculation.
-        self._offered: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        # Rings the prefill computed, per request, for its first speculation:
+        # (cache, positions) or, from import_join, (cache, positions, vector,
+        # layout).
+        self._offered: dict[str, tuple[Any, ...]] = {}
         # With a draft, the schedule (vLLM's per-batch-size draft count,
         # validated in kimi_k3.program) says which batch sizes speculate; every
         # compiled verifier/drafter shape is derived from it.
@@ -202,6 +205,10 @@ class KimiDecoder:
         # speculative config the transfer carries one (backend.draft_ring_rows).
         # (The MLA draft keeps its context in its own pools: no ring.)
         self._ring = draft is not None and getattr(draft, "imports_ring", True)
+        # K3_JOIN_FUSED: the states read in one kernel; with a DSpark ring a
+        # request's whole import is one op (KdaImporter.import_join).
+        self._fused_import = join_fused()
+        self._join = self._fused_import and self._ring and hasattr(draft, "dspark")
         self._ring_reports = 4
         self._importer: KdaImporter | None = None
         self.destination_ranks: tuple[int, ...] | None = None
@@ -246,9 +253,14 @@ class KimiDecoder:
         # One importer per ops (it registers torch ops, whose names are
         # process-global), shared by the decoders over them.
         self._importer = self.ops.cached_op(
-            ("kda_importer", "tp" if self.pools_in_tp_order else None),
+            ("kda_importer", "tp" if self.pools_in_tp_order else None)
+            + (("fused",) if self._fused_import else ()),
             lambda: KdaImporter(
-                self.ops.mesh, state_perm, self.ops.attention_dp, self.ops.num_slots
+                self.ops.mesh,
+                state_perm,
+                self.ops.attention_dp,
+                self.ops.num_slots,
+                fused=self._fused_import,
             ),
         )
         num_blocks = self._importer.bind(caches, self.config.kv_cache_dtype)
@@ -368,19 +380,31 @@ class KimiDecoder:
         # step's state operands a history the warmup did not compile.
         assert self._importer is not None
         started = time.perf_counter()
-        kda_blocks = torch.from_numpy(kda).to("tpu")
-        conv, recurrent = self._importer.import_state(*self.ops.slots, kda_blocks, slot)
+        if self._join:
+            group = self._group_of(request) if self.groups > 1 else None
+            conv, recurrent, *offered = self._import_join(
+                kda, slot, request.computed, group
+            )
+        else:
+            kda_blocks = torch.from_numpy(kda).to("tpu")
+            conv, recurrent = self._importer.import_state(
+                *self.ops.slots, kda_blocks, slot
+            )
         self.ops.slots = [conv, recurrent]
         if not kda.any() and self.groups == 1:
             return
         if self._ring:
-            # The DSpark ring the prefill wrote beside the state (cold unless
-            # it wrote one for exactly these tokens): the request's first
-            # speculation starts from it instead of a cold ring.
-            cache, positions = self._importer.import_ring(
-                self.draft.config, kda_blocks, request.computed
-            )
-            self._offered[request.req_id] = (cache, positions)
+            if self._join:
+                self._offered[request.req_id] = tuple(offered)
+                positions = offered[1]
+            else:
+                # The DSpark ring the prefill wrote beside the state (cold unless
+                # it wrote one for exactly these tokens): the request's first
+                # speculation starts from it instead of a cold ring.
+                cache, positions = self._importer.import_ring(
+                    self.draft.config, kda_blocks, request.computed
+                )
+                self._offered[request.req_id] = (cache, positions)
             if self._ring_reports:  # the first few imports only (a host read each)
                 self._ring_reports -= 1
                 held = int((positions >= 0).sum().cpu())
@@ -402,24 +426,62 @@ class KimiDecoder:
                 self._saw_request = True
                 logger.info("K3 decode: first real request; HBM %s", hbm(self.rank))
 
-    def _null_ring(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def _import_join(self, kda: np.ndarray, slot: int, computed: int, group):
+        """``KdaImporter.import_join`` into the decoder's slots: ``(conv,
+        recurrent, cache, positions, vector, layout)``, the ring in the
+        layout the batched draft takes (group ``group``'s under DP2)."""
+        assert self.draft is not None and self._importer is not None
+        dp2 = self.draft.dp2 is not None
+        conv, recurrent, cache, positions, vector = self._importer.import_join(
+            *self.ops.slots,
+            self.draft.config,
+            kda,
+            slot,
+            computed,
+            (self.draft.dspark.ROWS, self.draft.dspark.OUT_BONUS),
+            dp2,
+        )
+        return conv, recurrent, cache, positions, vector, group if dp2 else "tp32"
+
+    def _null_ring(self) -> tuple[Any, ...]:
         """An imported ring from the null block (for warming up)."""
         assert self.draft is not None and self._importer is not None
+        if self._join:
+            conv, recurrent, *offered = self._import_join(
+                np.zeros(len(self._kda_groups), np.int32), 0, 0, None
+            )
+            self.ops.slots = [conv, recurrent]
+            return tuple(offered)
         return self._importer.import_ring(
             self.draft.config,
             torch.zeros(len(self._kda_groups), dtype=torch.int32).to("tpu"),
             0,
         )
 
+    def _from_offered(self, offered: tuple[Any, ...]) -> Any:
+        """The draft state over an imported ring (``_offered``)."""
+        assert self.draft is not None
+        if len(offered) == 2:
+            return self.draft.from_ring(*offered, self._zero)
+        cache, positions, vector, layout = offered
+        return self.draft.from_ring(
+            cache, positions, self._zero, vector=vector, layout=layout
+        )
+
     def _warm_importer(self) -> None:
         """Compile the KDA import and export on the null slot and block."""
         assert self._importer is not None
         started = time.perf_counter()
-        conv, recurrent = self._importer.import_state(
-            *self.ops.slots,
-            torch.zeros(len(self._kda_groups), dtype=torch.int32).to("tpu"),
-            0,
-        )
+        if self._join:
+            conv, recurrent, *_ = self._import_join(
+                np.zeros(len(self._kda_groups), np.int32), 0, 0, None
+            )
+        else:
+            conv, recurrent = self._importer.import_state(
+                *self.ops.slots,
+                torch.zeros(len(self._kda_groups), dtype=torch.int32).to("tpu"),
+                0,
+            )
         self.ops.slots = [conv, recurrent]
         self._importer.export_state(
             conv, recurrent, np.zeros(len(self._kda_groups), np.int32), 0
@@ -702,7 +764,7 @@ class KimiDecoder:
             return state
         offered = self._offered.pop(req_id, None)
         if offered is not None:
-            return self.draft.from_ring(*offered, self._zero)
+            return self._from_offered(offered)
         return self.draft.new_state(self._zero)
 
     def _pad_states(self, count: int) -> list[Any]:
@@ -1213,7 +1275,7 @@ class KimiDecoder:
                 self.draft_state = (
                     self.draft.new_state(self._zero)
                     if offered is None
-                    else self.draft.from_ring(*offered, self._zero)
+                    else self._from_offered(offered)
                 )
             (ids,) = self._enter()(
                 self.control, self.draft_state.vector, self._modes[0]
@@ -1260,7 +1322,7 @@ class KimiDecoder:
             if states is None:
                 states = [self.draft.new_state(self._zero) for _ in range(requests)]
             if offered is not None:
-                states[0] = self.draft.from_ring(*offered, self._zero)
+                states[0] = self._from_offered(offered)
             emitted = None
             for step in range(3):
                 self.device_plan = None

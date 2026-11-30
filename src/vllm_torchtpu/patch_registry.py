@@ -112,6 +112,7 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_dflash_drafting_slot_budget", _ENGINE),
     Patch("vllm_torchtpu.megakernel.dp_blocks:install", _ENGINE),
     Patch("vllm_torchtpu.megakernel.prompt_tokens:install", _ENGINE),
+    Patch("vllm_torchtpu.core.engine_arrivals:install", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner selection.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),

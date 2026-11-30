@@ -32,6 +32,7 @@ either via the dedicated ``TPUConnectorHMA`` connector class or via
 import dataclasses
 import importlib
 import json
+import os
 import queue
 import threading
 import time
@@ -155,6 +156,9 @@ _STAGE3_GLM_TRANSFER_POOL_TAGS = ("mla.nope", "mla.rope", "dsa.idx")
 # pool keeps an admission burst from queueing behind one slow peer.
 _STAGE3_SUBMIT_WORKERS = 4
 _STAGE3_UNREACHABLE_SOURCE_BACKOFF_S = 30.0
+# A TP-sharded Kimi decode's per-load readiness consensus runs on a background
+# thread over its own CPU group, so a step launches without waiting for it.
+_KVSETUP_ASYNC = os.environ.get("K3_KVSETUP_ASYNC", "") not in ("", "0")
 
 _KV_PARAMS_ADMITTED = "_tpu_kv_params_admitted"
 _KV_PARAMS_REJECTED = "_tpu_kv_params_rejected"
@@ -2762,6 +2766,14 @@ class TPURaidenConnectorWorker:
         # receiver later. Native terminals arriving first are parked here.
         self._stage3_inflight_submits: set[str] = set()
         self._stage3_deferred_native_failures: dict[str, bool] = {}
+        # K3_KVSETUP_ASYNC: the consensus thread's own CPU group, its FIFO of
+        # staged loads (one order on every rank) and the leader's mailbox of
+        # loads whose consensus failed, drained with the RPC outcomes.
+        self._kvsetup_group: Any | None = None
+        self._kvsetup_queue: queue.Queue = queue.Queue()
+        self._kvsetup_thread: threading.Thread | None = None
+        self._kvsetup_failures: list[tuple[str, list[int]]] = []
+        self._kvsetup_error: BaseException | None = None
         self._done_sending: set[str] = set()
         self._done_recving: set[str] = set()
         self._failed_recving: set[str] = set()
@@ -2841,6 +2853,12 @@ class TPURaidenConnectorWorker:
 
     def register_runner(self, runner: TPUModelRunner) -> None:
         self.runner = runner
+        if _KVSETUP_ASYNC and self._stage3_kimi and self._stage3_sharded_consumer():
+            self._kvsetup_group = torch.distributed.new_group(
+                ranks=list(get_tp_group().ranks),
+                backend="gloo",
+                use_local_synchronization=True,
+            )
         manager_enabled = bool(tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER)
         qwen_admission = manager_enabled and tpu_envs.TPU_RAIDEN_QWEN35_ADMISSION
         kimi_admission = manager_enabled and tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION
@@ -5936,6 +5954,21 @@ class TPURaidenConnectorWorker:
                 defer_deadline=(None if defer_wait_s is None else now + defer_wait_s),
                 first_attempt_s=now,
             )
+            if (
+                tp_group is not None
+                and not synchronous
+                and self._kvsetup_group is not None
+            ):
+                with TraceAnnotation(
+                    "KV_Cache_Decode_Submit_Load",
+                    uuid=uuid,
+                    request_id=str(destination_req_id),
+                    source_req_id=str(source_req_id),
+                    num_tokens=num_tokens,
+                    num_blocks=len(local_blocks),
+                ):
+                    self._submit_stage3_load_async(pending)
+                continue
             if tp_group is not None:
                 pending.task = self._stage_stage3_submit_task(pending, synchronous)
                 ready: list[bool | None] = [None] * int(tp_group.world_size)
@@ -5990,13 +6023,17 @@ class TPURaidenConnectorWorker:
             return skip_tokens // dcp_size * token_bytes
 
     def _stage_stage3_submit_task(
-        self, pending: _Stage3PendingSubmit, synchronous: bool
+        self,
+        pending: _Stage3PendingSubmit,
+        synchronous: bool,
+        record_failure: bool = True,
     ) -> _Stage3SubmitTask | None:
         """Prepares the coordination call for one staged load.
 
         Model-runner thread only. A failure here precedes any controller
         contact, so the load resolves to the pre-arm failure terminal and
-        None is returned.
+        None is returned; without ``record_failure`` the caller's consensus
+        records it instead.
         """
         req_meta = pending.req_meta
         source_req_id = pending.source_req_id
@@ -6083,7 +6120,8 @@ class TPURaidenConnectorWorker:
         except Exception as exc:  # pylint: disable=broad-except
             # Local staging failed before any controller contact, so no
             # receiver can have been armed and no late H2D is possible.
-            self._record_stage3_load_failure(destination_req_id, local_blocks)
+            if record_failure:
+                self._record_stage3_load_failure(destination_req_id, local_blocks)
             logger.error(
                 "Stage-3 controller transfer failed before receiver "
                 "arming req_id=%s destination_req_id=%s uuid=%d: %s",
@@ -6151,6 +6189,81 @@ class TPURaidenConnectorWorker:
         self._stage3_inflight_submits.add(pending.destination_req_id)
         self._stage3_submit_queue.put(task)
         self._ensure_stage3_submit_workers()
+
+    def _submit_stage3_load_async(self, pending: _Stage3PendingSubmit) -> None:
+        """Stages one load and hands its TP readiness consensus to the
+        consensus thread (K3_KVSETUP_ASYNC).
+
+        Model-runner thread. Every rank marks the load a TP submit in flight
+        here, as the synchronous path's dispatch does, so its native terminal
+        stays parked until the leader resolves the submission and broadcasts
+        it. A staging failure is recorded only through the consensus, so the
+        ranks' tables stay identical.
+        """
+        pending.task = self._stage_stage3_submit_task(
+            pending, synchronous=False, record_failure=False
+        )
+        self._stage3_tp_submits.add(pending.destination_req_id)
+        self._stage3_inflight_submits.add(pending.destination_req_id)
+        if self.tp_rank == 0:
+            self._ensure_stage3_submit_workers()
+        if self._kvsetup_thread is None:
+            self._kvsetup_thread = threading.Thread(
+                target=self._kvsetup_consensus_loop,
+                name=f"raiden-stage3-consensus-r{self.tp_rank}",
+                daemon=True,
+            )
+            self._kvsetup_thread.start()
+        self._kvsetup_queue.put(pending)
+
+    def _kvsetup_consensus_loop(self) -> None:
+        """Runs each staged load's readiness consensus in FIFO order; the
+        leader then enqueues its coordination RPC, or posts the load as failed
+        before any controller contact."""
+        group = self._kvsetup_group
+        world_size = torch.distributed.get_world_size(group)
+        while True:
+            pending = self._kvsetup_queue.get()
+            try:
+                ready: list[bool | None] = [None] * world_size
+                torch.distributed.all_gather_object(
+                    ready, pending.task is not None, group=group
+                )
+                if self.tp_rank != 0:
+                    continue
+                if all(ready):
+                    self._stage3_submit_queue.put(pending.task)
+                else:
+                    with self._stage3_submit_lock:
+                        self._kvsetup_failures.append(
+                            (pending.destination_req_id, pending.local_blocks)
+                        )
+            except BaseException as error:
+                # Re-raised by the step thread's next drain; a dead thread
+                # would otherwise leave every later load in flight forever.
+                self._kvsetup_error = error
+                return
+            finally:
+                self._kvsetup_queue.task_done()
+
+    def _drain_kvsetup_failures(self) -> None:
+        """Leader: resolves loads whose consensus failed to the pre-arm
+        failure terminal, which the next state broadcast fans out."""
+        with self._stage3_submit_lock:
+            failures = self._kvsetup_failures
+            self._kvsetup_failures = []
+        for destination_req_id, local_blocks in failures:
+            self._stage3_inflight_submits.discard(destination_req_id)
+            if (
+                destination_req_id in self._stage3_submitted_loads
+                and destination_req_id not in self._stage3_terminal_loads
+            ):
+                self._record_stage3_load_failure(destination_req_id, local_blocks)
+                logger.error(
+                    "Stage-3 load staging failed on a TP rank before controller "
+                    "contact destination_req_id=%s",
+                    destination_req_id,
+                )
 
     def _ensure_stage3_submit_workers(self) -> None:
         if self._stage3_submit_threads:
@@ -6446,12 +6559,18 @@ class TPURaidenConnectorWorker:
 
     def _drain_stage3_submit_outcomes(self) -> None:
         """Applies actual RPC outcomes before releasing submission ownership."""
+        if self._kvsetup_error is not None:
+            raise RuntimeError(
+                "Stage-3 load-submit consensus thread failed"
+            ) from self._kvsetup_error
         if not self._stage3_sharded_consumer() or self.tp_rank == 0:
             with self._stage3_submit_lock:
                 outcomes = self._stage3_submit_outcomes
                 self._stage3_submit_outcomes = []
             for outcome in outcomes:
                 self._apply_stage3_submit_outcome(outcome)
+            if self._kvsetup_failures:
+                self._drain_kvsetup_failures()
 
         if self._stage3_tp_submits:
             self._sync_stage3_tp_submit_states()

@@ -4443,6 +4443,207 @@ class TestTPURaidenConnectorWorker:
                 engine.poll_results = [([], ["src-slow", "src-fast"], [])]
                 assert worker.get_finished() == (set(), accepted)
 
+    @staticmethod
+    def _kimi_consumer(tp_rank):
+        worker = _make_raiden_worker(
+            is_producer=False,
+            tp_rank=tp_rank,
+            tp_size=2,
+            block_size=1024,
+            architecture="KimiK31ForConditionalGeneration",
+        )
+        worker._raiden_work_unit = MagicMock()
+        worker._raiden_manifest = SimpleNamespace(
+            pools_of_class=lambda tag: [SimpleNamespace(tag=tag)]
+        )
+        worker._raiden_transfer_engine = engine = _FakeRaidenEngine()
+        engine.poll_results = []
+        return worker, engine
+
+    @contextlib.contextmanager
+    def _kimi_tp_submit(self, worker, peer_ready, states=None):
+        """A TP2 Kimi consumer whose peer answers the readiness consensus with
+        ``peer_ready`` once ``release`` is set; ``states`` replaces the
+        leader's state broadcast (a follower's view)."""
+        release, entered = threading.Event(), threading.Event()
+        broadcasts, groups = [], []
+
+        def all_gather(outputs, value, group):
+            groups.append(group)
+            entered.set()
+            assert release.wait(10), "the test did not release the consensus"
+            mine = worker.tp_rank
+            outputs[:] = [value, peer_ready] if mine == 0 else [peer_ready, value]
+
+        def broadcast(obj, src):
+            broadcasts.append(obj)
+            return obj if states is None else states
+
+        group = SimpleNamespace(
+            world_size=2, ranks=[0, 1], cpu_group=object(), broadcast_object=broadcast
+        )
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
+            patch(f"{_MOD}.get_tp_group", return_value=group),
+            patch(f"{_MOD}.torch.distributed.all_gather_object", all_gather),
+            patch(f"{_MOD}.torch.distributed.get_world_size", return_value=2),
+            patch.object(
+                worker,
+                "_require_stage3_controller",
+                return_value=(MagicMock(), "10.0.0.2:28000"),
+            ),
+            patch.object(
+                worker, "_stage3_source_work_units", return_value=["src-unit"]
+            ),
+            patch.object(
+                worker,
+                "_raiden_destination_work_units",
+                return_value=["unit0", "unit1"],
+            ),
+            patch.object(worker, "_raiden_hbm_memory_type", return_value=3),
+        ):
+            yield SimpleNamespace(
+                release=release,
+                entered=entered,
+                broadcasts=broadcasts,
+                groups=groups,
+                cpu_group=group.cpu_group,
+            )
+
+    @staticmethod
+    def _settle_kvsetup(worker):
+        worker._kvsetup_queue.join()
+        _flush_stage3_submits(worker)
+
+    def test_kimi_async_kvsetup_launches_before_the_consensus(self):
+        """K3_KVSETUP_ASYNC: the step returns while the TP consensus is still
+        open, the load lands where the synchronous path puts it, and the
+        request is reported only after its RPC is accepted AND its KV lands."""
+        worker, engine = self._kimi_consumer(tp_rank=0)
+        worker._kvsetup_group = object()
+        facade = _FakeRaidenControllerFacade()
+        worker._stage3_source_facades["prefill-controller.test:27000"] = facade
+        meta = self._make_stage3_load_meta("dst", "src", 1001, [7, 8])
+        with self._kimi_tp_submit(worker, peer_ready=True) as tp:
+            started = time.perf_counter()
+            worker._submit_stage3_loads(meta, engine)
+            assert time.perf_counter() - started < 1.0
+            assert tp.entered.wait(2), "the consensus did not start"
+            assert worker._stage3_tp_submits == {"dst"}
+            assert worker._stage3_inflight_submits == {"dst"}
+            # The KV lands before the consensus closes: parked, not reported.
+            engine.poll_results = [([], ["src"], [])]
+            assert worker.get_finished() == (set(), set())
+            assert facade.start_transfer_calls == []
+            assert tp.broadcasts == [{}]
+            tp.release.set()
+            self._settle_kvsetup(worker)
+            assert worker.get_finished() == (set(), {"dst"})
+            assert tp.broadcasts[-1] == {"dst": "accepted"}
+            assert tp.groups == [worker._kvsetup_group]
+            assert worker._stage3_tp_submits == set()
+            assert worker._stage3_inflight_submits == set()
+
+        sync_worker, sync_engine = self._kimi_consumer(tp_rank=0)
+        sync_facade = _FakeRaidenControllerFacade()
+        sync_worker._stage3_source_facades["prefill-controller.test:27000"] = (
+            sync_facade
+        )
+        with self._kimi_tp_submit(sync_worker, peer_ready=True) as tp:
+            tp.release.set()
+            sync_worker._submit_stage3_loads(meta, sync_engine)
+            _flush_stage3_submits(sync_worker)
+            assert tp.groups == [tp.cpu_group]
+        assert facade.start_transfer_calls == sync_facade.start_transfer_calls
+        assert len(facade.start_transfer_calls) == 1
+
+    def test_kimi_async_kvsetup_failed_consensus_fails_the_load_without_rpc(self):
+        worker, engine = self._kimi_consumer(tp_rank=0)
+        worker._kvsetup_group = object()
+        facade = _FakeRaidenControllerFacade()
+        worker._stage3_source_facades["prefill-controller.test:27000"] = facade
+        meta = self._make_stage3_load_meta("dst", "src", 1001, [7, 8])
+        with self._kimi_tp_submit(worker, peer_ready=False) as tp:
+            tp.release.set()
+            worker._submit_stage3_loads(meta, engine)
+            self._settle_kvsetup(worker)
+            assert worker.get_finished() == (set(), {"dst"})
+            assert tp.broadcasts == [{"dst": "failed"}]
+        assert worker.get_block_ids_with_load_errors() == {7, 8}
+        assert facade.start_transfer_calls == []
+        assert worker._stage3_inflight_submits == set()
+
+    def test_kimi_async_kvsetup_follower_waits_for_the_leader(self):
+        """A follower whose staging fails records nothing alone: it stays a TP
+        submit in flight until the leader's broadcast resolves the load."""
+        worker, engine = self._kimi_consumer(tp_rank=1)
+        worker._kvsetup_group = object()
+        meta = self._make_stage3_load_meta("dst", "src", 1001, [7, 8])
+        states = {}
+        with self._kimi_tp_submit(worker, peer_ready=True, states=states) as tp:
+            with patch.object(
+                worker, "_stage3_source_work_units", side_effect=ValueError("bad")
+            ):
+                worker._submit_stage3_loads(meta, engine)
+            tp.release.set()
+            worker._kvsetup_queue.join()
+            assert worker.get_finished() == (set(), set())
+            assert worker._stage3_tp_submits == {"dst"}
+            assert worker._stage3_submit_queue.qsize() == 0
+            states["dst"] = "failed"
+            assert worker.get_finished() == (set(), {"dst"})
+        assert worker._stage3_tp_submits == set()
+        assert worker._stage3_inflight_submits == set()
+        assert worker.get_block_ids_with_load_errors() == {7, 8}
+
+    def test_kimi_async_kvsetup_consensus_error_raises_on_the_step_thread(self):
+        """A consensus-thread error (a gloo failure) surfaces on the step
+        thread's next drain instead of leaving every later load in flight."""
+        worker, engine = self._kimi_consumer(tp_rank=0)
+        worker._kvsetup_group = object()
+        facade = _FakeRaidenControllerFacade()
+        worker._stage3_source_facades["prefill-controller.test:27000"] = facade
+        meta = self._make_stage3_load_meta("dst", "src", 1001, [7, 8])
+        with (
+            self._kimi_tp_submit(worker, peer_ready=True),
+            patch(
+                f"{_MOD}.torch.distributed.all_gather_object",
+                side_effect=RuntimeError("gloo: connection reset by peer"),
+            ),
+        ):
+            worker._submit_stage3_loads(meta, engine)
+            worker._kvsetup_queue.join()
+            worker._kvsetup_thread.join(2)
+            assert not worker._kvsetup_thread.is_alive()
+            with pytest.raises(RuntimeError, match="consensus thread failed") as err:
+                worker.get_finished()
+        assert "connection reset" in str(err.value.__cause__)
+        assert facade.start_transfer_calls == []
+
+    def test_kimi_async_kvsetup_group_only_when_enabled(self):
+        worker, _ = self._kimi_consumer(tp_rank=0)
+        group = SimpleNamespace(ranks=[4, 5])
+        runner = MagicMock()
+        for enabled in (False, True):
+            with (
+                patch(f"{_MOD}._KVSETUP_ASYNC", enabled),
+                patch(f"{_MOD}.get_tp_group", return_value=group),
+                patch(f"{_MOD}.torch.distributed.new_group") as new_group,
+                patch.object(worker, "_ensure_raiden_transfer_engine"),
+                patch.object(
+                    worker.vllm_config.model_config,
+                    "architecture",
+                    "KimiK3ForConditionalGeneration",
+                ),
+            ):
+                worker.register_runner(runner)
+            if enabled:
+                new_group.assert_called_once_with(
+                    ranks=[4, 5], backend="gloo", use_local_synchronization=True
+                )
+            else:
+                new_group.assert_not_called()
+
     def test_stage3_async_submit_defers_native_terminal_until_outcome(self):
         worker = _make_raiden_worker(
             is_producer=False, tp_rank=0, tp_size=1, block_size=1024

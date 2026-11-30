@@ -598,15 +598,22 @@ class DsparkDraft:
         return _settled(DraftState(cache, positions, self._vector(anchor)))
 
     def from_ring(
-        self, cache: torch.Tensor, positions: torch.Tensor, anchor: int | torch.Tensor
+        self,
+        cache: torch.Tensor,
+        positions: torch.Tensor,
+        anchor: int | torch.Tensor,
+        vector: torch.Tensor | None = None,
+        layout: Any = "tp32",
     ) -> DraftState:
         """A draft state over a ring the prefill computed
         (``KdaImporter.import_ring``: ``cache [1, layers, window, 128]``,
         ``positions [1, window]``); its next verify is ``anchor`` with
-        placeholder drafts, like :meth:`new_state`'s."""
-        return _settled(
-            DraftState(cache, positions, self._vector(anchor), layout="tp32")
-        )
+        placeholder drafts, like :meth:`new_state`'s. ``vector`` and
+        ``layout``: ``KdaImporter.import_join`` 's (its vector of ``anchor``
+        and ring layout)."""
+        if vector is None:
+            vector = self._vector(anchor)
+        return _settled(DraftState(cache, positions, vector, layout=layout))
 
     def _vector(self, anchor: int | torch.Tensor) -> torch.Tensor:
         # Built on the device either way, then settled with its state: the

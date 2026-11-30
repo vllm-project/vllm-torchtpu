@@ -29,6 +29,8 @@ writing the state back at the block boundaries of a recompute.
 from __future__ import annotations
 
 import dataclasses
+import functools
+import os
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
@@ -37,9 +39,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import torch
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu.kernels import typed_ldst
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.kimi_k3.kernels.dsa_cache import index_block_shape
 from vllm_torchtpu.megakernel.kimi_k3.layout import (  # noqa: F401
@@ -568,6 +573,122 @@ def write_kda_state(
     )
 
 
+def join_fused() -> bool:
+    """``K3_JOIN_FUSED=1``: a request's import reads its states in one kernel
+    (:func:`read_kda_states`) and, with a DSpark ring, is one op
+    (:meth:`KdaImporter.import_join`)."""
+    return os.environ.get("K3_JOIN_FUSED", "") not in ("", "0")
+
+
+# Layers whose state reads are in flight at once in read_kda_states.
+STATE_READ_SLOTS = 4
+
+
+def _states_kernel(ids_ref, *refs, plan, first_columns, num_raw, lane_split):
+    """read_kda_states' kernel: layer ``l``'s rows DMA'd into VMEM slot ``l %
+    STATE_READ_SLOTS`` while earlier layers are converted and written out."""
+    raws = refs[:num_raw]
+    rec_hbm, tap_hbm, rec_src, tap_src, rec_buf, tap_buf, in_sems, out_sems = refs[
+        num_raw:
+    ]
+    layers, slots = len(plan), STATE_READ_SLOTS
+
+    def reads(layer):
+        slot, srcs = layer % slots, (rec_src, tap_src)
+        return [
+            pltpu.make_async_copy(
+                raws[raw].at[ids_ref[column], pl.ds(pool_row, rows)],
+                srcs[kind].at[slot, pl.ds(row, rows)],
+                in_sems.at[slot, i],
+            )
+            for i, (kind, raw, column, pool_row, row, rows) in enumerate(plan[layer])
+        ]
+
+    def writes(layer):
+        slot = layer % slots
+        return [
+            pltpu.make_async_copy(
+                rec_buf.at[slot], rec_hbm.at[layer], out_sems.at[slot, 0]
+            ),
+            pltpu.make_async_copy(
+                tap_buf.at[slot], tap_hbm.at[layer], out_sems.at[slot, 1]
+            ),
+        ]
+
+    for layer in range(min(slots, layers)):
+        for copy in reads(layer):
+            copy.start()
+    for layer in range(layers):
+        slot = layer % slots
+        for copy in reads(layer):
+            copy.wait()
+        if layer >= slots:
+            for copy in writes(layer - slots):
+                copy.wait()
+        # Block 0 is padding, not a stored state (KdaImporter._read_layers).
+        stored = ids_ref[first_columns[layer]] != 0
+        rec = typed_ldst.load_typed(
+            rec_src.at[slot], view_dtype=jnp.float32, lane_split=lane_split
+        )[: rec_buf.shape[1]]
+        rec_buf[slot] = jnp.where(stored, rec, jnp.zeros_like(rec))
+        taps = typed_ldst.load_typed(tap_src.at[slot], view_dtype=jnp.bfloat16)
+        tap_buf[slot] = jnp.where(stored, taps, jnp.zeros_like(taps))
+        for copy in writes(layer):
+            copy.start()
+        if layer + slots < layers:
+            for copy in reads(layer + slots):
+                copy.start()
+    for layer in range(max(layers - slots, 0), layers):
+        for copy in writes(layer):
+            copy.wait()
+
+
+def read_kda_states(
+    raws: Sequence[Any], kda_segments: Sequence[Sequence[StateSegment]], ids: Any
+) -> tuple[Any, Any]:
+    """(inside an op) Every KDA layer's state in one kernel: ``(taps [layers,
+    8, lanes] bfloat16, recurrent [layers, KDA_HEADS * HEAD_DIM, HEAD_DIM]
+    float32)``, :func:`read_kda_state` 's bytes (zero for a null first block);
+    ``ids``: int32, one block id per held column first."""
+    plan = []
+    for segments in kda_segments:
+        pieces = []
+        for kind, first, rows in ((0, 0, SSM_ROWS), (1, SSM_ROWS, CONV_ROWS)):
+            row = 0
+            for segment, pool_row, n in state_pieces(segments, first, rows):
+                pieces.append((kind, segment.raw, segment.column, pool_row, row, n))
+                row += n
+        plan.append(tuple(pieces))
+    payload, lanes = tuple(raws[0].shape[2:]), raws[0].shape[-1]
+    layers, slots = len(plan), STATE_READ_SLOTS
+    return pl.pallas_call(
+        functools.partial(
+            _states_kernel,
+            plan=tuple(plan),
+            first_columns=tuple(segments[0].column for segments in kda_segments),
+            num_raw=len(raws),
+            lane_split=lanes // HEAD_DIM,
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((layers, KDA_HEADS * HEAD_DIM, HEAD_DIM), jnp.float32),
+            jax.ShapeDtypeStruct((layers, 2 * CONV_ROWS, lanes), jnp.bfloat16),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * len(raws),
+            out_specs=(pl.BlockSpec(memory_space=pltpu.HBM),) * 2,
+            scratch_shapes=[
+                pltpu.VMEM((slots, SSM_ROWS, *payload), raws[0].dtype),
+                pltpu.VMEM((slots, CONV_ROWS, *payload), raws[0].dtype),
+                pltpu.VMEM((slots, KDA_HEADS * HEAD_DIM, HEAD_DIM), jnp.float32),
+                pltpu.VMEM((slots, 2 * CONV_ROWS, lanes), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((slots, max(map(len, plan)))),
+                pltpu.SemaphoreType.DMA((slots, 2)),
+            ],
+        ),
+    )(ids, *raws)
+
+
 def kda_blocks_at_column(
     block_tables: Sequence[np.ndarray],
     kda_groups: Sequence[tuple[int, int]],
@@ -830,7 +951,11 @@ class KdaImporter:
         state_perm: list[tuple[int, int]] | None = None,
         attention_dp: int = 1,
         num_slots: int = 0,
+        fused: bool = False,
     ) -> None:
+        # Fused: the states read in one kernel (read_kda_states) and a request's
+        # whole import one op (import_join).
+        self.fused = bool(fused)
         # (source, destination) mesh positions: a device's pool holds its
         # vLLM TP rank's head shard, the kernel rank at mesh position p owns
         # heads 3p..3p+2 (:func:`tp_rank_permutation`). None: the orders
@@ -860,6 +985,7 @@ class KdaImporter:
         self._op: Any = None
         self._export_op: Any = None
         self._ring_op: Any = None
+        self._join_op: Any = None
 
     def bind(self, caches: Mapping[str, Any], kv_cache_dtype: str = "auto") -> int:
         """Collect the distinct raw pools and each layer's pool; returns num_blocks."""
@@ -874,52 +1000,33 @@ class KdaImporter:
         self.index = index_raw_cache(caches)
         return int(self.raw_pools[0].shape[0])
 
-    def _build(self) -> Any:
-        if self._op is not None:
-            return self._op
-        from vllm_torchtpu.megakernel.bridge import register_op
-
-        num_raw, kda_raw, perm = (
-            len(self.raw_pools),
-            tuple(self.kda_raw),
-            self._state_perm,
-        )
-        kda_segments = self.segments
+    def _import_body(self) -> Callable[..., tuple[Any, Any]]:
+        """``(conv, recurrent, raws, kda_blocks, slot) -> (conv, recurrent)``
+        (inside an op, per rank): the states in ``kda_blocks`` into ``slot``."""
+        kda_segments, perm, fused = self.segments, self._state_perm, self.fused
         dp, num_slots = self._attention_dp, self._num_slots
         share = group_slots(num_slots, dp) - 1
         world = self._mesh.size
         group = world // dp
 
-        def body(conv, recurrent, *args):
-            conv, recurrent = conv[0], recurrent[0]
-            raws, (kda_blocks, slot) = args[:num_raw], args[num_raw:]
-            conv_rows, recurrent_rows = [], []
-
-            def ids_of(column):
-                return kda_blocks[column : column + 1]
-
-            for segments in kda_segments:
-                ssm, taps = read_kda_state(raws, segments, ids_of)
-                # Block 0 is padding, not a stored KDA state. FP8 pools
-                # are uninitialized, and warmup also writes MLA latents to
-                # their null blocks; neither byte pattern is valid SSM data.
-                stored = ids_of(segments[0].column)[0] != 0
-                ssm = jnp.where(stored, ssm, jnp.zeros_like(ssm))
-                recurrent_rows.append(
-                    ssm[0, : KDA_HEADS * HEAD_DIM * HEAD_DIM].reshape(
-                        KDA_HEADS, HEAD_DIM, HEAD_DIM
-                    )
+        def body(conv, recurrent, raws, kda_blocks, slot):
+            if fused:
+                recurrent_state, taps = read_kda_states(raws, kda_segments, kda_blocks)
+                taps = taps.reshape(len(kda_segments), -1)
+                taps = taps[:, : CONV_TAPS * 3 * KDA_HEADS * HEAD_DIM].reshape(
+                    -1, CONV_TAPS, 3, KDA_HEADS, HEAD_DIM
                 )
-                taps = jnp.where(stored, taps, jnp.zeros_like(taps))
-                taps = taps[0, : CONV_TAPS * 3 * KDA_HEADS * HEAD_DIM]
-                conv_rows.append(
-                    jnp.pad(
-                        taps.reshape(CONV_TAPS, 3, KDA_HEADS, HEAD_DIM),
-                        ((0, 0), (0, 0), (0, CONV_HEAD_ROWS - KDA_HEADS), (0, 0)),
-                    )
+                conv_state = jnp.pad(
+                    taps,
+                    ((0, 0), (0, 0), (0, 0), (0, CONV_HEAD_ROWS - KDA_HEADS), (0, 0)),
+                ).astype(conv.dtype)
+                recurrent_state = recurrent_state.reshape(
+                    -1, KDA_HEADS, HEAD_DIM, HEAD_DIM
+                ).astype(recurrent.dtype)
+            else:
+                conv_state, recurrent_state = self._read_layers(
+                    raws, kda_blocks, conv.dtype, recurrent.dtype
                 )
-            conv_state = jnp.stack(conv_rows).astype(conv.dtype)
-            recurrent_state = jnp.stack(recurrent_rows).astype(recurrent.dtype)
             if perm is not None:
                 conv_state = jax.lax.ppermute(conv_state, MESH_AXIS, perm)
                 recurrent_state = jax.lax.ppermute(recurrent_state, MESH_AXIS, perm)
@@ -948,16 +1055,74 @@ class KdaImporter:
                 recurrent = jax.lax.dynamic_update_index_in_dim(
                     recurrent, recurrent_k, index, axis=0
                 )
+            return conv, recurrent
+
+        return body
+
+    def _read_layers(self, raws, kda_blocks, conv_dtype, recurrent_dtype):
+        """(inside an op) The stacked ``(conv, recurrent)`` states, layer by layer."""
+        conv_rows, recurrent_rows = [], []
+
+        def ids_of(column):
+            return kda_blocks[column : column + 1]
+
+        for segments in self.segments:
+            ssm, taps = read_kda_state(raws, segments, ids_of)
+            # Block 0 is padding, not a stored KDA state. FP8 pools
+            # are uninitialized, and warmup also writes MLA latents to
+            # their null blocks; neither byte pattern is valid SSM data.
+            stored = ids_of(segments[0].column)[0] != 0
+            ssm = jnp.where(stored, ssm, jnp.zeros_like(ssm))
+            recurrent_rows.append(
+                ssm[0, : KDA_HEADS * HEAD_DIM * HEAD_DIM].reshape(
+                    KDA_HEADS, HEAD_DIM, HEAD_DIM
+                )
+            )
+            taps = jnp.where(stored, taps, jnp.zeros_like(taps))
+            taps = taps[0, : CONV_TAPS * 3 * KDA_HEADS * HEAD_DIM]
+            conv_rows.append(
+                jnp.pad(
+                    taps.reshape(CONV_TAPS, 3, KDA_HEADS, HEAD_DIM),
+                    ((0, 0), (0, 0), (0, CONV_HEAD_ROWS - KDA_HEADS), (0, 0)),
+                )
+            )
+        return (
+            jnp.stack(conv_rows).astype(conv_dtype),
+            jnp.stack(recurrent_rows).astype(recurrent_dtype),
+        )
+
+    def _build(self) -> Any:
+        if self._op is not None:
+            return self._op
+        from vllm_torchtpu.megakernel.bridge import register_op
+
+        num_raw, kda_raw = len(self.raw_pools), tuple(self.kda_raw)
+        import_body = self._import_body()
+
+        def body(conv, recurrent, *args):
+            conv, recurrent = import_body(
+                conv[0], recurrent[0], args[:num_raw], *args[num_raw:]
+            )
             return conv[None], recurrent[None]
 
+        fused = "_fused" if self.fused else ""
         self._op = register_op(
-            f"pallas::k3_decode_import_kda_r{num_raw}",
+            f"pallas::k3_decode_import_kda{fused}_r{num_raw}",
             self._mesh,
             body,
             (P(MESH_AXIS),) * (2 + num_raw) + (P(), P()),
             (P(MESH_AXIS),) * 2,
             donate_argnums=(0, 1),
-            export_key=repr(("import_kda", kda_raw, perm, dp, num_slots)),
+            export_key=repr(
+                (
+                    "import_kda",
+                    kda_raw,
+                    self._state_perm,
+                    self._attention_dp,
+                    self._num_slots,
+                )
+                + (("fused",) if self.fused else ())
+            ),
         )
         return self._op
 
@@ -1072,6 +1237,32 @@ class KdaImporter:
             if fresh is not old:
                 old.set_(fresh)  # keep vLLM's and the connector's tensor identity
 
+    def _ring_body(self, draft_config: Any) -> Callable[..., tuple[Any, Any]]:
+        """``(raws, index, kda_blocks, length) -> (ring [layers, window, 128],
+        meta)`` (inside an op, per rank): :meth:`import_ring` 's ring."""
+        from vllm_torchtpu.megakernel.kimi_k3.program import kernel_modules
+
+        (dspark,) = kernel_modules("dspark")
+        perm, c, sites = self._state_perm, draft_config, self.ring_sites
+        shape = (dspark.RING_STATE_LAYERS, dspark.RING_BLOCK_ROWS, -1)
+
+        def body(raws, index, kda_blocks, length):
+            packed = read_ring(
+                raws,
+                index,
+                sites,
+                lambda column: kda_blocks[column : column + 1],
+                dspark.RING_STATE_LAYERS * dspark.RING_BLOCK_ROWS,
+            )[0].reshape(shape)
+            if perm is not None:  # pools hold TP-rank order (see the KDA import)
+                packed = jax.lax.ppermute(packed, MESH_AXIS, perm)
+            parity = jax.lax.axis_index(MESH_AXIS) % 2
+            return dspark.unpack_ring(
+                c, packed, dspark.ring_partner(packed, MESH_AXIS), parity, length[0]
+            )
+
+        return body
+
     def import_ring(
         self, draft_config: Any, kda_blocks: torch.Tensor, length: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1090,24 +1281,12 @@ class KdaImporter:
             (dspark,) = kernel_modules("dspark")
             num_raw, num_pools, perm = len(self.raw_pools), len(pools), self._state_perm
             c, sites = draft_config, self.ring_sites
-            shape = (dspark.RING_STATE_LAYERS, dspark.RING_BLOCK_ROWS, -1)
+            ring_body = self._ring_body(c)
 
             def body(*args):
                 raws, (kda_blocks, length) = args[:num_raw], args[num_pools:]
                 index = args[num_raw] if num_pools > num_raw else None
-                packed = read_ring(
-                    raws,
-                    index,
-                    sites,
-                    lambda column: kda_blocks[column : column + 1],
-                    dspark.RING_STATE_LAYERS * dspark.RING_BLOCK_ROWS,
-                )[0].reshape(shape)
-                if perm is not None:  # pools hold TP-rank order (see the KDA import)
-                    packed = jax.lax.ppermute(packed, MESH_AXIS, perm)
-                parity = jax.lax.axis_index(MESH_AXIS) % 2
-                ring, meta = dspark.unpack_ring(
-                    c, packed, dspark.ring_partner(packed, MESH_AXIS), parity, length[0]
-                )
+                ring, meta = ring_body(raws, index, kda_blocks, length)
                 return ring[None], dspark.ring_positions(c, meta)[None]
 
             self._ring_op = register_op(
@@ -1123,3 +1302,76 @@ class KdaImporter:
             kda_blocks.to(torch.int32).contiguous(),
             torch.tensor([length], dtype=torch.int32).to("tpu"),
         )
+
+    def import_join(
+        self,
+        conv: torch.Tensor,
+        recurrent: torch.Tensor,
+        draft_config: Any,
+        kda_blocks: np.ndarray,
+        slot: int,
+        length: int,
+        vector_lanes: tuple[int, int],
+        dp2: bool,
+    ) -> tuple[torch.Tensor, ...]:
+        """A request's whole import in one op from one host transfer: its KDA
+        states into ``slot`` (:meth:`import_state`), its ring
+        (:meth:`import_ring`; in the DP2 draft's layout when ``dp2``:
+        ``dspark_dp2.ring_to_dp2``) and the fresh draft vector
+        (``DsparkDraft._vector`` of anchor 0; ``vector_lanes``: its anchor
+        rows and bonus lane). Returns ``(conv, recurrent, cache, positions,
+        vector)``."""
+        packed = len(self.kda_raw) != len(self.segments)
+        pools = self.raw_pools + ([self.index] if packed else [])
+        if self._join_op is None:
+            from vllm_torchtpu.megakernel.bridge import register_op
+            from vllm_torchtpu.megakernel.kimi_k3.program import kernel_modules
+
+            dspark, dspark_dp2 = kernel_modules("dspark", "dspark_dp2")
+            num_raw, num_pools = len(self.raw_pools), len(pools)
+            columns, c = len(kda_blocks), draft_config
+            import_body, ring_body = self._import_body(), self._ring_body(c)
+            rows, bonus = vector_lanes
+
+            def body(conv, recurrent, *args):
+                raws, ids = args[:num_raw], args[num_pools]
+                index = args[num_raw] if num_pools > num_raw else None
+                kda_blocks, slot = ids[:columns], ids[columns : columns + 1]
+                length, anchor = ids[columns + 1 : columns + 2], ids[columns + 2]
+                conv, recurrent = import_body(
+                    conv[0], recurrent[0], raws, kda_blocks, slot
+                )
+                ring, meta = ring_body(raws, index, kda_blocks, length)
+                ring = ring[None]
+                if dp2:
+                    ring = dspark_dp2.ring_to_dp2(ring, MESH_AXIS)
+                vector = jnp.full((1, 128), -1, jnp.int32)
+                vector = vector.at[0, : rows - 1].set(anchor).at[0, bonus].set(anchor)
+                positions = dspark.ring_positions(c, meta)[None]
+                return conv[None], recurrent[None], ring, positions, vector
+
+            self._join_op = register_op(
+                f"pallas::k3_decode_import_join_r{num_pools}",
+                self._mesh,
+                body,
+                (P(MESH_AXIS),) * (2 + num_pools) + (P(),),
+                (P(MESH_AXIS),) * 3 + (P(), P()),
+                donate_argnums=(0, 1),
+                export_key=repr(
+                    (
+                        "import_join",
+                        tuple(self.kda_raw),
+                        self.ring_sites,
+                        self._state_perm,
+                        self._attention_dp,
+                        self._num_slots,
+                        dataclasses.astuple(c),
+                        vector_lanes,
+                        dp2,
+                    )
+                ),
+            )
+        ids = np.concatenate(
+            (np.asarray(kda_blocks, np.int32), np.array([slot, length, 0], np.int32))
+        )
+        return self._join_op(conv, recurrent, *pools, torch.from_numpy(ids).to("tpu"))
