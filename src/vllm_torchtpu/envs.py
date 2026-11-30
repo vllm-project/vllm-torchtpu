@@ -139,6 +139,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MOE_REDUNDANT_EXPERTS: int = 0
     TPU_MOE_REPLICA_ASSIGN_REFINE: int = 0
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
+    TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
@@ -1329,6 +1330,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (copy table flattened with each copy's rank at load, no per-step init
     # input or table reshape, branch-free scalar loops). Same output.
     "TPU_MOE_REPLICA_ASSIGN_FAST": env_bool("TPU_MOE_REPLICA_ASSIGN_FAST"),
+    # With redundant experts: start every touched expert on its native copy and
+    # walk the copies once, moving an expert to its copy when the copy's rank
+    # has at least two experts fewer (kernels/moe_replica_assign.py
+    # replica_moves). Per-step cost scales with the experts, not the routes.
+    "TPU_MOE_REPLICA_ASSIGN_MOVES": env_bool("TPU_MOE_REPLICA_ASSIGN_MOVES"),
     # Which experts get the redundant slots: a JSON file path, inline JSON
     # ('{"L3": [17, ...]}', hottest first), or "builtin:<name>". Empty = the
     # built-in round-robin fill. Placement reaches the compiled graph as
