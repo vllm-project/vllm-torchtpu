@@ -1226,12 +1226,20 @@ def test_split_encoder_downloads_deferred_hashes_after_head_dispatch(monkeypatch
         _stage_engram_layers=stage_engram,
     )
     out = v2_model.DeepseekV41Model._forward_split_encoder(
-        model, torch.arange(4), torch.arange(4), None, None, None
+        model,
+        torch.arange(4),
+        torch.arange(4),
+        None,
+        None,
+        None,
+        after_head=lambda: order.append("after_head"),
     )
     assert out == "encoded"
+    # The decoder is planned inside the download's wait for the device.
     assert order == [
         "head",
         "dispatch",
+        "after_head",
         "download",
         (1, 14),
         "middle",
@@ -1240,6 +1248,55 @@ def test_split_encoder_downloads_deferred_hashes_after_head_dispatch(monkeypatch
         "tail",
     ]
     assert model._pending_engram_hashes is None
+
+
+@dataclass
+class _GroupMetadata:
+    input_positions: torch.Tensor
+    query_start_loc: torch.Tensor
+
+
+def _decoder_plan_inputs(indices):
+    plan = SimpleNamespace(
+        indices=indices,
+        padded_num_tokens=4,
+        query_start_loc=(0, len(indices)),
+        replay_starts=(0,),
+    )
+    group = _GroupMetadata(torch.zeros(4), torch.tensor([0, 4]))
+    metadata = {"layers.0": group, "layers.1": group}
+    first = SimpleNamespace(query_start_loc_cpu=(0, 4))
+    return plan, first, metadata
+
+
+def test_plan_decoder_builds_in_place_metadata_from_scheduling_alone():
+    plan, first, metadata = _decoder_plan_inputs((0, 1, 2, 3))
+    positions = torch.arange(4)
+    model = _model_stub(_replay_upload={})
+    got = v2_model.DeepseekV41Model._plan_decoder(
+        model, plan, first, metadata, positions
+    )
+    assert got.in_place and got.gather is None and got.placement is None
+    assert got.metadata["layers.0"] is got.metadata["layers.1"]
+    assert got.metadata["layers.0"].input_positions is positions
+    assert got.metadata["layers.0"].query_start_loc is got.bounds
+    assert got.decoder_padding.tolist() == [False] * 4
+
+
+def test_plan_decoder_leaves_gathered_metadata_for_after_the_encoder():
+    plan, first, metadata = _decoder_plan_inputs((1, 3))
+    model = _model_stub(_replay_upload={})
+    got = v2_model.DeepseekV41Model._plan_decoder(
+        model, plan, first, metadata, torch.arange(4)
+    )
+    assert not got.in_place and got.metadata is None
+    assert got.gather.tolist() == [1, 3, 3, 3]
+    assert got.placement.tolist() == [4, 0, 4, 1]
+    assert got.decoder_padding.tolist() == [False, False, True, True]
+    empty = SimpleNamespace(padded_num_tokens=0)
+    assert v2_model.DeepseekV41Model._plan_decoder(
+        model, empty, first, metadata, torch.arange(4)
+    ) == v2_model._DecoderPlan(empty)
 
 
 def test_defers_hash_download_only_before_an_engram_free_head():
