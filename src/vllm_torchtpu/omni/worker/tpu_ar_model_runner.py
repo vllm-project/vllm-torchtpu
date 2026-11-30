@@ -57,6 +57,10 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
     connector methods have their home when the multi-stage work lands.
     """
 
+    # `forward_model` below calls the stage model directly, never the
+    # megakernel's `try_forward`, so the megakernel declines at startup.
+    megakernel_forward = False
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         if needs_omni_connector(self.model_config):

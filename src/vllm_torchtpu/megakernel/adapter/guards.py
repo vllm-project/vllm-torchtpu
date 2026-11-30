@@ -199,6 +199,12 @@ def check_runner_features(
     v_cfg = runner.vllm_config
     rules: list[tuple[bool, str, str]] = [
         (
+            not runner.megakernel_forward,
+            "runner_forward_unsupported",
+            f"{type(runner).__name__} runs its own forward, which never reaches "
+            "the megakernel",
+        ),
+        (
             runner.supports_mm_inputs and "multimodal" not in features,
             "multimodal_inputs",
             "requires text-only input_ids (multimodal inputs)",
@@ -263,6 +269,13 @@ def check_runner_features(
             v_cfg.model_config.enable_sleep_mode and "sleep_mode" not in features,
             "sleep_mode_unsupported",
             "plugin does not declare sleep mode",
+        ),
+        # --enable-return-routed-experts: the stock MoE layers write the
+        # routed-expert table, and a megakernel step doesn't run them.
+        (
+            v_cfg.aux_output_config.enabled and "routed_experts" not in features,
+            "routed_experts_unsupported",
+            "plugin does not declare routed-expert output",
         ),
     ]
     for bad, code, detail in rules:

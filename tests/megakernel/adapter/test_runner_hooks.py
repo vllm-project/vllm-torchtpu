@@ -11,68 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The runner and worker call sites: the dummy-run suppression scope, the
-megakernel step inside `forward_model`, the weight-update guard in
-`sync_weights` and the post-warmup hook in `compile_or_warm_up_model`."""
+"""The runner and worker call sites, run with small stand-ins: the megakernel
+step inside `forward_model`, the weight-update guard in `sync_weights`, the
+bind in `capture_model` and the post-warmup hook in `compile_or_warm_up_model`.
+The dummy-run suppression scope is run in `tests/runner/test_tpu_runner.py`
+(`_dummy_run` needs the runner's staging helpers)."""
 
 from __future__ import annotations
 
 from typing import Any
 
 import pytest
-
-
-def test_runner_dummy_run_forward_is_suppressed() -> None:
-    """`TPUModelRunner._dummy_run` calls `forward_model` inside `suppressed(self)`."""
-    import ast
-    from pathlib import Path
-
-    import vllm_torchtpu
-
-    src = (Path(vllm_torchtpu.__file__).parent / "runner" / "tpu_runner.py").read_text(
-        encoding="utf-8"
-    )
-    tree = ast.parse(src)
-    fn = next(
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == "_dummy_run"
-    )
-
-    def _is_suppress(item: ast.withitem) -> bool:
-        call = item.context_expr
-        return (
-            isinstance(call, ast.Call)
-            and ast.unparse(call.func) == "megakernel_adapter.suppressed"
-            and [ast.unparse(a) for a in call.args] == ["self"]
-        )
-
-    def _calls_forward(node: ast.AST) -> bool:
-        return any(
-            isinstance(c, ast.Call) and ast.unparse(c.func) == "self.forward_model"
-            for c in ast.walk(node)
-        )
-
-    fwd_calls = [
-        c
-        for c in ast.walk(fn)
-        if isinstance(c, ast.Call) and ast.unparse(c.func) == "self.forward_model"
-    ]
-    assert fwd_calls, "_dummy_run no longer calls self.forward_model"
-    guarded = [
-        w
-        for w in ast.walk(fn)
-        if isinstance(w, ast.With)
-        and any(_is_suppress(i) for i in w.items)
-        and _calls_forward(w)
-    ]
-    n_guarded = sum(
-        1
-        for w in guarded
-        for c in ast.walk(w)
-        if isinstance(c, ast.Call) and ast.unparse(c.func) == "self.forward_model"
-    )
-    assert n_guarded == len(fwd_calls)
 
 
 class _FakeIntermediateTensors(list):
@@ -214,23 +163,96 @@ def test_runner_declined_step_runs_the_stock_forward_unchanged() -> None:
     ]
 
 
-def test_worker_sync_weights_runs_the_weight_update_guard() -> None:
-    """`TPUWorker.sync_weights` runs the guard before syncing."""
+def _source_function(rel_path: str, name: str, ns: dict[str, Any]) -> Any:
+    """The function (or method) `name` in `vllm_torchtpu/<rel_path>`, compiled
+    from source into `ns`: the runner and worker modules need torch_tpu and
+    vLLM to import, and only the names a test runs must be in `ns`."""
     import ast
+    import textwrap
     from pathlib import Path
 
     import vllm_torchtpu
 
-    src = (Path(vllm_torchtpu.__file__).parent / "worker" / "tpu_worker.py").read_text(
-        "utf-8"
-    )
+    path = Path(vllm_torchtpu.__file__).parent / rel_path
+    src = path.read_text(encoding="utf-8")
     fn = next(
         n
         for n in ast.walk(ast.parse(src))
-        if isinstance(n, ast.FunctionDef) and n.name == "sync_weights"
+        if isinstance(n, ast.FunctionDef) and n.name == name
     )
-    first = ast.unparse(fn.body[0])
-    assert first == "megakernel_adapter.guard_weight_update(self.model_runner)"
+    fn_src = textwrap.dedent(ast.get_source_segment(src, fn) or "")
+    exec(compile(fn_src, str(path), "exec"), ns)
+    return ns[name]
+
+
+def _worker_sync_weights() -> Any:
+    """`TPUWorker.sync_weights` (from source without torch_tpu)."""
+    try:
+        from vllm_torchtpu.worker.tpu_worker import TPUWorker
+    except ImportError:
+        from vllm_torchtpu.megakernel import adapter as megakernel_adapter
+
+        ns: dict[str, Any] = {"megakernel_adapter": megakernel_adapter}
+        return _source_function("worker/tpu_worker.py", "sync_weights", ns)
+    return TPUWorker.sync_weights
+
+
+@pytest.mark.parametrize("serving", [True, False])
+def test_worker_sync_weights_runs_the_weight_update_guard(serving: bool) -> None:
+    """`TPUWorker.sync_weights` refuses while a megakernel serves (its packed
+    weights would go stale) before syncing anything, and syncs without one."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.megakernel.adapter import MegakernelUnsupported
+
+    synced: list[dict[str, Any]] = []
+    runner = SimpleNamespace(
+        _megakernel=SimpleNamespace(serving=True) if serving else None,
+        _sync_weights=lambda **kw: synced.append(kw),
+    )
+    worker = SimpleNamespace(model_runner=runner)
+    args = dict(updated_weights={"w": 1}, mappings={}, transpose_keys={})
+    if serving:
+        with pytest.raises(MegakernelUnsupported):
+            _worker_sync_weights()(worker, **args)
+        assert synced == []
+    else:
+        _worker_sync_weights()(worker, **args)
+        assert synced == [{**args, "reshard_fn": None}]
+
+
+def _runner_capture_model() -> Any:
+    """`TPUModelRunner.capture_model` (from source without torch_tpu)."""
+    try:
+        from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+    except ImportError:
+        return _source_function("runner/tpu_runner.py", "capture_model", {})
+    return TPUModelRunner.capture_model
+
+
+@pytest.mark.parametrize("with_megakernel", [True, False])
+def test_capture_model_binds_and_warms_up_the_megakernel(
+    with_megakernel: bool,
+) -> None:
+    """`TPUModelRunner.capture_model` binds and warms up the megakernel once,
+    before the stock precompile (an eager runner stops right after it)."""
+    from types import SimpleNamespace
+
+    events: list[Any] = []
+    runner = SimpleNamespace(
+        _add_pipeline_chunk_buckets=lambda: events.append("buckets"),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        _pp_handoff=None,
+        enforce_eager=True,
+    )
+    runner._megakernel = (
+        SimpleNamespace(bind_and_warmup=lambda r: events.append(("bind", r)))
+        if with_megakernel
+        else None
+    )
+    _runner_capture_model()(runner)
+    want = ["buckets", ("bind", runner)] if with_megakernel else ["buckets"]
+    assert events == want
 
 
 def _worker_compile_or_warm_up_model() -> Any:

@@ -128,6 +128,39 @@ def test_toy_plugin_serves_through_try_forward(
     assert drv.step_mix_tracker.counts == {"mk_t1_b4": 1, "stock_big": 1}
 
 
+def test_on_warmup_done_drops_the_warmup_steps_from_the_stats(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The MTP / spec-decode warmups run synthetic steps through `try_forward`
+    after the megakernel's own warmup; `on_warmup_done` resets the stats so
+    serving starts from zero (a declined driver's too)."""
+    from vllm_torchtpu.megakernel.adapter import agreement as agreement_mod
+    from vllm_torchtpu.megakernel.core.runtime.contract import EligibilityResult
+
+    _no_group(monkeypatch)
+    _fwd_ctx(monkeypatch)
+    runner = _runner({"scale": 3.0})
+    drv = driver_mod.ProgramDriver.maybe_create(runner)
+    assert isinstance(drv, driver_mod.ProgramDriver)
+    runner._megakernel = drv
+    drv.bind_and_warmup(runner)
+    ids = torch.arange(3, dtype=torch.int32)
+    drv.try_forward(runner, StepContext(ids, torch.zeros(3)))  # a warmup step
+    assert drv.step_mix_tracker.counts == {"mk_t1_b4": 1}
+    drv.on_warmup_done(runner)
+    assert drv.step_mix_tracker.counts == {}
+
+    dd = agreement_mod.DeclinedDriver(
+        EligibilityResult(False, "pallas_mesh_unavailable", "m"),
+        display_name="Toy",
+        stats_period_s=3600.0,
+    )
+    dd.try_forward(runner, StepContext(ids, torch.zeros(3)))
+    assert dd.step_mix_tracker.counts == {"stock_pallas_mesh_unavailable": 1}
+    dd.on_warmup_done(runner)
+    assert dd.step_mix_tracker.counts == {}
+
+
 def _fake_vllm_distributed(
     monkeypatch: pytest.MonkeyPatch, *, initialized: bool, rank: int = 0
 ) -> None:

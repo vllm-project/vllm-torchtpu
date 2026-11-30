@@ -60,6 +60,35 @@ SPEC = TpuMonoSpec("lay", "1", create="lay_mk_plugin:create",
 """
 
 
+_LAYOUT_NONE_PLUGIN = """
+from vllm_torchtpu.megakernel.core.runtime.contract import TpuMonoSpec
+
+def layout_request(vllm_config, options):
+    return None
+
+SPEC = TpuMonoSpec("lay_none", "1", create="lay_none_mk_plugin:create",
+                   layout_request=layout_request)
+"""
+
+# The same request as `_LAYOUT_PLUGIN`'s default, as a dataclass.
+_LAYOUT_DATACLASS_PLUGIN = """
+import dataclasses
+
+from vllm_torchtpu.megakernel.core.runtime.contract import TpuMonoSpec
+
+@dataclasses.dataclass(frozen=True)
+class Request:
+    kv: str
+    n: int
+
+def layout_request(vllm_config, options):
+    return Request("stacked", options.get("n", 1))
+
+SPEC = TpuMonoSpec("lay_dc", "1", create="lay_dc_mk_plugin:create",
+                   layout_request=layout_request)
+"""
+
+
 # A built-in shorthand and a checkpoint arch it claims: conftest's
 # `mk_fake_template`, entered in the table for every test here.
 _SHORTHAND = "mkfake"
@@ -210,8 +239,21 @@ def test_compile_cache_salt_digests_the_layout_request_only(
         path.write_text(_LAYOUT_PLUGIN + "\n# edited\n", encoding="utf-8")
         sys.modules.pop("lay_mk_plugin", None)
         assert compile_cache_salt(_salt_config({"plugin": "lay_mk_plugin"})) == salt1
+        # A request of `None` (nothing to change) adds no salt; a dataclass
+        # request digests its fields, the same as the equivalent dict.
+        for mod, body in (
+            ("lay_none_mk_plugin", _LAYOUT_NONE_PLUGIN),
+            ("lay_dc_mk_plugin", _LAYOUT_DATACLASS_PLUGIN),
+        ):
+            (tmp_path / f"{mod}.py").write_text(body, encoding="utf-8")
+        importlib.invalidate_caches()
+        assert (
+            compile_cache_salt(_salt_config({"plugin": "lay_none_mk_plugin"})) is None
+        )
+        assert compile_cache_salt(_salt_config({"plugin": "lay_dc_mk_plugin"})) == salt1
     finally:
-        sys.modules.pop("lay_mk_plugin", None)
+        for mod in ("lay_mk_plugin", "lay_none_mk_plugin", "lay_dc_mk_plugin"):
+            sys.modules.pop(mod, None)
 
 
 _FRESH_IMPORT = """
@@ -256,20 +298,20 @@ def test_driver_and_salt_resolve_the_same_plugin(
     by_arch = SimpleNamespace(architectures=[_ENTRY.architectures[0]])
     by_type = SimpleNamespace(architectures=None, model_type=_ENTRY.model_types[0])
     other = SimpleNamespace(architectures=["LlamaForCausalLM"])
+    template = [(_ENTRY.module, "SPEC")]
     cases = [
-        (by_arch, True),
-        (by_type, _SHORTHAND),
-        (None, {"plugin": _SHORTHAND}),
-        (other, True),
-        (None, True),
-        (other, {"plugin": "toy_mk_plugin"}),
+        (by_arch, True, template),
+        (by_type, _SHORTHAND, template),
+        (None, {"plugin": _SHORTHAND}, template),
+        (other, True, []),
+        (None, True, []),
+        (other, {"plugin": "toy_mk_plugin"}, [("toy_mk_plugin", "SPEC")]),
     ]
-    for hf, mk in cases:
+    for hf, mk, want in cases:
         seen["driver"].clear()
         seen["salt"].clear()
         model = type(_ENTRY.architectures[0], (), {})()  # never used to resolve
         runner = testing.fake_runner(model=model, hf_config=hf, megakernel=mk)
         driver_mod.ProgramDriver.maybe_create(runner)
         salt_mod.compile_cache_salt(runner.vllm_config)
-        assert seen["driver"] == seen["salt"], (hf, mk, seen)
-    assert seen["driver"] == [("toy_mk_plugin", "SPEC")]
+        assert seen["driver"] == seen["salt"] == want, (hf, mk, seen)

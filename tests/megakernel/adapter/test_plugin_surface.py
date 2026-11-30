@@ -99,6 +99,17 @@ def test_fake_runner_sets_only_attributes_tpu_model_runner_has() -> None:
         and t.value.id == "self"
     }
     defined |= {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    # Class attributes of TPUModelRunner (e.g. `megakernel_forward`).
+    cls = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "TPUModelRunner"
+    )
+    defined |= {
+        n.target.id
+        for n in cls.body
+        if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)
+    }
     # Set by vLLM's GPUModelRunner.__init__ (TPUModelRunner's base class).
     base = {
         "vllm_config",
