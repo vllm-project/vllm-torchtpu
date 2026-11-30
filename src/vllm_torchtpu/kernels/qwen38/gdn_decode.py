@@ -170,20 +170,55 @@ def _wy_body(q_ref, k_ref, v_ref, gg, bb, xs_ref, yv_ref, kw_ref, e3_ref) -> Non
     cr, cv = coef(gm), coef(m1)
     dq = jnp.concatenate([jnp.zeros((VERIFY, hv), F32), e[VERIFY:] * dk**-0.5], 0)
     e3_ref[...] = e[VERIFY - 1 : VERIFY]
-    for h in range(hv):
-        g = h // REP
-        kg = k_ref[:, pl.ds(g * dk, dk)].astype(F32)
-        qg = jnp.concatenate(
-            [jnp.zeros((VERIFY, dk), F32), q_ref[:, pl.ds(g * dk, dk)].astype(F32)], 0
+    # Per-head coefficient blocks [N rows, slot lanes] side by side (one lane gather
+    # per column and vreg), then X and YV by MXU: [Cr | dq] @ [kk; q], Cv @ v.
+    tq4 = jax.lax.broadcasted_iota(jnp.int32, (N, hv), 0) - VERIFY
+    dqc = [jnp.where(tq4 == c, dq, 0.0) for c in range(VERIFY)]
+    xb = _head_blocks(cr + dqc, 16)
+    yb = _head_blocks(cv, N)
+    for g in range(C.HK):
+        cols = pl.ds(g * dk, dk)
+        kq = jnp.concatenate([k_ref[:, cols], q_ref[:, cols]], 0)  # [N + VERIFY, DK]
+        lhs = jnp.concatenate(
+            [
+                _split3(_head_block(xb, h, 16)[:, : N + VERIFY], 0)
+                for h in range(g * REP, (g + 1) * REP)
+            ],
+            0,
         )
-        vh = v_ref[:, pl.ds(h * C.DV, C.DV)].astype(F32)
-        x = _lane(dq, h, dk) * qg
-        yv = jnp.zeros((N, C.DV), F32)
-        for s in range(N):
-            x = x + _lane(cr[s], h, dk) * _rows(kg, s)
-            yv = yv + _lane(cv[s], h, C.DV) * _rows(vh, s)
-        xs_ref[h] = _x_cat(x)
-        yv_ref[h] = yv
+        x3 = jnp.dot(lhs, kq, preferred_element_type=F32)  # [REP * 3N, DK]
+        for r in range(REP):
+            xr = x3[3 * N * r : 3 * N * (r + 1)]
+            xs_ref[g * REP + r] = _x_cat(xr[:N] + xr[N : 2 * N] + xr[2 * N :])
+    for h in range(hv):
+        lhs = _split3(_head_block(yb, h, N)[:, :N], 0)
+        y3 = jnp.dot(lhs, v_ref[:, pl.ds(h * C.DV, C.DV)], preferred_element_type=F32)
+        yv_ref[h] = y3[:N] + y3[N : 2 * N] + y3[2 * N :]
+
+
+def _head_blocks(cols: list[jax.Array], slot: int) -> list[jax.Array]:
+    """Columns c [N, HV] (row t, lane h) -> vregs [N, 128] holding 128 / slot heads,
+    head h's column c at lane (h % per) * slot + c."""
+    per = _LANES // slot
+    lane = jax.lax.broadcasted_iota(jnp.int32, (N, _LANES), 1)
+    wide = [jnp.pad(c, ((0, 0), (0, _LANES - c.shape[1]))) for c in cols]
+    out = []
+    for j in range(-(-C.HV // per)):
+        idx = jnp.minimum(j * per + lane // slot, C.HV - 1)
+        acc = jnp.zeros((N, _LANES), F32)
+        for c, wc in enumerate(wide):
+            got = jnp.take_along_axis(wc, idx, axis=1, mode="promise_in_bounds")
+            acc = jnp.where(lane % slot == c, got, acc)
+        out.append(acc)
+    return out
+
+
+def _head_block(blocks: list[jax.Array], h: int, slot: int) -> jax.Array:
+    """Head h's slot of _head_blocks rotated to lanes 0 .. slot - 1."""
+    per = _LANES // slot
+    x = blocks[h // per]
+    sh = (h % per) * slot
+    return pltpu.roll(x, _LANES - sh, 1) if sh else x
 
 
 def _prep_kernel(gi_ref, n_ref, *refs):
