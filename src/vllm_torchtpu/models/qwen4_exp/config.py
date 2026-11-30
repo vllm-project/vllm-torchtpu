@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
@@ -23,7 +24,26 @@ from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+
+
+def _verify_with_parallel_config(
+    model_config: ModelConfig, parallel_config: ParallelConfig
+) -> None:
+    """Runs vLLM's ModelConfig.verify_with_parallel_config without --enable-hc-sp.
+
+    vLLM's conditions on the flag are CUDA or ROCm, a model that declares
+    support, and PP=1. The TPU model implements the flag itself, and
+    TPUQwen4ExpConfig refuses PP. The flag is set again afterwards, because the
+    model reads it.
+
+    It is a module-level function, because the ModelConfig that holds it is
+    pickled to the workers.
+    """
+    enable_hc_sp = parallel_config.enable_hc_sp
+    parallel_config.enable_hc_sp = False
+    type(model_config).verify_with_parallel_config(model_config, parallel_config)
+    parallel_config.enable_hc_sp = enable_hc_sp
 
 
 class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
@@ -35,6 +55,16 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
         model_config = vllm_config.model_config
         text_config = model_config.hf_text_config
         parallel_config = vllm_config.parallel_config
+        # vLLM admits --enable-hc-sp only on CUDA and ROCm, in the method that
+        # it calls on this ModelConfig after this hook. The wrapper replaces
+        # the method on this instance only, so other models keep vLLM's check.
+        model_config.verify_with_parallel_config = functools.partial(
+            _verify_with_parallel_config, model_config
+        )
+        # vLLM documents the flag as ignored at TP=1. It is cleared here, so
+        # that the model reads the flag alone.
+        if parallel_config.tensor_parallel_size == 1:
+            parallel_config.enable_hc_sp = False
         # Each PLE layer keeps its state in a unified-pool block of its GDN
         # layer's spec (see Qwen4ExpPLELayer; transformers admits PLE only on
         # linear_attention layers).

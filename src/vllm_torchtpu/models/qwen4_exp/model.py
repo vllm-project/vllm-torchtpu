@@ -42,7 +42,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
-from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -55,10 +54,16 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
 )
 
 from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
+from vllm_torchtpu.models.qwen4_exp.layers.moe import Qwen4ExpSparseMoeBlock
 from vllm_torchtpu.models.qwen4_exp.layers.ple import (
     PLEStateCache,
     Qwen4ExpPLELayer,
     Qwen4ExpPLETable,
+)
+from vllm_torchtpu.models.qwen4_exp.layers.sequence_parallel import (
+    SequenceParallelShard,
+    sp_all_gather,
+    sp_reduce_scatter,
 )
 
 if TYPE_CHECKING:
@@ -87,6 +92,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
     The residual is hc_count * hidden_size wide; hc_norm replaces the usual
     input and post-attention norms.
+
+    Under sequence parallel the residual holds this rank's share of the tokens,
+    as in upstream vLLM. Attention and PLE read other tokens, so their input is
+    gathered from all ranks. Attention then leaves its output unreduced, so
+    that one reduce-scatter both sums it and returns it to shares.
     """
 
     def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
@@ -96,6 +106,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         assert layer_types is not None
         layer_index = extract_layer_index(prefix)
         self.layer_type = layer_types[layer_index]
+        self.sequence_parallel = vllm_config.parallel_config.enable_hc_sp
 
         # The Qwen3-Next layers read only fields the Qwen4Exp text config also
         # has; the transformers class just does not subclass Qwen3NextConfig.
@@ -106,6 +117,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
+                reduce_results=not self.sequence_parallel,
             )
         elif self.layer_type == "indexed_attention":
             # The checkpoint's full_attention (QSA) layers; see config.py.
@@ -115,6 +127,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 cache_config=vllm_config.cache_config,
                 quant_config=vllm_config.quant_config,
                 prefix=f"{prefix}.self_attn",
+                reduce_results=not self.sequence_parallel,
             )
         else:
             raise ValueError(f"Unsupported Qwen4Exp layer type {self.layer_type!r}")
@@ -145,8 +158,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             self.ple = None
             self.ple_cache = None
+        self.ple_shard = SequenceParallelShard()
 
-        self.mlp = Qwen3NextSparseMoeBlock(vllm_config, prefix=f"{prefix}.mlp")
+        self.mlp = Qwen4ExpSparseMoeBlock(
+            vllm_config,
+            prefix=f"{prefix}.mlp",
+            sequence_parallel=self.sequence_parallel,
+        )
         hc_config = _hc_config(vllm_config)
         self.attn_hyper_connection = GatedResidual(hc_config)
         self.mlp_hyper_connection = GatedResidual(hc_config)
@@ -157,21 +175,32 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
     ) -> torch.Tensor:
+        num_tokens = positions.shape[-1]
         if self.ple is not None:
             assert self.ple_cache is not None
             if input_ids is None:
                 raise ValueError("Qwen4Exp n-gram PLE needs the input token ids.")
-            ple_inputs, prev_windows = self.ple_cache.read(hidden_states, input_ids)
-            ple_out = self.ple(hidden_states, ple_inputs, prev_windows)
+            ple_stream = hidden_states
+            if self.sequence_parallel:
+                ple_stream = sp_all_gather(hidden_states, num_tokens=num_tokens)
+            ple_inputs, prev_windows = self.ple_cache.read(ple_stream, input_ids)
+            ple_out = self.ple(ple_stream, ple_inputs, prev_windows)
             self.ple_cache.write(ple_inputs, prev_windows, ple_out)
-            hidden_states = hidden_states + ple_out.output
+            ple_delta = ple_out.output
+            if self.sequence_parallel:
+                ple_delta = self.ple_shard(ple_delta)
+            hidden_states = hidden_states + ple_delta
         block_input, residuals = self.attn_hyper_connection.mix(hidden_states)
+        if self.sequence_parallel:
+            block_input = sp_all_gather(block_input, num_tokens=num_tokens)
         if self.layer_type == "linear_attention":
             block_output = self.linear_attn(hidden_states=block_input)
         else:
             block_output = self.self_attn(
                 positions=positions, hidden_states=block_input
             )
+        if self.sequence_parallel:
+            block_output = sp_reduce_scatter(block_output)
         hidden_states = self.attn_hyper_connection.combine(block_output, residuals)
 
         block_input, residuals = self.mlp_hyper_connection.mix(hidden_states)
@@ -193,6 +222,8 @@ class Qwen4ExpModel(nn.Module):
         super().__init__()
         config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         self.hc_count = config.hc_count
+        self.sequence_parallel = vllm_config.parallel_config.enable_hc_sp
+        self.embeds_shard = SequenceParallelShard()
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -220,10 +251,14 @@ class Qwen4ExpModel(nn.Module):
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
+        if self.sequence_parallel:
+            inputs_embeds = self.embeds_shard(inputs_embeds)
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
         for layer in self.layers:
             hidden_states = layer(positions, hidden_states, input_ids)
         hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+        if self.sequence_parallel:
+            hidden_states = sp_all_gather(hidden_states, num_tokens=positions.shape[-1])
         return hidden_states
 
 

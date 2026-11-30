@@ -78,6 +78,8 @@ dependencies = [
     "libtpu==0.0.50",
     "ray[default]",
     "ray[data]",
+    # Pinned latest tokamax version.
+    "tokamax==0.0.19.dev20261122",
 ]
 
 [project.optional-dependencies]
