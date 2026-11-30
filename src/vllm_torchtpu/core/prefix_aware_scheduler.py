@@ -50,11 +50,13 @@ Enable with:
 """
 
 import time
-from itertools import islice
+from itertools import chain, islice
 from typing import Any, cast
 
 from vllm.logger import init_logger
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.output import CachedRequestData
 from vllm.v1.core.sched.request_queue import (
     FCFSRequestQueue,
     RequestQueue,
@@ -370,6 +372,47 @@ class PrefixAwareScheduler(AsyncScheduler):
         if queue is not None:
             self._promote_warmest(queue)
         return super().schedule(throttle_prefills)
+
+    def _make_cached_request_data(
+        self,
+        running_reqs: list[Request],
+        resumed_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        spec_decode_tokens: dict[str, list[int]],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+    ) -> CachedRequestData:
+        """vLLM's builder, minus the token ids no worker reads.
+
+        vLLM copies a request's whole token list into `all_token_ids` whenever
+        the request was not scheduled in the previous step. The worker reads
+        that entry only to restore the output tokens of a request it re-adds
+        (`GPUModelRunner._update_states`: async scheduling and
+        num_output_tokens > 0). A chunked prefill that skips steps between its
+        chunks (PrefillSpacingScheduler's cadence) has no output tokens, yet
+        resent its whole prompt with every chunk, which the engine pickles and
+        every worker unpickles before that step's forward. The builder skips
+        ids it takes as scheduled last step, so those requests are added to
+        that set for the call (checked against vLLM 0.32.0, where nothing else
+        in the builder reads it).
+        """
+        prev = self.prev_step_scheduled_req_ids
+        unread = {
+            r.request_id
+            for r in chain(running_reqs, resumed_reqs)
+            if r.num_output_tokens + r.num_output_placeholders == 0
+            and r.request_id not in prev
+        }
+        prev |= unread
+        try:
+            return super()._make_cached_request_data(
+                running_reqs,
+                resumed_reqs,
+                num_scheduled_tokens,
+                spec_decode_tokens,
+                req_to_new_blocks,
+            )
+        finally:
+            prev -= unread
 
     def _promote_warmest(self, queue: RequestQueue) -> None:
         """Promote the request with the fewest uncached tokens within WINDOW."""
