@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -28,6 +29,8 @@ from unittest import mock
 import pytest
 import torch
 import torch.nn as nn
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.fused_moe import GateLinear
 
 from vllm_torchtpu.experimental.export import (
     api,
@@ -40,6 +43,7 @@ from vllm_torchtpu.experimental.export import (
     validator,
     weight_mapper,
 )
+from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER, TpuGateLinear
 
 
 @pytest.fixture(autouse=True)
@@ -629,6 +633,61 @@ def test_metadata_declares_the_speculative_config_it_was_exported_with(
     assert meta["serving_config"]["speculative_config"] == speculative
 
 
+@pytest.mark.parametrize(
+    ("additional", "expected"),
+    [
+        (
+            {"gaad": True, "hybrid_prefix_snapshots": 256},
+            {"gaad": True, "hybrid_prefix_snapshots": 256},
+        ),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_metadata_additional_config(
+    tmp_path,
+    additional: dict[str, Any] | None,
+    expected: dict[str, Any] | None,
+) -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny-torch",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_q_heads=2,
+        num_kv_heads=2,
+        head_dim=8,
+        block_size=8,
+        num_blocks=16,
+        max_num_seqs=8,
+        max_model_len=64,
+        token_buckets=(8,),
+        req_buckets=(8,),
+        emit_byte_tokenizer=True,
+        additional_config=additional,
+    )
+    out_dir = str(tmp_path / "exported")
+    with mock.patch.object(
+        tpu_lowering,
+        "lower_torch_callable_to_mlir",
+        side_effect=_mock_lower_torch_callable_to_mlir,
+    ):
+        exporter.export(_TinyTorchExportableLLM(cfg), out_dir)
+    meta = json.loads(Path(out_dir, "metadata.json").read_text())
+    if expected is None:
+        assert "additional_config" not in meta["serving_config"]
+    else:
+        assert meta["serving_config"]["additional_config"] == expected
+
+
+def test_export_config_rejects_non_json_additional_config() -> None:
+    with pytest.raises(TypeError, match="JSON-serializable"):
+        api.TextOnlyLLMExportConfig(
+            model_name="tiny-torch",
+            additional_config={"bad": object()},
+        )
+
+
 class _TinyVerifyingExportableLLM(_TinyTorchExportableLLM):
     """The tiny model whose attention decodes 4-token verify windows."""
 
@@ -1065,6 +1124,7 @@ def _mock_vllm_config(
     compile_sizes: list[int] | None = None,
     static_forward_context: dict[str, Any] | None = None,
     speculative_config: Any = None,
+    additional_config: dict[str, Any] | None = None,
     **model_config_fields: Any,
 ) -> Any:
     """A `VllmConfig` stand-in with every field the export reads."""
@@ -1106,6 +1166,7 @@ def _mock_vllm_config(
             static_forward_context=static_forward_context or {},
         ),
         speculative_config=speculative_config,
+        additional_config={} if additional_config is None else additional_config,
     )
 
 
@@ -1130,6 +1191,31 @@ def test_build_export_config_requires_every_vllm_config_field(
         delattr(getattr(vllm_config, section), field)
         with pytest.raises(AttributeError, match=field):
             build(vllm_config)
+    vllm_config = _mock_vllm_config(str(tmp_path))
+    delattr(vllm_config, "additional_config")
+    with pytest.raises(AttributeError, match="additional_config"):
+        build(vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("additional", "expected"),
+    [
+        (
+            {"gaad": True, "hybrid_prefix_snapshots": 256},
+            {"gaad": True, "hybrid_prefix_snapshots": 256},
+        ),
+        ({}, None),
+    ],
+)
+def test_build_export_config_copies_additional_config(
+    tmp_path: Path,
+    additional: dict[str, Any],
+    expected: dict[str, Any] | None,
+) -> None:
+    cfg = universal_adapter.build_export_config_from_vllm(
+        _mock_vllm_config(str(tmp_path), additional_config=additional)
+    )
+    assert cfg.additional_config == expected
 
 
 def test_build_export_config_sizes_an_unprofiled_kv_pool(tmp_path: Path) -> None:
@@ -1283,6 +1369,46 @@ def test_build_export_config_req_buckets_cover_speculative_verify_rows(
         64,
         128,
         256,
+    )
+
+
+def test_a_gate_weight_split_is_laid_out_as_a_replicated_weight(
+    tensor_parallel_group,
+) -> None:
+    """A loaded TpuGateLinear's split, too large for a constant, is laid out as a
+    replicated weight in a tensor-parallel export."""
+    # The gate is built at one rank; the export lays it out over two.
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
+        gate = GateLinear(
+            256, 32, bias=False, params_dtype=torch.float32,
+            out_dtype=torch.float32, prefix="gate",
+        )  # fmt: skip
+    assert type(gate) is TpuGateLinear
+    gate.weight.weight_loader(
+        gate.weight, torch.randn(32, 256, generator=torch.Generator().manual_seed(0))
+    )
+    gate.quant_method.process_weights_after_loading(gate)
+    name = f"gate.{BF16X3_WEIGHT_BUFFER}"
+    model = nn.Module()
+    model.gate = gate
+    model.register_buffer("rank", torch.zeros(1, dtype=torch.int32))
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny", vocab_size=64, num_partitions=2
+    )
+    adapter = object.__new__(universal_adapter.UniversalVllmExportableLLM)
+    adapter._export_config = cfg
+    adapter._model = model
+
+    assert adapter.constant_names() == {"rank"}
+    params = {
+        n: s for n, s in adapter.abstract_params().items() if n.startswith("gate.")
+    }
+    layouts = exporter._tensor_layouts(
+        adapter, params, frozenset(adapter.constant_names()), exporter._axis_sizes(cfg)
+    )
+    assert math.prod(params[name].shape) > universal_adapter._MAX_CONSTANT_ELEMENTS
+    assert layouts[name] == exporter._TensorLayout(
+        shape=[3, 32, 256], sharding=[None, None, None], lowered_shape=(3, 32, 256)
     )
 
 
