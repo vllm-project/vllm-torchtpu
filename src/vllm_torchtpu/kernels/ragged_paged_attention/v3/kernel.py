@@ -1519,8 +1519,12 @@ def static_validate_inputs(
             )
         if bkv_sz % page_size != 0:
             raise ValueError(f"{prefix} {bkv_sz=} must be divisible by {page_size=}.")
-        if bkv_csz % page_size != 0:
-            raise ValueError(f"{prefix} {bkv_csz=} must be divisible by {page_size=}.")
+        min_bkv_csz_align = min(page_size, 128)
+        if bkv_csz % page_size != 0 and bkv_csz % min_bkv_csz_align != 0:
+            raise ValueError(
+                f"{prefix} {bkv_csz=} must be divisible by {page_size=} or"
+                f" {min_bkv_csz_align=}."
+            )
 
     _validate_block_sizes(d_block_sizes, "decode")
     _validate_block_sizes(p_block_sizes, "prefill")
@@ -1584,25 +1588,61 @@ def get_default_block_sizes(
         case 7:
             if case == RpaCase.DECODE:
                 bq_sz = 1
-                bkv_sz = min(min_bkv_sz_to_peak, max_kv)
                 bq_csz = 1
-                bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                decode_vmem_target_bytes = (
+                    14 * 1024 * 1024 if kv_packing >= 4 else 16 * 1024 * 1024
+                )
+                peak_bkv = (
+                    decode_vmem_target_bytes
+                    * kv_packing
+                    // 4
+                    // head_dim
+                    // num_kv_heads_x2
+                )
+                bkv_sz = min(
+                    (peak_bkv // page_size) * page_size
+                    if peak_bkv >= page_size
+                    else page_size,
+                    max_kv,
+                )
+                bkv_csz = min(page_size, bkv_sz)
             else:
-                bq_sz = min(2048 // num_q_heads_per_kv_head, max_q // 2)
-                bkv_sz = min(2048, max_kv)
+                target_bkv = min(2048 * max(1, kv_packing // 2), max_kv)
+                bkv_sz = min(
+                    (target_bkv // page_size) * page_size
+                    if target_bkv >= page_size
+                    else page_size,
+                    max_kv,
+                )
+                if page_size % 128 == 0:
+                    target_csz = 512 if kv_packing >= 4 else 1024
+                    cand = min(target_csz, bkv_sz)
+                    bkv_csz = page_size if bkv_sz >= page_size else bkv_sz
+                    while cand >= 512:
+                        if bkv_sz % cand == 0:
+                            bkv_csz = cand
+                            break
+                        cand -= 128
+                else:
+                    bkv_csz = min(page_size, bkv_sz)
+                q_budget = 2048 if (bkv_csz > 1024 or bkv_csz < 800) else 4096
+                bq_sz = min(q_budget // num_q_heads_per_kv_head, max_q // 2)
                 bq_csz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
-                bkv_csz = min(512, align_to(max_kv // 2, page_size))
         case _:
             raise NotImplementedError(f"Unsupported {tpu_version=}.")
 
     # The query compute block should never exceed the query fetch block.
-    bq_csz = min(bq_csz, bq_sz)
+    bq_csz = min(max(1, bq_csz), max(1, bq_sz))
+    bkv_sz = align_to(bkv_sz, page_size)
+    if bkv_csz % min(page_size, 128) != 0 or bkv_sz % bkv_csz != 0:
+        bkv_csz = align_to(bkv_csz, page_size)
+        bkv_sz = align_to(bkv_sz, bkv_csz)
 
     return {
         "bq_sz": max(1, bq_sz),
-        "bkv_sz": align_to(bkv_sz, page_size),
-        "bq_csz": max(1, bq_csz),
-        "bkv_csz": align_to(bkv_csz, page_size),
+        "bkv_sz": bkv_sz,
+        "bq_csz": bq_csz,
+        "bkv_csz": bkv_csz,
     }
 
 
