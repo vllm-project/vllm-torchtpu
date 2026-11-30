@@ -486,6 +486,21 @@ def qsa_decode(
     """a_in [Bl * VERIFY, H]; wq layer-stacked QSA weights, li the QSA layer; kv / kc
     flat_pages caches (written in place). Returns (out [T, H], kv, kc, new kr [Bl, 7,
     DIDX])."""
+    return qsa_decode_sel(a_in, wq, li, kv, kc, geom, kr, ctx, n_acc)[:4]
+
+
+def qsa_decode_sel(
+    a_in: jax.Array,
+    wq: dict[str, jax.Array],
+    li: int | jax.Array,
+    kv: jax.Array,
+    kc: jax.Array,
+    geom: Geom,
+    kr: jax.Array,
+    ctx: jax.Array,
+    n_acc: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """qsa_decode plus the selection [T, 512] (-1 unfilled)."""
     bl = ctx.shape[0]
     rows = a_in.shape[0]
     pos = (ctx[:, None] + jnp.arange(VERIFY, dtype=jnp.int32)).reshape(-1)
@@ -517,4 +532,4 @@ def qsa_decode(
     )
     o = sparse_attention(q8, gate, first, counts, kv)
     (out,) = stream_mm_rows(o.reshape(rows, C.NQ * C.HD), (wq["wo"],), li)
-    return out, kv, kc, new_kr
+    return out, kv, kc, new_kr, sel

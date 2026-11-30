@@ -34,7 +34,7 @@ from vllm_torchtpu.kernels.qwen38.decode_layout import VERIFY, Geom
 from vllm_torchtpu.kernels.qwen38.layout import AX
 from vllm_torchtpu.kernels.qwen38.moe_decode import moe_decode
 from vllm_torchtpu.kernels.qwen38.numerics import bf16, gemma_rms, hc_combine, l2n, mm
-from vllm_torchtpu.kernels.qwen38.qsa_decode import qsa_decode
+from vllm_torchtpu.kernels.qwen38.qsa_decode import qsa_decode_sel
 
 # GDN: replay + verify as one chunk of 2 * VERIFY tokens (WY form; masked log tokens
 # are no-ops)
@@ -198,6 +198,7 @@ class _Carry(NamedTuple):
     conv: jax.Array
     ba: jax.Array
     ssm: jax.Array
+    sel: jax.Array | None  # the last QSA layer's selection (full step only)
 
 
 def _layer(
@@ -217,11 +218,11 @@ def _layer(
         x, a_in, inj_a = hc_kernel.combine_mix(c.x, *pend, weights["hc"], (li, 0))
     if C.is_qsa(j):
         with jax.named_scope("qsa"):
-            out, kv, kc, kr_p = qsa_decode(
+            out, kv, kc, kr_p, sel = qsa_decode_sel(
                 a_in, weights["qsa"], pi, c.kv, c.kc, geom, c.kr[pi], ctx, n_acc
             )
         kr = jax.lax.dynamic_update_index_in_dim(c.kr, kr_p, pi, 0)
-        c = c._replace(kv=kv, kc=kc, kr=kr)
+        c = c._replace(kv=kv, kc=kc, kr=kr, sel=None if c.sel is None else sel)
     else:
         gi = (C.QSA_EVERY - 1) * pi + j
         with jax.named_scope("gdn"):
@@ -236,7 +237,14 @@ def _layer(
     return c._replace(x=x, pend=(moe, inj_m))
 
 
-def _body(
+class Backbone(NamedTuple):
+    h: jax.Array  # [Tl, H] lm_head input
+    x: jax.Array | None  # [Tl, HS] pre-final-mixer streams (full only)
+    sel: jax.Array | None  # [Tl, 512] the last QSA layer's selection (full only)
+    state: dict[str, jax.Array]
+
+
+def backbone(
     weights: dict,
     state: dict[str, jax.Array],
     ids: jax.Array,
@@ -244,7 +252,9 @@ def _body(
     ctx: jax.Array,
     n_acc: jax.Array,
     bad: jax.Array,
-) -> tuple[jax.Array, dict[str, jax.Array]]:
+    full: bool,
+) -> Backbone:
+    """The verify forward inside the shard_map; h is not poisoned."""
     nq = weights["qsa"]["wo"].shape[0]
     bl = ctx.shape[0]
     kv, kc = D.flat_pages(state["kv"]), D.flat_pages(state["kc"])
@@ -279,6 +289,7 @@ def _body(
         state["conv"],
         state["gdn_ba"],
         state["gdn_ssm"],
+        jnp.zeros((bl * VERIFY, C.TOPK_BLOCKS), jnp.int32) if full else None,
     )
     ple_hist = state["ple"]
     for li in range(per):
@@ -301,8 +312,8 @@ def _body(
         raise ValueError(f"{nl} layers: no MoE output to combine")
     moe_out, inj = c.pend
     with jax.named_scope("hc"):
-        _, h, _ = hc_kernel.combine_mix(
-            c.x, moe_out, inj, weights["final"], emit_x=False
+        xf, h, _ = hc_kernel.combine_mix(
+            c.x, moe_out, inj, weights["final"], emit_x=full
         )
     new = dict(
         state,
@@ -314,7 +325,20 @@ def _body(
         gdn_ssm=c.ssm,
         ple=ple_hist,
     )
-    return layout.poison(h, bad), new
+    return Backbone(h, xf, c.sel, new)
+
+
+def _body(
+    weights: dict,
+    state: dict[str, jax.Array],
+    ids: jax.Array,
+    ple_e: jax.Array,
+    ctx: jax.Array,
+    n_acc: jax.Array,
+    bad: jax.Array,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    b = backbone(weights, state, ids, ple_e, ctx, n_acc, bad, full=False)
+    return layout.poison(b.h, bad), b.state
 
 
 def decode_step(
