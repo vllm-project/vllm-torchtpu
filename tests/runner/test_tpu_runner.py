@@ -3491,18 +3491,20 @@ def _sampling_param_runner(max_num_reqs=64):
     )
 
 
-def _padded_sampling_params(runner, start, end, logits):
-    return TPUModelRunner._build_padded_sampling_params(runner, start, end, logits)
+def _padded_sampling_params(runner, start, end, logits, **kwargs):
+    return TPUModelRunner._build_padded_sampling_params(
+        runner, start, end, logits, **kwargs
+    )
 
 
-def _fresh_padded_sampling_params(runner, start, end, logits):
+def _fresh_padded_sampling_params(runner, start, end, logits, **kwargs):
     """What `_build_padded_sampling_params` uploads with nothing cached."""
     fresh = SimpleNamespace(
         input_batch=runner.input_batch,
         vocab_size=runner.vocab_size,
         _sampling_param_uploads=OrderedDict(),
     )
-    return _padded_sampling_params(fresh, start, end, logits)
+    return _padded_sampling_params(fresh, start, end, logits, **kwargs)
 
 
 def _assert_same_tensors(actual, expected):
@@ -3568,6 +3570,30 @@ def test_sampling_param_reuse_with_mixed_and_greedy_rows(h2d_uploads):
             <= tpu_runner._SAMPLING_PARAM_UPLOAD_CACHE_MAX
         )
     assert reused > 0
+
+
+def test_sampling_param_reuse_keeps_float32_temperatures_apart(h2d_uploads):
+    """Vocab-parallel sampling (`_sample_distributed`) builds the rows next to
+    bfloat16 hidden states but asks for float32 temperatures, while plain
+    sampling keeps the logits dtype. Both share the cache: the same rows in the
+    two dtypes get one entry each, and every call matches a fresh upload."""
+    runner = _sampling_param_runner()
+    # Values bfloat16 holds exactly, so only the dtype tells the rows apart.
+    runner.input_batch.temperature_cpu_tensor[:4] = torch.tensor([0.5, 1.0, 0.25, 0.0])
+    hidden = torch.zeros(16, 8, dtype=torch.bfloat16)
+    for step in range(3):
+        for temp_dtype in (torch.float32, None):
+            expected = _fresh_padded_sampling_params(
+                runner, 0, 4, hidden, temp_dtype=temp_dtype
+            )
+            before = h2d_uploads.count
+            actual = _padded_sampling_params(
+                runner, 0, 4, hidden, temp_dtype=temp_dtype
+            )
+            _assert_same_tensors(actual, expected)
+            assert actual[0].dtype == (temp_dtype or torch.bfloat16)
+            assert h2d_uploads.count - before == (3 if step == 0 else 0), step
+    assert len(runner._sampling_param_uploads) == 2
 
 
 @pytest.mark.usefixtures("h2d_uploads")
