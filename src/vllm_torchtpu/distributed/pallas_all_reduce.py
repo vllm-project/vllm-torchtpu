@@ -394,11 +394,24 @@ def _make_agmm_op(mesh, min_rows: int, gathered: bool = False):
     sharded = jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=out_specs,
                             check_vma=False)
 
-    def fn(q, scale, w, w_scale, rank):
-        args = (q, scale, w, w_scale, rank)
-        return sharded(
-            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
-        )
+    # torch_tpu reads the operand types from these annotations.
+    if gathered:
+
+        def fn(q: jax.Array, scale: jax.Array, w: jax.Array, w_scale: jax.Array,
+               rank: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+            args = (q, scale, w, w_scale, rank)
+            return sharded(
+                *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+            )
+
+    else:
+
+        def fn(q: jax.Array, scale: jax.Array, w: jax.Array, w_scale: jax.Array,
+               rank: jax.Array) -> jax.Array:
+            args = (q, scale, w, w_scale, rank)
+            return sharded(
+                *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+            )
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
