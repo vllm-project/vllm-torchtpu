@@ -6,8 +6,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection import grouped_decode, selection
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8 import common
 from vllm_torchtpu.models.vllm.deepseek_v41.v2 import index_candidates
 
 
@@ -15,6 +17,11 @@ from vllm_torchtpu.models.vllm.deepseek_v41.v2 import index_candidates
 @pytest.mark.parametrize("n,slots", [(16, 16), (32, 48), (48, 64), (64, 64)])
 def test_ragged_empty_slots_reuse_executable(monkeypatch, publish, n, slots):
     chunk, groups = grouped_decode.slot_layout(n * 6)
+    scored = []
+
+    def record_end(start, count):
+        scored.append((int(start), int(count)))
+        return np.int32(int(start) + int(count))
 
     def score(
         q,
@@ -32,22 +39,26 @@ def test_ragged_empty_slots_reuse_executable(monkeypatch, publish, n, slots):
         **kwargs,
     ):
         assert query_count == q.shape[0]
+        assert emit_next_start
+        end = jax.experimental.io_callback(
+            record_end, jax.ShapeDtypeStruct((), jnp.int32), query_start, live_rows
+        )
         rows = jnp.minimum(query_start + jnp.arange(query_count), q.shape[0] - 1)
         owners = jnp.searchsorted(query_start_loc[1:-1], rows, side="right")
         values = q[rows, 0, 0] + table[owners, 0] + visible[rows] + group_breaks.sum()
         values += live_rows
-        return (
-            (values, values, query_start + live_rows)
-            if emit_next_start
-            else (values, values)
-        )
+        return values, values, end
 
     width = (1 << 20) if publish else (1 << 19)
 
-    def select(scores, lengths, *, k, publish, block_size, **kwargs):
+    def select(scores, lengths, *, k, publish, block_size, live_rows, row_start, **kw):
         assert block_size == (16 if publish else 8)
-        token = jnp.broadcast_to((scores + lengths)[:, None], (scores.size, k))
-        return (token, token[:, :publish]) if publish else token
+        rows = row_start + jnp.arange(scores.size)
+        values = scores + lengths[jnp.minimum(rows, lengths.size - 1)]
+        ids = jnp.broadcast_to(values[:, None], (scores.size, k))
+        if publish:
+            return ids, jnp.broadcast_to(values[:, None], (scores.size, publish))
+        return ids
 
     monkeypatch.setattr(selection, "paged_mqa_key_tile", lambda *args: 65536)
     monkeypatch.setattr(selection.fp8_paged_mqa_logits, "__wrapped__", score)
@@ -85,7 +96,14 @@ def test_ragged_empty_slots_reuse_executable(monkeypatch, publish, n, slots):
             group_plan=bounds,
         )
 
-    compiled = jax.jit(run).lower(jnp.zeros(groups + 1, jnp.int32)).compile()
+    mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("device",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+    )
+    with jax.sharding.use_abstract_mesh(mesh), pltpu.force_tpu_interpret_mode():
+        compiled = jax.jit(run).lower(jnp.zeros(groups + 1, jnp.int32)).compile()
     plans = []
     for active in (np.arange(groups), np.arange(0, groups, 2)):
         requests_per_group = np.zeros(groups, np.int32)
@@ -94,12 +112,15 @@ def test_ragged_empty_slots_reuse_executable(monkeypatch, publish, n, slots):
         )
         plans.append(requests_per_group)
     if n == 48:
-        plans.extend(([32, 8, 8, 0], [48, 0, 0, 0]))
+        plans.extend(([32, 8, 8, 0], [48, 0, 0, 0], [0, 24, 0, 24]))
     for plan in plans:
         cuts = original[np.r_[0, np.cumsum(plan)]]
+        scored.clear()
         selected, blocks = compiled(cuts)
+        jax.effects_barrier()
         breaks = np.minimum(np.arange(chunk, len(rows), chunk), original[-1]).sum()
         live = np.diff(cuts)
+        assert scored == [(start, size) for start, size in zip(cuts, live) if size]
         group_sizes = np.repeat(live, live)
         group_sizes = np.pad(group_sizes, (0, len(rows) - len(group_sizes)))
         expected = np.where(
@@ -111,3 +132,11 @@ def test_ragged_empty_slots_reuse_executable(monkeypatch, publish, n, slots):
         np.testing.assert_array_equal(
             blocks, np.broadcast_to(expected[:, None], blocks.shape)
         )
+
+
+@pytest.mark.parametrize("block", [0, 8])
+def test_empty_group_score_cursor(block):
+    outputs = common.DenseOutput(0, 128, block, True).empty_result(17, 0)
+    assert outputs[0].shape == (0, 128)
+    assert len(outputs) == 2 + bool(block)
+    assert int(outputs[-1]) == 17

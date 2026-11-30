@@ -257,17 +257,15 @@ class DenseOutput(NamedTuple):
             raise ValueError(
                 f"block_maxima must be a power of two dividing {PAGE_RECORDS}"
             )
-        if cursor and (live_rows is None or not block):
-            raise ValueError("A score cursor requires live rows and block maxima")
+        if cursor and live_rows is None:
+            raise ValueError("A score cursor requires live rows")
         if tokens and length:
             return None
         scores = jnp.empty((tokens, length), jnp.float32)
-        if not block:
-            return scores
-        outputs = (scores, scores[:, ::block])
+        outputs = (scores, scores[:, ::block]) if block else (scores,)
         if cursor:
             return (*outputs, jnp.asarray(start + live_rows, jnp.int32))
-        return outputs
+        return outputs if block else scores
 
 
 def _call_dense(kernel_type, static, smem, inputs, output, *, write_shape, name):
@@ -312,12 +310,12 @@ def _call_dense(kernel_type, static, smem, inputs, output, *, write_shape, name)
 
     result = pl.pallas_call(
         kernel,
-        out_shape=outputs if block else outputs[0],
+        out_shape=outputs if block or cursor else outputs[0],
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(1,),
             in_specs=((hbm, vmem, (hbm,) * len(banks), hbm),),
-            out_specs=out_specs if block else hbm,
+            out_specs=out_specs if block or cursor else hbm,
             scratch_shapes=(scratch,),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -333,4 +331,6 @@ def _call_dense(kernel_type, static, smem, inputs, output, *, write_shape, name)
         maxima = maxima.reshape(tokens, width // block)
         selected = scores[:, :max_model_len], maxima[:, : pl.cdiv(max_model_len, block)]
         return (*selected, result[2][0]) if cursor else selected
+    if cursor:
+        return result[0][:, :max_model_len], result[1][0]
     return result[:, :max_model_len]

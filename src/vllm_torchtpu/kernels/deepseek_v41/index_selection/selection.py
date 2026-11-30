@@ -76,7 +76,21 @@ def select_topk_indices(
     lengths = jnp.where(valid, jnp.clip(lengths, 0, score_width), 0)
     offsets = jnp.minimum(query_start_loc.astype(jnp.int32), tokens)
 
-    def select_width(width, prefill_chunk_rows=None):
+    def finalize(selected, row_lengths, width):
+        ids = jnp.arange(topk, dtype=jnp.int32)
+        visible = jnp.where(ids < row_lengths[:tokens, None], ids, -1)
+        token_ids = selected[0] if blocks is not None else selected
+        token_ids = jnp.where(
+            jnp.minimum(batch_max.max(), width) <= topk, visible, token_ids
+        )
+        if blocks is None:
+            return token_ids
+        published = selected[1]
+        if group_plan is None:
+            published = jnp.where(valid[:, None], published, -1)
+        return token_ids, published
+
+    def select_width(width, prefill_chunk_rows=None, resident=False):
         inputs = (q, weights, lengths)
         key_tile = paged_mqa_key_tile(
             width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
@@ -176,7 +190,9 @@ def select_topk_indices(
                 reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
                 # The scorer holds every score; reducing them there saves block
                 # top-k a SparseCore pass over the whole visible row.
-                block_maxima=maxima_block if selection_block is not None else 0,
+                block_maxima=maxima_block
+                if selection_block is not None and not resident
+                else 0,
                 visible_only=True,
                 **window,
             )
@@ -187,10 +203,10 @@ def select_topk_indices(
             )
             return jax.tree.map(tag, scores)
 
-        def select(scores, row_lengths, group=None, live_rows=None):
+        def select(scores, row_lengths, group=None, live_rows=None, row_start=None):
             block_scores = None
             if selection_block is not None:
-                scores, maxima = scores
+                scores, maxima = (scores, None) if resident else scores
                 fused_publish = blocks is not None and (
                     grouped or selection_block == maxima_block
                 )
@@ -202,8 +218,9 @@ def select_topk_indices(
                     publish=blocks.count if blocks and fused_publish else 0,
                     maxima=maxima,
                     maxima_block=maxima_block,
-                    publish_maxima=grouped and blocks is not None,
+                    publish_maxima=grouped and blocks is not None and not resident,
                     live_rows=live_rows,
+                    row_start=row_start,
                     scheduling_group_id=group,
                 )
                 if fused_publish:
@@ -244,37 +261,43 @@ def select_topk_indices(
             indices, published = from_scores(scores, row_lengths, start=start)
             return (indices, published) if blocks else indices
 
+        output = jnp.full((padded, min(topk, width)), -1, jnp.int32)
+        if blocks is not None:
+            output = (output, jnp.full((padded, blocks.count), -1, jnp.int32))
         if grouped:
-            selected = grouped_decode.pipeline(
-                score, select, tile_lengths, group_plan, valid
+            return grouped_decode.branches(
+                score, select, tile_lengths, group_plan, output
             )
-        else:
-            output = jnp.full((padded, min(topk, width)), -1, jnp.int32)
-            if blocks is not None:
-                output = (output, jnp.full((padded, blocks.count), -1, jnp.int32))
-            selected = pipeline_score_topk(
-                padded // tile_rows,
-                tile_rows,
-                lambda start, group: score(start, tile_rows, group),
-                select_tile,
-                output,
-                bounded=use_pipeline
-                and (prefill_chunk_rows is not None or blocks is not None),
-                serial=not use_pipeline,
-            )
+        selected = pipeline_score_topk(
+            padded // tile_rows,
+            tile_rows,
+            lambda start, group: score(start, tile_rows, group),
+            select_tile,
+            output,
+            bounded=use_pipeline
+            and (prefill_chunk_rows is not None or blocks is not None),
+            serial=not use_pipeline,
+        )
         if not use_pipeline:
             return jax.tree.map(lambda x: x[:tokens], selected)
-        ids = jnp.arange(topk, dtype=jnp.int32)
-        visible = jnp.where(ids < tile_lengths[:tokens, None], ids, -1)
-        token_ids = selected[0] if blocks is not None else selected
-        token_ids = jnp.where(
-            jnp.minimum(batch_max.max(), width) <= topk, visible, token_ids
-        )
-        if blocks is not None:
-            return token_ids, jnp.where(valid[:, None], selected[1], -1)
-        return token_ids
+        return finalize(selected, tile_lengths, width)
 
-    if group_plan is not None or blocks or not narrow_prefill or not unordered:
+    if group_plan is not None:
+        # One device dispatch chooses both the resident width and the live groups.
+        count, choices = select_width(score_width)
+        width = (
+            block_topk.resident_score_width(
+                tokens + 2, score_width, topk, blocks.block_size, blocks.count
+            )
+            if blocks
+            else 0
+        )
+        if width:
+            _, resident_choices = select_width(width, resident=True)
+            count = count + (lengths.max() <= width).astype(jnp.int32) * len(choices)
+            choices += resident_choices
+        return finalize(jax.lax.switch(count, choices), lengths, score_width)
+    if blocks or not narrow_prefill or not unordered:
         return select_width(score_width)
     width = paged_mqa_key_tile(
         score_width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
