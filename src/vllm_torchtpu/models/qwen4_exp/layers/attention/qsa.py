@@ -15,32 +15,36 @@
 
 Owns the checkpoint indexer weights (``index_qk_proj``, ``q_layernorm``,
 ``k_layernorm``) and ``index_cache`` pool registration; all RoPE and sparse
-compute live in ``ops/qsa.py``. Attached as ``self.indexer`` on
-``Qwen4ExpAttention`` so checkpoint paths ``self_attn.indexer.*`` match HF.
+compute live in ``kernels/qsa.py`` behind ``adapter/qsa.py``. Attached as
+``self.indexer`` on ``Qwen4ExpAttention`` so checkpoint paths
+``self_attn.indexer.*`` match HF.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 from torch import nn
-from transformers import Qwen4ExpTextConfig
-from vllm.config import CacheConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_torchtpu.models.qwen4_exp.attention.layout import (
+from vllm_torchtpu.models.qwen4_exp.adapter.qsa import qsa_attention
+from vllm_torchtpu.models.qwen4_exp.layers.attention.layout import (
     QKVLayout,
     TensorLayout,
     unfused_o,
     unfused_qkv,
 )
-from vllm_torchtpu.models.qwen4_exp.ops.qsa import qsa_attention
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from transformers import Qwen4ExpTextConfig
+    from vllm.config import CacheConfig
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 
 def dense_max_model_len(config: Qwen4ExpTextConfig) -> int:
@@ -132,7 +136,7 @@ class Qwen4ExpQSA(nn.Module):
         self.q_layernorm = GemmaRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
         self.k_layernorm = GemmaRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
         # Same spec as main_attn so index keys share its cache group and block
-        # table. Its forward is never called: ops/qsa.py writes it directly.
+        # table. Its forward is never called: adapter/qsa.py writes it directly.
         self.index_cache = Attention(
             num_heads,
             head_dim,
