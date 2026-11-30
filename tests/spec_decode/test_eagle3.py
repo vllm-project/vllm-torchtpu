@@ -1058,10 +1058,19 @@ _SERVED_TOKEN_PADDINGS = [4, 8, 16, 32, 48, 64, 80, 96, 128, 256, 512, 1024, 204
 _SERVED_KNR = 24
 
 
-def _served_seed_inputs(req_ids, T, width, num_reqs, discard, draft_lengths):
-    """A chunk in its served form: int32 input ids at token bucket T, the
+def _served_seed_inputs(
+    req_ids, T, width, num_reqs, discard, draft_lengths, knr=_SERVED_KNR
+):
+    """A chunk in its served form: int32 input ids at token bucket T, and the
     device query_start_loc uploaded at the kernel request cap + 1 (the rows
-    past num_reqs hold the last end), and int32 sampler tokens [width, K + 1]."""
+    past num_reqs hold the last end).
+
+    The sampler tokens [width, K + 1] are built as the runner builds them:
+    - with spec metadata, the rejection sampler's int32 output;
+    - without (a chunk of a step that split), the sampled tokens padded with
+      INVALID_TOKEN_ID in the sampler's dtype. The sampler is an argmax, so
+      that is int64. Its requests have no scheduled draft tokens.
+    """
     span = max(1, min(4, T // num_reqs))
     qsl = np.arange(0, span * num_reqs + 1, span, dtype=np.int32)
     chunk = _make_chunk(
@@ -1074,25 +1083,86 @@ def _served_seed_inputs(req_ids, T, width, num_reqs, discard, draft_lengths):
         draft_lengths=draft_lengths,
         attn_ctx=SimpleNamespace(
             query_start_loc=torch.from_numpy(
-                np.pad(qsl, (0, _SERVED_KNR + 1 - qsl.shape[0]), "edge")
+                np.pad(qsl, (0, knr + 1 - qsl.shape[0]), "edge")
             )
         ),
     )
+    if draft_lengths is not None:
+        next_tokens = torch.full((width, 4), 7, dtype=torch.int32)
+        spec_tokens = dict.fromkeys(req_ids, [1, 2, 3])
+    else:
+        logits = torch.zeros(width, 16)
+        logits[:, 7] = 1.0
+        selected = torch.argmax(logits, dim=-1, keepdim=True)
+        next_tokens = torch.full(
+            (width, 4), INVALID_TOKEN_ID, dtype=selected.dtype, device=selected.device
+        )
+        next_tokens[:, 0] = selected.view(-1)
+        spec_tokens = {}
     kwargs = dict(
         sampled_token_ids=None,
         discard_sampled_tokens_req_indices=discard,
         num_rejected_tokens_np=None,
         scheduler_output=SimpleNamespace(
             num_scheduled_tokens=dict.fromkeys(req_ids, span),
-            scheduled_spec_decode_tokens=dict.fromkeys(req_ids, [1, 2, 3]),
+            scheduled_spec_decode_tokens=spec_tokens,
         ),
-        next_tokens_device=torch.full((width, 4), 7, dtype=torch.int32),
+        next_tokens_device=next_tokens,
     )
     return chunk, kwargs
 
 
-@pytest.mark.parametrize("full_keys", [True, False])
-def test_async_draft_seed_precompile_covers_every_served_key(full_keys):
+def _served_seed_proposer(max_num_seqs, knr):
+    """A region-on proposer with the served token buckets, the request buckets
+    of `max_num_seqs` and one kernel request cap `knr`."""
+    from vllm_torchtpu.runner.tpu_runner import MIN_NUM_SEQS, _get_req_paddings
+
+    req_ids = [f"r{i}" for i in range(max_num_seqs)]
+    proposer = _async_seed_proposer(req_ids, torch.device("cpu"))
+    runner = proposer.runner
+    runner.num_tokens_paddings = _SERVED_TOKEN_PADDINGS
+    runner.num_reqs_paddings = _get_req_paddings(MIN_NUM_SEQS, max_num_seqs)
+    runner.num_reqs_max_model_len = knr
+    runner.num_reqs_most_model_len = None
+    runner.max_num_reqs = max_num_seqs
+    runner._precompile_timed = lambda name: contextlib.nullcontext()
+    proposer.speculative_config.num_speculative_tokens = 3
+    return proposer, req_ids
+
+
+def _served_seed_ladder(req_pads, knr, chunked):
+    """(T, width, num_reqs, discard, meta) over the served ladder: every token
+    bucket, every request bucket's smallest and largest count up to the kernel
+    request cap, with and without a partial-prefill request. A chunk without
+    spec metadata reaches the async path only in a step that split, so `meta`
+    is False only when `chunked`."""
+    prev = 0
+    for width in req_pads:
+        for num_reqs in sorted({prev + 1, width}):
+            if num_reqs > knr:
+                continue
+            for T in _SERVED_TOKEN_PADDINGS:
+                if num_reqs > T:
+                    continue
+                for discard in ([], [num_reqs - 1]):
+                    for meta in (True, False) if chunked else (True,):
+                        yield T, width, num_reqs, discard, meta
+        prev = width
+
+
+@pytest.mark.parametrize(
+    "max_num_seqs, knr, skip",
+    [
+        # Served: max-num-seqs 24 at kernel cap 24, so a step never splits.
+        (24, 24, None),
+        (24, 24, "T4096"),
+        # max-num-seqs 32 at kernel cap 24: a step can split into chunks.
+        (32, 24, None),
+        (32, 24, "T4096"),
+        (32, 24, "int64"),
+    ],
+)
+def test_async_draft_seed_precompile_covers_every_served_key(max_num_seqs, knr, skip):
     """VLLM_TPU_ASYNC_DRAFT_SEED_REGION's startup precompile covers every input
     signature the served call site can produce, so the region compiles nothing
     after warm-up.
@@ -1102,31 +1172,21 @@ def test_async_draft_seed_precompile_covers_every_served_key(full_keys):
     batches happened to form were compiled at startup.
 
     This test runs `_precompile_async_draft_seed` on a proposer with the served
-    token buckets, request buckets (from `_get_req_paddings` at max-num-seqs 24)
-    and kernel request cap, recording each region call's (shape, dtype)
+    token buckets, the request buckets of `max_num_seqs` (`_get_req_paddings`)
+    and kernel request cap `knr`, recording each region call's (shape, dtype)
     signature. It then drives `_prepare_draft_inputs`' async path over the
-    served ladder in its served form:
-    - every token bucket;
-    - every request bucket, with its smallest and largest request count;
-    - with and without spec metadata;
-    - with and without a partial-prefill request.
+    served ladder (`_served_seed_ladder`), with the inputs built as the runner
+    builds them (`_served_seed_inputs`). When a step can split, that includes
+    a chunk with no spec metadata, whose sampler tokens are int64.
 
-    Every served signature must be in the precompiled set.
+    Every served signature must be in the precompiled set. Negative controls:
+    a precompile that skips the largest token bucket, or the int64 keys, leaves
+    exactly those signatures missing.
     """
-    from vllm_torchtpu.runner.tpu_runner import MIN_NUM_SEQS, _get_req_paddings
-
-    req_pads = _get_req_paddings(MIN_NUM_SEQS, 24)
-    assert req_pads == [8, 16, 24]
-    req_ids = [f"r{i}" for i in range(24)]
-    proposer = _async_seed_proposer(req_ids, torch.device("cpu"))
-    runner = proposer.runner
-    runner.num_tokens_paddings = _SERVED_TOKEN_PADDINGS
-    runner.num_reqs_paddings = req_pads
-    runner.num_reqs_max_model_len = _SERVED_KNR
-    runner.num_reqs_most_model_len = None
-    runner.max_num_reqs = 24
-    runner._precompile_timed = lambda name: contextlib.nullcontext()
-    proposer.speculative_config.num_speculative_tokens = 3
+    proposer, req_ids = _served_seed_proposer(max_num_seqs, knr)
+    req_pads = proposer.runner.num_reqs_paddings
+    chunked = max_num_seqs > knr
+    assert req_pads == ([8, 16, 32] if chunked else [8, 16, 24])
     sigs = {"pre": set(), "served": set()}
     phase = ["pre"]
 
@@ -1135,40 +1195,42 @@ def test_async_draft_seed_precompile_covers_every_served_key(full_keys):
         return _async_draft_seed_body(*args)
 
     proposer._async_draft_seed = region
-    if not full_keys:
-        # Negative control: a precompile that skips the largest token bucket.
-        keys = proposer._async_draft_seed_keys()
+    keys = proposer._async_draft_seed_keys()
+    if skip == "T4096":
         proposer._async_draft_seed_keys = lambda: [k for k in keys if k[0] != 4096]
+    elif skip == "int64":
+        proposer._async_draft_seed_keys = lambda: [
+            k for k in keys if k[3] != torch.int64
+        ]
     proposer._precompile_async_draft_seed()
-    n_t = len(_SERVED_TOKEN_PADDINGS) - (0 if full_keys else 1)
-    assert len(sigs["pre"]) == n_t * len(req_pads)
+    n_t = len(_SERVED_TOKEN_PADDINGS) - (skip == "T4096")
+    n_dtypes = 2 if chunked and skip != "int64" else 1
+    assert len(sigs["pre"]) == n_t * len(req_pads) * n_dtypes
     phase[0] = "served"
-    prev = 0
-    for width in req_pads:
-        for num_reqs in sorted({prev + 1, width}):
-            for T in _SERVED_TOKEN_PADDINGS:
-                if num_reqs > T:
-                    continue
-                for discard in ([], [num_reqs - 1]):
-                    for meta in (True, False):
-                        dl = (
-                            torch.full((width,), 3, dtype=torch.int32) if meta else None
-                        )
-                        chunk, kwargs = _served_seed_inputs(
-                            req_ids, T, width, num_reqs, discard, dl
-                        )
-                        proposer._prepare_draft_inputs(chunk, **kwargs)
-        prev = width
+    for T, width, num_reqs, discard, meta in _served_seed_ladder(
+        req_pads, knr, chunked
+    ):
+        dl = torch.full((width,), 3, dtype=torch.int32) if meta else None
+        chunk, kwargs = _served_seed_inputs(
+            req_ids, T, width, num_reqs, discard, dl, knr
+        )
+        proposer._prepare_draft_inputs(chunk, **kwargs)
     assert sigs["served"], "the served ladder never reached the region"
+    served_dtypes = {sig[1][1] for sig in sigs["served"]}
+    assert served_dtypes == ({torch.int32, torch.int64} if chunked else {torch.int32})
     missing = sigs["served"] - sigs["pre"]
-    if full_keys:
-        assert not missing, sorted(missing)
-    else:
-        # The inclusion check catches the gap, and only the skipped bucket.
+    if skip is None:
+        assert not missing, sorted(missing, key=str)
+    elif skip == "T4096":
         assert missing and {sig[0][0][0] for sig in missing} == {4096}, missing
+    else:
+        assert missing and {sig[1][1] for sig in missing} == {torch.int64}, missing
 
 
-def test_async_draft_seed_precompile_compiles_fullgraph_static_and_serving_reuses_it():
+@pytest.mark.parametrize("max_num_seqs, knr", [(24, 24), (32, 24)])
+def test_async_draft_seed_precompile_compiles_fullgraph_static_and_serving_reuses_it(
+    max_num_seqs, knr
+):
     """With VLLM_TPU_ASYNC_DRAFT_SEED_REGION=1, the precompile compiles each
     served key as one static fullgraph, and serving reuses those graphs.
 
@@ -1178,6 +1240,9 @@ def test_async_draft_seed_precompile_compiles_fullgraph_static_and_serving_reuse
     - The backend is a CPU recording backend.
     - The runner's dynamo limits apply (cache_size_limit /
       accumulated_recompile_limit 1024).
+    - Two configs: the served one, where a step never splits (max-num-seqs 24
+      at kernel cap 24), and one where it can (32 at 24), which adds the
+      no-metadata chunk's int64 sampler tokens.
 
     Checks:
     - every precompiled key compiles one fullgraph with concrete int input
@@ -1189,11 +1254,8 @@ def test_async_draft_seed_precompile_compiles_fullgraph_static_and_serving_reuse
     Not covered on CPU: the torch-tpu lowering. On TPU, the XLA graph count
     after warm-up checks that.
     """
-    from vllm_torchtpu.runner.tpu_runner import MIN_NUM_SEQS, _get_req_paddings
-
-    req_pads = _get_req_paddings(MIN_NUM_SEQS, 24)
-    req_ids = [f"r{i}" for i in range(24)]
     orig = Eagle3Proposer._async_draft_seed.__wrapped__._torchdynamo_orig_callable
+    chunked = max_num_seqs > knr
     graphs = []
 
     def backend(gm, example_inputs):
@@ -1212,59 +1274,33 @@ def test_async_draft_seed_precompile_compiles_fullgraph_static_and_serving_reuse
         compiled = _static_shape_args(
             torch.compile(orig, backend=backend, fullgraph=True, dynamic=False)
         )
-        proposer = _async_seed_proposer(req_ids, torch.device("cpu"))
-        runner = proposer.runner
-        runner.num_tokens_paddings = _SERVED_TOKEN_PADDINGS
-        runner.num_reqs_paddings = req_pads
-        runner.num_reqs_max_model_len = _SERVED_KNR
-        runner.num_reqs_most_model_len = None
-        runner.max_num_reqs = 24
-        runner._precompile_timed = lambda name: contextlib.nullcontext()
-        proposer.speculative_config.num_speculative_tokens = 3
+        proposer, req_ids = _served_seed_proposer(max_num_seqs, knr)
+        req_pads = proposer.runner.num_reqs_paddings
         proposer._async_draft_seed = functools.partial(compiled, proposer)
         proposer._precompile_async_draft_seed()
-        n_keys = len(_SERVED_TOKEN_PADDINGS) * len(req_pads)
+        n_keys = len(_SERVED_TOKEN_PADDINGS) * len(req_pads) * (2 if chunked else 1)
         assert len(graphs) == n_keys, len(graphs)
         assert not _has_symint([s for g in graphs for s in g])
-        prev = 0
-        for width in req_pads:
-            for num_reqs in sorted({prev + 1, width}):
-                for T in _SERVED_TOKEN_PADDINGS:
-                    if num_reqs > T:
-                        continue
-                    for discard in ([], [num_reqs - 1]):
-                        for meta in (True, False):
-                            dl = (
-                                torch.full((width,), 3, dtype=torch.int32)
-                                if meta
-                                else None
-                            )
-                            chunk, kwargs = _served_seed_inputs(
-                                req_ids, T, width, num_reqs, discard, dl
-                            )
-                            torch._dynamo.mark_dynamic(chunk.input_ids, 0)
-                            torch._dynamo.mark_dynamic(kwargs["next_tokens_device"], 0)
-                            ids, *_ = proposer._prepare_draft_inputs(chunk, **kwargs)
-                            want = _async_draft_seed_body(
-                                chunk.input_ids[:],
-                                kwargs["next_tokens_device"][:],
-                                dl
-                                if meta
-                                else torch.full((width,), 3, dtype=torch.int32),
-                                chunk.attn_ctx.query_start_loc,
-                                torch.full(
-                                    (width,), INVALID_TOKEN_ID, dtype=torch.int32
-                                ),
-                                torch.tensor([num_reqs]),
-                            )[0]
-                            if not discard:
-                                assert torch.equal(ids, want), (
-                                    T,
-                                    width,
-                                    num_reqs,
-                                    meta,
-                                )
-            prev = width
+        for T, width, num_reqs, discard, meta in _served_seed_ladder(
+            req_pads, knr, chunked
+        ):
+            dl = torch.full((width,), 3, dtype=torch.int32) if meta else None
+            chunk, kwargs = _served_seed_inputs(
+                req_ids, T, width, num_reqs, discard, dl, knr
+            )
+            torch._dynamo.mark_dynamic(chunk.input_ids, 0)
+            torch._dynamo.mark_dynamic(kwargs["next_tokens_device"], 0)
+            ids, *_ = proposer._prepare_draft_inputs(chunk, **kwargs)
+            want = _async_draft_seed_body(
+                chunk.input_ids[:],
+                kwargs["next_tokens_device"][:],
+                dl if meta else torch.zeros(width, dtype=torch.int32),
+                chunk.attn_ctx.query_start_loc,
+                torch.full((width,), INVALID_TOKEN_ID, dtype=torch.int32),
+                torch.tensor([num_reqs]),
+            )[0]
+            if not discard:
+                assert torch.equal(ids, want), (T, width, num_reqs, meta)
         assert len(graphs) == n_keys, (
             f"{len(graphs) - n_keys} graph(s) compiled after the precompile"
         )
