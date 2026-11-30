@@ -276,7 +276,10 @@ class DeviceDecodeController:
         """The slot config the reserve counts. The budget is computed before
         `initialize_kv_cache` makes the KV cache groups final, so it counts
         one block table per KV cache layer (every group holds at least one),
-        each as wide as the runner's block tables are until then."""
+        each as wide as the runner's block tables are until then. A group
+        whose kernel block size splits its blocks has a table that many
+        times as wide, so the count holds while the groups' split factors
+        (1 if unsplit) add up to at most the number of KV cache layers."""
         r = self.runner
         layers = get_layers_from_vllm_config(
             r.vllm_config,
