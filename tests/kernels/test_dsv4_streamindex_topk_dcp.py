@@ -318,6 +318,18 @@ def _dcp_case(dcp_size, seed, compression_ratio=1, interleave_size=1, seq_len=No
 
 
 @pytest.mark.multichip
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_local_window_preserves_dcp_topk_at_boundary(delta):
+    _need_devices(2)
+    window = 4 * PAGE_SIZE
+    _, args, kwargs = _dcp_case(2, 5, interleave_size=4, seq_len=2 * window + delta)
+    reference = np.asarray(streamindex_topk_dcp(*args, **kwargs))
+    actual = np.asarray(streamindex_topk_dcp(*args, **kwargs, local_window=window))
+    # SparseCore need not emit tied winners in the same order.
+    np.testing.assert_array_equal(np.sort(actual, axis=-1), np.sort(reference, axis=-1))
+
+
+@pytest.mark.multichip
 @pytest.mark.parametrize("dcp_size", [2, 4, 8])
 @pytest.mark.parametrize("a2a_merge", [False, True])
 def test_dcp_reassembles_the_unsharded_global_topk(dcp_size, a2a_merge):

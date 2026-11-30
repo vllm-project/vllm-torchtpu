@@ -638,6 +638,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 num_queries_per_block=queries_per_block,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
+                local_window=(
+                    envs.TPU_DCP_INDEXER_LOCAL_WINDOW if q.shape[0] <= 128 else 0
+                ),
                 a2a_merge=_dcp_indexer_a2a_for_bucket(
                     q.shape[0], a2a_merge, a2a_min_tokens
                 ),
