@@ -37,10 +37,12 @@ precompiled graphs take, so they are rounded a second time. Two logits closer
 than one ``bfloat16`` step (0.125 near 20) can then tie or swap, and the
 greedy token can differ from vLLM's.
 
-With async scheduling, the last output id of a request that the previous step
-sampled is a placeholder until that step's tokens reach the host. The runner
-puts those tokens in (``TPUModelRunner._modify_prev_results``) before a step
-with a penalized request samples, so the bitmasks never read a placeholder.
+With async scheduling, a step can sample before the tokens of the previous
+step are on the host. The last output id of such a request is then a
+placeholder. If a request with a penalty has a placeholder, the runner calls
+``TPUModelRunner._modify_prev_results`` before the step samples. This call
+replaces the placeholder with the real token. If no request with a penalty
+has a placeholder, the runner does not make this call early.
 """
 
 from __future__ import annotations
