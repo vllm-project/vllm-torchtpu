@@ -22,7 +22,7 @@ import os
 import time
 import types
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import torch
@@ -65,6 +65,9 @@ from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.rl.weight_installer import ShardingCoords
 
 logger = init_logger(__name__)
 
@@ -184,7 +187,7 @@ def _drop_traced_module_refs() -> None:
     logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
 
 
-def _resolve_sharding_coords(worker: "TPUWorker"):
+def _resolve_sharding_coords(worker: "TPUWorker") -> "ShardingCoords":
     """Return local ``ShardingCoords`` for ``tp``, ``dp``, ``ep``, and ``moe_tp``."""
     from vllm_torchtpu.rl.weight_installer import resolve_sharding_coords
 
@@ -197,10 +200,14 @@ def _resolve_sharding_coords(worker: "TPUWorker"):
     if pc.enable_expert_parallel:
         ep_group = get_ep_group()
         dp_group = get_dp_group()
+        # Prefer the initialized DP process group when available (e.g. if
+        # _dp_size/_dp_rank were not yet populated from init_device binding).
         if int(dp_group.world_size) > 1:
             dp_size = int(dp_group.world_size)
             dp_rank = int(dp_group.rank_in_group)
     elif dp_size <= 1 and int(utils.get_dp_size(pc)) > 1:
+        # Preserves dp_rank for dense DP > 1 callers (e.g. Raiden replica_rank
+        # in #3712) when init_device() left _dp_size at its default of 1.
         dp_rank = int(pc.data_parallel_index)
     return resolve_sharding_coords(
         parallel_config=pc,
