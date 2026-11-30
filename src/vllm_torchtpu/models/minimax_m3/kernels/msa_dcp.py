@@ -357,6 +357,7 @@ def _scan_widths(num_cols: int, pretransposed: bool) -> list[int]:
         "block_rows",
         "interpret",
         "packed",
+        "extra_rows",
     ),
 )
 def local_candidates(
@@ -373,6 +374,7 @@ def local_candidates(
     live_rows: jax.Array | None = None,
     interpret: bool = False,
     packed: bool = False,
+    extra_rows: int = 0,
 ) -> tuple[jax.Array, jax.Array] | jax.Array:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
 
@@ -469,7 +471,8 @@ def local_candidates(
             pltpu.VMEM((topk, block_rows), jnp.int32),
         ]
         out_specs = pl.BlockSpec((block_rows, 128), lambda i: (i, 0))
-        out_shape = jax.ShapeDtypeStruct((num_tokens + pad, 128), jnp.float32)
+        # `extra_rows` unset rows at the end, for the caller's other picks.
+        out_shape = jax.ShapeDtypeStruct((num_tokens + pad + extra_rows, 128), jnp.float32)
     picked = tight_vmem.pallas_call(
         functools.partial(
             kernel,
@@ -508,7 +511,7 @@ def local_candidates(
         name="minimax_m3_msa_dcp_candidates",
     )(rank_array(rank), row_widths, s, p)
     if packed:
-        return picked  # [T + pad, 128]: rows past `live_rows` unset
+        return picked  # [T + pad + extra_rows, 128]: rows past `live_rows` unset
     picked_scores, picked_blocks = picked
     if transposed:
         picked_scores, picked_blocks = picked_scores.T, picked_blocks.T
@@ -720,11 +723,12 @@ def _class_candidates(
         # A class's scores are padded to its worst-case tile count (the large
         # class: 66 tiles of 512 at 8K tokens for ~14 real ones); pick in
         # its live tiles only.
-        if pp and transposed:
+        if pp and transposed and picks:  # the large class (second)
             # [columns, 128] packed rows (or a pair if the kernel cannot).
             out = candidates(
-                scored.scores, col_pos, live_rows=scored.num_tiles * block_q, packed=True
-            )
+                scored.scores, col_pos, live_rows=scored.num_tiles * block_q,
+                packed=True, extra_rows=picks[0].shape[0] if picks else 0,
+            )  # fmt: skip
         else:
             out = candidates(
                 scored.scores if transposed else scored.scores[:, None, :],
@@ -746,16 +750,21 @@ def _class_candidates(
         picks[0].shape[0] + cols[1],
         cols[0],
     )
-    if pp:
-        # K20 "pp": each class's live rows gathered by its own column, then
-        # selected; nothing relayouts a class's worst-case width.
-        width = 2 * candidates.keywords["topk"]
-        large = msa_indexer.lookup(plan.is_large, seq_of_token)[None]
-        packed = jnp.where(
-            jnp.broadcast_to(large, col.shape).reshape(-1)[:, None],
-            picks[1][cols[1].reshape(-1)][:, :width],
-            picks[0][cols[0].reshape(-1)][:, :width],
+    if pp and picks[1].shape[1] == 128 and picks[0].shape[1] != 128:
+        # K20 "pp": the large class's packed rows come with the small class's
+        # rows appended in place (its extra rows), then one row gather of the
+        # live columns; nothing relayouts the large class's worst-case width.
+        width = picks[0].shape[1]
+        num_large = picks[1].shape[0] - picks[0].shape[0]
+        buf = jax.lax.dynamic_update_slice(
+            picks[1], jnp.pad(picks[0], ((0, 0), (0, 128 - width))), (num_large, 0)
         )
+        col = jnp.where(
+            msa_indexer.lookup(plan.is_large, seq_of_token)[None],
+            cols[1],
+            num_large + cols[0],
+        )
+        packed = buf[col.reshape(-1), :width]
     elif "pk" in msa_indexer.k17_opt():
         # K17 "pk": gather each class's picks by its own column and select,
         # instead of concatenating both classes' worst-case-width picks first

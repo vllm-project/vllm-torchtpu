@@ -87,3 +87,16 @@ def test_sub_spread_skip_bitwise(monkeypatch):
         monkeypatch, 4, 2, 80, {BQ: "128"},
         {BQ: "512", K17: "sub128", ENV: "sp+sk+fb+fw+pp"},
     )  # fmt: skip
+
+
+def test_one_body_bitwise(monkeypatch):
+    """ds + oc (one kernel body) + pp vs off, 128-row tiles, DCP 4."""
+    _run(monkeypatch, 4, 2, 90, {BQ: "128"}, {BQ: "128", ENV: "ds+oc+pp"})
+
+
+def test_one_body_sub_bitwise(monkeypatch):
+    """ds + oc + sk + pp with K17 sub128 in 512-row tiles vs 128-row tiles."""
+    _run(
+        monkeypatch, 4, 2, 91, {BQ: "128"},
+        {BQ: "512", K17: "sub128", ENV: "ds+oc+sk+pp"},
+    )  # fmt: skip
