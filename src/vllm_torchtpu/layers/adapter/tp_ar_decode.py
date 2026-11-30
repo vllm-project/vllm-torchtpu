@@ -33,7 +33,6 @@ the TP group): a rank on the XLA path while its peers wait in the kernel would h
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import torch

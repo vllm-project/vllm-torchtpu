@@ -23,7 +23,6 @@ from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.sparse_core import core_map_helper
 
-
 COPY_MODES = ("vector", "dma")
 
 

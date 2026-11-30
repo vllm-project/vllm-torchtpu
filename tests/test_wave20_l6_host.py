@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import ast
 import contextlib
-import copy
 import dataclasses
 import importlib
 import os
@@ -1073,7 +1072,6 @@ class TestWave20L6SteadyAndSetupFree(unittest.TestCase):
     def _full_walk(self, rt, am, runner, ctx, num_reqs_padded):
         """Simulate stage_block_table_uploads + per-group AttentionMetadata build."""
         runner.full_walk_count += 1
-        seq = runner.full_walk_count
         staged_bt = {}
         staged_mp = {}
         per_layer = {}

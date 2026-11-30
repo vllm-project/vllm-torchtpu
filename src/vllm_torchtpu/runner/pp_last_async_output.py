@@ -42,7 +42,9 @@ from typing import Any
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import pp_last_async_drafter as _pparf  # q38 PPARF (default off)
+from vllm_torchtpu.runner import (
+    pp_last_async_drafter as _pparf,  # q38 PPARF (default off)
+)
 
 logger = init_logger(__name__)
 

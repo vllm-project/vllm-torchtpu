@@ -14,10 +14,8 @@ import jax
 import jax.numpy as jnp
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.kernels.qwen4_exp import shape_tuned
-from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.kernels.qwen4_exp import qsa_glueb as glueb
-from vllm_torchtpu.kernels.qwen4_exp import qsa_qchain
+from vllm_torchtpu.kernels.qwen4_exp import qsa_qchain, shape_tuned
 from vllm_torchtpu.kernels.qwen4_exp.decode_indexer import select_decode_blocks
 from vllm_torchtpu.kernels.qwen4_exp.qsa import (
     _token_metadata,
@@ -29,6 +27,7 @@ from vllm_torchtpu.kernels.qwen4_exp.qsa import (
 from vllm_torchtpu.kernels.qwen4_exp.request_types import (
     short_request_prefix_tokens,
 )
+from vllm_torchtpu.logger import init_logger
 
 
 def pack_rows(key, value, *, fp8, k_scale=1.0, v_scale=1.0):
@@ -1086,7 +1085,9 @@ def _prefill_attention(
         and query.shape[0] % 16 == 0
         and query.shape[0] >= 1024
     ):
-        from vllm_torchtpu.kernels.qwen4_exp.qsa_compare_core import compare_core_prefill
+        from vllm_torchtpu.kernels.qwen4_exp.qsa_compare_core import (
+            compare_core_prefill,
+        )
 
         def fallback():
             output, _ = _prefill_attention(

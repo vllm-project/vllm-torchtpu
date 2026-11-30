@@ -7,11 +7,11 @@ import jax
 import jax.numpy as jnp
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.megakernel_runtime.qwen38_io_lean import io_lean
 from vllm_torchtpu.kernels.qwen4_exp.history_rows import (
     gather_history_rows,
     history_row_kernel_enabled,
 )
+from vllm_torchtpu.megakernel_runtime.qwen38_io_lean import io_lean
 
 
 def compact_rows(table, ids, *, head_dim: int):

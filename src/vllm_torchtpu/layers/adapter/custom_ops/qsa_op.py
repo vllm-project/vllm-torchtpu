@@ -1116,11 +1116,11 @@ def _dcp_merge_ops():
     and bf16), the merge finish, the projected share, and the check stats."""
     from vllm_torchtpu.kernels.qwen4_exp.qsa_rpa import (
         dcp_merge_check_stats_step,
-        dcp_qgate_check_stats_step,
         dcp_merge_finish_step,
         dcp_merge_proj_share_step,
         dcp_merge_scale_bf16_step,
         dcp_merge_scale_step,
+        dcp_qgate_check_stats_step,
     )
 
     def addend_shape(out, lse_all):

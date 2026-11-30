@@ -16,7 +16,6 @@ last-writer order of duplicate destinations by issuing those writes one at
 a time.
 """
 
-import os
 
 import jax
 import jax.numpy as jnp
@@ -546,7 +545,6 @@ def _lean_layer_write(
     # 0: skip; 1: write both halves; 2: read, merge one half, write.
     comp_mode = jnp.where(comp_write != 0, jnp.where(comp_full, 1, 2), 0)
     comp_mode = comp_mode.astype(jnp.int32)
-    comp_mask_flat = comp_mask.reshape(-1)
     comp_values = jnp.pad(
         comp_values.astype(jnp.bfloat16),
         ((0, 0), (0, 0), (0, width - comp_values.shape[-1])),

@@ -477,11 +477,13 @@ def census(label: str, top: int = 30, time_gen2: bool = True) -> list[str]:
     running = len(eng.scheduler.running) if eng is not None else 0
     waiting = len(eng.scheduler.waiting) if eng is not None else 0
     lines = [
-        f"{label} held={held_requests()} running={running} waiting={waiting} "
-        f"tracked={tracked} refs={refs} frozen={gc.get_freeze_count()} "
-        f"thresholds={gc.get_threshold()} rss_mb={_rss_mb():.0f} "
-        f"count_ms={count_ms:.0f} owners_ms={owners_ms:.0f} "
-        f"gen2_ms={gen2_ms:.1f} gen2_collected={collected}"
+        (
+            f"{label} held={held_requests()} running={running} waiting={waiting} "
+            f"tracked={tracked} refs={refs} frozen={gc.get_freeze_count()} "
+            f"thresholds={gc.get_threshold()} rss_mb={_rss_mb():.0f} "
+            f"count_ms={count_ms:.0f} owners_ms={owners_ms:.0f} "
+            f"gen2_ms={gen2_ms:.1f} gen2_collected={collected}"
+        )
     ]
     rows = [(_type_name(tp), *rec) for tp, rec in table.items()]
     for name, col in (("count", 1), ("refs", 2), ("bytes", 3)):

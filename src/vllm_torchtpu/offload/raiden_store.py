@@ -108,6 +108,7 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+
 try:
     from vllm.v1.kv_offload.base import get_offload_block_hash
 except ImportError:

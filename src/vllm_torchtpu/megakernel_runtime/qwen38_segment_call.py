@@ -34,7 +34,6 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.megakernel.exec_spec import ExecSpec, Tiles
 from vllm_torchtpu.megakernel.models import qwen38
 from vllm_torchtpu.megakernel.models.qwen38_step import make_flat_segment_step
-from vllm_torchtpu.megakernel.ops import rup
 
 from .qwen38_gdn_state import gather_gdn_states, scatter_gdn_ckpts
 from .qwen38_scatter import scatter_gdn_ckpts_fast

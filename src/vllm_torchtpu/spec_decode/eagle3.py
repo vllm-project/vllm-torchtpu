@@ -13,8 +13,6 @@ import torch
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.forward_context import set_forward_context
-from vllm_torchtpu.core import l6_ab as _l6_ab
-from vllm_torchtpu.runner import fast_forward_context as _ffc
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -22,8 +20,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.compilation.direct_dispatch import tpu_compile
-from vllm_torchtpu.megakernel.errors import MegakernelConfigError, MegakernelSetupError
-from vllm_torchtpu.spec_decode.shard_argmax import greedy_draft_token
+from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
@@ -36,14 +33,17 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.megakernel.errors import MegakernelConfigError, MegakernelSetupError
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
-from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.runner import fast_forward_context as _ffc
 from vllm_torchtpu.runner import greedy_top_tokens, host_phases
-from vllm_torchtpu.runner import pp_last_async_drafter as _pparf  # q38 PPARF (default off)
+from vllm_torchtpu.runner import (
+    pp_last_async_drafter as _pparf,  # q38 PPARF (default off)
+)
+from vllm_torchtpu.spec_decode.shard_argmax import greedy_draft_token
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     DraftStepTokens,

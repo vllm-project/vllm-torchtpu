@@ -1324,7 +1324,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     def telemetry_line(self) -> str:
         mem = _cgroup_memory()
-        gib = lambda v: "n/a" if v is None else f"{v / 1024**3:.1f}GiB"
+        def gib(v) -> str:
+            return "n/a" if v is None else f"{v / 1024**3:.1f}GiB"
         counters = " ".join(f"{k}={v}" for k, v in self.telemetry.items())
         line = (
             f"offload-tier telemetry: {counters} fence_pending={len(self._fence_pending)} "
@@ -2347,7 +2348,10 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
                 pool_natives.setdefault(storage.data_ptr(), tensor)
 
-        from vllm_torchtpu.models.vllm.qwen4_exp.offload import is_qwen4_exp, pool_regions
+        from vllm_torchtpu.models.vllm.qwen4_exp.offload import (
+            is_qwen4_exp,
+            pool_regions,
+        )
 
         group_regions = None
         if tpu_envs.VLLM_TPU_OFFLOAD_TIER_CLASSES:

@@ -32,7 +32,6 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
     utils,
 )
 
-
 # Tests set this to compile the main kernel with bounds checks, so a DMA past a
 # buffer halts the core instead of corrupting a neighbour.
 BOUNDS_CHECKS = False

@@ -24,8 +24,8 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
@@ -74,8 +74,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
-from vllm_torchtpu.distributed.kv_transfer import kv_scatter
-from vllm_torchtpu.distributed.kv_transfer import stage3_send_park
+from vllm_torchtpu.distributed.kv_transfer import kv_scatter, stage3_send_park
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
@@ -6189,7 +6188,9 @@ class TPURaidenConnectorWorker:
                 first_attempt_s=now,
             )
             if tp_group is not None:
-                from vllm_torchtpu.distributed.kv_transfer import stage3_admission as adm
+                from vllm_torchtpu.distributed.kv_transfer import (
+                    stage3_admission as adm,
+                )
 
                 pending.task = self._stage_stage3_submit_task(pending, synchronous)
                 if not adm.all_staged(

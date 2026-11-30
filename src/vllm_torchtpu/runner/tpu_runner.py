@@ -28,6 +28,7 @@ import numpy as np
 import torch
 import torch_tpu  # noqa: F401
 import vllm.envs as vllm_envs
+import vllm.forward_context as _vllm_forward_context
 
 # TODO: Remove this after jax dependency is removed
 from jax.sharding import Mesh
@@ -48,7 +49,6 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorStats,
 )
-import vllm.forward_context as _vllm_forward_context
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -85,10 +85,12 @@ from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorOutput
 
 from vllm_torchtpu import envs, stall_watchdog, utils
-from vllm_torchtpu.megakernel.errors import MegakernelConfigError, MegakernelSetupError
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import direct_dispatch, shape_variants
 from vllm_torchtpu.compilation.direct_dispatch import tpu_compile
+from vllm_torchtpu.core import l6_ab as _l6_ab
+from vllm_torchtpu.core import l6_envcache as _l6_envcache
+from vllm_torchtpu.core import newreq_blkarr
 from vllm_torchtpu.core.mamba_tail_fold import (
     WORKER_COUNTER,
     fold_unit,
@@ -149,8 +151,8 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     MambaStackRef,
     attention_block_table_width,
     note_metadata_reuse,
-    stage_block_table_uploads,
     stacked_mamba_metadata,
+    stage_block_table_uploads,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
@@ -158,6 +160,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     create_sequence_layout_planner,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.megakernel.errors import MegakernelConfigError, MegakernelSetupError
 from vllm_torchtpu.models.parallel_requirements import requires_dp_collectives
 from vllm_torchtpu.models.vllm import vllm_model_wrapper_context as _wrapper_ctx
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -166,8 +169,32 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
-from vllm_torchtpu.runner import greedy_top_tokens, host_phases, vocab_shard_verify
+from vllm_torchtpu.runner import fast_forward_context as _ffc
+from vllm_torchtpu.runner import (
+    greedy_top_tokens,
+    host_admit_probe,
+    host_phases,
+    hostdiet,
+    newreq_refresh,
+    pam_incr,
+    pp_last_async_output,
+    step_buckets,
+    vocab_shard_verify,
+)
+from vllm_torchtpu.runner import l6_ptrims as _l6_ptrims
+from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
+from vllm_torchtpu.runner import l6_steady as _l6_steady
+from vllm_torchtpu.runner import l6_steady_prep as _l6_sp
+from vllm_torchtpu.runner import (
+    pp_last_async_drafter as _pparf,  # q38 PPARF (VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER, default off)
+)
+from vllm_torchtpu.runner import steady_decode_metadata as steady_md
 from vllm_torchtpu.runner import utils as runner_utils
+from vllm_torchtpu.runner.h2d_staging import (
+    init_h2d_staging,
+    stage_h2d_upload,
+    zeros_h2d_source,
+)
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
     MMEncoderManager,
@@ -175,34 +202,11 @@ from vllm_torchtpu.runner.mm_encoder_manager import (
 )
 from vllm_torchtpu.runner.mm_video_chunking import chunked_video_encoding
 from vllm_torchtpu.runner.owned_args import static_shape_args_owned
-from vllm_torchtpu.runner.h2d_staging import (
-    init_h2d_staging,
-    record_h2d_fence,
-    release_h2d_fence,
-    stage_h2d_upload,
-    zeros_h2d_source,
-)
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
-from vllm_torchtpu.runner import hostdiet
-from vllm_torchtpu.runner import pam_incr
-from vllm_torchtpu.runner import newreq_refresh
-from vllm_torchtpu.core import newreq_blkarr
-from vllm_torchtpu.core import l6_ab as _l6_ab
-from vllm_torchtpu.core import l6_envcache as _l6_envcache
-from vllm_torchtpu.runner import fast_forward_context as _ffc
-from vllm_torchtpu.runner import l6_ptrims as _l6_ptrims
-from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
-from vllm_torchtpu.runner import l6_steady as _l6_steady
-from vllm_torchtpu.runner import l6_steady_prep as _l6_sp
-from vllm_torchtpu.runner import steady_decode_metadata as steady_md
-from vllm_torchtpu.runner import pp_last_async_output
-from vllm_torchtpu.runner import pp_last_async_drafter as _pparf  # q38 PPARF (VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER, default off)
-from vllm_torchtpu.runner import host_admit_probe
-from vllm_torchtpu.runner import step_buckets
 from vllm_torchtpu.runner.tpu_pooling import (
     StaticPoolerChunkOutput,
     StaticPoolerSpec,
@@ -1871,6 +1875,7 @@ def _fused_lmhead_topk_impl(
     tp_size: int,
 ) -> torch.Tensor:
     from vllm.distributed import tensor_model_parallel_all_gather
+
     from vllm_torchtpu.layers.adapter.fused_lmhead_topk import fused_lmhead_topk_torch
 
     values, ids = fused_lmhead_topk_torch(
@@ -7574,7 +7579,9 @@ class TPUModelRunner(GPUModelRunner):
         fence = torch.tpu.Event()
         fence.record()
         self._input_staging_fence = fence
-        from vllm_torchtpu.runner.h2d_staging import record_h2d_fence as _record_h2d_fence
+        from vllm_torchtpu.runner.h2d_staging import (
+            record_h2d_fence as _record_h2d_fence,
+        )
 
         if self._prep_pp_enabled:
             self._prep_pp_fences[self._prep_pp_cur_slot] = fence
@@ -8578,7 +8585,9 @@ class TPUModelRunner(GPUModelRunner):
                 compare_core_stats.after_forward(self)
             if envs.VLLM_TPU_QSA_PREFILL_UNION_COUNT and envs.VLLM_TPU_QSA_PREFILL_UNION_WALK:
                 # D2 engagement (debug, log-only): the step's padded rows and longest sequence, on the host.
-                from vllm_torchtpu.kernels.qwen4_exp.qsa_union_dense import count_union_walk_step
+                from vllm_torchtpu.kernels.qwen4_exp.qsa_union_dense import (
+                    count_union_walk_step,
+                )
 
                 count_union_walk_step(
                     int(num_tokens_padded),
@@ -16021,7 +16030,9 @@ def _glue_assemble(runner: Any, drafts: Any, next_tokens_per_chunk: list, state:
         src = fn(bonus, drafts_chunk, bound)
     _glue_count(runner, "asm")
     if _glue_check_on(runner):
-        from vllm_torchtpu.runner.tpu_runner_async_output import assemble_spec_next_tokens
+        from vllm_torchtpu.runner.tpu_runner_async_output import (
+            assemble_spec_next_tokens,
+        )
 
         if drafts_chunk is None:
             drafts_chunk = fit_rows(drafts.materialize(), rows)

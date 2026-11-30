@@ -13,8 +13,7 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.runner import gc_at_waits
-from vllm_torchtpu.runner import kvl_inwait
+from vllm_torchtpu.runner import gc_at_waits, kvl_inwait
 
 INVALID_TOKEN_ID = -1
 

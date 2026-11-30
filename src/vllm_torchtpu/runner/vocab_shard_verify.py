@@ -25,15 +25,15 @@ from typing import TYPE_CHECKING, cast
 import torch
 from vllm.distributed import tensor_model_parallel_all_gather
 
-from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
-    TEMPERATURE_EPS,
-    _random_rejection_sample_impl,
-    assemble_rejection_output,
-)
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter.fused_lmhead_topk import (
     can_run_fused_lmhead_topk,
     fused_lmhead_topk_torch,
+)
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    TEMPERATURE_EPS,
+    _random_rejection_sample_impl,
+    assemble_rejection_output,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,

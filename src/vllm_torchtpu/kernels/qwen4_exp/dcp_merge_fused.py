@@ -51,7 +51,6 @@ def _kernel(rank_ref, bits_ref, pos_ref, slots_ref, picked_ref, out_ref,
             thr_ref, cut_ref, *, d, k, rows, own):
     """One block of ``rows`` rows. bits / pos [d, rows, w]; slots / picked
     [rows, k]; out [rows, w] (own) or [d, rows, w]."""
-    neg_inf = jnp.int32(BITS_NEG_INF)
     with _kscope("qsa_select.thresh"):
         thr_key, full, quota, ambiguous = _threshold(
             bits_ref, pos_ref, slots_ref, picked_ref, d=d, k=k, rows=rows

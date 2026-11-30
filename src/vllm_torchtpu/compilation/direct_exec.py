@@ -1627,11 +1627,11 @@ class _MultiSnapshot:
             # Resolve each bc_arg referenced by this entry into a global spec:
             resolved_bc: dict[int, Any] = {}
 
-            def res_arg(ai: int):
-                if ai not in resolved_bc:
-                    r = resolve_val(bc_args[ai])
-                    resolved_bc[ai] = r
-                return resolved_bc[ai]
+            def res_arg(ai: int, _resolved_bc=resolved_bc, _bc_args=bc_args):
+                if ai not in _resolved_bc:
+                    r = resolve_val(_bc_args[ai])
+                    _resolved_bc[ai] = r
+                return _resolved_bc[ai]
 
             for i, j in entry.dups:
                 if bc_args[i] is not bc_args[j]:
@@ -1668,12 +1668,12 @@ class _MultiSnapshot:
                 )
                 step_sigs.append(tuple(op_specs))
 
-                def map_out(it_spec):
+                def map_out(it_spec, _base_step=base_step, _res_arg=res_arg):
                     k, idx = it_spec
                     if k == 0:
-                        return (0, (base_step, idx))
+                        return (0, (_base_step, idx))
                     if k == 1:
-                        r = res_arg(idx)
+                        r = _res_arg(idx)
                         return None if r is None else (1, r)
                     if k == 2:
                         return (2, idx)
@@ -1719,12 +1719,12 @@ class _MultiSnapshot:
                     )
                     step_sigs.append(tuple(op_specs_g))
 
-                def map_out(it_spec):
+                def map_out(it_spec, _base_step=base_step, _res_arg=res_arg):
                     k, idx = it_spec
                     if k == 0:
-                        return (0, (base_step + idx[0], idx[1]))
+                        return (0, (_base_step + idx[0], idx[1]))
                     if k == 1:
-                        r = res_arg(idx)
+                        r = _res_arg(idx)
                         return None if r is None else (1, r)
                     if k == 2:
                         return (2, idx)

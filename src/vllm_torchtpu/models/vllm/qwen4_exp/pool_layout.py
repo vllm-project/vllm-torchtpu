@@ -91,27 +91,6 @@ def pack_main_kv_enabled() -> bool:
 
 
 MAIN_KV_DCP_ENV = "VLLM_TPU_QSA_MAIN_KV_DCP"
-
-
-def main_kv_dcp() -> int:
-    """Decode-context-parallel size of the QSA main KV (1 when off).
-
-    ``VLLM_TPU_QSA_MAIN_KV_DCP=2``: the two TP ranks sharing a KV head
-    (``tp_rank // 2``) split each request's main KV by token. One main-KV
-    block-table entry then covers ``2 * B`` tokens; token ``t`` lives on pair
-    rank ``(t // B) % 2`` at row ``t % B`` of that entry's page, so each rank
-    stores half of the span in an unchanged page. 0 and 1 mean off. This is
-    not vLLM's ``decode_context_parallel_size``, which stays 1.
-    """
-    from vllm_torchtpu import envs
-
-    value = envs.VLLM_TPU_QSA_MAIN_KV_DCP
-    if value not in (0, 1, 2):
-        raise ValueError(f"{MAIN_KV_DCP_ENV} must be 0, 1 or 2, got {value}")
-    return max(value, 1)
-
-
-MAIN_KV_DCP_ENV = "VLLM_TPU_QSA_MAIN_KV_DCP"
 PCP_INTERLEAVE_ENV = "QWEN4_EXP_PCP_INTERLEAVE"
 
 

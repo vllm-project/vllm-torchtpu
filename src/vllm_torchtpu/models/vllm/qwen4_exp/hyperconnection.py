@@ -16,8 +16,8 @@ from vllm.models.qwen4_exp.common import hyperconnection as common_hc
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.qwen4_exp.hc_decode import (
-    MAX_TOKENS,
     _SINGLE_TILE_MAX,
+    MAX_TOKENS,
     decode_token_tile,
 )
 from vllm_torchtpu.kernels.qwen4_exp.hc_prefill_policy import (

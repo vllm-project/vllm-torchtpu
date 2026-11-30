@@ -40,7 +40,6 @@ in XLA, which canonicalised NaN encodings).
 # types from their annotations (offload/tier_check.py does the same).
 
 import collections
-import functools
 import math
 import threading
 from collections.abc import Sequence
@@ -1203,7 +1202,8 @@ class Fp4Transcoder:
         scratch_stage = torch.zeros(self.staging_shape(2), dtype=torch.uint8, device=dev)
         q = self._program("quant", 1)
         d = self._program("dequant", 1)
-        one = lambda v: torch.tensor([v], dtype=torch.int32).to(dev)
+        def one(v: int) -> torch.Tensor:
+            return torch.tensor([v], dtype=torch.int32).to(dev)
         q(scratch_pool, scratch_stage, one(0), one(0))
         d(scratch_pool, scratch_stage, one(0), one(1))  # slot 0 -> block 1
         out_u8 = scratch_pool.cpu().view(torch.uint8).numpy()

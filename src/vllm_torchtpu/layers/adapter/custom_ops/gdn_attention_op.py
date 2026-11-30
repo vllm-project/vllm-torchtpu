@@ -35,7 +35,6 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.layers.core.attention_metadata import mamba_ckpt_of, mamba_state_of
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_manager_ids,
@@ -62,6 +61,7 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnInterleavedColumnParallelLinear,
 )
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.core.attention_metadata import mamba_ckpt_of, mamba_state_of
 from vllm_torchtpu.layers.core.gdn_attention import (
     gdn_step_metadata,
     run_jax_gdn_attention,

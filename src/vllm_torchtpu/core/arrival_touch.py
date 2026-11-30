@@ -296,7 +296,10 @@ def arrival_blocks(kvm, connector, request) -> tuple[list[list[Any]], int]:
     if connector is not None and getattr(connector, "supports_divergent_local_hybrid_hits", False):
         from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 
-        from vllm_torchtpu.core.divergent_hybrid_hits import _token_groups, divergent_local_hit
+        from vllm_torchtpu.core.divergent_hybrid_hits import (
+            _token_groups,
+            divergent_local_hit,
+        )
 
         config = kvm.kv_cache_config
         if (

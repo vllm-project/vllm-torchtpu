@@ -179,7 +179,11 @@ def _non_prefix_cacheable_type(cls: type) -> type:
 def _register_non_prefix_cacheable_types() -> None:
     import inspect
 
-    from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec, MLAAttentionSpec
+    from vllm.v1.kv_cache_interface import (
+        CircularBufferSpec,
+        FullAttentionSpec,
+        MLAAttentionSpec,
+    )
 
     for cls in (FullAttentionSpec, MLAAttentionSpec, CircularBufferSpec):
         # Not a field: a property or a class attribute (the subclass path).
@@ -919,9 +923,9 @@ def validate_config(cfg):
         )
     if p.prefill_context_parallel_size > 1:
         from .pool_layout import (
+            main_kv_dcp,
             pack_compressed_k_enabled,
             pack_main_kv_enabled,
-            main_kv_dcp,
         )
 
         # Prefill context parallelism: every rank of a PCP group runs the

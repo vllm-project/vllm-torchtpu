@@ -779,10 +779,8 @@ def inner_kernel(
             q_block_size = cfgs.lhs_cfgs.quant_block_size
 
             if jnp.issubdtype(lhs_q_dtype, jnp.floating):
-                dtype_max = float(jnp.finfo(lhs_q_dtype).max)
                 preferred_element_type = jnp.float32
             else:
-                dtype_max = float(jnp.iinfo(lhs_q_dtype).max)
                 preferred_element_type = jnp.int32
 
             # Without n outer loop, result of quantized matmul becomes available only

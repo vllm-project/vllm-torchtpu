@@ -34,7 +34,6 @@ from itertools import islice
 from typing import Any, cast
 
 import numpy as np
-
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import (

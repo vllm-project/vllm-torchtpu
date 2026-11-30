@@ -14,18 +14,17 @@ from vllm_torchtpu.compilation.direct_dispatch import tpu_compile
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.runner.h2d_staging import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.runner.h2d_staging import stage_h2d_upload
 from vllm_torchtpu.utils import synchronize_tensors
 
 from . import ple_offload
 from .cache import Qwen4ExpCache
 from .config import (
     QSA_LAYER_TYPES,
-    first_qsa_layer_index,
     mtp_layer_prefixes,
     num_speculative_tokens,
     use_unified_pool,

@@ -62,8 +62,8 @@ def divergent_local_hit(manager, request):
 
     Returns ``(blocks, num_local_tokens, shared_prefix_boundary, diverged)``.
     """
-    from vllm.v1.kv_cache_interface import MambaSpec
     from vllm.utils.math_utils import cdiv
+    from vllm.v1.kv_cache_interface import MambaSpec
 
     coordinator = manager.coordinator
     config = manager.kv_cache_config

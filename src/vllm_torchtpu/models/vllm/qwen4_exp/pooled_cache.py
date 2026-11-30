@@ -31,10 +31,10 @@ from .config import (
     mtp_layer_prefixes,
     native_cache_capacity,
     num_speculative_tokens,
+    pd_prefill_mtp_producer,
     pool_graph_copies,
     pool_headroom_bytes,
     pooled_pool_blocks,
-    pd_prefill_mtp_producer,
 )
 from .pd import TransferGroup, build_transfer_groups
 from .pool_layout import check_packed_compressed_groups, pooled_cache_specs

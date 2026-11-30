@@ -32,7 +32,6 @@ offset with garbage: the oracle must still hold, i.e. nothing reads them before 
 from __future__ import annotations
 
 import ast
-import itertools
 import os
 import re
 import time
@@ -43,11 +42,13 @@ import pytest
 import torch
 
 import vllm_torchtpu.runner.tpu_runner as runner_mod
-from vllm_torchtpu import envs
 from vllm_torchtpu.core import l6_ab
 from vllm_torchtpu.runner import l6_seedspec
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _update_read_offsets_impl
-from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID, AsyncPreResults
+from vllm_torchtpu.runner.tpu_runner_async_output import (
+    INVALID_TOKEN_ID,
+    AsyncPreResults,
+)
 
 K = 3
 W = K + 1
@@ -329,7 +330,7 @@ class World:
         self.phase = "-"
         if lever and any(ph == "collector" for _, ph in self.waits[nwait:]):
             self.stats["noncanon_edge"] += 1  # a lever-on step that still took the stock wait
-        after = dict((self.r.__dict__.get("_seedspec_pending") or {}))
+        after = dict(self.r.__dict__.get("_seedspec_pending") or {})
         new_spec = {rid: p for rid, p in after.items() if p.results is prev}
         self.stale_pending += [(self.n, rid) for rid, p in after.items() if p.results is not prev]
         self.stats["spec"] += len(new_spec)
@@ -522,11 +523,15 @@ def _assert_same(a: World, b: World, what: str):
     for i, (x, y) in enumerate(zip(a.consumed, b.consumed)):
         assert x == y, f"{what}: consumed states differ at step {i + 1}"
     for i, (x, y) in enumerate(zip(a.reach, b.reach)):
-        assert x == y, f"{what}: reachable read offset / checkpoint differ at step {i + 1}: " \
-                       f"{[p for p in zip(x, y) if p[0] != p[1]][:3]}"
+        assert x == y, (
+            f"{what}: reachable read offset / checkpoint differ at step {i + 1}: "
+            f"{[p for p in zip(x, y) if p[0] != p[1]][:3]}"
+        )
     for i, (x, y) in enumerate(zip(a.posview, b.posview)):
-        assert x == y, f"{what}: host columns differ at step {i + 1}: " \
-                       f"{ {k: (x.get(k), y.get(k)) for k in set(x) | set(y) if x.get(k) != y.get(k)} }"
+        assert x == y, (
+            f"{what}: host columns differ at step {i + 1}: "
+            f"{ {k: (x.get(k), y.get(k)) for k in set(x) | set(y) if x.get(k) != y.get(k)} }"
+        )
 
 
 SCEN = [
@@ -786,10 +791,10 @@ def test_microbench_collector_host_time(monkeypatch, capsys):
         ts = []
         orig = TPUModelRunner._collect_mamba_state_seed_copies
 
-        def timed(self, *a, _orig=orig):
+        def timed(self, *a, _orig=orig, _ts=ts):
             t0 = time.perf_counter_ns()
             _orig(self, *a)
-            ts.append(time.perf_counter_ns() - t0)
+            _ts.append(time.perf_counter_ns() - t0)
 
         monkeypatch.setattr(TPUModelRunner, "_collect_mamba_state_seed_copies", timed)
         for _ in range(80):

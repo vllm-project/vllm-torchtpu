@@ -413,23 +413,6 @@ class Qwen4ExpMTP(nn.Module):
             seq_lens=seq_lens,
         )
 
-    def carry_shared_selection(self, rows: torch.Tensor, num_tokens: int) -> None:
-        """Copy each request's last verified row of the target's shared-selection sink
-        into the draft layers' carried selection rows."""
-        from . import qsa
-
-        for layer in self.model.layers:
-            attention = cast(Qwen4ExpDecoderLayer, layer).self_attn
-            source = getattr(attention, "_selection_source", None)
-            if source is not None:
-                shared_fn = getattr(qsa, "shared_step0_rows", None)
-                picked = (
-                    shared_fn(source, rows, num_tokens)
-                    if shared_fn is not None
-                    else source[rows.clamp_min(0)]
-                )
-                qsa.update_rows_(attention._selection_rows, picked)
-
     def bind_shared_selection(self, target_model: nn.Module, max_tokens: int) -> bool:
         """VLLM_TPU_QSA_DRAFT_SHARED_SELECTION: the draft's QSA layers attend
         the target's last QSA layer selection instead of their own indexer.

@@ -77,7 +77,6 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode.fused_moe_decode_kernel
     ar2d_applies,
     hc_combine_jax,
     hc_combine_mix_jax,
-    hc_epilogue_vmem_bytes,
     routed_tile_rows,
 )
 from vllm_torchtpu.layers.adapter import token_padding

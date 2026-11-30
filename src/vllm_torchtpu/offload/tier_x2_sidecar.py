@@ -467,7 +467,8 @@ def _say(line: str, env=None) -> None:
     env = os.environ if env is None else env
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     text = f"{line} {stamp}"
-    print(text, file=sys.stderr, flush=True)
+    sys.stderr.write(text + "\n")
+    sys.stderr.flush()
     out = env.get("CDK_OUTPUT_DIR")
     if out:
         try:
@@ -640,5 +641,5 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--watch":
         watch(sys.argv[2])
     else:
-        print("usage: tier_x2_sidecar.py --watch <tpu_sync dir>", file=sys.stderr)
+        sys.stderr.write("usage: tier_x2_sidecar.py --watch <tpu_sync dir>\n")
         sys.exit(2)

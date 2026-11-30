@@ -19,7 +19,6 @@ producing bit-identical results to full-M hc_decode_wide(mode=1, fold=False).
 from __future__ import annotations
 
 import functools
-import math
 
 # Module-scope jax import: `from __future__ import annotations` stores fn's
 # annotations as 'jax.Array' strings evaluated by torch_tpu jax_op in this
@@ -322,7 +321,6 @@ def fused_oproj_ar_hc_local(
         fws = refs[pos]; pos += 1
         fwr = refs[pos]; pos += 1
 
-        me = pairs[c][k]
         o = pairs[c][1 - k]
         others = [(c + j) % N_CHIPS for j in range(1, N_CHIPS)]
         peers = [o] + [pairs[cc][k] for cc in others]

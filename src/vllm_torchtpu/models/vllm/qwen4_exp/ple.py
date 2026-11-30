@@ -37,8 +37,6 @@ from vllm.distributed import (
     GroupCoordinator,
     tensor_model_parallel_all_reduce,
 )
-
-from vllm_torchtpu import envs
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.models.qwen4_exp.common.hyperconnection import GroupedGemmaRMSNorm

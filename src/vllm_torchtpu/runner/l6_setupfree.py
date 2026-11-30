@@ -21,7 +21,8 @@ from __future__ import annotations
 import itertools
 import os
 import sys
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.logger import init_logger

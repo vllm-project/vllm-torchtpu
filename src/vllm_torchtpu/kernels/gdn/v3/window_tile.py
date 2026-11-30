@@ -52,7 +52,13 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import typed_ldst
-from vllm_torchtpu.kernels.gdn.v3 import compute_gdn, compute_kda, config, memory_ref, vmem_ldst
+from vllm_torchtpu.kernels.gdn.v3 import (
+    compute_gdn,
+    compute_kda,
+    config,
+    memory_ref,
+    vmem_ldst,
+)
 
 
 def _lanes() -> int:

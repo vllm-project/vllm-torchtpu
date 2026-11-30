@@ -57,7 +57,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.layers.core.attention_metadata import mamba_ckpt_of, mamba_state_of
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.core.mamba_tail_fold import prefill_checkpoint_targets
 from vllm_torchtpu.kernels.qwen4_exp.hc_prefill_policy import HcPrefillMode
@@ -65,8 +64,13 @@ from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
     GdnStepMetadataCache,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.layers.core.attention_metadata import (
+    AttentionMetadata,
+    mamba_ckpt_of,
+    mamba_state_of,
+)
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.megakernel_runtime.qwen38_io_lean import io_lean
 from vllm_torchtpu.model_loader_patches import expert_mapping_cache_stats
 
 from . import sequence_parallel as sp
@@ -82,7 +86,6 @@ from .layer_digest import digest as layer_digest
 from .parallel import PLEParallel
 from .pd_identity import LoadedWeightIdentity
 from .ple import PLEInputs, merged_embed_all_reduce
-from vllm_torchtpu.megakernel_runtime.qwen38_io_lean import io_lean
 from .ple_geometry import ple_state_shape
 from .ple_host import shared_ple_options
 from .ple_storage import SharedPLEOptions

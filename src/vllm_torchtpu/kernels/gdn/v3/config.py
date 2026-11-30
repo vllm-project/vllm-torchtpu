@@ -23,7 +23,6 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 
-
 # Row granule of a 2D bf16 qkv tile (see `GDNConfig.qkv_2d`): one packed bf16
 # sublane tile, so every DMA offset and size is aligned to it.
 QKV_2D_ROW_ALIGN = 16

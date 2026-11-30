@@ -55,7 +55,11 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.experimental.batched_rpa import configs, flash_attention, utils
+from vllm_torchtpu.kernels.experimental.batched_rpa import (
+    configs,
+    flash_attention,
+    utils,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import kernel as rpa
 
 try:  # ANNOT's kernel-interior scope helper; absent or its key off -> no scope at all.

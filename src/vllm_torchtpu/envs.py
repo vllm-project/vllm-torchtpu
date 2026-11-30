@@ -3973,7 +3973,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_QSA_DECODE_FUSED_UNION", default=False
     ),
     "VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE": lambda: (
-        (
+        
             "serial"
             if (v := os.getenv("VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE")) in (None, "")
             else (
@@ -3986,7 +3986,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
                     )
                 )
             )
-        )
+        
     ),
     "VLLM_TPU_QSA_DECODE_RPA_PT_PREFIX": env_bool("VLLM_TPU_QSA_DECODE_RPA_PT_PREFIX"),
     "VLLM_TPU_QSA_DECODE_RPA_UNION": env_nonnegative_int(
@@ -4173,6 +4173,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_STAGE3_REATTEMPT_MS": env_nonnegative_int(
         "VLLM_TPU_STAGE3_REATTEMPT_MS", 0
     ),
+    # Default-OFF persistent MTP draft toggle (requires persistent MK runtime).
+    "VLLM_TPU_MK_MTP_PERSISTENT": env_bool("VLLM_TPU_MK_MTP_PERSISTENT", default=False),
+    "VLLM_TPU_MK_MTP_PERSISTENT_ALL_STEPS": env_bool("VLLM_TPU_MK_MTP_PERSISTENT_ALL_STEPS", default=False),
     "VLLM_TPU_STAGE3_SUBMIT_WORKERS": env_nonnegative_int(
         "VLLM_TPU_STAGE3_SUBMIT_WORKERS", 0
     ),

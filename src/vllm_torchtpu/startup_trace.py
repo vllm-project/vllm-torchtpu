@@ -60,11 +60,13 @@ def _clean(name: str) -> str:
 
 
 def _emit(kind: str, name: str) -> None:
-    print(
+    import sys
+
+    sys.stdout.write(
         f"trace-{kind}-event: name={_clean(name)} ts={time.time():.6f} "
-        f"pid={_pid()} tid={_tid()}",
-        flush=True,
+        f"pid={_pid()} tid={_tid()}\n"
     )
+    sys.stdout.flush()
 
 
 class span:
@@ -143,11 +145,10 @@ def _stack_dumps_start() -> bool:
     import faulthandler
     import sys
 
-    print(
-        f"startup-stacks: rank {os.environ.get('LOCAL_RANK')} dumping every {interval}s",
-        file=sys.stderr,
-        flush=True,
+    sys.stderr.write(
+        f"startup-stacks: rank {os.environ.get('LOCAL_RANK')} dumping every {interval}s\n"
     )
+    sys.stderr.flush()
     faulthandler.dump_traceback_later(interval, repeat=True, file=sys.stderr)
     return True
 

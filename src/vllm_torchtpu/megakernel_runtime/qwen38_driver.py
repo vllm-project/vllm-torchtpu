@@ -976,9 +976,6 @@ class Qwen38SegmentDriver:
         from vllm.compilation.backends import set_model_tag
         from vllm.config import set_current_vllm_config
 
-        from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
-            set_vllm_model_wrapper_context,
-        )
 
         stack = contextlib.ExitStack()
         stack.enter_context(set_model_tag(tag))
@@ -1159,7 +1156,9 @@ class Qwen38SegmentDriver:
                 head=bool(self.segments.head_groups),
             )
             shadow_seg.bind_pool()
-            from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpSegmentShadowModel
+            from vllm_torchtpu.models.vllm.qwen4_exp.model import (
+                Qwen4ExpSegmentShadowModel,
+            )
 
             # Own compiled class: a second Qwen4ExpSegmentModel instance would share the served
             # segment program's compiled graph (see `_attach_whole_shadow`).
@@ -2376,7 +2375,7 @@ class Qwen38SegmentDriver:
         if self.whole_program is not None and self.whole_above == "stock":
             mkc = _l6_mk.mkctx_on(self)
             eligible = (
-                _l6_mk.whole_eligible(self, runner, n_req, rows)
+                self._whole_eligible(runner, n_req, rows)
                 if mkc
                 else self._whole_eligible(runner, n_req, rows)
             )

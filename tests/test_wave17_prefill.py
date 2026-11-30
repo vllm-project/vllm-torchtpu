@@ -463,7 +463,7 @@ class TestWave17QsaLoadFp8(unittest.TestCase):
 
             # KEEP_VLLM_LAYOUT_ATTR keeps [n_out, n_in] storage and transposes in apply
             lay_k = st.LinearBase("layers.3.self_attn.o_proj")
-            setattr(lay_k, "_tpu_keep_vllm_weight_layout", True)
+            lay_k._tpu_keep_vllm_weight_layout = True
             quant.enable_fp8_projection(lay_k, w8a16_max_rows=64)
             lay_k.weight = st.Tensor(w_np, "bf16")
             lay_k.quant_method.process_weights_after_loading(lay_k)

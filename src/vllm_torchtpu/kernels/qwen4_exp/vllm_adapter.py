@@ -15,7 +15,11 @@ from vllm_torchtpu.kernels.qwen4_exp.hc_decode import hc_decode_mix
 from vllm_torchtpu.kernels.qwen4_exp.hc_decode_cmp import hc_decode_mix_auto
 from vllm_torchtpu.kernels.qwen4_exp.hc_decode_wide import (
     MODES as WIDE_MODES,
+)
+from vllm_torchtpu.kernels.qwen4_exp.hc_decode_wide import (
     hc_decode_mix_wide_auto,
+)
+from vllm_torchtpu.kernels.qwen4_exp.hc_decode_wide import (
     logger as _hck_logger,
 )
 from vllm_torchtpu.kernels.qwen4_exp.hc_full import _combine_full_mix, _full_mix

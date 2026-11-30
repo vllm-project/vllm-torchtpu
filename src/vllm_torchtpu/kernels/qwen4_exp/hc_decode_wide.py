@@ -80,20 +80,9 @@ logger = init_logger(__name__)
 
 
 def rank_fields() -> str:
-    """q38 HCK-2: ' tp_rank=<r> dp_rank=<d> pid=<p>' for the HCK engagement lines (n/a when no group is initialized)."""
-    tp = dp = "n/a"
-    try:
-        from vllm.distributed import get_tensor_model_parallel_rank
-
-        tp = str(get_tensor_model_parallel_rank())
-    except Exception:  # noqa: BLE001 - no TP group (single process, tests): the field says so
-        pass
-    try:
-        from vllm.distributed import get_dp_group
-
-        dp = str(get_dp_group().rank_in_group)
-    except Exception:  # noqa: BLE001 - no DP group
-        pass
+    """q38 HCK-2: ' tp_rank=<r> dp_rank=<d> pid=<p>' for the HCK engagement lines."""
+    tp = os.environ.get("LOCAL_RANK", os.environ.get("RANK", "n/a"))
+    dp = os.environ.get("DP_RANK", "n/a")
     return f" tp_rank={tp} dp_rank={dp} pid={os.getpid()}"
 
 MIN_TOKENS = 160
@@ -760,17 +749,23 @@ def _hc_decode_mix_wide(
         # key's runtime line in vllm_adapter prints at op build): the served op compiled the schedule kernel.
         b2 = len(row_blocks(tokens, ONEPASS_ROWS) if sched_onepass else row_blocks(tokens))
         logger.info(
-            f"q38 HCK W1_SCHED traced: rows {tokens}, kernel {kernel_name(prologue, mode, timing, fold, True)}, "
-            f"sched_dma {int(bool(sched_dma))}, sched_onepass {int(bool(sched_onepass))}, b2 blocks {b2},"
-            + rank_fields()
+            "q38 HCK W1_SCHED traced: rows %s, kernel %s, sched_dma %d, "
+            "sched_onepass %d, b2 blocks %d,%s",
+            tokens,
+            kernel_name(prologue, mode, timing, fold, True),
+            int(bool(sched_dma)),
+            int(bool(sched_onepass)),
+            b2,
+            rank_fields(),
         )
     if tokens < MIN_TOKENS:
         # q38 HCK floor key trace-time engagement line (cold compile): the wide kernel below MIN_TOKENS.
-        print(
-            f"q38 HCK WIDE_MIN_ROWS traced: rows {tokens}, kernel "
-            f"{kernel_name(prologue, mode, timing, fold, bool(sched_dma or sched_onepass))}, floor {min_rows}, "
-            f"blocks {len(row_blocks(tokens))}",
-            flush=True,
+        logger.info(
+            "q38 HCK WIDE_MIN_ROWS traced: rows %s, kernel %s, floor %s, blocks %d",
+            tokens,
+            kernel_name(prologue, mode, timing, fold, bool(sched_dma or sched_onepass)),
+            min_rows,
+            len(row_blocks(tokens)),
         )
     any_space = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     n_in = (3 if prologue else 1) + (4 if inject else 3)

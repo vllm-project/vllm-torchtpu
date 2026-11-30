@@ -13,11 +13,7 @@ from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.kernels.qwen4_exp import shape_tuned
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import BITS_NEG_INF
-from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.topk_backend import (
-    SparseCoreTopK,
-)
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     config as streamindex_config,
 )
@@ -25,13 +21,17 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     cp_local_to_global,
     streamindex_topk,
 )
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.topk_backend import (
+    SparseCoreTopK,
+)
+from vllm_torchtpu.kernels.qwen4_exp import qsa_glueb as glueb
+from vllm_torchtpu.kernels.qwen4_exp import shape_tuned
 from vllm_torchtpu.kernels.qwen4_exp.decode_indexer import decode_query_chunk_size
 from vllm_torchtpu.kernels.qwen4_exp.fused_kv_write import (
     fused_layer_write,
     fused_write_supported,
     read_ring_and_tags_concurrent,
 )
-from vllm_torchtpu.kernels.qwen4_exp import qsa_glueb as glueb
 from vllm_torchtpu.kernels.qwen4_exp.indexer_components import qsa_indexing
 from vllm_torchtpu.kernels.qwen4_exp.qsa import (
     _indexer_updates,
@@ -2341,7 +2341,10 @@ def qsa_cache_writes(
     span = pool.shape[1]
     main_rows = logical
     if dcp is not None:
-        from vllm_torchtpu.kernels.qwen4_exp.qsa_rpa import dcp_interleave, dcp_owner_row
+        from vllm_torchtpu.kernels.qwen4_exp.qsa_rpa import (
+            dcp_interleave,
+            dcp_owner_row,
+        )
 
         rank, size = dcp[0], dcp[1]
         span = size * pool.shape[1]
@@ -4175,7 +4178,10 @@ def qsa_main_kv_write(
     span = pool.shape[1]
     main_rows = logical
     if dcp is not None:
-        from vllm_torchtpu.kernels.qwen4_exp.qsa_rpa import dcp_interleave, dcp_owner_row
+        from vllm_torchtpu.kernels.qwen4_exp.qsa_rpa import (
+            dcp_interleave,
+            dcp_owner_row,
+        )
 
         rank, size = dcp[0], dcp[1]
         span = size * pool.shape[1]

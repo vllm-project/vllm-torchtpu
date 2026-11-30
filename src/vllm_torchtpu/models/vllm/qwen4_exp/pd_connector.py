@@ -7,21 +7,19 @@ This connector does not borrow another model's native pool admission.
 
 import json
 import math
-import time
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.v1.outputs import KVConnectorOutput
 from vllm.distributed.parallel_state import get_ep_group, get_pp_group, get_tp_group
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import kvl_inwait  # q38 SV-KVGC KVL-INWAIT (VLLM_TPU_KVL_INWAIT, default off)
 from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
     PoolByteSpan,
     PoolSpanRegistration,
@@ -44,6 +42,10 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
     _Stage3LoadMeta,
     _Stage3TransferGroup,
     _use_per_layer_pool_tags,
+)
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import (
+    kvl_inwait,  # q38 SV-KVGC KVL-INWAIT (VLLM_TPU_KVL_INWAIT, default off)
 )
 
 from .pd import (

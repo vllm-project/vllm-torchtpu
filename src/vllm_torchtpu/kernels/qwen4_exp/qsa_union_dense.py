@@ -28,14 +28,13 @@ import math
 
 import jax
 import jax.numpy as jnp
-
-from vllm_torchtpu.kernels import sorted_search
 import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels import sorted_search
 from vllm_torchtpu.kernels.experimental.batched_rpa import utils
 from vllm_torchtpu.kernels.qwen4_exp import block_sparse_gqa_prefill as bsp
 from vllm_torchtpu.kernels.qwen4_exp import qsa_glueb as glueb
@@ -2948,7 +2947,9 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
             back = jnp.minimum(slots, max_tokens - 1)
         aligned_query, aligned_blocks, aligned_lengths, aligned_table = layout
         compact_pre = None
-        from vllm_torchtpu.kernels.qwen4_exp import qsa_qchain  # q38 PSTEP-QCHAIN (lazy: no line shift above)
+        from vllm_torchtpu.kernels.qwen4_exp import (
+            qsa_qchain,  # q38 PSTEP-QCHAIN (lazy: no line shift above)
+        )
 
         if compact_reqs and qsa_qchain.engaged(2):
             # q38 PSTEP-QCHAIN E2: the compact pool plan and copy read only the layout's lengths / page rows and the
@@ -2988,7 +2989,9 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
                 rows, ids = union_gather_list_reference(ubits, usize, page_rows, ratio=ratio, page_size=page_size,
                                                         union_cap=union_cap, kv_tile=kv_tile)
             elif listed == "sparsecore":
-                from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import union_sc_list_pages
+                from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import (
+                    union_sc_list_pages,
+                )
 
                 rows, ids = union_sc_list_pages(ubits, usize, page_rows, ratio=ratio, page_size=page_size,
                                                 union_cap=union_cap, kv_tile=kv_tile)
@@ -3032,7 +3035,9 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
             if listed == "reference":
                 return union_gather_list_reference(ubits, usize, rows_of_groups, ratio=ratio, page_size=page_size,
                                                    union_cap=union_cap, kv_tile=kv_tile)
-            from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import union_sc_list_pages
+            from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import (
+                union_sc_list_pages,
+            )
 
             return union_sc_list_pages(ubits, usize, rows_of_groups, ratio=ratio, page_size=page_size,
                                        union_cap=union_cap, kv_tile=kv_tile)
@@ -3547,7 +3552,9 @@ def _gathered_chunks(query, bits, ubits, usize, vlengths, cache, page_rows, rows
            **({"row_strips": int(row_strips)} if row_strips else {}), **({"remat_max": True} if remat_max else {})}
     if walk_ring:   # R4XB: every walk call of the chunk loop, the fos=2 guard's exact re-run included (``served`` keeps it)
         qa1["walk_ring"] = int(walk_ring)
-    from vllm_torchtpu.kernels.qwen4_exp import qsa_qchain  # q38 PSTEP-QCHAIN (lazy: no line shift above)
+    from vllm_torchtpu.kernels.qwen4_exp import (
+        qsa_qchain,  # q38 PSTEP-QCHAIN (lazy: no line shift above)
+    )
 
     walk_out = in_place and lean_gathered and qsa_qchain.engaged(4)
     if flat_out and not walk_out:
@@ -3563,7 +3570,9 @@ def _gathered_chunks(query, bits, ubits, usize, vlengths, cache, page_rows, rows
             for g0, g1 in gather_chunk_bounds(ngroups, chunks, growth):
                 sl = slice(g0, g1)
                 if gathered == "sparsecore":
-                    from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import union_sc_gather
+                    from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import (
+                        union_sc_gather,
+                    )
 
                     tiles = union_sc_gather(source, bits, rows[sl], ids[sl], ratio=ratio, line_matmul=True,
                                             usize=usize[sl], kv_tile=kv_tile, bits_group_offset=g0)
@@ -3582,7 +3591,9 @@ def _gathered_chunks(query, bits, ubits, usize, vlengths, cache, page_rows, rows
         for g0, g1 in gather_chunk_bounds(ngroups, chunks, growth):
             sl, rs = slice(g0, g1), slice(g0 * group, g1 * group)
             if gathered == "sparsecore":
-                from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import union_sc_gather
+                from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import (
+                    union_sc_gather,
+                )
 
                 tiles = union_sc_gather(source, bits if in_place else bits[sl], rows[sl], ids[sl], ratio=ratio,
                                         line_matmul=True, usize=usize[sl], kv_tile=kv_tile,
@@ -3679,7 +3690,9 @@ _COMPACT_RAN = []  # step rows of each compact-pool branch traced (tests)
 
 def _served_words(*, groups_cap, ratio, served_kt):
     """The served kernel's bitset word count (``block_sparse_gqa_prefill``'s ``words``)."""
-    return -(-(-(-groups_cap * ratio // served_kt)) * (served_kt // (ratio * 32)) // 128) * 128
+    tiles = (groups_cap * ratio + served_kt - 1) // served_kt
+    words = tiles * (served_kt // (ratio * 32))
+    return ((words + 127) // 128) * 128
 
 
 def _compact_bits(bits, *, words_s, group):

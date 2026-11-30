@@ -227,7 +227,6 @@ def compute_per_seq_metadata(
         p_id_is_last_tile = jnp.where(
             cut, (p_id_to_t_id + 1) * cfg.chunk_size == tile_rows, p_id_is_last_tile
         )
-    p_id_to_state_override = None
     if prefill_ckpt is not None:
         ckpt_offsets, ckpt_blocks = (
             jnp.roll(x.astype(jnp.int32), shift=-start_seq) for x in prefill_ckpt
@@ -240,7 +239,6 @@ def compute_per_seq_metadata(
             & ((p_id_to_t_id + 1) * cfg.chunk_size == tile_offset)
         )
         p_id_is_last_tile = p_id_is_last_tile | is_ckpt_tile
-        p_id_to_state_override = jnp.where(is_ckpt_tile, tile_block, 0)
 
     # NOTE: Since query_lens[i] = 0 where i >= num_seqs, s_idx_to_num_tiles[i]
     # where i >= num_seqs will also be 0. Therefore, s_idx_to_num_tiles.sum()

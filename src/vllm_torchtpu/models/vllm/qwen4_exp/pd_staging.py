@@ -241,8 +241,6 @@ GBULK_MISMATCH = (
 
 
 def _gbulk_rank(rank) -> tuple[int, int, int, int]:
-    import os
-
     world_rank = -1
     try:
         import torch.distributed as dist
@@ -255,12 +253,10 @@ def _gbulk_rank(rank) -> tuple[int, int, int, int]:
 
 
 def gather_bulk_bind_line(rank, bulk: bool) -> str:
-    import os
-
     line = GBULK_BIND % (
         *_gbulk_rank(rank), os.environ.get("VLLM_TPU_PD_GATHER_BULK"), int(bool(bulk))
     )
-    print(line, flush=True)
+    logger.info("%s", line)
     return line
 
 
@@ -275,7 +271,7 @@ def gather_bulk_mismatch(consumer, op_name: str, before: tuple[int, int]) -> Non
     line = GBULK_MISMATCH % (
         *_gbulk_rank(getattr(consumer, "rank", None)), op_name, int(bind), traced, rows, bulk
     )
-    print(line, flush=True)
+    logger.error("%s", line)
     raise RuntimeError(line)
 
 
@@ -287,12 +283,10 @@ FOLD_MISMATCH = (
 
 
 def staging_fold_bind_line(rank, fold: bool) -> str:
-    import os
-
     line = FOLD_BIND % (
         *_gbulk_rank(rank), os.environ.get("VLLM_TPU_PD_STAGING_FOLD"), int(bool(fold))
     )
-    print(line, flush=True)
+    logger.info("%s", line)
     return line
 
 
@@ -307,7 +301,7 @@ def staging_fold_mismatch(consumer, op_name: str, before: tuple[int, int]) -> No
     line = FOLD_MISMATCH % (
         *_gbulk_rank(getattr(consumer, "rank", None)), op_name, int(bind), traced, concat, fold
     )
-    print(line, flush=True)
+    logger.error("%s", line)
     raise RuntimeError(line)
 
 
@@ -1180,8 +1174,11 @@ def dma_row_gather(
     n = int(flat.shape[0])
     if not _GATHER_MARK.get("dma"):  # engagement marker, once per process, at trace time
         _GATHER_MARK["dma"] = True
-        print("Qwen PD staged repack gather: DMA row gather traced (dtype %s, backend %s)"
-              % (stage.dtype, jax.default_backend()), flush=True)
+        logger.info(
+            "Qwen PD staged repack gather: DMA row gather traced (dtype %s, backend %s)",
+            stage.dtype,
+            jax.default_backend(),
+        )
     if n == 0:
         return jnp.zeros((0, *stage.shape[1:]), stage.dtype if out_dtype is None else out_dtype)
     pad = -n % tile
@@ -1247,14 +1244,17 @@ def gather_bulk_tiles(idx, tile: int = REPACK_TILE):
 def _tile_row_gather(stage, idx, n: int, tile: int, out_dtype, same: bool, interpret: bool):
     """``dma_row_gather`` with ``bulk`` (q38 SV-GATHER): one DMA per tile of consecutive rows."""
     import jax
-    import jax.numpy as jnp
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
     if not _GATHER_MARK.get("bulk"):
         _GATHER_MARK["bulk"] = True
-        print("q38 SV-GATHER bulk gather traced: one DMA per consecutive %d-row tile (dtype %s, backend %s)"
-              % (tile, stage.dtype, jax.default_backend()), flush=True)
+        logger.info(
+            "q38 SV-GATHER bulk gather traced: one DMA per consecutive %d-row tile (dtype %s, backend %s)",
+            tile,
+            stage.dtype,
+            jax.default_backend(),
+        )
     bulk = gather_bulk_tiles(idx, tile)
 
     def kernel(idx_ref, bulk_ref, stage_ref, out_ref, semaphore, *scratch):
@@ -1318,8 +1318,12 @@ def _write_u8_rows(pool, rows, page, logical, valid, tile: int = REPACK_TILE):
         raise ValueError("_write_u8_rows needs same-width rows of the pool's row shape")
     if not _GATHER_MARK.get("fold"):
         _GATHER_MARK["fold"] = True
-        print("q38 SV-GATHER staging fold traced: segment rows written straight into the pool (rows %s -> pool %s, backend %s)"
-              % (rows.dtype, pool.dtype, jax.default_backend()), flush=True)
+        logger.info(
+            "q38 SV-GATHER staging fold traced: segment rows written straight into the pool (rows %s -> pool %s, backend %s)",
+            rows.dtype,
+            pool.dtype,
+            jax.default_backend(),
+        )
     _count_write(True)
     offsets = logical % pool.shape[1]
     pages_by_tile = page.reshape(-1, tile)
@@ -1464,8 +1468,11 @@ def make_repack(
                 gather.__name__ = "dma_row_gather_u8"
         else:
             gather = rows_of
-    print("Qwen PD staged repack gather selected: %s (jax backend %s)"
-          % (getattr(gather, "__name__", "custom"), jax.default_backend()), flush=True)
+    logger.info(
+        "Qwen PD staged repack gather selected: %s (jax backend %s)",
+        getattr(gather, "__name__", "custom"),
+        jax.default_backend(),
+    )
 
     custom_write = write is not None
     if write is None:
@@ -2901,7 +2908,7 @@ class StagedConsumer:
                 t, sq, sr, dq, dr = main()
                 srcs = [pages(src_pages[m])[sq] * stage + sr for m in self._main_members(name)]
                 s, d = gap.split(
-                    name, main_sources(srcs, columns), pages(dst)[dq] * block + dr, lambda: t
+                    name, main_sources(srcs, columns), pages(dst)[dq] * block + dr, lambda _t=t: _t
                 )
                 main_s.append(s)
                 main_d.append(d)

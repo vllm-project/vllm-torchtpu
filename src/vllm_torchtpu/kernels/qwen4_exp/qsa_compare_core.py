@@ -757,7 +757,9 @@ def compare_core_prefill(query, gate, blocks, lengths, table, cache, starts, *, 
 
         def run():
             if held_tokens:
-                from vllm_torchtpu.kernels.qwen4_exp.qsa_compare_held import compare_core_kernel_held
+                from vllm_torchtpu.kernels.qwen4_exp.qsa_compare_held import (
+                    compare_core_kernel_held,
+                )
 
                 seq_rows = starts if max_tokens is None else offsets
                 page_rows = a_table.reshape(-1, T, a_table.shape[1])[:, 0]
