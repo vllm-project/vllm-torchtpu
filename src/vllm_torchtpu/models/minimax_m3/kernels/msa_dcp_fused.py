@@ -67,24 +67,15 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 # its own barrier, so the counts cannot run ahead).
 _COLLECTIVE_ID = 0
 _BLOCK_Q = msa_attention.SMALL_BATCH_BLOCK_Q
-_PAGES_PER_STEP = msa_attention.DEFAULT_PAGES_PER_STEP
 # The largest step the fused call takes (VMEM and the unrolled key stores).
-# Steps of more than 128 rows (c48 decode, `msa_dcp._WIDE_GROUP_MIN_TOKENS`)
-# attend in the unfused program's 32-page groups, so they stay bitwise too.
+# Steps attend in the unfused program's groups (`msa_dcp._SMALL_BATCH_PAGES_PER_STEP`,
+# `msa_dcp.DECODE_STEP_WIDTHS`), so they stay bitwise.
 MAX_TOKENS = 256
 # Smallest scoped-VMEM limit candidate (`tight_vmem`): larger limits cost
 # ~2.5 us per call on v7x.
 _VMEM_LIMIT_BYTES = 32 * 1024 * 1024
 # CPU interpret mode (tests); the TPU-semantic interpreter lacks ref bitcasts.
 _INTERPRET: object = True
-
-
-def _pages_per_step(num_tokens: int) -> int:
-    """Pages per attention group, as `msa_dcp._attend_selected` picks them
-    for a decode step of `num_tokens` rows (without TPU_MINIMAX_M3_MSA_DECODE_OPT)."""
-    if num_tokens >= msa_dcp._WIDE_GROUP_MIN_TOKENS:
-        return msa_dcp._SMALL_BATCH_PAGES_PER_STEP
-    return _PAGES_PER_STEP
 
 
 def eligible(num_tokens: int, max_tokens: int, *, dcp: int, kv_heads: int) -> bool:
@@ -97,7 +88,7 @@ def eligible(num_tokens: int, max_tokens: int, *, dcp: int, kv_heads: int) -> bo
         and 0 < num_tokens <= min(max_tokens, MAX_TOKENS)
         and num_tokens % _BLOCK_Q == 0
         and (
-            num_tokens < msa_dcp._WIDE_GROUP_MIN_TOKENS
+            num_tokens < msa_dcp._DECODE_OPT_MIN_TOKENS
             or not msa_attention_lse.decode_opt()
         )
     )
@@ -106,7 +97,7 @@ def eligible(num_tokens: int, max_tokens: int, *, dcp: int, kv_heads: int) -> bo
 def _layout(num_tokens: int, topk: int):
     """Tiles, groups per tile, work-list offsets and length of a step."""
     tiles = num_tokens // _BLOCK_Q
-    pages = _pages_per_step(num_tokens)
+    pages = msa_dcp._SMALL_BATCH_PAGES_PER_STEP
     groups_per_tile = msa_attention._groups_per_tile(_BLOCK_Q, topk, pages)
     offsets, length = msa_attention_lse._work_offsets(
         tiles, _BLOCK_Q, topk, pages, tiles
@@ -206,7 +197,7 @@ def _body(
 ):
     num_heads, num_tokens, head_dim = q_ref.shape
     tiles, groups_per_tile, offsets, _ = _layout(num_tokens, topk)
-    pages_per_step = _pages_per_step(num_tokens)
+    pages_per_step = msa_dcp._SMALL_BATCH_PAGES_PER_STEP
     max_groups = tiles * groups_per_tile
     union_len = max_groups * pages_per_step
     me = rank_ref[0]
@@ -306,6 +297,7 @@ def _body(
         tiles_per_step=tiles,
         groups_per_tile=groups_per_tile,
         transposed=False,
+        step_widths=msa_dcp.DECODE_STEP_WIDTHS,
         carry_full_width=True,
         pages_per_step=pages_per_step,
         precision=msa_attention_lse.max_free_levers(),
@@ -424,7 +416,7 @@ def fused_attend_and_merge(
     local_limit = pos % block_size + 1
     base = jnp.where(valid, seq_id * pages_per_seq, -1)
     tiles, _, _, length = _layout(num_tokens, topk)
-    pages_per_step = _pages_per_step(num_tokens)
+    pages_per_step = msa_dcp._SMALL_BATCH_PAGES_PER_STEP
     _, rows_per_page, packing, _ = kv_cache.shape
     row_width = 2 * head_dim
     group_heads = 2 * num_heads
