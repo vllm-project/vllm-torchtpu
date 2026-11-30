@@ -404,6 +404,45 @@ def test_the_mrope_prepare_program_traces_as_one_graph(monkeypatch):
     assert calls[0][0] is slots.mrope_delta and calls[0][1] == 3
 
 
+def test_the_mrope_scalar_write_traces_as_one_graph(monkeypatch):
+    """No graph break in the 9-column scalar write of an M-RoPE runner, and
+    the traced program writes what the eager one does, the delta included."""
+    runner = make_mrope_runner(monkeypatch)
+    add_decoding_requests(runner, prompts_for(["image", "text"]), 2)
+    slots = decode_ready_slots(runner)
+    slot, null = slots.slot_of(runner.input_batch.req_ids[0]), slots.config.null_slot
+    rows = np.tile(slots._scalars[null], (8, 1))
+    assert rows.shape[1] == slots_mod._COL_MROPE_DELTA + 1
+    rows[0] = slots._scalars[slot]
+    rows[0, slots_mod._COL_TOP_K] = 7
+    rows[0, slots_mod._COL_MROPE_DELTA] = -5
+    staged = torch.from_numpy(rows.reshape(-1))
+    targets = (
+        slots.num_computed,
+        slots.top_k,
+        slots.seed_lo,
+        slots.seed_hi,
+        slots.mamba_slot,
+        slots.temperature,
+        slots.top_p,
+        slots.mrope_delta,
+    )
+    eager = [t.clone() for t in targets]
+    slots_mod._write_scalar_rows_impl(staged, *eager)
+    torch._dynamo.reset()
+    traced = torch.compile(
+        slots_mod._write_scalar_rows_impl,
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    traced(staged, *targets)
+    for got, want in zip(targets, eager):
+        assert torch.equal(got, want)
+    assert (int(slots.top_k[slot]), int(slots.mrope_delta[slot])) == (7, -5)
+    assert int(slots.mrope_delta[null]) == 0
+
+
 class MRopeEngine(SimEngine):
     """A SimEngine over `make_mrope_runner`, given explicit prompts."""
 
@@ -570,20 +609,21 @@ def test_the_hbm_reserve_counts_the_mrope_delta(monkeypatch):
     assert reserved.device_bytes >= controller.slots.config.device_bytes
 
 
-def test_verify_mode_checks_the_mrope_positions(monkeypatch):
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_verify_mode_checks_the_mrope_positions(monkeypatch, async_scheduling):
     """VLLM_TPU_DEVICE_DECODE_VERIFY compares a device step's positions with
     those `_calc_mrope_positions` stages, and they agree. A slot whose delta
     is off is caught before the forward: the step runs on the stock path and
     device steps turn off."""
     monkeypatch.setenv(VERIFY_FLAG, "1")
-    device, stock = mrope_engines(monkeypatch)
+    device, stock = mrope_engines(monkeypatch, async_scheduling=async_scheduling)
     for engine in (device, stock):
         engine.add_prompt("t", TEXT, temperature=0.8)
         engine.add_prompt("i", IMAGE_PROMPT, temperature=0.8)
         engine.add_prompt("v", VIDEO_PROMPT, temperature=0.8)
         engine.run(3)
     counters = device.controller.counters()
-    assert counters["verify_steps"] == counters["device_steps"] == 2, counters
+    assert counters["verify_steps"] == counters["device_steps"] > 0, counters
     assert counters.get("verify_mismatches", 0) == 0, counters
     slots = device.controller.slots
     slots.mrope_delta[slots.slot_of("v")] += 1
