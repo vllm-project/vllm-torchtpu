@@ -14,6 +14,7 @@
 """Out-of-tree (OOT) custom operator layers and wrappers for
 Multi-Head Latent Attention (MLA)."""
 
+from functools import partial
 from typing import Any, ClassVar, cast
 
 import jax
@@ -58,6 +59,9 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     config as streamidx_config,
+)
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
+    select_with_glm52_prefill_window,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
@@ -388,9 +392,14 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         super().__init__(*args, **kwargs)
         # Build eagerly: pallas.jax_op runs inspect.signature(), which Dynamo
         # cannot trace if the op is first built inside a compiled forward.
-        self.topk_op = self._build_streamidx_op()
-
         vllm_config = get_current_vllm_config_or_none()
+        hf_config = getattr(
+            getattr(vllm_config, "model_config", None), "hf_config", None
+        )
+        self.topk_op = self._build_streamidx_op(
+            glm52_prefill=getattr(hf_config, "model_type", None) == "glm_moe_dsa"
+        )
+
         parallel_config = getattr(vllm_config, "parallel_config", None)
         max_model_len = getattr(
             getattr(vllm_config, "model_config", None), "max_model_len", None
@@ -414,7 +423,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 dcp_size, pcp_size, self.interleave_size, max_model_len
             )
 
-    def _build_streamidx_op(self):
+    def _build_streamidx_op(self, *, glm52_prefill: bool = False):
         topk = self.topk_tokens
         # None means unchunked. The kernel falls back to a single unpipelined
         # pass when `max_num_tokens` is not a multiple of the chunk.
@@ -495,14 +504,14 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
                 q.shape[0], *small_bucket
             )
-            topk_indices = streamindex_topk(
+            select = partial(
+                streamindex_topk,
                 q,
                 weights,
                 cache_kv,
                 seq_lens,
-                page_indices,
-                cu_q_lens,
-                distribution,
+                cu_q_lens=cu_q_lens,
+                distribution=distribution,
                 k=topk,
                 compression_ratio=1,
                 num_kv_pages_per_block=kv_pages_per_block,
@@ -514,6 +523,19 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     scheduling_group_slot, q.shape[0], chunk_tokens
                 ),
             )
+            if (
+                glm52_prefill
+                and topk == 2048
+                and q.shape[0] in (256, 1024)
+                and kv_layout == KVLayout.SEQ_ALONG_LANE
+                and cache_kv.shape[-1] == 1024
+                and kv_pages_per_block == STREAMIDX_KV_PAGES_PER_BLOCK
+            ):
+                topk_indices = select_with_glm52_prefill_window(
+                    select, page_indices, seq_lens, distribution
+                )
+            else:
+                topk_indices = select(page_indices)
             return cache_kv, topk_indices
 
         jax_op = pallas.jax_op(op_name, _streamidx_topk_jax, donate_argnums=(2,))
