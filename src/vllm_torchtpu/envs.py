@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
+    TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS: list[int] = []
     TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_EARLY_PREP: bool = True
     TPU_DEEPSEEK_V41_MHC_SHIFTED_T16: bool = True
@@ -600,6 +601,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH": env_positive_int_or_none(
         "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH", default=8
     ),
+    # Chunked prefill FP8 indexer: score widths, in key tiles, that a chunk may
+    # narrow its scores to. The chunk scores the smallest listed width that
+    # holds its longest live context, instead of the full max_model_len //
+    # compress_ratio width whenever that context exceeds one key tile. Example:
+    # "1,2,3,4,6,8" with 65,536-record key tiles scores a 150,000-record
+    # (300K-token, ratio 2) context over 196,608 records instead of 524,288.
+    # Selected ids are unchanged: records past a query's length score -inf.
+    # Empty (default): one key tile or the full width.
+    "TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS": lambda: [
+        int(v)
+        for v in os.getenv("TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS", "").split(",")
+        if v.strip()
+    ],
     # CED decode: reuse the per-request SWA window-starts device tensor while
     # the replay starts are unchanged, instead of building and uploading it in
     # every step's host path ahead of the encoder. Same values (bit-exact).

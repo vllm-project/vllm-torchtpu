@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import torch
 from jax.experimental import xla_metadata
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v41 import (
     indexer,
 )
@@ -801,13 +802,38 @@ def select_fp8_indexer_jax(
     live = (requests >= 0) & (requests < page_table.shape[0])
     longest = jnp.where(live, lengths, 0).max()
     grouped = jnp.all(requests[1:] >= requests[:-1])
-    return jax.lax.cond(
-        grouped & (longest <= width),
-        lambda: _select_fp8_indexer_jax(*arguments, width, prefill_chunk_rows=chunk),
-        lambda: _select_fp8_indexer_jax(
-            *arguments, score_width, prefill_chunk_rows=chunk
-        ),
+    # Narrowed widths, in ascending order, each a whole number of key tiles
+    # below the full capacity. A chunk scores the first width that holds its
+    # longest context; the full width is the last branch.
+    widths = sorted(
+        {width * n for n in envs.TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS or (1,)}
+        & set(range(width, capacity, width))
     )
+    if len(widths) <= 1:
+        return jax.lax.cond(
+            grouped & (longest <= width),
+            lambda: _select_fp8_indexer_jax(
+                *arguments, width, prefill_chunk_rows=chunk
+            ),
+            lambda: _select_fp8_indexer_jax(
+                *arguments, score_width, prefill_chunk_rows=chunk
+            ),
+        )
+    # Branch index: the number of narrowed widths below the longest context;
+    # an ungrouped batch takes the full width (index len(widths)).
+    index = jnp.sum(longest > jnp.asarray(widths, jnp.int32)).astype(jnp.int32)
+    index = jnp.where(grouped, index, len(widths))
+    branches = [
+        functools.partial(
+            _select_fp8_indexer_jax, *arguments, w, prefill_chunk_rows=chunk
+        )
+        for w in widths
+    ] + [
+        functools.partial(
+            _select_fp8_indexer_jax, *arguments, score_width, prefill_chunk_rows=chunk
+        )
+    ]
+    return jax.lax.switch(index, branches)
 
 
 def _prepare(
