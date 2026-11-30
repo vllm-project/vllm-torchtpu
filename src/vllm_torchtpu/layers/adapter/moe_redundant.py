@@ -45,7 +45,9 @@ so a rank's time follows the number of distinct experts it computes, and the
 all-reduce after the layer waits for the busiest rank. For batches of at most
 ``MAX_ROUTES`` routes, ``kernels/moe_replica_assign.py`` sends every touched
 expert *whole* to one copy (single-copy experts first, then each replicated
-one to its least-loaded copy), so no expert's weights are read twice. Larger batches (prefill) use the native
+one to its least-loaded copy; with TPU_MOE_REPLICA_ASSIGN_MOVES, native
+copies first, then one in-order pass of moves to lighter ranks), so no
+expert's weights are read twice. Larger batches (prefill) use the native
 copies, computed arithmetically, and compute exactly as without replicas.
 
 The placement (which experts are replicated, which rank holds each copy) is
@@ -81,6 +83,8 @@ MAX_ROUTES: int = _assign_kernels.MAX_ROUTES
 REFINE: int = int(envs.TPU_MOE_REPLICA_ASSIGN_REFINE) if ENABLED else 0
 # Leaner assignment kernel on a load-time flat table (same assignment).
 FAST: bool = bool(envs.TPU_MOE_REPLICA_ASSIGN_FAST) if ENABLED else False
+# Moves from the native assignment, walked over the experts, not the routes.
+MOVES: bool = bool(envs.TPU_MOE_REPLICA_ASSIGN_MOVES) if ENABLED else False
 # Expert ids handed to the loader for replica writes. Distinct from every
 # real id so the expert-write staging tracker counts each slot once.
 _REPLICA_ID_BASE = 1 << 20
@@ -429,6 +433,11 @@ def prepare(layer: Any) -> int:
             "[moe-redundant] TPU_MOE_REPLICA_ASSIGN_FAST=1: copy assignment by "
             "moe_replica_assign_fast on a load-time flat table."
         )
+    if MOVES:
+        logger.warning_once(
+            "[moe-redundant] TPU_MOE_REPLICA_ASSIGN_MOVES=1: copies chosen by "
+            "moves from the native assignment (moe_replica_moves)."
+        )
     if REFINE:
         logger.warning_once(
             "[moe-redundant] TPU_MOE_REPLICA_ASSIGN_REFINE=%d: up to %d rounds of "
@@ -599,11 +608,17 @@ def install(layer: Any) -> None:
         layer.register_buffer(
             "_rx_copies_flat", flat_copies_table(plan).to(device), persistent=False
         )
+    if MOVES:
+        layer.register_buffer(
+            "_rx_moves", moves_tensor(plan).to(device), persistent=False
+        )
     if device.type == "tpu":
         # Register outside tracing: Dynamo cannot trace the registration.
         _get_assign_op()
         if FAST:
             _get_assign_fast_op()
+        if MOVES:
+            _get_moves_op()
     layer._rx_num_physical = plan.num_physical
     per_slot = sum(
         int(p[0].numel()) * p.element_size()
@@ -676,8 +691,9 @@ def to_physical(
     """Remap logical routed ids ``[T, K]`` to physical slot ids (traced code).
 
     A no-op for layers without a placement. Every expert a step touches runs
-    on one of its copies, picked by ``kernels/moe_replica_assign.py``; batches
-    above ``MAX_ROUTES`` routes use the native copies.
+    on one of its copies, picked by ``kernels/moe_replica_assign.py``
+    (``replica_moves`` with TPU_MOE_REPLICA_ASSIGN_MOVES); batches above
+    ``MAX_ROUTES`` routes use the native copies.
     """
     plan: LayerPlacement | None = getattr(layer, "_rx_plan", None)
     if plan is None:
@@ -689,6 +705,15 @@ def to_physical(
         ids = torch.where(topk_weights != 0, topk_ids, torch.full_like(topk_ids, -1))
     # Every bucket calls the same op with the same buffers (one traced graph
     # serves all buckets); above MAX_ROUTES the op returns native copies.
+    if MOVES and ids.device.type == "tpu":
+        return _get_moves_op()(
+            ids.to(torch.int32),
+            layer._rx_moves,
+            plan.num_logical,
+            plan.ep,
+            plan.local_native,
+            plan.slots_total,
+        )
     if FAST and ids.device.type == "tpu":
         return _get_assign_fast_op()(
             ids.to(torch.int32), layer._rx_copies_flat, plan.num_logical, plan.ep
@@ -739,6 +764,44 @@ def _get_assign_fast_op():
         )
         _assign_fast_op = op
     return _assign_fast_op
+
+
+_moves_op = None
+
+
+def _moves_jax(
+    ids: jax.Array, moves: jax.Array, num_experts: int, ep: int, local: int, slots: int
+) -> jax.Array:
+    from vllm_torchtpu.kernels.moe_replica_assign import replica_moves
+
+    return replica_moves(
+        ids, moves, num_experts=num_experts, ep=ep, local=local, slots=slots
+    )
+
+
+def _get_moves_op():
+    global _moves_op
+    if _moves_op is None:
+        from torch_tpu._internal import pallas
+
+        op = pallas.jax_op("pallas::moe_replica_moves", _moves_jax)
+        op.register_fake(
+            lambda ids, moves, num_experts, ep, local, slots: torch.empty_like(
+                ids, dtype=torch.int32
+            )
+        )
+        _moves_op = op
+    return _moves_op
+
+
+def moves_tensor(plan: LayerPlacement) -> torch.Tensor:
+    """The plan's copies as the move table of ``replica_moves``."""
+    from vllm_torchtpu.kernels.moe_replica_assign import moves_table
+
+    phys = [plan.alt_physical(i) for i in range(len(plan.rep_logical))]
+    return torch.tensor(
+        moves_table(plan.rep_logical, phys, plan.ep, plan.slots), dtype=torch.int32
+    )
 
 
 def flat_copies_table(plan: LayerPlacement) -> torch.Tensor:
