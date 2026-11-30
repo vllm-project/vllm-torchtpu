@@ -190,6 +190,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY: bool = False
     VLLM_TPU_MK_DRAFT_ROWS_FRESH: bool = False
     VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS: bool = False
+    VLLM_TPU_DRAFT_CARRY_POSITIONS_NEXT: bool = False
     VLLM_TPU_MK_DRAFT_STEP0_LOOP_PROGRAM: bool = False
     VLLM_TPU_MK_QSEL_ASYNC: bool = False
     VLLM_TPU_MK_QSA_XREQ_PREFETCH: int = 0
@@ -1409,6 +1410,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # eager program each decode step. Used once per chunk (the loop bumps it in
     # place); any other caller builds it eagerly as before. Same integer ops.
     "VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS": env_bool("VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS"),
+    # With VLLM_TPU_DRAFT_CARRY_ROWS_FRESH: the step-0 carry program also returns
+    # the fused loop's step-1 positions (`positions_carry + 1`), so the loop does
+    # not run that add as an eager program when the carry needs no padding. Same
+    # values.
+    "VLLM_TPU_DRAFT_CARRY_POSITIONS_NEXT": env_bool(
+        "VLLM_TPU_DRAFT_CARRY_POSITIONS_NEXT"
+    ),
     # With VLLM_TPU_MK_DRAFT (not VLLM_TPU_MK_DRAFT_LOOP): MK draft step 0 and the
     # stock fused loop's steps 1..K-1 traced as one compiled program
     # (mtp_fused_loop._MkDraftStep0LoopProgram), one host launch per decode step for
