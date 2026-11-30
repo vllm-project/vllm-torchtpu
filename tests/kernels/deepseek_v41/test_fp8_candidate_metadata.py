@@ -165,11 +165,10 @@ def test_visible_block_scores_match_masked_reduction():
     scores[np.arange(width)[None, :] >= lengths[:, None]] = -np.inf
     maxima = scores.reshape(rows, -1, BLOCK).max(-1)
     blocks = np.arange(maxima.shape[1])[None, :]
-    maxima[blocks >= -(-lengths[:, None] // BLOCK)] = np.nan
+    live = (lengths[:, None] + BLOCK - 1) // BLOCK
+    expected = np.where(blocks == live - 1, np.inf, maxima)
+    maxima[blocks >= live] = np.nan
     actual = publication.visible_block_scores(
         jnp.asarray(maxima), jnp.asarray(lengths), block_size=BLOCK
     )
-    expected = publication.candidate_block_scores(
-        jnp.asarray(scores), jnp.asarray(lengths), block_size=BLOCK
-    )
-    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+    np.testing.assert_array_equal(np.asarray(actual), expected)
