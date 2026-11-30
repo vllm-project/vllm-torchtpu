@@ -958,6 +958,7 @@ def _tc_shared_applies(
     local_num_experts: int,
     dtype,
     shared_k: int,
+    shared_w_dtype,
     *,
     use_ep: bool,
     use_sparse_core: bool,
@@ -971,7 +972,7 @@ def _tc_shared_applies(
         and num_tokens * topk > onehot_moe_permute_threshold
         and envs.TPU_MOE_TC_COMBINE
         and tc_combine_mod.supported_shared(
-            num_tokens, hidden, topk, local_num_experts, dtype, shared_k
+            num_tokens, hidden, topk, local_num_experts, dtype, shared_k, shared_w_dtype
         )
     )
 
@@ -1061,7 +1062,9 @@ def fused_moe_func(
     if shared_act is not None:
         shared = (
             shared_act.astype(jnp.bfloat16),
-            shared_w.astype(jnp.bfloat16),
+            # Cast where it is consumed: the TensorCore combine converts an
+            # fp8 weight in VMEM, once per call (tc_combine_shared).
+            shared_w,
             shared_scale.astype(jnp.bfloat16).reshape(1, -1),
             float(shared_routed_scale),
         )
@@ -1219,6 +1222,7 @@ def fused_moe_func(
         combine_experts or w1.shape[0],
         x.dtype,
         shared[0].shape[1],
+        shared[1].dtype,
         use_ep=use_ep,
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
