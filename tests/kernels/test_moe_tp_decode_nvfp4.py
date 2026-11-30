@@ -1470,6 +1470,7 @@ def _run_kernel_case(
     hbm_operands: bool = False,
     split_meta: bool = True,
     w2_n_chunk: int = 2048,
+    small_ar: bool = False,
 ) -> np.ndarray:
     specs = (P("d"), P("d"), P(), P(), P("d"), P("d")) + (P("d"),) * 8
     ranks = jnp.arange(N_RANKS, dtype=jnp.int32).reshape(N_RANKS, 1)
@@ -1484,6 +1485,7 @@ def _run_kernel_case(
             topk=cfg["topk"],
             n_ranks=N_RANKS,
             w2_n_chunk=w2_n_chunk,
+            small_ar=small_ar,
         )
         return kernel.moe_tp_decode_nvfp4(
             x_s,
@@ -1500,6 +1502,7 @@ def _run_kernel_case(
             hbm_operands=hbm_operands,
             split_meta=split_meta,
             w2_n_chunk=w2_n_chunk,
+            small_ar=small_ar,
         )
 
     fn = jax.jit(
@@ -1807,6 +1810,28 @@ def test_fast_hbm_operands_and_split_meta_are_bitwise(mode: str):
     assert np.array_equal(got_nosm.view(np.uint16), b_slow)
     assert np.array_equal(got_nc512.view(np.uint16), b_slow)
     assert np.array_equal(got_nc6144.view(np.uint16), b_slow)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.parametrize("n_valid", [3, 4])
+def test_small_ar_is_bitwise_with_the_full_all_reduce(n_valid: int):
+    """TPU_MOE_TP_DECODE_SMALL_AR at 8 ranks and hidden 6144 (fold_rows 2, so
+    the one-shot takes 3-4 valid rows of the 16-row bucket): the kernel's
+    output equals the full all-reduce path's bit for bit on every rank."""
+    from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
+
+    mesh = _require_tpu_mesh()
+    cfg = GLM52_EP2TP4
+    spec = all_reduce.make_spec(N_RANKS, 16, cfg["h"], small_ar=True)
+    assert spec.small_rows == 4  # the path under test is the one-shot
+    ws = _build_sharded_weights(mesh, cfg, seed=13)
+    x, scores, bias = _make_routing_inputs(16, cfg, mode="uniform", seed=707 + n_valid)
+    full = _run_kernel_case(mesh, cfg, ws, x, scores, bias, n_valid, fast=True)
+    small = _run_kernel_case(
+        mesh, cfg, ws, x, scores, bias, n_valid, fast=True, small_ar=True
+    )
+    assert np.array_equal(small.view(np.uint16), full.view(np.uint16))
 
 
 # ---------------------------------------------------------------------------

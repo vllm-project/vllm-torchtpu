@@ -9,6 +9,7 @@ gate, SharedExperts, VllmFp8MoEMethodTPU.apply_monolithic and the runner's
 scale, add and all-reduce decisions.
 """
 
+import dataclasses
 import math
 from types import SimpleNamespace
 
@@ -522,6 +523,29 @@ def test_ranks_that_all_refused_agree(harness, monkeypatch):
     monkeypatch.setattr(moe_tp_decode, "_topology", lambda: "no EP group")
     monkeypatch.setattr(moe_tp_decode, "_gather", lambda obj: [obj, dict(obj)])
     assert moe_tp_decode.arm(harness.model({})) == 0
+
+
+def test_arming_self_tests_the_small_one_shot_only_when_an_op_asks(
+    harness, monkeypatch
+):
+    """TPU_MOE_TP_DECODE_SMALL_AR: arming runs the start-up self-test with the
+    small one-shot when an armed op's statics ask for it (as the NVFP4 op's
+    do), and keys the covered buckets on it; otherwise the self-test call and
+    its keys are what they were before the switch existed."""
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    assert harness.selftest_levers == [(0, 0, False)]
+    keys = set(moe_tp_decode._SELFTESTED_BUCKETS)
+    assert keys and all(len(k) == 4 for k in keys)
+
+    @dataclasses.dataclass(frozen=True)
+    class _SmallStatics(moe_tp_decode._OpStatics):
+        small_ar: bool = True
+
+    monkeypatch.setattr(moe_tp_decode, "_OpStatics", _SmallStatics)
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    assert harness.selftest_levers == [(0, 0, False), (0, 0, True)]
+    added = set(moe_tp_decode._SELFTESTED_BUCKETS) - keys
+    assert added == {(*k, True) for k in keys}
 
 
 def test_failed_selftest_raises_and_arms_nothing(harness):
