@@ -1736,6 +1736,46 @@ class TestHostTierRecency(unittest.TestCase):
             ],
         )
 
+    def test_touch_refreshes_the_fork_chunks_state_outside_the_window(self):
+        """A request that shares a prefix with another conversation forks at
+        ``shared_prefix_boundary``. The recurrent state at the fork's chunk is
+        what that other conversation resumes from, so the touch refreshes it
+        with the window's states even when it lies before the window; inside
+        the window it is touched once, and below one chunk there is no fork."""
+        sched = self._sched()
+
+        def touched(shared_boundary, num_hit_chunks=4):
+            req_status = SimpleNamespace(
+                num_locally_computed_tokens=16,
+                req=SimpleNamespace(
+                    block_hashes=[0] * 8, shared_prefix_boundary=shared_boundary
+                ),
+                req_context="ctx",
+                partial_tail_boundary=None,
+                group_states=(
+                    SimpleNamespace(offload_keys=["fa0", "fa1"], num_hit_chunks=0),
+                    SimpleNamespace(
+                        offload_keys=["s0", "s1", "s2", "s3"],
+                        num_hit_chunks=num_hit_chunks,
+                    ),
+                ),
+            )
+            sched.manager.touch.reset_mock()
+            sched._touch(req_status)
+            calls = sched.manager.touch.call_args_list
+            return [list(c.args[0]) for c in calls]
+
+        # The window is the last chunk (s3); the fork at 8 tokens is chunk 1.
+        self.assertEqual(touched(8), [["fa1", "fa0"], ["s3", "s1"]])
+        # The fork at the first chunk's end (4 tokens) is chunk 0.
+        self.assertEqual(touched(4), [["fa1", "fa0"], ["s3", "s0"]])
+        # A fork inside the window is not touched a second time.
+        self.assertEqual(touched(16), [["fa1", "fa0"], ["s3"]])
+        # Less than one chunk shared: no fork chunk.
+        self.assertEqual(touched(3), [["fa1", "fa0"], ["s3"]])
+        # A fork past the request's offloaded chunks is not touched.
+        self.assertEqual(touched(24, num_hit_chunks=8), [["fa1", "fa0"]])
+
     def test_touch_keys_an_eagle_groups_partial_tail_at_its_proof_position(self):
         """The partial-tail keys a touch refreshes are the keys upstream
         stores and looks up: an EAGLE group's sits ``margin`` tokens past
