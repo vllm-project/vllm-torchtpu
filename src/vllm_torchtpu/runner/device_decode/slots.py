@@ -83,6 +83,8 @@ def _float32_bits(value: float) -> int:
 def num_reqs_padding(runner: Any, num_reqs: int) -> int:
     """The stock request bucket of `num_reqs` rows: the first
     `runner.num_reqs_paddings` entry that holds them."""
+    # Same lookup as tpu_runner's _get_padded_token_len, kept here so that
+    # tpu_runner can import this package; a test pins it to the stock buckets.
     paddings = runner.num_reqs_paddings
     return paddings[bisect.bisect_left(paddings, num_reqs)]
 
@@ -419,7 +421,8 @@ class DecodeSlots:
     ) -> None:
         """Writes a stock chunk's outcome into its slots: `last_token` where
         a token was produced, `num_computed` for every live row. `sampled`
-        holds the chunk's [P, 1] (or [P]) tokens. One H2D, one program.
+        holds the chunk's int64 [P, 1] tokens, the shape precompile warms.
+        One H2D, one program.
 
         A live row that produced no token (a prefill chunk, also one that
         recomputes a decode-ready request's tokens after a failed KV load)
