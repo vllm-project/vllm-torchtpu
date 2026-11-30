@@ -35,6 +35,7 @@ from vllm.model_executor.layers.attention import (
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.deepseek_v4.attention import (
     DeepseekV4Attention,
@@ -55,6 +56,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import (
     AttentionGroup,
     add_kv_sharing_layers_to_kv_cache_groups,
@@ -63,6 +65,7 @@ from vllm.v1.worker.utils import (
 
 from vllm_torchtpu import envs, utils
 from vllm_torchtpu.block_major_pool import (
+    BlockMajorPoolBindable,
     BlockMajorPoolLayout,
     unified_block_major_enabled,
 )
@@ -141,6 +144,24 @@ def is_cache_for_ds_v4(attn_module: AttentionLayerBase) -> bool:
             DeepseekV4IndexerCache,
             CompressorStateCache,
         ),
+    )
+
+
+def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool:
+    """Whether `layers` are MLA layers plus full-attention `Attention` layers
+    only (e.g. an MLA target with a plain-attention drafter).
+
+    vLLM groups their `MLAAttentionSpec` and `FullAttentionSpec` (one block
+    size) as one `UniformTypeKVCacheSpecs`, so the layers need no common page.
+    """
+    attention = [m for m in layers.values() if isinstance(m, Attention)]
+    return (
+        any(isinstance(m, MLAAttention) for m in layers.values())
+        and bool(attention)
+        and all(m.sliding_window is None for m in attention)
+        and not any(
+            isinstance(m, MambaBase) or is_cache_for_ds_v4(m) for m in layers.values()
+        )
     )
 
 
@@ -284,7 +305,7 @@ class KVCacheManager:
             self.runner.vllm_config,
             (AttentionLayerBase, MambaBase),  # type: ignore[type-abstract]
         )
-        backend_cls = TpuPlatform._find_non_ssm_backend(self.runner.vllm_config)
+        backend_cls = TpuPlatform._find_dense_attention_backend(self.runner.vllm_config)
         block_size = self.runner.vllm_config.cache_config.block_size
         cache_dtype_str = self.runner.vllm_config.cache_config.cache_dtype
 
@@ -292,6 +313,26 @@ class KVCacheManager:
             isinstance(m, (Attention, MLAAttention)) for m in layers.values()
         )
         has_mamba = any(isinstance(m, MambaBase) for m in layers.values())
+        if (
+            self.runner._unified_kv_layout
+            and any(isinstance(m, MLAAttention) for m in layers.values())
+            and any(isinstance(m, Attention) for m in layers.values())
+        ):
+            # The unified pool takes one geometry from the first attention
+            # group and binds a pool of that shape to every attention layer.
+            # The per-layer layout serves this mix only without Mamba layers
+            # (`_update_mamba_page_size_padded` rejects it with them).
+            hint = (
+                " The combination is not supported with Mamba layers."
+                if has_mamba
+                else " Use the per-layer KV cache layout "
+                "(TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0)."
+            )
+            raise NotImplementedError(
+                "The unified KV block pool does not support MLA and plain "
+                "Attention layers in one model (e.g. an MLA target with a "
+                "plain-attention drafter)." + hint
+            )
         hma_enabled = not self.runner.scheduler_config.disable_hybrid_kv_cache_manager
         self.runner._subpage_kernel_block_size = (
             resolve_subpage_packing_block_size(
@@ -353,6 +394,17 @@ class KVCacheManager:
                     kv_cache_spec[layer_name] = spec
             # Classic Attention path
             elif isinstance(attn_module, Attention):
+                if (
+                    attn_module.attn_type == AttentionType.DECODER
+                    and attn_module.head_size == 64
+                    and self.runner.cache_config.get_resolved_kv_cache_layout()
+                    is VllmKVCacheLayout.LBHNC
+                ):
+                    raise NotImplementedError(
+                        f"Layer {layer_name} has head_dim==64, which the "
+                        "SEQ_ALONG_LANE (VLLM_KV_CACHE_LAYOUT=HND) RPA kernel "
+                        "does not implement. Use VLLM_KV_CACHE_LAYOUT=NHD."
+                    )
                 if (
                     kv_tgt_layer := attn_module.kv_sharing_target_layer_name
                 ) is not None:
@@ -742,6 +794,45 @@ class KVCacheManager:
                 )
             kv_caches[layer_name] = kv_caches[target_layer_name]
 
+    def _attention_page_sizes(
+        self, layers: dict[str, AttentionLayerBase], block_size: int
+    ) -> list[int]:
+        """Natural TPU page of each attention layer, in layer order.
+
+        A plain `Attention` page takes the dense backend
+        (`TpuPlatform._find_dense_attention_backend`); an MLA page takes
+        `PallasMLAttentionBackend`, or the sparse MLA arrays it allocates.
+        """
+        pages: list[int] = []
+        backend_cls = cast(
+            "type[_TpuKVCacheBackend] | None",
+            TpuPlatform._find_dense_attention_backend(self.runner.vllm_config),
+        )
+        for m in layers.values():
+            if isinstance(m, Attention):
+                assert backend_cls is not None
+                pages.append(
+                    backend_cls.get_kv_cache_page_size_bytes(
+                        block_size,
+                        m.num_kv_heads,
+                        m.head_size,
+                        self.runner.kv_cache_dtype,
+                    )
+                )
+            elif isinstance(m, MLAAttention):
+                pages.append(
+                    sparse_mla_page_size_bytes(
+                        m, block_size, self.runner.kv_cache_dtype
+                    )
+                    or PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+                        block_size,
+                        1,
+                        m.head_size,
+                        self.runner.kv_cache_dtype,
+                    )
+                )
+        return pages
+
     def _update_attention_page_size_padded(
         self, layers: dict[str, AttentionLayerBase], block_size: int
     ) -> None:
@@ -762,6 +853,11 @@ class KVCacheManager:
         layers already report equal `page_size_bytes` and
         `unify_kv_cache_spec_page_size` is a no-op.
 
+        MLA layers with full-attention `Attention` layers (an MLA target with
+        a plain drafter) are not padded: vLLM puts them in one
+        `UniformTypeKVCacheSpecs` group, which takes per-layer pages and is
+        not passed to `unify_kv_cache_spec_page_size`.
+
         NOTE: When sub-page packing is off (i.e. whenever this helper is
         called), specs cannot leave `page_size_padded=None` without
         `customize_spec`, because vLLM's generic `real_page_size_bytes`
@@ -771,37 +867,16 @@ class KVCacheManager:
         the max packing-aware TPU page keeps all groups on one uniform page
         when `resolve_subpage_packing_block_size` does not apply.
         """
-        attn_page_sizes = set()
-        backend_cls = cast(
-            "type[_TpuKVCacheBackend] | None",
-            TpuPlatform._find_non_ssm_backend(self.runner.vllm_config),
-        )
-        for m in layers.values():
-            if isinstance(m, Attention):
-                assert backend_cls is not None
-                attn_page_sizes.add(
-                    backend_cls.get_kv_cache_page_size_bytes(
-                        block_size,
-                        m.num_kv_heads,
-                        m.head_size,
-                        self.runner.kv_cache_dtype,
-                    )
-                )
-            elif isinstance(m, MLAAttention):
-                attn_page_sizes.add(
-                    sparse_mla_page_size_bytes(
-                        m, block_size, self.runner.kv_cache_dtype
-                    )
-                    or PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
-                        block_size,
-                        1,
-                        m.head_size,
-                        self.runner.kv_cache_dtype,
-                    )
-                )
+        attn_page_sizes = set(self._attention_page_sizes(layers, block_size))
 
         if not attn_page_sizes:
             return
+        elif len(attn_page_sizes) > 1 and _mla_with_full_attention_only(layers):
+            # vLLM puts these specs (one block size) in one
+            # `UniformTypeKVCacheSpecs` group whose page is the sum of the
+            # layer pages, as for a DSA indexer beside its MLA cache. Each
+            # layer keeps its native page; padding them would only waste HBM.
+            self.runner._hybrid_uniform_page_size_bytes = None
         elif len(attn_page_sizes) > 1:
             uniform_page_size_bytes = max(attn_page_sizes)
             self.runner._hybrid_uniform_page_size_bytes = uniform_page_size_bytes
@@ -847,34 +922,11 @@ class KVCacheManager:
         if not attn_modules:
             return
 
-        first_attn_module = attn_modules[0]
-        num_kv_heads = (
-            first_attn_module.num_kv_heads
-            if isinstance(first_attn_module, Attention)
-            else 1
-        )
-        attention_backend = cast(
-            "type[_TpuKVCacheBackend] | None",
-            TpuPlatform._find_non_ssm_backend(self.runner.vllm_config),
-        )
-        assert attention_backend is not None
         if block_size is None:
             block_size = self.runner.vllm_config.cache_config.block_size
         assert block_size is not None
-        attn_page_size_bytes = (
-            sparse_mla_page_size_bytes(
-                first_attn_module,
-                block_size,
-                self.runner.kv_cache_dtype,
-            )
-            if isinstance(first_attn_module, MLAAttention)
-            else None
-        ) or attention_backend.get_kv_cache_page_size_bytes(
-            block_size,
-            num_kv_heads,
-            first_attn_module.head_size,
-            self.runner.kv_cache_dtype,
-        )
+        attn_pages = self._attention_page_sizes(layers, block_size)
+        attn_page_size_bytes = attn_pages[0]
 
         mamba_modules = [m for m in layers.values() if isinstance(m, MambaBase)]
         if not mamba_modules:
@@ -884,6 +936,24 @@ class KVCacheManager:
             # happen without mamba layers, so no block-ID mismatch to fix.
             self.runner.cache_config.mamba_page_size_padded = attn_page_size_bytes
             return
+
+        # The budget below charges one page per attention group, and counts
+        # the groups as one attention family. vLLM keeps MLA and plain specs
+        # in separate groups, and the TPU allocates each layer its own page.
+        if any(isinstance(m, MLAAttention) for m in attn_modules) and any(
+            isinstance(m, Attention) for m in attn_modules
+        ):
+            raise NotImplementedError(
+                "Hybrid (Mamba) KV cache sizing does not support MLA and plain "
+                "Attention layers in one model (e.g. an MLA target with a "
+                "plain-attention drafter)."
+            )
+        if len(set(attn_pages)) > 1:
+            raise NotImplementedError(
+                "Hybrid (Mamba) KV cache sizing needs one attention page size; "
+                f"the attention layers have pages {sorted(set(attn_pages))} "
+                f"bytes at block size {block_size}."
+            )
 
         # Compute the unpadded mamba page size from an actual mamba module's
         # spec (shapes × dtype-size), ignoring any existing padding.
@@ -1485,14 +1555,15 @@ class KVCacheManager:
     def _bind_block_major_pool_layers(self, layout: BlockMajorPoolLayout) -> None:
         """Binds each unified-pool layer to its region index within the merged pool.
 
-        Full-attention and GDN layers remap their block IDs before invoking the
-        underlying kernels; any other layer type lacks region-offset remapping
-        and is rejected to prevent cross-region aliasing.
+        Full-attention layers (through their Pallas impl) and GDN layers
+        (`GatedDeltaNetAttention`) that subclass `BlockMajorPoolBindable` (the
+        shared GDN op, and copies of the GDN op that live in a model
+        directory) remap their block IDs before
+        invoking the underlying kernels; any other layer type lacks
+        region-offset remapping and is rejected to prevent cross-region
+        aliasing.
         """
         from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
-        from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
-            VllmGatedDeltaNetAttention,
-        )
 
         pool_index = dict(layout.pool_index_by_layer)
         for name, target in self.runner.shared_kv_cache_layers.items():
@@ -1502,9 +1573,22 @@ class KVCacheManager:
         )
         for name, index in pool_index.items():
             layer = layers[name]
-            if isinstance(layer, VllmGatedDeltaNetAttention):
+            # A GDN layer that remaps its own block IDs (the shared GDN op, or
+            # a model directory's copy of it) opts in by subclassing
+            # BlockMajorPoolBindable and binds itself. It must still be a
+            # GatedDeltaNetAttention, so the non-unified and export paths that
+            # key on the GDN type keep working.
+            if isinstance(layer, BlockMajorPoolBindable):
+                if not isinstance(layer, GatedDeltaNetAttention):
+                    raise TypeError(
+                        f"{type(layer).__name__} ({name}) subclasses "
+                        "BlockMajorPoolBindable but is not a GatedDeltaNetAttention"
+                    )
                 layer.set_block_major_pool(index, layout)
-            elif isinstance(layer.impl, PallasAttentionBackendImpl):
+            # A Mamba layer has no `impl`: only BlockMajorPoolBindable binds it.
+            elif not isinstance(layer, MambaBase) and isinstance(
+                layer.impl, PallasAttentionBackendImpl
+            ):
                 layer.impl.set_block_major_pool(index, layout)
             else:
                 raise NotImplementedError(
@@ -1542,7 +1626,7 @@ class KVCacheManager:
             return
         backend_cls = cast(
             "type[_TpuKVCacheBackend] | None",
-            TpuPlatform._find_non_ssm_backend(self.runner.vllm_config),
+            TpuPlatform._find_dense_attention_backend(self.runner.vllm_config),
         )
 
         for group in kv_cache_config.kv_cache_groups:
@@ -2066,9 +2150,10 @@ class KVCacheManager:
             # deduplicates strided views by underlying storage, registering only the
             # single canonical bundle.
             kv_connector.register_kv_caches(kv_caches)
-            # TPUConnector reads runner.kv_caches lazily and doesn't need
-            # set_host_xfer_buffer_ops; only call it on connectors that
-            # expose it.
+            # TPURaidenConnector takes the named caches from
+            # register_kv_caches and admits its Raiden pools in
+            # register_runner; it has no set_host_xfer_buffer_ops, so only
+            # call that on connectors that expose it.
             if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
                 kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
             if hasattr(kv_connector, "register_runner"):
