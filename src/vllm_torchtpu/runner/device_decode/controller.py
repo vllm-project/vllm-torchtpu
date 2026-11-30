@@ -819,10 +819,12 @@ class DeviceDecodeController:
             # has waited on the input-staging fence, and a device step uploads
             # nothing from that buffer.
             r._calc_mrope_positions(scheduler_output)
-            device = inputs.positions.cpu().numpy()
+            device_positions = inputs.positions.cpu().numpy()
             checks = [
                 (f"section {i} M-RoPE position", got[:num_reqs], want[:num_reqs])
-                for i, (got, want) in enumerate(zip(device, r.mrope_positions.np))
+                for i, (got, want) in enumerate(
+                    zip(device_positions, r.mrope_positions.np)
+                )
             ]
         checks += [
             ("sequence length", host(inputs.seq_lens), num_computed + 1),

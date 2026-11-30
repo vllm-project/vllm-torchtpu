@@ -137,8 +137,8 @@ class SlotConfig:
         """The HBM the slot tensors of `DecodeSlots` take: one row per slot
         of the scalar columns (with M-RoPE, the delta too) and of every
         group's block table, all 4-byte."""
-        num_columns = _NUM_DEVICE_SCALAR_TENSORS + (1 if self.mrope_rows else 0)
-        return 4 * self.num_slots * (num_columns + sum(self.group_widths))
+        num_tensors = _NUM_DEVICE_SCALAR_TENSORS + (1 if self.mrope_rows else 0)
+        return 4 * self.num_slots * (num_tensors + sum(self.group_widths))
 
     @staticmethod
     def from_runner(runner: Any) -> SlotConfig:
