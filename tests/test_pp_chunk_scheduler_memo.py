@@ -428,6 +428,52 @@ def test_ranking_a_failed_async_load_counts_no_prefix_hit(engine_block_pool):
     assert kw["total_computed_tokens"] == kw["num_local_computed_tokens"] == 8
 
 
+def test_a_divergent_hit_is_cut_by_vllms_own_manager(engine_block_pool):
+    """The divergent-hit path on a real hybrid KVCacheManager, with no stand-in
+    for the manager: the Mamba groups lose their deepest cached state, so the
+    full-attention hit runs deeper than the recurrent one and vLLM's connector
+    lookup reports it diverged. The connector keeps one block, and the hit is
+    cut with vLLM's own KVCacheManager.truncate_computed_blocks."""
+    kvm = _manager()
+    prompt = _cached_prompt(kvm)
+    request = _request("diverged", prompt + [91, 92, 93, 94])
+    per_group, _ = kvm.coordinator.find_longest_cache_hit_per_group(
+        request.block_hashes, request.num_tokens - 1
+    )
+    # The Mamba groups' deepest state blocks leave the cache (block pressure).
+    kvm.block_pool.evict_blocks({blocks[-1].block_id for blocks in per_group[1:]})
+    scheduler = _scheduler(kvm, {"prefix_aware": True}, retention=False)
+    scheduler.block_size = BS
+    asked = []
+
+    class Resolver:
+        supports_divergent_local_hybrid_hits = True
+
+        def resolve_divergent_local_hit_tokens(
+            self, request, num_local, num_reconciled, block_size
+        ):
+            asked.append((num_local, num_reconciled, block_size))
+            return BS
+
+    scheduler.connector = scheduler._hit_resolver = Resolver()
+    base_blocks, base_hit, _, diverged = Scheduler._get_local_prefix_cache_hit(
+        scheduler, request
+    )
+    assert diverged and base_hit > BS
+    blocks, num_local, _, still_diverged = scheduler._get_local_prefix_cache_hit(
+        request
+    )
+    (seen,) = asked
+    assert seen[0] == base_hit and seen[1] < base_hit and seen[2] == BS
+    assert num_local == BS and request._tpu_local_hit_tokens == BS
+    assert still_diverged
+    # Full attention keeps its first block; each group keeps a prefix of the
+    # blocks vLLM's lookup found.
+    assert len(blocks.blocks[0]) == 1
+    for kept, found in zip(blocks.blocks, base_blocks.blocks, strict=True):
+        assert list(kept) == list(found[: len(kept)])
+
+
 def test_a_prefix_cache_reset_clears_the_memo_with_retention_on(engine_block_pool):
     kvm = _manager()
     scheduler = _scheduler(kvm, {"prefix_aware": True})
