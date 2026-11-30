@@ -863,7 +863,6 @@ def msa_write_and_candidates_dcp(
         dcp=dcp,
     )
     fp4 = scale_cache is not None
-    scale_row = msa_fp4.index_scale_row(num_heads) if fp4 else None
     kv_cache, index_cache, scale_cache = _write_tokens(
         k,
         v,
@@ -876,6 +875,59 @@ def msa_write_and_candidates_dcp(
         max_num_seqs=max_num_seqs,
         interpret=interpret,
     )
+    packed = candidates_dcp(
+        index_q,
+        index_cache,
+        seq_lens,
+        block_tables,
+        cu_q_lens,
+        distribution,
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        rank=rank,
+        dcp=dcp,
+        scale_cache=scale_cache,
+        interpret=interpret,
+        tokens=(seq_id, pos, valid),
+    )
+    if fp4:
+        return kv_cache, index_cache, scale_cache, packed
+    return kv_cache, index_cache, packed
+
+
+def candidates_dcp(
+    index_q: jax.Array,
+    index_cache: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    block_size: int,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    rank: int | jax.Array,
+    dcp: int,
+    scale_cache: jax.Array | None = None,
+    interpret: bool = False,
+    tokens: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+) -> jax.Array:
+    """The scoring half of `msa_write_and_candidates_dcp` over caches that
+    already hold the step's writes: this rank's packed candidates ``[T, G *
+    2 * topk]`` (unrotated ``index_q [T, G, D]``). `tokens`: the step's
+    `msa.token_positions`, when the caller has them. `block_size`: tokens
+    per page of the KV cache (`msa.page_size`)."""
+    num_tokens, num_heads, _ = index_q.shape
+    rank = rank_array(rank)[0]
+    max_num_seqs = seq_lens.shape[0]
+    if tokens is None:
+        tokens = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
+    seq_id, pos, _ = tokens
+    fp4 = scale_cache is not None
+    scale_row = msa_fp4.index_scale_row(num_heads) if fp4 else None
     if fp4:
         index_q = msa_fp4.rotate_queries(index_q)
     local_lens = local_seq_lens(seq_lens, block_size=block_size, rank=rank, dcp=dcp)
@@ -904,9 +956,7 @@ def msa_write_and_candidates_dcp(
             scale_cache=scale_cache,
             scale_row=scale_row,
         )
-        if fp4:
-            return kv_cache, index_cache, scale_cache, packed
-        return kv_cache, index_cache, packed
+        return packed
     if num_heads == 1:
         scores = msa._block_scores(
             index_q,
@@ -937,9 +987,7 @@ def msa_write_and_candidates_dcp(
     cand_scores, cand_blocks = candidates(scores, jnp.tile(pos, num_heads))
     packed = pack_candidates(cand_scores, cand_blocks)  # [G * T, 2 * topk]
     packed = packed.reshape(num_heads, num_tokens, -1).transpose(1, 0, 2)
-    if fp4:
-        return kv_cache, index_cache, scale_cache, packed.reshape(num_tokens, -1)
-    return kv_cache, index_cache, packed.reshape(num_tokens, -1)
+    return packed.reshape(num_tokens, -1)
 
 
 # ---- Decode indexer split over the DCP groups (TPU_MINIMAX_M3_MSA_INDEX_SPLIT)
