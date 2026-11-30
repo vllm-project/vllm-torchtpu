@@ -109,6 +109,10 @@ _PEER_POLL_S = 0.5
 _FAILED_SUFFIX = ".failed"
 _FP_SUFFIX = ".fp"
 _PROCESS_START = time.time()
+# Directory, next to a host's `rank_*` cache dirs, for static-scheduler
+# subgroup claims (`allowed_dirs is None`); kept separate from
+# `peer_replay.py`'s `peer_claims/<run_id>/` tree so pruning does not overlap.
+_STATIC_CLAIM_DIR = "peer_claims_static"
 
 _peer_wait = threading.local()
 _KEYED_RUNNABLES: dict[tuple[str | None, str], Callable[..., Any]] = {}
@@ -1314,39 +1318,77 @@ class TpuCompilerAdaptor(CompilerInterface):
         )
         return False
 
-    def _replay_from_peer(
+    def _static_claim_dir(self) -> str | None:
+        """Where static-scheduler waiters elect one owner per subgroup."""
+        parsed = self.parse_cache_dir(self.cache_dir)
+        if parsed is None:
+            return None
+        cache_hash_dir, _, prefix = parsed
+        return os.path.join(cache_hash_dir, _STATIC_CLAIM_DIR, prefix)
+
+    @staticmethod
+    def _read_claim(claim: str) -> str | None:
+        """The artifact path a claim made this run names, or None."""
+        try:
+            if os.path.getmtime(claim) < _PROCESS_START:
+                return None
+            with open(claim) as f:
+                return f.read() or None
+        except OSError:
+            return None
+
+    def _claim(self, key: str, fingerprint: str) -> str:
+        """Claim compiling `key` for `fingerprint` on this host."""
+        assert self.cache_dir is not None
+        mine = os.path.join(self.cache_dir, key)
+        claim_dir = self._static_claim_dir()
+        if claim_dir is None:
+            return mine
+        claim = os.path.join(claim_dir, f"{key}.{fingerprint}")
+        tmp = f"{claim}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            os.makedirs(claim_dir, exist_ok=True)
+            with open(tmp, "w") as f:
+                f.write(mine)
+            for _ in range(2):
+                try:
+                    os.link(tmp, claim)
+                    return mine
+                except FileExistsError:
+                    owner = self._read_claim(claim)
+                    if owner is not None:
+                        return owner
+                    with contextlib.suppress(OSError):
+                        os.remove(claim)
+        except OSError as e:
+            logger.warning(
+                "[TpuCompilerAdaptor] Could not claim %s; compiling it here: %s",
+                claim,
+                e,
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+        return mine
+
+    @staticmethod
+    def _owner_failed(owner: str, fingerprint: str) -> bool:
+        """Whether `owner` left a failed marker this run for `fingerprint`."""
+        marker = owner + _FAILED_SUFFIX
+        with contextlib.suppress(OSError):
+            if os.path.getmtime(marker) >= _PROCESS_START:
+                with open(marker) as f:
+                    return f.read() == fingerprint
+        return False
+
+    def _try_replay_paths(
         self,
-        key: str,
+        paths: list[str],
         graph: fx.GraphModule,
         was_wrapped: bool,
         fingerprint: str,
+        seen_inodes: set[tuple[int, int]],
     ) -> tuple[Callable[..., Any], str] | None:
-        """Replay the artifact another rank saved for this bucket.
-
-        Waits for one to appear inside `wait_for_peer_artifact`. Returns the
-        runnable and the peer's path, or None to compile: nothing appeared in
-        time, a rank compiling this graph left a marker saying it will not save
-        it, or what appeared was built from a different graph -- then the ranks
-        do not trace the same program and waiting on would not help.
-        """
-        deadline = time.monotonic() + getattr(_peer_wait, "timeout_s", 0.0)
-        allowed = getattr(_peer_wait, "allowed_dirs", None)
-
-        paths = self._peer_paths(key, allowed_dirs=allowed)
-        while not paths and time.monotonic() < deadline:
-            failed = self._peer_failed(key, fingerprint, allowed_dirs=allowed)
-            if failed is not None:
-                logger.info(
-                    "[TpuCompilerAdaptor] %s: its owner could not save it; "
-                    "compiling it here instead of waiting",
-                    failed,
-                )
-                return None
-            time.sleep(_PEER_POLL_S)
-            paths = self._peer_paths(key, allowed_dirs=allowed)
-        # Try each peer's artifact, not just the first: with peers in other
-        # process groups, the first path can be one this rank must refuse.
-        seen_inodes: set[tuple[int, int]] = set()
         for path in paths:
             if not self._peer_fingerprint_matches(path, fingerprint):
                 continue
@@ -1362,6 +1404,67 @@ class TpuCompilerAdaptor(CompilerInterface):
                 return compiled_fn, path
             seen_inodes.add(inode)
         return None
+
+    def _replay_from_peer(
+        self,
+        key: str,
+        graph: fx.GraphModule,
+        was_wrapped: bool,
+        fingerprint: str,
+    ) -> tuple[Callable[..., Any], str] | None:
+        """Replay the artifact another rank saved for this bucket.
+
+        Waits for one to appear inside `wait_for_peer_artifact`. Returns the
+        runnable and the peer's path, or None to compile: nothing appeared in
+        time, a rank compiling this graph left a marker saying it will not save
+        it, or what appeared was built from a different graph. Under the static
+        scheduler (`allowed_dirs is None`), when a waiting rank sees only peer
+        artifacts from another subgroup's fingerprint, it elects one owner per
+        `(key, fingerprint)` so only one rank of its subgroup compiles and the
+        others replay it.
+        """
+        timeout_s = getattr(_peer_wait, "timeout_s", 0.0)
+        deadline = time.monotonic() + timeout_s
+        allowed = getattr(_peer_wait, "allowed_dirs", None)
+        seen_inodes: set[tuple[int, int]] = set()
+
+        paths = self._peer_paths(key, allowed_dirs=allowed)
+        while not paths and time.monotonic() < deadline:
+            failed = self._peer_failed(key, fingerprint, allowed_dirs=allowed)
+            if failed is not None:
+                logger.info(
+                    "[TpuCompilerAdaptor] %s: its owner could not save it; "
+                    "compiling it here instead of waiting",
+                    failed,
+                )
+                return None
+            time.sleep(_PEER_POLL_S)
+            paths = self._peer_paths(key, allowed_dirs=allowed)
+        replayed = self._try_replay_paths(
+            paths, graph, was_wrapped, fingerprint, seen_inodes
+        )
+        if replayed is not None or allowed is not None or not paths or timeout_s <= 0.0:
+            return replayed
+
+        assert self.cache_dir is not None
+        mine = os.path.join(self.cache_dir, key)
+        owner = self._claim(key, fingerprint)
+        if owner == mine:
+            return None
+        while not os.path.exists(owner):
+            if self._owner_failed(owner, fingerprint):
+                logger.info(
+                    "[TpuCompilerAdaptor] %s: its owner could not save it; "
+                    "compiling it here instead of waiting",
+                    owner,
+                )
+                return None
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(_PEER_POLL_S)
+        return self._try_replay_paths(
+            [owner], graph, was_wrapped, fingerprint, seen_inodes
+        )
 
     @staticmethod
     def _link_artifact(src: str, dst: str) -> bool:
