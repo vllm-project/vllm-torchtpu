@@ -159,5 +159,8 @@ def test_bq4_close(served):
     ok = np.isfinite(base[0])
     np.testing.assert_allclose(new[0][ok], base[0][ok], rtol=2e-2, atol=2e-2)
     np.testing.assert_allclose(new[1][fin], base[1][fin], rtol=1e-4, atol=1e-4)
-    served(None)
-    assert np.allclose(run(args, sc, block_q=4)[0][ok], new[0][ok], atol=0, rtol=0) or True
+    served("pk+pr")  # tiles two at a time
+    pair = run(args, sc, block_q=4)
+    assert np.array_equal(fin, np.isfinite(pair[1]))
+    np.testing.assert_allclose(pair[0][ok], new[0][ok], rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(pair[1][fin], new[1][fin], rtol=1e-4, atol=1e-4)

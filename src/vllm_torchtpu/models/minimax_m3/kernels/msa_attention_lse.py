@@ -1831,6 +1831,50 @@ def _kernel(
         return carry
 
     b = pl.program_id(0)
+    # K19 "pr": cached 4-bit calls whose tiles hold one group each (block_q
+    # 4) run them two at a time, both tiles' softmax in one body at the wider
+    # one's width, so their dependency chains interleave (`_pair_loop`'s
+    # decode pairs); each tile stores its own rows. f32 rounding apart.
+    if (
+        "k19:pr" in precision
+        and cached
+        and k16_one
+        and groups_per_tile == 1
+        and tiles_per_step % 2 == 0
+        and not pair
+        and not transposed
+    ):
+        lo, hi = block_start_ref[b], block_start_ref[b + 1]
+        widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
+
+        def two_at_a_time(i, carry):
+            w = lo + 2 * i
+            ga = group(w, mode="setup")
+            gb = group(w + 1, mode="setup")
+            count = jnp.maximum(ga.count, gb.count)
+            for k, width in enumerate(widths):
+                fits = count > (widths[k - 1] if k else 0)
+                if width < pages_per_step:
+                    fits = fits & (count <= width)
+
+                def both(width=width):
+                    ga.attend(width, True)
+                    gb.attend(width, True)
+
+                pl.when(fits)(both)
+            pl.when(ga.count == 0)(ga.empty)
+            pl.when(gb.count == 0)(gb.empty)
+            return carry
+
+        @pl.when(hi - lo == tiles_per_step)
+        def _pairs():
+            jax.lax.fori_loop(0, tiles_per_step // 2, two_at_a_time, 0)
+
+        @pl.when(hi - lo != tiles_per_step)
+        def _singles():
+            jax.lax.fori_loop(lo, hi, loop, 0)
+
+        return
     if not pair:
         jax.lax.fori_loop(block_start_ref[b], block_start_ref[b + 1], loop, 0)
         return
@@ -2234,7 +2278,7 @@ def _attention_call(
             tiles_per_head=tiles_per_head,
             precision=(precision if fp4 else precision & frozenset(_FP8_LEVERS))
             | max_free_levers()
-            | (k1_levers() | k16_levers() if fp4 else frozenset()),
+            | (k1_levers() | k16_levers() | k19_levers() if fp4 else frozenset()),
             pair=pair,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
@@ -2550,6 +2594,8 @@ K19_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K19"
 #     page union over fewer tokens, so less masked score work per token
 #     (union of 8 tokens ~3.5x a token's 16 pages). f32 rounding apart
 #     (other unions / groups add the same terms in another order).
+#   pr: with bq4 (one group a tile), cached calls run tiles two at a time in
+#     one body at the wider tile's width (interleaved dependency chains).
 _K19_DEFAULT = "pk"
 
 
@@ -2565,7 +2611,7 @@ def k19_levers(spec: str | None = None) -> frozenset:
         spec = _K19_DEFAULT
     levers = {x.strip() for x in spec.split("+") if x.strip()}
     for x in levers:
-        if x not in ("pk",) and not re.fullmatch(r"bq[124]", x):
+        if x not in ("pk", "pr") and not re.fullmatch(r"bq[124]", x):
             raise ValueError(f"{K19_ENV}={spec!r}: unknown lever {x!r}")
     _proof(K19_ENV, f"MSA prefill attention K19 levers {sorted(levers)}")
     return frozenset({"k19"} | {"k19:" + x for x in levers})
