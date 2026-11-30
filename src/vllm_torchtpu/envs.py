@@ -182,6 +182,7 @@ if TYPE_CHECKING:
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
     TPU_TOKEN_BUCKET_LINEAR: bool = False
+    TPU_TOKEN_BUCKET_DROP: list[int] = []
     TPU_PP_DYNAMIC_CHUNKS: bool = True
     TPU_PP_CHUNK_SLACK: float = 0.1
     TPU_PP_LAZY_PUSH: bool = False
@@ -1517,6 +1518,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Add linear token buckets above a quarter of the token budget, for
     # prompt-sized steps (platforms/tpu_platform.py _get_linear_token_paddings).
     "TPU_TOKEN_BUCKET_LINEAR": env_bool("TPU_TOKEN_BUCKET_LINEAR"),
+    # Token buckets to remove from the list (e.g. "1024,2048"): fewer
+    # backbone executables and less host memory; steps of that size pad to
+    # the next bucket. The largest bucket (the token budget) is always kept.
+    "TPU_TOKEN_BUCKET_DROP": lambda: [
+        int(v) for v in os.getenv("TPU_TOKEN_BUCKET_DROP", "").split(",") if v.strip()
+    ],
     # Pipeline parallelism: size prefill chunks by a per-step time budget
     # instead of a token budget (core/pp_chunks.py). 0 keeps token budgets.
     "TPU_PP_DYNAMIC_CHUNKS": env_bool("TPU_PP_DYNAMIC_CHUNKS", default=True),

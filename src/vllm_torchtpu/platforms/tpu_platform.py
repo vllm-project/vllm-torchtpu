@@ -929,14 +929,15 @@ class TpuPlatform(Platform):
                     vllm_config.model_config.max_model_len
                     + scheduler_config.max_num_seqs,
                 )
-            compilation_config.compile_sizes = cast(
-                list[int | str],
-                _get_token_paddings(
-                    min_token_size=16,
-                    max_token_size=budget,
-                    extra_bucket_sizes=extra_bucket_sizes,
-                ),
+            paddings = _get_token_paddings(
+                min_token_size=16,
+                max_token_size=budget,
+                extra_bucket_sizes=extra_bucket_sizes,
             )
+            if envs.TPU_TOKEN_BUCKET_DROP:
+                drop = set(envs.TPU_TOKEN_BUCKET_DROP)
+                paddings = [p for p in paddings if p not in drop or p == paddings[-1]]
+            compilation_config.compile_sizes = cast(list[int | str], paddings)
         else:
             # TPU never expands vLLM's "cudagraph_capture_sizes" placeholder
             # (no static graph mode), and the runner needs integer buckets.
