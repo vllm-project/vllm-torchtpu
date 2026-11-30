@@ -288,6 +288,19 @@ class Qwen4ExpDecoderLayer(nn.Module):
             out_proj = getattr(self.linear_attn, "out_proj", None)
             if out_proj is not None:
                 out_proj.reduce_results = False
+            if (
+                envs.VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8
+                and sp.pcp_world_size() <= 1
+            ):
+                from .quant import enable_fp8_projection
+
+                # Quantize in_proj_qkvz & out_proj; leave in_proj_ba BF16 for GDN decay-gate precision.
+                for _proj in (
+                    getattr(self.linear_attn, "in_proj_qkvz", None),
+                    out_proj,
+                ):
+                    if _proj is not None:
+                        enable_fp8_projection(_proj)
         else:
             scheduler_cfg = getattr(cfg, "scheduler_config", None)
             self.self_attn = Qwen4ExpQSA(
@@ -330,6 +343,21 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 disable_tp=True,
                 prefix=prefix + ".mlp.shared_expert",
             )
+        if envs.VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8:
+            from .quant import enable_fp8_projection
+
+            for _se in (
+                getattr(self.mlp, "shared_expert", None),
+                getattr(self.mlp, "shared_expert_local", None),
+            ):
+                if _se is None:
+                    continue
+                for _proj in (
+                    getattr(_se, "gate_up_proj", None),
+                    getattr(_se, "down_proj", None),
+                ):
+                    if _proj is not None:
+                        enable_fp8_projection(_proj)
         qwen_cfg = cfg.additional_config.get("qwen4_exp", {})
         hc_up_tile = int(qwen_cfg.get("hc_prefill_up_tile", 0))
         hc_norm_tile = int(qwen_cfg.get("hc_prefill_norm_tile", 0))

@@ -33,26 +33,89 @@ from vllm_torchtpu.megakernel import planner
 from vllm_torchtpu.megakernel.blocks.gdn import GDNBlock
 from vllm_torchtpu.megakernel.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.models.qwen38 import Qwen38Geometry
-from vllm_torchtpu.megakernel.ops import rup
+from vllm_torchtpu.megakernel.ops import FP8, rup
 from vllm_torchtpu.megakernel.spec import ModelSpec
 
 from .weight_collector import pack_expert_views_layer
 
+FP8_E4M3_MAX = 448.0
 
-def kn(proj: Any, k: int, n: int) -> torch.Tensor:
-    """`[k, n]` BF16 view of a linear weight stored `[k, n]` (flipped) or `[n, k]`."""
+try:
+    from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+except Exception:  # pragma: no cover - CPU unit-test stubs without adapter
+    KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
+
+
+def quantize_fp8_per_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize `[..., K, N]` to FP8 E4M3 with per-column (`N`) float32 scales `[..., N]`."""
+    wf = w.float()
+    amax = wf.abs().amax(dim=-2)
+    scale = torch.where(amax > 0, amax / FP8_E4M3_MAX, torch.ones_like(amax))
+    q = (wf / scale.unsqueeze(-2)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(
+        torch.float8_e4m3fn
+    )
+    return q, scale
+
+
+_fp8_columns = quantize_fp8_per_channel
+
+
+def is_fp8_decl(p: Any, name: str) -> bool:
+    """True iff plan `p` declares weight `name` with FP8 E4M3 dtype."""
+    if name not in p.kinds:
+        return False
+    dt = p.kinds[name][2]
+    return dt is FP8 or dt == FP8
+
+
+def _kn_raw(proj: Any, k: int, n: int) -> torch.Tensor:
+    """`[k, n]` view of a linear weight stored `[k, n]` (flipped) or `[n, k]`."""
     w = proj.weight.data if hasattr(proj, "weight") else proj.data
     flipped = getattr(proj, WEIGHT_FLIPPED_ATTR, None)
+    if flipped is None and getattr(proj, "weight_scale", None) is not None:
+        # Qwen4ExpFp8LinearMethod stores [k, n] unless KEEP_VLLM_LAYOUT_ATTR is set.
+        flipped = not getattr(proj, KEEP_VLLM_LAYOUT_ATTR, False)
     if tuple(w.shape) == (k, n) and (flipped is not False or k != n):
-        out = w
-    elif tuple(w.shape) == (n, k):
-        out = w.transpose(0, 1)
-    else:
-        raise ValueError(
-            f"weight shape {tuple(w.shape)} is neither ({k},{n}) nor ({n},{k})"
-        )
+        return w
+    if tuple(w.shape) == (n, k):
+        return w.transpose(0, 1)
+    raise ValueError(
+        f"weight shape {tuple(w.shape)} is neither ({k},{n}) nor ({n},{k})"
+    )
+
+
+def kn(proj: Any, k: int, n: int) -> torch.Tensor:
+    """`[k, n]` BF16 view of a linear weight stored `[k, n]` (flipped) or `[n, k]`.
+
+    Supports load-time FP8 projections (`VLLM_TPU_QSA_LOAD_FP8`) by dequantizing
+    with `proj.weight_scale` so BF16 megakernel callers compose seamlessly.
+    """
+    out = _kn_raw(proj, k, n)
+    if out.dtype == torch.float8_e4m3fn:
+        ws = getattr(proj, "weight_scale", None)
+        if ws is None:
+            raise ValueError("FP8 projection weight is missing weight_scale")
+        scale = ws.data.float().reshape(1, n)
+        return (out.float() * scale).to(torch.bfloat16)
     assert out.dtype == torch.bfloat16, out.dtype
     return out
+
+
+def kn_fp8(proj: Any, k: int, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """`([k, n] FP8 E4M3, [n] f32 scale)` view of a linear weight.
+
+    Reuses load-time FP8 bytes and `weight_scale` zero-requant when present
+    (`VLLM_TPU_QSA_LOAD_FP8` / `VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8`), otherwise
+    quantizes BF16 per column.
+    """
+    out = _kn_raw(proj, k, n)
+    if out.dtype == torch.float8_e4m3fn:
+        ws = getattr(proj, "weight_scale", None)
+        if ws is None:
+            raise ValueError("FP8 projection weight is missing weight_scale")
+        return out, ws.data.float().reshape(n)
+    assert out.dtype == torch.bfloat16, out.dtype
+    return quantize_fp8_per_channel(out)
 
 
 def segment_layers(g: Qwen38Geometry, s: int) -> list[int]:
@@ -102,6 +165,15 @@ def _hc_mix_operands(
     ]
 
 
+def _shared_gate_up_out_dim(gu: Any) -> int:
+    """Output width (`2 * half`) of `shared_expert.gate_up_proj` across BF16, flipped, and load-FP8 layouts."""
+    flipped = getattr(gu, WEIGHT_FLIPPED_ATTR, None)
+    if flipped is None and getattr(gu, "weight_scale", None) is not None:
+        # Qwen4ExpFp8LinearMethod stores [k, n] unless KEEP_VLLM_LAYOUT_ATTR is set.
+        flipped = not getattr(gu, KEEP_VLLM_LAYOUT_ATTR, False)
+    return int(gu.weight.shape[1] if flipped else gu.weight.shape[0])
+
+
 def _lin_in(la: Any, g: Any, ex: ExecSpec) -> torch.Tensor:
     """`[H, NLI]` = `[qkv | z | b@BA | a@A_OFF]` from `in_proj_qkvz` + `in_proj_ba`."""
     lay = GDNBlock.lin_in_layout(g, ex)
@@ -114,18 +186,31 @@ def _lin_in(la: Any, g: Any, ex: ExecSpec) -> torch.Tensor:
     return torch.cat([qkvz, pad], dim=1).contiguous()
 
 
+def _lin_in_fp8(la: Any, g: Any, ex: ExecSpec) -> tuple[torch.Tensor, torch.Tensor]:
+    """`([H, NLI] FP8, [NLI] f32 scale)` reusing load-time FP8 projections zero-requant."""
+    lay = GDNBlock.lin_in_layout(g, ex)
+    qkvz_q, qkvz_s = kn_fp8(la.in_proj_qkvz, g.H, lay.QKV + lay.Z)
+    ba_q, ba_s = kn_fp8(la.in_proj_ba, g.H, 2 * lay.vh)
+    pad_q = torch.zeros((g.H, lay.NLI - lay.BA), dtype=torch.float8_e4m3fn, device=qkvz_q.device)
+    pad_s = torch.ones((lay.NLI - lay.BA,), dtype=torch.float32, device=qkvz_s.device)
+    a_rel = lay.A_OFF - lay.BA
+    pad_q[:, : lay.vh] = ba_q[:, : lay.vh]
+    pad_q[:, a_rel : a_rel + lay.vh] = ba_q[:, lay.vh :]
+    pad_s[: lay.vh] = ba_s[: lay.vh]
+    pad_s[a_rel : a_rel + lay.vh] = ba_s[lay.vh :]
+    return (
+        torch.cat([qkvz_q, pad_q], dim=1).contiguous(),
+        torch.cat([qkvz_s, pad_s], dim=0).contiguous(),
+    )
+
+
 def _shared(mlp: Any, g: Any, ex: ExecSpec) -> tuple[torch.Tensor, torch.Tensor]:
     """Shared expert `(sh13 [H, 2*isr], sh2 [isr, H])`, each half zero-padded to
     `isr`.
     """
     isr = g.IS // ex.R
     gu, down = mlp.shared_expert.gate_up_proj, mlp.shared_expert.down_proj
-    n_gu = (
-        gu.weight.shape[1]
-        if getattr(gu, WEIGHT_FLIPPED_ATTR, False)
-        else gu.weight.shape[0]
-    )
-    half = int(n_gu) // 2
+    half = _shared_gate_up_out_dim(gu) // 2
     w_gu = kn(gu, g.H, 2 * half)
     sh13 = torch.cat(
         [
@@ -137,6 +222,36 @@ def _shared(mlp: Any, g: Any, ex: ExecSpec) -> tuple[torch.Tensor, torch.Tensor]
     w_dn = kn(down, half, g.H)
     sh2 = F.pad(w_dn, (0, 0, 0, isr - half))
     return sh13.contiguous(), sh2.contiguous()
+
+
+def _shared_fp8(
+    mlp: Any, g: Any, ex: ExecSpec
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Shared expert `(sh13_q, sh13_s, sh2_q, sh2_s)` reusing load-time FP8 zero-requant."""
+    isr = g.IS // ex.R
+    gu, down = mlp.shared_expert.gate_up_proj, mlp.shared_expert.down_proj
+    half = _shared_gate_up_out_dim(gu) // 2
+    gu_q, gu_s = kn_fp8(gu, g.H, 2 * half)
+    pad_n = isr - half
+    if pad_n > 0:
+        z_q = torch.zeros((g.H, pad_n), dtype=torch.float8_e4m3fn, device=gu_q.device)
+        o_s = torch.ones((pad_n,), dtype=torch.float32, device=gu_s.device)
+        sh13_q = torch.cat([gu_q[:, :half], z_q, gu_q[:, half:], z_q], dim=1)
+        sh13_s = torch.cat([gu_s[:half], o_s, gu_s[half:], o_s], dim=0)
+    else:
+        sh13_q, sh13_s = gu_q, gu_s
+    dn_q, dn_s = kn_fp8(down, half, g.H)
+    if pad_n > 0:
+        z_k = torch.zeros((pad_n, g.H), dtype=torch.float8_e4m3fn, device=dn_q.device)
+        sh2_q = torch.cat([dn_q, z_k], dim=0)
+    else:
+        sh2_q = dn_q
+    return (
+        sh13_q.contiguous(),
+        sh13_s.contiguous(),
+        sh2_q.contiguous(),
+        dn_s.contiguous(),
+    )
 
 
 def head_groups(model: Any, g: Qwen38Geometry) -> list[list[int]]:
@@ -204,15 +319,26 @@ def pack_segment_operands(
         w["gdn_hdn"] = torch.stack([h[0] for h in hcs])
         for b in range(g.NHC):
             w[f"gdn_hup{b}"] = torch.stack([h[1][b] for h in hcs])
-        w["lin_in"] = torch.stack([_lin_in(layer.linear_attn, gi, ex) for layer in gdn])
-        w["lin_out"] = torch.stack(
-            [kn(layer.linear_attn.out_proj, lay.Z, g.H) for layer in gdn]
-        )
-        for j, layer in enumerate(gdn, start=L - len(gdn)):
+        in_s_all = out_s_all = None
+        if is_fp8_decl(p, "lin_in"):
+            li_fp8 = [_lin_in_fp8(layer.linear_attn, gi, ex) for layer in gdn]
+            w["lin_in"] = torch.stack([x[0] for x in li_fp8])
+            in_s_all = torch.stack([x[1] for x in li_fp8])
+        else:
+            w["lin_in"] = torch.stack([_lin_in(layer.linear_attn, gi, ex) for layer in gdn])
+        if is_fp8_decl(p, "lin_out"):
+            lo_fp8 = [kn_fp8(layer.linear_attn.out_proj, lay.Z, g.H) for layer in gdn]
+            w["lin_out"] = torch.stack([x[0] for x in lo_fp8])
+            out_s_all = torch.stack([x[1] for x in lo_fp8])
+        else:
+            w["lin_out"] = torch.stack(
+                [kn(layer.linear_attn.out_proj, lay.Z, g.H) for layer in gdn]
+            )
+        for idx, (j, layer) in enumerate(enumerate(gdn, start=L - len(gdn))):
             la = layer.linear_attn
             row("gdn_hcn", j, layer.attn_hyper_connection.hc_norm.weight.data)
-            row("in_s", j, torch.ones(lay.NLI, device=dev))
-            row("out_s", j, torch.ones(g.H, device=dev))
+            row("in_s", j, in_s_all[idx] if in_s_all is not None else torch.ones(lay.NLI, device=dev))
+            row("out_s", j, out_s_all[idx] if out_s_all is not None else torch.ones(g.H, device=dev))
             row("conv", j, la.conv1d.weight.data.float().reshape(lay.QKV, 4).t())
             row("alog", j, la.A_log.data)
             row("dtb", j, la.dt_bias.data)
@@ -223,9 +349,21 @@ def pack_segment_operands(
     for b in range(g.NHC):
         w[f"moe_hup{b}"] = torch.stack([h[1][b] for h in hcs])
     w["router"] = torch.stack([kn(layer.mlp.gate, g.H, g.E) for layer in layers])
-    shared = [_shared(layer.mlp, gi, ex) for layer in layers]
-    w["sh13"] = torch.stack([sh[0] for sh in shared])
-    w["sh2"] = torch.stack([sh[1] for sh in shared])
+    sh13_s_all = sh2_s_all = None
+    if is_fp8_decl(p, "sh13") and is_fp8_decl(p, "sh2"):
+        sh_fp8 = [_shared_fp8(layer.mlp, gi, ex) for layer in layers]
+        w["sh13"] = torch.stack([x[0] for x in sh_fp8])
+        sh13_s_all = torch.stack([x[1] for x in sh_fp8])
+        w["sh2"] = torch.stack([x[2] for x in sh_fp8])
+        sh2_s_all = torch.stack([x[3] for x in sh_fp8])
+    else:
+        shared = [_shared(layer.mlp, gi, ex) for layer in layers]
+        w["sh13"] = torch.stack([sh[0] for sh in shared])
+        w["sh2"] = torch.stack([sh[1] for sh in shared])
+        if is_fp8_decl(p, "sh13"):
+            w["sh13"], sh13_s_all = quantize_fp8_per_channel(w["sh13"])
+        if is_fp8_decl(p, "sh2"):
+            w["sh2"], sh2_s_all = quantize_fp8_per_channel(w["sh2"])
     e13, e2, es = [], [], []
     for layer in layers:
         a, b_, c = pack_expert_views_layer(layer.mlp, gi, ex, p.tk["e13"], p.tk["e2"])
@@ -236,8 +374,8 @@ def pack_segment_operands(
     for j, layer in enumerate(layers):
         row("moe_hcn", j, layer.mlp_hyper_connection.hc_norm.weight.data)
         row("sh_gate", j, layer.mlp.shared_expert_gate.weight.data)
-        row("sh13_s", j, torch.ones(2 * (gi.IS // ex.R), device=dev))
-        row("sh2_s", j, torch.ones(g.H, device=dev))
+        row("sh13_s", j, sh13_s_all[j] if sh13_s_all is not None else torch.ones(2 * (gi.IS // ex.R), device=dev))
+        row("sh2_s", j, sh2_s_all[j] if sh2_s_all is not None else torch.ones(g.H, device=dev))
 
     S = p.smalls_width
     smalls = torch.zeros((L, 1, S), dtype=torch.float32, device=dev)

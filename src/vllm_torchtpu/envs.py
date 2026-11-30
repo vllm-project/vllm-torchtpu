@@ -534,7 +534,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_DIRECT_SOLVE: bool = False
     VLLM_TPU_GDN_PREFILL_VHEAD_TILE: int = 0
     VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16: bool = False
-    VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16: bool = False
+    VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8: bool = False
 
 
 def env_with_choices(
@@ -3270,6 +3270,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GDN_PREFILL_VHEAD_TILE": env_nonnegative_int("VLLM_TPU_GDN_PREFILL_VHEAD_TILE", 0),
     # Select tri_block=16 in prefill GDN solve (halves triangular solve dot chain at chunk=128).
     "VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16": env_bool("VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16", default=False),
+    # Load-time per-channel FP8 quantization for GDN (in_proj_qkvz, out_proj; keeps in_proj_ba BF16)
+    # and Shared MoE (shared_expert + shared_expert_local gate_up_proj/down_proj) projections.
+    "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8": env_bool("VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8", default=False),
 }
 
 

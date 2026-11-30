@@ -46,7 +46,17 @@ from vllm_torchtpu.megakernel.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.models.qwen38 import Qwen38Geometry
 from vllm_torchtpu.megakernel.spec import ModelSpec
 
-from .qwen38_weights import _hc_mix_operands, _lin_in, _shared, kn
+from .qwen38_weights import (
+    _hc_mix_operands,
+    _lin_in,
+    _lin_in_fp8,
+    _shared,
+    _shared_fp8,
+    is_fp8_decl,
+    kn,
+    kn_fp8,
+    quantize_fp8_per_channel,
+)
 from .weight_collector import pack_expert_views_layer
 
 
@@ -207,15 +217,26 @@ def pack_wholestep_operands(
         w["gdn_hdn"] = torch.stack([h[0] for h in hcs])
         for b in range(g.NHC):
             w[f"gdn_hup{b}"] = torch.stack([h[1][b] for h in hcs])
-        w["lin_in"] = torch.stack([_lin_in(layer.linear_attn, gi, ex) for layer in gl])
-        w["lin_out"] = torch.stack(
-            [kn(layer.linear_attn.out_proj, lay.Z, g.H) for layer in gl]
-        )
-        for j in gdn_j:
+        in_s_all = out_s_all = None
+        if is_fp8_decl(p, "lin_in"):
+            li_fp8 = [_lin_in_fp8(layer.linear_attn, gi, ex) for layer in gl]
+            w["lin_in"] = torch.stack([x[0] for x in li_fp8])
+            in_s_all = torch.stack([x[1] for x in li_fp8])
+        else:
+            w["lin_in"] = torch.stack([_lin_in(layer.linear_attn, gi, ex) for layer in gl])
+        if is_fp8_decl(p, "lin_out"):
+            lo_fp8 = [kn_fp8(layer.linear_attn.out_proj, lay.Z, g.H) for layer in gl]
+            w["lin_out"] = torch.stack([x[0] for x in lo_fp8])
+            out_s_all = torch.stack([x[1] for x in lo_fp8])
+        else:
+            w["lin_out"] = torch.stack(
+                [kn(layer.linear_attn.out_proj, lay.Z, g.H) for layer in gl]
+            )
+        for idx, j in enumerate(gdn_j):
             la = layers[j].linear_attn
             row("gdn_hcn", j, layers[j].attn_hyper_connection.hc_norm.weight.data)
-            row("in_s", j, torch.ones(lay.NLI, device=dev))
-            row("out_s", j, torch.ones(g.H, device=dev))
+            row("in_s", j, in_s_all[idx] if in_s_all is not None else torch.ones(lay.NLI, device=dev))
+            row("out_s", j, out_s_all[idx] if out_s_all is not None else torch.ones(g.H, device=dev))
             row("conv", j, la.conv1d.weight.data.float().reshape(lay.QKV, 4).t())
             row("alog", j, la.A_log.data)
             row("dtb", j, la.dt_bias.data)
@@ -227,9 +248,21 @@ def pack_wholestep_operands(
     for b in range(g.NHC):
         w[f"moe_hup{b}"] = torch.stack([h[1][b] for h in hcs])
     w["router"] = torch.stack([kn(layer.mlp.gate, g.H, g.E) for layer in layers])
-    shared = [_shared(layer.mlp, gi, ex) for layer in layers]
-    w["sh13"] = torch.stack([sh[0] for sh in shared])
-    w["sh2"] = torch.stack([sh[1] for sh in shared])
+    sh13_s_all = sh2_s_all = None
+    if is_fp8_decl(p, "sh13") and is_fp8_decl(p, "sh2"):
+        sh_fp8 = [_shared_fp8(layer.mlp, gi, ex) for layer in layers]
+        w["sh13"] = torch.stack([x[0] for x in sh_fp8])
+        sh13_s_all = torch.stack([x[1] for x in sh_fp8])
+        w["sh2"] = torch.stack([x[2] for x in sh_fp8])
+        sh2_s_all = torch.stack([x[3] for x in sh_fp8])
+    else:
+        shared = [_shared(layer.mlp, gi, ex) for layer in layers]
+        w["sh13"] = torch.stack([sh[0] for sh in shared])
+        w["sh2"] = torch.stack([sh[1] for sh in shared])
+        if is_fp8_decl(p, "sh13"):
+            w["sh13"], sh13_s_all = quantize_fp8_per_channel(w["sh13"])
+        if is_fp8_decl(p, "sh2"):
+            w["sh2"], sh2_s_all = quantize_fp8_per_channel(w["sh2"])
     e13, e2, es = [], [], []
     for layer in layers:
         a, b_, c = pack_expert_views_layer(layer.mlp, gi, ex, p.tk["e13"], p.tk["e2"])
@@ -240,8 +273,8 @@ def pack_wholestep_operands(
     for j, layer in enumerate(layers):
         row("moe_hcn", j, layer.mlp_hyper_connection.hc_norm.weight.data)
         row("sh_gate", j, layer.mlp.shared_expert_gate.weight.data)
-        row("sh13_s", j, torch.ones(2 * (gi.IS // ex.R), device=dev))
-        row("sh2_s", j, torch.ones(g.H, device=dev))
+        row("sh13_s", j, sh13_s_all[j] if sh13_s_all is not None else torch.ones(2 * (gi.IS // ex.R), device=dev))
+        row("sh2_s", j, sh2_s_all[j] if sh2_s_all is not None else torch.ones(g.H, device=dev))
 
     if tail is not None:  # final HC mixer (last layer's slot) + lm_head [H, V shard]
         tw, hcn = pack_tail_operands(*tail, g, ex)
