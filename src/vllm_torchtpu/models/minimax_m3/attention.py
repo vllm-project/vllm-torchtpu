@@ -501,12 +501,17 @@ class MiniMaxM3SparseAttention(nn.Module):
         )
         return share
 
-    def score_bound(self) -> float:
+    def score_bound(self, fp8_queries: bool = True) -> float:
         """``|q . k| * head_dim**-0.5`` bound from the loaded norms (see
         `msa_attention_lse.score_bound`), times the cache's key rounding and,
-        for 4-bit caches with fp8 queries ("qk8"), the queries' rounding."""
+        for 4-bit caches with fp8 queries ("qk8") unless `fp8_queries` is
+        False (kernels that keep bf16 queries), the queries' rounding."""
         rounding = self.key_rounding
-        if self.fp4 and "qk8" in msa_attention_lse.prefill_precision_levers():
+        if (
+            fp8_queries
+            and self.fp4
+            and "qk8" in msa_attention_lse.prefill_precision_levers()
+        ):
             rounding *= msa_attention_lse._QK8_ROUNDING
         return msa_attention_lse.score_bound(
             self.q_norm.weight, self.k_norm.weight, self.head_dim, rounding

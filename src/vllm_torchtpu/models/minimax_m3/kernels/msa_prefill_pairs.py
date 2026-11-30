@@ -25,10 +25,11 @@ three-stage software pipeline (scores, products, adds) so one block's
 matmuls overlap another's vector work.
 
 The sums over pages need no rescale only with the max-free softmax
-(`msa_attention_lse.MAX_FREE`: ``p = exp2(s)`` against 0), so this path
-requires it. Outputs match `msa_attention_lse.msa_sparse_attention_lse`
-(head-major ``out [H, T, D]``, ``lse [H, T]``; a token that sees no slot gets
-a zero output and ``lse = -inf``) to tolerance: the sums run in another
+(``p = exp2(s)`` against 0), so this path requires it; its queries stay
+bf16, so it takes `msa_attention_lse.MAX_FREE_BF16_QUERIES`. Outputs match
+`msa_attention_lse.msa_sparse_attention_lse` (head-major ``out [H, T, D]``,
+``lse [H, T]``; a token that sees no slot gets a zero output and
+``lse = -inf``) to tolerance: the sums run in another
 order, and the softmax sum adds the bf16-rounded p the values multiply.
 """
 
@@ -74,12 +75,13 @@ _VMEM_LIMIT_BYTES = 48 * 1024 * 1024
 def threshold() -> float:
     """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS when the page-major kernel can run,
     else 0 (read when the calling program is traced): it needs the max-free
-    softmax, which a model whose score bound is too large refuses
-    (`msa_attention_lse.configure_max_free`); the tiles then run, and say so."""
+    softmax at bf16 queries, which a model whose score bound is too large
+    refuses (`msa_attention_lse.configure_max_free`); the tiles then run, and
+    say so."""
     from vllm_torchtpu import envs
 
     value = envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
-    if value and not msa_attention_lse.MAX_FREE:
+    if value and not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         msa_attention_lse._proof(
             "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
             "page-major MSA prefill attention off: the max-free softmax is off",
@@ -477,8 +479,8 @@ def msa_sparse_attention_lse_pairs(
     `q_head_major`) attending cache-row KV head `head`, ``selected [T, K]``
     page keys (``-1`` padded), ``local_page`` / ``local_limit [T]`` ->
     ``(out [H, T, D], lse [H, T] f32)``. Needs the max-free softmax
-    (`msa_attention_lse.MAX_FREE`)."""
-    if not msa_attention_lse.MAX_FREE:
+    (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
+    if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
             "page-major MSA prefill attention needs the max-free softmax "
             f"({msa_attention_lse.MAX_FREE_ENV}=1 and a score bound it accepts)"

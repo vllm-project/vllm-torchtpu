@@ -136,6 +136,7 @@ def prefill_config(monkeypatch):
     monkeypatch.setattr(lse_mod, "PREFILL_BLOCK_Q", 16)
     monkeypatch.setattr(lse_mod, "PAGE_CACHE_TILE_PAGES", 64)
     monkeypatch.setattr(lse_mod, "MAX_FREE", True)
+    monkeypatch.setattr(lse_mod, "MAX_FREE_BF16_QUERIES", True)
     monkeypatch.delenv(lse_mod.ADAPTIVE_ENV, raising=False)
     # Several grid steps (chunks) at test sizes.
     monkeypatch.setattr(msa_prefill_pairs, "CHUNK_TOKENS", 128)
@@ -242,7 +243,7 @@ def test_pairs_need_max_free(prefill_config):
     """With the max-free softmax off the dispatch keeps the tiles; the kernel
     itself refuses."""
     x = _inputs(1, 128, seed=3)
-    prefill_config.setattr(lse_mod, "MAX_FREE", False)
+    prefill_config.setattr(lse_mod, "MAX_FREE_BF16_QUERIES", False)
     jax.clear_caches()
     tile_out, tile_lse = _attend(x)
     prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
