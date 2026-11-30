@@ -553,30 +553,3 @@ def test_derived_metrics_leaves_out_negative_throughput():
     assert bench_metrics.derived_metrics(
         prefill_chips=4, decode_chips=4, output_tput=100.0, total_tput=-1.0
     ) == {"num_chips": 8, "output_tput_per_chip": 25.0}
-
-
-def test_speculative_decoding_acceptance_is_kept_when_the_bench_reports_it(
-    tmp_path, monkeypatch, capsys
-):
-    results_dir = _results_dir(tmp_path, "config.json", "isl1024_osl1024_c64.json")
-    cell_path = results_dir / "isl1024_osl1024_c64.json"
-    cell = json.loads(cell_path.read_text())
-    cell.update(
-        spec_decode_acceptance_rate=62.5,
-        spec_decode_acceptance_length=2.25,
-        spec_decode_num_drafts=1000,
-        spec_decode_draft_tokens=2000,
-        spec_decode_accepted_tokens=1250,
-    )
-    cell_path.write_text(json.dumps(cell))
-
-    _, (row,) = _upload(monkeypatch, capsys, results_dir)
-
-    assert row["metrics"]["vllm_bench"] == {
-        **_BENCH_METRICS,
-        "spec_decode_acceptance_rate": 62.5,
-        "spec_decode_acceptance_length": 2.25,
-        "spec_decode_num_drafts": 1000,
-        "spec_decode_draft_tokens": 2000,
-        "spec_decode_accepted_tokens": 1250,
-    }

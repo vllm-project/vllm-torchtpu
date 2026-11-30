@@ -33,6 +33,6 @@
   "date": 1793582252.7456167,
   "lm_eval_version": "0.5.0.dev1",
   "model_source": "local-chat-completions",
-  "model_name": "Qwen/Qwen3.5-397B-A17B-FP8",
+  "model_name": "deepseek-ai/DeepSeek-V2",
   "total_evaluation_time_seconds": "212.4"
 }

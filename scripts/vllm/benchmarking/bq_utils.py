@@ -62,12 +62,6 @@ BENCH_METRIC_FIELDS = (
     "total_input_tokens",
     "total_output_tokens",
     "duration",
-    # Present only when the server runs speculative decoding.
-    "spec_decode_acceptance_rate",
-    "spec_decode_acceptance_length",
-    "spec_decode_num_drafts",
-    "spec_decode_draft_tokens",
-    "spec_decode_accepted_tokens",
 )
 
 
