@@ -364,9 +364,12 @@ def local_candidates(
     # rank's blocks below n are among its first ceil(n / dcp) columns). A
     # decode batch scans the full width: its scan is a few us, and picking a
     # width would cost more.
+    # K21 "cw": decode batches pick their scan width too (one row block of
+    # a decode batch scans the narrowest width holding its rows' blocks,
+    # instead of all of a 1M-token table's columns).
     widths = (
         _scan_widths(num_cols, pretransposed)
-        if num_tokens > _MIN_CANDIDATE_TOKENS
+        if num_tokens > _MIN_CANDIDATE_TOKENS or "cw" in msa_indexer.decode_k21()
         else [num_cols]
     )
     num_blocks = (num_tokens + pad) // block_rows

@@ -144,6 +144,7 @@ if TYPE_CHECKING:
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
+    TPU_MINIMAX_M3_INDEXER_DECODE_K21: str = ""
     TPU_MOE_SKIP_PADDED_MIN_ROUTES: int = 0
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
     USE_PHASED_PROFILER: bool = False
@@ -1300,6 +1301,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of the default (fewer query weight loads per page). Empty = off.
     "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT": env_str(
         "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT", ""
+    ),
+    # MSA indexer decode K21 (transposed class of kernel v3, on top of
+    # TPU_MINIMAX_M3_INDEXER_DECODE_OPT), "+"-separated items; "probe_*"
+    # items are timing probes with wrong scores (bench only). Empty = off.
+    "TPU_MINIMAX_M3_INDEXER_DECODE_K21": env_str(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_K21", ""
     ),
     # TPU_MOE_SKIP_PADDED_TOKENS drops padded rows from the grouped matmul only
     # in batches of at least this many routes (T * top_k); smaller batches run

@@ -401,6 +401,34 @@ def decode_opt() -> DecodeOpt:
     return opt
 
 
+# TPU_MINIMAX_M3_INDEXER_DECODE_K21 items. "probe_*": timing probes, wrong
+# scores (bench only): nodma (no page copies or waits), nocomp (no dots or
+# maxima; the copies still run). "one": the decode tiles' whole work list in
+# one grid step (an in-kernel loop), same scores bit for bit. "cw":
+# `msa_dcp.local_candidates` picks a scan width on decode batches too.
+_K21_ITEMS = ("one", "cw", "probe_nodma", "probe_nocomp")
+_K21_LOGGED = False
+
+
+def decode_k21() -> frozenset:
+    """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_K21` (read through envs, at trace
+    time): ``+``- or comma-separated items of `_K21_ITEMS`."""
+    global _K21_LOGGED
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_INDEXER_DECODE_K21
+    items = frozenset(filter(None, (x.strip() for x in spec.replace("+", ",").split(","))))
+    for item in items:
+        if item not in _K21_ITEMS:
+            raise ValueError(
+                f"TPU_MINIMAX_M3_INDEXER_DECODE_K21: unknown item {item!r} in {spec!r}"
+            )
+    if spec and not _K21_LOGGED:
+        _K21_LOGGED = True
+        logger.info("TPU_MINIMAX_M3_INDEXER_DECODE_K21=%s on: %s", spec, sorted(items))
+    return items
+
+
 # Folded 4-bit and fp8 tiles of up to this many rows score transposed
 # (`_chunk_maxima_t`, maxima across lanes); larger ones score token-major
 # (maxima across sublanes), a folded page with its slot scales folded into
@@ -522,6 +550,7 @@ def _chunk_maxima_t(
     reduce=True,
     lanes_acc=None,
     lane_base=0,
+    nocomp=False,
 ) -> jax.Array:
     """``[Bq, chunk]`` block maxima of the pages ``buf[first : first + chunk]``
     with the scores computed transposed, ``[2 Bq, tokens]``: the MXU result
@@ -532,6 +561,15 @@ def _chunk_maxima_t(
     rows = buf.shape[1]
     half = chunk // 2
     block_q = q_pair.shape[0] // 2
+    if nocomp:
+        # Timing probe (K21): the descriptors only, no scores.
+        for j in range(half):
+            issue(j)
+        if lanes_acc is not None:
+            return lanes_acc
+        if not reduce:
+            return jnp.zeros((2 * block_q, half * _page_tokens(rows, dtype)), jnp.float32)
+        return jnp.zeros((block_q, chunk), jnp.float32)
     keys, scale_rows = [], [[], []]
     for j in range(half):
         issue(j)
@@ -700,6 +738,7 @@ def _kernel_v3(
     lane_maxima=False,
     unpaired=False,
     max_chunk=0,
+    k21=frozenset(),
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -719,13 +758,23 @@ def _kernel_v3(
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
-    block_q = q_ref.shape[0]
+    # K21 "one": q_ref holds every query row; the tile rows are the staging
+    # slots' (defer_refs[0] = [slots, Bq, pages_per_step]).
+    block_q = defer_refs[0].shape[1] if "one" in k21 else q_ref.shape[0]
     folded = msa_fp4.scales_in_page(rows, cache_ref.dtype)
     page_size = _page_tokens(rows, cache_ref.dtype)
     chunk = _v3_chunk(pages_per_step, block_q, page_size, max_chunk)
     num_keys = page_table_lib.num_keys(block_tables_ref)
     pages_per_seq = num_keys // seq_pages_ref.shape[0]
-    step, num_steps = pl.program_id(0), pl.num_programs(0)
+    # K21 "one": the whole work list in one grid step (an in-kernel loop;
+    # the item count is the work list's last entry), the query rows resident
+    # in VMEM, and each group's [Bq, pages_per_step] block copied out to HBM
+    # from a staging ring slot (`defer_refs` = stage [slots, Bq, pps], sems).
+    one = "one" in k21
+    if one:
+        num_steps = work_ref[work_ref.shape[0] - 1]
+    else:
+        step, num_steps = pl.program_id(0), pl.num_programs(0)
     # The pages as 32-bit words: a dense VMEM layout, so each key vreg is one
     # load (a packed [S / p, p, D] page tiles VMEM in (p, D) tiles).
     words = cache_ref.bitcast(jnp.uint32).reshape(cache_ref.shape[0], rows, head_dim)
@@ -765,6 +814,8 @@ def _kernel_v3(
         """Wait for the slot's `live` page copies: the slot's semaphore counts
         their bytes, so one wait per set bit of `live` waits for them all
         (a wait per page cost two serial bundles each)."""
+        if "probe_nodma" in k21:
+            return
         live = jnp.minimum(live, pages_per_step)
         if fast_issue:
             full = live >= pages_per_step
@@ -787,6 +838,8 @@ def _kernel_v3(
         """Start the copies of a group's `pages` that are below its `live`
         pages, alternate pages on the second DMA queue (priority 1). With
         `full` (static) every page is live: no predicates."""
+        if "probe_nodma" in k21:
+            return
         # The group's table run, set up once for all its page reads.
         run = page_table_lib.run_start(block_tables_ref, base) if run_safe else None
         if full:
@@ -822,8 +875,7 @@ def _kernel_v3(
         k_base, k_live = group(jnp.minimum(k, num_steps - 1))
         return k_base, jnp.where(k < num_steps, k_live, 0)
 
-    @pl.when(step == 0)
-    def _():
+    def prologue():
         for k in range(ahead):
             start(*ahead_group(k), range(pages_per_step), k)
         if defer:
@@ -833,265 +885,315 @@ def _kernel_v3(
             defer_refs[1][1] = (entry0 & _GROUP_MASK) * pages_per_step
             defer_refs[1][2] = 0
 
-    base, live = group(step)
-    next_base, next_live = ahead_group(step + ahead)
-    if defer:
-        # o_ref holds the whole [tiles * Bq, pages] output.
-        pend_ref, pend_pos = defer_refs
-        entry = work_ref[step]
-        row0 = pl.multiple_of((entry >> _TILE_SHIFT) * block_q, _ROW_ALIGN)
-        col0 = pl.multiple_of((entry & _GROUP_MASK) * pages_per_step, pages_per_step)
-    if quad:
-        q = q_ref[...].astype(jnp.float32)
-        amax = jnp.max(jnp.abs(q), axis=1, keepdims=True)  # [Bq, 1]
-        amax = jnp.where(amax > 0, amax, 1.0)
-        q_pair = _block_diag_query(
-            (q * (_FP8_Q_MAX / amax)).astype(jnp.float8_e4m3fn), 4
-        )
-        row_scale = amax * (1.0 / _FP8_Q_MAX)  # [Bq, 1]
-    elif fp8_q:
-        q = q_ref[...].astype(jnp.float32)
-        amax = jnp.max(jnp.abs(q), axis=1, keepdims=True)  # [Bq, 1]
-        amax = jnp.where(amax > 0, amax, 1.0)
-        q_pair = _paired_query((q * (_FP8_Q_MAX / amax)).astype(jnp.float8_e4m3fn))
-        row_scale = amax * (1.0 / _FP8_Q_MAX)  # [Bq, 1]
-    elif unpaired:
-        q_pair = q_ref[...].astype(jnp.bfloat16)  # [Bq, D]
-        row_scale = None
+    if one:
+        prologue()
     else:
-        q_pair = _paired_query(q_ref[...].astype(jnp.bfloat16))
-        row_scale = None
-    num_chunks = pages_per_step // chunk
-    # The ahead group's descriptors, spread over the first chunks' page pairs
-    # (in one chunk they crowd its scalar slots, in all chunks they issue
-    # late: both slower, benches j-9956cd34 / j-2e0b290e).
-    issue_chunks = min(_DMA_ISSUE_CHUNKS, num_chunks)
-    per_pair = -(-pages_per_step // (issue_chunks * (chunk // 2)))
+        pl.when(step == 0)(prologue)
 
-    def score_chunk(
-        slot,
-        first,
-        share,
-        next_full=False,
-        size=None,
-        pair_off=0,
-        deferred=False,
-        acc=None,
-    ):
-        """Score pages ``[first, first + size)`` (default a chunk), issuing
-        the ahead group's descriptors `share` among the first page pairs of
-        the chunk (`start`); `pair_off` is the first page pair's index in
-        the chunk when a chunk runs as several smaller dots."""
-        size = chunk if size is None else size
+    def q_tile(step):
+        if not one:
+            return q_ref[...]
+        q_row = tile_seq_ref[work_ref[step] >> _TILE_SHIFT] >> _ROW_SHIFT
+        return q_ref[pl.ds(pl.multiple_of(q_row, _ROW_ALIGN), block_q), :]
 
-        def issue(j):
-            j += pair_off
-            if j < chunk // 2:
-                start(
-                    next_base,
-                    next_live,
-                    share[j * per_pair : (j + 1) * per_pair],
-                    (slot + ahead) % slots,
-                    next_full,
-                )
-
-        if quad:
-            m = _chunk_maxima_t4(q_pair, buf.at[slot], first, chunk, live, issue)
-            m = m * row_scale
-            if transposed:
-                o_ref[:, pl.ds(first, chunk)] = m
-            else:
-                o_ref[pl.ds(first, chunk), :] = m.T
-            return
-        if not token_scores and _scores_transposed(block_q, rows, cache_ref.dtype):
-            m = _chunk_maxima_t(
-                q_pair,
-                buf.at[slot],
-                first,
-                size,
-                live,
-                issue,
-                dtype=cache_ref.dtype,
-                folded=folded,
-                reduce=not deferred,
-                lanes_acc=None if deferred else acc,
-                lane_base=first,
-            )  # [Bq, size]
-            if acc is not None and not deferred:
-                return m  # the group's [Bq, pages_per_step] block so far
-            if deferred:
-                pend_ref[...] = m
-                pend_pos[0] = row0
-                pend_pos[1] = col0
-                pend_pos[2] = first // chunk
-                return
-            if defer:
-                return m  # the body writes the group's block
-            if row_scale is not None:
-                m = m * row_scale
-            if transposed:
-                o_ref[:, pl.ds(first, size)] = m
-            else:
-                o_ref[pl.ds(first, size), :] = m.T
-            return
-        assert size == chunk, "split chunks need transposed scores"
-
-        if folded:
-            # Each page's slot scales as a column of one transpose for the
-            # chunk; stale VMEM past the request's end and unwritten slots
-            # get scale 0.
-            scale_rows = jnp.concatenate(
-                [
-                    pltpu.bitcast(buf[slot, first + j, rows - 1 :], jnp.float32)
-                    for j in range(chunk)
-                ],
-                axis=0,
-            )  # [chunk, S]
-            page = first + jax.lax.broadcasted_iota(jnp.int32, scale_rows.shape, 0)
-            scale_cols = jnp.where(
-                jnp.isfinite(scale_rows) & (page < live), scale_rows, 0.0
-            ).T  # [S, chunk]
-            if not fp8_q and not token_scores:
-                scale_cols = scale_cols.astype(jnp.bfloat16)
-
-        def page_keys(j):
-            issue(j)
-            if folded:
-                k = pltpu.bitcast(buf[slot, first + j, : rows - 1], jnp.int4)
-                if fp8_q or token_scores == 8:  # exact (|k| <= 8); scaled after the dot
-                    return k.astype(jnp.float8_e4m3fn)
-                if token_scores:  # exact; scaled after the dot
-                    return k.astype(jnp.bfloat16)
-                return k.astype(jnp.bfloat16) * scale_cols[:, j : j + 1]
-            # A page past the request's end was never copied: its stale words
-            # may be NaN or inf, which would reach its pair's score through
-            # the zero half of q_pair.
-            w = jnp.where(first + j < live, buf[slot, first + j], 0)
-            k = pltpu.bitcast(w, cache_ref.dtype)
-            return k if fp8_q else k.astype(jnp.bfloat16)
-
-        m = (_chunk_maxima_unpaired if unpaired else _chunk_maxima)(
-            q_pair,
-            page_keys,
-            chunk,
-            scale_cols if folded and (fp8_q or token_scores) else None,
+    def write_out(step, slot, acc):
+        """`one`: item `step`'s block to its output rows / lanes in HBM."""
+        stage, osem = defer_refs
+        entry = work_ref[step]
+        orow = pl.multiple_of((entry >> _TILE_SHIFT) * block_q, _ROW_ALIGN)
+        ocol = pl.multiple_of((entry & _GROUP_MASK) * pages_per_step, pages_per_step)
+        out_copy = pltpu.make_async_copy(
+            stage.at[slot],
+            o_ref.at[pl.ds(orow, block_q), pl.ds(ocol, pages_per_step)],
+            osem.at[slot],
         )
-        if row_scale is not None:
-            m = m * row_scale.T
-        if transposed:
-            o_ref[:, pl.ds(first, chunk)] = m.T
-        else:
-            o_ref[pl.ds(first, chunk), :] = m
+        # The slot's previous block (item step - slots) is out first.
+        pl.when(step >= slots)(out_copy.wait)
+        stage[slot] = acc
+        out_copy.start()
 
-    def flush_pending():
-        """Write the pending chunk's maxima into its 128-lane group block
-        (a dynamic lane offset must be a multiple of 128): read, select the
-        chunk's lanes, write back."""
-        width = min(128, pages_per_step)
-        if lane_maxima:
-            # The chunk's maxima at every chunk position of the 128-lane block.
-            m = _fold_maxima_lanes(
-                jnp.zeros((block_q, width), jnp.float32),
-                pend_ref[...],
-                chunk // 2,
-                page_size,
-                mod=chunk,
-            )
-        else:
-            m = _maxima_t(pend_ref[...], chunk // 2, page_size)  # [Bq, chunk]
-            m = jnp.concatenate([m] * (width // chunk), axis=1) if width > chunk else m
-        rows_ = pl.ds(pl.multiple_of(pend_pos[0], _ROW_ALIGN), block_q)
-        lanes = pl.ds(pl.multiple_of(pend_pos[1] + 0, width), width)
-        lane = jax.lax.broadcasted_iota(jnp.int32, m.shape, 1)
-        hit = lane // chunk == pend_pos[2] % (width // chunk)
-        # The chunk's 128-lane block within the group.
-        blk = pend_pos[2] // (width // chunk)
-        lanes = pl.ds(pl.multiple_of(pend_pos[1] + blk * width, width), width)
-        o_ref[rows_, lanes] = jnp.where(hit, m, o_ref[rows_, lanes])
-
-    share = per_pair * (chunk // 2)
-    tail_split = (
-        0 < tail < chunk
-        and chunk % tail == 0
-        and not quad
-        and not token_scores
-        and _scores_transposed(block_q, rows, cache_ref.dtype)
-    )
-
-    def body(slot, scored, next_full=False):
-        """Score the group's first `scored` chunks; the rest are past the
-        request's last page (their scores are never read) and only issue
-        their share of the ahead group's descriptors."""
-        wait_pages(live, slot)
-        done = []
-        acc = jnp.zeros((block_q, pages_per_step), jnp.float32) if lane_maxima else None
+    def run_step(step):
+        base, live = group(step)
+        next_base, next_live = ahead_group(step + ahead)
         if defer:
-            # The previous step's last chunk (a dummy at step 0: chunk 0's
-            # own maxima overwrite it below).
-            flush_pending()
-        for c in range(num_chunks):
-            pages = range(
-                min(c * share, pages_per_step), min((c + 1) * share, pages_per_step)
+            # o_ref holds the whole [tiles * Bq, pages] output.
+            pend_ref, pend_pos = defer_refs
+            entry = work_ref[step]
+            row0 = pl.multiple_of((entry >> _TILE_SHIFT) * block_q, _ROW_ALIGN)
+            col0 = pl.multiple_of((entry & _GROUP_MASK) * pages_per_step, pages_per_step)
+        if quad:
+            q = q_tile(step).astype(jnp.float32)
+            amax = jnp.max(jnp.abs(q), axis=1, keepdims=True)  # [Bq, 1]
+            amax = jnp.where(amax > 0, amax, 1.0)
+            q_pair = _block_diag_query(
+                (q * (_FP8_Q_MAX / amax)).astype(jnp.float8_e4m3fn), 4
             )
-            if defer and c == scored - 1 and c > 0:
-                score_chunk(slot, c * chunk, pages, next_full, deferred=True)
-            elif c < scored - 1 or (c == scored - 1 and not tail_split):
-                m = score_chunk(slot, c * chunk, pages, next_full, acc=acc)
-                if lane_maxima:
-                    acc = m
-                elif defer:
-                    done.append(m)
-            elif c == scored - 1:
-                # The last scored chunk as `tail`-page dots: the maxima
-                # still to do after its last matmul are one small dot's.
-                for off in range(0, chunk, tail):
-                    score_chunk(
-                        slot,
-                        c * chunk + off,
-                        pages,
-                        next_full,
-                        size=tail,
-                        pair_off=off // 2,
-                    )
-            else:
-                start(next_base, next_live, pages, (slot + ahead) % slots, next_full)
-        if lane_maxima:
-            # Lanes of chunks past the request's end (never read) and of the
-            # deferred chunk (filled in by the next step's flush) stay zero.
-            if defer:
-                o_ref[pl.ds(row0, block_q), pl.ds(col0, pages_per_step)] = acc
-            else:
-                o_ref[...] = acc
-        elif defer:
-            # Chunks scored here (the deferred one and those past the
-            # request's end are filled in later / never read).
-            blk = jnp.concatenate(
-                done
-                + [jnp.zeros((block_q, pages_per_step - len(done) * chunk), jnp.float32)],
-                axis=1,
-            ) if len(done) * chunk < pages_per_step else jnp.concatenate(done, axis=1)
-            o_ref[pl.ds(row0, block_q), pl.ds(col0, pages_per_step)] = blk
+            row_scale = amax * (1.0 / _FP8_Q_MAX)  # [Bq, 1]
+        elif fp8_q:
+            q = q_tile(step).astype(jnp.float32)
+            amax = jnp.max(jnp.abs(q), axis=1, keepdims=True)  # [Bq, 1]
+            amax = jnp.where(amax > 0, amax, 1.0)
+            q_pair = _paired_query((q * (_FP8_Q_MAX / amax)).astype(jnp.float8_e4m3fn))
+            row_scale = amax * (1.0 / _FP8_Q_MAX)  # [Bq, 1]
+        elif unpaired:
+            q_pair = q_tile(step).astype(jnp.bfloat16)  # [Bq, D]
+            row_scale = None
+        else:
+            q_pair = _paired_query(q_tile(step).astype(jnp.bfloat16))
+            row_scale = None
+        num_chunks = pages_per_step // chunk
+        # The ahead group's descriptors, spread over the first chunks' page pairs
+        # (in one chunk they crowd its scalar slots, in all chunks they issue
+        # late: both slower, benches j-9956cd34 / j-2e0b290e).
+        issue_chunks = min(_DMA_ISSUE_CHUNKS, num_chunks)
+        per_pair = -(-pages_per_step // (issue_chunks * (chunk // 2)))
 
-    # One straight-line body per slot and count of scored chunks, so that a
-    # chunk's matmuls overlap the previous chunk's maxima.
-    counts = sorted({num_chunks} | {2**k for k in range(1, 8) if 2**k < num_chunks})
-    if every_count:
-        counts = list(range(1, num_chunks + 1))
-    live_chunks = jnp.minimum(-(-live // chunk), num_chunks)
-    next_is_full = next_live >= pages_per_step
-    for slot in range(slots):
-        for i, n in enumerate(counts):
-            lo = counts[i - 1] if i else 0
-            cond = (step % slots == slot) & (live_chunks > lo) & (live_chunks <= n)
-            if not full_bodies:
-                pl.when(cond)(functools.partial(body, slot, n))
-                continue
-            pl.when(cond & next_is_full)(functools.partial(body, slot, n, True))
-            pl.when(cond & jnp.logical_not(next_is_full))(
-                functools.partial(body, slot, n)
+        def score_chunk(
+            slot,
+            first,
+            share,
+            next_full=False,
+            size=None,
+            pair_off=0,
+            deferred=False,
+            acc=None,
+        ):
+            """Score pages ``[first, first + size)`` (default a chunk), issuing
+            the ahead group's descriptors `share` among the first page pairs of
+            the chunk (`start`); `pair_off` is the first page pair's index in
+            the chunk when a chunk runs as several smaller dots."""
+            size = chunk if size is None else size
+
+            def issue(j):
+                j += pair_off
+                if j < chunk // 2:
+                    start(
+                        next_base,
+                        next_live,
+                        share[j * per_pair : (j + 1) * per_pair],
+                        (slot + ahead) % slots,
+                        next_full,
+                    )
+
+            if quad:
+                m = _chunk_maxima_t4(q_pair, buf.at[slot], first, chunk, live, issue)
+                m = m * row_scale
+                if transposed:
+                    o_ref[:, pl.ds(first, chunk)] = m
+                else:
+                    o_ref[pl.ds(first, chunk), :] = m.T
+                return
+            if not token_scores and _scores_transposed(block_q, rows, cache_ref.dtype):
+                m = _chunk_maxima_t(
+                    q_pair,
+                    buf.at[slot],
+                    first,
+                    size,
+                    live,
+                    issue,
+                    dtype=cache_ref.dtype,
+                    folded=folded,
+                    reduce=not deferred,
+                    lanes_acc=None if deferred else acc,
+                    lane_base=first,
+                    nocomp="probe_nocomp" in k21,
+                )  # [Bq, size]
+                if acc is not None and not deferred:
+                    return m  # the group's [Bq, pages_per_step] block so far
+                if deferred:
+                    pend_ref[...] = m
+                    pend_pos[0] = row0
+                    pend_pos[1] = col0
+                    pend_pos[2] = first // chunk
+                    return
+                if defer:
+                    return m  # the body writes the group's block
+                if row_scale is not None:
+                    m = m * row_scale
+                if transposed:
+                    o_ref[:, pl.ds(first, size)] = m
+                else:
+                    o_ref[pl.ds(first, size), :] = m.T
+                return
+            assert size == chunk, "split chunks need transposed scores"
+
+            if folded:
+                # Each page's slot scales as a column of one transpose for the
+                # chunk; stale VMEM past the request's end and unwritten slots
+                # get scale 0.
+                scale_rows = jnp.concatenate(
+                    [
+                        pltpu.bitcast(buf[slot, first + j, rows - 1 :], jnp.float32)
+                        for j in range(chunk)
+                    ],
+                    axis=0,
+                )  # [chunk, S]
+                page = first + jax.lax.broadcasted_iota(jnp.int32, scale_rows.shape, 0)
+                scale_cols = jnp.where(
+                    jnp.isfinite(scale_rows) & (page < live), scale_rows, 0.0
+                ).T  # [S, chunk]
+                if not fp8_q and not token_scores:
+                    scale_cols = scale_cols.astype(jnp.bfloat16)
+
+            def page_keys(j):
+                issue(j)
+                if folded:
+                    k = pltpu.bitcast(buf[slot, first + j, : rows - 1], jnp.int4)
+                    if fp8_q or token_scores == 8:  # exact (|k| <= 8); scaled after the dot
+                        return k.astype(jnp.float8_e4m3fn)
+                    if token_scores:  # exact; scaled after the dot
+                        return k.astype(jnp.bfloat16)
+                    return k.astype(jnp.bfloat16) * scale_cols[:, j : j + 1]
+                # A page past the request's end was never copied: its stale words
+                # may be NaN or inf, which would reach its pair's score through
+                # the zero half of q_pair.
+                w = jnp.where(first + j < live, buf[slot, first + j], 0)
+                k = pltpu.bitcast(w, cache_ref.dtype)
+                return k if fp8_q else k.astype(jnp.bfloat16)
+
+            m = (_chunk_maxima_unpaired if unpaired else _chunk_maxima)(
+                q_pair,
+                page_keys,
+                chunk,
+                scale_cols if folded and (fp8_q or token_scores) else None,
             )
-    if defer:
-        pl.when(step == num_steps - 1)(flush_pending)
+            if row_scale is not None:
+                m = m * row_scale.T
+            if transposed:
+                o_ref[:, pl.ds(first, chunk)] = m.T
+            else:
+                o_ref[pl.ds(first, chunk), :] = m
+
+        def flush_pending():
+            """Write the pending chunk's maxima into its 128-lane group block
+            (a dynamic lane offset must be a multiple of 128): read, select the
+            chunk's lanes, write back."""
+            width = min(128, pages_per_step)
+            if lane_maxima:
+                # The chunk's maxima at every chunk position of the 128-lane block.
+                m = _fold_maxima_lanes(
+                    jnp.zeros((block_q, width), jnp.float32),
+                    pend_ref[...],
+                    chunk // 2,
+                    page_size,
+                    mod=chunk,
+                )
+            else:
+                m = _maxima_t(pend_ref[...], chunk // 2, page_size)  # [Bq, chunk]
+                m = jnp.concatenate([m] * (width // chunk), axis=1) if width > chunk else m
+            rows_ = pl.ds(pl.multiple_of(pend_pos[0], _ROW_ALIGN), block_q)
+            lanes = pl.ds(pl.multiple_of(pend_pos[1] + 0, width), width)
+            lane = jax.lax.broadcasted_iota(jnp.int32, m.shape, 1)
+            hit = lane // chunk == pend_pos[2] % (width // chunk)
+            # The chunk's 128-lane block within the group.
+            blk = pend_pos[2] // (width // chunk)
+            lanes = pl.ds(pl.multiple_of(pend_pos[1] + blk * width, width), width)
+            o_ref[rows_, lanes] = jnp.where(hit, m, o_ref[rows_, lanes])
+
+        share = per_pair * (chunk // 2)
+        tail_split = (
+            0 < tail < chunk
+            and chunk % tail == 0
+            and not quad
+            and not token_scores
+            and _scores_transposed(block_q, rows, cache_ref.dtype)
+        )
+
+        def body(slot, scored, next_full=False):
+            """Score the group's first `scored` chunks; the rest are past the
+            request's last page (their scores are never read) and only issue
+            their share of the ahead group's descriptors."""
+            wait_pages(live, slot)
+            done = []
+            acc = jnp.zeros((block_q, pages_per_step), jnp.float32) if lane_maxima else None
+            if defer:
+                # The previous step's last chunk (a dummy at step 0: chunk 0's
+                # own maxima overwrite it below).
+                flush_pending()
+            for c in range(num_chunks):
+                pages = range(
+                    min(c * share, pages_per_step), min((c + 1) * share, pages_per_step)
+                )
+                if defer and c == scored - 1 and c > 0:
+                    score_chunk(slot, c * chunk, pages, next_full, deferred=True)
+                elif c < scored - 1 or (c == scored - 1 and not tail_split):
+                    m = score_chunk(slot, c * chunk, pages, next_full, acc=acc)
+                    if lane_maxima:
+                        acc = m
+                    elif defer:
+                        done.append(m)
+                elif c == scored - 1:
+                    # The last scored chunk as `tail`-page dots: the maxima
+                    # still to do after its last matmul are one small dot's.
+                    for off in range(0, chunk, tail):
+                        score_chunk(
+                            slot,
+                            c * chunk + off,
+                            pages,
+                            next_full,
+                            size=tail,
+                            pair_off=off // 2,
+                        )
+                else:
+                    start(next_base, next_live, pages, (slot + ahead) % slots, next_full)
+            if lane_maxima:
+                # Lanes of chunks past the request's end (never read) and of the
+                # deferred chunk (filled in by the next step's flush) stay zero.
+                if defer:
+                    o_ref[pl.ds(row0, block_q), pl.ds(col0, pages_per_step)] = acc
+                elif one:
+                    write_out(step, slot, acc)
+                else:
+                    o_ref[...] = acc
+            elif defer:
+                # Chunks scored here (the deferred one and those past the
+                # request's end are filled in later / never read).
+                blk = jnp.concatenate(
+                    done
+                    + [jnp.zeros((block_q, pages_per_step - len(done) * chunk), jnp.float32)],
+                    axis=1,
+                ) if len(done) * chunk < pages_per_step else jnp.concatenate(done, axis=1)
+                o_ref[pl.ds(row0, block_q), pl.ds(col0, pages_per_step)] = blk
+
+        # One straight-line body per slot and count of scored chunks, so that a
+        # chunk's matmuls overlap the previous chunk's maxima.
+        counts = sorted({num_chunks} | {2**k for k in range(1, 8) if 2**k < num_chunks})
+        if every_count:
+            counts = list(range(1, num_chunks + 1))
+        live_chunks = jnp.minimum(-(-live // chunk), num_chunks)
+        next_is_full = next_live >= pages_per_step
+        for slot in range(slots):
+            for i, n in enumerate(counts):
+                lo = counts[i - 1] if i else 0
+                cond = (step % slots == slot) & (live_chunks > lo) & (live_chunks <= n)
+                if not full_bodies:
+                    pl.when(cond)(functools.partial(body, slot, n))
+                    continue
+                pl.when(cond & next_is_full)(functools.partial(body, slot, n, True))
+                pl.when(cond & jnp.logical_not(next_is_full))(
+                    functools.partial(body, slot, n)
+                )
+        if defer:
+            pl.when(step == num_steps - 1)(flush_pending)
+
+    if not one:
+        run_step(step)
+        return
+
+    def loop(step, carry):
+        run_step(step)
+        return carry
+
+    jax.lax.fori_loop(0, num_steps, loop, 0)
+    # Every slot's last block is out before the kernel ends.
+    stage, osem = defer_refs
+    for slot in range(slots):
+        pl.when(num_steps > slot)(
+            pltpu.make_async_copy(
+                stage.at[slot], o_ref.at[pl.ds(0, block_q), pl.ds(0, pages_per_step)],
+                osem.at[slot],
+            ).wait
+        )
 
 
 _KERNELS = {"v1": _kernel_v1, "v2": _kernel_v2}
@@ -1318,7 +1420,37 @@ def _class_scores(
                 or out_shape.shape[0] * out_shape.shape[1] * 4 > (8 << 20)
             ):
                 dopt = dopt._replace(defer=False)
+        k21 = frozenset()
+        if folded and _scores_transposed(block_q, rows_per_page, index_cache.dtype):
+            k21 = decode_k21()
+        # K21 "one" on the lane-maxima decode tiles, query rows within 1 MiB.
+        one = (
+            "one" in k21
+            and token_major
+            and dopt.lanes
+            and not (dopt.tail or dopt.quad or dopt.token_scores or fp8_q)
+            and q_rows.shape[0] * head_dim * 4 <= (1 << 20)
+        )
+        if one:
+            dopt = dopt._replace(defer=False)
+        else:
+            k21 = k21 - {"one"}
         defer_scratch = []
+        q_spec = grid_spec.in_specs[0]
+        v3_grid = grid_spec.grid
+        v3_work = work
+        if one:
+            out_specs = pl.BlockSpec(memory_space=pl.ANY)
+            q_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
+            v3_grid = (1,)
+            # The item count rides at the work list's end.
+            v3_work = jnp.concatenate(
+                [work, jnp.maximum(group_ends[-1:], 1).astype(work.dtype)]
+            )
+            defer_scratch = [
+                pltpu.VMEM((dopt.slots, block_q, pages_per_step), jnp.float32),
+                pltpu.SemaphoreType.DMA((dopt.slots,)),
+            ]
         if dopt.defer:
             out_specs = pl.BlockSpec(out_shape.shape, lambda w, *_: (0, 0))
             defer_scratch = [
@@ -1353,11 +1485,12 @@ def _class_scores(
                 and not (dopt.tail or dopt.quad or dopt.token_scores or fp8_q),
                 unpaired=popt.unpair,
                 max_chunk=popt.chunk,
+                k21=k21,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4,
-                grid=grid_spec.grid,
-                in_specs=[grid_spec.in_specs[0], pl.BlockSpec(memory_space=pl.ANY)],
+                grid=v3_grid,
+                in_specs=[q_spec, pl.BlockSpec(memory_space=pl.ANY)],
                 out_specs=out_specs,
                 scratch_shapes=[
                     pltpu.VMEM(
@@ -1372,7 +1505,7 @@ def _class_scores(
             compiler_params=params,
             interpret=interpret,
             name="minimax_m3_msa_block_scores",
-        )(work, tile_info, table, seq_pages, q_rows, index_cache)
+        )(v3_work, tile_info, table, seq_pages, q_rows, index_cache)
     else:
         kernel_fn = _KERNELS[kernel]
         if fp4:
