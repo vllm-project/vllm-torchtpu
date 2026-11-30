@@ -25,6 +25,7 @@ from device_decode_test_utils import (
     MAX_LOGPROBS,
     SimEngine,
     make_runner,
+    spy_token_substitutions,
 )
 from vllm import SamplingParams
 from vllm.config.aux_output import AuxOutputConfig
@@ -33,6 +34,8 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.device_decode import controller as controller_mod
 from vllm_torchtpu.runner.device_decode.controller import (
+    ENCODER_OR_KV,
+    STRUCTURED_OUTPUT,
     DeviceDecodeController,
     DeviceDecodeState,
     stock_uniform,
@@ -189,14 +192,25 @@ def test_dry_steps_run_each_decode_shape_on_the_null_block(monkeypatch):
     )
 
 
-def test_async_scheduling_compiles_the_int32_token_substitution(monkeypatch):
-    calls = []
-    for async_scheduling in (False, True):
-        runner = make_runner(monkeypatch, async_scheduling=async_scheduling)
-        runner._precompile_substitute_placeholder_token = calls.append
-        monkeypatch.setenv(FLAG, "1")
-        DeviceDecodeController.maybe_create(runner).initialize_and_precompile()
-    assert calls == [torch.int32]
+def test_every_token_substitution_has_a_warmed_shape(monkeypatch):
+    """Under async scheduling, the stock step after a device step substitutes
+    the head's int32 [num_reqs] tokens. Every substitution matches a shape
+    and dtype warmup compiled: the stock int64 warmup, as initialize_kv_cache
+    runs it, and the int32 one from the controller's startup."""
+    seen = spy_token_substitutions(monkeypatch)
+    engine = SimEngine(monkeypatch, async_scheduling=True, device=True)
+    with torch.compiler.set_stance("force_eager"):
+        engine.runner._precompile_substitute_placeholder_token()
+    warmed = set(seen)
+    seen.clear()
+    engine.add("a", 5, temperature=0.8)
+    engine.run(4)
+    assert engine.controller.counters()["device_steps"] > 0
+    # A new request makes the next step a stock one, after device steps.
+    engine.add("b", 3, temperature=0.8)
+    engine.run_until_done()
+    assert any(dtype == torch.int32 for _, dtype, _ in seen), seen
+    assert set(seen) <= warmed, set(seen) - warmed
 
 
 def test_stock_noise_is_the_head_noise(monkeypatch):
@@ -309,6 +323,7 @@ def test_stock_steps_write_their_outcome_into_the_slots(monkeypatch, async_sched
         ({"repetition_penalty": 1.2}, "unsupported_sampling"),
         ({"prompt_logprobs": 1}, "prompt_logprobs"),
         ({"min_tokens": 3, "stop_token_ids": [5]}, "min_tokens"),
+        ({"allowed_token_ids": [1, 2, 3]}, "unsupported_sampling"),
     ],
     ids=[
         "min_p",
@@ -317,6 +332,7 @@ def test_stock_steps_write_their_outcome_into_the_slots(monkeypatch, async_sched
         "repetition_penalty",
         "prompt_logprobs",
         "min_tokens",
+        "allowed_token_ids",
     ],
 )
 def test_sampling_the_head_cannot_apply_runs_on_the_stock_path(
@@ -333,6 +349,23 @@ def test_sampling_the_head_cannot_apply_runs_on_the_stock_path(
     # Without the request the batch decodes on the device again.
     engine.run_until_done()
     assert engine.controller.counters()["device_steps"] > 2
+
+
+def test_a_bad_words_request_runs_on_the_stock_path(monkeypatch):
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
+    engine.add("a", 5, temperature=0.8)
+    engine.run(3)
+    assert engine.controller.counters()["device_steps"] == 2
+    # No tokenizer here: set the token ids SamplingParams derives from it.
+    params = SamplingParams(temperature=0.8, max_tokens=4, bad_words=["x"])
+    params._bad_words_token_ids = [[5]]
+    engine.sched.add("b", [3, 4, 6, 7], params)
+    engine.tokens["b"] = [[]]
+    engine.logprobs["b"] = [[]]
+    engine.run(3)
+    counters = engine.controller.counters()
+    assert counters["device_steps"] == 2, counters
+    assert counters["unsupported_sampling"] == 2, counters
 
 
 def _track_thinking_budgets(runner, start: int, end: int) -> None:
@@ -434,6 +467,48 @@ def test_a_row_with_tokens_left_to_compute_runs_on_the_stock_path(monkeypatch):
     assert not isinstance(controller._plan_step(output, 1), str)
     runner.input_batch.num_tokens_no_spec[runner.input_batch.req_id_to_index["a"]] += 1
     assert controller._plan_step(output, 1) == SLOT_NOT_READY
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("has_structured_output_requests", True, STRUCTURED_OUTPUT),
+        ("scheduled_encoder_inputs", {"a": [0]}, ENCODER_OR_KV),
+        ("kv_connector_metadata", object(), ENCODER_OR_KV),
+    ],
+    ids=["structured_output", "encoder_inputs", "kv_connector"],
+)
+def test_structured_output_encoder_and_kv_steps_run_on_the_stock_path(
+    monkeypatch, field, value, reason
+):
+    engine, output = _decode_ready_step(monkeypatch)
+    runner, controller = engine.runner, engine.controller
+    runner._update_states(output)
+    controller.on_states_updated(output)
+    assert not isinstance(controller._plan_step(output, 1), str)
+    setattr(output, field, value)
+    assert controller._plan_step(output, 1) == reason
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_a_two_chunk_step_runs_on_the_stock_path(monkeypatch, async_scheduling):
+    """With 12 attention rows, 14 requests decode in two stock chunks. Once
+    two of them finish, the other 12 decode on the device, and both paths
+    sample the same tokens."""
+    device = SimEngine(
+        monkeypatch, async_scheduling=async_scheduling, device=True, target_rows=12
+    )
+    stock = SimEngine(
+        monkeypatch, async_scheduling=async_scheduling, device=True, target_rows=12
+    )
+    monkeypatch.setattr(stock.controller, "try_execute", lambda *_args: False)
+    for e in (device, stock):
+        for i in range(14):
+            e.add(f"r{i:02d}", 3, temperature=0.8, max_tokens=2 if i < 2 else 6)
+        e.run_until_done()
+    assert device.tokens == stock.tokens
+    counters = device.controller.counters()
+    assert counters["multi_chunk"] >= 1 and counters["device_steps"] >= 1, counters
 
 
 def test_a_device_step_that_would_drop_its_token_stops_the_engine(monkeypatch):

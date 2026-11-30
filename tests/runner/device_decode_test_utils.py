@@ -296,6 +296,20 @@ def enable_device_decode(monkeypatch, runner):
     return runner._device_decode
 
 
+def spy_token_substitutions(monkeypatch) -> list[tuple]:
+    """Records every async placeholder substitution, warmup included, as
+    (input tokens, dtype and shape of the previous step's tokens): what the
+    compiled program specializes on."""
+    seen: list[tuple] = []
+    substitute = tpu_runner._substitute_placeholder_token
+
+    def spy(input_ids, cur_indices, next_indices, next_tokens):
+        seen.append((len(input_ids), next_tokens.dtype, tuple(next_tokens.shape)))
+        return substitute(input_ids, cur_indices, next_indices, next_tokens)
+
+    monkeypatch.setattr(tpu_runner, "_substitute_placeholder_token", spy)
+    return seen
+
 
 @dataclass
 class SimRequest:
