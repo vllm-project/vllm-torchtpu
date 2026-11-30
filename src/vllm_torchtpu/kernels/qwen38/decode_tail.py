@@ -252,12 +252,7 @@ def mtp_layer(
 
 def _decode_moe(moe: dict[str, jax.Array]) -> dict[str, jax.Array]:
     """moe_decode's operand layout (as fast_decode._body prepares the backbone's)."""
-    return dict(
-        moe,
-        sgate=jnp.swapaxes(moe["sgate"], 1, 2),
-        w13_s=moe["w13_s"][:, :, None, :],
-        w2_s=moe["w2_s"][:, :, None, :],
-    )
+    return dict(moe, sgate=jnp.swapaxes(moe["sgate"], 1, 2))
 
 
 # Whole step

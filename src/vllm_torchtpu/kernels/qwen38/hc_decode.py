@@ -48,8 +48,8 @@ def _kernel(
     dk: int,
 ) -> None:
     it = iter(refs)
-    idx_sm = next(it)
-    idx = tuple(idx_sm[k] for k in range(nidx))
+    idx_sm = [next(it) for _ in range(max(nidx, 1))]
+    idx = tuple(r[0] for r in idx_sm[:nidx])
     x_hbm = next(it)
     out_hbm, injp_hbm = (next(it), next(it)) if combine else (None, None)
     norm_hbm, wdt_hbm, wu_hbm = next(it), next(it), next(it)
@@ -212,7 +212,10 @@ def combine_mix(
 
     lc: phase-2 lane chunk; dk: wd K chunks.
     """
-    ids = jnp.stack([jnp.asarray(i, jnp.int32) for i in idx] or [jnp.int32(0)])
+    # one [1] operand per index: stacking a traced layer index costs an XLA op per call
+    ids = tuple(jnp.asarray(i, jnp.int32).reshape(1) for i in idx) or (
+        jnp.zeros((1,), jnp.int32),
+    )
     return _combine_mix(x, out, inj_prev, p, ids, emit_x, lc, dk)
 
 
@@ -222,7 +225,7 @@ def _combine_mix(
     out: jax.Array | None,
     inj_prev: jax.Array | None,
     p: dict[str, jax.Array],
-    idx: jax.Array,
+    idx: tuple[jax.Array, ...],
     emit_x: bool,
     lc: int,
     dk: int,
@@ -240,8 +243,8 @@ def _combine_mix(
     if norm.shape[-2:] != (1, C.HS):
         norm = norm.reshape(norm.shape[:-1] + (1, C.HS))
     nidx = norm.ndim - 2
-    if idx.shape != (max(nidx, 1),):
-        raise ValueError(f"hc_decode: idx {idx.shape} for {nidx} stacked dims")
+    if len(idx) != max(nidx, 1):
+        raise ValueError(f"hc_decode: {len(idx)} indices for {nidx} stacked dims")
     rank = p["wu"].shape[-2]
     nw = rank + 16 if inject else rank  # wi rides as extra rows of wd
     vmem = 4 * 8 * C.HS + 4 * t * nw
@@ -286,7 +289,7 @@ def _combine_mix(
                 dk=dk,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=1,
+                num_scalar_prefetch=len(idx),
                 grid=(1,),
                 in_specs=[hbm] * len(ins),
                 out_specs=[hbm] * len(shapes),
@@ -295,7 +298,7 @@ def _combine_mix(
             out_shape=[jax.ShapeDtypeStruct(s, BF16) for s in shapes],
             compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT),
             name="combine_mix_decode",
-        )(idx, *ins)
+        )(*idx, *ins)
     )
     xo = res.pop(0) if emit else (x if emit_x else None)
     bi = res.pop(0)

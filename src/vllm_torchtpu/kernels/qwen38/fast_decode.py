@@ -271,19 +271,11 @@ def backbone(
     moe = weights["moe"]
     gdn = weights["gdn"]
 
-    def sc(a: jax.Array) -> jax.Array:  # expert scales [L, slots, 1, N]: one row each
-        return a[:, :, None, :]
-
     weights = dict(
         weights,
         hc=dict(weights["hc"], norm=weights["hc"]["norm"][..., None, :]),
         gdn=gdn_weights(gdn),
-        moe=dict(
-            moe,
-            sgate=jnp.swapaxes(moe["sgate"], 1, 2),
-            w13_s=sc(moe["w13_s"]),
-            w2_s=sc(moe["w2_s"]),
-        ),
+        moe=dict(moe, sgate=jnp.swapaxes(moe["sgate"], 1, 2)),
     )
     c = _Carry(
         jnp.tile(layout.poison(e, bad), (1, C.S)),
