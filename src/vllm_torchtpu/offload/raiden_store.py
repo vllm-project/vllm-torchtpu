@@ -78,24 +78,17 @@ from __future__ import annotations
 
 import enum
 import hashlib
-import itertools
 import math
 import os
 import socket
 import threading
 import time
-from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheSpec,
-)
+from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     LoadStoreSpec,
@@ -112,10 +105,8 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
     TransferResult,
-    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
-from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
@@ -124,12 +115,24 @@ from vllm_torchtpu.offload.block_major_layout import (
     BlockMajorContract,
     resolve_block_major_contract,
 )
-from vllm_torchtpu.offload.metrics import SubBlockSourceCounts
 
 if TYPE_CHECKING:
     import torch
 
+    from vllm_torchtpu.offload.tier_classes import (
+        TierClass,
+        TieredOffloadingManager,
+        TierPlan,
+    )
+
 logger = init_logger(__name__)
+
+
+def _fp4_slot_layout() -> dict[str, tuple[int, int]]:
+    from vllm_torchtpu.offload.fp4 import configured_slot_layout
+
+    return configured_slot_layout()
+
 
 # Upper bound (seconds) on a scheduler-side drain of in-flight store/load
 # jobs whose source/destination blocks are about to be reused.
@@ -141,34 +144,52 @@ _DRAIN_TIMEOUT_S = envs.VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S
 # be reused, so re-reading them would ship garbage.
 _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 
-# Keep the default controller port below Linux's default ephemeral range
-# (net.ipv4.ip_local_port_range = 32768..60999) so kernel-assigned client
-# sockets cannot claim the port or trigger TCP loopback self-connects while
-# workers poll before KVCacheStore binds.
-_DEFAULT_CONTROLLER_PORT = 27800
-_IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
-_DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
+# Controller port of the offload store (the first of the host-tier class
+# stores) when the extra config sets none: below Linux's default ephemeral
+# range (32768-60999), so no listener bound to port 0 in the pod (a PD
+# engine's Raiden servers among them) can hold it and take its workers'
+# registrations. The store binds this port and every worker dials it; the
+# Raiden wheel falls back to no default of its own.
+_DEFAULT_CONTROLLER_PORT = 31515
+
+_EPHEMERAL_PORT_RANGE = "/proc/sys/net/ipv4/ip_local_port_range"
 
 
-def _get_ephemeral_port_range(
-    path: str = _IP_LOCAL_PORT_RANGE_PATH,
-) -> tuple[int, int]:
-    """Read the host kernel's ephemeral port range (low, high) from procfs."""
+def ephemeral_port_range(path: str = _EPHEMERAL_PORT_RANGE) -> tuple[int, int] | None:
+    """The kernel's ephemeral port range in this network namespace, or None."""
     try:
-        with open(path, encoding="utf-8") as f:
-            low_str, high_str = f.read().split()[:2]
-        low, high = int(low_str), int(high_str)
-        if 0 < low <= high <= 65535:
-            return low, high
+        with open(path) as f:
+            lo, hi = (int(v) for v in f.read().split())
     except (OSError, ValueError):
-        pass
-    return _DEFAULT_EPHEMERAL_PORT_RANGE
+        return None
+    return lo, hi
+
+
+def refuse_ephemeral_ports(ports: Sequence[int]) -> None:
+    """Fails startup when a controller port lies in the ephemeral range, where a
+    listener bound to port 0 can hold it and take its workers' registrations."""
+    ephemeral = ephemeral_port_range()
+    if ephemeral is None:
+        return
+    lo, hi = ephemeral
+    inside = [port for port in ports if lo <= port <= hi]
+    if inside:
+        raise ValueError(
+            f"TPURaidenOffloadingConnector: controller ports {inside} fall in the "
+            f"ephemeral range {lo}-{hi}, where a listener bound to port 0 can hold "
+            "one and take its workers' registrations; set raiden_controller_port "
+            f"below {lo}"
+        )
 
 
 # Host bytes behind one offloaded block, summed over every worker rank, as
 # recorded from the per-worker KV cache configs before the offloading spec is
 # built (see ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
 _all_ranks_kv_bytes_per_block: int | None = None
+
+# The per-worker KV cache configs that sum went over, in worker order; the
+# host tier's size classes read each worker's group-to-region plan from them.
+_worker_kv_cache_configs: tuple[Any, ...] | None = None
 
 
 def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
@@ -201,9 +222,10 @@ def record_all_ranks_kv_bytes_per_block(kv_cache_configs: Sequence[Any]) -> int:
     over the per-worker configs is what one worker's figure times the world
     size cannot give.
     """
-    global _all_ranks_kv_bytes_per_block
+    global _all_ranks_kv_bytes_per_block, _worker_kv_cache_configs
     total = sum(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
     _all_ranks_kv_bytes_per_block = total
+    _worker_kv_cache_configs = tuple(kv_cache_configs)
     return total
 
 
@@ -211,22 +233,20 @@ def all_ranks_kv_bytes_per_block() -> int | None:
     return _all_ranks_kv_bytes_per_block
 
 
-# Per-layer KV cache specs of every worker, recorded from the per-worker KV
-# cache configs with the bytes per block (see
-# ``_patch_vllm_offload_all_ranks_kv_bytes``). The scheduler's own config keeps
-# one spec per `UniformTypeKVCacheSpecs` group, so this is where it sees every
-# layer. None until recorded.
+def recorded_worker_kv_cache_configs() -> tuple[Any, ...] | None:
+    return _worker_kv_cache_configs
+
+
+# Per-layer KV cache specs of every worker, recorded with the bytes per block by
+# main's `_patch_vllm_offload_all_ranks_kv_bytes` (kept from main next to this
+# branch store, which does not read them yet). None until recorded.
 _all_ranks_leaf_kv_cache_specs: tuple[Any, ...] | None = None
 
 
 def record_all_ranks_leaf_kv_cache_specs(
     kv_cache_configs: Sequence[Any],
 ) -> tuple[Any, ...]:
-    """Remember the per-layer specs behind every worker's KV cache groups.
-
-    Called where `record_all_ranks_kv_bytes_per_block` is, from the same list,
-    so the engine core and each worker record the same specs.
-    """
+    """Remember the per-layer specs behind every worker's KV cache groups."""
     global _all_ranks_leaf_kv_cache_specs
     _all_ranks_leaf_kv_cache_specs = tuple(
         leaf
@@ -235,22 +255,6 @@ def record_all_ranks_leaf_kv_cache_specs(
         for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec)
     )
     return _all_ranks_leaf_kv_cache_specs
-
-
-def _require_all_ranks_leaf_kv_cache_specs() -> tuple[Any, ...]:
-    """The recorded per-layer specs of all workers; RuntimeError if nothing
-    was recorded. The engine core and every worker record before the
-    offloading spec is built, and the scheduler's own config, which keeps
-    one spec per group, cannot stand in for them."""
-    leaves = _all_ranks_leaf_kv_cache_specs
-    if leaves is None:
-        raise RuntimeError(
-            "TPURaidenOffloadingConnector: the per-layer KV cache specs of the "
-            "workers were not recorded before the KV geometry was resolved, so "
-            "the scheduler, whose KV cache config keeps one spec per group, "
-            "cannot see every layer"
-        )
-    return leaves
 
 
 def iter_leaf_kv_cache_specs(kv_cache_spec):
@@ -264,52 +268,39 @@ def iter_leaf_kv_cache_specs(kv_cache_spec):
         yield kv_cache_spec
 
 
-def _attention_geometry_key(spec: Any) -> tuple[Any, ...]:
-    """The fields two attention specs must share to tile one common row:
-    `(block_size, num_kv_heads, head_size, dtype, page_size_bytes)`.
-
-    `resolve_attention_geometry` requires every attention group to agree on
-    them; `has_multi_shapes_kv_caches` takes the per-array path when the
-    MLA-family layers do not.
+def has_multi_shapes_kv_caches(vllm_config: VllmConfig) -> bool:
+    """Whether this model's KV cache consists of multiple tensors
+    of different shapes.
     """
-    return (
-        spec.block_size,
-        spec.num_kv_heads,
-        spec.head_size,
-        spec.dtype,
-        spec.page_size_bytes,
+    return vllm_config.model_config.architecture in (
+        "DeepseekV4ForCausalLM",
+        "GlmMoeDsaForCausalLM",
     )
 
 
-def has_multi_shapes_kv_caches() -> bool:
-    """Whether the KV cache holds MLA-family arrays of different shapes.
+def resolve_model_owned_pool_geometry(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+) -> tuple[int, tuple[int, ...], object, int] | None:
+    """Geometry a model-owned unified pool declares for itself, or None.
 
-    Such a cache (MLA latents next to indexer keys, compressed or
-    sliding-window MLA states) is registered array by array instead of tiling
-    one common row; see `resolve_kernel_geometry`. Decided from the per-layer
-    specs of all workers as recorded by `record_all_ranks_leaf_kv_cache_specs`,
-    so the scheduler, whose KV cache config keeps one spec per group, and the
-    workers decide alike. Two MLA-family layers differ when their
-    `_attention_geometry_key` differs.
-
-    Only MLA-family layers count. A layout with one MLA geometry and a
-    drafter's full-attention K/V layers (DeepSeek-V3 with an EAGLE drafter)
-    is not multi-shape: it goes down the single-shape path of
-    `resolve_kernel_geometry`, which rejects it, as on main. The per-array
-    path takes full-attention leaves only next to MLA-family layers of two
-    or more geometries (MiniMax M3 with its DSpark drafter).
-
-    Raises RuntimeError when nothing was recorded.
+    Some models own a unified pool whose groups share one page size but not
+    one attention geometry (Qwen4Exp: QSA main KV, compressed keys, raw
+    rings, GDN and PLE state). Each (group, block) key still names exactly
+    one page, so the model describes the pool's carrier rows and every
+    group's page moves as opaque bytes.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+    from vllm_torchtpu.models.qwen4_exp.offload import (
+        is_qwen4_exp,
+        offload_pool_geometry,
+    )
 
-    leaves = _require_all_ranks_leaf_kv_cache_specs()
-    geometries = {
-        _attention_geometry_key(leaf)
-        for leaf in leaves
-        if isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec))
-    }
-    return len(geometries) > 1
+    if is_qwen4_exp(vllm_config):
+        return offload_pool_geometry(vllm_config, kv_cache_config)
+    return None
+
+
+def _ignore_evictions(evicted_hashes: list[bytes]) -> None:
+    """Eviction callback left registered after the manager shuts down."""
 
 
 class RaidenLoadStoreSpec(LoadStoreSpec):
@@ -321,20 +312,11 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
     `pinned` is set to False if `prepare_load` lost the race against eviction
     before acquiring pins. The load job then fails cleanly at submit time,
     allowing vLLM to recompute the blocks.
-
-    `key_sources` has, for each key of a pinned load, the tier that the load
-    reads each of its sub-blocks from.
     """
 
-    def __init__(
-        self,
-        keys: list[OffloadKey],
-        pinned: bool = True,
-        key_sources: Mapping[OffloadKey, SubBlockSourceCounts] | None = None,
-    ):
+    def __init__(self, keys: list[OffloadKey], pinned: bool = True):
         self.keys = keys
         self.pinned = pinned
-        self.key_sources = key_sources or {}
 
     def __repr__(self) -> str:
         return (
@@ -371,9 +353,8 @@ class Admission:
     # success may cover torn bytes. The finalizer treats the admission as
     # failed regardless of the poll verdict.
     poisoned: bool = False
-    # Loads only: owning request and destination device block IDs. A failed
-    # load reaches vLLM by req_id (failed_recving); the block IDs only fill
-    # FinishedJob.failed_device_block_ids, the record of what it left unwritten.
+    # Loads only: owning request and destination device block IDs, reported
+    # through get_block_ids_with_load_errors on failure.
     req_id: str | None = None
     dst_device_block_ids: list[int] = field(default_factory=list)
     # Loads only: the sub-hashes fetched via read_remote — from a peer or the
@@ -401,26 +382,9 @@ class FinishedJob:
     success: bool
     req_id: str | None = None
     failed_device_block_ids: list[int] = field(default_factory=list)
-
-
-@dataclass
-class _ReadBatch:
-    """The arguments of one read_remote call, index-aligned: the sub-hashes,
-    the slices naming where each lives, and each one's destination block."""
-
-    hashes: list[bytes] = field(default_factory=list)
-    slices: list[object] = field(default_factory=list)
-    device_ids: list[int] = field(default_factory=list)
-
-    def add(self, sub_hash: bytes, block: object, device_id: int) -> None:
-        self.hashes.append(sub_hash)
-        self.slices.append(block)
-        self.device_ids.append(device_id)
-
-    def extend(self, other: _ReadBatch) -> None:
-        self.hashes.extend(other.hashes)
-        self.slices.extend(other.slices)
-        self.device_ids.extend(other.device_ids)
+    # Stores only: the keys this job saved to the host (keys that were
+    # already resident are pinned in place, not saved).
+    stored_keys: list[OffloadKey] = field(default_factory=list)
 
 
 class RaidenOffloadingManager(OffloadingManager):
@@ -447,7 +411,23 @@ class RaidenOffloadingManager(OffloadingManager):
         # Storage tier behind the host DRAM pool: raiden BackendConfigs from
         # `build_store_storage_backend_config`. Empty keeps the store DRAM-only.
         secondary_backend_configs: Sequence[object] = (),
-        dp_rank: int = 0,
+        # Device rows per scheduler block in the registered views: block b's
+        # data is device row b * device_row_stride. 1 for whole-page rows; a
+        # host-tier class that registers finer rows (the compressed keys'
+        # leading bytes) sets the rows a page holds.
+        device_row_stride: int = 1,
+        # Rows before block 0 in the registered views: block b is device row
+        # b * device_row_stride + device_row_offset (a merged compressed-key
+        # mirror class: the key region after the carrier's scheduler pages).
+        device_row_offset: int = 0,
+        # Keep the store time of every key the store holds (host-tier class
+        # telemetry: occupancy, stores, evictions, the oldest entry).
+        track_held: bool = False,
+        # Optional scan-resistant eviction policy layered over stock KVCacheStore
+        # LRU ("" / "lru": off; "slru" / "slru_all": two-segment SLRU via
+        # offload/slru.py).
+        slru_probation_frac: float | None = None,
+        slru_promote_hits: int = 1,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -455,13 +435,20 @@ class RaidenOffloadingManager(OffloadingManager):
         assert kernel_physical_blocks_capacity == (
             offload_logical_blocks_capacity * device_block_size_factor
         )
-        if dp_rank < 0:
+        if device_row_stride != 1 and device_block_size_factor != 1:
             raise ValueError(
-                "TPURaidenOffloadingConnector: dp_rank must be non-negative "
-                f"(from parallel_config.data_parallel_index), got {dp_rank}."
+                "TPURaidenOffloadingConnector: finer device rows need one kernel "
+                f"block per scheduler block, got factor {device_block_size_factor}"
             )
         self._capacity_keys = offload_logical_blocks_capacity
         self._device_block_size_factor = device_block_size_factor
+        self._device_row_stride = device_row_stride
+        if device_row_offset and device_block_size_factor != 1:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: a device row offset needs one kernel "
+                f"block per scheduler block, got factor {device_block_size_factor}"
+            )
+        self._device_row_offset = device_row_offset
         self._key_namespace = key_namespace
         # Cross-instance sharing: publishing blocks to the global registry
         # requires a peer-reachable store_server_ip.
@@ -500,9 +487,7 @@ class RaidenOffloadingManager(OffloadingManager):
             )
             store = store_types.KVCacheStore(
                 capacity=kernel_physical_blocks_capacity,
-                raiden_id=store_types.RaidenId(
-                    raiden_job_name, "0", "kv_cache", dp_rank
-                ),
+                raiden_id=store_types.RaidenId(raiden_job_name, "0", "kv_cache", 0),
                 # Transfer fanout is dynamically driven by registered workers.
                 num_shards=1,
                 shard_size_bytes=1,
@@ -575,15 +560,6 @@ class RaidenOffloadingManager(OffloadingManager):
         # probes the directory itself.
         self._inflight_store_keys: set[OffloadKey] = set()
 
-        # Per request: keys whose load failed (could not pin, or the transfer
-        # failed). That request's lookups answer MISS for them so it
-        # recomputes instead of retrying the same failing load every step.
-        self._unloadable: dict[str, set[OffloadKey]] = {}
-        # Requests between on_new_request and on_request_finished. A load can
-        # finalize after its request finished (vLLM signals the finish while
-        # transfers are still in flight); recording that failure would leak.
-        self._live_req_ids: set[str] = set()
-
         # Peer and storage-tier location slices cached from lookups and
         # consumed during `prepare_load`.
         self._remote_slices: dict[bytes, object] = {}
@@ -600,6 +576,41 @@ class RaidenOffloadingManager(OffloadingManager):
         self._admissions: dict[int, Admission] = {}
         self._hash_to_admission: dict[bytes, Admission] = {}
         self._finished: list[FinishedJob] = []
+
+        # Held keys by the wall-clock time a store first landed them,
+        # oldest first; updated by successful stores and by the eviction
+        # callback, both under _eviction_lock. None when not tracked.
+        self._held: dict[OffloadKey, float] | None = {} if track_held else None
+        self._held_stored = 0
+        self._held_evicted = 0
+
+        # Scan-resistant SLRU controller (default OFF: None). All reads/writes
+        # run under self._eviction_lock; NEVER hold the lock across calls into
+        # self._store so a synchronous eviction callback cannot deadlock.
+        self._slru = None
+        if slru_probation_frac is not None:
+            from vllm_torchtpu.offload.slru import SlruTracker
+
+            self._slru = SlruTracker(
+                offload_logical_blocks_capacity,
+                slru_probation_frac,
+                promote_hits=slru_promote_hits,
+            )
+            if not self._supports_eviction_callback:
+                logger.warning(
+                    "TPURaidenOffloadingConnector: SLRU enabled without "
+                    "set_eviction_callback(); shadow eviction tracking will prune "
+                    "stale entries lazily on rescue misses."
+                )
+            logger.info(
+                "TPURaidenOffloadingConnector: SLRU eviction enabled for %s "
+                "(capacity=%d, protected_cap=%d, probation_frac=%.2f, promote_hits=%d)",
+                raiden_job_name,
+                offload_logical_blocks_capacity,
+                self._slru.protected_cap,
+                slru_probation_frac,
+                slru_promote_hits,
+            )
 
     # -- sub-hash / block-id expansion ----------------------------------
 
@@ -618,8 +629,12 @@ class RaidenOffloadingManager(OffloadingManager):
         return out
 
     def _expand_device_blocks(self, device_block_ids: list[int]) -> list[int]:
+        # The only place a scheduler block ID becomes a device row: callers
+        # keep and report the scheduler's IDs.
         f = self._device_block_size_factor
-        return [b * f + i for b in device_block_ids for i in range(f)]
+        stride = self._device_row_stride
+        offset = getattr(self, "_device_row_offset", 0)
+        return [(b * f + i) * stride + offset for b in device_block_ids for i in range(f)]
 
     # -- pin bookkeeping -------------------------------------------------
 
@@ -720,16 +735,9 @@ class RaidenOffloadingManager(OffloadingManager):
     # -- OffloadingManager contract --------------------------------------
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
-        self._live_req_ids.add(req_context.req_id)
         return RequestOffloadingContext()
 
-    def on_request_finished(self, req_context: ReqContext) -> None:
-        self._live_req_ids.discard(req_context.req_id)
-        self._unloadable.pop(req_context.req_id, None)
-
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        if key in self._unloadable.get(req_context.req_id, ()):
-            return LookupResult.MISS
         if key in self._inflight_store_keys:
             return LookupResult.HIT_PENDING
         sub_hashes = self._sub_hashes(key)
@@ -787,6 +795,24 @@ class RaidenOffloadingManager(OffloadingManager):
             self._remote_slices.update(remote_slices)
         return LookupResult.HIT
 
+    def host_resident_prefix(self, keys: list[OffloadKey]) -> int:
+        """Counts the leading keys whose every sub-block is in the host pool.
+
+        Reads the directory through ``_probe``: no pin is taken and the LRU
+        order stays as it is. The store's lookup halts at the first miss, and
+        an entry that is not on the host (a save in flight, a peer's block, a
+        storage-tier block) also ends the run.
+        """
+        if not keys:
+            return 0
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        resident = 0
+        for _, block in self._probe(self._expand_keys(list(keys))):
+            if block.status not in host:
+                break
+            resident += 1
+        return resident // self._device_block_size_factor
+
     def touch(self, keys, req_context: ReqContext) -> None:
         # A lookup pins what it finds and releasing drops the entry back at
         # the Most Recently Used position, so probe-then-release is the touch:
@@ -801,6 +827,8 @@ class RaidenOffloadingManager(OffloadingManager):
         # been asked about them, so the pool may still hold the same hash,
         # pinned by an in-flight job, and a release would drop that job's pin.
         skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
+        slru = self.__dict__.get("_slru")
+        touched_keys: list[OffloadKey] = []
         for key in keys:
             sub_hashes = self._sub_hashes(key)
             held = [
@@ -810,6 +838,12 @@ class RaidenOffloadingManager(OffloadingManager):
             ]
             if held:
                 self._store.release(held)
+                if slru is not None and len(held) == len(sub_hashes):
+                    touched_keys.append(key)
+        if slru is not None and touched_keys:
+            with self._eviction_lock:
+                for key in touched_keys:
+                    slru.record_hit(key)
 
     def prepare_load(self, keys, req_context: ReqContext) -> LoadStoreSpec:
         keys = list(keys)
@@ -878,59 +912,121 @@ class RaidenOffloadingManager(OffloadingManager):
                 # cleanly and the blocks recompute.
                 if local_hashes:
                     self._store.release(local_hashes)
-                lost_key = keys[idx // self._device_block_size_factor]
-                num_unloadable = self._record_unloadable(
-                    req_context.req_id, keys, {lost_key}
-                )
                 logger.warning(
                     "TPURaidenOffloadingConnector: prepare_load lost sub-block "
                     "%d of %d for request %s to eviction; the load job will fail "
-                    "cleanly, the blocks recompute, and this request is not "
-                    "offered %d of its %d keys again",
+                    "cleanly and the blocks recompute",
                     idx + 1,
                     len(sub_hashes),
                     req_context.req_id,
-                    num_unloadable,
-                    len(keys),
                 )
                 return RaidenLoadStoreSpec(keys, pinned=False)
             idx = resolved_to
         self._pending_remote_slices.update(remote_slices)
-        return RaidenLoadStoreSpec(
-            keys, key_sources=self._key_sources(keys, sub_hashes, remote_slices)
-        )
+        return RaidenLoadStoreSpec(keys)
 
-    def _key_sources(
-        self,
-        keys: list[OffloadKey],
-        sub_hashes: list[bytes],
-        remote_slices: Mapping[bytes, Any],
-    ) -> dict[OffloadKey, SubBlockSourceCounts]:
-        """The tier that `submit_load_job` reads each sub-block of each key from.
+    def unwind_prepared_load(self, spec: RaidenLoadStoreSpec) -> None:
+        """Gives back what a successful ``prepare_load`` took for ``spec``.
 
-        `remote_slices` has Raiden's location record of each sub-block that is not
-        read from the host pool: a peer's block (`REMOTE`) or a storage block.
+        For a caller that prepared the load and will not submit it: one
+        release per local sub-hash, the pins that prepare took, and the peer
+        or storage slices it set aside. A pin another request holds on the
+        same entry is a count of its own and stays.
         """
-        factor = self._device_block_size_factor
-        if not remote_slices:
-            # The common load, all in the host pool: one tuple for every key.
-            all_host: SubBlockSourceCounts = ((CacheHitSource.HOST, factor),)
-            return dict.fromkeys(keys, all_host)
-        key_sources: dict[OffloadKey, SubBlockSourceCounts] = {}
-        for key_idx, key in enumerate(keys):
-            sources = []
-            for sub_hash in sub_hashes[key_idx * factor : (key_idx + 1) * factor]:
-                block = remote_slices.get(sub_hash)
-                if block is None:
-                    sources.append(CacheHitSource.HOST)
-                elif block.status == self._block_status.REMOTE:
-                    sources.append(CacheHitSource.P2P)
-                else:  # SHARED_STORAGE
-                    sources.append(CacheHitSource.DISK)
-            key_sources[key] = tuple(
-                (source, len(list(run))) for source, run in itertools.groupby(sources)
+        assert spec.pinned
+        local: list[bytes] = []
+        for sub_hash in self._expand_keys(spec.keys):
+            if self._pending_remote_slices.pop(sub_hash, None) is None:
+                local.append(sub_hash)
+        if local:
+            self._store.release(local)
+            slru = self.__dict__.get("_slru")
+            if slru is not None:
+                local_set = set(local)
+                with self._eviction_lock:
+                    for key in spec.keys:
+                        if all(h in local_set for h in self._sub_hashes(key)):
+                            slru.record_lru_refresh(key)
+
+    def held_stats(self) -> tuple[int, int, int, float | None]:
+        """Keys held, keys stored and evicted since startup, and the store time
+        (``time.time()``) of the oldest held key. Needs ``track_held``."""
+        assert self._held is not None
+        with self._eviction_lock:
+            oldest = next(iter(self._held.values()), None)
+            return len(self._held), self._held_stored, self._held_evicted, oldest
+
+    def slru_stats(self):
+        """Point-in-time ``SlruStats``, or ``None`` when SLRU is disabled."""
+        slru = self.__dict__.get("_slru")
+        if slru is None:
+            return None
+        with self._eviction_lock:
+            return slru.stats()
+
+    def demote_keys(self, keys: Iterable[OffloadKey]) -> int:
+        """Demote any protected SLRU keys back to probation (no-op if SLRU off)."""
+        slru = self.__dict__.get("_slru")
+        if slru is None:
+            return 0
+        demoted = 0
+        with self._eviction_lock:
+            for key in keys:
+                if slru.demote(key):
+                    demoted += 1
+        return demoted
+
+    def _slru_rescue_before_insert(self, keys: list[OffloadKey]) -> None:
+        """Refresh protected entries sitting near the LRU tail right before
+        ``insert()`` so one-shot probation entries are evicted instead.
+
+        Uses pin-balanced ``lookup`` + ``release`` (Δpin == 0, never holding
+        ``_eviction_lock`` across C++ ``KVCacheStore`` calls).
+        """
+        slru = self.__dict__.get("_slru")
+        if slru is None or not keys:
+            return
+        exclude: set[OffloadKey] = set(keys) | self._inflight_store_keys
+        for admission in self._admissions.values():
+            exclude.update(admission.keys)
+        with self._eviction_lock:
+            new_count = sum(1 for key in keys if not slru.contains(key))
+            if new_count <= 0:
+                return
+            to_rescue = slru.rescue_candidates(
+                new_count,
+                exclude=exclude,
+                max_rescues=max(64, new_count * 16),
             )
-        return key_sources
+        if not to_rescue:
+            return
+        skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
+        factor = self._device_block_size_factor
+        sub_hashes = self._expand_keys(to_rescue)
+        key_ok = [True] * len(to_rescue)
+        pos = 0
+        total = len(sub_hashes)
+        while pos < total:
+            matched = self._store.lookup(sub_hashes[pos:])
+            local_hashes: list[bytes] = []
+            try:
+                for sub_hash, block in matched:
+                    if block.status in skip:
+                        break
+                    local_hashes.append(sub_hash)
+            finally:
+                if local_hashes:
+                    self._store.release(local_hashes)
+            pos += len(local_hashes)
+            if pos < total:
+                key_ok[pos // factor] = False
+                pos += 1
+        with self._eviction_lock:
+            for key, ok in zip(to_rescue, key_ok):
+                if ok:
+                    slru.mark_rescued(key)
+                else:
+                    slru.mark_missing(key)
 
     def prepare_store(self, keys, req_context: ReqContext) -> PrepareStoreOutput | None:
         # The Raiden directory is the sole authority on what is stored: probe
@@ -945,22 +1041,15 @@ class RaidenOffloadingManager(OffloadingManager):
         # or whose recall found no host room. The save puts it back in host
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
-        keys_to_store: list[OffloadKey] = []
-        resident_statuses = (
-            self._block_status.HOST,
-            self._block_status.HOST_AND_HBM,
-            self._block_status.REMOTE,
-        )
-        for key in keys:
-            if key in self._inflight_store_keys:
-                continue
-            sub_hashes = self._sub_hashes(key)
-            matches = self._probe(sub_hashes)
-            if len(matches) == len(sub_hashes) and all(
-                block.status in resident_statuses for _, block in matches
-            ):
-                continue
-            keys_to_store.append(key)
+        if self.__dict__.get("_victim_mode", False):
+            # QWEN4_EXP_HOST_TIER_POLICY=victim: nothing is stored on compute.
+            # The caller's bookkeeping advances as for an all-resident batch;
+            # blocks reach the host only through prepare_victim_store, when
+            # HBM evicts them (offload/victim.py).
+            return PrepareStoreOutput(
+                keys_to_store=[], store_spec=RaidenLoadStoreSpec([]), evicted_keys=[]
+            )
+        keys_to_store = self._keys_needing_store(keys)
         if len(keys_to_store) > self._capacity_keys:
             return None
         # Atomic admission happens at job-submit time via insert; in-flight
@@ -972,6 +1061,62 @@ class RaidenOffloadingManager(OffloadingManager):
             store_spec=RaidenLoadStoreSpec(keys_to_store),
             evicted_keys=[],
         )
+
+    def set_victim_mode(self, on: bool) -> None:
+        """Victim policy: prepare_store stores nothing; see prepare_victim_store."""
+        self.__dict__["_victim_mode"] = bool(on)
+
+    def _keys_needing_store(self, keys) -> list[OffloadKey]:
+        """Keys not in flight and not wholly resident (host or a peer). The
+        probe pins then releases, so a resident key moves to the LRU's MRU
+        end, which is the victim policy's order for a key evicted again."""
+        keys_to_store: list[OffloadKey] = []
+        resident_statuses = (
+            self._block_status.HOST,
+            self._block_status.HOST_AND_HBM,
+            self._block_status.REMOTE,
+        )
+        host_statuses = (
+            self._block_status.HOST,
+            self._block_status.HOST_AND_HBM,
+        )
+        slru = self.__dict__.get("_slru")
+        rehit_keys: list[OffloadKey] = []
+        skip_release = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
+        for key in keys:
+            if key in self._inflight_store_keys:
+                continue
+            sub_hashes = self._sub_hashes(key)
+            matches = self._probe(sub_hashes)
+            if len(matches) == len(sub_hashes) and all(
+                block.status in resident_statuses for _, block in matches
+            ):
+                if slru is not None and all(
+                    block.status in host_statuses for _, block in matches
+                ):
+                    held = [
+                        h
+                        for h, blk in self._store.lookup(sub_hashes)
+                        if blk.status not in skip_release
+                    ]
+                    if held:
+                        self._store.release(held)
+                        if len(held) == len(sub_hashes):
+                            rehit_keys.append(key)
+                continue
+            keys_to_store.append(key)
+        if slru is not None and rehit_keys:
+            with self._eviction_lock:
+                for key in rehit_keys:
+                    slru.record_hit(key)
+        return keys_to_store
+
+    def prepare_victim_store(self, keys) -> list[OffloadKey]:
+        """Admission for blocks HBM is evicting (victim policy): the keys to
+        store now, marked in flight. At most the tier's capacity per call."""
+        keys_to_store = self._keys_needing_store(keys)[: self._capacity_keys]
+        self._inflight_store_keys.update(keys_to_store)
+        return keys_to_store
 
     def _sub_hash_to_offload_key(
         self, sub_hash: bytes
@@ -1000,6 +1145,11 @@ class RaidenOffloadingManager(OffloadingManager):
                 if parsed is None:
                     continue
                 key, sub_idx = parsed
+                if self._held is not None and self._held.pop(key, None) is not None:
+                    self._held_evicted += 1
+                slru = self.__dict__.get("_slru")
+                if slru is not None:
+                    slru.on_evict(key)
                 sub_indices = self._evicted_sub_hashes.setdefault(key, set())
                 if not sub_indices:
                     # Report eviction on the first sub-block loss: the logical
@@ -1052,9 +1202,12 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def shutdown(self) -> None:
         # Unregister first: the callback runs on a Raiden-owned thread and
-        # must not fire into a half-torn-down manager while jobs drain.
+        # must not fire into a half-torn-down manager while jobs drain. The
+        # binding takes a callable only (`set_eviction_callback(self,
+        # callback: object)` rejects None with a TypeError, which aborted the
+        # connector's shutdown before the drain), so swap in a no-op.
         if self._supports_eviction_callback:
-            self._store.set_eviction_callback(None)
+            self._store.set_eviction_callback(_ignore_evictions)
         if self._admissions:
             self.drain_jobs(set(self._admissions.keys()))
 
@@ -1074,30 +1227,6 @@ class RaidenOffloadingManager(OffloadingManager):
         account for fails the job closed (rollback + recompute).
         """
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
-        # A live load (a peer or storage-tier read) owns these sub-hashes in
-        # `_hash_to_admission`; admitting them would steal its completions.
-        held_keys = {
-            key
-            for key in keys
-            if any(
-                sub_hash in self._hash_to_admission
-                for sub_hash in self._sub_hashes(key)
-            )
-        }
-        if held_keys:
-            self._inflight_store_keys.difference_update(held_keys)
-            kept = [
-                (key, block_id)
-                for key, block_id in zip(keys, device_block_ids)
-                if key not in held_keys
-            ]
-            keys = [key for key, _ in kept]
-            device_block_ids = [block_id for _, block_id in kept]
-            if not keys:
-                self._finished.append(
-                    FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=True)
-                )
-                return
         with self._eviction_lock:
             for key in keys:
                 self._evicted_sub_hashes.pop(key, None)
@@ -1112,6 +1241,8 @@ class RaidenOffloadingManager(OffloadingManager):
             )
             for dev_id in device_ids
         ]
+        if self.__dict__.get("_slru") is not None:
+            self._slru_rescue_before_insert(keys)
         if not self._store.insert(sub_hashes, slices, on_host=False):
             # Atomically rolled back inside Raiden; no DMA save was issued.
             logger.warning(
@@ -1177,6 +1308,13 @@ class RaidenOffloadingManager(OffloadingManager):
         self._admissions[job_id] = admission
         for sub_hash in to_save:
             self._hash_to_admission[sub_hash] = admission
+        slru = self.__dict__.get("_slru")
+        if slru is not None:
+            saved_set = set(to_save)
+            with self._eviction_lock:
+                for key in keys:
+                    if any(h in saved_set for h in self._sub_hashes(key)):
+                        slru.record_insert(key)
 
     def submit_load_job(
         self,
@@ -1208,38 +1346,30 @@ class RaidenOffloadingManager(OffloadingManager):
         # pinned in the local host pool. The slice is the only record of a peer
         # block — read_remote writes nothing to the local directory, so no live
         # probe could rediscover it. Only the BYTES are non-local: every
-        # destination is one of this instance's HBM blocks. The destination
+        # destination is one of this instance's HBM blocks. The two destination
         # lists are disjoint subsequences of `device_ids`, each preserving its
         # batch's hash-to-block pairing, because load() and read_remote() both
-        # require block_hashes[i] to line up with device_block_ids[i].
-        peer_batches: defaultdict[object, _ReadBatch] = defaultdict(_ReadBatch)
-        storage_batch = _ReadBatch()
+        # require block_hashes[i] to line up with device_block_ids[i]. One
+        # read_remote call takes a peer's slices and storage slices together.
+        remote_hashes: list[bytes] = []
+        remote_slices: list[object] = []
+        dst_device_ids_for_remote: list[int] = []
         local_hashes: list[bytes] = []
         dst_device_ids_for_local: list[int] = []
         for sub_hash, dev_id in zip(sub_hashes, device_ids):
-            block: Any = self._pending_remote_slices.pop(sub_hash, None)
-            if block is None:
+            block = self._pending_remote_slices.pop(sub_hash, None)
+            if block is not None:
+                remote_hashes.append(sub_hash)
+                remote_slices.append(block)
+                dst_device_ids_for_remote.append(dev_id)
+            else:
                 local_hashes.append(sub_hash)
                 dst_device_ids_for_local.append(dev_id)
-            elif block.status == self._block_status.REMOTE:
-                peer_batches[block.raiden_id].add(sub_hash, block, dev_id)
-            else:  # SHARED_STORAGE
-                storage_batch.add(sub_hash, block, dev_id)
-        # One read_remote call takes a single peer's slices; storage slices
-        # may join any call, so they go with the first peer's, or alone when
-        # no peer is involved.
-        remote_batches = list(peer_batches.values())
-        if storage_batch.hashes:
-            if remote_batches:
-                remote_batches[0].extend(storage_batch)
-            else:
-                remote_batches.append(storage_batch)
-        remote_hashes = [h for batch in remote_batches for h in batch.hashes]
 
         def _fail_launch(
             what: str, failed_hashes: list[bytes], in_flight: list[bytes]
         ) -> None:
-            # failed_hashes: the refused batch and every batch not yet launched.
+            # failed_hashes is the batch whose launch failed.
             logger.error(
                 "TPURaidenOffloadingConnector: load job %d (req %s): %s launch failed "
                 "(%d local, %d remote sub-blocks)",
@@ -1262,19 +1392,16 @@ class RaidenOffloadingManager(OffloadingManager):
                 failed_sub_hashes=list(failed_hashes),
             )
             if in_flight:
-                # Earlier launches succeeded: the job must stay non-terminal
-                # until their transfers resolve, then the finalizer runs the
-                # failure cleanup exactly once. Like a launched job, it holds
-                # every sub-hash the finalizer will release, launched or not,
-                # so no other job admits one in the meantime.
+                # The other launch already succeeded: the job must stay
+                # non-terminal until its transfer resolves, then the
+                # finalizer runs the failure cleanup exactly once.
                 self._admissions[job_id] = admission
-                for sub_hash in sub_hashes:
+                for sub_hash in in_flight:
                     self._hash_to_admission[sub_hash] = admission
                 return
             # Nothing in flight: immediately terminal. The finalizer keeps
             # HOST entries intact, deletes freshly installed REMOTE entries
             # (landing blocks freed, the registry keeps the peer mapping),
-            # and marks the failed keys unloadable for this request,
             # matching a polled failure.
             self._finalize(admission)
 
@@ -1283,19 +1410,11 @@ class RaidenOffloadingManager(OffloadingManager):
         ):
             _fail_launch("load()", local_hashes, [])
             return
-        in_flight = list(local_hashes)
-        for batch in remote_batches:
-            if not self._store.read_remote(
-                batch.hashes, batch.slices, batch.device_ids
-            ):
-                launched = set(in_flight)
-                _fail_launch(
-                    "read_remote()",
-                    [h for h in remote_hashes if h not in launched],
-                    in_flight,
-                )
-                return
-            in_flight.extend(batch.hashes)
+        if remote_hashes and not self._store.read_remote(
+            remote_hashes, remote_slices, dst_device_ids_for_remote
+        ):
+            _fail_launch("read_remote()", remote_hashes, local_hashes)
+            return
         admission = Admission(
             job_id=job_id,
             op=AdmissionOp.LOAD,
@@ -1338,14 +1457,48 @@ class RaidenOffloadingManager(OffloadingManager):
             self._store.release(held)
         if admission.op == AdmissionOp.STORE:
             self._inflight_store_keys.difference_update(admission.keys)
+            slru = self.__dict__.get("_slru")
+            if success and (self._held is not None or slru is not None):
+                now = time.time()
+                with self._eviction_lock:
+                    for key in admission.keys:
+                        if self._held is not None and key not in self._held:
+                            self._held[key] = now
+                            self._held_stored += 1
+                        if slru is not None:
+                            slru.record_insert(key)
+            saved = set(admission.saved_sub_hashes)
             self._finished.append(
                 FinishedJob(
-                    job_id=admission.job_id, op=AdmissionOp.STORE, success=success
+                    job_id=admission.job_id,
+                    op=AdmissionOp.STORE,
+                    success=success,
+                    stored_keys=(
+                        [
+                            key
+                            for key in admission.keys
+                            if all(h in saved for h in self._sub_hashes(key))
+                        ]
+                        if success
+                        else []
+                    ),
                 )
             )
         else:
-            if admission.failed:
-                self._mark_unloadable(admission)
+            slru = self.__dict__.get("_slru")
+            if success and slru is not None:
+                local_keys = [
+                    key
+                    for key in admission.keys
+                    if all(
+                        h not in admission.remote_sub_hashes
+                        for h in self._sub_hashes(key)
+                    )
+                ]
+                if local_keys:
+                    with self._eviction_lock:
+                        for key in local_keys:
+                            slru.record_hit(key)
             self._finished.append(
                 FinishedJob(
                     job_id=admission.job_id,
@@ -1357,70 +1510,6 @@ class RaidenOffloadingManager(OffloadingManager):
                     ),
                 )
             )
-
-    def _mark_unloadable(self, admission: Admission) -> None:
-        """Stop offering this load's failed keys to the request that owns it.
-
-        Starts from the keys with a failed sub-hash (see `_record_unloadable`
-        for what else is recorded). A poisoned-only admission is not marked;
-        its source was fine, its destination was reclaimed.
-        """
-        failed = set(admission.failed_sub_hashes)
-        failed_keys = {
-            key
-            for key in admission.keys
-            if any(sub_hash in failed for sub_hash in self._sub_hashes(key))
-        }
-        if not failed_keys:
-            return
-        num_unloadable = self._record_unloadable(
-            admission.req_id, admission.keys, failed_keys
-        )
-        if not num_unloadable:
-            return
-        logger.warning(
-            "TPURaidenOffloadingConnector: load job %d failed; request %s is not "
-            "offered %d of its %d keys again and recomputes them",
-            admission.job_id,
-            admission.req_id,
-            num_unloadable,
-            len(admission.keys),
-        )
-
-    def _record_unloadable(
-        self,
-        req_id: str | None,
-        keys: list[OffloadKey],
-        failed_keys: set[OffloadKey],
-    ) -> int:
-        """Record a failed load's keys as unloadable for `req_id`.
-
-        `keys` is the load as the offloading scheduler built it: each KV cache
-        group's chunks in order. A group with a failed key is recorded from
-        that key to the end of the group. The keys before it stay loadable, so
-        on the retry step the request reloads that prefix (the scheduler frees
-        the blocks this load landed) and recomputes from the failure. The keys
-        after it are recorded too: a sliding-window group's load can start one
-        chunk before the window its lookup checked, and recording only that
-        chunk would leave the checked window a hit, offering the same load
-        again. Groups without a failed key, and other requests, keep hitting.
-
-        Nothing is recorded once the request finished: no on_request_finished
-        would come to clear it. Returns the number of keys recorded.
-        """
-        if req_id is None or req_id not in self._live_req_ids:
-            return 0
-        failed_groups: set[int] = set()
-        unloadable: list[OffloadKey] = []
-        for key in keys:
-            group_idx = get_offload_group_idx(key)
-            if key in failed_keys:
-                failed_groups.add(group_idx)
-            if group_idx in failed_groups:
-                unloadable.append(key)
-        if unloadable:
-            self._unloadable.setdefault(req_id, set()).update(unloadable)
-        return len(unloadable)
 
     def _poll_once(self) -> None:
         if not self._admissions:
@@ -1538,7 +1627,9 @@ class RaidenOffloadingManager(OffloadingManager):
         self._finished = []
         return finished
 
-    def drain_jobs(self, job_ids: set[int]) -> list[FinishedJob]:
+    def drain_jobs(
+        self, job_ids: set[int], deadline: float | None = None
+    ) -> list[FinishedJob]:
         """Drain in-flight DMA transfers to safely reclaim HBM blocks before reuse.
 
         Synchronously waits until the specified launched jobs complete (bounded
@@ -1550,6 +1641,9 @@ class RaidenOffloadingManager(OffloadingManager):
         remain live until hardware completion, but the finalizer treats them as
         terminal failures to prevent committing corrupted/torn bytes from reused
         blocks. Poisoned jobs are considered drained on subsequent calls.
+
+        ``deadline`` (a ``time.perf_counter()`` value) replaces the timeout,
+        so several managers can drain against one bound.
         """
         # Suppress retries for draining jobs: source blocks are being reclaimed,
         # so subsequent reads would transfer invalid/overwritten data.
@@ -1557,7 +1651,8 @@ class RaidenOffloadingManager(OffloadingManager):
             admission = self._admissions.get(job_id)
             if admission is not None:
                 admission.retries_left = 0
-        deadline = time.perf_counter() + _DRAIN_TIMEOUT_S
+        if deadline is None:
+            deadline = time.perf_counter() + _DRAIN_TIMEOUT_S
         drained: list[FinishedJob] = []
         while True:
             self._poll_once()
@@ -1598,9 +1693,6 @@ def derive_offload_namespace(
     num_kv_cache_tensors: int,
     cp_geometry: tuple[int, ...] = (),
     block_major_contract: BlockMajorContract | None = None,
-    offloaded_group_ids: tuple[int, ...] | None = None,
-    kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
-    drafter_model: tuple[str | None, str | None] | None = None,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1609,16 +1701,11 @@ def derive_offload_namespace(
     hashing all configuration parameters that alter binary KV cache layout:
     - Model identity: model name, revision, quantization.
     - KV cache geometry: KV data type, kernel block size, per-block tensor shape,
-      device block size, cache group/tensor counts, and which groups are
-      offloaded when that is not all of them.
+      device block size, and cache group/tensor counts.
     - Distributed topology: world size (TP/PP) and context parallelism geometry
       (pcp_size, dcp_size, interleave_size) which alters rank-local token placement.
     - Hash scheme: prefix caching algorithm and namespace version salt.
     - Layout contract: block-major layout version, row bytes, and logical fingerprint.
-    - Multi-shape layouts: the number of full-attention (K/V) layers of each
-      geometry (`multi_shapes_kv_leaf_counts`), when there are any.
-    - Speculative decoding: the drafter model and revision, whose K/V layers
-      are stored with the target's.
 
     Returns:
         A 16-byte SHA-256 digest unique to this engine and layout configuration.
@@ -1663,20 +1750,6 @@ def derive_offload_namespace(
             block_major_contract.bundle_row_bytes,
             block_major_contract.logical_fingerprint,
         )
-    if offloaded_group_ids is not None and offloaded_group_ids != tuple(
-        range(num_kv_cache_groups)
-    ):
-        # vLLM offloads only the prefix-cacheable groups; an engine that skips
-        # a group never stores its keys, so a peer expecting them would miss
-        # on every block.
-        material_fields += ("tpu-raiden-offload-ns3-groups", offloaded_group_ids)
-    if kv_leaf_counts:
-        # The shape set keeps one entry per distinct array; drafters of other
-        # depths hold other bytes per block.
-        material_fields += ("tpu-raiden-offload-ns4-kv-leaves", kv_leaf_counts)
-    if drafter_model is not None:
-        # Two drafters of one geometry store different K/V.
-        material_fields += ("tpu-raiden-offload-ns5-drafter", drafter_model)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -1690,202 +1763,39 @@ def is_multi_shapes_geometry(per_block_shape: object) -> bool:
     return isinstance(per_block_shape, (set, frozenset))
 
 
-def _attention_backend_page(
-    vllm_config: VllmConfig,
-    spec: AttentionSpec,
-    *,
-    selector_head_size: int,
-    use_mla: bool,
-    has_sliding_window: bool,
-    kernel_block_size: int | None = None,
-) -> tuple[int, tuple[int, ...]]:
-    """`(kernel_block_size, page_shape)` of an attention cache of `spec`, as
-    the runner lays it out.
-
-    The backend is the one that lays out the plain `Attention` caches in the
-    runner (`TpuPlatform._find_dense_attention_backend`). The engine core
-    instantiates no model, so there it is selected as such a layer selects
-    it, from `selector_head_size`, `use_mla` and `has_sliding_window`.
-    `kernel_block_size` defaults to the block size the backend shares with
-    `spec.block_size`; `page_shape` is one kernel block of the backend's
-    `get_kv_cache_shape`, padding and KV cache layout included.
-    """
-    from vllm.config import set_current_vllm_config
-    from vllm.v1.worker.utils import select_common_block_size
-
-    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-
-    attn_backend = TpuPlatform._find_dense_attention_backend(vllm_config)
-    # Every call below resolves the KV cache layout, which falls through to
-    # the KV connector and so needs a current config.
-    with set_current_vllm_config(vllm_config):
-        if attn_backend is None:
-            from vllm.v1.attention.selector import get_attn_backend
-
-            attn_backend = get_attn_backend(
-                head_size=selector_head_size,
-                dtype=cast("torch.dtype", vllm_config.model_config.dtype),
-                kv_cache_dtype=vllm_config.cache_config.cache_dtype,
-                use_mla=use_mla,
-                has_sliding_window=has_sliding_window,
-            )
-        assert attn_backend is not None, (
-            "TPURaidenOffloadingConnector: requires a non-SSM attention backend"
-        )
-        assert not attn_backend.is_ssm(), (
-            "TPURaidenOffloadingConnector: resolved attention backend is SSM: "
-            f"{attn_backend.get_name()}"
-        )
-        block_size = (
-            select_common_block_size(spec.block_size, [attn_backend])
-            if kernel_block_size is None
-            else kernel_block_size
-        )
-        full_5d_shape = attn_backend.get_kv_cache_shape(
-            num_blocks=1,
-            block_size=block_size,
-            num_kv_heads=spec.num_kv_heads,
-            head_size=spec.head_size,
-            cache_dtype_str=spec.dtype,
-        )
-    return block_size, tuple(full_5d_shape[1:])
-
-
-def multi_shapes_leaf_block_shape(
-    vllm_config: VllmConfig, leaf: KVCacheSpec
-) -> tuple[int, ...] | None:
-    """Per-block geometry one leaf spec adds to a multi-shape KV layout.
-
-    - MLA cache: ``(num_states, num_kv_heads, head_size)``, one row per token.
-    - Any other full-attention cache (a speculative drafter's K/V layers):
-      the attention backend's page shape (`_attention_backend_page`)
-      followed by `leaf.page_size_bytes`. The TPU attention backends allocate
-      K and V fused in one array whose leading dimension is the block, so the
-      leaf is one array registered as whole pages. The backend shape carries
-      the head and lane padding and the KV cache layout; `page_size_bytes`
-      carries any `page_size_padded`, which can exceed the backend page (the
-      runner pads every attention spec to the largest page).
-    - Sliding-window MLA caches (DSv4) add no shape: they ride on the MLA
-      anchor block.
-
-    Raises NotImplementedError for a leaf the per-array path cannot register.
-    """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
-
-    if isinstance(leaf, SlidingWindowMLASpec):
-        return None
-    if isinstance(leaf, MLAAttentionSpec):
-        return (leaf.num_states, leaf.num_kv_heads, leaf.head_size)
-    if not isinstance(leaf, FullAttentionSpec):
-        raise NotImplementedError(
-            "TPURaidenOffloadingConnector: a multi-shape KV layout supports "
-            "MLA-family and full-attention layers only; got "
-            f"{type(leaf).__name__} (a sliding-window layer needs "
-            "--disable-hybrid-kv-cache-manager to share the full-attention group)"
-        )
-    if leaf.head_size_v != leaf.head_size:
-        raise NotImplementedError(
-            "TPURaidenOffloadingConnector: a full-attention leaf in a multi-shape "
-            f"KV layout needs equal K/V widths; got head_size={leaf.head_size}, "
-            f"head_size_v={leaf.head_size_v}"
-        )
-    _, page_shape = _attention_backend_page(
-        vllm_config,
-        leaf,
-        selector_head_size=leaf.head_size,
-        use_mla=False,
-        has_sliding_window=leaf.sliding_window is not None,
-        kernel_block_size=leaf.block_size,
-    )
-    return (*page_shape, leaf.page_size_bytes)
-
-
 def _resolve_multi_shapes_kv_geometry(
-    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+    kv_cache_config: KVCacheConfig,
 ) -> tuple[int, set[tuple[int, ...]], set[object], int]:
-    """Geometry of a multi-shape KV layout:
-    `(block_size, per_block_shapes, kv_dtypes, block_size)`, one
-    `multi_shapes_leaf_block_shape` entry per distinct array.
-
-    MLA-family leaves are read from `kv_cache_config`. Every other leaf is
-    read from the per-layer specs of all workers
-    (`record_all_ranks_leaf_kv_cache_specs`): the scheduler's config keeps
-    one spec per `UniformTypeKVCacheSpecs` group, where a drafter's K/V
-    layers hide behind the target's MLA leaf, and only the scheduler's
-    geometry keys the offload namespace. The scheduler still sees one MLA
-    leaf per group (#3688).
-
-    `resolve_kernel_geometry` calls it only when `has_multi_shapes_kv_caches`
-    holds, so full-attention leaves come here only next to MLA-family
-    layers of two or more geometries.
-    """
     from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
 
-    mla_family = (MLAAttentionSpec, SlidingWindowMLASpec)
-    leaves = [
+    groups = kv_cache_config.kv_cache_groups
+    for group in groups:
+        for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec):
+            assert isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec)), (
+                "TPURaidenOffloadingConnector: an aliased KV "
+                "layout has only MLA-family layers; got "
+                f"{type(leaf).__name__}"
+            )
+
+    mla_leaves = [
         leaf
-        for group in kv_cache_config.kv_cache_groups
+        for group in groups
         for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec)
-        if isinstance(leaf, mla_family)
+        if isinstance(leaf, MLAAttentionSpec)
     ]
-    leaves.extend(
-        dict.fromkeys(
-            leaf
-            for leaf in _require_all_ranks_leaf_kv_cache_specs()
-            if not isinstance(leaf, mla_family)
-        )
-    )
-    # One entry per full-attention cache (MLA or K/V); validates every leaf.
+    assert mla_leaves
+    anchor_block_sizes = sorted({leaf.block_size for leaf in mla_leaves})
+    assert len(anchor_block_sizes) == 1
+    block_size = anchor_block_sizes[0]
+
+    # One entry per full-attention MLA cache.
     per_block_shapes: set[tuple[int, ...]] = set()
     kv_dtypes: set[object] = set()
-    for leaf in leaves:
-        shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
-        if shape is not None:
-            per_block_shapes.add(shape)
-            kv_dtypes.add(leaf.dtype)
-
-    # Full-attention leaves (MLA ones included) anchor the block size.
-    anchors = [leaf for leaf in leaves if isinstance(leaf, FullAttentionSpec)]
-    if not anchors:
-        raise ValueError(
-            "TPURaidenOffloadingConnector: a multi-shape KV layout has no "
-            "full-attention layer"
-        )
-    anchor_block_sizes = sorted({leaf.block_size for leaf in anchors})
-    if len(anchor_block_sizes) != 1:
-        raise ValueError(
-            "TPURaidenOffloadingConnector: full-attention layers of a multi-shape "
-            f"KV layout disagree on block size: {anchor_block_sizes}"
-        )
-    block_size = anchor_block_sizes[0]
+    for leaf in mla_leaves:
+        shape = (leaf.num_states, leaf.num_kv_heads, leaf.head_size)
+        per_block_shapes.add(shape)
+        kv_dtypes.add(leaf.dtype)
     return block_size, per_block_shapes, kv_dtypes, block_size
-
-
-def multi_shapes_kv_leaf_counts(
-    vllm_config: VllmConfig,
-) -> tuple[tuple[tuple[int, ...], int], ...]:
-    """How many full-attention (K/V) layers of all workers have each
-    `multi_shapes_leaf_block_shape` geometry, sorted by geometry.
-
-    The shape set of a multi-shape layout keeps one entry per distinct
-    array, so two drafters of the same K/V geometry and different depths
-    give the same set, while a block holds different bytes. The counts key
-    the offload namespace too. Read from the recorded per-layer specs, so
-    the scheduler and the workers count alike.
-    """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
-
-    leaves = Counter(
-        leaf
-        for leaf in _require_all_ranks_leaf_kv_cache_specs()
-        if not isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec))
-    )
-    counts: Counter[tuple[int, ...]] = Counter()
-    for leaf, count in leaves.items():
-        shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
-        if shape is not None:
-            counts[shape] += count
-    return tuple(sorted(counts.items()))
 
 
 def resolve_attention_geometry(
@@ -1903,18 +1813,12 @@ def resolve_attention_geometry(
     Multi-kv-shape models are handled by `resolve_kernel_geometry`.
     """
     from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.worker.utils import select_common_block_size
 
-    from vllm_torchtpu.kv_cache_materializer import compresses_rows
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
     groups = kv_cache_config.kv_cache_groups
     assert groups, "TPURaidenOffloadingConnector: no KV cache groups"
-    # The geometry below is derived from the full `block_size`, while a
-    # row-compressing spec's page stores block_size // tokens_per_state rows.
-    if any(compresses_rows(g.kv_cache_spec) for g in groups):
-        raise NotImplementedError(
-            "TPURaidenOffloadingConnector does not support attention specs whose "
-            "page stores block_size // tokens_per_state rows"
-        )
 
     if len(groups) == 1:
         spec0 = groups[0].kv_cache_spec
@@ -1942,7 +1846,14 @@ def resolve_attention_geometry(
         )
         spec0 = attn_specs[0]
         assert all(
-            _attention_geometry_key(s) == _attention_geometry_key(spec0)
+            (s.block_size, s.num_kv_heads, s.head_size, s.dtype, s.page_size_bytes)
+            == (
+                spec0.block_size,
+                spec0.num_kv_heads,
+                spec0.head_size,
+                spec0.dtype,
+                spec0.page_size_bytes,
+            )
             for s in attn_specs
         ), "TPURaidenOffloadingConnector: attention groups disagree on geometry"
         # Ensure all groups share the unified pool's padded page size.
@@ -1953,16 +1864,42 @@ def resolve_attention_geometry(
             "padded page size"
         )
 
-    # Shape spec0 with the backend that lays out the plain `Attention` caches,
-    # as the runner does (the first backend when there are none).
-    model_config = vllm_config.model_config
-    kernel_block_size, per_block_shape = _attention_backend_page(
-        vllm_config,
-        spec0,
-        selector_head_size=model_config.get_head_size(),
-        use_mla=model_config.use_mla,
-        has_sliding_window=False,
+    from vllm.config import set_current_vllm_config
+
+    attn_backend = TpuPlatform._find_non_ssm_backend(vllm_config)
+    if attn_backend is None:
+        # In the EngineCore process, the model is not instantiated, so
+        # _find_non_ssm_backend returns None. Resolve the attention backend
+        # directly via get_attn_backend using the model configuration.
+        from vllm.v1.attention.selector import get_attn_backend
+
+        model_config = vllm_config.model_config
+        with set_current_vllm_config(vllm_config):
+            attn_backend = get_attn_backend(
+                head_size=model_config.get_head_size(),
+                dtype=cast("torch.dtype", model_config.dtype),
+                kv_cache_dtype=vllm_config.cache_config.cache_dtype,
+                use_mla=model_config.use_mla,
+            )
+    assert attn_backend is not None, (
+        "TPURaidenOffloadingConnector: requires a non-SSM attention backend"
     )
+    assert not attn_backend.is_ssm(), (
+        "TPURaidenOffloadingConnector: resolved attention backend is SSM: "
+        f"{attn_backend.get_name()}"
+    )
+    # Both calls resolve the KV cache layout, which falls through to the KV
+    # connector and so needs a current config.
+    with set_current_vllm_config(vllm_config):
+        kernel_block_size = select_common_block_size(spec0.block_size, [attn_backend])
+        full_5d_shape = attn_backend.get_kv_cache_shape(
+            num_blocks=1,
+            block_size=kernel_block_size,
+            num_kv_heads=spec0.num_kv_heads,
+            head_size=spec0.head_size,
+            cache_dtype_str=spec0.dtype,
+        )
+    per_block_shape = tuple(full_5d_shape[1:])
     return spec0, kernel_block_size, per_block_shape
 
 
@@ -1975,8 +1912,11 @@ def resolve_kernel_geometry(
     Shared between the scheduler (capacity sizing, sub-hash factor) and worker ranks
     (device view reconstruction) to guarantee exact geometry parity.
     """
-    if has_multi_shapes_kv_caches():
-        return _resolve_multi_shapes_kv_geometry(vllm_config, kv_cache_config)
+    model_geometry = resolve_model_owned_pool_geometry(vllm_config, kv_cache_config)
+    if model_geometry is not None:
+        return model_geometry
+    if has_multi_shapes_kv_caches(vllm_config):
+        return _resolve_multi_shapes_kv_geometry(kv_cache_config)
     spec0, kernel_block_size, per_block_shape = resolve_attention_geometry(
         vllm_config, kv_cache_config
     )
@@ -1994,62 +1934,6 @@ def resolve_kernel_geometry(
             spec0.block_size,
         )
     return kernel_block_size, per_block_shape, spec0.dtype, spec0.block_size
-
-
-def _iter_named_kv_leaves(
-    kv_cache_config: KVCacheConfig,
-) -> Iterator[tuple[str, FullAttentionSpec]]:
-    """Yield `(layer_name, spec)` for each full-attention, non-MLA (K/V)
-    layer of `kv_cache_config`."""
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
-
-    for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        named = (
-            spec.kv_cache_specs.items()
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else ((name, spec) for name in group.layer_names)
-        )
-        for name, leaf in named:
-            if isinstance(leaf, FullAttentionSpec) and not isinstance(
-                leaf, MLAAttentionSpec
-            ):
-                yield name, leaf
-
-
-def check_kv_leaves_registered(
-    vllm_config: VllmConfig,
-    kv_cache_config: KVCacheConfig,
-    layer_page_bytes: Mapping[str, int],
-) -> None:
-    """Assert, for a multi-shape KV cache, that each full-attention (K/V)
-    layer of this worker is hashed and that its own array's page holds its
-    hashed backend page.
-
-    `layer_page_bytes` maps each layer name to the page bytes of the array
-    the runner allocated for it. The runner allocates a K/V layer with the
-    backend page of `TpuPlatform._find_dense_attention_backend`, so a hashed
-    page from any other backend does not match the layer's array, even when
-    another layer's array has its bytes. Single-shape layouts and layouts
-    without K/V layers are not checked.
-    """
-    kv_leaves = list(_iter_named_kv_leaves(kv_cache_config))
-    if not kv_leaves or not has_multi_shapes_kv_caches():
-        return
-    per_block_shapes = resolve_kernel_geometry(vllm_config, kv_cache_config)[1]
-    assert isinstance(per_block_shapes, set)
-    for name, leaf in kv_leaves:
-        shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
-        assert shape is not None and shape in per_block_shapes, (
-            f"TPURaidenOffloadingConnector: K/V layer {name!r} geometry {shape} "
-            f"is not in the hashed shapes {sorted(per_block_shapes)}"
-        )
-        page_bytes = math.prod(shape[:-1]) * leaf.dtype.itemsize
-        assert layer_page_bytes.get(name) == page_bytes, (
-            f"TPURaidenOffloadingConnector: K/V layer {name!r} has a "
-            f"{layer_page_bytes.get(name)}-byte array page, not the "
-            f"{page_bytes}-byte page hashed for it ({shape})"
-        )
 
 
 class RaidenStoreOffloadingWorker(OffloadingWorker):
@@ -2087,18 +1971,53 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         # backend, which is right only when the store has no storage tier:
         # with one, every save needs every worker to write its shard.
         backend_configs: Sequence[object] = (),
+        # Register each region as rows of this many bytes instead of whole
+        # pages (a host-tier class that keeps a page's leading bytes only).
+        row_bytes: int | None = None,
+        # Names the registration thread and log lines (a host-tier class).
+        label: str = "",
     ):
         import numpy as np
         import torch
 
         # Set before either branch below starts the registration thread.
         self._backend_configs = list(backend_configs)
+        self._label = label
+        self._row_bytes = row_bytes
 
         (kernel_block_size, per_block_shape, kv_dtype, device_block_size) = (
             resolve_kernel_geometry(vllm_config, kv_cache_config)
         )
         assert device_block_size % kernel_block_size == 0
         device_block_size_factor = device_block_size // kernel_block_size
+
+        if row_bytes is not None:
+            # Each region as a view of finer rows over its whole storage, at
+            # offset 0: row r is bytes [r * row_bytes, (r + 1) * row_bytes).
+            assert block_major_contract is None and device_block_size_factor == 1
+            assert isinstance(kv_dtype, torch.dtype)
+            itemsize = torch.empty(0, dtype=kv_dtype).element_size()
+            assert row_bytes % itemsize == 0, (row_bytes, itemsize)
+            row_tensors: list[torch.Tensor] = []
+            for kv_cache_tensor in kv_caches.tensors:
+                int8_view = kv_cache_tensor.tensor
+                page = kv_cache_tensor.page_size_bytes
+                assert page % row_bytes == 0, (page, row_bytes)
+                storage_bytes = int8_view.numel() * int8_view.element_size()
+                assert storage_bytes == int8_view.shape[0] * page, (
+                    storage_bytes,
+                    int8_view.shape[0],
+                    page,
+                )
+                row_tensors.append(
+                    torch.empty(0, dtype=kv_dtype, device=int8_view.device)
+                    .set_(int8_view.untyped_storage(), 0, (storage_bytes // itemsize,), (1,))
+                    .view(storage_bytes // row_bytes, row_bytes // itemsize)
+                )
+            self._init_registration(
+                row_tensors, host_blocks_to_allocate, controller_address, rank
+            )
+            return
 
         if is_multi_shapes_geometry(per_block_shape):
             # Branch for models whose kv cache consists of multiple tensors
@@ -2191,7 +2110,12 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
             )
             device_tensors.append(
                 torch.empty(0, dtype=kv_dtype, device=int8_view.device)
-                .set_(int8_view.untyped_storage())
+                .set_(
+                    int8_view.untyped_storage(),
+                    0,
+                    (storage_bytes // torch.empty(0, dtype=kv_dtype).element_size(),),
+                    (1,),
+                )
                 .view((num_kernel_blocks,) + per_block_shape)
             )
 
@@ -2216,7 +2140,8 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         self._stop_registration = threading.Event()
         self._register_thread = threading.Thread(
             target=self._register_loop,
-            name=f"raiden-offload-register-rank{rank}",
+            name=f"raiden-offload-register-rank{rank}"
+            + (f"-{self._label}" if self._label else ""),
             daemon=True,
         )
         self._register_thread.start()
@@ -2227,13 +2152,8 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         host, _, port = self._controller_address.rpartition(":")
         host = host.strip("[]")
         try:
-            with socket.create_connection((host, int(port)), timeout=1.0) as sock:
-                # Guard against TCP simultaneous-open loopback self-connect:
-                # if the target port lies inside the kernel's ephemeral range
-                # and no server is listening yet, the kernel can assign the
-                # destination port as the probe socket's own source port and
-                # connect the socket to itself.
-                return sock.getsockname() != sock.getpeername()
+            with socket.create_connection((host, int(port)), timeout=1.0):
+                return True
         except OSError:
             return False
 
@@ -2275,14 +2195,35 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
                     )
                     logger.info(
                         "TPURaidenOffloadingConnector: rank %d registered with offload "
-                        "controller at %s (%d host kernel blocks%s)",
+                        "controller at %s (%d host kernel blocks%s%s)",
                         self._rank,
                         self._controller_address,
                         self._host_blocks_to_allocate,
                         ", storage tier on" if self._backend_configs else "",
+                        f", tier class {self._label}" if self._label else "",
                     )
                     return
-                except Exception:
+                except Exception as exc:
+                    if (
+                        self._row_bytes is not None
+                        and "leading (block) dimension" in str(exc)
+                    ):
+                        # The installed Raiden refuses a view of finer rows
+                        # than the base buffer's. Retrying cannot help; the
+                        # class store's registration barrier fails startup.
+                        logger.error(
+                            "TPURaidenOffloadingConnector: rank %d: the installed "
+                            "Raiden refuses the %s class's view of %d-byte rows "
+                            "(%s). VLLM_TPU_OFFLOAD_TIER_KEY_ROWS needs a Raiden "
+                            "build that accepts a leading dimension that is a "
+                            "whole multiple of the base buffer's; startup fails "
+                            "at the class store's registration barrier.",
+                            self._rank,
+                            self._label,
+                            self._row_bytes,
+                            exc,
+                        )
+                        return
                     # A persistent failure escalates via the
                     # scheduler's construction barrier timeout.
                     logger.warning(
@@ -2308,13 +2249,13 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
             self._stop_registration.wait(delay)
             delay = min(delay * 2, 5.0)
 
-    def submit_store(self, job_id, device_ptrs, dst_spec) -> bool:
+    def submit_store(self, job_id, src_spec, dst_spec) -> bool:
         raise AssertionError(
             "TPURaidenOffloadingConnector: submit_store reached a worker; "
             "transfers are controller-driven and jobs must be stripped scheduler-side"
         )
 
-    def submit_load(self, job_id, src_spec, device_ptrs, expedited=False) -> bool:
+    def submit_load(self, job_id, src_spec, dst_spec) -> bool:
         raise AssertionError(
             "TPURaidenOffloadingConnector: submit_load reached a worker; transfers are "
             "controller-driven and jobs must be stripped scheduler-side"
@@ -2622,27 +2563,13 @@ class StorageRankCoords:
                 )
 
     @property
-    def engine_rank(self) -> int:
-        """This rank's index among its engine's workers, in [0, world_size).
-
-        vLLM lays an engine's ranks out PP x PCP x TP, so that is the group
-        coordinates in the same order. The store registers the worker under
-        it (node_id) and pairs P2P transfers on it -- this replica's worker k
-        reads from the peer's worker k -- so it must name the same KV shard
-        on every replica. The world rank does not: under data parallelism
-        with expert parallelism the torch.distributed world spans every
-        replica, making it `dp_rank * world_size + k`.
-        """
+    def storage_rank(self) -> int:
+        """Which of a block's shard files this rank writes."""
         return (
             self.pp_rank * (self.pcp_size * self.tp_size)
             + self.pcp_rank * self.tp_size
             + self.tp_rank
         )
-
-    @property
-    def storage_rank(self) -> int:
-        """Which of a block's shard files this rank writes: its engine rank."""
-        return self.engine_rank
 
     @property
     def storage_size(self) -> int:
@@ -2653,8 +2580,8 @@ class StorageRankCoords:
 def worker_storage_rank_coords() -> StorageRankCoords:
     """This worker's storage coordinates, read from its TP, PCP, and PP groups.
 
-    Not from the world rank, which under data parallelism counts every
-    replica's ranks; see `StorageRankCoords.engine_rank`.
+    Not from the world rank: with data parallelism that counts the ranks of
+    every replica, while storage paths are per TP, PCP, and PP rank.
     """
     from vllm.distributed import parallel_state
 
@@ -2802,8 +2729,10 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Verify CP scaling invariant: scheduler chunks at the logical all-CP-rank
         # block span, whereas KV cache specs are rank-local. Ensure tokens_per_block
         # scales by pcp_size * dcp_size so OffloadKey spans match scheduler blocks.
-        # config.groups holds only the offloaded groups (vLLM leaves out groups
-        # that are not prefix-cacheable), so pair them by group id.
+        # `config.groups` lists only the offloaded (prefix-cacheable) groups, so
+        # each is matched to its KV cache group by id, not by position: a
+        # non-cacheable group (e.g. a per-request circular buffer) ahead of an
+        # offloaded one would otherwise pair specs of different groups.
         for group_config in config.groups:
             group = kv_cache_config.kv_cache_groups[group_config.group_id]
             if isinstance(group.kv_cache_spec, AttentionSpec):
@@ -2846,6 +2775,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 config.worker_kv_bytes_per_block * self.world_size
             )
         assert bytes_per_block_all_ranks > 0
+        self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // bytes_per_block_all_ranks
         )
@@ -2873,7 +2803,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
 
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
-        speculative_config = vllm_config.speculative_config
         self.key_namespace = derive_offload_namespace(
             vllm_config,
             kernel_block_size=kernel_block_size,
@@ -2885,17 +2814,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             num_kv_cache_tensors=len(kv_cache_config.kv_cache_tensors),
             cp_geometry=cp_geometry,
             block_major_contract=self.block_major_contract,
-            offloaded_group_ids=tuple(group.group_id for group in config.groups),
-            kv_leaf_counts=(
-                multi_shapes_kv_leaf_counts(vllm_config)
-                if is_multi_shapes_geometry(per_block_shape)
-                else ()
-            ),
-            drafter_model=(
-                None
-                if speculative_config is None
-                else (speculative_config.model, speculative_config.revision)
-            ),
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
@@ -2924,43 +2842,353 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         dp_rank_local = vllm_config.parallel_config.data_parallel_rank_local
         if dp_rank_local is None:
             dp_rank_local = dp_rank
-        self.dp_rank = vllm_config.parallel_config.data_parallel_index
-        base_controller_port = int(
+        self._controller_port_base = int(
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
         )
-        self.raiden_controller_port = dp_rank_local + base_controller_port
-        if isinstance(self.raiden_controller_port, int):
-            ephemeral_low, ephemeral_high = _get_ephemeral_port_range()
-            if ephemeral_low <= self.raiden_controller_port <= ephemeral_high:
-                logger.warning(
-                    "TPURaidenOffloadingConnector: raiden_controller_port %d "
-                    "(base=%d + dp_rank_local=%d) falls inside the host "
-                    "ephemeral port range %d..%d (%s); a client socket on this "
-                    "host may claim the port before KVCacheStore binds it. Set "
-                    "'raiden_controller_port' in kv_connector_extra_config "
-                    "outside ip_local_port_range (for example, < %d such as %d).",
-                    self.raiden_controller_port,
-                    base_controller_port,
-                    dp_rank_local,
-                    ephemeral_low,
-                    ephemeral_high,
-                    _IP_LOCAL_PORT_RANGE_PATH,
-                    ephemeral_low,
-                    _DEFAULT_CONTROLLER_PORT,
-                )
+        self._dp_rank_local = dp_rank_local
+        self.raiden_controller_port = dp_rank_local + self._controller_port_base
         self.raiden_job_name = str(
             self.extra_config.get("raiden_job_name", f"vllm-offload-{config.engine_id}")
         )
         # Suffix by global DP rank to ensure distinct RaidenId and registry
         # entries across multi-node data parallel replicas.
-        if self.dp_rank:
-            self.raiden_job_name = f"{self.raiden_job_name}-dp{self.dp_rank}"
+        if dp_rank:
+            self.raiden_job_name = f"{self.raiden_job_name}-dp{dp_rank}"
 
-        self._manager: RaidenOffloadingManager | None = None
-        self._worker: RaidenStoreOffloadingWorker | None = None
+        # Host tier in size classes (VLLM_TPU_OFFLOAD_TIER_CLASSES): None when off.
+        self.tier_plan: TierPlan | None = None
+        if envs.VLLM_TPU_OFFLOAD_TIER_CLASSES:
+            self.tier_plan = self._build_tier_plan(
+                config, vllm_config, int(cpu_bytes_to_use)
+            )
+        elif (
+            envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS
+            or envs.VLLM_TPU_OFFLOAD_TIER_CHECK
+            or envs.VLLM_TPU_OFFLOAD_FP4
+        ):
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_KEY_ROWS, "
+                "VLLM_TPU_OFFLOAD_TIER_CHECK and VLLM_TPU_OFFLOAD_FP4 are modes of the host tier classes and "
+                "need VLLM_TPU_OFFLOAD_TIER_CLASSES=1"
+            )
+
+        self._manager: OffloadingManager | None = None
+        self._worker: OffloadingWorker | None = None
+
+    # -- host tier classes (offload/tier_classes.py) ---------------------------
+
+    def _build_tier_plan(
+        self, config: OffloadingConfig, vllm_config: VllmConfig, budget: int
+    ) -> TierPlan:
+        """The classes from every worker's own plan, refused outside the local
+        DRAM tier and outside the served geometry. A shared-memory host pool
+        is refused before this, with the flag or without."""
+        from vllm_torchtpu.models.qwen4_exp.offload import (
+            is_qwen4_exp,
+            tier_group_kind,
+        )
+        from vllm_torchtpu.offload.tier_classes import (
+            build_tier_plan,
+            check_served_plan,
+        )
+
+        refused = []
+        if self.global_registry_address:
+            refused.append("a global registry (global_registry_address)")
+        if self.kv_pool_group:
+            refused.append("a peer store group (kv_pool_group)")
+        if self.storage_config is not None:
+            refused.append("a storage tier (raiden_storage_path / RAIDEN_STORAGE_PATH)")
+        if self.block_major_contract is not None:
+            refused.append("the block-major pool (VLLM_TPU_BLOCK_MAJOR_KV)")
+        if not is_qwen4_exp(vllm_config):
+            refused.append(
+                f"model {vllm_config.model_config.architecture!r} (Qwen4Exp only)"
+            )
+        if envs.VLLM_TPU_OFFLOAD_FP4:
+            from vllm_torchtpu.offload import victim as _victim
+
+            if _victim.host_tier_policy() != "victim":
+                refused.append(
+                    "VLLM_TPU_OFFLOAD_FP4 without the victim policy "
+                    "(QWEN4_EXP_HOST_TIER_POLICY=victim)"
+                )
+            if envs.VLLM_TPU_OFFLOAD_TIER_CHECK:
+                refused.append("VLLM_TPU_OFFLOAD_FP4 with VLLM_TPU_OFFLOAD_TIER_CHECK (lossy)")
+        elif envs.VLLM_TPU_OFFLOAD_FP4_GDN:
+            refused.append("VLLM_TPU_OFFLOAD_FP4_GDN without VLLM_TPU_OFFLOAD_FP4")
+        if refused:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_CLASSES serves "
+                "the local host DRAM tier only; refused with " + ", ".join(refused)
+            )
+        worker_configs = recorded_worker_kv_cache_configs()
+        if worker_configs is None:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_CLASSES needs the "
+                "per-worker KV cache configs, which were not recorded before the "
+                "spec was built"
+            )
+        key_row_bytes = None
+        merged_key_row_bytes = self._merged_key_row_bytes(vllm_config)
+        # Debug only (QWEN4_EXP_DEBUG_NO_KEY_MIRROR=1): plan no keys mirror, so a host
+        # hit restores main KV with stale keys. Isolates startup faults; never serve with it.
+        debug_no_mirror = os.environ.get("QWEN4_EXP_DEBUG_NO_KEY_MIRROR", "0") == "1"
+        if merged_key_row_bytes is not None and debug_no_mirror:
+            logger.warning(
+                "TPURaidenOffloadingConnector: QWEN4_EXP_DEBUG_NO_KEY_MIRROR=1: merged "
+                "compressed keys are NOT carried by the host tier (debug only)"
+            )
+            merged_key_row_bytes = None
+        if merged_key_row_bytes is not None:
+            # QWEN4_EXP_MERGE_COMPRESSED_K: no compressed-key group; a mirror of the
+            # main class carries each block's keys from the carriers' key region.
+            if envs.VLLM_TPU_OFFLOAD_TIER_CHECK or envs.VLLM_TPU_OFFLOAD_FP4:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: merged compressed keys are not "
+                    "combined with VLLM_TPU_OFFLOAD_TIER_CHECK or VLLM_TPU_OFFLOAD_FP4"
+                )
+        elif envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS and not debug_no_mirror:
+            key_row_bytes = self._compressed_key_live_bytes(vllm_config)
+        main_row_bytes = None
+        gdn_row_bytes = None
+        if envs.VLLM_TPU_OFFLOAD_FP4:
+            from vllm_torchtpu.offload.fp4 import fp4_gdn_page_bytes, fp4_page_bytes
+
+            page = worker_configs[0].kv_cache_groups[0].kv_cache_spec.page_size_bytes
+            main_row_bytes = fp4_page_bytes(page)
+            if envs.VLLM_TPU_OFFLOAD_FP4_GDN:
+                gdn_row_bytes = fp4_gdn_page_bytes(page)
+        plan = build_tier_plan(
+            worker_configs,
+            [group.group_id for group in config.groups],
+            tier_group_kind,
+            budget,
+            envs.VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO,
+            key_row_bytes=key_row_bytes,
+            main_row_bytes=main_row_bytes,
+            gdn_row_bytes=gdn_row_bytes,
+            merged_key_row_bytes=merged_key_row_bytes,
+        )
+        if not debug_no_mirror:
+            check_served_plan(plan)
+        refuse_ephemeral_ports(
+            [
+                self._controller_port_base
+                + self._dp_rank_local * len(plan.classes)
+                + c.index
+                for c in plan.classes
+            ]
+        )
+        logger.info(
+            "TPURaidenOffloadingConnector: host tier classes, budget %d B, ratio "
+            "%.2f (%d token-blocks, %d checkpoints): %s",
+            budget,
+            plan.ratio,
+            plan.token_blocks,
+            plan.checkpoints,
+            plan.describe(),
+        )
+        return plan
+
+    @staticmethod
+    def _compressed_key_live_bytes(vllm_config: VllmConfig) -> int:
+        from vllm_torchtpu.models.qwen4_exp.pd_manifest import (
+            compressed_live_bytes,
+        )
+        from vllm_torchtpu.models.qwen4_exp.pool_layout import (
+            pooled_cache_specs,
+        )
+
+        layout, _ = pooled_cache_specs(vllm_config)
+        live = compressed_live_bytes(layout)
+        if live is None:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_KEY_ROWS needs "
+                "unpacked, unmerged compressed keys (one layer's keys at the start "
+                "of each page)"
+            )
+        return live
+
+    @staticmethod
+    def _merged_key_row_bytes(vllm_config: VllmConfig) -> int | None:
+        """Bytes of one block's merged compressed keys (one key-region column), or
+        None when this engine does not merge them."""
+        from vllm_torchtpu.models.qwen4_exp.pool_layout import (
+            pooled_cache_specs,
+        )
+
+        layout, _ = pooled_cache_specs(vllm_config)
+        if not getattr(layout, "merged_compressed", False):
+            return None
+        if layout.merged_key_span != 1 or layout.split_compressed:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: the host tier carries merged compressed "
+                "keys of one column per block ID only (no PCP span or split)"
+            )
+        return layout.page_bytes // layout.compressed_columns_per_page
+
+    def tier_controller_port(self, tier_class: TierClass) -> int:
+        """Controller port of a class's store: one block of ports per local DP rank."""
+        assert self.tier_plan is not None
+        return (
+            self._controller_port_base
+            + self._dp_rank_local * len(self.tier_plan.classes)
+            + tier_class.index
+        )
+
+    def build_tier_manager(
+        self,
+        stores: Sequence[Any] | None = None,
+        store_types: Any = None,
+        check: bool | None = None,
+    ) -> TieredOffloadingManager:
+        """One manager per class (stores injected by tests), under one composite."""
+        from vllm_torchtpu.offload.slru import (
+            normalize_evict_policy,
+            validate_probation_frac,
+        )
+        from vllm_torchtpu.offload.tier_classes import TieredOffloadingManager
+
+        policy = normalize_evict_policy(envs.VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY)
+        probation_frac: float | None = None
+        if policy in ("slru", "slru_all"):
+            probation_frac = validate_probation_frac(
+                envs.VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC
+            )
+
+        plan = self.tier_plan
+        assert plan is not None
+        factor = self.device_block_size_factor
+        managers = []
+        for tier_class in plan.classes:
+            capacity = plan.capacity(tier_class)
+            use_slru = policy == "slru_all" or (
+                policy == "slru" and not tier_class.per_checkpoint
+            )
+            managers.append(
+                RaidenOffloadingManager(
+                    kernel_physical_blocks_capacity=capacity * factor,
+                    offload_logical_blocks_capacity=capacity,
+                    device_block_size_factor=factor,
+                    world_size=tier_class.num_workers,
+                    raiden_controller_port=self.tier_controller_port(tier_class),
+                    raiden_job_name=f"{self.raiden_job_name}-{tier_class.name}",
+                    store_server_ip=self.store_server_ip,
+                    key_namespace=self.key_namespace,
+                    device_row_stride=tier_class.rows_per_page,
+                    device_row_offset=tier_class.row_offset,
+                    track_held=True,
+                    slru_probation_frac=probation_frac if use_slru else None,
+                    slru_promote_hits=2 if tier_class.per_checkpoint else 1,
+                    store=None if stores is None else stores[tier_class.index],
+                    store_types=store_types,
+                )
+            )
+        if check is None:
+            check = envs.VLLM_TPU_OFFLOAD_TIER_CHECK
+        return TieredOffloadingManager(
+            plan,
+            managers,
+            check=check,
+            fp4_slots=_fp4_slot_layout() if envs.VLLM_TPU_OFFLOAD_FP4 else None,
+        )
+
+    def _tier_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+        """A class worker for every class this worker has regions for."""
+        from vllm.distributed import parallel_state
+
+        from vllm_torchtpu.offload.tier_classes import (
+            TieredStoreOffloadingWorker,
+            class_kv_caches,
+            worker_group_regions,
+        )
+
+        plan = self.tier_plan
+        assert plan is not None
+        rank = parallel_state.get_world_group().rank_in_group
+        refs = kv_caches.group_data_refs
+        workers: dict[str, RaidenStoreOffloadingWorker] = {}
+        for tier_class in plan.classes:
+            indices = sorted(
+                {ref.tensor_idx for g in tier_class.groups for ref in refs[g]}
+            )
+            own = tuple(
+                sorted(
+                    {
+                        region
+                        for g in tier_class.groups
+                        for region in worker_group_regions(self.kv_cache_config, g)
+                    }
+                )
+            )
+            # register_kv_caches orders the tensors by region index.
+            assert tuple(indices) == own, (tier_class.name, indices, own)
+            if not own:
+                continue
+            assert own in tier_class.worker_regions, (
+                f"host tier class {tier_class.name}: rank {rank} uses regions {own}, "
+                f"which no recorded worker config plans ({tier_class.worker_regions})"
+            )
+            port = self.tier_controller_port(tier_class)
+            class_caches = class_kv_caches(kv_caches, indices)
+            row_bytes = (
+                tier_class.row_bytes
+                if tier_class.rows_per_page > 1 or tier_class.mirror
+                else None
+            )
+            fp4_kind = None
+            if envs.VLLM_TPU_OFFLOAD_FP4 and tier_class.kind == "main":
+                fp4_kind = "main"
+            elif envs.VLLM_TPU_OFFLOAD_FP4_GDN and tier_class.kind == "gdn":
+                fp4_kind = "gdn"
+            if fp4_kind is not None:
+                # VLLM_TPU_OFFLOAD_FP4(_GDN): the class registers its kind's transcoder
+                # staging buffers (one a region, rows of one FP4 page), not the pool.
+                # The gdn classes share one set: a slot is one key's whichever class.
+                import torch
+                from vllm.v1.kv_offload.base import CanonicalKVCacheTensor
+
+                from vllm_torchtpu.offload.fp4 import transcoder
+
+                t = transcoder(fp4_kind)
+                assert t is not None, f"VLLM_TPU_OFFLOAD_FP4: no {fp4_kind} transcoder"
+                assert set(indices) <= set(t.staging), (sorted(t.staging), indices)
+                assert t.row_bytes == tier_class.row_bytes, (t.row_bytes, tier_class.row_bytes)
+                row_bytes = tier_class.row_bytes
+                class_caches = CanonicalKVCaches(
+                    tensors=[
+                        CanonicalKVCacheTensor(
+                            tensor=t.staging[r].view(torch.int8).view(t.slots, row_bytes),
+                            page_size_bytes=row_bytes,
+                        )
+                        for r in indices
+                    ],
+                    group_data_refs=class_caches.group_data_refs,
+                )
+            workers[tier_class.name] = RaidenStoreOffloadingWorker(
+                class_caches,
+                vllm_config=self.vllm_config,
+                kv_cache_config=self.kv_cache_config,
+                host_blocks_to_allocate=plan.capacity(tier_class)
+                * self.device_block_size_factor,
+                controller_address=f"{self.store_server_ip or '127.0.0.1'}:{port}",
+                rank=rank,
+                row_bytes=row_bytes,
+                label=tier_class.name,
+            )
+        logger.info(
+            "TPURaidenOffloadingConnector: rank %d registers host tier classes %s",
+            rank,
+            {name: len(w._device_tensors) for name, w in workers.items()},
+        )
+        return TieredStoreOffloadingWorker(workers)
 
     def get_manager(self) -> OffloadingManager:
+        if self._manager is None and self.tier_plan is not None:
+            self._manager = self.build_tier_manager()
         if self._manager is None:
+            refuse_ephemeral_ports([self.raiden_controller_port])
             secondary_backend_configs: list[object] = []
             storage = self.storage_config
             if storage is not None:
@@ -2996,6 +3224,19 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     ),
                     dict(storage.properties) or "none",
                 )
+            from vllm_torchtpu.offload.slru import (
+                normalize_evict_policy,
+                validate_probation_frac,
+            )
+
+            evict_policy = normalize_evict_policy(
+                envs.VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY
+            )
+            slru_frac = (
+                validate_probation_frac(envs.VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC)
+                if evict_policy in ("slru", "slru_all")
+                else None
+            )
             self._manager = RaidenOffloadingManager(
                 kernel_physical_blocks_capacity=self.kernel_physical_blocks_capacity,
                 offload_logical_blocks_capacity=self.offload_logical_blocks_capacity,
@@ -3008,30 +3249,18 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 kv_pool_group=self.kv_pool_group,
                 key_namespace=self.key_namespace,
                 secondary_backend_configs=secondary_backend_configs,
-                dp_rank=self.dp_rank,
+                slru_probation_frac=slru_frac,
             )
         return self._manager
 
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+        if self._worker is None and self.tier_plan is not None:
+            self._worker = self._tier_worker(kv_caches)
         if self._worker is None:
-            # The worker's index within its engine, not its world rank: see
-            # StorageRankCoords.engine_rank.
-            coords = worker_storage_rank_coords()
-            # The store expects node ids in [0, world_size) and, with a
-            # storage tier, looks for a block's files under the shard count
-            # from the config; a worker that disagreed would register out of
-            # range or write where the store never looks.
-            assert (coords.tp_size, coords.pcp_size, coords.pp_size) == (
-                self.tp_size,
-                self.pcp_size,
-                self.pp_size,
-            ), (
-                "TPURaidenOffloadingConnector: worker group sizes TP="
-                f"{coords.tp_size}, PCP={coords.pcp_size}, PP={coords.pp_size} != "
-                f"configured TP={self.tp_size}, PCP={self.pcp_size}, "
-                f"PP={self.pp_size}"
-            )
-            rank = coords.engine_rank
+            from vllm.distributed import parallel_state
+
+            refuse_ephemeral_ports([self.raiden_controller_port])
+            rank = parallel_state.get_world_group().rank_in_group
             # Direct workers to dial the controller on store_server_ip when configured
             # (bind-and-advertise), falling back to loopback (127.0.0.1) for local runs.
             controller_address = (
@@ -3041,15 +3270,30 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             if self.storage_config is not None:
                 from tpu_sync.api.torch.kv_cache_manager import _torch_impl
 
+                coords = worker_storage_rank_coords()
+                # The store looks for a block's files under the shard count
+                # from the config; a worker that disagreed would write where
+                # the store never looks.
+                assert (coords.tp_size, coords.pcp_size, coords.pp_size) == (
+                    self.tp_size,
+                    self.pcp_size,
+                    self.pp_size,
+                ), (
+                    "TPURaidenOffloadingConnector: worker group sizes TP="
+                    f"{coords.tp_size}, PCP={coords.pcp_size}, PP={coords.pp_size} != "
+                    f"configured TP={self.tp_size}, PCP={self.pcp_size}, "
+                    f"PP={self.pp_size}"
+                )
                 backend_configs.append(
                     build_worker_storage_backend_config(
                         _torch_impl(), self.storage_config, coords
                     )
                 )
                 logger.info(
-                    "TPURaidenOffloadingConnector: worker %d of %d writes its "
-                    "storage shard (TP rank %d, PCP rank %d, PP rank %d) under %s",
+                    "TPURaidenOffloadingConnector: rank %d writes storage shard "
+                    "%d of %d (TP rank %d, PCP rank %d, PP rank %d) under %s",
                     rank,
+                    coords.storage_rank,
                     coords.storage_size,
                     coords.tp_rank,
                     coords.pcp_rank,

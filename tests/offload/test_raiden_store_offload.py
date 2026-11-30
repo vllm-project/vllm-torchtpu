@@ -1,16 +1,4 @@
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 """Unit tests for the Raiden KV offload subsystem.
 
 Tests scheduler and store components using a FakeKVCacheStore without requiring
@@ -50,13 +38,8 @@ physical TPU hardware or native C++ wheels:
    - Settings: extra-config and env sources, and the fail-fast checks.
    - Plumbing: BackendConfigs reach the store and every worker, and nothing
      new is passed while the tier is off.
-
-5. Diverged Hybrid Hits:
-   - A full-attention local hit deeper than the Mamba one: the store's hit
-     ends where it holds the recurrent state, and is 0 without it.
 """
 
-import contextlib
 import enum
 import os
 import sys
@@ -67,7 +50,6 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import torch
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     Locality,
@@ -75,17 +57,11 @@ from vllm.v1.kv_offload.base import (
     Medium,
     OffloadKey,
     ReqContext,
-    make_offload_key,
 )
 
 
 def _key(n: int) -> bytes:
     return b"hash_%04d" % n
-
-
-def _group_key(n: int, group_idx: int) -> OffloadKey:
-    # A key as the offloading scheduler builds it: block hash + KV cache group.
-    return make_offload_key(b"hash_%04d" % n, group_idx)
 
 
 def _ctx(req_id: str = "req") -> ReqContext:
@@ -99,16 +75,6 @@ class FakeBlockStatus(enum.Enum):
     HBM = 3
     HOST_AND_HBM = 4
     SHARED_STORAGE = 5
-
-
-@dataclass(frozen=True)
-class FakeRaidenId:
-    """A peer's id. Compares by value, as Raiden's RaidenId does."""
-
-    job_name: str = "peer"
-    job_replica_id: str = ""
-    data_name: str = ""
-    data_replica_idx: int = 0
 
 
 class FakeRaidenBlockId:
@@ -174,8 +140,6 @@ class FakeKVCacheStore:
         # Refuse to launch a read_remote call that includes storage slices;
         # a call with only peer slices is unaffected.
         self.fail_storage_read = False
-        # Peers whose read_remote launch is refused.
-        self.fail_read_remote_peers: set[object] = set()
         # Queued terminal outcomes drained asynchronously by poll methods.
         self._save_done: list[bytes] = []
         self._save_failed: list[bytes] = []
@@ -317,7 +281,7 @@ class FakeKVCacheStore:
         # needs no pin. It only needs a REMOTE or SHARED_STORAGE slice naming
         # the source, and one destination device block per hash. One call may
         # mix storage slices with REMOTE slices, but the REMOTE ones must all
-        # name the same peer (RaidenId compares by value).
+        # name the same peer.
         if len(slices) != len(block_hashes) or len(device_block_ids) != len(
             block_hashes
         ):
@@ -325,8 +289,10 @@ class FakeKVCacheStore:
         readable = (FakeBlockStatus.REMOTE, FakeBlockStatus.SHARED_STORAGE)
         if any(sl is None or sl.status not in readable for sl in slices):
             return False
-        peers = {sl.raiden_id for sl in slices if sl.status == FakeBlockStatus.REMOTE}
-        if len(peers) > 1 or peers & self.fail_read_remote_peers:
+        peers = {
+            id(sl.raiden_id) for sl in slices if sl.status == FakeBlockStatus.REMOTE
+        }
+        if len(peers) > 1:
             return False
         storage = {
             h
@@ -487,12 +453,11 @@ def seed_global_entries(
     device_block_size_factor: int = 4,
     key_namespace: bytes = b"",
     ns: bytes = b"",
-    raiden_id: object | None = None,
 ) -> None:
     """Publish a peer's REMOTE slices for `key` in the fake registry: one peer
-    owns the whole key, `raiden_id` or else a peer of its own."""
+    owns the whole key."""
     prefix = key_namespace or ns
-    peer = raiden_id if raiden_id is not None else object()
+    peer = object()
     for i, sub_hash in enumerate(sub_hashes(key, device_block_size_factor, prefix)):
         store.global_entries[sub_hash] = FakeRaidenBlockId(
             raiden_id=peer, host_block_id=100 + i, status=FakeBlockStatus.REMOTE
@@ -542,6 +507,59 @@ class TestConstructionGuards(unittest.TestCase):
             self.assertIsNotNone(spec)
             self.assertEqual(spec.key_namespace, b"test_ns")
 
+    def test_cp_scale_check_matches_offloaded_groups_by_id(self):
+        # Regression: `config.groups` holds only the prefix-cacheable groups.
+        # A non-cacheable attention group (a per-request circular buffer
+        # with a 4-token block) ahead of the offloaded one must not be paired
+        # with it positionally, or the CP check compares 512 against 4.
+        from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec
+
+        from vllm_torchtpu.offload.raiden_store import TPURaidenStoreOffloadingSpec
+
+        ring = MagicMock(spec=CircularBufferSpec)
+        ring.block_size = 4
+        main = MagicMock(spec=FullAttentionSpec)
+        main.block_size = 512
+        vllm_config = MagicMock()
+        vllm_config.model_config.is_hybrid = False
+        vllm_config.parallel_config.data_parallel_rank = 0
+        vllm_config.parallel_config.data_parallel_rank_local = 0
+        kv_cache_config = SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(kv_cache_spec=ring),
+                SimpleNamespace(kv_cache_spec=main),
+            ],
+            kv_cache_tensors=[object()],
+        )
+        config = MagicMock()
+        config.cache.blocks_per_chunk = 1
+        config.parallel.dcp_size = 1
+        config.parallel.pcp_size = 1
+        config.parallel.world_size = 1
+        config.parallel.pp_size = 1
+        config.extra_config = {"cpu_bytes_to_use": 1024 * 1024}
+        config.worker_kv_bytes_per_block = 1024
+        config.groups = [SimpleNamespace(group_id=1, tokens_per_block=512)]
+        with (
+            patch(
+                "vllm_torchtpu.offload.raiden_store.resolve_kernel_geometry",
+                return_value=(512, (1, 1), None, 512),
+            ),
+            patch(
+                "vllm_torchtpu.offload.raiden_store.resolve_block_major_contract",
+                return_value=None,
+            ),
+            patch(
+                "vllm_torchtpu.offload.raiden_store.derive_offload_namespace",
+                return_value=b"test_ns",
+            ),
+        ):
+            TPURaidenStoreOffloadingSpec(config, vllm_config, kv_cache_config)
+            # A genuine mismatch on the offloaded group still fails.
+            main.block_size = 256
+            with self.assertRaises(AssertionError):
+                TPURaidenStoreOffloadingSpec(config, vllm_config, kv_cache_config)
+
     def test_registry_requires_pythonhashseed(self):
         # Require PYTHONHASHSEED to prevent hash mismatch across distributed replicas.
         env = {k: v for k, v in os.environ.items() if k != "PYTHONHASHSEED"}
@@ -561,7 +579,10 @@ class TestEvictionEvents(unittest.TestCase):
     def test_eviction_callback_registered_and_unregistered(self):
         self.assertEqual(self.store.eviction_callback, self.manager._on_eviction)
         self.manager.shutdown()
-        self.assertIsNone(self.store.eviction_callback)
+        # The real binding rejects None (set_eviction_callback(self, callback:
+        # object)); shutdown detaches the manager by registering a no-op.
+        self.assertTrue(callable(self.store.eviction_callback))
+        self.assertNotEqual(self.store.eviction_callback, self.manager._on_eviction)
 
     def test_sub_hash_to_offload_key(self):
         key = OffloadKey(_key(1) + (0).to_bytes(4, "big"))
@@ -906,119 +927,6 @@ class TestLoadJobLifecycle(unittest.TestCase):
         self.assertFalse(finished_job.success)
         self.assertEqual(finished_job.failed_device_block_ids, [10])
 
-    def test_request_is_not_offered_a_load_it_could_not_pin_again(self):
-        # Key 5 is gone by the time prepare_load runs: r1 is not offered it
-        # again, while other requests still hit what is resident.
-        self.manager.on_new_request(_ctx("r1"))
-        self.assertEqual(self.manager.lookup(_key(0), _ctx("r1")), LookupResult.HIT)
-        spec = self.manager.prepare_load([_key(0), _key(5)], _ctx("r1"))
-        self.assertFalse(spec.pinned)
-        self.assertEqual(self.manager._unloadable, {"r1": {_key(5)}})
-        self.assertEqual(self.manager.lookup(_key(0), _ctx("r2")), LookupResult.HIT)
-        self.manager.on_request_finished(_ctx("r1"))
-        self.assertEqual(self.manager._unloadable, {})
-        self.assertEqual(self.store.pinned_hashes(), {})
-
-    def test_pin_failure_keeps_the_resident_prefix_of_its_group(self):
-        # Keys 0-2 of a prefix group are resident, key 3 is gone: on the retry
-        # r1 reloads keys 0-2 and recomputes only from key 3.
-        keys = [_group_key(n, group_idx=0) for n in range(4)]
-        for key in keys[:3]:
-            seed_host_entries(self.store, key)
-        self.manager.on_new_request(_ctx("r1"))
-        spec = self.manager.prepare_load(keys, _ctx("r1"))
-        self.assertFalse(spec.pinned)
-        for key in keys[:3]:
-            self.assertEqual(self.manager.lookup(key, _ctx("r1")), LookupResult.HIT)
-        self.assertEqual(self.manager._unloadable, {"r1": {keys[3]}})
-        self.assertEqual(self.store.pinned_hashes(), {})
-
-    def test_pin_failure_before_a_checked_window_marks_the_window(self):
-        # A sliding-window group (1) loads one chunk (key 4) before the window
-        # its lookup checked (keys 5-6). With key 4 gone, recording key 4 alone
-        # would leave the window a hit and the same load offered again.
-        other = _group_key(0, group_idx=0)
-        lead, *window = [_group_key(n, group_idx=1) for n in (4, 5, 6)]
-        for key in (other, *window):
-            seed_host_entries(self.store, key)
-        self.manager.on_new_request(_ctx("r1"))
-        spec = self.manager.prepare_load([other, lead, *window], _ctx("r1"))
-        self.assertFalse(spec.pinned)
-        self.assertEqual(self.manager.lookup(other, _ctx("r1")), LookupResult.HIT)
-        for key in window:
-            self.assertEqual(self.manager.lookup(key, _ctx("r1")), LookupResult.MISS)
-            self.assertEqual(self.manager.lookup(key, _ctx("r2")), LookupResult.HIT)
-        self.assertEqual(self.store.pinned_hashes(), {})
-
-    def test_pin_failure_records_nothing_for_an_unknown_request(self):
-        self.manager.prepare_load([_key(0), _key(5)], _ctx("r1"))
-        self.assertEqual(self.manager._unloadable, {})
-
-    def test_request_is_not_offered_a_load_whose_launch_failed_again(self):
-        # load() refuses the launch; the HOST entries stay intact, so without
-        # a record r1's next lookup would offer the same load again.
-        self.manager.on_new_request(_ctx("r1"))
-        self.store.fail_load = True
-        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
-        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
-        (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertFalse(finished_job.success)
-        self.assertEqual(self.manager.lookup(_key(0), _ctx("r1")), LookupResult.MISS)
-        self.assertEqual(self.manager.lookup(_key(1), _ctx("r1")), LookupResult.MISS)
-        self.assertEqual(self.manager.lookup(_key(0), _ctx("r2")), LookupResult.HIT)
-        self.manager.on_request_finished(_ctx("r1"))
-        self.assertEqual(self.manager.lookup(_key(0), _ctx("r1")), LookupResult.HIT)
-
-    def test_request_is_not_offered_the_failed_part_of_a_polled_load_again(self):
-        # Only the second key's transfer fails. The first precedes it in the
-        # same KV cache group, so r1 may still load it.
-        keys = [_group_key(n, group_idx=0) for n in range(2)]
-        for key in keys:
-            seed_host_entries(self.store, key)
-        self.manager.on_new_request(_ctx("r1"))
-        self.manager.prepare_load(keys, _ctx("r1"))
-        self.manager.submit_load_job(3, keys, [10, 11], "r1")
-        self.store.complete_load(sub_hashes(keys[0]))
-        self.store.complete_load(sub_hashes(keys[1]), success=False)
-        (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertFalse(finished_job.success)
-        self.assertEqual(self.manager.lookup(keys[0], _ctx("r1")), LookupResult.HIT)
-        self.assertEqual(self.manager.lookup(keys[1], _ctx("r1")), LookupResult.MISS)
-        self.assertEqual(self.manager.lookup(keys[1], _ctx("r2")), LookupResult.HIT)
-        self.assertEqual(self.store.pinned_hashes(), {})
-
-    def test_failed_transfer_marks_the_rest_of_its_group(self):
-        # Only the transfer of key 4 (the chunk a sliding-window group loads
-        # before its checked window, keys 5-6) fails. The window is recorded
-        # with it; group 0, whose transfer landed, stays loadable.
-        other = _group_key(0, group_idx=0)
-        lead, *window = [_group_key(n, group_idx=1) for n in (4, 5, 6)]
-        keys = [other, lead, *window]
-        for key in keys:
-            seed_host_entries(self.store, key)
-        self.manager.on_new_request(_ctx("r1"))
-        self.manager.prepare_load(keys, _ctx("r1"))
-        self.manager.submit_load_job(3, keys, [10, 11, 12, 13], "r1")
-        for key in keys:
-            self.store.complete_load(sub_hashes(key), success=key != lead)
-        (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertFalse(finished_job.success)
-        self.assertEqual(self.manager.lookup(other, _ctx("r1")), LookupResult.HIT)
-        self.assertEqual(self.manager._unloadable, {"r1": {lead, *window}})
-        self.assertEqual(self.store.pinned_hashes(), {})
-
-    def test_load_failing_after_its_request_finished_records_nothing(self):
-        # vLLM signals on_request_finished while a load may still be in
-        # flight; its later failure must not leave a record nobody clears.
-        self.manager.on_new_request(_ctx("r1"))
-        self.manager.prepare_load([_key(0)], _ctx("r1"))
-        self.manager.submit_load_job(3, [_key(0)], [10], "r1")
-        self.manager.on_request_finished(_ctx("r1"))
-        self.store.complete_load(sub_hashes(_key(0)), success=False)
-        (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertFalse(finished_job.success)
-        self.assertEqual(self.manager._unloadable, {})
-
 
 class TestTouchAndMisc(unittest.TestCase):
     def setUp(self):
@@ -1246,26 +1154,7 @@ class TestSchedulerFenceFlow(unittest.TestCase):
         store.complete_load(sub_hashes(_key(0)))
         meta2 = self._build_meta(sched, self._stock_meta())
         self.assertEqual(meta2.finished_load_jobs, {3: "r1"})
-        self.assertEqual(meta2.failed_load_req_ids, set())
-
-    def test_failed_load_is_reported_by_request(self):
-        # Block ids are only unique within a KV cache group, so a failed load
-        # must reach the scheduler as its request id; the request still
-        # finishes so it leaves WAITING_FOR_REMOTE_KVS, then recomputes or
-        # fails per kv_load_failure_policy.
-        store = FakeKVCacheStore()
-        manager = make_manager(store)
-        seed_host_entries(store, _key(0))
-        manager.prepare_load([_key(0)], _ctx("r1"))
-        sched = self._make_scheduler(manager)
-        self._build_meta(
-            sched, self._stock_meta(load_jobs={3: self._load_job([_key(0)], [10])})
-        )
-
-        store.complete_load(sub_hashes(_key(0)), success=False)
-        meta = self._build_meta(sched, self._stock_meta())
-        self.assertEqual(meta.finished_load_jobs, {3: "r1"})
-        self.assertEqual(meta.failed_load_req_ids, {"r1"})
+        self.assertEqual(meta2.failed_load_device_block_ids, [])
 
     def test_flush_cancels_fence_pending_store(self):
         store = FakeKVCacheStore()
@@ -1325,15 +1214,11 @@ class TestSchedulerFenceFlow(unittest.TestCase):
 class _FakeFinishedRequest:
     """Request stand-in for the finished-request store path."""
 
-    def __init__(
-        self, req_id, num_tokens, num_computed_tokens, status, num_prompt_tokens=None
-    ):
+    def __init__(self, req_id, num_tokens, num_computed_tokens, status):
         self.request_id = req_id
         self.num_tokens = num_tokens
         self.num_computed_tokens = num_computed_tokens
-        self.num_prompt_tokens = (
-            num_tokens if num_prompt_tokens is None else num_prompt_tokens
-        )
+        self.num_prompt_tokens = num_tokens
         self.status = status
         self.kv_transfer_params = None
 
@@ -1488,16 +1373,12 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         self.assertIn("r1", sched._req_status)
 
     def test_normally_finished_request_keys_untouched(self):
-        # Normal completion: an 8-token prompt and one output token, computed =
-        # num_tokens - 1, both chunks backed by blocks. Upstream caps a finished
-        # request at num_computed_tokens, so the prompt must be fully computed.
+        # Normal completion: computed = num_tokens - 1, both chunks backed by blocks.
         from vllm.v1.request import RequestStatus
 
         store = FakeKVCacheStore()
         sched = self._make_sched(make_manager(store))
-        req = _FakeFinishedRequest(
-            "r1", 9, 8, RequestStatus.FINISHED_STOPPED, num_prompt_tokens=8
-        )
+        req = _FakeFinishedRequest("r1", 8, 7, RequestStatus.FINISHED_STOPPED)
         keys = [_key(0), _key(1)]
         self._track(sched, req, keys, [1, 2])
         jobs = sched._build_store_jobs(self._sched_output("r1"))
@@ -1514,6 +1395,7 @@ class TestWorkerSideConnector(unittest.TestCase):
         conn.connector_worker = MagicMock()
         conn._fenced_jobs = {}
         conn._completed_jobs = {}
+        conn._load_error_block_ids = set()
         conn._pool_sync_tensors = []
         conn._pending_fences = []
         return conn
@@ -1622,39 +1504,24 @@ class TestWorkerSideConnector(unittest.TestCase):
         conn._connector_metadata = self._meta(
             finished_store_job_ids=[1, 2],
             finished_load_jobs={3: "req-a"},
+            failed_load_device_block_ids=[10, 11],
         )
         sending, recving = conn.get_finished(set())
         self.assertEqual(sending, set())
         self.assertEqual(recving, {"req-a"})
         self.assertEqual(conn._completed_jobs, {1: 1, 2: 1, 3: 1})
-
-    def test_failed_load_reported_as_failed_recving(self):
-        # vLLM rejects block-level load failures on multi-group KV layouts
-        # (DeepSeek-V4, hybrid Mamba), so failures travel by request id.
-        conn = self._make_worker_connector()
-        conn._connector_metadata = self._meta(
-            finished_load_jobs={3: "req-a", 4: "req-b"},
-            failed_load_req_ids={"req-b"},
-        )
-        results = conn.get_transfer_results(set())
-        self.assertEqual(results.finished_sending, set())
-        # The failed request still finishes, which releases it from
-        # WAITING_FOR_REMOTE_KVS.
-        self.assertEqual(results.finished_recving, {"req-a", "req-b"})
-        self.assertEqual(results.failed_recving, {"req-b"})
-        self.assertEqual(conn._completed_jobs, {3: 1, 4: 1})
+        self.assertEqual(conn.get_block_ids_with_load_errors(), {10, 11})
         self.assertEqual(conn.get_block_ids_with_load_errors(), set())
 
-    def test_get_finished_refuses_to_report_a_failed_load(self):
-        # get_finished() has no failure channel: returning req-b as finished
-        # would pass its failed load as a good one.
+    def test_load_errors_group_index_is_unscoped(self):
+        # The runner calls this whenever failed block ids are reported.
         conn = self._make_worker_connector()
         conn._connector_metadata = self._meta(
-            finished_load_jobs={3: "req-a", 4: "req-b"},
-            failed_load_req_ids={"req-b"},
+            failed_load_device_block_ids=[10, 11],
         )
-        with self.assertRaisesRegex(RuntimeError, "get_transfer_results"):
-            conn.get_finished(set())
+        conn.get_finished(set())
+        self.assertEqual(conn.get_block_ids_with_load_errors(), {10, 11})
+        self.assertIsNone(conn.get_block_ids_with_load_errors_group_index())
 
     def test_build_connector_worker_meta_drains_state(self):
         conn = self._make_worker_connector()
@@ -2009,99 +1876,6 @@ class TestRemoteReadFlow(unittest.TestCase):
         (finished_job,) = self.manager.poll_finished_jobs()
         self.assertTrue(finished_job.success)
 
-    def test_remote_reads_group_interleaved_sub_hashes_by_peer(self):
-        local_key, remote_key = _key(1), _key(2)
-        seed_host_entries(self.store, local_key)
-        seed_global_entries(self.store, remote_key)
-        remote_hashes = sub_hashes(remote_key)
-        # Each slice carries its own id object; equal ids name the same peer.
-        for i, sub_hash in enumerate(remote_hashes):
-            self.store.global_entries[sub_hash].raiden_id = FakeRaidenId(
-                data_replica_idx=i % 2
-            )
-        for key in (local_key, remote_key):
-            self.assertEqual(self.manager.lookup(key, _ctx()), LookupResult.HIT)
-        self.manager.prepare_load([local_key, remote_key], _ctx())
-        self.manager.submit_load_job(7, [local_key, remote_key], [5, 6], "req")
-
-        first, second = self.store.calls_named("read_remote")
-        self.assertEqual(first.args[0], remote_hashes[::2])
-        self.assertEqual(first.args[2], [24, 26])
-        self.assertEqual(second.args[0], remote_hashes[1::2])
-        self.assertEqual(second.args[2], [25, 27])
-        self.assertEqual(
-            self.manager.lookup(remote_key, _ctx()), LookupResult.HIT_PENDING
-        )
-
-        self.store.complete_remote_read(second.args[0])
-        self.store.complete_load(sub_hashes(local_key))
-        self.assertEqual(self.manager.poll_finished_jobs(), [])
-        self.store.complete_remote_read(first.args[0])
-        (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertTrue(finished_job.success)
-        self.assertEqual(self.store.pinned_hashes(), {})
-        self.assertEqual(self.manager._hash_to_admission, {})
-        self.assertFalse(self.manager.has_pending_work())
-
-    def test_later_peer_launch_failure_waits_for_started_transfers(self):
-        keys = [_key(i) for i in range(1, 5)]
-        seed_host_entries(self.store, keys[0])
-        peers = [FakeRaidenId(job_replica_id=str(i)) for i in range(3)]
-        for key, peer in zip(keys[1:], peers):
-            seed_global_entries(self.store, key, raiden_id=peer)
-        for key in keys:
-            self.assertEqual(self.manager.lookup(key, _ctx()), LookupResult.HIT)
-        self.manager.prepare_load(keys, _ctx())
-        self.store.fail_read_remote_peers.add(peers[1])
-        self.manager.submit_load_job(7, keys, [5, 6, 7, 8], "req")
-
-        # The first peer's read launched; the second peer's was refused, so
-        # the third peer's was never tried.
-        self.assertEqual(len(self.store.calls_named("read_remote")), 2)
-        self.assertEqual(self.store._remote_reading, sub_hashes(keys[1]))
-        self.assertEqual(
-            self.manager._admissions[7].pending,
-            set(sub_hashes(keys[0]) + sub_hashes(keys[1])),
-        )
-        self.assertEqual(
-            set(self.manager._admissions[7].failed_sub_hashes),
-            set(sub_hashes(keys[2]) + sub_hashes(keys[3])),
-        )
-        # The open job holds the keys it never read too.
-        for key in keys[1:]:
-            self.assertEqual(self.manager.lookup(key, _ctx()), LookupResult.HIT_PENDING)
-        self.assertEqual(self.manager.poll_finished_jobs(), [])
-        self.store.complete_load(sub_hashes(keys[0]))
-        self.assertEqual(self.manager.poll_finished_jobs(), [])
-        self.store.complete_remote_read(sub_hashes(keys[1]))
-        (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertFalse(finished_job.success)
-        self.assertEqual(finished_job.failed_device_block_ids, [5, 6, 7, 8])
-        self.assertEqual(self.store.pinned_hashes(), {})
-        self.assertEqual(self.manager._hash_to_admission, {})
-        self.assertFalse(self.manager.has_pending_work())
-        self.assertEqual(self.manager.poll_finished_jobs(), [])
-
-    def test_remote_failure_waits_for_other_peer(self):
-        keys = [_key(1), _key(2)]
-        for i, key in enumerate(keys):
-            seed_global_entries(
-                self.store, key, raiden_id=FakeRaidenId(job_replica_id=str(i))
-            )
-            self.assertEqual(self.manager.lookup(key, _ctx()), LookupResult.HIT)
-        self.manager.prepare_load(keys, _ctx())
-        self.manager.submit_load_job(7, keys, [5, 6], "req")
-
-        self.store.complete_remote_read(sub_hashes(keys[0]), success=False)
-        self.assertEqual(self.manager.poll_finished_jobs(), [])
-        self.assertTrue(self.manager.has_pending_work())
-        self.store.complete_remote_read(sub_hashes(keys[1]))
-        (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertFalse(finished_job.success)
-        self.assertEqual(finished_job.failed_device_block_ids, [5, 6])
-        self.assertEqual(self.manager._hash_to_admission, {})
-        self.assertFalse(self.manager.has_pending_work())
-
     def test_remote_failure_leaves_nothing_behind(self):
         key = _key(1)
         seed_global_entries(self.store, key)
@@ -2180,95 +1954,6 @@ class TestRemoteReadFlow(unittest.TestCase):
         for h in sub_hashes(key):
             self.assertNotIn(h, self.store.entries)
             self.assertIn(h, self.store.global_entries)
-
-    def test_request_is_not_offered_a_peer_read_whose_launch_failed_again(self):
-        # The registry still names the peer after a failed launch.
-        key = _key(1)
-        seed_global_entries(self.store, key)
-        self.manager.on_new_request(_ctx("r1"))
-        self.assertEqual(self.manager.lookup(key, _ctx("r1")), LookupResult.HIT)
-        self.manager.prepare_load([key], _ctx("r1"))
-        self.store.fail_read_remote = True
-        self.manager.submit_load_job(7, [key], [5], "r1")
-        (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertFalse(finished_job.success)
-        self.assertEqual(self.manager.lookup(key, _ctx("r1")), LookupResult.MISS)
-        self.assertEqual(self.manager.lookup(key, _ctx("r2")), LookupResult.HIT)
-
-    def test_mixed_job_marks_only_the_peer_keys_whose_read_failed(self):
-        # The local key precedes the failed peer key in the same KV cache
-        # group, so it stays loadable.
-        local_key, remote_key = (_group_key(n, group_idx=0) for n in (1, 2))
-        seed_host_entries(self.store, local_key)
-        seed_global_entries(self.store, remote_key)
-        self.manager.on_new_request(_ctx("r1"))
-        self.manager.lookup(local_key, _ctx("r1"))
-        self.manager.lookup(remote_key, _ctx("r1"))
-        self.manager.prepare_load([local_key, remote_key], _ctx("r1"))
-        self.manager.submit_load_job(7, [local_key, remote_key], [5, 6], "r1")
-        self.store.complete_load(sub_hashes(local_key))
-        self.store.complete_remote_read(sub_hashes(remote_key), success=False)
-        (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertFalse(finished_job.success)
-        self.assertEqual(self.manager.lookup(local_key, _ctx("r1")), LookupResult.HIT)
-        self.assertEqual(self.manager.lookup(remote_key, _ctx("r1")), LookupResult.MISS)
-
-    def _store_during_peer_read(self, read_first):
-        # Request B reads `key` from a peer. Request A then stores the same
-        # key: a peer read leaves no local entry, so A's prepare_store offers
-        # it. Whatever order the two transfers land in, B's load must finish.
-        key, other = _key(1), _key(2)
-        seed_global_entries(self.store, key)
-        self.assertEqual(self.manager.lookup(key, _ctx("B")), LookupResult.HIT)
-        self.manager.prepare_load([key], _ctx("B"))
-        self.manager.submit_load_job(7, [key], [5], "B")
-        out = self.manager.prepare_store([key, other], _ctx("A"))
-        self.assertEqual(out.keys_to_store, [key, other])
-        self.manager.submit_store_job(8, [key, other], [6, 9])
-        # Only the key no load holds is admitted and saved.
-        (save,) = self.store.calls_named("save")
-        self.assertEqual(save.args[0], sub_hashes(other))
-        for h in sub_hashes(key):
-            self.assertNotIn(h, self.store.entries)
-
-        landings = [
-            lambda: self.store.complete_remote_read(sub_hashes(key)),
-            lambda: self.store.complete_save(sub_hashes(other)),
-        ]
-        finished = {}
-        for land in landings if read_first else landings[::-1]:
-            land()
-            for job in self.manager.poll_finished_jobs():
-                finished[job.job_id] = job
-        self.assertEqual(sorted(finished), [7, 8])
-        self.assertTrue(finished[7].success)
-        self.assertEqual(finished[7].req_id, "B")
-        self.assertTrue(finished[8].success)
-        self.assertFalse(self.manager.has_pending_work())
-        self.assertEqual(self.manager._inflight_store_keys, set())
-        self.assertEqual(self.manager._hash_to_admission, {})
-
-    def test_store_of_key_under_peer_read_read_lands_first(self):
-        self._store_during_peer_read(read_first=True)
-
-    def test_store_of_key_under_peer_read_save_lands_first(self):
-        self._store_during_peer_read(read_first=False)
-
-    def test_store_of_only_keys_under_peer_read_finishes_without_save(self):
-        key = _key(1)
-        seed_global_entries(self.store, key)
-        self.manager.lookup(key, _ctx("B"))
-        self.manager.prepare_load([key], _ctx("B"))
-        self.manager.submit_load_job(7, [key], [5], "B")
-        self.manager.prepare_store([key], _ctx("A"))
-        self.manager.submit_store_job(8, [key], [6])
-        self.assertEqual(self.store.calls_named("insert"), [])
-        self.assertEqual(self.store.calls_named("save"), [])
-        (store_job,) = self.manager.poll_finished_jobs()
-        self.assertEqual((store_job.job_id, store_job.success), (8, True))
-        self.store.complete_remote_read(sub_hashes(key))
-        (load_job,) = self.manager.poll_finished_jobs()
-        self.assertEqual((load_job.job_id, load_job.success), (7, True))
 
     def test_stale_stash_degenerates_to_local_load(self):
         # Keys promoted to local before prepare_load are routed to load() instead of
@@ -2395,33 +2080,6 @@ class TestStorageTierLookups(unittest.TestCase):
         self.store.complete_remote_read(sub_hashes(key))
         self.manager.poll_finished_jobs()
         self.assertEqual(self.manager.lookup(key, _ctx()), LookupResult.HIT)
-
-    def test_store_of_key_under_storage_read_is_left_to_the_read(self):
-        # prepare_store re-offers a storage-only key on purpose, so a store can
-        # reach a key whose storage read is still in flight. The read keeps its
-        # completions, and on landing publishes the key into the host pool.
-        key, other = _key(0), _key(1)
-        seed_storage_entries(self.store, key)
-        self.assertEqual(self.manager.lookup(key, _ctx("B")), LookupResult.HIT)
-        self.manager.prepare_load([key], _ctx("B"))
-        self.manager.submit_load_job(7, [key], [5], "B")
-        out = self.manager.prepare_store([key, other], _ctx("A"))
-        self.assertEqual(out.keys_to_store, [key, other])
-        self.manager.submit_store_job(8, [key, other], [6, 9])
-        (save,) = self.store.calls_named("save")
-        self.assertEqual(save.args[0], sub_hashes(other))
-
-        self.store.complete_remote_read(sub_hashes(key))
-        self.store.complete_save(sub_hashes(other))
-        finished = {job.job_id: job for job in self.manager.poll_finished_jobs()}
-        self.assertEqual(sorted(finished), [7, 8])
-        self.assertTrue(finished[7].success)
-        self.assertEqual(finished[7].req_id, "B")
-        self.assertTrue(finished[8].success)
-        self.assertFalse(self.manager.has_pending_work())
-        self.assertEqual(self.manager._hash_to_admission, {})
-        for h in sub_hashes(key):
-            self.assertEqual(self.store.entries[h].status, FakeBlockStatus.HOST_AND_HBM)
 
     def test_storage_read_failure_fails_job_holding_nothing(self):
         key = _key(0)
@@ -2707,35 +2365,28 @@ class TestStorageTierRemoteReads(unittest.TestCase):
         self.assertEqual(self.store.calls_named("release"), [])
         self.assertEqual(self.store.entries, {})
 
-    def test_two_peers_and_storage_in_one_job_read_per_peer(self):
-        # The store takes one peer per read_remote call, plus any storage
-        # slices: a job with blocks on two peers and in storage makes two
-        # calls, the storage slices going with the first peer's.
-        local_key, key_a, storage_key, key_b = (_key(n) for n in range(4))
+    def test_two_peers_in_one_job_fail_launch_cleanly(self):
+        # The store takes one peer per read_remote call, so a job whose blocks
+        # live on two peers has its read refused at launch. The local load it
+        # already launched keeps the job open until that lands; then the job
+        # fails once, owing nothing, and the blocks recompute.
+        local_key, key_a, key_b = _key(0), _key(1), _key(2)
         seed_host_entries(self.store, local_key)
         seed_global_entries(self.store, key_a)
-        seed_storage_entries(self.store, storage_key)
         seed_global_entries(self.store, key_b)
-        keys = [local_key, key_a, storage_key, key_b]
-        for key in keys:
-            self.assertEqual(self.manager.lookup(key, _ctx()), LookupResult.HIT)
+        for key in (local_key, key_a, key_b):
+            self.manager.lookup(key, _ctx())
+        keys = [local_key, key_a, key_b]
         self.manager.prepare_load(keys, _ctx())
-        self.manager.submit_load_job(7, keys, [4, 5, 6, 7], "req")
-
-        first, second = self.store.calls_named("read_remote")
-        self.assertEqual(first.args[0], sub_hashes(key_a) + sub_hashes(storage_key))
-        self.assertEqual(first.args[2], list(range(20, 28)))
-        self.assertEqual(second.args[0], sub_hashes(key_b))
-        self.assertEqual(second.args[2], list(range(28, 32)))
-        self.store.complete_load(sub_hashes(local_key))
-        self.store.complete_remote_read(first.args[0])
+        self.manager.submit_load_job(7, keys, [4, 5, 6], "req")
+        self.assertEqual(len(self.store.calls_named("read_remote")), 1)
+        self.assertEqual(self.store._remote_reading, [])
         self.assertEqual(self.manager.poll_finished_jobs(), [])
-        self.store.complete_remote_read(second.args[0])
+        self.store.complete_load(sub_hashes(local_key))
         (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertTrue(finished_job.success)
+        self.assertFalse(finished_job.success)
+        self.assertEqual(finished_job.failed_device_block_ids, [4, 5, 6])
         self.assertEqual(self.store.pinned_hashes(), {})
-        self.assertEqual(self.manager._hash_to_admission, {})
-        self.assertFalse(self.manager.has_pending_work())
 
 
 class TestNamespace(unittest.TestCase):
@@ -2807,39 +2458,6 @@ class TestNamespace(unittest.TestCase):
             pcp_ns, derive_offload_namespace(cfg(), **kwargs, cp_geometry=(8, 1, 16))
         )
 
-    def test_namespace_is_salted_only_when_a_group_is_not_offloaded(self):
-        from vllm_torchtpu.offload.raiden_store import derive_offload_namespace
-
-        c = MagicMock()
-        c.model_config.model = "m"
-        c.model_config.revision = "r"
-        c.model_config.quantization = None
-        c.cache_config.prefix_caching_hash_algo = "sha256"
-        kwargs = dict(
-            kernel_block_size=256,
-            per_block_shape=(256, 8, 2, 128),
-            kv_dtype="bfloat16",
-            device_block_size=1280,
-            world_size=4,
-            num_kv_cache_groups=5,
-            num_kv_cache_tensors=64,
-        )
-        ns = derive_offload_namespace(c, **kwargs)
-        # Offloading every group keeps existing namespaces unchanged.
-        every = derive_offload_namespace(
-            c, **kwargs, offloaded_group_ids=(0, 1, 2, 3, 4)
-        )
-        self.assertEqual(ns, every)
-        # Skipping a group (the DSv4 HCA state) moves to a new namespace.
-        skipped = derive_offload_namespace(
-            c, **kwargs, offloaded_group_ids=(0, 1, 2, 4)
-        )
-        self.assertNotEqual(ns, skipped)
-        self.assertNotEqual(
-            skipped,
-            derive_offload_namespace(c, **kwargs, offloaded_group_ids=(0, 1, 2, 3)),
-        )
-
 
 class TestHybridGeometry(unittest.TestCase):
     """resolve_kernel_geometry on hybrid unified-pool group structures."""
@@ -2854,7 +2472,6 @@ class TestHybridGeometry(unittest.TestCase):
         backend.get_kv_cache_shape.return_value = (1, 256, 8, 2, 128)
         backend.is_ssm.return_value = False
         with (
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", tuple(groups)),
             patch(
                 "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
                 "_find_non_ssm_backend",
@@ -2908,50 +2525,6 @@ class TestHybridGeometry(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self._resolve([self._mamba_spec()])
 
-    def test_plain_attention_layer_shapes_behind_mla_first_backend(self):
-        # A model-owned MLA cache registers first; a drafter adds a plain
-        # `Attention` layer. The per-block shape takes the drafter's backend.
-        from vllm.model_executor.layers.attention import Attention
-        from vllm.model_executor.layers.attention_layer_base import (
-            AttentionLayerBase,
-        )
-
-        from vllm_torchtpu.offload import raiden_store as rs
-
-        mla_backend = MagicMock()
-        mla_backend.get_kv_cache_shape.return_value = (1, 64, 1, 576)
-        mla_backend.is_ssm.return_value = False
-        dense_backend = MagicMock()
-        dense_backend.get_kv_cache_shape.return_value = (1, 256, 8, 2, 128)
-        dense_backend.is_ssm.return_value = False
-        owned = MagicMock(spec=AttentionLayerBase)
-        owned.get_attn_backend.return_value = mla_backend
-        drafter = MagicMock(spec=Attention)
-        drafter.get_attn_backend.return_value = dense_backend
-        vllm_config = MagicMock()
-        vllm_config.compilation_config.static_forward_context = {
-            "target.cache": owned,
-            "draft.attn": drafter,
-        }
-        kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=self._attn_spec())]
-        )
-        with (
-            patch(
-                "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
-                "_find_non_ssm_backend",
-                return_value=mla_backend,
-            ),
-            patch("vllm.v1.worker.utils.select_common_block_size", return_value=256),
-        ):
-            spec, kernel, shape = rs.resolve_attention_geometry(
-                vllm_config, kv_cache_config
-            )
-
-        self.assertEqual(kernel, 256)
-        self.assertEqual(shape, (256, 8, 2, 128))
-        mla_backend.get_kv_cache_shape.assert_not_called()
-
     def test_scheduler_process_falls_back_to_attn_selector(self):
         # In EngineCore process, resolve attention backend via selector fallback.
         from contextlib import nullcontext
@@ -2965,7 +2538,6 @@ class TestHybridGeometry(unittest.TestCase):
         backend.get_kv_cache_shape.return_value = (1, 256, 8, 2, 128)
         backend.is_ssm.return_value = False
         with (
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", (self._attn_spec(),)),
             patch(
                 "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
                 "_find_non_ssm_backend",
@@ -2985,629 +2557,6 @@ class TestHybridGeometry(unittest.TestCase):
         selector.assert_called_once()
 
 
-@contextlib.contextmanager
-def _full_attention_backend_patches(backend=None, dense_backend=None):
-    """Resolve the TPU full-attention backend without a platform.
-
-    `dense_backend` stands for the runner's plain `Attention` backend
-    (`TpuPlatform._find_dense_attention_backend`) in a worker; None is the
-    engine core, which selects `backend` as a drafter's K/V layer selects it.
-    """
-    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
-
-    with (
-        patch(
-            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
-            "_find_dense_attention_backend",
-            return_value=dense_backend,
-        ),
-        patch(
-            "vllm.v1.attention.selector.get_attn_backend",
-            return_value=backend or PallasAttentionBackend,
-        ) as selector,
-        patch(
-            "vllm.config.set_current_vllm_config",
-            return_value=contextlib.nullcontext(),
-        ),
-    ):
-        yield selector
-
-
-class TestMultiShapesGeometry(unittest.TestCase):
-    """Per-array geometry for multi-shape KV layouts (MLA + drafter K/V)."""
-
-    @staticmethod
-    def _mla(block_size=256, head_size=576, dtype=torch.bfloat16):
-        from vllm.v1.kv_cache_interface import MLAAttentionSpec
-
-        return MLAAttentionSpec(
-            block_size=block_size, num_kv_heads=1, head_size=head_size, dtype=dtype
-        )
-
-    @staticmethod
-    def _full(
-        block_size=256,
-        num_kv_heads=8,
-        head_size=128,
-        head_size_v=None,
-        dtype=torch.float16,
-        page_size_padded=None,
-    ):
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
-
-        return FullAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=head_size,
-            head_size_v=head_size if head_size_v is None else head_size_v,
-            dtype=dtype,
-            page_size_padded=page_size_padded,
-        )
-
-    @staticmethod
-    def _resolve(*group_specs, recorded=None, through_kernel_geometry=False):
-        """Resolve `group_specs` as one worker's groups; the recorded
-        per-layer specs default to that worker's. `through_kernel_geometry`
-        goes through `resolve_kernel_geometry`, which decides the path."""
-        from vllm_torchtpu.offload import raiden_store as rs
-
-        resolve = (
-            rs.resolve_kernel_geometry
-            if through_kernel_geometry
-            else rs._resolve_multi_shapes_kv_geometry
-        )
-
-        kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=s) for s in group_specs]
-        )
-        if recorded is None:
-            recorded = tuple(
-                leaf for s in group_specs for leaf in rs.iter_leaf_kv_cache_specs(s)
-            )
-        with (
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", recorded),
-            _full_attention_backend_patches(),
-        ):
-            return resolve(MagicMock(), kv_cache_config)
-
-    @staticmethod
-    def _leaf_shape(leaf, backend=None):
-        from vllm_torchtpu.offload.raiden_store import multi_shapes_leaf_block_shape
-
-        with _full_attention_backend_patches(backend):
-            return multi_shapes_leaf_block_shape(MagicMock(), leaf)
-
-    def test_leaf_block_shapes(self):
-        from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
-
-        mla = self._mla()
-        self.assertEqual(self._leaf_shape(mla), (mla.num_states, 1, 576))
-        # The backend page (8 KV heads x K/V packed two per fp16 sublane)
-        # and the page bytes.
-        self.assertEqual(self._leaf_shape(self._full()), (256, 8, 2, 128, 1048576))
-        swa_mla = SlidingWindowMLASpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=576,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-        )
-        self.assertIsNone(self._leaf_shape(swa_mla))
-
-    def test_full_attention_leaf_hashes_the_padded_backend_page(self):
-        # fp8 packs four values per sublane, so one KV head's K and V (two
-        # rows) are padded to four: the page is twice the logical bytes.
-        fp8 = self._full(block_size=128, num_kv_heads=1, dtype=torch.float8_e4m3fn)
-        self.assertEqual(fp8.page_size_bytes, 32768)
-        self.assertEqual(self._leaf_shape(fp8), (128, 1, 4, 128, 32768))
-        # The runner pads every attention spec to the largest page; the
-        # padded page size is part of the geometry too.
-        padded = self._full(
-            block_size=128,
-            num_kv_heads=1,
-            dtype=torch.float8_e4m3fn,
-            page_size_padded=65536,
-        )
-        self.assertEqual(self._leaf_shape(padded), (128, 1, 4, 128, 65536))
-
-    def test_full_attention_leaf_follows_the_backend_page_layout(self):
-        # A backend whose page is head-major (LBHNC batched RPA) gives a
-        # different geometry for the same spec.
-        backend = MagicMock()
-        backend.is_ssm.return_value = False
-        backend.get_kv_cache_shape.return_value = (1, 8, 256, 2, 128)
-        self.assertEqual(
-            self._leaf_shape(self._full(), backend=backend),
-            (8, 256, 2, 128, 1048576),
-        )
-
-    def test_mixed_mla_and_full_attention(self):
-        # MLA latents next to indexer keys (two MLA geometries) make the
-        # layout multi-shape; the drafter K/V leaf joins its shape set.
-        mla, indexer = self._mla(), self._mla(head_size=128)
-        block_size, shapes, dtypes, device_block = self._resolve(
-            mla, indexer, self._full(), through_kernel_geometry=True
-        )
-        self.assertEqual((block_size, device_block), (256, 256))
-        self.assertEqual(
-            shapes,
-            {
-                (mla.num_states, 1, 576),
-                (indexer.num_states, 1, 128),
-                (256, 8, 2, 128, 1048576),
-            },
-        )
-        self.assertEqual(dtypes, {torch.bfloat16, torch.float16})
-
-    def test_one_mla_geometry_with_a_drafter_is_not_multi_shape(self):
-        # The limit of `has_multi_shapes_kv_caches`: it counts MLA-family
-        # geometries only, so one MLA geometry and a drafter K/V leaf
-        # (DeepSeek-V3 + EAGLE) stay on the single-shape path, as on main.
-        from vllm_torchtpu.offload import raiden_store as rs
-
-        with patch.object(
-            rs, "_all_ranks_leaf_kv_cache_specs", (self._mla(), self._full())
-        ):
-            self.assertFalse(rs.has_multi_shapes_kv_caches())
-
-    def test_full_attention_leaves_come_from_the_recorded_specs(self):
-        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
-        # The scheduler's config keeps the group's first leaf (MLA); the
-        # drafter K/V leaf reaches the geometry from the recorded specs.
-        mla, indexer, full = self._mla(), self._mla(head_size=128), self._full()
-        group = UniformTypeKVCacheSpecs(
-            block_size=256,
-            kv_cache_specs={"attn": mla, "indexer": indexer, "draft": full},
-        )
-        recorded = (mla, indexer, full) * 4
-        worker = self._resolve(group, recorded=recorded, through_kernel_geometry=True)
-        scheduler = self._resolve(mla, recorded=recorded, through_kernel_geometry=True)
-        self.assertIn((256, 8, 2, 128, 1048576), worker[1])
-        # The scheduler misses the indexer leaf (#3688), not the drafter's.
-        self.assertEqual(scheduler[1], worker[1] - {(indexer.num_states, 1, 128)})
-        # A drafter with other KV heads changes the scheduler's geometry.
-        other = self._resolve(
-            mla,
-            recorded=(mla, indexer, self._full(num_kv_heads=4)),
-            through_kernel_geometry=True,
-        )
-        self.assertNotEqual(other[1], scheduler[1])
-
-    def test_worker_hashes_the_runner_backend_page(self):
-        # In a worker whose first attention layer is MLA,
-        # `_find_non_ssm_backend` (first in layer order) is the MLA backend,
-        # while the runner lays out the drafter's K/V with the backend of the
-        # first plain `Attention` layer. The hash takes the runner's; the
-        # selector is for the engine core only.
-        from vllm_torchtpu.layers.adapter.attention import (
-            PallasAttentionBackend,
-            PallasMLAttentionBackend,
-        )
-        from vllm_torchtpu.offload.raiden_store import multi_shapes_leaf_block_shape
-
-        fp8 = self._full(block_size=128, num_kv_heads=1, dtype=torch.float8_e4m3fn)
-        draft_layer = MagicMock()
-        draft_layer.get_attn_backend.return_value = PallasAttentionBackend
-        with (
-            patch(
-                "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
-                "_find_non_ssm_backends",
-                return_value=[PallasMLAttentionBackend],
-            ),
-            patch(
-                "vllm.config.get_layers_from_vllm_config",
-                return_value={"draft.layers.0.attn": draft_layer},
-            ),
-            patch(
-                "vllm.v1.attention.selector.get_attn_backend",
-                side_effect=AssertionError("selector used in a worker"),
-            ),
-            patch(
-                "vllm.config.set_current_vllm_config",
-                return_value=contextlib.nullcontext(),
-            ),
-        ):
-            shape = multi_shapes_leaf_block_shape(MagicMock(), fp8)
-        mla_page = PallasMLAttentionBackend.get_kv_cache_shape(
-            1, 128, 1, 128, torch.float8_e4m3fn
-        )[1:]
-        self.assertNotEqual(tuple(mla_page), shape[:-1])
-        self.assertEqual(shape, (128, 1, 4, 128, 32768))
-
-    def test_engine_core_selects_the_kv_leaf_backend_as_its_layer(self):
-        # Without a model, the K/V leaf's backend is selected as a drafter's
-        # plain `Attention` layer selects it: not MLA, its own head size and
-        # sliding window.
-        import dataclasses
-
-        from vllm_torchtpu.offload.raiden_store import multi_shapes_leaf_block_shape
-
-        swa = dataclasses.replace(self._full(head_size=64), sliding_window=4096)
-        with _full_attention_backend_patches() as selector:
-            multi_shapes_leaf_block_shape(MagicMock(), swa)
-        kwargs = selector.call_args.kwargs
-        self.assertEqual(
-            (kwargs["head_size"], kwargs["use_mla"], kwargs["has_sliding_window"]),
-            (64, False, True),
-        )
-
-    def test_mla_only_layout_resolves_as_before(self):
-        mla_a, mla_b = self._mla(head_size=576), self._mla(head_size=512)
-        block_size, shapes, dtypes, device_block = self._resolve(mla_a, mla_b)
-        self.assertEqual((block_size, device_block), (256, 256))
-        self.assertEqual(
-            shapes, {(mla_a.num_states, 1, 576), (mla_b.num_states, 1, 512)}
-        )
-        self.assertEqual(dtypes, {torch.bfloat16})
-
-    def test_rejects_unequal_kv_widths(self):
-        with self.assertRaisesRegex(NotImplementedError, "equal K/V widths"):
-            self._resolve(self._mla(), self._full(head_size_v=64))
-
-    def test_rejects_non_full_attention_leaf(self):
-        from vllm.v1.kv_cache_interface import SlidingWindowSpec
-
-        swa = SlidingWindowSpec(
-            block_size=256,
-            num_kv_heads=8,
-            head_size=128,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-        )
-        with self.assertRaisesRegex(NotImplementedError, "SlidingWindowSpec"):
-            self._resolve(self._mla(), swa)
-
-    def test_rejects_anchors_with_different_block_sizes(self):
-        with self.assertRaisesRegex(ValueError, "disagree on block size"):
-            self._resolve(self._mla(block_size=256), self._full(block_size=128))
-
-    def test_rejects_layout_without_full_attention_anchor(self):
-        from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
-
-        swa_mla = SlidingWindowMLASpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=576,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-        )
-        with self.assertRaisesRegex(ValueError, "no full-attention layer"):
-            self._resolve(swa_mla)
-
-
-class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
-    """TPURaidenStoreOffloadingSpec and RaidenStoreOffloadingWorker over a
-    multi-shape group holding MLA caches and a drafter's FullAttentionSpec
-    K/V layers, planned as vLLM plans the KV cache and allocated as the TPU
-    runner allocates it."""
-
-    BLOCK_SIZE = 128
-    NUM_BLOCKS = 4
-    DTYPE = torch.bfloat16
-    # Pages of the MLA latent (576), the indexer keys (128) and the drafter
-    # K/V layer, padded as the TPU backends pad them.
-    PAGES = (163840, 32768, 65536)
-
-    def _worker_config(self, draft_layers=1):
-        from vllm.v1.kv_cache_interface import (
-            FullAttentionSpec,
-            MLAAttentionSpec,
-            UniformTypeKVCacheSpecs,
-        )
-
-        from tests.offload.test_multi_shapes_kv import NUM_BLOCKS, _config
-        from vllm_torchtpu.layers.adapter.attention import (
-            PallasAttentionBackend,
-            PallasMLAttentionBackend,
-        )
-
-        assert self.NUM_BLOCKS == NUM_BLOCKS
-        block, dtype = self.BLOCK_SIZE, self.DTYPE
-
-        def mla(head_size):
-            # Page padded as the TPU runner pads MLA pages.
-            return MLAAttentionSpec(
-                block_size=block,
-                num_kv_heads=1,
-                head_size=head_size,
-                dtype=dtype,
-                page_size_padded=PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
-                    block, 1, head_size, dtype
-                ),
-            )
-
-        leaves = {"layers.0.attn": mla(576), "layers.0.indexer": mla(128)}
-        for i in range(draft_layers):
-            leaves[f"draft.layers.{i}.attn"] = FullAttentionSpec(
-                block_size=block,
-                num_kv_heads=1,
-                head_size=128,
-                dtype=dtype,
-                page_size_padded=PallasAttentionBackend.get_kv_cache_page_size_bytes(
-                    block, 1, 128, dtype
-                ),
-            )
-        pages = tuple(leaf.page_size_bytes for leaf in leaves.values())
-        assert pages == self.PAGES + self.PAGES[-1:] * (draft_layers - 1)
-        return _config(
-            [
-                (
-                    ",".join(leaves),
-                    UniformTypeKVCacheSpecs(block_size=block, kv_cache_specs=leaves),
-                )
-            ]
-        )
-
-    def _spec(
-        self, kv_cache_config, recorded_configs, world_size=4, speculative_config=None
-    ):
-        from vllm_torchtpu.offload import raiden_store as rs
-
-        with (
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", None),
-            _full_attention_backend_patches(),
-        ):
-            rs.record_all_ranks_leaf_kv_cache_specs(recorded_configs)
-            return _build_spec(
-                {"cpu_bytes_to_use": 1 << 30},
-                tp_size=world_size,
-                kv_cache_config=kv_cache_config,
-                worker_kv_bytes_per_block=rs._worker_kv_bytes_per_block(
-                    kv_cache_config
-                ),
-                tokens_per_block=self.BLOCK_SIZE,
-                patch_geometry=False,
-                speculative_config=speculative_config,
-            )
-
-    def test_vllm_planned_tensors_hold_every_leaf_page(self):
-        from vllm_torchtpu.offload import raiden_store as rs
-
-        worker_config = self._worker_config()
-        self.assertEqual(
-            {t.size for t in worker_config.kv_cache_tensors},
-            {self.NUM_BLOCKS * sum(self.PAGES)},
-        )
-        self.assertEqual(rs._worker_kv_bytes_per_block(worker_config), 262144)
-
-    def test_spec_builds_in_scheduler_and_workers(self):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        worker_config = self._worker_config()
-        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-        # The worker config's own bytes (all three pages), not the first
-        # leaf's: 1 GiB / (4 ranks x 262144 bytes).
-        capacity = (1 << 30) // (4 * 262144)
-        namespaces = {}
-        for name, kv_cache_config in (
-            ("worker", worker_config),
-            ("scheduler", scheduler_config),
-        ):
-            spec = self._spec(kv_cache_config, [worker_config] * 4)
-            self.assertEqual(spec.device_block_size_factor, 1)
-            self.assertEqual(spec.offload_logical_blocks_capacity, capacity)
-            self.assertEqual(spec.kernel_physical_blocks_capacity, capacity)
-            namespaces[name] = spec.key_namespace
-        self.assertEqual(capacity, 1024)
-        self.assertEqual(len(namespaces["scheduler"]), 16)
-
-    def test_drafter_geometry_reaches_the_scheduler_namespace(self):
-        import dataclasses
-
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-        from vllm.v1.kv_cache_interface import KVCacheGroupSpec
-
-        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
-
-        worker_config = self._worker_config()
-        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-        group = worker_config.kv_cache_groups[0]
-        leaves = dict(group.kv_cache_spec.kv_cache_specs)
-        draft = leaves["draft.layers.0.attn"]
-        # A drafter with twice the KV heads (pages padded as the backend
-        # pads them): the scheduler's config, the group's first MLA leaf and
-        # the tensors, is unchanged.
-        leaves["draft.layers.0.attn"] = dataclasses.replace(
-            draft,
-            num_kv_heads=2,
-            page_size_padded=PallasAttentionBackend.get_kv_cache_page_size_bytes(
-                self.BLOCK_SIZE, 2, 128, self.DTYPE
-            ),
-        )
-        other_worker = dataclasses.replace(
-            worker_config,
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    group.layer_names,
-                    dataclasses.replace(group.kv_cache_spec, kv_cache_specs=leaves),
-                )
-            ],
-        )
-        self.assertEqual(
-            generate_scheduler_kv_cache_config([other_worker]), scheduler_config
-        )
-        before = self._spec(scheduler_config, [worker_config] * 4)
-        after = self._spec(scheduler_config, [other_worker] * 4)
-        self.assertNotEqual(before.key_namespace, after.key_namespace)
-
-    def _register(self, worker_config, dense_backend=None, arrays=()):
-        """Allocate `worker_config` as the TPU runner does (`arrays` replaces
-        the arrays of some layers by name), register it with the connector
-        and build the worker; returns the canonical caches, the runner's
-        arrays and the registered tensors."""
-        from vllm.v1.kv_cache_interface import MLAAttentionSpec
-
-        from vllm_torchtpu.layers.adapter.attention import (
-            PallasAttentionBackend,
-            PallasMLAttentionBackend,
-        )
-        from vllm_torchtpu.offload import raiden_store as rs
-        from vllm_torchtpu.offload.raiden_connector import (
-            TPURaidenOffloadingConnector,
-        )
-
-        leaves = worker_config.kv_cache_groups[0].kv_cache_spec.kv_cache_specs
-        kv_caches = {}
-        for name, leaf in leaves.items():
-            backend = (
-                PallasMLAttentionBackend
-                if isinstance(leaf, MLAAttentionSpec)
-                else PallasAttentionBackend
-            )
-            shape = backend.get_kv_cache_shape(
-                self.NUM_BLOCKS,
-                leaf.block_size,
-                leaf.num_kv_heads,
-                leaf.head_size,
-                leaf.dtype,
-            )
-            kv_caches[name] = torch.zeros(shape, dtype=leaf.dtype)
-
-        kv_caches.update(arrays)
-
-        captured = []
-        connector = SimpleNamespace(
-            connector_worker=SimpleNamespace(
-                kv_cache_config=worker_config, _init_worker=captured.append
-            ),
-            _vllm_config=MagicMock(),
-        )
-        registered = []
-        with (
-            patch.object(
-                rs.RaidenStoreOffloadingWorker,
-                "_init_registration",
-                lambda self, tensors, *args: registered.append(tensors),
-            ),
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", None),
-            _full_attention_backend_patches(dense_backend=dense_backend),
-        ):
-            rs.record_all_ranks_leaf_kv_cache_specs([worker_config] * 4)
-            TPURaidenOffloadingConnector.register_kv_caches(connector, kv_caches)
-            (canonical,) = captured
-            rs.RaidenStoreOffloadingWorker(
-                canonical,
-                vllm_config=MagicMock(),
-                kv_cache_config=worker_config,
-                host_blocks_to_allocate=8,
-                controller_address="127.0.0.1:1",
-                rank=0,
-            )
-        return canonical, kv_caches, registered
-
-    def test_worker_registers_each_array_including_the_full_attention_leaf(self):
-        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
-
-        canonical, kv_caches, registered = self._register(
-            self._worker_config(), dense_backend=PallasAttentionBackend
-        )
-        (device_tensors,) = registered
-        self.assertEqual(
-            [tuple(t.shape) for t in device_tensors],
-            [(self.NUM_BLOCKS, page) for page in self.PAGES],
-        )
-        self.assertEqual(
-            [t.untyped_storage().data_ptr() for t in device_tensors],
-            [cache.untyped_storage().data_ptr() for cache in kv_caches.values()],
-        )
-        self.assertEqual(sum(t.page_size_bytes for t in canonical.tensors), 262144)
-
-    def test_worker_rejects_a_kv_page_no_array_holds(self):
-        # A hashed K/V page from a backend other than the one that allocated
-        # the arrays (here twice the bytes) does not match the layer's array.
-        backend = MagicMock()
-        backend.is_ssm.return_value = False
-        backend.get_kv_cache_shape.return_value = (1, 128, 1, 4, 128)
-        with self.assertRaisesRegex(
-            AssertionError, "'draft.layers.0.attn' has a 65536-byte array page"
-        ):
-            self._register(self._worker_config(), dense_backend=backend)
-
-    def test_worker_rejects_a_kv_page_only_another_layer_holds(self):
-        # The hashed drafter page (5 rows: 163840 bytes) is the bytes of the
-        # MLA latent array, not of the drafter's own 65536-byte array.
-        backend = MagicMock()
-        backend.is_ssm.return_value = False
-        backend.get_kv_cache_shape.return_value = (1, 128, 1, 5, 128)
-        self.assertEqual(128 * 5 * 128 * self.DTYPE.itemsize, self.PAGES[0])
-        with self.assertRaisesRegex(
-            AssertionError,
-            "'draft.layers.0.attn' has a 65536-byte array page, not the "
-            "163840-byte page",
-        ):
-            self._register(self._worker_config(), dense_backend=backend)
-
-    def test_worker_checks_each_kv_layer_against_its_own_array(self):
-        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
-
-        # Two drafter layers: both arrays hold the hashed 65536-byte page.
-        config = self._worker_config(draft_layers=2)
-        self._register(config, dense_backend=PallasAttentionBackend)
-        # Layer 0's array has the indexer's page; layer 1's array still has
-        # the hashed bytes, which must not stand in for layer 0's.
-        wrong = torch.zeros(self.NUM_BLOCKS, self.PAGES[1], dtype=torch.int8)
-        with self.assertRaisesRegex(
-            AssertionError,
-            "'draft.layers.0.attn' has a 32768-byte array page, not the "
-            "65536-byte page",
-        ):
-            self._register(
-                config,
-                dense_backend=PallasAttentionBackend,
-                arrays={"draft.layers.0.attn": wrong},
-            )
-
-    def test_drafter_depth_reaches_the_namespace(self):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        from vllm_torchtpu.offload import raiden_store as rs
-
-        # Two drafters of one K/V geometry and different depths have the
-        # same shape set and tensor count; the per-geometry leaf counts tell
-        # them apart.
-        one, two = self._worker_config(), self._worker_config(draft_layers=2)
-        self.assertEqual(len(one.kv_cache_tensors), len(two.kv_cache_tensors))
-        shapes, counts = [], []
-        for config in (one, two):
-            with (
-                patch.object(rs, "_all_ranks_leaf_kv_cache_specs", None),
-                _full_attention_backend_patches(),
-            ):
-                rs.record_all_ranks_leaf_kv_cache_specs([config] * 4)
-                shapes.append(rs.resolve_kernel_geometry(MagicMock(), config)[1])
-                counts.append(rs.multi_shapes_kv_leaf_counts(MagicMock()))
-        self.assertEqual(shapes[0], shapes[1])
-        # One count per rank and drafter layer.
-        self.assertEqual([c for _, c in counts[0]], [4])
-        self.assertEqual([c for _, c in counts[1]], [8])
-        namespaces = [
-            self._spec(generate_scheduler_kv_cache_config([c]), [c] * 4).key_namespace
-            for c in (one, two)
-        ]
-        self.assertNotEqual(namespaces[0], namespaces[1])
-
-    def test_drafter_model_reaches_the_namespace(self):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        worker_config = self._worker_config()
-        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-
-        def namespace(model, revision=None):
-            drafter = SimpleNamespace(model=model, revision=revision)
-            return self._spec(
-                scheduler_config, [worker_config] * 4, speculative_config=drafter
-            ).key_namespace
-
-        base = namespace("org/draft-a")
-        self.assertEqual(base, namespace("org/draft-a"))
-        self.assertNotEqual(base, namespace("org/draft-b"))
-        self.assertNotEqual(base, namespace("org/draft-a", revision="v2"))
-        self.assertNotEqual(
-            base, self._spec(scheduler_config, [worker_config] * 4).key_namespace
-        )
-
-
 class TestRaidenStoreWorkerStub(unittest.TestCase):
     def test_submit_paths_fail_loudly(self):
         from vllm_torchtpu.offload.raiden_store import RaidenStoreOffloadingWorker
@@ -3619,153 +2568,6 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
             worker.submit_load(1, MagicMock(), MagicMock())
         self.assertEqual(worker.get_finished(), [])
         self.assertIsNone(worker.wait({1, 2}))
-
-    def test_default_controller_port_outside_linux_ephemeral_range(self):
-        from vllm_torchtpu.offload.raiden_store import (
-            _DEFAULT_CONTROLLER_PORT,
-            _DEFAULT_EPHEMERAL_PORT_RANGE,
-        )
-
-        ephemeral_low, _ = _DEFAULT_EPHEMERAL_PORT_RANGE
-        self.assertGreaterEqual(_DEFAULT_CONTROLLER_PORT, 1024)
-        self.assertLess(_DEFAULT_CONTROLLER_PORT, ephemeral_low)
-
-    def test_controller_reachable_rejects_tcp_loopback_self_connect(self):
-        from vllm_torchtpu.offload.raiden_store import RaidenStoreOffloadingWorker
-
-        worker = object.__new__(RaidenStoreOffloadingWorker)
-        worker._controller_address = "127.0.0.1:48800"
-
-        self_connected_sock = MagicMock()
-        self_connected_sock.__enter__.return_value = self_connected_sock
-        self_connected_sock.getsockname.return_value = ("127.0.0.1", 48800)
-        self_connected_sock.getpeername.return_value = ("127.0.0.1", 48800)
-
-        with patch(
-            "vllm_torchtpu.offload.raiden_store.socket.create_connection",
-            return_value=self_connected_sock,
-        ):
-            self.assertFalse(worker._controller_reachable())
-
-    def test_controller_reachable_accepts_listening_server(self):
-        import socket
-
-        from vllm_torchtpu.offload.raiden_store import RaidenStoreOffloadingWorker
-
-        worker = object.__new__(RaidenStoreOffloadingWorker)
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-            server.bind(("127.0.0.1", 0))
-            server.listen(1)
-            port = server.getsockname()[1]
-            for address in (f"127.0.0.1:{port}", f"[127.0.0.1]:{port}"):
-                worker._controller_address = address
-                self.assertTrue(worker._controller_reachable())
-
-        # Once the server closes, probing returns False.
-        self.assertFalse(worker._controller_reachable())
-
-    def test_register_loop_retries_past_self_connect_until_server_listens(self):
-        import threading
-
-        from vllm_torchtpu.offload.raiden_store import RaidenStoreOffloadingWorker
-
-        worker = object.__new__(RaidenStoreOffloadingWorker)
-        worker._device_tensors = []
-        worker._host_blocks_to_allocate = 4
-        worker._controller_address = "127.0.0.1:28800"
-        worker._rank = 0
-        worker._mgr = None
-        worker._backend_configs = []
-        worker._stop_registration = threading.Event()
-
-        self_connected_sock = MagicMock()
-        self_connected_sock.__enter__.return_value = self_connected_sock
-        self_connected_sock.getsockname.return_value = ("127.0.0.1", 28800)
-        self_connected_sock.getpeername.return_value = ("127.0.0.1", 28800)
-
-        server_connected_sock = MagicMock()
-        server_connected_sock.__enter__.return_value = server_connected_sock
-        server_connected_sock.getsockname.return_value = ("127.0.0.1", 50123)
-        server_connected_sock.getpeername.return_value = ("127.0.0.1", 28800)
-
-        kcm_calls: list[dict[str, object]] = []
-
-        def fake_kv_cache_manager(**kwargs: object) -> str:
-            kcm_calls.append(kwargs)
-            return "registered-manager"
-
-        with (
-            patch(
-                "vllm_torchtpu.offload.raiden_store.socket.create_connection",
-                side_effect=[self_connected_sock, server_connected_sock],
-            ) as create_conn,
-            patch.object(worker._stop_registration, "wait", return_value=False),
-            _fake_tpu_sync(
-                FAKE_STORAGE_IMPL, kv_cache_manager_cls=fake_kv_cache_manager
-            ),
-        ):
-            worker._register_loop()
-
-        self.assertEqual(create_conn.call_count, 2)
-        self.assertEqual(len(kcm_calls), 1)
-        self.assertEqual(worker._mgr, "registered-manager")
-
-    def test_get_ephemeral_port_range_parses_procfs_and_falls_back(self):
-        from vllm_torchtpu.offload.raiden_store import (
-            _DEFAULT_EPHEMERAL_PORT_RANGE,
-            _get_ephemeral_port_range,
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            proc_file = os.path.join(tmpdir, "ip_local_port_range")
-            with open(proc_file, "w", encoding="utf-8") as fh:
-                fh.write("40000\t65000\n")
-            self.assertEqual(_get_ephemeral_port_range(proc_file), (40000, 65000))
-
-            with open(proc_file, "w", encoding="utf-8") as fh:
-                fh.write("65000\t40000\n")
-            self.assertEqual(
-                _get_ephemeral_port_range(proc_file), _DEFAULT_EPHEMERAL_PORT_RANGE
-            )
-
-            with open(proc_file, "w", encoding="utf-8") as fh:
-                fh.write("invalid\n")
-            self.assertEqual(
-                _get_ephemeral_port_range(proc_file), _DEFAULT_EPHEMERAL_PORT_RANGE
-            )
-
-            missing_file = os.path.join(tmpdir, "nonexistent")
-            self.assertEqual(
-                _get_ephemeral_port_range(missing_file), _DEFAULT_EPHEMERAL_PORT_RANGE
-            )
-
-    def test_spec_warns_when_controller_port_in_ephemeral_range(self):
-        from vllm_torchtpu.offload import raiden_store as rs
-
-        with (
-            patch.object(rs, "_get_ephemeral_port_range", return_value=(32768, 60999)),
-            patch.object(rs.logger, "warning") as warning,
-        ):
-            default_spec = _build_spec({})
-            self.assertEqual(default_spec.raiden_controller_port, 27800)
-            warning.assert_not_called()
-
-            ephemeral_spec = _build_spec({"raiden_controller_port": 48800})
-            self.assertEqual(ephemeral_spec.raiden_controller_port, 48800)
-            warning.assert_called_once()
-            rendered = warning.call_args.args[0] % warning.call_args.args[1:]
-            self.assertIn("48800", rendered)
-            self.assertIn("32768..60999", rendered)
-            self.assertIn("raiden_controller_port", rendered)
-
-            warning.reset_mock()
-            dp_offset_spec = _build_spec(
-                {"raiden_controller_port": 32766}, dp_rank_local=2
-            )
-            self.assertEqual(dp_offset_spec.raiden_controller_port, 32768)
-            warning.assert_called_once()
-            dp_rendered = warning.call_args.args[0] % warning.call_args.args[1:]
-            self.assertIn("base=32766 + dp_rank_local=2", dp_rendered)
 
 
 # -- storage tier: settings, backend configs, and plumbing ---------------------
@@ -3854,29 +2656,11 @@ def _worker_config(bytes_per_block, *, num_blocks=1):
     )
 
 
-def _build_spec(
-    extra_config,
-    *,
-    tp_size=4,
-    pp_size=1,
-    pcp_size=1,
-    dp_rank=None,
-    dp_rank_local=0,
-    dp_index=None,
-    groups=None,
-    kv_cache_groups=None,
-    kv_cache_config=None,
-    worker_kv_bytes_per_block=4096,
-    tokens_per_block=64,
-    patch_geometry=True,
-    speculative_config=None,
-):
-    """A real TPURaidenStoreOffloadingSpec over stub configs. With
-    `patch_geometry`, kernel geometry, the block-major contract, and the
-    namespace are patched out; without it they are resolved from
-    `kv_cache_config`. Under pipeline parallelism the spec needs the recorded
-    all-ranks bytes, so every worker is recorded at the stub's 4096 bytes per
-    block."""
+def _build_spec(extra_config, *, tp_size=4, pp_size=1, pcp_size=1):
+    """A real TPURaidenStoreOffloadingSpec over stub configs, with kernel
+    geometry, the block-major contract, and the namespace patched out. Under
+    pipeline parallelism the spec needs the recorded all-ranks bytes, so
+    every worker is recorded at the stub's 4096 bytes per block."""
     from vllm_torchtpu.offload import raiden_store as rs
 
     if pp_size == 1:
@@ -3888,9 +2672,8 @@ def _build_spec(
     config = SimpleNamespace(
         extra_config={"cpu_bytes_to_use": 1 << 20, **extra_config},
         enable_kv_cache_events=False,
-        groups=groups
-        or [SimpleNamespace(group_id=0, tokens_per_block=tokens_per_block)],
-        cache=SimpleNamespace(tokens_per_hash=tokens_per_block, blocks_per_chunk=1),
+        groups=[SimpleNamespace(group_id=0, tokens_per_block=64)],
+        cache=SimpleNamespace(tokens_per_hash=64, blocks_per_chunk=1),
         parallel=SimpleNamespace(
             tp_size=tp_size,
             pp_size=pp_size,
@@ -3898,71 +2681,29 @@ def _build_spec(
             dcp_size=1,
             world_size=tp_size * pp_size * pcp_size,
         ),
-        worker_kv_bytes_per_block=worker_kv_bytes_per_block,
+        worker_kv_bytes_per_block=4096,
         engine_id="engine",
     )
     vllm_config = MagicMock()
     vllm_config.kv_events_config.enable_kv_cache_events = False
     vllm_config.model_config.is_hybrid = False
     vllm_config.model_config.model = "org/model"
-    vllm_config.model_config.revision = None
-    vllm_config.model_config.quantization = None
-    vllm_config.cache_config.prefix_caching_hash_algo = "sha256"
-    vllm_config.speculative_config = speculative_config
-    vllm_config.parallel_config.data_parallel_rank = (
-        (0 if dp_rank_local is None else dp_rank_local) if dp_rank is None else dp_rank
+    vllm_config.parallel_config.data_parallel_rank = 0
+    vllm_config.parallel_config.data_parallel_rank_local = 0
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())],
+        kv_cache_tensors=[object()],
     )
-    vllm_config.parallel_config.data_parallel_rank_local = dp_rank_local
-    vllm_config.parallel_config.data_parallel_index = (
-        vllm_config.parallel_config.data_parallel_rank if dp_index is None else dp_index
-    )
-    if kv_cache_config is None:
-        kv_cache_config = SimpleNamespace(
-            kv_cache_groups=kv_cache_groups
-            or [SimpleNamespace(kv_cache_spec=object())],
-            kv_cache_tensors=[object()],
-        )
-    with contextlib.ExitStack() as stack:
-        if patch_geometry:
-            stack.enter_context(
-                patch.object(
-                    rs,
-                    "resolve_kernel_geometry",
-                    return_value=(16, (16, 2, 2, 8), "bfloat16", 64),
-                )
-            )
-            stack.enter_context(
-                patch.object(rs, "resolve_block_major_contract", return_value=None)
-            )
-            stack.enter_context(
-                patch.object(rs, "derive_offload_namespace", return_value=b"\0" * 16)
-            )
+    with (
+        patch.object(
+            rs,
+            "resolve_kernel_geometry",
+            return_value=(16, (16, 2, 2, 8), "bfloat16", 64),
+        ),
+        patch.object(rs, "resolve_block_major_contract", return_value=None),
+        patch.object(rs, "derive_offload_namespace", return_value=b"\0" * 16),
+    ):
         return rs.TPURaidenStoreOffloadingSpec(config, vllm_config, kv_cache_config)
-
-
-class TestOffloadedGroupSubset(unittest.TestCase):
-    """vLLM offloads only the prefix-cacheable groups, so the spec's group
-    configs can skip a KV cache group; each is checked against its own."""
-
-    def test_groups_are_matched_by_group_id(self):
-        import torch
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
-
-        def group(block_size):
-            spec = FullAttentionSpec(
-                block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.uint8
-            )
-            return SimpleNamespace(kv_cache_spec=spec)
-
-        spec = _build_spec(
-            {"cpu_bytes_to_use": 1 << 20},
-            groups=[
-                SimpleNamespace(group_id=0, tokens_per_block=64),
-                SimpleNamespace(group_id=2, tokens_per_block=16),
-            ],
-            kv_cache_groups=[group(64), group(32), group(16)],
-        )
-        self.assertIsNotNone(spec)
 
 
 class TestAllRanksKvBytesPerBlock(unittest.TestCase):
@@ -4417,14 +3158,11 @@ class TestStorageBackendConfigs(unittest.TestCase):
             tp_rank=1, tp_size=2, pcp_rank=3, pcp_size=4, pp_rank=1, pp_size=2
         )
         self.assertEqual((coords.storage_rank, coords.storage_size), (15, 16))
-        # The shard a rank writes is its index among the engine's workers.
-        self.assertEqual(coords.engine_rank, coords.storage_rank)
-        # Every (PP, PCP, TP) tuple gets a distinct engine rank, and the
-        # ranks fill [0, world_size).
+        # Every (PP, PCP, TP) tuple gets a distinct storage_rank.
         ranks = sorted(
             rs.StorageRankCoords(
                 tp, 2, pcp_rank=pcp, pcp_size=4, pp_rank=pp, pp_size=2
-            ).engine_rank
+            ).storage_rank
             for pp in range(2)
             for pcp in range(4)
             for tp in range(2)
@@ -4489,57 +3227,6 @@ class TestStorageBackendConfigs(unittest.TestCase):
         )
 
 
-def _get_manager_and_worker(
-    spec,
-    *,
-    tp_rank=2,
-    tp_world_size=4,
-    pcp_rank=0,
-    pcp_world_size=1,
-    pp_rank=0,
-    pp_world_size=1,
-):
-    """Build the spec's manager and worker over stubbed parallel groups and
-    return the kwargs each was constructed with."""
-    with (
-        _fake_tpu_sync(FAKE_STORAGE_IMPL),
-        patch(
-            "vllm_torchtpu.offload.raiden_store.RaidenOffloadingManager"
-        ) as manager_cls,
-        patch(
-            "vllm_torchtpu.offload.raiden_store.RaidenStoreOffloadingWorker"
-        ) as worker_cls,
-        # World rank 6 is TP rank 2 of the second data parallel replica.
-        # The worker must not register under it (see TestWorkerNodeId).
-        patch(
-            "vllm.distributed.parallel_state.get_world_group",
-            return_value=SimpleNamespace(rank_in_group=6),
-        ),
-        patch(
-            "vllm.distributed.parallel_state.get_tensor_model_parallel_rank",
-            return_value=tp_rank,
-        ),
-        patch(
-            "vllm.distributed.parallel_state.get_tensor_model_parallel_world_size",
-            return_value=tp_world_size,
-        ),
-        patch("vllm_torchtpu.distributed.pcp.get_pcp_rank", return_value=pcp_rank),
-        patch(
-            "vllm_torchtpu.distributed.pcp.get_pcp_world_size",
-            return_value=pcp_world_size,
-        ),
-        patch(
-            "vllm.distributed.parallel_state.get_pp_group",
-            return_value=SimpleNamespace(
-                rank_in_group=pp_rank, world_size=pp_world_size
-            ),
-        ),
-    ):
-        spec.get_manager()
-        spec.get_worker(MagicMock())
-    return manager_cls.call_args.kwargs, worker_cls.call_args.kwargs
-
-
 class TestStorageSpec(unittest.TestCase):
     """The spec resolves the tier when it is built, in the scheduler and in
     every worker, and hands the store and each worker its own config."""
@@ -4550,39 +3237,60 @@ class TestStorageSpec(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
 
-    def _get_manager_and_worker(self, spec, **kwargs):
-        return _get_manager_and_worker(spec, **kwargs)
+    def _get_manager_and_worker(
+        self,
+        spec,
+        *,
+        tp_rank=2,
+        tp_world_size=4,
+        pcp_rank=0,
+        pcp_world_size=1,
+        pp_rank=0,
+        pp_world_size=1,
+    ):
+        with (
+            _fake_tpu_sync(FAKE_STORAGE_IMPL),
+            patch(
+                "vllm_torchtpu.offload.raiden_store.RaidenOffloadingManager"
+            ) as manager_cls,
+            patch(
+                "vllm_torchtpu.offload.raiden_store.RaidenStoreOffloadingWorker"
+            ) as worker_cls,
+            # World rank 6 is TP rank 2 of the second data parallel replica.
+            patch(
+                "vllm.distributed.parallel_state.get_world_group",
+                return_value=SimpleNamespace(rank_in_group=6),
+            ),
+            patch(
+                "vllm.distributed.parallel_state.get_tensor_model_parallel_rank",
+                return_value=tp_rank,
+            ),
+            patch(
+                "vllm.distributed.parallel_state.get_tensor_model_parallel_world_size",
+                return_value=tp_world_size,
+            ),
+            patch("vllm_torchtpu.distributed.pcp.get_pcp_rank", return_value=pcp_rank),
+            patch(
+                "vllm_torchtpu.distributed.pcp.get_pcp_world_size",
+                return_value=pcp_world_size,
+            ),
+            patch(
+                "vllm.distributed.parallel_state.get_pp_group",
+                return_value=SimpleNamespace(
+                    rank_in_group=pp_rank, world_size=pp_world_size
+                ),
+            ),
+        ):
+            spec.get_manager()
+            spec.get_worker(MagicMock())
+        return manager_cls.call_args.kwargs, worker_cls.call_args.kwargs
 
     def test_off_passes_no_configs(self):
         spec = _build_spec({})
         self.assertIsNone(spec.storage_config)
-        self.assertEqual(spec.dp_rank, 0)
         manager_kwargs, worker_kwargs = self._get_manager_and_worker(spec)
         self.assertEqual(manager_kwargs["secondary_backend_configs"], [])
-        self.assertEqual(manager_kwargs["dp_rank"], 0)
         self.assertEqual(worker_kwargs["backend_configs"], [])
-
-    def test_global_dp_rank_forwarded_to_manager(self):
-        from vllm_torchtpu.offload import raiden_store as rs
-
-        # Multi-host DP: port offsets by local DP rank while KVCacheStore
-        # telemetry and RaidenId suffix use the global DP rank.
-        spec = _build_spec({}, dp_rank=3, dp_rank_local=1)
-        self.assertEqual(spec.dp_rank, 3)
-        manager_kwargs, _ = self._get_manager_and_worker(spec)
-        self.assertEqual(manager_kwargs["dp_rank"], 3)
-        self.assertEqual(
-            manager_kwargs["raiden_controller_port"],
-            rs._DEFAULT_CONTROLLER_PORT + 1,
-        )
-        self.assertEqual(manager_kwargs["raiden_job_name"], "vllm-offload-engine-dp3")
-
-        # Unset local DP rank falls back to global DP rank for port offset.
-        fallback_spec = _build_spec({}, dp_rank=3, dp_rank_local=None)
-        self.assertEqual(
-            fallback_spec.raiden_controller_port,
-            rs._DEFAULT_CONTROLLER_PORT + 3,
-        )
 
     def test_on_configures_store_and_worker(self):
         spec = _build_spec(
@@ -4607,9 +3315,8 @@ class TestStorageSpec(unittest.TestCase):
         self.assertEqual(store_cfg.parallelism.pp_size, -1)
         self.assertNotIn("tp_size", store_cfg.properties)
         self.assertEqual(store_cfg.properties["direct_io"], "true")
-        # The worker registers under its engine-local rank -- its TP rank
-        # here, not its world rank -- and writes as its TP rank.
-        self.assertEqual(worker_kwargs["rank"], 2)
+        # The worker registers under its world rank but writes as its TP rank.
+        self.assertEqual(worker_kwargs["rank"], 6)
         (worker_cfg,) = worker_kwargs["backend_configs"]
         self.assertEqual(
             (worker_cfg.parallelism.tp_rank, worker_cfg.parallelism.tp_size), (2, 4)
@@ -4647,11 +3354,6 @@ class TestStorageSpec(unittest.TestCase):
             self._get_manager_and_worker(
                 spec, tp_rank=0, tp_world_size=1, pcp_rank=0, pcp_world_size=4
             )
-        # The node id the worker registers under comes from the same groups,
-        # so the check holds without a storage tier too.
-        spec = _build_spec({})
-        with self.assertRaisesRegex(AssertionError, "worker group sizes TP=2"):
-            self._get_manager_and_worker(spec, tp_rank=0, tp_world_size=2)
 
     def test_bad_setting_stops_construction(self):
         with self.assertRaisesRegex(ValueError, "pp_size=2"):
@@ -4686,64 +3388,6 @@ class TestStorageSpec(unittest.TestCase):
                 worker_cfg.parallelism.pp_size,
             ),
             (2, 4, 1, 2),
-        )
-
-
-class TestWorkerNodeId(unittest.TestCase):
-    """The node id a worker registers with its engine's store under.
-
-    It is the worker's index within the engine, [0, world_size), from its
-    TP, PCP, and PP group ranks (PP -> PCP -> TP major, the order vLLM lays an
-    engine's ranks out in). The store -- one per data-parallel replica --
-    requires node ids to form that dense range once a global registry is
-    configured, and pairs P2P transfers on them (this replica's worker k
-    reads from the peer's worker k). The world group's rank is not that:
-    under DP + EP it is the global `dp_rank * world_size + k`, which made
-    every replica but the first fail KVCacheStore construction with "worker
-    node ids must form the dense range [0, 1)".
-    """
-
-    def setUp(self):
-        _isolate_storage_env(self)
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = tmp.name
-
-    def test_node_id_is_the_engine_local_rank_not_the_world_rank(self):
-        # DP=8, TP=1, EP: the only worker of the second replica has world
-        # rank 6 and must register as 0.
-        spec = _build_spec({}, tp_size=1)
-        _, worker_kwargs = _get_manager_and_worker(spec, tp_rank=0, tp_world_size=1)
-        self.assertEqual(worker_kwargs["rank"], 0)
-        # TP=4: TP rank 2 of the second replica (world rank 6) registers as 2.
-        _, worker_kwargs = _get_manager_and_worker(_build_spec({}))
-        self.assertEqual(worker_kwargs["rank"], 2)
-
-    def test_node_id_orders_pp_pcp_tp_major(self):
-        # TP=4, PCP=2: (pcp 1, tp 3) is worker 1 * 4 + 3.
-        spec = _build_spec({}, tp_size=4, pcp_size=2)
-        _, worker_kwargs = _get_manager_and_worker(
-            spec, tp_rank=3, tp_world_size=4, pcp_rank=1, pcp_world_size=2
-        )
-        self.assertEqual(worker_kwargs["rank"], 7)
-        # TP=4, PP=2: (pp 1, tp 2) is worker 1 * 4 + 2.
-        spec = _build_spec({}, tp_size=4, pp_size=2)
-        _, worker_kwargs = _get_manager_and_worker(
-            spec, tp_rank=2, tp_world_size=4, pp_rank=1, pp_world_size=2
-        )
-        self.assertEqual(worker_kwargs["rank"], 6)
-
-    def test_node_id_matches_the_storage_shard(self):
-        # One identity for both: the shard file a worker writes is the one
-        # a peer's worker of the same node id holds in host memory.
-        spec = _build_spec({"raiden_storage_path": self.root}, tp_size=2, pcp_size=4)
-        _, worker_kwargs = _get_manager_and_worker(
-            spec, tp_rank=1, tp_world_size=2, pcp_rank=3, pcp_world_size=4
-        )
-        (worker_cfg,) = worker_kwargs["backend_configs"]
-        self.assertEqual(worker_kwargs["rank"], 3 * 2 + 1)
-        self.assertEqual(
-            (worker_cfg.parallelism.pcp_rank, worker_cfg.parallelism.tp_rank), (3, 1)
         )
 
 
@@ -4784,17 +3428,6 @@ class TestStoragePlumbing(unittest.TestCase):
         plain, tiered = self.store_kwargs
         self.assertNotIn("secondary_backend_configs", plain)
         self.assertEqual(tiered["secondary_backend_configs"], [cfg])
-
-    def test_store_raiden_id_carries_dp_rank(self):
-        make_manager(None)
-        make_manager(None, dp_rank=2)
-        plain, multi_dp = self.store_kwargs
-        self.assertEqual(plain["raiden_id"], ("test", "0", "kv_cache", 0))
-        self.assertEqual(multi_dp["raiden_id"], ("test", "0", "kv_cache", 2))
-        self.assertNotIn("dp_rank", plain)
-        self.assertNotIn("dp_rank", multi_dp)
-        with self.assertRaisesRegex(ValueError, "dp_rank must be non-negative"):
-            make_manager(None, dp_rank=-1)
 
     def _start_worker(self, **kwargs):
         import torch
@@ -4849,651 +3482,6 @@ class TestStoragePlumbing(unittest.TestCase):
         plain, tiered = self.manager_kwargs
         self.assertNotIn("backend_configs", plain)
         self.assertEqual(tiered["backend_configs"], [cfg])
-
-
-class TestDivergedHybridHitLookup(unittest.TestCase):
-    """The offload child's lookup on a diverged hybrid hit.
-
-    With TPU_RAIDEN_PREFIX_AWARE_LOAD=1 the connector reports
-    supports_divergent_local_hybrid_hits, so the scheduler may start from a
-    full-attention local hit deeper than the Mamba one. That is safe because
-    the lookup treats a Mamba group as a one-chunk window: a host hit ends
-    where the store holds the recurrent state, and without it the answer is
-    0, which makes the scheduler fall back to the common boundary. These run
-    the real lookup (upstream OffloadingConnectorScheduler, not patched) and
-    the real RaidenOffloadingManager over the fake store.
-    """
-
-    BLOCK = 16
-    # Five full blocks; the last prompt token is always recomputed.
-    PROMPT = 5 * BLOCK + 1
-    # Full-attention local hit: chunk 0. The Mamba state for it is absent.
-    LOCAL = BLOCK
-    ATTN, MAMBA = 0, 1
-
-    def setUp(self):
-        self.store = FakeKVCacheStore()
-        self.manager = make_manager(self.store)
-        self.scheduler = _make_real_scheduler(
-            self.manager, block_size=self.BLOCK, hybrid=True
-        )
-        self.request = _make_hashed_request("req", self.PROMPT, self.BLOCK)
-        self.scheduler.on_new_request(self.request)
-
-    def _key(self, group: int, chunk: int):
-        from vllm.v1.kv_offload.base import make_offload_key
-
-        return make_offload_key(self.request.block_hashes[chunk], group)
-
-    def _seed(self, group: int, *chunks: int) -> None:
-        for chunk in chunks:
-            seed_host_entries(self.store, self._key(group, chunk))
-
-    def _hit(self) -> int | None:
-        hit, _ = self.scheduler.get_num_new_matched_tokens(self.request, self.LOCAL)
-        return hit
-
-    def test_rejects_synchronous_loads(self):
-        # Raiden loads land asynchronously, so a load upstream schedules as
-        # synchronous would let the step's forward read blocks still in flight.
-        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
-
-        spec, vllm_config, kv_cache_config = _make_scheduler_args(
-            self.manager, block_size=self.BLOCK, hybrid=True
-        )
-        spec = SimpleNamespace(
-            **{**vars(spec), "extra_config": {"sync_load_budget_bytes": 1}}
-        )
-        with self.assertRaisesRegex(ValueError, "sync_load_budget_bytes"):
-            TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
-
-    def test_no_hit_without_the_recurrent_state(self):
-        # Attention chunks 1-3 are on the host but no Mamba state is: loading
-        # them would leave the request without the state at their end.
-        self._seed(self.ATTN, 1, 2, 3)
-        self.assertEqual(self._hit(), 0)
-
-    def test_hit_ends_at_the_recurrent_state_and_loads_its_block(self):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-
-        self._seed(self.ATTN, 1, 2, 3)
-        self._seed(self.MAMBA, 3)
-        self.assertEqual(self._hit(), 3 * self.BLOCK)
-
-        # Block 0 of each group is the local hit. A Mamba group holds null
-        # blocks below the boundary and a fresh block at its end.
-        attn_blocks = [KVCacheBlock(block_id) for block_id in (10, 11, 12, 13)]
-        mamba_blocks = [KVCacheBlock(0) for _ in range(3)] + [KVCacheBlock(23)]
-        for block in mamba_blocks[:3]:
-            block.is_null = True
-        self.scheduler.update_state_after_alloc(
-            self.request,
-            KVCacheBlocks(blocks=(attn_blocks, mamba_blocks)),
-            3 * self.BLOCK,
-        )
-        (job,) = self.scheduler._current_batch_load_jobs.values()
-        self.assertEqual(list(job.dst_spec.block_ids), [11, 12, 13, 23])
-        (status,) = self.scheduler._jobs.values()
-        loaded = {self._key(self.ATTN, chunk) for chunk in (1, 2, 3)}
-        self.assertEqual(set(status.keys), loaded | {self._key(self.MAMBA, 3)})
-        # prepare_load pinned the Mamba state's host blocks for the transfer.
-        for sub_hash in sub_hashes(self._key(self.MAMBA, 3)):
-            self.assertEqual(self.store.entries[sub_hash].pin_count, 1)
-
-    def test_hit_stops_at_an_earlier_recurrent_state(self):
-        # The state is on the host at chunk 2 but not at chunk 3, so the hit
-        # ends at chunk 2 although attention reaches chunk 3.
-        self._seed(self.ATTN, 1, 2, 3)
-        self._seed(self.MAMBA, 2)
-        self.assertEqual(self._hit(), 2 * self.BLOCK)
-
-
-class TestDenseDpIndex(unittest.TestCase):
-    """Dense (non-MoE) DP>1: vLLM's EngineCore resets
-    `data_parallel_rank` to 0 via `reconfigure_for_independent_dp_rank()`,
-    so the spec must read the surviving `data_parallel_index`."""
-
-    def setUp(self):
-        _isolate_storage_env(self)
-
-    def test_dp_index_reaches_raiden_id_and_job_name_suffix(self):
-        from vllm_torchtpu.offload import raiden_store as rs
-
-        spec = _build_spec({}, dp_rank=0, dp_rank_local=0, dp_index=2)
-        self.assertEqual(spec.dp_rank, 2)
-        # Job-name suffix and RaidenId follow data_parallel_index; port offset
-        # still follows data_parallel_rank_local.
-        self.assertEqual(spec.raiden_job_name, "vllm-offload-engine-dp2")
-        self.assertEqual(spec.raiden_controller_port, rs._DEFAULT_CONTROLLER_PORT)
-
-        manager_kwargs, _ = _get_manager_and_worker(spec)
-        self.assertEqual(manager_kwargs["dp_rank"], 2)
-        self.assertEqual(manager_kwargs["raiden_job_name"], "vllm-offload-engine-dp2")
-
-        store_kwargs: list[dict] = []
-
-        class RecordingKVCacheStore:
-            def __init__(self, **kwargs):
-                store_kwargs.append(kwargs)
-                self.raiden_id = object()
-                self.raiden_controller_address = "127.0.0.1:0"
-                self.store_server_address = ""
-
-        impl = SimpleNamespace(
-            KVCacheStore=RecordingKVCacheStore,
-            RaidenId=lambda *args: args,
-            BlockStatus=FakeBlockStatus,
-            RaidenBlockId=FakeRaidenBlockId,
-        )
-        with _fake_tpu_sync(impl):
-            # Replay the spec's exact manager kwargs into the real manager.
-            rs.RaidenOffloadingManager(**manager_kwargs)
-        (kwargs,) = store_kwargs
-        job_name, _, _, data_replica_idx = kwargs["raiden_id"]
-        self.assertEqual(data_replica_idx, 2)
-        self.assertEqual(job_name, "vllm-offload-engine-dp2")
-
-
-def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False):
-    """Arguments of TPURaidenOffloadingScheduler for a full-attention model,
-    with a Mamba group as well if `hybrid`."""
-    import torch
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheConfig,
-        KVCacheGroupSpec,
-        MambaSpec,
-    )
-    from vllm.v1.kv_offload.base import OffloadingKVEventsConfig
-
-    attn = FullAttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
-    )
-    groups = [KVCacheGroupSpec(["attn"], attn)]
-    tokens_per_block = [block_size]
-    spec_groups = [
-        SimpleNamespace(
-            group_id=0, tokens_per_block=block_size, sliding_window_size_in_chunks=None
-        )
-    ]
-    if hybrid:
-        mamba = MambaSpec(
-            block_size=block_size,
-            shapes=((2, 8),),
-            dtypes=(torch.bfloat16,),
-            mamba_cache_mode="align",
-        )
-        groups.append(KVCacheGroupSpec(["gdn"], mamba))
-        tokens_per_block.append(block_size)
-        spec_groups.append(
-            SimpleNamespace(
-                group_id=1, tokens_per_block=block_size, sliding_window_size_in_chunks=1
-            )
-        )
-
-    kv_cache_config = KVCacheConfig(
-        num_blocks=64,
-        kv_cache_tensors=[],
-        kv_cache_groups=groups,
-    )
-    # Only the fields the scheduler reads; the store spec's sizing and
-    # control plane play no part in a lookup.
-    spec = SimpleNamespace(
-        config=SimpleNamespace(groups=spec_groups),
-        blocks_per_chunk=1,
-        tokens_per_block=tokens_per_block,
-        tokens_per_hash=block_size,
-        offload_prompt_only=False,
-        extra_config={},
-        kv_events_config=OffloadingKVEventsConfig(
-            enable_kv_cache_events=False, self_describing_kv_events=False
-        ),
-        get_manager=lambda: manager,
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            prefix_cache_retention_interval=None, enable_prefix_caching=True
-        ),
-        speculative_config=None,
-        num_hash_lookahead_tokens=0,
-        parallel_config=SimpleNamespace(world_size=2, decode_context_parallel_size=1),
-    )
-    return spec, vllm_config, kv_cache_config
-
-
-def _make_real_scheduler(manager, *, block_size: int = 16, hybrid: bool = False):
-    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
-
-    return TPURaidenOffloadingScheduler(
-        *_make_scheduler_args(manager, block_size=block_size, hybrid=hybrid)
-    )
-
-
-def _make_hashed_request(
-    req_id: str, prompt_tokens: int, block_size: int = 16, first_token: int = 0
-):
-    from vllm import SamplingParams
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-    from vllm.v1.request import Request
-
-    init_none_hash(sha256)
-    params = SamplingParams(max_tokens=4)
-    params.update_from_generation_config({}, 2)
-    return Request(
-        req_id,
-        list(range(first_token, first_token + prompt_tokens)),
-        params,
-        None,
-        block_hasher=get_request_block_hasher(block_size, sha256),
-    )
-
-
-class TestHitSourcesBySource(unittest.TestCase):
-    """Hit source attribution across HBM, host, P2P, and disk."""
-
-    BLOCK = 16
-
-    def test_mixed_host_p2p_disk_prefix_hit_split(self):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        store = FakeKVCacheStore()
-        manager = make_global_manager(store)
-        sched = _make_real_scheduler(manager, block_size=self.BLOCK)
-        req = _make_hashed_request("req", 5 * self.BLOCK + 1, self.BLOCK)
-        sched.on_new_request(req)
-
-        k = [make_offload_key(req.block_hashes[i], 0) for i in range(5)]
-        # Chunk 0 is local HBM hit; chunk 1 is HOST; chunk 2 is P2P;
-        # chunks 3 and 4 are SHARED_STORAGE (disk).
-        seed_host_entries(store, k[1])
-        seed_global_entries(store, k[2])
-        seed_storage_entries(store, k[3])
-        seed_storage_entries(store, k[4])
-
-        ext_tokens, _ = sched.get_num_new_matched_tokens(req, self.BLOCK)
-        self.assertEqual(ext_tokens, 4 * self.BLOCK)
-
-        blocks = [KVCacheBlock(bid) for bid in (10, 11, 12, 13, 14)]
-        sched.update_state_after_alloc(req, KVCacheBlocks(blocks=(blocks,)), ext_tokens)
-        self.assertEqual(
-            sched.get_external_cache_hit_sources(req, ext_tokens),
-            {
-                CacheHitSource.HOST: self.BLOCK,
-                CacheHitSource.P2P: self.BLOCK,
-                CacheHitSource.DISK: 2 * self.BLOCK,
-            },
-        )
-
-    def test_concurrent_promotion_to_host_before_prepare_load_updates_source(self):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        store = FakeKVCacheStore()
-        manager = make_global_manager(store)
-        sched = _make_real_scheduler(manager, block_size=self.BLOCK)
-        req = _make_hashed_request("req", 2 * self.BLOCK + 1, self.BLOCK)
-        sched.on_new_request(req)
-
-        k0 = make_offload_key(req.block_hashes[0], 0)
-        seed_global_entries(store, k0)
-        ext_tokens, _ = sched.get_num_new_matched_tokens(req, 0)
-        self.assertEqual(ext_tokens, self.BLOCK)
-
-        # Before prepare_load runs, a concurrent request lands k0 in host DRAM.
-        seed_host_entries(store, k0)
-        blocks = [KVCacheBlock(10), KVCacheBlock(11)]
-        sched.update_state_after_alloc(req, KVCacheBlocks(blocks=(blocks,)), ext_tokens)
-        self.assertEqual(
-            sched.get_external_cache_hit_sources(req, ext_tokens),
-            {CacheHitSource.HOST: self.BLOCK},
-        )
-
-    def test_hybrid_hit_deduplicates_overlapping_groups(self):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        store = FakeKVCacheStore()
-        manager = make_manager(store)
-        sched = _make_real_scheduler(manager, block_size=self.BLOCK, hybrid=True)
-
-        req = _make_hashed_request("req", 3 * self.BLOCK + 1, self.BLOCK)
-        sched.on_new_request(req)
-        k_attn0 = make_offload_key(req.block_hashes[0], 0)
-        k_attn1 = make_offload_key(req.block_hashes[1], 0)
-        k_mamba1 = make_offload_key(req.block_hashes[1], 1)
-        for key in (k_attn0, k_attn1, k_mamba1):
-            seed_storage_entries(store, key)
-
-        ext_tokens, _ = sched.get_num_new_matched_tokens(req, 0)
-        self.assertEqual(ext_tokens, 2 * self.BLOCK)
-
-        attn_blocks = [KVCacheBlock(10), KVCacheBlock(11)]
-        mamba_null = KVCacheBlock(0)
-        mamba_null.is_null = True
-        mamba_blocks = [mamba_null, KVCacheBlock(21)]
-        sched.update_state_after_alloc(
-            req, KVCacheBlocks(blocks=(attn_blocks, mamba_blocks)), ext_tokens
-        )
-        # Hybrid Attention + Mamba over [0, 32) counts 32 tokens, not 48.
-        self.assertEqual(
-            sched.get_external_cache_hit_sources(req, ext_tokens),
-            {CacheHitSource.DISK: 2 * self.BLOCK},
-        )
-
-    def test_hybrid_hit_with_mixed_recurrent_state_counts_in_its_slowest_tier(self):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        store = FakeKVCacheStore()
-        manager = make_manager(store)
-        sched = _make_real_scheduler(manager, block_size=self.BLOCK, hybrid=True)
-        req = _make_hashed_request("req", 3 * self.BLOCK + 1, self.BLOCK)
-        sched.on_new_request(req)
-
-        # Attention chunks 0 and 1 are in host DRAM. The recurrent state at the
-        # end of chunk 1 has three sub-blocks in host DRAM and one on disk.
-        for chunk in (0, 1):
-            seed_host_entries(store, make_offload_key(req.block_hashes[chunk], 0))
-        *in_host, on_disk = sub_hashes(make_offload_key(req.block_hashes[1], 1))
-        for sub_hash in in_host:
-            store.entries[sub_hash] = _Entry(status=FakeBlockStatus.HOST)
-        store.storage_entries.add(on_disk)
-
-        ext_tokens, _ = sched.get_num_new_matched_tokens(req, 0)
-        self.assertEqual(ext_tokens, 2 * self.BLOCK)
-        mamba_null = KVCacheBlock(0)
-        mamba_null.is_null = True
-        sched.update_state_after_alloc(
-            req,
-            KVCacheBlocks(
-                blocks=(
-                    [KVCacheBlock(10), KVCacheBlock(11)],
-                    [mamba_null, KVCacheBlock(21)],
-                )
-            ),
-            ext_tokens,
-        )
-        # Restoring the state needs its disk sub-block, so the whole hit counts
-        # as disk.
-        self.assertEqual(
-            sched.get_external_cache_hit_sources(req, ext_tokens),
-            {CacheHitSource.DISK: 2 * self.BLOCK},
-        )
-
-    def test_unpinned_load_reports_unspecified(self):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        store = FakeKVCacheStore()
-        manager = make_manager(store)
-        sched = _make_real_scheduler(manager, block_size=self.BLOCK)
-        req = _make_hashed_request("req", 2 * self.BLOCK + 1, self.BLOCK)
-        sched.on_new_request(req)
-        seed_host_entries(store, make_offload_key(req.block_hashes[0], 0))
-        ext_tokens, _ = sched.get_num_new_matched_tokens(req, 0)
-        self.assertEqual(ext_tokens, self.BLOCK)
-
-        # The host pool evicts the key before prepare_load pins it.
-        store.entries.clear()
-        sched.update_state_after_alloc(
-            req,
-            KVCacheBlocks(blocks=([KVCacheBlock(10), KVCacheBlock(11)],)),
-            ext_tokens,
-        )
-        self.assertEqual(
-            sched.get_external_cache_hit_sources(req, ext_tokens),
-            {CacheHitSource.EXTERNAL_UNSPECIFIED: self.BLOCK},
-        )
-
-    def test_request_without_offload_hit_returns_empty_sources(self):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-
-        store = FakeKVCacheStore()
-        manager = make_manager(store)
-        sched = _make_real_scheduler(manager, block_size=self.BLOCK)
-        req = _make_hashed_request("req", 2 * self.BLOCK + 1, self.BLOCK)
-        sched.on_new_request(req)
-        ext_tokens, _ = sched.get_num_new_matched_tokens(req, 0)
-        self.assertEqual(ext_tokens, 0)
-
-        sched.update_state_after_alloc(
-            req, KVCacheBlocks(blocks=([KVCacheBlock(10), KVCacheBlock(11)],)), 0
-        )
-        self.assertEqual(sched.get_external_cache_hit_sources(req, 0), {})
-
-    def test_two_requests_in_one_step_keep_their_own_sources(self):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        store = FakeKVCacheStore()
-        manager = make_manager(store)
-        sched = _make_real_scheduler(manager, block_size=self.BLOCK)
-        num_tokens = 2 * self.BLOCK + 1
-        host_req = _make_hashed_request("host_req", num_tokens, self.BLOCK)
-        disk_req = _make_hashed_request(
-            "disk_req", num_tokens, self.BLOCK, first_token=1000
-        )
-        seed_host_entries(store, make_offload_key(host_req.block_hashes[0], 0))
-        seed_storage_entries(store, make_offload_key(disk_req.block_hashes[0], 0))
-
-        # Both requests are admitted before the step's build_connector_meta.
-        for req, block_ids in ((host_req, (10, 11)), (disk_req, (12, 13))):
-            sched.on_new_request(req)
-            ext_tokens, _ = sched.get_num_new_matched_tokens(req, 0)
-            self.assertEqual(ext_tokens, self.BLOCK)
-            blocks = [KVCacheBlock(block_id) for block_id in block_ids]
-            sched.update_state_after_alloc(
-                req, KVCacheBlocks(blocks=(blocks,)), ext_tokens
-            )
-        self.assertEqual(
-            sched.get_external_cache_hit_sources(host_req, self.BLOCK),
-            {CacheHitSource.HOST: self.BLOCK},
-        )
-        self.assertEqual(
-            sched.get_external_cache_hit_sources(disk_req, self.BLOCK),
-            {CacheHitSource.DISK: self.BLOCK},
-        )
-
-    def test_mixed_sub_block_sources_within_single_key_preserve_host_tokens(self):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        store = FakeKVCacheStore()
-        manager = make_global_manager(store)
-        sched = _make_real_scheduler(manager, block_size=self.BLOCK)
-        req = _make_hashed_request("mixed_sub_req", 2 * self.BLOCK + 1, self.BLOCK)
-        sched.on_new_request(req)
-
-        # Single 16-token OffloadKey with factor=4 (4 tokens per sub-block):
-        # s0, s1 (8 tokens) in HOST; s2 (4 tokens) in REMOTE (P2P);
-        # s3 (4 tokens) in SHARED_STORAGE (DISK).
-        k0 = make_offload_key(req.block_hashes[0], 0)
-        s0, s1, s2, s3 = sub_hashes(k0)
-        store.entries[s0] = _Entry(status=FakeBlockStatus.HOST)
-        store.entries[s1] = _Entry(status=FakeBlockStatus.HOST)
-        store.global_entries[s2] = FakeRaidenBlockId(
-            raiden_id=object(), host_block_id=102, status=FakeBlockStatus.REMOTE
-        )
-        store.storage_entries.add(s3)
-
-        ext_tokens, _ = sched.get_num_new_matched_tokens(req, 0)
-        self.assertEqual(ext_tokens, self.BLOCK)
-
-        sched.update_state_after_alloc(
-            req,
-            KVCacheBlocks(blocks=([KVCacheBlock(10), KVCacheBlock(11)],)),
-            ext_tokens,
-        )
-        self.assertEqual(sched.get_external_cache_hit_sources(req, 0), {})
-        self.assertEqual(
-            sched.get_external_cache_hit_sources(req, ext_tokens),
-            {
-                CacheHitSource.HOST: 8,
-                CacheHitSource.P2P: 4,
-                CacheHitSource.DISK: 4,
-            },
-        )
-
-    def test_split_uses_group_ids_when_a_group_is_not_offloaded(self):
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
-
-        store = FakeKVCacheStore()
-        manager = make_manager(store)
-        spec, vllm_config, kv_cache_config = _make_scheduler_args(
-            manager, block_size=self.BLOCK
-        )
-        # vLLM offloads only the prefix-cacheable groups. With a group that is
-        # not offloaded in front, the offloaded group has id 1 and is first in
-        # the scheduler's group configs.
-        groups = kv_cache_config.kv_cache_groups
-        groups.insert(0, groups[0])
-        spec.config.groups[0].group_id = 1
-        sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
-        req = _make_hashed_request("req", 2 * self.BLOCK + 1, self.BLOCK)
-        sched.on_new_request(req)
-
-        # Chunk 0 has three sub-blocks in host DRAM and one on disk.
-        *in_host, on_disk = sub_hashes(make_offload_key(req.block_hashes[0], 1))
-        for sub_hash in in_host:
-            store.entries[sub_hash] = _Entry(status=FakeBlockStatus.HOST)
-        store.storage_entries.add(on_disk)
-
-        ext_tokens, _ = sched.get_num_new_matched_tokens(req, 0)
-        self.assertEqual(ext_tokens, self.BLOCK)
-        blocks = (
-            [KVCacheBlock(20), KVCacheBlock(21)],
-            [KVCacheBlock(10), KVCacheBlock(11)],
-        )
-        sched.update_state_after_alloc(req, KVCacheBlocks(blocks=blocks), ext_tokens)
-        self.assertEqual(
-            sched.get_external_cache_hit_sources(req, ext_tokens),
-            {CacheHitSource.HOST: 12, CacheHitSource.DISK: 4},
-        )
-
-    def test_connectors_forward_the_hit_split_hooks_to_the_scheduler(self):
-        """vLLM's scheduler calls the hooks on the connector it holds."""
-        from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-            KVConnectorBase_V1,
-        )
-        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-        from vllm.v1.core.kv_cache_utils import KVCacheBlock
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
-            TPUMultiConnector,
-        )
-        from vllm_torchtpu.offload.raiden_connector import (
-            TPURaidenOffloadingConnector,
-            TPURaidenOffloadingScheduler,
-        )
-
-        for through_multi_connector in (False, True):
-            with self.subTest(through_multi_connector=through_multi_connector):
-                store = FakeKVCacheStore()
-                manager = make_manager(store)
-                spec, vllm_config, kv_cache_config = _make_scheduler_args(
-                    manager, block_size=self.BLOCK
-                )
-                # __init__ would create the Raiden store, so set only the two
-                # attributes that the hooks read.
-                offload = object.__new__(TPURaidenOffloadingConnector)
-                offload._kv_cache_config = kv_cache_config
-                offload.connector_scheduler = TPURaidenOffloadingScheduler(
-                    spec, vllm_config, kv_cache_config
-                )
-                connector = offload
-                if through_multi_connector:
-                    # The first child has no hit, so the offload child is chosen.
-                    no_hit = MagicMock(spec=KVConnectorBase_V1)
-                    no_hit.get_num_new_matched_tokens.return_value = (0, False)
-                    connector = object.__new__(TPUMultiConnector)
-                    connector._connectors = [no_hit, offload]
-                    connector._requests_to_connector = {}
-
-                req = _make_hashed_request("req", 2 * self.BLOCK + 1, self.BLOCK)
-                connector.on_new_request(req)
-                host_key, disk_key = (
-                    make_offload_key(block_hash, 0) for block_hash in req.block_hashes
-                )
-                seed_host_entries(store, host_key)
-                seed_storage_entries(store, disk_key)
-                ext_tokens, _ = connector.get_num_new_matched_tokens(req, 0)
-                self.assertEqual(ext_tokens, 2 * self.BLOCK)
-
-                blocks = [KVCacheBlock(block_id) for block_id in (10, 11, 12)]
-                connector.update_state_after_alloc(
-                    req, KVCacheBlocks(blocks=(blocks,)), ext_tokens
-                )
-                self.assertEqual(
-                    connector.get_external_cache_hit_sources(req, ext_tokens),
-                    {CacheHitSource.HOST: self.BLOCK, CacheHitSource.DISK: self.BLOCK},
-                )
-
-
-class TestPrepareLoadKeySources(unittest.TestCase):
-    """prepare_load returns the tier of each sub-block of each key it accepts."""
-
-    def test_load_from_the_host_pool_is_all_host(self):
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        store = FakeKVCacheStore()
-        manager = make_manager(store)
-        keys = [_key(0), _key(1)]
-        for key in keys:
-            seed_host_entries(store, key)
-
-        spec = manager.prepare_load(keys, _ctx())
-
-        all_host = ((CacheHitSource.HOST, 4),)
-        self.assertEqual(spec.key_sources, {_key(0): all_host, _key(1): all_host})
-
-    def test_key_sources_name_the_tier_of_each_sub_block(self):
-        from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-        store = FakeKVCacheStore()
-        manager = make_global_manager(store)
-        in_host, on_peer, on_disk, mixed = (_key(n) for n in range(4))
-        seed_host_entries(store, in_host)
-        seed_global_entries(store, on_peer)
-        seed_storage_entries(store, on_disk)
-        s0, s1, s2, s3 = sub_hashes(mixed)
-        store.entries[s0] = _Entry(status=FakeBlockStatus.HOST)
-        store.entries[s1] = _Entry(status=FakeBlockStatus.HOST)
-        store.global_entries[s2] = FakeRaidenBlockId(
-            raiden_id=object(), host_block_id=102, status=FakeBlockStatus.REMOTE
-        )
-        store.storage_entries.add(s3)
-        keys = [in_host, on_peer, on_disk, mixed]
-        for key in keys:
-            self.assertEqual(manager.lookup(key, _ctx()), LookupResult.HIT)
-
-        spec = manager.prepare_load(keys, _ctx())
-
-        host, p2p, disk = CacheHitSource.HOST, CacheHitSource.P2P, CacheHitSource.DISK
-        self.assertEqual(
-            spec.key_sources,
-            {
-                in_host: ((host, 4),),
-                on_peer: ((p2p, 4),),
-                on_disk: ((disk, 4),),
-                mixed: ((host, 2), (p2p, 1), (disk, 1)),
-            },
-        )
 
 
 if __name__ == "__main__":

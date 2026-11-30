@@ -191,6 +191,22 @@ def _pool_attention_geometry(
         return None
 
     geometry_group = candidates[0]
+    first_spec = geometry_group.kv_cache_spec
+    if (
+        isinstance(first_spec, MLAAttentionSpec)
+        and isinstance(first_spec.tokens_per_state, int)
+        and first_spec.tokens_per_state > 1
+    ):
+        # VLLM_TPU_QSA_COMPRESSED_DCP also splits the compressed keys (an MLA
+        # spec): describe the page by the main KV group instead.
+        geometry_group = next(
+            (
+                g
+                for g in candidates
+                if not isinstance(g.kv_cache_spec, MLAAttentionSpec)
+            ),
+            geometry_group,
+        )
     spec = cast(AttentionSpec, geometry_group.kv_cache_spec)
     kernel_block_size = kernel_block_size_by_gid.get(
         geometry_group.kv_cache_group_id, spec.block_size

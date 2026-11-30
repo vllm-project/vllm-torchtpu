@@ -1002,3 +1002,14 @@ __all__ = [
     "sol_fa_regions",
     "sol_fa_skip_bytes",
 ]
+
+
+# The branch's pooled GDN stack (kernels/gdn/v3, layers/core/gdn_attention.py)
+# keeps BF16 conv rows by default; its Raiden connector sizes them with this.
+GDN_CONV_ITEMSIZE = 2
+
+
+def sol_gdn_conv_lane_bytes(geometry: SolFaGeometry) -> int:
+    """Lane width in bytes of the pooled GDN kernel's conv rows on the HND
+    carrier: ``page_tokens`` lanes of BF16 conv state."""
+    return geometry.page_tokens * GDN_CONV_ITEMSIZE
