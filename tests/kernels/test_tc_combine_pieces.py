@@ -175,6 +175,6 @@ def test_moe_gmm_combine_pieces_bitwise(monkeypatch, shared):
     want, calls1 = _run_moe(monkeypatch, 1, shared)
     got, calls2 = _run_moe(monkeypatch, 2, shared)
     name = "tc_combine_shared" if shared else "tc_combine"
-    assert calls1 == [(name, 1024 * TOPK, True)]
+    assert calls1 == [(name, 1024 * TOPK, False)]
     assert calls2 == [(name, 512 * TOPK, False)] * 2
     np.testing.assert_array_equal(_bits(got), _bits(want))

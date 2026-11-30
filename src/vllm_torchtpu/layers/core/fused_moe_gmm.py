@@ -874,12 +874,14 @@ def moe_gmm(
                     combine_sizes,
                 )
                 # The routes are sorted stably by expert, so each expert's
-                # rows are in token order and a piece never needs the gather
-                # fallback; dropping its conditional lets XLA overlap a
-                # piece's consumer (an SP reduce-scatter) with the next.
+                # rows are in token order and no call needs the gather
+                # fallback. Without its conditional XLA overlaps a piece's
+                # consumer (an SP reduce-scatter) with the next piece, and
+                # schedules the kernel's operand prep (_plan, the shared
+                # activation's copy) outside the branch.
                 if shared is None:
                     routed = tc_combine_mod.tc_combine(
-                        *common, topk=topk, fallback=pieces == 1
+                        *common, topk=topk, fallback=False
                     )
                 else:
                     act, ws, wscale, routed_scale = shared
@@ -890,7 +892,7 @@ def moe_gmm(
                         wscale,
                         topk=topk,
                         routed_scale=routed_scale,
-                        fallback=pieces == 1,
+                        fallback=False,
                     )
                 out.append(routed.astype(x.dtype))
             return out[0] if pieces == 1 else jnp.concatenate(out)
