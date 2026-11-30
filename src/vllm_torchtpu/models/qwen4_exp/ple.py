@@ -28,17 +28,13 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Protocol
 
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import Qwen4ExpTextConfig
-from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.forward_context import get_forward_context
+from vllm.distributed import GroupCoordinator, tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.models.qwen4_exp.common.hyperconnection import GroupedGemmaRMSNorm
 from vllm.models.qwen4_exp.common.ngram_embedding import (
@@ -46,15 +42,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEFp8EmbeddingMethod,
 )
 from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
-from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import KVCacheSpec
-from vllm.v1.kv_cache_layout import KVCacheLayout
-
-from vllm_torchtpu.models.qwen4_exp.ops.ple_state import (
-    read_ple_state,
-    write_ple_state,
-)
+from vllm.transformers_utils.configs.qwen4_exp import Qwen4ExpTextConfig
 
 _MASK64 = (1 << 64) - 1
 _MAX_INT64 = (1 << 63) - 1
@@ -63,32 +51,6 @@ _SPLITMIX_M1 = 0xBF58476D1CE4E5B9
 _SPLITMIX_M2 = 0x94D049BB133111EB
 _PLE_LAYER_PRIME = 10007
 _DEFAULT_SEED = 1234
-
-# TPU gather overflows 32-bit element offsets when a single table exceeds ~2B
-# elements (e.g. 40M x 160 = 6.4B in FP8), returning out-of-bounds memory.
-_MAX_GATHER_ELEMENTS = 1 << 30
-
-
-@dataclass(frozen=True)
-class PLEInputs:
-    """Per-step token inputs for one batch.
-
-    Attributes:
-        input_ids: [num_tokens] token ids of this step.
-        query_start_loc: [num_reqs + 1] chunk boundaries in ``input_ids``.
-        ngram_context: [num_reqs, ngram_size - 1] tokens before each chunk,
-            oldest first, with EOS where the request has none.
-    """
-
-    input_ids: torch.Tensor
-    query_start_loc: torch.Tensor
-    ngram_context: torch.Tensor
-
-
-class PLEOutput(NamedTuple):
-    output: torch.Tensor
-    conv_window: torch.Tensor
-    conv_input: torch.Tensor
 
 
 def _splitmix64(value: int) -> int:
@@ -154,8 +116,11 @@ def token_requests(
     num_reqs = query_start_loc.numel() - 1
     query_start_loc = query_start_loc.to(torch.int32)
     starts = query_start_loc[1:num_reqs].clamp(max=num_tokens)
-    marks = torch.zeros(
-        num_tokens + 1, dtype=torch.int32, device=query_start_loc.device
+    # Keep the overflow slot inside a tensor op: a symbolic `num_tokens + 1`
+    # would otherwise escape as a scalar output across the host PLE boundary.
+    marks = F.pad(
+        torch.zeros(num_tokens, dtype=torch.int32, device=query_start_loc.device),
+        (0, 1),
     )
     marks.index_add_(0, starts, torch.ones_like(starts))
     request = marks[:num_tokens].cumsum(0, dtype=torch.int32).clamp(max=num_reqs - 1)
@@ -213,33 +178,6 @@ def ngram_ids(
     return torch.cat(blocks, dim=-1)
 
 
-def ragged_tail(
-    rows: torch.Tensor,
-    history: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    ends: torch.Tensor,
-) -> torch.Tensor:
-    """Each request's last ``history.shape[1]`` rows of its history followed
-    by the first ``ends[r]`` rows of its chunk.
-
-    ``rows`` is [num_tokens, ...] and ``history`` [num_reqs, length, ...],
-    oldest first. With ``ends`` the query lengths this is the history the
-    next chunk starts from.
-    """
-    num_tokens = rows.shape[0]
-    num_reqs, length = history.shape[:2]
-    starts = query_start_loc[:-1].to(torch.int32)
-    steps = torch.arange(length, dtype=torch.int32, device=rows.device)
-    source = ends.to(torch.int32).unsqueeze(1) - length + steps
-    from_step = rows[(starts.unsqueeze(1) + source).clamp(0, num_tokens - 1)]
-    from_history = history[
-        torch.arange(num_reqs, dtype=torch.int32, device=rows.device).unsqueeze(1),
-        (length + source).clamp(0, length - 1),
-    ]
-    valid = (source >= 0).view(*source.shape, *([1] * (rows.dim() - 1)))
-    return torch.where(valid, from_step.to(history.dtype), from_history)
-
-
 def dilated_short_conv(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -280,8 +218,34 @@ def dilated_short_conv(
         rows = torch.where((source >= 0).unsqueeze(-1), from_step, from_window)
         out = out + rows.float() * weight[:, tap].float()
 
-    query_lens = query_start_loc[1:] - query_start_loc[:-1]
-    return out.to(x.dtype), ragged_tail(x, windows, query_start_loc, query_lens)
+    # The new window is each request's last `history` inputs.
+    starts = query_start_loc[:-1]
+    query_lens = query_start_loc[1:] - starts
+    steps = torch.arange(history, dtype=torch.int32, device=x.device)
+    source = query_lens.unsqueeze(1) - history + steps
+    from_step = x[(starts.unsqueeze(1) + source).clamp(0, num_tokens - 1)]
+    from_window = windows[
+        torch.arange(num_reqs, dtype=torch.int32, device=x.device).unsqueeze(1),
+        (history + source).clamp(0, history - 1),
+    ]
+    new_windows = torch.where((source >= 0).unsqueeze(-1), from_step, from_window)
+    return out.to(x.dtype), new_windows
+
+
+@dataclass(frozen=True)
+class PLEInputs:
+    """Per-step token inputs for one batch.
+
+    Attributes:
+        input_ids: [num_tokens] token ids of this step.
+        query_start_loc: [num_reqs + 1] chunk boundaries in ``input_ids``.
+        ngram_context: [num_reqs, ngram_size - 1] tokens before each chunk,
+            oldest first, with EOS where the request has none.
+    """
+
+    input_ids: torch.Tensor
+    query_start_loc: torch.Tensor
+    ngram_context: torch.Tensor
 
 
 class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
@@ -299,6 +263,7 @@ class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
         embedding_method: Qwen4ExpPLEEmbeddingMethod,
         padding_size: int,
         prefix: str,
+        parallel_group: GroupCoordinator | None = None,
     ) -> None:
         super().__init__(
             num_embeddings,
@@ -306,24 +271,10 @@ class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
             padding_size=padding_size,
             prefix=prefix,
             quant_method=embedding_method,
+            parallel_group=parallel_group,
         )
         self.embedding_method = embedding_method
         self.output_dtype = torch.get_default_dtype()
-        self._weight_chunks: nn.ParameterList | None = None
-
-    def finalize_weights(self, max_elements: int = _MAX_GATHER_ELEMENTS) -> None:
-        """Splits tables over ``max_elements``: TPU gather offsets are 32-bit."""
-        weight = self._parameters.get("weight")
-        if weight is None or weight.numel() <= max_elements:
-            return
-        chunk_rows = max(1, max_elements // self.embedding_dim)
-        chunks = [
-            nn.Parameter(chunk.clone(), requires_grad=False)
-            for chunk in weight.split(chunk_rows, dim=0)
-        ]
-        self._weight_chunks = nn.ParameterList(chunks)
-        # Drop the monolithic 6.4 GB parameter so only the chunks stay in HBM.
-        self.register_parameter("weight", None)
 
     def allocate_embedding_weight(
         self, num_embeddings: int, embedding_dim: int, dtype: torch.dtype
@@ -348,38 +299,35 @@ class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
             )
             owned = (flat >= start) & (flat < end)
             flat = torch.where(owned, flat - start, 0)
-        rows = self._gather_rows(flat)
+        rows = self.embedding_method.embedding(self, flat)
+        rows = self.embedding_method.dequantize(self, rows, self.output_dtype)
         if owned is not None:
             rows = rows.masked_fill(~owned.unsqueeze(-1), 0)
         return rows.reshape(*ids.shape, self.embedding_dim)
 
-    def _gather_rows(self, flat: torch.Tensor) -> torch.Tensor:
-        """Look up and dequantize local rows, using chunked gather for large tables."""
-        if self._weight_chunks is None:
-            rows = self.embedding_method.embedding(self, flat)
-            return self.embedding_method.dequantize(self, rows, self.output_dtype)
-        rows = torch.zeros(
-            (flat.shape[0], self.embedding_dim),
-            dtype=self.output_dtype,
-            device=flat.device,
-        )
-        offset = 0
-        for chunk in self._weight_chunks:
-            end_chunk = offset + chunk.shape[0]
-            in_chunk = (flat >= offset) & (flat < end_chunk)
-            chunk_rows = F.embedding(torch.where(in_chunk, flat - offset, 0), chunk)
-            chunk_rows = self.embedding_method.dequantize(
-                self, chunk_rows, self.output_dtype
-            )
-            rows = rows + chunk_rows.masked_fill(~in_chunk.unsqueeze(-1), 0)
-            offset = end_chunk
-        return rows
-
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
         rows = self.local_rows(input_)
         if self.tp_size > 1:
-            rows = tensor_model_parallel_all_reduce(rows)
+            rows = (
+                tensor_model_parallel_all_reduce(rows)
+                if self.parallel_group is None
+                else self.parallel_group.all_reduce(rows)
+            )
         return rows
+
+
+class PLETableFactory(Protocol):
+    """Choose storage before the embedding method allocates the table."""
+
+    def __call__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        *,
+        embedding_method: Qwen4ExpPLEEmbeddingMethod,
+        padding_size: int,
+        prefix: str,
+    ) -> Qwen4ExpPLETable: ...
 
 
 class Qwen4ExpNGramEmbedding(nn.Module):
@@ -396,6 +344,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ple_layer_index: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        *,
+        table_factory: PLETableFactory = Qwen4ExpPLETable,
     ) -> None:
         super().__init__()
         ngram_heads = (config.ngram_size - 1) * config.heads_per_ngram
@@ -433,7 +383,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self.register_buffer("ngram_heads_offsets", torch.tensor(offsets))
         divisor = config.make_ngram_vocab_size_divisible_by
         table_prefix = f"{prefix}.ngram_embedding"
-        self.ngram_embedding = Qwen4ExpPLETable(
+        self.ngram_embedding = table_factory(
             math.ceil(sum(sizes) / divisor) * divisor,
             embedding_dim // ngram_heads,
             embedding_method=Qwen4ExpPLEEmbeddingMethod.from_quant_config(
@@ -452,13 +402,24 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         request: torch.Tensor,
         chunk_pos: torch.Tensor,
     ) -> torch.Tensor:
+        ids = self.compute_ids(input_ids, ngram_context, request, chunk_pos)
+        return self.ngram_embedding(ids).flatten(-2)
+
+    def compute_ids(
+        self,
+        input_ids: torch.Tensor,
+        ngram_context: torch.Tensor,
+        request: torch.Tensor,
+        chunk_pos: torch.Tensor,
+    ) -> torch.Tensor:
+        """Hash rows independently of resident or host table lookup."""
         if ngram_context.shape[-1] != self.ngram_size - 1:
             raise ValueError(
                 f"ngram_context has {ngram_context.shape[-1]} tokens per "
                 f"request; ngram_size={self.ngram_size} needs "
                 f"{self.ngram_size - 1}."
             )
-        ids = ngram_ids(
+        return ngram_ids(
             input_ids,
             ngram_context,
             request,
@@ -469,7 +430,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             eos_token_id=self.eos_token_id,
             heads_per_ngram=self.heads_per_ngram,
         )
-        return self.ngram_embedding(ids).flatten(-2)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the hash buffers, the table scale and the split table rows.
@@ -543,6 +503,8 @@ class Qwen4ExpPLELayer(nn.Module):
         ple_layer_index: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        *,
+        table_factory: PLETableFactory = Qwen4ExpPLETable,
     ) -> None:
         super().__init__()
         if config.ple_conv_kernel_size < 2:
@@ -553,10 +515,7 @@ class Qwen4ExpPLELayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.hc_count = config.hc_count
         hc_hidden_size = config.hidden_size * config.hc_count
-        # transformers fills a missing ple_embed_dim with hidden_size.
-        embed_dim = (
-            config.hidden_size if config.ple_embed_dim is None else config.ple_embed_dim
-        )
+        embed_dim = config.ple_embed_dim
         self.conv_dilation = config.ngram_size
         self.conv_state_len = (config.ple_conv_kernel_size - 1) * self.conv_dilation
         self.ple_embedding = Qwen4ExpNGramEmbedding(
@@ -565,6 +524,7 @@ class Qwen4ExpPLELayer(nn.Module):
             ple_layer_index,
             quant_config,
             prefix=f"{prefix}.ple_embedding",
+            table_factory=table_factory,
         )
         self.key_proj = ReplicatedLinear(
             embed_dim,
@@ -604,8 +564,9 @@ class Qwen4ExpPLELayer(nn.Module):
         hidden_states: torch.Tensor,
         inputs: PLEInputs,
         conv_windows: torch.Tensor,
-    ) -> PLEOutput:
-        """Returns (PLE delta, new conv windows, conv inputs for checkpointing)."""
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns the term to add to the hc_count * hidden_size residual, and
+        each request's new conv window (see dilated_short_conv)."""
         num_tokens = hidden_states.shape[0]
         if inputs.input_ids.shape[0] != num_tokens:
             raise ValueError(
@@ -616,20 +577,9 @@ class Qwen4ExpPLELayer(nn.Module):
         embeddings = self.ple_embedding(
             inputs.input_ids, inputs.ngram_context, request, chunk_pos
         )
-        key, _ = self.key_proj(embeddings)
-        value, _ = self.value_proj(embeddings)
-        streams = (self.hc_count, self.hidden_size)
-        key = self.norm_key(key).unflatten(-1, streams)
-        query = self.norm_query(hidden_states).unflatten(-1, streams)
-        # As in upstream's gate kernel, the products are rounded to the
-        # activation dtype and then summed in fp32.
-        dot = (key * query).float().sum(dim=-1, keepdim=True).to(key.dtype)
-        gate = dot / math.sqrt(self.hidden_size)
-        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-        gated_value = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
-        conv_input = self.norm_conv(gated_value)
+        gated_value = self.gated_values(hidden_states, embeddings)
         conv_output, new_windows = dilated_short_conv(
-            conv_input,
+            self.norm_conv(gated_value),
             self.conv1d.weight[:, 0, :],
             self.conv_dilation,
             conv_windows,
@@ -637,155 +587,38 @@ class Qwen4ExpPLELayer(nn.Module):
             request,
             chunk_pos,
         )
-        return PLEOutput(gated_value + F.silu(conv_output), new_windows, conv_input)
+        return gated_value + F.silu(conv_output), new_windows
 
-
-class PLEStateCache(nn.Module, MambaBase):
-    """Owns one PLE layer's mamba cache slot and pooled state read/write.
-
-    Joins the GDN cache group by forwarding ``state_spec_layer``'s MambaBase
-    spec (config.py admits PLE only on GDN layers).
-    """
-
-    def __init__(
+    def gated_values(
         self,
-        *,
-        prefix: str,
-        vllm_config: VllmConfig,
-        state_spec_layer: MambaBase,
-        window_shape: tuple[int, int],
-        window_dtype: torch.dtype,
-        context_len: int,
-        eos_token_id: int,
-    ) -> None:
-        super().__init__()
-        self.prefix = prefix
-        # Tuple keeps state_spec_layer out of named_modules() / state_dict().
-        self._state_spec_layer = (state_spec_layer,)
-        self._cache_config = vllm_config.cache_config
-        self._window_shape = window_shape
-        self._window_dtype = window_dtype
-        self._context_len = context_len
-        self._eos_token_id = eos_token_id
-        self.kv_cache = (torch.tensor([]),)
-        vllm_config.compilation_config.static_forward_context[prefix] = self
+        hidden_states: torch.Tensor,
+        embeddings: torch.Tensor,
+        sequence_parallel_tokens=None,
+    ) -> torch.Tensor:
+        """PLE values before convolution; storage and history remain caller-owned.
 
-    def read(
-        self, hidden_states: torch.Tensor, input_ids: torch.Tensor
-    ) -> tuple[PLEInputs, torch.Tensor]:
-        """Returns (PLEInputs, prev_conv_windows) for the current batch."""
-        pool = self.kv_cache[0]
-        if pool.numel() == 0:
-            # Memory profiling runs before any KV cache exists: one request, no history.
-            query_start_loc = hidden_states.shape[0] * torch.arange(
-                2, dtype=torch.int32, device=hidden_states.device
-            )
-            windows = hidden_states.new_zeros(1, *self._window_shape)
-            context = torch.full(
-                (1, self._context_len),
-                self._eos_token_id,
-                dtype=torch.int32,
-                device=input_ids.device,
-            )
-            return PLEInputs(input_ids, query_start_loc, context), windows
+        With ``sequence_parallel_tokens`` (the step's token count),
+        ``hidden_states`` holds only this TP rank's rows while ``embeddings``
+        covers every token: the key and the gate dot product run on this
+        rank's rows and only the [tokens, hc] dot is all-gathered, so the
+        values (and the convolution after them) stay complete on every rank.
+        """
+        if sequence_parallel_tokens is not None:
+            from . import sequence_parallel as sp
 
-        metadata = self._attn_metadata()
-        query_start_loc = metadata.query_start_loc
-        num_reqs = query_start_loc.numel() - 1
-        query_lens = query_start_loc[1:] - query_start_loc[:-1]
-        has_history = metadata.seq_lens[:num_reqs] - query_lens > 0
-        conv_window, ngram_context = read_ple_state(
-            pool,
-            metadata.mamba_state_indices[:num_reqs],
-            block_size=self._cache_config.block_size,
-            is_lbhnc=self._is_lbhnc(),
-            window_shape=self._window_shape,
-            window_dtype=self._window_dtype,
-            context_len=self._context_len,
-        )
-        windows = torch.where(has_history.view(-1, 1, 1), conv_window, 0)
-        context = torch.where(
-            has_history.view(-1, 1), ngram_context, self._eos_token_id
-        )
-        return PLEInputs(input_ids, query_start_loc, context), windows
-
-    def write(
-        self,
-        inputs: PLEInputs,
-        prev_windows: torch.Tensor,
-        ple_out: PLEOutput,
-    ) -> None:
-        """Writes each request's next state (and any prefill checkpoint) to the pool."""
-        pool = self.kv_cache[0]
-        if pool.numel() == 0:
-            return
-        metadata = self._attn_metadata()
-        query_start_loc = inputs.query_start_loc
-        num_reqs = query_start_loc.numel() - 1
-        query_lens = query_start_loc[1:] - query_start_loc[:-1]
-        token_ids = inputs.input_ids.to(torch.int32)
-        blocks_out = metadata.mamba_state_indices[:num_reqs]
-        windows_out = ple_out.conv_window
-        context_out = ragged_tail(
-            token_ids, inputs.ngram_context, query_start_loc, query_lens
-        )
-        checkpoint_offsets = metadata.mamba_prefill_ckpt_offsets
-        if checkpoint_offsets is not None:
-            offsets = checkpoint_offsets[:num_reqs]
-            blocks_out = torch.cat(
-                [
-                    metadata.mamba_prefill_ckpt_indices[:num_reqs].clamp(min=0),
-                    blocks_out,
-                ]
-            )
-            windows_out = torch.cat(
-                [
-                    ragged_tail(
-                        ple_out.conv_input, prev_windows, query_start_loc, offsets
-                    ),
-                    windows_out,
-                ]
-            )
-            context_out = torch.cat(
-                [
-                    ragged_tail(
-                        token_ids, inputs.ngram_context, query_start_loc, offsets
-                    ),
-                    context_out,
-                ]
-            )
-        write_ple_state(
-            pool,
-            blocks_out,
-            windows_out,
-            context_out,
-            block_size=self._cache_config.block_size,
-            is_lbhnc=self._is_lbhnc(),
-        )
-
-    def _is_lbhnc(self) -> bool:
-        return self._cache_config.get_resolved_kv_cache_layout() is KVCacheLayout.LBHNC
-
-    def _attn_metadata(self) -> Any:
-        attn_metadata = get_forward_context().attn_metadata
-        assert isinstance(attn_metadata, dict)
-        return attn_metadata[self.prefix]
-
-    @property
-    def mamba_type(self) -> MambaAttentionBackendEnum:
-        return self._state_spec_layer[0].mamba_type
-
-    def get_state_shape(self) -> Iterable[tuple[int, ...]]:
-        return self._state_spec_layer[0].get_state_shape()
-
-    def get_state_dtype(self) -> tuple[torch.dtype, ...]:
-        return self._state_spec_layer[0].get_state_dtype()
-
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        return self._state_spec_layer[0].get_prefill_checkpoint_alignment()
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        return self._state_spec_layer[0].get_kv_cache_spec(vllm_config)
-
-    def get_attn_backend(self) -> type[AttentionBackend]:
-        return self._state_spec_layer[0].get_attn_backend()
+            key, _ = self.key_proj(sp.shard(embeddings))
+        else:
+            key, _ = self.key_proj(embeddings)
+        value, _ = self.value_proj(embeddings)
+        streams = (self.hc_count, self.hidden_size)
+        key = self.norm_key(key).unflatten(-1, streams)
+        query = self.norm_query(hidden_states).unflatten(-1, streams)
+        # As in upstream's gate kernel, the products are rounded to the
+        # activation dtype and then summed in fp32.
+        dot = (key * query).float().sum(dim=-1, keepdim=True).to(key.dtype)
+        if sequence_parallel_tokens is not None:
+            dot = sp.gather(dot.flatten(-2), sequence_parallel_tokens).unsqueeze(-1)
+        gate = dot / math.sqrt(self.hidden_size)
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        gated_value = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
+        return gated_value

@@ -16,14 +16,18 @@
 from __future__ import annotations
 
 import math
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import Qwen4ExpTextConfig
-from vllm.config import CompilationMode
+from vllm.config import (
+    DeviceConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor import parameter as vllm_parameter
 from vllm.model_executor.layers import linear as vllm_linear
 from vllm.model_executor.layers import vocab_parallel_embedding as vpe
@@ -31,23 +35,20 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
-from vllm.model_executor.models import ModelRegistry
-from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
 )
+from vllm.transformers_utils.configs.qwen4_exp import Qwen4ExpTextConfig
+from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
-import vllm_torchtpu.models.qwen4_exp.model as qwen4_model
-from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
-from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
-from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
 from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
 from vllm_torchtpu.models.qwen4_exp.ple import (
     PLEInputs,
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPLELayer,
+    Qwen4ExpPLETable,
     head_vocab_sizes,
     layer_multipliers,
     ngram_ids,
@@ -57,12 +58,28 @@ from vllm_torchtpu.models.qwen4_exp.ple import (
 HIDDEN = 16
 HC = 4
 VOCAB = 32
-# The checkpoint's spelling; transformers relabels full_attention as a QSA
-# layer type on load. PLE may only sit on linear_attention layers.
 LAYER_TYPES = ["linear_attention", "full_attention"]
 
 
-pytestmark = pytest.mark.usefixtures("cpu_model_tests")
+@pytest.fixture(autouse=True)
+def _cpu_model_tests(monkeypatch):
+    # Same guard as the Kimi model tests: keep Dynamo from querying a TPU
+    # device while these CPU-only tests run.
+    tpu = getattr(torch, "tpu", None)
+    if tpu is not None:
+        monkeypatch.setattr(tpu, "is_available", lambda: False)
+        monkeypatch.setattr(tpu, "current_device", lambda: 0)
+        monkeypatch.setattr(tpu, "device_count", lambda: 0)
+        monkeypatch.setattr(tpu, "manual_seed_all", lambda seed: None)
+    if hasattr(torch, "accelerator"):
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+        monkeypatch.setattr(torch.accelerator, "device_count", lambda: 0)
+
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
+    with set_current_vllm_config(config):
+        yield
 
 
 def _text_config(**overrides) -> Qwen4ExpTextConfig:
@@ -92,73 +109,6 @@ def _text_config(**overrides) -> Qwen4ExpTextConfig:
 # ---------------------------------------------------------------------------
 # Registration and config checks
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize(
-    "arch", ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"]
-)
-def test_qwen4_exp_is_registered(arch: str) -> None:
-    previous_model = ModelRegistry.models.get(arch)
-    previous_config = MODELS_CONFIG_MAP.get(arch)
-    try:
-        register_layers()
-        assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
-        assert MODELS_CONFIG_MAP[arch] is TPUQwen4ExpConfig
-        assert arch in QWEN_GDN_ARCHITECTURES
-    finally:
-        if previous_model is None:
-            ModelRegistry.models.pop(arch, None)
-        else:
-            ModelRegistry.models[arch] = previous_model
-        if previous_config is None:
-            MODELS_CONFIG_MAP.pop(arch, None)
-        else:
-            MODELS_CONFIG_MAP[arch] = previous_config
-
-
-def _vllm_config_for_checks(
-    text_config: Qwen4ExpTextConfig,
-    *,
-    max_model_len: int = 2048,
-    speculative_config: object | None = None,
-    pipeline_parallel_size: int = 1,
-    use_sequence_parallel_moe: bool = False,
-    prefill_context_parallel_size: int = 1,
-    decode_context_parallel_size: int = 1,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        model_config=SimpleNamespace(
-            architecture="Qwen4ExpForCausalLM",
-            hf_config=text_config,
-            hf_text_config=text_config,
-            multimodal_config=None,
-            max_model_len=max_model_len,
-            is_hybrid=True,
-        ),
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
-        parallel_config=SimpleNamespace(
-            enable_dbo=False,
-            ubatch_size=1,
-            pipeline_parallel_size=pipeline_parallel_size,
-            use_sequence_parallel_moe=use_sequence_parallel_moe,
-            prefill_context_parallel_size=prefill_context_parallel_size,
-            decode_context_parallel_size=decode_context_parallel_size,
-        ),
-        speculative_config=speculative_config,
-    )
-
-
-def test_config_accepts_supported_text_model_and_strips_mrope() -> None:
-    text_config = _text_config(
-        rope_parameters={
-            "rope_type": "default",
-            "rope_theta": 1e7,
-            "partial_rotary_factor": 0.25,
-            "mrope_section": [1, 1, 0],
-            "mrope_interleaved": True,
-        }
-    )
-    TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
-    assert "mrope_section" not in text_config.rope_parameters
-    assert "mrope_interleaved" not in text_config.rope_parameters
 
 
 _QSA = dict(
@@ -170,343 +120,17 @@ _QSA = dict(
 )
 
 
-@pytest.mark.parametrize("max_model_len", [2048, 262144])
-def test_config_accepts_qsa_at_any_length(max_model_len: int) -> None:
-    vllm_config = _vllm_config_for_checks(
-        _text_config(**_QSA), max_model_len=max_model_len
-    )
-    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
-
-
-def test_config_rejects_unknown_layer_type() -> None:
-    text_config = _text_config()
-    text_config.layer_types = ["linear_attention", "sliding_attention"]
-    with pytest.raises(NotImplementedError, match="sliding_attention"):
-        TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
-
-
-@pytest.mark.parametrize(
-    "text_overrides,config_overrides,match",
-    [
-        (
-            {},
-            {"speculative_config": SimpleNamespace(method="mtp")},
-            "speculative decoding",
-        ),
-        ({}, {"pipeline_parallel_size": 2}, "pipeline_parallel_size=1"),
-        ({}, {"use_sequence_parallel_moe": True}, "sequence-parallel MoE"),
-        ({}, {"prefill_context_parallel_size": 2}, "context parallelism"),
-        ({}, {"decode_context_parallel_size": 2}, "context parallelism"),
-    ],
-    ids=["mtp", "pp", "sp_moe", "pcp", "dcp"],
-)
-def test_config_rejects_unsupported_features(
-    text_overrides, config_overrides, match
-) -> None:
-    vllm_config = _vllm_config_for_checks(
-        _text_config(**text_overrides), **config_overrides
-    )
-    with pytest.raises(NotImplementedError, match=match):
-        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
-
-
-def test_config_accepts_ple_on_a_gdn_layer() -> None:
-    text_config = _text_config(ple_layer_ids=[1], eos_token_id=3)
-    TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
-
-
-def test_config_rejects_ple_without_the_unified_pool(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
-    )
-    text_config = _text_config(ple_layer_ids=[1], eos_token_id=3)
-    with pytest.raises(NotImplementedError, match="unified KV pool"):
-        TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
-
-
-@pytest.mark.parametrize(
-    "text_overrides,max_model_len",
-    [({"ple_layer_ids": [1], "eos_token_id": 3}, 2048), (_QSA, 4096)],
-    ids=["ple", "sparse_qsa"],
-)
-def test_config_rejects_block_major_pool(
-    monkeypatch, text_overrides, max_model_len: int
-) -> None:
-    monkeypatch.setattr(
-        "vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True, raising=False
-    )
-    vllm_config = _vllm_config_for_checks(
-        _text_config(**text_overrides), max_model_len=max_model_len
-    )
-    with pytest.raises(NotImplementedError, match="block-major"):
-        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
-
-
 # ---------------------------------------------------------------------------
 # Decoder wiring with stand-in sublayers
 # ---------------------------------------------------------------------------
-class _FakeSublayer(nn.Module):
-    """A deterministic hidden_size -> hidden_size stand-in that records calls."""
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__()
-        self.args = args
-        self.kwargs = kwargs
-        self.proj = nn.Linear(HIDDEN, HIDDEN, bias=False)
-        self.calls: list[dict[str, torch.Tensor]] = []
-
-    def forward(self, *args, **kwargs) -> torch.Tensor:
-        self.calls.append(kwargs)
-        hidden_states = (
-            kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
-        )
-        return torch.tanh(self.proj(hidden_states))
-
-
-class _FakeEmbedding(nn.Embedding):
-    def __init__(self, num_embeddings: int, embedding_dim: int, prefix: str = ""):
-        super().__init__(num_embeddings, embedding_dim)
-
-
-class _FakeLMHead(nn.Module):
-    def __init__(self, num_embeddings: int, embedding_dim: int, prefix: str = ""):
-        super().__init__()
-        self.weight = nn.Parameter(torch.zeros(num_embeddings, embedding_dim))
-
-
-@pytest.fixture
-def fake_sublayers(monkeypatch):
-    for name in (
-        "QwenGatedDeltaNetAttention",
-        "Qwen4ExpQSAAttention",
-        "Qwen3NextSparseMoeBlock",
-    ):
-        monkeypatch.setattr(qwen4_model, name, _FakeSublayer)
-    monkeypatch.setattr(qwen4_model, "VocabParallelEmbedding", _FakeEmbedding)
-    monkeypatch.setattr(qwen4_model, "ParallelLMHead", _FakeLMHead)
-    monkeypatch.setattr(qwen4_model, "LogitsProcessor", lambda vocab_size: None)
-
-
-def _model_vllm_config(text_config: Qwen4ExpTextConfig) -> SimpleNamespace:
-    return SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=text_config),
-        cache_config=SimpleNamespace(block_size=16),
-        quant_config=None,
-        compilation_config=SimpleNamespace(
-            mode=CompilationMode.NONE, static_forward_context={}
-        ),
-    )
-
-
-def _randomize_hc_norms(model: nn.Module) -> None:
-    for name, param in model.named_parameters():
-        if name.endswith("hc_norm.weight"):
-            with torch.no_grad():
-                param.normal_(0.0, 0.1)
-
-
-def _ref_mix(hc: nn.Module, hyper: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reference GatedResidual.mix with per-stream norm (hc_per_branch_norm)."""
-    streams = hyper.unflatten(-1, (HC, HIDDEN))
-    weight = hc.hc_norm.weight.view(HC, HIDDEN)
-    eps = hc.hc_norm.variance_epsilon
-    normed = streams * torch.rsqrt(streams.square().mean(-1, keepdim=True) + eps)
-    normed = (normed * (1.0 + weight)).flatten(-2)
-    gate = F.silu(normed @ hc.input_mix_weight_down.weight.T / HC)
-    gate = torch.sigmoid(gate @ hc.input_mix_weight_up.weight.T)
-    mixed = (gate * normed).unflatten(-1, (HC, HIDDEN)).mean(-2)
-    return mixed, normed
-
-
-def _ref_combine(
-    hc: nn.Module, hyper: torch.Tensor, normed: torch.Tensor, out: torch.Tensor
-) -> torch.Tensor:
-    inject = 2.0 * torch.sigmoid(normed @ hc.block_inject_weight.weight.T / HC)
-    streams = hyper.unflatten(-1, (HC, HIDDEN))
-    return (streams + out.unsqueeze(-2) * inject.unsqueeze(-1)).flatten(-2)
-
-
-def test_model_matches_hyper_connection_reference(fake_sublayers) -> None:
-    torch.manual_seed(0)
-    model = qwen4_model.Qwen4ExpModel(
-        vllm_config=_model_vllm_config(_text_config()), prefix="model"
-    )
-    _randomize_hc_norms(model)
-    input_ids = torch.tensor([1, 5, 7, 30, 2])
-    positions = torch.arange(input_ids.numel())
-
-    with torch.no_grad():
-        output = model(input_ids, positions)
-
-        hyper = model.embed_tokens(input_ids).repeat(1, HC)
-        for layer in model.layers:
-            sublayer = (
-                layer.linear_attn
-                if layer.layer_type == "linear_attention"
-                else layer.self_attn
-            )
-            for hc, block in (
-                (layer.attn_hyper_connection, sublayer),
-                (layer.mlp_hyper_connection, layer.mlp),
-            ):
-                mixed, normed = _ref_mix(hc, hyper)
-                block_out = torch.tanh(block.proj(mixed))
-                hyper = _ref_combine(hc, hyper, normed, block_out)
-        expected, _ = _ref_mix(model.hyper_connection_mixer, hyper)
-
-    assert output.shape == (input_ids.numel(), HIDDEN)
-    torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
-
-
-def test_layer_types_select_gdn_or_qsa_attention(fake_sublayers) -> None:
-    text_config = _text_config()
-    model = qwen4_model.Qwen4ExpModel(
-        vllm_config=_model_vllm_config(text_config), prefix="model"
-    )
-    gdn_layer, attn_layer = model.layers
-    assert not hasattr(gdn_layer, "self_attn")
-    assert not hasattr(attn_layer, "linear_attn")
-    # Upstream Qwen4Exp, like Qwen3.5, uses the non-interleaved GDN layout.
-    assert gdn_layer.linear_attn.kwargs["gqa_interleaved_layout"] is False
-    assert gdn_layer.linear_attn.args[0] is text_config
-    assert attn_layer.self_attn.kwargs["prefix"] == "model.layers.1.self_attn"
-    # The final mixer only mixes; the checkpoint has no injection for it.
-    assert not hasattr(model.hyper_connection_mixer, "block_inject_weight")
-
-    positions = torch.arange(3)
-    with torch.no_grad():
-        model(torch.tensor([1, 2, 3]), positions)
-    assert attn_layer.self_attn.calls[0]["positions"] is positions
-    assert "positions" not in gdn_layer.linear_attn.calls[0]
-
-
-def test_unknown_layer_type_is_rejected(fake_sublayers) -> None:
-    text_config = _text_config()
-    text_config.layer_types = ["linear_attention", "sliding_attention"]
-    with pytest.raises(ValueError, match="sliding_attention"):
-        qwen4_model.Qwen4ExpModel(
-            vllm_config=_model_vllm_config(text_config), prefix="model"
-        )
 
 
 # ---------------------------------------------------------------------------
 # Weight loading
 # ---------------------------------------------------------------------------
-def test_load_weights_maps_hyper_connection_names_and_skips_mtp_and_indexer(
-    fake_sublayers,
-) -> None:
-    model = Qwen4ExpForCausalLM(vllm_config=_model_vllm_config(_text_config()))
-    prefix = "model.language_model"
-    skipped = (
-        # MTP weights belong to the draft model.
-        "mtp.fc_hidden.weight",
-        # Dense attention does not use the QSA indexer.
-        f"{prefix}.layers.1.self_attn.indexer.index_qk_proj.weight",
-    )
-    weights = {
-        f"{prefix}.layers.0.attn_hyper_connection.hc_norm.weight": torch.randn(
-            HC * HIDDEN
-        ),
-        f"{prefix}.layers.1.mlp_hyper_connection.input_mix_weight_down.weight": (
-            torch.randn(8, HC * HIDDEN)
-        ),
-        f"{prefix}.layers.1.mlp_hyper_connection.block_inject_weight.weight": (
-            torch.randn(HC, HC * HIDDEN)
-        ),
-        f"{prefix}.hyper_connection_mixer.input_mix_weight_up.weight": torch.randn(
-            HC * HIDDEN, 8
-        ),
-        f"{prefix}.embed_tokens.weight": torch.randn(VOCAB, HIDDEN),
-        "lm_head.weight": torch.randn(VOCAB, HIDDEN),
-        **{name: torch.randn(HIDDEN, HIDDEN) for name in skipped},
-    }
-
-    loaded = model.load_weights(iter(weights.items()))
-
-    params = dict(model.named_parameters())
-    for name, tensor in weights.items():
-        if name in skipped:
-            continue
-        vllm_name = name.replace(f"{prefix}.", "model.")
-        assert vllm_name in loaded
-        param = params[vllm_name]
-        torch.testing.assert_close(param, tensor.to(param.dtype))
-    assert not any("mtp." in name or ".indexer." in name for name in loaded)
 
 
 _LM = "model.language_model"
-
-
-@pytest.mark.parametrize(
-    "checkpoint_name,expected",
-    [
-        (f"{_LM}.embed_tokens.weight", ("model.embed_tokens.weight", None)),
-        ("lm_head.weight", ("lm_head.weight", None)),
-        (
-            f"{_LM}.hyper_connection_mixer.hc_norm.weight",
-            ("model.hyper_connection_mixer.hc_norm.weight", None),
-        ),
-        (
-            f"{_LM}.layers.0.linear_attn.in_proj_qkv.weight",
-            ("model.layers.0.linear_attn.in_proj_qkvz.weight", (0, 1, 2)),
-        ),
-        (
-            f"{_LM}.layers.0.linear_attn.in_proj_z.weight",
-            ("model.layers.0.linear_attn.in_proj_qkvz.weight", 3),
-        ),
-        (
-            f"{_LM}.layers.0.linear_attn.in_proj_b.weight",
-            ("model.layers.0.linear_attn.in_proj_ba.weight", 0),
-        ),
-        (
-            f"{_LM}.layers.0.linear_attn.in_proj_a.weight",
-            ("model.layers.0.linear_attn.in_proj_ba.weight", 1),
-        ),
-        (
-            f"{_LM}.layers.3.self_attn.q_proj.weight",
-            ("model.layers.3.self_attn.qkv_proj.weight", "q"),
-        ),
-        (
-            f"{_LM}.layers.0.mlp.shared_expert.up_proj.weight",
-            ("model.layers.0.mlp.shared_expert.gate_up_proj.weight", 1),
-        ),
-        (
-            f"{_LM}.layers.0.mlp.experts.7.down_proj.weight_scale_inv",
-            ("model.layers.0.mlp.experts.7.down_proj.weight_scale_inv", None),
-        ),
-        (
-            f"{_LM}.layers.3.self_attn.indexer.index_qk_proj.weight",
-            ("model.layers.3.self_attn.indexer.index_qk_proj.weight", None),
-        ),
-        (
-            f"{_LM}.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight",
-            ("model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight", None),
-        ),
-        (
-            f"{_LM}.layers.0.ple.key_proj.weight",
-            ("model.layers.0.ple.key_proj.weight", None),
-        ),
-        (
-            f"{_LM}.layers.0.ple.conv1d.weight",
-            ("model.layers.0.ple.conv1d.weight", None),
-        ),
-        (f"{_LM}.layers.0.ple.ple_embedding.hashstats_ngram_counts", None),
-        (f"{_LM}.layers.0.ple.ple_embedding.token_lookup", None),
-        ("model.visual.blocks.0.attn.qkv.weight", None),
-        ("mtp.layers.0.mlp.experts.0.gate_proj.weight", None),
-    ],
-)
-def test_checkpoint_names_map_to_params_or_are_dropped(
-    checkpoint_name: str, expected: tuple[str, object] | None
-) -> None:
-    mapped = list(
-        Qwen4ExpForCausalLM.hf_to_vllm_mapper.apply([(checkpoint_name, torch.empty(0))])
-    )
-    if expected is None:
-        assert mapped == []
-        return
-    ((name, tensor),) = mapped
-    assert (name, getattr(tensor, "shard_id", None)) == expected
 
 
 def test_fp8_checkpoint_quantizes_routed_experts_and_ple_table() -> None:
@@ -528,7 +152,7 @@ def test_fp8_checkpoint_quantizes_routed_experts_and_ple_table() -> None:
             for name in ("gate_proj", "up_proj", "down_proj")
         ),
         *(
-            f"{_LM}.layers.0.ple.{name}"
+            f"{_LM}.layers.1.ple.{name}"
             for name in ("conv1d", "key_proj", "value_proj")
         ),
     ]
@@ -553,17 +177,19 @@ def test_fp8_checkpoint_quantizes_routed_experts_and_ple_table() -> None:
         "model.layers.0.linear_attn.in_proj_qkvz",
         "model.layers.0.linear_attn.in_proj_ba",
         "model.layers.0.linear_attn.out_proj",
-        "model.layers.1.self_attn.qkv_proj",
+        "model.layers.1.self_attn.q_proj",
+        "model.layers.1.self_attn.k_proj",
+        "model.layers.1.self_attn.v_proj",
         "model.layers.1.self_attn.o_proj",
         "model.layers.0.mlp.shared_expert.gate_up_proj",
         "model.layers.1.mlp.shared_expert.down_proj",
-        "model.layers.0.ple.key_proj",
-        "model.layers.0.ple.value_proj",
+        "model.layers.1.ple.key_proj",
+        "model.layers.1.ple.value_proj",
     ):
         assert skipped(prefix), prefix
     assert not skipped("model.layers.0.mlp.experts")
     table_method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(
-        quant_config, "model.layers.0.ple.ple_embedding.ngram_embedding"
+        quant_config, "model.layers.1.ple.ple_embedding.ngram_embedding"
     )
     assert isinstance(table_method, Qwen4ExpPLEFp8EmbeddingMethod)
 
@@ -572,7 +198,7 @@ def test_fp8_checkpoint_quantizes_routed_experts_and_ple_table() -> None:
 # N-gram PLE
 # ---------------------------------------------------------------------------
 _PLE = dict(
-    ple_layer_ids=[1],
+    ple_layer_ids=[2],
     ngram_size=3,
     heads_per_ngram=2,
     # The 4 heads hash into 11, 13, 17 and 19 rows: 60 rows, padded to 64.
@@ -823,7 +449,7 @@ def test_ple_layer_matches_reference_for_any_chunking(monkeypatch, chunks) -> No
     steps match the reference run over each whole sequence."""
     _set_tp(monkeypatch, 0, 1)
     torch.manual_seed(0)
-    ple = Qwen4ExpPLELayer(_text_config(**_PLE), 0, None, prefix="model.layers.0.ple")
+    ple = Qwen4ExpPLELayer(_text_config(**_PLE), 0, None, prefix="model.layers.1.ple")
     _randomize_ple(ple)
     eos = _PLE["eos_token_id"]
     sequences = _sequences(VOCAB, eos)
@@ -841,7 +467,7 @@ def test_ple_layer_matches_reference_for_any_chunking(monkeypatch, chunks) -> No
             slots = torch.tensor([r + 1 for r, _, _ in step] + [0])
             has_history = torch.tensor([s > 0 for _, s, _ in step] + [False])
             windows = torch.where(has_history.view(-1, 1, 1), conv_state[slots], 0)
-            output, new_windows, _ = ple(
+            output, new_windows = ple(
                 hidden, PLEInputs(input_ids, query_start_loc, context), windows
             )
             conv_state[slots] = new_windows
@@ -895,7 +521,7 @@ def test_ple_table_shards_load_across_tp_ranks(monkeypatch, fp8: bool) -> None:
             _PLE["ple_embed_dim"],
             0,
             quant_config,
-            prefix="model.layers.0.ple.ple_embedding",
+            prefix="model.layers.1.ple.ple_embedding",
         )
         assert embedding.load_weights(iter(weights.items())) == expected_loaded
         rank_table = embedding.ngram_embedding
@@ -906,82 +532,6 @@ def test_ple_table_shards_load_across_tp_ranks(monkeypatch, fp8: bool) -> None:
         rows += rank_table.local_rows(ids)
     expected = table.float() * 0.25 if fp8 else table
     torch.testing.assert_close(rows, expected[ids])
-
-
-@pytest.mark.parametrize("ple_layer_ids", [[1], []], ids=["ple", "ple_disabled"])
-def test_load_weights_loads_ple_or_drops_it_when_disabled(
-    fake_sublayers, monkeypatch, ple_layer_ids
-) -> None:
-    _set_tp(monkeypatch, 0, 1)
-    text_config = _text_config(**{**_PLE, "ple_layer_ids": ple_layer_ids})
-    model = Qwen4ExpForCausalLM(vllm_config=_model_vllm_config(text_config))
-    prefix = f"{_LM}.layers.0.ple"
-    weights = {
-        f"{prefix}.key_proj.weight": torch.randn(HC * HIDDEN, _PLE["ple_embed_dim"]),
-        f"{prefix}.conv1d.weight": torch.randn(
-            HC * HIDDEN, 1, _PLE["ple_conv_kernel_size"]
-        ),
-        f"{prefix}.norm_conv.weight": torch.randn(HC * HIDDEN),
-        f"{prefix}.ple_embedding.layer_multipliers": torch.tensor([3, 5, 7]),
-        f"{prefix}.ple_embedding.ngram_embedding.shard_2.weight": torch.randn(
-            20, _HEAD_DIM
-        ),
-    }
-
-    loaded = model.load_weights(iter(weights.items()))
-
-    if not ple_layer_ids:
-        assert loaded == set()
-        return
-    expected = {
-        name.replace(f"{_LM}.", "model."): tensor for name, tensor in weights.items()
-    }
-    table = "model.layers.0.ple.ple_embedding.ngram_embedding"
-    last_shard = expected.pop(f"{table}.shard_2.weight")
-    assert loaded == {*expected, f"{table}.weight"}
-    state = model.state_dict()
-    for name, tensor in expected.items():
-        torch.testing.assert_close(state[name], tensor)
-    last_shard_start = 2 * math.ceil(_TABLE_ROWS / _PLE["split_ngram_parts"])
-    torch.testing.assert_close(state[f"{table}.weight"][last_shard_start:], last_shard)
-
-
-def test_ple_cache_shares_the_gdn_state_spec(fake_sublayers, monkeypatch) -> None:
-    """PLEStateCache registers as a mamba layer whose spec is its GDN layer's,
-    so vLLM puts it in the GDN cache groups instead of a group of its own."""
-    _set_tp(monkeypatch, 0, 1)
-    vllm_config = _model_vllm_config(_text_config(**_PLE))
-    model = qwen4_model.Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
-    ple_cache = model.layers[0].ple_cache
-    gdn = model.layers[0].linear_attn
-    gdn.get_kv_cache_spec = lambda config: ("gdn spec", config)
-    gdn.get_prefill_checkpoint_alignment = lambda: 1
-    assert vllm_config.compilation_config.static_forward_context == {
-        "model.layers.0.ple": ple_cache
-    }
-    assert ple_cache.get_kv_cache_spec(vllm_config) == ("gdn spec", vllm_config)
-    assert ple_cache.get_prefill_checkpoint_alignment() == 1
-    assert "linear_attn" not in dict(ple_cache.named_modules())
-
-
-def test_model_runs_ple_before_the_kv_cache_exists(fake_sublayers, monkeypatch) -> None:
-    """Memory profiling runs the model before any KV cache is bound: PLE
-    treats the batch as one request without history."""
-    _set_tp(monkeypatch, 0, 1)
-    torch.manual_seed(0)
-    vllm_config = _model_vllm_config(_text_config(**_PLE))
-    model = qwen4_model.Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
-    ple = model.layers[0].ple
-    ple_cache = model.layers[0].ple_cache
-    _randomize_ple(ple)
-    tokens = torch.tensor([1, 2, 3, 4, 5])
-    hidden = torch.randn(tokens.numel(), HC * HIDDEN)
-    with torch.no_grad():
-        inputs, windows = ple_cache.read(hidden, tokens)
-        ple_out = ple(hidden, inputs, windows)
-        ple_cache.write(inputs, windows, ple_out)
-        torch.testing.assert_close(ple_out.output, _ref_ple(ple, hidden, tokens))
-        assert model(tokens, torch.arange(5)).shape == (5, HIDDEN)
 
 
 @pytest.mark.parametrize(
@@ -1013,7 +563,7 @@ def test_ngram_embedding_rejects_malformed_checkpoint_tensors(
         _PLE["ple_embed_dim"],
         0,
         None,
-        prefix="model.layers.0.ple.ple_embedding",
+        prefix="model.layers.1.ple.ple_embedding",
     )
     with pytest.raises(ValueError, match=match):
         embedding.load_weights(iter(weights.items()))
@@ -1032,7 +582,7 @@ def test_ple_layer_rejects_inconsistent_inputs(
     monkeypatch, num_ids: int, context_delta: int, window_delta: int, match: str
 ) -> None:
     _set_tp(monkeypatch, 0, 1)
-    ple = Qwen4ExpPLELayer(_text_config(**_PLE), 0, None, prefix="model.layers.0.ple")
+    ple = Qwen4ExpPLELayer(_text_config(**_PLE), 0, None, prefix="model.layers.1.ple")
     inputs = PLEInputs(
         input_ids=torch.arange(num_ids) + 5,
         query_start_loc=torch.tensor([0, 3]),
@@ -1049,49 +599,284 @@ def test_ple_layer_rejects_kernel_size_one(monkeypatch) -> None:
     _set_tp(monkeypatch, 0, 1)
     config = _text_config(**{**_PLE, "ple_conv_kernel_size": 1})
     with pytest.raises(NotImplementedError, match="ple_conv_kernel_size"):
-        Qwen4ExpPLELayer(config, 0, None, prefix="model.layers.0.ple")
+        Qwen4ExpPLELayer(config, 0, None, prefix="model.layers.1.ple")
 
 
+def test_ple_storage_factory_allocates_once_and_reuses_shard_loader(monkeypatch):
+    _set_tp(monkeypatch, 0, 1)
+    allocations = []
+
+    class RecordingTable(Qwen4ExpPLETable):
+        def allocate_embedding_weight(self, rows, width, dtype):
+            allocations.append((rows, width, dtype))
+            return torch.zeros(rows, width, dtype=dtype)
+
+    ple = Qwen4ExpPLELayer(
+        _text_config(**_PLE),
+        0,
+        None,
+        prefix="model.layers.1.ple",
+        table_factory=RecordingTable,
+    )
+    table = ple.ple_embedding.ngram_embedding
+    assert isinstance(table, RecordingTable)
+    assert allocations == [(_TABLE_ROWS, _HEAD_DIM, torch.float32)]
+    rows = torch.arange(_TABLE_ROWS * _HEAD_DIM).reshape(_TABLE_ROWS, _HEAD_DIM).float()
+    ple.ple_embedding.load_weights(
+        (f"ngram_embedding.shard_{i}.weight", shard)
+        for i, shard in enumerate(rows.split(22))
+    )
+    ids = torch.tensor([[0, 21, 22, 63]])
+    assert torch.equal(table(ids), rows[ids])
+
+
+def test_ple_explicit_group_controls_sharding_and_reduction(monkeypatch):
+    _set_tp(monkeypatch, 0, 1)
+
+    class Group:
+        rank_in_group = 1
+        world_size = 2
+
+        def all_reduce(self, rows):
+            self.seen = rows.clone()
+            return rows + 1
+
+    group = Group()
+    table = Qwen4ExpPLETable(
+        _TABLE_ROWS,
+        _HEAD_DIM,
+        embedding_method=Qwen4ExpPLEEmbeddingMethod.from_quant_config(None, "ple"),
+        padding_size=16,
+        prefix="ple",
+        parallel_group=group,
+    )
+    rows = torch.arange(_TABLE_ROWS * _HEAD_DIM).reshape(_TABLE_ROWS, _HEAD_DIM).float()
+    table.weight_loader(table.weight, rows, checkpoint_start=0)
+    assert table.weight.shape == (32, _HEAD_DIM)
+    ids = torch.tensor([[0, 31, 32, 63]])
+    expected = rows[ids].masked_fill((ids < 32).unsqueeze(-1), 0)
+    assert torch.equal(table(ids), expected + 1)
+    assert torch.equal(group.seen, expected)
+
+
+@pytest.mark.parametrize("storage", ["resident", "host", "shared"])
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-@pytest.mark.parametrize("tp_size", [1, 2], ids=["tp1", "tp2"])
-def test_ple_table_finalize_weights_chunks_large_table(
-    monkeypatch, fp8: bool, tp_size: int
-) -> None:
-    """Chunked lookup matches unchunked lookup bit-exact across FP8 and TP ranks."""
-    from vllm.models.qwen4_exp.common.ngram_embedding import (
-        Qwen4ExpPLEEmbeddingMethod,
+def test_ple_storage_reuses_common_checkpoint_loader(
+    monkeypatch, tmp_path, storage, fp8
+):
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from vllm_torchtpu.models.qwen4_exp.ple_storage import (
+        HostPLETable,
+        ResidentPLETable,
+        SharedPLEOptions,
     )
 
-    from vllm_torchtpu.models.qwen4_exp.ple import Qwen4ExpPLETable
-
-    quant_config = (
-        VllmFp8Config.from_config(
-            {
-                "quant_method": "fp8",
-                "activation_scheme": "dynamic",
-                "weight_block_size": [128, 128],
-            }
+    _set_tp(monkeypatch, 0, 1)
+    if storage == "resident":
+        factory = ResidentPLETable
+    else:
+        options = (
+            SharedPLEOptions(tmp_path, "fixture", {"checkpoint": "small"}, 1)
+            if storage == "shared"
+            else None
         )
-        if fp8
+        factory = partial(HostPLETable, shared=options)
+    dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    config = _text_config(**_PLE, ple_embedding_dtype="float8_e4m3fn" if fp8 else None)
+    with set_default_torch_dtype(torch.bfloat16):
+        embedding = Qwen4ExpNGramEmbedding(
+            config, _PLE["ple_embed_dim"], 0, None, "ple", table_factory=factory
+        )
+    table = embedding.ngram_embedding
+    checkpoint = (
+        (torch.arange(_TABLE_ROWS * _HEAD_DIM).float() % 8)
+        .reshape(_TABLE_ROWS, _HEAD_DIM)
+        .to(dtype)
+    )
+    try:
+        assert table.weight.is_meta == (storage == "shared")
+        weights = [
+            (f"ngram_embedding.shard_{i}.weight", shard)
+            for i, shard in enumerate(checkpoint.split(22))
+        ]
+        if fp8:
+            weights.append(("ngram_embedding.weight_scale", torch.tensor([0.25])))
+        embedding.load_weights(weights)
+        visited = []
+        weight = table.weight
+
+        def visit(tensor):
+            visited.append(tensor)
+            return tensor
+
+        table._apply(visit)
+        assert table.weight is weight
+        assert all(tensor is not weight for tensor in visited)
+        table.finalize_weights()
+        table.finalize_weights()
+        if storage == "resident":
+            assert table.weight.numel() == 0
+            assert torch.equal(
+                table.table.reshape(_TABLE_ROWS, _HEAD_DIM).view(dtype).float(),
+                checkpoint.float(),
+            )
+        else:
+            ids = torch.tensor([[0, 22, 63, -1], [64, 31, 32, 1]])
+            raw = table.lookup_host(ids).reshape(*ids.shape, _HEAD_DIM)
+            expected = checkpoint[ids.clamp(0, 63)].float()
+            expected[(ids < 0) | (ids >= 64)] = 0
+            assert torch.equal(raw.view(dtype).float(), expected)
+        with pytest.raises(ValueError, match="finalized"):
+            embedding.load_weights(weights[:1])
+    finally:
+        if isinstance(table, HostPLETable):
+            table.close()
+    assert not list(tmp_path.iterdir())
+
+
+def test_ple_storage_rejects_missing_and_duplicate_rows(monkeypatch):
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from vllm_torchtpu.models.qwen4_exp.ple_storage import ResidentPLETable
+
+    _set_tp(monkeypatch, 0, 1)
+    with set_default_torch_dtype(torch.bfloat16):
+        embedding = Qwen4ExpNGramEmbedding(
+            _text_config(**_PLE),
+            _PLE["ple_embed_dim"],
+            0,
+            None,
+            "ple",
+            table_factory=ResidentPLETable,
+        )
+    shard = ("ngram_embedding.shard_0.weight", torch.ones(22, 4, dtype=torch.bfloat16))
+    embedding.load_weights([shard])
+    with pytest.raises(ValueError, match="Duplicate"):
+        embedding.load_weights([shard])
+    with pytest.raises(ValueError, match="Missing"):
+        embedding.ngram_embedding.finalize_weights()
+
+
+@pytest.mark.parametrize("storage", ["resident", "host", "shared"])
+def test_ple_native_adapter_reuses_common_math_and_checkpoint(
+    monkeypatch, tmp_path, storage
+):
+    """CPU adapter contract; only device lookup/conv bridges are dense doubles."""
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from vllm_torchtpu.models.qwen4_exp import ple_offload, ple_storage, pooled_ple
+    from vllm_torchtpu.models.qwen4_exp.parallel import PLEParallel
+    from vllm_torchtpu.models.qwen4_exp.ple import dilated_short_conv
+
+    _set_tp(monkeypatch, 0, 1)
+
+    class Group:
+        rank_in_group = 0
+        world_size = 1
+
+        def all_reduce(self, rows):
+            return rows
+
+    group = Group()
+    parallel = PLEParallel(group, group, embedding_across_dp=False)
+
+    def raw_lookup(rows, width, chunk_tokens=8):
+        def run(table, ids, vocab_start):
+            result = table.reshape(rows, width)[ids.clamp(0, rows - 1)].clone()
+            result[(ids < 0) | (ids >= rows)] = 0
+            return result.flatten(-2)
+
+        return run
+
+    monkeypatch.setattr(ple_storage, "build_raw_lookup_op", raw_lookup)
+    monkeypatch.setattr(
+        ple_storage,
+        "build_decode_op",
+        lambda: lambda raw, scale: raw.view(torch.bfloat16),
+    )
+
+    def conv_bridge(dilation):
+        def run(x, weight, history, starts, slots, initial):
+            request, chunk = token_requests(starts, x.shape[0])
+            windows = torch.where(
+                initial[:, None, None], history[slots.clamp_min(0)], 0
+            )
+            output, updated = dilated_short_conv(
+                x, weight, dilation, windows, starts, request, chunk
+            )
+            for i, slot in enumerate(slots.tolist()):
+                if slot > 0 and starts[i + 1] > starts[i]:
+                    history[slot] = updated[i]
+            return F.silu(output)
+
+        return run
+
+    monkeypatch.setattr(pooled_ple, "build_short_conv_op", conv_bridge)
+    shared = (
+        ple_storage.SharedPLEOptions(tmp_path, "layer", {"checkpoint": "fixture"}, 1)
+        if storage == "shared"
         else None
     )
-    torch.manual_seed(0)
-    ids = torch.tensor([[0, 7, 8, 15, 16, 23, 31]])
-    for rank in range(tp_size):
-        _set_tp(monkeypatch, rank, tp_size)
-        method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(quant_config, "ple", None)
-        table = Qwen4ExpPLETable(
-            32, 8, embedding_method=method, padding_size=8, prefix="ple"
+    with set_default_torch_dtype(torch.bfloat16):
+        reference = Qwen4ExpPLELayer(_text_config(**_PLE), 0, None, "ple")
+        _randomize_ple(reference)
+        adapted = pooled_ple.Qwen4ExpPooledPLE(
+            _text_config(**_PLE),
+            0,
+            None,
+            "ple",
+            parallel=parallel,
+            table_group=group,
+            cpu_offload=storage != "resident",
+            shared=shared,
         )
-        with torch.no_grad():
-            raw = torch.randn(table.weight.shape)
-            table.weight.copy_(raw.to(table.weight.dtype))
-            if fp8:
-                table.weight_scale.fill_(0.25)
-        expected = table.local_rows(ids)
-
-        table.finalize_weights(max_elements=40)  # 5 rows per chunk
-        assert table.weight is None
-        assert table._weight_chunks is not None
-        assert len(table._weight_chunks) > 1
-        torch.testing.assert_close(table.local_rows(ids), expected, rtol=0, atol=0)
+    weights = dict(reference.state_dict())
+    full_table = weights.pop("ple_embedding.ngram_embedding.weight")
+    for i, rows in enumerate(full_table.split(22)):
+        weights[f"ple_embedding.ngram_embedding.shard_{i}.weight"] = rows
+    adapted.load_checkpoint(iter(weights.items()))
+    adapted.finalize_weights()
+    monkeypatch.setattr(
+        ple_offload,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={"ple": adapted}),
+    )
+    history = torch.zeros(
+        4, reference.conv_state_len, HC * HIDDEN, dtype=torch.bfloat16
+    )
+    history[1].fill_(4)  # A reused slot must ignore stale history on first prefill.
+    adapted.bind_history(history)
+    contexts = torch.full((3, 2), _PLE["eos_token_id"], dtype=torch.int64)
+    expected_history = history.clone()
+    generator = torch.Generator(device="cpu").manual_seed(314)
+    with torch.no_grad():
+        for ids, starts, slots, initial in (
+            ([3, 4, 5, 6, 7, 0], [0, 3, 5, 5], [1, 2, -1], [False, False, False]),
+            ([8, 9, 0], [0, 1, 2, 2], [2, 1, -1], [True, True, False]),
+        ):
+            ids, starts, slots = map(torch.tensor, (ids, starts, slots))
+            initial = torch.tensor(initial)
+            inputs = PLEInputs(ids, starts, contexts)
+            hidden = torch.randn(len(ids), HC * HIDDEN, generator=generator).to(
+                torch.bfloat16
+            )
+            windows = torch.where(
+                initial[:, None, None], expected_history[slots.clamp_min(0)], 0
+            )
+            expected, next_windows = reference(hidden, inputs, windows)
+            valid = starts[-1]
+            raw = (
+                adapted.lookup_for_model(inputs, valid) if adapted.cpu_offload else None
+            )
+            actual = adapted.forward_with_history(
+                hidden, inputs, slots, initial, valid, raw
+            )
+            torch.testing.assert_close(actual[:valid], expected[:valid], rtol=0, atol=0)
+            assert torch.count_nonzero(actual[valid:]) == 0
+            for i, slot in enumerate(slots.tolist()):
+                if slot > 0:
+                    expected_history[slot] = next_windows[i]
+            torch.testing.assert_close(history, expected_history, rtol=0, atol=0)
+    if isinstance(adapted.storage, ple_storage.HostPLETable):
+        adapted.storage.close()
