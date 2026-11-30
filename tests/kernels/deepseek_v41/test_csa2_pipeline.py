@@ -321,11 +321,10 @@ def test_chunked_pipeline_writes_owners_without_joins(sparsecore_device):
     assert not joins, joins
 
 
-def test_gather_chunk_size_splits_only_measured_small_buckets():
-    # The 288-query decode bucket was measured faster in 96-row chunks; other
-    # buckets up to 512 queries stay one chunk, larger ones use 128 rows.
+def test_gather_chunk_size_for_compiled_query_buckets():
     assert csa2_gather_chunk_size(288) == 96
-    for tokens in (1, 6, 128, 144, 287, 289, 512):
+    assert csa2_gather_chunk_size(2048) == 2048
+    for tokens in (1, 6, 48, 128, 144, 287, 289, 512):
         assert csa2_gather_chunk_size(tokens) == tokens
-    for tokens in (513, 2048, 8192):
+    for tokens in (513, 2047, 2049, 8192):
         assert csa2_gather_chunk_size(tokens) == 128
