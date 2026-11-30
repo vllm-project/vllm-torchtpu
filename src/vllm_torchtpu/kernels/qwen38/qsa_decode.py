@@ -15,9 +15,9 @@
 heads, against their owner-local slot caches.
 
 Selection: a scoring kernel streams each sequence's indexer keys once (its VERIFY
-tokens' queries resident), then the SparseCore top-k. Attention: a Pallas kernel per
-token row that DMAs its selected groups (4 tokens = 4 KB of K0 V0 K1 V1 rows) chunk by
-chunk, every chunk in flight, with an online softmax per query head.
+tokens' queries resident), then the SparseCore top-k. Attention: a Pallas kernel, RB
+token rows per step, that DMAs each row's selected groups (4 tokens = 4 KB of K0 V0 K1
+V1 rows) chunk by chunk, every chunk in flight, with an online softmax per query head.
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ NCH = (
     C.TOPK_BLOCKS // GCH
 )  # full chunks per row; the open group follows in a mini chunk
 MINI = 8  # group slots of the mini chunk (one used)
+RB = 2  # token rows per attention grid step
 NG = C.TOPK_BLOCKS + 1  # groups per row: the selected ones, then the open group
 KB = 2048  # indexer keys per sequence per scoring block
 KSLOTS = 3  # scoring key buffers (KSLOTS - 1 blocks in flight)
@@ -265,165 +266,161 @@ def chunk_lists(
 
 
 def _attn_kernel(g_ref, n_ref, q_ref, gate_ref, kv_hbm, o_ref, *scratch) -> None:
-    """Row r of the grid against its NG groups: every chunk has its own buffer, so a
-    chunk's DMAs for row r + 1 start right after row r used it (the last row refetches
-    itself and drains).
+    """RB token rows per grid step against their NG groups each. The rows' units run
+    interleaved: independent chains fill each other's MXU / EUP latency and the DMA
+    starts' scalar work. Every chunk has its own buffer, so a chunk's DMAs for the next
+    step start right after this step used it (the last step refetches itself and
+    drains).
 
     A buffer's bytes are 512 B rows (token t, lane half h) in order; strided loads of
-    its u32 words pick each half's rows without a relayout, and the fp8 bitcast of the
-    [tokens, HD] words is x [4 * tokens, HD] with row 4 t + s = slot s (K0 V0 K1 V1) of
-    token t. QK runs against all of x masked to each head's K rows; P rolled one lane
-    lands on the V rows for P.V; both heads share one matmul each.
+    its u32 words pick each half's rows without a relayout. Each u32 word holds the
+    four fp8 slots (K0 V0 K1 V1) of one token at one dim; split() regroups the bytes so
+    the K and V operands are separate fp8 tiles and each MXU push carries only K or V.
     """
-    bufs, (mini, sems) = (
-        scratch[:NCH],
-        scratch[NCH:],
-    )  # own allocations: no false aliasing
-    r = pl.program_id(0)
-    rows = pl.num_programs(0)
+    nb = NCH + 1
+    bufs = [scratch[j * nb : (j + 1) * nb] for j in range(RB)]  # own allocations
+    sems = scratch[RB * nb]
+    step = pl.program_id(0)
+    steps = pl.num_programs(0)
     rep = C.NQ // C.NKV
     half = C.HD // 2
-    width = GCH * C.COMPRESS * C.KV_SLOTS
-    nxt = jnp.minimum(r + 1, rows - 1)
+    nxt = jnp.minimum(step + 1, steps - 1)
 
-    def copies(row, c, n: int, dst) -> list:
+    def tokens(c: int) -> int:
+        return (GCH if c < NCH else MINI) * C.COMPRESS
+
+    def copies(st, j: int, c: int) -> list:
+        n = GCH if c < NCH else 1
+        base = (st * RB + j) * NG + c * GCH
         return [
             pltpu.make_async_copy(
-                kv_hbm.at[pl.ds(g_ref[row * NG + c * GCH + i], C.COMPRESS)],
-                dst.at[pl.ds(i * C.COMPRESS, C.COMPRESS)],
-                sems.at[c],
+                kv_hbm.at[pl.ds(g_ref[base + i], C.COMPRESS)],
+                bufs[j][c].at[pl.ds(i * C.COMPRESS, C.COMPRESS)],
+                sems.at[j, c],
             )
             for i in range(n)
         ]
 
-    def start(row, c) -> None:
-        for cp in copies(row, c, GCH, bufs[c]):
-            cp.start()
-
-    def start_mini(row) -> None:
-        copies(row, NCH, 1, mini)[0].start()
-
-    def wait(c) -> None:  # the chunk's GCH copies by one wait of their total
+    def wait(j: int, c: int) -> None:  # the chunk's copies by one wait of their total
+        n = (GCH if c < NCH else 1) * C.COMPRESS
         pltpu.make_async_copy(
-            kv_hbm.at[pl.ds(0, GCH * C.COMPRESS)], bufs[c], sems.at[c]
+            kv_hbm.at[pl.ds(0, n)], bufs[j][c].at[pl.ds(0, n)], sems.at[j, c]
         ).wait()
 
-    def wait_mini() -> None:
-        pltpu.make_async_copy(
-            kv_hbm.at[pl.ds(0, C.COMPRESS)],
-            mini.at[pl.ds(0, C.COMPRESS)],
-            sems.at[NCH],
-        ).wait()
-
-    @pl.when(r == 0)
+    @pl.when(step == 0)
     def _():
-        mini[...] = jnp.zeros(mini.shape, mini.dtype)  # unused slots stay finite
-        for c in range(NCH):
-            start(r, c)
-        start_mini(r)
+        for j in range(RB):
+            mini = bufs[j][NCH]
+            mini[...] = jnp.zeros(mini.shape, mini.dtype)  # unused slots stay finite
+            for c in range(nb):
+                for cp in copies(step, j, c):
+                    cp.start()
 
-    q = q_ref[...] * C.HD**-0.5  # exact: q is fp8-valued, the scale a power of 2
     nt = (((1,), (1,)), ((), ()))
-    head = jax.lax.broadcasted_iota(jnp.int32, (C.NQ, width), 0) // rep
-    col = jax.lax.broadcasted_iota(jnp.int32, (C.NQ, width), 1)
-    is_k = col % C.KV_SLOTS == 2 * head
-    tok = col // C.KV_SLOTS
-    grp = tok // C.COMPRESS
 
-    def words(ref, tokens: int) -> jax.Array:
-        w = ref.bitcast(jnp.uint32).reshape(2 * tokens, half)
-        return jnp.concatenate([w[pl.ds(h, tokens, 2)] for h in range(2)], 1)
+    def split(ref, t: int) -> tuple[jax.Array, jax.Array]:
+        """K and V of the buffer as fp8 [2 t, HD] each: tokens i's and i + t / 2's bytes
+        of one slot pair share a word, so row 4 i + 2 kh + e is head kh of token i + e t
+        / 2 in both."""
+        w = ref.bitcast(jnp.uint32).reshape(2 * t, half)
+        w = jnp.concatenate([w[pl.ds(h, t, 2)] for h in range(2)], 1)
+        lo, hi = w[: t // 2], w[t // 2 :]
+        m = jnp.uint32(0x00FF00FF)
+        k = (lo & m) | ((hi & m) << 8)
+        v = ((lo >> 8) & m) | (hi & ~m)
+        return pltpu.bitcast(k, FP8), pltpu.bitcast(v, FP8)
 
-    mw = MINI * C.COMPRESS * C.KV_SLOTS
-    units = [  # (buffer, tokens, width, wait, refill copies for row r + 1)
-        (
-            bufs[c],
-            GCH * C.COMPRESS,
-            width,
-            functools.partial(wait, c),
-            functools.partial(copies, nxt, c, GCH, bufs[c]),
-        )
-        for c in range(NCH)
-    ] + [
-        (
-            mini,
-            MINI * C.COMPRESS,
-            mw,
-            wait_mini,
-            functools.partial(copies, nxt, NCH, 1, mini),
-        )
-    ]
+    def masks(t: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+        shape = (C.NQ, 2 * t)
+        head = jax.lax.broadcasted_iota(jnp.int32, shape, 0) // rep
+        col = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+        sub = col % C.KV_SLOTS
+        tok = col // C.KV_SLOTS + (sub % 2) * (t // 2)
+        return sub // 2 == head, tok, tok // C.COMPRESS
 
-    def scores(u: int) -> jax.Array:
-        ref, tokens, n, _, _ = units[u]
-        x = pltpu.bitcast(words(ref, tokens), FP8)
-        s = jax.lax.dot_general(q, x, nt, preferred_element_type=F32)
-        if u < NCH:  # selected groups are live up to their count
-            live = grp[:, :n] < n_ref[2 * r] - u * GCH
-        else:  # the open group's first n_ref[2 r + 1] tokens
-            live = tok[:, :n] < n_ref[2 * r + 1]
-        return jnp.where(is_k[:, :n] & live, s, -jnp.inf)
+    full_mask, mini_mask = masks(tokens(0)), masks(tokens(NCH))
+    qs = [q_ref[j] * C.HD**-0.5 for j in range(RB)]  # exact: fp8 values, a power of 2
+
+    def scores(j: int, c: int) -> jax.Array:
+        k, _ = split(bufs[j][c], tokens(c))
+        s = jax.lax.dot_general(qs[j], k, nt, preferred_element_type=F32)
+        row = step * RB + j
+        if c < NCH:  # selected groups are live up to their count
+            is_k, _, grp = full_mask
+            live = grp < n_ref[2 * row] - c * GCH
+        else:  # the open group's first n_ref[2 row + 1] tokens
+            is_k, tok, _ = mini_mask
+            live = tok < n_ref[2 * row + 1]
+        return jnp.where(is_k & live, s, -jnp.inf)
 
     def softmax(s: jax.Array, carry):
         m, lsum, acc = carry
         m_new = jnp.maximum(m, jnp.max(s, -1, keepdims=True))
         a = jnp.exp(m - m_new)
         p = jnp.exp(s - m_new)
-        pr = pltpu.roll(p, 1, 1)  # K_j column onto its V_j column
-        ph = pr.astype(BF16)  # hi / lo bf16 halves: P.V near f32 in one matmul
-        lhs = jnp.concatenate([ph, (pr - ph.astype(F32)).astype(BF16)], 0)
+        ph = p.astype(BF16)  # hi / lo bf16 halves: P.V near f32 in one matmul
+        lhs = jnp.concatenate([ph, (p - ph.astype(F32)).astype(BF16)], 0)
         return lhs, (m_new, a * lsum + jnp.sum(p, -1, keepdims=True), a * acc)
 
-    def pv(u: int, lhs: jax.Array, carry):
-        ref, tokens, _, _, _ = units[u]
-        x = pltpu.bitcast(words(ref, tokens), FP8)
-        o = jnp.dot(lhs, x, preferred_element_type=F32)
+    def pv(j: int, c: int, lhs: jax.Array, carry):
+        _, v = split(bufs[j][c], tokens(c))
+        o = jnp.dot(lhs, v, preferred_element_type=F32)
         m, lsum, acc = carry
         return m, lsum, acc + o[: C.NQ] + o[C.NQ :]
 
-    carry = (
-        jnp.full((C.NQ, 1), -1e30, F32),
-        jnp.zeros((C.NQ, 1), F32),
-        jnp.zeros((C.NQ, C.HD), F32),
-    )
-    units[0][3]()
-    s_next: jax.Array | None = scores(0)
-    for u in range(len(units)):
-        # Unit u + 1's QK overlaps unit u's softmax and P.V. Unit u - 1's buffer is
-        # refilled after the wait barrier, its DMA starts spread in program order
-        # between the loads so their issue overlaps the vector work.
-        s, s_next = s_next, None
-        assert s is not None
-        last = u + 1 == len(units)
-        if not last:
-            units[u + 1][3]()
-        refill = units[u - 1][4]() if u else []
+    carry = [
+        (
+            jnp.full((C.NQ, 1), -1e30, F32),
+            jnp.zeros((C.NQ, 1), F32),
+            jnp.zeros((C.NQ, C.HD), F32),
+        )
+    ] * RB
+    s_next: list = []
+    for j in range(RB):
+        wait(j, 0)
+        s_next.append(scores(j, 0))
+    for c in range(nb):
+        # Chunk c + 1's QK overlaps chunk c's softmax and P.V. Chunk c - 1's buffers
+        # are refilled after the wait barriers, their DMA starts spread in program
+        # order between the loads so their issue overlaps the vector work.
+        s_cur, s_next = s_next, []
+        last = c + 1 == nb
+        refill = [cp for j in range(RB) for cp in copies(nxt, j, c - 1)] if c else []
         part = -(-len(refill) // 4)
+        if not last:
+            for j in range(RB):
+                wait(j, c + 1)
         for cp in refill[:part]:
             cp.start()
         if not last:
-            s_next = scores(u + 1)
+            s_next = [scores(j, c + 1) for j in range(RB)]
         for cp in refill[part : 2 * part]:
             cp.start()
-        lhs, carry = softmax(s, carry)
+        lhs = []
+        for j in range(RB):
+            x, carry[j] = softmax(s_cur[j], carry[j])
+            lhs.append(x)
         for cp in refill[2 * part : 3 * part]:
             cp.start()
-        carry = pv(u, lhs, carry)
+        for j in range(RB):
+            carry[j] = pv(j, c, lhs[j], carry[j])
         for cp in refill[3 * part :]:
             cp.start()
-    for cp in units[-1][4]():
-        cp.start()
-    _, lsum, acc = carry
+    for j in range(RB):
+        for cp in copies(nxt, j, NCH):
+            cp.start()
 
-    @pl.when(r == rows - 1)
+    @pl.when(step == steps - 1)
     def _():
-        for c in range(NCH):
-            wait(c)
-        wait_mini()
+        for j in range(RB):
+            for c in range(nb):
+                wait(j, c)
 
-    o = (acc / lsum).astype(BF16)
-    gate = jax.nn.sigmoid(gate_ref[...].astype(F32))
-    o_ref[...] = (o.astype(F32) * gate).astype(BF16)
+    for j in range(RB):
+        _, lsum, acc = carry[j]
+        o = (acc / lsum).astype(BF16)
+        gate = jax.nn.sigmoid(gate_ref[j].astype(F32))
+        o_ref[j] = (o.astype(F32) * gate).astype(BF16)
 
 
 def sparse_attention(
@@ -441,32 +438,27 @@ def sparse_attention(
         raise ValueError(f"sparse_attention: lists {first.shape} / {counts.shape}")
     if kv.shape[2:] != (1, C.KV_SLOTS, C.HD):
         raise ValueError(f"sparse_attention: kv {kv.shape}")
+    if rows % RB:
+        raise ValueError(f"sparse_attention: {rows} rows, not a multiple of {RB}")
     kv_rows = kv.reshape((-1,) + kv.shape[2:])  # leading merge: a bitcast
-
-    def row(*sh: int) -> pl.BlockSpec:
-        return pl.BlockSpec((None,) + sh, lambda r, *_: (r,) + (0,) * len(sh))
-
+    blk = pl.BlockSpec((RB, C.NQ, C.HD), lambda i, *_: (i, 0, 0))
+    chunk = pltpu.VMEM((GCH * C.COMPRESS,) + kv.shape[2:], kv.dtype)
+    mini = pltpu.VMEM((MINI * C.COMPRESS,) + kv.shape[2:], kv.dtype)
     return pl.pallas_call(
         _attn_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            grid=(rows,),
-            in_specs=[
-                row(C.NQ, C.HD),
-                row(C.NQ, C.HD),
-                pl.BlockSpec(memory_space=pl.ANY),
-            ],
-            out_specs=row(C.NQ, C.HD),
-            scratch_shapes=[pltpu.VMEM((GCH * C.COMPRESS,) + kv.shape[2:], kv.dtype)]
-            * NCH
-            + [
-                pltpu.VMEM((MINI * C.COMPRESS,) + kv.shape[2:], kv.dtype),
-                pltpu.SemaphoreType.DMA((NCH + 1,)),
-            ],
+            grid=(rows // RB,),
+            in_specs=[blk, blk, pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=blk,
+            scratch_shapes=([chunk] * NCH + [mini]) * RB
+            + [pltpu.SemaphoreType.DMA((RB, NCH + 1))],
         ),
         out_shape=jax.ShapeDtypeStruct((rows, C.NQ, C.HD), BF16),
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",), disable_bounds_checks=True
+            dimension_semantics=("arbitrary",),
+            disable_bounds_checks=True,
+            vmem_limit_bytes=48 * 2**20,
         ),
         name="qsa_decode_attention",
     )(first.reshape(-1), counts.reshape(-1), q8, gate, kv_rows)
