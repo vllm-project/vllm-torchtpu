@@ -17,22 +17,34 @@ Bridge the torch gdn_attention_core op for gated deltanet attention TPU impl
 """
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
 from jax.experimental.layout import Layout, with_layout_constraint
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
-from vllm import envs
 
-from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
-    pcp_wrapper as gdn_pcp_fused_wrapper,
+from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.gdn_pool_layout import (
+    derive_pooled_gdn_state_layout,
+    pooled_gdn_conv_state_bytes,
+    pooled_gdn_ssm_state_bytes,
 )
+from vllm_torchtpu.kernels import pool_adapters
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
+from vllm_torchtpu.kernels.gdn.v3.metadata import GdnSlotRows
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.gdn.v3 import (
+    pcp_wrapper as gdn_v3_pcp_wrapper,
+)
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.gdn.v3.input_layout import (
+    Conv1DInput,
+    QKVColumns,
+)
 from vllm_torchtpu.utils import get_mesh_shape_product
 
 _GDN_TP_AXIS_NAME = "tp"
@@ -118,10 +130,8 @@ def run_jax_gdn_attention(
         P(None, "model"),  # j_mixed_qkv
         P(None, "model"),  # j_b
         P(None, "model"),  # j_a
-        (
-            P(None, None, "model"),  # states: conv
-            P(None, "model", None, None),  # states: recurrent
-        ),
+        P(None, None, "model"),  # conv_state
+        P(None, "model", None, None),  # recurrent_state
         P("model", None, None),  # j_conv_weight
         P("model") if j_conv_bias is not None else None,  # j_conv_bias
         P("model"),  # j_A_log
@@ -182,7 +192,8 @@ def run_jax_gdn_attention(
         j_mixed_qkv,
         j_b,
         j_a,
-        (conv_state, recurrent_state),
+        conv_state,
+        recurrent_state,
         j_conv_weight,
         j_conv_bias,
         j_A_log,
@@ -440,27 +451,14 @@ def _derive_pcp_ragged_exchange_descriptors(
     return jax.vmap(_summarize_rank)(rank_major, valid, run_starts, run_ids)
 
 
-# Chips with compile and numerical coverage for the explicit ragged-exchange
-# layout below, which pins (8, 128) tiles. Gate on the chip rather than the
-# generation, so an unvalidated chip of a validated generation (TPU 8t) stays
-# rejected.
-_VALIDATED_PCP_RAGGED_EXCHANGE_CHIPS = frozenset(
-    {
-        pltpu.ChipVersion.TPU_7,
-        pltpu.ChipVersion.TPU_7X,
-        pltpu.ChipVersion.TPU_8I,
-    }
-)
-
-
 def _validate_pcp_ragged_exchange_layout_support() -> None:
-    chip_version = pltpu.get_tpu_info().chip_version
-    # TODO: Validate this explicit tiled layout on other TPU chips and extend
-    # the allowlist once compile and numerical coverage exists for them.
-    if chip_version not in _VALIDATED_PCP_RAGGED_EXCHANGE_CHIPS:
+    generation = pltpu.get_tpu_info().generation
+    # TODO: Validate this explicit tiled layout on TPU v4/v5e/v6 and relax
+    # this guard once compile and numerical coverage exists for those targets.
+    if generation != 7:
         raise NotImplementedError(
-            "GDN PCP ragged exchange layout is only validated on TPU 7, 7x, "
-            f"and 8i, got TPU {chip_version}."
+            "GDN PCP ragged exchange layout is only validated on TPU "
+            f"generation 7, got generation {generation}."
         )
 
 
@@ -722,7 +720,8 @@ def run_jax_gdn_attention_pcp_tp_prefill(
                 qkv_shard,
                 b_shard,
                 a_shard,
-                (conv_state_, recurrent_state_),
+                conv_state_,
+                recurrent_state_,
                 weight_shard,
                 bias_shard,
                 A_shard,
@@ -794,36 +793,96 @@ def run_jax_gdn_attention_pcp_tp_prefill(
 # ---------------------------------------------------------------
 
 
-def _is_seq_along_lane_pool() -> bool:
-    """True if pool uses the SEQ_ON_LANE
-    (nb, heads2, packed_d, pack, page_size) layout."""
-    return envs.VLLM_KV_CACHE_LAYOUT == "HND"
+def _build_v3_pool_state_plan(
+    pool: jnp.ndarray,
+    *,
+    conv_dim: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int,
+    pool_block_tokens: int,
+    qk_pair_layout: bool,
+    recurrent_state_dtype: jnp.dtype = jnp.float32,
+    conv_state_dtype: jnp.dtype = jnp.bfloat16,
+    log_positions: int = 0,
+    n_kq: int = 0,
+):
+    """Describe this rank's GDN state regions in the unified pool.
 
-
-def _as_logical_block_pool(
-    recurrent_state: jnp.ndarray, pool_block_tokens: int
-) -> jnp.ndarray:
-    """Reshape the attention-shaped pool so dim 0 is `num_logical_blocks`.
-
-    `*pool_shape[-2:]` is kept untouched so the reshape is a free 0-copy one;
-    the V3 kernel addresses each logical block through granule views.
+    ``log_positions`` > 0 adds the GDN window log regions
+    (``pool_adapters.window_log_regions``).
     """
-    pool_shape = recurrent_state.shape
-    if _is_seq_along_lane_pool():
-        # HND shape is (num_blocks, Kx2, D // P, P, kernel_block_size) with
-        # `kernel_block_size` at dim -1; fold `split` into dim 1 since the
-        # kernel only requires `dim 0 == num_logical_blocks`.
-        split = pool_block_tokens // pool_shape[-1]
-        return recurrent_state.reshape(
-            pool_shape[0] // split,
-            pool_shape[1] * split,
-            *pool_shape[2:],
+    block_size, payload, lanes = pool_adapters._pool_geometry(pool)
+    if pool_block_tokens % block_size != 0:
+        raise ValueError(
+            "Manager block size must be divisible by the unified "
+            f"pool kernel block size: {pool_block_tokens} and "
+            f"{block_size}."
         )
-    return recurrent_state.reshape(-1, pool_block_tokens, *pool_shape[2:])
+    split = pool_block_tokens // block_size
+    if pool_adapters.is_seq_along_lane_pool():
+        tok_bytes = math.prod(payload) * jnp.dtype(pool.dtype).itemsize
+    else:
+        tok_bytes = math.prod(payload) * lanes * jnp.dtype(pool.dtype).itemsize
+    state_layout = derive_pooled_gdn_state_layout(
+        ssm_bytes=pooled_gdn_ssm_state_bytes(
+            num_v_heads=n_v,
+            head_k_dim=d_k,
+            head_v_dim=d_v,
+            dtype=jnp.dtype(recurrent_state_dtype),
+        ),
+        conv_bytes=pooled_gdn_conv_state_bytes(
+            kernel_size=kernel_size,
+            conv_dim=conv_dim,
+            dtype=jnp.dtype(conv_state_dtype),
+        ),
+        token_bytes=tok_bytes,
+    )
+    if state_layout.required_tokens > pool_block_tokens:
+        raise ValueError(
+            "GDN state does not fit in the unified pool manager "
+            f"block: {state_layout.required_tokens} > "
+            f"{pool_block_tokens}."
+        )
+    return pool_adapters.v3_state_source(
+        pool,
+        split=split,
+        ssm_ntok=state_layout.ssm_tokens,
+        conv_tok0=state_layout.ssm_tokens,
+        conv_ntok=state_layout.conv_tokens,
+        conv_dim=conv_dim,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        qk_pair_layout=qk_pair_layout,
+        recurrent_state_dtype=recurrent_state_dtype,
+        conv_state_dtype=conv_state_dtype,
+        log_positions=log_positions,
+        n_kq=n_kq,
+    )
+
+
+def pooled_gdn_zero_initialize_out(
+    num_rows: int, num_seqs: int, num_spec_tokens: int
+) -> bool:
+    """Whether the pooled GDN zero-fills its [T, n_v, d_v] output.
+
+    VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT skips the fill on prefill-sized buckets
+    (more rows than request windows, ``prepare_gdn_input``'s shape policy):
+    the decode and prefill kernels write every row a request owns, and the
+    decoder layer masks the bucket-padding rows before the MoE. Decode buckets
+    keep the fill.
+    """
+    return not (
+        tpu_envs.VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT
+        and num_rows > num_seqs * (num_spec_tokens + 1)
+    )
 
 
 def run_jax_gdn_attention_pooled_local(
-    mixed_qkv: jnp.ndarray,
+    mixed_qkv: jnp.ndarray | Conv1DInput,
     b: jnp.ndarray,
     a: jnp.ndarray,
     recurrent_state: jnp.ndarray,
@@ -837,8 +896,7 @@ def run_jax_gdn_attention_pooled_local(
     seq_lens: jnp.ndarray,
     read_offsets: jnp.ndarray | None = None,
     ckpt_indices: jnp.ndarray | None = None,
-    prefill_ckpt_offsets: jnp.ndarray | None = None,
-    prefill_ckpt_indices: jnp.ndarray | None = None,
+    slot_rows: GdnSlotRows | None = None,
     *,
     n_kq: int,
     n_v: int,
@@ -847,25 +905,60 @@ def run_jax_gdn_attention_pooled_local(
     kernel_size: int,
     pool_block_tokens: int,
     recurrent_state_dtype: jnp.dtype = jnp.float32,
+    conv_state_dtype: jnp.dtype = jnp.bfloat16,
     num_spec_tokens: int = 0,
+    conv_weight_kmajor: bool = False,
+    window_log: bool = False,
+    window_factored: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
     ``recurrent_state`` is the attention-shaped pool holding the SSM region
-    in ``recurrent_state_dtype`` at token offset 0 and the fixed-BF16 Conv
+    in ``recurrent_state_dtype`` at token offset 0 and the configured Conv
     region in the following tokens. All pool knowledge lives here: this
     function builds the copy-plan that maps those two regions onto the V3
     kernel's state operands, so the kernel itself never sees the pool layout.
+    With ``window_log`` (VLLM_TPU_GDN_WINDOW_LOG) the plan also maps the draft
+    log of the ``num_spec_tokens`` draft positions, which selects the kernel's
+    window-log mode; ``window_factored`` (VLLM_TPU_GDN_WINDOW_FACTORED) runs
+    its BATCHED window in factored form.
     """
 
-    pool_shape = recurrent_state.shape
-    pool = _as_logical_block_pool(recurrent_state, pool_block_tokens)
-
-    pool, output = gdn_v3_wrapper.fused_conv1d_gdn(
+    conv_dim = conv_weight.shape[-1 if conv_weight_kmajor else 0]
+    # Fused conv+GDN kernel: both state regions stream directly
+    # between the pool and the kernel's double-buffered pipeline (one
+    # contiguous DMA per slot per region) — no external gather/scatter
+    # round trip. The kernel masks fresh slots via has_initial_state,
+    # so a newly-allocated block's bytes are never read, and padded
+    # slots move no bytes in either direction.
+    plan = _build_v3_pool_state_plan(
+        recurrent_state,
+        conv_dim=conv_dim,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        pool_block_tokens=pool_block_tokens,
+        qk_pair_layout=tpu_envs.TPU_GDN_CONV_QK_PAIR_LAYOUT,
+        recurrent_state_dtype=recurrent_state_dtype,
+        conv_state_dtype=conv_state_dtype,
+        log_positions=num_spec_tokens if window_log else 0,
+        n_kq=n_kq,
+    )
+    num_rows = (
+        mixed_qkv.values.shape[0]
+        if isinstance(mixed_qkv, Conv1DInput | QKVColumns)
+        else mixed_qkv.shape[0]
+    )
+    zero_initialize_out = pooled_gdn_zero_initialize_out(
+        num_rows, seq_lens.shape[0], num_spec_tokens
+    )
+    recurrent_state, output = gdn_v3_wrapper.fused_conv1d_gdn(
         mixed_qkv,
         b,
         a,
-        pool,
+        None,
+        None,
         conv_weight,
         conv_bias,
         A_log,
@@ -881,17 +974,19 @@ def run_jax_gdn_attention_pooled_local(
         d_k=d_k,
         d_v=d_v,
         kernel_size=kernel_size,
-        recurrent_dtype=jnp.dtype(recurrent_state_dtype),
-        conv_dtype=jnp.dtype(jnp.float32),
+        state_source=recurrent_state,
+        state_plan=plan,
         num_spec_tokens=num_spec_tokens,
-        prefill_ckpt_offsets=prefill_ckpt_offsets,
-        prefill_ckpt_indices=prefill_ckpt_indices,
+        conv_weight_kmajor=conv_weight_kmajor,
+        zero_initialize_out=zero_initialize_out,
+        factored_window=window_factored,
+        slot_rows=slot_rows,
     )
-    return pool.reshape(pool_shape), output
+    return recurrent_state, output
 
 
 def run_jax_gdn_attention_pooled(
-    j_mixed_qkv: jnp.ndarray,
+    j_mixed_qkv: jnp.ndarray | Conv1DInput,
     j_b: jnp.ndarray,
     j_a: jnp.ndarray,
     recurrent_state: jnp.ndarray,
@@ -905,6 +1000,8 @@ def run_jax_gdn_attention_pooled(
     seq_lens: jnp.ndarray,
     slot_read_offsets: jnp.ndarray | None = None,
     ckpt_indices: jnp.ndarray | None = None,
+    stacked_state_indices: jnp.ndarray | None = None,
+    layer_row: jnp.ndarray | None = None,
     *,
     n_kq: int,
     n_v: int,
@@ -914,9 +1011,11 @@ def run_jax_gdn_attention_pooled(
     pool_block_tokens: int,
     mesh: jax.sharding.Mesh,
     recurrent_state_dtype: jnp.dtype = jnp.float32,
+    conv_state_dtype: jnp.dtype = jnp.bfloat16,
     num_spec_tokens: int = 0,
-    prefill_ckpt_offsets: jnp.ndarray | None = None,
-    prefill_ckpt_indices: jnp.ndarray | None = None,
+    conv_weight_kmajor: bool = False,
+    window_log: bool = False,
+    window_factored: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -927,10 +1026,11 @@ def run_jax_gdn_attention_pooled(
         recurrent_state: The attention-shaped pool
           `(num_blocks, block_size, num_kv_heads * 2, head_size)` in the KV
           dtype, carrying the SSM region in ``recurrent_state_dtype`` and the
-          fixed-BF16 Conv region as token-ranges of each state block. Block 0
+          configured Conv region as token-ranges of each state block. Block 0
           is the null block, only used for padded / invalid tokens.
         j_conv_weight: Convolutional weight tensor of shape `(dim, 1,
-          kernel_size)`.
+          kernel_size)`, or float32 `(kernel_size, 1, dim)` with
+          ``conv_weight_kmajor``.
         j_conv_bias: Optional convolutional bias tensor of shape `(dim,)`.
         j_A_log: Log of A parameter tensor of shape `(n_v,)`.
         j_dt_bias: Delta T bias tensor of shape `(n_v,)`.
@@ -949,10 +1049,11 @@ def run_jax_gdn_attention_pooled(
         d_v: Dimension of value.
         kernel_size: Convolution kernel size.
         mesh: The device mesh for distributed computation.
-        prefill_ckpt_offsets: Optional (max_reqs,) int32 internal prefill
-          checkpoint query offsets (0 for none).
-        prefill_ckpt_indices: Optional (max_reqs,) int32 destination block IDs
-          for prefill checkpoints (-1 for none).
+        stacked_state_indices: With `layer_row`: every GDN layer's
+          `state_indices` of the step, [layers, max_reqs], the same stack in
+          every layer's call; the read-offset gather and the kernels' state
+          addressing then use row `layer_row[0]` of it, one computation a
+          step for all layers instead of one a layer.
 
     Returns:
         A tuple containing:
@@ -961,11 +1062,20 @@ def run_jax_gdn_attention_pooled(
     """
     pool_spec = P(*([None] * recurrent_state.ndim))  # attention-shaped pool
     in_specs = (
-        P(None, "model"),  # j_mixed_qkv
+        (
+            jax.tree.map(lambda _: P(None, None, "model"), j_mixed_qkv)
+            if isinstance(j_mixed_qkv, Conv1DInput)
+            # QKVColumns: the whole qkvz projection, only taken at TP1.
+            else jax.tree.map(lambda _: P(None, "model"), j_mixed_qkv)
+            if isinstance(j_mixed_qkv, QKVColumns)
+            else P(None, "model")
+        ),  # j_mixed_qkv
         P(None, "model"),  # j_b
         P(None, "model"),  # j_a
         pool_spec,  # recurrent_state (attention-shaped pool)
-        P("model", None, None),  # j_conv_weight
+        (
+            P(None, None, "model") if conv_weight_kmajor else P("model", None, None)
+        ),  # j_conv_weight
         P("model") if j_conv_bias is not None else None,  # j_conv_bias
         P("model"),  # j_A_log
         P("model"),  # j_dt_bias
@@ -974,40 +1084,29 @@ def run_jax_gdn_attention_pooled(
         P(None),  # distribution
         P(None),  # seq_lens
     )
-    # Optional per-sequence operands follow seq_lens positionally, replicated
-    # like the other per-sequence inputs.
-    extra_args: tuple = ()
-    if slot_read_offsets is not None:
-        # `slot_read_offsets` is the per-slot offset buffer indexed by manager
-        # block id: `slot_read_offsets[block]` holds `num_accepted - 1` for
-        # the request whose state block is `block`. Index it by
-        # `state_indices` (each sequence's state block) to get the
-        # per-sequence read offsets the kernel expects (shape (num_seqs,));
-        # it then reads each request's initial state from checkpoint
-        # `read_offsets[s]` of block `state_indices[s]`. Both operands are
-        # replicated, so gather here, outside the shard_map (mirrors
-        # run_jax_gdn_attention).
-        extra_args = extra_args + (slot_read_offsets[state_indices],)
+    stacked = stacked_state_indices is not None
+    if stacked:
+        assert layer_row is not None and slot_read_offsets is not None
+    if slot_read_offsets is not None and not stacked:
+        # Per-sequence read offsets (see below), replicated like the other
+        # per-sequence inputs.
         in_specs = in_specs + (P(None),)
+    elif stacked:
+        # Read offsets come from the stacks; the per-layer slot is unused.
+        in_specs = in_specs + (None,)
     if ckpt_indices is not None:
-        # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint. Already
-        # per-sequence (row s names sequence s's checkpoint blocks), so it
-        # needs no gather by state_indices.
+        # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint,
+        # replicated like the other per-sequence inputs.
         assert slot_read_offsets is not None, (
             "ckpt_indices selects a checkpoint per sequence, which needs "
             "slot_read_offsets to say which one"
         )
-        extra_args = extra_args + (ckpt_indices,)
         in_specs = in_specs + (P(None, None),)
-    if prefill_ckpt_offsets is not None:
-        assert prefill_ckpt_indices is not None
-        # Pad absent spec-decode operands with None to preserve positional order
-        # in run_jax_gdn_attention_pooled_local.
-        while len(extra_args) < 2:
-            extra_args = extra_args + (None,)
-            in_specs = in_specs + (None,)
-        extra_args = extra_args + (prefill_ckpt_offsets, prefill_ckpt_indices)
-        in_specs = in_specs + (P(None), P(None))
+    elif stacked:
+        in_specs = in_specs + (None,)
+    if stacked:
+        # Stacked state indices, stacked read offsets, the layer's row.
+        in_specs = in_specs + (P(None, None), P(None, None), P(None))
 
     out_specs = (
         pool_spec,  # new_recurrent_state (attention-shaped pool)
@@ -1026,7 +1125,18 @@ def run_jax_gdn_attention_pooled(
         pool_block_tokens=pool_block_tokens,
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
+        conv_state_dtype=conv_state_dtype,
+        conv_weight_kmajor=conv_weight_kmajor,
+        window_log=window_log,
+        window_factored=window_factored,
     )
+    if stacked:
+        p_local = p_run_jax_gdn_attention_pooled_local
+
+        def p_run_jax_gdn_attention_pooled_local(*a):
+            *head, si, ro, row = a
+            return p_local(*head, slot_rows=GdnSlotRows(si, ro, row))
+
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,
         mesh=mesh,
@@ -1035,6 +1145,34 @@ def run_jax_gdn_attention_pooled(
         check_vma=False,
     )
 
+    # `slot_read_offsets` is the per-slot offset buffer indexed by manager
+    # block id: `slot_read_offsets[block]` holds `num_accepted - 1` for the
+    # request whose state block is `block`. Index it by `state_indices`
+    # (each sequence's state block) to get the per-sequence read offsets
+    # the kernel expects (shape (num_seqs,)); it then reads each request's
+    # initial state from checkpoint `read_offsets[s]` of block
+    # `state_indices[s]`. Both operands are replicated, so gather here,
+    # outside the shard_map (mirrors run_jax_gdn_attention).
+    if stacked:
+        extra_args = (None,)
+    elif slot_read_offsets is not None:
+        extra_args = (slot_read_offsets[state_indices],)
+    else:
+        extra_args = ()
+    if ckpt_indices is not None:
+        # Already per-sequence (row s names sequence s's checkpoint blocks),
+        # so it needs no gather by state_indices.
+        extra_args = extra_args + (ckpt_indices,)
+    elif stacked:
+        extra_args = extra_args + (None,)
+    if stacked:
+        # One gather for every layer: each layer's call builds the same
+        # stacks, which XLA merges into one computation.
+        extra_args = extra_args + (
+            stacked_state_indices,
+            slot_read_offsets[stacked_state_indices],
+            layer_row,
+        )
     outputs = mapped_fn(
         j_mixed_qkv,
         j_b,
@@ -1079,16 +1217,8 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
     interleave_size: int,
     mesh: jax.sharding.Mesh,
     recurrent_state_dtype: jnp.dtype = jnp.float32,
-    prefill_ckpt_offsets: jnp.ndarray | None = None,
-    prefill_ckpt_indices: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """Fused QKVZ projection, PCP exchange, and GDN over the unified pool.
-
-    prefill_ckpt_offsets (global logical query tokens) and prefill_ckpt_indices
-    come together or not at all; every PCP rank writes its head shard of the
-    checkpoint into its own pool.
-    """
-    assert (prefill_ckpt_offsets is None) == (prefill_ckpt_indices is None)
+    """Fused QKVZ projection, PCP exchange, and GDN over the unified pool."""
     pcp_axis = "pcp"
     if pcp_axis not in mesh.axis_names:
         raise NotImplementedError("GDN pooled PCP prefill requires a pcp mesh axis.")
@@ -1096,9 +1226,6 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
         raise ValueError(
             f"pcp_size={pcp_size} does not match mesh axis size {mesh.shape[pcp_axis]}."
         )
-    # The fused projection path (gdn_pcp_fused) pins the same (8, 128) tiles
-    # as the ragged exchange, but does not go through that exchange.
-    _validate_pcp_ragged_exchange_layout_support()
     geometry = derive_gdn_head_geometry(n_kq, n_v, pcp_size)
     local_n_v = geometry.local_num_v_heads
     local_conv_dim = geometry.local_conv_dim(d_k, d_v)
@@ -1110,7 +1237,6 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
     replicated_spec = P()
     tp_parameter_spec = P(tp_axis) if tp_axis is not None else replicated_spec
     pool_spec = P(pcp_tp_state_axis)
-    prefill_ckpt_spec = replicated_spec if prefill_ckpt_offsets is not None else None
     in_specs = (
         token_spec,  # hidden states
         tp_parameter_spec,  # QKVZ weight
@@ -1126,8 +1252,6 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
         replicated_spec,  # state_indices
         replicated_spec,  # distribution
         replicated_spec,  # seq_lens
-        prefill_ckpt_spec,  # prefill checkpoint offsets
-        prefill_ckpt_spec,  # prefill checkpoint block ids
     )
     output_spec = P(pcp_axis, tp_axis, None)
     out_specs = (pool_spec, output_spec, output_spec)
@@ -1147,8 +1271,6 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
         state_indices_,
         distribution_,
         seq_lens_,
-        prefill_ckpt_offsets_,
-        prefill_ckpt_indices_,
     ):
         # BA is small enough to exchange outside the fused kernel. Restore it
         # to request-major order before the GDN schedule consumes it.
@@ -1213,16 +1335,25 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
                 f"selection: expected {local_conv_dim}, got "
                 f"{weight_shard.shape[0]}."
             )
-        pool_shape = pool_.shape
-        pool = _as_logical_block_pool(pool_, pool_block_tokens)
+        state_plan = _build_v3_pool_state_plan(
+            pool_,
+            conv_dim=local_conv_dim,
+            n_v=local_n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            pool_block_tokens=pool_block_tokens,
+            qk_pair_layout=tpu_envs.TPU_GDN_CONV_QK_PAIR_LAYOUT,
+            recurrent_state_dtype=recurrent_state_dtype,
+        )
 
-        pool, output, z = gdn_pcp_fused_wrapper.fused_qkvz_projection_pcp_gdn(
+        return gdn_v3_pcp_wrapper.fused_qkvz_projection_pcp_gdn(
             local_hidden_states,
             qkvz_weight_,
             qkvz_weight_scale_,
             b_shard,
             a_shard,
-            pool,
+            pool_,
             weight_shard,
             bias_shard,
             A_shard,
@@ -1240,11 +1371,8 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
             comm_chunk_size=interleave_size,
             mesh_axis_names=tuple(mesh.axis_names),
             pcp_axis_name=pcp_axis,
-            recurrent_state_dtype=jnp.dtype(recurrent_state_dtype),
-            prefill_ckpt_offsets=prefill_ckpt_offsets_,
-            prefill_ckpt_indices=prefill_ckpt_indices_,
+            state_plan=state_plan,
         )
-        return pool.reshape(pool_shape), output, z
 
     mapped_fn = jax.shard_map(
         _pooled_pcp_prefill_fn,
@@ -1268,8 +1396,6 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
         state_indices,
         distribution,
         seq_lens,
-        prefill_ckpt_offsets,
-        prefill_ckpt_indices,
     )
 
 
