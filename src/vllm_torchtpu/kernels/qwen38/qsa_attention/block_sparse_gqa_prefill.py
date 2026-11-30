@@ -697,7 +697,7 @@ def _kernel(
     # block instead of scaling every score of every visited KV tile.
     score_scale = sm_scale * k_scale
     if exp2_fold:
-        # KERN-MM L5D: scores in log2 units, so the softmax takes one exp2 per
+        # Scores in log2 units, so the softmax takes one exp2 per
         # score (Mosaic lowers exp as a multiply by log2(e) and an exp2).
         score_scale = score_scale * 1.4426950408889634
     # fp8_qk: the queries are fp8-rounded, so fp8 x fp8 QK is exact; scale the
@@ -707,7 +707,7 @@ def _kernel(
         q = q * score_scale
     exp_fn = jnp.exp2 if exp2_fold else jnp.exp
     if fp8_mxu and not fp8_qk:
-        # KERN P17 R-A: BF16 MXU LHS (the scaled queries cast once per block)
+        # BF16 MXU LHS (the scaled queries cast once per block)
         # against the cache's FP8 keys as MXU weights, BF16 values; the
         # served FP32 dot rounds its LHS to BF16 in its one pass anyway.
         q16 = q.astype(jnp.bfloat16)
@@ -737,7 +737,7 @@ def _kernel(
     # Larger query blocks reuse one resident KV tile across query subtiles.
     num_query_tiles = query_block // query_tile
     # Preserve -inf initialization and all-masked-row guards exactly.
-    # HUNT-ATTN L-A V2 (fos=2): the offset is a constant 0, so the carried "max" is 0
+    # fos=2: the offset is a constant 0, so the carried "max" is 0
     # from the start and the final lse = 0 + log(mass) keeps its meaning.
     max_ref[...] = (
         jnp.zeros(max_ref.shape, jnp.float32)
@@ -762,7 +762,7 @@ def _kernel(
         for part in range(parts):
             tile_words = kv_tile // (ratio * 32)
             if tile_words > 1 and lean_tile:
-                # HUNT-ATTN L-B (KERN-MM L5B's construction, f09cb0333): one selection
+                # One selection
                 # word covers ratio * 32 = 128 keys, one lane block; each block's bits
                 # come from its own word, so no word-select chain runs over the whole
                 # tile (bit-identical mask).
@@ -795,7 +795,7 @@ def _kernel(
                 pieces.append(((word[:, None] >> group_in_tile[None, :]) & 1) != 0)
         visible = pieces[0] if parts == 1 else jnp.concatenate(pieces, axis=0)
         visible &= logical + row[None, :] <= positions[:, None]
-        # HUNT-ATTN L-B: the lean tile has no guard, so it builds no written mask.
+        # The lean tile has no guard, so it builds no written mask.
         written = (
             None
             if (lean_tile and fp8_mxu)
@@ -812,15 +812,16 @@ def _kernel(
             kv_head_offset : kv_head_offset + kv_heads
         ]:
             if lean_fp8:
-                # HUNT-ATTN L-B: FP8 keys and values reach the MXU without the
+                # FP8 keys and values reach the MXU without the
                 # per-element guard; the scrub above made every slot finite, so masked
                 # probabilities (exact zeros) contribute exact zeros.
                 key_values.append(
                     (key, value if lean_tile == 1 else value.astype(jnp.bfloat16))
                 )
                 continue
+            assert written is not None
             if fp8_mxu and kv_ref.dtype == jnp.float8_e4m3fn:
-                # R-A: FP8 keys straight into the MXU (lean: a key only reaches
+                # FP8 keys straight into the MXU (lean: a key only reaches
                 # visible scores through the mask select); values exact in
                 # BF16, guarded there (a masked probability is 0, 0 x NaN NaN).
                 if not lean:
@@ -943,7 +944,7 @@ def _kernel(
                     (q_heads_per_kv, query_tile, kv_tile),
                 ).reshape(rows, kv_tile)
                 if bf16_softmax and fos:
-                    # HUNT-ATTN L-A on R-B: no exponentiation waits for this tile's row
+                    # No exponentiation waits for this tile's row
                     # max.
                     s16 = jnp.where(
                         row_visible,
@@ -994,7 +995,7 @@ def _kernel(
                         accumulator_ref[query_tile_index, head, :, :] = acc + weighted
                     continue
                 if bf16_softmax:
-                    # KERN P17 R-B (on R-A): scores, the mask select, the row
+                    # Scores, the mask select, the row
                     # max, the subtraction and exp in packed BF16 (as the dense
                     # RPA kernel); the online state m / mass / acc stays FP32.
                     # m only ever holds BF16 values (a max of BF16 maxima), so
@@ -1016,7 +1017,7 @@ def _kernel(
                     )
                     max_ref[query_tile_index, head, :] = next_m
                     if mxu_rowsum:
-                        # HUNT-ATTN: the probability row sum on the MXU (P . ones).
+                        # The probability row sum on the MXU (P . ones).
                         mass_ref[query_tile_index, head, :] = (
                             mass * alpha
                             + lax.dot(
@@ -1062,7 +1063,7 @@ def _kernel(
                         preferred_element_type=jnp.float32,
                     )
                 elif fp8_mxu:
-                    # R-A: one BF16 pass of the probabilities (as the FP32 dot).
+                    # One BF16 pass of the probabilities (as the FP32 dot).
                     weighted = lax.dot(
                         prob.astype(jnp.bfloat16),
                         value,
@@ -1284,7 +1285,7 @@ def block_sparse_gqa_prefill(
     gated = gate is not None
     if out_weight is not None and not gated:
         raise ValueError("out_weight needs gate")
-    if gated and (
+    if gate is not None and (
         head_dim != cache_dim
         or not bf16_io
         or return_lse
@@ -1527,7 +1528,7 @@ def block_sparse_gqa_prefill(
             block_bits_native,
             lengths[:, None],
             cache.reshape(pages * physical_page_size, head_axis, packing, head_dim),
-            *([gate.astype(jnp.bfloat16)] if gated else []),
+            *([gate.astype(jnp.bfloat16)] if gate is not None else []),
         )
 
     if exact and not gated:
@@ -1553,10 +1554,10 @@ def block_sparse_gqa_prefill(
             lambda _: fin(y),
             None,
         )
-    # HUNT-ATTN L-A V2 guard: a static offset of 0 is exact while every visible
+    # fos=2 guard: a static offset of 0 is exact while every visible
     # logit lies inside the exp range. A row that overflowed (inf / NaN) or
     # underflowed (no mass although it owns a visible key) makes the whole call
-    # rerun on the exact R-B path, so V2 never returns a non-finite or empty row.
+    # rerun on the exact path, so V2 never returns a non-finite or empty row.
     gid = jnp.where(blocks >= 0, blocks, 0)
     tail = lengths // ratio
     if dcp:

@@ -32,6 +32,7 @@ or beyond ``row_lengths`` are never selected. NaNs are unsupported.
 import dataclasses
 import functools
 import math
+from collections.abc import Callable
 from typing import Any, cast
 
 import jax
@@ -66,6 +67,11 @@ REFINE_LEVELS, REFINE_BITS = 3, 8  # shifts 16, 8, 0 below L0_SHIFT, 8-bit bucke
 MONO_MASK = 0x7FFFFFFF
 BITS_NEG_INF = int(np.array(-np.inf, np.float32).view(np.int32))
 KEY_NEG_INF = int(np.int32(BITS_NEG_INF) ^ np.int32(0x7FFFFFFF))
+
+
+def _i32_zero() -> jax.Array:
+    # jnp.int32 is typed Any, which picks parallel_loop's carry=None overload.
+    return jnp.int32(0)
 
 
 def _cdiv(a, b):
@@ -187,7 +193,7 @@ def _topk_body(
         dup, last = plsc.scan_count(bucket, mask=mask)
         plsc.addupdate_scatter(glob_vmem, (bucket,), dup, mask=last)
 
-    def sync_and_reduce_hist(slot: int, active_hist):
+    def sync_and_reduce_hist(slot: int | jax.Array, active_hist):
         """Syncs per-subcore histograms via VMEM_SHARED, reducing across P slices."""
         if p == 1:
             return
@@ -236,7 +242,7 @@ def _topk_body(
             glob_vmem[pl.ds(i * LANES, LANES)] = c
             return c[LANES - 1]
 
-        return plsc.parallel_loop(0, bound, unroll=2, carry=jnp.int32(0))(
+        return plsc.parallel_loop(0, bound, unroll=2, carry=_i32_zero())(
             body
         )  # pytype: disable=bad-argument-type
 
@@ -245,7 +251,7 @@ def _topk_body(
             below = glob_vmem[pl.ds(i * LANES, LANES)] <= thresh
             return cnt + plsc.all_reduce_population_count(below)[0]
 
-        return plsc.parallel_loop(0, bound, unroll=2, carry=jnp.int32(0))(
+        return plsc.parallel_loop(0, bound, unroll=2, carry=_i32_zero())(
             body
         )  # pytype: disable=bad-argument-type
 
@@ -326,7 +332,7 @@ def _topk_body(
             def compact(col_cap):
                 # Columns below col_cap (whole vectors) keep keys >= L, the rest keys >
                 # L: two loops, each with a loop-invariant threshold.
-                def run(lo, hi, thr, woff):
+                def run(lo, hi, thr, woff: jax.Array):
                     def comp(i, woff):
                         keep = scores_vmem.load(i * LANES) >= thr
                         plsc.store_compressed(
@@ -655,7 +661,7 @@ def _topk_body(
             0,
             jnp.where(whole_bucket, emit_chunks, 0),
             unroll=SCAN_UNROLL,
-            carry=jnp.int32(0),
+            carry=_i32_zero(),
         )(emit_whole)  # pytype: disable=bad-argument-type
 
         def emit_ranked(i, carry):
@@ -1147,7 +1153,7 @@ def _sc_topk_direct(
         def body_fn(scores, lengths, idx, *rest):
             return orig_body(scores, lengths, *rest, local_idxs_hbm=idx)
 
-    out = pl.kernel(
+    topk_kernel: Callable[..., object] = pl.kernel(
         body_fn,
         out_type=out_type,
         compiler_params=pltpu.CompilerParams(
@@ -1156,7 +1162,8 @@ def _sc_topk_direct(
         scratch_types=scratch_types,
         mesh=mesh,
         name=f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}",
-    )(words.reshape(-1), lengths_2d.reshape(-1), *extra_inputs)
+    )
+    out = topk_kernel(words.reshape(-1), lengths_2d.reshape(-1), *extra_inputs)
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(
             out, _scheduling_group_id=scheduling_group_id

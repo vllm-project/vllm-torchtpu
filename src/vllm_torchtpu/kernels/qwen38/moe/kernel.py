@@ -180,6 +180,7 @@ def _byte_transpose(words, k):
             v = lax.shift_right_logical(v, jnp.uint32(-sh))
         v = v & jnp.uint32(0xFF << (8 * j))
         out = v if out is None else out | v
+    assert out is not None
     return out
 
 

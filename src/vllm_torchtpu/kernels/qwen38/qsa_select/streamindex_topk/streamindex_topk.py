@@ -341,7 +341,7 @@ def kernel(
         pipeline_mode=pl.Buffered(buffer_count=2, use_lookahead=False),
     )
 
-    q_alloc = bref_override.StreamIndexQBufferedRef.input(
+    q_alloc = bref_override.StreamIndexQBufferedRef.build_input(
         spec=q_spec,
         dtype_or_type=q_hbm_ref,
         buffer_count=buffer_cnt,
@@ -351,7 +351,7 @@ def kernel(
         chunk_tokens=scores_hbm_ref.shape[0],
         chunk_idx=chunk_idx,
     )
-    weights_alloc = bref_override.StreamIndexQBufferedRef.input(
+    weights_alloc = bref_override.StreamIndexQBufferedRef.build_input(
         spec=weights_spec,
         dtype_or_type=indexer_weights_hbm_ref,
         buffer_count=buffer_cnt,
@@ -362,7 +362,7 @@ def kernel(
         chunk_idx=chunk_idx,
     )
     if seq_along_lane:
-        kv_alloc = bref_override.StreamIndexKVSeqAlongLaneBufferedRef.input(
+        kv_alloc = bref_override.StreamIndexKVSeqAlongLaneBufferedRef.build_input(
             spec=kv_spec,
             dtype_or_type=cache_kv_hbm_ref,
             buffer_count=buffer_cnt,
@@ -374,7 +374,7 @@ def kernel(
             chunk_idx=chunk_idx,
         )
     else:
-        kv_alloc = bref_override.StreamIndexKVBufferedRef.input(
+        kv_alloc = bref_override.StreamIndexKVBufferedRef.build_input(
             spec=kv_spec,
             dtype_or_type=cache_kv_hbm_ref,
             buffer_count=buffer_cnt,
@@ -388,7 +388,7 @@ def kernel(
             table_expansion=table_expansion,
             coalesce_entries=components is not None and components.coalesce_entries,
         )
-    o_alloc = bref_override.StreamIndexOBufferedRef.output(
+    o_alloc = bref_override.StreamIndexOBufferedRef.build_output(
         spec=out_spec,
         dtype_or_type=scores_hbm_ref,
         buffer_count=2,

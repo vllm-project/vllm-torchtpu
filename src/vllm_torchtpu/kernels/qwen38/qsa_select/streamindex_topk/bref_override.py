@@ -73,7 +73,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
     )
 
     @classmethod
-    def create(  # pytype: disable=signature-mismatch
+    def build(
         cls,
         spec: pl.BlockSpec,
         dtype_or_type: Any,
@@ -115,7 +115,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         )
 
     @classmethod
-    def input(  # pytype: disable=signature-mismatch
+    def build_input(
         cls,
         spec: pl.BlockSpec,
         dtype_or_type: Any,
@@ -132,7 +132,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         coalesce_entries: bool = False,
         **kwargs: Any,
     ):
-        return cls.create(
+        return cls.build(
             spec=spec,
             dtype_or_type=dtype_or_type,
             buffer_type=pltpu.BufferType.INPUT,
@@ -298,7 +298,7 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
     chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
 
     @classmethod
-    def create(  # pytype: disable=signature-mismatch
+    def build(
         cls,
         spec: pl.BlockSpec,
         dtype_or_type: Any,
@@ -334,7 +334,7 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
         )
 
     @classmethod
-    def input(  # pytype: disable=signature-mismatch
+    def build_input(
         cls,
         spec: pl.BlockSpec,
         dtype_or_type: Any,
@@ -348,7 +348,7 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
         chunk_idx: int = 0,
         **kwargs: Any,
     ):
-        return cls.create(
+        return cls.build(
             spec=spec,
             dtype_or_type=dtype_or_type,
             buffer_type=pltpu.BufferType.INPUT,
@@ -438,7 +438,7 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
     chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
 
     @classmethod
-    def create(  # pytype: disable=signature-mismatch
+    def build(
         cls,
         spec: pl.BlockSpec,
         dtype_or_type: Any,
@@ -472,7 +472,7 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
         )
 
     @classmethod
-    def input(  # pytype: disable=signature-mismatch
+    def build_input(
         cls,
         spec: pl.BlockSpec,
         dtype_or_type: Any,
@@ -485,7 +485,7 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
         chunk_idx: int = 0,
         **kwargs: Any,
     ):
-        return cls.create(
+        return cls.build(
             spec=spec,
             dtype_or_type=dtype_or_type,
             buffer_type=pltpu.BufferType.INPUT,
@@ -566,7 +566,7 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
     chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
 
     @classmethod
-    def create(  # pytype: disable=signature-mismatch
+    def build(
         cls,
         spec: pl.BlockSpec,
         dtype_or_type: Any,
@@ -600,7 +600,7 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
         )
 
     @classmethod
-    def output(  # pytype: disable=signature-mismatch
+    def build_output(
         cls,
         spec: pl.BlockSpec,
         dtype_or_type: Any,
@@ -613,7 +613,7 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
         chunk_idx: int = 0,
         **kwargs: Any,
     ):
-        return cls.create(
+        return cls.build(
             spec=spec,
             dtype_or_type=dtype_or_type,
             buffer_type=pltpu.BufferType.OUTPUT,
