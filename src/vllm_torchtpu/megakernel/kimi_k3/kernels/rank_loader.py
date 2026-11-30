@@ -43,6 +43,7 @@ from vllm_torchtpu.megakernel.kimi_k3.kernels import (
     expert_replicas,
     routed_expert_layout,
 )
+from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe.v2.layout import v2_bytes_factor, v2_expert_layout
 
 CHUNK = 64 << 20
 EXPERT_FAMILIES = ("expert_gu", "expert_gus", "expert_down", "expert_ds")
@@ -773,6 +774,7 @@ def iter_prefill_stage_rank(presharded, projection_cache, core: int, first: int,
         return read_array(cache / spec["file"], lo * per_layer, (hi - lo, *shape[1:]), dtype)
 
     moe_lo, moe_hi = slots["moe"]
+    v2, v2_pre = _config().prefill_moe_v2, _config().prefill_moe_v2_preexpand_scales      # experts in the v2 layout (prefill_moe/v2/layout.py)
     if moe_hi > moe_lo:
         for name in sorted(EXPERT_FAMILIES, key=lambda n: -_family_bytes(own.spec(n))):
             spec = own.spec(name)
@@ -781,10 +783,11 @@ def iter_prefill_stage_rank(presharded, projection_cache, core: int, first: int,
                       for c in range(max(moe_lo, a), min(moe_hi, b), 4)]
             for index, (a, b) in enumerate(ranges):
                 def experts(name=name, a=a, b=b):
-                    return np.concatenate(
+                    arr = np.concatenate(
                         [own.expert_layers(name, a, b, dirs) for dirs in quarter_dirs], axis=1)
+                    return v2_expert_layout(name, arr, v2_pre) if v2 else arr
                 jobs.append((("moe", f"{name}@{index}/{len(ranges)}"),
-                             layer_bytes(spec, b - a, 4), experts))
+                             layer_bytes(spec, b - a, 4) * (v2_bytes_factor(name, v2_pre) if v2 else 1), experts))
         for name, source in (("latent_down", "latent_down"), ("latent_up", "latent_up"),
                              ("shared_gu", f"shared_gu_{parity}"),
                              ("shared_down", f"shared_down_{parity}")):

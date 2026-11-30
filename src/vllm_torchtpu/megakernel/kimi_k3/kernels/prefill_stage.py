@@ -1006,7 +1006,14 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
 
     n = k.check_mesh(mesh, "stage MoE")
     k.check_window(seq_len, "stage MoE", n)
+    v2 = k._config().prefill_moe_v2
+    if v2:
+        from vllm_torchtpu.megakernel.kimi_k3.kernels.prefill_moe.v2 import entry as v2_entry
+
+        if not v2_entry.supports_window(seq_len):
+            raise ValueError(f"prefill_moe_v2 runs windows of {v2_entry.MIN_TOKENS}..{v2_entry.MAX_TOKENS} tokens, not {seq_len}")
     capacity = min(capacity, seq_len * 16)  # no more routes than the window has
+    if v2: capacity = seq_len * 16      # the v2 prefill MoE keeps every route (it runs the list in passes of v2_entry.CHUNK): no fallback, so no dropping
     tables = k.mesh_ring_tables(mesh)
     selected_names = ("router", "router_bias", "latent_up", "latent_norm")
 
@@ -1033,11 +1040,18 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
         for name in selected_names:
             w[name] = w[name][slot[0]]
         w["expert_layer"] = slot
-        reduced, shared, partner = fused.routed_experts_ring(
-            latent_all[0], ids[0], weights[0], counts[0], slot, w["expert_gu"],
-            w["expert_gus"], w["expert_down"], w["expert_ds"], shared_mid[0], w["shared_down"],
-            tables, tokens=seq_len, capacity=capacity, collective_id=collective_id,
-        )
+        if v2:      # the v2 prefill MoE (the expert weights are in the v2 layout, rank_loader): its ring drain runs the shared down projection, as the fused ring's
+            reduced, shared, partner = v2_entry.routed_experts_v2(
+                latent_all[0], ids[0], weights[0], counts[0], slot, w["expert_gu"],
+                w["expert_gus"], w["expert_down"], w["expert_ds"], shared_mid[0], w["shared_down"],
+                tables, tokens=seq_len, collective_id=collective_id,
+            )
+        else:
+            reduced, shared, partner = fused.routed_experts_ring(
+                latent_all[0], ids[0], weights[0], counts[0], slot, w["expert_gu"],
+                w["expert_gus"], w["expert_down"], w["expert_ds"], shared_mid[0], w["shared_down"],
+                tables, tokens=seq_len, capacity=capacity, collective_id=collective_id,
+            )
         shared = k._moe_sp_shared_pair_sum(shared, partner, "k3_sp")
         output = k._moe_sp_tail(reduced, shared, prefix[0], length, w, axis_name="k3_sp",
                                 eps=eps, shared_reduced=True, n=n)
@@ -1059,12 +1073,16 @@ def make_moe_layer_stage(mesh, *, seq_len, capacity=MOE_CAPACITY, eps=1e-5, coll
     def run(hidden, prefix, families, length, slot):
         families = {name: families[name] for name in k.MOE_FAMILIES}
         latent_all, ids, weights, counts, shared_mid, busiest = routed(hidden, families, length, slot)
-        output = jax.lax.cond(
-            busiest <= capacity,
-            lambda: fused_experts(prefix, families, length, slot, latent_all, ids, weights,
-                                  counts, shared_mid),
-            lambda: reference(hidden, prefix, families, length, slot),
-        )
+        if v2:      # no fallback to the reference path (it reads the production weight layout): `capacity` is the window's worst case, so every route is kept
+            output = fused_experts(prefix, families, length, slot, latent_all, ids, weights,
+                                   counts, shared_mid)
+        else:
+            output = jax.lax.cond(
+                busiest <= capacity,
+                lambda: fused_experts(prefix, families, length, slot, latent_all, ids, weights,
+                                      counts, shared_mid),
+                lambda: reference(hidden, prefix, families, length, slot),
+            )
         return output, jnp.broadcast_to(busiest, (n,))
 
     return jax.jit(run)
@@ -1090,6 +1108,9 @@ def _stage_moe(mesh, seq_len, moe_path):
     (``routes`` zero)."""
     if moe_path == "fused" and seq_len <= 8192:
         return make_moe_layer_stage(mesh, seq_len=seq_len)
+    if k._config().prefill_moe_v2:
+        raise ValueError(
+            f"prefill_moe_v2 loads the experts in the v2 layout, which the SparseCore path (window {seq_len}, moe_path {moe_path}) cannot read")
     reference = k._make_indexed_moe_sp_ring_reference(mesh, seq_len=seq_len)
     n = mesh.size
 

@@ -381,6 +381,18 @@ class KernelConfig:
     # own regrouped copy); 8 is EP8/TP4 (112 experts a rank), the decoder's
     # tensors, as the aggregate engine's prefill runs them.
     prefill_expert_parallel: int = 16
+    # The stage prefill's routed experts through the v2 prefill MoE (explicit-MXU GU and
+    # down passes, the in-kernel ring reduce-scatter; ``kernels/prefill_moe/v2``)
+    # instead of ``fused.routed_experts_ring``. Experimental. The expert weights are
+    # loaded in the v2 layout (GU gate/up chunks interleaved; with
+    # ``prefill_moe_v2_preexpand_scales`` the block scales pre-expanded to u32: +4x the scale bytes, about +0.35 GB a MoE layer a core),
+    # which the fused path and the reference path cannot read: windows above 8192
+    # tokens (the SparseCore path) and the slice program are not supported with it.
+    prefill_moe_v2: bool = False
+    # With ``prefill_moe_v2``: load the block scales as the checkpoint's u8 exponents,
+    # expanded in the kernel (False, the default), or pre-expanded to u32 words (True: 4x the
+    # scale bytes, about +8 GiB a stage, and about 4-10% faster layers).
+    prefill_moe_v2_preexpand_scales: bool = False
     # Prefill attention.
     # Prefill MLA flash tiles (queries x keys per step).
     mla_flash_qtile: int = 1024
@@ -1141,6 +1153,8 @@ class KernelConfig:
             # The P/D digests from before the field existed.
             del fields["prefill_expert_parallel"]
         prefill_only = (
+            "prefill_moe_v2",
+            "prefill_moe_v2_preexpand_scales",
             "moe_b3",
             "moe_b3_columns",
             "moe_b3_columns_8k",

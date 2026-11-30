@@ -164,6 +164,8 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
         or query_wire != "bf16"
         or aggregate
         or not config.routed_expert_fp8_activations
+        or config.prefill_moe_v2
+        or config.prefill_moe_v2_preexpand_scales
     ):
         from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 
@@ -178,6 +180,8 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
                 # The aggregate prefill shares the decoder's EP8 experts.
                 prefill_expert_parallel=8 if aggregate else 16,
                 routed_expert_fp8_activations=config.routed_expert_fp8_activations,
+                prefill_moe_v2=config.prefill_moe_v2,
+                prefill_moe_v2_preexpand_scales=config.prefill_moe_v2_preexpand_scales,
                 routed_expert_replica_shapes=config.routed_expert_replica_shapes,
                 # The replicas' larger expert_gu join runs right after its parts.
                 load_sync_joins=bool(config.routed_expert_replica_shapes),

@@ -72,6 +72,8 @@ class MegakernelEngineConfig:
     # False: the decoder keeps Kimi's expert loop over the native layout instead
     # of the new routed expert stream (see ``kimi_k3.kernels.routed_expert_layout``).
     routed_expert_fp8_activations: bool = True
+    prefill_moe_v2: bool = False
+    prefill_moe_v2_preexpand_scales: bool = False
     # Attention DP2 verify shapes (requests, rows per sequence) at which the
     # decoder runs data-free hot-expert replicas (backend.routed_expert_replica_shapes).
     routed_expert_replica_shapes: tuple[tuple[int, int], ...] = ()
@@ -142,6 +144,8 @@ class MegakernelEngineConfig:
             routed_expert_fp8_activations=backend.routed_expert_fp8_activations(
                 vllm_config
             ),
+            prefill_moe_v2=backend.prefill_moe_v2(vllm_config),
+            prefill_moe_v2_preexpand_scales=backend.prefill_moe_v2_preexpand_scales(vllm_config),
             routed_expert_replica_shapes=backend.routed_expert_replica_shapes(
                 vllm_config
             ),

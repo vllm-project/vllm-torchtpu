@@ -39,7 +39,7 @@ ARCHITECTURES = (
 )
 # --model-loader-extra-config keys, by role.
 _LOADER_KEYS = {
-    "prefill": {"presharded", "draft", "synthetic_indexer", "indexer_seed"},
+    "prefill": {"presharded", "draft", "synthetic_indexer", "indexer_seed", "prefill_moe_v2", "prefill_moe_v2_preexpand_scales"},
     "decode": {
         "presharded",
         "attention_dp",
@@ -205,6 +205,21 @@ def routed_expert_fp8_activations(vllm_config: Any) -> bool:
     return bool(
         _loader_config(vllm_config, "decode").get("routed_expert_fp8_activations", True)
     )
+
+
+def prefill_moe_v2_preexpand_scales(vllm_config: Any) -> bool:
+    """Whether the v2 prefill MoE loads its block scales pre-expanded to u32 (loader config key ``prefill_moe_v2_preexpand_scales``, default off: the checkpoint's u8
+    exponents, expanded in the kernel; on: 4x the scale bytes, about +8 GiB a stage, and faster layers)."""
+    if role(vllm_config) != "prefill":
+        return False
+    return bool(_loader_config(vllm_config, "prefill").get("prefill_moe_v2_preexpand_scales", False))
+
+
+def prefill_moe_v2(vllm_config: Any) -> bool:
+    """The prefill role's v2 prefill MoE (explicit-MXU expert loops; loader config key ``prefill_moe_v2``, default off)."""
+    if role(vllm_config) != "prefill":
+        return False
+    return bool(_loader_config(vllm_config, "prefill").get("prefill_moe_v2", False))
 
 
 def routed_expert_replica_shapes(vllm_config: Any) -> tuple[tuple[int, int], ...]:
