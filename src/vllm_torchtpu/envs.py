@@ -238,6 +238,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PACKED_PROMPT_IDS: bool = False
     VLLM_TPU_ENGINE_ARRAY_PROMPT: bool = False
     VLLM_TPU_STAGE_FAST_CALL: bool = False
+    VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM: bool = False
 
 
 def env_with_choices(
@@ -1547,6 +1548,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # once instead of re-gathering every graph input through Dynamo's bytecode on
     # each call (compilation/stage_fast_call.py). Same program, same inputs.
     "VLLM_TPU_STAGE_FAST_CALL": env_bool("VLLM_TPU_STAGE_FAST_CALL"),
+    # Host Engram round trip: copy rows of small steps on the calling thread and
+    # wait slot consumers inside the hash download's device sync. Same bytes.
+    "VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM": env_bool("VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM"),
 }
 
 

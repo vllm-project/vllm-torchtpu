@@ -13,6 +13,10 @@ from numba import njit
 
 from vllm_torchtpu import envs
 
+# Below this many tokens a pool thread's wake-up (~0.15 ms) costs more than the
+# rows it would copy (~4 us per token), so the caller copies them all.
+_POOL_MIN_TOKENS = 128
+
 
 @cache
 def _gather_pool(workers: int) -> ThreadPoolExecutor:
@@ -82,7 +86,9 @@ def gather_weight_scale(
         scale_out_array = _host_array(scale_out, np.dtype(np.uint8))
         tokens, heads = index_array.shape
         parts = max(1, min(envs.VLLM_TPU_ENGRAM_GATHER_THREADS, tokens))
-        if parts == 1:
+        if parts == 1 or (
+            envs.VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM and tokens < _POOL_MIN_TOKENS
+        ):
             _gather_weight_scale(
                 weight_array, scale_array, index_array, raw_array, scale_out_array
             )
