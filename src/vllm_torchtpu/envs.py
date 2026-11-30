@@ -2643,8 +2643,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS": env_nonnegative_int("VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", 0),
     # Non-greedy spec verify as one program (tpu_runner._verify_fused_impl).
     "VLLM_TPU_VERIFY_FUSED": env_bool("VLLM_TPU_VERIFY_FUSED"),
-    # Compare the fused verify and draft seed (and the advanced step inputs)
-    # with the separate programs for the first N chunks (steps); the first
+    # Compare the fused verify and draft seed (and the advanced step inputs
+    # and a reused read-offset stack) with the separate programs for the
+    # first N chunks (steps); the first
     # _FAULT checks perturb the compared copy
     # (a positive control that must be caught).
     "VLLM_TPU_VERIFY_FUSED_CHECK": env_nonnegative_int(

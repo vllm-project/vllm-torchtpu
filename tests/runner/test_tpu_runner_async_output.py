@@ -412,6 +412,7 @@ def test_verify_ro_groups_stacked_once_and_same_scatter(monkeypatch):
         torch.tensor([5, 4, 0, 0], dtype=torch.int32),
     ]
     runner = SimpleNamespace()
+    runner._check_ro_stack = lambda *a: tr.TPUModelRunner._check_ro_stack(runner, *a)
 
     def ro_groups(gs):
         return tr.TPUModelRunner._verify_ro_groups(runner, gs)
@@ -422,6 +423,14 @@ def test_verify_ro_groups_stacked_once_and_same_scatter(monkeypatch):
     (stack,) = ro_groups(groups)
     assert torch.equal(stack, torch.stack(groups))
     assert ro_groups(list(groups))[0] is stack
+    # VLLM_TPU_VERIFY_FUSED_CHECK restacks on a reuse; the faulted first
+    # check is caught, the clean one matches.
+    monkeypatch.setenv("VLLM_TPU_VERIFY_FUSED_CHECK", "2")
+    monkeypatch.setenv("VLLM_TPU_VERIFY_FUSED_CHECK_FAULT", "1")
+    assert ro_groups(groups)[0] is stack and ro_groups(groups)[0] is stack
+    assert runner._ro_stack_checks_done == 2
+    assert runner._ro_stack_mismatches.tolist() == [0, 1]
+    monkeypatch.setenv("VLLM_TPU_VERIFY_FUSED_CHECK", "0")
     other = [g.clone() for g in groups]
     assert ro_groups(other)[0] is not stack
     mixed = [groups[0], torch.zeros(8, dtype=torch.int32)]

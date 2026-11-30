@@ -11442,11 +11442,45 @@ class TPUModelRunner(GPUModelRunner):
             and len(cached[0]) == len(groups)
             and all(a is b for a, b in zip(cached[0], groups))
         ):
+            if (
+                self.__dict__.get("_ro_stack_checks_done", 0)
+                < envs.VLLM_TPU_VERIFY_FUSED_CHECK
+            ):
+                self._check_ro_stack(cached[1], groups)
             return [cached[1]]
         stacked = _stack_slot_groups_compiled(*groups)
         # The cache holds the group tensors, so their ids are not reused.
         self._ro_groups_stack = (tuple(groups), stacked)
         return [stacked]
+
+    def _check_ro_stack(self, stacked: torch.Tensor, groups: list) -> None:
+        """VLLM_TPU_VERIFY_FUSED_CHECK for VLLM_TPU_CANDIDATE_VERIFY_RO_STACKED:
+        on a reused stack, restack this step's groups and count mismatching
+        entries on device (the first VLLM_TPU_VERIFY_FUSED_CHECK_FAULT checks
+        perturbed, as a positive control)."""
+        done = self.__dict__.get("_ro_stack_checks_done", 0)
+        faulted = done < envs.VLLM_TPU_VERIFY_FUSED_CHECK_FAULT
+        got = stacked + 1 if faulted else stacked
+        mism = (got != torch.stack(groups)).sum().to(torch.int64)
+        delta = torch.stack(
+            [mism * (0 if faulted else 1), (mism > 0).to(torch.int64) * int(faulted)]
+        )
+        prev = self.__dict__.get("_ro_stack_mismatches")
+        self._ro_stack_mismatches = delta if prev is None else prev + delta
+        self._ro_stack_checks_done = done + 1
+        if (
+            self._ro_stack_checks_done % 500 == 0
+            or self._ro_stack_checks_done == envs.VLLM_TPU_VERIFY_FUSED_CHECK
+        ):
+            clean, caught = self._ro_stack_mismatches.tolist()
+            logger.info(
+                "RO_STACK_CHECK checks=%d clean_mismatched=%d "
+                "faulted_checks=%d faulted_caught=%d",
+                self._ro_stack_checks_done,
+                clean,
+                min(self._ro_stack_checks_done, envs.VLLM_TPU_VERIFY_FUSED_CHECK_FAULT),
+                caught,
+            )
 
     def _candidate_read_offsets(self) -> tuple | None:
         """VLLM_TPU_CANDIDATE_VERIFY_RO: (read-offset buffer, slot groups,
