@@ -48,6 +48,7 @@ NSLOT = (
 )
 TM = 16  # rows per expert tile (32 measured slower at B=128 too)
 PACK = 4  # fp8 token rows per int32 payload row
+TOK_PAD = 32  # per-device token granularity of the payload and plan layouts
 PICK_BITS = 14  # sort key = local expert << PICK_BITS | LAST | flat pick index
 LAST = 1 << (PICK_BITS - 1)  # the token's last local pick: its partial sum is complete
 RW = C.H // 128  # sublanes of an f32 token row in the [T * RW, 128] accumulator
@@ -307,12 +308,12 @@ def expert_pass(
     )(meta, key, tw.reshape(-1), xs, x, w["w13"], w["w13_s"], w["w2"], w["w2_s"])
 
 
-def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int) -> None:
+def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int, n_tok: int) -> None:
     """p_ref: router probabilities, token PACK * i + q in row q * rows + i. One row per
     PACK tokens: x's fp8 bytes (the expert kernel's rowquant), then the words of token
     PACK * i + q: indices in lanes q * k + j, top-k value bits in (PACK + q) * k + j,
     row scale bits in 2 * PACK * k + q. Top-k as lax.top_k: descending, ties to the
-    lower index."""
+    lower index. Pad tokens (n_tok and up) pick expert E, which no device owns."""
     h = x_ref.shape[1]
     rows = o_ref.shape[0]
     xq, xs = rowquant_fp8(x_ref[...])
@@ -322,11 +323,12 @@ def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int) -> None:
     for q in range(PACK):
         p = p_ref[pl.ds(q * rows, rows), :]
         lane = jax.lax.broadcasted_iota(jnp.int32, p.shape, 1)
+        pad = PACK * jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0) + q >= n_tok
         for j in range(k):
             m = jnp.max(p, axis=-1, keepdims=True)
             i = jnp.min(jnp.where(p == m, lane, p.shape[1]), axis=-1, keepdims=True)
             c = h + q * k + j
-            o_ref[:, c : c + 1] = i
+            o_ref[:, c : c + 1] = jnp.where(pad, p.shape[1], i)
             c += PACK * k
             o_ref[:, c : c + 1] = pltpu.bitcast(m, jnp.int32)
             p = jnp.where(lane == i, -1.0, p)  # probabilities are >= 0
@@ -336,23 +338,32 @@ def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int) -> None:
 
 
 def route_payload(x: jax.Array, p: jax.Array, k: int) -> jax.Array:
-    """int32 [T / PACK, H + 128]: bf16 tokens x [T, H] quantized to fp8 and their
-    lax.top_k(p, k) picks over f32 router probabilities p, one all-gather payload."""
-    t, h = x.shape
+    """int32 [T / PACK, H + 128], T = x's rows padded to TOK_PAD: bf16 tokens x [n, H]
+    quantized to fp8 and their lax.top_k(p, k) picks over f32 router probabilities p,
+    one all-gather payload."""
+    n, h = x.shape
     if x.dtype != BF16 or p.dtype != F32:
         raise ValueError(f"route_payload takes bf16 x, f32 p; got {x.dtype}, {p.dtype}")
-    if t % 32 or 2 * PACK * k + PACK > 128:
-        raise ValueError(f"{t} tokens x top-{k} do not fit the payload layout")
+    if 2 * PACK * k + PACK > 128:
+        raise ValueError(f"top-{k} does not fit the payload layout")
+    t = padded_tokens(n)
+    x = jnp.pad(x, ((0, t - n), (0, 0)))
+    p = jnp.pad(p, ((0, t - n), (0, 0)))
     p = p.reshape(t // PACK, PACK, -1).swapaxes(0, 1).reshape(t, -1)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
-        functools.partial(_route_kernel, k=k),
+        functools.partial(_route_kernel, k=k, n_tok=n),
         in_specs=[vmem, vmem],
         out_specs=vmem,
         out_shape=jax.ShapeDtypeStruct((t // PACK, h + 128), jnp.int32),
         scratch_shapes=[pltpu.VMEM((t, 128), F32)],
         name="moe_decode_route",
     )(x, p)
+
+
+def padded_tokens(n: int) -> int:
+    """Per-device token rows of the MoE layouts: n rounded up to TOK_PAD."""
+    return -(-n // TOK_PAD) * TOK_PAD
 
 
 def unpack_words(pay: jax.Array, k: int) -> tuple[jax.Array, jax.Array]:
@@ -440,7 +451,7 @@ def _plan_kernel(
     dup = jnp.zeros(mw.shape, jnp.bool_)
     for sh in range(1, k):
         dup = dup | ((pltpu.roll(dev, sh, 1) == dev) & (mc % k >= sh))
-    first = (mc < PACK * k) & jnp.logical_not(dup) & (dev != me)
+    first = (mc < PACK * k) & jnp.logical_not(dup) & (dev != me) & (dev < C.NDEV)
     nrecv = jnp.sum(first.astype(jnp.int32))
     # counts: per-expert sublane sums, then one lane reduction over [e_loc, 128]
     part = jnp.concatenate(
@@ -507,7 +518,7 @@ def moe_decode(
     meta, key = expert_plan(pay, li, d, e_loc, C.TOPK)
     tw, xs = unpack_words(pay, C.TOPK)
     tw = tw / jnp.sum(tw, -1, keepdims=True)  # on [T, TOPK], as the reference rounds it
-    routed = expert_pass(meta, key, tw, xs, pay, w, e_loc, nd)
+    routed = expert_pass(meta, key, tw, xs, pay, w, e_loc, nd)[: m_in.shape[0]]
     sgu = wmm(m_in, w["sw13"], li, F32)
     sh = bf16(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     gate = jax.nn.sigmoid(wmv(m_in, w["sgate"], li))[:, None]
