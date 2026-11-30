@@ -1071,6 +1071,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (attention_interface.FUSED_PREP_SHORT_CHUNK_TOKENS), whose kv_lens is the
     # leading lanes of one 128-lane row. Off: those calls keep the unfused prep
     # and its plain gather, as before. Same rows, kv_lens and table either way.
+    # Off by default: its decode gain was measured on one model and topology
+    # only (GLM-5.2, DCP8), together with TPU_DCP_LSE_SMALL_AG.
     "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK": env_bool(
         "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK", default=False
     ),

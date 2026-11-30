@@ -1086,8 +1086,9 @@ def dcp_small_chunk_gather_atoms(num_tokens: int) -> int:
 
 # Decode token counts whose one-chunk call takes the fused live window prep
 # under TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK. Measured in serving (GLM-5.2, DCP8
-# decode): the 48 / 64 / 96-token steps got faster; the 80-token step did not,
-# so it keeps the unfused prep.
+# decode): the 96-token steps got faster, and so did the 48 / 64-token steps
+# (measured together with TPU_DCP_LSE_SMALL_AG, which also acts there); the
+# 80-token step did not, so it keeps the unfused prep.
 FUSED_PREP_SHORT_CHUNK_TOKENS = (48, 64, 96)
 
 
