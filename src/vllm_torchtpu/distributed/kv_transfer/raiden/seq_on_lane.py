@@ -637,7 +637,9 @@ def _lower_gdn_state_split_spans(
         physical_granule_bytes=physical_granule_bytes,
     )
     spans: list[PoolByteSpan] = []
-    segments = list(full.spans)  # conv: [QK, V] strided x taps; ssm: [one]
+    segments = list(
+        full.spans
+    )  # conv: [QK, V] strided x taps; ssm: [one] or [data, scales]
     if not segments:
         raise SeqOnLaneError(f"no state spans to split for {tag}")
     local_row = segments[0].src_stride_bytes if len(segments) > 1 else 0
@@ -724,7 +726,8 @@ def lower_gdn_state_fanout_spans_sol(
 
     Conv: the unified pool stores each tap segment-major, ``[Q heads |
     K heads | V heads]``, so a destination takes one run per segment and
-    tap. SSM: one run of the destination's value heads.
+    tap. SSM: one run of the destination's value heads (or two runs for
+    packed FP8 state: ``gdn_ssm_fp8_data`` and ``gdn_ssm_fp8_scales``).
 
     ``declared_bytes`` counts every routed byte, so replicated Q/K rows
     count once per destination.
@@ -776,22 +779,56 @@ def lower_gdn_state_fanout_spans_sol(
     is_ssm = tag == TAG_GDN_SSM or tag.startswith(f"{TAG_GDN_SSM}.")
     names = set(layout)
     if is_ssm:
-        if names != {"gdn_ssm"}:
+        if names == {"gdn_ssm"}:
+            offset, stride, unit, heads, per_stride = layout["gdn_ssm"]
+            head_bytes = unit * per_stride
+            if offset != 0 or stride != head_bytes or heads != src_values:
+                raise SeqOnLaneError(
+                    "GDN SSM compact layout must be dense and head-major over "
+                    f"the rank's {src_values} value heads ({tag})"
+                )
+            taps, src_row, dst_row = 1, 0, 0
+            runs = [
+                (shard, [(value * head_bytes, 0, dst_values * head_bytes)])
+                for shard, _, value in targets
+            ]
+        elif names == {"gdn_ssm_fp8_data", "gdn_ssm_fp8_scales"}:
+            d_off, d_stride, d_unit, d_heads, d_per = layout["gdn_ssm_fp8_data"]
+            s_off, s_stride, s_unit, s_heads, s_per = layout["gdn_ssm_fp8_scales"]
+            head_data = d_unit * d_per
+            head_scale = s_unit * s_per
+            src_data = src_values * head_data
+            if (
+                d_off != 0
+                or d_stride != head_data
+                or d_heads != src_values
+                or s_off != src_data
+                or s_stride != head_scale
+                or s_heads != src_values
+            ):
+                raise SeqOnLaneError(
+                    "GDN packed FP8 SSM compact layout must be dense head-major "
+                    f"[data | scales] over the rank's {src_values} value heads ({tag})"
+                )
+            taps, src_row, dst_row = 1, 0, 0
+            dst_data = dst_values * head_data
+            dst_scales = dst_values * head_scale
+            runs = [
+                (
+                    shard,
+                    [
+                        (value * head_data, 0, dst_data),
+                        (src_data + value * head_scale, dst_data, dst_scales),
+                    ],
+                )
+                for shard, _, value in targets
+            ]
+        else:
             raise SeqOnLaneError(
-                f"GDN SSM layout requires exactly gdn_ssm, got {sorted(names)} ({tag})"
+                "GDN SSM layout requires {gdn_ssm} or "
+                "{gdn_ssm_fp8_data, gdn_ssm_fp8_scales}, "
+                f"got {sorted(names)} ({tag})"
             )
-        offset, stride, unit, heads, per_stride = layout["gdn_ssm"]
-        head_bytes = unit * per_stride
-        if offset != 0 or stride != head_bytes or heads != src_values:
-            raise SeqOnLaneError(
-                "GDN SSM compact layout must be dense and head-major over "
-                f"the rank's {src_values} value heads ({tag})"
-            )
-        taps, src_row, dst_row = 1, 0, 0
-        runs = [
-            (shard, [(value * head_bytes, 0, dst_values * head_bytes)])
-            for shard, _, value in targets
-        ]
     elif is_conv and names == {"gdn_conv_q", "gdn_conv_k", "gdn_conv_v"}:
         q, k, v = layout["gdn_conv_q"], layout["gdn_conv_k"], layout["gdn_conv_v"]
         taps = q[3]

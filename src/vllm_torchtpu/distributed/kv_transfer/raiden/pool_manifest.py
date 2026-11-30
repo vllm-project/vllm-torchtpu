@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
     derive_pooled_gdn_state_layout,
+    packed_fp8_ssm_rows,
     pooled_gdn_conv_state_bytes,
     pooled_gdn_ssm_state_bytes,
     pooled_gdn_state_dtypes,
@@ -442,12 +443,70 @@ def _gdn_conv_regions(
 
 
 def _gdn_ssm_regions(
-    *, ssm_shape: Sequence[int], itemsize: int
+    *,
+    ssm_shape: Sequence[int],
+    itemsize: int,
+    geometry: GdnHeadGeometry | None = None,
+    recurrent_state_format: str | None = None,
 ) -> tuple[RegionSpec, ...]:
-    if tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT == "fp8":
-        raise ManifestError(
-            "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' is not supported by Raiden "
-            "disaggregated KV transfer."
+    fmt = (
+        tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT
+        if recurrent_state_format is None
+        else recurrent_state_format
+    )
+    if fmt == "fp8":
+        if geometry is None:
+            raise ManifestError("GDN packed FP8 SSM regions require gdn_geometry")
+        if itemsize != 4:
+            raise ManifestError(
+                "GDN packed FP8 SSM state must use 4-byte words; "
+                f"got itemsize={itemsize}"
+            )
+        heads = geometry.local_value_heads
+        d_k = geometry.key_head_dim
+        d_v = geometry.value_head_dim
+        if d_v <= 0 or d_v % 128 != 0:
+            raise ManifestError(
+                "GDN packed FP8 SSM state requires value_head_dim to be a "
+                f"positive multiple of 128; got {d_v}"
+            )
+        try:
+            expected_rows = packed_fp8_ssm_rows(heads, d_k)
+        except ValueError as exc:
+            raise ManifestError(str(exc)) from exc
+        if (
+            len(ssm_shape) != 3
+            or int(ssm_shape[1]) != expected_rows
+            or int(ssm_shape[2]) != d_v
+        ):
+            raise ManifestError(
+                "GDN packed FP8 SSM state must be "
+                f"(blocks, {expected_rows}, {d_v}): got {ssm_shape}"
+            )
+        # Packed FP8 layout is two contiguous head-major regions: 4-per-word
+        # FP8 data followed by one 32-bit scale row per live value head. Any
+        # trailing 8-row scale alignment padding sits after both regions and is
+        # never read by the kernel, so omitting it keeps sum(src_live) ==
+        # dst_live across head-count resharding (e.g. n_v=4 <-> n_v=8).
+        head_data_bytes = (d_k // 4) * d_v * 4
+        head_scale_bytes = d_v * 4
+        return (
+            RegionSpec(
+                name="gdn_ssm_fp8_data",
+                offset_bytes=0,
+                stride_bytes=head_data_bytes,
+                unit_bytes=head_data_bytes,
+                num_units=heads,
+                units_per_stride=1,
+            ),
+            RegionSpec(
+                name="gdn_ssm_fp8_scales",
+                offset_bytes=heads * head_data_bytes,
+                stride_bytes=head_scale_bytes,
+                unit_bytes=head_scale_bytes,
+                num_units=heads,
+                units_per_stride=1,
+            ),
         )
     if len(ssm_shape) != 4:
         raise ManifestError(
@@ -527,12 +586,6 @@ def _pooled_gdn_state_views(
     layer's region within the merged block-major row; when ``None``, the pool
     is layer-major with one region per manager page.
     """
-    if tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT == "fp8":
-        raise ManifestError(
-            f"pooled GDN cache {layer_name} uses packed FP8 recurrent state "
-            "(TPU_GDN_RECURRENT_STATE_FORMAT='fp8'), which is not supported "
-            "by Raiden disaggregated KV transfer."
-        )
     raw_index = _raw_index_for(pool, raw_tensors)
     if raw_index is None:
         raise ManifestError(
@@ -561,26 +614,52 @@ def _pooled_gdn_state_views(
             f"conv_kernel_size={gdn_geometry.conv_kernel_size}"
         )
     conv_shape = (taps, gdn_geometry.conv_dim)
+    state_fmt = tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT
     conv_dtype, ssm_dtype = pooled_gdn_state_dtypes(dtypes)
     try:
         conv_itemsize = pooled_gdn_state_itemsize(conv_dtype)
-        ssm_itemsize = pooled_gdn_state_itemsize(ssm_dtype)
     except ValueError as exc:
         raise ManifestError(str(exc)) from exc
     conv_bytes = pooled_gdn_conv_state_bytes(
         kernel_size=gdn_geometry.conv_kernel_size, conv_dim=gdn_geometry.conv_dim
     )
-    ssm_shape = (
-        gdn_geometry.local_value_heads,
-        gdn_geometry.value_head_dim,
-        gdn_geometry.key_head_dim,
-    )
-    ssm_bytes = pooled_gdn_ssm_state_bytes(
-        num_v_heads=gdn_geometry.local_value_heads,
-        head_k_dim=gdn_geometry.key_head_dim,
-        head_v_dim=gdn_geometry.value_head_dim,
-        dtype=ssm_dtype,
-    )
+    if state_fmt == "fp8":
+        if str(ssm_dtype).removeprefix("torch.") not in ("int32", "uint32"):
+            raise ManifestError(
+                f"pooled GDN cache {layer_name} with "
+                "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' requires int32 or "
+                f"uint32 SSM spec dtype, got {ssm_dtype}"
+            )
+        ssm_itemsize = 4
+        try:
+            ssm_rows = packed_fp8_ssm_rows(
+                gdn_geometry.local_value_heads, gdn_geometry.key_head_dim
+            )
+            ssm_bytes = pooled_gdn_ssm_state_bytes(
+                num_v_heads=gdn_geometry.local_value_heads,
+                head_k_dim=gdn_geometry.key_head_dim,
+                head_v_dim=gdn_geometry.value_head_dim,
+                recurrent_state_format="fp8",
+            )
+        except ValueError as exc:
+            raise ManifestError(str(exc)) from exc
+        ssm_shape: tuple[int, ...] = (ssm_rows, gdn_geometry.value_head_dim)
+    else:
+        try:
+            ssm_itemsize = pooled_gdn_state_itemsize(ssm_dtype)
+        except ValueError as exc:
+            raise ManifestError(str(exc)) from exc
+        ssm_shape = (
+            gdn_geometry.local_value_heads,
+            gdn_geometry.value_head_dim,
+            gdn_geometry.key_head_dim,
+        )
+        ssm_bytes = pooled_gdn_ssm_state_bytes(
+            num_v_heads=gdn_geometry.local_value_heads,
+            head_k_dim=gdn_geometry.key_head_dim,
+            head_v_dim=gdn_geometry.value_head_dim,
+            dtype=ssm_dtype,
+        )
 
     try:
         manager_page_bytes = int(spec.page_size_bytes)
@@ -973,7 +1052,9 @@ def build_qwen35_pool_manifest(
                     conv_shape=shape, itemsize=itemsize, geometry=gdn_geometry
                 )
             else:
-                regions = _gdn_ssm_regions(ssm_shape=shape, itemsize=itemsize)
+                regions = _gdn_ssm_regions(
+                    ssm_shape=shape, itemsize=itemsize, geometry=gdn_geometry
+                )
 
         entries.append(
             (
