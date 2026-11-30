@@ -990,79 +990,122 @@ def test_dense_dp_tp1_unified_slice_serves_requests():
         )
 
     model_name = "Qwen/Qwen3-0.6B"
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-
-    base_url = f"http://127.0.0.1:{port}"
-    cmd = [
-        sys.executable,
-        "-m",
-        "vllm.entrypoints.cli.main",
-        "serve",
-        model_name,
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--tensor-parallel-size",
-        "1",
-        "--data-parallel-size",
-        "2",
-        "--max-model-len",
-        "128",
-        "--max-num-batched-tokens",
-        "32",
-        "--max-num-seqs",
-        "8",
-        "--gpu-memory-utilization",
-        "0.6",
-    ]
+    tpu_init_race = "PjRtClient is not initialized"
+    worker_start_failed = ("WorkerProc failed to start", "EngineCore failed to start")
+    max_start_attempts = 2
     env = dict(
         os.environ,
-        VLLM_ENGINE_READY_TIMEOUT_S="420",
+        VLLM_ENGINE_READY_TIMEOUT_S="270",
         VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="300",
     )
 
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".log", prefix="vllm_serve_dense_dp_", delete=False
-    ) as log_file:
-        log_path = log_file.name
-        server = subprocess.Popen(
-            cmd,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            env=env,
-            text=True,
-            start_new_session=True,
-        )
+    class _ServeStartupError(RuntimeError):
+        def __init__(self, message: str, retryable: bool):
+            super().__init__(message)
+            self.retryable = retryable
 
-    def _log_tail() -> str:
-        with open(log_path, errors="replace") as fh:
-            return "\n".join(fh.read().splitlines()[-60:])
+    def _stop_server(proc: subprocess.Popen) -> None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=60)
+        wait_for_tpu_release()
+
+    def _start_once() -> tuple[subprocess.Popen, str, str]:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        base_url = f"http://127.0.0.1:{port}"
+        cmd = [
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.cli.main",
+            "serve",
+            model_name,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--tensor-parallel-size",
+            "1",
+            "--data-parallel-size",
+            "2",
+            "--max-model-len",
+            "128",
+            "--max-num-batched-tokens",
+            "32",
+            "--max-num-seqs",
+            "8",
+            "--gpu-memory-utilization",
+            "0.6",
+        ]
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".log", prefix="vllm_serve_dense_dp_", delete=False
+        ) as log_file:
+            log_path = log_file.name
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+                text=True,
+                start_new_session=True,
+            )
+
+        def _fail(reason: str) -> _ServeStartupError:
+            _stop_server(proc)
+            with open(log_path, errors="replace") as fh:
+                text = fh.read()
+            with contextlib.suppress(OSError):
+                os.unlink(log_path)
+            tail = "\n".join(text.splitlines()[-60:])
+            return _ServeStartupError(
+                f"{reason}:\n{tail}", retryable=tpu_init_race in text
+            )
+
+        try:
+            deadline = time.monotonic() + 270.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise _fail(
+                        f"vllm serve exited with {proc.returncode} during startup"
+                    )
+                with (
+                    contextlib.suppress(urllib.error.URLError, OSError),
+                    urllib.request.urlopen(f"{base_url}/health", timeout=5) as resp,
+                ):
+                    if resp.status == 200:
+                        return proc, base_url, log_path
+                with open(log_path, errors="replace") as fh:
+                    log_text = fh.read()
+                if any(marker in log_text for marker in worker_start_failed):
+                    raise _fail("vllm serve worker failed to start")
+                time.sleep(5)
+            raise _fail("vllm serve did not become healthy")
+        except _ServeStartupError:
+            raise
+        except BaseException:
+            _stop_server(proc)
+            with contextlib.suppress(OSError):
+                os.unlink(log_path)
+            raise
+
+    server = None
+    base_url = ""
+    log_path = ""
+    for attempt in range(1, max_start_attempts + 1):
+        try:
+            server, base_url, log_path = _start_once()
+            break
+        except _ServeStartupError as exc:
+            if not exc.retryable or attempt == max_start_attempts:
+                pytest.fail(str(exc))
+    assert server is not None
 
     try:
-        deadline = time.monotonic() + 480.0
-        ready = False
-        while time.monotonic() < deadline:
-            if server.poll() is not None:
-                pytest.fail(
-                    f"vllm serve exited with {server.returncode} during startup:\n"
-                    f"{_log_tail()}"
-                )
-            with (
-                contextlib.suppress(urllib.error.URLError, OSError),
-                urllib.request.urlopen(f"{base_url}/health", timeout=5) as resp,
-            ):
-                if resp.status == 200:
-                    ready = True
-                    break
-            with open(log_path, errors="replace") as fh:
-                if "EngineCore failed to start" in fh.read():
-                    pytest.fail(f"vllm serve worker failed to start:\n{_log_tail()}")
-            time.sleep(5)
-        assert ready, f"vllm serve did not become healthy:\n{_log_tail()}"
-
         prompts = [
             "The capital of France is",
             "2 + 2 equals",
@@ -1100,13 +1143,7 @@ def test_dense_dp_tp1_unified_slice_serves_requests():
         assert 'engine="0"' in metrics
         assert 'engine="1"' in metrics
     finally:
-        server.terminate()
-        try:
-            server.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            os.killpg(server.pid, signal.SIGKILL)
-            server.wait(timeout=60)
-        wait_for_tpu_release()
+        _stop_server(server)
         with contextlib.suppress(OSError):
             os.unlink(log_path)
 

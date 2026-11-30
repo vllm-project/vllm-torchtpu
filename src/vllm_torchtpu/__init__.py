@@ -434,7 +434,7 @@ def _patch_vllm_compile_all_ranges() -> None:
         get_fake_args_from_graph,
     )
 
-    def host_slot() -> tuple[int, int] | None:
+    def host_slot(parallel_config=None) -> tuple[int, int] | None:
         """(ranks splitting the ranges on this host, this rank's slot among
         them), or None to opt out: compile every range here, waiting on no one.
 
@@ -454,7 +454,6 @@ def _patch_vllm_compile_all_ranges() -> None:
         holds.
         """
         try:
-            from vllm.config import get_current_vllm_config_or_none
             from vllm.distributed.parallel_state import (
                 get_node_count,
                 get_world_group,
@@ -465,7 +464,6 @@ def _patch_vllm_compile_all_ranges() -> None:
             world_size = get_world_group().world_size
             nodes = get_node_count()
             slot = int(os.environ["LOCAL_RANK"]) - envs.TPU_LOCAL_RANK_OFFSET
-            vllm_config = get_current_vllm_config_or_none()
         except Exception:
             return None
         if nodes <= 0 or world_size % nodes:
@@ -473,13 +471,12 @@ def _patch_vllm_compile_all_ranges() -> None:
         count = world_size // nodes
         if not 0 <= slot < count:
             return None
-        pc = getattr(vllm_config, "parallel_config", None)
         if (
-            pc is not None
-            and utils.get_dp_size(pc) > 1
-            and not utils.dp_engines_in_lockstep(pc)
+            parallel_config is not None
+            and utils.get_dp_size(parallel_config) > 1
+            and not utils.dp_engines_in_lockstep(parallel_config)
         ):
-            engine_ranks = pc.local_world_size
+            engine_ranks = parallel_config.local_world_size
             if engine_ranks <= 1 or engine_ranks > count or count % engine_ranks:
                 return None
             slot %= engine_ranks
@@ -565,7 +562,16 @@ def _patch_vllm_compile_all_ranges() -> None:
 
         from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
 
-        host = host_slot()
+        parallel_config = next(
+            (
+                cfg.parallel_config
+                for b, _ in pairs
+                if (cfg := getattr(b, "vllm_config", None)) is not None
+                and getattr(cfg, "parallel_config", None) is not None
+            ),
+            None,
+        )
+        host = host_slot(parallel_config)
         if host is None:
             # Layout not recognized: never wait on an owner that may not
             # exist; every range is compiled here, ranks still staggered.

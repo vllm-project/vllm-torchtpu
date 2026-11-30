@@ -79,6 +79,7 @@ def _compile(
     local_rank,
     ranks_per_host=8,
     disable_cache=False,
+    vllm_config=None,
 ):
     """(range end, peer wait in seconds) per compile, in order."""
     _host(monkeypatch, ranks_per_host)
@@ -105,6 +106,7 @@ def _compile(
             inductor_config={},
             is_encoder=False,
         ),
+        vllm_config=vllm_config,
         compilation_config=None,
         piecewise_compile_index=0,
         total_piecewise_compiles=1,
@@ -291,6 +293,7 @@ def _compile_deferred(
     ranks_per_host=8,
     disable_cache=False,
     num_subgraphs=1,
+    vllm_config=None,
 ):
     """Run compile_deferred over several traces' accepted buckets."""
     _host(monkeypatch, ranks_per_host)
@@ -327,6 +330,7 @@ def _compile_deferred(
                         inductor_config={},
                         is_encoder=False,
                     ),
+                    vllm_config=vllm_config,
                     compilation_config=None,
                     piecewise_compile_index=subgraph_idx,
                     total_piecewise_compiles=num_subgraphs,
@@ -412,10 +416,9 @@ def test_non_lockstep_tp1_dp_on_shared_world_opts_out_of_peer_replay(
     compile_all_ranges, monkeypatch
 ):
     """Dense TP=1 DP engines sharing one TPU slice are not in lockstep and can
-    size their KV caches differently; host_slot() must opt out instead of
-    splitting buckets across engines."""
-    import vllm.config
-
+    size their KV caches differently; host_slot() must read parallel_config
+    from backend.vllm_config and opt out instead of splitting buckets across
+    engines."""
     cfg = SimpleNamespace(
         parallel_config=SimpleNamespace(
             data_parallel_size=8,
@@ -423,13 +426,20 @@ def test_non_lockstep_tp1_dp_on_shared_world_opts_out_of_peer_replay(
             local_world_size=1,
         )
     )
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: cfg)
     monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
 
     for r in range(8):
-        calls = _compile(compile_all_ranges, monkeypatch, r, ranks_per_host=8)
+        calls = _compile(
+            compile_all_ranges, monkeypatch, r, ranks_per_host=8, vllm_config=cfg
+        )
         assert all(wait == 0.0 for _, wait in calls)
         assert sorted(end for end, _ in calls) == SIZES
+
+    deferred_calls, _, _ = _compile_deferred(
+        monkeypatch, 0, ranks_per_host=8, vllm_config=cfg
+    )
+    assert all(wait == 0.0 for _, wait in deferred_calls[:9])
+    assert sorted(end for end, _ in deferred_calls[:9]) == SIZES
 
 
 def test_non_lockstep_multi_rank_dp_splits_within_engine_only(
@@ -438,17 +448,12 @@ def test_non_lockstep_multi_rank_dp_splits_within_engine_only(
     """Uncoupled DP engines with >1 rank per engine share compile buckets only
     across the ranks of the same engine, whereas lockstep EP engines still
     split across the whole host."""
-    import vllm.config
-
     dense_cfg = SimpleNamespace(
         parallel_config=SimpleNamespace(
             data_parallel_size=4,
             enable_expert_parallel=False,
             local_world_size=2,
         )
-    )
-    monkeypatch.setattr(
-        vllm.config, "get_current_vllm_config_or_none", lambda: dense_cfg
     )
     monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
 
@@ -460,6 +465,7 @@ def test_non_lockstep_multi_rank_dp_splits_within_engine_only(
                     monkeypatch,
                     dp_rank * 2 + tp_rank,
                     ranks_per_host=8,
+                    vllm_config=dense_cfg,
                 )
             )
             for tp_rank in range(2)
@@ -473,9 +479,16 @@ def test_non_lockstep_multi_rank_dp_splits_within_engine_only(
             local_world_size=1,
         )
     )
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: ep_cfg)
     ep_owned = [
-        _owned(_compile(compile_all_ranges, monkeypatch, r, ranks_per_host=8))
+        _owned(
+            _compile(
+                compile_all_ranges,
+                monkeypatch,
+                r,
+                ranks_per_host=8,
+                vllm_config=ep_cfg,
+            )
+        )
         for r in range(8)
     ]
     assert ep_owned == [[4096], [2048], [1024], [512], [256], [128], [64], [32, 16]]
