@@ -6568,6 +6568,10 @@ class TPUModelRunner(GPUModelRunner):
             arm(self.model, draft)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
+        # Loading builds programs of its own, and which ones differs from run
+        # to run. Report them here, so that the next report holds only what a
+        # precompile case read.
+        self._update_num_xla_graphs("load_model")
 
     def _install_model_all_reduce(self) -> None:
         """Off unless the model supplies its own all-reduce
