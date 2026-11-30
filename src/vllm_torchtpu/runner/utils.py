@@ -27,7 +27,7 @@ from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
-from vllm_torchtpu import profiler_trace
+from vllm_torchtpu import envs, profiler_trace
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -55,8 +55,11 @@ RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
 # backbone forward graph, so toggling it keeps the backbone compile cache.
 VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 
-# Keys that steer profiling, telemetry, or standalone sampling subgraphs and
-# never change the compiled backbone graph, so
+PEER_REPLAY_SCHEDULER_KEY = "peer_replay_scheduler"
+PEER_REPLAY_RUN_ID_KEY = "_peer_replay_run_id"
+
+# Keys that steer profiling, telemetry, scheduling, or standalone sampling
+# subgraphs and never change the compiled backbone graph, so
 # `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
@@ -65,8 +68,31 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
         RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
+        PEER_REPLAY_SCHEDULER_KEY,
+        PEER_REPLAY_RUN_ID_KEY,
     }
 )
+
+
+def peer_replay_scheduler(vllm_config: Any) -> str:
+    """Return the validated `additional_config` peer-replay scheduler."""
+    extra = vllm_config.additional_config if vllm_config is not None else None
+    if not isinstance(extra, dict) or PEER_REPLAY_SCHEDULER_KEY not in extra:
+        return "static"
+    scheduler = extra[PEER_REPLAY_SCHEDULER_KEY]
+    if scheduler is None:
+        return "static"
+    if scheduler not in ("static", "claims"):
+        raise ValueError(
+            f"additional_config.{PEER_REPLAY_SCHEDULER_KEY} must be 'static' or "
+            f"'claims', got {scheduler!r}"
+        )
+    if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
+        raise ValueError(
+            f"additional_config.{PEER_REPLAY_SCHEDULER_KEY}={scheduler!r} "
+            "requires TPU_PARALLEL_PRECOMPILE=1 and TPU_PRECOMPILE_PEER_REPLAY=1."
+        )
+    return scheduler
 
 
 class InferencePhase(Enum):
