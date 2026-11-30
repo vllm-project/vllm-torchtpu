@@ -191,7 +191,7 @@ class DeviceDecodeController:
         failures = self.static_gate_failures()
         if failures:
             self.disabled_reason = "unsupported configuration: " + ", ".join(failures)
-            logger.info(
+            logger.warning(
                 "VLLM_TPU_DEVICE_DECODE is set, but every step runs on the "
                 "stock decode path: %s.",
                 self.disabled_reason,
