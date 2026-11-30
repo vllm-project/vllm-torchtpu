@@ -88,13 +88,18 @@ def _tile(dim: int, choices) -> int:
 
 @functools.cache
 def _fused_call(r: int, k: int, n: int, interpret=None, compute: bool = True,
-                comm: bool = True, priority: int = 0):
+                comm: bool = True, priority: int = 0, tiles=None):
     """(rank [1], tab [6, 8], q [r, k] e4m3, scale [8 r, 1] f32, w [k, n] e4m3,
     w_scale [1, n] f32) -> out [8 r, n] bf16 (first output)."""
     h2 = r // 2
+    # One dot per (row tile, column tile) over the whole contraction; the
+    # widest column tile up to 1280 (exos 8k qkv, matmul-only: 256x256x1024
+    # 280 us, 256x256xK 154, 256x640xK 144, 256x1280xK 125; XLA's dot 111).
     tm = row_tile(h2)
-    tn = _tile(n, (512, 256, 128))
-    tk = _tile(k, (1024, 512, 256, 128))
+    tn = n if n <= 1280 else _tile(n, (1280, 1024, 768, 640, 512, 256, 128))
+    tk = k
+    if tiles is not None:
+        tm, tn, tk = tiles
 
     def kernel(rank_ref, tab_ref, q_ref, s_ref, w_hbm, ws_ref, out, xg, w_vmem,
                w_sem, ring_send, ring_recv, sib_send, sib_recv):
@@ -287,7 +292,7 @@ def _sib_in(remote, xg, rows, sib_send, sib_recv, sib, step, b_cw, b_cc):
 
 def ag_matmul(q: jax.Array, scale: jax.Array, w: jax.Array, w_scale: jax.Array,
               me: jax.Array, tab: np.ndarray, interpret=None, compute: bool = True,
-              comm: bool = True, priority: int = 0) -> jax.Array:
+              comm: bool = True, priority: int = 0, tiles=None) -> jax.Array:
     """Fused call (TPU; ``interpret`` for CPU tests): q [R, K] e4m3 (this
     rank's rows), scale [8 R, 1] f32 (all rows, rank order), w [K, N] e4m3,
     w_scale [N] -> bf16 [8 R, N]. Call under shard_map over the 1-D mesh whose
@@ -298,7 +303,7 @@ def ag_matmul(q: jax.Array, scale: jax.Array, w: jax.Array, w_scale: jax.Array,
         raise ValueError(f"ag_matmul_e4m3: shard [{r}, {k}] x [{k}, {n}] not tiled")
     rank = me.reshape(1).astype(jnp.int32)
     ws = w_scale.reshape(1, n).astype(F32)
-    return _fused_call(r, k, n, interpret, compute, comm, priority)(rank, jnp.asarray(tab), q, scale.astype(F32),
+    return _fused_call(r, k, n, interpret, compute, comm, priority, tiles)(rank, jnp.asarray(tab), q, scale.astype(F32),
                                            w, ws)[0]
 
 
