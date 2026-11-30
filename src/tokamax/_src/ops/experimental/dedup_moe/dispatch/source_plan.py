@@ -36,7 +36,6 @@ Everything here is pure jnp built from compares, MXU one-hot products, matmul
 ranks, one sort and dynamic slices: no XLA scatter and no element gather.
 """
 
-import math
 import os
 from typing import Any, NamedTuple
 
@@ -255,8 +254,8 @@ def source_plan(
       of the direct rows.
     rank_method: `matmul` (default) or `cumsum` for exclusive_ranks.
     fw_only: When True (De-Dup caller that replaces cnt_dir/slot_off/row_on_dest
-      with dedup_plan's), skip the direct-only oh_dir/exclusive_ranks work; those
-      fields are empty.
+      with dedup_plan's), skip the direct-only oh_dir/exclusive_ranks work;
+      those fields are empty.
     local: `pairs_g` holds only source s's rows.
 
   Returns:
@@ -439,9 +438,9 @@ def send_perm(plan, *, send_alloc, method=None):
 def send_perm_by_dest(plan):
   """Returns `[ep, t_local]` local tokens per destination in slot order.
 
-  Inverts `slot_off + rank_dir` within each destination (`[ep, t_local, t_local]`
-  instead of `[send_alloc, ep * t_local]`). For each destination `d`, wave `w`
-  starts at `slot_off[d, w]` inside row `d`.
+  Inverts `slot_off + rank_dir` within each destination
+  (`[ep, t_local, t_local]` instead of `[send_alloc, ep * t_local]`). For each
+  destination `d`, wave `w` starts at `slot_off[d, w]` inside row `d`.
 
   Args:
     plan: The SourcePlan of s = me.
@@ -754,7 +753,7 @@ def unique_scatter_rows(row, valid, slab_len):
 
 
 # Build per-destination list bodies with one batched window read / Pallas copy
-# instead of `ep` dynamic slices (TODO(b/581886436)).
+# instead of `ep` dynamic slices.
 _GATHER_SEND_LISTS = os.environ.get("DEDUP_MOE_GATHER_SEND_LISTS", "1") != "0"
 _SEND_LIST_GATHER = os.environ.get("DEDUP_MOE_SEND_LIST_GATHER", "vec")
 _PALLAS_INTERPRET: Any = None
@@ -763,16 +762,6 @@ _PALLAS_INTERPRET: Any = None
 # Same bits as the sorts on every row that is read. 0 (default) keeps the
 # sorts; DEDUP_MOE_SORT_FREE_MAX_T=96 covers decode.
 _SORT_FREE_MAX_T = int(os.environ.get("DEDUP_MOE_SORT_FREE_MAX_T", "0"))
-# Decode SMEM fast plan (direct dispatch only, TODO(b/581886436)):
-#   0: off (default).
-#   1: standalone SMEM Pallas kernel (`decode_fast_plan`).
-#   2: fused at the head of `tc_sender` row-send start kernel (falls back to 1
-#      when row_send is off).
-_DECODE_FAST_PLAN = int(os.environ.get("DEDUP_MOE_DECODE_FAST_PLAN", "0"))
-_DECODE_FAST_PLAN_MAX_T = int(
-    os.environ.get("DEDUP_MOE_DECODE_FAST_PLAN_MAX_T", "96")
-)
-_DECODE_FAST_PLAN_MAX_SMEM_BYTES = 384 * 1024
 _FAST_GLUE_V2 = os.environ.get("DEDUP_MOE_FAST_GLUE_V2", "0") == "1"
 _FAST_GLUE = _FAST_GLUE_V2 or (
     os.environ.get("DEDUP_MOE_FAST_GLUE", "0") == "1"
@@ -1104,6 +1093,16 @@ def _compact_list_bodies(planes, start, n, *, lmax, nw):
 
   One dynamic slice per destination over the stacked planes, then plane 1 is
   placed `align_up(n, 128)` words in by a select over 128-word blocks.
+
+  Args:
+    planes: [nw, ...] stacked i32 list planes in destination order.
+    start: [ep] i32 start of each destination's entries.
+    n: [ep] i32 entries per destination.
+    lmax: Words per plane in a list body.
+    nw: Planes per entry.
+
+  Returns:
+    [ep, nw * lmax] i32 list bodies.
   """
   ep = start.shape[0]
   lane = jnp.arange(lmax, dtype=jnp.int32)[None, :]  # [1, lmax]
@@ -1182,9 +1181,10 @@ def build_send_lists(
 
   One sort of the t * K pairs keyed by (expert, pair) plus list-body
   assembly (`send_list_gather`: `vec`, `flat`, `gather`/`vmap`, `shift`,
-  `pallas`, `scatter_set`, `compact`, or `loop`/`slice`); the receive row rides the sort
-  as an operand, selected per pair by a compare over the ep destinations (no
-  gather). hist_me [ep * g] i32 is me's per-expert pair count (rows_by_dest[me]).
+  `pallas`, `scatter_set`, `compact`, or `loop`/`slice`); the receive row
+  rides the sort as an operand, selected per pair by a compare over the ep
+  destinations (no gather). hist_me [ep * g] i32 is me's per-expert pair count
+  (rows_by_dest[me]).
 
   The per-destination slices pass allow_negative_indices=False: their
   starts are never negative, and JAX's negative-index wrap stages three
@@ -1205,6 +1205,7 @@ def build_send_lists(
       uses `_SEND_LIST_GATHER` if `_GATHER_SEND_LISTS` is True else `loop`.
     pack_mode: Alias for `send_list_gather`.
     local: `pairs_g` holds only shard `me`'s [t_local, K] rows.
+    include_headers: Whether each list starts with its header row.
 
   Returns:
     [ep * list_rows, 128] i32 lists, row block d being the (me -> d) list.
@@ -1220,7 +1221,11 @@ def build_send_lists(
     )
   if mode is None:
     mode = _SEND_LIST_GATHER if _GATHER_SEND_LISTS else "loop"
-    if mode == "vec" and jax.default_backend() == "cpu" and _PALLAS_INTERPRET is None:
+    if (
+        mode == "vec"
+        and jax.default_backend() == "cpu"
+        and _PALLAS_INTERPRET is None
+    ):
       mode = "loop"
   _, topk = pairs_g.shape
   t = t_local
@@ -1368,792 +1373,6 @@ def build_send_lists(
       [list_headers(plan, me, n, nw=nw), bodies_arr], axis=1
   )  # [ep, list_row_words]
   return blocks.reshape(ep * list_rows(t, topk, nw), LANES)
-
-
-def _packed_list_rows(ep, t_local, topk, nw, write_headers=False):
-  """Tight upper bound on live 128-word rows across all `ep` send lists."""
-  m_pairs = t_local * topk
-  k_max = min(ep, m_pairs)
-  plane_rows = k_max + max(0, m_pairs - k_max) // LANES
-  body_rows = max(1, nw * plane_rows)
-  return (ep + body_rows) if write_headers else body_rows
-
-
-def decode_fast_plan_scratch_shapes(
-    *,
-    ep,
-    g_local,
-    t_local,
-    topk,
-    waves,
-    nw,
-    per_dest_perm=True,
-    write_headers=False,
-    compute_visit_me=False,
-):
-  """Returns the ordered SMEM scratch shapes for `emit_decode_plan_and_lists_body`."""
-  e_total = ep * g_local
-  packed_rows = _packed_list_rows(
-      ep, t_local, topk, nw, write_headers=write_headers
-  )
-  shapes = [
-      pltpu.SMEM((packed_rows, LANES), jnp.int32),  # lists_sm
-      pltpu.SMEM((ep, t_local), jnp.int32),  # row_on_dest_sm
-      pltpu.SMEM((e_total,), jnp.int32),  # cursor_sm
-      pltpu.SMEM((ep,), jnp.int32),  # seen_stamp_sm
-      pltpu.SMEM((ep,), jnp.int32),  # body_row_off_sm
-      pltpu.SMEM((ep,), jnp.int32),  # stride_words_sm
-  ]
-  if waves > 1:
-    shapes.extend([
-        pltpu.SMEM((ep,), jnp.int32),  # seen_idx_sm
-        pltpu.SMEM((t_local, topk), jnp.int32),  # tok_d_sm
-        pltpu.SMEM((t_local, topk), jnp.int32),  # tok_w_sm
-        pltpu.SMEM((t_local,), jnp.int32),  # tok_nd_sm
-        pltpu.SMEM((ep, waves), jnp.int32),  # cur_slot_sm
-    ])
-    if not per_dest_perm:
-      shapes.append(pltpu.SMEM((ep, waves), jnp.int32))  # cur_send_sm
-  else:
-    if not per_dest_perm:
-      shapes.append(pltpu.SMEM((ep, t_local), jnp.int32))  # perm_2d_sm
-    if compute_visit_me:
-      shapes.append(pltpu.SMEM((g_local,), jnp.int32))  # key_sm
-  return tuple(shapes)
-
-
-def decode_fast_plan_smem_bytes(
-    *,
-    ep,
-    g_local,
-    t_local,
-    topk,
-    waves,
-    nw,
-    per_dest_perm=True,
-    send_alloc=0,
-    write_headers=False,
-    compute_visit_me=False,
-):
-  """Returns total int32 SMEM bytes (inputs + outputs + scratch) for fast plan."""
-  e_total = ep * g_local
-  scratch = decode_fast_plan_scratch_shapes(
-      ep=ep,
-      g_local=g_local,
-      t_local=t_local,
-      topk=topk,
-      waves=waves,
-      nw=nw,
-      per_dest_perm=per_dest_perm,
-      write_headers=write_headers,
-      compute_visit_me=compute_visit_me,
-  )
-  elems = sum(math.prod(s.shape) for s in scratch)
-  # Inputs: me, pairs_me, hist_me, recv_cnt, optional scale/wave_of/bounds/rbd.
-  elems += 1 + t_local * topk + e_total + waves
-  if nw == 2:
-    elems += t_local * topk
-  if waves > 1:
-    elems += ep * g_local + waves
-  elif compute_visit_me:
-    elems += ep * g_local + g_local
-  # Outputs: disp_tab, list_tab, perm.
-  elems += 4 * ep * waves + (ep + 1)
-  elems += (ep * t_local) if per_dest_perm else send_alloc
-  return elems * 4
-
-
-def decode_fast_plan_supported(
-    *,
-    ep,
-    g_local,
-    t_local,
-    topk,
-    waves,
-    nw,
-    per_dest_perm=True,
-    send_alloc=0,
-    write_headers=False,
-    compute_visit_me=False,
-    has_wave_bounds=True,
-):
-  """Returns whether the SMEM decode fast plan fits and is legal for this shape."""
-  if t_local <= 0 or t_local > _DECODE_FAST_PLAN_MAX_T:
-    return False
-  if waves < 1 or waves > MAX_WAVES:
-    return False
-  if ep < (3 if has_wave_bounds else 2):
-    return False
-  if compute_visit_me and (waves != 1 or g_local > 64):
-    return False
-  smem_bytes = decode_fast_plan_smem_bytes(
-      ep=ep,
-      g_local=g_local,
-      t_local=t_local,
-      topk=topk,
-      waves=waves,
-      nw=nw,
-      per_dest_perm=per_dest_perm,
-      send_alloc=send_alloc,
-      write_headers=write_headers,
-      compute_visit_me=compute_visit_me,
-  )
-  return smem_bytes <= _DECODE_FAST_PLAN_MAX_SMEM_BYTES
-
-
-def emit_decode_plan_and_lists_body(
-    *,
-    me_ref,
-    pairs_me_sm,
-    hist_me_sm,
-    recv_cnt_sm,
-    scale_bits_sm,
-    wave_of_sm,
-    wave_bounds_me_sm,
-    rows_by_dest_me_sm,
-    disp_tab_sm,
-    perm_sm,
-    list_tab_sm,
-    visit_me_sm,
-    tg_lists_hbm,
-    scratch_refs,
-    dma_sem,
-    ep,
-    g_local,
-    t_local,
-    topk,
-    waves,
-    nw,
-    list_rows_per_dest,
-    per_dest_perm=True,
-    send_alloc=0,
-    write_headers=False,
-    has_wave_bounds=True,
-):
-  """Builds disp_tab, perm, list_tab[, visit_me] and packed send lists in SMEM.
-
-  Shared kernel body for standalone `decode_fast_plan` (Mode 1) and the fused
-  `tc_sender` start kernel (Mode 2). Returns `(start_list_dmas, wait_list_dmas)`
-  so callers can overlap the local SMEM -> HBM list copy with an ICI barrier.
-  """
-  e_total = ep * g_local
-  me = me_ref[0]
-  g_is_pow2 = g_local > 0 and (g_local & (g_local - 1)) == 0
-  g_shift = g_local.bit_length() - 1
-  g_mask = g_local - 1
-  compute_visit_me = visit_me_sm is not None
-
-  def _div_g(e):
-    if g_is_pow2:
-      return jnp.right_shift(e, jnp.int32(g_shift))
-    return lax.div(e, jnp.int32(g_local))
-
-  def _mod_g(e):
-    if g_is_pow2:
-      return jnp.bitwise_and(e, jnp.int32(g_mask))
-    return e - lax.div(e, jnp.int32(g_local)) * jnp.int32(g_local)
-
-  it = iter(scratch_refs)
-  lists_sm = next(it)
-  row_on_dest_sm = next(it)
-  cursor_sm = next(it)
-  seen_stamp_sm = next(it)
-  body_row_off_sm = next(it)
-  stride_words_sm = next(it)
-  if waves > 1:
-    seen_idx_sm = next(it)
-    tok_d_sm = next(it)
-    tok_w_sm = next(it)
-    tok_nd_sm = next(it)
-    cur_slot_sm = next(it)
-    cur_send_sm = None if per_dest_perm else next(it)
-    perm_2d_sm = None
-    key_sm = None
-  else:
-    seen_idx_sm = tok_d_sm = tok_w_sm = tok_nd_sm = None
-    cur_slot_sm = cur_send_sm = None
-    perm_2d_sm = None if per_dest_perm else next(it)
-    key_sm = next(it) if compute_visit_me else None
-  assert next(it, None) is None
-
-  # Clear disp_tab, seen_stamp (to -1), and 1D perm (when !per_dest_perm).
-  def _clear_disp(r, _):
-    for w in range(waves):
-      disp_tab_sm[r, w] = jnp.int32(0)
-    return jnp.int32(0)
-
-  lax.fori_loop(0, 4 * ep, _clear_disp, jnp.int32(0))
-
-  def _clear_seen(d, _):
-    seen_stamp_sm[d] = jnp.int32(-1)
-    return jnp.int32(0)
-
-  lax.fori_loop(0, ep, _clear_seen, jnp.int32(0))
-
-  if not per_dest_perm:
-    def _clear_perm(i, _):
-      perm_sm[i] = jnp.int32(0)
-      return jnp.int32(0)
-
-    lax.fori_loop(0, send_alloc, _clear_perm, jnp.int32(0))
-
-  # Optional W == 1 visit order + wave_bounds_me from rows_by_dest_me.
-  nonempty_me = jnp.int32(0)
-  if compute_visit_me:
-    assert waves == 1 and rows_by_dest_me_sm is not None and key_sm is not None
-
-    def _h_loop(g, nonempty):
-      def _s_loop(s, acc):
-        return acc + rows_by_dest_me_sm[s, g]
-
-      hg = lax.fori_loop(0, ep, _s_loop, jnp.int32(0))
-      is_pos = hg > jnp.int32(0)
-      val = jnp.where(
-          is_pos,
-          jnp.minimum(hg, jnp.int32(2**24 - 1)),
-          jnp.int32(2**24),
-      )
-      key_sm[g] = val * jnp.int32(g_local) + g
-      return nonempty + is_pos.astype(jnp.int32)
-
-    nonempty_me = lax.fori_loop(0, g_local, _h_loop, jnp.int32(0))
-
-    def _rank_loop(g, _):
-      kg = key_sm[g]
-
-      def _cmp_loop(g2, r):
-        return r + (key_sm[g2] < kg).astype(jnp.int32)
-
-      rank = lax.fori_loop(0, g_local, _cmp_loop, jnp.int32(0))
-      visit_me_sm[rank] = g
-      return jnp.int32(0)
-
-    lax.fori_loop(0, g_local, _rank_loop, jnp.int32(0))
-
-  # Pass 1: per-destination counts, offsets, row_on_dest, and send perm.
-  me_base = me * jnp.int32(t_local)
-  if waves == 1:
-    perm_target = perm_sm if per_dest_perm else perm_2d_sm
-    assert perm_target is not None
-
-    def _p1_w1_tok(t, _):
-      def _p1_w1_k(k, _):
-        e = pairs_me_sm[t, k]
-        valid = (e >= jnp.int32(0)) & (e < jnp.int32(e_total))
-
-        @pl.when(valid)
-        def _():
-          d = _div_g(e)
-          is_new = seen_stamp_sm[d] != t
-
-          @pl.when(is_new)
-          def _():
-            seen_stamp_sm[d] = t
-            sl = disp_tab_sm[ep + d, 0]
-            disp_tab_sm[ep + d, 0] = sl + jnp.int32(1)
-            row_on_dest_sm[d, t] = me_base + sl
-            perm_target[d, sl] = t
-
-        return jnp.int32(0)
-
-      lax.fori_loop(0, topk, _p1_w1_k, jnp.int32(0))
-      return jnp.int32(0)
-
-    lax.fori_loop(0, t_local, _p1_w1_tok, jnp.int32(0))
-
-    def _p1b_w1_dest(d, carry):
-      send_cur, remote_tot = carry
-      cnt = disp_tab_sm[ep + d, 0]
-      disp_tab_sm[d, 0] = send_cur
-      disp_tab_sm[2 * ep + d, 0] = me_base
-      if not per_dest_perm:
-        assert perm_2d_sm is not None
-
-        def _copy_perm(r, _):
-          perm_sm[send_cur + r] = perm_2d_sm[d, r]
-          return jnp.int32(0)
-
-        lax.fori_loop(0, cnt, _copy_perm, jnp.int32(0))
-      next_send = send_cur + cnt
-      next_remote = remote_tot + jnp.where(d != me, cnt, jnp.int32(0))
-      return (next_send, next_remote)
-
-    _, remote_tot = lax.fori_loop(
-        0, ep, _p1b_w1_dest, (jnp.int32(0), jnp.int32(0))
-    )
-    disp_tab_sm[3 * ep, 0] = recv_cnt_sm[0]
-    disp_tab_sm[3 * ep + 1, 0] = remote_tot
-    if has_wave_bounds:
-      if compute_visit_me:
-        disp_tab_sm[3 * ep + 2, 0] = nonempty_me
-      elif wave_bounds_me_sm is not None:
-        disp_tab_sm[3 * ep + 2, 0] = wave_bounds_me_sm[0]
-  else:
-    assert wave_of_sm is not None
-    assert seen_idx_sm is not None and tok_d_sm is not None
-    assert tok_w_sm is not None and tok_nd_sm is not None
-    assert cur_slot_sm is not None
-    wave_of_ref = wave_of_sm
-    seen_idx_ref = seen_idx_sm
-    tok_d_ref = tok_d_sm
-    tok_w_ref = tok_w_sm
-    tok_nd_ref = tok_nd_sm
-    cur_slot_ref = cur_slot_sm
-
-    def _p1a_tok(t, _):
-      tok_nd_ref[t] = jnp.int32(0)
-
-      def _p1a_k(k, _):
-        e = pairs_me_sm[t, k]
-        valid = (e >= jnp.int32(0)) & (e < jnp.int32(e_total))
-
-        @pl.when(valid)
-        def _():
-          d = _div_g(e)
-          g = _mod_g(e)
-          w = wave_of_ref[d, g]
-          is_new = seen_stamp_sm[d] != t
-
-          @pl.when(is_new)
-          def _():
-            nd = tok_nd_ref[t]
-            seen_stamp_sm[d] = t
-            seen_idx_ref[d] = nd
-            tok_d_ref[t, nd] = d
-            tok_w_ref[t, nd] = w
-            tok_nd_ref[t] = nd + jnp.int32(1)
-
-          idx = seen_idx_ref[d]
-          tok_w_ref[t, idx] = jnp.minimum(tok_w_ref[t, idx], w)
-
-        return jnp.int32(0)
-
-      lax.fori_loop(0, topk, _p1a_k, jnp.int32(0))
-      nd_t = tok_nd_ref[t]
-
-      def _p1a_cnt(j, _):
-        d = tok_d_ref[t, j]
-        w = tok_w_ref[t, j]
-        disp_tab_sm[ep + d, w] = disp_tab_sm[ep + d, w] + jnp.int32(1)
-        return jnp.int32(0)
-
-      lax.fori_loop(0, nd_t, _p1a_cnt, jnp.int32(0))
-      return jnp.int32(0)
-
-    lax.fori_loop(0, t_local, _p1a_tok, jnp.int32(0))
-
-    def _p1b_dest(d, carry):
-      send_cur, remote_tot = carry
-      slot_cur = jnp.int32(0)
-      is_remote = d != me
-      for w in range(waves):
-        cnt = disp_tab_sm[ep + d, w]
-        disp_tab_sm[d, w] = send_cur
-        disp_tab_sm[2 * ep + d, w] = me_base + slot_cur
-        cur_slot_ref[d, w] = slot_cur
-        if cur_send_sm is not None:
-          cur_send_sm[d, w] = send_cur
-        send_cur = send_cur + cnt
-        slot_cur = slot_cur + cnt
-        remote_tot = remote_tot + jnp.where(is_remote, cnt, jnp.int32(0))
-      return (send_cur, remote_tot)
-
-    _, remote_tot = lax.fori_loop(
-        0, ep, _p1b_dest, (jnp.int32(0), jnp.int32(0))
-    )
-    for w in range(waves):
-      disp_tab_sm[3 * ep, w] = recv_cnt_sm[w]
-      disp_tab_sm[3 * ep + 1, w] = remote_tot if w == 0 else jnp.int32(0)
-      if has_wave_bounds and wave_bounds_me_sm is not None:
-        disp_tab_sm[3 * ep + 2, w] = wave_bounds_me_sm[w]
-
-    def _p1c_tok(t, _):
-      nd_t = tok_nd_ref[t]
-
-      def _p1c_j(j, _):
-        d = tok_d_ref[t, j]
-        w = tok_w_ref[t, j]
-        sl = cur_slot_ref[d, w]
-        cur_slot_ref[d, w] = sl + jnp.int32(1)
-        row_on_dest_sm[d, t] = me_base + sl
-        if per_dest_perm:
-          perm_sm[d, sl] = t
-        else:
-          assert cur_send_sm is not None
-          so = cur_send_sm[d, w]
-          cur_send_sm[d, w] = so + jnp.int32(1)
-          perm_sm[so] = t
-        return jnp.int32(0)
-
-      lax.fori_loop(0, nd_t, _p1c_j, jnp.int32(0))
-      return jnp.int32(0)
-
-    lax.fori_loop(0, t_local, _p1c_tok, jnp.int32(0))
-
-  # Pass 2a: prefix-sum hist_me per destination into packed SMEM list offsets.
-  def _p2a_dest(d, carry):
-    pack_row, remote_list_rows = carry
-    d_base = d * jnp.int32(g_local)
-
-    def _g_prefix(g, n_d):
-      e = d_base + g
-      cursor_sm[e] = n_d
-      return n_d + hist_me_sm[e]
-
-    n_d = lax.fori_loop(0, g_local, _g_prefix, jnp.int32(0))
-    n_plane_rows = jnp.right_shift(n_d + jnp.int32(LANES - 1), jnp.int32(7))
-    n_body_rows = jnp.int32(nw) * n_plane_rows
-    dma_rows_d = jnp.int32(1) + n_body_rows
-    list_tab_sm[d] = dma_rows_d
-    remote_list_rows = remote_list_rows + jnp.where(
-        d != me, dma_rows_d, jnp.int32(0)
-    )
-    stride_words_sm[d] = jnp.left_shift(n_plane_rows, jnp.int32(7))
-    body_row_off_sm[d] = pack_row
-    if write_headers:
-      def _zero_hdr(lane, _):
-        lists_sm[pack_row, lane] = jnp.int32(0)
-        return jnp.int32(0)
-
-      lax.fori_loop(0, LANES, _zero_hdr, jnp.int32(0))
-      lists_sm[pack_row, HDR_N] = n_d
-      lists_sm[pack_row, HDR_SRC] = me
-      lists_sm[pack_row, HDR_WAVES] = jnp.int32(waves)
-      lists_sm[pack_row, HDR_NW] = jnp.int32(nw)
-      for w in range(waves):
-        lists_sm[pack_row, HDR_SEND_OFF + w] = disp_tab_sm[d, w]
-        lists_sm[pack_row, HDR_CNT_DIR + w] = disp_tab_sm[ep + d, w]
-
-      def _zero_body_row(br, _):
-        rr = pack_row + jnp.int32(1) + br
-
-        def _zero_lane(lane, _):
-          lists_sm[rr, lane] = jnp.int32(0)
-          return jnp.int32(0)
-
-        lax.fori_loop(0, LANES, _zero_lane, jnp.int32(0))
-        return jnp.int32(0)
-
-      lax.fori_loop(0, n_body_rows, _zero_body_row, jnp.int32(0))
-      body_start_word = jnp.left_shift(pack_row + jnp.int32(1), jnp.int32(7))
-      next_pack_row = pack_row + dma_rows_d
-    else:
-      body_start_word = jnp.left_shift(pack_row, jnp.int32(7))
-      next_pack_row = pack_row + n_body_rows
-
-    def _g_abs(g, _):
-      e = d_base + g
-      cursor_sm[e] = body_start_word + cursor_sm[e]
-      return jnp.int32(0)
-
-    lax.fori_loop(0, g_local, _g_abs, jnp.int32(0))
-    return (next_pack_row, remote_list_rows)
-
-  _, remote_list_rows = lax.fori_loop(
-      0, ep, _p2a_dest, (jnp.int32(0), jnp.int32(0))
-  )
-  list_tab_sm[ep] = remote_list_rows
-
-  # Pass 2b: scatter all (t, k) pairs in ascending (t, k) order into lists_sm.
-  scale_is_1d = scale_bits_sm is not None and scale_bits_sm.ndim == 1
-
-  def _p2b_tok(t, _):
-    sb_t = scale_bits_sm[t] if scale_is_1d else jnp.int32(0)
-
-    def _p2b_k(k, _):
-      e = pairs_me_sm[t, k]
-      valid = (e >= jnp.int32(0)) & (e < jnp.int32(e_total))
-
-      @pl.when(valid)
-      def _():
-        d = _div_g(e)
-        wpos = cursor_sm[e]
-        cursor_sm[e] = wpos + jnp.int32(1)
-        r0 = jnp.right_shift(wpos, jnp.int32(7))
-        l0 = jnp.bitwise_and(wpos, jnp.int32(LANES - 1))
-        lists_sm[r0, l0] = row_on_dest_sm[d, t]
-        if nw == 2:
-          assert scale_bits_sm is not None
-          sb = sb_t if scale_is_1d else scale_bits_sm[t, k]
-          wpos1 = wpos + stride_words_sm[d]
-          r1 = jnp.right_shift(wpos1, jnp.int32(7))
-          l1 = jnp.bitwise_and(wpos1, jnp.int32(LANES - 1))
-          lists_sm[r1, l1] = sb
-
-      return jnp.int32(0)
-
-    lax.fori_loop(0, topk, _p2b_k, jnp.int32(0))
-    return jnp.int32(0)
-
-  lax.fori_loop(0, t_local, _p2b_tok, jnp.int32(0))
-
-  # Pass 2c: local SMEM -> HBM copies of each destination's live list rows.
-  def start_list_dmas():
-    def _start_d(d, _):
-      if write_headers:
-        n_rows = list_tab_sm[d]
-        r0 = body_row_off_sm[d]
-        pltpu.make_async_copy(
-            lists_sm.at[pl.ds(r0, n_rows)],
-            tg_lists_hbm.at[pl.ds(d * list_rows_per_dest, n_rows)],
-            dma_sem,
-        ).start()
-      else:
-        n_body = list_tab_sm[d] - jnp.int32(1)
-
-        @pl.when(n_body > jnp.int32(0))
-        def _():
-          r0 = body_row_off_sm[d]
-          pltpu.make_async_copy(
-              lists_sm.at[pl.ds(r0, n_body)],
-              tg_lists_hbm.at[pl.ds(d * list_rows_per_dest + 1, n_body)],
-              dma_sem,
-          ).start()
-
-      return jnp.int32(0)
-
-    lax.fori_loop(0, ep, _start_d, jnp.int32(0))
-
-  def wait_list_dmas():
-    def _wait_d(d, _):
-      if write_headers:
-        n_rows = list_tab_sm[d]
-        r0 = body_row_off_sm[d]
-        pltpu.make_async_copy(
-            lists_sm.at[pl.ds(r0, n_rows)],
-            tg_lists_hbm.at[pl.ds(d * list_rows_per_dest, n_rows)],
-            dma_sem,
-        ).wait()
-      else:
-        n_body = list_tab_sm[d] - jnp.int32(1)
-
-        @pl.when(n_body > jnp.int32(0))
-        def _():
-          r0 = body_row_off_sm[d]
-          pltpu.make_async_copy(
-              lists_sm.at[pl.ds(r0, n_body)],
-              tg_lists_hbm.at[pl.ds(d * list_rows_per_dest + 1, n_body)],
-              dma_sem,
-          ).wait()
-
-      return jnp.int32(0)
-
-    lax.fori_loop(0, ep, _wait_d, jnp.int32(0))
-
-  return start_list_dmas, wait_list_dmas
-
-
-def decode_fast_plan(
-    pairs_g,
-    me,
-    hist_me,
-    recv_cnt,
-    *,
-    ep,
-    t_local,
-    g_local,
-    waves,
-    scale_bits=None,
-    wave_of=None,
-    wave_bounds_me=None,
-    rows_by_dest_me=None,
-    per_dest_perm=True,
-    send_alloc=None,
-    write_headers=False,
-    tg_lists_buf=None,
-    pairs_me=None,
-):
-  """Builds `(disp_tab, perm, list_tab, tg_lists, visit_me)` in one SMEM kernel.
-
-  Replaces `source_plan`, `send_perm`/`send_perm_by_dest`, `dispatch_table`,
-  `build_send_lists`, `list_tab`, and (for `waves == 1`) `wave_plan` at decode
-  shapes (`t_local <= _DECODE_FAST_PLAN_MAX_T`).
-
-  Args:
-    pairs_g: [T, K] i32 global expert ids in mesh order.
-    me: This shard's index.
-    hist_me: [ep * g_local] i32 per-expert pair counts of shard `me`.
-    recv_cnt: [W] i32 rows `me` receives per wave (`receiver_counts`).
-    ep: Expert-parallel width.
-    t_local: Tokens per shard.
-    g_local: Experts per shard.
-    waves: W.
-    scale_bits: Optional [t_local] or [t_local, K] i32 activation-scale bits.
-    wave_of: [ep, g_local] i32 expert waves (required when `waves > 1`).
-    wave_bounds_me: Optional [W] i32 wave cuts for row `3 * ep + 2`.
-    rows_by_dest_me: Optional [ep, g_local] i32 counts for `me`'s experts;
-      when passed with `waves == 1`, computes `visit_me` and `wave_bounds_me`
-      inside the kernel.
-    per_dest_perm: Whether `perm` is `[ep, t_local]` (row_send) or
-      `[send_alloc]` (packed send).
-    send_alloc: Length of 1D `perm` when `per_dest_perm=False`.
-    write_headers: Whether to populate list headers and zero trailing words.
-    tg_lists_buf: Optional pre-allocated `[ep * list_rows, 128]` i32 HBM buffer
-      aliased to the `tg_lists` output.
-
-  Returns:
-    `(disp_tab, perm, list_tab, tg_lists, visit_me)` (`visit_me` is None unless
-    `rows_by_dest_me` is passed with `waves == 1`).
-  """
-  me_i32 = jnp.asarray(me, jnp.int32)
-  if pairs_me is not None:
-    pairs_me = pairs_me.astype(jnp.int32)
-    topk = pairs_me.shape[1]
-  elif pairs_g.shape[0] == ep and t_local > 1:
-    topk = pairs_g.shape[1] // t_local
-    pairs_me = lax.dynamic_index_in_dim(
-        pairs_g.astype(jnp.int32), me_i32, axis=0, keepdims=False
-    ).reshape(t_local, topk)
-  else:
-    _, topk = pairs_g.shape
-    pairs_me = lax.dynamic_slice(
-        pairs_g.astype(jnp.int32), (me_i32 * t_local, 0), (t_local, topk)
-    )
-  nw = 1 if scale_bits is None else 2
-  if not per_dest_perm and send_alloc is None:
-    raise ValueError("send_alloc is required when per_dest_perm=False")
-  if waves > 1 and wave_of is None:
-    raise ValueError("wave_of is required when waves > 1")
-  compute_visit_me = rows_by_dest_me is not None
-  if compute_visit_me and waves != 1:
-    raise ValueError("rows_by_dest_me visit_me fast path requires waves == 1")
-  has_wave_bounds = (
-      (wave_bounds_me is not None or compute_visit_me) and ep >= 3
-  )
-  list_rows_per_dest = list_rows(t_local, topk, nw)
-  tg_shape = (ep * list_rows_per_dest, LANES)
-
-  smem = pl.BlockSpec(memory_space=pltpu.SMEM)
-  anyspec = pl.BlockSpec(memory_space=pl.ANY)
-  args = [
-      jnp.reshape(me_i32, (1,)),
-      pairs_me,
-      hist_me.astype(jnp.int32).reshape(ep * g_local),
-      recv_cnt.astype(jnp.int32).reshape(waves),
-  ]
-  in_specs = [smem, smem, smem, smem]
-  has_scale = scale_bits is not None
-  if has_scale:
-    sb = scale_bits.astype(jnp.int32)
-    if sb.ndim not in (1, 2) or sb.shape[0] != t_local:
-      raise ValueError(
-          f"scale_bits must be [t_local] or [t_local, topk], got {sb.shape}"
-      )
-    args.append(sb)
-    in_specs.append(smem)
-  has_wave_of = waves > 1
-  if has_wave_of:
-    assert wave_of is not None
-    args.append(wave_of.astype(jnp.int32))
-    in_specs.append(smem)
-  has_wb_in = wave_bounds_me is not None and not compute_visit_me
-  if has_wb_in:
-    assert wave_bounds_me is not None
-    args.append(wave_bounds_me.astype(jnp.int32).reshape(waves))
-    in_specs.append(smem)
-  if compute_visit_me:
-    assert rows_by_dest_me is not None
-    args.append(rows_by_dest_me.astype(jnp.int32))
-    in_specs.append(smem)
-  has_buf = tg_lists_buf is not None
-  aliases = {}
-  if has_buf:
-    if (
-        _PALLAS_INTERPRET is None
-        and getattr(pl.pallas_call, "__qualname__", "") == "pallas_call"
-    ):
-      tg_lists_buf = pltpu.with_memory_space_constraint(tg_lists_buf, pltpu.HBM)
-    aliases[len(args)] = 3
-    args.append(tg_lists_buf)
-    in_specs.append(anyspec)
-
-  perm_shape = (ep, t_local) if per_dest_perm else (send_alloc,)
-  out_shape = [
-      jax.ShapeDtypeStruct((4 * ep, waves), jnp.int32),
-      jax.ShapeDtypeStruct(perm_shape, jnp.int32),
-      jax.ShapeDtypeStruct((ep + 1,), jnp.int32),
-      jax.ShapeDtypeStruct(tg_shape, jnp.int32),
-  ]
-  out_specs = [smem, smem, smem, anyspec]
-  if compute_visit_me:
-    out_shape.append(jax.ShapeDtypeStruct((g_local,), jnp.int32))
-    out_specs.append(smem)
-
-  scratch_shapes = decode_fast_plan_scratch_shapes(
-      ep=ep,
-      g_local=g_local,
-      t_local=t_local,
-      topk=topk,
-      waves=waves,
-      nw=nw,
-      per_dest_perm=per_dest_perm,
-      write_headers=write_headers,
-      compute_visit_me=compute_visit_me,
-  ) + (pltpu.SemaphoreType.DMA(()),)
-
-  def _kernel(*refs):
-    it = iter(refs)
-    me_ref = next(it)
-    pairs_me_sm = next(it)
-    hist_me_sm = next(it)
-    recv_cnt_sm = next(it)
-    scale_bits_sm = next(it) if has_scale else None
-    wave_of_sm = next(it) if has_wave_of else None
-    wave_bounds_me_sm = next(it) if has_wb_in else None
-    rows_by_dest_me_sm = next(it) if compute_visit_me else None
-    if has_buf:
-      _ = next(it)  # aliased to tg_lists_hbm
-    disp_tab_sm = next(it)
-    perm_sm = next(it)
-    list_tab_sm = next(it)
-    tg_lists_hbm = next(it)
-    visit_me_sm = next(it) if compute_visit_me else None
-    rest = list(it)
-    dma_sem = rest.pop()
-    start_dmas, wait_dmas = emit_decode_plan_and_lists_body(
-        me_ref=me_ref,
-        pairs_me_sm=pairs_me_sm,
-        hist_me_sm=hist_me_sm,
-        recv_cnt_sm=recv_cnt_sm,
-        scale_bits_sm=scale_bits_sm,
-        wave_of_sm=wave_of_sm,
-        wave_bounds_me_sm=wave_bounds_me_sm,
-        rows_by_dest_me_sm=rows_by_dest_me_sm,
-        disp_tab_sm=disp_tab_sm,
-        perm_sm=perm_sm,
-        list_tab_sm=list_tab_sm,
-        visit_me_sm=visit_me_sm,
-        tg_lists_hbm=tg_lists_hbm,
-        scratch_refs=rest,
-        dma_sem=dma_sem,
-        ep=ep,
-        g_local=g_local,
-        t_local=t_local,
-        topk=topk,
-        waves=waves,
-        nw=nw,
-        list_rows_per_dest=list_rows_per_dest,
-        per_dest_perm=per_dest_perm,
-        send_alloc=send_alloc or 0,
-        write_headers=write_headers,
-        has_wave_bounds=has_wave_bounds,
-    )
-    start_dmas()
-    wait_dmas()
-
-  outs = pl.pallas_call(
-      _kernel,
-      out_shape=tuple(out_shape),
-      in_specs=in_specs,
-      out_specs=tuple(out_specs),
-      scratch_shapes=scratch_shapes,
-      input_output_aliases=aliases,
-      interpret=_PALLAS_INTERPRET or False,
-      name=f"dedup_decode_fast_plan_ep{ep}_w{waves}",
-  )(*args)
-  disp_tab, perm, list_tab, tg_lists = outs[:4]
-  visit_me = outs[4] if compute_visit_me else None
-  return disp_tab, perm, list_tab, tg_lists, visit_me
 
 
 def slab_row_on_dest(

@@ -44,8 +44,31 @@ RULES_MODE = "rules"
 # t_max; the first row whose t_max >= t wins (None: any larger t). Tables are
 # only consulted for t buckets inside MEASURED_T_RANGE.
 MeasuredPolicy = tuple[tuple[int | None, str], ...]
-MEASURED_POLICY: dict[tuple[int, int, str], MeasuredPolicy] = {}
-MEASURED_T_RANGE: tuple[int, int] = (0, 0)
+# copybara:strip_begin(google_internal)
+# Measured per-slice winners on TPU v8i (SFS 4x2x1 / 4x4x1 / 4x8x1, uniform
+# routing, fp8 W8A8, t_local = 128..1024; mode names translated from the
+# benchmark runner's). Points whose measured winner used the SparseCore
+# sender or SparseCore gateway forwarding (not part of this op yet) take the
+# TensorCore De-Dup mode here; re-measure once the SparseCore path lands.
+MEASURED_POLICY: dict[tuple[int, int, str], MeasuredPolicy] = {
+    (8, 2, "fp8"): (
+        (128, "direct_w4"),
+        (None, "dedup_w4"),
+    ),
+    (8, 4, "fp8"): (
+        (256, "direct_w4"),
+        (None, "dedup_w4"),
+    ),
+    (8, 8, "fp8"): (
+        (512, "direct_w4"),
+        (None, "direct_w8"),
+    ),
+}
+MEASURED_T_RANGE: tuple[int, int] = (128, 1024)
+# copybara:strip_end_and_replace_begin
+# MEASURED_POLICY: dict[tuple[int, int, str], MeasuredPolicy] = {}
+# MEASURED_T_RANGE: tuple[int, int] = (0, 0)
+# copybara:replace_end
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,14 +80,12 @@ class UnifiedPlan:
     mode: The resolved mode name, or RULES_MODE for the rules.
     kwargs: `monolithic.dedup_ep_moe` keyword arguments.
     notes: Derivation notes for logs and tests.
-    impl: Layer implementation tag (`product` or `product_scdma_cfg`).
   """
 
   t_bucket: int
   mode: str
   kwargs: dict[str, Any]
   notes: tuple[tuple[str, Any], ...] = ()
-  impl: str = "product"
 
 
 def expected_board_fanout(ep: int, top_k: int, board_size: int) -> float:
@@ -253,32 +274,8 @@ def derive_config(
         ),
     )
     notes.update(min_fanout=min_fanout, num_slots=num_slots)
-  sc = rules.sc_sender if dedup else rules.sc_sender_direct
-  sc_gather = False
-  sc_fwd = False
-  if sc:
-    rows = t_local * top_k
-    sc_kw: dict[str, Any] = dict(num_subcores=rules.sc_subcores)
-    if rows / boards < rules.sc_gather_max_rows:
-      sc_kw["gather"] = True
-      sc_gather = True
-    if dedup and rules.sc_forward:
-      sc_kw["sc_forward"] = True
-      sc_fwd = True
-    kw["sc_kwargs"] = sc_kw
-    notes["sender"] = "sc_gather" if sc_gather else "sc_contiguous"
   notes.update(waves=waves, dedup=dedup)
-  return (
-      mode_registry.mode_name(
-          dedup=dedup,
-          waves=waves,
-          sc_sender=sc,
-          sc_gather=sc_gather,
-          sc_forward=sc_fwd,
-      ),
-      kw,
-      notes,
-  )
+  return mode_registry.mode_name(dedup=dedup, waves=waves), kw, notes
 
 
 def measured_mode(
@@ -328,7 +325,9 @@ def decode_mode(
   Returns:
     A direct mode name when `t_bucket_ <= decode_max_t`, else None.
   """
-  max_t = rules.decode_max_t if rules.decode_max_t > 0 else DECODE_RULES.decode_max_t
+  max_t = rules.decode_max_t
+  if max_t <= 0:
+    max_t = DECODE_RULES.decode_max_t
   if t_bucket_ > max_t:
     return None
   waves = (
@@ -432,13 +431,11 @@ def plan(cfg: DedupMoeConfig, t_local: int) -> UnifiedPlan:
         hidden=cfg.hidden,
         rules=cfg.rules,
     )
-    impl = "product_scdma_cfg" if "sc_kwargs" in kw else "product"
     return UnifiedPlan(
         tb,
         RULES_MODE,
         kw,
         tuple(sorted(notes.items())) + (("rules_mode", mode),) + auto_notes,
-        impl=impl,
     )
   notes = list(auto_notes)
   try:
@@ -452,25 +449,4 @@ def plan(cfg: DedupMoeConfig, t_local: int) -> UnifiedPlan:
     kw = mode_registry.resolve_mode(
         mode, ep=cfg.ep, g_local=cfg.g_local, topology=cfg.topology
     )
-  impl = "product_scdma_cfg" if "sc_kwargs" in kw else "product"
-  return UnifiedPlan(
-      tb, mode, _static_schedule(kw, cfg, tb), tuple(notes), impl=impl
-  )
-
-
-def compiler_options(cfg: DedupMoeConfig, t_local: int) -> dict[str, str]:
-  """XLA compile options the layer needs at this `t_local`.
-
-  Pass them to the `jax.jit` (or `.lower(...).compile(...)`) of the program
-  that contains `dedup_moe` for this `t` bucket; they cannot be set from
-  inside `jit`. Do not pass them in Pallas interpret mode (XLA:CPU).
-
-  Args:
-    cfg: The layer config.
-    t_local: Tokens per device.
-
-  Returns:
-    `{option: value}` for `jax.jit` `compiler_options`.
-  """
-  p = plan(cfg, t_local)
-  return mode_registry.impl_compiler_options(p.impl)
+  return UnifiedPlan(tb, mode, _static_schedule(kw, cfg, tb), tuple(notes))

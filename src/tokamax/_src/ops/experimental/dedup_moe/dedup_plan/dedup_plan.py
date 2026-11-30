@@ -382,7 +382,7 @@ def _stage_select_and_order(
     schedule: FwdSchedule | None = None,
     compute_fprefix: bool = True,
     compact_plan: bool = False,
-) -> tuple[_StageSelect, '_StageOrder']:
+) -> tuple[_StageSelect, "_StageOrder"]:
   """Builds `_StageSelect` and `_StageOrder` in a single sort when un-demoted.
 
   Args:
@@ -461,7 +461,7 @@ def _stage_select_and_order_compact(
     min_fanout,
     schedule: FwdSchedule | None = None,
     compute_fprefix: bool = True,
-) -> tuple[_StageSelect, '_StageOrder']:
+) -> tuple[_StageSelect, "_StageOrder"]:
   """`_stage_select_and_order` with one sort unless a slot overflows."""
   board_size = fw_b.shape[1]
   bit = (1 << jnp.arange(board_size, dtype=jnp.int32))[None, :, None]
@@ -566,14 +566,13 @@ def _stage_order(
   # bits `[gray_sh, gray_sh + 8)` carry `inverse_gray(mask8)`), so neither
   # `mask8`, `tok`, nor a stability iota needs to ride the sort.
   fw_shift = 4 * jnp.arange(board_size, dtype=jnp.int32)[None, :, None]
-  fw_packed = (
-      None
-      if fw_b is None
-      else jnp.sum(
-          jnp.minimum(fw_b.astype(jnp.int32), MAX_PTW_WAVES) << fw_shift,
-          axis=1,
-      )
-  )
+  if fw_b is None:
+    fw_packed = None
+  else:
+    fw_packed = jnp.sum(
+        jnp.minimum(fw_b.astype(jnp.int32), MAX_PTW_WAVES) << fw_shift,
+        axis=1,
+    )
   # When `b <= 4`, `t <= 4096`, `num_waves <= 8`, pack batch index `bi` into
   # bits `[28..29]` (and `not_staged` into bit `27`) so the sort runs as one
   # flat 1D `T(1024)` vector (full 8-sublane VPU utilization instead of `T(4,
@@ -765,6 +764,8 @@ def _forward_runs(
     packed: Sort only the run starts, with the four fields packed into two
       payloads, and slice each issue wave's runs out of the sorted order. Same
       table wherever fwd_cnt <= max_runs.
+    ep: Expert-parallel width, or None; enables the flat packed sort when its
+      bounds hold.
 
   Returns:
     (fwd_runs [B, W, max_runs, 4] int32: slot-relative stage rows, rows,
@@ -911,7 +912,8 @@ def _forward_runs_packed(
   #   key_1d (31 non-negative bits; dead = 0x7FFFFFFF has bi=3 > live bi<=2):
   #     [29..30] bi (0..2) | [27..28] iw (0..3) | [26] slot (0..1)
   #     | [14..25] r (0..4095) | [11..13] j (0..7)
-  #     | [2..10] (dst_row >> 8) (9 bits) | [0..1] (dst >> FWD_DST_SHIFT) (2 bits)
+  #     | [2..10] (dst_row >> 8) (9 bits)
+  #     | [0..1] (dst >> FWD_DST_SHIFT) (2 bits)
   #   p0_1d (32 bits, not compared by sort):
   #     [0..11] stage_r | [12..23] (run_len - 1) | [24..31] (dst_row & 0xFF)
   # Sorting 2 flat `T(1024)` operands instead of 3 `[b, bs*t]` `T(4, 128)`

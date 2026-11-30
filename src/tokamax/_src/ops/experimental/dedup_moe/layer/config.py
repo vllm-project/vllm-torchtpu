@@ -63,13 +63,6 @@ class UnifiedRules:
     waves_large: Waves without De-Dup when g_local >= waves_g_cut.
     waves_small: Waves without De-Dup otherwise.
     waves_g_cut: See above.
-    sc_sender: SparseCore sends (`sc_subcores` subcores) when De-Dup is on.
-    sc_sender_direct: SparseCore sends also without De-Dup.
-    sc_subcores: SparseCore vector subcores used.
-    sc_gather_max_rows: SC per-row gather-send (`scdma_g`) while `t_local *
-      top_k / boards < sc_gather_max_rows`, contiguous SC send above.
-    sc_forward: Issue the De-Dup gateway K4 forwards from the SparseCore when
-      `sc_sender` is on.
     static_stage_max_mib: De-Dup only while the gateway's static stage buffer
       (num_slots * t_local * D * 2 bytes, pinned HBM) fits this; above it the
       config sends direct, which works at every size.
@@ -97,11 +90,6 @@ class UnifiedRules:
   waves_large: int = 8
   waves_small: int = 4
   waves_g_cut: int = 16
-  sc_sender: bool = False
-  sc_sender_direct: bool = False
-  sc_subcores: int = 4
-  sc_gather_max_rows: int = 5120
-  sc_forward: bool = False
   static_stage_max_mib: float = 64.0
   fwd_runs_factor: float = 2.0
   decode_max_t: int = 0
@@ -110,8 +98,8 @@ class UnifiedRules:
   waves_decode: int = 2
 
 
-# Decode-aware rules preset (TODO(b/581886436): W=1 up to t_local=32, W=2 up to
-# t_local=96, zero De-Dup plan ops at decode).
+# Decode-aware rules preset: W=1 up to t_local=32, W=2 up to t_local=96, zero
+# De-Dup plan ops at decode.
 DECODE_RULES = UnifiedRules(
     decode_max_t=96,
     decode_small_max_t=32,
@@ -159,10 +147,8 @@ class DedupMoeConfig:
     combine_dtype: Optional return-wire and combine dtype override ("fp8" or
       "bf16"; None uses the weight format's default wire dtype).
     push_from_vmem: Optional override for direct VMEM-to-remote return push.
-    dedup_combine: Whether return pushes target the local board's gateway and
-      reduce board partials before cross-board return.
-    sc_return: Offload per-expert return pushes to the SparseCore.
-    sc_combine: Offload gateway combine optical sends to the SparseCore.
+    tuned_auto: Whether the `auto` policy applies the tuned De-Dup schedule
+      (see the field comment).
   """
 
   ep: int
@@ -199,12 +185,8 @@ class DedupMoeConfig:
   combine_dtype: str | None = None
   # Optional override for direct VMEM-to-remote return push.
   push_from_vmem: bool | None = None
-  # EXPERIMENTAL: Gateway-staged return reduction (De-Dup Combine, b/581886223).
-  dedup_combine: bool = False
-  sc_return: bool = False
-  sc_combine: bool = False
   # Tuned auto-policy De-Dup schedule (ramp [1,2,2,3], stage_hoist w01,
-  # lookahead 1, min_fanout 0, bf16 gateway combine at t >= 512). Off keeps
+  # lookahead 1, min_fanout 0). Off keeps
   # the auto plan's program unchanged.
   tuned_auto: bool = False
 

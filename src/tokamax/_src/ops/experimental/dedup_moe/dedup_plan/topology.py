@@ -97,7 +97,9 @@ def build_rep_lut(
 
   for e in range(e_total):
     if rep_offsets is not None and rep_slots is not None:
-      slots = np.asarray(rep_slots[rep_offsets[e] : rep_offsets[e + 1]], np.int32)
+      slots = np.asarray(
+          rep_slots[rep_offsets[e] : rep_offsets[e + 1]], np.int32
+      )
     else:
       slots = np.flatnonzero(s2o == e).astype(np.int32)
     m = len(slots)
@@ -124,7 +126,7 @@ def build_rep_lut(
         avail = [j for j in local_j if used[j] < quota[j]]
         if not avail:
           break
-        j_best = min(avail, key=lambda j: (used[j], j))
+        j_best = min(avail, key=lambda j, used=used: (used[j], j))
         cell_assign[b, u] = int(slots[j_best])
         used[j_best] += 1
 
@@ -133,7 +135,7 @@ def build_rep_lut(
         if cell_assign[b, u] >= 0:
           continue
         avail = [j for j in range(m) if used[j] < quota[j]]
-        j_best = min(avail, key=lambda j: (used[j], j))
+        j_best = min(avail, key=lambda j, used=used: (used[j], j))
         cell_assign[b, u] = int(slots[j_best])
         used[j_best] += 1
     lut[e] = cell_assign

@@ -190,6 +190,12 @@ def flatten_fwd_tab_smem(fwd_tab: Any) -> Any:
   Keeping `fwd_max_runs` minor (matching `dedup_plan._forward_runs_packed`'s
   natural `{2,1,3,0}` layout) avoids minor-dim-4 `T(8,128)` 32x padding and
   prevents XLA from emitting a ~23K-bundle unpadding reshape before the kernel.
+
+  Args:
+    fwd_tab: [S, W, fwd_max_runs, 4] forward table.
+
+  Returns:
+    The flat int32 [S * 4 * W * fwd_max_runs] table.
   """
   return jnp.transpose(fwd_tab.astype(jnp.int32), (0, 3, 1, 2)).reshape(-1)
 
@@ -321,9 +327,9 @@ def build_scratch_shapes(cfg: config.FusedKernelConfig) -> tuple[Any, ...]:
   nbuf = cfg.nbuf
   if cfg.branchless_gather_window:
     scratch = [
-        # Single 2-slot scalar-memory window indexed by `slot * gather_window_rows`
-        # so gather window issue, wait, and tile gather need no `pl.when(slot)`
-        # branches or duplicated loops.
+        # Single 2-slot scalar-memory window indexed by
+        # `slot * gather_window_rows` so gather window issue, wait, and tile
+        # gather need no `pl.when(slot)` branches or duplicated loops.
         pltpu.SMEM((2 * cfg.gather_window_rows,), jnp.int32),
     ]
   else:
@@ -373,12 +379,7 @@ def build_scratch_shapes(cfg: config.FusedKernelConfig) -> tuple[Any, ...]:
         pltpu.SemaphoreType.DMA((nbuf,)),  # w2s_sems
     ]
   scratch.append(pltpu.SemaphoreType.DMA)  # cp_sem
-  if cfg.sc_ret:
-    scratch += [
-        pltpu.SemaphoreType.DMA((out_parities,)),  # commit_sems
-        pltpu.SemaphoreType.DMA((out_parities,)),  # commit_scl_sems
-    ]
-  elif cfg.push_from_vmem:
+  if cfg.push_from_vmem:
     scratch += [
         pltpu.SemaphoreType.DMA((out_parities,)),  # send_sems
         pltpu.SemaphoreType.DMA,  # recv_sem
@@ -403,7 +404,7 @@ def build_scratch_shapes(cfg: config.FusedKernelConfig) -> tuple[Any, ...]:
         pltpu.SMEM((4 * cfg.ep * cfg.waves,), jnp.int32),
         pltpu.SMEM((1,), jnp.int32),  # waves_done_sm
     ]
-  if cfg.tc_dedup:
+  if cfg.dedup:
     scratch += [
         pltpu.SMEM((1,), jnp.int32),  # fwd_done_sm
         pltpu.SemaphoreType.DMA,  # fwd_send_sem

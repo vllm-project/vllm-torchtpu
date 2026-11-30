@@ -108,7 +108,6 @@ if TYPE_CHECKING:
     DEDUP_MOE_WAVES: int = 4
     DEDUP_MOE_BOARD_SIZE: int = 8
     DEDUP_MOE_BOARD_SOURCE: str = "coords"
-    VLLM_TT_HYBRID_V2_MAX_T_LOCAL: int = 32
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
@@ -860,13 +859,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_KERNEL_IMPL": env_with_choices(
         "MOE_FUSED_EP_KERNEL_IMPL",
         None,
-        ["v2", "adaptive", "dedup", "hybrid"],
-    ),
-    # G3-LOCAL: MOE_FUSED_EP_KERNEL_IMPL=hybrid serves each token bucket with
-    # stock fused EP v2 when its per-device t_local is below this threshold,
-    # and with the De-Dup direct wave dispatch (DEDUP_MOE_* knobs) otherwise.
-    "VLLM_TT_HYBRID_V2_MAX_T_LOCAL": lambda: int(
-        os.getenv("VLLM_TT_HYBRID_V2_MAX_T_LOCAL", "32") or 32
+        ["v2", "adaptive", "dedup"],
     ),
     # G3-LOCAL (experimental, not for upstream): MOE_FUSED_EP_KERNEL_IMPL=dedup
     # serves the fused EP layer with tokamax's De-Dup MoE (`dedup_ep_moe`):
@@ -1372,34 +1365,20 @@ _DEDUP_MOE_CACHE_ENV_PREFIXES = (
 )
 _DEDUP_MOE_CACHE_ENV_EXACT = frozenset({
     "USE_MOE_FUSED_EP_KERNEL",
-    "VLLM_TT_HYBRID_V2_MAX_T_LOCAL",
-})
-_DEDUP_MOE_CACHE_ENV_IGNORED = frozenset({
-    "DEDUP_MOE_ROUTING_HIST_EVERY_S",
 })
 
 
 def compute_dedup_moe_env_hash() -> str:
-    """Deterministic digest of De-Dup / fused-EP MoE env vars and placements.
+    """Deterministic digest of De-Dup / fused-EP MoE env vars.
 
     Returns ``""`` when none of the tracked MoE env vars are set in
     ``os.environ``, and a 16-hex-char SHA-256 prefix otherwise.
     """
-    import contextlib
     import hashlib
     import json
-    from pathlib import Path
 
     env_items: dict[str, Any] = {}
     for key, val in sorted(os.environ.items()):
-        if key in _DEDUP_MOE_CACHE_ENV_IGNORED:
-            continue
-        if key == "DEDUP_MOE_ROUTING_HIST_DIR":
-            # Presence changes the traced graph (inserts routing hist count);
-            # the per-run output directory path itself does not.
-            if val.strip():
-                env_items[key] = True
-            continue
         if (
             key.startswith(_DEDUP_MOE_CACHE_ENV_PREFIXES)
             or key in _DEDUP_MOE_CACHE_ENV_EXACT
@@ -1409,21 +1388,7 @@ def compute_dedup_moe_env_hash() -> str:
     if not env_items:
         return ""
 
-    placement_digests: list[tuple[str, str]] = []
-    placement_dir = os.environ.get("DEDUP_MOE_PLACEMENT_DIR", "").strip()
-    if placement_dir:
-        pdir = Path(placement_dir)
-        if pdir.is_dir():
-            for npy in sorted(pdir.glob("layer_*.npy")):
-                with contextlib.suppress(OSError):
-                    placement_digests.append(
-                        (npy.name, hashlib.sha256(npy.read_bytes()).hexdigest()[:16])
-                    )
-
-    payload = {
-        "env": env_items,
-        "placements": placement_digests,
-    }
+    payload = {"env": env_items}
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()[:16]
@@ -1451,7 +1416,6 @@ _DEDUP_MOE_COMMON = {
     "DEDUP_MOE_SEND_LIST_GATHER": "vec",
     "DEDUP_MOE_ROW_SEND": "1",
     "DEDUP_MOE_SORT_FREE_MAX_T": "96",
-    "DEDUP_MOE_DECODE_FAST_PLAN": "0",
     "DEDUP_MOE_FAST_GLUE": "1",
     "DEDUP_MOE_FAST_GLUE_V2": "1",
     "DEDUP_MOE_TG_CLIP_FUSE": "0",

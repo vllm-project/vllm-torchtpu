@@ -82,90 +82,9 @@ def gather_rows(ragged_stride, tile_m):
   return align_up(align_up(n, LANES) // LANES, SUBLANES)
 
 
-# SMEM Pallas `assemble_runs`: avoids [g, ep].T and [4, ep, g] -> [4, ep * g]
-# padded-minor repacking on TPU. Empty string follows DEDUP_MOE_DECODE_FAST_PLAN.
-_FAST_ASSEMBLE_RUNS = os.environ.get("DEDUP_MOE_FAST_ASSEMBLE_RUNS", "")
-_FAST_ASSEMBLE_RUNS_MAX_ELEMS = 32768  # 128 KiB SMEM cap for rows_by_dest
 # DEDUP_MOE_TG_CLIP_FUSE=1: the vector kernel clips each run as it copies it
 # (tg_assemble `clip_fuse`).
 _TG_CLIP_FUSE = os.environ.get("DEDUP_MOE_TG_CLIP_FUSE", "0") == "1"
-
-
-def _use_fast_assemble_runs(ep, g_local):
-  if ep * ep * g_local > _FAST_ASSEMBLE_RUNS_MAX_ELEMS:
-    return False
-  if _FAST_ASSEMBLE_RUNS:
-    enabled = _FAST_ASSEMBLE_RUNS != "0"
-  else:
-    enabled = source_plan._DECODE_FAST_PLAN > 0  # pylint: disable=protected-access
-  if not enabled:
-    return False
-  if (
-      jax.default_backend() == "cpu"
-      and source_plan._PALLAS_INTERPRET is None  # pylint: disable=protected-access
-      and getattr(pl.pallas_call, "__qualname__", "") == "pallas_call"
-  ):
-    return False
-  return True
-
-
-def _assemble_runs_smem(
-    rows_by_dest, me, *, ep, g_local, t_local, topk, nw, slab_base, run_start
-):
-  """Builds `(runs, meta)` in one SMEM Pallas kernel without XLA repacking."""
-  words = source_plan.list_row_words(t_local, topk, nw)
-  me_arr = jnp.reshape(jnp.asarray(me, jnp.int32), (1,))
-
-  def _kernel(me_ref, rbd_sm, slab_base_sm, run_start_sm, runs_sm, meta_sm):
-    col_base = me_ref[0] * jnp.int32(g_local)
-
-    def _src_loop(s, total_landed):
-      def _sum_g(g, acc):
-        return acc + rbd_sm[s, col_base + g]
-
-      n_s = lax.fori_loop(0, g_local, _sum_g, jnp.int32(0))
-      n_plane_rows = jnp.right_shift(n_s + jnp.int32(LANES - 1), jnp.int32(7))
-      stride = jnp.left_shift(n_plane_rows, jnp.int32(7))
-      landed = jnp.int32(1) + jnp.int32(nw) * n_plane_rows
-      meta_sm[jnp.int32(1) + s] = landed
-      src_base = s * jnp.int32(words) + jnp.int32(source_plan.HDR_WORDS)
-      r_base = s * jnp.int32(g_local)
-
-      def _fill_g(g, off):
-        cnt = rbd_sm[s, col_base + g]
-        r = r_base + g
-        s0 = src_base + off
-        runs_sm[RUN_SRC, r] = s0
-        runs_sm[RUN_N, r] = cnt
-        runs_sm[RUN_DST, r] = slab_base_sm[g] + run_start_sm[g, s]
-        runs_sm[RUN_SRC1, r] = (
-            (s0 + stride) if nw == 2 else jnp.int32(0)
-        )
-        return off + cnt
-
-      lax.fori_loop(0, g_local, _fill_g, jnp.int32(0))
-      return total_landed + landed
-
-    total_landed = lax.fori_loop(0, ep, _src_loop, jnp.int32(0))
-    meta_sm[0] = total_landed
-
-  smem = pl.BlockSpec(memory_space=pltpu.SMEM)
-  return pl.pallas_call(
-      _kernel,
-      out_shape=(
-          jax.ShapeDtypeStruct((4, ep * g_local), jnp.int32),
-          jax.ShapeDtypeStruct((1 + ep,), jnp.int32),
-      ),
-      in_specs=[smem, smem, smem, smem],
-      out_specs=(smem, smem),
-      interpret=source_plan._PALLAS_INTERPRET or False,  # pylint: disable=protected-access
-      name=f"dedup_assemble_runs_ep{ep}_nw{nw}",
-  )(
-      me_arr,
-      rows_by_dest.astype(jnp.int32),
-      slab_base.astype(jnp.int32),
-      run_start.astype(jnp.int32),
-  )
 
 
 def assemble_runs(
@@ -179,7 +98,6 @@ def assemble_runs(
     nw,
     slab_base,
     run_start,
-    use_smem=None,
     rbd_me=None,
 ):
   """Builds the run table and wait counts tg_assemble works from.
@@ -195,25 +113,13 @@ def assemble_runs(
     slab_base: [g] i32 each local expert's first row in this shard's slab.
     run_start: [g, ep] i32 where source s's run starts inside each expert.
     use_smem: Optional bool override for the SMEM Pallas fast path.
+    rbd_me: Optional [ep, g_local] i32 rows each source sends to this shard's
+      experts; sliced from `rows_by_dest` when None.
 
   Returns:
     (runs [4, ep * g] i32 with run r = s * g + local expert, meta [1 + ep] i32:
     rows to wait for on tg_sem, then rows landed per source).
   """
-  if use_smem is None:
-    use_smem = _use_fast_assemble_runs(ep, g_local)
-  if use_smem:
-    return _assemble_runs_smem(
-        rows_by_dest,
-        me,
-        ep=ep,
-        g_local=g_local,
-        t_local=t_local,
-        topk=topk,
-        nw=nw,
-        slab_base=slab_base,
-        run_start=run_start,
-    )
   me = jnp.asarray(me, jnp.int32)
   if rbd_me is not None:
     n = rbd_me.astype(jnp.int32)
@@ -410,7 +316,8 @@ def token_gather_by_sort(
     scale_rows: Rows of the `[scale_rows, 128]` scale slab when `val1` is given.
 
   Returns:
-    `(token_gather [tg_rows * 128] i32, scale_slab [scale_rows, 128] i32 | None)`.
+    `(token_gather [tg_rows * 128] i32,
+    scale_slab [scale_rows, 128] i32 | None)`.
   """
   tg_len = tg_rows * LANES
   scale_len = 0 if scale_rows is None else scale_rows * LANES
@@ -800,7 +707,10 @@ def tg_assemble(
       out_specs=tuple(anyspec for _ in out_shape),
       scratch_shapes=scratch,
       compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_limit()),
-      name=f"tg_assemble_{impl}_ep{ep}_nw{nw}{'_clipfuse' if clip_fuse else ''}",
+      name=(
+          f"tg_assemble_{impl}_ep{ep}_nw{nw}"
+          f"{'_clipfuse' if clip_fuse else ''}"
+      ),
   )(*args)
   token_gather = outs[0].reshape(-1)
   scale = outs[1].reshape(scale_rows, LANES) if nw == 2 else None

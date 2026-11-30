@@ -59,9 +59,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
   waves = cfg.waves
   dedup_slots = cfg.dedup_slots
   wait_for_exchange = cfg.wait_for_exchange
-  tc_dedup = cfg.tc_dedup
-  sc_ret = cfg.sc_ret
-  sc_ret_sub = cfg.sc_return_subcores - 1
+  dedup = cfg.dedup
   fwd_max_runs = cfg.fwd_max_runs
   nb = cfg.nb
 
@@ -113,7 +111,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
       overlap_prologue_sync
       and cfg.wait_for_exchange
       and cfg.waves == 1
-      and not cfg.tc_dedup
+      and not cfg.dedup
   )
 
   rowblk = fused_host.ROWBLK
@@ -159,7 +157,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
     counts_sm = next(it)
     # This shard's expert-parallel index, as data rather than `lax.axis_index`.
     rank_sm = next(it)
-    if tc_dedup:
+    if dedup:
       stage_tab_sm = next(it)
       fwd_tab_sm = next(it)
       fwd_cnt_sm = next(it)
@@ -185,25 +183,15 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
     w2s_hbm = take(has_scales)
     w1b_hbm = take(has_w1_bias)
     w2b_hbm = take(has_w2_bias)
-    stage_hbm = take(tc_dedup)
+    stage_hbm = take(dedup)
     tg_land_hbm = take(fused_tg)
-    if sc_ret:
-      recv_hbm = next(it)
-      contrib_hbm = next(it)
     wave_sems = take(wait_for_exchange)
-    stage_sems = take(tc_dedup)
+    stage_sems = take(dedup)
     tg_sem = take(fused_tg and wait_for_exchange)
-    if sc_ret:
-      ret_recv_sem = next(it)
-      sc_ret_sems = next(it)
-      rscl_hbm = next(it)
-      cscl_hbm = absent
-    else:
-      ret_recv_sem = sc_ret_sems = absent
-      recv_hbm = next(it)
-      rscl_hbm = next(it)
-      contrib_hbm = next(it)
-      cscl_hbm = next(it)
+    recv_hbm = next(it)
+    rscl_hbm = next(it)
+    contrib_hbm = next(it)
+    cscl_hbm = next(it)
     if branchless_gather_window:
       token_gather_sm = next(it)
       token_gather_sm0 = token_gather_sm1 = absent
@@ -249,12 +237,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
     w1s_sems = take(has_scales)
     w2s_sems = take(has_scales)
     cp_sem = next(it)
-    if sc_ret:
-      commit_sems = next(it)
-      commit_scl_sems = next(it)
-      send_sems = recv_sem = send_scl_sems = recv_scl_sem = absent
-      send_sem = send_scl_sem = mehop_sem = mehop_scl_sem = absent
-    elif push_from_vmem:
+    if push_from_vmem:
       send_sems, recv_sem = (next(it) for _ in range(2))
       send_scl_sems, recv_scl_sem = (next(it) for _ in range(2))
       commit_sems = commit_scl_sems = absent
@@ -268,7 +251,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
         take(wait_for_exchange),
         take(wait_for_exchange),
     )
-    if tc_dedup:
+    if dedup:
       fwd_done_sm = next(it)
       fwd_send_sem = next(it)
     else:
@@ -369,7 +352,9 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
         sync(w1b_hbm, w1b_vm)
       if has_w2_bias:
         sync(w2b_hbm, w2b_vm)
-      n_prologue = min(nbuf if prologue_full_prefetch else prefetch_distance, g_local)
+      n_prologue = min(
+          nbuf if prologue_full_prefetch else prefetch_distance, g_local
+      )
       for b in range(n_prologue):
 
         @pl.when(jnp.int32(b) < n_visit)
@@ -422,7 +407,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
 
     def wait_waves_through(last):
       """Wait every wave up to ``last`` not yet waited."""
-      if tc_dedup:
+      if dedup:
         forward_staged_through(last)
       first = waves_done_sm[0]
 
@@ -447,7 +432,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
         sync(disp_tab_hbm, disp_tab_sm)
       if not hoist_single_wave_wait:
         waves_done_sm[0] = jnp.int32(0)
-    if tc_dedup:
+    if dedup:
       assert fwd_done_sm is not None
       fwd_done_sm[0] = jnp.int32(0)
     tg_to_smem = None
@@ -480,7 +465,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
     if hoist_single_wave_wait:
       with scope("comm_wait_dispatch"):
         wait_wave(jnp.int32(0))
-    if tc_dedup:
+    if dedup:
       # Kick wave 0's gateway forwards immediately after the barrier so wave 0's
       # forwarded rows are in flight before `prime_expert(visit_sm[0])`
       # waits on `wave_sems[0]`.
@@ -565,8 +550,11 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
         """Start live_blocks * rowblk row DMAs; token_of(k) is row k's token.
 
         By default a fori_loop over the live blocks. cfg.lhs_issue_unroll
-        (tuned path) issues them from a lax.switch over live_blocks whose
-        branches are fully unrolled; the same DMAs either way.
+        issues them from a lax.switch over live_blocks whose branches are
+        fully unrolled; the same DMAs either way.
+
+        Args:
+          token_of: Maps row k (traced int32) to its token.
         """
         if lhs_issue_unroll:
 
@@ -643,15 +631,16 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
       (the token owner's) and e_b = (me % bs) * g_local + e (the expert on the
       gateway's board), so a gateway's mirror keeps the direct layout over its
       own run table.
+
+      Args:
+        e: Local expert.
+        d: Destination device.
+
+      Returns:
+        The run index (traced int32).
       """
-      if not cfg.dedup_combine:
-        return me * g_local + e
-      bs_i32 = jnp.int32(cfg.return_board_size)
-      return (
-          lax.div(jnp.int32(d), bs_i32) * (bs_i32 * g_local)
-          + lax.rem(me, bs_i32) * g_local
-          + e
-      )
+      del d
+      return me * g_local + e
 
     def _run_tiles(e, d, region_blocks):
       """A run's mirror sublanes: (source, destination, count)."""
@@ -703,7 +692,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
           last = last + (visit_i >= disp_tab_sm[wave_bounds_base + w]).astype(
               jnp.int32
           )
-        if tc_dedup and cfg.fwd_lookahead:
+        if dedup and cfg.fwd_lookahead:
           # Forward the next waves' staged rows now, ahead of this gateway's
           # own visit of those waves, so its peers' rows are not held behind
           # its compute. Forwarding wave w before waiting wave w still holds.
@@ -796,6 +785,10 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
         """Ship the tile straight out of `out_vm`, no slab in between."""
 
         def ship_dest(d, acc, static_self=None):
+          # static_self: None (decided at run time), True (d is always me) or
+          # False (d is never me).
+          always_me = static_self is not None and bool(static_self)
+          never_me = static_self is not None and not static_self
           rows_out, subs_out = acc
           run_start = commit_start_sm[e, d]
           run_len = commit_len_sm[e, d]
@@ -809,17 +802,8 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
           true_here = jnp.clip(
               true_rows_sm[e, d] - into_run, 0, overlap * rowblk
           )
-          if cfg.dedup_combine:
-            # De-Dup Combine: push to this board's gateway for source d,
-            # gw(d, my_b) = my_b * bs + d % bs, over intra-board links.
-            bs_i32 = jnp.int32(cfg.return_board_size)
-            d_local = lax.rem(jnp.int32(d), bs_i32)
-            d_i32 = lax.div(me, bs_i32) * bs_i32 + d_local
-            is_me = d_local == lax.rem(me, bs_i32)
-            static_self = None
-          else:
-            d_i32 = jnp.int32(d)
-            is_me = d_i32 == me
+          d_i32 = jnp.int32(d)
+          is_me = d_i32 == me
           dst_sub = (
               jnp.right_shift(push_dst_sm[e, d], tile_block_shift)
               + 2 * _dst_run(e, d)
@@ -827,10 +811,10 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
               - jnp.right_shift(run_start, tile_block_shift)
           ) * scale_sublanes
 
-          if static_self is not True:
+          if not always_me:
             rem_cond = (
                 true_here > 0
-                if static_self is False
+                if never_me
                 else memory_ref.and_nonempty(jnp.logical_not(is_me), true_here)
             )
 
@@ -850,10 +834,10 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
                   device_id=(d_i32,),
               ).start()
 
-          if static_self is not False:
+          if not never_me:
             me_cond = (
                 overlap > 0
-                if static_self is True
+                if always_me
                 else memory_ref.and_nonempty(is_me, overlap)
             )
 
@@ -868,10 +852,10 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
               ).start()
 
           if not skip_scale_mirror:
-            if static_self is not True:
+            if not always_me:
               rem_scl_cond = (
                   overlap > 0
-                  if static_self is False
+                  if never_me
                   else memory_ref.and_nonempty(jnp.logical_not(is_me), overlap)
               )
 
@@ -885,10 +869,10 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
                     device_id=(d_i32,),
                 ).start()
 
-            if static_self is not False:
+            if not never_me:
               me_scl_cond = (
                   overlap > 0
-                  if static_self is True
+                  if always_me
                   else memory_ref.and_nonempty(is_me, overlap)
               )
 
@@ -900,9 +884,9 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
                     send_scl_sems.at[parity],
                 ).start()
 
-          if static_self is False:
+          if never_me:
             rows_out = rows_out + true_here
-          elif static_self is True:
+          elif always_me:
             rows_out = rows_out + overlap * rowblk
           else:
             rows_out = rows_out + jnp.where(is_me, overlap * rowblk, true_here)
@@ -914,11 +898,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
         if loop_ep_push:
           return lax.fori_loop(0, ep, ship_dest, acc)
         dests = push_dests()
-        if (
-            prime_before_ship
-            and not cfg.dedup_combine
-            and cfg.return_order in ("rot", "board_stripe")
-        ):
+        if prime_before_ship and cfg.return_order in ("rot", "board_stripe"):
           for d in dests[:-1]:
             acc = ship_dest(d, acc, static_self=False)
           return ship_dest(dests[-1], acc, static_self=True)
@@ -950,9 +930,9 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
             wait_commits(parity, pending)
 
           if progressive_push and not defer_remote_push and pp_lag == 1:
-            # Push the runs ending in tile t - 1 now, after
-            # waiting that tile's commits (the other parity), rather than
-            # those ending in t - 2.
+            # progressive_push_lag=1: push the runs ending in tile t - 1
+            # now, after waiting that tile's commits (the other parity),
+            # rather than those ending in t - 2.
             prev_pending = jnp.where(parity == 0, carried[2], carried[1])
 
             @pl.when(t >= 1)
@@ -1155,23 +1135,21 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
                         :,
                     ] = pltpu.bitcast(q_u32, arg.FP8)
                 else:
-                  s_3d = (
-                      s_16
-                      if n_chunks == 1
-                      else jnp.concatenate([s_16] * n_chunks, axis=1)
-                  )
+                  if n_chunks == 1:
+                    s_3d = s_16
+                  else:
+                    s_3d = jnp.concatenate([s_16] * n_chunks, axis=1)
                   usable_3d = s_3d > 0
-                  d_all = (
-                      down_vm[0, pl.ds(r0, row_step)]
-                      if n_chunks == 1
-                      else jnp.concatenate(
-                          [
-                              down_vm[c, pl.ds(r0, row_step)]
-                              for c in range(n_chunks)
-                          ],
-                          axis=1,
-                      )
-                  )
+                  if n_chunks == 1:
+                    d_all = down_vm[0, pl.ds(r0, row_step)]
+                  else:
+                    d_all = jnp.concatenate(
+                        [
+                            down_vm[c, pl.ds(r0, row_step)]
+                            for c in range(n_chunks)
+                        ],
+                        axis=1,
+                    )
                   q_all = jnp.where(
                       usable_3d, d_all * s_3d, jnp.zeros_like(d_all)
                   ).astype(arg.FP8)
@@ -1402,16 +1380,8 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
       region_blocks = commit_len_sm[e, d]
       src_block = contrib_off_sm[e, d]
       dst_block = push_dst_sm[e, d]
-      if cfg.dedup_combine:
-        # De-Dup Combine: push to this board's gateway for source d,
-        # gw(d, my_b) = my_b * bs + d % bs, over intra-board links.
-        bs_i32 = jnp.int32(cfg.return_board_size)
-        d_local = lax.rem(jnp.int32(d), bs_i32)
-        d_i32 = lax.div(me, bs_i32) * bs_i32 + d_local
-        is_me = d_local == lax.rem(me, bs_i32)
-      else:
-        d_i32 = jnp.int32(d)
-        is_me = d_i32 == me
+      d_i32 = jnp.int32(d)
+      is_me = d_i32 == me
       rem_pred = jnp.logical_not(is_me)
       me_pred = is_me
       if cond is not None:
@@ -1529,13 +1499,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
         return carry
       with scope("comm_push_return"):
         carry = drain_commits(carry)
-        if sc_ret:
-          pl.semaphore_signal(
-              sc_ret_sems.at[visit_i],
-              inc=1,
-              device_id={"cae_core": 0, "cae_sub": sc_ret_sub},
-          )
-        elif progressive_push:
+        if progressive_push:
           n_tiles = -(-expert_rows_sm[e] // tile_m)
           push_expert(
               e, first_tile=n_tiles - (2 if defer_remote_push else pp_lag)
@@ -1551,29 +1515,6 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
     # pushes, and synchronize all shards before returning.
     def drain_transport():
       """Consume the pushes and the commits the per-tile waits left."""
-      if sc_ret:
-        if cfg.dedup_combine:
-          bs = cfg.return_board_size
-          my_local = lax.rem(me, jnp.int32(bs))
-          self_rows = jnp.int32(0)
-          for m in range(ep // bs):
-            s_m = m * bs + my_local
-            for g in range(g_local):
-              self_rows = self_rows + jnp.where(
-                  commit_len_sm[g, s_m] > 0, true_rows_sm[g, s_m], 0
-              )
-        else:
-          self_rows = jnp.int32(0)
-          for g in range(g_local):
-            self_rows = self_rows + jnp.where(
-                commit_len_sm[g, me] > 0, true_rows_sm[g, me], 0
-            )
-        memory_ref.rows_wait(
-            ret_recv_sem,
-            recv_hbm,
-            count(fused_host.COUNT_RECV_ROWS) + self_rows,
-        )
-        return
       if push_from_vmem:
         drain_shipped(carry_end)
         memory_ref.rows_wait(
@@ -1603,18 +1544,9 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
             rscl_hbm,
             count(fused_host.COUNT_RECV_MIRROR) * scale_sublanes,
         )
-      if cfg.dedup_combine:
-        bs = cfg.return_board_size
-        my_local = lax.rem(me, jnp.int32(bs))
-        self_blocks = jnp.int32(0)
-        for m in range(ep // bs):
-          s_m = m * bs + my_local
-          for g in range(g_local):
-            self_blocks = self_blocks + commit_len_sm[g, s_m]
-      else:
-        self_blocks = commit_len_sm[0, me]
-        for g in range(1, g_local):
-          self_blocks = self_blocks + commit_len_sm[g, me]
+      self_blocks = commit_len_sm[0, me]
+      for g in range(1, g_local):
+        self_blocks = self_blocks + commit_len_sm[g, me]
       memory_ref.rows_wait(mehop_sem, recv_hbm, self_blocks * rowblk)
       if not skip_scale_mirror:
         memory_ref.rows_wait(
@@ -1625,7 +1557,7 @@ def make_dedup_moe_kernel_body(cfg: config.FusedKernelConfig):
 
     if wait_for_exchange and not hoist_single_wave_wait:
       wait_waves_through(jnp.int32(waves - 1))
-    if tc_dedup:
+    if dedup:
       fwd_row = (2 * nb + dedup_slots) * waves
       fwd_remote_total = stage_tab_sm[fwd_row]
       for w in range(1, waves):

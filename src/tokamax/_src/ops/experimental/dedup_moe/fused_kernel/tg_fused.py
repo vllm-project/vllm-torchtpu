@@ -57,7 +57,7 @@ N_RUN_FIELDS = 4
 # 600 KiB and the kernel's tables need the rest; decode-sized slabs are well
 # under this (t_local = 48 at EP = 32: 64 KiB).
 MAX_IMAGE_SMEM_BYTES = 256 * 1024
-# Opt-in (bit-exact): clip the token values inside the per-run
+# Opt-in, bit-exact: clip the token values inside the per-run
 # copy instead of a separate pass over the image afterwards (the image is
 # zero-cleared first, and clip(0) = 0, so the result is the same).
 _TG_CLIP_FUSE = os.environ.get("DEDUP_MOE_TG_CLIP_FUSE", "0") == "1"
@@ -176,6 +176,17 @@ def _copy_run_pair(
 
   `src1 - src0` is always a multiple of `LANES = 128` (`tg_assemble.py`), so
   `rem`, `shift`, `t_first`, `t_last`, `w`, and `live` are identical for both.
+
+  Args:
+    land_vm: VMEM landed lists.
+    tg_vm: VMEM token image.
+    scale_vm: VMEM scale image.
+    src0: Source word of the run's token plane.
+    src1: Source word of the run's scale plane.
+    n: Entries in the run.
+    dst: Destination word in the images.
+    max_tok: Optional token clip bound applied during the copy.
+    at_most_two_tiles: Whether the run is known to span at most two tiles.
   """
   delta0 = src0 - dst
   delta1 = src1 - dst
@@ -211,7 +222,9 @@ def _copy_run_pair(
     cur0 = tg_vm[pl.ds(r0, SUBLANES), :]
     tg_vm[pl.ds(r0, SUBLANES), :] = jnp.where(live, vals0, cur0)
 
-    vals1 = lax.bitcast_convert_type(_gather_shifted(q1_base, r0), scale_vm.dtype)
+    vals1 = lax.bitcast_convert_type(
+        _gather_shifted(q1_base, r0), scale_vm.dtype
+    )
     cur1 = scale_vm[pl.ds(r0, SUBLANES), :]
     scale_vm[pl.ds(r0, SUBLANES), :] = jnp.where(live, vals1, cur1)
     return carry
@@ -268,6 +281,13 @@ def assemble(
     scale_vm: VMEM f32 scale image, or None (unquantized rows).
     tg_sm: SMEM token image the tile gather reads.
     tg_sems: Two DMA semaphores.
+    fuse_copy: Copy each run into the token and scale images in one fused loop.
+    wait_to_smem: Wait for the image copy to SMEM before returning.
+    fast_short_runs: Use the two-tile run copy and fused clear when every run
+      spans at most two tiles.
+
+  Returns:
+    The started SMEM image copy (already waited when `wait_to_smem`).
   """
   src_rows = land_hbm.shape[0] // ep
   if tg_sem is not None:

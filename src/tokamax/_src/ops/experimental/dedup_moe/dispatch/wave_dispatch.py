@@ -36,8 +36,8 @@ Every buffer is sized for the worst case (all tokens on one shard), so no
 routing drops a token.
 """
 
-from typing import NamedTuple
 import os
+from typing import NamedTuple
 
 import jax
 from jax import lax
@@ -78,7 +78,6 @@ _ROW_SEND_MAX_T = os.environ.get("DEDUP_MOE_ROW_SEND_MAX_T", "")
 #   DEDUP_MOE_MIN_FANOUT: overrides min_fanout in `start`,
 #     `materialize_smem_ops` and `forward_runs_needed`; 0 selects
 #     dedup_plan's board-gathered stage order.
-#   DEDUP_MOE_SC_SENDER=1: SparseCore sends (sc_sender; needs tpu_sc).
 _PACK_PARITY = int(os.environ.get("DEDUP_MOE_PACK_PARITY", "1"))
 _DIRECT_ORDER = os.environ.get("DEDUP_MOE_DIRECT_ORDER", "ring")
 _DIRECT_BOARD_SIZE = int(os.environ.get("DEDUP_MOE_DIRECT_BOARD_SIZE", "0"))
@@ -87,7 +86,6 @@ _RAMP_RATIO_ENV = os.environ.get("DEDUP_MOE_RAMP_RATIO", "")
 _STAGE_HOIST = os.environ.get("DEDUP_MOE_STAGE_HOIST", "none")
 COMPACT_PLAN = os.environ.get("DEDUP_MOE_COMPACT_PLAN", "0") == "1"
 _MIN_FANOUT_ENV = os.environ.get("DEDUP_MOE_MIN_FANOUT", "")
-SC_SENDER = os.environ.get("DEDUP_MOE_SC_SENDER", "0") == "1"
 # Early dispatch (direct, W=1 only): plan and issue the exchange from this
 # shard's own top-k, before the routing all-gather, which then overlaps the
 # dispatch DMAs in flight (start_early / finish_early). Opt-in:
@@ -604,13 +602,6 @@ def _sched_board_size(board_size, dedup_tables, ep):
   return int(board_size)
 
 
-def _sc_sender_module():
-  """sc_sender, imported on first use (it needs Pallas TPU SparseCore)."""
-  from tokamax._src.ops.experimental.dedup_moe.dispatch import sc_sender  # pylint: disable=g-import-not-at-top
-
-  return sc_sender
-
-
 def start(
     rows,
     pairs,
@@ -627,7 +618,6 @@ def start(
     rank_method="matmul",
     list_pack_mode=None,
     row_send=None,
-    decode_fast_plan=None,
     direct_order=None,
     wave_order=None,
     ramp_ratio=None,
@@ -635,7 +625,6 @@ def start(
     stage_hoist=None,
     pack_parity=None,
     compact_plan=None,
-    sc_sender=None,
     row_send_max_t=None,
     pairs_me=None,
     hist_me=None,
@@ -681,8 +670,6 @@ def start(
     list_pack_mode: source_plan.build_send_lists `send_list_gather`, or None.
     row_send: Send rows straight from `rows` (direct dispatch only); None
       reads DEDUP_MOE_ROW_SEND.
-    decode_fast_plan: source_plan decode fast-plan mode; None reads
-      DEDUP_MOE_DECODE_FAST_PLAN.
     direct_order: EXPERIMENTAL direct-send destination order
       (tc_sender.DIRECT_ORDERS); None reads DEDUP_MOE_DIRECT_ORDER.
     wave_order: EXPERIMENTAL. "rows" (fewest rows first) or "xboard" (fewest
@@ -697,14 +684,16 @@ def start(
       (tc_sender.STAGE_HOISTS); None reads DEDUP_MOE_STAGE_HOIST.
     pack_parity: Pack semaphores of the packed start kernel
       (tc_sender.PACK_PARITIES); None reads DEDUP_MOE_PACK_PARITY.
-    compact_plan: De-Dup plan variant (dedup_plan `compact_plan`) and source_plan
-      `fw_only`; None reads DEDUP_MOE_COMPACT_PLAN.
-    sc_sender: Issue the packed exchange from the SparseCore
-      (sc_sender.sc_ragged_a2a_start_waves); None reads DEDUP_MOE_SC_SENDER.
-      `finish` must get the same value.
+    compact_plan: De-Dup plan variant (dedup_plan `compact_plan`) and
+      source_plan `fw_only`; None reads DEDUP_MOE_COMPACT_PLAN.
     row_send_max_t: Row send only when t_local <= this (the packed path
       above it); None reads DEDUP_MOE_ROW_SEND_MAX_T, and unset there means
       every t.
+    pairs_me: Optional [t_local, topk] i32 this shard's own expert ids, used to
+      plan from local routing (`pairs` is then not read for this shard).
+    hist_me: Optional [ep * g_local] i32 this shard's per-expert pair counts.
+    recv_cnt_override: Optional precomputed receive counts used instead of the
+      planned ones.
 
   Returns:
     A WaveDispatch.
@@ -738,7 +727,6 @@ def start(
   wave_order = _WAVE_ORDER if wave_order is None else wave_order
   stage_hoist = _STAGE_HOIST if stage_hoist is None else stage_hoist
   pack_parity = _PACK_PARITY if pack_parity is None else int(pack_parity)
-  sc_sender = SC_SENDER if sc_sender is None else bool(sc_sender)
   sched_bs = _sched_board_size(board_size, dedup_tables, ep)
   board_aware = direct_order != "ring" or wave_order != "rows"
   if board_aware and (ep % sched_bs or ep // sched_bs < 2):
@@ -778,11 +766,7 @@ def start(
     send_kw["stage_hoist"] = stage_hoist
   if pack_parity != 1:
     send_kw["pack_parity"] = pack_parity
-  start_waves = (
-      _sc_sender_module().sc_ragged_a2a_start_waves
-      if sc_sender
-      else dispatch_kernels.ragged_a2a_start_waves
-  )
+  start_waves = dispatch_kernels.ragged_a2a_start_waves
   if row_send is None:
     row_send = _ROW_SEND
   if row_send_max_t is None and _ROW_SEND_MAX_T:
@@ -793,179 +777,6 @@ def start(
       and (row_send_max_t is None or t_local <= row_send_max_t)
   )
   nw = 1 if scale_bits is None else 2
-  fast_mode = (
-      source_plan._DECODE_FAST_PLAN  # pylint: disable=protected-access
-      if decode_fast_plan is None
-      else int(decode_fast_plan)
-  )
-  if fast_mode > 0 and dedup_tables is None and pairs is not None:
-    use_mode2 = fast_mode >= 2 and row_send
-    per_dest_perm = row_send
-    compute_visit_me = waves == 1
-    if source_plan.decode_fast_plan_supported(
-        ep=ep,
-        g_local=g_local,
-        t_local=t_local,
-        topk=topk,
-        waves=waves,
-        nw=nw,
-        per_dest_perm=per_dest_perm,
-        send_alloc=send_alloc,
-        write_headers=False,
-        compute_visit_me=compute_visit_me,
-        has_wave_bounds=True,
-    ):
-      me_i32 = jnp.asarray(me, jnp.int32)
-      if waves == 1:
-        order = None
-        wave_of = None
-        wave_bounds_me = None
-        rows_by_dest_me = lax.dynamic_slice(
-            rows_by_dest.astype(jnp.int32), (0, me_i32 * g_local), (ep, g_local)
-        )
-      else:
-        hist = rows_by_dest.sum(axis=0)
-        order, wave_of, wave_bounds = wave_plan(
-            hist, ep=ep, g_local=g_local, waves=waves, **sched_kw
-        )
-        wave_bounds_me = lax.dynamic_index_in_dim(
-            wave_bounds, me, axis=0, keepdims=False
-        )
-        rows_by_dest_me = None
-      recv_cnt = source_plan.receiver_counts(
-          pairs,
-          me,
-          ep=ep,
-          t_local=t_local,
-          g_local=g_local,
-          waves=waves,
-          wave_of=wave_of,
-      )
-      if hist_me is None:
-        hist_me = lax.dynamic_index_in_dim(
-            rows_by_dest, me, axis=0, keepdims=False
-        )
-      tg_shape = (
-          ep * source_plan.list_rows(t_local, topk, nw),
-          source_plan.LANES,
-      )
-      send = _uninit_hbm((send_alloc, *rows.shape[1:]), rows.dtype)
-      recv = _uninit_hbm((align_up(n_tokens, ROWBLK), *rows.shape[1:]), rows.dtype)
-      tg_lists_init = _uninit_hbm(tg_shape, jnp.int32)
-      tg_land = _uninit_hbm(tg_shape, jnp.int32)
-      if use_mode2:
-        if pairs_me is None:
-          pairs_me = lax.dynamic_slice(
-              pairs.astype(jnp.int32), (me_i32 * t_local, 0), (t_local, topk)
-          )
-        fut, rows_keep, disp_tab, list_tab, visit_me = (
-            dispatch_kernels.ragged_a2a_start_waves_row_send_fast(
-                send,
-                recv,
-                rows,
-                tg_lists_init,
-                tg_land,
-                pairs_me,
-                hist_me,
-                recv_cnt,
-                me,
-                ep=ep,
-                g_local=g_local,
-                waves=waves,
-                scale_bits=scale_bits,
-                wave_of=wave_of,
-                wave_bounds_me=wave_bounds_me,
-                rows_by_dest_me=rows_by_dest_me,
-                **row_kw,
-            )
-        )
-        if waves == 1:
-          assert visit_me is not None
-          order = jnp.broadcast_to(visit_me[None, :], (ep, g_local))
-        assert order is not None
-        return WaveDispatch(
-            fut,
-            disp_tab,
-            order,
-            list_tab,
-            None,
-            None,
-            None,
-            None,
-            wave_of,
-            rows_keep,
-        )
-      disp_tab, perm, list_tab, tg_lists, visit_me = (
-          source_plan.decode_fast_plan(
-              pairs,
-              me,
-              hist_me,
-              recv_cnt,
-              ep=ep,
-              t_local=t_local,
-              g_local=g_local,
-              waves=waves,
-              scale_bits=scale_bits,
-              wave_of=wave_of,
-              wave_bounds_me=wave_bounds_me,
-              rows_by_dest_me=rows_by_dest_me,
-              per_dest_perm=per_dest_perm,
-              send_alloc=send_alloc,
-              write_headers=False,
-              tg_lists_buf=tg_lists_init,
-              pairs_me=pairs_me,
-          )
-      )
-      if waves == 1:
-        assert visit_me is not None
-        order = jnp.broadcast_to(visit_me[None, :], (ep, g_local))
-      assert order is not None
-      if row_send:
-        fut = dispatch_kernels.ragged_a2a_start_waves_row_send(
-            send,
-            recv,
-            disp_tab,
-            me,
-            ep=ep,
-            waves=waves,
-            chunk_rows=CHUNK_ROWS,
-            rows=rows,
-            perm=perm,
-            list_tab=list_tab,
-            tg_lists=tg_lists,
-            tg_land=tg_land,
-            **row_kw,
-        )
-        fut, rows_keep = tuple(fut[:-1]), fut[-1]
-      else:
-        fut = start_waves(
-            send,
-            recv,
-            disp_tab,
-            me,
-            ep=ep,
-            waves=waves,
-            chunk_rows=CHUNK_ROWS,
-            rows=rows,
-            perm=perm,
-            list_tab=list_tab,
-            tg_lists=tg_lists,
-            tg_land=tg_land,
-            **send_kw,
-        )
-        rows_keep = None
-      return WaveDispatch(
-          fut,
-          disp_tab,
-          order,
-          list_tab,
-          None,
-          None,
-          None,
-          None,
-          wave_of,
-          rows_keep,
-      )
   if waves == 1 and dedup_tables is None:
     me_i32 = jnp.asarray(me, jnp.int32)
     h_me = lax.dynamic_slice(
@@ -993,7 +804,11 @@ def start(
       wave_of=wave_of,
       rank_method=rank_method,
       local=pairs_me is not None,
-      **({"fw_only": True} if compact_plan and dedup_tables is not None else {}),
+      **(
+          {"fw_only": True}
+          if compact_plan and dedup_tables is not None
+          else {}
+      ),
   )
   # Receiver per-wave counts on `me`. Under De-Dup's per-target-wave
   # forwarding every row `me` needs (direct or gateway-forwarded) counts in
@@ -1471,7 +1286,6 @@ def launch_prepared_w1(
     direct_order=None,
     board_size=None,
     pack_parity=None,
-    sc_sender=None,
     **unused_kw,
 ) -> WaveDispatch:
   """Completes `disp_tab` and launches W=1 wave dispatch from `prepared`."""
@@ -1480,7 +1294,6 @@ def launch_prepared_w1(
   send_alloc = align_up(t_local * min(topk, ep), ROWBLK)
   direct_order = _DIRECT_ORDER if direct_order is None else direct_order
   pack_parity = _PACK_PARITY if pack_parity is None else int(pack_parity)
-  sc_sender = SC_SENDER if sc_sender is None else bool(sc_sender)
   sched_bs = _sched_board_size(board_size, None, ep)
   send_kw = {}
   if direct_order != "ring":
@@ -1546,12 +1359,7 @@ def launch_prepared_w1(
     )
     fut, rows_keep = tuple(fut[:-1]), fut[-1]
   else:
-    start_waves = (
-        _sc_sender_module().sc_ragged_a2a_start_waves
-        if sc_sender
-        else dispatch_kernels.ragged_a2a_start_waves
-    )
-    fut = start_waves(
+    fut = dispatch_kernels.ragged_a2a_start_waves(
         send,
         recv,
         disp_tab,
@@ -1706,7 +1514,7 @@ def forward_runs_needed(
   return jnp.max(lax.map(one, jnp.arange(ep, dtype=jnp.int32)))
 
 
-def finish(wd, arrivals, *, ep, sc_sender=None):
+def finish(wd, arrivals, *, ep):
   """Drain this shard's outgoing copies; returns `arrivals` (aliased).
 
   Called after the fused kernel, which gave the copies the whole kernel to
@@ -1718,26 +1526,11 @@ def finish(wd, arrivals, *, ep, sc_sender=None):
     wd: The WaveDispatch returned by `start`.
     arrivals: The fused kernel's arrivals.
     ep: Expert-parallel width.
-    sc_sender: As `start` (the SparseCore drain); None reads
-      DEDUP_MOE_SC_SENDER.
 
   Returns:
     `arrivals`, aliased.
   """
   send_sem, _, send, _, list_send_sem, _, tg_lists, *_ = wd.fut
-  sc_sender = SC_SENDER if sc_sender is None else bool(sc_sender)
-  if sc_sender and wd.rows_keep is None:
-    return _sc_sender_module().sc_ragged_a2a_send_done(
-        send_sem,
-        send,
-        wd.disp_tab,
-        arrivals,
-        ep=ep,
-        list_tab=wd.list_tab,
-        tg_lists=tg_lists,
-        list_send_sem=list_send_sem,
-        stage_send_tab=wd.stage_send_tab,
-    )
   if wd.rows_keep is not None:
     return dispatch_kernels.ragged_a2a_send_done_row_send(
         send_sem,

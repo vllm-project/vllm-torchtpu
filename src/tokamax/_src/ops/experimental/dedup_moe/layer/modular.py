@@ -63,18 +63,17 @@ PreparedMoe = layer_config.PreparedMoe
 PreparedWeights = layer_config.PreparedMoe
 UnifiedPlan = layer_plan.UnifiedPlan
 plan = layer_plan.plan
-compiler_options = layer_plan.compiler_options
 
-PreparedMoe.rep_lut = property(  # type: ignore[attr-defined]
-    lambda self: (
-        self.orig_to_slot
-        if (
-            self.orig_to_slot is not None
-            and getattr(self.orig_to_slot, "ndim", 1) >= 2
-        )
-        else None
-    )
-)
+
+def _rep_lut(self):
+  """The replica lookup table carried in `orig_to_slot` (>= 2-D), or None."""
+  o2s = self.orig_to_slot
+  if o2s is not None and getattr(o2s, "ndim", 1) >= 2:
+    return o2s
+  return None
+
+
+PreparedMoe.rep_lut = property(_rep_lut)  # type: ignore[attr-defined]
 
 
 def prepare_weights(
@@ -330,9 +329,10 @@ def _run_plan(
   # logical expert ids to physical slots via `logical_to_physical_map`, making
   # any expert placement or replication bit-for-bit identical to unplaced
   # weights without extra full-logit gathers or sigmoid conversions.
-  use_in_kernel_l2p = has_l2p and (
-      has_rep_lut or cfg.canonical_routing is not False
+  explicit_off = (
+      isinstance(cfg.canonical_routing, bool) and not cfg.canonical_routing
   )
+  use_in_kernel_l2p = has_l2p and (has_rep_lut or not explicit_off)
   remap_logits = (
       prepared.slot_to_orig is not None and not use_in_kernel_l2p
   )
@@ -403,21 +403,6 @@ def _run_plan(
   kwargs = dict(p.kwargs)
   if use_in_kernel_l2p:
     kwargs["logical_to_physical_map"] = l2p
-  sc_kwargs = dict(kwargs.pop("sc_kwargs", None) or {})
-  layer_fn = monolithic.dedup_ep_moe
-  if p.impl == "product_scdma_cfg":
-    # Lazy: the SparseCore sender needs tpu_sc only when it is used.
-    from tokamax._src.ops.experimental.dedup_moe.dispatch import sc_sender  # pylint: disable=g-import-not-at-top
-
-    if cfg.sc_return:
-      sc_kwargs["sc_forward"] = True
-      sc_kwargs["sc_return"] = True
-    if cfg.sc_combine:
-      sc_kwargs["sc_forward"] = True
-      sc_kwargs["sc_combine"] = True
-    layer_fn = sc_sender.wrap_layer(layer_fn, **sc_kwargs)
-  elif p.impl != "product":
-    raise ValueError(f"unknown impl {p.impl!r}")
   if topk_ids is not None:
     kwargs["hash_topk_ids"] = topk_ids
   if prepared.ws1 is not None:
@@ -456,17 +441,9 @@ def _run_plan(
     kwargs["combine_dtype"] = cfg.combine_dtype
   if cfg.push_from_vmem is not None:
     kwargs["push_from_vmem"] = cfg.push_from_vmem
-  use_ddc = cfg.dedup_combine or (
-      auto_dedup and cfg.combine_dtype == "bf16" and tb >= 512
-  )
-  if use_ddc:
-    kwargs.update(
-        dedup_combine=True,
-        topology_board_size=cfg.scheduling_board_size,
-    )
   if auto_dedup and g_local >= 16 and tb >= 512:
     kwargs["dedup_min_fanout"] = 0
-  y = layer_fn(
+  y = monolithic.dedup_ep_moe(
       x,
       prepared.w1,
       prepared.w2,

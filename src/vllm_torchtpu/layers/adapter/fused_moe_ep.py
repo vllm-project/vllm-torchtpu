@@ -185,7 +185,6 @@ def _build_op(
     token_replica_groups=None,
     sorted_gather=None,
     dedup_cfg=None,
-    has_l2p=False,
     shared_cfg=None,
 ):
     """The op for this closure, built once per distinct closure and reused.
@@ -218,7 +217,6 @@ def _build_op(
         token_replica_groups,
         None if sorted_gather is None else sorted_gather[1],
         dedup_cfg,
-        has_l2p,
         shared_cfg,
     )
     cached = _OPS.get(key)
@@ -241,24 +239,7 @@ def _build_op(
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
         # softmax runs in f32 on this path anyway.
-        if dedup_cfg is not None and dedup_cfg[0] == "hybrid":
-            # G3-LOCAL hybrid: t_local is static per exported token bucket.
-            _, inner_cfg, v2_max_t = dedup_cfg
-            t_local = _moe_t_local(
-                x.shape[0], mesh.shape[EP_AXIS_NAME], token_replica_groups
-            )
-            pick = _hybrid_pick(t_local, v2_max_t)
-            logger.info(
-                "[VLLM_TT] Hybrid MoE plan | rows=%d t_local=%d impl=%s "
-                "v2_max_t_local=%d",
-                x.shape[0] // mesh.shape[EP_AXIS_NAME],
-                t_local,
-                pick,
-                v2_max_t,
-            )
-            layer_cfg = inner_cfg if pick == "direct_w4" else None
-        else:
-            layer_cfg = dedup_cfg
+        layer_cfg = dedup_cfg
         if layer_cfg is not None:
             # G3-LOCAL: the De-Dup MoE layer takes the same operands, layout
             # and routing knobs as fused_ep_moe_v2 (it shares v2's router,
@@ -439,41 +420,6 @@ def _build_op(
             hash_topk_ids=hash_ids.astype(jnp.int32),
         )
 
-    # G3-LOCAL (DEDUP_MOE_PLACEMENT_DIR): the static expert placement's
-    # logical->physical map is an operand, not a closure constant, because it
-    # differs per layer and one op serves every layer (see `_OPS`).
-    def moe_with_l2p(
-        x: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        gating: jax.Array,
-        rank: jax.Array,
-        l2p: jax.Array,
-    ) -> jax.Array:
-        return call(
-            x, w1, w2, w1_scale, w2_scale, gating, rank,
-            logical_to_physical_map=l2p.astype(jnp.int32),
-        )
-
-    def moe_with_score_bias_l2p(
-        x: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        gating: jax.Array,
-        rank: jax.Array,
-        score_bias: jax.Array,
-        l2p: jax.Array,
-    ) -> jax.Array:
-        return call(
-            x, w1, w2, w1_scale, w2_scale, gating, rank,
-            score_bias=score_bias.astype(jnp.float32),
-            logical_to_physical_map=l2p.astype(jnp.int32),
-        )
-
     # G3-LOCAL (DEDUP_MOE_FUSE_SHARED): shared-expert operands (ws1, ws2,
     # ws1_scale, ws2_scale [, ws_gate]) precede optional l2p so `_PlacedOp`
     # still appends l2p last without changing its wrapper contract.
@@ -513,48 +459,6 @@ def _build_op(
             x, w1, w2, w1_scale, w2_scale, gating, rank,
             ws1=ws1, ws2=ws2, ws1_scale=ws1_scale, ws2_scale=ws2_scale,
             ws_gate=ws_gate,
-        )
-
-    def moe_shared_l2p(
-        x: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        gating: jax.Array,
-        rank: jax.Array,
-        ws1: jax.Array,
-        ws2: jax.Array,
-        ws1_scale: jax.Array,
-        ws2_scale: jax.Array,
-        l2p: jax.Array,
-    ) -> jax.Array:
-        return call(
-            x, w1, w2, w1_scale, w2_scale, gating, rank,
-            ws1=ws1, ws2=ws2, ws1_scale=ws1_scale, ws2_scale=ws2_scale,
-            logical_to_physical_map=l2p.astype(jnp.int32),
-        )
-
-    def moe_shared_gated_l2p(
-        x: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        gating: jax.Array,
-        rank: jax.Array,
-        ws1: jax.Array,
-        ws2: jax.Array,
-        ws1_scale: jax.Array,
-        ws2_scale: jax.Array,
-        ws_gate: jax.Array,
-        l2p: jax.Array,
-    ) -> jax.Array:
-        return call(
-            x, w1, w2, w1_scale, w2_scale, gating, rank,
-            ws1=ws1, ws2=ws2, ws1_scale=ws1_scale, ws2_scale=ws2_scale,
-            ws_gate=ws_gate,
-            logical_to_physical_map=l2p.astype(jnp.int32),
         )
 
     def moe_bias_shared(
@@ -599,60 +503,11 @@ def _build_op(
             ws_gate=ws_gate,
         )
 
-    def moe_bias_shared_l2p(
-        x: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        gating: jax.Array,
-        rank: jax.Array,
-        score_bias: jax.Array,
-        ws1: jax.Array,
-        ws2: jax.Array,
-        ws1_scale: jax.Array,
-        ws2_scale: jax.Array,
-        l2p: jax.Array,
-    ) -> jax.Array:
-        return call(
-            x, w1, w2, w1_scale, w2_scale, gating, rank,
-            score_bias=score_bias.astype(jnp.float32),
-            ws1=ws1, ws2=ws2, ws1_scale=ws1_scale, ws2_scale=ws2_scale,
-            logical_to_physical_map=l2p.astype(jnp.int32),
-        )
-
-    def moe_bias_shared_gated_l2p(
-        x: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        gating: jax.Array,
-        rank: jax.Array,
-        score_bias: jax.Array,
-        ws1: jax.Array,
-        ws2: jax.Array,
-        ws1_scale: jax.Array,
-        ws2_scale: jax.Array,
-        ws_gate: jax.Array,
-        l2p: jax.Array,
-    ) -> jax.Array:
-        return call(
-            x, w1, w2, w1_scale, w2_scale, gating, rank,
-            score_bias=score_bias.astype(jnp.float32),
-            ws1=ws1, ws2=ws2, ws1_scale=ws1_scale, ws2_scale=ws2_scale,
-            ws_gate=ws_gate,
-            logical_to_physical_map=l2p.astype(jnp.int32),
-        )
-
     assert not (has_score_bias and has_hash_ids)
-    assert not (has_l2p and (has_hash_ids or sorted_gather is not None))
     assert not (shared_cfg is not None and (has_hash_ids or sorted_gather is not None))
     has_shared = shared_cfg is not None
     has_shared_gate = bool(shared_cfg[0]) if shared_cfg is not None else False
     spec = PartitionSpec(EP_AXIS_NAME)
-    # The score-correction bias is indexed by GLOBAL expert id and read by
-    # every shard for its own tokens, so it is replicated where the other
     # The score-correction bias is indexed by GLOBAL expert id and read by
     # every shard for its own tokens, so it is replicated where the other
     # seven are sharded on axis 0. The spec tuple goes straight to shard_map,
@@ -665,7 +520,6 @@ def _build_op(
         + ((spec,) if has_hash_ids else ())
         + ((spec,) * 4 if has_shared else ())
         + ((PartitionSpec(),) if has_shared_gate else ())
-        + ((PartitionSpec(),) if has_l2p else ())
     )
     # Stock jax_op. It used to size its outputs from the export's avals, where
     # a shard_map result is recorded as replicated, so this rank's 2048 rows
@@ -675,18 +529,12 @@ def _build_op(
     # without a copy of anyone's source.
     if has_shared:
         _shared_fns = {
-            (False, False, False): moe_shared,
-            (False, True, False): moe_shared_gated,
-            (False, False, True): moe_shared_l2p,
-            (False, True, True): moe_shared_gated_l2p,
-            (True, False, False): moe_bias_shared,
-            (True, True, False): moe_bias_shared_gated,
-            (True, False, True): moe_bias_shared_l2p,
-            (True, True, True): moe_bias_shared_gated_l2p,
+            (False, False): moe_shared,
+            (False, True): moe_shared_gated,
+            (True, False): moe_bias_shared,
+            (True, True): moe_bias_shared_gated,
         }
-        fn = _shared_fns[(bool(has_score_bias), has_shared_gate, bool(has_l2p))]
-    elif has_l2p:
-        fn = moe_with_score_bias_l2p if has_score_bias else moe_with_l2p
+        fn = _shared_fns[(bool(has_score_bias), has_shared_gate)]
     elif has_score_bias:
         fn = moe_with_score_bias
     elif has_hash_ids:
@@ -1296,23 +1144,13 @@ def prebuild_fused_moe_ep(
     scoring_fn, has_score_bias, routed_scale = _routing_config(layer)
     has_hash_ids = getattr(layer, "hash_indices_table", None) is not None
     dedup_cfg = None
-    if envs.MOE_FUSED_EP_KERNEL_IMPL in ("dedup", "hybrid"):
+    if envs.MOE_FUSED_EP_KERNEL_IMPL == "dedup":
         dedup_cfg, reason = _dedup_config(
             mesh, ep, local_experts, weight_format, sorted_gather
         )
         if dedup_cfg is None:
             logger.warning_once("De-Dup MoE not engaged: %s", reason)
             return None
-        if envs.MOE_FUSED_EP_KERNEL_IMPL == "hybrid":
-            dedup_cfg = ("hybrid", dedup_cfg, envs.VLLM_TT_HYBRID_V2_MAX_T_LOCAL)
-    # G3-LOCAL: static expert placement (EPLB). Every refusal above is behind
-    # us, so the layer is armed and only the fused op reads these weights.
-    l2p = None
-    if os.environ.get("DEDUP_MOE_PLACEMENT_DIR") and weight_format == "fp8":
-        l2p = _apply_dedup_placement(
-            layer, mesh, ep, mesh_expert_order, dedup_cfg, sorted_gather,
-            has_hash_ids,
-        )
     op = _build_op(
         mesh,
         topk,
@@ -1329,23 +1167,8 @@ def prebuild_fused_moe_ep(
         token_replica_groups=token_replica_groups,
         sorted_gather=sorted_gather,
         dedup_cfg=dedup_cfg,
-        has_l2p=l2p is not None,
     )
-    if l2p is not None:
-        op = _PlacedOp(op, l2p)
-    if os.environ.get("DEDUP_MOE_ROUTING_HIST_DIR"):
-        op = _maybe_route_hist(layer, op, topk, has_score_bias)
-    if dedup_cfg is not None and dedup_cfg[0] == "hybrid":
-        logger.info_once(
-            "Hybrid MoE armed | v2 for t_local < %d, else De-Dup waves=%d "
-            "topology=%s",
-            dedup_cfg[2],
-            dedup_cfg[1][0],
-            "direct (no De-Dup)"
-            if dedup_cfg[1][1] is None
-            else dedup_cfg[1][1].tables().describe(),
-        )
-    elif dedup_cfg is not None:
+    if dedup_cfg is not None:
         logger.info_once(
             "De-Dup MoE armed | waves=%d topology=%s",
             dedup_cfg[0],
@@ -1408,8 +1231,6 @@ def prebuild_fused_moe_ep(
                 routed_scale=routed_scale,
                 token_replica_groups=token_replica_groups,
                 dedup_cfg=dedup_cfg,
-                l2p=l2p,
-                route_hist=op._hist if isinstance(op, _RouteHistOp) else None,
             ),
         )
     return op
@@ -1675,11 +1496,6 @@ def _moe_t_local(total_rows, ep, token_replica_groups):
     return t_local
 
 
-def _hybrid_pick(t_local, v2_max_t_local):
-    """G3-LOCAL hybrid: `v2` below the threshold, else `direct_w4`."""
-    return "v2" if t_local < v2_max_t_local else "direct_w4"
-
-
 def _dedup_fwd_max_runs(topology, waves, t_local):
     """De-Dup forward-table depth for this static bucket, sized like tokamax
     layer.plan.static_fwd_max_runs (max(128, next_pow2(factor * t_local)),
@@ -1749,227 +1565,6 @@ def _device_board_keys(device_ids, board_size):
         tuple((int(d), by_id[int(d)][4], by_id[int(d)][5]) for d in device_ids),
     )
     return [by_id[int(d)][:4] for d in device_ids], None
-
-
-class _PlacedOp:
-    """The fused op with this layer's logical->physical map appended (G3-LOCAL)."""
-
-    def __init__(self, op, l2p):
-        self._op = op
-        self._l2p = l2p
-
-    def __call__(self, *args):
-        return self._op(*args, self._l2p)
-
-
-class _RouteHistOp:
-    """Counts this rank's top-k expert ids per layer, then calls the op (G3-LOCAL).
-
-    The ids come from torch's top-k on the router logits (plus the score bias,
-    when the layer has one): the same selection the kernel makes, with ties
-    possibly broken differently. This runs outside the op, so the MoE output is
-    unchanged. Rows whose logits are constant (padding: a zero hidden state) or
-    NaN (masked padding) are not counted.
-    """
-
-    def __init__(self, op, hist, topk, has_score_bias):
-        self._op = op
-        self._hist = hist
-        self._topk = topk
-        self._has_score_bias = has_score_bias
-
-    def __call__(self, *args):
-        sel = args[5].float()
-        if self._has_score_bias:
-            sel = sel + args[7].float()
-        ids = torch.topk(sel, self._topk, dim=-1).indices
-        valid = (sel.amax(dim=-1) > sel.amin(dim=-1)).to(torch.int32)
-        weight = valid.unsqueeze(-1).expand_as(ids).reshape(-1)
-        self._hist.scatter_add_(0, ids.reshape(-1).to(torch.int64), weight)
-        return self._op(*args)
-
-
-_ROUTE_HISTS: list[tuple[int, Any]] = []
-_ROUTE_HIST_THREAD: Any = None
-
-
-def _dump_route_hists():
-    import numpy as np
-
-    directory = os.environ.get("DEDUP_MOE_ROUTING_HIST_DIR", "")
-    if not directory or not _ROUTE_HISTS:
-        return
-    os.makedirs(directory, exist_ok=True)
-    me = ep_mesh_index()
-    for idx, hist in list(_ROUTE_HISTS):
-        path = os.path.join(directory, f"layer_{idx:03d}.mesh{me:02d}.npy")
-        np.save(path + ".tmp.npy", hist.detach().to("cpu").numpy())
-        os.replace(path + ".tmp.npy", path)
-
-
-def _maybe_route_hist(layer, op, topk, has_score_bias):
-    """Wrap `op` with a per-layer routing histogram (DEDUP_MOE_ROUTING_HIST_DIR).
-
-    The `[global_num_experts]` int32 counts are written to
-    `<dir>/layer_<N:03d>.mesh<MM>.npy` every DEDUP_MOE_ROUTING_HIST_EVERY_S
-    seconds (default 300) by a daemon thread, and at exit. Ray workers can be
-    killed without running atexit, which is why there is a periodic dump.
-    """
-    global _ROUTE_HIST_THREAD
-    from tokamax._src.ops.experimental.dedup_moe.layer import placement
-
-    idx = placement.layer_index(getattr(layer, "layer_name", "") or "")
-    if idx is None:
-        return op
-    hist = torch.zeros(
-        int(layer.global_num_experts), dtype=torch.int32, device=layer.w13_weight.device
-    )
-    layer.register_buffer("_tpu_route_hist", hist, persistent=False)
-    _ROUTE_HISTS.append((idx, hist))
-    if _ROUTE_HIST_THREAD is None:
-        import atexit
-        import threading
-        import time
-
-        every = float(os.environ.get("DEDUP_MOE_ROUTING_HIST_EVERY_S", "300") or 300)
-
-        def loop():
-            while True:
-                time.sleep(every)
-                try:
-                    _dump_route_hists()
-                except Exception as error:  # noqa: BLE001 - best effort
-                    logger.warning("routing histogram dump failed: %s", error)
-
-        _ROUTE_HIST_THREAD = threading.Thread(
-            target=loop, name="dedup_route_hist", daemon=True
-        )
-        _ROUTE_HIST_THREAD.start()
-        atexit.register(_dump_route_hists)
-        logger.info_once(
-            "De-Dup routing histogram armed | dir=%s every=%.0fs",
-            os.environ["DEDUP_MOE_ROUTING_HIST_DIR"],
-            every,
-        )
-    return _RouteHistOp(op, hist, topk, has_score_bias)
-
-
-# One gather program per (row count, operand shape, dtype), shared by layers.
-_PLACE_OPS: dict[tuple, Any] = {}
-FUSED_MOE_EP_L2P_ATTR = "_tpu_fused_l2p"
-_PLACED_PARAMS = (
-    "w13_weight",
-    "w2_weight",
-    "w13_weight_scale_inv",
-    "w2_weight_scale_inv",
-)
-
-
-def _place_rows_op(mesh, n_rows, shape, dtype):
-    key = (n_rows, tuple(shape), dtype)
-    op = _PLACE_OPS.get(key)
-    if op is None:
-        from tokamax._src.ops.experimental.dedup_moe.layer import placement
-
-        def place(w: jax.Array, rows: jax.Array) -> jax.Array:
-            return placement.place_rows(w, rows, mesh=mesh, axis=EP_AXIS_NAME)
-
-        op = jax_op(
-            f"pallas::dedup_moe_place_{len(_PLACE_OPS)}",
-            place,
-            mesh=mesh,
-            input_partition_specs=(PartitionSpec(EP_AXIS_NAME), PartitionSpec()),
-            output_partition_specs=PartitionSpec(EP_AXIS_NAME),
-        )
-        _PLACE_OPS[key] = op
-    return op
-
-
-def _apply_dedup_placement(
-    layer, mesh, ep, mesh_expert_order, dedup_cfg, sorted_gather, has_hash_ids
-):
-    """Place this layer's experts per DEDUP_MOE_PLACEMENT_DIR (G3-LOCAL).
-
-    Reads `<dir>/layer_<idx:03d>.npy` (`slot_to_orig[S]`, EP-rank-major slots;
-    see tokamax dedup_moe/layer/placement.py). Rewrites w13/w2 and their scales
-    as the placed `[S/ep, ...]` shards -- a ring gather over the EP mesh, a pure
-    copy -- and returns the `[e_logical]` / `[e_logical, nb, 32]` map to pass on
-    every call, or None when the layer stays unplaced (no file, or refused).
-    Bit-exact vs unplaced: the router scores logical experts; only the selected
-    ids are relabelled.
-    """
-    from tokamax._src.ops.experimental.dedup_moe.layer import placement
-
-    directory = os.environ["DEDUP_MOE_PLACEMENT_DIR"]
-    name = getattr(layer, "layer_name", "") or ""
-    idx = placement.layer_index(name)
-    if idx is None:
-        logger.warning_once("De-Dup placement skipped: no layer index in %r", name)
-        return None
-    s2o = placement.load_layer_placement(directory, idx)
-    if s2o is None:
-        # DEDUP_MOE_PLACEMENT_STRICT=1: every armed MoE layer must have a file
-        # (catches a trace whose layer indexing does not match the model).
-        if os.environ.get("DEDUP_MOE_PLACEMENT_STRICT", "0") == "1":
-            raise RuntimeError(
-                f"DEDUP_MOE_PLACEMENT_STRICT: no placement for {name} "
-                f"(layer {idx}) in {directory}"
-            )
-        logger.info("De-Dup placement | layer=%d unplaced (no file)", idx)
-        return None
-    if dedup_cfg is None or not isinstance(dedup_cfg[0], int):
-        logger.warning_once(
-            "De-Dup placement refused: needs MOE_FUSED_EP_KERNEL_IMPL=dedup "
-            "(not v2 or hybrid)"
-        )
-        return None
-    if sorted_gather is not None or has_hash_ids:
-        logger.warning_once(
-            "De-Dup placement refused: sorted gather / hash routing"
-        )
-        return None
-    e_logical = int(layer.global_num_experts)
-    try:
-        s2o = placement.validate(s2o, e_logical=e_logical, ep=ep)
-        local = s2o.shape[0] // ep
-        waves = [dedup_cfg[0]] + [w for w in (_dedup_overrides().decode_waves,) if w]
-        bad = [w for w in waves if local % w]
-        if bad:
-            raise ValueError(f"{local} slots per device must divide by waves {bad}")
-        rows = placement.source_rows(
-            s2o, e_logical=e_logical, ep=ep, mesh_ep_ranks=mesh_expert_order
-        )
-        board_size = dedup_cfg[1].board_size if dedup_cfg[1] is not None else None
-        l2p_np = placement.logical_to_physical_map(
-            s2o, e_logical=e_logical, ep=ep, board_size=board_size
-        )
-    except ValueError as error:
-        logger.warning("De-Dup placement refused | layer=%d: %s", idx, error)
-        return None
-    device = layer.w13_weight.device
-    rows_t = torch.tensor(rows, dtype=torch.int32, device=device)
-    placed = []
-    for attr in _PLACED_PARAMS:
-        t = getattr(layer, attr)
-        op = _place_rows_op(mesh, rows.shape[0], t.shape[1:], t.dtype)
-        placed.append((attr, op(t, rows_t)))
-    for attr, new in placed:
-        setattr(layer, attr, torch.nn.Parameter(new, requires_grad=False))
-    l2p = torch.tensor(l2p_np, dtype=torch.int32, device=device)
-    layer.register_buffer(FUSED_MOE_EP_L2P_ATTR, l2p, persistent=False)
-    if device.type == "tpu":
-        synchronize_tensors([new for _, new in placed] + [l2p])
-    logger.info(
-        "De-Dup placement applied | layer=%d slots=%d per_device=%d kind=%s "
-        "l2p=%s dir=%s",
-        idx,
-        s2o.shape[0],
-        local,
-        "perm" if s2o.shape[0] == e_logical else "rep",
-        tuple(l2p_np.shape),
-        directory,
-    )
-    return l2p
 
 
 def _dedup_config(mesh, ep, local_experts, weight_format, sorted_gather):
@@ -2100,8 +1695,6 @@ class _DedupEpMeta(NamedTuple):
     routed_scale: float
     token_replica_groups: Any
     dedup_cfg: tuple
-    l2p: Any
-    route_hist: Any
 
 
 @functools.cache
@@ -2319,7 +1912,6 @@ def arm_dedup_fuse_shared(model: torch.nn.Module, what: str = "model") -> int:
             (
                 getattr(r, "layer_name", "?"),
                 shared[4] is not None,
-                meta.l2p is not None,
                 shared[2].ndim,
                 shared[5],
             )
@@ -2347,13 +1939,8 @@ def arm_dedup_fuse_shared(model: torch.nn.Module, what: str = "model") -> int:
             token_replica_groups=meta.token_replica_groups,
             sorted_gather=None,
             dedup_cfg=meta.dedup_cfg,
-            has_l2p=meta.l2p is not None,
             shared_cfg=(ws_gate is not None, shared_overlap, w8a16_max_rows),
         )
-        if meta.l2p is not None:
-            op = _PlacedOp(op, meta.l2p)
-        if meta.route_hist is not None:
-            op = _RouteHistOp(op, meta.route_hist, meta.topk, meta.has_score_bias)
         setattr(runner._quant_method, FUSED_MOE_EP_OP_ATTR, op)
         for buf_name, tensor in zip(
             _DEDUP_SHARED_BUFFERS[:4], (ws1, ws2, ws1_scale, ws2_scale)
@@ -2373,7 +1960,7 @@ def arm_dedup_fuse_shared(model: torch.nn.Module, what: str = "model") -> int:
         what,
         shared_overlap,
         sorted({s[1] for s in signature[1]}),
-        sorted({s[3] for s in signature[1]}),
+        sorted({s[2] for s in signature[1]}),
         sorted(refusals),
     )
     return armed

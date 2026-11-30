@@ -63,7 +63,6 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
-from tokamax._src.ops.experimental.dedup_moe.dispatch import source_plan
 
 # Distinct from the fused kernel's COLLECTIVE_ID (0): its own barrier semaphore.
 A2A_COLLECTIVE_ID = 1
@@ -419,17 +418,17 @@ def _start_waves_kernel(
     assert not has_stage
     row_dests = None
     if direct_order != "ring":
-      row_dests = [
-          dest
-          for group in _direct_dest_groups(
-              me,
-              ep=ep,
-              direct_order=direct_order,
-              stripe_boards=stripe_boards,
-              stripe_board_size=stripe_board_size,
+      row_dests = list(
+          itertools.chain.from_iterable(
+              _direct_dest_groups(
+                  me,
+                  ep=ep,
+                  direct_order=direct_order,
+                  stripe_boards=stripe_boards,
+                  stripe_board_size=stripe_board_size,
+              )
           )
-          for dest in group
-      ]
+      )
     for w in range(waves):
       if t_local <= 96:
         send_direct_rows(w, dests=row_dests)
@@ -590,6 +589,26 @@ def ragged_a2a_start_waves_row_send(
   Every row is DMA'd from `rows` straight to its receive row, skipping the
   pack into `send` and its wait. Returns the `fut` tuple plus `rows` as one
   more element, which goes to `ragged_a2a_send_done_row_send`.
+
+  Args:
+    send: Send buffer (not packed into on this path).
+    recv: Receive buffer.
+    disp_tab: Dispatch table.
+    me: This shard's index.
+    ep: Expert-parallel width.
+    waves: W.
+    chunk_rows: Rows of the first piece of every destination's run.
+    rows: Token rows the sends read.
+    perm: Send permutation.
+    list_tab: Token-gather list DMA row counts.
+    tg_lists: Token-gather lists to send.
+    tg_land: Landed-list buffer.
+    direct_order: Destination order of the row DMAs (DIRECT_ORDERS).
+    stripe_boards: Boards of the striped orders.
+    stripe_board_size: Devices per board of the striped orders.
+
+  Returns:
+    The `ragged_a2a_start_waves` future tuple with `rows` appended.
   """
   return _start_waves_call(
       send,
@@ -609,359 +628,6 @@ def ragged_a2a_start_waves_row_send(
       stripe_boards=stripe_boards,
       stripe_board_size=stripe_board_size,
   )
-
-
-def _start_waves_fast_kernel(
-    *refs,
-    ep,
-    g_local,
-    t_local,
-    topk,
-    waves,
-    nw,
-    list_rows,
-    has_scale,
-    has_wave_of,
-    has_wb_in,
-    compute_visit_me,
-    has_wave_bounds,
-    direct_order="ring",
-    stripe_boards=0,
-    stripe_board_size=0,
-):
-  """Fused SMEM plan + send-list build + row-send start kernel body."""
-  it = iter(refs)
-  me_ref = next(it)
-  send_in = next(it)
-  recv_in = next(it)
-  rows = next(it)
-  tg_lists_in = next(it)
-  tg_land_in = next(it)
-  del send_in, recv_in, tg_lists_in, tg_land_in
-  pairs_me_sm = next(it)
-  hist_me_sm = next(it)
-  recv_cnt_sm = next(it)
-  scale_bits_sm = next(it) if has_scale else None
-  wave_of_sm = next(it) if has_wave_of else None
-  wave_bounds_me_sm = next(it) if has_wb_in else None
-  rows_by_dest_me_sm = next(it) if compute_visit_me else None
-  send_sem = next(it)
-  recv_sems = next(it)
-  send_out = next(it)
-  recv_out = next(it)
-  del send_out
-  list_send_sem = next(it)
-  tg_sem = next(it)
-  tg_lists_out = next(it)
-  tg_land_out = next(it)
-  rows_keep = next(it)
-  del rows_keep
-  disp_tab_out = next(it)
-  list_tab_out = next(it)
-  visit_me_out = next(it) if compute_visit_me else None
-  rest = list(it)
-  pack_sem = rest.pop()
-  perm_sm = rest.pop(0)
-
-  start_list_dmas, wait_list_dmas = source_plan.emit_decode_plan_and_lists_body(
-      me_ref=me_ref,
-      pairs_me_sm=pairs_me_sm,
-      hist_me_sm=hist_me_sm,
-      recv_cnt_sm=recv_cnt_sm,
-      scale_bits_sm=scale_bits_sm,
-      wave_of_sm=wave_of_sm,
-      wave_bounds_me_sm=wave_bounds_me_sm,
-      rows_by_dest_me_sm=rows_by_dest_me_sm,
-      disp_tab_sm=disp_tab_out,
-      perm_sm=perm_sm,
-      list_tab_sm=list_tab_out,
-      visit_me_sm=visit_me_out,
-      tg_lists_hbm=tg_lists_out,
-      scratch_refs=rest,
-      dma_sem=pack_sem,
-      ep=ep,
-      g_local=g_local,
-      t_local=t_local,
-      topk=topk,
-      waves=waves,
-      nw=nw,
-      list_rows_per_dest=list_rows,
-      per_dest_perm=True,
-      write_headers=False,
-      has_wave_bounds=has_wave_bounds,
-  )
-  # Overlap local SMEM -> HBM list copies with the all-pairs ICI barrier.
-  start_list_dmas()
-  _all_pairs_barrier(ep)
-  wait_list_dmas()
-
-  me = me_ref[0]
-  ep_is_pow2 = (ep & (ep - 1)) == 0
-
-  def peer_id(i):
-    if ep_is_pow2:
-      return jnp.bitwise_and(me + i, jnp.int32(ep - 1))
-    return lax.rem(me + i, ep)
-
-  for i in range(ep):
-    d = peer_id(i)
-    n_list = list_tab_out[d]
-    src_list = tg_lists_out.at[pl.ds(d * list_rows, n_list)]
-    dst_list = tg_land_out.at[pl.ds(me * list_rows, n_list)]
-    if i == 0:
-
-      @pl.when(n_list > 0)
-      def _(src_list=src_list, dst_list=dst_list):
-        pltpu.make_async_copy(src_list, dst_list, tg_sem).start()
-
-    else:
-
-      @pl.when(n_list > 0)
-      def _(src_list=src_list, dst_list=dst_list, d=d):
-        pltpu.make_async_remote_copy(
-            src_ref=src_list,
-            dst_ref=dst_list,
-            send_sem=list_send_sem,
-            recv_sem=tg_sem,
-            device_id=(d,),
-        ).start()
-
-  me_base = me * jnp.int32(t_local)
-  row_dests = None
-  if direct_order != "ring":
-    row_dests = [
-        dest
-        for group in _direct_dest_groups(
-            me,
-            ep=ep,
-            direct_order=direct_order,
-            stripe_boards=stripe_boards,
-            stripe_board_size=stripe_board_size,
-        )
-        for dest in group
-    ]
-  for w in range(waves):
-    for i in range(ep):
-      if row_dests is None:
-        d, is_local = peer_id(i), i == 0
-      else:
-        d, is_local = row_dests[i]
-      n = disp_tab_out[ep + d, w]
-      m = jnp.maximum(jnp.int32(0), n)
-      dst0 = disp_tab_out[2 * ep + d, w]
-      base = jnp.int32(0) if waves == 1 else (dst0 - me_base)
-      if is_local:
-
-        def local_row(r, c, base=base, dst0=dst0, d=d, w=w):
-          tok = perm_sm[d, base + r]
-          pltpu.make_async_copy(
-              rows.at[pl.ds(tok, 1)],
-              recv_out.at[pl.ds(dst0 + r, 1)],
-              recv_sems.at[w],
-          ).start()
-          return c
-
-        lax.fori_loop(0, m, local_row, jnp.int32(0))
-      else:
-
-        def remote_row(r, c, base=base, dst0=dst0, d=d, w=w):
-          tok = perm_sm[d, base + r]
-          pltpu.make_async_remote_copy(
-              src_ref=rows.at[pl.ds(tok, 1)],
-              dst_ref=recv_out.at[pl.ds(dst0 + r, 1)],
-              send_sem=send_sem,
-              recv_sem=recv_sems.at[w],
-              device_id=(d,),
-          ).start()
-          return c
-
-        lax.fori_loop(0, m, remote_row, jnp.int32(0))
-
-
-def ragged_a2a_start_waves_row_send_fast(
-    send,
-    recv,
-    rows,
-    tg_lists,
-    tg_land,
-    pairs_me,
-    hist_me,
-    recv_cnt,
-    me,
-    *,
-    ep,
-    g_local,
-    waves,
-    scale_bits=None,
-    wave_of=None,
-    wave_bounds_me=None,
-    rows_by_dest_me=None,
-    direct_order="ring",
-    stripe_boards=0,
-    stripe_board_size=0,
-):
-  """Fuses decode SMEM plan + send-list build into the row-send start kernel.
-
-  Builds `disp_tab`, scratch `perm`, `list_tab`, packed send lists (DMA'd to
-  `tg_lists` during the barrier), and (when `waves == 1` with `rows_by_dest_me`)
-  `visit_me`, then launches list and direct-row DMAs directly from SMEM.
-
-  `direct_order` (DIRECT_ORDERS, with `stripe_boards` x `stripe_board_size`
-  tiling ep) orders the row DMAs' destinations; same data.
-
-  Returns:
-    `(fut, rows_keep, disp_tab, list_tab, visit_me)`.
-
-  Raises:
-    ValueError: If the arguments are inconsistent.
-  """
-  _check_direct_order(direct_order, ep, stripe_boards, stripe_board_size)
-  t_local, topk = pairs_me.shape
-  nw = 1 if scale_bits is None else 2
-  list_rows = tg_lists.shape[0] // ep
-  compute_visit_me = rows_by_dest_me is not None
-  if compute_visit_me and waves != 1:
-    raise ValueError("rows_by_dest_me visit_me fast path requires waves == 1")
-  if waves > 1 and wave_of is None:
-    raise ValueError("wave_of is required when waves > 1")
-  has_wave_bounds = (
-      (wave_bounds_me is not None or compute_visit_me) and ep >= 3
-  )
-
-  hbm = functools.partial(
-      pltpu.with_memory_space_constraint, memory_space=pltpu.HBM
-  )
-  send, recv, rows = hbm(send), hbm(recv), hbm(rows)
-  tg_lists, tg_land = hbm(tg_lists), hbm(tg_land)
-
-  smem = pl.BlockSpec(memory_space=pltpu.SMEM)
-  anyspec = pl.BlockSpec(memory_space=pl.ANY)
-  semspec = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
-
-  args = [
-      jnp.reshape(jnp.asarray(me, jnp.int32), (1,)),
-      send,
-      recv,
-      rows,
-      tg_lists,
-      tg_land,
-      pairs_me.astype(jnp.int32),
-      hist_me.astype(jnp.int32).reshape(ep * g_local),
-      recv_cnt.astype(jnp.int32).reshape(waves),
-  ]
-  in_specs = [
-      smem,
-      anyspec,
-      anyspec,
-      anyspec,
-      anyspec,
-      anyspec,
-      smem,
-      smem,
-      smem,
-  ]
-  has_scale = scale_bits is not None
-  if has_scale:
-    args.append(scale_bits.astype(jnp.int32))
-    in_specs.append(smem)
-  has_wave_of = waves > 1
-  if has_wave_of:
-    assert wave_of is not None
-    args.append(wave_of.astype(jnp.int32))
-    in_specs.append(smem)
-  has_wb_in = wave_bounds_me is not None and not compute_visit_me
-  if has_wb_in:
-    assert wave_bounds_me is not None
-    args.append(wave_bounds_me.astype(jnp.int32).reshape(waves))
-    in_specs.append(smem)
-  if compute_visit_me:
-    assert rows_by_dest_me is not None
-    args.append(rows_by_dest_me.astype(jnp.int32))
-    in_specs.append(smem)
-
-  aliases = {1: 2, 2: 3, 4: 6, 5: 7, 3: 8}
-  out_shape = [
-      pltpu.SemaphoreType.DMA(()),
-      pltpu.SemaphoreType.DMA((waves,)),
-      jax.ShapeDtypeStruct(send.shape, send.dtype),
-      jax.ShapeDtypeStruct(recv.shape, recv.dtype),
-      pltpu.SemaphoreType.DMA(()),
-      pltpu.SemaphoreType.DMA(()),
-      jax.ShapeDtypeStruct(tg_lists.shape, tg_lists.dtype),
-      jax.ShapeDtypeStruct(tg_land.shape, tg_land.dtype),
-      jax.ShapeDtypeStruct(rows.shape, rows.dtype),
-      jax.ShapeDtypeStruct((4 * ep, waves), jnp.int32),
-      jax.ShapeDtypeStruct((ep + 1,), jnp.int32),
-  ]
-  out_specs = [
-      semspec,
-      semspec,
-      anyspec,
-      anyspec,
-      semspec,
-      semspec,
-      anyspec,
-      anyspec,
-      anyspec,
-      smem,
-      smem,
-  ]
-  if compute_visit_me:
-    out_shape.append(jax.ShapeDtypeStruct((g_local,), jnp.int32))
-    out_specs.append(smem)
-
-  scratch_shapes = (
-      (pltpu.SMEM((ep, t_local), jnp.int32),)
-      + source_plan.decode_fast_plan_scratch_shapes(
-          ep=ep,
-          g_local=g_local,
-          t_local=t_local,
-          topk=topk,
-          waves=waves,
-          nw=nw,
-          per_dest_perm=True,
-          write_headers=False,
-          compute_visit_me=compute_visit_me,
-      )
-      + (pltpu.SemaphoreType.DMA(()),)
-  )
-
-  outs = pl.pallas_call(
-      functools.partial(
-          _start_waves_fast_kernel,
-          ep=ep,
-          g_local=g_local,
-          t_local=t_local,
-          topk=topk,
-          waves=waves,
-          nw=nw,
-          list_rows=list_rows,
-          has_scale=has_scale,
-          has_wave_of=has_wave_of,
-          has_wb_in=has_wb_in,
-          compute_visit_me=compute_visit_me,
-          has_wave_bounds=has_wave_bounds,
-          direct_order=direct_order,
-          stripe_boards=stripe_boards,
-          stripe_board_size=stripe_board_size,
-      ),
-      out_shape=tuple(out_shape),
-      in_specs=in_specs,
-      out_specs=tuple(out_specs),
-      scratch_shapes=scratch_shapes,
-      input_output_aliases=aliases,
-      compiler_params=pltpu.CompilerParams(collective_id=A2A_COLLECTIVE_ID),
-      name=(
-          f"wave_a2a_start_ep{ep}_w{waves}_rows_fast"
-          f"{'' if direct_order == 'ring' else '_' + direct_order}"
-      ),
-  )(*args)
-  fut = tuple(outs[:8])
-  rows_keep = outs[8]
-  disp_tab = outs[9]
-  list_tab = outs[10]
-  visit_me = outs[11] if compute_visit_me else None
-  return fut, rows_keep, disp_tab, list_tab, visit_me
 
 
 def _start_waves_call(
@@ -1359,17 +1025,17 @@ def _routing_ag_start_kernel(
   dst_me = out_ref.at[pl.ds(me, 1)]
   pltpu.make_async_copy(src, dst_me, recv_sem).start()
   if direct_order != "ring":
-    dests = [
-        dest
-        for group in _direct_dest_groups(
-            me,
-            ep=ep,
-            direct_order=direct_order,
-            stripe_boards=stripe_boards,
-            stripe_board_size=stripe_board_size,
+    dests = list(
+        itertools.chain.from_iterable(
+            _direct_dest_groups(
+                me,
+                ep=ep,
+                direct_order=direct_order,
+                stripe_boards=stripe_boards,
+                stripe_board_size=stripe_board_size,
+            )
         )
-        for dest in group
-    ]
+    )
     for d, is_local in dests:
       if not is_local:
         pltpu.make_async_remote_copy(

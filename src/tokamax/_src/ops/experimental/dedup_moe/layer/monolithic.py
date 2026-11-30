@@ -21,7 +21,7 @@ expert-parallel mesh axis in seven stages:
   3. Single-collective packed routing exchange (`all_gather` over EP).
   4. Wave dispatch start (`wave_dispatch.start`) and optimization barrier.
   5. Overlapped sharded routing-table construction and `tg_assemble`.
-  6. Fused EP MoE Pallas kernel (`build_dedup_moe_kernel`) and send drain.
+  6. Fused De-Dup MoE Pallas kernel (`build_dedup_moe_kernel`) and send drain.
   7. Arrival combine (`combine_arrivals`), shared expert FFN, and TP restore.
 
 Stages 1-3 and the routing tables of stage 5 are shared with
@@ -29,42 +29,15 @@ Stages 1-3 and the routing tables of stage 5 are shared with
 combine are this layer's own.
 """
 
-# Roadmap of upcoming optimizations (see also README.md):
-# TODO(b/581885921): SparseCore gateway forwarding: forward the staged rows
-#   on the SparseCore instead of the TensorCore. Blocked on compiler support
-#   for zero-output SparseCore kernels and on the JAX writes-to-array-input
-#   check; re-enable once available and re-measure against TensorCore
-#   forwarding.
-# TODO(b/581886491): SparseCore sender path (SparseCore gather and
-#   contiguous senders): upstream in a follow-up once it no longer needs
-#   private JAX patches.
-# TODO(b/581885359): Optimize the combine phase with a hierarchical
-#   reduce-scatter: first try a SparseCore collective-offload hierarchical
-#   reduce-scatter; if that does not pan out, implement a TensorCore
-#   hierarchical reduce-scatter.
-# TODO(b/581886223): De-Dup on the return path (De-Dup collect): reduce
-#   partial expert outputs at the gateway before sending them back across
-#   boards.
-# TODO(b/581886102): Offload the routing exchange (all-gather) to the
-#   SparseCore collectives engine with multicast, once the compiler support
-#   lands.
-# TODO(b/581886436): Re-validate and retune the auto policy table (for
-#   example, whether SparseCore forwarding helps), and add decode-specific
-#   (very small t_local) and larger-slice configurations.
-# TODO(b/581886912): Potential: EPLB / expert placement integration, and
-#   more weight formats (W4A8, sub-channel, fp4).
 
 from collections.abc import Callable, Mapping
 import functools
 import inspect
-import math
 import threading
 from typing import Any, cast
 
 import jax
 from jax import lax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.experimental.dedup_moe.common import arg
 from tokamax._src.ops.experimental.dedup_moe.dedup_plan import dedup_plan as dedup_plan_mod
@@ -160,194 +133,6 @@ _PALLAS_LUT_VMEM_MAX_ROWS = 512
 _PALLAS_LUT_GRID_BLOCK_ROWS = 64
 
 
-def _pallas_lut_1d(lut_1d: jax.Array, idx: jax.Array) -> jax.Array:
-  """Vectorized TPU VMEM LUT gather `lut_1d[idx]` via `tpu.dynamic_gather`.
-
-  XLA lowers 1D `jnp.take` on TensorCore to a scalar SMEM loop (~200 us/layer
-  for 40,960 indices). Reshaping a small LUT (`<= 16384` int32, `<= 64 KiB`,
-  covering both 1D permutations `[512]` and 2D/3D per-board replica tables
-  `[512, 32]`) into `(n_lut_rows, 128)` tiles in VMEM and running lane-axis
-  `jnp.take_along_axis` (`tpu.dynamic_gather`) over `(8, 128)` index tiles
-  executes entirely on the VPU in a few microseconds, bit-exact with `jnp.take`.
-
-  Negative indices (e.g. `-1` sentinels from masked/NaN router rows) preserve
-  `-1` in the output instead of wrapping around `lut_1d`.
-
-  Args:
-    lut_1d: 1D `[L]` int32 lookup table.
-    idx: Arbitrarily shaped int32 index tensor with values in `[0, L)` or `< 0`.
-
-  Returns:
-    Tensor of shape `idx.shape` and dtype int32 equal to `lut_1d[idx]` for
-    non-negative entries and `-1` where `idx < 0`.
-  """
-  lut_1d = lut_1d.astype(jnp.int32)
-  idx_i32 = idx.astype(jnp.int32)
-  lut_len = lut_1d.shape[0]
-  orig_shape = idx_i32.shape
-  n = math.prod(orig_shape)
-  if n == 0:
-    return jnp.empty(orig_shape, jnp.int32)
-  if lut_len <= 0 or lut_len > _PALLAS_LUT_MAX_LEN:
-    safe_idx = jnp.maximum(idx_i32, jnp.int32(0))
-    taken = jnp.take(lut_1d, safe_idx, axis=0).astype(jnp.int32)
-    return jnp.where(idx_i32 < jnp.int32(0), jnp.int32(-1), taken)
-
-  n_lut_rows = (lut_len + 127) // 128
-  lut_pad_rows = ((n_lut_rows + 7) // 8) * 8
-  lut_pad_len = lut_pad_rows * 128
-  if lut_pad_len > lut_len:
-    lut_padded = jnp.pad(lut_1d, (0, lut_pad_len - lut_len))
-  else:
-    lut_padded = lut_1d
-  lut_2d = lut_padded.reshape(lut_pad_rows, 128)
-
-  idx_flat = idx_i32.reshape(n)
-  n_idx_rows = ((n + 1023) // 1024) * 8
-  use_grid = n_idx_rows > _PALLAS_LUT_VMEM_MAX_ROWS
-  if use_grid:
-    n_idx_rows = (
-        (n_idx_rows + _PALLAS_LUT_GRID_BLOCK_ROWS - 1)
-        // _PALLAS_LUT_GRID_BLOCK_ROWS
-    ) * _PALLAS_LUT_GRID_BLOCK_ROWS
-  idx_pad_len = n_idx_rows * 128
-  if idx_pad_len > n:
-    idx_padded = jnp.pad(idx_flat, (0, idx_pad_len - n))
-  else:
-    idx_padded = idx_flat
-  idx_2d = idx_padded.reshape(n_idx_rows, 128)
-
-  def _bcast_lut_row(lut_blk: jax.Array, local_r: int) -> jax.Array:
-    return jnp.take_along_axis(
-        lut_blk,
-        jnp.full((8, 128), local_r, jnp.int32),
-        axis=0,
-        mode="promise_in_bounds",
-        wrap_negative_indices=False,
-    )
-
-  def _run_block(lut_ref, idx_ref, out_ref, *, block_rows: int) -> None:
-    n_tiles = block_rows // 8
-    if n_lut_rows <= 16:
-      lut_rows = []
-      for blk in range(0, n_lut_rows, 8):
-        lut_blk = lut_ref[blk : blk + 8, :]
-        for r in range(blk, min(blk + 8, n_lut_rows)):
-          lut_rows.append(_bcast_lut_row(lut_blk, r - blk))
-
-      def _lookup_tile(x: jax.Array) -> jax.Array:
-        lane = x & jnp.int32(127)
-        row = x >> jnp.int32(7)
-        acc = jnp.take_along_axis(
-            lut_rows[0],
-            lane,
-            axis=1,
-            mode="promise_in_bounds",
-            wrap_negative_indices=False,
-        )
-        for r in range(1, n_lut_rows):
-          val = jnp.take_along_axis(
-              lut_rows[r],
-              lane,
-              axis=1,
-              mode="promise_in_bounds",
-              wrap_negative_indices=False,
-          )
-          acc = jnp.where(row == jnp.int32(r), val, acc)
-        return jnp.where(x < jnp.int32(0), jnp.int32(-1), acc)
-
-      if n_tiles == 1:
-        out_ref[0:8, :] = _lookup_tile(idx_ref[0:8, :])
-      else:
-
-        def body(i, _):
-          row0 = i * 8
-          out_ref[pl.ds(row0, 8), :] = _lookup_tile(idx_ref[pl.ds(row0, 8), :])
-
-        lax.fori_loop(0, n_tiles, body, None)
-    else:
-      # Invert the loop for larger LUTs (up to 16,384 entries = 16 blocks of 8
-      # rows): hoist the 8 sublane broadcasts once per LUT block and stream the
-      # index tiles in the inner loop (40x fewer broadcasts at t_local=4096).
-      n_lut_blocks = lut_pad_rows // 8
-
-      def _apply_lut_block(
-          lut_blk: jax.Array, blk_row: jax.Array, *, init_acc: bool
-      ) -> None:
-        lut_rows = [_bcast_lut_row(lut_blk, r) for r in range(8)]
-
-        def _apply_tile(tile_i):
-          row0 = tile_i * 8
-          x = idx_ref[pl.ds(row0, 8), :]
-          lane = x & jnp.int32(127)
-          row = x >> jnp.int32(7)
-          if init_acc:
-            acc = jnp.full((8, 128), -1, jnp.int32)
-          else:
-            acc = out_ref[pl.ds(row0, 8), :]
-          for r in range(8):
-            val = jnp.take_along_axis(
-                lut_rows[r],
-                lane,
-                axis=1,
-                mode="promise_in_bounds",
-                wrap_negative_indices=False,
-            )
-            acc = jnp.where(row == blk_row + jnp.int32(r), val, acc)
-          out_ref[pl.ds(row0, 8), :] = acc
-
-        if n_tiles == 1:
-          _apply_tile(jnp.int32(0))
-        else:
-          lax.fori_loop(0, n_tiles, lambda i, _: _apply_tile(i), None)
-
-      # Peel block 0 so out_ref is written before any read (required by
-      # Pallas interpret mode and clean Mosaic liveness) and negative
-      # sentinel indices (< 0) stay -1 without an extra check.
-      _apply_lut_block(lut_ref[0:8, :], jnp.int32(0), init_acc=True)
-
-      def _lut_block_body(blk_idx, _):
-        blk_row = blk_idx * 8
-        _apply_lut_block(
-            lut_ref[pl.ds(blk_row, 8), :], blk_row, init_acc=False
-        )
-
-      lax.fori_loop(1, n_lut_blocks, _lut_block_body, None)
-
-  if use_grid:
-    n_blocks = n_idx_rows // _PALLAS_LUT_GRID_BLOCK_ROWS
-    out_2d = pl.pallas_call(
-        functools.partial(_run_block, block_rows=_PALLAS_LUT_GRID_BLOCK_ROWS),
-        out_shape=jax.ShapeDtypeStruct((n_idx_rows, 128), jnp.int32),
-        grid=(n_blocks,),
-        in_specs=[
-            pl.BlockSpec((lut_pad_rows, 128), lambda i: (0, 0)),
-            pl.BlockSpec((_PALLAS_LUT_GRID_BLOCK_ROWS, 128), lambda i: (i, 0)),
-        ],
-        out_specs=pl.BlockSpec(
-            (_PALLAS_LUT_GRID_BLOCK_ROWS, 128), lambda i: (i, 0)
-        ),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-        name="eplb_l2p_lut",
-    )(lut_2d, idx_2d)
-  else:
-    out_2d = pl.pallas_call(
-        functools.partial(_run_block, block_rows=n_idx_rows),
-        out_shape=jax.ShapeDtypeStruct((n_idx_rows, 128), jnp.int32),
-        in_specs=[
-            pl.BlockSpec(memory_space=pltpu.VMEM),
-            pl.BlockSpec(memory_space=pltpu.VMEM),
-        ],
-        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
-        name="eplb_l2p_lut",
-    )(lut_2d, idx_2d)
-
-  out_flat = out_2d.reshape(idx_pad_len)
-  if idx_pad_len > n:
-    out_flat = out_flat[:n]
-  return out_flat.reshape(orig_shape)
-
-
 def _relabel_logical_to_physical(
     topk_idx: jax.Array,
     l2p_map: jax.Array,
@@ -355,50 +140,14 @@ def _relabel_logical_to_physical(
     *,
     board_size: int,
 ) -> jax.Array:
-  """Maps selected logical expert ids `[t_local, topk]` to physical slots.
-
-  Supports:
-    * 1D `[e_logical]` permutation/map (`orig_to_slot[e]`).
-    * 2D `[e_logical, n_buckets]` replica table (`lut[e, bucket]`).
-    * 3D `[e_logical, num_boards, n_buckets]` board-aware quota-balanced
-      replica LUT (`rep_lut[e, src_board, bucket]`).
-
-  Args:
-    topk_idx: `[t_local, topk]` int32 selected logical expert ids.
-    l2p_map: 1D, 2D, or 3D int32 logical-to-physical slot mapping.
-    me: This shard's index.
-    board_size: Devices per board for 3D board-aware replica LUT indexing.
-
-  Returns:
-    `[t_local, topk]` int32 physical slot ids.
-  """
+  """Maps selected logical expert ids `[t_local, topk]` to physical slots."""
+  del me, board_size
   idx = topk_idx.astype(jnp.int32)
-  if l2p_map.ndim == 1:
-    return _pallas_lut_1d(l2p_map, idx)
-  t_local, topk = idx.shape
-  n_buckets = l2p_map.shape[-1]
-  t_iota = lax.broadcasted_iota(jnp.int32, (t_local, topk), 0)
-  k_iota = lax.broadcasted_iota(jnp.int32, (t_local, topk), 1)
-  hash_val = t_iota * 7 + k_iota
-  if n_buckets & (n_buckets - 1) == 0:
-    bucket = hash_val & (n_buckets - 1)
-    shift = n_buckets.bit_length() - 1
-    flat_idx = (idx << shift) | bucket
-  else:
-    bucket = lax.rem(hash_val, jnp.int32(n_buckets))
-    flat_idx = idx * n_buckets + bucket
-  if l2p_map.ndim == 3:
-    num_boards = l2p_map.shape[1]
-    src_board = lax.rem(me // board_size, jnp.int32(num_boards))
-    l2p_map = lax.dynamic_index_in_dim(
-        l2p_map, src_board, axis=1, keepdims=False
-    )
-  elif l2p_map.ndim != 2:
+  if l2p_map.ndim != 1:
     raise ValueError(
-        f"logical_to_physical_map must be 1D, 2D, or 3D; got {l2p_map.shape}"
+        f"logical_to_physical_map must be 1D; got {l2p_map.shape}"
     )
-  return _pallas_lut_1d(l2p_map.reshape(-1), flat_idx)
-
+  return l2p_map[idx]
 
 # Maximum SMEM bytes allowed for the fused token-gather image
 # (matches fused_kernel.tg_fused.MAX_IMAGE_SMEM_BYTES).
@@ -407,16 +156,11 @@ _FUSE_TG_MAX_SMEM_BYTES = 256 * 1024
 _SHARED_ACT_FNS = ("silu", "silu_and_mul_with_clamp", "gelu", "swigluoai")
 _SHARED_OVERLAP_MODES = ("auto", "dispatch", "routing_ag", "split")
 
-# De-Dup SparseCore forwards (dedup_sc_forward=True): set by
-# sc_sender.use_sc_dispatch(sc_forward=True) to sc_sender.sc_forward_start.
-_sc_forward_start = None
-
 # Layer options that may also arrive in `kernel_options`, so a serving stack
 # can set them through one JSON knob. They are popped before the rest goes to
 # the kernel builder; an explicit keyword argument wins.
 _LAYER_KERNEL_OPTION_KEYS = (
     "combine_dtype",
-    "dedup_combine",
     "direct_order",
     "wave_order",
     "ramp_ratio",
@@ -426,9 +170,6 @@ _LAYER_KERNEL_OPTION_KEYS = (
     "dedup_trace_scopes",
     "return_order",
     "push_from_vmem",
-    "dedup_sc_forward",
-    "dedup_sc_return",
-    "dedup_sc_combine",
 )
 
 
@@ -496,6 +237,13 @@ def _round_to(v: jax.Array, dtype: jnp.dtype) -> jax.Array:
   precision rewrites cannot drop the rounding however the program fuses:
   every intermediate has the value a separate `dtype` op boundary (vLLM's
   torch ops) would give it.
+
+  Args:
+    v: f32 values.
+    dtype: Target precision.
+
+  Returns:
+    `v` rounded to `dtype` precision, as f32.
   """
   v = v.astype(jnp.float32)
   info = jnp.finfo(dtype)
@@ -606,6 +354,20 @@ def _shared_ffn_local(
 
   Returns f32 values rounded to x.dtype (see `_round_to`), so a TP partial
   can be summed in f32 and rounded once, as a bf16 all-reduce does.
+
+  Args:
+    x: [tokens, hidden] activations.
+    ws1: Shared expert gate/up weights.
+    ws2: Shared expert down weights.
+    ws1_scale: Optional gate/up weight scales.
+    ws2_scale: Optional down weight scales.
+    ws_gate: Optional per-token sigmoid gate weights.
+    act_fn: Activation function name.
+    on_tpu: Whether running on TPU.
+    matmul_fn: Optional matmul override.
+
+  Returns:
+    [tokens, hidden] f32 shared expert output rounded to x.dtype.
   """
   if ws1.ndim == 3:
     ws1 = ws1[0]
@@ -722,7 +484,6 @@ def dedup_ep_moe(
     shared_expert_act_fn: str | None = None,
     shared_expert_overlap: str = "auto",
     shared_matmul_fn: Callable[..., jax.Array] | None = None,
-    dedup_sc_forward=False,
     direct_order=None,
     wave_order=None,
     ramp_ratio=None,
@@ -733,9 +494,6 @@ def dedup_ep_moe(
     return_order="ring",
     combine_dtype=None,
     push_from_vmem=None,
-    dedup_combine=False,
-    dedup_sc_return=False,
-    dedup_sc_combine=False,
     kernel_options: Mapping[str, Any] | None = None,
     combine_options: Mapping[str, Any] | None = None,
 ):
@@ -828,6 +586,10 @@ def dedup_ep_moe(
     rank: Optional [ep, 1] i32 shard index of every device, sharded over the
       mesh; None uses arange(ep).
     mesh_ep_ranks: EP rank at every mesh index, or None for identity.
+    logical_to_physical_map: Optional logical expert -> physical slot map (1-D),
+      or a replica lookup table (2-D/3-D), applied to the selected expert ids.
+    expert_placement: Optional [experts] slot -> logical expert placement;
+      converted to `logical_to_physical_map`. At most one of the two.
     scoring_fn: Router scoring function.
     score_bias: Optional selection bias added to the scores.
     hash_topk_ids: Optional [tokens, topk] precomputed expert ids.
@@ -840,7 +602,15 @@ def dedup_ep_moe(
     dedup_fwd_max_runs: Gateway forward runs per (served source, wave).
     ws1: Optional [hidden, 2 * Fs] shared expert gate/up weights.
     ws2: Optional [Fs, hidden] shared expert down weights.
-    dedup_sc_forward: Whether gateway K4 forwards run on the SparseCore.
+    ws1_scale: Optional shared expert gate/up weight scales (fp8).
+    ws2_scale: Optional shared expert down weight scales (fp8).
+    ws_gate: Optional per-token sigmoid gate weights of the shared expert.
+    shared_expert_sharded: Whether the shared expert weights are sharded over
+      the EP axis (tensor parallel) rather than replicated.
+    shared_expert_act_fn: Shared expert activation, or None for "silu".
+    shared_expert_overlap: Where the shared expert FFN overlaps the routed path:
+      "auto", "dispatch", "routing_ag" or "split".
+    shared_matmul_fn: Optional matmul used by the shared expert FFN.
     direct_order: Direct-send destination order (wave_dispatch.start), or None
       for its default.
     wave_order: Wave order ("rows" or "xboard"), or None for the default.
@@ -854,10 +624,9 @@ def dedup_ep_moe(
     combine_dtype: Return-wire / combine dtype override ("fp8" or "bf16"); None
       keeps the weight format's wire. "bf16" under fp8 is not bit-exact.
     push_from_vmem: Optional override for the VMEM-to-remote return push.
-    dedup_combine: Return pushes go to the local board's gateway, which reduces
-      the board partials before the cross-board return.
-    dedup_sc_return: Per-expert return pushes run on the SparseCore.
-    dedup_sc_combine: Gateway-combine cross-board sends run on the SparseCore.
+    kernel_options: Optional extra kernel builder options; may also carry the
+      layer options above (explicit arguments win).
+    combine_options: Optional extra combine kernel builder options.
 
   Returns:
     [tokens, hidden] output, sharded like x.
@@ -1146,11 +915,12 @@ def dedup_ep_moe(
       and shared_expert_act_fn is None
       and shared_matmul_fn is None
   )
-  shared_act = (
-      act_fn
-      if use_legacy_shared
-      else (shared_expert_act_fn if shared_expert_act_fn is not None else "silu")
-  )
+  if use_legacy_shared:
+    shared_act = act_fn
+  elif shared_expert_act_fn is not None:
+    shared_act = shared_expert_act_fn
+  else:
+    shared_act = "silu"
   if shared_expert_overlap == "auto":
     shared_overlap = (
         "dispatch"
@@ -1209,7 +979,6 @@ def dedup_ep_moe(
   if layer_opts:
     defaults = dict(
         combine_dtype=None,
-        dedup_combine=False,
         direct_order=None,
         wave_order=None,
         ramp_ratio=None,
@@ -1219,13 +988,9 @@ def dedup_ep_moe(
         dedup_trace_scopes=False,
         return_order="ring",
         push_from_vmem=None,
-        dedup_sc_forward=False,
-        dedup_sc_return=False,
-        dedup_sc_combine=False,
     )
     current = dict(
         combine_dtype=combine_dtype,
-        dedup_combine=dedup_combine,
         direct_order=direct_order,
         wave_order=wave_order,
         ramp_ratio=ramp_ratio,
@@ -1235,15 +1000,11 @@ def dedup_ep_moe(
         dedup_trace_scopes=dedup_trace_scopes,
         return_order=return_order,
         push_from_vmem=push_from_vmem,
-        dedup_sc_forward=dedup_sc_forward,
-        dedup_sc_return=dedup_sc_return,
-        dedup_sc_combine=dedup_sc_combine,
     )
     for k, v in layer_opts.items():
       if current[k] == defaults[k]:
         current[k] = v
     combine_dtype = current["combine_dtype"]
-    dedup_combine = current["dedup_combine"]
     direct_order = current["direct_order"]
     wave_order = current["wave_order"]
     ramp_ratio = current["ramp_ratio"]
@@ -1253,46 +1014,15 @@ def dedup_ep_moe(
     dedup_trace_scopes = current["dedup_trace_scopes"]
     return_order = current["return_order"]
     push_from_vmem = current["push_from_vmem"]
-    dedup_sc_forward = current["dedup_sc_forward"]
-    dedup_sc_return = current["dedup_sc_return"]
-    dedup_sc_combine = current["dedup_sc_combine"]
-  dedup_sc_forward = bool(dedup_sc_forward)
-  dedup_sc_return = bool(dedup_sc_return)
-  dedup_sc_combine = bool(dedup_sc_combine)
-  dedup_combine = bool(dedup_combine)
-  if (dedup_sc_forward or dedup_sc_return or dedup_sc_combine) and (
-      not dedup or _sc_forward_start is None
-  ):
-    raise ValueError(
-        "dedup_sc_forward/dedup_sc_return/dedup_sc_combine need dedup_topology"
-        " and the SparseCore dispatch"
-        " (sc_sender.wrap_layer(..., sc_forward=True))"
+  # The board size of board-aware return orders: the De-Dup topology's,
+  # else topology_board_size, else a return_board_size given directly in
+  # kernel_options.
+  if dedup_slots:
+    return_board_size = dedup_board_size
+  else:
+    return_board_size = int(topology_board_size) or int(
+        kernel_kw.get("return_board_size", 0)
     )
-  if dedup_sc_combine and not dedup_combine:
-    raise ValueError("dedup_sc_combine=True requires dedup_combine=True")
-  # The board size of board-aware return orders and the gateway combine: the
-  # De-Dup topology's, else topology_board_size, else a return_board_size
-  # given directly in kernel_options.
-  return_board_size = (
-      dedup_board_size
-      if dedup_slots
-      else int(topology_board_size)
-      or int(kernel_kw.get("return_board_size", 0))
-  )
-  if dedup_combine:
-    if (
-        return_board_size <= 0
-        or ep % return_board_size
-        or ep == return_board_size
-    ):
-      raise ValueError(
-          "dedup_combine=True requires >= 2 boards of return_board_size"
-          f" devices (ep={ep}, return_board_size={return_board_size})"
-      )
-    if fuse_tg:
-      raise ValueError("dedup_combine=True does not support fuse_tg_assemble")
-  if dedup_sc_return and fuse_tg:
-    raise ValueError("dedup_sc_return=True does not support fuse_tg_assemble")
   # Only non-default options reach the kernel builder, so the default build
   # (and its program name and cache entry) is unchanged.
   extra_kernel_kw: dict[str, Any] = {}
@@ -1302,29 +1032,12 @@ def dedup_ep_moe(
     extra_kernel_kw["trace_scopes"] = True
   if return_order != "ring":
     extra_kernel_kw["return_order"] = return_order
-  if return_order != "ring" or dedup_combine:
     extra_kernel_kw["return_board_size"] = int(return_board_size)
   if combine_dtype is not None:
     extra_kernel_kw["combine_dtype"] = combine_dtype
   if push_from_vmem is not None:
     extra_kernel_kw["push_from_vmem_override"] = bool(push_from_vmem)
-  if dedup_combine:
-    extra_kernel_kw["dedup_combine"] = True
-  if dedup_sc_return:
-    extra_kernel_kw["dedup_sc_return"] = True
-  if dedup_sc_forward:
-    extra_kernel_kw["dedup_sc_forward"] = True
   kernel_kw.update(extra_kernel_kw)
-  lane_blocks = hidden // HIDDEN_LANE_BLOCK
-  if combine_dtype == "bf16":
-    wire_dtype_resolved = jnp.bfloat16
-  elif combine_dtype == "fp8":
-    wire_dtype_resolved = jnp.float8_e4m3fn
-  else:
-    wire_dtype_resolved = form.wire_dtype
-  fp8_wire = jnp.dtype(cast(Any, wire_dtype_resolved)) == jnp.dtype(
-      jnp.float8_e4m3fn
-  )
   start_kw = {
       k: v
       for k, v in (
@@ -1337,15 +1050,7 @@ def dedup_ep_moe(
   }
   if start_kw and int(topology_board_size):
     start_kw["board_size"] = int(topology_board_size)
-  if dedup_combine:
-    static_recv_rows = align_up(
-        (ep // return_board_size) * t_local * topk
-        + (ROWBLK - 1) * e_total
-        + ROWBLK,
-        ROWBLK,
-    )
-  else:
-    static_recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
+  static_recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
   build_kw = dict(
       g_local=g_local,
       capacity=capacity,
@@ -1496,7 +1201,6 @@ def dedup_ep_moe(
     skip_block_hist = (
         fast_glue_v2
         and waves <= 2
-        and not dedup_combine
         and t_local * topk <= 1024
     )
     if skip_block_hist:
@@ -1546,7 +1250,6 @@ def dedup_ep_moe(
     early_enabled = getattr(wave_dispatch, "early_dispatch_enabled", None)
     use_early_dispatch = (
         early_enabled is not None
-        and not dedup_combine
         and not start_kw
         and early_enabled(waves=waves, dedup=dedup)
     )
@@ -1554,7 +1257,6 @@ def dedup_ep_moe(
         fast_glue_v2
         and waves == 1
         and not dedup
-        and not dedup_combine
         and not use_early_dispatch
     )
     if compact_w1_ag:
@@ -1568,7 +1270,6 @@ def dedup_ep_moe(
           hist_me,
       ])
       layout = (0, cnt_at, cnt_at + e_total)
-      weight_at = align_up(layout[-1], HIDDEN_LANE_BLOCK)
     else:
       exchange_quantized = form.quantized_activations and not fast_glue_v2
       layout = _exchange_layout(
@@ -1580,22 +1281,6 @@ def dedup_ep_moe(
           hist_me,
           layout,
       )
-      weight_at = align_up(layout[-1], HIDDEN_LANE_BLOCK)
-      if dedup_combine:
-        # The gateway combine weighs board partials, so the routing weights
-        # ride the same all-gather.
-        weight_bits_l = lax.bitcast_convert_type(
-            topk_weights.reshape(-1).astype(jnp.float32), jnp.int32
-        )
-        weight_pad = align_up(t_local * topk, HIDDEN_LANE_BLOCK) - (
-            t_local * topk
-        )
-        packed = jnp.concatenate([
-            packed,
-            jnp.zeros((weight_at - layout[-1],), jnp.int32),
-            weight_bits_l,
-            jnp.zeros((weight_pad,), jnp.int32),
-        ])
     exchange_width = packed.shape[0]
     wd_early = None
     if use_early_dispatch:
@@ -1622,7 +1307,6 @@ def dedup_ep_moe(
     async_ag_fn = getattr(wave_dispatch, "async_routing_ag_enabled", None)
     use_async_ag = (
         async_ag_fn is not None
-        and not dedup_combine
         and wd_early is None
         and async_ag_fn(waves=waves, dedup=dedup, t_local=t_local)
     )
@@ -1717,7 +1401,8 @@ def dedup_ep_moe(
           and shared_overlap == "split"
           and not use_legacy_shared
       ):
-        assert x_shared_ag is not None and ws1_l is not None and ws2_l is not None
+        assert x_shared_ag is not None
+        assert ws1_l is not None and ws2_l is not None
         shared_mid, shared_gscale = _shared_ffn_up(
             x_shared_ag,
             ws1_l,
@@ -1784,7 +1469,8 @@ def dedup_ep_moe(
           and shared_overlap == "split"
           and not use_legacy_shared
       ):
-        assert x_shared_ag is not None and ws1_l is not None and ws2_l is not None
+        assert x_shared_ag is not None
+        assert ws1_l is not None and ws2_l is not None
         shared_mid, shared_gscale = _shared_ffn_up(
             x_shared_ag,
             ws1_l,
@@ -1809,17 +1495,11 @@ def dedup_ep_moe(
     else:
       recv_cnt_w1 = None
       pairs_g, _, rows_by_dest = _unpack_routing_exchange(
-          exchange[:, : layout[-1]] if dedup_combine else exchange,
+          exchange,
           layout,
           t_local,
           topk,
           e_total,
-      )
-    weights_g = None
-    if dedup_combine:
-      weights_g = lax.bitcast_convert_type(
-          lax.slice(exchange, (0, weight_at), (ep, weight_at + t_local * topk)),
-          jnp.float32,
       )
 
     # ------------------------------------------------------------------
@@ -1867,32 +1547,6 @@ def dedup_ep_moe(
           recv_cnt_override=recv_cnt_w1,
           **start_kw,
       )
-    # SparseCore return / gateway-combine staging buffers (SparseCore path).
-    sc_bufs = ()
-    if dedup_sc_return:
-      sc_bufs += (
-          wave_dispatch._uninit_hbm(  # pylint: disable=protected-access
-              (static_recv_rows, lane_blocks, HIDDEN_LANE_BLOCK),
-              wire_dtype_resolved,
-          ),
-          wave_dispatch._uninit_hbm(  # pylint: disable=protected-access
-              (ragged_stride, lane_blocks, HIDDEN_LANE_BLOCK),
-              wire_dtype_resolved,
-          ),
-      )
-    if dedup_sc_combine:
-      rem_boards = (ep // return_board_size) - 1
-      sc_bufs += (
-          wave_dispatch._uninit_hbm(  # pylint: disable=protected-access
-              (rem_boards * t_local, lane_blocks, HIDDEN_LANE_BLOCK),
-              x_l.dtype,
-          ),
-          wave_dispatch._uninit_hbm(  # pylint: disable=protected-access
-              (rem_boards * t_local, lane_blocks, HIDDEN_LANE_BLOCK),
-              x_l.dtype,
-          ),
-      )
-    extra = ((weights_g,) if dedup_combine else ()) + sc_bufs
     # The barrier makes every table op below consume a value the start
     # kernel produced, so none can be hoisted in front of it. The
     # weight-scale relayouts ride it too, so they also land under the
@@ -1934,16 +1588,9 @@ def dedup_ep_moe(
       g_arrays = (pairs_g, local_blocks, block_hist_carry, rows_by_dest)
     if dedup:
       wave_of_b = wd.wave_of
-      if extra:
-        (g_arrays, wave_of_b, w1s_l, w2s_l, extra), fut = (
-            lax.optimization_barrier(
-                ((g_arrays, wave_of_b, w1s_l, w2s_l, extra), wd.fut)
-            )
-        )
-      else:
-        (g_arrays, wave_of_b, w1s_l, w2s_l), fut = lax.optimization_barrier(
-            ((g_arrays, wave_of_b, w1s_l, w2s_l), wd.fut)
-        )
+      (g_arrays, wave_of_b, w1s_l, w2s_l), fut = lax.optimization_barrier(
+          ((g_arrays, wave_of_b, w1s_l, w2s_l), wd.fut)
+      )
       wd = wd._replace(fut=fut, wave_of=wave_of_b)
       # The gateway's forward tables are built after the start kernel,
       # so they overlap the dispatch DMAs in flight.
@@ -1957,34 +1604,10 @@ def dedup_ep_moe(
           min_fanout=dedup_min_fanout,
       )
     else:
-      if extra:
-        (g_arrays, w1s_l, w2s_l, extra), fut = lax.optimization_barrier(
-            ((g_arrays, w1s_l, w2s_l, extra), wd.fut)
-        )
-      else:
-        (g_arrays, w1s_l, w2s_l), fut = lax.optimization_barrier(
-            ((g_arrays, w1s_l, w2s_l), wd.fut)
-        )
+      (g_arrays, w1s_l, w2s_l), fut = lax.optimization_barrier(
+          ((g_arrays, w1s_l, w2s_l), wd.fut)
+      )
       wd = wd._replace(fut=fut)
-    if dedup_combine:
-      weights_g, sc_bufs = extra[0], extra[1:]
-    else:
-      sc_bufs = extra
-    b_idx = 0
-    if dedup_sc_return:
-      recv_ret_buf, contrib_buf = sc_bufs[b_idx], sc_bufs[b_idx + 1]
-      b_idx += 2
-    else:
-      recv_ret_buf = contrib_buf = None
-    if dedup_sc_combine:
-      send_rem_buf, recv_rem_buf = sc_bufs[b_idx], sc_bufs[b_idx + 1]
-    else:
-      send_rem_buf = recv_rem_buf = None
-    if dedup_sc_forward and not (dedup_sc_return or dedup_sc_combine):
-      # The gateway K4 forwards, issued from the SparseCore as each stage
-      # run lands (the fused kernel is built without them).
-      assert _sc_forward_start is not None
-      _sc_forward_start(wd, ep=ep)
     if has_shared_expert and shared_overlap == "dispatch":
       ws1_l, ws2_l, ws1s_l, ws2s_l, wsg_l = g_arrays[4:]
       x_shared_disp = x_raw if shared_expert_sharded else x_l
@@ -2034,7 +1657,7 @@ def dedup_ep_moe(
     # lists, so the routing plan's slab rows (and, on an unquantized wire,
     # its mirror positions) are unused and dead-code-eliminated.
     nw = 2 if form.quantized_activations else 1
-    if fast_glue and not dedup_combine:
+    if fast_glue:
       skt = fused_host.build_shard_kernel_tables(
           gathered,
           me,
@@ -2059,9 +1682,7 @@ def dedup_ep_moe(
       rbd_me_fast = None
       counts_fast = None
       routing_kw = {}
-      if dedup_combine:
-        routing_kw["skip_pos"] = True
-      if getattr(wave_dispatch, "COMPACT_PLAN", False) or dedup_combine:
+      if getattr(wave_dispatch, "COMPACT_PLAN", False):
         routing_kw["skip_slab_row"] = True
       routing = build_routing_tables_sharded(
           None,
@@ -2161,63 +1782,22 @@ def dedup_ep_moe(
     # Fewest rows first, the order the waves were laid out in, which the
     # kernel's per-wave wait keys on; empty experts come last.
     visit = lax.dynamic_index_in_dim(wd.visit_order, me, axis=0, keepdims=False)
-    gw_pos = gw_coef = gw_meta = gw_mirror = None
-    if dedup_combine:
-      assert routing is not None
-      # Return pushes go to the local board's gateway gw(s, my_b), which
-      # reduces the board partials before the cross-board return.
-      gw_push_dst, counts, gw_recv_base_flat = (
-          output_reduce.shard_gateway_return_tables(  # pyrefly: ignore[missing-attribute]
-              routing,
-              expert_rows,
-              me,
-              e_total=e_total,
-              ep=ep,
-              board_size=return_board_size,
-          )
-      )
-      assert weights_g is not None
-      gw_tables = output_reduce.build_gateway_combine_tables(  # pyrefly: ignore[missing-attribute]
-          gw_recv_base_flat,
-          g_arrays[0],
-          weights_g,
-          me,
-          e_total=e_total,
-          ep=ep,
-          board_size=return_board_size,
-          t_local=t_local,
-          topk=topk,
-          block=block,
-          sentinel_row=recv_rows - 1,
-          **(
-              dict(
-                  mirror_tile_m=capacity,
-                  run_start_aligned=routing.run_start_aligned,
-              )
-              if fp8_wire
-              else {}
-          ),
-      )
-      gw_pos, gw_coef, gw_meta = gw_tables[:3]
-      gw_mirror = gw_tables[3] if fp8_wire else None
-      push_dst_blocks = gw_push_dst
+    # One pass builds every count the kernel needs, still spread over
+    # the expert-parallel axis; the kernel's scalar core closes them.
+    if counts_fast is not None:
+      counts = counts_fast
     else:
-      # One pass builds every count the kernel needs, still spread over
-      # the expert-parallel axis; the kernel's scalar core closes them.
-      if counts_fast is not None:
-        counts = counts_fast
-      else:
-        counts = shard_count_vector(
-            routing, expert_rows, me, e_total=e_total, ep=ep
-        )
-      if kernel_tables_fast is not None:
-        push_dst_blocks = kernel_tables_fast[3]
-      else:
-        assert block_tables is not None
-        push_dst_blocks = block_tables[5]
+      counts = shard_count_vector(
+          routing, expert_rows, me, e_total=e_total, ep=ep
+      )
+    if kernel_tables_fast is not None:
+      push_dst_blocks = kernel_tables_fast[3]
+    else:
+      assert block_tables is not None
+      push_dst_blocks = block_tables[5]
 
     # ------------------------------------------------------------------
-    # Step 6: Fused EP MoE Pallas kernel and outgoing send drain.
+    # Step 6: Fused De-Dup MoE Pallas kernel and outgoing send drain.
     # ------------------------------------------------------------------
     # The kernel takes four of the seven transport tables and one of the
     # three push tables. The two totals are rows of `counts`, and three
@@ -2244,64 +1824,6 @@ def dedup_ep_moe(
           fwd_tab=smem_ops.fwd_tab,
           fwd_cnt=smem_ops.fwd_cnt,
           stage_sems=wd.stage_sems,
-      )
-    f_idx = 11
-    ret_tab = None
-    if dedup_sc_return:
-      sc_ret_sems, ret_recv_sem = wd.fut[f_idx], wd.fut[f_idx + 1]
-      f_idx += 2
-      n_visit_1d = counts[fused_host.COUNT_VISITS].sum(keepdims=True)
-      dest_order = lax.rem(
-          me + 1 + jnp.arange(ep, dtype=jnp.int32), jnp.int32(ep)
-      )
-      if dedup_combine:
-        my_b_base = lax.div(
-            me, jnp.int32(return_board_size)
-        ) * jnp.int32(return_board_size)
-        ret_target_dev = my_b_base + lax.rem(
-            dest_order, jnp.int32(return_board_size)
-        )
-      else:
-        ret_target_dev = dest_order
-      v_idx = visit[:, None]
-      d_idx = dest_order[None, :]
-      ret_src_rows = (kernel_tables[2][v_idx, d_idx] * ROWBLK).reshape(-1)
-      ret_dst_rows = (push_dst_blocks[v_idx, d_idx] * ROWBLK).reshape(-1)
-      ret_true_rows = jnp.where(
-          kernel_tables[1][v_idx, d_idx] > 0, kernel_tables[4][v_idx, d_idx], 0
-      ).reshape(-1)
-      ret_tab = jnp.concatenate([
-          n_visit_1d,
-          ret_target_dev,
-          ret_src_rows,
-          ret_dst_rows,
-          ret_true_rows,
-      ]).astype(jnp.int32)
-      wave_kw.update(
-          recv_buf=recv_ret_buf,
-          contrib_buf=contrib_buf,
-          ret_recv_sem=ret_recv_sem,
-          sc_ret_sems=sc_ret_sems,
-      )
-    if dedup_sc_combine:
-      sc_comb_sems, comb_recv_sem = wd.fut[f_idx], wd.fut[f_idx + 1]
-    else:
-      sc_comb_sems = comb_recv_sem = None
-    if dedup_sc_forward and (dedup_sc_return or dedup_sc_combine):
-      assert _sc_forward_start is not None
-      comb_tb = output_reduce.combine_step_tokens(t_local) or t_local
-      _sc_forward_start(
-          wd,
-          ep=ep,
-          ret_tab=ret_tab,
-          contrib_buf=contrib_buf,
-          recv_ret_buf=recv_ret_buf,
-          g_local=g_local,
-          send_rem_buf=send_rem_buf,
-          recv_rem_buf=recv_rem_buf,
-          board_size=return_board_size,
-          t_local=t_local,
-          comb_tb=comb_tb,
       )
     # Loop-safe scales (see the docstring): the small per-expert tables
     # leave this function as products with a per-call value, never as the
@@ -2332,11 +1854,7 @@ def dedup_ep_moe(
         **wave_kw,
         **tg_kw,
     )
-    if dedup_sc_return:
-      order_after = wave_dispatch.finish(wd, arrival_scales, ep=ep)
-    else:
-      arrivals = wave_dispatch.finish(wd, arrivals, ep=ep)
-      order_after = None
+    arrivals = wave_dispatch.finish(wd, arrivals, ep=ep)
 
     # ------------------------------------------------------------------
     # Step 7: Arrival combine, shared expert FFN, and TP restore.
@@ -2358,30 +1876,7 @@ def dedup_ep_moe(
       )
       shared_y = _round_to(shared_y, x_l.dtype)
     # The destination's own table: one arrival row per selection slot.
-    combine_extra = {} if order_after is None else dict(order_after=order_after)
-    if dedup_combine:
-      assert gw_pos is not None and gw_coef is not None and gw_meta is not None
-      gw_extra = dict(combine_extra)
-      if fp8_wire:
-        gw_extra.update(arrival_scales=arrival_scales, mirror_pos_sorted=gw_mirror)
-      combined = output_reduce.combine_gateway_arrivals(  # pyrefly: ignore[missing-attribute]
-          arrivals,
-          gw_pos,
-          gw_coef,
-          gw_meta,
-          t_local=t_local,
-          topk=topk,
-          ep=ep,
-          board_size=return_board_size,
-          out_dtype=x_l.dtype,
-          sc_combine=dedup_sc_combine,
-          send_rem_buf=send_rem_buf,
-          recv_rem_buf=recv_rem_buf,
-          comb_recv_sem=comb_recv_sem,
-          sc_comb_sems=sc_comb_sems,
-          **gw_extra,
-      )
-    elif combine_kw:
+    if combine_kw:
       orig_cbuild = output_reduce.build_combine_kernel
       output_reduce.build_combine_kernel = functools.partial(
           orig_cbuild, **combine_kw
@@ -2394,7 +1889,6 @@ def dedup_ep_moe(
             mirror_pos_arr,
             topk_weights,
             x_l.dtype,
-            **combine_extra,
         )
       finally:
         output_reduce.build_combine_kernel = orig_cbuild
@@ -2406,7 +1900,6 @@ def dedup_ep_moe(
           mirror_pos_arr,
           topk_weights,
           x_l.dtype,
-          **combine_extra,
       )
     # Masked rows (row_routes=False) never route or receive valid arrivals, so
     # their combine inputs may read unwritten HBM (NaN * 0.0 = NaN); zero them
@@ -2527,10 +2020,6 @@ def dedup_ep_moe(
       shared_overlap,
       use_legacy_shared,
       shared_matmul_fn,
-      dedup_sc_forward,
-      dedup_sc_return,
-      dedup_sc_combine,
-      _sc_forward_start,
       tuple(sorted(start_kw.items())),
       tuple(sorted(extra_kernel_kw.items())),
       kernel_opt_key,

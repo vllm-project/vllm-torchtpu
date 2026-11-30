@@ -68,16 +68,12 @@ def _build_dedup_moe_kernel(
     fuse_tg_assemble=False,
     tg_land_rows=0,
     tg_n_tokens=0,
-    dedup_sc_forward=False,
     fwd_lookahead=0,
     trace_scopes=False,
     return_order="ring",
     return_board_size=0,
     combine_dtype=None,
     push_from_vmem_override=None,
-    dedup_combine=False,
-    dedup_sc_return=False,
-    sc_return_subcores=4,
     progressive_push_lag=2,
     lhs_issue_unroll=False,
     prologue_full_prefetch=False,
@@ -115,12 +111,6 @@ def _build_dedup_moe_kernel(
   dedup_fwd_max_runs is the table depth per (sigma, issue wave), and
   dedup_board_size the devices per board of the De-Dup topology.
 
-  dedup_sc_forward=True leaves the gateway K4 forwards to a SparseCore
-  kernel running beside this one (sc_sender.sc_forward_start): this
-  kernel neither waits on `stage_sems` nor issues or drains any forward.
-  Receivers are unchanged: the SparseCore signals the same `wave_sems` with
-  the same byte counts. Same bits.
-
   wait_for_exchange=False (CPU interpret tests only) builds the same kernel
   for a token buffer that is already complete: no dispatch table or wave
   semaphores, no wave waits and no De-Dup forwarding (dedup_slots must be
@@ -144,6 +134,17 @@ def _build_dedup_moe_kernel(
     dedup_fwd_max_runs: Gateway forward runs per (served source, wave).
     dedup_board_size: Devices per board of the De-Dup topology.
     wait_for_exchange: False for builds on a complete token buffer.
+    evenly_distribute_critical_nodes: Ask XLA to spread critical DMA nodes
+      evenly (scheduling only).
+    annotate_no_hazard: Mark the parity-buffered staging refs as hazard free,
+      since DMA semaphores already order them.
+    defer_remote_push: Defer the remote return pushes of a tile by one more
+      tile.
+    branchless_gather_window: Use one two-slot token-gather window indexed by
+      slot instead of two windows.
+    loop_ep_push: Issue the per-destination return pushes from a loop over ep.
+    epilogue_barrier: End the kernel with an all-device barrier.
+    num_height_rungs: Tail-tile height rungs.
     early_weight_refill: Issue each weight refill at the head of the
       refilled-for expert's predecessor's priming (before its wave, gather
       window and weight waits) rather than after the computing expert's
@@ -157,23 +158,33 @@ def _build_dedup_moe_kernel(
       slabs only: the token image lives in SMEM.
     tg_land_rows: Height of the landed-list buffer (fuse_tg_assemble).
     tg_n_tokens: Tokens in the slab, the token clip bound (fuse_tg_assemble).
-    dedup_sc_forward: Leave the gateway forwards to a SparseCore kernel.
     fwd_lookahead: Gateway forwarding wave lookahead.
     trace_scopes: Emit named_scope trace regions.
     return_order: Order of per-expert return pushes.
-    return_board_size: Board size for board_stripe return order or
-      dedup_combine.
+    return_board_size: Board size for board_stripe return order.
     combine_dtype: Optional return-wire and combine dtype override ("fp8" or
       "bf16"; None uses the weight format's default wire dtype).
     push_from_vmem_override: Optional override for `push_from_vmem`.
-    dedup_combine: Whether return pushes target the local board's gateway `gw(s,
-      my_b)`.
-    dedup_sc_return: Leave per-expert return pushes to a SparseCore kernel.
-    sc_return_subcores: SparseCore vector subcores for `dedup_sc_return`.
     progressive_push_lag: Tiles a progressive push trails compute by (2, or
-      1 for tighter overlap; bit-exact).
+      1 to overlap more; bit-exact).
     lhs_issue_unroll: Issue activation-row DMAs from an unrolled lax.switch
       over the live blocks (bit-exact).
+    prologue_full_prefetch: Start min(nbuf, g_local) weight slots in the
+      prologue instead of min(prefetch_distance, g_local).
+    fuse_tg_copy: Fuse the token and scale image copy loops of the fused
+      token-gather assembly.
+    split_weight_waits: Wait for the up and down weights separately, right
+      before each matmul.
+    prime_before_ship: On the VMEM return push, prime the next expert before
+      shipping the tile.
+    overlap_prologue_sync: Overlap the prologue table copies with the
+      token-gather assembly and the barrier.
+    decode_only_opts: Apply the decode optimizations above only on decode builds
+      (push_from_vmem and waves <= 2).
+    chunked_epilogue: Chunk the down projection into a 3-D VMEM buffer and fuse
+      the fp8 row quantization (fp8 only).
+    chunked_epilogue_decode: Keep chunked_epilogue on decode builds when
+      decode_only_opts is set.
 
   Returns:
     `fn(...)`, the host wrapper that validates the operands and calls the
@@ -207,16 +218,12 @@ def _build_dedup_moe_kernel(
       fuse_tg_assemble=fuse_tg_assemble,
       tg_land_rows=tg_land_rows,
       tg_n_tokens=tg_n_tokens,
-      dedup_sc_forward=dedup_sc_forward,
       fwd_lookahead=fwd_lookahead,
       trace_scopes=trace_scopes,
       return_order=return_order,
       return_board_size=return_board_size,
       combine_dtype=combine_dtype,
       push_from_vmem_override=push_from_vmem_override,
-      dedup_combine=dedup_combine,
-      dedup_sc_return=dedup_sc_return,
-      sc_return_subcores=sc_return_subcores,
       progressive_push_lag=progressive_push_lag,
       lhs_issue_unroll=lhs_issue_unroll,
       prologue_full_prefetch=prologue_full_prefetch,
@@ -252,16 +259,13 @@ def _build_dedup_moe_kernel(
       + int(cfg.has_w1_bias)
       + int(cfg.has_w2_bias)
       + int(cfg.wait_for_exchange)  # the dispatch table
-      + int(cfg.tc_dedup)  # stage_hbm
-      + 2 * int(cfg.sc_ret)  # recv_hbm and contrib_hbm
+      + int(cfg.dedup)  # stage_hbm
   )
   if fused_tg:
     # token_gather and the activation-scale slab are built in the kernel;
     # the landed-list buffer comes in instead.
     n_inputs += 1 - 1 - int(cfg.has_ls_vm)
-  n_prefetch = config.N_PREFETCH + 3 * int(cfg.tc_dedup) + 2 * int(fused_tg)
-  if fused_tg and cfg.sc_ret:
-    raise ValueError("fuse_tg_assemble and dedup_sc_return are exclusive")
+  n_prefetch = config.N_PREFETCH + 3 * int(cfg.dedup) + 2 * int(fused_tg)
   if fused_tg:
     scratch = scratch + tuple(
         tg_fused.scratch_shapes(
@@ -279,23 +283,6 @@ def _build_dedup_moe_kernel(
       if fused_tg and cfg.wait_for_exchange
       else []
   )
-  if cfg.sc_ret:
-    # SparseCore Pallas (newer jax only); imported here so the default path
-    # never needs it.
-    from jax.experimental.pallas import tpu_sc as plsc  # pylint: disable=g-import-not-at-top
-
-    scm_ret = plsc.VectorSubcoreMesh(
-        core_axis_name="cae_core",
-        subcore_axis_name="cae_sub",
-        num_cores=1,
-        num_subcores=cfg.sc_return_subcores,
-    )
-    sc_ret_sem_specs = [
-        pl.BlockSpec(memory_space=pltpu.SEMAPHORE),
-        pl.BlockSpec(memory_space=pltpu.SEMAPHORE @ scm_ret),
-    ]
-  else:
-    sc_ret_sem_specs = []
 
   def make_call(recv_rows):
     """The pallas_call for this build, at this arrival-buffer height."""
@@ -309,49 +296,35 @@ def _build_dedup_moe_kernel(
     wire = cfg.wire_dtype or cfg.form.wire_dtype
     scale_sublanes = max(1, cfg.tile_m // fused_host.HIDDEN_LANE_BLOCK)
     scale_cols = cfg.tile_m // scale_sublanes
-    if cfg.sc_ret:
-      out_shape = [
-          jax.ShapeDtypeStruct(
-              (
-                  fused_host.arrival_mirror_rows(
-                      recv_rows, ep * g_local, cfg.tile_m
-                  )
-                  * scale_sublanes,
-                  scale_cols,
-              ),
-              jnp.float32,
-          ),
-      ]
-    else:
-      out_shape = [
-          jax.ShapeDtypeStruct(
-              (recv_rows, cfg.lane_blocks, fused_host.HIDDEN_LANE_BLOCK), wire
-          ),
-          jax.ShapeDtypeStruct(
-              (
-                  fused_host.arrival_mirror_rows(
-                      recv_rows, ep * g_local, cfg.tile_m
-                  )
-                  * scale_sublanes,
-                  scale_cols,
-              ),
-              jnp.float32,
-          ),
-          jax.ShapeDtypeStruct(
-              (contrib_rows, cfg.lane_blocks, fused_host.HIDDEN_LANE_BLOCK),
-              wire,
-          ),
-          jax.ShapeDtypeStruct(
-              (
-                  fused_host.contrib_mirror_rows(
-                      contrib_rows, g_local, cfg.tile_m
-                  )
-                  * scale_sublanes,
-                  scale_cols,
-              ),
-              jnp.float32,
-          ),
-      ]
+    out_shape = [
+        jax.ShapeDtypeStruct(
+            (recv_rows, cfg.lane_blocks, fused_host.HIDDEN_LANE_BLOCK), wire
+        ),
+        jax.ShapeDtypeStruct(
+            (
+                fused_host.arrival_mirror_rows(
+                    recv_rows, ep * g_local, cfg.tile_m
+                )
+                * scale_sublanes,
+                scale_cols,
+            ),
+            jnp.float32,
+        ),
+        jax.ShapeDtypeStruct(
+            (contrib_rows, cfg.lane_blocks, fused_host.HIDDEN_LANE_BLOCK),
+            wire,
+        ),
+        jax.ShapeDtypeStruct(
+            (
+                fused_host.contrib_mirror_rows(
+                    contrib_rows, g_local, cfg.tile_m
+                )
+                * scale_sublanes,
+                scale_cols,
+            ),
+            jnp.float32,
+        ),
+    ]
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -364,11 +337,10 @@ def _build_dedup_moe_kernel(
             )
             + (
                 [pl.BlockSpec(memory_space=pltpu.SEMAPHORE)]
-                if cfg.tc_dedup
+                if cfg.dedup
                 else []
             )
-            + tg_sem_spec
-            + sc_ret_sem_specs,
+            + tg_sem_spec,
             out_specs=[hbm] * len(out_shape),
             scratch_shapes=scratch,
             grid=(),
@@ -421,10 +393,6 @@ def _build_dedup_moe_kernel(
       tg_runs: Any = None,
       tg_meta: Any = None,
       tg_sem: Any = None,
-      recv_buf: Any = None,
-      contrib_buf: Any = None,
-      ret_recv_sem: Any = None,
-      sc_ret_sems: Any = None,
   ):
     """The served ragged transport form; returns arrivals and scales.
 
@@ -462,10 +430,6 @@ def _build_dedup_moe_kernel(
       tg_meta: fuse_tg_assemble: [1 + ep] i32 list wait counts.
       tg_sem: fuse_tg_assemble: the start kernel's list semaphore, or None
         when the lists are already complete.
-      recv_buf: Shared HBM arrival buffer (`dedup_sc_return=True`).
-      contrib_buf: Shared HBM contribution slab (`dedup_sc_return=True`).
-      ret_recv_sem: Return arrival semaphore on TC (`dedup_sc_return=True`).
-      sc_ret_sems: Per-visit ready semaphores on SC (`dedup_sc_return=True`).
 
     Returns:
       (arrivals, arrival scales).
@@ -550,7 +514,7 @@ def _build_dedup_moe_kernel(
     # rank >= 2 SMEM array to 128 words, and a [S*W*128, 4] forward table
     # would then exceed XLA's callee share of SMEM.
     dedup_smem_args = ()
-    if cfg.tc_dedup:
+    if cfg.dedup:
       dedup_smem_args = (
           stage_tab.astype(jnp.int32).reshape(-1),
           memory_ref.flatten_fwd_tab_smem(fwd_tab),
@@ -558,22 +522,9 @@ def _build_dedup_moe_kernel(
       )
     dedup_hbm_args = (
         (stage.reshape(-1, cfg.lane_blocks, fused_host.HIDDEN_LANE_BLOCK),)
-        if cfg.tc_dedup
+        if cfg.dedup
         else ()
     )
-    if cfg.sc_ret:
-      sc_ret_hbm_args = (
-          recv_buf.reshape(
-              recv_rows, cfg.lane_blocks, fused_host.HIDDEN_LANE_BLOCK
-          ),
-          contrib_buf.reshape(
-              cfg.ragged_rows_alloc,
-              cfg.lane_blocks,
-              fused_host.HIDDEN_LANE_BLOCK,
-          ),
-      )
-    else:
-      sc_ret_hbm_args = ()
     prefetch_args = (
         *tables,
         expert_rows.astype(jnp.int32),
@@ -625,7 +576,7 @@ def _build_dedup_moe_kernel(
     smem_scratch_shapes = (
         gather_smem_shapes
         + ([(4 * ep * waves,), (1,)] if cfg.wait_for_exchange else [])
-        + ([(1,)] if cfg.tc_dedup else [])
+        + ([(1,)] if cfg.dedup else [])
         + (
             [(tg_fused.image_rows(cfg.ragged_rows_alloc, cfg.tile_m), 128)]
             if fused_tg
@@ -657,14 +608,10 @@ def _build_dedup_moe_kernel(
         *biases,
         *dedup_hbm_args,
         *tg_hbm_args,
-        *sc_ret_hbm_args,
         *((wave_sems,) if cfg.wait_for_exchange else ()),
-        *((stage_sems,) if cfg.tc_dedup else ()),
+        *((stage_sems,) if cfg.dedup else ()),
         *tg_sem_args,
-        *((ret_recv_sem, sc_ret_sems) if cfg.sc_ret else ()),
     )
-    if cfg.sc_ret:
-      return recv_buf, res[0]
     recv, rscl = res[:2]  # The contribution slab and its scales are scratch.
     return recv, rscl
 

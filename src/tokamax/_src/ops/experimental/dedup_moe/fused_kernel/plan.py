@@ -132,6 +132,8 @@ def vmem_scratch_arrays(
     has_w2_bias: Whether the down bias is resident.
     wire_dtype: Optional override of the return-wire / combine dtype (e.g.
       `jnp.bfloat16` on `fp8` weights).
+    chunked_epilogue: Whether the chunked W2 epilogue scratch (`down_vm` and its
+      row-scale buffers) is allocated.
 
   Returns:
     A list of (name, shape, dtype).
@@ -253,6 +255,8 @@ def vmem_tile_body_arrays(
     inter: Expert FFN width.
     weight_format: fp8 or bf16.
     wire_dtype: Optional override of the return-wire dtype.
+    chunked_epilogue: Whether the chunked W2 epilogue scratch (`down_vm` and its
+      row-scale buffers) is allocated.
 
   Returns:
     A list of (name, shape, dtype).
@@ -332,6 +336,8 @@ def vmem_estimate_bytes(
     has_w2_bias: Whether the down bias is resident.
     info: Device record, or None to query it.
     wire_dtype: Optional override of the return-wire dtype.
+    chunked_epilogue: Whether the chunked W2 epilogue scratch (`down_vm` and its
+      row-scale buffers) is allocated.
 
   Returns:
     An upper bound on the VMEM bytes.
@@ -402,6 +408,8 @@ def fit_weight_slots(
     info: Device record, or None to query it.
     limit: VMEM budget in bytes, or None for vmem_limit(info).
     wire_dtype: Optional override of the return-wire dtype.
+    chunked_epilogue: Whether the chunked W2 epilogue scratch (`down_vm` and its
+      row-scale buffers) is allocated.
 
   Returns:
     The WeightSlots of the deepest fitting distance, or the distance-zero

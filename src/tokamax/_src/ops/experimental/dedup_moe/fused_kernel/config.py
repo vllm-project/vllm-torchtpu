@@ -174,7 +174,6 @@ class FusedKernelConfig:
   fuse_tg_assemble: bool = False
   tg_land_rows: int = 0
   tg_n_tokens: int = 0
-  dedup_sc_forward: bool = False
   # EXPERIMENTAL: a gateway also forwards the staged rows of the next
   # `fwd_lookahead` waves whenever it waits for a wave (0: forward wave w only
   # when it waits for w itself).
@@ -196,14 +195,7 @@ class FusedKernelConfig:
   # and combine_arrivals run in bf16 without wire requantization or scale
   # mirror DMAs).
   wire_dtype: object = None
-  # De-Dup Combine: push expert return rows over intra-board K4 links to
-  # gw(s, my_b) = my_b * return_board_size + (s % return_board_size).
-  dedup_combine: bool = False
-  # SparseCore return-push orchestration: leave per-expert return pushes to a
-  # SparseCore kernel running beside this one.
-  dedup_sc_return: bool = False
-  sc_return_subcores: int = 4
-  # Tuned overlap options (opt-in, bit-exact):
+  # Return-push schedule options (opt-in, bit-exact):
   # push_from_vmem_forced: push_from_vmem came from an explicit override (the
   # kernel name only tags `_pv` then, so default names are unchanged).
   push_from_vmem_forced: bool = False
@@ -214,7 +206,8 @@ class FusedKernelConfig:
   # lhs_issue_unroll: issue a tile's activation-row DMAs from a lax.switch over
   # live_blocks (each branch fully unrolled) instead of a fori_loop.
   lhs_issue_unroll: bool = False
-  # 0014 decode M01 optimizations (opt-in, strictly bit-exact):
+  # Decode prologue / weight-prefetch optimizations (opt-in, strictly
+  # bit-exact):
   # prologue_full_prefetch: start min(nbuf, g_local) weight slots in prologue
   # instead of min(prefetch_distance, g_local) so all 3 slots stream during
   # tg_fused + barrier + wave-0 wait.
@@ -224,7 +217,8 @@ class FusedKernelConfig:
   # split_weight_waits: wait w1+w1s before w1 matmul and w2+w2s right before
   # w2 matmul so w1 matmul + activation + requant overlap the w2 DMA tail.
   split_weight_waits: bool = False
-  # Phase-2 decode M01 optimizations (opt-in, strictly bit-exact):
+  # Decode expert-priming and prologue-sync optimizations (opt-in, strictly
+  # bit-exact):
   # prime_before_ship: on push_from_vmem (decode), prime the next expert
   # (weight_refill + lhs_issue_tile) before ship_tile's remote DMAs while
   # remaining compatible with progressive_push_lag=1 on push_from_vmem=False.
@@ -233,11 +227,13 @@ class FusedKernelConfig:
   # across tg_fused + all_pairs_barrier, hoist single-wave wait_wave(0), and
   # inline <=2-tile short runs in tg_fused._copy_run_pair.
   overlap_prologue_sync: bool = False
-  # decode_only_opts: when True in a global kernel_options dict, scope decode
-  # M01 knobs (ewr, pf3, ftc, sww, pbs, ops) strictly to decode
-  # (push_from_vmem and waves <= 2), keeping W>=4 prefill free of M01 overhead,
-  # and disable prefill-oriented chunked_epilogue on decode (unless
-  # chunked_epilogue_decode=True, the pre-0026 behaviour: CE on every bucket).
+  # decode_only_opts: when True in a global kernel_options dict, scope the
+  # decode optimizations above (early_weight_refill, prologue_full_prefetch,
+  # fuse_tg_copy, split_weight_waits, prime_before_ship,
+  # overlap_prologue_sync) strictly to decode (push_from_vmem and waves <= 2),
+  # keeping W>=4 prefill free of their overhead, and disable prefill-oriented
+  # chunked_epilogue on decode (unless chunked_epilogue_decode=True, which
+  # keeps chunked_epilogue on every bucket).
   decode_only_opts: bool = False
   # chunked_epilogue: N-chunk W2 into 3D VMEM `down_vm` (overlapping amax +
   # 3D layout repack with W2 MXU) and fuse FP8 rowquant directly into `out_vm`
@@ -247,18 +243,6 @@ class FusedKernelConfig:
   @property
   def dedup(self) -> bool:
     return self.dedup_slots > 0
-
-  @property
-  def sc_fwd(self) -> bool:
-    return self.dedup_sc_forward
-
-  @property
-  def tc_dedup(self) -> bool:
-    return self.dedup and not self.sc_fwd
-
-  @property
-  def sc_ret(self) -> bool:
-    return self.dedup_sc_return
 
   @property
   def fwd_max_runs(self) -> int:
@@ -300,13 +284,10 @@ class FusedKernelConfig:
         f"{f'_dd{self.dedup_slots}' if self.dedup else ''}"
         f"{f'_fr{self.fwd_max_runs}' if self.dedup and self.fwd_max_runs != dedup_plan_mod.MAX_FWD_RUNS else ''}"
         f"{f'_bs{self.dedup_board_size}' if self.dedup else ''}"
-        f"{'_scfwd' if self.sc_fwd else ''}"
-        f"{'_scret' if self.sc_ret else ''}"
         f"{'_pp' if self.progressive_push else ''}"
         f"{'_pv' if self.push_from_vmem_forced and self.push_from_vmem else ''}"
         f"{format_tag}"
         f"{wire_tag}"
-        f"{'_ddc' if self.dedup_combine else ''}"
         f"{'' if self.act_fn == 'silu' else '_' + self.act_fn}"
         f"{bias_tag}"
         f"{opt_tag}"
@@ -354,16 +335,12 @@ class FusedKernelConfig:
       fuse_tg_assemble: bool = False,
       tg_land_rows: int = 0,
       tg_n_tokens: int = 0,
-      dedup_sc_forward: bool = False,
       fwd_lookahead: int = 0,
       trace_scopes: bool = False,
       return_order: str = "ring",
       return_board_size: int = 0,
       combine_dtype: str | None = None,
       push_from_vmem_override: bool | None = None,
-      dedup_combine: bool = False,
-      dedup_sc_return: bool = False,
-      sc_return_subcores: int = 4,
       progressive_push_lag: int = 2,
       lhs_issue_unroll: bool = False,
       prologue_full_prefetch: bool = False,
@@ -396,19 +373,13 @@ class FusedKernelConfig:
         multiple of it.
       wait_for_exchange: False for builds on an already complete token buffer
         (CPU interpret tests).
-      dedup_sc_forward: Leave the gateway forwards to a SparseCore kernel.
       fwd_lookahead: Gateway forwarding wave lookahead.
       trace_scopes: Emit named_scope trace regions.
       return_order: Order of per-expert return pushes.
-      return_board_size: Board size for board_stripe return order or
-        dedup_combine.
+      return_board_size: Board size for board_stripe return order.
       combine_dtype: Optional return-wire / combine dtype ("fp8" or "bf16"; None
         uses the weight format's default wire_dtype).
       push_from_vmem_override: Optional override for `push_from_vmem`.
-      dedup_combine: Whether return pushes target the local board's gateway
-        `gw(s, my_b)`.
-      dedup_sc_return: Leave per-expert return pushes to a SparseCore kernel.
-      sc_return_subcores: SparseCore vector subcores for `dedup_sc_return`.
       progressive_push_lag: Tiles a progressive push trails compute by (2 or
         1; bit-exact either way).
       lhs_issue_unroll: Issue activation-row DMAs from an unrolled lax.switch
@@ -432,28 +403,25 @@ class FusedKernelConfig:
       raise ValueError("return_order != 'ring' needs loop_ep_push=False")
     if return_order not in RETURN_ORDERS:
       raise ValueError(f"return_order {return_order!r} not in {RETURN_ORDERS}")
-    if (return_order == "board_stripe" or dedup_combine) and (
+    if return_order == "board_stripe" and (
         return_board_size <= 0
         or ep % return_board_size
         or ep == return_board_size
     ):
       raise ValueError(
-          "return_order='board_stripe' and dedup_combine=True need >= 2 boards"
+          "return_order='board_stripe' needs >= 2 boards"
           f" of return_board_size devices (ep={ep},"
           f" return_board_size={return_board_size})"
       )
     if act_fn not in ACT_FNS:
       raise NotImplementedError(
-          f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
+          f"the dedup_moe kernel fuses {ACT_FNS}; got {act_fn!r}"
       )
     dedup = dedup_slots > 0
     if dedup and not wait_for_exchange:
       raise ValueError(
           "wait_for_exchange=False builds take no De-Dup forwarding"
       )
-    sc_fwd = bool(dedup_sc_forward)
-    if sc_fwd and not dedup:
-      raise ValueError("dedup_sc_forward=True requires dedup_slots > 0")
     if dedup and (
         not 2 <= dedup_board_size <= dedup_plan_mod.MAX_BOARD_SIZE
         or ep % dedup_board_size
@@ -484,7 +452,7 @@ class FusedKernelConfig:
     if combine_dtype is None:
       # Our FP8 return wire is kept under De-Dup Combine too (the gateway
       # combine takes FP8 arrivals + the scale mirror); pass
-      # combine_dtype="bf16" for the bf16 gateway wire.
+      # combine_dtype="bf16" for a bf16 gateway wire.
       wire_dtype = form.wire_dtype
     elif combine_dtype == "bf16":
       wire_dtype = arg.BF16
@@ -538,19 +506,7 @@ class FusedKernelConfig:
     tile_blocks = tile_m // fused_host.ROWBLK
     tile_block_shift = fused_host.pow2_shift(tile_blocks, "tile_m // ROWBLK")
     tile_shift = fused_host.pow2_shift(tile_m, "tile_m")
-    sc_ret = bool(dedup_sc_return)
-    if sc_ret:
-      if not wait_for_exchange:
-        raise ValueError(
-            "dedup_sc_return=True requires wait_for_exchange=True"
-        )
-      if not skip_scale_mirror:
-        raise ValueError(
-            "dedup_sc_return=True requires bf16 wire_dtype (skip_scale_mirror)"
-        )
-      push_from_vmem = False
-      progressive_push = False
-    elif push_from_vmem_override is not None:
+    if push_from_vmem_override is not None:
       push_from_vmem = bool(push_from_vmem_override)
       progressive_push = PROGRESSIVE_PUSH and not push_from_vmem
     else:
@@ -600,7 +556,7 @@ class FusedKernelConfig:
       )
     if prefetch_distance < plan_lib.MAX_WEIGHT_PREFETCH_DISTANCE:
       logger.info(
-          "fused EP MoE: %d local experts of %dx%d at capacity=%d fit at "
+          "dedup_moe: %d local experts of %dx%d at capacity=%d fit at "
           "prefetch distance %d (%d weight slots, %.1fMiB of a %.1fMiB "
           "budget), below the ceiling of %d",
           g_local,
@@ -677,15 +633,11 @@ class FusedKernelConfig:
         fuse_tg_assemble=bool(fuse_tg_assemble),
         tg_land_rows=int(tg_land_rows),
         tg_n_tokens=int(tg_n_tokens),
-        dedup_sc_forward=sc_fwd,
         fwd_lookahead=int(fwd_lookahead) if dedup else 0,
         trace_scopes=bool(trace_scopes),
         return_order=return_order,
         return_board_size=int(return_board_size),
         wire_dtype=wire_dtype,
-        dedup_combine=bool(dedup_combine),
-        dedup_sc_return=sc_ret,
-        sc_return_subcores=int(sc_return_subcores),
         push_from_vmem_forced=push_from_vmem_override is not None,
         progressive_push_lag=int(progressive_push_lag),
         lhs_issue_unroll=bool(lhs_issue_unroll),
