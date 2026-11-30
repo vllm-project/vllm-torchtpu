@@ -103,11 +103,16 @@ def _merge_kernel(num_tokens: int):
     return msa_dcp._merge_kernel
 
 
-# Every ref the attention body (`msa_attention_lse._kernel`) indexes per tile
-# is a whole scratch buffer of its own, as in `msa_dcp_fused`: a view of a
-# larger buffer (``keys.at[h]``, ``q.at[heads]``) fed to it compiled to wrong
-# per-tile reads past the first 8-row tile under Mosaic (j-05ec1cd9: T >= 32
-# wrong, T = 8 right; the CPU interpreter applies the views correctly).
+# Every ref the attention body (`msa_attention_lse._kernel`) reads is a whole
+# scratch buffer of its own, as in `msa_dcp_fused`. The first version kept the
+# KV heads' work lists as rows of one [G, L] SMEM buffer (filled by DMA, read
+# through row views) and was wrong on TPU past the first 8-row tile at 32-128
+# rows (j-05ec1cd9; T = 8, L = 512, was right; the CPU interpreter is right at
+# every T). The Mosaic probe of that pattern (`scripts/bench_dcp4_fused_decode.py
+# --probe`, j-2db1de7a) reads 256 of 256 words wrong at L = 896, while views of
+# VMEM buffers read and write right.
+
+
 def _body(*refs, axis, dcp, sm_scale, topk, num_kv, gathered, interpret, scale_row0=0):
     g_ = num_kv
     (rank_ref, page_table_ref, tile_offset_ref), refs = refs[:3], refs[3:]
