@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from device_decode_test_utils import (
+    BLOCK,
     FLAG,
     MAX_LOGPROBS,
     MAX_NUM_REQS,
@@ -54,6 +55,7 @@ from vllm_torchtpu.runner.device_decode.slots import (
     scalar_write_key,
     write_back_key,
 )
+from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import DeviceDecodeInvariantError
@@ -180,13 +182,22 @@ def test_the_hbm_reserve_counts_only_when_the_path_can_run(monkeypatch):
     assert runner.post_profile_hbm_reserves().device_decode == 0
 
 
-@pytest.mark.parametrize("num_layers", [1, 3])
-def test_the_hbm_reserve_holds_the_slots_the_path_builds(monkeypatch, num_layers):
+@pytest.mark.parametrize(("num_layers", "split"), [(1, False), (3, False), (3, True)])
+def test_the_hbm_reserve_holds_the_slots_the_path_builds(
+    monkeypatch, num_layers, split
+):
     """Counted before the KV cache groups are final, the slot tensors in the
-    reserve hold the ones `initialize_and_precompile` builds after them."""
+    reserve hold the ones `initialize_and_precompile` builds after them, also
+    when a kernel block size splits the group's blocks in two."""
     _kv_cache_layers(monkeypatch, num_layers)
     runner = make_runner(monkeypatch)
+    if split:
+        install_kernel_block_tables(runner.input_batch.block_table, [BLOCK // 2])
     controller = enable_device_decode(monkeypatch, runner)
+    if split:
+        assert controller.slots.config.group_widths == (
+            2 * runner.max_num_blocks_per_req,
+        )
     reserved = controller._reserve_slot_config()
     assert reserved.group_widths == (runner.max_num_blocks_per_req,) * num_layers
     assert reserved.device_bytes >= controller.slots.config.device_bytes
@@ -668,29 +679,53 @@ def test_a_zero_token_step_frees_the_slots_it_preempts(monkeypatch):
     assert engine.controller.slots.slot_of("a") == NO_SLOT
 
 
-def _verify_engine(monkeypatch, *, async_scheduling=False):
-    monkeypatch.setenv(VERIFY_FLAG, "1")
+def _verify_engine(monkeypatch, *, async_scheduling=False, verify_every=1):
+    monkeypatch.setenv(VERIFY_FLAG, str(verify_every))
     engine = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
     reference = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
     monkeypatch.setattr(reference.controller, "try_execute", lambda *_args: False)
     for e in (engine, reference):
-        e.add("a", 5, temperature=0.8, logprobs=2)
-        e.add("b", 9, temperature=0.0)
+        # "a" finishes first; "b" then decodes alone, all greedy with one
+        # logprob column.
+        e.add("a", 5, temperature=0.8, logprobs=2, max_tokens=6)
+        e.add("b", 9, temperature=0.0, logprobs=0)
         e.run(3)
     return engine, reference
 
 
+@pytest.mark.parametrize("verify_every", [0, 1, 3])
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
-def test_verify_mode_checks_every_device_step(monkeypatch, async_scheduling):
-    engine, reference = _verify_engine(monkeypatch, async_scheduling=async_scheduling)
+def test_verify_mode_checks_every_nth_device_step(
+    monkeypatch, async_scheduling, verify_every
+):
+    engine, reference = _verify_engine(
+        monkeypatch, async_scheduling=async_scheduling, verify_every=verify_every
+    )
+    controller = engine.controller
+    variants = []
+    verify_head = controller._verify_head
+
+    def recording(state, copy_state):
+        variants.append(state.variant)
+        return verify_head(state, copy_state)
+
+    monkeypatch.setattr(controller, "_verify_head", recording)
     for e in (engine, reference):
         e.run_until_done()
     assert engine.tokens == reference.tokens
     assert engine.logprobs == reference.logprobs
-    counters = engine.controller.counters()
-    assert counters["verify_steps"] == counters["device_steps"] > 0
+    counters = controller.counters()
+    device_steps = counters["device_steps"]
+    assert device_steps > 3, counters
+    verified = {0: 0, 1: device_steps, 3: (device_steps + 2) // 3}[verify_every]
+    assert counters.get("verify_steps", 0) == verified, counters
     assert counters.get("verify_mismatches", 0) == 0
-    assert engine.controller.enabled
+    assert controller.enabled
+    if verify_every == 1:
+        # Random rows while "a" runs, then all-greedy steps whose one logprob
+        # column the stock logprobs are trimmed to.
+        assert any(not v.all_greedy for v in variants), variants
+        assert any(v.all_greedy and v.num_logprobs == 0 for v in variants), variants
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
@@ -756,37 +791,29 @@ def test_verify_mode_copies_padded_tensors(monkeypatch):
     assert all(shape[0] >= 8 > num_reqs for num_reqs, shape in copies), copies
 
 
-def test_verify_mode_catches_a_corrupt_slot_before_the_forward(monkeypatch):
+@pytest.mark.parametrize(
+    ("corrupt", "reason"),
+    [("last_token", "input token"), ("block_table", "stale block table row")],
+)
+def test_verify_mode_catches_a_corrupt_slot_before_the_forward(
+    monkeypatch, corrupt, reason
+):
     engine, reference = _verify_engine(monkeypatch)
     slots = engine.controller.slots
-    slots.last_token[slots.slot_of("a")] += 1
+    slot = slots.slot_of("a")
+    if corrupt == "last_token":
+        slots.last_token[slot] += 1
+    else:
+        slots.block_tables[0][slot, 0] += 1
     for e in (engine, reference):
         e.run_until_done()
     # The step ran on the stock path, which samples what the slots would have.
     assert engine.tokens == reference.tokens
     assert engine.logprobs == reference.logprobs
     assert not engine.controller.enabled
-    assert "input token" in engine.controller.disabled_reason
+    assert reason in engine.controller.disabled_reason
     counters = engine.controller.counters()
     assert counters["verify_mismatches"] == counters["verify_input_mismatch"] == 1
-
-
-def test_verify_mode_returns_the_stock_tokens_after_a_wrong_sample(monkeypatch):
-    engine, reference = _verify_engine(monkeypatch)
-    decode_head = controller_mod.decode_head
-
-    def wrong_first_token(*args, **kwargs):
-        tokens, packed = decode_head(*args, **kwargs)
-        packed[0, 0] = (packed[0, 0] + 1) % engine.runner.vocab_size
-        return tokens, packed
-
-    monkeypatch.setattr(controller_mod, "decode_head", wrong_first_token)
-    for e in (engine, reference):
-        e.run_until_done()
-    assert engine.tokens == reference.tokens
-    assert engine.logprobs == reference.logprobs
-    assert not engine.controller.enabled
-    assert "sampled token" in engine.controller.disabled_reason
 
 
 def _sample_a_wrong_first_token(monkeypatch, engine):
@@ -804,6 +831,51 @@ def _sample_a_wrong_first_token(monkeypatch, engine):
         return tokens, packed
 
     monkeypatch.setattr(controller_mod, "decode_head", wrong_first_token)
+
+
+def _return_a_wrong_first_logprob(monkeypatch):
+    """Makes every device step return a wrong logprob for its first row: one
+    bit of the sampled token's logprob value flipped in the copied buffer."""
+    decode_head = controller_mod.decode_head
+
+    def wrong_first_logprob(*args, **kwargs):
+        tokens, packed = decode_head(*args, **kwargs)
+        cols = (packed.shape[1] - 3) // 2
+        assert cols > 0, "the step returns no logprobs"
+        packed[0, 2 + cols] ^= 1
+        return tokens, packed
+
+    monkeypatch.setattr(controller_mod, "decode_head", wrong_first_logprob)
+
+
+@pytest.mark.parametrize("kind", ["token", "logprobs"])
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_verify_mode_returns_the_stock_results_after_a_wrong_sample(
+    monkeypatch, async_scheduling, kind
+):
+    engine, reference = _verify_engine(monkeypatch, async_scheduling=async_scheduling)
+    if kind == "token":
+        _sample_a_wrong_first_token(monkeypatch, engine)
+    else:
+        _return_a_wrong_first_logprob(monkeypatch)
+    for _ in range(10):
+        engine.step()
+        if engine.controller.counters().get("verify_mismatches"):
+            break
+    else:
+        raise AssertionError("no verify mismatch in 10 steps")
+    # The mismatch step wrote the stock token into the slot of its first row.
+    slots = engine.controller.slots
+    req_id = engine.runner.input_batch.req_ids[0]
+    assert int(slots.last_token[slots.slot_of(req_id)]) == engine.tokens[req_id][0][-1]
+    for e in (engine, reference):
+        e.run_until_done()
+    assert engine.tokens == reference.tokens
+    assert engine.logprobs == reference.logprobs
+    assert engine.controller.counters()["verify_mismatches"] == 1
+    assert not engine.controller.enabled
+    reason = "sampled token" if kind == "token" else "logprobs differ"
+    assert reason in engine.controller.disabled_reason
 
 
 def test_a_verify_mismatch_parks_the_stock_tokens_in_a_warmed_shape(monkeypatch):

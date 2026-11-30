@@ -33,6 +33,7 @@ from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.device_decode import inputs as inputs_mod
+from vllm_torchtpu.runner.device_decode.controller import DeviceDecodeController
 from vllm_torchtpu.runner.device_decode.inputs import (
     DecodeShape,
     WalkGeometry,
@@ -678,3 +679,29 @@ def test_prepare_program_traces_as_one_graph(geometry_name):
     assert len(eager_outs) == len(traced_outs)
     for got, want in zip(traced_outs, eager_outs):
         assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("corrupt", [False, True], ids=["clean", "corrupt"])
+def test_verify_mode_checks_the_compact_mamba_slot(corrupt):
+    """Verify mode's input check passes on inputs built from clean slots with
+    a compact Mamba pool, and names the state slot when a slot's copy is off."""
+    geometry = GEOMETRIES["compact"]
+    runner = make_runner(geometry)
+    last_tokens = add_decoding_requests(runner, geometry, 9)
+    slots, _, _ = ready_slots(runner, last_tokens)
+    # Sync scheduling: input tokens come from the token buffer.
+    runner._pre_async_results = None
+    controller = DeviceDecodeController(runner)
+    controller.slots = slots
+    controller.geometry = WalkGeometry.from_runner(runner)
+    req_ids = runner.input_batch.req_ids[:9]
+    if corrupt:
+        slots.mamba_slot[slots.slot_of(req_ids[0])] += 1
+    idx_mapping = torch.from_numpy(slots.idx_mapping_host(req_ids))
+    shape = DecodeShape.for_batch(runner, 9)
+    inputs = prepare_decode_inputs(slots, idx_mapping, shape, controller.geometry, None)
+    mismatch = controller._input_mismatch(inputs, shape)
+    if corrupt:
+        assert "mamba state slot" in mismatch
+    else:
+        assert mismatch is None
