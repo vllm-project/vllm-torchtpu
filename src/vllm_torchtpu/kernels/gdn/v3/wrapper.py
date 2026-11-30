@@ -342,7 +342,7 @@ def fused_conv1d_gdn(
     b: jax.Array,  # [batch_size, n_v]
     a: jax.Array,  # [batch_size, n_v]; [batch_size, n_v * d_k] for KDA
     states: jax.Array | tuple[jax.Array, jax.Array],
-    conv_weight: jax.Array,  # [dim_size, 1, kernel_size]
+    conv_weight: jax.Array,  # [kernel_size - 1, dim_size]
     conv_bias: jax.Array | None,  # [dim_size]
     a_log: jax.Array,  # [n_v]
     dt_bias: jax.Array,  # [n_v] for GDN, [n_v, d_k] for KDA
@@ -457,6 +457,17 @@ def fused_conv1d_gdn(
             Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
             sequences. Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
+        batched_state_write: Which window checkpoints `BATCHED` writes back to a
+            shared pool (`ALL`, `NONE`, or `LAST`; `PER_SEQ` always uses `ALL`).
+            `NONE` leaves the pool untouched and is only valid when the caller
+            runs a matching `LAST` commit on the same window in the same step;
+            the kernel cannot enforce this.
+        window_lens: Optional [num_seqs] int32 used with `StateWrite.LAST` to
+            clamp each sequence's real length while keeping its verify-window
+            token base and initial-state flag.
+        shared_conv_granule_offset: Optional explicit granule offset of the conv
+            state inside a shared pool block (for unified pools whose SSM region
+            is padded to an attention token-row boundary).
 
     Returns:
         new_states: The updated state cache, aliased in place, with the same
@@ -471,8 +482,6 @@ def fused_conv1d_gdn(
 
     act_out_dtype = qkv.dtype
     batched_state_write = config.StateWrite(batched_state_write)
-    if batched_only and prefill_only:
-        raise ValueError("batched_only and prefill_only are mutually exclusive")
     if window_lens is not None and batched_state_write != config.StateWrite.LAST:
         raise ValueError("window_lens is only meaningful for a masked commit")
 
@@ -832,6 +841,11 @@ def fused_conv1d_gdn(
             in_act,
             weights,
         )
+
+    # The first segment holds verify windows of up to `num_spec_tokens + 1`
+    # tokens, or plain 1-token decodes without speculative decoding.
+    if batched_only and prefill_only:
+        raise ValueError("batched_only and prefill_only are mutually exclusive")
 
     out_act, out_states = None, states
     if not prefill_only:

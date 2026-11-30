@@ -109,11 +109,8 @@ class TestStateWrite:
         cfg = _cfg(state_write)
         assert cfg.get_kernel_name() == f"fused_conv1d_kda_batched_b1_c8{suffix}"
         md = cfg.get_metadata()
-        if state_write == config.StateWrite.ALL:
-            assert "state_write" not in md
-        else:
-            assert md["state_write"] == str(state_write)
-            assert type(md["state_write"]) is str
+        assert md["state_write"] == str(state_write)
+        assert isinstance(md["state_write"], str)
 
     def test_shared_conv_granule_offset_overrides_default_ssm_size(self):
         # Default assumes zero row padding (2 * 128 = 256 granules); MLA's
