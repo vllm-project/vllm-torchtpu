@@ -531,6 +531,9 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_DRAFT_PREP_FAST: str = ""
     VLLM_TPU_ROUTER_TOPK_FAST: bool = False
     VLLM_TPU_QSA_LOAD_FP8: bool = False
+    VLLM_TPU_GDN_DIRECT_SOLVE: bool = False
+    VLLM_TPU_GDN_PREFILL_VHEAD_TILE: int = 0
+    VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16: bool = False
     VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16: bool = False
 
 
@@ -3262,6 +3265,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_ROUTER_TOPK_FAST": env_bool("VLLM_TPU_ROUTER_TOPK_FAST"),
     # Load-time per-channel FP8 quantization for QSA projections (W8A8 prefill / W8A16 <=64).
     "VLLM_TPU_QSA_LOAD_FP8": env_bool("VLLM_TPU_QSA_LOAD_FP8", default=False),
+    # GDN v3 direct RHS triangular solve, value-head tiling, and tri_block=16 for prefill.
+    "VLLM_TPU_GDN_DIRECT_SOLVE": env_bool("VLLM_TPU_GDN_DIRECT_SOLVE", default=False),
+    "VLLM_TPU_GDN_PREFILL_VHEAD_TILE": env_nonnegative_int("VLLM_TPU_GDN_PREFILL_VHEAD_TILE", 0),
     # Select tri_block=16 in prefill GDN solve (halves triangular solve dot chain at chunk=128).
     "VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16": env_bool("VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16", default=False),
 }

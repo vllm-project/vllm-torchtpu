@@ -21,6 +21,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
+
 
 class AttentionMode(enum.StrEnum):
     # Gated Delta Net: one scalar gate per value head.
@@ -232,8 +234,18 @@ class GDNConfig:
                 if head_groups * b * b <= 256:
                     return b
             return 2
-        # GDN: between-block updates scale as 1 / B.
-        return max(2, min(16, 16 // head_groups))
+        if (
+            envs.VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16
+            and not self.use_recurrent
+            and self.chunk_size >= 16
+            and self.chunk_size % 16 == 0
+        ):
+            return 16
+        if envs.VLLM_TPU_GDN_DIRECT_SOLVE:
+            return 16 if head_groups <= 1 else 8
+        # GDN: between-block updates scale as 1 / B. B must divide the chunk.
+        block = max(2, min(16, 16 // head_groups))
+        return 1 << (block.bit_length() - 1)
 
     @property
     def use_recurrent(self) -> bool:
@@ -278,6 +290,20 @@ class GDNConfig:
             suffix += "_zf"
         if self.per_head_windows:
             suffix += "_wt"
+        if (
+            envs.VLLM_TPU_GDN_DIRECT_SOLVE
+            and not self.is_kda
+            and not self.use_recurrent
+        ):
+            suffix += "_ds"
+        if (
+            envs.VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16
+            and not self.is_kda
+            and not self.use_recurrent
+            and self.chunk_size >= 16
+            and self.chunk_size % 16 == 0
+        ):
+            suffix += "_tb16"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"

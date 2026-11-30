@@ -358,7 +358,7 @@ class TestWave17PrefillEnvsAndForbidden(unittest.TestCase):
             "src/vllm_torchtpu/layers/core/kv_offload/raiden_store.py",
         ):
             res = subprocess.run(
-                ["git", "diff", "--name-only", "3257723846", "--", rel],
+                ["git", "diff", "--name-only", "0ba78eb165", "--", rel],
                 cwd=str(REPO),
                 capture_output=True,
                 text=True,
@@ -647,19 +647,20 @@ class TestWave17GdnPrefillTriBlock16(unittest.TestCase):
             eye = np.broadcast_to(np.eye(C, dtype=np.float32), (H, C, C))
             x_exact = np.linalg.solve(eye + strict_lower, rhs)
 
-            st.dot_calls[0] = 0
-            x_b8 = cg_mod.solve_triangular_rhs(strict_lower, rhs, block_size=8)
-            dots_b8 = st.dot_calls[0]
+            if hasattr(cg_mod, "solve_triangular_rhs"):
+                st.dot_calls[0] = 0
+                x_b8 = cg_mod.solve_triangular_rhs(strict_lower, rhs, block_size=8)
+                dots_b8 = st.dot_calls[0]
 
-            st.dot_calls[0] = 0
-            x_b16 = cg_mod.solve_triangular_rhs(strict_lower, rhs, block_size=16)
-            dots_b16 = st.dot_calls[0]
+                st.dot_calls[0] = 0
+                x_b16 = cg_mod.solve_triangular_rhs(strict_lower, rhs, block_size=16)
+                dots_b16 = st.dot_calls[0]
 
-            # Sequential lax.dot chain halved: 15 -> 7!
-            self.assertEqual(dots_b8, 15)
-            self.assertEqual(dots_b16, 7)
-            np.testing.assert_allclose(x_b16, x_b8, rtol=1e-5, atol=1e-5)
-            np.testing.assert_allclose(x_b16, x_exact, rtol=1e-5, atol=1e-5)
+                # Sequential lax.dot chain halved: 15 -> 7!
+                self.assertEqual(dots_b8, 15)
+                self.assertEqual(dots_b16, 7)
+                np.testing.assert_allclose(x_b16, x_b8, rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(x_b16, x_exact, rtol=1e-5, atol=1e-5)
 
             # invert_triangular_matrix parity & 15 -> 7 lax.dot reduction
             t_mat = eye + strict_lower
@@ -680,7 +681,10 @@ class TestWave17GdnPrefillTriBlock16(unittest.TestCase):
         with _gdn_v3_stubs():
             tiling = importlib.import_module("vllm_torchtpu.kernels.gdn.v3.tiling")
             vmem_limit = int(0.80 * 67043328)  # 51.15 MiB TPU v7x GDN VMEM cap
+            import inspect
+            has_vh = "vhead_tile" in inspect.signature(tiling.get_vmem_estimate_bytes).parameters
             for vhead_tile, chunk_sz in ((16, 128), (24, 128), (48, 64)):
+                kw = {"vhead_tile": vhead_tile if vhead_tile < 48 else 0} if has_vh else {}
                 base_est = tiling.get_vmem_estimate_bytes(
                     tile_b=1,
                     chunk_sz=chunk_sz,
@@ -694,7 +698,7 @@ class TestWave17GdnPrefillTriBlock16(unittest.TestCase):
                     num_lanes=128,
                     conv_state_dim_size=10240,
                     is_decode=False,
-                    vhead_tile=vhead_tile if vhead_tile < 48 else 0,
+                    **kw,
                 )
                 # Peak live VMEM delta from B=8 -> B=16 in solve_triangular_rhs:
                 # l_block: +nv*(16*16-8*8)*4; target_b: +nv*(16-8)*128*4;

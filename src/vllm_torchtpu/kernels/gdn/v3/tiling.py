@@ -57,6 +57,7 @@ def get_vmem_estimate_bytes(
     is_decode: bool = False,
     carry_scratch_bytes: int = 4,
     window_size: int = 1,
+    vhead_tile: int = 0,
 ) -> int:
     """Estimates total on-chip VMEM footprint in bytes for a GDN tile."""
     aligned_num_v_heads = align_to(n_v, num_lanes)
@@ -89,10 +90,12 @@ def get_vmem_estimate_bytes(
     # 3. Double-buffered output activation buffer.
     out_bytes = 2 * (tile_b * chunk_sz * aligned_out_dim * act_out_bytes)
 
+    eff_nv = min(n_v, vhead_tile) if (not is_decode and vhead_tile > 0) else n_v
+
     # 4. Working state. Both modes keep one f32 copy of the recurrent state
     # alongside the double-buffered state windows; prefill also keeps the
     # convolution carry.
-    scratch_recurrent_bytes = tile_b * n_v * d_v * d_k * carry_scratch_bytes
+    scratch_recurrent_bytes = tile_b * eff_nv * d_v * d_k * carry_scratch_bytes
     if is_decode:
         scratch_conv_bytes = 0
     else:
@@ -112,7 +115,7 @@ def get_vmem_estimate_bytes(
     intermediate_bytes = (
         tile_b
         * (
-            n_v * (5 * chunk_sz * chunk_sz + 3 * chunk_sz * (aligned_d_v + aligned_d_k))
+            eff_nv * (5 * chunk_sz * chunk_sz + 3 * chunk_sz * (aligned_d_v + aligned_d_k))
             + 8 * 8 * num_lanes
         )
         * carry_scratch_bytes
@@ -213,6 +216,7 @@ def calculate_mixed_tile_size(
     num_lanes: int,
     vmem_capacity_limit_bytes: int,
     kernel_size: int = 4,
+    vhead_tile: int = 0,
 ) -> int:
     """Largest prefill chunk whose VMEM estimate fits the limit.
 
@@ -258,6 +262,7 @@ def calculate_mixed_tile_size(
             num_lanes=num_lanes,
             conv_state_dim_size=conv_state_dim_size,
             is_decode=False,
+            vhead_tile=vhead_tile,
         )
         if vmem_est <= vmem_capacity_limit_bytes:
             return candidate
@@ -283,6 +288,7 @@ def get_tile_sizes(
     window_size: int = 1,
     decode_tile_size: int | None = None,
     mixed_tile_size: int | None = None,
+    vhead_tile: int = 0,
 ) -> tuple[int, int]:
     """Derives decode and mixed tile sizes within each kernel's VMEM limit.
 
@@ -348,6 +354,7 @@ def get_tile_sizes(
             num_lanes=num_lanes,
             vmem_capacity_limit_bytes=mixed_vmem_limit_bytes,
             kernel_size=kernel_size,
+            vhead_tile=vhead_tile,
         )
         mixed_tile_size = vmem_fit
 

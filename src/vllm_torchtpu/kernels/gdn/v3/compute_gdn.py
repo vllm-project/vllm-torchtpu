@@ -24,6 +24,23 @@ def l2_norm(x: jax.Array, eps: float = 1e-6) -> jax.Array:
     return x / norm
 
 
+def resolve_tri_block_size(
+    cfg: config.GDNConfig, tri_block_size: int | None = None
+) -> int:
+    """Resolve triangular solve block size (`16` when `VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16=1`)."""
+    if tri_block_size is not None:
+        return tri_block_size
+    if (
+        envs.VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16
+        and not cfg.is_kda
+        and not cfg.use_recurrent
+        and cfg.chunk_size >= 16
+        and cfg.chunk_size % 16 == 0
+    ):
+        return 16
+    return cfg.triangular_block_size
+
+
 def get_mask_dtype(dtype: jnp.dtype) -> jnp.dtype:
     match jnp.dtype(dtype).itemsize:
         case 4:
@@ -91,6 +108,181 @@ def invert_triangular_matrix(t: jax.Array, block_size=16) -> jax.Array:
         x_blocks.append(x_block.astype(out_dtype))
 
     return jnp.concatenate(x_blocks, axis=1)
+
+
+def solve_triangular_rhs(
+    strict_lower: jax.Array, rhs: jax.Array, block_size: int
+) -> jax.Array:
+    """Solves the unit lower-triangular system (I + L) @ x = rhs in blocks."""
+    out_dtype = strict_lower.dtype
+    chunk = strict_lower.shape[-1]
+    block_size = min(block_size, chunk)
+    if envs.VLLM_TPU_GDN_MIXED_TILE_POW2:
+        assert chunk % block_size == 0, (
+            f"chunk ({chunk}) must be divisible by block_size ({block_size})"
+        )
+    num_blocks = (chunk + block_size - 1) // block_size
+    rhs_f32 = rhs.astype(jnp.float32)
+
+    def local_forward_sub(l_block: jax.Array, b_block: jax.Array) -> jax.Array:
+        x = b_block
+        for j in range(l_block.shape[1] - 1):
+            x = x - l_block[:, :, j : j + 1] * x[:, j : j + 1, :]
+        return x
+
+    x_blocks = []
+    for i in range(num_blocks):
+        start = i * block_size
+        end = min((i + 1) * block_size, chunk)
+        target_b = rhs_f32[:, start:end, :]
+        if i > 0:
+            solved_x = jnp.concatenate(x_blocks, axis=1)
+            prev_sum = jax.lax.dot(
+                strict_lower[:, start:end, :start],
+                solved_x,
+                dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            target_b = target_b - prev_sum
+
+        l_block = strict_lower[:, start:end, start:end].astype(jnp.float32)
+        x_blocks.append(local_forward_sub(l_block, target_b).astype(out_dtype))
+
+    return jnp.concatenate(x_blocks, axis=1)
+
+
+def _pack_v_head_pairs(x: jax.Array, v_per_kq_head: int) -> jax.Array:
+    """Packs the two V-head halves of each KQ head group along the lane axis."""
+    half_v = v_per_kq_head // 2
+    group_starts = range(0, x.shape[0], v_per_kq_head)
+    first_half = jnp.concat([x[s : s + half_v] for s in group_starts], axis=0)
+    second_half = jnp.concat(
+        [x[s + half_v : s + v_per_kq_head] for s in group_starts], axis=0
+    )
+    return jnp.concat([first_half, second_half], axis=-1)
+
+
+def _unpack_v_head_pairs(x_pairs: jax.Array, v_per_kq_head: int) -> jax.Array:
+    """Unpacks V-head pairs from the lane axis back to the head axis."""
+    half_v = v_per_kq_head // 2
+    first_half, second_half = jnp.split(x_pairs, 2, axis=-1)
+    heads = []
+    for s in range(0, x_pairs.shape[0], half_v):
+        heads += [first_half[s : s + half_v], second_half[s : s + half_v]]
+    return jnp.concat(heads, axis=0)
+
+
+def _dot_kq_with_v_heads(
+    kq_operand: jax.Array,
+    v_operand: jax.Array,
+    dimension_numbers: jax.lax.DotDimensionNumbers,
+) -> jax.Array:
+    """Contracts a per-KQ-head operand with a per-V-head operand."""
+    v_per_kq_head = v_operand.shape[0] // kq_operand.shape[0]
+    pair_v_heads = v_per_kq_head % 2 == 0 and v_operand.shape[-1] % 128 == 0
+    kq_repeats = v_per_kq_head // 2 if pair_v_heads else v_per_kq_head
+    kq_operand = jnp.repeat(kq_operand, kq_repeats, axis=0)
+    if pair_v_heads:
+        v_operand = _pack_v_head_pairs(v_operand, v_per_kq_head)
+    out = jax.lax.dot(
+        kq_operand,
+        v_operand,
+        dimension_numbers=dimension_numbers,
+        preferred_element_type=jnp.float32,
+    )
+    if pair_v_heads:
+        out = _unpack_v_head_pairs(out, v_per_kq_head)
+    return out
+
+
+def _chunk_intra_direct(
+    q_large: jax.Array,
+    k_large: jax.Array,
+    g_cum_sum_log: jax.Array,
+    g_cum_sum_log_t: jax.Array,
+    beta_t: jax.Array,
+    cfg: config.GDNConfig,
+) -> tuple[jax.Array, ...]:
+    """State-independent intra-chunk prep for the direct-solve GDN path."""
+    g_cum_sum_diff_log = g_cum_sum_log - g_cum_sum_log_t
+    gating_map = jnp.exp(g_cum_sum_diff_log)
+    gating_backward = jnp.exp(-g_cum_sum_diff_log[..., -1:])
+    gating_forward = jnp.exp(g_cum_sum_log)
+    gating_last = gating_forward[:, -1:]
+
+    mask_dtype = get_mask_dtype(cfg.dtypes.compute)
+    iota_r = jax.lax.broadcasted_iota(mask_dtype, gating_map.shape, 1)
+    iota_c = jax.lax.broadcasted_iota(mask_dtype, gating_map.shape, 2)
+    strictly_lower_mask = iota_r > iota_c
+    lower_mask = iota_r >= iota_c
+    gating_map_masked = jnp.where(strictly_lower_mask, gating_map, 0)
+
+    k_k_t = jax.lax.dot(
+        k_large,
+        k_large,
+        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+        preferred_element_type=jnp.float32,
+    ).astype(cfg.dtypes.compute)
+
+    beta_k_k_t = jnp.repeat(k_k_t, cfg.v_per_kq_head, axis=0) * beta_t
+    gating_beta_k_k_t = gating_map_masked * beta_k_k_t
+
+    out_qk = jax.lax.dot(
+        q_large,
+        k_large,
+        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+        preferred_element_type=jnp.float32,
+    ).astype(cfg.dtypes.compute)
+    out_qk = jnp.repeat(out_qk, cfg.v_per_kq_head, axis=0)
+    out_qk *= gating_map
+    out_qk = jnp.where(lower_mask, out_qk, 0)
+
+    return gating_beta_k_k_t, gating_forward, gating_backward, gating_last, out_qk
+
+
+def _chunk_inter_direct(
+    q_large: jax.Array,
+    k_large: jax.Array,
+    v_large: jax.Array,
+    beta_large: jax.Array,
+    gating_beta_k_k_t: jax.Array,
+    gating_forward: jax.Array,
+    gating_backward: jax.Array,
+    gating_last: jax.Array,
+    out_qk: jax.Array,
+    state_prev: jax.Array,
+    cfg: config.GDNConfig,
+    tri_block_size: int | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """State-dependent part of one chunk using direct triangular solve."""
+    merged_kq = jnp.concat([k_large, q_large], axis=1)
+    kq_state = _dot_kq_with_v_heads(merged_kq, state_prev, (((2,), (1,)), ((0,), (0,))))
+    k_state, q_state = jnp.split(kq_state, 2, axis=1)
+    out_updated = q_state * gating_forward
+
+    v_diff = v_large - k_state * gating_forward
+    u_ws = (
+        solve_triangular_rhs(
+            gating_beta_k_k_t,
+            v_diff,
+            block_size=resolve_tri_block_size(cfg, tri_block_size),
+        )
+        * beta_large
+    )
+
+    u_ws_gated = u_ws * gating_backward
+    state_new = _dot_kq_with_v_heads(k_large, u_ws_gated, (((1,), (1,)), ((0,), (0,))))
+    state_updated = state_prev * gating_last
+    state = state_updated + state_new
+
+    out_new = jax.lax.dot(
+        out_qk,
+        u_ws,
+        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+        preferred_element_type=jnp.float32,
+    )
+    out = out_updated + out_new
+    return out, state
 
 
 def fused_transpose_broadcast(x: jax.Array, src_dim: int, dst_dim: int) -> jax.Array:
@@ -167,6 +359,7 @@ def _chunk_intra(
     g_cum_sum_log_t: jax.Array,  # [heads_v, 1, chunk]
     beta_large: jax.Array,  # [heads_v, chunk, 1]
     cfg: config.GDNConfig,
+    tri_block_size: int | None = None,
 ) -> tuple[jax.Array, ...]:
     """State-independent part of a chunk; heads may stack several chunks."""
 
@@ -207,7 +400,9 @@ def _chunk_intra(
     t = jnp.where(identity_mask, 1, gating_beta_k_k_t)
 
     # [heads_v, chunk, chunk]
-    t_inv = invert_triangular_matrix(t, block_size=cfg.triangular_block_size)
+    t_inv = invert_triangular_matrix(
+        t, block_size=resolve_tri_block_size(cfg, tri_block_size)
+    )
 
     # [heads_v, chunk, v_head_dim]
     v_beta_large = v_large * beta_large
@@ -316,6 +511,15 @@ def chunked_gdn_per_seq(
     """Perform chunked GDN over input [num_heads, chunk, head_dim]."""
 
     gates = _chunk_gates(gating_log, beta, cfg)
+    if envs.VLLM_TPU_GDN_DIRECT_SOLVE:
+        g_cum_sum_log, g_cum_sum_log_t, beta_large = gates
+        beta_t = fused_transpose_broadcast(beta_large, src_dim=1, dst_dim=2)
+        parts = _chunk_intra_direct(
+            q_large, k_large, g_cum_sum_log, g_cum_sum_log_t, beta_t, cfg
+        )
+        return _chunk_inter_direct(
+            q_large, k_large, v_large, beta_large, *parts, state_prev, cfg
+        )
     parts = _chunk_intra(q_large, k_large, v_large, *gates, cfg)
     return _chunk_inter(*parts, state_prev, cfg)
 
@@ -357,6 +561,98 @@ def chunked_gdn_per_seq_pair(
     out0, state0 = _chunk_inter(*(x[:n_v] for x in parts), state_prev, cfg)
     out1, state1 = _chunk_inter(*(x[n_v:] for x in parts), state0, cfg)
     return jnp.concat([out0, out1], axis=1), state1
+
+
+def _chunked_gdn_per_seq_vhead_tiled(
+    q_seq: jax.Array,
+    k_seq: jax.Array,
+    v_seq: jax.Array,
+    gating_log_seq: jax.Array,
+    beta_seq: jax.Array,
+    state_seq: jax.Array,
+    cfg: config.GDNConfig,
+    vhead_tile: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Run chunked GDN for one sequence in slices of ``vhead_tile`` value heads."""
+    n_v = cfg.num_v_heads
+    v_per_kq = cfg.v_per_kq_head
+    tri_block = resolve_tri_block_size(cfg)
+
+    if cfg.chunk_pair:
+        c = cfg.sub_chunk_size
+        g_log_chunks = jnp.concat([gating_log_seq[:, :c], gating_log_seq[:, c:]], axis=0)
+        beta_chunks = jnp.concat([beta_seq[:, :c], beta_seq[:, c:]], axis=0)
+        g_cum, g_cum_t, beta_large = _chunk_gates(g_log_chunks, beta_chunks, cfg)
+    else:
+        g_cum, g_cum_t, beta_large = _chunk_gates(gating_log_seq, beta_seq, cfg)
+
+    out_tiles = []
+    state_tiles = []
+    for h0 in range(0, n_v, vhead_tile):
+        h1 = min(n_v, h0 + vhead_tile)
+        tile_nv = h1 - h0
+        if h0 % v_per_kq == 0 and tile_nv % v_per_kq == 0:
+            q_tile = q_seq[h0 // v_per_kq : h1 // v_per_kq]
+            k_tile = k_seq[h0 // v_per_kq : h1 // v_per_kq]
+            sub_kq = tile_nv // v_per_kq
+        else:
+            kq_ids = [h // v_per_kq for h in range(h0, h1)]
+            q_tile = jnp.stack([q_seq[kq] for kq in kq_ids], axis=0)
+            k_tile = jnp.stack([k_seq[kq] for kq in kq_ids], axis=0)
+            sub_kq = tile_nv
+        v_tile = v_seq[h0:h1]
+        state_tile = state_seq[h0:h1]
+        sub_cfg = dataclasses.replace(cfg, num_kq_heads=sub_kq, num_v_heads=tile_nv)
+
+        if cfg.chunk_pair:
+            c = cfg.sub_chunk_size
+            g_c = jnp.concat([g_cum[h0:h1], g_cum[n_v + h0 : n_v + h1]], axis=0)
+            g_ct = jnp.concat([g_cum_t[h0:h1], g_cum_t[n_v + h0 : n_v + h1]], axis=0)
+            b_c = jnp.concat([beta_large[h0:h1], beta_large[n_v + h0 : n_v + h1]], axis=0)
+            q_c = jnp.concat([q_tile[:, :c], q_tile[:, c:]], axis=0)
+            k_c = jnp.concat([k_tile[:, :c], k_tile[:, c:]], axis=0)
+            v_c = jnp.concat([v_tile[:, :c], v_tile[:, c:]], axis=0)
+            parts = _chunk_intra(
+                q_c, k_c, v_c, g_c, g_ct, b_c, sub_cfg, tri_block_size=tri_block
+            )
+            out0, st0 = _chunk_inter(*(x[:tile_nv] for x in parts), state_tile, sub_cfg)
+            out1, st1 = _chunk_inter(*(x[tile_nv:] for x in parts), st0, sub_cfg)
+            out_tile = jnp.concat([out0, out1], axis=1)
+            state_out = st1
+        else:
+            g_c = g_cum[h0:h1]
+            g_ct = g_cum_t[h0:h1]
+            b_c = beta_large[h0:h1]
+            if envs.VLLM_TPU_GDN_DIRECT_SOLVE:
+                beta_t = fused_transpose_broadcast(b_c, src_dim=1, dst_dim=2)
+                parts = _chunk_intra_direct(
+                    q_tile, k_tile, g_c, g_ct, beta_t, sub_cfg
+                )
+                out_tile, state_out = _chunk_inter_direct(
+                    q_tile,
+                    k_tile,
+                    v_tile,
+                    b_c,
+                    *parts,
+                    state_tile,
+                    sub_cfg,
+                    tri_block_size=tri_block,
+                )
+            else:
+                parts = _chunk_intra(
+                    q_tile,
+                    k_tile,
+                    v_tile,
+                    g_c,
+                    g_ct,
+                    b_c,
+                    sub_cfg,
+                    tri_block_size=tri_block,
+                )
+                out_tile, state_out = _chunk_inter(*parts, state_tile, sub_cfg)
+        out_tiles.append(out_tile)
+        state_tiles.append(state_out)
+    return jnp.concat(out_tiles, axis=0), jnp.concat(state_tiles, axis=0)
 
 
 def chunked_gdn(
@@ -414,19 +710,33 @@ def chunked_gdn(
     # will be 1 (i.e., no decay) if current row is invalid.
     gating_log = jnp.where(mask, gating_log, 0)
 
+    vhead_tile = int(envs.VLLM_TPU_GDN_PREFILL_VHEAD_TILE)
+    use_vhead_tile = 0 < vhead_tile < cfg.num_v_heads
     out_list = []
     state_list = []
     for idx in range(cfg.seq_tile_size):
-        per_seq_fn = chunked_gdn_per_seq_pair if cfg.chunk_pair else chunked_gdn_per_seq
-        out, state = per_seq_fn(
-            q_large[idx],
-            k_large[idx],
-            v_large[idx],
-            gating_log[idx],
-            beta[idx],
-            state_prev[idx],
-            cfg,
-        )
+        if use_vhead_tile:
+            out, state = _chunked_gdn_per_seq_vhead_tiled(
+                q_large[idx],
+                k_large[idx],
+                v_large[idx],
+                gating_log[idx],
+                beta[idx],
+                state_prev[idx],
+                cfg,
+                vhead_tile,
+            )
+        else:
+            per_seq_fn = chunked_gdn_per_seq_pair if cfg.chunk_pair else chunked_gdn_per_seq
+            out, state = per_seq_fn(
+                q_large[idx],
+                k_large[idx],
+                v_large[idx],
+                gating_log[idx],
+                beta[idx],
+                state_prev[idx],
+                cfg,
+            )
         out_list.append(out.swapaxes(0, 1))
         state_list.append(state)
     out = jnp.stack(out_list, axis=0)
