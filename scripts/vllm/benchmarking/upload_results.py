@@ -104,21 +104,24 @@ def _non_empty_str(value: object) -> str | None:
 
 
 def load_config_json(results_dir: Path) -> dict:
+    """The run's config.json, or {} when the run wrote none.
+
+    A config.json that exists but cannot be read is an error: falling back to
+    {} would file rows without the run's model, engine flags or profile dir.
+    """
     config_path = results_dir / "config.json"
-    if config_path.exists():
-        try:
-            with open(config_path) as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return data
-            print(
-                "Warning: config.json is not a JSON object "
-                f"(got {type(data).__name__})",
-                file=sys.stderr,
-            )
-        except Exception as e:
-            print(f"Warning: Failed to load config.json: {e}", file=sys.stderr)
-    return {}
+    if not config_path.exists():
+        return {}
+    try:
+        with open(config_path) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"cannot read {config_path}: {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"{config_path} is not a JSON object (got {type(data).__name__})"
+        )
+    return data
 
 
 def load_accuracy_metrics(results_dir: Path) -> AccuracyResults:
@@ -721,7 +724,11 @@ def main():
         print(f"Error: results-dir does not exist: {args.results_dir}", file=sys.stderr)
         return 1
 
-    config = load_config_json(args.results_dir)
+    try:
+        config = load_config_json(args.results_dir)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     accuracy = load_accuracy_metrics(args.results_dir)
     result_files = find_speed_grid_files(args.results_dir)
     try:

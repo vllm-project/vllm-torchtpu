@@ -650,6 +650,21 @@ def test_directory_with_nothing_to_upload_is_not_an_error(
     )
 
 
+@pytest.mark.parametrize("content", ["{not json", "[]"])
+@pytest.mark.parametrize("results", [("lm_eval",), ("conc_8",)])
+def test_unreadable_config_json_fails_before_writing(
+    tmp_path, monkeypatch, capsys, content, results
+):
+    results_dir = _results_dir(tmp_path, *results)
+    (results_dir / "config.json").write_text(content)
+
+    returncode, out, err = _run_upload(monkeypatch, capsys, results_dir)
+
+    assert returncode == 1
+    assert _rows(out) == []
+    assert "config.json" in err
+
+
 def test_corrupt_only_accuracy_results_exits_nonzero(tmp_path, monkeypatch, capsys):
     results_dir = _results_dir(tmp_path)
     broken = results_dir / "results_gsm8k.json"
