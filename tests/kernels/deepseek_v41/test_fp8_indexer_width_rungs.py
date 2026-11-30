@@ -14,6 +14,13 @@ records (1M tokens at compress ratio 2): with rungs "1,2,3,4,6,8" it scores
 65,536-record key tile per kernel call and concatenates the scores. Each call
 runs the same arithmetic on its tile, so the selected records must not change
 either, at the full width (8 tiles) or at a narrowed width (3 tiles).
+
+FP8 scores tie often, and the selection is unordered: when several records
+share the k-th largest score, any of them is a valid pick, and two exact
+selections over different widths may pick different ones. The tests therefore
+compare the sorted selected scores of each row (taken from one full-width
+scorer call), which are the same for every exact top-k, and require every
+record scoring above a row's k-th score to be selected.
 """
 
 import jax
@@ -25,6 +32,12 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PAGE_ROWS,
     PackedFP8Layout,
     quantize_index_rows,
+)
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
+    fp8_paged_mqa_logits,
+)
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
+    PACKED_FP8_MQA_CONFIG,
 )
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.indexer_fp8 import (
     select_fp8_indexer_jax,
@@ -51,18 +64,25 @@ def _pack(keys, layout):
     return jnp.asarray(pool.reshape(-1, 128))
 
 
-def _select(monkeypatch, rungs, tile_split=False, tile_topk=False):
-    monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS", rungs)
-    monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT", "1" if tile_split else "0")
-    monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_TILE_TOPK", "1" if tile_topk else "0")
+def _inputs():
     rng = np.random.default_rng(5)
     layout = PackedFP8Layout(640, page_size=PAGE)
-    keys = jax.random.normal(jax.random.key(7), (layout.pages * PAGE, 128), jnp.bfloat16)
+    keys = jax.random.normal(
+        jax.random.key(7), (layout.pages * PAGE, 128), jnp.bfloat16
+    )
     pool = _pack(keys, layout)
     table = rng.permutation(np.arange(FULL_WIDTH // PAGE) % layout.pages)[None, :]
     q = jnp.asarray(rng.normal(size=(TOKENS, 32, 128)), jnp.float8_e4m3fn)
     weights = jnp.asarray(rng.uniform(0.01, 0.1, (TOKENS, 32)), jnp.float32)
     lengths = jnp.asarray(CONTEXT + np.arange(TOKENS) // 2, jnp.int32)
+    return layout, pool, jnp.asarray(table.astype(np.int32)), q, weights, lengths
+
+
+def _select(monkeypatch, rungs, tile_split=False, tile_topk=False):
+    monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS", rungs)
+    monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT", "1" if tile_split else "0")
+    monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_TILE_TOPK", "1" if tile_topk else "0")
+    layout, pool, table, q, weights, lengths = _inputs()
     requests = jnp.zeros((TOKENS,), jnp.int32)
     offsets = jnp.asarray([0, TOKENS], jnp.int32)
     layout_args = (layout.pages, layout.page_stride, layout.page_offset, PAGE)
@@ -70,7 +90,7 @@ def _select(monkeypatch, rungs, tile_split=False, tile_topk=False):
         lambda q, w, n: select_fp8_indexer_jax(
             q,
             (pool,),
-            jnp.asarray(table.astype(np.int32)),
+            table,
             w,
             n,
             jnp.empty((TOKENS, 0), jnp.int32),
@@ -86,38 +106,72 @@ def _select(monkeypatch, rungs, tile_split=False, tile_topk=False):
             FULL_WIDTH,
         )[0]
     )
-    return np.asarray(select(q, weights, lengths)), np.asarray(lengths)
+    return select(q, weights, lengths)
 
 
-def _assert_same_records(full, other, lengths):
-    for row in range(TOKENS):
-        a = np.sort(full[row][full[row] >= 0])
-        b = np.sort(other[row][other[row] >= 0])
-        assert a.size == TOPK and (a < lengths[row]).all()
-        np.testing.assert_array_equal(a, b)
+def _full_scores():
+    """FP32 scores [TOKENS, FULL_WIDTH] of one full-width scorer call."""
+    layout, pool, table, q, weights, lengths = _inputs()
+    return fp8_paged_mqa_logits(
+        q,
+        pool,
+        weights,
+        lengths,
+        table,
+        query_start_loc=jnp.asarray([0, TOKENS], jnp.int32),
+        max_model_len=FULL_WIDTH,
+        q_scale=jnp.ones_like(weights),
+        query_size=PACKED_FP8_MQA_CONFIG.query_tile,
+        cache_layout=layout,
+    ), lengths
+
+
+def _assert_same_records(selections):
+    """Every selection is an exact top-k of the full-width scores.
+
+    Each selection must hold TOPK live records below the row's length, its
+    sorted scores must equal those of the first selection, and every record
+    that scores above the row's k-th score must be among its records.
+    """
+    scores, lengths = _full_scores()
+    reference = None
+    for ids in selections:
+        live = ids >= 0
+        assert bool(jnp.all(live.sum(axis=1) == TOPK))
+        assert bool(jnp.all(jnp.where(live, ids < lengths[:, None], True)))
+        picked = jnp.take_along_axis(scores, jnp.maximum(ids, 0), axis=1)
+        picked = jnp.sort(picked, axis=1)
+        if reference is None:
+            reference = picked
+        np.testing.assert_array_equal(np.asarray(picked), np.asarray(reference))
+        kth = picked[:, :1]
+        above = (scores > kth).sum(axis=1)
+        chosen_above = (jnp.take_along_axis(scores, ids, axis=1) > kth).sum(axis=1)
+        np.testing.assert_array_equal(np.asarray(above), np.asarray(chosen_above))
 
 
 def test_narrowed_width_selects_the_same_records(monkeypatch):
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 selection requires TPU")
-    full, lengths = _select(monkeypatch, "")
-    narrow, _ = _select(monkeypatch, "1,2,3,4,6,8")
-    _assert_same_records(full, narrow, lengths)
+    full = _select(monkeypatch, "")
+    narrow = _select(monkeypatch, "1,2,3,4,6,8")
+    _assert_same_records([full, narrow])
 
 
 @pytest.mark.parametrize("rungs", ["", "1,2,3,4,6,8"])
 def test_per_tile_scoring_selects_the_same_records(monkeypatch, rungs):
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 selection requires TPU")
-    full, lengths = _select(monkeypatch, "")
-    split, _ = _select(monkeypatch, rungs, tile_split=True)
-    _assert_same_records(full, split, lengths)
+    full = _select(monkeypatch, "")
+    split = _select(monkeypatch, rungs, tile_split=True)
+    _assert_same_records([full, split])
 
 
 def test_tile_topk_selects_the_same_records(monkeypatch):
     """Per-tile top-k plus an exact merge selects the full-width record set."""
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 selection requires TPU")
-    full, lengths = _select(monkeypatch, "")
-    merged, _ = _select(monkeypatch, "", tile_split=True, tile_topk=True)
-    _assert_same_records(full, merged, lengths)
+    full = _select(monkeypatch, "")
+    merged = _select(monkeypatch, "", tile_split=True, tile_topk=True)
+    narrowed = _select(monkeypatch, "1,2,3,4,6,8", tile_split=True, tile_topk=True)
+    _assert_same_records([full, merged, narrowed])

@@ -609,7 +609,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # compress_ratio width whenever that context exceeds one key tile. Example:
     # "1,2,3,4,6,8" with 65,536-record key tiles scores a 150,000-record
     # (300K-token, ratio 2) context over 196,608 records instead of 524,288.
-    # Selected ids are unchanged: records past a query's length score -inf.
+    # Records past a query's length score -inf at every width, so the selected
+    # scores are unchanged; when several records tie at the k-th score, the
+    # unordered selection may pick other records of that score.
     # Empty (default): one key tile or the full width.
     # Chunked prefill FP8 indexer: when the scores span several 65,536-record
     # key tiles, score one key tile per kernel call in the kernel's
