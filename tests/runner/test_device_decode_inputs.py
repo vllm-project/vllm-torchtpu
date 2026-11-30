@@ -700,7 +700,7 @@ def test_verify_mode_checks_the_compact_mamba_slot(corrupt):
     idx_mapping = torch.from_numpy(slots.idx_mapping_host(req_ids))
     shape = DecodeShape.for_batch(runner, 9)
     inputs = prepare_decode_inputs(slots, idx_mapping, shape, controller.geometry, None)
-    mismatch = controller._input_mismatch(inputs, shape)
+    mismatch = controller._input_mismatch(inputs, shape, decode_output(req_ids))
     if corrupt:
         assert "mamba state slot" in mismatch
     else:
