@@ -34,6 +34,7 @@ def _make_request(
     num_preemptions: int = 0,
     num_computed_tokens: int = 0,
     skip_reading_prefix_cache: bool = False,
+    status: RequestStatus = RequestStatus.WAITING,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         request_id=request_id,
@@ -43,6 +44,7 @@ def _make_request(
         num_computed_tokens=num_computed_tokens,
         skip_reading_prefix_cache=skip_reading_prefix_cache,
         block_hashes=[object()],
+        status=status,
     )
 
 
@@ -234,6 +236,27 @@ def test_promotion_looks_each_request_up_once_and_reads_no_pool():
     assert [r.request_id for r in q] == ["r2", "r0", "r1"]
     assert s.kv_cache_manager.coordinator.find_longest_cache_hit.call_count == 3
     pool.get_num_free_blocks.assert_not_called()
+
+
+def test_a_request_that_holds_kv_blocks_is_ranked_by_its_computed_tokens():
+    """A request that holds KV blocks is ranked by its computed tokens and is
+    not looked up, as vLLM admits it. An async KV load that failed under
+    kv_load_failure_policy="recompute" holds its blocks with no computed
+    tokens: its warmth is 0, not the hit a lookup would find."""
+    now = time.time()
+    failed = _make_request(
+        "failed", arrival_time=now - 10, status=RequestStatus.WAITING_FOR_REMOTE_KVS
+    )
+    loading = _make_request(
+        "loading",
+        arrival_time=now - 5,
+        num_computed_tokens=600,
+        status=RequestStatus.WAITING_FOR_REMOTE_KVS,
+    )
+    s = _make_scheduler([failed, loading], {"failed": 900, "loading": 0})
+    assert s._prefix_warmth(failed) == 0
+    assert s._prefix_warmth(loading) == 600
+    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_not_called()
 
 
 def test_coordinator_failure_falls_back_to_fcfs():

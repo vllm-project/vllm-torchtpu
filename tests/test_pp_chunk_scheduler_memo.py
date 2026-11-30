@@ -361,13 +361,16 @@ def test_ranking_a_failed_async_load_counts_no_prefix_hit(engine_block_pool):
     request that holds blocks. The promotion ranks kv_holding_waiting before
     vLLM's waiting loop runs (schedule() turns the promotion off when it
     raises): it counts the request with no hit, as vLLM's waiting loop
-    admits a request that holds blocks."""
+    admits a request that holds blocks, and ranks it with its computed tokens
+    (none) instead of the lookup's hit, as the count does."""
     kvm = _manager()
     scheduler = _scheduler(kvm, {"prefix_aware": True}, retention=False)
     scheduler.policy = SchedulingPolicy.FCFS
     scheduler.kv_holding_waiting = FCFSRequestQueue()
     prompt = _cached_prompt(kvm)
     loads = []
+    # "other" makes the queue long enough for the promotion to rank it, and
+    # holds blocks with computed tokens.
     for request_id, token_ids in (
         ("failed", prompt + list(range(200, 220))),
         ("other", list(range(2000, 2040))),
@@ -391,14 +394,17 @@ def test_ranking_a_failed_async_load_counts_no_prefix_hit(engine_block_pool):
         request.num_computed_tokens = num_hit + 8
         scheduler.kv_holding_waiting.add_request(request)
         loads.append(request)
-    failed = loads[0]
+    failed, other = loads
     scheduler.requests = {request.request_id: request for request in loads}
     scheduler.recompute_kv_load_failures = True
     scheduler.failed_recving_kv_req_ids = set()
     Scheduler._handle_failed_recving(scheduler, {"failed"})
     assert failed.num_computed_tokens == 0
     assert scheduler._holds_kv_blocks(failed) and kvm.get_block_ids("failed")[0]
-    assert scheduler._prefix_warmth(failed) > 0
+    # A lookup finds a hit; the request is ranked without it.
+    assert _fresh_hit(kvm, failed) > 0
+    assert scheduler._prefix_warmth(failed) == 0
+    assert scheduler._rank_and_warmth(failed)[1] == 0
     seen = []
     real = kvm.coordinator.get_num_blocks_to_allocate
 
@@ -410,11 +416,16 @@ def test_ranking_a_failed_async_load_counts_no_prefix_hit(engine_block_pool):
         scheduler._step_wall_time = time.time()
         scheduler._select_waiting_queue_for_scheduling()
         scheduler._step_wall_time = None
+        scheduler._blocks_to_admit(other)
     counted = [kw for kw in seen if kw["request_id"] == "failed"]
     assert counted
     for kw in counted:
         assert all(len(group) == 0 for group in kw["new_computed_blocks"])
         assert kw["total_computed_tokens"] == kw["num_local_computed_tokens"] == 0
+    # A load in flight is counted with its computed tokens, and no hit.
+    (kw,) = [kw for kw in seen if kw["request_id"] == "other"]
+    assert all(len(group) == 0 for group in kw["new_computed_blocks"])
+    assert kw["total_computed_tokens"] == kw["num_local_computed_tokens"] == 8
 
 
 def test_a_prefix_cache_reset_clears_the_memo_with_retention_on(engine_block_pool):

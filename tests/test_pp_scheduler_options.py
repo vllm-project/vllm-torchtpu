@@ -31,6 +31,7 @@ import pytest
 import yaml
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import additional_config_sections, config_section
 from vllm_torchtpu.core import (
@@ -811,6 +812,7 @@ def _admission(cls, warmth, lookups, holding=()):
             arrival_time=arrival_time,
             skip_reading_prefix_cache=False,
             block_hashes=[request_id],
+            status=RequestStatus.WAITING,
         )
 
     s.waiting = FCFSRequestQueue()

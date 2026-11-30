@@ -360,12 +360,16 @@ class PrefixAwareAdmission(Scheduler):
     ) -> tuple[int, tuple[Sequence[KVCacheBlock], ...] | None]:
         """(prompt tokens of ``request`` resident in the KV cache, the hit's
         blocks per KV cache group). The blocks are None without a lookup to
-        take them from: prefix caching off, a request that skips it, one that
-        has computed tokens (it holds its blocks) or a failed lookup."""
+        take them from: prefix caching off, a request that skips it, a failed
+        lookup, or a request that holds KV blocks (vLLM's
+        ``_holds_kv_blocks``), whose warmth is its computed tokens. vLLM looks
+        up no hit for such a request either; an async KV load that failed
+        under ``kv_load_failure_policy="recompute"`` holds its blocks with
+        no computed tokens until vLLM frees them."""
         kvm = self.kv_cache_manager
         if not kvm.enable_caching or request.skip_reading_prefix_cache:
             return 0, None
-        if request.num_computed_tokens > 0:
+        if self._holds_kv_blocks(request):
             return request.num_computed_tokens, None
         max_len = max(request.num_tokens - 1, 0)
         epoch = self._get_prefix_cache_epoch()
