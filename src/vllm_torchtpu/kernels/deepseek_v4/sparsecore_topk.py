@@ -30,6 +30,7 @@ or beyond ``row_lengths`` are never selected. NaNs are unsupported.
 """
 
 import functools
+import os
 from typing import Any, cast
 
 import jax
@@ -41,8 +42,25 @@ from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-LANES = 16
+# SIMD width of a SparseCore vector subcore: 16 on tpu7x, 8 on v6e. It is read
+# from the environment rather than from the device because this module is also
+# imported by processes that must not open the TPU (the API servers).
+LANES = int(os.environ.get("VLLM_TPU_SC_LANES", "16"))
 NUM_BUCKETS = 256
+# Per-subcore tile memory, in 32-bit words: 512 KB on tpu7x, 256 KB on v6e.
+SC_TILE_WORDS = int(os.environ.get("VLLM_TPU_SC_TILE_WORDS", str(128 * 1024)))
+
+
+def pipeline_buffer_count(num_waves: int, resident_words: int, scratch_words: int) -> int:
+    """Double-buffer the per-wave blocks when two copies fit in tile memory.
+
+    Double buffering overlaps the next wave's DMA with the current wave's
+    compute. A single wave has nothing to overlap, and a tile memory too small
+    for two copies (v6e, for a whole 32K-word row) runs single-buffered.
+    """
+    if num_waves == 1:
+        return 1
+    return 2 if 2 * resident_words + scratch_words < SC_TILE_WORDS else 1
 # Largest per-subcore resident slice, in 32-bit words (128KB; double-buffered by
 # emit_pipeline to 256KB out of the 512KB tile memory). Rows that would need more
 # than 16 slices use slices of up to twice this, single-buffered instead.

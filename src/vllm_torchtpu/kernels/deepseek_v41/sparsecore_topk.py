@@ -37,6 +37,7 @@ from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import (
     _cdiv,
     _cdiv_dyn,
     _pick_partition,
+    pipeline_buffer_count,
 )
 
 
@@ -295,7 +296,13 @@ def _topk_body_no_keys(
 
             plsc.parallel_loop(0, k // LANES, unroll=8)(copy_out)
 
-    mode = pl.Buffered(1 if num_waves == 1 else 2)
+    mode = pl.Buffered(
+        pipeline_buffer_count(
+            num_waves,
+            slice_len * (2 if has_cand_indices else 1) + LANES + k,
+            NUM_BUCKETS + k + 2 * LANES,
+        )
+    )
 
     def spec(size):
         return pl.BlockSpec((size,), remap_idx, pipeline_mode=mode)
@@ -421,7 +428,13 @@ def _topk_body(
 
             plsc.parallel_loop(0, k // LANES, unroll=8)(copy_out)
 
-    mode = pl.Buffered(1 if num_waves == 1 else 2)
+    mode = pl.Buffered(
+        pipeline_buffer_count(
+            num_waves,
+            slice_len + LANES + 2 * k,
+            NUM_BUCKETS + 2 * k + 3 * LANES,
+        )
+    )
 
     def spec(size):
         return pl.BlockSpec((size,), remap_idx, pipeline_mode=mode)

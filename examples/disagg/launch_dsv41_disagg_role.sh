@@ -200,6 +200,12 @@ export VLLM_SPLIT_TOKENIZE_MIN_CHARS=65536
 # --xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=true hangs DP=8).
 export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --xla_tpu_no_crash_on_oom=false --xla_tpu_scheduler_percent_shared_memory_limit=100 --xla_tpu_enable_scheduler_memory_pressure_tracking=true --xla_tpu_enable_async_collective_fusion=true --xla_tpu_scheduling_annotation_deannotate_unsupported_groups=true --xla_tpu_enable_sparse_core_compute_offload=false --xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_enable_offloading_gather_to_sparsecore=false --xla_tpu_offload_all_supported_gathers_to_sparsecore=false --xla_tpu_enable_offloading_scatter_to_sparsecore=false --xla_tpu_enable_offloading_sort_to_sparsecore=false --xla_tpu_enable_offloading_copy_to_sparsecore=false --xla_tpu_enable_offloading_reshape_to_sparsecore=false --xla_tpu_enable_offloading_reduce_to_sparsecore=false --xla_tpu_num_sparse_cores_for_gather_offloading=0 --xla_tpu_num_sparse_cores_for_scatter_offloading=0 --xla_tpu_num_sparse_cores_for_sort_offloading=0 --xla_tpu_enable_sparse_core_collective_offload_all_gather=false --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=false --xla_tpu_enable_sparse_core_collective_offload_3d_all_gather=false --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false --xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter=false --xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all=false --xla_tpu_enable_sparse_core_collective_offload_ragged_all_to_all=false --xla_tpu_enable_sparse_core_async_all_to_all=false --xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=false"
 
+# v6e: SparseCore vector subcores are 8 lanes wide (16 on tpu7x) and have
+# 256 KB of tile memory each (512 KB on tpu7x).
+if [[ "${DSV41_TPU_GEN:-tpu7x}" == "v6e" ]]; then
+  export VLLM_TPU_SC_LANES=8 VLLM_TPU_SC_TILE_WORDS=65536
+fi
+
 # --- Raiden Stage 3 (launch_dsv4_disagg_multihost.sh) -----------------------
 export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 TPU_RAIDEN_DSV4_ADMISSION=1
 export TPU_KV_RESHARD_TRANSPORT=raiden TPU_RAIDEN_TRANSFER_PARALLELISM=1
@@ -281,9 +287,23 @@ if [[ "${ROLE}" == "prefill" && "${PREFILL_MODE:-dp8}" == "4x_tp2" ]]; then
   COMPILE_SIZES="[${PREFILL_4X_TP2_MNBT:-16384}]"
   GPU_MEMORY_UTILIZATION="${PREFILL_4X_TP2_GPU_MEM:-0.94}"
   MAX_NUM_SEQS="64"
+  # Server shape. tpu7x (default): 4 servers, each TP=2 on the two cores of one chip.
+  # v6e (DSV41_TPU_GEN=v6e): one core and 32 GiB per chip, so one server spans the
+  # whole 2x4 host as DP=8 / TP=1 / EP=8. (TP=8 loads and compiles there too, but
+  # the Raiden producer only transfers KV from TP<=2 engines.)
+  PREFILL_TPU_GEN="${DSV41_TPU_GEN:-tpu7x}"
+  if [[ "${PREFILL_TPU_GEN}" == "v6e" ]]; then
+    PREFILL_SERVERS="${PREFILL_SERVERS:-1}"; PREFILL_TP="${PREFILL_TP:-1}"; PREFILL_DP="${PREFILL_DP:-8}"
+  else
+    PREFILL_SERVERS="${PREFILL_SERVERS:-4}"; PREFILL_TP="${PREFILL_TP:-2}"; PREFILL_DP="${PREFILL_DP:-1}"
+  fi
+  prefill_dp_flags=(--data-parallel-size "${PREFILL_DP}")
+  if [[ "${PREFILL_DP}" != "1" ]]; then
+    prefill_dp_flags+=(--data-parallel-size-local "${PREFILL_DP}")
+  fi
   API_SERVER_COUNT="4"
   TOTAL_CPUS=$(nproc)
-  CPUS_PER_REP=$(( TOTAL_CPUS / 4 ))
+  CPUS_PER_REP=$(( TOTAL_CPUS / PREFILL_SERVERS ))
   SHARED_XLA_CACHE="${CACHE_ROOT}/xla_shared_4xtp2"
   mkdir -p "${SHARED_XLA_CACHE}"
   ln -sfn "${SHARED_XLA_CACHE}" /tmp/xla_cache
@@ -308,14 +328,26 @@ if [[ "${ROLE}" == "prefill" && "${PREFILL_MODE:-dp8}" == "4x_tp2" ]]; then
         TPU_TOPOLOGY TOPOLOGY TPU_HOST_BOUNDS HOST_BOUNDS TPU_PROCESS_ADDRESSES TPU_PROCESS_PORT \
         TPU_WORKER_ID TPU_SKIP_MDS_QUERY VBAR_CONTROL_SERVICE_URL TORCH_TPU_DP_MASTER_PORT
       [ -S /var/run/tpu-plugin/vbar.sock ] && export VBAR_CONTROL_SERVICE_URL="unix:///var/run/tpu-plugin/vbar.sock"
-      export POD_G_CHIP_ID="${idx}"
-      export ALLOW_MULTIPLE_LIBTPU_LOAD="1"
-      export TORCH_TPU_TOPOLOGY="1,1,1,2"
-      export TPU_ACCELERATOR_TYPE="tpu7x-8"
-      export TPU_RUNTIME_METRICS_PORTS="$((8531 + idx * 2)),$((8532 + idx * 2))"
       export MASTER_ADDR="127.0.0.1"
       export MASTER_PORT="${p_mport}"
-      export TORCH_TPU_SLICEBUILDER_ADDRESSES="localhost:${p_sb0},localhost:${p_sb1}"
+      if [[ "${PREFILL_TPU_GEN}" == "v6e" ]]; then
+        export TPU_ACCELERATOR_TYPE="v6e-8" TPU_TOPOLOGY="2x4" TOPOLOGY="2x4"
+        export TPU_CHIPS_PER_HOST_BOUNDS="2,4,1" CHIPS_PER_HOST_BOUNDS="2,4,1"
+        export TPU_HOST_BOUNDS="1,1,1" HOST_BOUNDS="1,1,1"
+        export TPU_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
+        export TPU_RUNTIME_METRICS_PORTS="8531,8532,8533,8534,8535,8536,8537,8538"
+        sb_v6e=""
+        for r in $(seq 0 $((PREFILL_TP * PREFILL_DP - 1))); do sb_v6e+="${sb_v6e:+,}localhost:$((p_sb0 + r))"; done
+        export TORCH_TPU_SLICEBUILDER_ADDRESSES="${sb_v6e}"
+        export TORCH_TPU_DP_MASTER_PORT="${DP_MASTER_PORT}"
+      else
+        export POD_G_CHIP_ID="${idx}"
+        export ALLOW_MULTIPLE_LIBTPU_LOAD="1"
+        export TORCH_TPU_TOPOLOGY="1,1,1,2"
+        export TPU_ACCELERATOR_TYPE="tpu7x-8"
+        export TPU_RUNTIME_METRICS_PORTS="$((8531 + idx * 2)),$((8532 + idx * 2))"
+        export TORCH_TPU_SLICEBUILDER_ADDRESSES="localhost:${p_sb0},localhost:${p_sb1}"
+      fi
       export XLA_PERSISTENT_CACHE_PATH="${SHARED_XLA_CACHE}"
       export VLLM_XLA_CACHE_PATH="${SHARED_XLA_CACHE}"
       export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${SHARED_XLA_CACHE}"
@@ -349,8 +381,8 @@ if [[ "${ROLE}" == "prefill" && "${PREFILL_MODE:-dp8}" == "4x_tp2" ]]; then
         --api-server-count "${API_SERVER_COUNT}"
         --renderer-num-workers 4
         --prefill-schedule-interval 1
-        --data-parallel-size 1
-        --tensor-parallel-size 2
+        "${prefill_dp_flags[@]}"
+        --tensor-parallel-size "${PREFILL_TP}"
         --enable-expert-parallel
         --kv-cache-dtype fp8
         --max-model-len "${MAX_MODEL_LEN}"
@@ -384,7 +416,7 @@ if [[ "${ROLE}" == "prefill" && "${PREFILL_MODE:-dp8}" == "4x_tp2" ]]; then
     done
     echo "[PD-LAUNCH] Chip 0 healthy on :${PORT}; launching Chips 1, 2, 3 concurrently with warm XLA cache..."
   fi
-  for idx in 1 2 3; do
+  for idx in $(seq 1 $((PREFILL_SERVERS - 1))); do
     launch_one_chip "${idx}"
   done
   wait

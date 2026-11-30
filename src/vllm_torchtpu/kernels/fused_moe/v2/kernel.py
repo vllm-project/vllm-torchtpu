@@ -18,6 +18,7 @@ combine reduce-scatter."""
 
 import functools
 import math
+import os
 import threading
 from typing import cast
 
@@ -45,6 +46,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
 
 # The clamped GPT-OSS activation is the grouped-matmul kernel's own tested
 # implementation, called here rather than copied.
+from vllm_torchtpu.kernels.megablox import common as megablox_common
 from vllm_torchtpu.kernels.megablox.gmm_v2 import silu_and_mul_with_clamp, swigluoai
 from vllm_torchtpu.logger import init_logger
 
@@ -58,6 +60,36 @@ AXIS = "d"
 QCHUNK = 512
 # Output columns the four-bit FFN contracts at a time.
 FP4_OUTPUT_CHUNK = 256
+
+
+def _native_fp4() -> bool:
+    """Whether the TensorCore can read fp4 (e2m1) elements directly.
+
+    Mosaic legalizes an fp4 vector only on TPU generation 7 and later. Earlier
+    generations (v6e) read the same packed words as int4 and rebuild the value.
+    VLLM_TPU_FP4_SOFT_DECODE=1 forces the rebuilt form (to check it on tpu7x),
+    =0 forces the native read.
+    """
+    forced = os.environ.get("VLLM_TPU_FP4_SOFT_DECODE", "")
+    if forced in ("0", "1"):
+        return forced == "0"
+    return megablox_common.tpu_generation() >= 7
+
+
+def _widen_fp4(words, native: bool):
+    """Packed u32 [qb/8, N] -> fp8 [qb, N] holding the fp4 (e2m1) values exactly.
+
+    The rebuilt form reads each nibble as a two's-complement int4 t in [-8, 7].
+    The e2m1 code is sign-magnitude, so the magnitude index is k = t (t >= 0)
+    or t + 8 (t < 0), and the eight magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6 are
+    0.5 * (k + max(k - 4, 0)) + max(k - 6, 0). Every one is exact in fp8.
+    """
+    if native:
+        return pltpu.bitcast(words, FP4).astype(FP8)
+    t = pltpu.bitcast(words, jnp.int4).astype(jnp.float32)
+    k = jnp.where(t < 0, t + 8.0, t)
+    mag = 0.5 * (k + jnp.maximum(k - 4.0, 0.0)) + jnp.maximum(k - 6.0, 0.0)
+    return jnp.where(t < 0, -mag, mag).astype(FP8)
 # Widest and narrowest output columns per weight-stream DMA on the
 # single-slot fp4 path. DeepSeek-V4's 6144-wide gate/up and 7168-wide down
 # slabs measured faster at 1024-column chunks than whole, and faster again
@@ -1330,6 +1362,7 @@ def _build_fused_ep_moe_kernel(
             """
             # Each widens one k-block: u32 [qb/8, N] -> fp4 [qb, N] -> fp8.
             packed_rows = rhs_qb // PACK4
+            native_fp4 = _native_fp4()
 
             def w1_block(b, n_start, n_end):
                 # N.B. b is the contraction-block index.
@@ -1337,14 +1370,14 @@ def _build_fused_ep_moe_kernel(
                     chunk_hooks[0](1, b, n_start)
                 if wait_slab is not None and n_start == 0:
                     wait_slab(w1_copy, b)
-                block = pltpu.bitcast(
+                block = _widen_fp4(
                     w1_vm[
                         slot,
                         pl.ds(b * packed_rows, packed_rows),
                         pl.ds(n_start, n_end - n_start),
                     ],
-                    FP4,
-                ).astype(FP8)
+                    native_fp4,
+                )
                 # slab_retired starts the next expert's gate/up DMA into the
                 # same VMEM slot. That is only safe after the last read of
                 # the current slab.
@@ -1363,14 +1396,14 @@ def _build_fused_ep_moe_kernel(
                     chunk_hooks[0](2, b, n_start)
                 if wait_slab is not None and n_start == 0:
                     wait_slab(w2_copy, b)
-                block = pltpu.bitcast(
+                block = _widen_fp4(
                     w2_vm[
                         slot,
                         pl.ds(b * packed_rows, packed_rows),
                         pl.ds(n_start, n_end - n_start),
                     ],
-                    FP4,
-                ).astype(FP8)
+                    native_fp4,
+                )
                 if chunk_hooks is not None:
                     chunk_hooks[1](2, b, n_start)
                 return block
