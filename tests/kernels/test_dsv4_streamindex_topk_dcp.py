@@ -26,6 +26,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     cp_local_to_global,
     cp_rank_as_data,
     dcp_sc_compact,
+    glm_dcp_block_topk,
     metadata,
     streamindex_topk,
     streamindex_topk_dcp,
@@ -89,6 +90,37 @@ def _require_sparsecore():
     except Exception:  # no TPU at all  # noqa: S110
         pass
     pytest.skip("needs SparseCore")
+
+
+def test_glm_long_block_selector_candidates():
+    """Cover tied cutoffs, dirty final blocks and raw score/padding words."""
+    rows, width, k = 48, 524288, 2048
+    assert not glm_dcp_block_topk.is_supported((rows, 49152), k)
+    assert not glm_dcp_block_topk.is_supported((rows // 2, width), k)
+    if not glm_dcp_block_topk.is_supported((rows, width), k):
+        pytest.skip("needs a supported SparseCore")
+
+    lengths = np.resize([0, 1, k - 1, k, k + 1, 49153, width - 1, width], rows)
+    # Many tied maxima on both sides of zero, plus deliberately dirty padding.
+    source = (np.arange(width, dtype=np.int32) % 53 - 26).astype(np.float32)
+    scores = np.broadcast_to(source, (rows, width)).copy()
+    for row, n in enumerate(lengths):
+        scores[row, n:] = np.inf
+    ids, words = jax.jit(lambda x, n: glm_dcp_block_topk.select(x, n, None))(
+        jnp.asarray(scores.view(np.int32)), jnp.asarray(lengths, dtype=jnp.int32)
+    )
+    ids, words = np.asarray(ids), np.asarray(words)
+    for row, n in enumerate(lengths):
+        expected = np.sort(np.argsort(-source[:n], kind="stable")[:k])
+        count = len(expected)
+        np.testing.assert_array_equal(ids[row, :count], expected)
+        np.testing.assert_array_equal(
+            words[row, :count], source[expected].view(np.int32)
+        )
+        np.testing.assert_array_equal(ids[row, count:], -1)
+        np.testing.assert_array_equal(
+            words[row, count:], np.float32(-np.inf).view(np.int32)
+        )
 
 
 def _xla_pack_reference(vals):
