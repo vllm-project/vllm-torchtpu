@@ -670,13 +670,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # faster. Only the backbone uses the all-to-all; the MTP drafter, traced
     # once for every bucket, always takes the reduce-scatter.
     "TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS": env_int("TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS", 32),
-    # Backbone decode steps of 32 / 48 / 64 tokens that take the reduce-scatter
-    # merge: gather the f32 lse with one Pallas remote-DMA kernel
-    # (kernels/experimental/small_collectives/all_gather.py) instead of XLA's
-    # all-gather, which runs serially on the TensorCore between the attention
-    # kernel and the reduce-scatter (10-12 us per layer at 48-64 tokens).
-    # Needs TPU_DCP_RANK_OPERAND (the kernel takes the rank and lane as data).
-    # Same bytes, so the same merge.
+    # Backbone DCP steps of at most 64 padded tokens that take the
+    # reduce-scatter LSE merge: gather the f32 lse with one Pallas remote-DMA
+    # kernel (kernels/experimental/small_collectives/all_gather.py) instead of
+    # XLA's all-gather. Same bytes, so the same merge. Needs
+    # TPU_DCP_RANK_OPERAND, TPU_DCP_INDEXER_SMALL_AG and
+    # TPU_SC_TOPK_DCP_MERGE_FLAT (model build raises otherwise). Off by
+    # default: its decode gain was measured on one model and topology only
+    # (GLM-5.2, DCP8), together with TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK.
     "TPU_DCP_LSE_SMALL_AG": env_bool("TPU_DCP_LSE_SMALL_AG", default=False),
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.

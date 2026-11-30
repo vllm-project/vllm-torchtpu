@@ -49,14 +49,15 @@ _FLAGS = {
     "TPU_DCP_LSE_SMALL_AG": "1",
     "TPU_DCP_RANK_OPERAND": "1",
     "TPU_DCP_INDEXER_SMALL_AG": "1",
+    "TPU_SC_TOPK_DCP_MERGE_FLAT": "1",
 }
 
 
-def _lse_blocks(n, tokens, seed):
+def _lse_blocks(n, tokens, seed, heads=_H):
     """Per-rank f32 lse [tokens, H] with -inf rows (no owned top-k), +-0 and
     denormals: only bits move, so any pattern must come back as is."""
     rng = np.random.default_rng(seed)
-    x = rng.standard_normal((n, tokens, _H)).astype(np.float32) * 8
+    x = rng.standard_normal((n, tokens, heads)).astype(np.float32) * 8
     x[:, ::5, :] = -np.inf
     x[:, 1, :4] = np.array([0.0, -0.0, 1e-40, -1e-40], np.float32)
     return x
@@ -213,6 +214,58 @@ def test_fake_has_the_gathered_shape():
     assert tuple(out.shape) == (_N * 48 * _H,)
 
 
+@pytest.mark.parametrize("off", [k for k in _FLAGS if k != "TPU_DCP_LSE_SMALL_AG"])
+def test_prebuild_refuses_a_missing_prerequisite(off):
+    """With a needed flag off, the model-build hook raises and builds nothing:
+    a rank operand built anyway would make the warmup's traces lift different
+    buffers (`_retain_rank`) while the gate stays false."""
+    built = mock.Mock(return_value="op")
+    with (
+        mock.patch.dict(os.environ, {**_FLAGS, off: "0"}),
+        mock.patch.object(cpm, "_build_lse_small_ag", built),
+        mock.patch.object(cpm, "_DCP_RANK", None),
+        mock.patch.dict(cpm._LSE_SMALL_AG_OPS, clear=True),
+        mock.patch.object(dcp_mod, "dcp_rank_operand", lambda d=None: torch.zeros(1)),
+        mock.patch.object(dcp_mod, "dcp_lane_operand", lambda d=None: torch.zeros(1)),
+    ):
+        with pytest.raises(ValueError, match=off):
+            cpm.prebuild_lse_small_ag(_N)
+        assert cpm._DCP_RANK is None
+        assert _N not in cpm._LSE_SMALL_AG_OPS
+    assert not built.called
+
+
+def test_prebuild_and_gate_check_the_same_flags():
+    # One list for both: the gate (test_needs_every_flag) and the model-build
+    # hook (test_prebuild_refuses_a_missing_prerequisite).
+    assert set(cpm.LSE_SMALL_AG_NEEDS) == set(_FLAGS) - {"TPU_DCP_LSE_SMALL_AG"}
+
+
+@pytest.mark.parametrize("tokens", [48, 64])
+def test_wrapper_returns_the_gathered_blocks_rank_major(tokens):
+    """`lse_small_ag` flattens this rank's lse, calls the op and reshapes its
+    rank-major output to [world, T, H]: with distinct, non-zero blocks per
+    rank, a wrong flatten or reshape order cannot pass."""
+    lses_all = _lse_blocks(_N, tokens, seed=5)
+    lses_all[:, 0, :] = np.arange(1, _N + 1, dtype=np.float32)[:, None]
+    rank = 5
+
+    def op(flat, rank_op, lane_op):  # an all-gather whose peers are known
+        assert torch.equal(flat, torch.as_tensor(lses_all[rank]).reshape(-1))
+        return torch.as_tensor(lses_all.reshape(-1))
+
+    with (
+        mock.patch.dict(cpm._LSE_SMALL_AG_OPS, {_N: op}),
+        mock.patch.object(cpm, "_DCP_RANK", torch.zeros(1, dtype=torch.int32)),
+        mock.patch.object(dcp_mod, "dcp_lane_operand", lambda device=None: None),
+    ):
+        got = cpm.lse_small_ag(torch.as_tensor(lses_all[rank]), _N)
+    assert tuple(got.shape) == (_N, tokens, _H)
+    assert torch.equal(
+        got.view(torch.int32), torch.as_tensor(lses_all).view(torch.int32)
+    )
+
+
 # --- the per-rank body on 8 CPU devices (Pallas interpret) ----------------
 
 
@@ -269,7 +322,9 @@ def _cpu8_worker_run(request: pytest.FixtureRequest) -> bool:
     return False
 
 
-def _gather_both(lanes, tokens, *, rank_shift=0, lane_shift=0, twice=False, seed=0):
+def _gather_both(
+    lanes, tokens, *, rank_shift=0, lane_shift=0, twice=False, seed=0, heads=_H
+):
     """(small all-gather body, lax.all_gather) of per-core lse blocks on a
     (lanes, 8 / lanes) mesh; returns ([cores, world * T * H] each, blocks)."""
     import jax
@@ -283,7 +338,7 @@ def _gather_both(lanes, tokens, *, rank_shift=0, lane_shift=0, twice=False, seed
     devs = sorted(jax.devices("cpu"), key=lambda d: d.id)[:_N]
     mesh = Mesh(np.asarray(devs).reshape(lanes, world), ("lane", "dcp"))
     lane_axis = "lane" if lanes > 1 else None
-    blocks = _lse_blocks(_N, tokens, seed=seed + tokens)
+    blocks = _lse_blocks(_N, tokens, seed=seed + tokens, heads=heads)
     spec = P(("lane", "dcp"))
     sh = NamedSharding(mesh, spec)
     x = jax.device_put(jnp.asarray(blocks.reshape(-1)), sh)
@@ -338,6 +393,22 @@ def test_cpu8_body_is_the_all_gather_bit_for_bit(_cpu8_worker_run, lanes, tokens
     if not _cpu8_worker_run:
         return
     got, want, _ = _gather_both(lanes, tokens)
+    np.testing.assert_array_equal(got.view(np.int32), want.view(np.int32))
+
+
+@pytest.mark.parametrize("lanes", [1, 2])
+@pytest.mark.parametrize(
+    "tokens, heads",
+    # 256 / 512 / 2560 / 1536 words: not a multiple of the kernel's 1024-word
+    # tile (the all-to-all cap lowered, an extra 40-token bucket, 32 heads).
+    [(4, 64), (8, 64), (40, 64), (48, 32)],
+)
+def test_cpu8_unaligned_block_is_the_all_gather_bit_for_bit(
+    _cpu8_worker_run, lanes, tokens, heads
+):
+    if not _cpu8_worker_run:
+        return
+    got, want, _ = _gather_both(lanes, tokens, heads=heads)
     np.testing.assert_array_equal(got.view(np.int32), want.view(np.int32))
 
 

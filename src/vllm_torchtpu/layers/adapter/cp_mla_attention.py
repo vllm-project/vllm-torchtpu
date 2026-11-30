@@ -1444,17 +1444,31 @@ _LSE_SMALL_AG_OPS: dict = {}
 LSE_SMALL_AG_MAX_TOKENS = 64
 
 
+# Flags TPU_DCP_LSE_SMALL_AG needs: the kernel takes the rank and the lane as
+# data (the rank operand), and the indexer's small all-gather (with the flat
+# top-k merge) lifts the same lane buffer on every bucket, so the warmup's
+# bucket hand-over sees the same lifted buffers on every trace.
+LSE_SMALL_AG_NEEDS = (
+    "TPU_DCP_RANK_OPERAND",
+    "TPU_DCP_INDEXER_SMALL_AG",
+    "TPU_SC_TOPK_DCP_MERGE_FLAT",
+)
+
+
+def _lse_small_ag_missing() -> list[str]:
+    """The flags in `LSE_SMALL_AG_NEEDS` that are off."""
+    return [name for name in LSE_SMALL_AG_NEEDS if not getattr(envs, name)]
+
+
 def lse_small_ag_applies(num_tokens: int, world: int) -> bool:
     """Whether the backbone's reduce-scatter merge of a `num_tokens` step
     gathers its lse with the Pallas small all-gather (TPU_DCP_LSE_SMALL_AG).
     The caller checks `is_backbone` (the token count is fixed at trace time
-    only for the backbone). Needs the rank operand, and the indexer's small
-    all-gather on, which lifts the same lane buffer on every bucket, so the
-    warmup's bucket hand-over sees the same lifted buffers."""
+    only for the backbone). Needs every flag in `LSE_SMALL_AG_NEEDS`, the same
+    ones `prebuild_lse_small_ag` checks."""
     return bool(
         envs.TPU_DCP_LSE_SMALL_AG
-        and envs.TPU_DCP_RANK_OPERAND
-        and envs.TPU_DCP_INDEXER_SMALL_AG
+        and not _lse_small_ag_missing()
         and world >= 2
         and num_tokens <= LSE_SMALL_AG_MAX_TOKENS
     )
@@ -1483,8 +1497,16 @@ def lse_small_ag(lse: torch.Tensor, world: int) -> torch.Tensor:
 def prebuild_lse_small_ag(world: int) -> None:
     """Build (register) the lse small all-gather op (TPU_DCP_LSE_SMALL_AG) for
     a DCP group of `world` ranks, and the rank and lane operands it takes, at
-    model build, not inside a trace."""
+    model build, not inside a trace. Raises if a flag in `LSE_SMALL_AG_NEEDS`
+    is off: building the operands then would make the warmup's traces lift
+    different buffers, and the merge would never take the gather anyway."""
     global _DCP_RANK
+    missing = _lse_small_ag_missing()
+    if missing:
+        raise ValueError(
+            f"TPU_DCP_LSE_SMALL_AG=1 needs {', '.join(missing)} set to 1 "
+            "(or turn TPU_DCP_LSE_SMALL_AG off)"
+        )
     if world not in _LSE_SMALL_AG_OPS:
         from vllm_torchtpu.distributed.dcp import dcp_lane_operand, dcp_rank_operand
 
@@ -1497,13 +1519,19 @@ def lse_small_ag_local(lse_flat, rank, lane, *, world: int, axis_name: str, lane
     """One rank's lse all-gather inside a `shard_map` over the (lane, DCP)
     mesh: `[L]` f32 -> `[world * L]`, rank-major, bit for bit
     `lax.all_gather(lse_flat, axis_name, tiled=True)`. The rank and the lane
-    come as data (the export refuses `axis_index`)."""
+    come as data (the export refuses `axis_index`). The kernel moves whole
+    [8, 128] tiles, so a block that is not a multiple of 1024 words is
+    zero-padded to one and each rank's padding is sliced off after the gather
+    (the same bits; an aligned block takes neither step)."""
     from vllm_torchtpu.kernels.experimental.small_collectives.all_gather import (
         small_all_gather,
     )
+    from vllm_torchtpu.kernels.experimental.small_collectives.common import LANES
 
-    return small_all_gather(
-        lse_flat,
+    size = lse_flat.shape[0]
+    pad = -size % (8 * LANES)
+    out = small_all_gather(
+        jnp.pad(lse_flat, (0, pad)) if pad else lse_flat,
         num_cores=world,
         axis=axis_name,
         rank=jnp.reshape(rank, (1,)),
@@ -1511,6 +1539,9 @@ def lse_small_ag_local(lse_flat, rank, lane, *, world: int, axis_name: str, lane
         lane=None if lane_axis is None else jnp.reshape(lane, (1,)),
         hbm_operand=envs.TPU_SMALL_COLL_HBM_OPERAND,
     )
+    if pad:
+        out = out.reshape(world, size + pad)[:, :size].reshape(world * size)
+    return out
 
 
 def _lse_small_ag_fake(lse_flat, rank, lane):
