@@ -61,6 +61,7 @@ from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import DeviceDecodeInvariantError
 
+
 def test_the_flag_creates_the_controller(monkeypatch):
     runner = make_runner(monkeypatch)
     monkeypatch.delenv(FLAG, raising=False)
