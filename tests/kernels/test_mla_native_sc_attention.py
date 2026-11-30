@@ -1483,10 +1483,12 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         counts[0] = 0  # an empty row
         counts[16:32] = 0  # a whole 16-token group owns nothing
         counts[32:48] = 512  # a whole group with every atom live
-        counts[48] = 64  # exact atom edge
+        if num_tokens > 48:
+            counts[48] = 64  # exact atom edge
         if overflow:
             counts[min(real, num_tokens) - 1] = 1500  # last gridded token overflows
-            counts[50] = 513
+            if num_tokens > 50:
+                counts[50] = 513
         else:
             counts = np.minimum(counts, 512)
         logical = rng.integers(0, pps * page_size, size=(num_tokens, topk))
@@ -1560,6 +1562,13 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
 
     @parameterized.product(
         shape=(
+            (48, 48),  # one short chunk: the 48 / 64-token decode buckets
+            (48, 37),
+            (64, 64),
+            (64, 52),
+            (80, 70),
+            (96, 90),
+            (112, 100),
             (128, 100),
             (256, 200),
             (512, 300),
@@ -1586,17 +1595,23 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         for fault in ("kv", "off", "win1"):
             with self.assertRaises(AssertionError, msg=fault):
                 self._live_fused_check(1024, 1000, True, fault=fault)
+            # One short chunk takes its own kv_lens path.
+            with self.assertRaises(AssertionError, msg=f"{fault} short chunk"):
+                self._live_fused_check(64, 60, True, fault=fault)
 
     @parameterized.parameters(
+        {"query_tokens": 48, "seq_q": (4, 4, 40)},
         {"query_tokens": 64, "seq_q": (4, 4, 49)},
         {"query_tokens": 512, "seq_q": (4, 4, 300)},
         {"query_tokens": 1024, "seq_q": (4, 4, 1000)},
         {"query_tokens": 2048, "seq_q": (4, 4, 2040)},
     )
     def test_mixed_fused_prep_bit_identical(self, query_tokens, seq_q):
-        """TPU_DCP_MLA_MIXED_FUSED_PREP through `sparse_ragged_paged_attention`
-        on the served mixed config (raw top-k, in-kernel mask, live gather,
-        widths, body levers): every real row's output and lse bit for bit."""
+        """TPU_DCP_MLA_MIXED_FUSED_PREP (with TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK,
+        so the 48 / 64-token one-chunk calls take it too) through
+        `sparse_ragged_paged_attention` on the served mixed config (raw top-k,
+        in-kernel mask, live gather, widths, body levers): every real row's
+        output and lse bit for bit."""
         if jax.devices()[0].platform != "tpu":
             self.skipTest("SparseCore cache-layout attention requires a TPU")
         rng = np.random.default_rng(20261013 + query_tokens)
@@ -1641,7 +1656,9 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint16))
 
         ref, ref_lse = jax.block_until_ready(run(topk_raw))
-        out, lse = jax.block_until_ready(run(topk_raw, mixed_fused_prep=True))
+        out, lse = jax.block_until_ready(
+            run(topk_raw, mixed_fused_prep=True, fused_prep_short_chunk=True)
+        )
         np.testing.assert_array_equal(bits(out)[:real_tokens], bits(ref)[:real_tokens])
         np.testing.assert_array_equal(
             np.asarray(lse)[:real_tokens].view(np.uint32),
@@ -1650,7 +1667,9 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         # Positive control: one moved live entry of the longest row moves it.
         row = int(np.argmax(counts[:real_tokens]))
         moved = topk_raw.at[row, 0].set((topk_raw[row, 0] + 1) % 8192)
-        bad, _ = jax.block_until_ready(run(moved, mixed_fused_prep=True))
+        bad, _ = jax.block_until_ready(
+            run(moved, mixed_fused_prep=True, fused_prep_short_chunk=True)
+        )
         self.assertFalse(np.array_equal(bits(bad)[row], bits(ref)[row]))
 
     @parameterized.product(
