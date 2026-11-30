@@ -323,7 +323,8 @@ def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int, n_tok: int) -> None:
     PACK tokens: x's fp8 bytes (the expert kernel's rowquant), then the words of token
     PACK * i + q: indices in lanes q * k + j, top-k value bits in (PACK + q) * k + j,
     row scale bits in 2 * PACK * k + q. Top-k as lax.top_k: descending, ties to the
-    lower index. Pad tokens (n_tok and up) pick expert E, which no device owns."""
+    lower index. Pad tokens (n_tok and up, or probabilities all negative) pick expert
+    E, which no device owns."""
     h = x_ref.shape[1]
     rows = o_ref.shape[0]
     xq, xs = rowquant_fp8(x_ref[...])
@@ -336,6 +337,8 @@ def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int, n_tok: int) -> None:
         pad = PACK * jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0) + q >= n_tok
         for j in range(k):
             m = jnp.max(p, axis=-1, keepdims=True)
+            if j == 0:
+                pad = pad | (m < 0)
             i = jnp.min(jnp.where(p == m, lane, p.shape[1]), axis=-1, keepdims=True)
             c = h + q * k + j
             o_ref[:, c : c + 1] = jnp.where(pad, p.shape[1], i)
@@ -526,15 +529,21 @@ def expert_plan(
 
 
 def moe_decode(
-    m_in: jax.Array, w: dict[str, jax.Array], li: int | jax.Array, dev: jax.Array
+    m_in: jax.Array,
+    w: dict[str, jax.Array],
+    li: int | jax.Array,
+    dev: jax.Array,
+    live: jax.Array,
 ) -> jax.Array:
     """m_in [Tl, H] bf16 this device's tokens; w layer-stacked (sgate as [L, 1, H],
-    expert scales as [L, slots, 1, N]); dev int32 [] this device's index along AX.
+    expert scales as [L, slots, 1, N]); dev int32 [] this device's index along AX;
+    live bool [Tl]: padding tokens (False) pick no expert, their routed part is 0.
     Returns bf16 [Tl, H]: routed + shared."""
     nd = jax.lax.axis_size(AX)
     e_loc = w["router"].shape[-1] // nd
     r = wmm(m_in, w["router"], li, BF16).astype(F32)
-    pay = route_payload(m_in, jax.nn.softmax(r, -1), C.TOPK)
+    p = jnp.where(live[:, None], jax.nn.softmax(r, -1), -1.0)
+    pay = route_payload(m_in, p, C.TOPK)
     pay = jax.lax.all_gather(pay, AX, tiled=True)
     meta, key = expert_plan(pay, li, dev, e_loc, C.TOPK)
     tw, xs = unpack_words(pay, C.TOPK)

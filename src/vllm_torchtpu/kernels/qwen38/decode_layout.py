@@ -99,9 +99,11 @@ def input_specs(mesh: Mesh | None, batch: int) -> dict[str, jax.ShapeDtypeStruct
     """ids [B, VERIFY] (replicated: the column-sharded embedding needs every id); ple_e:
     looked-up PLE rows (host side, as in prefill); ctx: committed length = position of
     the first verify token; n_acc: accepted tokens of the logged previous step (0 ..
-    VERIFY); dev: device_ids."""
+    VERIFY); dev: device_ids; live: False on padding rows (their tokens pick no
+    expert, so they read no expert weights; their outputs are garbage)."""
     return {
         "dev": _s(mesh, (C.NDEV,), jnp.int32, P(AX)),
+        "live": _s(mesh, (batch,), jnp.bool_, P(AX)),
         "ids": _s(mesh, (batch, VERIFY), jnp.int32, P()),
         "ple_e": _s(mesh, (batch * VERIFY, C.H), BF16, P(AX)),
         "ctx": _s(mesh, (batch,), jnp.int32, P(AX)),

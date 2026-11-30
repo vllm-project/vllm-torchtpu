@@ -224,12 +224,13 @@ def mtp_layer(
     w: dict,
     embed: jax.Array,
     dev: jax.Array,
+    live: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One drafter pass. x_hid [R, HS] this device's rows' previous hidden (R = Bl * n),
     ids [NDEV * R] every device's input tokens, kv_pos [R] their positions; rows [Bl]
     the row continued per sequence (None: R = Bl); sel [Bl, 512] its groups; kv
-    flat_pages drafter cache; dev: as in top1. Returns (hidden x [Bl, HS], lm_head
-    input [Bl, H], kv)."""
+    flat_pages drafter cache; dev: as in top1; live bool [Bl]: as in moe_decode.
+    Returns (hidden x [Bl, HS], lm_head input [Bl, H], kv)."""
     bl = sel.shape[0]
     n = x_hid.shape[0] // bl
     geom = Geom(bl, kv.shape[0] // bl, 0)
@@ -242,7 +243,7 @@ def mtp_layer(
         inj = None if inj is None else inj[rows]
     out = _attend(a_in, w["qsa"], kv, geom, kv_pos, sel)
     x, m_in, inj_m = hc_decode.combine_mix(x, out, inj, w["hc"], (0, 1))
-    moe = moe_decode(m_in, w["moe"], 0, dev)
+    moe = moe_decode(m_in, w["moe"], 0, dev, live)
     x, h, _ = hc_decode.combine_mix(x, moe, inj_m, w["final"])
     if x is None:
         raise ValueError("mtp_layer: final combine returned no hidden")
@@ -287,11 +288,12 @@ def tail_body(
     forced: jax.Array | None = None,
     *,
     dev: jax.Array,
+    live: jax.Array,
 ) -> tuple[StepOut, jax.Array, jax.Array]:
     """Everything after the backbone, inside the shard_map: h_v / x_v / sel_v the
     backbone's lm_head input, pre-mixer streams and last QSA selection [Bl * VERIFY,
-    ...]; dev int32 []: this device's index along AX. Returns (outputs, new mtp_kv,
-    drafter lm_head inputs [K, Bl, H])."""
+    ...]; dev int32 []: this device's index along AX; live bool [Bl]. Returns
+    (outputs, new mtp_kv, drafter lm_head inputs [K, Bl, H])."""
     bl = ctx.shape[0]
     with jax.named_scope("logits"):
         g, top = top1(h_v, tail["lm_head"], bf16_logits, dev)
@@ -311,15 +313,15 @@ def tail_body(
     kv = D.flat_pages(mtp_kv)
     with jax.named_scope("mtp1"):
         x, h1, kv = mtp_layer(
-            x_v, shifted.reshape(-1), pos, rows, sel, kv, w, embed, dev
+            x_v, shifted.reshape(-1), pos, rows, sel, kv, w, embed, dev, live
         )
         d1, t1 = top1(h1, tail["lm_head"], bf16_logits, dev)
     p2 = ctx + n_loc + 1
     with jax.named_scope("mtp2"):
-        x, h2, kv = mtp_layer(x, d1, p2, None, sel, kv, w, embed, dev)
+        x, h2, kv = mtp_layer(x, d1, p2, None, sel, kv, w, embed, dev, live)
         d2, t2 = top1(h2, tail["lm_head"], bf16_logits, dev)
     with jax.named_scope("mtp3"):
-        _, h3, kv = mtp_layer(x, d2, p2 + 1, None, sel, kv, w, embed, dev)
+        _, h3, kv = mtp_layer(x, d2, p2 + 1, None, sel, kv, w, embed, dev, live)
         d3, t3 = top1(h3, tail["lm_head"], bf16_logits, dev)
     tokens = jnp.where(bad, -1, jnp.stack([nxt, d1, d2, d3], 1))
     out = StepOut(
@@ -346,10 +348,13 @@ def _body(
     n_cap: jax.Array | None,
     forced: jax.Array | None,
     dev: jax.Array,
+    live: jax.Array,
     bf16_logits: bool,
 ) -> tuple[StepOut, dict[str, jax.Array]]:
     d = dev[0]
-    bb = fast_decode.backbone(weights, state, ids, ple_e, ctx, n_acc, bad, True, d)
+    bb = fast_decode.backbone(
+        weights, state, ids, ple_e, ctx, n_acc, bad, True, d, live
+    )
     if bb.x is None or bb.sel is None:
         raise ValueError("backbone(full=True) returned no hidden / selection")
     out, kv, _ = tail_body(
@@ -368,6 +373,7 @@ def _body(
         n_cap,
         forced,
         dev=d,
+        live=live,
     )
     return out, dict(bb.state, mtp_kv=kv)
 
@@ -387,11 +393,12 @@ def full_step(
     forced: jax.Array | None = None,
     *,
     dev: jax.Array,
+    live: jax.Array,
 ) -> tuple[StepOut, dict[str, jax.Array]]:
     """Under the caller's mesh. state: decode_layout's plus tail_state_specs'; rates
     None: greedy acceptance; bf16_logits: see top1; n_cap / forced [B] (replicated,
-    both or neither): see accept; dev: decode_layout.device_ids. The drafter writes
-    positions up to ctx + VERIFY + 1."""
+    both or neither): see accept; dev, live: decode_layout.input_specs. The drafter
+    writes positions up to ctx + VERIFY + 1."""
     if (n_cap is None) != (forced is None):
         raise ValueError("full_step: pass n_cap and forced together")
     layers = weights["hc"]["norm"].shape[0]
@@ -413,7 +420,7 @@ def full_step(
     f = jax.shard_map(
         functools.partial(_body, bf16_logits=bf16_logits),
         in_specs=(wspec, tspec, sspec, rep, P(AX), P(AX), P(AX), rep, rate_spec, rep)
-        + (cap_spec, cap_spec, P(AX)),
+        + (cap_spec, cap_spec, P(AX), P(AX)),
         out_specs=(out_spec, sspec),
         check_vma=False,
     )
@@ -431,4 +438,5 @@ def full_step(
         n_cap,
         forced,
         dev,
+        live,
     )

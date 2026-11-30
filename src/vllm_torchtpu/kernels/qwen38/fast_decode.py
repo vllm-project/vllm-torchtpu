@@ -207,9 +207,10 @@ def _layer(
     ctx: jax.Array,
     n_acc: jax.Array,
     dev: jax.Array,
+    live: jax.Array,
 ) -> _Carry:
     """Layer li = QSA_EVERY * p + j (li may be traced; j, its place in the period, is
-    static)."""
+    static). live bool [Tl]: moe_decode's."""
     pi = li // C.QSA_EVERY
     pend = c.pend or (None, None)
     with jax.named_scope("hc"):
@@ -231,7 +232,7 @@ def _layer(
     with jax.named_scope("hc"):
         x, m_in, inj_m = hc_decode.combine_mix(x, out, inj_a, weights["hc"], (li, 1))
     with jax.named_scope("moe"):
-        moe = moe_decode(m_in, weights["moe"], li, dev)
+        moe = moe_decode(m_in, weights["moe"], li, dev, live)
     return c._replace(x=x, pend=(moe, inj_m))
 
 
@@ -252,11 +253,14 @@ def backbone(
     bad: jax.Array,
     full: bool,
     dev: jax.Array,
+    live: jax.Array,
 ) -> Backbone:
     """The verify forward inside the shard_map; h is not poisoned. dev int32 []: this
-    device's index along AX (data: torch_tpu rejects partition-id)."""
+    device's index along AX (data: torch_tpu rejects partition-id); live bool [Bl]:
+    False on padding rows (decode_layout.input_specs)."""
     nq = weights["qsa"]["wo"].shape[0]
     bl = ctx.shape[0]
+    live_t = jnp.repeat(live, VERIFY)
     kv, kc = D.flat_pages(state["kv"]), D.flat_pages(state["kc"])
     geom = Geom.of(kv, kc, nq, bl)
     with jax.named_scope("embed"):
@@ -298,16 +302,16 @@ def backbone(
                 xp = c.x if c.pend is None else hc_combine(c.x, *c.pend)
                 xp, ple_hist = ple_layer(xp, ple_e, weights["ple"], ple_hist, n_acc)
             c = c._replace(x=xp, pend=None)
-        c = _layer(c, weights, geom, li, li, ctx, n_acc, dev)
+        c = _layer(c, weights, geom, li, li, ctx, n_acc, dev, live_t)
 
     def period(p: jax.Array, c: _Carry) -> _Carry:
         for j in range(per):
-            c = _layer(c, weights, geom, per * p + j, j, ctx, n_acc, dev)
+            c = _layer(c, weights, geom, per * p + j, j, ctx, n_acc, dev, live_t)
         return c
 
     c = jax.lax.fori_loop(1, nl // per, period, c)
     for li in range(nl // per * per, nl):
-        c = _layer(c, weights, geom, li, li % per, ctx, n_acc, dev)
+        c = _layer(c, weights, geom, li, li % per, ctx, n_acc, dev, live_t)
     if c.pend is None:
         raise ValueError(f"{nl} layers: no MoE output to combine")
     moe_out, inj = c.pend
@@ -337,8 +341,9 @@ def _body(
     n_acc: jax.Array,
     bad: jax.Array,
     dev: jax.Array,
+    live: jax.Array,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
-    b = backbone(weights, state, ids, ple_e, ctx, n_acc, bad, False, dev[0])
+    b = backbone(weights, state, ids, ple_e, ctx, n_acc, bad, False, dev[0], live)
     return layout.poison(b.h, bad), b.state
 
 
@@ -351,9 +356,10 @@ def decode_step(
     n_acc: jax.Array,
     *,
     dev: jax.Array,
+    live: jax.Array,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
-    """Under the caller's mesh. ids [B, VERIFY]; dev: decode_layout.device_ids. Returns
-    (h [B * VERIFY, H], new state)."""
+    """Under the caller's mesh. ids [B, VERIFY]; dev: decode_layout.device_ids; live
+    [B]: see decode_layout.input_specs. Returns (h [B * VERIFY, H], new state)."""
     layers = weights["hc"]["norm"].shape[0]
     batch = ids.shape[0]
     max_len = state["kv"].shape[2] * layout.SP_PAGE // D.slots_of(batch)
@@ -362,8 +368,8 @@ def decode_step(
     bad = D.check_step(ctx, n_acc, ids, max_len)
     f = jax.shard_map(
         _body,
-        in_specs=(wspec, sspec, P(), P(AX), P(AX), P(AX), P(), P(AX)),
+        in_specs=(wspec, sspec, P(), P(AX), P(AX), P(AX), P(), P(AX), P(AX)),
         out_specs=(P(AX), sspec),
         check_vma=False,
     )
-    return f(weights, state, ids, ple_e, ctx, n_acc, bad, dev)
+    return f(weights, state, ids, ple_e, ctx, n_acc, bad, dev, live)
