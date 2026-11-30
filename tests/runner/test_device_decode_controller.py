@@ -134,6 +134,17 @@ def test_unsupported_configurations_stay_on_the_stock_path(monkeypatch, name):
     assert controller.registry == set()
 
 
+def test_a_planner_other_than_the_default_stays_on_the_stock_path(monkeypatch):
+    """A sequence layout planner other than AllSequenceLayoutPlanner refuses
+    the path as prefill context parallelism, with no PCP manager."""
+    runner = make_runner(monkeypatch)
+    monkeypatch.setenv(FLAG, "1")
+    controller = DeviceDecodeController.maybe_create(runner)
+    runner.sequence_layout_planner = object()
+    assert runner.pcp_manager is None
+    assert controller.static_gate_failures() == ["prefill context parallelism"]
+
+
 def test_startup_compiles_every_program_a_step_can_run(monkeypatch):
     engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
     runner, controller = engine.runner, engine.controller
@@ -262,6 +273,31 @@ def test_the_stock_noise_program_draws_the_host_bits_on_tpu(device):
     )
     mismatches = int((got.cpu().view(torch.int32) != want.view(torch.int32)).sum())
     assert mismatches == 0, f"{mismatches} of {want.numel()} uniforms differ"
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_stock_steps_write_their_outcome_into_the_slots(monkeypatch, async_scheduling):
+    """Through the runner's real sample_tokens, each stock step writes every
+    live row's computed tokens into its slot, and the sampled token of each
+    row that produced one: a greedy, a random and a partly prefilled
+    request."""
+    engine = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
+    engine.add("g", 5, temperature=0.0)
+    engine.add("r", 3, temperature=0.8)
+    engine.add("p", 60, temperature=0.8)
+    engine.run(1)
+    slots, reqs = engine.controller.slots, engine.sched.reqs
+    # The 48-token budget prefills 40 of p's 60 prompt tokens: no token yet.
+    p = slots.slot_of("p")
+    assert int(slots.num_computed[p]) == 40 == reqs["p"].num_computed
+    assert not slots.decode_ready(p)
+    for _ in range(3):
+        engine.run(1)
+        for req_id in "grp":
+            slot = slots.slot_of(req_id)
+            assert int(slots.num_computed[slot]) == reqs[req_id].num_computed
+            assert int(slots.last_token[slot]) == engine.tokens[req_id][-1][-1]
+            assert slots.decode_ready(slot)
 
 
 @pytest.mark.parametrize(

@@ -94,7 +94,6 @@ class WalkGeometry:
     widths: tuple[int, ...]
     table_geom: tuple[tuple[int, int, int], ...]
     mamba_geom: tuple[tuple[int, int, int, int | None], ...]
-    mamba_gids: tuple[int, ...]
     ckpt_window: int
     compact_mamba: bool
     single_table: bool
@@ -117,7 +116,6 @@ class WalkGeometry:
             widths=tuple(width for _, _, width in plan.entries),
             table_geom=plan.table_geom,
             mamba_geom=plan.mamba_geom,
-            mamba_gids=tuple(plan.entries[i][0] for i in plan.mamba_entry_indices),
             ckpt_window=runner._mamba_ckpt_window,
             compact_mamba=runner._has_mamba_state,
             single_table=plan.single_table,

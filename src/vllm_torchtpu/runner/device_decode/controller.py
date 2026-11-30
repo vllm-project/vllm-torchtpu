@@ -251,7 +251,7 @@ class DeviceDecodeController:
         failures = self.static_gate_failures()
         if failures:
             self.disabled_reason = "unsupported configuration: " + ", ".join(failures)
-            logger.info(
+            logger.warning(
                 "VLLM_TPU_DEVICE_DECODE is set, but every step runs on the "
                 "stock decode path: %s.",
                 self.disabled_reason,
@@ -262,8 +262,6 @@ class DeviceDecodeController:
         self.geometry = WalkGeometry.from_runner(r)
         self._ones = np.ones(r.max_num_reqs, dtype=np.int32)
         shapes = DecodeShape.all_decode_shapes(r)
-        if not any(key[0] == "decode_head" for key in self.registry):
-            self.precompile_heads()
         with r._precompile_timed("device_decode_prepare"):
             self.registry.update(
                 precompile_prepare(r, self.slots, self.geometry, shapes)
