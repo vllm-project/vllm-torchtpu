@@ -404,12 +404,12 @@ def expert_pass(
 
 
 def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int, n_tok: int) -> None:
-    """p_ref: router probabilities, token PACK * i + q in row q * rows + i. One row per
-    PACK tokens: x's fp8 bytes (the expert kernel's rowquant), then the words of token
-    PACK * i + q: indices in lanes q * k + j, top-k values over their sum (f32 bits)
-    in (PACK + q) * k + j, row scale bits in 2 * PACK * k + q. Top-k as lax.top_k:
-    descending, ties to the lower index. Pad tokens (n_tok and up, or probabilities all
-    negative) pick expert E, which no device owns."""
+    """p_ref: router logits (softmaxed here), token PACK * i + q in row q * rows +
+    i. One row per PACK tokens: x's fp8 bytes (the expert kernel's rowquant), then the
+    words of token PACK * i + q: indices in lanes q * k + j, top-k values over their
+    sum (f32 bits) in (PACK + q) * k + j, row scale bits in 2 * PACK * k + q. Top-k
+    as lax.top_k: descending, ties to the lower index. Pad tokens (n_tok and up, or
+    logits all -inf) pick expert E, which no device owns."""
     h = x_ref.shape[1]
     rows = o_ref.shape[0]
     xq, xs = rowquant_fp8(x_ref[...])
@@ -417,7 +417,10 @@ def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int, n_tok: int) -> None:
     o_ref[:, :h] = pltpu.bitcast(xq, jnp.int32)
     o_ref[:, h:] = jnp.zeros((rows, o_ref.shape[1] - h), jnp.int32)
     for q in range(PACK):
-        p = p_ref[pl.ds(q * rows, rows), :]
+        r = p_ref[pl.ds(q * rows, rows), :]  # router logits; -inf rows: padding
+        mx = jnp.max(r, axis=-1, keepdims=True)
+        ex = jnp.exp(r - mx)
+        p = jnp.where(mx == -jnp.inf, -1.0, ex / jnp.sum(ex, axis=-1, keepdims=True))
         lane = jax.lax.broadcasted_iota(jnp.int32, p.shape, 1)
         pad = PACK * jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0) + q >= n_tok
         vals = []
@@ -441,8 +444,8 @@ def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int, n_tok: int) -> None:
 
 def route_payload(x: jax.Array, p: jax.Array, k: int) -> jax.Array:
     """int32 [T / PACK, H + 128], T = x's rows padded to TOK_PAD: bf16 tokens x [n, H]
-    quantized to fp8 and their lax.top_k(p, k) picks over f32 router probabilities p,
-    one all-gather payload."""
+    quantized to fp8 and their lax.top_k(softmax(p), k) picks over f32 router logits p
+    (rows all -inf: padding tokens, no picks), one all-gather payload."""
     n, h = x.shape
     if x.dtype != BF16 or p.dtype != F32:
         raise ValueError(f"route_payload takes bf16 x, f32 p; got {x.dtype}, {p.dtype}")
@@ -597,8 +600,7 @@ def moe_decode(
     # router and shared gate-up in one weight stream (an N=1 sgate does not lower there)
     r, sgu = stream_mm(m_in, (w["router"], w["sw13"]), li, F32)
     r = r.astype(BF16).astype(F32)
-    p = jnp.where(live[:, None], jax.nn.softmax(r, -1), -1.0)
-    pay = route_payload(m_in, p, C.TOPK)
+    pay = route_payload(m_in, jnp.where(live[:, None], r, -jnp.inf), C.TOPK)
     pay = jax.lax.all_gather(pay, AX, tiled=True)
     sh = bf16(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     (y,) = stream_mm(sh, (w["sw2"],), li, F32)
