@@ -46,6 +46,9 @@ _DEPTH = 8
 # Rows of an 8-bit sublane tile: row windows start at a multiple.
 _ROW_ALIGN = 32
 _LANES = 128
+# Batches `write_fp4_runs` stages whole in VMEM: (2G + 2) folds of
+# ``2S + T + 8`` 32-bit rows plus the bf16 keys, ~3 MiB at G = 2.
+_FP4_MAX_TOKENS = 512
 
 
 class Rows(NamedTuple):
@@ -546,12 +549,11 @@ def _fp4_kernel(*refs, row0: int, **kw):
 
 
 def fp4_fits(kv_cache, scale_pages, row0, k, v, index_k) -> bool:
-    """Whether `write_fp4_runs` takes these writes: one run window of whole
-    bf16 tiles, 128-wide bf16 heads, the K/V scale rows inside the page."""
+    """Whether `write_fp4_runs` takes these writes: a decode-sized batch of
+    whole bf16 tiles, 128-wide bf16 heads, the K/V scale rows inside the page."""
     num_tokens, num_heads, width = k.shape
-    page_size = kv_cache.shape[1] * 32 // 4
     return (
-        0 < num_tokens <= _window(page_size)
+        0 < num_tokens <= _FP4_MAX_TOKENS
         and num_tokens % 16 == 0
         and width == index_k.shape[-1] == _LANES
         and all(x.dtype == jnp.bfloat16 for x in (k, v, index_k))
@@ -583,7 +585,7 @@ def write_fp4_runs(
     page_size = rows_per_page * 32 // 4
     if not fp4_fits(kv_cache, scale_pages, row0, k, v, index_k):
         raise ValueError(
-            f"write_fp4_runs takes <= {_window(page_size)} tokens (a multiple of 16) "
+            f"write_fp4_runs takes <= {_FP4_MAX_TOKENS} tokens (a multiple of 16) "
             f"of bf16 {_LANES}-wide heads, got k {k.shape} {k.dtype}"
         )
     specs = (

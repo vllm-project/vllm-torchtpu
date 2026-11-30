@@ -115,7 +115,14 @@ def test_write_fp4_matches_reference(monkeypatch, in_kernel, q_lens, num_tokens)
 @pytest.mark.parametrize("heads", [1, 2])
 @pytest.mark.parametrize(
     "q_lens,num_tokens,row0",
-    [([8, 8], 16, 0), ([8] * 6, 48, 0), ([8] * 11, 96, 2), ([8, 100, 8], 128, 0)],
+    [
+        ([8, 8], 16, 0),
+        ([8] * 6, 48, 0),
+        ([8] * 11, 96, 2),
+        ([8, 100, 8], 128, 0),
+        ([8] * 30, 240, 0),  # past one run window
+        ([100] * 5, 512, 2),
+    ],
 )
 def test_write_fp4_runs_matches_reference(heads, q_lens, num_tokens, row0):
     """The in-kernel quantize (`msa_write.write_fp4_runs`) against the XLA reference."""
@@ -136,7 +143,7 @@ def test_write_fp4_runs_matches_reference(heads, q_lens, num_tokens, row0):
     v = jnp.asarray(rng.standard_normal((num_tokens, heads, D)), jnp.bfloat16)
     ik = jnp.asarray(rng.standard_normal((num_tokens, D)), jnp.bfloat16)
     got = msa_write.write_fp4_runs(
-        kv, idx, sc, row0, k, v, ik, pages, pos % PAGE, max_runs=40, interpret=True
+        kv, idx, sc, row0, k, v, ik, pages, pos % PAGE, max_runs=64, interpret=True
     )
     want = _reference(kv, idx, sc, k, v, ik, pages, pos, row0)
     for a, b in zip(got, want):
