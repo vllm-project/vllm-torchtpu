@@ -28,7 +28,8 @@ The sums over pages need no rescale only with the max-free softmax
 (`msa_attention_lse.MAX_FREE`: ``p = exp2(s)`` against 0), so this path
 requires it. Outputs match `msa_attention_lse.msa_sparse_attention_lse`
 (head-major ``out [H, T, D]``, ``lse [H, T]``; a token that sees no slot gets
-a zero output and ``lse = -inf``) up to the order of the sums.
+a zero output and ``lse = -inf``) to tolerance: the sums run in another
+order, and the softmax sum adds the bf16-rounded p the values multiply.
 """
 
 import functools
@@ -68,6 +69,23 @@ _COPY_WORDS = 1024
 _NONE = jnp.iinfo(jnp.int32).max
 _LOG2_E = math.log2(math.e)
 _VMEM_LIMIT_BYTES = 48 * 1024 * 1024
+
+
+def threshold() -> float:
+    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS when the page-major kernel can run,
+    else 0 (read when the calling program is traced): it needs the max-free
+    softmax, which a model whose score bound is too large refuses
+    (`msa_attention_lse.configure_max_free`); the tiles then run, and say so."""
+    from vllm_torchtpu import envs
+
+    value = envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
+    if value and not msa_attention_lse.MAX_FREE:
+        msa_attention_lse._proof(
+            "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
+            "page-major MSA prefill attention off: the max-free softmax is off",
+        )
+        return 0.0
+    return value
 
 
 def _tok_bits(chunk: int) -> int:
@@ -368,9 +386,10 @@ def _kernel(
 
     # Software pipeline: step j scores block j + 2, exponentiates and
     # multiplies block j + 1 and adds block j, so one block's matmuls overlap
-    # another's vector work. A turn is _RING steps, so every ring slot is a
-    # static index (a dynamic one would order each stage after the last), and
-    # no step branches.
+    # another's vector work. A turn is _TURN steps, a multiple of _DEPTH, so
+    # the stages' ring index is static (a dynamic one would order each stage
+    # after the last); only page slots, which no step writes, are dynamic.
+    # No step branches or waits.
     wait_copy(0)
     wait_copy(1)
     scores(0, 0, 0)
@@ -487,9 +506,10 @@ def msa_sparse_attention_lse_pairs(
     _, rows_per_page, packing, _ = kv_cache.shape
     row_width = 2 * head_dim
     page_size = msa_fp4.page_tokens(kv_cache)
-    if chunk * topk >= 1 << _BASE_BITS:
+    if chunk * topk >= 1 << _BASE_BITS or chunk * topk % _COPY_WORDS:
         raise ValueError(
-            f"{chunk} tokens x top-{topk} pairs do not fit {_BASE_BITS} bits"
+            f"{chunk} tokens x top-{topk} pairs: want fewer than 2^{_BASE_BITS}, "
+            f"in whole {_COPY_WORDS}-word copies"
         )
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(

@@ -187,13 +187,24 @@ def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
     keys = x["sel"][:, 0]
     attend = functools.partial(
         lse_mod.msa_sparse_attention_lse,
-        sm_scale=D**-0.5, block_q=8, pages_per_step=64, page_cache_slots=512,
-        head=0, scale_cache=x["sc"], k_scale_row=0, v_scale_row=1,
-        head_major=True, interpret=True,
+        sm_scale=D**-0.5,
+        block_q=8,
+        pages_per_step=64,
+        page_cache_slots=512,
+        head=0,
+        scale_cache=x["sc"],
+        k_scale_row=0,
+        v_scale_row=1,
+        head_major=True,
+        interpret=True,
     )
     args = (
-        x["q"], x["kv"], keys, jnp.asarray(x["pos"] // S, jnp.int32),
-        jnp.asarray(x["pos"] % S + 1, jnp.int32), x["block_tables"][0],
+        x["q"],
+        x["kv"],
+        keys,
+        jnp.asarray(x["pos"] // S, jnp.int32),
+        jnp.asarray(x["pos"] % S + 1, jnp.int32),
+        x["block_tables"][0],
     )
     prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", threshold)
     jax.clear_caches()
@@ -228,8 +239,27 @@ def test_pair_plan_orders_pages_and_local_pairs():
 
 
 def test_pairs_need_max_free(prefill_config):
+    """With the max-free softmax off the dispatch keeps the tiles; the kernel
+    itself refuses."""
+    x = _inputs(1, 128, seed=3)
     prefill_config.setattr(lse_mod, "MAX_FREE", False)
+    jax.clear_caches()
+    tile_out, tile_lse = _attend(x)
     prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
-    jax.clear_caches()  # the check runs when the program is traced
+    jax.clear_caches()  # the dispatch reads its state when the program is traced
+    out, lse = _attend(x)
+    np.testing.assert_array_equal(out, tile_out)
+    np.testing.assert_array_equal(lse, tile_lse)
+    keys = x["sel"][:, 0]
     with pytest.raises(ValueError, match="max-free"):
-        _attend(_inputs(1, 128, seed=3))
+        msa_prefill_pairs.msa_sparse_attention_lse_pairs(
+            x["q"],
+            x["kv"],
+            keys,
+            keys[:, 0],
+            keys[:, 0],
+            x["block_tables"][0],
+            sm_scale=D**-0.5,
+            scale_cache=x["sc"],
+            interpret=True,
+        )
