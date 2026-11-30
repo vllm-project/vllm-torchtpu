@@ -701,6 +701,7 @@ def _kernel(
     precision: frozenset = frozenset(),
     pair: bool = False,
     table_rows=None,
+    carry_full_width: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -719,7 +720,9 @@ def _kernel(
 
     A tile of one group (its first and last) runs a plain softmax that
     keeps nothing in the m / l / acc scratch, and a tile with no page only
-    writes its zero output.
+    writes its zero output. With `carry_full_width`, the groups of a tile of
+    several run at the full width only: half the step bodies, so less code to
+    fetch into instruction memory on every call (decode).
 
     A 4-bit cache (`fp4_rows`: static K / V scale-page rows, or ``"head"``
     for rows ``2k, 2k + 1`` of the cache-row KV head ``k``, or ``("head",
@@ -1832,9 +1835,10 @@ def _kernel(
         # Slots past the group's pages hold stale bytes: their limits are 0, so
         # their scores are masked and their value rows zeroed.
         # Run at the narrowest width holding the group's pages (`_STEP_WIDTHS`;
-        # groups are 16, 32 or 64 pages by call). A step costs per score column,
-        # filled or not (~2.3 us at 16 pages, ~1.1 us at 4, twin standalone
-        # j-952e8a64), plus ~0.7 us whatever its width (j-aec3278d).
+        # with `carry_full_width`, carried groups at the full width). A step
+        # costs per score column, filled or not (~2.3 us at 16 pages, ~1.1 us
+        # at 4, twin standalone j-952e8a64), plus ~0.7 us whatever its width
+        # (j-aec3278d).
         def run_widths(count=count, first=first, last=last):
             single = first & last
             if k16_nop:  # timing probe: no attention work, zero outputs
@@ -1865,6 +1869,12 @@ def _kernel(
                         )
                     continue
                 pl.when(fits & single)(functools.partial(body, width, True))
+                if carry_full_width:
+                    if width == pages_per_step:
+                        pl.when(jnp.logical_not(single))(
+                            functools.partial(body, width, False)
+                        )
+                    continue
                 pl.when(fits & jnp.logical_not(single))(
                     functools.partial(body, width, False)
                 )
@@ -2140,6 +2150,7 @@ def _attention_call(
     tiles_per_head=0,
     precision=frozenset(),
     pair=False,
+    carry_full_width=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2337,6 +2348,7 @@ def _attention_call(
             | max_free_levers()
             | (k1_levers() | k16_levers() | k19_levers() if fp4 else frozenset()),
             pair=pair,
+            carry_full_width=carry_full_width,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -3240,6 +3252,8 @@ def _chunked_call(
     align = _merged_store_rows(block_q, num_q_heads // num_heads, q.dtype)
     tiles_per_step = _tiles_per_step(num_tiles, block_q, align)
     decode = num_chunks == 1 and num_tokens <= _DECODE_MAX_TOKENS and not cache_size
+    if decode:
+        call = functools.partial(call, carry_full_width=True)
     if decode and decode_pair():
         _proof(DECODE_OPT_ENV, "MSA decode tiles run two at a time (pair)")
         call = functools.partial(call, pair=True)
