@@ -1460,6 +1460,22 @@ def test_async_seed_call_site_compiles_fullgraph_static_with_shadow(every):
     torch._dynamo.reset()
 
 
+def test_async_seed_shadow_stays_out_of_the_compile_key():
+    """The shadow check changes no compiled program (the call-site compile test
+    shows it adds no graph), so turning it on must reuse the compile cache: its
+    env var is ignored by the compile key. The region flag does change the
+    compiled programs and stays in the key."""
+    from vllm_torchtpu.compilation.tpu_compiler import (
+        _TPU_COMPILE_ENV_IGNORED,
+        _tpu_compile_env_factors,
+    )
+
+    factors = _tpu_compile_env_factors()
+    assert "VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY" in _TPU_COMPILE_ENV_IGNORED
+    assert "VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY" not in factors
+    assert "VLLM_TPU_ASYNC_DRAFT_SEED_REGION" in factors
+
+
 def test_chunk_loop_inputs_slices_async_rejected_to_kernel_width():
     """The async rejected count arrives at the sampler's request-padding
     width, which can exceed the chunk's kernel width; the loop inputs cut it
