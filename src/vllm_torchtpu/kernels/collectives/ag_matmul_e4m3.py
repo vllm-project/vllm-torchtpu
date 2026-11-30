@@ -59,6 +59,10 @@ _N = 8
 # e4m3 sublane tile: a half shard keeps whole (32, 128) tiles.
 ROW_ALIGN = 64
 _VMEM_LIMIT = 100 * 1024 * 1024
+# Row pieces per half shard and ring sends in flight per direction (0: all of
+# a step's pieces at once); see `_fused_call`.
+PIECES = 1
+WINDOW = 0
 
 
 def layout_table(devices: Sequence) -> np.ndarray:
@@ -86,20 +90,41 @@ def _tile(dim: int, choices) -> int:
     raise ValueError(f"{dim} is not a multiple of 128")
 
 
+def pieces_for(rows: int, pieces: int) -> int:
+    """The largest piece count <= ``pieces`` that splits a half shard of
+    ``rows // 2`` rows into whole 32-row e4m3 tiles."""
+    h2 = rows // 2
+    p = max(1, pieces)
+    while p > 1 and h2 % (p * 32):
+        p -= 1
+    return p
+
+
 @functools.cache
 def _fused_call(r: int, k: int, n: int, interpret=None, compute: bool = True,
-                comm: bool = True, priority: int = 0, tiles=None):
+                comm: bool = True, priority: int = 0, tiles=None, pieces: int = 1,
+                window: int = 0):
     """(rank [1], tab [6, 8], q [r, k] e4m3, scale [8 r, 1] f32, w [k, n] e4m3,
-    w_scale [1, n] f32) -> out [8 r, n] bf16 (first output)."""
+    w_scale [1, n] f32) -> (out [8 r, n] bf16, xg [8 r, k] e4m3).
+
+    ``pieces``: each half shard travels the ring as that many row pieces, so
+    the matmul of a piece starts while the next one is in flight and only the
+    last pieces' matmul is left after the last transfer (the tail). ``window``:
+    ring sends in flight per direction (0: every piece of a step at once)."""
     h2 = r // 2
+    npc = pieces_for(r, pieces)
+    hp = h2 // npc
+    nsend = 3 * npc  # ring sends per direction: own pieces + 2 forward steps
+    win = nsend if window <= 0 else window
     # One dot per (row tile, column tile) over the whole contraction; the
     # widest column tile up to 1280 (exos 8k qkv, matmul-only: 256x256x1024
     # 280 us, 256x256xK 154, 256x640xK 144, 256x1280xK 125; XLA's dot 111).
-    tm = row_tile(h2)
+    tm = row_tile(hp)
     tn = n if n <= 1280 else _tile(n, (1280, 1024, 768, 640, 512, 256, 128))
     tk = k
     if tiles is not None:
         tm, tn, tk = tiles
+    align = int(np.gcd(hp, 256))
 
     def kernel(rank_ref, tab_ref, q_ref, s_ref, w_hbm, ws_ref, out, xg, w_vmem,
                w_sem, ring_send, ring_recv, sib_send, sib_recv):
@@ -127,32 +152,49 @@ def _fused_call(r: int, k: int, n: int, interpret=None, compute: bool = True,
             return _Remote(pltpu.make_async_remote_copy(src, dst, ssem, rsem, device_id=(dev,),
                                                         device_id_type=_MESH), priority)
 
-        def rows(block, half):
-            """Row slice of block ``block``: half 0 / 1 (h2 rows) or 2 (all)."""
-            start = block * r + (h2 if half == 1 else 0)
-            return pl.ds(pl.multiple_of(start, ROW_ALIGN), r if half == 2 else h2)
+        def piece_start(block, half, sub):
+            return block * r + half * h2 + sub * hp
 
-        sends = []
-        # Own shard: to the sibling whole, to the ring neighbours by halves
-        # (top clockwise, bottom counter-clockwise).
-        own_sib = remote(q_ref, xg.at[rows(me, 2)], sib_send.at[0], sib_recv.at[0], sib)
-        own_cw = remote(q_ref.at[pl.ds(0, h2)], xg.at[rows(me, 0)], ring_send.at[0],
-                        ring_recv.at[0], nxt)
-        own_cc = remote(q_ref.at[pl.ds(h2, h2)], xg.at[rows(me, 1)], ring_send.at[1],
-                        ring_recv.at[1], prv)
-        for c in (own_cw, own_cc, own_sib):
-            c.start()
-        sends += [own_cw, own_cc, own_sib]
+        def piece(block, half, sub):
+            return pl.ds(pl.multiple_of(piece_start(block, half, sub), align), hp)
 
-        w_copy.wait()
+        def blocks(j, c):
+            """(top-half block arriving clockwise, bottom-half block arriving
+            counter-clockwise) at arrival ``j`` of core index ``c``."""
+            step = j // npc
+            return owner(pos - 1 - step, c), owner(pos + 1 + step, c)
 
-        def matmul(src, src_row0, block, half):
-            """out rows of (block, half) from src rows starting at row tile
-            src_row0."""
+        def ring(i, d, block, sub):
+            """Ring send ``i`` (of nsend) in direction ``d`` (0 clockwise: top
+            halves; 1 counter-clockwise: bottom halves). Send i < npc is the
+            own piece i, send i >= npc forwards arrival i - npc. The receiving
+            side builds the same descriptor (same semaphores)."""
+            dst = xg.at[piece(block, d, sub)]
+            src = q_ref.at[pl.ds(d * h2 + sub * hp, hp)] if i < npc else dst
+            return remote(src, dst, ring_send.at[2 * i + d], ring_recv.at[2 * i + d],
+                          nxt if d == 0 else prv)
+
+        def ring_pair(i):
+            sub = i % npc
+            if i < npc:
+                return ring(i, 0, me, sub), ring(i, 1, me, sub)
+            b_cw, b_cc = blocks(i - npc, core)
+            return ring(i, 0, b_cw, sub), ring(i, 1, b_cc, sub)
+
+        def sib_fwd(j, b_cw, b_cc):
+            """The pair of d2d forwards of arrival ``j``."""
+            sub = j % npc
+            return [remote(xg.at[piece(b, d, sub)], xg.at[piece(b, d, sub)],
+                           sib_send.at[1 + 2 * j + d], sib_recv.at[1 + 2 * j + d], sib)
+                    for d, b in ((0, b_cw), (1, b_cc))]
+
+        def matmul(src, src_row, out_row, nrows):
+            """out rows [out_row, out_row + nrows) from src rows starting at
+            src_row (both multiples of tm)."""
             if not compute:  # transfers only (microbenchmarks)
                 return
-            nrows = r if half == 2 else h2
-            out_row0 = block * (r // tm) + (h2 // tm if half == 1 else 0)
+            r0 = src_row // tm
+            o0 = out_row // tm
 
             def body(x_t, s_t, o_t):
                 def n_tile(j, carry):
@@ -172,55 +214,73 @@ def _fused_call(r: int, k: int, n: int, interpret=None, compute: bool = True,
             pltpu.emit_pipeline(
                 body,
                 grid=(nrows // tm,),
-                in_specs=[pl.BlockSpec((tm, k), lambda i: (src_row0 + i, 0)),
-                          pl.BlockSpec((tm, 1), lambda i: (out_row0 + i, 0))],
-                out_specs=[pl.BlockSpec((tm, n), lambda i: (out_row0 + i, 0))],
+                in_specs=[pl.BlockSpec((tm, k), lambda i: (r0 + i, 0)),
+                          pl.BlockSpec((tm, 1), lambda i: (o0 + i, 0))],
+                out_specs=[pl.BlockSpec((tm, n), lambda i: (o0 + i, 0))],
             )(src, s_ref, out)
 
-        matmul(q_ref, 0, me, 2)
+        def matmul_pair(j, b_cw, b_cc):
+            sub = j % npc
+            for d, b in ((0, b_cw), (1, b_cc)):
+                st = piece_start(b, d, sub)
+                matmul(xg, st, st, hp)
 
-        for step in range(3):
-            b_cw = owner(pos - 1 - step, core)  # top half arriving clockwise
-            b_cc = owner(pos + 1 + step, core)  # bottom half counter-clockwise
-            # The descriptors below share their receive semaphores with the
-            # neighbours' matching sends (same program on every core).
-            in_cw = remote(xg.at[rows(b_cw, 0)], xg.at[rows(b_cw, 0)],
-                           ring_send.at[2 * step], ring_recv.at[2 * step], nxt)
-            in_cc = remote(xg.at[rows(b_cc, 1)], xg.at[rows(b_cc, 1)],
-                           ring_send.at[2 * step + 1], ring_recv.at[2 * step + 1], prv)
-            in_cw.wait_recv()
-            in_cc.wait_recv()
-            fwd = []
-            if step < 2:
-                fwd += [remote(xg.at[rows(b_cw, 0)], xg.at[rows(b_cw, 0)],
-                               ring_send.at[2 * step + 2], ring_recv.at[2 * step + 2], nxt),
-                        remote(xg.at[rows(b_cc, 1)], xg.at[rows(b_cc, 1)],
-                               ring_send.at[2 * step + 3], ring_recv.at[2 * step + 3], prv)]
-            fwd += [remote(xg.at[rows(b_cw, 0)], xg.at[rows(b_cw, 0)],
-                           sib_send.at[1 + 2 * step], sib_recv.at[1 + 2 * step], sib),
-                    remote(xg.at[rows(b_cc, 1)], xg.at[rows(b_cc, 1)],
-                           sib_send.at[2 + 2 * step], sib_recv.at[2 + 2 * step], sib)]
+        sends = []
+        own_sib = remote(q_ref, xg.at[pl.ds(pl.multiple_of(me * r, align), r)],
+                         sib_send.at[0], sib_recv.at[0], sib)
+        own_sib.start()
+        sends.append(own_sib)
+        started = []
+
+        def start_through(last):
+            """Start the ring sends up to index ``last`` in order, each after
+            the send ``win`` before it has left."""
+            for i in range(len(started), min(last, nsend - 1) + 1):
+                if i >= win:
+                    for c in started[i - win]:
+                        c.wait_send()
+                pair = ring_pair(i)
+                for c in pair:
+                    c.start()
+                started.append(pair)
+
+        start_through(min(win, npc) - 1)
+        w_copy.wait()
+        matmul(q_ref, 0, me * r, r)
+
+        for j in range(nsend):
+            b_cw, b_cc = blocks(j, core)
+            # Arrival j: the neighbours' send j (the same descriptors; a
+            # wait reads only the destination and the receive semaphore).
+            sub = j % npc
+            ring(j, 0, b_cw, sub).wait_recv()
+            ring(j, 1, b_cc, sub).wait_recv()
+            fwd = sib_fwd(j, b_cw, b_cc)
             for c in fwd:
                 c.start()
             sends += fwd
-            if step == 0:
-                # The sibling's own shard (sent at the start).
-                own_sib.wait_recv()
-                matmul(xg, sib * (r // tm), sib, 2)
+            # Sends whose data is here (own pieces, forwards of arrivals <= j)
+            # and whose window slot has freed (our send j left about when
+            # arrival j landed).
+            start_through(j + min(win, npc))
+            if j == 0:
+                own_sib.wait_recv()  # the sibling's own shard
+                matmul(xg, sib * r, sib * r, r)
             else:
-                # The sibling's forwards of the previous step.
-                ps_cw = owner(pos - step, 1 - core)
-                ps_cc = owner(pos + step, 1 - core)
-                _sib_in(remote, xg, rows, sib_send, sib_recv, sib, step - 1, ps_cw, ps_cc)
-                matmul(xg, ps_cw * (r // tm), ps_cw, 0)
-                matmul(xg, ps_cc * (r // tm) + h2 // tm, ps_cc, 1)
-            matmul(xg, b_cw * (r // tm), b_cw, 0)
-            matmul(xg, b_cc * (r // tm) + h2 // tm, b_cc, 1)
-        ps_cw = owner(pos - 3, 1 - core)
-        ps_cc = owner(pos + 3, 1 - core)
-        _sib_in(remote, xg, rows, sib_send, sib_recv, sib, 2, ps_cw, ps_cc)
-        matmul(xg, ps_cw * (r // tm), ps_cw, 0)
-        matmul(xg, ps_cc * (r // tm) + h2 // tm, ps_cc, 1)
+                s_cw, s_cc = blocks(j - 1, 1 - core)
+                for c in sib_fwd(j - 1, s_cw, s_cc):
+                    c.wait_recv()
+                matmul_pair(j - 1, s_cw, s_cc)
+            matmul_pair(j, b_cw, b_cc)
+        s_cw, s_cc = blocks(nsend - 1, 1 - core)
+        for c in sib_fwd(nsend - 1, s_cw, s_cc):
+            c.wait_recv()
+        matmul_pair(nsend - 1, s_cw, s_cc)
+        # Sends below len(started) - win were already waited (each send
+        # semaphore is waited exactly once).
+        for pair in started[max(0, len(started) - win):]:
+            for c in pair:
+                c.wait_send()
         for c in sends:
             c.wait_send()
 
@@ -241,13 +301,14 @@ def _fused_call(r: int, k: int, n: int, interpret=None, compute: bool = True,
             scratch_shapes=[
                 pltpu.VMEM((k, n), E4M3),
                 pltpu.SemaphoreType.DMA(()),
-                pltpu.SemaphoreType.DMA((6,)), pltpu.SemaphoreType.DMA((6,)),
-                pltpu.SemaphoreType.DMA((7,)), pltpu.SemaphoreType.DMA((7,)),
+                pltpu.SemaphoreType.DMA((2 * nsend,)), pltpu.SemaphoreType.DMA((2 * nsend,)),
+                pltpu.SemaphoreType.DMA((1 + 2 * nsend,)),
+                pltpu.SemaphoreType.DMA((1 + 2 * nsend,)),
             ],
         ),
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID,
                                              vmem_limit_bytes=_VMEM_LIMIT),
-        name=f"ag_matmul_e4m3-r_{r}-k_{k}-n_{n}",
+        name=f"ag_matmul_e4m3-r_{r}-k_{k}-n_{n}-p_{npc}",
         **kw,
     )
 
@@ -292,19 +353,24 @@ def _sib_in(remote, xg, rows, sib_send, sib_recv, sib, step, b_cw, b_cc):
 
 def ag_matmul(q: jax.Array, scale: jax.Array, w: jax.Array, w_scale: jax.Array,
               me: jax.Array, tab: np.ndarray, interpret=None, compute: bool = True,
-              comm: bool = True, priority: int = 0, tiles=None) -> jax.Array:
+              comm: bool = True, priority: int = 0, tiles=None, pieces: int | None = None,
+              window: int | None = None, gathered: bool = False):
     """Fused call (TPU; ``interpret`` for CPU tests): q [R, K] e4m3 (this
     rank's rows), scale [8 R, 1] f32 (all rows, rank order), w [K, N] e4m3,
-    w_scale [N] -> bf16 [8 R, N]. Call under shard_map over the 1-D mesh whose
-    order ``tab`` describes."""
+    w_scale [N] -> bf16 [8 R, N], and with ``gathered`` also the gathered e4m3
+    rows [8 R, K] (for other consumers of the same gather). Call under
+    shard_map over the 1-D mesh whose order ``tab`` describes."""
     r, k = q.shape
     n = w.shape[1]
     if not applies(r, k, n):
         raise ValueError(f"ag_matmul_e4m3: shard [{r}, {k}] x [{k}, {n}] not tiled")
     rank = me.reshape(1).astype(jnp.int32)
     ws = w_scale.reshape(1, n).astype(F32)
-    return _fused_call(r, k, n, interpret, compute, comm, priority, tiles)(rank, jnp.asarray(tab), q, scale.astype(F32),
-                                           w, ws)[0]
+    call = _fused_call(r, k, n, interpret, compute, comm, priority, tiles,
+                       PIECES if pieces is None else pieces,
+                       WINDOW if window is None else window)
+    out, xg = call(rank, jnp.asarray(tab), q, scale.astype(F32), w, ws)
+    return (out, xg) if gathered else out
 
 
 def ag_matmul_ref(q: jax.Array, scale: jax.Array, w: jax.Array, w_scale: jax.Array,

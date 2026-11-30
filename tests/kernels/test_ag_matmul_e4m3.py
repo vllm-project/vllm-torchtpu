@@ -83,18 +83,23 @@ def _ref(q, s, w, ws, rank):
     return agm.ag_matmul_ref(q, s, w, ws, "x")
 
 
-def _fused(tab):
+def _fused(tab, pieces=1, window=0):
     def body(q, s, w, ws, rank):
-        return agm.ag_matmul(q, s, w, ws, rank[0], tab, interpret=pltpu.InterpretParams())
+        return agm.ag_matmul(q, s, w, ws, rank[0], tab, interpret=pltpu.InterpretParams(),
+                             pieces=pieces, window=window)
 
     return body
 
 
-@pytest.mark.parametrize("r,k,n", [(128, 256, 256), (256, 512, 384), (64, 128, 128)])
-def test_fused_interpret_matches_xla(tpu7x, r, k, n):
+@pytest.mark.parametrize("r,k,n,pieces,window", [
+    (128, 256, 256, 1, 0), (256, 512, 384, 1, 0), (64, 128, 128, 1, 0),
+    # Row pieces in flight: all at once, a window of 2, strictly one.
+    (256, 256, 256, 4, 0), (256, 256, 256, 4, 2), (256, 256, 256, 2, 1),
+])
+def test_fused_interpret_matches_xla(tpu7x, r, k, n, pieces, window):
     q, s, w, ws = _inputs(r, k, n, seed=r + k + n)
     ref = _run(_ref, (q, s, w, ws))
-    got = _run(_fused(agm.layout_table(_devices())), (q, s, w, ws))
+    got = _run(_fused(agm.layout_table(_devices()), pieces, window), (q, s, w, ws))
     assert got.shape == (8 * 8 * r, n)
     # bf16 output of the same f32 products; only the K accumulation order
     # can differ: at most 1 bf16 ulp per element.
@@ -118,14 +123,35 @@ def test_fused_interpret_any_mesh_order(tpu7x):
     np.testing.assert_allclose(got, ref, rtol=2 ** -7, atol=0)
 
 
+def test_gathered_rows_returned(tpu7x):
+    """``gathered`` also returns the all-gathered e4m3 rows, bit for bit."""
+    q, s, w, ws = _inputs(128, 256, 256, seed=3)
+    tab = agm.layout_table(_devices())
+
+    def body(q, s, w, ws, rank):
+        return agm.ag_matmul(q, s, w, ws, rank[0], tab, interpret=pltpu.InterpretParams(),
+                             pieces=2, window=2, gathered=True)[1].astype(jnp.float32)
+
+    got = _run(body, (q, s, w, ws))
+    want = np.tile(np.asarray(q.astype(jnp.float32)), (8, 1))
+    np.testing.assert_array_equal(got, want)
+
+
+def test_pieces_for():
+    assert agm.pieces_for(1024, 4) == 4
+    assert agm.pieces_for(128, 4) == 2  # 64-row halves: whole 32-row tiles
+    assert agm.pieces_for(64, 4) == 1
+
+
 def test_applies():
     assert agm.applies(1024, 6144, 1280)
     assert not agm.applies(1000, 6144, 1280)
     assert not agm.applies(1024, 6144, 1000)
 
 
-@pytest.mark.parametrize("r,n", [(1024, 1280), (512, 1280)])
-def test_compiles_for_tpu7x(r, n):
+@pytest.mark.parametrize("r,n,pieces,window", [(1024, 1280, 1, 0), (512, 1280, 1, 0),
+                                                (1024, 1280, 4, 2), (1024, 768, 2, 0)])
+def test_compiles_for_tpu7x(r, n, pieces, window):
     """Mosaic lowers the fused call for 8 TensorCores (deviceless tpu7x
     2x2x1, hidden 6144, the qkv block width)."""
     from jax.experimental import topologies
@@ -139,7 +165,8 @@ def test_compiles_for_tpu7x(r, n):
     tab = agm.layout_table(devs)
     mesh = Mesh(np.array(devs), ("x",))
     f = jax.jit(jax.shard_map(
-        lambda q, s, w, ws, rk: agm.ag_matmul(q, s, w, ws, rk[0], tab), mesh=mesh,
+        lambda q, s, w, ws, rk: agm.ag_matmul(q, s, w, ws, rk[0], tab, pieces=pieces,
+                                               window=window), mesh=mesh,
         in_specs=(P("x"), P(), P("x"), P("x"), P("x")), out_specs=P("x"),
         check_vma=False))
     sh = NamedSharding(mesh, P("x"))
