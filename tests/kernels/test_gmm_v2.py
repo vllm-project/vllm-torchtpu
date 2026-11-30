@@ -32,6 +32,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     TileSizes,
     apply_act_fn,
     calculate_tiling,
+    get_fuse_act_factor,
     gmm_v2,
     interleave_lane,
     silu_and_mul_bf16,
@@ -874,3 +875,83 @@ def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
     scale tiles split (2880 rows) keeps one bucket."""
     tiles = _compact_tiling(monkeypatch, 5760, 2880, 256)
     assert tiles.tile_k < 2880 and tiles.tile_m == tiles.bucket_base, tiles
+
+
+@pytest.mark.parametrize(
+    ("fuse_act", "expected"),
+    [
+        (None, 1),
+        ("relu2_no_mul", 1),
+        ("silu", 2),
+        ("silu_bf16", 2),
+        ("gelu", 2),
+        ("gelu_tanh", 2),
+        ("swigluoai", 2),
+        ("silu_and_mul_with_clamp", 2),
+        ("situ:1.0:none", 2),
+        ("situ:1.0:0.5", 2),
+    ],
+)
+def test_get_fuse_act_factor(fuse_act, expected):
+    assert get_fuse_act_factor(fuse_act) == expected
+
+
+@pytest.mark.parametrize("fuse_act", ["silu_no_mul", "gelu_no_mul", "gelu_tanh_no_mul"])
+def test_get_fuse_act_factor_rejects_unsupported_non_gated(fuse_act):
+    with pytest.raises(NotImplementedError, match="relu2_no_mul"):
+        get_fuse_act_factor(fuse_act)
+
+
+def test_apply_act_fn_relu2_no_mul():
+    acc = jnp.asarray([-3.0, -0.5, 0.0, 0.5, 2.5], dtype=jnp.float32)
+    expected = jnp.asarray([0.0, 0.0, 0.0, 0.25, 6.25], dtype=jnp.float32)
+    actual = apply_act_fn(acc, "relu2_no_mul")
+    assert actual.shape == acc.shape
+    _assert_allclose(actual, expected)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("out_size", [256, 384, 464, 512])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_gmm_fused_relu2_no_mul_matches_reference(out_size, with_bias):
+    _require_tpu()
+
+    batch_size = 128
+    in_size = 512
+    num_groups = 16
+    key = jax.random.key(0)
+    k1, k2, k3 = jax.random.split(key, 3)
+
+    lhs = jax.random.uniform(k1, (batch_size, in_size), jnp.bfloat16, -1, 1)
+    rhs = jax.random.uniform(k2, (num_groups, in_size, out_size), jnp.bfloat16, -1, 1)
+    rhs_bias = (
+        jax.random.normal(k3, (num_groups, 1, out_size), dtype=jnp.bfloat16)
+        if with_bias
+        else None
+    )
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+
+    raw_expected = reference_gmm(
+        lhs,
+        rhs,
+        group_sizes,
+        rhs_bias=rhs_bias,
+        group_offset=group_offset,
+    )
+    expected = jnp.square(jax.nn.relu(raw_expected.astype(jnp.float32))).astype(
+        lhs.dtype
+    )
+
+    actual = gmm_v2(
+        lhs,
+        rhs,
+        group_sizes,
+        rhs_bias=rhs_bias,
+        group_offset=group_offset,
+        maybe_quantize_lhs=False,
+        fuse_act="relu2_no_mul",
+    ).astype(lhs.dtype)
+
+    assert actual.shape == (batch_size, out_size)
+    _assert_allclose(actual, expected, atol=1e-1, rtol=5e-2)
