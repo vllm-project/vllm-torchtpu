@@ -38,6 +38,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     config,
     dcp_sc_compact,
     metadata,
+    streaming_topk,
 )
 
 try:
@@ -1092,6 +1093,7 @@ def select_with_glm52_prefill_window[T](
         "cp_size",
         "interleave_size",
         "return_scores",
+        "stream_long_glm_prefill",
         "uniform_q_len",
         "scheduling_group_slot",
     ),
@@ -1122,6 +1124,7 @@ def streamindex_topk(
     cp_rank: jax.Array | int = 0,
     interleave_size: int = 1,
     return_scores: bool = False,
+    stream_long_glm_prefill: bool = False,
     uniform_q_len: int | None = None,
     scheduling_group_slot: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
@@ -1638,6 +1641,19 @@ def streamindex_topk(
                     return_scores=True,
                 )
                 topk_scores_list.append(chunk_topk_scores)
+            elif (
+                stream_long_glm_prefill
+                and scores.shape[1] > 65536
+                and streaming_topk.is_supported(scores.shape[1], k)
+            ):
+                chunk_topk_idxs = streaming_topk.streaming_topk(
+                    scores,
+                    k=k,
+                    valid_lengths=eff_row_lengths[start : start + chunk_len],
+                    exclude_neg_inf=True,
+                    unordered=False,
+                    scheduling_group_id=sc_group,
+                )
             else:
                 chunk_topk_idxs = sparsecore_topk(
                     scores,

@@ -561,7 +561,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 and kv_pages_per_block == STREAMIDX_KV_PAGES_PER_BLOCK
             ):
                 topk_indices = select_with_glm52_prefill_window(
-                    select, page_indices, seq_lens, distribution
+                    partial(select, stream_long_glm_prefill=True),
+                    page_indices,
+                    seq_lens,
+                    distribution,
                 )
             else:
                 topk_indices = select(page_indices)
@@ -1122,8 +1125,8 @@ class VllmTPUMLAAttention(MLAAttention):
         )
 
         if original_mla_get_backend is not None:
-            mla_attention.get_mla_prefill_backend = (
-                lambda config: TPUDummyMLAPrefillBackend
+            mla_attention.get_mla_prefill_backend = lambda config: (
+                TPUDummyMLAPrefillBackend
             )
         if original_selector_get_backend is not None:
             selector.get_mla_prefill_backend = lambda config: TPUDummyMLAPrefillBackend
