@@ -59,7 +59,7 @@ _COL_MROPE_DELTA: Final[int] = _NUM_SCALAR_COLS
 # The per-slot scalar tensors of `DecodeSlots`, 4 bytes each: num_computed,
 # last_token, temperature, top_k, top_p, seed_lo, seed_hi and mamba_slot. The
 # slots of an M-RoPE model add mrope_delta.
-_NUM_SLOT_COLUMNS: Final[int] = 8
+_NUM_DEVICE_SCALAR_TENSORS: Final[int] = 8
 
 
 def derive_request_seed(
@@ -95,6 +95,8 @@ def mrope_position_rows(runner: Any) -> int:
 def num_reqs_padding(runner: Any, num_reqs: int) -> int:
     """The stock request bucket of `num_reqs` rows: the first
     `runner.num_reqs_paddings` entry that holds them."""
+    # Same lookup as tpu_runner's _get_padded_token_len, kept here so that
+    # tpu_runner can import this package; a test pins it to the stock buckets.
     paddings = runner.num_reqs_paddings
     return paddings[bisect.bisect_left(paddings, num_reqs)]
 
@@ -135,7 +137,7 @@ class SlotConfig:
         """The HBM the slot tensors of `DecodeSlots` take: one row per slot
         of the scalar columns (with M-RoPE, the delta too) and of every
         group's block table, all 4-byte."""
-        num_columns = _NUM_SLOT_COLUMNS + (1 if self.mrope_rows else 0)
+        num_columns = _NUM_DEVICE_SCALAR_TENSORS + (1 if self.mrope_rows else 0)
         return 4 * self.num_slots * (num_columns + sum(self.group_widths))
 
     @staticmethod
@@ -456,9 +458,9 @@ class DecodeSlots:
     ) -> None:
         """Writes a stock chunk's outcome into its slots: `last_token` where
         a token was produced, `num_computed` for every live row. `sampled`
-        holds the chunk's [P, 1] (or [P]) tokens. One H2D, one program;
-        `plan_dev`, the plan's `to_device` copy if the caller already made
-        one, saves the H2D.
+        holds the chunk's int64 [P, 1] tokens, the shape precompile warms.
+        One H2D, one program; `plan_dev`, the plan's `to_device` copy if the
+        caller already made one, saves the H2D.
 
         A live row that produced no token (a prefill chunk, also one that
         recomputes a decode-ready request's tokens after a failed KV load)
@@ -468,15 +470,7 @@ class DecodeSlots:
         self._ready[plan.slots[live]] = plan.produced[live]
         if plan_dev is None:
             plan_dev = plan.to_device(runner)
-        fn = _write_back_compiled if plan_dev.device.type == "tpu" else _write_back_impl
-        with torch.no_grad():
-            fn(
-                plan_dev,
-                sampled,
-                self.num_computed,
-                self.last_token,
-                self.config.null_slot,
-            )
+        self._write_back(plan_dev, sampled)
 
     def precompile(self, runner: Any) -> list[tuple]:
         """Runs every write program once per request bucket on all-null rows,
@@ -497,18 +491,24 @@ class DecodeSlots:
                 keys.append(block_write_key(gid, num_rows))
             plan = np.zeros((num_rows, 4), dtype=np.int32)
             plan[:, 0] = null_slot
-            fn = _write_back_compiled if device.type == "tpu" else _write_back_impl
-            with torch.no_grad():
-                fn(
-                    # As `StockChunkPlan.to_device`: a view of a flat upload.
-                    torch.from_numpy(plan.reshape(-1)).to(device).view(num_rows, 4),
-                    torch.zeros((num_rows, 1), dtype=torch.int64).to(device),
-                    self.num_computed,
-                    self.last_token,
-                    null_slot,
-                )
+            self._write_back(
+                # As `StockChunkPlan.to_device`: a view of a flat upload.
+                torch.from_numpy(plan.reshape(-1)).to(device).view(num_rows, 4),
+                torch.zeros((num_rows, 1), dtype=torch.int64).to(device),
+            )
             keys.append(write_back_key(num_rows))
         return keys
+
+    def _write_back(self, plan: torch.Tensor, sampled: torch.Tensor) -> None:
+        fn = _write_back_compiled if plan.device.type == "tpu" else _write_back_impl
+        with torch.no_grad():
+            fn(
+                plan,
+                sampled,
+                self.num_computed,
+                self.last_token,
+                self.config.null_slot,
+            )
 
     def _write_scalar_rows(self, staged: torch.Tensor) -> None:
         fn = (

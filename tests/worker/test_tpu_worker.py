@@ -635,6 +635,7 @@ def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
     assert "by 1.0GiB" in message
     assert "--max-loras" in message
     assert "--max-num-seqs" not in message
+    assert "VLLM_TPU_DEVICE_DECODE" not in message
 
 
 def test_out_of_memory_error_shows_the_routed_experts_reserve(monkeypatch):

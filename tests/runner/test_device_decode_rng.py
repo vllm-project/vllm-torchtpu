@@ -230,11 +230,13 @@ def test_rows_read_their_seeds_by_slot():
     assert torch.equal(got, want)
 
 
-def test_wider_integers_are_rejected():
-    seeds = torch.zeros(2, dtype=torch.int64)
-    pos = torch.zeros(2, dtype=torch.int32)
-    with pytest.raises(TypeError, match="seed_lo must be int32"):
-        rng.counter_uniform_impl(seeds, seeds.int(), pos, 8)
+@pytest.mark.parametrize("wide", ["seed_lo", "seed_hi", "pos"])
+def test_wider_integers_are_rejected(wide):
+    names = ("seed_lo", "seed_hi", "pos")
+    words = {name: torch.zeros(2, dtype=torch.int32) for name in names}
+    words[wide] = words[wide].long()
+    with pytest.raises(TypeError, match=f"{wide} must be int32"):
+        rng.counter_uniform_impl(*(words[name] for name in names), 8)
 
 
 @pytest.mark.tpu_test

@@ -21,12 +21,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 from device_decode_test_utils import (
+    BLOCK,
     FLAG,
     MAX_LOGPROBS,
     MAX_NUM_REQS,
     SimEngine,
     enable_device_decode,
     make_runner,
+    spy_token_substitutions,
 )
 from vllm import SamplingParams
 from vllm.config.aux_output import AuxOutputConfig
@@ -35,6 +37,8 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.device_decode import controller as controller_mod
 from vllm_torchtpu.runner.device_decode.controller import (
+    ENCODER_OR_KV,
+    STRUCTURED_OUTPUT,
     DeviceDecodeController,
     DeviceDecodeState,
     stock_uniform,
@@ -51,6 +55,7 @@ from vllm_torchtpu.runner.device_decode.slots import (
     scalar_write_key,
     write_back_key,
 )
+from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import DeviceDecodeInvariantError
@@ -138,6 +143,17 @@ def test_unsupported_configurations_stay_on_the_stock_path(monkeypatch, name):
     assert controller.registry == set()
 
 
+def test_a_planner_other_than_the_default_stays_on_the_stock_path(monkeypatch):
+    """A sequence layout planner other than AllSequenceLayoutPlanner refuses
+    the path as prefill context parallelism, with no PCP manager."""
+    runner = make_runner(monkeypatch)
+    monkeypatch.setenv(FLAG, "1")
+    controller = DeviceDecodeController.maybe_create(runner)
+    runner.sequence_layout_planner = object()
+    assert runner.pcp_manager is None
+    assert controller.static_gate_failures() == ["prefill context parallelism"]
+
+
 def _kv_cache_layers(monkeypatch, num_layers):
     """The KV cache layers the HBM reserve counts before the groups exist."""
     layers = {f"layer.{i}": object() for i in range(num_layers)}
@@ -165,13 +181,22 @@ def test_the_hbm_reserve_counts_only_when_the_path_can_run(monkeypatch):
     assert runner.post_profile_hbm_reserves().device_decode == 0
 
 
-@pytest.mark.parametrize("num_layers", [1, 3])
-def test_the_hbm_reserve_holds_the_slots_the_path_builds(monkeypatch, num_layers):
+@pytest.mark.parametrize(("num_layers", "split"), [(1, False), (3, False), (3, True)])
+def test_the_hbm_reserve_holds_the_slots_the_path_builds(
+    monkeypatch, num_layers, split
+):
     """Counted before the KV cache groups are final, the slot tensors in the
-    reserve hold the ones `initialize_and_precompile` builds after them."""
+    reserve hold the ones `initialize_and_precompile` builds after them, also
+    when a kernel block size splits the group's blocks in two."""
     _kv_cache_layers(monkeypatch, num_layers)
     runner = make_runner(monkeypatch)
+    if split:
+        install_kernel_block_tables(runner.input_batch.block_table, [BLOCK // 2])
     controller = enable_device_decode(monkeypatch, runner)
+    if split:
+        assert controller.slots.config.group_widths == (
+            2 * runner.max_num_blocks_per_req,
+        )
     reserved = controller._reserve_slot_config()
     assert reserved.group_widths == (runner.max_num_blocks_per_req,) * num_layers
     assert reserved.device_bytes >= controller.slots.config.device_bytes
@@ -221,14 +246,25 @@ def test_dry_steps_run_each_decode_shape_on_the_null_block(monkeypatch):
     )
 
 
-def test_async_scheduling_compiles_the_int32_token_substitution(monkeypatch):
-    calls = []
-    for async_scheduling in (False, True):
-        runner = make_runner(monkeypatch, async_scheduling=async_scheduling)
-        runner._precompile_substitute_placeholder_token = calls.append
-        monkeypatch.setenv(FLAG, "1")
-        DeviceDecodeController.maybe_create(runner).initialize_and_precompile()
-    assert calls == [torch.int32]
+def test_every_token_substitution_has_a_warmed_shape(monkeypatch):
+    """Under async scheduling, the stock step after a device step substitutes
+    the head's int32 [num_reqs] tokens. Every substitution matches a shape
+    and dtype warmup compiled: the stock int64 warmup, as initialize_kv_cache
+    runs it, and the int32 one from the controller's startup."""
+    seen = spy_token_substitutions(monkeypatch)
+    engine = SimEngine(monkeypatch, async_scheduling=True, device=True)
+    with torch.compiler.set_stance("force_eager"):
+        engine.runner._precompile_substitute_placeholder_token()
+    warmed = set(seen)
+    seen.clear()
+    engine.add("a", 5, temperature=0.8)
+    engine.run(4)
+    assert engine.controller.counters()["device_steps"] > 0
+    # A new request makes the next step a stock one, after device steps.
+    engine.add("b", 3, temperature=0.8)
+    engine.run_until_done()
+    assert any(dtype == torch.int32 for _, dtype, _ in seen), seen
+    assert set(seen) <= warmed, set(seen) - warmed
 
 
 def test_stock_noise_is_the_head_noise(monkeypatch):
@@ -307,6 +343,31 @@ def test_the_stock_noise_program_draws_the_host_bits_on_tpu(device):
     assert mismatches == 0, f"{mismatches} of {want.numel()} uniforms differ"
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_stock_steps_write_their_outcome_into_the_slots(monkeypatch, async_scheduling):
+    """Through the runner's real sample_tokens, each stock step writes every
+    live row's computed tokens into its slot, and the sampled token of each
+    row that produced one: a greedy, a random and a partly prefilled
+    request."""
+    engine = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
+    engine.add("g", 5, temperature=0.0)
+    engine.add("r", 3, temperature=0.8)
+    engine.add("p", 60, temperature=0.8)
+    engine.run(1)
+    slots, reqs = engine.controller.slots, engine.sched.reqs
+    # The 48-token budget prefills 40 of p's 60 prompt tokens: no token yet.
+    p = slots.slot_of("p")
+    assert int(slots.num_computed[p]) == 40 == reqs["p"].num_computed
+    assert not slots.decode_ready(p)
+    for _ in range(3):
+        engine.run(1)
+        for req_id in "grp":
+            slot = slots.slot_of(req_id)
+            assert int(slots.num_computed[slot]) == reqs[req_id].num_computed
+            assert int(slots.last_token[slot]) == engine.tokens[req_id][-1][-1]
+            assert slots.decode_ready(slot)
+
+
 @pytest.mark.parametrize(
     ("params", "reason"),
     [
@@ -316,6 +377,7 @@ def test_the_stock_noise_program_draws_the_host_bits_on_tpu(device):
         ({"repetition_penalty": 1.2}, "unsupported_sampling"),
         ({"prompt_logprobs": 1}, "prompt_logprobs"),
         ({"min_tokens": 3, "stop_token_ids": [5]}, "min_tokens"),
+        ({"allowed_token_ids": [1, 2, 3]}, "unsupported_sampling"),
     ],
     ids=[
         "min_p",
@@ -324,6 +386,7 @@ def test_the_stock_noise_program_draws_the_host_bits_on_tpu(device):
         "repetition_penalty",
         "prompt_logprobs",
         "min_tokens",
+        "allowed_token_ids",
     ],
 )
 def test_sampling_the_head_cannot_apply_runs_on_the_stock_path(
@@ -340,6 +403,23 @@ def test_sampling_the_head_cannot_apply_runs_on_the_stock_path(
     # Without the request the batch decodes on the device again.
     engine.run_until_done()
     assert engine.controller.counters()["device_steps"] > 2
+
+
+def test_a_bad_words_request_runs_on_the_stock_path(monkeypatch):
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
+    engine.add("a", 5, temperature=0.8)
+    engine.run(3)
+    assert engine.controller.counters()["device_steps"] == 2
+    # No tokenizer here: set the token ids SamplingParams derives from it.
+    params = SamplingParams(temperature=0.8, max_tokens=4, bad_words=["x"])
+    params._bad_words_token_ids = [[5]]
+    engine.sched.add("b", [3, 4, 6, 7], params)
+    engine.tokens["b"] = [[]]
+    engine.logprobs["b"] = [[]]
+    engine.run(3)
+    counters = engine.controller.counters()
+    assert counters["device_steps"] == 2, counters
+    assert counters["unsupported_sampling"] == 2, counters
 
 
 def _track_thinking_budgets(runner, start: int, end: int) -> None:
@@ -441,6 +521,48 @@ def test_a_row_with_tokens_left_to_compute_runs_on_the_stock_path(monkeypatch):
     assert not isinstance(controller._plan_step(output, 1), str)
     runner.input_batch.num_tokens_no_spec[runner.input_batch.req_id_to_index["a"]] += 1
     assert controller._plan_step(output, 1) == SLOT_NOT_READY
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("has_structured_output_requests", True, STRUCTURED_OUTPUT),
+        ("scheduled_encoder_inputs", {"a": [0]}, ENCODER_OR_KV),
+        ("kv_connector_metadata", object(), ENCODER_OR_KV),
+    ],
+    ids=["structured_output", "encoder_inputs", "kv_connector"],
+)
+def test_structured_output_encoder_and_kv_steps_run_on_the_stock_path(
+    monkeypatch, field, value, reason
+):
+    engine, output = _decode_ready_step(monkeypatch)
+    runner, controller = engine.runner, engine.controller
+    runner._update_states(output)
+    controller.on_states_updated(output)
+    assert not isinstance(controller._plan_step(output, 1), str)
+    setattr(output, field, value)
+    assert controller._plan_step(output, 1) == reason
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_a_two_chunk_step_runs_on_the_stock_path(monkeypatch, async_scheduling):
+    """With 12 attention rows, 14 requests decode in two stock chunks. Once
+    two of them finish, the other 12 decode on the device, and both paths
+    sample the same tokens."""
+    device = SimEngine(
+        monkeypatch, async_scheduling=async_scheduling, device=True, target_rows=12
+    )
+    stock = SimEngine(
+        monkeypatch, async_scheduling=async_scheduling, device=True, target_rows=12
+    )
+    monkeypatch.setattr(stock.controller, "try_execute", lambda *_args: False)
+    for e in (device, stock):
+        for i in range(14):
+            e.add(f"r{i:02d}", 3, temperature=0.8, max_tokens=2 if i < 2 else 6)
+        e.run_until_done()
+    assert device.tokens == stock.tokens
+    counters = device.controller.counters()
+    assert counters["multi_chunk"] >= 1 and counters["device_steps"] >= 1, counters
 
 
 def test_a_device_step_that_would_drop_its_token_stops_the_engine(monkeypatch):
@@ -556,29 +678,53 @@ def test_a_zero_token_step_frees_the_slots_it_preempts(monkeypatch):
     assert engine.controller.slots.slot_of("a") == NO_SLOT
 
 
-def _verify_engine(monkeypatch, *, async_scheduling=False):
-    monkeypatch.setenv(VERIFY_FLAG, "1")
+def _verify_engine(monkeypatch, *, async_scheduling=False, verify_every=1):
+    monkeypatch.setenv(VERIFY_FLAG, str(verify_every))
     engine = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
     reference = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
     monkeypatch.setattr(reference.controller, "try_execute", lambda *_args: False)
     for e in (engine, reference):
-        e.add("a", 5, temperature=0.8, logprobs=2)
-        e.add("b", 9, temperature=0.0)
+        # "a" finishes first; "b" then decodes alone, all greedy with one
+        # logprob column.
+        e.add("a", 5, temperature=0.8, logprobs=2, max_tokens=6)
+        e.add("b", 9, temperature=0.0, logprobs=0)
         e.run(3)
     return engine, reference
 
 
+@pytest.mark.parametrize("verify_every", [0, 1, 3])
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
-def test_verify_mode_checks_every_device_step(monkeypatch, async_scheduling):
-    engine, reference = _verify_engine(monkeypatch, async_scheduling=async_scheduling)
+def test_verify_mode_checks_every_nth_device_step(
+    monkeypatch, async_scheduling, verify_every
+):
+    engine, reference = _verify_engine(
+        monkeypatch, async_scheduling=async_scheduling, verify_every=verify_every
+    )
+    controller = engine.controller
+    variants = []
+    verify_head = controller._verify_head
+
+    def recording(state, copy_state):
+        variants.append(state.variant)
+        return verify_head(state, copy_state)
+
+    monkeypatch.setattr(controller, "_verify_head", recording)
     for e in (engine, reference):
         e.run_until_done()
     assert engine.tokens == reference.tokens
     assert engine.logprobs == reference.logprobs
-    counters = engine.controller.counters()
-    assert counters["verify_steps"] == counters["device_steps"] > 0
+    counters = controller.counters()
+    device_steps = counters["device_steps"]
+    assert device_steps > 3, counters
+    verified = {0: 0, 1: device_steps, 3: (device_steps + 2) // 3}[verify_every]
+    assert counters.get("verify_steps", 0) == verified, counters
     assert counters.get("verify_mismatches", 0) == 0
-    assert engine.controller.enabled
+    assert controller.enabled
+    if verify_every == 1:
+        # Random rows while "a" runs, then all-greedy steps whose one logprob
+        # column the stock logprobs are trimmed to.
+        assert any(not v.all_greedy for v in variants), variants
+        assert any(v.all_greedy and v.num_logprobs == 0 for v in variants), variants
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
@@ -644,37 +790,111 @@ def test_verify_mode_copies_padded_tensors(monkeypatch):
     assert all(shape[0] >= 8 > num_reqs for num_reqs, shape in copies), copies
 
 
-def test_verify_mode_catches_a_corrupt_slot_before_the_forward(monkeypatch):
+@pytest.mark.parametrize(
+    ("corrupt", "reason"),
+    [("last_token", "input token"), ("block_table", "stale block table row")],
+)
+def test_verify_mode_catches_a_corrupt_slot_before_the_forward(
+    monkeypatch, corrupt, reason
+):
     engine, reference = _verify_engine(monkeypatch)
     slots = engine.controller.slots
-    slots.last_token[slots.slot_of("a")] += 1
+    slot = slots.slot_of("a")
+    if corrupt == "last_token":
+        slots.last_token[slot] += 1
+    else:
+        slots.block_tables[0][slot, 0] += 1
     for e in (engine, reference):
         e.run_until_done()
     # The step ran on the stock path, which samples what the slots would have.
     assert engine.tokens == reference.tokens
     assert engine.logprobs == reference.logprobs
     assert not engine.controller.enabled
-    assert "input token" in engine.controller.disabled_reason
+    assert reason in engine.controller.disabled_reason
     counters = engine.controller.counters()
     assert counters["verify_mismatches"] == counters["verify_input_mismatch"] == 1
 
 
-def test_verify_mode_returns_the_stock_tokens_after_a_wrong_sample(monkeypatch):
-    engine, reference = _verify_engine(monkeypatch)
+def _sample_a_wrong_first_token(monkeypatch, engine):
+    """Makes every device step sample a wrong token for its first row, kept
+    wherever a device step keeps its tokens: the copied buffer, the tokens
+    the next step substitutes and the slot."""
     decode_head = controller_mod.decode_head
 
     def wrong_first_token(*args, **kwargs):
         tokens, packed = decode_head(*args, **kwargs)
-        packed[0, 0] = (packed[0, 0] + 1) % engine.runner.vocab_size
+        wrong = (int(packed[0, 0]) + 1) % engine.runner.vocab_size
+        packed[0, 0] = wrong
+        tokens[0] = wrong
+        engine.controller.slots.last_token[int(args[1][0])] = wrong
         return tokens, packed
 
     monkeypatch.setattr(controller_mod, "decode_head", wrong_first_token)
+
+
+def _return_a_wrong_first_logprob(monkeypatch):
+    """Makes every device step return a wrong logprob for its first row: one
+    bit of the sampled token's logprob value flipped in the copied buffer."""
+    decode_head = controller_mod.decode_head
+
+    def wrong_first_logprob(*args, **kwargs):
+        tokens, packed = decode_head(*args, **kwargs)
+        cols = (packed.shape[1] - 3) // 2
+        assert cols > 0, "the step returns no logprobs"
+        packed[0, 2 + cols] ^= 1
+        return tokens, packed
+
+    monkeypatch.setattr(controller_mod, "decode_head", wrong_first_logprob)
+
+
+@pytest.mark.parametrize("kind", ["token", "logprobs"])
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_verify_mode_returns_the_stock_results_after_a_wrong_sample(
+    monkeypatch, async_scheduling, kind
+):
+    engine, reference = _verify_engine(monkeypatch, async_scheduling=async_scheduling)
+    if kind == "token":
+        _sample_a_wrong_first_token(monkeypatch, engine)
+    else:
+        _return_a_wrong_first_logprob(monkeypatch)
+    for _ in range(10):
+        engine.step()
+        if engine.controller.counters().get("verify_mismatches"):
+            break
+    else:
+        raise AssertionError("no verify mismatch in 10 steps")
+    # The mismatch step wrote the stock token into the slot of its first row.
+    slots = engine.controller.slots
+    req_id = engine.runner.input_batch.req_ids[0]
+    assert int(slots.last_token[slots.slot_of(req_id)]) == engine.tokens[req_id][0][-1]
     for e in (engine, reference):
         e.run_until_done()
     assert engine.tokens == reference.tokens
     assert engine.logprobs == reference.logprobs
+    assert engine.controller.counters()["verify_mismatches"] == 1
     assert not engine.controller.enabled
-    assert "sampled token" in engine.controller.disabled_reason
+    reason = "sampled token" if kind == "token" else "logprobs differ"
+    assert reason in engine.controller.disabled_reason
+
+
+def test_a_verify_mismatch_parks_the_stock_tokens_in_a_warmed_shape(monkeypatch):
+    """Under async scheduling, the step after a verify mismatch substitutes
+    the stock tokens the mismatch step returned. They keep the stock
+    sampler's int64 [P, 1] shape, which warmup compiled."""
+    seen = spy_token_substitutions(monkeypatch)
+    engine, _ = _verify_engine(monkeypatch, async_scheduling=True)
+    seen.clear()
+    with torch.compiler.set_stance("force_eager"):
+        # The stock warmup, as initialize_kv_cache runs it, and the
+        # controller's.
+        engine.runner._precompile_substitute_placeholder_token()
+        engine.runner._precompile_substitute_placeholder_token(torch.int32)
+    warmed = set(seen)
+    seen.clear()
+    _sample_a_wrong_first_token(monkeypatch, engine)
+    engine.run_until_done()
+    assert engine.controller.counters()["verify_mismatches"] == 1
+    assert seen and set(seen) <= warmed, set(seen) - warmed
 
 
 def test_verify_mode_stops_a_tensor_parallel_engine(monkeypatch):

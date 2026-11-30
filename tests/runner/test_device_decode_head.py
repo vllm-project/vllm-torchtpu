@@ -410,7 +410,11 @@ def test_unpack_keeps_every_logprob_bit():
     assert logprobs.sampled_token_ranks.tolist() == [1, 2, 3]
     # The host arrays own their memory.
     packed.zero_()
+    assert tokens.tolist() == [[7], [8], [9]]
     assert echo.tolist() == [100, 200, 300]
+    assert logprobs.logprob_token_ids.tolist() == [[7, 1, 2], [8, 3, 4], [9, 5, 6]]
+    np.testing.assert_array_equal(_bits(logprobs.logprobs[:2]), special.reshape(2, 3))
+    assert logprobs.sampled_token_ranks.tolist() == [1, 2, 3]
 
 
 def test_unpack_rejects_a_buffer_of_another_layout():
@@ -419,8 +423,26 @@ def test_unpack_rejects_a_buffer_of_another_layout():
         layout.unpack(torch.zeros((8, 2), dtype=torch.int32), 4)
     with pytest.raises(ValueError, match="expected int32"):
         layout.unpack(torch.zeros((8, 5), dtype=torch.int64), 4)
-    with pytest.raises(ValueError, match="do not fit"):
-        layout.unpack(torch.zeros((8, 5), dtype=torch.int32), 9)
+    for num_reqs in (9, -1):
+        with pytest.raises(ValueError, match="do not fit"):
+            layout.unpack(torch.zeros((8, 5), dtype=torch.int32), num_reqs)
+
+
+def test_head_rejects_more_rows_than_idx_mapping():
+    runner = _runner("random", 5, None)
+    slots, idx_mapping = _slots(runner, 5, torch.Generator().manual_seed(5))
+    before = {field: t.clone() for field, t in slots.items()}
+    logits = torch.zeros((MAX_NUM_REQS + 1, VOCAB), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="exceed the 16-entry idx_mapping"):
+        decode_head(
+            logits,
+            idx_mapping,
+            *(slots[field] for field in SLOT_FIELDS),
+            variant=SamplerVariant(False, 0, False, NO_LOGPROBS),
+            null_slot=NULL_SLOT,
+        )
+    for field in SLOT_FIELDS:
+        assert torch.equal(slots[field], before[field]), field
 
 
 def _uniform_batch(num_slots, gen, **fields):

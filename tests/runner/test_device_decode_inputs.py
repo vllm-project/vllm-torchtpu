@@ -33,6 +33,7 @@ from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.device_decode import inputs as inputs_mod
+from vllm_torchtpu.runner.device_decode.controller import DeviceDecodeController
 from vllm_torchtpu.runner.device_decode.inputs import (
     DecodeShape,
     WalkGeometry,
@@ -351,6 +352,10 @@ def run_stock(runner, num_reqs, previous=None, sampled=None):
 
 
 def run_device(runner, slots, num_reqs, prefill_ckpt_offsets):
+    # The builders read runner.position_ids. Clear what run_stock left there,
+    # so the metadata can only come from the device inputs.
+    runner.input_ids = None
+    runner.position_ids = None
     idx_mapping = torch.from_numpy(
         slots.idx_mapping_host(runner.input_batch.req_ids[:num_reqs])
     )
@@ -362,6 +367,8 @@ def run_device(runner, slots, num_reqs, prefill_ckpt_offsets):
     metadata = build_decode_attention_metadata(
         runner, inputs, shape, prefill_ckpt_offsets
     )
+    assert runner.input_ids is inputs.input_ids
+    assert runner.position_ids is inputs.positions
     return inputs, metadata, shape, geometry, idx_mapping
 
 
@@ -537,7 +544,10 @@ def test_walk_geometry_is_the_serving_walk(geometry_name):
         (int(off), MAX_NUM_REQS, width) for off, width in zip(offsets, walk.widths)
     )
     unified = bool(geometry.mamba) and geometry.pool == "unified"
-    assert walk.mamba_gids == (tuple(range(1, num_groups)) if unified else ())
+    # Entry i is group i: the unified pool derives every mamba group's indices.
+    assert tuple(entry for entry, _, _, _ in walk.mamba_geom) == (
+        tuple(range(1, num_groups)) if unified else ()
+    )
     assert walk.compact_mamba == (bool(geometry.mamba) and not unified)
     assert walk.single_table == (num_groups == 1)
     assert walk.ckpt_window == 1
@@ -588,6 +598,46 @@ def test_precompile_prepare_runs_every_shape(geometry_name, monkeypatch):
     )
 
 
+def _guard_signature(args):
+    """What the compiled program's guards see of each argument: a tensor's
+    shape, dtype and stride, None, or the static value."""
+
+    def signature(arg):
+        if isinstance(arg, torch.Tensor):
+            return ("tensor", tuple(arg.shape), arg.dtype, arg.stride())
+        if isinstance(arg, tuple):
+            return tuple(signature(a) for a in arg)
+        return arg
+
+    return tuple(signature(a) for a in args)
+
+
+@pytest.mark.parametrize("geometry_name", list(GEOMETRIES))
+def test_serving_calls_the_prepare_program_as_warmup_did(geometry_name, monkeypatch):
+    """A 9-request serving step passes the prepare program the arguments
+    precompile_prepare warmed for its program key: no None where serving
+    passes a tensor, and the same shapes, dtypes, strides and static values."""
+    geometry = GEOMETRIES[geometry_name]
+    runner = make_runner(geometry)
+    last_tokens = add_decoding_requests(runner, geometry, 9)
+    slots, _, _ = ready_slots(runner, last_tokens)
+    calls = []
+    original = inputs_mod._prepare_decode_impl
+
+    def spy(*args):
+        calls.append(_guard_signature(args))
+        return original(*args)
+
+    monkeypatch.setattr(inputs_mod, "_prepare_decode_impl", spy)
+    shapes = DecodeShape.all_decode_shapes(runner)
+    keys = precompile_prepare(runner, slots, WalkGeometry.from_runner(runner), shapes)
+    warmed = dict(zip(keys, calls, strict=True))
+    calls.clear()
+    stock = run_stock(runner, 9)
+    _, _, shape, _, _ = run_device(runner, slots, 9, stock["prefill_ckpt_offsets"])
+    assert calls == [warmed[shape.program_key]]
+
+
 @pytest.mark.parametrize("geometry_name", list(GEOMETRIES))
 def test_prepare_program_traces_as_one_graph(geometry_name):
     """No graph break in the prepare program (backend-independent), and the
@@ -629,3 +679,29 @@ def test_prepare_program_traces_as_one_graph(geometry_name):
     assert len(eager_outs) == len(traced_outs)
     for got, want in zip(traced_outs, eager_outs):
         assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("corrupt", [False, True], ids=["clean", "corrupt"])
+def test_verify_mode_checks_the_compact_mamba_slot(corrupt):
+    """Verify mode's input check passes on inputs built from clean slots with
+    a compact Mamba pool, and names the state slot when a slot's copy is off."""
+    geometry = GEOMETRIES["compact"]
+    runner = make_runner(geometry)
+    last_tokens = add_decoding_requests(runner, geometry, 9)
+    slots, _, _ = ready_slots(runner, last_tokens)
+    # Sync scheduling: input tokens come from the token buffer.
+    runner._pre_async_results = None
+    controller = DeviceDecodeController(runner)
+    controller.slots = slots
+    controller.geometry = WalkGeometry.from_runner(runner)
+    req_ids = runner.input_batch.req_ids[:9]
+    if corrupt:
+        slots.mamba_slot[slots.slot_of(req_ids[0])] += 1
+    idx_mapping = torch.from_numpy(slots.idx_mapping_host(req_ids))
+    shape = DecodeShape.for_batch(runner, 9)
+    inputs = prepare_decode_inputs(slots, idx_mapping, shape, controller.geometry, None)
+    mismatch = controller._input_mismatch(inputs, shape)
+    if corrupt:
+        assert "mamba state slot" in mismatch
+    else:
+        assert mismatch is None

@@ -717,11 +717,6 @@ class BlockTableWalkPlan:
         return tuple(gid for gid, _, _ in self.entries)
 
     @property
-    def mamba_entry_indices(self) -> tuple[int, ...]:
-        """The entry index of each mamba_geom item."""
-        return tuple(entry_index for entry_index, _, _, _ in self.mamba_geom)
-
-    @property
     def single_table(self) -> bool:
         """One group and no mamba derivation: the flat upload is the table."""
         return len(self.entries) == 1 and not self.mamba_geom
@@ -911,16 +906,16 @@ def stage_block_table_uploads(
 
     # The PCP manager's layers read block tables inside pcp_metadata.
     if ctx.position_ids_override is None and runner.pcp_manager is None:
-        offset = 0
-        for _, block_table_obj, target_num_blocks in plan.entries:
-            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
-                num_reqs_padded, target_num_blocks
+        for (_, block_table_obj, _), (offset, padded_rows, target_num_blocks) in zip(
+            plan.entries, plan.table_geom, strict=True
+        ):
+            rows = flat[offset : offset + padded_rows * target_num_blocks].view(
+                padded_rows, target_num_blocks
             )
             source = block_table_obj.get_cpu_tensor()
             rows[: ctx.num_reqs] = source[
                 ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
             ]
-            offset += num_reqs_padded * target_num_blocks
     # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
     staged_dev = stage_h2d_upload(runner, flat)

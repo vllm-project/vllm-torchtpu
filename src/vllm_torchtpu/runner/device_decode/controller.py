@@ -182,6 +182,7 @@ class DeviceDecodeState:
     shape: DecodeShape
     variant: SamplerVariant
     idx_mapping: torch.Tensor
+    # The host copy of `idx_mapping`, which verify mode reads.
     idx_np: np.ndarray
     logits: torch.Tensor
     # int32 [num_reqs]: the input position of each request, before the step.
@@ -278,7 +279,10 @@ class DeviceDecodeController:
         """The slot config the reserve counts. The budget is computed before
         `initialize_kv_cache` makes the KV cache groups final, so it counts
         one block table per KV cache layer (every group holds at least one),
-        each as wide as the runner's block tables are until then."""
+        each as wide as the runner's block tables are until then. A group
+        whose kernel block size splits its blocks has a table that many
+        times as wide, so the count holds while the groups' split factors
+        (1 if unsplit) add up to at most the number of KV cache layers."""
         r = self.runner
         layers = get_layers_from_vllm_config(
             r.vllm_config,
@@ -299,7 +303,7 @@ class DeviceDecodeController:
         failures = self.static_gate_failures()
         if failures:
             self.disabled_reason = "unsupported configuration: " + ", ".join(failures)
-            logger.info(
+            logger.warning(
                 "VLLM_TPU_DEVICE_DECODE is set, but every step runs on the "
                 "stock decode path: %s.",
                 self.disabled_reason,
@@ -310,8 +314,6 @@ class DeviceDecodeController:
         self.geometry = WalkGeometry.from_runner(r)
         self._ones = np.ones(r.max_num_reqs, dtype=np.int32)
         shapes = DecodeShape.all_decode_shapes(r)
-        if not any(key[0] == "decode_head" for key in self.registry):
-            self.precompile_heads()
         with r._precompile_timed("device_decode_prepare"):
             self.registry.update(
                 precompile_prepare(r, self.slots, self.geometry, shapes)
@@ -935,19 +937,23 @@ class DeviceDecodeController:
         self.slots.write_back_stock_chunk(r, plan, stock_tokens, chunk.plan_dev)
         stock_copy = AsyncTPUCopyState.from_device_chunks([stock_tokens], [num_reqs])
         self._disable(f"verified sampling: {mismatch}")
-        return stock_copy, stock_tokens.view(-1), logprobs
+        # The int64 [P, 1] tokens a stock step parks for the next step's
+        # substitution, in the shape its warmup compiled.
+        return stock_copy, stock_tokens, logprobs
 
 
 def _next_tokens_cpu(previous: AsyncPreResults) -> np.ndarray:
     """The host copy of `previous.next_tokens_tpu`, which the stock token
-    substitution indexes with `req_id_to_index_copy`: a device step's token
-    column, or a stock step's chunks at their padded lengths, back to back
-    (unlike the trimmed `sampled_token_ids_cpu`). Waits for the copy."""
+    substitution indexes with `req_id_to_index_copy`: a device step's tokens,
+    as `wait()` unpacked them through the buffer's layout (one per request,
+    in batch order), or a stock step's chunks at their padded lengths, back
+    to back (unlike the trimmed `sampled_token_ids_cpu`). Waits for the
+    copy."""
     copy_state = previous.copy_state
     assert copy_state is not None
     copy_state.wait()
-    if copy_state.packed_cpu is not None:
-        return copy_state.packed_cpu[:, 0].numpy()
+    if copy_state.packed_layout is not None:
+        return copy_state.sampled_token_ids_cpu.reshape(-1).numpy()
     return torch.cat([chunk.reshape(-1) for chunk in copy_state.chunks_cpu]).numpy()
 
 
