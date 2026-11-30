@@ -14,11 +14,11 @@
 """Decode MoE (inside the shard_map): tokens are sequence-parallel, experts EP (E / NDEV
 primary experts per device; decode never reads the diagonal copies).
 
-Each device routes its own tokens and all-gathers them with their picks in one transfer.
-A stable sort of the picks by local expert gives every local expert its tokens in token
+Each device routes its own tokens, quantizes them to fp8 per row and all-gathers them
+with their picks and row scales in one transfer. A sort of the picks by local expert gives every local expert its tokens in token
 order. One kernel per layer streams this device's expert weights through a VMEM ring
 (NSLOT - 1 experts in flight); each step gathers its expert's rows from the
-VMEM-resident tokens, quantizes them per row, runs the expert and adds the weighted rows
+VMEM-resident tokens, runs the expert and adds the weighted rows
 into a per-token f32 accumulator. The partial sums are reduce-scattered to the owners.
 """
 
@@ -37,7 +37,7 @@ from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe.kernel import (
     rowquant_fp8,
     wire_row_and_scale,
 )
-from vllm_torchtpu.kernels.qwen38.config import BF16, F32
+from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
 from vllm_torchtpu.kernels.qwen38.layout import AX
 from vllm_torchtpu.kernels.qwen38.numerics import bf16
 from vllm_torchtpu.kernels.qwen38.stacked_mm import wmm, wmv
@@ -46,6 +46,7 @@ NSLOT = (
     3  # weight ring slots: the blockspec double buffer does not overlap DMA with MXU
 )
 TM = 16  # rows per expert tile (32 measured slower at B=128 too)
+PACK = 4  # fp8 token rows per int32 payload row
 PICK_BITS = 13  # sort key = local expert << PICK_BITS | flat pick index
 _VMEM_LIMIT = 60 * 2**20
 
@@ -54,6 +55,7 @@ def _expert_kernel(
     meta_ref,
     key_ref,
     tw_ref,
+    xs_ref,
     x_hbm,
     w13_hbm,
     w13s_hbm,
@@ -76,7 +78,8 @@ def _expert_kernel(
 ) -> None:
     """Grid step e: local expert e. meta: [layer, counts (e_loc), offsets (e_loc)]; key:
     picks sorted by local expert (low PICK_BITS: flat pick index); tw: router weights,
-    flat [T * topk]; x_hbm: the gathered tokens [T, H] bf16."""
+    flat [T * topk]; xs: row scales [T]; x_hbm: the gathered route payloads, fp8 tokens
+    packed PACK rows per int32 row in lanes [0, H)."""
     e = pl.program_id(0)
     layer = meta_ref[0]
     mask = (1 << PICK_BITS) - 1
@@ -92,7 +95,7 @@ def _expert_kernel(
 
     @pl.when(e == 0)
     def _():
-        xc = pltpu.make_async_copy(x_hbm, xb, sems.at[4, 0])
+        xc = pltpu.make_async_copy(x_hbm.at[:, pl.ds(0, C.H)], xb, sems.at[4, 0])
         xc.start()
         for i in range(min(NSLOT - 1, e_loc)):
             for c in copies(i):
@@ -101,10 +104,11 @@ def _expert_kernel(
         xc.wait()
 
         def widen(r, c):
-            x32[pl.ds(r * 16, 16)] = xb[pl.ds(r * 16, 16)].astype(F32)
+            xq = pltpu.bitcast(xb[pl.ds(r * 8, 8)], FP8)
+            x32[pl.ds(r * 32, 32)] = xq.astype(F32)
             return c
 
-        jax.lax.fori_loop(0, xb.shape[0] // 16, widen, 0)
+        jax.lax.fori_loop(0, xb.shape[0] // 8, widen, 0)
 
     @pl.when(e + NSLOT - 1 < e_loc)
     def _():
@@ -120,12 +124,14 @@ def _expert_kernel(
 
     def tile(i, carry):
         wcol = jnp.zeros((tm, 1), F32)
+        scol = jnp.zeros((tm, 1), F32)
         for r in range(tm):  # pad rows repeat the last live row; they are never added
             p = key_ref[off + jnp.minimum(i * tm + r, n - 1)] & mask
             xt_scr[pl.ds(r, 1)] = x32[pl.ds(p // topk, 1)]
             wcol = jnp.where(rid == r, tw_ref[p], wcol)
-        xq, xs = rowquant_fp8(xt_scr[...].astype(BF16))
-        acc2, mid_scale = expert_ffn_fp8(xq, xs, w13_v[s], lambda: w2_v[s], w13s_v[s])
+            scol = jnp.where(rid == r, xs_ref[p // topk], scol)
+        xq = xt_scr[...].astype(FP8)  # fp8 values: exact through f32
+        acc2, mid_scale = expert_ffn_fp8(xq, scol, w13_v[s], lambda: w2_v[s], w13s_v[s])
         yq, ys = wire_row_and_scale(acc2, mid_scale, w2s=w2s_v[s])
         y_scr[...] = yq.astype(F32) * (ys * wcol)
 
@@ -151,15 +157,18 @@ def expert_pass(
     meta: jax.Array,
     key: jax.Array,
     tw: jax.Array,
+    xs: jax.Array,
     x: jax.Array,
     w: dict[str, jax.Array],
     e_loc: int,
 ) -> jax.Array:
     """Weighted outputs of this device's experts per token, f32 [T, H] (local partial
     sums). meta int32 [layer, counts, offsets]; key int32 [T * topk] sorted picks; tw
-    f32 [T, topk] router weights; x [T, H] bf16 gathered tokens; w: layer-stacked moe
-    weights (scales as [L, slots, 1, N])."""
+    f32 [T, topk] router weights; xs f32 [T] row scales of x; x int32 [T / PACK, H + 128]
+    the gathered route payloads; w: layer-stacked moe weights (scales as [L, slots, 1, N])."""
     t, topk = tw.shape
+    if x.shape != (t // PACK, C.H + 128):
+        raise ValueError(f"payload {x.shape} does not match {t} tokens")
     if t * topk > 1 << PICK_BITS:
         raise ValueError(f"{t} tokens x {topk} picks do not fit {PICK_BITS} key bits")
     anyb = pl.BlockSpec(memory_space=pl.ANY)
@@ -170,12 +179,12 @@ def expert_pass(
     return pl.pallas_call(
         functools.partial(_expert_kernel, e_loc=e_loc, topk=topk, tm=TM),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=4,
             grid=(e_loc,),
             in_specs=[anyb] * 5,
             out_specs=pl.BlockSpec((t, C.H), lambda e, *_: (0, 0)),
             scratch_shapes=[
-                pltpu.VMEM((t, C.H), BF16),
+                pltpu.VMEM((t // PACK, C.H), jnp.int32),
                 pltpu.VMEM((t, C.H), F32),
                 ring(w["w13"]),
                 ring(w["w13_s"]),
@@ -193,35 +202,65 @@ def expert_pass(
             disable_bounds_checks=True,
         ),
         name="moe_decode_experts",
-    )(meta, key, tw.reshape(-1), x, w["w13"], w["w13_s"], w["w2"], w["w2_s"])
+    )(meta, key, tw.reshape(-1), xs, x, w["w13"], w["w13_s"], w["w2"], w["w2_s"])
 
 
-def _topk_kernel(p_ref, o_ref) -> None:
-    """Rows' top-k of p (descending, ties to the lower index, as lax.top_k) as words
-    [indices | value bits]."""
-    k = o_ref.shape[1] // 2
-    p = p_ref[...]
-    lane = jax.lax.broadcasted_iota(jnp.int32, p.shape, 1)
-    for j in range(k):
-        m = jnp.max(p, axis=-1, keepdims=True)
-        i = jnp.min(jnp.where(p == m, lane, p.shape[1]), axis=-1, keepdims=True)
-        o_ref[:, j : j + 1] = i
-        o_ref[:, k + j : k + j + 1] = pltpu.bitcast(m, jnp.int32)
-        p = jnp.where(lane == i, -1.0, p)  # probabilities are >= 0
+def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int) -> None:
+    """p_ref: router probabilities, rows of tokens PACK * i + q at q * rows + i. One row
+    per PACK tokens: x's fp8 bytes (the expert kernel's rowquant), then words
+    [indices | top-k value bits | row scale bits] of tokens PACK * i + q in lanes q * k + j,
+    (PACK + q) * k + j and 2 * PACK * k + q. Top-k as lax.top_k: descending, ties to the
+    lower index."""
+    h = x_ref.shape[1]
+    rows = o_ref.shape[0]
+    xq, xs = rowquant_fp8(x_ref[...])
+    s_scr[...] = jnp.broadcast_to(xs, s_scr.shape)  # strided loads need 128 lanes
+    o_ref[:, :h] = pltpu.bitcast(xq, jnp.int32)
+    o_ref[:, h:] = jnp.zeros((rows, o_ref.shape[1] - h), jnp.int32)
+    for q in range(PACK):
+        p = p_ref[pl.ds(q * rows, rows), :]
+        lane = jax.lax.broadcasted_iota(jnp.int32, p.shape, 1)
+        for j in range(k):
+            m = jnp.max(p, axis=-1, keepdims=True)
+            i = jnp.min(jnp.where(p == m, lane, p.shape[1]), axis=-1, keepdims=True)
+            c = h + q * k + j
+            o_ref[:, c : c + 1] = i
+            c += PACK * k
+            o_ref[:, c : c + 1] = pltpu.bitcast(m, jnp.int32)
+            p = jnp.where(lane == i, -1.0, p)  # probabilities are >= 0
+        c = h + 2 * PACK * k + q
+        s = s_scr[pl.ds(q, rows, stride=PACK), :]
+        o_ref[:, c : c + 1] = pltpu.bitcast(s[:, :1], jnp.int32)
 
 
-def topk_words(p: jax.Array, k: int) -> jax.Array:
-    """int32 [T, 2k]: lax.top_k(p, k) indices, then the values' f32 bits."""
-    if p.dtype != F32:
-        raise ValueError(f"topk_words takes f32 probabilities, got {p.dtype}")
+def route_payload(x: jax.Array, p: jax.Array, k: int) -> jax.Array:
+    """int32 [T / PACK, H + 128]: bf16 tokens x [T, H] quantized to fp8 and their
+    lax.top_k(p, k) picks over f32 router probabilities p, one all-gather payload."""
+    t, h = x.shape
+    if x.dtype != BF16 or p.dtype != F32:
+        raise ValueError(f"route_payload takes bf16 x, f32 p; got {x.dtype}, {p.dtype}")
+    if t % 32 or 2 * PACK * k + PACK > 128:
+        raise ValueError(f"{t} tokens x top-{k} do not fit the payload layout")
+    p = p.reshape(t // PACK, PACK, -1).swapaxes(0, 1).reshape(t, -1)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
-        _topk_kernel,
-        in_specs=[vmem],
+        functools.partial(_route_kernel, k=k),
+        in_specs=[vmem, vmem],
         out_specs=vmem,
-        out_shape=jax.ShapeDtypeStruct((p.shape[0], 2 * k), jnp.int32),
-        name="moe_decode_topk",
-    )(p)
+        out_shape=jax.ShapeDtypeStruct((t // PACK, h + 128), jnp.int32),
+        scratch_shapes=[pltpu.VMEM((t, 128), F32)],
+        name="moe_decode_route",
+    )(x, p)
+
+
+def unpack_words(pay: jax.Array, k: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Gathered payload -> picks int32 [T, k], top-k values f32 [T, k], row scales f32 [T]."""
+    w = pay[:, C.H :]
+    t = w.shape[0] * PACK
+    ti = w[:, : PACK * k].reshape(t, k)
+    tv = jax.lax.bitcast_convert_type(w[:, PACK * k : 2 * PACK * k], F32).reshape(t, k)
+    xs = jax.lax.bitcast_convert_type(w[:, 2 * PACK * k : 2 * PACK * k + PACK], F32)
+    return ti, tv, xs.reshape(t)
 
 
 def moe_decode(
@@ -231,12 +270,11 @@ def moe_decode(
     expert scales as [L, slots, 1, N]). Returns bf16 [Tl, H]: routed + shared."""
     nd = jax.lax.axis_size(AX)
     e_loc = w["router"].shape[-1] // nd
-    x = jax.lax.all_gather(m_in, AX, tiled=True)
     r = wmm(m_in, w["router"], li, BF16).astype(F32)
-    words = topk_words(jax.nn.softmax(r, -1), C.TOPK)
+    pay = route_payload(m_in, jax.nn.softmax(r, -1), C.TOPK)
+    pay = jax.lax.all_gather(pay, AX, tiled=True)
     d = jax.lax.axis_index(AX).astype(jnp.int32)
-    words = jax.lax.all_gather(words, AX, tiled=True)
-    ti, tw = words[:, : C.TOPK], jax.lax.bitcast_convert_type(words[:, C.TOPK :], F32)
+    ti, tw, xs = unpack_words(pay, C.TOPK)
     tw = tw / jnp.sum(tw, -1, keepdims=True)  # on [T, TOPK], as the reference rounds it
     le = ti - d * e_loc
     local = jnp.logical_and(le >= 0, le < e_loc)
@@ -248,7 +286,7 @@ def moe_decode(
     meta = jnp.concatenate(
         [jnp.asarray(li, jnp.int32)[None], counts, jnp.cumsum(counts) - counts]
     )
-    part = expert_pass(meta, key, tw, x, w, e_loc)
+    part = expert_pass(meta, key, tw, xs, pay, w, e_loc)
     routed = bf16(jax.lax.psum_scatter(part, AX, scatter_dimension=0, tiled=True))
     sgu = wmm(m_in, w["sw13"], li, F32)
     sh = bf16(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
