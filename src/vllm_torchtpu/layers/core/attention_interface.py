@@ -1152,15 +1152,22 @@ def dcp_gather_early_dma(num_tokens: int) -> bool:
     return bool(envs.TPU_MLA_GATHER_EARLY_DMA and 0 < num_tokens <= max_tokens)
 
 
+# Decode token counts whose one-chunk call takes the fused live window prep
+# under TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK. Measured in serving (GLM-5.2, DCP8
+# decode): the 48 / 64 / 96-token steps got faster; the 80-token step did not,
+# so it keeps the unfused prep.
+FUSED_PREP_SHORT_CHUNK_TOKENS = (48, 64, 96)
+
+
 def fused_prep_short_chunk_applies(num_tokens: int) -> bool:
     """TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK for a call of `num_tokens` tokens (a
-    static shape: decided at trace time). With TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES
-    set, only the listed token counts take the short-chunk fused prep; the
+    static shape: decided at trace time): only the token counts in
+    `FUSED_PREP_SHORT_CHUNK_TOKENS` take the short-chunk fused prep; the
     kernel's own gate still decides whether the call is a short one-chunk call."""
-    if not envs.TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK:
-        return False
-    sizes = envs.TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK_SIZES
-    return not sizes or num_tokens in sizes
+    return bool(
+        envs.TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK
+        and num_tokens in FUSED_PREP_SHORT_CHUNK_TOKENS
+    )
 
 
 def _mixed_body_levers(value: str, kernel_v2: bool = False) -> tuple[str, ...]:
