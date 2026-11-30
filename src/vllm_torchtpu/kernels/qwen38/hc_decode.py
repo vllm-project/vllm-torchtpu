@@ -139,7 +139,10 @@ def _kernel(
                 xo_copy(s).start()
             xs = xb.astype(F32)
         r = jax.lax.rsqrt(jnp.mean(xs * xs, -1, keepdims=True) + C.EPS)
-        y = ((xs * r).reshape(t // 8, 8, C.H) * nrm[:, sl]).reshape(t, C.H)
+        if t % 8:
+            y = xs * r * nrm[pl.ds(0, 1), sl]
+        else:
+            y = ((xs * r).reshape(t // 8, 8, C.H) * nrm[:, sl]).reshape(t, C.H)
         xn[:, sl] = y.astype(BF16)
 
     # Two matmuls of about nw / 2 columns, one MXU tile each: a single 336-column
@@ -210,22 +213,7 @@ def combine_mix(
     lc: phase-2 lane chunk; dk: wd K chunks.
     """
     ids = jnp.stack([jnp.asarray(i, jnp.int32) for i in idx] or [jnp.int32(0)])
-    t = x.shape[0]
-    pad = -t % 8  # the kernel takes whole 8-row sublane tiles; padded rows are dropped
-    if pad == 0:
-        return _combine_mix(x, out, inj_prev, p, ids, emit_x, lc, dk)
-
-    def grow(a: jax.Array | None) -> jax.Array | None:
-        return None if a is None else jnp.pad(a, ((0, pad), (0, 0)))
-
-    xp = jnp.pad(x, ((0, pad), (0, 0)))
-    xo, bi, inj = _combine_mix(xp, grow(out), grow(inj_prev), p, ids, emit_x, lc, dk)
-    if out is not None and emit_x:
-        assert xo is not None
-        xo = xo[:t]
-    else:
-        xo = x if emit_x else None
-    return xo, bi[:t], None if inj is None else inj[:t]
+    return _combine_mix(x, out, inj_prev, p, ids, emit_x, lc, dk)
 
 
 @functools.partial(jax.jit, static_argnums=(5, 6, 7))
@@ -246,8 +234,6 @@ def _combine_mix(
         raise ValueError(f"hc_decode: lc {lc} must be a multiple of 128 dividing {C.H}")
     if dk < 1 or C.HS % dk or (C.HS // dk) % 128:
         raise ValueError(f"hc_decode: dk {dk} must split {C.HS} into 128-lane chunks")
-    if t % 8:
-        raise ValueError(f"hc_decode: rows {t} not a multiple of 8")
     if x.dtype != BF16:
         raise ValueError(f"hc_decode: x {x.dtype} not bf16")
     norm = p["norm"]
